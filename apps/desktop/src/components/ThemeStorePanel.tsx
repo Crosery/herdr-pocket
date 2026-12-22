@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Check, Copy, Download, FileJson, Globe, Plus, RefreshCw, Search, Store, Trash2, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BadgeCheck, Blocks, Check, Copy, Download, FileJson, Globe, Palette, Plus, RefreshCw, Search, Store, Trash2, Upload } from "lucide-react";
 import { DEFAULT_AGENT_ICON_PREVIEW_HARNESSES, isNewerSemver, type AgentIconRenderMode } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
+import { PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { isMockServer } from "../lib/mock";
 import { settingsStore } from "../lib/store";
 import { importPluginJson } from "../lib/extensions";
-import { FileIconThemePreviewGrid } from "./FileTypeIcon";
 import { VendorIcon } from "./MascotAndVendor";
+import { IconThemeCoverArt, ThemeCoverArt } from "./PluginCoverArt";
 import {
   DEFAULT_AGENT_ICON_THEME_ID,
   agentIconThemeStore,
@@ -138,36 +138,18 @@ export function themeSourceBadge(source: ThemeSourceKind, installed: boolean): {
   return installed ? { label: "已安装", tone: "mint" } : { label: "商店", tone: "lav" };
 }
 
-function Preview({
-  sw,
-  interactive,
-  onClick,
-}: {
-  sw: ThemePreviewSwatches | undefined;
-  interactive?: boolean;
-  onClick?: () => void;
-}) {
-  if (!sw) return <div className="ts-swatch-emblem is-empty" aria-hidden="true" />;
-  const style = {
-    "--tp-page": sw.page,
-    "--tp-surface": sw.surface,
-    "--tp-primary": sw.primary,
-    "--tp-ink": sw.ink,
-    "--tp-accent": sw.accent,
-  } as CSSProperties;
-  return (
-    <div
-      className={`ts-swatch-emblem${interactive ? " is-clickable" : ""}`}
-      style={style}
-      aria-hidden="true"
-      onClick={interactive ? onClick : undefined}
-    >
-      <span className="ts-emblem-q" style={{ backgroundColor: sw.page }} />
-      <span className="ts-emblem-q" style={{ backgroundColor: sw.surface }} />
-      <span className="ts-emblem-q" style={{ backgroundColor: sw.primary }} />
-      <span className="ts-emblem-q" style={{ backgroundColor: sw.accent }} />
+function renderGallerySkeletonCards(prefix: string) {
+  return [0, 1, 2, 3].map((idx) => (
+    <div key={`${prefix}-sk-${idx}`} className="mkt-card-skeleton" aria-hidden="true">
+      <div className="mkt-skel-cover" />
+      <div className="mkt-skel-body">
+        <div className="mkt-skel-line is-title" />
+        <div className="mkt-skel-line is-meta" />
+        <div className="mkt-skel-line is-desc" />
+        <div className="mkt-skel-foot" />
+      </div>
     </div>
-  );
+  ));
 }
 
 function downloadText(name: string, text: string): boolean {
@@ -432,7 +414,7 @@ export function AgentIconThemeStorePanel({
 
   return (
     <div className="ts-panel ait-store-panel" data-testid="agent-icon-theme-gallery">
-      <div className="ext-unified-grid" role="list">
+      <div className="mkt-gallery-grid" role="list">
         {visibleCards.length === 0 ? (
           <div className="ts-empty faint">无匹配智能体图标主题</div>
         ) : null}
@@ -442,79 +424,78 @@ export function AgentIconThemeStorePanel({
           const previewIds = card.previewHarnesses.length
             ? card.previewHarnesses.slice(0, 6)
             : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
+          const sourceLabel = card.source === "local" ? "本地导入" : card.id === DEFAULT_AGENT_ICON_THEME_ID ? "官方默认" : "官方内置";
+          const activateTheme = () => {
+            if (active) return;
+            setActiveAgentIconTheme(card.id);
+            toast(`已切换智能体图标主题为「${card.nameZh}」`);
+          };
           return (
             <article
               key={card.id}
               role="listitem"
               data-testid={`agent-icon-theme-card-${card.id}`}
-              className={`ts-card is-unified${active ? " is-active" : ""}`}
+              className={`mkt-card${active ? " is-installed" : ""}`}
             >
-              <div className="ts-uni-top">
-                <button
-                  type="button"
-                  className="ait-card-matrix"
-                  title={`预览并启用「${card.nameZh}」`}
-                  aria-label={`启用智能体图标主题「${card.nameZh}」`}
-                  onClick={() => {
-                    if (active) return;
-                    setActiveAgentIconTheme(card.id);
-                    toast(`已切换智能体图标主题为「${card.nameZh}」`);
-                  }}
-                >
-                  {previewIds.map((h) => (
-                    <span key={h} className="ait-matrix-cell">
-                      <VendorIcon harness={h} isShell={h === "shell"} size={14} themeId={card.id} />
-                    </span>
-                  ))}
-                </button>
-                <div className="ts-uni-meta">
-                  <div className="ts-card-title">
-                    <span className="truncate">{card.nameZh}</span>
-                    <span className="ts-ver mono faint">v{card.version}</span>
-                  </div>
-                  <div className="ts-uni-sub truncate">{card.name}</div>
-                </div>
-              </div>
-              <div className="ts-card-desc faint" title={card.descriptionZh}>
-                {card.descriptionZh}
-              </div>
-              <div className="ts-uni-foot">
-                <div className="ts-card-badges">
-                  <PocketBadge tone={card.source === "local" ? "lav" : "neutral"}>
-                    {card.source === "local" ? "本地" : card.id === DEFAULT_AGENT_ICON_THEME_ID ? "默认" : "内置"}
-                  </PocketBadge>
-                  <PocketBadge tone="neutral">{AGENT_ICON_MODE_LABELS[card.renderMode]}</PocketBadge>
-                </div>
-                <div className="ts-card-actions">
-                  {active ? (
-                    <span className="ts-active-pill">
-                      <Check size={12} />
-                      使用中
-                    </span>
-                  ) : (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      onClick={() => {
-                        setActiveAgentIconTheme(card.id);
-                        toast(`已切换智能体图标主题为「${card.nameZh}」`);
-                      }}
+              <IconThemeCoverArt
+                kind="agent-icon"
+                themeId={card.id}
+                agentHarnesses={previewIds}
+                badgeLabel={active ? "使用中" : null}
+              />
+              <div className="mkt-card-body">
+                <div className="mkt-card-title-row">
+                  <h4 className="mkt-card-title">
+                    <button
+                      type="button"
+                      className="mkt-card-open-hit"
+                      title={`启用智能体图标主题「${card.nameZh}」`}
+                      onClick={activateTheme}
                     >
-                      启用
-                    </PocketButton>
-                  )}
-                  {removable ? (
-                    <PocketIconButton
-                      size="sm"
-                      tooltip={`卸载「${card.nameZh}」`}
-                      onClick={() => {
-                        uninstallAgentIconTheme(card.id);
-                        toast(`已卸载「${card.nameZh}」`);
-                      }}
-                    >
-                      <Trash2 size={13} />
-                    </PocketIconButton>
+                      {card.nameZh}
+                    </button>
+                  </h4>
+                  {card.source !== "local" ? (
+                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                   ) : null}
+                </div>
+                <div className="mkt-card-meta">
+                  {sourceLabel} · {AGENT_ICON_MODE_LABELS[card.renderMode]}
+                </div>
+                <p className="mkt-card-desc" title={card.descriptionZh}>
+                  {card.descriptionZh}
+                </p>
+                <div className="mkt-card-foot">
+                  <span className="mkt-cat-chip">
+                    <Blocks size={11} aria-hidden="true" />
+                    <span className="truncate">图标主题</span>
+                  </span>
+                  <div className="mkt-card-actions">
+                    {active ? (
+                      <span className="mkt-card-state-tag">
+                        <Check size={12} aria-hidden="true" />
+                        <span>使用中</span>
+                      </span>
+                    ) : (
+                      <button type="button" className="mkt-card-btn" onClick={activateTheme}>
+                        启用
+                      </button>
+                    )}
+                    {removable ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn is-danger"
+                        title={`卸载「${card.nameZh}」`}
+                        aria-label={`卸载「${card.nameZh}」`}
+                        onClick={() => {
+                          uninstallAgentIconTheme(card.id);
+                          toast(`已卸载「${card.nameZh}」`);
+                        }}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </article>
@@ -586,6 +567,7 @@ export function FileIconThemeStorePanel({
 
   const effFilter = externalFilter ?? filter;
   const effQuery = externalQuery ?? query;
+  const appMode = useEffectiveAppMode();
   const localThemes = useMemo(() => availableFileIconThemes(iconState), [iconState]);
   const cards = useMemo(() => buildFileIconThemeGallery(effFilter, effQuery, iconState, ts), [effFilter, effQuery, iconState, ts]);
   const localIds = useMemo(() => new Set(localThemes.map((t) => t.pack.id)), [localThemes]);
@@ -641,9 +623,9 @@ export function FileIconThemeStorePanel({
         </div>
       )}
 
-      <div className="ext-unified-grid" role="list">
+      <div className="mkt-gallery-grid" role="list">
         {cards.length === 0 ? (
-          <div className="ts-empty faint">{loading ? "加载中…" : "无匹配文件图标主题"}</div>
+          loading ? renderGallerySkeletonCards("file-icon") : <div className="ts-empty faint">无匹配文件图标主题</div>
         ) : null}
         {(typeof maxItems === "number" && !effQuery.trim() ? cards.slice(0, maxItems) : cards).map((card) => {
           const active = iconState.activeId === card.id;
@@ -651,80 +633,99 @@ export function FileIconThemeStorePanel({
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_FILE_ICON_THEME_ID;
           const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
+          const onPrimaryHit = () => {
+            if (local) {
+              if (!active) {
+                setActiveFileIconTheme(card.id);
+                toast(`已切换文件图标主题为「${card.nameZh}」`);
+              }
+            } else {
+              void install(card);
+            }
+          };
           return (
-            <article key={card.id} role="listitem" className={`ts-card is-unified${active ? " is-active" : ""}`}>
-              <div className="ts-uni-top">
-                <div className="ts-uni-icon-preview">
-                  <FileIconThemePreviewGrid
-                    preview={card.preview}
-                    interactive={local && !active}
-                    onClick={() => {
-                      setActiveFileIconTheme(card.id);
-                      toast(`已切换文件图标主题为「${card.nameZh}」`);
-                    }}
-                  />
+            <article key={card.id} role="listitem" className={`mkt-card${active ? " is-installed" : ""}`} data-testid={`file-icon-theme-card-${card.id}`}>
+              <IconThemeCoverArt
+                kind="file-icon"
+                filePreview={card.preview}
+                appMode={appMode}
+                badgeLabel={active ? "使用中" : null}
+              />
+              <div className="mkt-card-body">
+                <div className="mkt-card-title-row">
+                  <h4 className="mkt-card-title">
+                    <button type="button" className="mkt-card-open-hit" disabled={isBusy} onClick={onPrimaryHit}>
+                      {card.nameZh}
+                    </button>
+                  </h4>
+                  {card.source !== "local" ? (
+                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
+                  ) : null}
                 </div>
-                <div className="ts-uni-meta">
-                  <div className="ts-card-title">
-                    <span className="truncate">{card.nameZh}</span>
-                    <span className="ts-ver mono faint">v{card.version}</span>
-                  </div>
-                  <div className="ts-uni-sub truncate">{card.name}</div>
+                <div className="mkt-card-meta">
+                  {badge.label} · {ICON_STYLE_LABELS[card.style]}
                 </div>
-              </div>
-              <div className="ts-card-desc faint" title={card.descriptionZh}>
-                {card.descriptionZh}
-              </div>
-              <div className="ts-uni-foot">
-                <div className="ts-card-badges">
-                  <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
-                  <PocketBadge tone="neutral">{ICON_STYLE_LABELS[card.style]}</PocketBadge>
-                </div>
-                <div className="ts-card-actions">
-                  {local ? (
-                    active ? (
-                      <span className="ts-active-pill">
-                        <Check size={12} />
-                        使用中
-                      </span>
+                <p className="mkt-card-desc" title={card.descriptionZh}>
+                  {card.descriptionZh}
+                </p>
+                <div className="mkt-card-foot">
+                  <span className="mkt-cat-chip">
+                    <Blocks size={11} aria-hidden="true" />
+                    <span className="truncate">文件图标</span>
+                  </span>
+                  <div className="mkt-card-actions">
+                    {local ? (
+                      active ? (
+                        <span className="mkt-card-state-tag">
+                          <Check size={12} aria-hidden="true" />
+                          <span>使用中</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="mkt-card-btn"
+                          onClick={() => {
+                            setActiveFileIconTheme(card.id);
+                            toast(`已切换文件图标主题为「${card.nameZh}」`);
+                          }}
+                        >
+                          启用
+                        </button>
+                      )
                     ) : (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
+                      <button type="button" className="mkt-card-btn" disabled={isBusy} onClick={() => void install(card)}>
+                        {isBusy ? "安装中…" : "安装"}
+                      </button>
+                    )}
+                    {local && card.store ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn"
+                        title="更新图标主题"
+                        aria-label={`更新「${card.nameZh}」`}
+                        disabled={isBusy}
+                        onClick={() => void install(card)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    {removable ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn is-danger"
+                        title={`卸载「${card.nameZh}」`}
+                        aria-label={`卸载「${card.nameZh}」`}
+                        disabled={isBusy}
                         onClick={() => {
-                          setActiveFileIconTheme(card.id);
-                          toast(`已切换文件图标主题为「${card.nameZh}」`);
+                          if (busyRef.current.has(card.id)) return;
+                          uninstallFileIconTheme(card.id);
+                          toast(`已卸载「${card.nameZh}」`);
                         }}
                       >
-                        启用
-                      </PocketButton>
-                    )
-                  ) : (
-                    <PocketButton size="sm" variant="primary" disabled={isBusy} onClick={() => void install(card)}>
-                      <Download size={12} />
-                      {isBusy ? "安装中…" : "安装"}
-                    </PocketButton>
-                  )}
-                  {local && card.store ? (
-                    <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
-                      <RefreshCw size={12} />
-                      {isBusy ? "更新中…" : `更新`}
-                    </PocketButton>
-                  ) : null}
-                  {removable ? (
-                    <PocketIconButton
-                      size="sm"
-                      tooltip={`卸载「${card.nameZh}」`}
-                      disabled={isBusy}
-                      onClick={() => {
-                        if (busyRef.current.has(card.id)) return;
-                        uninstallFileIconTheme(card.id);
-                        toast(`已卸载「${card.nameZh}」`);
-                      }}
-                    >
-                      <Trash2 size={13} />
-                    </PocketIconButton>
-                  ) : null}
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </article>
@@ -975,7 +976,6 @@ export function ThemeStorePanel({
   const [query, setQuery] = useState("");
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef<Set<string>>(new Set());
-  const appMode = useEffectiveAppMode();
 
   const setCardBusy = (id: string, on: boolean) => {
     if (on) busyRef.current.add(id);
@@ -1048,9 +1048,9 @@ export function ThemeStorePanel({
         </div>
       )}
 
-      <div className="ext-unified-grid" role="list">
+      <div className="mkt-gallery-grid" role="list">
         {cards.length === 0 ? (
-          <div className="ts-empty faint">{loading ? "加载中…" : "无匹配主题"}</div>
+          loading ? renderGallerySkeletonCards("theme") : <div className="ts-empty faint">无匹配主题</div>
         ) : null}
         {(typeof maxItems === "number" && !effQuery.trim() ? cards.slice(0, maxItems) : cards).map((card) => {
           const active = st.activeId === card.id;
@@ -1058,79 +1058,100 @@ export function ThemeStorePanel({
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_THEME_ID;
           const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
-          const previewMode = card.modes.includes(appMode) ? appMode : card.defaultMode;
-          const sw = card.preview[previewMode] ?? card.preview[card.defaultMode];
-          const singleMode = card.modes.length === 1 ? (card.modes[0] === "light" ? "仅浅色" : "仅深色") : null;
+          const modeLabel = card.modes.length >= 2 ? "浅色 / 深色" : card.modes[0] === "light" ? "仅浅色" : "仅深色";
+          const onPrimaryHit = () => {
+            if (local) {
+              if (!active) {
+                setActiveTheme(card.id);
+                toast(`已切换为「${card.nameZh}」`);
+              }
+            } else {
+              void install(card);
+            }
+          };
           return (
-            <article key={card.id} role="listitem" className={`ts-card is-unified${active ? " is-active" : ""}`}>
-              <div className="ts-uni-top">
-                <Preview
-                  sw={sw}
-                  interactive={local && !active}
-                  onClick={() => setActiveTheme(card.id)}
-                />
-                <div className="ts-uni-meta">
-                  <div className="ts-card-title">
-                    <span className="truncate">{card.nameZh}</span>
-                    <span className="ts-ver mono faint">v{card.version}</span>
-                  </div>
-                  <div className="ts-uni-sub truncate">{card.name}</div>
-                </div>
-              </div>
-              <div className="ts-card-desc faint" title={card.descriptionZh}>
-                {card.descriptionZh}
-              </div>
-              <div className="ts-uni-foot">
-                <div className="ts-card-badges">
-                  {sw ? (
-                    <span className="ts-mini-swatches" aria-hidden="true">
-                      <i style={{ backgroundColor: sw.page }} />
-                      <i style={{ backgroundColor: sw.surface }} />
-                      <i style={{ backgroundColor: sw.primary }} />
-                      <i style={{ backgroundColor: sw.accent }} />
-                    </span>
+            <article key={card.id} role="listitem" className={`mkt-card${active ? " is-installed" : ""}`} data-testid={`theme-card-${card.id}`}>
+              <ThemeCoverArt
+                preview={card.preview}
+                modes={card.modes}
+                defaultMode={card.defaultMode}
+                badgeLabel={active ? "使用中" : null}
+              />
+              <div className="mkt-card-body">
+                <div className="mkt-card-title-row">
+                  <h4 className="mkt-card-title">
+                    <button type="button" className="mkt-card-open-hit" disabled={isBusy} onClick={onPrimaryHit}>
+                      {card.nameZh}
+                    </button>
+                  </h4>
+                  {card.source !== "local" ? (
+                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                   ) : null}
-                  {local ? <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge> : null}
-                  {singleMode ? <PocketBadge tone="neutral">{singleMode}</PocketBadge> : null}
                 </div>
-                <div className="ts-card-actions">
-                  {local ? (
-                    active ? (
-                      <span className="ts-active-pill">
-                        <Check size={12} />
-                        使用中
-                      </span>
+                <div className="mkt-card-meta">
+                  {badge.label} · {modeLabel}
+                </div>
+                <p className="mkt-card-desc" title={card.descriptionZh}>
+                  {card.descriptionZh}
+                </p>
+                <div className="mkt-card-foot">
+                  <span className="mkt-cat-chip">
+                    <Palette size={11} aria-hidden="true" />
+                    <span className="truncate">外观主题</span>
+                  </span>
+                  <div className="mkt-card-actions">
+                    {local ? (
+                      active ? (
+                        <span className="mkt-card-state-tag">
+                          <Check size={12} aria-hidden="true" />
+                          <span>使用中</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="mkt-card-btn"
+                          onClick={() => {
+                            setActiveTheme(card.id);
+                            toast(`已切换为「${card.nameZh}」`);
+                          }}
+                        >
+                          启用
+                        </button>
+                      )
                     ) : (
-                      <PocketButton size="sm" variant="soft" onClick={() => setActiveTheme(card.id)}>
-                        启用
-                      </PocketButton>
-                    )
-                  ) : (
-                    <PocketButton size="sm" variant="primary" disabled={isBusy} onClick={() => void install(card)}>
-                      <Download size={12} />
-                      {isBusy ? "安装中…" : "安装"}
-                    </PocketButton>
-                  )}
-                  {local && card.store ? (
-                    <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
-                      <RefreshCw size={12} />
-                      {isBusy ? "更新中…" : "更新"}
-                    </PocketButton>
-                  ) : null}
-                  {removable ? (
-                    <PocketIconButton
-                      size="sm"
-                      tooltip={`卸载「${card.nameZh}」`}
-                      disabled={isBusy}
-                      onClick={() => {
-                        if (busyRef.current.has(card.id)) return;
-                        uninstallTheme(card.id);
-                        toast(`已卸载「${card.nameZh}」`);
-                      }}
-                    >
-                      <Trash2 size={13} />
-                    </PocketIconButton>
-                  ) : null}
+                      <button type="button" className="mkt-card-btn" disabled={isBusy} onClick={() => void install(card)}>
+                        {isBusy ? "安装中…" : "安装"}
+                      </button>
+                    )}
+                    {local && card.store ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn"
+                        title="更新主题"
+                        aria-label={`更新「${card.nameZh}」`}
+                        disabled={isBusy}
+                        onClick={() => void install(card)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    {removable ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn is-danger"
+                        title={`卸载「${card.nameZh}」`}
+                        aria-label={`卸载「${card.nameZh}」`}
+                        disabled={isBusy}
+                        onClick={() => {
+                          if (busyRef.current.has(card.id)) return;
+                          uninstallTheme(card.id);
+                          toast(`已卸载「${card.nameZh}」`);
+                        }}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </article>

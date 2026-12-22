@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import {
   ArrowLeft,
   ArrowRight,
+  BadgeCheck,
   Bell,
   Blocks,
   BookOpen,
   Check,
+  ChevronRight,
   Code,
   Copy,
   Database,
@@ -14,6 +16,8 @@ import {
   FileText,
   FolderSearch,
   Globe,
+  Layers,
+  LayoutGrid,
   Monitor,
   Plus,
   RefreshCw,
@@ -50,12 +54,12 @@ import {
   PocketBadge,
   PocketButton,
   PocketCard,
-  PocketIconButton,
   PocketInput,
   PocketSelect,
   PocketSwitch,
   useToast,
 } from "../../components/PocketUI";
+import { PluginCoverArt } from "../../components/PluginCoverArt";
 import {
   AgentIconThemeStorePanel,
   ExtensionSourcesSection,
@@ -93,7 +97,6 @@ import {
   isAiBrowserPlugin,
   isComputerUsePlugin,
   pluginStore,
-  resolveCapabilityPluginAvatarAsset,
   resolvePluginCardStatusBadge,
   resolvePluginUpstream,
   setInstalledPluginEnabled,
@@ -106,7 +109,9 @@ import { isMockServer } from "../../lib/mock";
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, settingsStore } from "../../lib/store";
-import { refreshAllThemeSources, themeStore } from "../../lib/themes";
+import { availableAgentIconThemes, agentIconThemeStore } from "../../lib/agentIconThemes";
+import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconThemes";
+import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
 import {
@@ -114,7 +119,6 @@ import {
   SdkPluginDetailView,
   useSdkPluginConfigsController,
 } from "../../components/SdkPluginCenterSection";
-import { SetHeading, SetRow } from "./rows";
 
 export type MarketplaceTab = "all" | "themes" | "icon-themes" | "plugins" | "installed" | "sources";
 
@@ -215,12 +219,20 @@ const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
 const MAX_CACHED_CU_STATUS_HOSTS = 32;
 const PLUGINS_CEF_STATUS_STORAGE_KEY = "herdr.plugins.cefStatus.v1";
 const PLUGINS_CU_STATUS_STORAGE_KEY = "herdr.plugins.cuStatusByHost.v1";
-/** Fixed capability plugin avatar diameter (px) so icons never pop or shift layout on cold load. */
+/** Fixed capability plugin avatar minimum diameter (px) so detail icons never pop or shift layout. */
 const CAPABILITY_PLUGIN_AVATAR_PX = 36;
-/** Reserved badge row min-height (px) so async status badges never cause vertical card jump. */
-const PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX = 24;
-/** Reserved card footer min-height (px) so controls and badges keep stable geometry across refreshes. */
-const PLUGIN_CARD_FOOT_MIN_HEIGHT_PX = 36;
+/** Reserved metadata row min-height (px) so async status updates never cause vertical card jump. */
+const PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX = 16;
+/** Reserved card footer min-height (px) so controls and category chips keep stable geometry across refreshes. */
+const PLUGIN_CARD_FOOT_MIN_HEIGHT_PX = 28;
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('[contenteditable="true"]'));
+}
 
 function loadPersistedCefStatus(): CefRuntimeInstallStatus | null {
   if (typeof localStorage === "undefined") return null;
@@ -438,6 +450,8 @@ export function PluginsPane({
   const server = settingsStore.use((s) => s.server);
   const assistantSettings = assistantStore.use((s) => s.settings);
   const ts = themeStore.use((s) => s);
+  const agentIconState = agentIconThemeStore.use((s) => s);
+  const fileIconState = fileIconThemeStore.use((s) => s);
   const ps = pluginStore.use((s) => s);
   const devices = liveStore.use((s) => s.devices);
   const localHostId = localHostIdStore.use((s) => s);
@@ -467,6 +481,9 @@ export function PluginsPane({
   const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const lastOpenedTriggerKeyRef = useRef<string | null>(null);
+  const webhookSectionRef = useRef<HTMLDivElement>(null);
+  const webhookFormRef = useRef<HTMLDivElement>(null);
   const cuStatusSeqRef = useRef(0);
   const prevCuNeedsSetupRef = useRef(false);
   const [addingHook, setAddingHook] = useState(false);
@@ -1391,10 +1408,48 @@ export function PluginsPane({
   );
   const openSdkPluginDetail = useCallback(
     (id: AssistantPluginId) => {
+      lastOpenedTriggerKeyRef.current = `sdk:${id}`;
       sdkController.resetDraft(id);
       setActiveSdkPluginId(id);
     },
     [sdkController],
+  );
+  const openPackDetail = useCallback((item: PluginMarketplaceItem) => {
+    lastOpenedTriggerKeyRef.current = `ext:${item.id}`;
+    if (isActionChainPlugin(item)) {
+      setActionChainModalOpen(true);
+    } else if (isComputerUsePlugin(item)) {
+      setCuModalOpen(true);
+    } else if (isAiBrowserPlugin(item)) {
+      setCliModalOpen(true);
+    }
+  }, []);
+  const openWebhookTemplate = useCallback(
+    (item: PluginMarketplaceItem) => {
+      if (!server) {
+        toast("请先连接中继以创建 Webhook 通知", true);
+        return;
+      }
+      const presetName = item.webhookPreset?.defaultName || item.nameZh;
+      const presetDesc = item.webhookPreset?.description || item.descriptionZh;
+      setTab("plugins");
+      setAudienceFilter((cur) => (cur === "all" || cur === "assistant" ? cur : "assistant"));
+      setHookName(presetName);
+      setHookDesc(presetDesc);
+      setHookUrl("");
+      setHookSecret("");
+      setAddingHook(true);
+      toast(`已套用「${presetName}」模板`);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const targetEl = webhookFormRef.current ?? webhookSectionRef.current;
+          if (targetEl && typeof targetEl.scrollIntoView === "function") {
+            targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        });
+      });
+    },
+    [server, toast],
   );
   const activeDetail: "computer-use" | "ai-browser" | "action-chain" | "sdk-plugin" | null = actionChainModalOpen
     ? "action-chain"
@@ -1405,6 +1460,26 @@ export function PluginsPane({
         : activeSdkPlugin
           ? "sdk-plugin"
           : null;
+
+  const closeDetailView = useCallback((restoreFocus = true) => {
+    setCuModalOpen(false);
+    setCliModalOpen(false);
+    setActionChainModalOpen(false);
+    setActiveSdkPluginId(null);
+    if (restoreFocus && lastOpenedTriggerKeyRef.current) {
+      const targetKey = lastOpenedTriggerKeyRef.current;
+      requestAnimationFrame(() => {
+        const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
+        if (!triggers) return;
+        for (const el of triggers) {
+          if (el.dataset.cardTrigger === targetKey) {
+            el.focus();
+            break;
+          }
+        }
+      });
+    }
+  }, []);
 
   useEffect(() => {
     if (!initialExpandedId) return;
@@ -1424,30 +1499,61 @@ export function PluginsPane({
   useEffect(() => {
     if (!activeDetail) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (!rootRef.current?.isConnected || rootRef.current.closest('[data-modal-suspended="true"]')) return;
+      if (e.defaultPrevented || e.isComposing) return;
+      const isEsc = e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey;
+      const isCmdBracket = e.metaKey && !e.ctrlKey && !e.altKey && e.key === "[";
+      const isAltLeft = e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowLeft";
+      if (!isEsc && !isCmdBracket && !isAltLeft) return;
+      if (isEditableEventTarget(e.target) || isEditableEventTarget(document.activeElement)) return;
       const hasOpenNestedPopup = Boolean(
         document.querySelector(
-          '[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"], [role="menu"][data-state="open"], .ext-detail-stage [aria-expanded="true"][aria-haspopup="listbox"]',
+          '[data-radix-popper-content-wrapper], [role="listbox"][data-state="open"], [role="menu"][data-state="open"], .ext-detail-stage [aria-expanded="true"][aria-haspopup="listbox"], .sdk-detail-page [aria-expanded="true"][aria-haspopup="listbox"]',
         ),
       );
       if (hasOpenNestedPopup) return;
       e.stopPropagation();
       e.preventDefault();
-      setCuModalOpen(false);
-      setCliModalOpen(false);
-      setActionChainModalOpen(false);
-      setActiveSdkPluginId(null);
+      closeDetailView(true);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [activeDetail]);
+  }, [activeDetail, closeDetailView]);
 
-  const closeDetailView = () => {
-    setCuModalOpen(false);
-    setCliModalOpen(false);
-    setActionChainModalOpen(false);
-    setActiveSdkPluginId(null);
-  };
+  const installedTabCount = useMemo(() => {
+    const enabledSdk = OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => plugins[entry.id] === true).length;
+    const installedPackIds = new Set<string>();
+    for (const p of ps.installed) {
+      if (!BUILT_IN_XIAOYANG_IDS.has(p.pack.id)) installedPackIds.add(p.pack.id);
+    }
+    if (cfg.plugins.aiBrowser) installedPackIds.add("ai-browser");
+    if (cfg.plugins.computerUse) installedPackIds.add("computer-use");
+    if (actionChainState.installed) installedPackIds.add(ACTION_CHAIN_PLUGIN_ID);
+    const enabledWorkflows = AGENT_WORKFLOW_PLUGINS.filter(
+      (item) => (workflowPluginState[item.id] ?? item.defaultOn) === true,
+    ).length;
+    const installedThemes = availableThemes(ts).length;
+    const installedAgentIcons = availableAgentIconThemes(agentIconState).length;
+    const installedFileIcons = availableFileIconThemes(fileIconState).length;
+    return (
+      enabledSdk +
+      installedPackIds.size +
+      enabledWorkflows +
+      installedThemes +
+      installedAgentIcons +
+      installedFileIcons
+    );
+  }, [
+    actionChainState.installed,
+    agentIconState,
+    cfg.plugins.aiBrowser,
+    cfg.plugins.computerUse,
+    fileIconState,
+    plugins,
+    ps.installed,
+    ts,
+    workflowPluginState,
+  ]);
 
   const renderDetailBar = () => (
     <div className="ext-detail-bar">
@@ -1455,7 +1561,7 @@ export function PluginsPane({
         type="button"
         className="ext-detail-back"
         data-testid="ext-detail-back-btn"
-        onClick={closeDetailView}
+        onClick={() => closeDetailView(true)}
       >
         <ArrowLeft size={13} aria-hidden />
         <span>返回扩展市场</span>
@@ -1512,100 +1618,141 @@ export function PluginsPane({
   const showSharedSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "shared");
   const showAgentSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "agent");
 
-  const renderUnifiedPluginCards = (
-    items: typeof downloadablePlugins,
-    audienceBadge: { label: string; tone: "pink" | "sky" | "lav" },
+  const renderSectionHead = (
+    title: string,
+    shortDesc: string,
+    moreAction?: { label: string; onClick: () => void },
   ) => (
-    <div className="ext-unified-grid" role="list">
-      {items.map((item) => {
-        const isAiBrowser = isAiBrowserPlugin(item);
-        const isComputerUse = isComputerUsePlugin(item);
-        const isActionChain = isActionChainPlugin(item);
-        const Icon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
-        const busy = busyIds.has(item.id);
-        const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
-        return (
-          <article
-            key={item.id}
-            role="listitem"
-            data-testid={`ext-plugin-card-${item.id}`}
-            className={`ts-card is-unified${item.installed ? " is-active" : ""}`}
-          >
-            <div className="ts-uni-top">
-              {(() => {
-                const pluginAvatar = resolveCapabilityPluginAvatarAsset(item);
-                if (pluginAvatar) {
-                  return (
-                    <span
-                      className="ink-scene-badge is-sm"
-                      style={{
-                        width: CAPABILITY_PLUGIN_AVATAR_PX,
-                        height: CAPABILITY_PLUGIN_AVATAR_PX,
-                        minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
-                        minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
-                        backgroundColor: "#FFFFFF",
-                      }}
-                      data-plugin-avatar={pluginAvatar}
-                      aria-hidden="true"
-                    >
-                      <img
-                        src={assetUrl(pluginAvatar)}
-                        alt=""
-                        width={CAPABILITY_PLUGIN_AVATAR_PX}
-                        height={CAPABILITY_PLUGIN_AVATAR_PX}
-                        loading="eager"
-                        decoding="sync"
-                        style={{
-                          width: CAPABILITY_PLUGIN_AVATAR_PX,
-                          height: CAPABILITY_PLUGIN_AVATAR_PX,
-                          display: "block",
-                        }}
-                      />
-                    </span>
-                  );
-                }
-                return (
-                  <span
-                    className="ext-plugin-icon is-uni"
-                    style={{
-                      width: CAPABILITY_PLUGIN_AVATAR_PX,
-                      height: CAPABILITY_PLUGIN_AVATAR_PX,
-                      minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
-                      minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
-                    }}
-                    aria-hidden="true"
+    <div className="mkt-sec-head">
+      <h3 className="mkt-sec-title">{title}</h3>
+      <span className="mkt-sec-sep" aria-hidden="true">·</span>
+      <span className="mkt-sec-desc">{shortDesc}</span>
+      {moreAction ? (
+        <button type="button" className="mkt-sec-more" onClick={moreAction.onClick}>
+          <span>{moreAction.label}</span>
+          <ChevronRight size={13} aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  );
+
+  const renderGalleryPackCardNodes = (
+    items: typeof downloadablePlugins,
+    categoryChip: { label: string; Icon: typeof Blocks },
+  ) =>
+    items.map((item) => {
+      const isAiBrowser = isAiBrowserPlugin(item);
+      const isActionChain = isActionChainPlugin(item);
+      const isComputerUse = isComputerUsePlugin(item);
+      const hasDedicatedDetail = isActionChain || isComputerUse || isAiBrowser;
+      const isWebhookTemplate = item.category === "webhook";
+      const upstream = resolvePluginUpstream(item);
+      const busy = busyIds.has(item.id);
+      const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
+      const ChipIcon = categoryChip.Icon;
+      const FallbackIcon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
+      const metaPrefix = upstream ? upstream.name : item.source === "local" ? "本地导入" : "官方";
+      const metaState = statusBadge?.label ?? (item.installed ? (item.enabled ? "已启用" : "已安装") : "未安装");
+      const coverBadge = item.installed ? (item.enabled ? "已启用" : "已安装") : null;
+      const coverBadgeTone: "active" | "warn" | "neutral" =
+        statusBadge?.tone === "warn" ? "warn" : item.enabled ? "active" : "neutral";
+      const cardClickAction = hasDedicatedDetail
+        ? () => openPackDetail(item)
+        : isWebhookTemplate && item.installed
+          ? () => openWebhookTemplate(item)
+          : null;
+
+      return (
+        <article
+          key={item.id}
+          role="listitem"
+          data-testid={`ext-plugin-card-${item.id}`}
+          data-plugin-icon={FallbackIcon.displayName ?? item.icon}
+          className={`mkt-card${item.installed ? " is-installed" : ""}`}
+        >
+          <PluginCoverArt
+            pluginId={item.id}
+            category={item.category}
+            badgeLabel={coverBadge}
+            badgeTone={coverBadgeTone}
+          />
+          <div className="mkt-card-body">
+            <div className="mkt-card-title-row">
+              <h4 className="mkt-card-title">
+                {cardClickAction ? (
+                  <button
+                    type="button"
+                    className="mkt-card-open-hit"
+                    data-card-trigger={`ext:${item.id}`}
+                    onClick={cardClickAction}
                   >
-                    <Icon size={17} />
-                  </span>
-                );
-              })()}
-              <div className="ts-uni-meta">
-                <div className="ts-card-title">
-                  <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
-                  <span className="ts-ver mono faint">v{item.version}</span>
-                </div>
-              </div>
+                    {item.nameZh}
+                  </button>
+                ) : (
+                  <span className="truncate">{item.nameZh}</span>
+                )}
+              </h4>
+              {item.source !== "local" ? (
+                <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
+              ) : null}
             </div>
-            <div className="ts-card-desc faint" title={item.descriptionZh}>{item.descriptionZh}</div>
-            <div className="ts-uni-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
-              <div className="ts-card-badges" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
-                <PocketBadge
-                  tone={audienceBadge.tone}
-                  className={
-                    audienceBadge.tone === "pink"
-                      ? "sdk-audience-badge is-assistant"
-                      : audienceBadge.tone === "sky"
-                        ? "sdk-audience-badge is-shared"
-                        : ""
-                  }
-                >
-                  {audienceBadge.label}
-                </PocketBadge>
-                {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
-              </div>
-              <div className="ts-card-actions">
+            <div className="mkt-card-meta" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
+              {metaPrefix} · {metaState}
+            </div>
+            <p className="mkt-card-desc" title={item.descriptionZh}>
+              {item.descriptionZh}
+            </p>
+            <div className="mkt-card-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
+              <span className="mkt-cat-chip">
+                <ChipIcon size={11} aria-hidden="true" />
+                <span className="truncate">{categoryChip.label}</span>
+              </span>
+              <div className="mkt-card-actions">
                 {item.installed ? (
                   <>
+                    {hasDedicatedDetail ? (
+                      <button
+                        type="button"
+                        className="mkt-card-btn is-compact"
+                        data-testid={isActionChain ? "action-chain-card-config-btn" : undefined}
+                        onClick={() => openPackDetail(item)}
+                      >
+                        管理
+                      </button>
+                    ) : isWebhookTemplate ? (
+                      <button
+                        type="button"
+                        className="mkt-card-btn is-compact"
+                        data-testid={`webhook-template-use-btn-${item.id}`}
+                        onClick={() => openWebhookTemplate(item)}
+                      >
+                        使用模板
+                      </button>
+                    ) : null}
+                    {item.updateAvailable ? (
+                      <button
+                        type="button"
+                        className="mkt-card-icon-btn"
+                        data-testid={`ext-plugin-update-btn-${item.id}`}
+                        title={`更新至 v${item.updateAvailable.version}`}
+                        aria-label={`更新 ${item.nameZh} 至 v${item.updateAvailable.version}`}
+                        disabled={busy}
+                        onClick={() => void handleInstallPlugin(item)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="mkt-card-icon-btn is-danger"
+                      title="卸载"
+                      aria-label={`卸载 ${item.nameZh}`}
+                      data-testid={isActionChain ? "action-chain-card-uninstall-btn" : undefined}
+                      disabled={busy}
+                      onClick={() => void handleUninstallPlugin(item)}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                    </button>
                     <PocketSwitch
                       checked={item.enabled}
                       disabled={busy}
@@ -1613,312 +1760,38 @@ export function PluginsPane({
                       data-testid={isActionChain ? "action-chain-card-switch" : undefined}
                       onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                     />
-                    {isActionChain ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        data-testid="action-chain-card-config-btn"
-                        onClick={() => setActionChainModalOpen(true)}
-                      >
-                        设置模型
-                      </PocketButton>
-                    ) : (
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          if (isComputerUse) setCuModalOpen(true);
-                          else if (isAiBrowser) setCliModalOpen(true);
-                          else setTab("plugins");
-                        }}
-                      >
-                        详情
-                      </PocketButton>
-                    )}
                   </>
                 ) : (
-                  <PocketButton
-                    size="sm"
-                    variant="primary"
+                  <button
+                    type="button"
+                    className="mkt-card-btn"
                     disabled={busy}
                     data-testid={isActionChain ? "action-chain-card-install-btn" : undefined}
                     onClick={() => void handleInstallPlugin(item)}
                   >
-                    <Download size={12} />
                     {busy ? "安装中…" : "安装"}
-                  </PocketButton>
+                  </button>
                 )}
               </div>
             </div>
-          </article>
-        );
-      })}
-    </div>
-  );
+          </div>
+        </article>
+      );
+    });
 
-  const renderDetailedPluginCards = (
-    items: typeof downloadablePlugins,
-    audienceBadge: { label: string; tone: "pink" | "sky" | "lav" },
-  ) => (
-    <div className="ext-plugin-grid" role="list">
-      {items.map((item) => {
-        const isAiBrowser = isAiBrowserPlugin(item);
-        const isComputerUse = isComputerUsePlugin(item);
-        const isActionChain = isActionChainPlugin(item);
-        const upstream = resolvePluginUpstream(item);
-        const Icon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
-        const busy = busyIds.has(item.id);
-        const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
-        return (
-          <article
-            key={item.id}
-            role="listitem"
-            data-testid={`ext-plugin-card-${item.id}`}
-            className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}
-          >
-            <div className="ext-plugin-top">
-              {(() => {
-                const pluginAvatar = resolveCapabilityPluginAvatarAsset(item);
-                if (pluginAvatar) {
-                  return (
-                    <span
-                      className="ink-scene-badge is-sm"
-                      style={{
-                        width: CAPABILITY_PLUGIN_AVATAR_PX,
-                        height: CAPABILITY_PLUGIN_AVATAR_PX,
-                        minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
-                        minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
-                        backgroundColor: "#FFFFFF",
-                      }}
-                      data-plugin-avatar={pluginAvatar}
-                      aria-hidden="true"
-                    >
-                      <img
-                        src={assetUrl(pluginAvatar)}
-                        alt=""
-                        width={CAPABILITY_PLUGIN_AVATAR_PX}
-                        height={CAPABILITY_PLUGIN_AVATAR_PX}
-                        loading="eager"
-                        decoding="sync"
-                        style={{
-                          width: CAPABILITY_PLUGIN_AVATAR_PX,
-                          height: CAPABILITY_PLUGIN_AVATAR_PX,
-                          display: "block",
-                        }}
-                      />
-                    </span>
-                  );
-                }
-                return (
-                  <span
-                    className="ext-plugin-icon"
-                    style={{
-                      width: CAPABILITY_PLUGIN_AVATAR_PX,
-                      height: CAPABILITY_PLUGIN_AVATAR_PX,
-                      minWidth: CAPABILITY_PLUGIN_AVATAR_PX,
-                      minHeight: CAPABILITY_PLUGIN_AVATAR_PX,
-                    }}
-                    aria-hidden="true"
-                  >
-                    <Icon size={16} />
-                  </span>
-                );
-              })()}
-              <div className="ext-plugin-meta">
-                <div className="ext-plugin-title">
-                  <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
-                  <span className="ts-ver mono faint">v{item.version}</span>
-                </div>
-                <div
-                  className="ts-card-badges ext-plugin-badges"
-                  style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}
-                >
-                  <PocketBadge
-                    tone={audienceBadge.tone}
-                    className={
-                      audienceBadge.tone === "pink"
-                        ? "sdk-audience-badge is-assistant"
-                        : audienceBadge.tone === "sky"
-                          ? "sdk-audience-badge is-shared"
-                          : ""
-                    }
-                  >
-                    {audienceBadge.label}
-                  </PocketBadge>
-                  {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
-                </div>
-              </div>
-            </div>
-            <div className="ext-plugin-desc" title={item.descriptionZh}>
-              {item.descriptionZh}
-            </div>
-            {upstream ? (
-              <button
-                type="button"
-                className="ext-plugin-upstream-link"
-                title={`${upstream.name} (${upstream.license}) — 打开上游仓库`}
-                onClick={() => void openExternalUrl(upstream.repoUrl)}
-              >
-                <span className="truncate">
-                  Powered by {upstream.name} · {upstream.license}
-                </span>
-                <ExternalLink size={11} />
-              </button>
-            ) : null}
-            {isAiBrowser && cefStatus?.downloading ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    fontSize: "calc(11px * var(--ts, 1))",
-                    color: "var(--muted)",
-                  }}
-                >
-                  <span>{cefStatus.stage || "下载 CEF 158 内核"}</span>
-                  <span className="mono">{Math.round(cefStatus.progress * 100)}%</span>
-                </div>
-                <div className="aib-cef-progress-bar">
-                  <div
-                    className="aib-cef-progress-fill"
-                    style={{ width: `${Math.max(4, Math.round(cefStatus.progress * 100))}%` }}
-                  />
-                </div>
-              </div>
-            ) : null}
-            <div className="ext-plugin-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
-              {item.installed ? (
-                <>
-                  <PocketSwitch
-                    checked={item.enabled}
-                    disabled={busy}
-                    label={item.nameZh}
-                    data-testid={isActionChain ? "action-chain-card-switch" : undefined}
-                    onCheckedChange={(v) => void handleTogglePlugin(item, v)}
-                  />
-                  <div className="ext-plugin-foot-actions">
-                    {isAiBrowser && cefStatus?.downloading ? (
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void native.cefEngineCancelInstall()}
-                      >
-                        取消下载
-                      </PocketButton>
-                    ) : isAiBrowser && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cefBusy}
-                        onClick={() => void handleInstallCefRuntime()}
-                      >
-                        {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
-                      </PocketButton>
-                    ) : isAiBrowser && cefStatus && !cefStatus.running ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cefBusy}
-                        onClick={() => void handleStartCefRuntime()}
-                      >
-                        {cefBusy ? "启动中…" : "启动内核"}
-                      </PocketButton>
-                    ) : null}
-                    {isAiBrowser && item.enabled ? (
-                      <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
-                        打开
-                      </PocketButton>
-                    ) : null}
-                    {isAiBrowser ? (
-                      <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(true)}>
-                        详情
-                      </PocketButton>
-                    ) : null}
-                    {isComputerUse && cuStatus && !cuStatus.installed ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleInstallOpenCuRuntime()}
-                      >
-                        {cuBusy === "install" ? "安装中…" : "安装运行时"}
-                      </PocketButton>
-                    ) : null}
-                    {isComputerUse ? (
-                      <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
-                        详情
-                      </PocketButton>
-                    ) : null}
-                    {isActionChain ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        data-testid="action-chain-card-config-btn"
-                        onClick={() => setActionChainModalOpen(true)}
-                      >
-                        设置模型
-                      </PocketButton>
-                    ) : null}
-                    {item.updateAvailable ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={busy}
-                        onClick={() => void handleInstallPlugin(item)}
-                      >
-                        <RefreshCw size={12} />
-                        {busy ? "更新中…" : `更新 v${item.updateAvailable.version}`}
-                      </PocketButton>
-                    ) : null}
-                    <PocketIconButton
-                      size="sm"
-                      className="ext-plugin-uninstall-btn"
-                      tooltip="卸载"
-                      aria-label={`卸载 ${item.nameZh}`}
-                      data-testid={isActionChain ? "action-chain-card-uninstall-btn" : undefined}
-                      disabled={busy}
-                      onClick={() => void handleUninstallPlugin(item)}
-                    >
-                      <Trash2 size={13} />
-                    </PocketIconButton>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <PocketButton
-                    size="sm"
-                    disabled={busy}
-                    data-testid={isActionChain ? "action-chain-card-install-btn" : undefined}
-                    onClick={() => void handleInstallPlugin(item)}
-                  >
-                    <Download size={12} />
-                    {busy ? "安装中…" : "安装"}
-                  </PocketButton>
-                  {isComputerUse ? (
-                    <div className="ext-plugin-foot-actions">
-                      <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
-                        详情
-                      </PocketButton>
-                    </div>
-                  ) : null}
-                  {isActionChain ? (
-                    <div className="ext-plugin-foot-actions">
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        data-testid="action-chain-card-config-btn"
-                        onClick={() => setActionChainModalOpen(true)}
-                      >
-                        设置模型
-                      </PocketButton>
-                    </div>
-                  ) : null}
-                </>
-              )}
-            </div>
-          </article>
-        );
-      })}
+  const renderGallerySkeletonRow = (prefix: string) => (
+    <div className="mkt-gallery-grid" aria-hidden="true">
+      {[0, 1, 2, 3].map((idx) => (
+        <div key={`${prefix}-sk-${idx}`} className="mkt-card-skeleton">
+          <div className="mkt-skel-cover" />
+          <div className="mkt-skel-body">
+            <div className="mkt-skel-line is-title" />
+            <div className="mkt-skel-line is-meta" />
+            <div className="mkt-skel-line is-desc" />
+            <div className="mkt-skel-foot" />
+          </div>
+        </div>
+      ))}
     </div>
   );
 
@@ -1934,445 +1807,513 @@ export function PluginsPane({
           onTogglePlugin={toggleAssistantPlugin}
           onNavigatePlugin={openSdkPluginDetail}
           backLabel="返回扩展市场"
-          onBack={() => setActiveSdkPluginId(null)}
+          onBack={() => closeDetailView(true)}
         />
       ) : null}
       {!activeDetail ? (
-        <>
-      <div className="ext-mkt-head">
-        {!showSources ? (
-          <div className="pm-search-box" data-testid="marketplace-search-box">
-            <Search size={14} aria-hidden="true" />
-            <input
-              type="text"
-              className="pm-search-input"
-              data-testid="marketplace-search-input"
-              value={query}
-              placeholder="搜索小羊插件、通用能力、主题或图标"
-              onChange={(e) => setQuery(e.target.value)}
-              spellCheck={false}
-            />
-            {query ? (
-              <button
-                type="button"
-                className="pm-search-clear"
-                data-testid="marketplace-search-clear"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-        <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
-          {(
-            [
-              ["all", "全部"],
-              ["themes", "主题"],
-              ["icon-themes", "图标主题"],
-              ["plugins", "插件"],
-              ["installed", "已安装"],
-              ["sources", "扩展源"],
-            ] as const
-          ).map(([v, label]) => (
-            <button key={v} role="tab" aria-selected={tab === v} className={tab === v ? "active" : ""} onClick={() => setTab(v)}>
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {showPlugins ? (
-        <div className="mkt-audience-bar" data-testid="marketplace-audience-filter" role="group" aria-label="按使用对象筛选插件">
-          {(
-            [
-              ["all", "全部插件", audienceCounts.all],
-              ["assistant", "小羊专属", audienceCounts.assistant],
-              ["shared", "智能体与小羊通用", audienceCounts.shared],
-              ["agent", "智能体协同", audienceCounts.agent],
-            ] as const
-          ).map(([id, label, count]) => (
-            <button
-              key={id}
-              type="button"
-              className={`mkt-audience-pill${audienceFilter === id ? " is-active" : ""}`}
-              data-testid={`marketplace-audience-${id}`}
-              aria-pressed={audienceFilter === id}
-              onClick={() => setAudienceFilter(id)}
-            >
-              <span>{label}</span>
-              <span className="mkt-audience-count">{count}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      {showAssistantSlice &&
-      (audienceCounts.assistantSdk > 0 ||
-        extraAssistantStorePlugins.length > 0 ||
-        (audienceFilter === "assistant" && notificationPlugins.length === 0)) ? (
-        <section className="ext-mkt-sec" data-testid="mkt-section-assistant-sdk">
-          <div className="ext-sec-row">
-            <SetHeading>小羊专属插件（创意与效率）</SetHeading>
-            {tab === "all" ? (
-              <button
-                type="button"
-                className="ext-sec-more"
-                onClick={() => {
-                  setTab("plugins");
-                  setAudienceFilter("assistant");
-                }}
-              >
-                <span>查看全部</span>
-                <ArrowRight size={12} />
-              </button>
-            ) : null}
-          </div>
-          <div className="mkt-sec-sub">{PLUGIN_AUDIENCE_META.assistant.descriptionZh}</div>
-          {audienceCounts.assistantSdk === 0 && extraAssistantStorePlugins.length === 0 ? (
-            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
-              {tab === "installed" ? "暂无已启用的小羊专属插件" : "无匹配的小羊专属插件"}
+        <div className="mkt-list-shell">
+          <header className="mkt-page-header" data-testid="marketplace-header">
+            <div className="mkt-page-header-copy">
+              <h2 className="mkt-page-title">扩展市场</h2>
+              <p className="mkt-page-subtitle">主题、图标、小羊能力与智能体协同插件</p>
             </div>
-          ) : (
-            <>
-              <SdkPluginCenterSection
-                controller={sdkController}
-                onOpenPlugin={openSdkPluginDetail}
-                audienceFilter="assistant"
-                enabledOnly={tab === "installed"}
-                testId="sdk-plugin-center"
-                plugins={plugins}
-                pluginConfigs={assistantSettings.pluginConfigs}
-                serverConnected={Boolean(server)}
-                savingKey={savingKey}
-                queryWords={queryWords}
-                onTogglePlugin={toggleAssistantPlugin}
-              />
-              {extraAssistantStorePlugins.length > 0
-                ? tab === "all"
-                  ? renderUnifiedPluginCards(extraAssistantStorePlugins, { label: "小羊专属", tone: "pink" })
-                  : renderDetailedPluginCards(extraAssistantStorePlugins, { label: "小羊专属", tone: "pink" })
-                : null}
-            </>
-          )}
-        </section>
-      ) : null}
-
-      {showSharedSlice &&
-      (sharedCapabilityPlugins.length > 0 ||
-        audienceCounts.sharedSdk > 0 ||
-        audienceFilter === "shared") ? (
-        <section className="ext-mkt-sec" data-testid="mkt-section-shared">
-          <div className="ext-sec-row">
-            <SetHeading>智能体与小羊通用能力</SetHeading>
-            {tab === "all" ? (
+            <div className="mkt-page-header-actions">
               <button
                 type="button"
-                className="ext-sec-more"
-                onClick={() => {
-                  setTab("plugins");
-                  setAudienceFilter("shared");
-                }}
+                className="mkt-header-outline-btn"
+                data-testid="marketplace-add-source-btn"
+                onClick={() => setTab("sources")}
               >
-                <span>查看全部</span>
-                <ArrowRight size={12} />
+                <Plus size={13.5} aria-hidden="true" />
+                <span>添加扩展源</span>
               </button>
-            ) : null}
-          </div>
-          <div className="mkt-sec-sub">{PLUGIN_AUDIENCE_META.shared.descriptionZh}</div>
-          {sharedCapabilityPlugins.length === 0 && audienceCounts.sharedSdk === 0 ? (
-            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
-              {loadingCatalog ? "加载中…" : tab === "installed" ? "暂无已启用的通用能力插件" : "无匹配的通用能力插件"}
+              <button
+                type="button"
+                className={`mkt-header-icon-btn${loadingCatalog ? " is-spinning" : ""}`}
+                data-testid="marketplace-refresh-btn"
+                title="刷新扩展目录"
+                aria-label="刷新扩展目录"
+                disabled={loadingCatalog}
+                onClick={() => void refreshAllThemeSources()}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+              </button>
             </div>
-          ) : (
-            <div className="stack" style={{ gap: 14 }}>
-              {sharedCapabilityPlugins.length > 0
-                ? tab === "all"
-                  ? renderUnifiedPluginCards(sharedCapabilityPlugins, { label: "通用", tone: "sky" })
-                  : renderDetailedPluginCards(sharedCapabilityPlugins, { label: "通用", tone: "sky" })
-                : null}
-              {audienceCounts.sharedSdk > 0 ? (
-                <SdkPluginCenterSection
-                  controller={sdkController}
-                  onOpenPlugin={openSdkPluginDetail}
-                  audienceFilter="shared"
-                  enabledOnly={tab === "installed"}
-                  testId={audienceFilter === "shared" ? "sdk-plugin-center" : "sdk-plugin-center-shared"}
-                  plugins={plugins}
-                  pluginConfigs={assistantSettings.pluginConfigs}
-                  serverConnected={Boolean(server)}
-                  savingKey={savingKey}
-                  queryWords={queryWords}
-                  onTogglePlugin={toggleAssistantPlugin}
+          </header>
+
+          <div className="ext-mkt-head" data-testid="marketplace-toolbar">
+            <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
+              {(
+                [
+                  ["all", "全部"],
+                  ["themes", "主题"],
+                  ["icon-themes", "图标主题"],
+                  ["plugins", "插件"],
+                  ["installed", "已安装"],
+                  ["sources", "扩展源"],
+                ] as const
+              ).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === v}
+                  className={tab === v ? "active" : ""}
+                  data-count={v === "installed" ? String(installedTabCount) : undefined}
+                  onClick={() => setTab(v)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {!showSources ? (
+              <div className="pm-search-box" data-testid="marketplace-search-box">
+                <Search size={15} aria-hidden="true" />
+                <input
+                  type="text"
+                  className="pm-search-input"
+                  data-testid="marketplace-search-input"
+                  value={query}
+                  placeholder="搜索小羊插件、通用能力、主题或图标"
+                  onChange={(e) => setQuery(e.target.value)}
+                  spellCheck={false}
                 />
-              ) : null}
-            </div>
-          )}
-        </section>
-      ) : null}
-
-      {showPlugins && audienceFilter === "all" && audienceCounts.all === 0 && tab !== "all" ? (
-        <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "8px 0" }}>
-          {tab === "installed" ? "暂无已启用的插件" : "无匹配的插件"}
-        </div>
-      ) : null}
-
-      {showAssistantSlice && notificationPlugins.length > 0 ? (
-        <section className="ext-mkt-sec" data-testid="mkt-section-notifications">
-          <div className="ext-sec-row">
-            <SetHeading>消息推送与通知</SetHeading>
-            {tab === "all" ? (
-              <button
-                type="button"
-                className="ext-sec-more"
-                onClick={() => {
-                  setTab("plugins");
-                  setAudienceFilter("assistant");
-                }}
-              >
-                <span>查看全部</span>
-                <ArrowRight size={12} />
-              </button>
+                {query ? (
+                  <button
+                    type="button"
+                    className="pm-search-clear"
+                    data-testid="marketplace-search-clear"
+                    aria-label="清空搜索"
+                    onClick={() => setQuery("")}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
-          <div className="mkt-sec-sub">由私人助理小羊将重要结论与进度一键推送至外部群聊或手机</div>
-          {tab === "all"
-            ? renderUnifiedPluginCards(notificationPlugins, { label: "小羊专属 · 通知", tone: "pink" })
-            : renderDetailedPluginCards(notificationPlugins, { label: "小羊专属 · 通知", tone: "pink" })}
-        </section>
-      ) : null}
 
-      {showAgentSlice && (filteredWorkflowPlugins.length > 0 || extraAgentStorePlugins.length > 0 || audienceFilter === "agent") ? (
-        <section className="ext-mkt-sec">
-          <div className="ext-sec-row">
-            <SetHeading>智能体协同守护</SetHeading>
-            <PocketBadge tone="lav">智能体专用</PocketBadge>
-          </div>
-          <div className="mkt-sec-sub">{PLUGIN_AUDIENCE_META.agent.descriptionZh}</div>
-          {filteredWorkflowPlugins.length === 0 && extraAgentStorePlugins.length === 0 ? (
-            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
-              {tab === "installed" ? "暂无已启用的智能体协同守护插件" : "无匹配的智能体协同守护插件"}
-            </div>
-          ) : null}
-          {extraAgentStorePlugins.length > 0
-            ? tab === "all"
-              ? renderUnifiedPluginCards(extraAgentStorePlugins, { label: "智能体专用", tone: "lav" })
-              : renderDetailedPluginCards(extraAgentStorePlugins, { label: "智能体专用", tone: "lav" })
-            : null}
-          {filteredWorkflowPlugins.length > 0 ? (
-            <div data-testid="agent-workflow-plugins">
-              {filteredWorkflowPlugins.map((item) => {
-                const Icon = item.icon;
-                const checked = workflowPluginState[item.id] ?? item.defaultOn;
-                return (
-                  <SetRow
-                    key={item.id}
-                    title={
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        <Icon size={15} style={{ color: "var(--accent-text)", flex: "none" }} />
-                        <span>{item.title}</span>
-                      </span>
-                    }
-                    about={item.about}
-                  >
-                    <PocketSwitch
-                      checked={checked}
-                      label={item.title}
-                      onCheckedChange={(v) => {
-                        toggleWorkflowPlugin(item.id, v);
-                        toast(`${item.title}已${v ? "启用" : "停用"}`);
-                      }}
-                    />
-                  </SetRow>
-                );
-              })}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {showPlugins && tab !== "all" && showAssistantSlice ? (
-        <>
-
-          {(plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0) && server ? (
-            <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                  Webhook（{webhooks.length}/16）
-                </span>
-                <PocketButton size="sm" variant="soft" onClick={() => setAddingHook((v) => !v)}>
-                  <Plus size={13} />
-                  <span>{addingHook ? "收起" : "新增"}</span>
-                </PocketButton>
-              </div>
-
-              {webhookPresets.length > 0 ? (
-                <div className="ext-preset-strip">
-                  <span className="faint">模板：</span>
-                  {webhookPresets.map((preset) => (
-                    <PocketButton
-                      key={preset.pluginId}
-                      size="sm"
-                      variant="soft"
-                      onClick={() => {
-                        setHookName(preset.defaultName);
-                        setHookDesc(preset.description);
-                        setHookUrl("");
-                        setHookSecret("");
-                        setAddingHook(true);
-                        toast(`已套用「${preset.defaultName}」`);
-                      }}
-                    >
-                      <Bell size={12} />
-                      {preset.defaultName}
-                    </PocketButton>
-                  ))}
-                </div>
-              ) : null}
-
-              {addingHook ? (
-                <PocketCard>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <PocketInput value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="名称" />
-                    <PocketInput value={hookDesc} onChange={(e) => setHookDesc(e.target.value)} placeholder="说明（可选）" />
-                    <PocketInput
-                      value={hookUrl}
-                      onChange={(e) => setHookUrl(e.target.value)}
-                      placeholder="https://hooks.example.com/trigger"
-                      spellCheck={false}
-                    />
-                    <PocketInput
-                      value={hookSecret}
-                      onChange={(e) => setHookSecret(e.target.value)}
-                      placeholder="X-Webhook-Secret（可选）"
-                      spellCheck={false}
-                    />
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                      <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
-                        取消
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="primary"
-                        disabled={savingKey === "webhooks"}
-                        onClick={() => void addWebhook()}
-                      >
-                        保存
-                      </PocketButton>
-                    </div>
-                  </div>
-                </PocketCard>
-              ) : null}
-
-              {webhooks.map((w) => (
-                <PocketCard key={w.id}>
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
-                    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <strong style={{ color: "var(--ink)", fontSize: "calc(13px * var(--ts, 1))" }}>{w.name}</strong>
-                        <code className="mono" style={TAG_STYLE}>
-                          webhook_{w.id}
-                        </code>
-                        {w.secretHeader ? <PocketBadge tone="mint">已设密钥</PocketBadge> : null}
-                      </div>
-                      <div className="mono truncate" style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
-                        {w.url}
-                      </div>
-                    </div>
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`移除 ${w.name}`}
-                      disabled={savingKey === `rm-${w.id}`}
-                      onClick={() => void removeWebhook(w.id)}
-                    >
-                      <Trash2 size={14} />
-                    </PocketButton>
-                  </div>
-                </PocketCard>
+          {showPlugins ? (
+            <div className="mkt-audience-bar" data-testid="marketplace-audience-filter" role="group" aria-label="按使用对象筛选插件">
+              {(
+                [
+                  ["all", "全部插件", audienceCounts.all, LayoutGrid],
+                  ["assistant", "小羊专属", audienceCounts.assistant, Sparkles],
+                  ["shared", "智能体与小羊通用", audienceCounts.shared, Layers],
+                  ["agent", "智能体协同", audienceCounts.agent, ShieldCheck],
+                ] as const
+              ).map(([id, label, count, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`mkt-audience-pill${audienceFilter === id ? " is-active" : ""}`}
+                  data-testid={`marketplace-audience-${id}`}
+                  aria-pressed={audienceFilter === id}
+                  onClick={() => setAudienceFilter(id)}
+                >
+                  <Icon size={14} className="mkt-audience-icon" aria-hidden="true" />
+                  <span>{label}</span>
+                  <span className="mkt-audience-count">{count}</span>
+                </button>
               ))}
             </div>
           ) : null}
-        </>
-      ) : null}
 
-      {showThemes && (tab === "themes" || showAudienceAll) ? (
-        <section className="ext-mkt-sec">
-          {showSectionTitles ? (
-            <div className="ext-sec-row">
-              <SetHeading>配色主题</SetHeading>
-              {tab === "all" ? (
-                <button type="button" className="ext-sec-more" onClick={() => setTab("themes")}>
-                  <span>全部主题</span>
-                  <ArrowRight size={12} />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          <ThemeStorePanel
-            hideActiveRow
-            hideToolbar
-            hideSources
-            externalQuery={query}
-            externalFilter={tab === "installed" ? "installed" : "all"}
-            maxItems={tab === "all" ? 6 : undefined}
-          />
-        </section>
-      ) : null}
+          <div className="mkt-catalog-stage" data-testid="marketplace-catalog-stage">
+            {showAssistantSlice &&
+            (audienceCounts.assistantSdk > 0 ||
+              extraAssistantStorePlugins.length > 0 ||
+              (audienceFilter === "assistant" && notificationPlugins.length === 0)) ? (
+              <section className="ext-mkt-sec" data-testid="mkt-section-assistant-sdk">
+                {renderSectionHead(
+                  "小羊专属",
+                  "创意与效率",
+                  tab === "all"
+                    ? {
+                        label: "查看全部",
+                        onClick: () => {
+                          setTab("plugins");
+                          setAudienceFilter("assistant");
+                        },
+                      }
+                    : undefined,
+                )}
+                {audienceCounts.assistantSdk === 0 && extraAssistantStorePlugins.length === 0 ? (
+                  <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+                    {tab === "installed" ? "暂无已启用的小羊专属插件" : "无匹配的小羊专属插件"}
+                  </div>
+                ) : (
+                  <SdkPluginCenterSection
+                    layout="gallery"
+                    controller={sdkController}
+                    onOpenPlugin={openSdkPluginDetail}
+                    audienceFilter="assistant"
+                    enabledOnly={tab === "installed"}
+                    testId="sdk-plugin-center"
+                    plugins={plugins}
+                    pluginConfigs={assistantSettings.pluginConfigs}
+                    serverConnected={Boolean(server)}
+                    savingKey={savingKey}
+                    queryWords={queryWords}
+                    onTogglePlugin={toggleAssistantPlugin}
+                    trailingCards={
+                      extraAssistantStorePlugins.length > 0
+                        ? renderGalleryPackCardNodes(extraAssistantStorePlugins, { label: "小羊能力", Icon: Sparkles })
+                        : undefined
+                    }
+                  />
+                )}
+              </section>
+            ) : null}
 
-      {showIconThemes && (tab === "icon-themes" || showAudienceAll) ? (
-        <>
-          <section className="ext-mkt-sec">
-            {showSectionTitles || tab === "icon-themes" ? (
-              <div className="ext-sec-row">
-                <SetHeading>智能体图标主题</SetHeading>
-                {tab === "all" ? (
-                  <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
-                    <span>全部图标</span>
-                    <ArrowRight size={12} />
-                  </button>
-                ) : null}
+            {showSharedSlice &&
+            (sharedCapabilityPlugins.length > 0 ||
+              audienceCounts.sharedSdk > 0 ||
+              audienceFilter === "shared") ? (
+              <section className="ext-mkt-sec" data-testid="mkt-section-shared">
+                {renderSectionHead(
+                  "智能体与小羊通用",
+                  "跨端执行与核心能力",
+                  tab === "all"
+                    ? {
+                        label: "查看全部",
+                        onClick: () => {
+                          setTab("plugins");
+                          setAudienceFilter("shared");
+                        },
+                      }
+                    : undefined,
+                )}
+                {sharedCapabilityPlugins.length === 0 && audienceCounts.sharedSdk === 0 ? (
+                  loadingCatalog ? (
+                    renderGallerySkeletonRow("shared")
+                  ) : (
+                    <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+                      {tab === "installed" ? "暂无已启用的通用能力插件" : "无匹配的通用能力插件"}
+                    </div>
+                  )
+                ) : audienceCounts.sharedSdk > 0 ? (
+                  <SdkPluginCenterSection
+                    layout="gallery"
+                    controller={sdkController}
+                    onOpenPlugin={openSdkPluginDetail}
+                    audienceFilter="shared"
+                    enabledOnly={tab === "installed"}
+                    testId={audienceFilter === "shared" ? "sdk-plugin-center" : "sdk-plugin-center-shared"}
+                    plugins={plugins}
+                    pluginConfigs={assistantSettings.pluginConfigs}
+                    serverConnected={Boolean(server)}
+                    savingKey={savingKey}
+                    queryWords={queryWords}
+                    onTogglePlugin={toggleAssistantPlugin}
+                    leadingCards={
+                      sharedCapabilityPlugins.length > 0
+                        ? renderGalleryPackCardNodes(sharedCapabilityPlugins, { label: "通用能力", Icon: Layers })
+                        : undefined
+                    }
+                  />
+                ) : (
+                  <div className="mkt-gallery-grid" role="list">
+                    {renderGalleryPackCardNodes(sharedCapabilityPlugins, { label: "通用能力", Icon: Layers })}
+                  </div>
+                )}
+              </section>
+            ) : null}
+
+            {showPlugins && audienceFilter === "all" && audienceCounts.all === 0 && tab !== "all" ? (
+              <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "8px 0" }}>
+                {tab === "installed" ? "暂无已启用的插件" : "无匹配的插件"}
               </div>
             ) : null}
-            <AgentIconThemeStorePanel
-              externalQuery={query}
-              maxItems={tab === "all" ? 5 : undefined}
-            />
-          </section>
-          <section className="ext-mkt-sec">
-            {showSectionTitles || tab === "icon-themes" ? (
-              <div className="ext-sec-row">
-                <SetHeading>文件图标主题</SetHeading>
-                {tab === "all" ? (
-                  <button type="button" className="ext-sec-more" onClick={() => setTab("icon-themes")}>
-                    <span>全部图标</span>
-                    <ArrowRight size={12} />
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-            <FileIconThemeStorePanel
-              hideActiveRow
-              hideToolbar
-              hideSources
-              externalQuery={query}
-              externalFilter={tab === "installed" ? "installed" : "all"}
-              maxItems={tab === "all" ? 4 : undefined}
-            />
-          </section>
-        </>
-      ) : null}
 
-      {showSources ? <ExtensionSourcesSection /> : null}
-        </>
+            {showAssistantSlice && notificationPlugins.length > 0 ? (
+              <section className="ext-mkt-sec" data-testid="mkt-section-notifications">
+                {renderSectionHead(
+                  "消息推送与通知",
+                  "常用群通知模板",
+                  tab === "all"
+                    ? {
+                        label: "查看全部",
+                        onClick: () => {
+                          setTab("plugins");
+                          setAudienceFilter("assistant");
+                        },
+                      }
+                    : undefined,
+                )}
+                <div className="mkt-gallery-grid" role="list">
+                  {renderGalleryPackCardNodes(notificationPlugins, { label: "消息通知", Icon: Bell })}
+                </div>
+              </section>
+            ) : null}
+
+            {showAgentSlice &&
+            (filteredWorkflowPlugins.length > 0 || extraAgentStorePlugins.length > 0 || audienceFilter === "agent") ? (
+              <section className="ext-mkt-sec" data-testid="mkt-section-agent-workflow">
+                {renderSectionHead("智能体协同守护", "会话自动化护航")}
+                {filteredWorkflowPlugins.length === 0 && extraAgentStorePlugins.length === 0 ? (
+                  <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+                    {tab === "installed" ? "暂无已启用的智能体协同守护插件" : "无匹配的智能体协同守护插件"}
+                  </div>
+                ) : (
+                  <div className="mkt-gallery-grid" role="list" data-testid="agent-workflow-plugins">
+                    {extraAgentStorePlugins.length > 0
+                      ? renderGalleryPackCardNodes(extraAgentStorePlugins, { label: "协同守护", Icon: ShieldCheck })
+                      : null}
+                    {filteredWorkflowPlugins.map((item) => {
+                      const checked = workflowPluginState[item.id] ?? item.defaultOn;
+                      const onToggle = (next: boolean) => {
+                        toggleWorkflowPlugin(item.id, next);
+                        toast(`${item.title}已${next ? "启用" : "停用"}`);
+                      };
+                      return (
+                        <article
+                          key={item.id}
+                          role="listitem"
+                          className={`mkt-card${checked ? " is-installed" : ""}`}
+                          data-testid={`agent-workflow-card-${item.id}`}
+                        >
+                          <PluginCoverArt
+                            pluginId={item.id}
+                            category="workflow"
+                            badgeLabel={checked ? "已启用" : null}
+                            badgeTone="active"
+                          />
+                          <div className="mkt-card-body">
+                            <div className="mkt-card-title-row">
+                              <h4 className="mkt-card-title">
+                                <button
+                                  type="button"
+                                  className="mkt-card-open-hit"
+                                  onClick={() => onToggle(!checked)}
+                                >
+                                  {item.title}
+                                </button>
+                              </h4>
+                              <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
+                            </div>
+                            <div className="mkt-card-meta">
+                              官方 · {checked ? "已启用" : "已停用"}
+                            </div>
+                            <p className="mkt-card-desc" title={item.about}>
+                              {item.about}
+                            </p>
+                            <div className="mkt-card-foot">
+                              <span className="mkt-cat-chip">
+                                <ShieldCheck size={11} aria-hidden="true" />
+                                <span className="truncate">协同守护</span>
+                              </span>
+                              <div className="mkt-card-actions">
+                                <PocketSwitch
+                                  checked={checked}
+                                  label={item.title}
+                                  onCheckedChange={onToggle}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            ) : null}
+
+            {showPlugins && tab !== "all" && showAssistantSlice ? (
+              <>
+                {(plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0 || addingHook) && server ? (
+                  <div
+                    ref={webhookSectionRef}
+                    data-testid="marketplace-webhook-section"
+                    style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                        Webhook（{webhooks.length}/16）
+                      </span>
+                      <PocketButton size="sm" variant="soft" onClick={() => setAddingHook((v) => !v)}>
+                        <Plus size={13} />
+                        <span>{addingHook ? "收起" : "新增"}</span>
+                      </PocketButton>
+                    </div>
+
+                    {webhookPresets.length > 0 ? (
+                      <div className="ext-preset-strip">
+                        <span className="faint">模板：</span>
+                        {webhookPresets.map((preset) => (
+                          <PocketButton
+                            key={preset.pluginId}
+                            size="sm"
+                            variant="soft"
+                            onClick={() => {
+                              setHookName(preset.defaultName);
+                              setHookDesc(preset.description);
+                              setHookUrl("");
+                              setHookSecret("");
+                              setAddingHook(true);
+                              toast(`已套用「${preset.defaultName}」`);
+                            }}
+                          >
+                            <Bell size={12} />
+                            {preset.defaultName}
+                          </PocketButton>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {addingHook ? (
+                      <div ref={webhookFormRef} data-testid="marketplace-webhook-form">
+                        <PocketCard>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <PocketInput data-testid="marketplace-webhook-name-input" value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="名称" />
+                            <PocketInput value={hookDesc} onChange={(e) => setHookDesc(e.target.value)} placeholder="说明（可选）" />
+                            <PocketInput
+                              value={hookUrl}
+                              onChange={(e) => setHookUrl(e.target.value)}
+                              placeholder="https://hooks.example.com/trigger"
+                              spellCheck={false}
+                            />
+                            <PocketInput
+                              value={hookSecret}
+                              onChange={(e) => setHookSecret(e.target.value)}
+                              placeholder="X-Webhook-Secret（可选）"
+                              spellCheck={false}
+                            />
+                            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                              <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
+                                取消
+                              </PocketButton>
+                              <PocketButton
+                                size="sm"
+                                variant="primary"
+                                disabled={savingKey === "webhooks"}
+                                onClick={() => void addWebhook()}
+                              >
+                                保存
+                              </PocketButton>
+                            </div>
+                          </div>
+                        </PocketCard>
+                      </div>
+                    ) : null}
+
+                    {webhooks.map((w) => (
+                      <PocketCard key={w.id}>
+                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                          <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <strong style={{ color: "var(--ink)", fontSize: "calc(13px * var(--ts, 1))" }}>{w.name}</strong>
+                              <code className="mono" style={TAG_STYLE}>
+                                webhook_{w.id}
+                              </code>
+                              {w.secretHeader ? <PocketBadge tone="sky">已设密钥</PocketBadge> : null}
+                            </div>
+                            <div className="mono truncate" style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
+                              {w.url}
+                            </div>
+                          </div>
+                          <PocketButton
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`移除 ${w.name}`}
+                            disabled={savingKey === `rm-${w.id}`}
+                            onClick={() => void removeWebhook(w.id)}
+                          >
+                            <Trash2 size={14} />
+                          </PocketButton>
+                        </div>
+                      </PocketCard>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
+            {showThemes && (tab === "themes" || showAudienceAll) ? (
+              <section className="ext-mkt-sec" data-testid="mkt-section-themes">
+                {showSectionTitles
+                  ? renderSectionHead(
+                      "外观主题",
+                      "浅色与深色双模式配色",
+                      tab === "all"
+                        ? {
+                            label: "查看全部",
+                            onClick: () => setTab("themes"),
+                          }
+                        : undefined,
+                    )
+                  : null}
+                <ThemeStorePanel
+                  hideActiveRow
+                  hideToolbar
+                  hideSources
+                  externalQuery={query}
+                  externalFilter={tab === "installed" ? "installed" : "all"}
+                  maxItems={tab === "all" ? 4 : undefined}
+                />
+              </section>
+            ) : null}
+
+            {showIconThemes && (tab === "icon-themes" || showAudienceAll) ? (
+              <>
+                <section className="ext-mkt-sec" data-testid="mkt-section-agent-icons">
+                  {showSectionTitles || tab === "icon-themes"
+                    ? renderSectionHead(
+                        "智能体图标主题",
+                        "侧栏与选择器图标风格",
+                        tab === "all"
+                          ? {
+                              label: "查看全部",
+                              onClick: () => setTab("icon-themes"),
+                            }
+                          : undefined,
+                      )
+                    : null}
+                  <AgentIconThemeStorePanel
+                    externalQuery={query}
+                    maxItems={tab === "all" ? 4 : undefined}
+                  />
+                </section>
+                <section className="ext-mkt-sec" data-testid="mkt-section-file-icons">
+                  {showSectionTitles || tab === "icon-themes"
+                    ? renderSectionHead(
+                        "文件图标主题",
+                        "代码树与标签文件图标",
+                        tab === "all"
+                          ? {
+                              label: "查看全部",
+                              onClick: () => setTab("icon-themes"),
+                            }
+                          : undefined,
+                      )
+                    : null}
+                  <FileIconThemeStorePanel
+                    hideActiveRow
+                    hideToolbar
+                    hideSources
+                    externalQuery={query}
+                    externalFilter={tab === "installed" ? "installed" : "all"}
+                    maxItems={tab === "all" ? 4 : undefined}
+                  />
+                </section>
+              </>
+            ) : null}
+
+            {showSources ? <ExtensionSourcesSection /> : null}
+          </div>
+        </div>
       ) : null}
 
       {activeDetail === "computer-use" ? (
         <div key="computer-use" className="ext-detail-stage" data-testid="ext-detail-computer-use">
           {renderDetailBar()}
           <div className="ext-detail-head has-ink">
-            <span className="ink-scene-badge is-lg" aria-hidden="true">
+            <span
+              className="ink-scene-badge is-lg"
+              style={{ minWidth: CAPABILITY_PLUGIN_AVATAR_PX, minHeight: CAPABILITY_PLUGIN_AVATAR_PX }}
+              aria-hidden="true"
+            >
               <img
                 src={assetUrl(resolveInkSceneArt("command").asset)}
                 alt=""
@@ -2720,7 +2661,7 @@ export function PluginsPane({
           </div>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-            <PocketButton size="sm" variant="ghost" onClick={closeDetailView}>
+            <PocketButton size="sm" variant="ghost" onClick={() => closeDetailView(true)}>
               返回扩展市场
             </PocketButton>
           </div>
@@ -2965,7 +2906,7 @@ export function PluginsPane({
               <span>前往 CLI 与 Skill 设置</span>
               <ArrowRight size={12} />
             </PocketButton>
-            <PocketButton size="sm" variant="ghost" onClick={closeDetailView}>
+            <PocketButton size="sm" variant="ghost" onClick={() => closeDetailView(true)}>
               返回扩展市场
             </PocketButton>
           </div>
