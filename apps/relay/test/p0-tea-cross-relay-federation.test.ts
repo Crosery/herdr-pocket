@@ -1507,4 +1507,149 @@ describe("P0 Track 1 Relay: Cross-Relay Zero-Knowledge E2EE Federation (All 5 To
     }
     assert.equal(fedRoomCount, 0, "Zero self-federated rooms may exist in SQLite");
   });
+
+  test("10. Live-Multi-Server P0 Regression: 3-Party Mixed Group (Origin A + Hub B + NAT Member Using Hub B) Never Hijacks Canonical Origin", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hp-fed-mixed-group-"));
+    const nodeA = await startTestRelay({ dir, name: "origin-a", mode: "public", federationPullCooldownMs: 0 });
+    const nodeB = await startTestRelay({ dir, name: "hub-b", mode: "public", federationPullCooldownMs: 0 });
+    const nodeNat = await startTestRelay({ dir, name: "nat-c", mode: "nat", federationPullCooldownMs: 0 });
+    t.after(async () => {
+      await Promise.all([nodeA.relay.close(), nodeB.relay.close(), nodeNat.relay.close()]);
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const devA = nodeA.relay.store.createDevice({ kind: "viewer", name: "Alice Origin" });
+    const devB = nodeB.relay.store.createDevice({ kind: "viewer", name: "Bob Hub" });
+    const devNat = nodeNat.relay.store.createDevice({ kind: "viewer", name: "Carol NAT" });
+
+    const alice = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeA.baseUrl, devA.token),
+      deviceId: devA.device.id,
+      accountId: "mixed-alice",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Alice Origin",
+      universalInviteBaseUrl: nodeA.baseUrl,
+    });
+    const bob = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeB.baseUrl, devB.token),
+      deviceId: devB.device.id,
+      accountId: "mixed-bob",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Bob Hub",
+      universalInviteBaseUrl: nodeB.baseUrl,
+    });
+    const carol = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeNat.baseUrl, devNat.token),
+      deviceId: devNat.device.id,
+      accountId: "mixed-carol",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Carol NAT",
+      universalInviteBaseUrl: nodeNat.baseUrl,
+    });
+    await Promise.all([alice.init(), bob.init(), carol.init()]);
+
+    // Carol (NAT) configures Hub B as her rendezvous Hub and creates a Hub-backed invite so Hub B
+    // stores Carol's delegationCert AND Carol has an active Hub watch against Hub B.
+    await carol.setFederationHubUrl(nodeB.baseUrl);
+    const natHubInvite = await carol.createInvite("dm");
+    assert.ok(natHubInvite.url.startsWith(`${nodeB.baseUrl}/tea/invite/`));
+
+    // Alice (Origin A) creates a 3-party group and invites BOTH Bob (Public B) and Carol (NAT).
+    const group = await alice.createGroup("跨地域三端混布茶桌", []);
+    const invForBob = await alice.createInvite("group", group.id);
+    const invForCarol = await alice.createInvite("group", group.id);
+    await bob.acceptInvite(invForBob.url);
+    await carol.acceptInvite(invForCarol.url);
+
+    // Confirm Hub B (which mirrored Alice's group) NEVER advertises Alice's mirrored group as a Hub room!
+    const carolId = carol.getSnapshot().identity!.identityId;
+    const natFedKp = nodeNat.relay.tea.getOrCreateFederationKeyPair();
+    const hubRooms = nodeB.relay.tea.listFederatedRoomsForMember({
+      memberIdentityId: carolId,
+      remoteFedPubKey: natFedKp.signPublicKey,
+    });
+    assert.equal(
+      hubRooms.rooms.some((r) => r.id === group.id),
+      false,
+      "Hub B MUST NOT advertise a room mirrored from canonical Origin A",
+    );
+
+    // Trigger Carol bootstrap/syncAll (which polls Hub B) and verify Carol's origin_relay_url stays pinned to Origin A!
+    await carol.syncAll();
+    const readNatOrigin = () => {
+      const db = new DatabaseSync(nodeNat.dbPath, { readOnly: true });
+      try {
+        return db
+          .prepare("SELECT origin_relay_url, origin_federation_pubkey FROM tea_rooms WHERE id = ?")
+          .get(group.id) as { origin_relay_url: string; origin_federation_pubkey: string } | undefined;
+      } finally {
+        db.close();
+      }
+    };
+    const originRowBefore = readNatOrigin();
+    assert.equal(originRowBefore?.origin_relay_url, nodeA.baseUrl, "Carol's room MUST stay pinned to Origin A");
+    assert.equal(
+      originRowBefore?.origin_federation_pubkey,
+      nodeA.relay.tea.getOrCreateFederationKeyPair().signPublicKey,
+    );
+
+    // Defense-in-depth: even if a buggy/malicious Hub B forcefully returns Origin A's room summary,
+    // `syncDiscoveredHubRooms` MUST refuse to overwrite Carol's canonical origin!
+    const bobGroupSummary = bob.getSnapshot().rooms.find((r) => r.id === group.id);
+    assert.ok(bobGroupSummary, "Bob should have the group summary");
+    const spoofedRes = nodeNat.relay.tea.syncDiscoveredHubRooms({
+      localIdentityId: carolId,
+      hubRelayUrl: nodeB.baseUrl,
+      hubFederationPubKey: nodeB.relay.tea.getOrCreateFederationKeyPair().signPublicKey,
+      remoteRooms: [bobGroupSummary!],
+    });
+    assert.deepEqual(spoofedRes.updatedRoomIds, [], "Spoofed Hub room MUST be ignored when canonical origin differs");
+    assert.equal(readNatOrigin()?.origin_relay_url, nodeA.baseUrl, "Canonical origin MUST remain pinned to Origin A");
+
+    // Sync sender keys across all 3 participants and exchange encrypted group messages in ALL 3 directions!
+    await Promise.all([alice.syncAll(), bob.syncAll(), carol.syncAll()]);
+    const msgFromAlice = "北京源中继群主消息-MIXED-P0";
+    const msgFromBob = "香港公网成员群消息-MIXED-P0";
+    const msgFromCarol = "本机NAT成员经源中继发群消息-MIXED-P0";
+
+    await alice.sendMessage(group.id, msgFromAlice);
+    await bob.sendMessage(group.id, msgFromBob);
+    await carol.sendMessage(group.id, msgFromCarol);
+
+    // Wait for async cross-relay fanout + NAT pull catch-up
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      await Promise.all([alice.syncAll(), bob.syncAll(), carol.syncAll()]);
+      const aTexts = new Set((alice.getSnapshot().messagesByRoom[group.id] ?? []).filter((m) => m.verified).map((m) => m.text));
+      const bTexts = new Set((bob.getSnapshot().messagesByRoom[group.id] ?? []).filter((m) => m.verified).map((m) => m.text));
+      const cTexts = new Set((carol.getSnapshot().messagesByRoom[group.id] ?? []).filter((m) => m.verified).map((m) => m.text));
+      if (
+        aTexts.has(msgFromCarol) &&
+        aTexts.has(msgFromBob) &&
+        bTexts.has(msgFromCarol) &&
+        bTexts.has(msgFromAlice) &&
+        cTexts.has(msgFromAlice) &&
+        cTexts.has(msgFromBob)
+      ) {
+        break;
+      }
+    }
+
+    for (const [label, engine] of [
+      ["Alice (Origin A)", alice],
+      ["Bob (Public/Hub B)", bob],
+      ["Carol (Local NAT)", carol],
+    ] as const) {
+      const verifiedTexts = new Set(
+        (engine.getSnapshot().messagesByRoom[group.id] ?? []).filter((m) => m.verified).map((m) => m.text),
+      );
+      assert.ok(verifiedTexts.has(msgFromAlice), `${label} must decrypt Alice's message`);
+      assert.ok(verifiedTexts.has(msgFromBob), `${label} must decrypt Bob's message`);
+      assert.ok(verifiedTexts.has(msgFromCarol), `${label} must decrypt Carol's message`);
+    }
+
+    assertDbContainsZeroSecrets(nodeA.dbPath, [msgFromAlice, msgFromBob, msgFromCarol], "Origin A (Test #10)");
+    assertDbContainsZeroSecrets(nodeB.dbPath, [msgFromAlice, msgFromBob, msgFromCarol], "Hub B (Test #10)");
+    assertDbContainsZeroSecrets(nodeNat.dbPath, [msgFromAlice, msgFromBob, msgFromCarol], "NAT C (Test #10)");
+  });
 });

@@ -622,7 +622,7 @@ export class TeaHouseEngine {
           `/v1/tea/rooms/${encodeURIComponent(roomId)}/messages?sinceSeq=${cursor}&limit=${TEA_DEFAULT_CATCHUP_LIMIT}`,
         );
         for (const env of resp.messages) {
-          await this.ingestEncryptedEnvelope(env, { isLivePush: false });
+          await this.ingestEncryptedEnvelope(env, { isLivePush: false, isCatchUp: true });
           if (env.roomSeq > cursor) cursor = env.roomSeq;
         }
         if (resp.lastSeq > cursor && resp.messages.length === 0) {
@@ -788,17 +788,45 @@ export class TeaHouseEngine {
     };
   }
 
+  private advanceContiguousSeqWatermark(roomId: string, envRoomSeq: number, isCatchUp: boolean): void {
+    const prev = this.lastSeqByRoom.get(roomId) ?? 0;
+    if (isCatchUp) {
+      if (envRoomSeq > prev) {
+        this.lastSeqByRoom.set(roomId, envRoomSeq);
+      }
+      return;
+    }
+    // Out-of-band ingestion (sendMessage response or live WS push): ONLY advance the catch-up
+    // cursor contiguously so a concurrent incoming message at `prev + 1` is never skipped.
+    const msgs = this.messagesByRoom.get(roomId);
+    if (!msgs || msgs.length === 0) {
+      if (envRoomSeq === prev + 1) {
+        this.lastSeqByRoom.set(roomId, envRoomSeq);
+      }
+      return;
+    }
+    let watermark = prev;
+    const seqs = new Set(msgs.map((m) => m.roomSeq));
+    while (seqs.has(watermark + 1)) {
+      watermark += 1;
+    }
+    if (watermark > prev) {
+      this.lastSeqByRoom.set(roomId, watermark);
+    }
+  }
+
   private async ingestEncryptedEnvelope(
     env: TeaEncryptedMessageEnvelope,
-    opts: { isLivePush: boolean },
+    opts: { isLivePush: boolean; isCatchUp?: boolean },
   ): Promise<TeaDecryptedMessage | null> {
+    const isCatchUp = opts.isCatchUp === true;
     let seen = this.msgIdsByRoom.get(env.roomId);
     if (!seen) {
       seen = new Set<string>();
       this.msgIdsByRoom.set(env.roomId, seen);
     }
     if (seen.has(env.msgId)) {
-      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
       return null;
     }
 
@@ -815,7 +843,7 @@ export class TeaHouseEngine {
 
     // Re-check dedup in case concurrent catch-up ingested the same msgId while we awaited.
     if (seen.has(env.msgId)) {
-      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
       return null;
     }
 
@@ -823,7 +851,7 @@ export class TeaHouseEngine {
     const list = this.messagesByRoom.get(env.roomId) ?? [];
     const next = [...list, decrypted].sort((a, b) => a.roomSeq - b.roomSeq);
     this.messagesByRoom.set(env.roomId, next);
-    this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+    this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
 
     const existingRoom = this.rooms.get(env.roomId);
     if (existingRoom) {
@@ -1395,8 +1423,12 @@ export class TeaHouseEngine {
     }
     if (!this.ready || !this.keys) return false;
     if (frame.type === "tea_message" && frame.message) {
-      await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true });
+      const prevWatermark = this.lastSeqByRoom.get(frame.message.roomId) ?? 0;
+      await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true, isCatchUp: false });
       this.emit();
+      if (frame.message.roomSeq > prevWatermark + 1) {
+        void this.catchUpRoom(frame.message.roomId).catch(() => {});
+      }
       return true;
     }
     if (frame.type === "tea_room_update") {

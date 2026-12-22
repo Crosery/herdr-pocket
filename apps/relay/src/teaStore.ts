@@ -2821,14 +2821,23 @@ export class TeaStore {
           remoteFederationPubKey,
         );
       changed = true;
-    } else if (
-      existingRoom.origin_relay_url !== remoteRelayUrl ||
-      existingRoom.origin_federation_pubkey !== remoteFederationPubKey
-    ) {
-      this.db
-        .prepare("UPDATE tea_rooms SET origin_relay_url = ?, origin_federation_pubkey = ?, updated_at = ? WHERE id = ?")
-        .run(remoteRelayUrl, remoteFederationPubKey, now, room.id);
-      changed = true;
+    } else {
+      const existingOrigin = normalizeTeaRelayBaseUrl(existingRoom.origin_relay_url);
+      if (!existingOrigin || !isSameTeaRelayBaseUrl(existingOrigin, remoteRelayUrl)) {
+        // Defense-in-depth: never let an external Hub or third-party Relay hijack a room
+        // that is already locally owned (`origin_relay_url === ""`) or already pinned to a
+        // different canonical origin Relay.
+        return false;
+      }
+      if (
+        existingRoom.origin_relay_url !== remoteRelayUrl ||
+        (remoteFederationPubKey && existingRoom.origin_federation_pubkey !== remoteFederationPubKey)
+      ) {
+        this.db
+          .prepare("UPDATE tea_rooms SET origin_relay_url = ?, origin_federation_pubkey = ?, updated_at = ? WHERE id = ?")
+          .run(remoteRelayUrl, remoteFederationPubKey || existingRoom.origin_federation_pubkey, now, room.id);
+        changed = true;
+      }
     }
 
     for (const member of room.members) {
@@ -3376,7 +3385,7 @@ export class TeaStore {
       .prepare(
         `SELECT r.* FROM tea_rooms r
          JOIN tea_room_members m ON m.room_id = r.id
-         WHERE m.identity_id = ? AND m.left_at IS NULL
+         WHERE m.identity_id = ? AND m.left_at IS NULL AND r.origin_relay_url = ''
          ORDER BY r.updated_at DESC
          LIMIT ?`,
       )
