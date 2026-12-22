@@ -219,6 +219,12 @@ const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
 const MAX_CACHED_CU_STATUS_HOSTS = 32;
 const PLUGINS_CEF_STATUS_STORAGE_KEY = "herdr.plugins.cefStatus.v1";
 const PLUGINS_CU_STATUS_STORAGE_KEY = "herdr.plugins.cuStatusByHost.v1";
+/** Fixed capability plugin avatar minimum diameter (px) so detail icons never pop or shift layout. */
+const CAPABILITY_PLUGIN_AVATAR_PX = 36;
+/** Reserved metadata row min-height (px) so async status updates never cause vertical card jump. */
+const PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX = 16;
+/** Reserved card footer min-height (px) so controls and category chips keep stable geometry across refreshes. */
+const PLUGIN_CARD_FOOT_MIN_HEIGHT_PX = 28;
 
 function isEditableEventTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -1690,13 +1696,13 @@ export function PluginsPane({
                 <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
               ) : null}
             </div>
-            <div className="mkt-card-meta">
+            <div className="mkt-card-meta" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
               {metaPrefix} · {metaState}
             </div>
             <p className="mkt-card-desc" title={item.descriptionZh}>
               {item.descriptionZh}
             </p>
-            <div className="mkt-card-foot">
+            <div className="mkt-card-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
               <span className="mkt-cat-chip">
                 <ChipIcon size={11} aria-hidden="true" />
                 <span className="truncate">{categoryChip.label}</span>
@@ -2303,7 +2309,11 @@ export function PluginsPane({
         <div key="computer-use" className="ext-detail-stage" data-testid="ext-detail-computer-use">
           {renderDetailBar()}
           <div className="ext-detail-head has-ink">
-            <span className="ink-scene-badge is-lg" aria-hidden="true">
+            <span
+              className="ink-scene-badge is-lg"
+              style={{ minWidth: CAPABILITY_PLUGIN_AVATAR_PX, minHeight: CAPABILITY_PLUGIN_AVATAR_PX }}
+              aria-hidden="true"
+            >
               <img
                 src={assetUrl(resolveInkSceneArt("command").asset)}
                 alt=""
