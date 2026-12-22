@@ -622,9 +622,17 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
           </View>
         </View>
 
-        {/* Layered Category + Noise Control Filter Bar */}
+        {/* Layered Category Underline Tabs + Flat Noise Control Toggles */}
         <View style={{ gap: 8 }}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              gap: 16,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: p.divider,
+            }}
+          >
             {MOBILE_CALENDAR_CATEGORY_OPTIONS.map((opt) => {
               const active = filterCategory === opt.value;
               return (
@@ -638,23 +646,25 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     setFilterCategory(opt.value);
                   }}
                   style={({ pressed }) => ({
-                    minHeight: 30,
-                    paddingHorizontal: 10,
-                    paddingVertical: 4,
-                    borderRadius: radius.pill,
+                    minHeight: 34,
+                    paddingHorizontal: 2,
+                    paddingVertical: 6,
+                    marginBottom: -StyleSheet.hairlineWidth,
+                    borderRadius: 0,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 4,
-                    backgroundColor: active ? p.primary : pressed ? p.surface3 : p.surface,
-                    borderWidth: active ? 0 : StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
+                    backgroundColor: "transparent",
+                    borderBottomWidth: 2,
+                    borderBottomColor: active ? p.ink : "transparent",
+                    opacity: pressed ? 0.72 : 1,
                   })}
                 >
                   <Text
                     style={{
                       fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
-                      fontSize: 12,
-                      color: active ? p.onPrimary : p.ink,
+                      fontSize: 12.5,
+                      color: active ? p.ink : p.muted,
                     }}
                   >
                     {opt.label}
@@ -663,7 +673,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     style={{
                       fontFamily: fonts.mono,
                       fontSize: 11,
-                      color: active ? p.onPrimary : p.muted,
+                      color: active ? p.muted : p.faint,
                     }}
                   >
                     {categoryCounts[opt.value]}
@@ -684,15 +694,15 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               }}
               style={({ pressed }) => ({
                 minHeight: 28,
-                paddingHorizontal: 10,
+                paddingHorizontal: 9,
                 paddingVertical: 4,
-                borderRadius: radius.pill,
+                borderRadius: radius.xs,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 4,
-                backgroundColor: hideDone ? p.accentContainer : pressed ? p.surface3 : p.surface2,
+                backgroundColor: hideDone ? p.accentContainer : pressed ? p.surface3 : "transparent",
                 borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
+                borderColor: hideDone ? p.accentBorder : p.divider,
               })}
             >
               <MaterialCommunityIcons
@@ -721,15 +731,15 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
               }}
               style={({ pressed }) => ({
                 minHeight: 28,
-                paddingHorizontal: 10,
+                paddingHorizontal: 9,
                 paddingVertical: 4,
-                borderRadius: radius.pill,
+                borderRadius: radius.xs,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 4,
-                backgroundColor: priorityFilter === "focus" ? p.accentContainer : pressed ? p.surface3 : p.surface2,
+                backgroundColor: priorityFilter === "focus" ? p.accentContainer : pressed ? p.surface3 : "transparent",
                 borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
+                borderColor: priorityFilter === "focus" ? p.accentBorder : p.divider,
               })}
             >
               <MaterialCommunityIcons
@@ -905,15 +915,15 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                               borderRadius: 11,
                               alignItems: "center",
                               justifyContent: "center",
-                              backgroundColor: isCompletedToday ? p.surface2 : p.surface,
+                              backgroundColor: isCompletedToday ? p.accentContainer : p.lavenderContainer,
                               borderWidth: 1.25,
-                              borderColor: isCompletedToday ? p.divider : p.accentBorder,
+                              borderColor: isCompletedToday ? p.accentBorder : p.lavender,
                             }}
                           >
                             <MaterialCommunityIcons
                               name={isCompletedToday ? "check" : "repeat"}
                               size={13}
-                              color={isCompletedToday ? p.muted : p.accentText}
+                              color={isCompletedToday ? p.accentText : p.dusk}
                             />
                           </Pressable>
                         ) : (
@@ -930,15 +940,39 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                               width: 22,
                               height: 22,
                               marginTop: 1,
-                              borderRadius: 11,
+                              borderRadius: isAssistant ? 11 : 6,
                               alignItems: "center",
                               justifyContent: "center",
-                              backgroundColor: done ? p.primary : "transparent",
-                              borderWidth: done ? 0 : 1.5,
-                              borderColor: task.priority === "p0" ? p.almaDotBlocked : isAssistant ? p.accentText : p.faint,
+                              backgroundColor: done
+                                ? isAssistant
+                                  ? p.accentContainer
+                                  : p.primary
+                                : isAssistant
+                                  ? p.lavenderContainer
+                                  : "transparent",
+                              borderWidth: done && !isAssistant ? 0 : 1.5,
+                              borderColor: done
+                                ? p.accentBorder
+                                : task.priority === "p0" && !isAssistant
+                                  ? p.almaDotBlocked
+                                  : isAssistant
+                                    ? p.lavender
+                                    : p.faint,
                             }}
                           >
-                            {done ? <MaterialCommunityIcons name="check" size={14} color={p.onPrimary} /> : null}
+                            {done ? (
+                              <MaterialCommunityIcons
+                                name="check"
+                                size={13.5}
+                                color={isAssistant ? p.accentText : p.onPrimary}
+                              />
+                            ) : isAssistant ? (
+                              <MaterialCommunityIcons
+                                name={recurrenceBadge ? "repeat" : "clock-outline"}
+                                size={12.5}
+                                color={p.dusk}
+                              />
+                            ) : null}
                           </Pressable>
                         )}
 
@@ -960,158 +994,104 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                               {task.goal}
                             </Text>
                           ) : null}
-                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
                             {isAssistant ? (
                               <>
-                                <View
-                                  style={{
-                                    flexDirection: "row",
-                                    alignItems: "center",
-                                    gap: 3,
-                                    paddingHorizontal: 7,
-                                    paddingVertical: 2,
-                                    borderRadius: radius.pill,
-                                    backgroundColor: p.accentContainer,
-                                    borderWidth: StyleSheet.hairlineWidth,
-                                    borderColor: p.accentBorder,
-                                  }}
-                                >
-                                  <MaterialCommunityIcons name="robot-outline" size={11.5} color={p.accentText} />
-                                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.accentText }}>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                  <MaterialCommunityIcons name="robot-outline" size={11.5} color={p.dusk} />
+                                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.dusk }}>
                                     助理定时
                                   </Text>
                                 </View>
                                 {recurrenceBadge ? (
                                   <>
-                                    <View
-                                      style={{
-                                        flexDirection: "row",
-                                        alignItems: "center",
-                                        gap: 3,
-                                        paddingHorizontal: 7,
-                                        paddingVertical: 2,
-                                        borderRadius: radius.pill,
-                                        backgroundColor: p.surface,
-                                        borderWidth: StyleSheet.hairlineWidth,
-                                        borderColor: p.divider,
-                                      }}
-                                    >
-                                      <MaterialCommunityIcons name="repeat" size={11.5} color={p.accentText} />
-                                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
+                                    <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                    <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                      <MaterialCommunityIcons name="repeat" size={11.5} color={p.muted} />
+                                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.muted }}>
                                         {recurrenceBadge}
                                       </Text>
                                     </View>
                                     {occurrenceBadge ? (
-                                      <View
-                                        testID={`mobile-task-occurrence-${task.id}`}
-                                        style={{
-                                          flexDirection: "row",
-                                          alignItems: "center",
-                                          gap: 3,
-                                          paddingHorizontal: 7,
-                                          paddingVertical: 2,
-                                          borderRadius: radius.pill,
-                                          backgroundColor:
-                                            occurrenceBadge.state === "completed_today"
-                                              ? p.surface2
-                                              : p.accentContainer,
-                                          borderWidth: StyleSheet.hairlineWidth,
-                                          borderColor:
-                                            occurrenceBadge.state === "completed_today"
-                                              ? p.divider
-                                              : p.accentBorder,
-                                        }}
-                                      >
-                                        <Text
-                                          style={{
-                                            fontFamily: fonts.bodySemi,
-                                            fontSize: 10.5,
-                                            color:
-                                              occurrenceBadge.state === "completed_today"
-                                                ? p.muted
-                                                : p.accentText,
-                                          }}
+                                      <>
+                                        <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                        <View
+                                          testID={`mobile-task-occurrence-${task.id}`}
+                                          style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
                                         >
-                                          {occurrenceBadge.label}
-                                        </Text>
-                                      </View>
+                                          <Text
+                                            style={{
+                                              fontFamily: fonts.bodySemi,
+                                              fontSize: 11,
+                                              color:
+                                                occurrenceBadge.state === "completed_today"
+                                                  ? p.accentText
+                                                  : p.dusk,
+                                            }}
+                                          >
+                                            {occurrenceBadge.label}
+                                          </Text>
+                                        </View>
+                                      </>
                                     ) : null}
                                   </>
                                 ) : (
-                                  <View
-                                    testID={`mobile-task-occurrence-${task.id}`}
-                                    style={{
-                                      flexDirection: "row",
-                                      alignItems: "center",
-                                      gap: 3,
-                                      paddingHorizontal: 7,
-                                      paddingVertical: 2,
-                                      borderRadius: radius.pill,
-                                      backgroundColor: p.surface,
-                                      borderWidth: StyleSheet.hairlineWidth,
-                                      borderColor: p.divider,
-                                    }}
-                                  >
-                                    <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.accentText} />
-                                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.accentText }}>
-                                      {occurrenceBadge?.label ?? `仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
-                                    </Text>
-                                  </View>
+                                  <>
+                                    <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                    <View
+                                      testID={`mobile-task-occurrence-${task.id}`}
+                                      style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
+                                    >
+                                      <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.accentText} />
+                                      <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.accentText }}>
+                                        {occurrenceBadge?.label ?? `仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
+                                      </Text>
+                                    </View>
+                                  </>
                                 )}
                               </>
                             ) : task.scheduledTime ? (
-                              <View
-                                style={{
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  gap: 3,
-                                  paddingHorizontal: 7,
-                                  paddingVertical: 2,
-                                  borderRadius: radius.pill,
-                                  backgroundColor: p.surface2,
-                                  borderWidth: StyleSheet.hairlineWidth,
-                                  borderColor: p.divider,
-                                }}
-                              >
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
                                 <MaterialCommunityIcons name="clock-outline" size={11.5} color={p.muted} />
-                                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>{task.scheduledTime}</Text>
+                                <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{task.scheduledTime}</Text>
                               </View>
                             ) : null}
-                            <View
+                            {isAssistant || task.scheduledTime ? (
+                              <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                            ) : null}
+                            <Text
                               style={{
-                                paddingHorizontal: 7,
-                                paddingVertical: 2,
-                                borderRadius: radius.pill,
-                                backgroundColor: task.priority === "p0" && !done ? p.warnContainer : p.surface2,
-                                borderWidth: StyleSheet.hairlineWidth,
-                                borderColor: p.divider,
+                                fontFamily: fonts.monoBold,
+                                fontSize: 11,
+                                color: task.priority === "p0" && !done ? p.almaBlockedText : p.faint,
                               }}
                             >
-                              <Text
-                                style={{
-                                  fontFamily: fonts.monoBold,
-                                  fontSize: 10.5,
-                                  color: task.priority === "p0" && !done ? p.almaBlockedText : p.muted,
-                                }}
-                              >
-                                {taskPriorityShort(task.priority)}
-                              </Text>
-                            </View>
+                              {taskPriorityShort(task.priority)}
+                            </Text>
                             {task.status !== "todo" && task.status !== "done" ? (
-                              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.almaWorkingText }}>
-                                {taskStatusLabel(task.status)}
-                              </Text>
+                              <>
+                                <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.almaWorkingText }}>
+                                  {taskStatusLabel(task.status)}
+                                </Text>
+                              </>
                             ) : null}
                             {!isAssistant && (isGroup || task.source === "upstream") ? (
-                              <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
-                                {sourceLabel}
-                              </Text>
+                              <>
+                                <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                                  {sourceLabel}
+                                </Text>
+                              </>
                             ) : null}
                             {task.trace?.executionResult || (task.trace?.messages?.length ?? 0) > 0 ? (
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                                <MaterialCommunityIcons name="timeline-text-outline" size={12} color={p.muted} />
-                                <Text style={{ fontSize: 11, color: p.muted }}>有执行记录</Text>
-                              </View>
+                              <>
+                                <Text style={{ fontSize: 11, color: p.faint }}>·</Text>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                  <MaterialCommunityIcons name="timeline-text-outline" size={12} color={p.muted} />
+                                  <Text style={{ fontSize: 11, color: p.muted }}>有执行记录</Text>
+                                </View>
+                              </>
                             ) : null}
                           </View>
                         </View>
@@ -1185,6 +1165,8 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                         todayKey,
                         task.occurrenceState,
                       );
+                      const isRoutineCompleted =
+                        task.status === "done" || occurrenceBadge?.state === "completed_today";
                       const displayTitle = formatTaskDisplayTitle(task);
                       return (
                         <Pressable
@@ -1203,67 +1185,68 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                             backgroundColor: pressed ? p.surface3 : p.surface,
                           })}
                         >
-                          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                          <View
+                            style={{
+                              width: 22,
+                              height: 22,
+                              borderRadius: 11,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: isRoutineCompleted ? p.accentContainer : p.lavenderContainer,
+                              borderWidth: 1.25,
+                              borderColor: isRoutineCompleted ? p.accentBorder : p.lavender,
+                            }}
+                          >
+                            <MaterialCommunityIcons
+                              name={isRoutineCompleted ? "check" : recBadge ? "repeat" : "clock-outline"}
+                              size={12.5}
+                              color={isRoutineCompleted ? p.accentText : p.dusk}
+                            />
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                             <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>
                               {displayTitle}
                             </Text>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                              <View
-                                style={{
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  gap: 3,
-                                  paddingHorizontal: 6,
-                                  paddingVertical: 1.5,
-                                  borderRadius: radius.pill,
-                                  backgroundColor: p.accentContainer,
-                                }}
-                              >
-                                <MaterialCommunityIcons name="robot-outline" size={11} color={p.accentText} />
-                                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: p.accentText }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                <MaterialCommunityIcons name="robot-outline" size={11} color={p.dusk} />
+                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.dusk }}>
                                   助理定时
                                 </Text>
                               </View>
                               {recBadge ? (
-                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
-                                  {recBadge}
-                                </Text>
+                                <>
+                                  <Text style={{ fontSize: 10.5, color: p.faint }}>·</Text>
+                                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.muted }}>
+                                    {recBadge}
+                                  </Text>
+                                </>
                               ) : null}
                               {occurrenceBadge ? (
-                                <View
-                                  testID={`mobile-task-occurrence-${task.id}`}
-                                  style={{
-                                    paddingHorizontal: 6,
-                                    paddingVertical: 1.5,
-                                    borderRadius: radius.pill,
-                                    backgroundColor:
-                                      occurrenceBadge.state === "completed_today"
-                                        ? p.surface2
-                                        : p.lavenderContainer,
-                                    borderWidth: StyleSheet.hairlineWidth,
-                                    borderColor:
-                                      occurrenceBadge.state === "completed_today"
-                                        ? p.divider
-                                        : p.accentBorder,
-                                  }}
-                                >
-                                  <Text
-                                    style={{
-                                      fontFamily: fonts.bodySemi,
-                                      fontSize: 10.5,
-                                      color:
-                                        occurrenceBadge.state === "completed_today"
-                                          ? p.muted
-                                          : p.accentText,
-                                    }}
-                                  >
-                                    {occurrenceBadge.label}
-                                  </Text>
-                                </View>
+                                <>
+                                  <Text style={{ fontSize: 10.5, color: p.faint }}>·</Text>
+                                  <View testID={`mobile-task-occurrence-${task.id}`}>
+                                    <Text
+                                      style={{
+                                        fontFamily: fonts.bodySemi,
+                                        fontSize: 11,
+                                        color:
+                                          occurrenceBadge.state === "completed_today"
+                                            ? p.accentText
+                                            : p.dusk,
+                                      }}
+                                    >
+                                      {occurrenceBadge.label}
+                                    </Text>
+                                  </View>
+                                </>
                               ) : !recBadge ? (
-                                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>
-                                  {`仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
-                                </Text>
+                                <>
+                                  <Text style={{ fontSize: 10.5, color: p.faint }}>·</Text>
+                                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.accentText }}>
+                                    {`仅此一次 · ${task.scheduledTime || "定时"} 自动执行`}
+                                  </Text>
+                                </>
                               ) : null}
                             </View>
                           </View>

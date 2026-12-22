@@ -2235,6 +2235,23 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   outline: none;
 }
 
+/* Fluid tab width scaling for wide & 5K2K ultrawide displays (preserves base .v3-tab contract above). */
+.v3-tab-scroll > .v3-tab {
+  max-width: clamp(160px, 16vw, 280px);
+}
+
+.v3-tab-scroll > .v3-tab.active {
+  max-width: clamp(190px, 18vw, 320px);
+}
+
+.v3-tab-scroll > .v3-tab .v3-tab-label {
+  max-width: 100%;
+}
+
+.v3-tab-scroll > .v3-tab .v3-tab-rename-input {
+  max-width: clamp(160px, 15vw, 260px);
+}
+
 .v3-tab-x {
   width: 20px;
   height: 20px;

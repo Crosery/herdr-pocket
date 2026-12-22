@@ -287,7 +287,7 @@ export const TaskFocusView = memo(function TaskFocusView({
                   </strong>
                   <span>
                     {filterCategory !== "all"
-                      ? "可切换上方分类胶囊或重置筛选查看今日全部安排。"
+                      ? "可切换上方分类标签或重置筛选查看今日全部安排。"
                       : "可在上方输入框快速记一条，专注于当下最重要的一件事。"}
                   </span>
                   {filterCategory !== "all" ? (

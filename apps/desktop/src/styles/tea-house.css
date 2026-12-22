@@ -1827,6 +1827,8 @@ html[data-user-idle] .tea-friend-card {
   display: flex;
   flex-direction: column;
   background: var(--tea-surface);
+  container-type: inline-size;
+  container-name: tea-chat;
 }
 
 .tea-chat-hd {
@@ -1848,7 +1850,7 @@ html[data-user-idle] .tea-friend-card {
   display: flex;
   flex-direction: column;
   gap: 13px;
-  max-width: 820px;
+  max-width: clamp(820px, 78cqi, 1320px);
   width: 100%;
   margin: 0 auto;
 }
@@ -1856,7 +1858,7 @@ html[data-user-idle] .tea-friend-card {
 .tea-composer-wrap {
   flex: none;
   padding: 0 28px 18px;
-  max-width: 820px;
+  max-width: clamp(820px, 78cqi, 1320px);
   width: 100%;
   margin: 0 auto;
 }

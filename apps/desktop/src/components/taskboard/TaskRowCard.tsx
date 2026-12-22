@@ -134,7 +134,7 @@ export const TaskRowCard = memo(function TaskRowCard({
               onSelect(task.id);
             }}
           >
-            {isCompletedToday ? <Check size={10.5} strokeWidth={2.75} /> : <Repeat size={9.5} strokeWidth={2.3} />}
+            {isCompletedToday ? <Check size={11} strokeWidth={2.75} /> : <Repeat size={10} strokeWidth={2.3} />}
           </button>
         ) : (
           <button
@@ -147,7 +147,15 @@ export const TaskRowCard = memo(function TaskRowCard({
               onStatusChange(task.id, TOGGLE_DONE_STATUS[task.status]);
             }}
           >
-            {isDone ? <Check size={10.5} strokeWidth={2.75} /> : null}
+            {isDone ? (
+              <Check size={11} strokeWidth={2.75} />
+            ) : isAssistant ? (
+              recurrenceBadge ? (
+                <Repeat size={10} strokeWidth={2.3} />
+              ) : (
+                <Clock size={10} strokeWidth={2.3} />
+              )
+            ) : null}
           </button>
         )}
 

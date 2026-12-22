@@ -11995,7 +11995,7 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
 
 .v3-asst-inline-page {
   width: 100%;
-  max-width: 860px;
+  max-width: clamp(860px, 84cqi, 1520px);
   margin: 0 auto;
   padding: 20px 24px 48px;
   display: flex;

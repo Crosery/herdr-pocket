@@ -951,7 +951,7 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"].is-full-stage .assistant-pane-header {
-  max-width: 820px;
+  max-width: clamp(740px, 68cqi, 1080px);
   width: 100%;
   margin: 0 auto;
   border-bottom: 0;
@@ -1037,7 +1037,7 @@
   flex-direction: column;
   gap: 14px;
   width: 100%;
-  max-width: 740px;
+  max-width: clamp(740px, 68cqi, 1080px);
   margin: 0 auto;
 }
 
@@ -1078,7 +1078,7 @@
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap {
   width: 100%;
-  max-width: 740px;
+  max-width: clamp(740px, 68cqi, 1080px);
   margin: 0 auto;
   padding: 6px 16px 14px;
   box-sizing: border-box;
@@ -1354,7 +1354,7 @@
 .asst-dot-top-bar {
   flex: none;
   width: 100%;
-  max-width: 780px;
+  max-width: clamp(740px, 68cqi, 1080px);
   margin: 0 auto;
   padding: 2px 18px 8px;
   display: grid;
@@ -4595,7 +4595,7 @@ html[data-app-focused="false"] .asst-think-pill,
   flex-direction: column;
   gap: 2px;
   width: 100%;
-  max-width: min(100%, 680px);
+  max-width: 100%;
   align-self: stretch;
   min-width: 0;
   margin: 2px 0 6px;
@@ -4606,7 +4606,7 @@ html[data-app-focused="false"] .asst-think-pill,
   margin: 0;
   width: 100%;
   min-width: 0;
-  max-width: min(100%, 680px);
+  max-width: 100%;
 }
 
 .asst-exec-chain.is-chatui .ctv-ds-head-btn.asst-exec-head {
