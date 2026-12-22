@@ -18,7 +18,7 @@ import { installMobileTsxHooks, renderToStaticMarkup } from "./_tsxRenderHelper.
 
 const pushedRoutes: string[] = [];
 const capturedPressHandlers = new Map<string, () => void>();
-const mockSearchParams: { tab?: string } = {};
+const mockSearchParams: { tab?: string; plugin?: string } = {};
 let mockAssistantPlugins: Record<string, boolean> = {
   herdr: true,
   uniflo: true,
@@ -251,6 +251,14 @@ const { MobileSdkPluginCenter } = await import("../src/components/MobileSdkPlugi
 test("Mobile PluginsScreen places Assistant SDK & Shared Capability plugins at top above Themes, separates webhook notifications, and renders audience filter", () => {
   const html = renderToStaticMarkup(React.createElement(PluginsScreen));
 
+  // 0. Sleek unified rounded search bar sits at top ABOVE category bar with integrated magnify icon
+  const searchIdx = html.indexOf('data-testid="mobile-marketplace-search"');
+  const segIdx = html.indexOf('data-segmented="1"');
+  assert.ok(searchIdx > 0, "Mobile marketplace must render sleek rounded mobile-marketplace-search container");
+  assert.ok(segIdx > searchIdx, "Sleek search bar must sit cleanly above the category segmented control");
+  const searchSlice = html.slice(searchIdx, segIdx);
+  assert.ok(searchSlice.includes('data-icon="magnify"'), "Search bar must integrate leading search icon inside container");
+
   // 1. Audience filter bar uses minimal borderless underline text tabs (ZERO oval pill borders!)
   assert.ok(html.includes('data-testid="mobile-marketplace-audience-filter"'));
   assert.ok(html.includes('data-testid="mobile-audience-all"'));
@@ -281,11 +289,35 @@ test("Mobile PluginsScreen places Assistant SDK & Shared Capability plugins at t
   assert.ok(notifySlice.includes("飞书群机器人"), "Feishu webhook bot must appear in notifications section");
   assert.ok(notifySlice.includes("Bark iOS 推送"), "Bark push must appear in notifications section");
 
-  // 4. De-jargonized collapsed cards: show audience pills & hide visible SDK v1 badge + 0 retired wording
-  assert.ok(html.includes("小羊专属"));
-  assert.ok(html.includes("通用 · 助理与智能体"));
-  assert.equal(html.includes(">SDK v1<"), false, "Collapsed Mobile SDK cards must hide visible SDK v1 pill");
+  // 4. Calm grouped native rows: quiet plain-text status, chevron navigation, ZERO inline forms, ZERO SDK v1 pill, 0 retired wording
+  assert.ok(html.includes('data-icon="chevron-right"'), "Catalog rows must indicate navigation to dedicated detail page");
+  assert.equal(html.includes('data-testid="mobile-sdk-form-'), false, "Catalog view must never mount inline accordion forms");
+  assert.equal(html.includes(">SDK v1<"), false, "Calm Mobile SDK rows must hide visible SDK v1 pill");
   assert.equal(/配置|工具箱|连接器/.test(html), false, "Mobile marketplace must never emit retired wording");
+});
+
+test("Mobile PluginsScreen renders Dedicated Full-Screen Plugin Detail Subpage with reversible Back button, dependency jump, and clean parameter form", () => {
+  try {
+    mockSearchParams.plugin = "sticker-studio";
+    const stickerHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+    assert.ok(stickerHtml.includes('data-testid="mobile-sdk-plugin-detail-page"'));
+    assert.ok(stickerHtml.includes('data-testid="mobile-sdk-plugin-detail-back"'));
+    assert.ok(stickerHtml.includes('data-testid="mobile-sdk-dep-jump-image-gen"'));
+    assert.ok(stickerHtml.includes("前往设置 AI 生图"));
+    assert.ok(stickerHtml.includes("提供的能力"));
+    assert.equal(stickerHtml.includes('data-testid="mobile-sdk-card-image-gen"'), false, "Dedicated detail subpage must replace catalog list");
+    assert.equal(/配置|工具箱|连接器/.test(stickerHtml), false);
+
+    mockSearchParams.plugin = "image-gen";
+    const imageHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+    assert.ok(imageHtml.includes('data-testid="mobile-sdk-plugin-detail-page"'));
+    assert.ok(imageHtml.includes('data-testid="mobile-sdk-form-image-gen"'));
+    assert.ok(imageHtml.includes('data-testid="mobile-sdk-save-btn-image-gen"'));
+    assert.ok(imageHtml.includes("参数设置"));
+    assert.equal(/配置|工具箱|连接器/.test(imageHtml), false);
+  } finally {
+    delete mockSearchParams.plugin;
+  }
 });
 
 test("MobileSdkPluginCenter audienceFilter accurately slices assistant (10) vs shared (5) plugins", () => {

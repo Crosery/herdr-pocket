@@ -26,6 +26,7 @@ import {
   Trash2,
   Webhook,
   Wrench,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -34,6 +35,7 @@ import {
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
   PLUGIN_AUDIENCE_META,
+  getOfficialAssistantPluginMeta,
   resolveActionChainPluginState,
   resolveMarketplaceItemAudience,
   type AssistantPluginAudience,
@@ -107,7 +109,11 @@ import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
-import { SdkPluginCenterSection } from "../../components/SdkPluginCenterSection";
+import {
+  SdkPluginCenterSection,
+  SdkPluginDetailView,
+  useSdkPluginConfigsController,
+} from "../../components/SdkPluginCenterSection";
 import { SetHeading, SetRow } from "./rows";
 
 export type MarketplaceTab = "all" | "themes" | "icon-themes" | "plugins" | "installed" | "sources";
@@ -418,7 +424,15 @@ function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
   return `${base.slice(0, 20)}_${i}`;
 }
 
-export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded?: boolean; initialTab?: MarketplaceTab } = {}) {
+export function PluginsPane({
+  embedded = false,
+  initialTab = "all",
+  initialExpandedId = null,
+}: {
+  embedded?: boolean;
+  initialTab?: MarketplaceTab;
+  initialExpandedId?: string | null;
+} = {}) {
   const toast = useToast();
   const cfg = useClientConfig();
   const server = settingsStore.use((s) => s.server);
@@ -431,6 +445,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [tab, setTab] = useState<MarketplaceTab>(initialTab);
   const [audienceFilter, setAudienceFilter] = useState<"all" | AssistantPluginAudience>("all");
   const [query, setQuery] = useState("");
+  const [activeSdkPluginId, setActiveSdkPluginId] = useState<string | null>(initialExpandedId);
+  const sdkController = useSdkPluginConfigsController(Boolean(server), assistantSettings.pluginConfigs);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyIdsRef = useRef<Set<string>>(new Set());
@@ -1369,20 +1385,41 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
-  const activeDetail: "computer-use" | "ai-browser" | "action-chain" | null = actionChainModalOpen
+  const activeSdkPlugin = useMemo(
+    () => (activeSdkPluginId ? getOfficialAssistantPluginMeta(activeSdkPluginId) ?? null : null),
+    [activeSdkPluginId],
+  );
+  const openSdkPluginDetail = useCallback(
+    (id: AssistantPluginId) => {
+      sdkController.resetDraft(id);
+      setActiveSdkPluginId(id);
+    },
+    [sdkController],
+  );
+  const activeDetail: "computer-use" | "ai-browser" | "action-chain" | "sdk-plugin" | null = actionChainModalOpen
     ? "action-chain"
     : cuModalOpen
       ? "computer-use"
       : cliModalOpen
         ? "ai-browser"
-        : null;
+        : activeSdkPlugin
+          ? "sdk-plugin"
+          : null;
+
+  useEffect(() => {
+    if (!initialExpandedId) return;
+    const target = getOfficialAssistantPluginMeta(initialExpandedId);
+    if (!target) return;
+    sdkController.resetDraft(target.id);
+    setActiveSdkPluginId(target.id);
+  }, [initialExpandedId]);
 
   useEffect(() => {
     const scroller = rootRef.current?.closest?.(".sf-body");
     if (scroller && typeof scroller.scrollTo === "function") {
       scroller.scrollTo({ top: 0 });
     }
-  }, [activeDetail]);
+  }, [activeDetail, activeSdkPluginId]);
 
   useEffect(() => {
     if (!activeDetail) return;
@@ -1399,6 +1436,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       setCuModalOpen(false);
       setCliModalOpen(false);
       setActionChainModalOpen(false);
+      setActiveSdkPluginId(null);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -1408,6 +1446,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     setCuModalOpen(false);
     setCliModalOpen(false);
     setActionChainModalOpen(false);
+    setActiveSdkPluginId(null);
   };
 
   const renderDetailBar = () => (
@@ -1885,18 +1924,45 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
 
   return (
     <div ref={rootRef} className={embedded ? "ext-mkt" : "pane ext-mkt"}>
+      {activeDetail === "sdk-plugin" && activeSdkPlugin ? (
+        <SdkPluginDetailView
+          entry={activeSdkPlugin}
+          plugins={plugins}
+          controller={sdkController}
+          serverConnected={Boolean(server)}
+          savingKey={savingKey}
+          onTogglePlugin={toggleAssistantPlugin}
+          onNavigatePlugin={openSdkPluginDetail}
+          backLabel="返回扩展市场"
+          onBack={() => setActiveSdkPluginId(null)}
+        />
+      ) : null}
       {!activeDetail ? (
         <>
       <div className="ext-mkt-head">
         {!showSources ? (
-          <div className="ts-search">
-            <Search size={14} />
-            <PocketInput
+          <div className="pm-search-box" data-testid="marketplace-search-box">
+            <Search size={14} aria-hidden="true" />
+            <input
+              type="text"
+              className="pm-search-input"
+              data-testid="marketplace-search-input"
               value={query}
               placeholder="搜索小羊插件、通用能力、主题或图标"
               onChange={(e) => setQuery(e.target.value)}
               spellCheck={false}
             />
+            {query ? (
+              <button
+                type="button"
+                className="pm-search-clear"
+                data-testid="marketplace-search-clear"
+                aria-label="清空搜索"
+                onClick={() => setQuery("")}
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         ) : null}
         <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
@@ -1971,6 +2037,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           ) : (
             <>
               <SdkPluginCenterSection
+                controller={sdkController}
+                onOpenPlugin={openSdkPluginDetail}
                 audienceFilter="assistant"
                 enabledOnly={tab === "installed"}
                 testId="sdk-plugin-center"
@@ -2026,6 +2094,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 : null}
               {audienceCounts.sharedSdk > 0 ? (
                 <SdkPluginCenterSection
+                  controller={sdkController}
+                  onOpenPlugin={openSdkPluginDetail}
                   audienceFilter="shared"
                   enabledOnly={tab === "installed"}
                   testId={audienceFilter === "shared" ? "sdk-plugin-center" : "sdk-plugin-center-shared"}

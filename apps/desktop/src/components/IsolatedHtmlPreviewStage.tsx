@@ -20,6 +20,22 @@ const DEFAULT_NATIVE_ADAPTER: IsolatedHtmlNativeAdapter = {
   browserClose: (id) => native.browserClose(id),
 };
 
+import {
+  BROWSER_SURFACE_ID_MAX_LEN,
+  BROWSER_SURFACE_ID_RE,
+  formatIsolatedHtmlSurfaceId,
+  isValidBrowserSurfaceId,
+  normalizeBrowserSurfaceId,
+} from "../lib/isolatedHtmlSurfaceId";
+
+export {
+  BROWSER_SURFACE_ID_MAX_LEN,
+  BROWSER_SURFACE_ID_RE,
+  formatIsolatedHtmlSurfaceId,
+  isValidBrowserSurfaceId,
+  normalizeBrowserSurfaceId,
+};
+
 /** Pure visibility predicate ensuring native child WebViews NEVER occlude modals, popovers, background tabs, or hidden windows. */
 export function resolveIsolatedHtmlVisibility(opts: {
   active: boolean;
@@ -66,6 +82,7 @@ export function IsolatedHtmlPreviewStage({
   onOpenExternal,
   nativeAdapter = DEFAULT_NATIVE_ADAPTER,
 }: IsolatedHtmlPreviewStageProps) {
+  const effectiveSurfaceId = normalizeBrowserSurfaceId(surfaceId);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<"idle" | "opening" | "open" | "closed">("idle");
   const closedOnceRef = useRef(false);
@@ -87,13 +104,14 @@ export function IsolatedHtmlPreviewStage({
     phaseRef.current = "idle";
     closedOnceRef.current = false;
     openedUrlRef.current = null;
+    setMountError(null);
     let rafId = 0;
 
     const closeSurfaceOnce = () => {
       if (closedOnceRef.current) return;
       closedOnceRef.current = true;
-      void nativeAdapter.browserSetVisible(surfaceId, false);
-      void nativeAdapter.browserClose(surfaceId);
+      void nativeAdapter.browserSetVisible(effectiveSurfaceId, false);
+      void nativeAdapter.browserClose(effectiveSurfaceId);
     };
 
     const computeBounds = () => {
@@ -118,7 +136,7 @@ export function IsolatedHtmlPreviewStage({
           phaseRef.current = "opening";
           const openUrl = latestUrlRef.current;
           void nativeAdapter
-            .browserOpen(surfaceId, openUrl, bounds)
+            .browserOpen(effectiveSurfaceId, openUrl, bounds)
             .then(() => {
               if (phaseRef.current === "closed") {
                 closeSurfaceOnce();
@@ -128,26 +146,29 @@ export function IsolatedHtmlPreviewStage({
               openedUrlRef.current = openUrl;
               const liveBounds = computeBounds();
               if (liveBounds.width >= 64 && liveBounds.height >= 64) {
-                void nativeAdapter.browserSetBounds(surfaceId, liveBounds);
+                void nativeAdapter.browserSetBounds(effectiveSurfaceId, liveBounds);
               }
-              void nativeAdapter.browserSetVisible(surfaceId, shouldShowRef.current);
+              void nativeAdapter.browserSetVisible(effectiveSurfaceId, shouldShowRef.current);
               // Apply any URL update that arrived while `browserOpen` was in flight.
               if (latestUrlRef.current !== openUrl) {
                 openedUrlRef.current = latestUrlRef.current;
-                void nativeAdapter.browserNavigate(surfaceId, { url: latestUrlRef.current });
+                void nativeAdapter.browserNavigate(effectiveSurfaceId, { url: latestUrlRef.current });
               }
             })
             .catch((err: unknown) => {
               if (phaseRef.current === "closed") return;
               phaseRef.current = "idle";
               const msg = err instanceof Error ? err.message : String(err);
-              logger.warn("files", "htmlPreview.isolated.open.failed", { surfaceId, error: msg });
+              logger.warn("files", "htmlPreview.isolated.open.failed", {
+                surfaceId: effectiveSurfaceId,
+                error: msg,
+              });
               setMountError(msg || "独立进程预览初始化失败");
             });
           return;
         }
         if (phaseRef.current === "open") {
-          void nativeAdapter.browserSetBounds(surfaceId, bounds);
+          void nativeAdapter.browserSetBounds(effectiveSurfaceId, bounds);
         }
       });
     };
@@ -169,26 +190,26 @@ export function IsolatedHtmlPreviewStage({
         closeSurfaceOnce();
       }
     };
-  }, [nativeAdapter, surfaceId]);
+  }, [effectiveSurfaceId, nativeAdapter]);
 
   // Dedicated URL navigation effect: navigates an already-open WebView without tearing down or racing `browserOpen`.
   useEffect(() => {
     latestUrlRef.current = url;
     if (phaseRef.current === "open" && openedUrlRef.current !== url) {
       openedUrlRef.current = url;
-      void nativeAdapter.browserNavigate(surfaceId, { url });
+      void nativeAdapter.browserNavigate(effectiveSurfaceId, { url });
     }
-  }, [nativeAdapter, surfaceId, url]);
+  }, [effectiveSurfaceId, nativeAdapter, url]);
 
   // Immediately hide child WKWebView when tab deactivates, window hides, or any modal/menu/drawer opens,
   // and mount on demand the moment `shouldShow` transitions to `true`.
   useEffect(() => {
     if (phaseRef.current === "open") {
-      void nativeAdapter.browserSetVisible(surfaceId, shouldShow);
+      void nativeAdapter.browserSetVisible(effectiveSurfaceId, shouldShow);
     } else if (phaseRef.current === "idle" && shouldShow) {
       syncBoundsRef.current?.();
     }
-  }, [nativeAdapter, shouldShow, surfaceId]);
+  }, [effectiveSurfaceId, nativeAdapter, shouldShow]);
 
   const sizeLabel = formatCompactSize(byteSize);
 
@@ -196,7 +217,7 @@ export function IsolatedHtmlPreviewStage({
     <div
       className="viewer-isolated-html"
       data-testid="html-isolated-in-place-preview"
-      data-surface-id={surfaceId}
+      data-surface-id={effectiveSurfaceId}
       data-visible={shouldShow ? "1" : "0"}
       aria-label={`独立进程安全预览 ${title}`}
     >

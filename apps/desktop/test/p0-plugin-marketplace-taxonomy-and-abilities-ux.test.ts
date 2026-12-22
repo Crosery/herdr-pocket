@@ -679,7 +679,7 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       await cdp.goto(`http://127.0.0.1:${port}/__beta5_marketplace_harness.html`);
       await cdp.waitFor("window.__BETA5_READY__ === true && document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15");
 
-      // 1. Default tab="all" audit: all 15 official plugins immediately visible, strict section separation, de-jargonized collapsed cards
+      // 1. Default tab="all" audit: all 15 official plugins immediately visible, strict section separation, calm uniform rows & sleek search box
       const mktAudit = await cdp.evalJson<{
         totalSdkCards: number;
         assistantSectionCardIds: string[];
@@ -688,8 +688,11 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
         notifyExtCardIds: string[];
         hasRawToolChipCollapsed: boolean;
         hasSdkV1Collapsed: boolean;
+        inlineFormsOpen: number;
+        sdkCardPillBadges: number;
         hasForbiddenWord: boolean;
         hasAudienceFilter: boolean;
+        hasSleekSearchBox: boolean;
       }>(`(() => {
         const asstSec = document.querySelector('[data-testid="mkt-section-assistant-sdk"]');
         const sharedSec = document.querySelector('[data-testid="mkt-section-shared"]');
@@ -703,8 +706,11 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
           notifyExtCardIds: [...(notifySec?.querySelectorAll('[data-testid^="ext-plugin-card-"]') || [])].map(e => e.getAttribute('data-testid')),
           hasRawToolChipCollapsed: imageCardText.includes('image_generate'),
           hasSdkV1Collapsed: imageCardText.includes('SDK v1'),
+          inlineFormsOpen: document.querySelectorAll('[data-testid^="sdk-plugin-form-"]').length,
+          sdkCardPillBadges: document.querySelectorAll('[data-testid^="sdk-plugin-card-"] .pk-badge').length,
           hasForbiddenWord: /配置|工具箱|连接器/.test(document.body.innerText || ''),
           hasAudienceFilter: Boolean(document.querySelector('[data-testid="marketplace-audience-filter"]')),
+          hasSleekSearchBox: Boolean(document.querySelector('[data-testid="marketplace-search-box"] svg') && document.querySelector('[data-testid="marketplace-search-input"]')),
         };
       })()`);
 
@@ -721,10 +727,13 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
         mktAudit.notifyExtCardIds.sort(),
         ["ext-plugin-card-bark-ios-push", "ext-plugin-card-dingtalk-group-bot", "ext-plugin-card-feishu-group-bot"],
       );
-      assert.equal(mktAudit.hasRawToolChipCollapsed, false, "Collapsed card face must hide raw snake_case tool names");
-      assert.equal(mktAudit.hasSdkV1Collapsed, false, "Collapsed card face must hide SDK v1 technical pill");
+      assert.equal(mktAudit.hasRawToolChipCollapsed, false, "Calm catalog row must hide raw snake_case tool names");
+      assert.equal(mktAudit.hasSdkV1Collapsed, false, "Calm catalog row must hide SDK v1 technical pill");
+      assert.equal(mktAudit.inlineFormsOpen, 0, "Catalog browse view must have ZERO inline expanded accordion forms");
+      assert.equal(mktAudit.sdkCardPillBadges, 0, "Calm catalog rows must have ZERO colored pill badge pileup");
       assert.equal(mktAudit.hasForbiddenWord, false, "Marketplace copy must never emit retired wording");
       assert.equal(mktAudit.hasAudienceFilter, true);
+      assert.equal(mktAudit.hasSleekSearchBox, true, "Marketplace must render unified sleek .pm-search-box with integrated search icon");
 
       // User preference guardrail: Audience filter MUST be minimal borderless underline text tabs (ZERO oval pill borders!)
       const mktTabStyle = await cdp.evalJson<{
@@ -757,28 +766,36 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       const initialFetchCount = await cdp.evalJson<number>(`window.__BETA5_STATS__.getConfigsFetchCount()`);
       assert.equal(initialFetchCount, 1, `Expected single-flight GET /v1/assistant/plugins/configs count=1, got ${initialFetchCount}`);
 
-      // Expand 参数设置 on image-gen -> tool names & SDK v1 appear cleanly inside expanded form
-      // AND .sdk-plugin-grid align-items: start ensures neighbor cards do NOT stretch vertically!
-      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-params-btn-image-gen"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-tools-meta-image-gen\"]'))");
-      const expandedMetaText = await cdp.evalJson<string>(
+      // Clicking a plugin in Settings › Marketplace opens the Dedicated Full-Pane Detail Subpage (0 accordion holes!)
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-params-btn-sticker-studio"]')?.click()`);
+      await cdp.waitFor("document.querySelector('[data-testid=\"sdk-plugin-detail-page\"]')?.getAttribute('data-plugin-detail') === 'sticker-studio'");
+      const detailCheck = await cdp.evalJson<{
+        catalogCardsVisible: number;
+        hasBackBtn: boolean;
+        hasDepJump: boolean;
+        hasForbiddenWord: boolean;
+      }>(`(() => ({
+        catalogCardsVisible: document.querySelectorAll('[data-testid^="sdk-plugin-card-"]').length,
+        hasBackBtn: Boolean(document.querySelector('[data-testid="sdk-plugin-detail-back"]')),
+        hasDepJump: Boolean(document.querySelector('[data-testid="sdk-plugin-dep-jump-image-gen"]')),
+        hasForbiddenWord: /配置|工具箱|连接器/.test(document.body.innerText || ''),
+      }))()`);
+      assert.equal(detailCheck.catalogCardsVisible, 0, "Dedicated detail subpage must replace catalog grid (zero accordion hole)");
+      assert.equal(detailCheck.hasBackBtn, true, "Dedicated detail subpage must provide reversible back button");
+      assert.equal(detailCheck.hasDepJump, true, "sticker-studio detail page must provide 1-click jump to image-gen");
+      assert.equal(detailCheck.hasForbiddenWord, false, "Detail subpage copy must never emit retired wording");
+
+      // 1-click dependency jump from sticker-studio -> image-gen dedicated detail subpage
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-dep-jump-image-gen"]')?.click()`);
+      await cdp.waitFor("document.querySelector('[data-testid=\"sdk-plugin-detail-page\"]')?.getAttribute('data-plugin-detail') === 'image-gen'");
+      const imageDetailText = await cdp.evalJson<string>(
         `document.querySelector('[data-testid="sdk-plugin-tools-meta-image-gen"]')?.textContent || ''`,
       );
-      assert.match(expandedMetaText, /image_generate/);
-      assert.match(expandedMetaText, /SDK v1/);
+      assert.match(imageDetailText, /image_generate/);
 
-      const gridAlignCheck = await cdp.evalJson<{ alignItems: string; imgH: number; vidH: number }>(`(() => {
-        const grid = document.querySelector('[data-testid="mkt-section-assistant-sdk"] .sdk-plugin-grid');
-        const imgCard = document.querySelector('[data-testid="sdk-plugin-card-image-gen"]');
-        const vidCard = document.querySelector('[data-testid="sdk-plugin-card-video-gen"]');
-        return {
-          alignItems: grid ? getComputedStyle(grid).alignItems : '',
-          imgH: Math.round(imgCard?.getBoundingClientRect().height || 0),
-          vidH: Math.round(vidCard?.getBoundingClientRect().height || 0),
-        };
-      })()`);
-      assert.equal(gridAlignCheck.alignItems, "start");
-      assert.ok(gridAlignCheck.imgH - gridAlignCheck.vidH > 120, `Neighbor card must stay compact when image-gen expands: ${JSON.stringify(gridAlignCheck)}`);
+      // Bidirectional reversibility: click Back returns cleanly to full 15-plugin catalog
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-detail-back"]')?.click()`);
+      await cdp.waitFor("document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15");
 
       // Light+Dark x Wide+Narrow geometry & occlusion audit for PluginsPane
       for (const theme of ["light", "dark"] as const) {
@@ -816,22 +833,16 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       await cdp.setViewport(1440, 900);
       await cdp.evalJson(`document.documentElement.setAttribute('data-theme', 'light')`);
 
-      // P1-4: Search non-plugin query hides ghost empty plugin headers on tab="all"
+      // P1-4: Search non-plugin query hides ghost empty plugin headers on tab="all", clear button resets cleanly
       await cdp.evalJson(`(() => {
-        const input = document.querySelector('.ext-mkt-head input');
+        const input = document.querySelector('[data-testid="marketplace-search-input"]');
         if (!input) return;
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
         setter?.call(input, 'nonexistent-xyz-beta5');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
-      await cdp.waitFor("!document.querySelector('[data-testid=\"mkt-section-assistant-sdk\"]') && !document.querySelector('[data-testid=\"mkt-section-shared\"]')");
-      await cdp.evalJson(`(() => {
-        const input = document.querySelector('.ext-mkt-head input');
-        if (!input) return;
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        setter?.call(input, '');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      })()`);
+      await cdp.waitFor("!document.querySelector('[data-testid=\"mkt-section-assistant-sdk\"]') && !document.querySelector('[data-testid=\"mkt-section-shared\"]') && Boolean(document.querySelector('[data-testid=\"marketplace-search-clear\"]'))");
+      await cdp.evalJson(`document.querySelector('[data-testid="marketplace-search-clear"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"mkt-section-assistant-sdk\"]'))");
 
       // P1-4: Disabling an agent workflow switch hides it under tab="installed"
@@ -971,27 +982,17 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       assert.match(abilitiesText, /定时与主动提醒/);
 
       // P1-1 & P1-2: Clicking lower quick chip (rss-radar) while /configs is still in-flight must NOT lock empty draft,
-      // must populate fetched feeds URL once resolved, must call scrollIntoView, and saving must preserve saved Relay values!
+      // must open dedicated detail page with fetched feeds URL once resolved, and saving must preserve saved Relay values!
       await cdp.evalJson(`(() => {
         window.__BETA5_STATS__.enableDelayedConfigs();
-        window.__SCROLL_CALLED_FOR__ = [];
-        const origScrollIntoView = Element.prototype.scrollIntoView;
-        Element.prototype.scrollIntoView = function(...args) {
-          const tid = this.getAttribute?.('data-testid');
-          if (tid) window.__SCROLL_CALLED_FOR__.push(tid);
-          return origScrollIntoView.apply(this, args);
-        };
       })()`);
       await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-plugin-chip-rss-radar"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-form-rss-radar\"]'))");
+      await cdp.waitFor("document.querySelector('[data-testid=\"sdk-plugin-detail-page\"]')?.getAttribute('data-plugin-detail') === 'rss-radar' && Boolean(document.querySelector('[data-testid=\"sdk-plugin-form-rss-radar\"]'))");
       await cdp.evalJson(`window.__BETA5_STATS__.releaseDelayedConfigs()`);
       await cdp.waitFor(`(() => {
         const inp = document.querySelector('[data-testid="sdk-plugin-form-rss-radar"] input');
         return Boolean(inp && inp.value.includes('feeds.example.com/tech.xml'));
       })()`);
-      await cdp.waitFor(`window.__SCROLL_CALLED_FOR__.includes('sdk-plugin-card-rss-radar')`);
-      const scrollCalled = await cdp.evalJson<string[]>(`window.__SCROLL_CALLED_FOR__`);
-      assert.ok(scrollCalled.includes("sdk-plugin-card-rss-radar"), `Expected scrollIntoView on rss-radar card, got ${JSON.stringify(scrollCalled)}`);
 
       // Clicking save without re-typing must preserve feeds.example.com/tech.xml (NOT overwrite with null!)
       await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-save-btn-rss-radar"]')?.click()`);
@@ -999,6 +1000,10 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       const savedPayloads = await cdp.evalJson<Array<{ id: string; body: { values?: Record<string, unknown> } }>>(`window.__BETA5_STATS__.getSavedPayloads()`);
       const rssSave = savedPayloads.find((p) => p.id === "rss-radar");
       assert.equal(rssSave?.body?.values?.defaultFeeds, "https://feeds.example.com/tech.xml", "Saving after quick-chip jump must preserve fetched Relay config values");
+
+      // In narrow drawer detail view, Back button returns cleanly to the master list
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-detail-back"]')?.click()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-card-image-gen\"]'))");
 
       // P2-1: AssistantPluginsSpace renders explicit empty state when search has 0 matches
       await cdp.evalJson(`(() => {

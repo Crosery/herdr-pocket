@@ -83,7 +83,7 @@ import {
   type MonacoInitialCursor,
   type PocketMonacoEditorHandle,
 } from "../components/PocketMonacoEditor";
-import { IsolatedHtmlPreviewStage } from "../components/IsolatedHtmlPreviewStage";
+import { formatIsolatedHtmlSurfaceId, IsolatedHtmlPreviewStage } from "../components/IsolatedHtmlPreviewStage";
 import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
@@ -5147,10 +5147,14 @@ export function FileViewer({
               return <div className="faint" style={{ padding: 16 }}>读取中…</div>;
             }
             if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
-              if (activeHtmlUrl && native.browserSupported()) {
+              if (activeHtmlUrl && !/^blob:/i.test(activeHtmlUrl) && native.browserSupported()) {
                 return (
                   <IsolatedHtmlPreviewStage
-                    surfaceId={`file-html:${isolatedPreviewInstanceId}:${tab.deviceId ?? "local"}:${tab.absPath ?? tab.path}`}
+                    surfaceId={formatIsolatedHtmlSurfaceId(
+                      isolatedPreviewInstanceId,
+                      tab.deviceId ?? "local",
+                      tab.absPath ?? tab.path,
+                    )}
                     url={`${activeHtmlUrl}${activeHtmlUrl.includes("#") ? "" : `#r${saveRev}`}`}
                     title={tab.title || tab.path}
                     byteSize={htmlDecision.byteSize}

@@ -13,6 +13,7 @@ import {
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
   PLUGIN_AUDIENCE_META,
   QR_COMPLETE_AUTO_RETURN_MS,
+  getOfficialAssistantPluginMeta,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
   actionChainProviderOptionsFor,
@@ -32,7 +33,7 @@ import {
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
-import { MobileSdkPluginCenter } from "../../components/MobileSdkPluginCenter";
+import { MobileSdkPluginCenter, MobileSdkPluginDetailPage } from "../../components/MobileSdkPluginCenter";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
@@ -206,7 +207,7 @@ function ThemeMiniPreview({ sw, borderColor }: { sw?: MobileThemeSwatches; borde
 
 export default function PluginsScreen() {
   const p = usePalette();
-  const params = useLocalSearchParams<{ tab?: string }>();
+  const params = useLocalSearchParams<{ tab?: string; plugin?: string }>();
   const mode = p.dark ? "dark" : "light";
   const plugins = useAssistant((s) => s.plugins);
   const pluginConfigs = useAssistant((s) => s.pluginConfigs);
@@ -221,6 +222,11 @@ export default function PluginsScreen() {
   const [tab, setTab] = useState<MarketTab>(() => parseTabParam(params.tab));
   const [audienceFilter, setAudienceFilter] = useState<"all" | "assistant" | "shared">("all");
   const [query, setQuery] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [activeSdkPluginId, setActiveSdkPluginId] = useState<string | null>(() => {
+    const raw = Array.isArray(params.plugin) ? params.plugin[0] : params.plugin;
+    return raw && getOfficialAssistantPluginMeta(raw) ? raw : null;
+  });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -1231,10 +1237,99 @@ export default function PluginsScreen() {
     </Card>
   );
 
+  const activeSdkPlugin = useMemo(
+    () => (activeSdkPluginId ? getOfficialAssistantPluginMeta(activeSdkPluginId) ?? null : null),
+    [activeSdkPluginId],
+  );
+
+  if (activeSdkPlugin) {
+    return (
+      <PageBackground>
+        <Stack.Screen options={{ title: activeSdkPlugin.nameZh }} />
+        <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
+          <MobileSdkPluginDetailPage
+            palette={p}
+            entry={activeSdkPlugin}
+            plugins={plugins}
+            pluginConfigs={pluginConfigs}
+            savingId={saving}
+            onBack={() => setActiveSdkPluginId(null)}
+            onNavigatePlugin={(depId) => setActiveSdkPluginId(depId)}
+            onTogglePlugin={toggle}
+            onSavePluginConfig={saveMobilePluginConfig}
+            onTestPluginConfig={testMobilePluginConfig}
+            onToast={setToast}
+            ui={{
+              renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                <Input
+                  value={value}
+                  onChangeText={onChangeText}
+                  placeholder={placeholder}
+                  secureTextEntry={secureTextEntry}
+                  autoCapitalize="none"
+                />
+              ),
+              renderToggle: ({ value, disabled, label, onChange }) => (
+                <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+              ),
+            }}
+          />
+        </ScrollView>
+        <ConfigSnackbar message={toast} onDismiss={() => setToast(null)} />
+      </PageBackground>
+    );
+  }
+
   return (
     <PageBackground>
       <Stack.Screen options={{ title: "扩展市场" }} />
       <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
+        {!showSources ? (
+          <View
+            testID="mobile-marketplace-search"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              minHeight: 40,
+              borderRadius: 10,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: searchFocused ? p.primary : "transparent",
+              paddingHorizontal: 11,
+            }}
+          >
+            <MaterialCommunityIcons name="magnify" size={18} color={p.faint ?? p.muted} />
+            <Input
+              value={query}
+              onChangeText={setQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              placeholder="搜索小羊插件、通用能力、社交账号或主题"
+              autoCapitalize="none"
+              style={{
+                flex: 1,
+                minHeight: 38,
+                backgroundColor: "transparent",
+                borderWidth: 0,
+                paddingHorizontal: 0,
+                fontSize: 14.5,
+              }}
+            />
+            {query.length > 0 ? (
+              <Pressable
+                testID="mobile-marketplace-search-clear"
+                accessibilityRole="button"
+                accessibilityLabel="清空搜索"
+                onPress={() => setQuery("")}
+                hitSlop={6}
+              >
+                <MaterialCommunityIcons name="close-circle" size={16} color={p.muted} />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -1248,15 +1343,6 @@ export default function PluginsScreen() {
             onChange={(v) => setTab(v as MarketTab)}
           />
         </ScrollView>
-
-        {!showSources ? (
-          <Input
-            value={query}
-            onChangeText={setQuery}
-            placeholder="搜索小羊插件、通用能力、社交账号或主题"
-            autoCapitalize="none"
-          />
-        ) : null}
 
         {showPlugins ? (
           <View
@@ -1348,6 +1434,7 @@ export default function PluginsScreen() {
                   audienceFilter="assistant"
                   enabledOnly={tab === "installed"}
                   testID="mobile-sdk-plugin-center"
+                  onOpenPlugin={(id) => setActiveSdkPluginId(id)}
                   onTogglePlugin={toggle}
                   onSavePluginConfig={saveMobilePluginConfig}
                   onTestPluginConfig={testMobilePluginConfig}
@@ -1397,6 +1484,7 @@ export default function PluginsScreen() {
                   audienceFilter="shared"
                   enabledOnly={tab === "installed"}
                   testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
+                  onOpenPlugin={(id) => setActiveSdkPluginId(id)}
                   onTogglePlugin={toggle}
                   onSavePluginConfig={saveMobilePluginConfig}
                   onTestPluginConfig={testMobilePluginConfig}

@@ -189,6 +189,7 @@
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
   outline: none;

@@ -7507,6 +7507,13 @@ html[data-app-focused="false"] .usage-vial-bubble,
   border-radius: var(--r-md, 14px);
   border: 1px solid var(--divider);
   background: var(--surface);
+  overflow-anchor: none;
+}
+
+.spend-panel.is-refreshing .spend-heat-block,
+.spend-panel.is-refreshing .spend-dist-block {
+  opacity: 0.68;
+  transition: opacity 120ms var(--ease-out);
 }
 
 .spend-panel.is-compact {
@@ -7883,6 +7890,11 @@ html[data-app-focused="false"] .usage-vial-bubble,
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
+}
+
+.spend-panel:not(.is-compact) .spend-tile-grid {
+  min-height: 224px;
+  align-content: start;
 }
 
 .spend-tile {

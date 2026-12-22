@@ -440,17 +440,30 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
     <div className="v3-asst-inline-page" data-testid="assistant-plugins-space">
       <div className="v3-asst-plugins-head">
         <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；随时开关并设置接口密钥。
+          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；点选任一插件在右侧查看详情与参数设置。
         </div>
-        <div className="ts-search">
-          <Search size={14} />
-          <PocketInput
+        <div className="pm-search-box" data-testid="assistant-plugins-search-box">
+          <Search size={14} aria-hidden="true" />
+          <input
+            type="text"
+            className="pm-search-input"
             value={query}
             placeholder="搜索小羊插件（生图、生视频、表情包、RSS…）"
             data-testid="assistant-plugins-search-input"
             onChange={(e) => setQuery(e.target.value)}
             spellCheck={false}
           />
+          {query ? (
+            <button
+              type="button"
+              className="pm-search-clear"
+              data-testid="assistant-plugins-search-clear"
+              aria-label="清空搜索"
+              onClick={() => setQuery("")}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
         <div
           className="mkt-audience-bar"
@@ -480,7 +493,7 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
       </div>
 
       <SdkPluginCenterSection
-        compact
+        layout="master-detail"
         audienceFilter={audience}
         initialExpandedId={initialExpandedId}
         emptyText="无匹配的助理插件"
