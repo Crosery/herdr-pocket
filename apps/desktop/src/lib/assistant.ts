@@ -208,6 +208,8 @@ export interface AssistantStoreState {
   model: string | null;
   reminders: Reminder[];
   settings: AssistantSettings;
+  /** True once real/mock assistant settings have hydrated for the current server. */
+  settingsHydrated: boolean;
   memorySummary: NonNullable<AssistantState["memorySummary"]> | null;
   loaded: boolean;
   error: string | null;
@@ -224,6 +226,7 @@ export const assistantStore = createStore<AssistantStoreState>({
   model: null,
   reminders: [],
   settings: normalizeAssistantSettings(),
+  settingsHydrated: false,
   memorySummary: null,
   loaded: false,
   error: null,
@@ -658,6 +661,7 @@ function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "rem
       busy: false,
       busyLabel: null,
       reminders: [],
+      settingsHydrated: false,
       loaded: false,
       error: null,
       unread: 0,
@@ -787,6 +791,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       model: s.model ?? null,
       reminders: s.reminders,
       settings: nextSettings,
+      settingsHydrated: true,
       memorySummary: s.memorySummary ?? prev.memorySummary,
       loaded: true,
       error: null,
@@ -911,7 +916,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     }
     case "assistant_settings": {
       const nextSettings = normalizeAssistantSettings(f.settings);
-      assistantStore.set({ settings: nextSettings });
+      assistantStore.set({ settings: nextSettings, settingsHydrated: true });
       applySyncedAppearanceSettings(nextSettings, { fromWs: true });
       return true;
     }
@@ -2797,12 +2802,12 @@ export async function loadAssistantSettings(): Promise<AssistantSettings> {
   const startedAppearanceSeq = localAppearanceSyncSeq;
   if (server && isMockServer(server)) {
     const cur = normalizeAssistantSettings(mockApi.assistantSettings());
-    assistantStore.set({ settings: cur });
+    assistantStore.set({ settings: cur, settingsHydrated: true });
     applySyncedAppearanceSettings(cur, { fromWs: false, startedAppearanceSeq });
     return cur;
   }
   const s = normalizeAssistantSettings(await assistantApi<AssistantSettings>("/v1/assistant/settings"));
-  assistantStore.set({ settings: s });
+  assistantStore.set({ settings: s, settingsHydrated: true });
   applySyncedAppearanceSettings(s, { fromWs: false, startedAppearanceSeq });
   return s;
 }
@@ -2833,12 +2838,12 @@ export async function updateAssistantSettings(patch: AssistantSettingsUpdatePatc
         ...(patch.plugins ?? {}),
       }),
     };
-    assistantStore.set({ settings: next });
+    assistantStore.set({ settings: next, settingsHydrated: true });
     if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
     return next;
   }
   const next = normalizeAssistantSettings(await assistantApi<AssistantSettings>("/v1/assistant/settings", { body: patch }));
-  assistantStore.set({ settings: next });
+  assistantStore.set({ settings: next, settingsHydrated: true });
   if (hasAppearancePatch) applySyncedAppearanceSettings(next, { fromWs: true });
   return next;
 }

@@ -33,7 +33,7 @@ import {
   type TeaRoomSummary,
   type TeaTransport,
 } from "@herdr-pocket/protocol";
-import { assistantStore, registerTeaFrameListener } from "./assistant";
+import { assistantStore, registerTeaFrameListener, updateAssistantSettings } from "./assistant";
 import {
   DEFAULT_ASSISTANT_AVATAR_ID,
   assistantAvatarStore,
@@ -101,6 +101,14 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   latestIncomingAlert: TeaIncomingMessageAlert | null;
   /** Set when clicking an incoming-message alert so the shell can switch to Tea House immediately. */
   pendingOpenRoomId: string | null;
+  /** Valid incoming Tea invite URL buffered before Relay assistantSettings hydrate. */
+  pendingIncomingInviteUrl: string | null;
+  /** Valid incoming Tea invite URL awaiting 1-click user confirmation to enable Tea House. */
+  inviteEnablePromptUrl: string | null;
+  /** True once Relay assistant settings have hydrated for the active server (or Tea House is ON). */
+  assistantSettingsHydrated: boolean;
+  /** Error surfaced when an automatically replayed buffered invite fails validation/preview. */
+  incomingInviteError: string | null;
 }
 
 const INITIAL_TEA_STATE: TeaHouseStoreState = {
@@ -133,6 +141,10 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   vaultSyncKey: null,
   latestIncomingAlert: null,
   pendingOpenRoomId: null,
+  pendingIncomingInviteUrl: null,
+  inviteEnablePromptUrl: null,
+  assistantSettingsHydrated: false,
+  incomingInviteError: null,
 };
 
 export const teaHouseStore = createStore<TeaHouseStoreState>({ ...INITIAL_TEA_STATE });
@@ -363,6 +375,9 @@ function createRelayTeaTransport(server: string): TeaTransport {
 let activeEngine: TeaHouseEngine | null = null;
 let activeServerKey: string | null = null;
 let activeDemoHandle: DemoTeaTransportHandle | null = null;
+let activeInitPromise: Promise<unknown> | null = null;
+let inFlightPreviewInviteUrl: string | null = null;
+let enablingInviteUrlInFlight: string | null = null;
 let unsubWsFrames: (() => void) | null = null;
 let unsubDemoFrames: (() => void) | null = null;
 let unsubLiveLink: (() => void) | null = null;
@@ -372,6 +387,11 @@ let avatarSyncInFlightKey: string | null = null;
 let lastFailedAvatarSyncKey: string | null = null;
 let lastObservedAssistantProtocolId: TeaProfileAvatarId = resolveSyncedTeaProtocolAvatarId();
 let lastLiveStatus: string = liveStore.get().link;
+
+function isDesktopAssistantSettingsHydrated(): boolean {
+  const asst = assistantStore.get();
+  return asst.settingsHydrated === true || asst.settings.teaHouseEnabled === true;
+}
 
 function reconcileSyncedProtocolAvatar(engineOverride?: TeaHouseEngine | null): void {
   if (assistantStore.get().settings.teaHouseEnabled !== true) return;
@@ -470,7 +490,7 @@ function capturePendingLocationInvite(): string | null {
   }
 }
 
-export function stopTeaHouse(): void {
+export function stopTeaHouse(opts?: { clearIncomingInvites?: boolean }): void {
   unsubWsFrames?.();
   unsubWsFrames = null;
   unsubDemoFrames?.();
@@ -486,8 +506,17 @@ export function stopTeaHouse(): void {
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
+  activeInitPromise = null;
   activeTeaSurfaceTokens.clear();
-  teaHouseStore.set({ ...INITIAL_TEA_STATE });
+  const prev = teaHouseStore.get();
+  const clearIncoming = opts?.clearIncomingInvites === true;
+  teaHouseStore.set({
+    ...INITIAL_TEA_STATE,
+    assistantSettingsHydrated: clearIncoming ? false : isDesktopAssistantSettingsHydrated(),
+    pendingIncomingInviteUrl: clearIncoming ? null : prev.pendingIncomingInviteUrl,
+    inviteEnablePromptUrl: clearIncoming ? null : prev.inviteEnablePromptUrl,
+    incomingInviteError: clearIncoming ? null : prev.incomingInviteError,
+  });
 }
 
 function attachTeaHouseEngine(): TeaHouseEngine | null {
@@ -629,8 +658,18 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   if (!engine) return null;
 
   const snap = engine.getSnapshot();
-  if (!snap.ready && !snap.initializing) {
-    await engine.init();
+  if (!snap.ready) {
+    if (!activeInitPromise) {
+      const targetEngine = engine;
+      const p = targetEngine.init().finally(() => {
+        if (activeInitPromise === p) {
+          activeInitPromise = null;
+        }
+      });
+      activeInitPromise = p;
+    }
+    await activeInitPromise;
+    if (activeEngine !== engine) return null;
   }
 
   reconcileSyncedProtocolAvatar(engine);
@@ -638,7 +677,7 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   // Check if the page was opened via a ?teaInvite=...#k=... link
   const pendingUrl = capturePendingLocationInvite();
   if (pendingUrl) {
-    void previewTeaInviteLink(pendingUrl).catch(() => {});
+    void handleIncomingTeaInviteUrl(pendingUrl).catch(() => {});
   }
 
   return engine;
@@ -897,23 +936,38 @@ export function closeTeaInviteModal(): void {
 }
 
 export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingConfirmInvite> {
+  const clean = rawLink.trim();
+  const parsed = parseTeaInviteLink(clean);
+  if (!parsed) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
   const eng = await ensureTeaHouseStarted();
   if (!eng) throw new Error("请先在实验性功能中开启茶话会");
-  const parsed = parseTeaInviteLink(rawLink);
-  if (!parsed) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
-  const result = await eng.previewInvite(rawLink);
-  const pending: TeaPendingConfirmInvite = {
-    rawLink,
-    preview: result.preview,
-    pairwiseFingerprint: result.pairwiseFingerprint,
-    handshakeKey: result.handshakeKey,
-  };
-  teaHouseStore.set((prev) => ({
-    ...prev,
-    inviteModalOpen: false,
-    confirmInvite: pending,
-  }));
-  return pending;
+  if (eng.getSnapshot().vaultLocked) {
+    throw new Error("茶话会多端同步待解锁，请先前往茶会解锁或一键初始化后再添加好友");
+  }
+  inFlightPreviewInviteUrl = clean;
+  try {
+    const result = await eng.previewInvite(clean);
+    const pending: TeaPendingConfirmInvite = {
+      rawLink: clean,
+      preview: result.preview,
+      pairwiseFingerprint: result.pairwiseFingerprint,
+      handshakeKey: result.handshakeKey,
+    };
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      inviteModalOpen: false,
+      pendingIncomingInviteUrl:
+        prev.pendingIncomingInviteUrl === clean ? null : prev.pendingIncomingInviteUrl,
+      inviteEnablePromptUrl:
+        prev.inviteEnablePromptUrl === clean ? null : prev.inviteEnablePromptUrl,
+      confirmInvite: pending,
+    }));
+    return pending;
+  } finally {
+    if (inFlightPreviewInviteUrl === clean) {
+      inFlightPreviewInviteUrl = null;
+    }
+  }
 }
 
 export async function triggerDemoIncomingTeaInvite(): Promise<TeaPendingConfirmInvite> {
@@ -1012,14 +1066,121 @@ export function consumePendingTeaOpenRoom(): string | null {
 /**
  * Handles any incoming Tea House universal invite link (`https://.../tea/invite/...#k=...`,
  * `?teaInvite=...#k=...`, `#tea=...&k=...`, `herdrpocket://tea/invite/...#k=...`, or `herdr://...`)
- * from any screen, opening the compact Friend Invite Confirmation Card immediately.
+ * from any screen without dropping links during cold-start hydration or when Tea House is OFF:
+ * - Before `assistantSettings` hydrate: buffers `pendingIncomingInviteUrl` and replays deterministically.
+ * - Hydrated & `teaHouseEnabled === true`: initializes Tea House and opens the Friend Confirm Card.
+ * - Hydrated & `teaHouseEnabled !== true`: sets `inviteEnablePromptUrl` to show the 1-click enable guide.
  */
 export async function handleIncomingTeaInviteUrl(rawUrl: string): Promise<boolean> {
-  const parsed = parseTeaInviteLink(rawUrl);
+  const clean = rawUrl.trim();
+  const parsed = parseTeaInviteLink(clean);
   if (!parsed) return false;
-  if (assistantStore.get().settings.teaHouseEnabled !== true) return false;
-  await previewTeaInviteLink(rawUrl);
+
+  const cur = teaHouseStore.get();
+  if (
+    cur.pendingIncomingInviteUrl === clean ||
+    cur.inviteEnablePromptUrl === clean ||
+    cur.confirmInvite?.rawLink === clean ||
+    inFlightPreviewInviteUrl === clean ||
+    enablingInviteUrlInFlight === clean
+  ) {
+    return true;
+  }
+
+  const hydrated = isDesktopAssistantSettingsHydrated();
+  if (!hydrated) {
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      assistantSettingsHydrated: false,
+      pendingIncomingInviteUrl: clean,
+    }));
+    return true;
+  }
+
+  if (assistantStore.get().settings.teaHouseEnabled === true) {
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      assistantSettingsHydrated: true,
+      pendingIncomingInviteUrl: null,
+      inviteEnablePromptUrl: null,
+    }));
+    await previewTeaInviteLink(clean);
+    return true;
+  }
+
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    assistantSettingsHydrated: true,
+    pendingIncomingInviteUrl: null,
+    inviteEnablePromptUrl: clean,
+  }));
   return true;
+}
+
+/**
+ * 1-click action from the「收到茶会邀请」enable guide modal:
+ * enables Tea House via Relay settings, initializes identity, previews the invite,
+ * and seamlessly transitions into the Friend Invite Confirmation Card.
+ */
+export async function enableTeaHouseAndPreviewInvite(
+  rawUrl?: string,
+): Promise<TeaPendingConfirmInvite | null> {
+  const target =
+    rawUrl?.trim() ||
+    teaHouseStore.get().inviteEnablePromptUrl ||
+    teaHouseStore.get().pendingIncomingInviteUrl;
+  if (!target) return null;
+  if (!parseTeaInviteLink(target)) {
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      inviteEnablePromptUrl: null,
+      pendingIncomingInviteUrl: null,
+    }));
+    throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
+  }
+  enablingInviteUrlInFlight = target;
+  let enabledOk = false;
+  try {
+    await updateAssistantSettings({ teaHouseEnabled: true });
+    enabledOk = true;
+    const eng = await ensureTeaHouseStarted();
+    if (!eng) throw new Error("茶话会初始化失败，请稍后重试");
+    const pending = await previewTeaInviteLink(target);
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      assistantSettingsHydrated: true,
+      inviteEnablePromptUrl: null,
+      pendingIncomingInviteUrl: null,
+    }));
+    return pending;
+  } catch (err) {
+    if (enabledOk) {
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        inviteEnablePromptUrl: null,
+        pendingIncomingInviteUrl: null,
+      }));
+    }
+    throw err;
+  } finally {
+    if (enablingInviteUrlInFlight === target) {
+      enablingInviteUrlInFlight = null;
+    }
+  }
+}
+
+export function dismissTeaInviteEnablePrompt(): void {
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    inviteEnablePromptUrl: null,
+    pendingIncomingInviteUrl: null,
+  }));
+}
+
+export function clearIncomingTeaInviteError(): void {
+  teaHouseStore.set((prev) =>
+    prev.incomingInviteError === null ? prev : { ...prev, incomingInviteError: null },
+  );
 }
 
 /** Checks current browser location for an invite link (`?teaInvite=`, `/tea/invite/`, `#tea=`) and opens the compact card. */
@@ -1028,6 +1189,57 @@ export async function checkLocationForTeaInvite(): Promise<boolean> {
   if (!pending) return false;
   return handleIncomingTeaInviteUrl(pending);
 }
+
+function syncDesktopHydrationAndReplayIncomingInvite(): void {
+  const asst = assistantStore.get();
+  const hydrated = isDesktopAssistantSettingsHydrated();
+  const cur = teaHouseStore.get();
+
+  if (cur.assistantSettingsHydrated !== hydrated) {
+    teaHouseStore.set((prev) => ({ ...prev, assistantSettingsHydrated: hydrated }));
+  }
+  if (!hydrated || enablingInviteUrlInFlight !== null) return;
+
+  const pending = teaHouseStore.get().pendingIncomingInviteUrl;
+  if (pending) {
+    if (asst.settings.teaHouseEnabled === true) {
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        pendingIncomingInviteUrl: null,
+        inviteEnablePromptUrl: null,
+      }));
+      void previewTeaInviteLink(pending).catch((err) => {
+        teaHouseStore.set((prev) => ({
+          ...prev,
+          incomingInviteError: err instanceof Error ? err.message : "邀请链接已失效或过期",
+        }));
+      });
+    } else {
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        pendingIncomingInviteUrl: null,
+        inviteEnablePromptUrl: pending,
+      }));
+    }
+    return;
+  }
+
+  const promptUrl = teaHouseStore.get().inviteEnablePromptUrl;
+  if (promptUrl && asst.settings.teaHouseEnabled === true && inFlightPreviewInviteUrl !== promptUrl) {
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      inviteEnablePromptUrl: null,
+    }));
+    void previewTeaInviteLink(promptUrl).catch((err) => {
+      teaHouseStore.set((prev) => ({
+        ...prev,
+        incomingInviteError: err instanceof Error ? err.message : "邀请链接已失效或过期",
+      }));
+    });
+  }
+}
+
+assistantStore.subscribe(syncDesktopHydrationAndReplayIncomingInvite);
 
 export function setTeaCreateGroupOpen(open: boolean): void {
   teaHouseStore.set((prev) => ({ ...prev, createGroupOpen: open }));

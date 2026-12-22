@@ -42,11 +42,14 @@ import { settingsStore } from "../lib/store";
 import {
   acceptPendingTeaInvite,
   applyTeaVaultSyncKey,
+  clearIncomingTeaInviteError,
   closeTeaInviteModal,
   computeGroupMaxEpoch,
   acquireTeaSurfaceActive,
   createTeaGroup,
   dismissPendingTeaInvite,
+  dismissTeaInviteEnablePrompt,
+  enableTeaHouseAndPreviewInvite,
   ensureTeaHouseStarted,
   formatTeaClock,
   formatTeaCountdown,
@@ -2279,7 +2282,11 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
  * 3. Create Group Chat modal
  * 4. Multi-Device Sync Settings modal
  */
-export const TeaHouseModals = memo(function TeaHouseModals() {
+export const TeaHouseModals = memo(function TeaHouseModals({
+  includeFriendConfirm = true,
+}: {
+  includeFriendConfirm?: boolean;
+} = {}) {
   const toast = useToast();
   const state = teaHouseStore.use((s) => s);
   const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
@@ -2572,8 +2579,8 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
         </div>
       </PocketModal>
 
-      {/* Modal 2: Compact Friend Invite Confirmation Card */}
-      <TeaHouseFriendConfirmModal />
+      {/* Modal 2: Compact Friend Invite Confirmation Card (omitted when root App overlay hosts the singleton) */}
+      {includeFriendConfirm ? <TeaHouseFriendConfirmModal /> : null}
 
       {/* Modal 3: Create Group Chat */}
       <PocketModal
@@ -2813,14 +2820,23 @@ export const TeaHouseModals = memo(function TeaHouseModals() {
 });
 
 /**
- * Compact Monochrome Friend Invite Confirmation Card (`确认添加好友`).
- * Exported standalone so `App.tsx` can also present it when an invite link arrives from any screen.
+ * Compact Monochrome Friend Invite Confirmation Card (`确认添加好友`) & Tea House 1-click enable guide (`收到茶会邀请`).
+ * Mounted uniquely at root `App.tsx` overlays across all desktop modes and mobile H5 shells
+ * (strictly 1 PocketModal at any time; `visibleModalCount <= 1`).
  */
 export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal() {
   const toast = useToast();
   const confirmInvite = teaHouseStore.use((s) => s.confirmInvite);
+  const inviteEnablePromptUrl = teaHouseStore.use((s) => s.inviteEnablePromptUrl);
+  const incomingInviteError = teaHouseStore.use((s) => s.incomingInviteError);
   const selfAvatar = useTeaSelfAvatars();
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!incomingInviteError) return;
+    toast(incomingInviteError, true);
+    clearIncomingTeaInviteError();
+  }, [incomingInviteError, toast]);
 
   const handleAccept = async () => {
     setBusy(true);
@@ -2838,20 +2854,43 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
     }
   };
 
+  const handleEnableAndPreview = async () => {
+    if (!inviteEnablePromptUrl) return;
+    setBusy(true);
+    try {
+      await enableTeaHouseAndPreviewInvite(inviteEnablePromptUrl);
+    } catch (err) {
+      toast((err as Error)?.message || "开启茶会或加载邀请失败，请稍后重试", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showConfirm = Boolean(confirmInvite);
+  const showEnablePrompt = !showConfirm && Boolean(inviteEnablePromptUrl);
   const creator = confirmInvite?.preview.creator;
   const specs = creator?.specialties ?? [];
   const bioLine = creator?.bio || creator?.statusText || "确认后，你们和各自的助理都可以在茶话会里即时互通";
 
   return (
     <PocketModal
-      open={Boolean(confirmInvite)}
+      open={showConfirm || showEnablePrompt}
       onOpenChange={(open) => {
-        if (!open) dismissPendingTeaInvite();
+        if (!open && !busy) {
+          if (showConfirm) dismissPendingTeaInvite();
+          if (showEnablePrompt) dismissTeaInviteEnablePrompt();
+        }
       }}
-      title={confirmInvite?.preview.kind === "group" ? "群聊邀请" : "确认添加好友"}
+      title={
+        showConfirm
+          ? confirmInvite?.preview.kind === "group"
+            ? "群聊邀请"
+            : "确认添加好友"
+          : "收到茶会邀请"
+      }
       width={384}
     >
-      {confirmInvite && creator ? (
+      {showConfirm && confirmInvite && creator ? (
         <div className="tea-friend-card" data-testid="tea-confirm-invite-modal">
           <div className="tea-friend-card-hero">
             <div className="tea-friend-av-ring">
@@ -2906,6 +2945,51 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
               onClick={() => void handleAccept()}
             >
               {confirmInvite.preview.kind === "group" ? "确认加入群聊" : "确认添加"}
+            </PocketButton>
+          </div>
+        </div>
+      ) : showEnablePrompt ? (
+        <div className="tea-friend-card" data-testid="tea-invite-enable-prompt-modal">
+          <div className="tea-friend-card-hero">
+            <div className="tea-friend-av-ring is-self">
+              <img
+                className="tea-invite-av"
+                src={selfAvatar.animatedSrc}
+                alt="你的助理"
+                data-avatar-id={selfAvatar.avatarId}
+                data-avatar-kind={selfAvatar.sourceKind}
+              />
+            </div>
+            <div className="tea-friend-beam" aria-hidden="true">
+              <span className="tea-friend-beam-line" />
+              <span className="tea-friend-beam-node"><Link2 size={12} /></span>
+            </div>
+            <div className="tea-friend-av-ring" aria-hidden="true">
+              <Users size={22} />
+            </div>
+          </div>
+          <div className="tea-friend-card-name">开启茶会并查看邀请</div>
+          <div className="tea-friend-card-sub">
+            当前账号尚未开启茶话会。开启后将自动初始化你的名片并加载对方好友邀请，随时可在设置中关闭。
+          </div>
+          <div className="tea-friend-card-actions">
+            <PocketButton
+              variant="ghost"
+              style={{ flex: 1 }}
+              data-testid="tea-invite-enable-cancel-btn"
+              disabled={busy}
+              onClick={dismissTeaInviteEnablePrompt}
+            >
+              暂不开启
+            </PocketButton>
+            <PocketButton
+              variant="primary"
+              style={{ flex: 1 }}
+              data-testid="tea-invite-enable-confirm-btn"
+              disabled={busy}
+              onClick={() => void handleEnableAndPreview()}
+            >
+              {busy ? "正在开启…" : "开启茶会并查看邀请"}
             </PocketButton>
           </div>
         </div>

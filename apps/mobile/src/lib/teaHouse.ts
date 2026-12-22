@@ -40,6 +40,7 @@ import {
 import {
   registerTeaFrameListener,
   registerTeaReconnectListener,
+  setTeaHouseEnabled,
   useAssistant,
 } from "./assistant";
 import { installMobileCryptoPolyfill } from "./cryptoPolyfill";
@@ -102,6 +103,14 @@ export interface TeaHouseStoreState {
   activeInvite: TeaActiveInvite | null;
   pendingInvitePreview: TeaPendingInvitePreview | null;
   queuedInviteLink: string | null;
+  /** Valid incoming Tea invite URL buffered before `useAssistant.settingsHydrated` becomes true. */
+  pendingIncomingInviteUrl: string | null;
+  /** Valid incoming Tea invite URL awaiting 1-click user confirmation to enable Tea House. */
+  inviteEnablePromptUrl: string | null;
+  /** Mirrors deterministic hydration state of `useAssistant` (`settingsHydrated || teaHouseEnabled`). */
+  assistantSettingsHydrated: boolean;
+  /** Signals root navigation to switch to `/(tabs)?segment=teahouse` after hydration/enablement. */
+  pendingOpenTeaHouseTab: boolean;
   vaultSyncKey: string | null;
   hasCustomPairSecret: boolean;
   accountEditorExpanded: boolean;
@@ -127,6 +136,10 @@ export interface TeaHouseStoreState {
   dismissPendingInvite: () => void;
   queueInviteLink: (linkOrToken: string) => void;
   consumeQueuedInviteLink: () => Promise<TeaPendingInvitePreview | null>;
+  receiveIncomingInviteUrl: (rawUrl: string) => "buffered" | "prompt_enable" | "queued" | "ignored";
+  dismissInviteEnablePrompt: () => void;
+  enableTeaHouseAndPreviewInvite: (rawUrl?: string) => Promise<TeaPendingInvitePreview | null>;
+  consumePendingOpenTeaHouseTab: () => boolean;
   previewDemoIncomingInvite: () => Promise<TeaPendingInvitePreview>;
   computePeerFingerprint: (peer: { signPublicKey: string; dhPublicKey: string }) => string;
   setCustomPairSecret: (secret: string) => Promise<boolean>;
@@ -154,6 +167,10 @@ function emptyStoreData() {
     activeInvite: null as TeaActiveInvite | null,
     pendingInvitePreview: null as TeaPendingInvitePreview | null,
     queuedInviteLink: null as string | null,
+    pendingIncomingInviteUrl: null as string | null,
+    inviteEnablePromptUrl: null as string | null,
+    assistantSettingsHydrated: false,
+    pendingOpenTeaHouseTab: false,
     vaultSyncKey: null as string | null,
     hasCustomPairSecret: false,
     accountEditorExpanded: false,
@@ -168,6 +185,23 @@ let activeDemoHandle: DemoTeaTransportHandle | null = null;
 let activeDemoUnsub: (() => void) | null = null;
 let initInFlight: Promise<boolean> | null = null;
 let engineGeneration = 0;
+let enablingInviteUrlInFlight: string | null = null;
+let lastObservedIncomingUrl: string | null = null;
+
+/** Caches the latest raw OS deep-link URL so `/tea/invite/[token]` can recover `#k=` fragments. */
+export function recordLastObservedIncomingUrl(url: string | null | undefined): void {
+  const clean = typeof url === "string" ? url.trim() : "";
+  if (clean) lastObservedIncomingUrl = clean;
+}
+
+export function getLastObservedIncomingUrl(): string | null {
+  return lastObservedIncomingUrl;
+}
+
+function isMobileAssistantSettingsHydrated(): boolean {
+  const asst = useAssistant.getState();
+  return asst.settingsHydrated === true || asst.teaHouseEnabled === true;
+}
 
 function vaultSyncKeyStorageKey(server: string): string {
   return toSafeSecureStoreKey(`${VAULT_SYNC_KEY_PREFIX}${server.trim().replace(/\/+$/, "").toLowerCase()}`);
@@ -329,7 +363,10 @@ function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
   });
 }
 
-function teardownEngine(preserveQueuedInvite = false): void {
+function teardownEngine(
+  preserveQueuedInvite = false,
+  opts?: { preserveIncomingInvites?: boolean },
+): void {
   engineGeneration += 1;
   initInFlight = null;
   if (activeDemoUnsub) {
@@ -343,10 +380,16 @@ function teardownEngine(preserveQueuedInvite = false): void {
   activeDemoHandle = null;
   activeEngine = null;
   activeScopeKey = null;
-  const queued = preserveQueuedInvite ? useTeaHouse.getState().queuedInviteLink : null;
+  const cur = useTeaHouse.getState();
+  const queued = preserveQueuedInvite ? cur.queuedInviteLink : null;
+  const preserveIncoming = opts?.preserveIncomingInvites === true;
   useTeaHouse.setState({
     ...emptyStoreData(),
     queuedInviteLink: queued,
+    assistantSettingsHydrated: preserveIncoming ? isMobileAssistantSettingsHydrated() : false,
+    pendingIncomingInviteUrl: preserveIncoming ? cur.pendingIncomingInviteUrl : null,
+    inviteEnablePromptUrl: preserveIncoming ? cur.inviteEnablePromptUrl : null,
+    pendingOpenTeaHouseTab: preserveIncoming ? cur.pendingOpenTeaHouseTab : false,
   });
 }
 
@@ -375,7 +418,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     }
 
     if (activeScopeKey !== scopeKey) {
-      teardownEngine(true);
+      teardownEngine(true, { preserveIncomingInvites: true });
     }
 
     const gen = ++engineGeneration;
@@ -647,6 +690,105 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     return get().previewInvite(link);
   },
 
+  receiveIncomingInviteUrl(rawUrl: string): "buffered" | "prompt_enable" | "queued" | "ignored" {
+    const normalized = normalizeMobileTeaInviteUrl(rawUrl);
+    if (!normalized || !parseTeaInviteLink(normalized)) return "ignored";
+    recordLastObservedIncomingUrl(rawUrl);
+
+    const cur = get();
+    if (cur.pendingInvitePreview?.rawLink === normalized || cur.queuedInviteLink === normalized) {
+      return "queued";
+    }
+    if (cur.inviteEnablePromptUrl === normalized) {
+      return "prompt_enable";
+    }
+    if (cur.pendingIncomingInviteUrl === normalized && !isMobileAssistantSettingsHydrated()) {
+      return "buffered";
+    }
+
+    const asst = useAssistant.getState();
+    const hydrated = isMobileAssistantSettingsHydrated();
+    if (!hydrated) {
+      set({
+        pendingIncomingInviteUrl: normalized,
+        assistantSettingsHydrated: false,
+      });
+      return "buffered";
+    }
+
+    if (asst.teaHouseEnabled === true) {
+      set({
+        pendingIncomingInviteUrl: null,
+        inviteEnablePromptUrl: null,
+        assistantSettingsHydrated: true,
+        queuedInviteLink: normalized,
+        pendingOpenTeaHouseTab: true,
+      });
+      void get().ensureInitialized();
+      return "queued";
+    }
+
+    set({
+      pendingIncomingInviteUrl: null,
+      inviteEnablePromptUrl: normalized,
+      assistantSettingsHydrated: true,
+    });
+    return "prompt_enable";
+  },
+
+  dismissInviteEnablePrompt(): void {
+    set({
+      inviteEnablePromptUrl: null,
+      pendingIncomingInviteUrl: null,
+    });
+  },
+
+  async enableTeaHouseAndPreviewInvite(rawUrl?: string): Promise<TeaPendingInvitePreview | null> {
+    const rawTarget = rawUrl ?? get().inviteEnablePromptUrl ?? get().pendingIncomingInviteUrl ?? "";
+    const target = normalizeMobileTeaInviteUrl(rawTarget);
+    if (!target || !parseTeaInviteLink(target)) {
+      set({ inviteEnablePromptUrl: null, pendingIncomingInviteUrl: null });
+      return null;
+    }
+    enablingInviteUrlInFlight = target;
+    let enabledOk = false;
+    try {
+      await setTeaHouseEnabled(true);
+      enabledOk = true;
+      set({
+        inviteEnablePromptUrl: null,
+        pendingIncomingInviteUrl: null,
+        assistantSettingsHydrated: true,
+      });
+      const ok = await get().ensureInitialized();
+      if (!ok || !activeEngine) {
+        throw new Error(get().error || "茶话会初始化失败，请稍后重试");
+      }
+      if (get().vaultLocked) {
+        set({ queuedInviteLink: target, pendingOpenTeaHouseTab: true });
+        return null;
+      }
+      const preview = await get().previewInvite(target);
+      set({ pendingOpenTeaHouseTab: true });
+      return preview;
+    } catch (err) {
+      if (enabledOk) {
+        set({ inviteEnablePromptUrl: null, pendingIncomingInviteUrl: null });
+      }
+      throw err;
+    } finally {
+      if (enablingInviteUrlInFlight === target) {
+        enablingInviteUrlInFlight = null;
+      }
+    }
+  },
+
+  consumePendingOpenTeaHouseTab(): boolean {
+    if (!get().pendingOpenTeaHouseTab) return false;
+    set({ pendingOpenTeaHouseTab: false });
+    return true;
+  },
+
   async previewDemoIncomingInvite(): Promise<TeaPendingInvitePreview> {
     if (useAssistant.getState().teaHouseEnabled !== true) {
       throw new Error("茶会功能未开启");
@@ -813,6 +955,8 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   reset(): void {
+    lastObservedIncomingUrl = null;
+    enablingInviteUrlInFlight = null;
     teardownEngine(false);
   },
 }));
@@ -883,12 +1027,56 @@ registerTeaReconnectListener(() => {
 });
 
 let lastTeaEnabled = useAssistant.getState().teaHouseEnabled;
+let lastTeaHydrated = isMobileAssistantSettingsHydrated();
 useAssistant.subscribe((state) => {
-  const next = state.teaHouseEnabled === true;
-  if (next === lastTeaEnabled) return;
-  lastTeaEnabled = next;
-  if (!next) {
-    teardownEngine(false);
+  const nextEnabled = state.teaHouseEnabled === true;
+  const nextHydrated = state.settingsHydrated === true || nextEnabled;
+
+  if (nextEnabled !== lastTeaEnabled) {
+    lastTeaEnabled = nextEnabled;
+    if (!nextEnabled) {
+      teardownEngine(false, { preserveIncomingInvites: true });
+    }
+  }
+
+  if (nextHydrated !== lastTeaHydrated) {
+    lastTeaHydrated = nextHydrated;
+    useTeaHouse.setState({ assistantSettingsHydrated: nextHydrated });
+  }
+
+  if (!nextHydrated || enablingInviteUrlInFlight !== null) return;
+
+  const cur = useTeaHouse.getState();
+  if (cur.pendingIncomingInviteUrl) {
+    const pending = cur.pendingIncomingInviteUrl;
+    if (nextEnabled) {
+      useTeaHouse.setState({
+        pendingIncomingInviteUrl: null,
+        inviteEnablePromptUrl: null,
+        assistantSettingsHydrated: true,
+        queuedInviteLink: pending,
+        pendingOpenTeaHouseTab: true,
+      });
+      void useTeaHouse.getState().ensureInitialized();
+    } else {
+      useTeaHouse.setState({
+        pendingIncomingInviteUrl: null,
+        inviteEnablePromptUrl: pending,
+        assistantSettingsHydrated: true,
+      });
+    }
+    return;
+  }
+
+  if (cur.inviteEnablePromptUrl && nextEnabled) {
+    const promptUrl = cur.inviteEnablePromptUrl;
+    useTeaHouse.setState({
+      inviteEnablePromptUrl: null,
+      assistantSettingsHydrated: true,
+      queuedInviteLink: promptUrl,
+      pendingOpenTeaHouseTab: true,
+    });
+    void useTeaHouse.getState().ensureInitialized();
   }
 });
 
@@ -896,10 +1084,11 @@ let lastTeaServer = useSettings.getState().server;
 let lastTeaDeviceId = useSettings.getState().deviceId;
 useSettings.subscribe((state) => {
   if (state.server !== lastTeaServer || state.deviceId !== lastTeaDeviceId) {
+    const hadServer = Boolean(lastTeaServer);
     lastTeaServer = state.server;
     lastTeaDeviceId = state.deviceId;
-    if (activeEngine || activeScopeKey) {
-      teardownEngine(false);
+    if (activeEngine || activeScopeKey || hadServer) {
+      teardownEngine(false, { preserveIncomingInvites: !hadServer });
     }
   }
 });

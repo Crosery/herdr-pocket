@@ -1106,6 +1106,8 @@ export const native = {
   uploadLogsNow: (): Promise<number> => (inTauri() ? invoke<number>("log_upload_now") : Promise.resolve(0)),
 
   // Local terminal direct `hc connect` bridge --------------------------------
+  takePendingOpenUrls: async (): Promise<string[]> =>
+    inTauri() ? invoke<string[]>("take_pending_open_urls").catch(() => []) : [],
   localHostDeviceId: async (): Promise<string | null> =>
     inTauri() ? invoke<string | null>("local_host_device_id").catch(() => null) : null,
   /**

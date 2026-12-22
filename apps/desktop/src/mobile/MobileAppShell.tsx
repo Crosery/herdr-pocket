@@ -224,7 +224,7 @@ export function MobileAppShell({
         {tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
           <TeaHouseFullStage onShrinkToSideCard={() => setMobileAssistantSub("chat")} />
         ) : null}
-        {teaHouseEnabled ? <TeaHouseModals /> : null}
+        {teaHouseEnabled ? <TeaHouseModals includeFriendConfirm={false} /> : null}
         <Suspense fallback={<MobileFallback />}>
           {tab === "agents" ? (
             selectedAgentKey ? (

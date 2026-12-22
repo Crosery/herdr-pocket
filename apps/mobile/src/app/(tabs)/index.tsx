@@ -264,30 +264,27 @@ export default function AssistantScreen() {
     [teaHouseEnabled],
   );
 
-  // Handle Tea House invite deep links (`herdr://tea/invite/<token>#k=<secret>`) ONLY when enabled.
+  // Handle Tea House invite links (`teaInvite` param & deep links), delegating to the global deduped store flow.
   const handledInviteUrlsRef = useRef(new Set<string>());
-  const routeIncomingTeaInvite = useCallback(
-    (rawUrl: string | null | undefined) => {
-      if (!teaHouseEnabled || !rawUrl) return;
-      const normalized = normalizeMobileTeaInviteUrl(rawUrl);
-      if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
-      if (!parseTeaInviteLink(normalized)) return;
-      handledInviteUrlsRef.current.add(normalized);
+  const routeIncomingTeaInvite = useCallback((rawUrl: string | null | undefined) => {
+    if (!rawUrl) return;
+    const normalized = normalizeMobileTeaInviteUrl(rawUrl);
+    if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
+    if (!parseTeaInviteLink(normalized)) return;
+    handledInviteUrlsRef.current.add(normalized);
+    const outcome = useTeaHouse.getState().receiveIncomingInviteUrl(normalized);
+    if (outcome === "queued") {
       setSegment("teahouse");
-      useTeaHouse.getState().queueInviteLink(normalized);
-    },
-    [teaHouseEnabled],
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    if (!teaHouseEnabled) return;
     if (teaInviteParams.teaInvite) {
       routeIncomingTeaInvite(teaInviteParams.teaInvite);
     }
-  }, [teaHouseEnabled, teaInviteParams.teaInvite, routeIncomingTeaInvite]);
+  }, [teaInviteParams.teaInvite, routeIncomingTeaInvite]);
 
   useEffect(() => {
-    if (!teaHouseEnabled) return;
     let cancelled = false;
     void Linking.getInitialURL()
       .then((initialUrl) => {
@@ -301,7 +298,7 @@ export default function AssistantScreen() {
       cancelled = true;
       sub.remove();
     };
-  }, [teaHouseEnabled, routeIncomingTeaInvite]);
+  }, [routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [sendScrollSeq, setSendScrollSeq] = useState(0);

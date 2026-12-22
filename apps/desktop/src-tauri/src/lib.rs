@@ -1043,6 +1043,9 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => eprintln!("[log] no log folder: {e}"),
     }
     let pkg = app.package_info();
+    // Capture any cold-start `herdrpocket://` / `herdr://` deep-link arguments (Windows/Linux/CLI launch)
+    // into the bounded process-wide queue so the frontend drains them once mounted.
+    let cold_open_urls = commands::enqueue_pending_open_urls(std::env::args().skip(1));
     logging::info(
         "app",
         "app started",
@@ -1052,6 +1055,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "os": diagnostics::os_version(),
             "arch": std::env::consts::ARCH,
             "pid": std::process::id(),
+            "coldDeepLinkCount": cold_open_urls.len(),
             "config": { "exists": cfg_file.exists, "error": cfg_file.error, "logLevel": cfg.log_level.as_str(), "upload": cfg.log_upload },
         }),
     );
@@ -1294,6 +1298,7 @@ pub fn run() {
             relay_http_request,
             local_host_device_id,
             commands::local_direct_bootstrap,
+            commands::take_pending_open_urls,
             runtime_arch,
             commands::log_write,
             commands::log_info,
@@ -1473,6 +1478,26 @@ pub fn run() {
             has_visible_windows: false,
             ..
         } => mainwin::show_main(handle, "dock"),
+        // macOS / iOS custom URL scheme open (`herdrpocket://...`, `herdr://...`).
+        // Single source of truth: enqueue into the bounded Rust queue ONLY, bring the main window
+        // to front, and ask the frontend to atomically drain via `take_pending_open_urls` (no
+        // double-delivery, no single-string overwrite on multi-URL opens, and zero replay on reload).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        tauri::RunEvent::Opened { urls } => {
+            let accepted =
+                commands::enqueue_pending_open_urls(urls.iter().map(|u| u.as_str()));
+            if !accepted.is_empty() {
+                logging::info(
+                    "app.deeplink",
+                    "deep-link URLs received via OS Opened event",
+                    json!({ "count": accepted.len() }),
+                );
+                mainwin::show_main(handle, "open-url");
+                if let Some(main_win) = handle.get_webview_window("main") {
+                    let _ = main_win.eval("window.__POCKET_DRAIN_OPEN_URLS__?.()");
+                }
+            }
+        }
         _ => {}
     });
 }

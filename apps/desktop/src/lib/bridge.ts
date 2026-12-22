@@ -113,6 +113,7 @@ declare global {
     PocketHarmony?: HarmonyBridgeApi;
     __POCKET_SET_SAFE_AREA__?: (topPx: number, bottomPx: number) => void;
     __POCKET_OPEN_URL__?: (url: string) => void;
+    __POCKET_DRAIN_OPEN_URLS__?: () => void;
     __POCKET_PENDING_OPEN_URL__?: string;
   }
 }

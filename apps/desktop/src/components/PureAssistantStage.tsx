@@ -1545,7 +1545,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
 
       </div>
       </AssistantInlineBrowserContext.Provider>
-      {teaHouseEnabled ? <TeaHouseModals /> : null}
+      {teaHouseEnabled ? <TeaHouseModals includeFriendConfirm={false} /> : null}
     </div>
   );
 });

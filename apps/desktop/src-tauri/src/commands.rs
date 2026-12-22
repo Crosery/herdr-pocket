@@ -13,6 +13,99 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
 
+/// Bounded process-wide queue of deep-link URLs (`herdrpocket://` / `herdr://`) captured from
+/// macOS `RunEvent::Opened` or startup `std::env::args()` before the WebView mounts.
+pub const MAX_PENDING_OPEN_URLS: usize = 32;
+pub const MAX_DEEP_LINK_URL_BYTES: usize = 4096;
+
+static PENDING_OPEN_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Validates that `raw` is a syntactically well-formed, control-character-free `herdrpocket://`
+/// or `herdr://` deep-link URL within `MAX_DEEP_LINK_URL_BYTES`.
+pub fn is_allowed_deep_link_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DEEP_LINK_URL_BYTES
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    let lower_prefix_ok = trimmed
+        .get(..14)
+        .map(|p| p.eq_ignore_ascii_case("herdrpocket://"))
+        .unwrap_or(false)
+        || trimmed
+            .get(..8)
+            .map(|p| p.eq_ignore_ascii_case("herdr://"))
+            .unwrap_or(false);
+    if !lower_prefix_ok {
+        return false;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => matches!(parsed.scheme(), "herdrpocket" | "herdr"),
+        Err(_) => false,
+    }
+}
+
+/// Filters an iterator of OS URLs / CLI arguments down to deduplicated, bounded `herdrpocket://`
+/// and `herdr://` deep links, preserving arrival order (retaining the latest entries if capped).
+pub fn extract_deep_link_urls<I, S>(candidates: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for cand in candidates {
+        let raw = cand.as_ref().trim();
+        if !is_allowed_deep_link_url(raw) {
+            continue;
+        }
+        if out.iter().any(|existing: &String| existing == raw) {
+            continue;
+        }
+        if out.len() >= MAX_PENDING_OPEN_URLS {
+            out.remove(0);
+        }
+        out.push(raw.to_string());
+    }
+    out
+}
+
+/// Enqueues validated `herdrpocket://` / `herdr://` deep links into the bounded process-wide queue
+/// and returns the accepted URLs for immediate WebView forwarding.
+pub fn enqueue_pending_open_urls<I, S>(candidates: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let accepted = extract_deep_link_urls(candidates);
+    if accepted.is_empty() {
+        return accepted;
+    }
+    let mut guard = PENDING_OPEN_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for url in &accepted {
+        if guard.iter().any(|existing| existing == url) {
+            continue;
+        }
+        if guard.len() >= MAX_PENDING_OPEN_URLS {
+            guard.remove(0);
+        }
+        guard.push(url.clone());
+    }
+    accepted
+}
+
+/// Single-consume drain of any deep-link URLs captured at launch or via OS `Opened` events.
+#[tauri::command]
+pub fn take_pending_open_urls() -> Vec<String> {
+    let mut guard = PENDING_OPEN_URLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
 #[tauri::command]
 pub fn log_write(level: String, kind: String, msg: String, data: Option<Value>) {
     let parsed = Level::parse(&level).unwrap_or(Level::Info);
@@ -8283,5 +8376,81 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    static DEEP_LINK_QUEUE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn extract_deep_link_urls_enforces_scheme_allowlist_and_blocks_dangerous_inputs() {
+        let inputs = [
+            "herdrpocket://tea/invite/t_abc123456789#k=secretKey12345",
+            "  HERDR://tea/invite/t_xyz987654321#k=otherKey67890  ",
+            "herdrpocket://tea/invite/t_abc123456789#k=secretKey12345", // duplicate
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "http://pocket.example.com/tea/invite/t_abc123456789#k=secretKey12345",
+            "https://pocket.example.com/tea/invite/t_abc123456789#k=secretKey12345",
+            "data:text/html,<script>alert(1)</script>",
+            "herdrpocket:missing-slashes",
+            "herdr:missing-slashes",
+            "herdrpocket://tea/invite/bad\r\ninject#k=12345678",
+            "--flag",
+            "/usr/local/bin/herdr-pocket",
+            "",
+        ];
+        let extracted = super::extract_deep_link_urls(inputs);
+        assert_eq!(
+            extracted,
+            vec![
+                "herdrpocket://tea/invite/t_abc123456789#k=secretKey12345".to_string(),
+                "HERDR://tea/invite/t_xyz987654321#k=otherKey67890".to_string(),
+            ]
+        );
+
+        let oversized = format!(
+            "herdrpocket://tea/invite/{}#k=secretKey12345",
+            "a".repeat(super::MAX_DEEP_LINK_URL_BYTES + 64)
+        );
+        assert!(!super::is_allowed_deep_link_url(&oversized));
+        assert!(super::extract_deep_link_urls([oversized.as_str()]).is_empty());
+    }
+
+    #[test]
+    fn pending_open_urls_queue_is_single_consume_and_strictly_bounded() {
+        let _guard = DEEP_LINK_QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = super::take_pending_open_urls();
+
+        // Multi-URL atomic drain: all valid URLs preserved in order, second drain returns empty (0 replay).
+        let accepted = super::enqueue_pending_open_urls([
+            "javascript:alert(1)",
+            "herdrpocket://tea/invite/t_first12345678#k=keyFirst12345",
+            "herdr://tea/invite/t_second1234567#k=keySecond6789",
+            "herdr://pair?server=https%3A%2F%2Fpocket.example.com&code=ABCD-1234",
+            "herdrpocket://tea/invite/t_first12345678#k=keyFirst12345",
+        ]);
+        assert_eq!(accepted.len(), 3);
+
+        let first_take = super::take_pending_open_urls();
+        assert_eq!(first_take, accepted);
+        let second_take = super::take_pending_open_urls();
+        assert!(
+            second_take.is_empty(),
+            "take_pending_open_urls must consume queue atomically once with zero replay"
+        );
+
+        // Flood with 100 unique valid URLs: queue must stay strictly capped at MAX_PENDING_OPEN_URLS
+        let flood: Vec<String> = (0..100)
+            .map(|i| format!("herdrpocket://tea/invite/t_flood_{i:04}_abcdef#k=keyFlood_{i:04}"))
+            .collect();
+        let _ = super::enqueue_pending_open_urls(flood.iter().map(String::as_str));
+        let bounded = super::take_pending_open_urls();
+        assert_eq!(bounded.len(), super::MAX_PENDING_OPEN_URLS);
+        assert_eq!(
+            bounded.last().map(String::as_str),
+            Some("herdrpocket://tea/invite/t_flood_0099_abcdef#k=keyFlood_0099")
+        );
+        assert!(super::take_pending_open_urls().is_empty());
     }
 }

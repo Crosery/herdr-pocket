@@ -497,3 +497,68 @@ export const TEA_SCAN_TARGET_ROUTE = {
   pathname: "/(tabs)" as const,
   params: { segment: "teahouse" as const },
 };
+
+function firstNonEmptyParam(raw: string | string[] | null | undefined): string {
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const trimmed = typeof item === "string" ? item.trim() : "";
+      if (trimmed) return trimmed;
+    }
+    return "";
+  }
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * Reconstructs the canonical Tea House invite URL for Expo Router `/tea/invite/[token]`,
+ * preserving the `#k=` handshake secret fragment from OS deep-link URLs (`Linking.getInitialURL()`,
+ * `Linking.useURL()`, or the global `Linking.addEventListener("url")` cache) whenever Expo Router
+ * strips URL fragments from `useLocalSearchParams()`.
+ */
+export function reconstructMobileTeaInviteUrl(input: {
+  token?: string | string[] | null;
+  k?: string | string[] | null;
+  rawUrl?: string | null;
+  candidateUrls?: ReadonlyArray<string | null | undefined>;
+}): string | null {
+  const rawTokenParam = firstNonEmptyParam(input.token);
+  const rawKeyParam = firstNonEmptyParam(input.k);
+
+  let token = rawTokenParam;
+  let embeddedKey = "";
+  const hashIdx = rawTokenParam.indexOf("#");
+  if (hashIdx >= 0) {
+    token = rawTokenParam.slice(0, hashIdx).trim();
+    const frag = rawTokenParam.slice(hashIdx + 1);
+    embeddedKey = new URLSearchParams(frag).get("k")?.trim() ?? "";
+  }
+
+  const candidates = [input.rawUrl, ...(input.candidateUrls ?? [])];
+  let matchedWithoutKey: string | null = null;
+
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "string") continue;
+    const normalized = normalizeMobileTeaInviteUrl(cand);
+    const parsed = parseTeaInviteLink(normalized);
+    if (!parsed) continue;
+    if (token && parsed.token !== token) continue;
+    if (parsed.handshakeKey) {
+      return normalized;
+    }
+    if (!matchedWithoutKey) {
+      matchedWithoutKey = normalized;
+    }
+  }
+
+  const effectiveKey = rawKeyParam || embeddedKey;
+  if (token && effectiveKey) {
+    const built = `herdr://tea/invite/${token}#k=${effectiveKey}`;
+    if (parseTeaInviteLink(built)) return built;
+  }
+  if (matchedWithoutKey) return matchedWithoutKey;
+  if (token) {
+    const built = `herdr://tea/invite/${token}`;
+    if (parseTeaInviteLink(built)) return built;
+  }
+  return null;
+}
