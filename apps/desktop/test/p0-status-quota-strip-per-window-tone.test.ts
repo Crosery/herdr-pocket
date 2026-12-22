@@ -296,7 +296,7 @@ describe("TICK-B6-4 Real Headless Chrome: StatusQuotaStrip independent dual-wind
       import { clearHostQuotasStoreForTest, setHostQuotasSnapshot } from "./src/lib/hostQuotasStore";
       import type { AgentQuotaBar } from "@herdr-pocket/protocol";
 
-      const NOW_MS = ${BASE_NOW_MS};
+      const NOW_MS = Date.now();
       const HOUR_MS = ${HOUR_MS};
       const DAY_MS = ${DAY_MS};
 
