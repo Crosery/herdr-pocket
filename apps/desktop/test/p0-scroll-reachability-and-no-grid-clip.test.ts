@@ -648,7 +648,21 @@ describe("P0 TICK-B8-SCROLL: Desktop Global Scroll Reachability & No Grid/Flex C
     let browser: HeadlessCdpSession | null = null;
 
     t.after(async () => {
+      const proc = browser?.proc;
+      try {
+        proc?.stderr?.removeAllListeners();
+        proc?.stderr?.destroy();
+        proc?.stdout?.removeAllListeners();
+        proc?.stdout?.destroy();
+      } catch {
+        // ignore
+      }
       await browser?.close();
+      try {
+        proc?.unref?.();
+      } catch {
+        // ignore
+      }
       vite?.httpServer?.closeAllConnections?.();
       await vite?.close();
       fs.rmSync(viteCacheDir, {
