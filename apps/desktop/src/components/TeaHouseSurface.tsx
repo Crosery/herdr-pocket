@@ -2964,11 +2964,13 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
               <span className="tea-friend-beam-line" />
               <span className="tea-friend-beam-node"><Link2 size={12} /></span>
             </div>
-            <div className="tea-friend-av-ring" aria-hidden="true">
-              <Users size={22} />
+            <div className="tea-friend-av-ring is-icon" aria-hidden="true">
+              <div className="tea-invite-av-icon">
+                <Users size={22} />
+              </div>
             </div>
           </div>
-          <div className="tea-friend-card-name">开启茶会并查看邀请</div>
+          <div className="tea-friend-card-name">尚未开启茶话会</div>
           <div className="tea-friend-card-sub">
             当前账号尚未开启茶话会。开启后将自动初始化你的名片并加载对方好友邀请，随时可在设置中关闭。
           </div>

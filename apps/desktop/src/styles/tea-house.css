@@ -2127,6 +2127,10 @@ html[data-user-idle] .tea-friend-card {
   border-color: var(--tea-line);
 }
 
+.tea-friend-av-ring.is-icon {
+  background: var(--tea-surface-2);
+}
+
 .tea-friend-av-ring .tea-invite-av {
   display: block;
   width: 58px;
@@ -2134,6 +2138,16 @@ html[data-user-idle] .tea-friend-card {
   border-radius: 50%;
   background: #ffffff;
   border: 0;
+}
+
+.tea-friend-av-ring .tea-invite-av-icon {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--tea-surface-2);
+  color: var(--tea-ink);
 }
 
 .tea-friend-beam {

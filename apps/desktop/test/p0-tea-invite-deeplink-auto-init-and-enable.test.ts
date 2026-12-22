@@ -138,6 +138,99 @@ async function assertModalAndButtonClean(
   assert.equal(audit.ok, true, `${label} failed geometry/hit-test audit: ${audit.reason}`);
 }
 
+async function assertEnablePromptSymmetryAndContrast(
+  browser: HeadlessCdpSession,
+  theme: "light" | "dark",
+  label: string,
+): Promise<void> {
+  const audit = (await browser.evalJson(`(() => {
+    const parseRgb = (cssColor) => {
+      const m = /^rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)/.exec(cssColor || "");
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+    };
+    const relLum = ([r, g, b]) => {
+      const lin = [r, g, b].map((c) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const root = document.querySelector('[data-testid="tea-invite-enable-prompt-modal"]');
+    if (!(root instanceof HTMLElement)) return { ok: false, reason: "enable-prompt-missing" };
+    const leftRing = root.querySelector('.tea-friend-av-ring.is-self');
+    const rightRing = root.querySelector('.tea-friend-av-ring.is-icon');
+    const iconBox = root.querySelector('.tea-invite-av-icon');
+    const heading = root.querySelector('.tea-friend-card-name');
+    if (!(leftRing instanceof HTMLElement) || !(rightRing instanceof HTMLElement) || !(iconBox instanceof HTMLElement)) {
+      return { ok: false, reason: "rings-or-icon-missing" };
+    }
+    const lr = leftRing.getBoundingClientRect();
+    const rr = rightRing.getBoundingClientRect();
+    const ringStyle = getComputedStyle(rightRing);
+    const iconStyle = getComputedStyle(iconBox);
+    const fgRgb = parseRgb(iconStyle.color);
+    const bgRgb = parseRgb(iconStyle.backgroundColor);
+    const ringBgRgb = parseRgb(ringStyle.backgroundColor);
+    let contrast = 0;
+    if (fgRgb && bgRgb) {
+      const l1 = relLum(fgRgb);
+      const l2 = relLum(bgRgb);
+      contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    }
+    return {
+      ok: true,
+      leftW: lr.width,
+      leftH: lr.height,
+      rightW: rr.width,
+      rightH: rr.height,
+      headingText: (heading?.textContent || "").trim(),
+      iconColor: iconStyle.color,
+      iconBg: iconStyle.backgroundColor,
+      ringBg: ringStyle.backgroundColor,
+      ringBgRgb,
+      contrast,
+    };
+  })()`)) as {
+    ok: boolean;
+    reason?: string;
+    leftW: number;
+    leftH: number;
+    rightW: number;
+    rightH: number;
+    headingText: string;
+    iconColor: string;
+    iconBg: string;
+    ringBg: string;
+    ringBgRgb: [number, number, number] | null;
+    contrast: number;
+  };
+
+  assert.equal(audit.ok, true, `${label}: ${audit.reason ?? "missing elements"}`);
+  assert.ok(
+    Math.abs(audit.leftW - audit.rightW) <= 2 && Math.abs(audit.leftH - audit.rightH) <= 2,
+    `${label}: left ring (${audit.leftW}x${audit.leftH}) and right icon ring (${audit.rightW}x${audit.rightH}) must be symmetrical (<=2px delta)`,
+  );
+  assert.ok(
+    audit.leftW >= 60 && audit.leftW <= 68 && audit.rightW >= 60 && audit.rightW <= 68,
+    `${label}: both avatar rings must be ~64px (got left=${audit.leftW}, right=${audit.rightW})`,
+  );
+  assert.equal(
+    audit.headingText,
+    "尚未开启茶话会",
+    `${label}: heading must not duplicate primary button label, got "${audit.headingText}"`,
+  );
+  assert.ok(
+    audit.contrast >= 4.5,
+    `${label}: .tea-invite-av-icon must maintain high contrast >= 4.5 (got ${audit.contrast.toFixed(2)}, color=${audit.iconColor}, bg=${audit.iconBg})`,
+  );
+  if (theme === "dark") {
+    assert.ok(
+      audit.ringBgRgb && (audit.ringBgRgb[0] < 200 || audit.ringBgRgb[1] < 200 || audit.ringBgRgb[2] < 200),
+      `${label}: dark-mode .tea-friend-av-ring.is-icon must not use hardcoded white background (${audit.ringBg})`,
+    );
+  }
+}
+
 describe("P0 Track 4 (TICK-B6-5): Tea House Invite Deep-Link Cold-Start Buffering, Work-Mode Mount & 1-Click Enable (Real Chrome + Real Relay)", () => {
   test("End-to-end: cold-start ?teaInvite in Work mode, Tauri take_pending_open_urls with teaHouseEnabled=false 1-click enable, and Mobile H5 390x844", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
@@ -441,6 +534,11 @@ describe("P0 Track 4 (TICK-B6-5): Tea House Invite Deep-Link Cold-Start Bufferin
       '[data-testid="tea-invite-enable-confirm-btn"]',
       "Scenario 2 Tauri disabled-to-enabled prompt modal",
     );
+    await assertEnablePromptSymmetryAndContrast(
+      browser,
+      "light",
+      "Scenario 2 Light-mode enable prompt modal",
+    );
 
     // Calling __POCKET_DRAIN_OPEN_URLS__ again must NOT replay or duplicate modals
     await browser.evalJson(`window.__POCKET_DRAIN_OPEN_URLS__?.()`);
@@ -513,6 +611,11 @@ describe("P0 Track 4 (TICK-B6-5): Tea House Invite Deep-Link Cold-Start Bufferin
       '[data-testid="tea-invite-enable-prompt-modal"]',
       '[data-testid="tea-invite-enable-confirm-btn"]',
       "Scenario 3 Mobile H5 390x844 Dark enable prompt modal",
+    );
+    await assertEnablePromptSymmetryAndContrast(
+      browser,
+      "dark",
+      "Scenario 3 Dark-mode enable prompt modal",
     );
 
     await browser.evalJson(`document.querySelector('[data-testid="tea-invite-enable-confirm-btn"]')?.click()`);
