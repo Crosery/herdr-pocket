@@ -1000,7 +1000,7 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       assert.match(abilitiesText, /小羊插件工具包/);
       assert.match(abilitiesText, /已启 5 \/ 15/);
       assert.match(abilitiesText, /对外沟通与通用能力/);
-      assert.match(abilitiesText, /社交账号/);
+      assert.match(abilitiesText, /连接/);
       assert.match(abilitiesText, /消息订阅/);
       assert.match(abilitiesText, /办事工具/);
       assert.match(abilitiesText, /定时与主动提醒/);

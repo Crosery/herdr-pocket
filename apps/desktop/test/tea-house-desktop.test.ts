@@ -73,7 +73,7 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
   // ExperimentalPane exposes the default-OFF Tea House toggle switch
   const expHtml = renderToStaticMarkup(createElement(ToastProvider, null, createElement(ExperimentalPane)));
   assert.ok(expHtml.includes("exp-tea-house-switch"));
-  assert.ok(expHtml.includes("茶会（实验性）"));
+  assert.ok(expHtml.includes("伙伴（实验性）"));
 
   // 2. Toggle ON in demo mode -> 4-tab header with unread dot + real E2EE engine flows
   const savedOn = await updateAssistantSettings({ teaHouseEnabled: true });
@@ -104,7 +104,7 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
   );
   assert.ok(onHtml.includes('class="v3-asst-switcher has-4-tabs"'));
   assert.ok(onHtml.includes("assistant-teahouse-btn"));
-  assert.ok(onHtml.includes("茶会"));
+  assert.ok(onHtml.includes("伙伴"));
   assert.ok(onHtml.includes("tea-tab-dot"));
 
   // Initialize E2EE Demo Tea House engine

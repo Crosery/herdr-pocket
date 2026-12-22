@@ -658,7 +658,7 @@ test("Mobile <PluginsScreen /> QR completion shows confirmation + 立即返回 a
     tree = host.render(PluginsScreen);
     host.flushEffects();
     const completedText = collectText(tree);
-    assert.match(completedText, /已接入 微信，正在返回社交账号列表/);
+    assert.match(completedText, /已接入 微信，正在返回连接列表/);
     assert.equal(
       findNodes(tree, (n) => n.props?.testID === "mobile-social-qr-completed").length,
       1,
