@@ -485,7 +485,7 @@ describe("P0 Track D Mobile: Vault Meta Awareness, Empty-Shell One-Click Init & 
       "tea-mobile-one-click-init-btn",
       "tea-mobile-unlock-sync-key-btn",
       "tea-mobile-reinit-local-btn",
-      "一键初始化茶话会",
+      "一键初始化伙伴",
       "输入多端同步密钥",
       "在本机重新初始化",
       "确认在本机重新初始化？",

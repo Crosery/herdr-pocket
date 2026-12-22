@@ -216,7 +216,7 @@ async function assertEnablePromptSymmetryAndContrast(
   );
   assert.equal(
     audit.headingText,
-    "尚未开启茶话会",
+    "尚未开启伙伴",
     `${label}: heading must not duplicate primary button label, got "${audit.headingText}"`,
   );
   assert.ok(
@@ -524,7 +524,7 @@ describe("P0 Track 4 (TICK-B6-5): Tea House Invite Deep-Link Cold-Start Bufferin
     assert.equal(s2PromptCheck.hasDrainHook, true, "App.tsx must register window.__POCKET_DRAIN_OPEN_URLS__");
     assert.ok(s2PromptCheck.takeCalls >= 1, "App.tsx must call take_pending_open_urls on Tauri mount");
     assert.ok(
-      s2PromptCheck.btnText.includes("开启茶会并查看邀请"),
+      s2PromptCheck.btnText.includes("开启伙伴并查看邀请"),
       `Expected 1-click enable CTA, got: ${s2PromptCheck.btnText}`,
     );
     assert.equal(await countVisibleModals(browser), 1, "visibleModalCount must strictly be 1 for enable guide modal");

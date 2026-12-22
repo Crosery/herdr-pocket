@@ -3844,7 +3844,7 @@ export class Assistant {
         ...(req.peerIdentityId ? { senderId: req.peerIdentityId } : {}),
         ...(req.roomId ? { threadId: req.roomId } : {}),
         ...(req.consultId ? { externalMessageId: req.consultId } : {}),
-        channelLabel: "茶话会",
+        channelLabel: "伙伴",
         direction: "inbound",
       },
       senderRole: "external",
@@ -3879,7 +3879,7 @@ export class Assistant {
     if (this.activeForegroundTurn) {
       this.stopActiveTurn("user_steered");
     }
-    const label = req.channel.trim() || "社交账号";
+    const label = req.channel.trim() || "连接";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
     const resolvedChatType = req.origin?.chatType ?? "dm";
     const isOwnerDm = req.senderRole === "owner" && resolvedChatType === "dm";
@@ -6367,7 +6367,7 @@ export class Assistant {
       [NOTIFY_OWNER_TOOL_NAME]: "触达主人提醒",
       [SEARCH_TOOLS_TOOL_NAME]: "按需检索渠道能力",
       [ACK_INCIDENT_TOOL_NAME]: "确认事件并止推",
-      [LIST_SOCIAL_CHANNELS_TOOL_NAME]: "查看社交渠道与主人活跃状态",
+      [LIST_SOCIAL_CHANNELS_TOOL_NAME]: "查看外部连接与活跃状态",
       [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息",
       [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
       [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊",
@@ -7750,7 +7750,7 @@ export class Assistant {
         });
         return {
           out: report,
-          step: "查看了社交渠道与主人活跃状态",
+          step: "查看了外部连接与活跃状态",
         };
       }
       case SEARCH_TOOLS_TOOL_NAME: {

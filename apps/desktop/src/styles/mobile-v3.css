@@ -213,8 +213,14 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 0;
   max-height: 68vh;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mp-v3-host-sheet > * {
+  flex-shrink: 0;
 }
 
 .mp-v3-host-opt {

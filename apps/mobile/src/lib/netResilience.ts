@@ -1,9 +1,203 @@
 /**
- * Pure weak-network resilience, adaptive heartbeat, read coalescing & Happy-Eyeballs IP ordering
- * helpers for mobile clients (`apps/mobile`).
+ * Pure weak-network resilience, adaptive heartbeat, median RTT & JS-stall filtering,
+ * read coalescing & Happy-Eyeballs IP ordering helpers for mobile clients (`apps/mobile`).
  *
  * Zero React Native imports so Node unit tests and mutation testing can verify every edge case.
  */
+
+/** Sliding window sample count for median Relay RTT smoothing. */
+export const RTT_MEDIAN_WINDOW = 3;
+/** Event-loop drift probe interval (ms) active only while a ping is in flight. */
+export const JS_LOOP_DRIFT_PROBE_TICK_MS = 100;
+/** Hard wall-clock ceiling (ms) for a single drift probe chain so orphaned timers can never leak indefinitely. */
+export const JS_LOOP_DRIFT_PROBE_MAX_MS = 9_000;
+/** Event-loop drift threshold (ms) above which a local JS main-thread stall is detected. */
+export const JS_LOOP_STALL_DRIFT_THRESHOLD_MS = 500;
+/** Delay (ms) after welcome/first snapshot hydration before firing baseline Relay RTT ping. */
+export const BASELINE_PING_POST_HYDRATION_DELAY_MS = 120;
+/** Minimum confirmation probe timeout (ms) granted by probeFast after a local JS main-thread freeze. */
+export const PROBE_FAST_JS_STALL_CONFIRM_MS = 1_000;
+/** Recency window (ms) for treating a just-observed local JS stall as relevant to probeFast. */
+export const JS_STALL_RECENCY_WINDOW_MS = 5_000;
+/** Upper bound (ms) clamped on reported network RTT samples. */
+export const RTT_MAX_CLAMP_MS = 9_999;
+
+export interface MobileRttTrackerConfig {
+  windowSize?: number;
+  stallDriftThresholdMs?: number;
+  probeTickMs?: number;
+  maxProbeDurationMs?: number;
+  stallRecencyWindowMs?: number;
+  now?: () => number;
+  setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeoutFn?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface MobileRttSampleOutcome {
+  accepted: boolean;
+  stalled: boolean;
+  rawRttMs: number;
+  maxJsDriftMs: number;
+  medianRttMs: number | null;
+  needsFollowupPing: boolean;
+}
+
+export interface MobileRttTracker {
+  onPingSent: (sentAt?: number) => void;
+  onPongReceived: (echoedT: number) => MobileRttSampleOutcome;
+  /** Cancels any in-flight ping drift probe without touching samples or setting `lastJsStallAt`. */
+  cancelPendingPing: () => void;
+  hasRecentJsStall: () => boolean;
+  getMedianRttMs: () => number | null;
+  getSamples: () => readonly number[];
+  reset: () => void;
+}
+
+function computeMedian(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
+/**
+ * Tracks a sliding median of valid Relay RTT samples while running a lightweight local
+ * JS event-loop drift probe during each in-flight ping. When a local JS main-thread freeze
+ * inflates `Date.now() - echoedT`, the spike is excluded from `medianRttMs` and a single clean
+ * follow-up ping is requested instead of polluting network latency UI.
+ */
+export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttTracker {
+  const windowSize = Math.max(1, Math.floor(cfg?.windowSize ?? RTT_MEDIAN_WINDOW));
+  const stallDriftThresholdMs = Math.max(50, cfg?.stallDriftThresholdMs ?? JS_LOOP_STALL_DRIFT_THRESHOLD_MS);
+  const probeTickMs = Math.max(20, cfg?.probeTickMs ?? JS_LOOP_DRIFT_PROBE_TICK_MS);
+  const maxProbeDurationMs = Math.max(probeTickMs, cfg?.maxProbeDurationMs ?? JS_LOOP_DRIFT_PROBE_MAX_MS);
+  const stallRecencyWindowMs = Math.max(stallDriftThresholdMs, cfg?.stallRecencyWindowMs ?? JS_STALL_RECENCY_WINDOW_MS);
+  const nowFn = cfg?.now ?? (() => Date.now());
+  const setTimer = cfg?.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = cfg?.clearTimeoutFn ?? ((id) => clearTimeout(id));
+
+  const samples: number[] = [];
+  let driftTimer: ReturnType<typeof setTimeout> | null = null;
+  let probeExpectedAt = 0;
+  let probeStartedAt = 0;
+  let maxObservedDriftMs = 0;
+  let lastJsStallAt = 0;
+  let followupPendingForStall = false;
+
+  const stopDriftProbe = () => {
+    if (driftTimer !== null) {
+      clearTimer(driftTimer);
+      driftTimer = null;
+    }
+    probeExpectedAt = 0;
+    probeStartedAt = 0;
+  };
+
+  const armDriftProbe = () => {
+    if (driftTimer !== null) {
+      clearTimer(driftTimer);
+      driftTimer = null;
+    }
+    const tickStart = nowFn();
+    if (probeStartedAt > 0 && tickStart - probeStartedAt >= maxProbeDurationMs) {
+      probeExpectedAt = 0;
+      probeStartedAt = 0;
+      return;
+    }
+    const expected = tickStart + probeTickMs;
+    probeExpectedAt = expected;
+    driftTimer = setTimer(() => {
+      driftTimer = null;
+      const tickNow = nowFn();
+      const drift = Math.max(0, tickNow - expected);
+      if (drift > maxObservedDriftMs) maxObservedDriftMs = drift;
+      if (drift >= stallDriftThresholdMs) {
+        lastJsStallAt = tickNow;
+      }
+      if (probeStartedAt > 0 && tickNow - probeStartedAt >= maxProbeDurationMs) {
+        probeExpectedAt = 0;
+        probeStartedAt = 0;
+        return;
+      }
+      armDriftProbe();
+    }, probeTickMs);
+  };
+
+  const onPingSent = (sentAt?: number) => {
+    maxObservedDriftMs = 0;
+    probeStartedAt = typeof sentAt === "number" && Number.isFinite(sentAt) ? sentAt : nowFn();
+    armDriftProbe();
+  };
+
+  const cancelPendingPing = () => {
+    stopDriftProbe();
+    maxObservedDriftMs = 0;
+  };
+
+  const onPongReceived = (echoedT: number): MobileRttSampleOutcome => {
+    const receivedAt = nowFn();
+    const trailingDrift = probeExpectedAt > 0 ? Math.max(0, receivedAt - probeExpectedAt) : 0;
+    stopDriftProbe();
+    const effectiveDrift = Math.max(maxObservedDriftMs, trailingDrift);
+    maxObservedDriftMs = 0;
+
+    const rawRttMs = Math.max(0, Math.min(RTT_MAX_CLAMP_MS, Math.round(receivedAt - echoedT)));
+    const stalled = effectiveDrift >= stallDriftThresholdMs && rawRttMs >= stallDriftThresholdMs;
+    if (stalled) {
+      lastJsStallAt = receivedAt;
+      const needsFollowupPing = !followupPendingForStall;
+      followupPendingForStall = true;
+      return {
+        accepted: false,
+        stalled: true,
+        rawRttMs,
+        maxJsDriftMs: effectiveDrift,
+        medianRttMs: computeMedian(samples),
+        needsFollowupPing,
+      };
+    }
+
+    followupPendingForStall = false;
+    samples.push(rawRttMs);
+    while (samples.length > windowSize) samples.shift();
+    return {
+      accepted: true,
+      stalled: false,
+      rawRttMs,
+      maxJsDriftMs: effectiveDrift,
+      medianRttMs: computeMedian(samples),
+      needsFollowupPing: false,
+    };
+  };
+
+  const hasRecentJsStall = () => {
+    const cur = nowFn();
+    if (probeExpectedAt > 0 && cur - probeExpectedAt >= stallDriftThresholdMs) {
+      lastJsStallAt = cur;
+      return true;
+    }
+    return lastJsStallAt > 0 && cur - lastJsStallAt <= stallRecencyWindowMs;
+  };
+
+  const reset = () => {
+    stopDriftProbe();
+    maxObservedDriftMs = 0;
+    followupPendingForStall = false;
+    lastJsStallAt = 0;
+    samples.length = 0;
+  };
+
+  return {
+    onPingSent,
+    onPongReceived,
+    cancelPendingPing,
+    hasRecentJsStall,
+    getMedianRttMs: () => computeMedian(samples),
+    getSamples: () => [...samples],
+    reset,
+  };
+}
 
 export interface MobileBackoffOptions {
   baseMs?: number;
@@ -28,6 +222,9 @@ export function computeMobileBackoffMs(attempt: number, opts?: MobileBackoffOpti
 export interface MobileHeartbeatConfig {
   pongWaitMs?: number;
   maxMissedPongs?: number;
+  jsStallDriftThresholdMs?: number;
+  hasRecentJsStall?: () => boolean;
+  now?: () => number;
   sendPing: () => boolean;
   onDead: () => void;
   setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -50,15 +247,20 @@ export interface MobileHeartbeatController {
  *   is alive, cancelling any pending pong timeout and resetting `missedPongs = 0`.
  * - A single slow/dropped pong on 4G/5G immediately fires a retry probe instead of killing the
  *   entire socket; only `maxMissedPongs` (default 2) consecutive unanswered probes declare dead.
+ * - `probeFast` detects local JS main-thread long freezes (timer overrun or recent event-loop stall)
+ *   and grants 1 real short confirmation probe before killing a healthy WebSocket.
  */
 export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileHeartbeatController {
   const pongWaitMs = Math.max(1_000, cfg.pongWaitMs ?? 9_000);
   const maxMissedPongs = Math.max(1, cfg.maxMissedPongs ?? 2);
+  const jsStallThresholdMs = Math.max(50, cfg.jsStallDriftThresholdMs ?? JS_LOOP_STALL_DRIFT_THRESHOLD_MS);
+  const nowFn = cfg.now ?? (() => Date.now());
   const setTimer = cfg.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = cfg.clearTimeoutFn ?? ((id) => clearTimeout(id));
 
   let pongTimer: ReturnType<typeof setTimeout> | null = null;
   let missedPongs = 0;
+  let fastProbeConfirmedAfterStall = false;
 
   const clearPending = () => {
     if (pongTimer !== null) {
@@ -70,11 +272,13 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
   const reset = () => {
     clearPending();
     missedPongs = 0;
+    fastProbeConfirmedAfterStall = false;
   };
 
   const onInboundActivity = () => {
     clearPending();
     missedPongs = 0;
+    fastProbeConfirmedAfterStall = false;
   };
 
   const ping = () => {
@@ -96,17 +300,38 @@ export function createMobileHeartbeatPolicy(cfg: MobileHeartbeatConfig): MobileH
     const hadInFlightProbe = pongTimer !== null;
     clearPending();
     missedPongs = 0;
+    fastProbeConfirmedAfterStall = false;
     // Reuse an already in-flight ping by tightening its deadline instead of emitting a duplicate ping frame.
     if (!hadInFlightProbe && !cfg.sendPing()) {
       cfg.onDead();
       return;
     }
     const boundedWaitMs = Math.max(250, Math.round(waitMs));
-    pongTimer = setTimer(() => {
-      pongTimer = null;
-      missedPongs = 0;
-      cfg.onDead();
-    }, boundedWaitMs);
+    const dueAt = nowFn() + boundedWaitMs;
+    const armFastTimer = (timeoutMs: number, expectedDueAt: number) => {
+      pongTimer = setTimer(() => {
+        pongTimer = null;
+        const firedAt = nowFn();
+        const timerDriftMs = Math.max(0, firedAt - expectedDueAt);
+        const jsStalled =
+          timerDriftMs >= jsStallThresholdMs || Boolean(cfg.hasRecentJsStall?.());
+        if (jsStalled && !fastProbeConfirmedAfterStall) {
+          fastProbeConfirmedAfterStall = true;
+          if (!cfg.sendPing()) {
+            missedPongs = 0;
+            cfg.onDead();
+            return;
+          }
+          const confirmWaitMs = Math.max(PROBE_FAST_JS_STALL_CONFIRM_MS, boundedWaitMs);
+          armFastTimer(confirmWaitMs, firedAt + confirmWaitMs);
+          return;
+        }
+        missedPongs = 0;
+        fastProbeConfirmedAfterStall = false;
+        cfg.onDead();
+      }, timeoutMs);
+    };
+    armFastTimer(boundedWaitMs, dueAt);
   };
 
   return {

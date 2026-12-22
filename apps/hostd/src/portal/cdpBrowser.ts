@@ -1192,7 +1192,7 @@ function resolveMacEditCommands(key: string, modifiers: number, platform: NodeJS
 }
 
 /**
- * Resolves a Playwright/Ego-style key or chord (e.g. `"Enter"`, `"ControlOrMeta+a"`, `"Shift+Tab"`)
+ * Resolves a Playwright-style key or chord (e.g. `"Enter"`, `"ControlOrMeta+a"`, `"Shift+Tab"`)
  * into real CDP `Input.dispatchKeyEvent` fields (`key`, `code`, `windowsVirtualKeyCode`, `modifiers`, `text`, `commands`).
  */
 export function parseCdpKeyChord(

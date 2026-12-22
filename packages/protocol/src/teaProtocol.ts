@@ -69,6 +69,42 @@ export const TEA_FORBIDDEN_PLAINTEXT_FIELDS = [
   "plain",
 ] as const;
 
+/** Maximum acceptable clock skew (5 minutes) for Ed25519-signed cross-Relay federation requests. */
+export const TEA_FEDERATION_MAX_CLOCK_SKEW_MS = 300_000;
+/** Replay-cache nonce retention TTL (10 minutes = 2x clock skew tolerance) in Relay SQLite. */
+export const TEA_FEDERATION_NONCE_TTL_MS = 600_000;
+/** Bounded HTTP timeout (10 seconds) for outbound cross-Relay federation requests. */
+export const TEA_FEDERATION_HTTP_TIMEOUT_MS = 10_000;
+/** Hard upper bound (192 KiB) for cross-Relay federation JSON request/response payloads. */
+export const TEA_FEDERATION_MAX_BODY_BYTES = 192 * 1024;
+/** Minimum per-room interval (2 seconds) between outbound federation pull catch-up requests. */
+export const TEA_FEDERATION_PULL_COOLDOWN_MS = 2_000;
+/** Background pull interval (3.5 seconds) while local viewer devices are online on a non-public Relay. */
+export const TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS = 3_500;
+/** Per-IP sliding window duration (60 seconds) for public federation endpoint rate limiting. */
+export const TEA_FEDERATION_RATE_LIMIT_WINDOW_MS = 60_000;
+/** Maximum requests per IP per minute on public federation endpoints. */
+export const TEA_FEDERATION_RATE_LIMIT_MAX_REQUESTS = 120;
+/** Upper bound on tracked client IP buckets in the in-memory federation rate limiter. */
+export const TEA_FEDERATION_RATE_LIMIT_MAX_ENTRIES = 4_096;
+/** Maximum concurrent outbound federation HTTP fan-out pushes per message or key update. */
+export const TEA_FEDERATION_FANOUT_CONCURRENCY = 4;
+/** Maximum federated rooms synchronized in a single background catch-up sweep. */
+export const TEA_FEDERATION_MAX_SYNC_ROOMS = 32;
+/**
+ * Discovery retention window (7 days, matching offline ciphertext retention) for local/private
+ * Relay Hub invite watches so a sleeping local Relay still discovers accepted friends and
+ * pending encrypted messages after the 15-minute invite TTL expires.
+ */
+export const TEA_FEDERATION_HUB_WATCH_RETENTION_MS = TEA_MESSAGE_RETENTION_MS;
+/** Standard lowercase HTTP header names carrying Ed25519 cross-Relay authentication metadata. */
+export const TEA_FEDERATION_HEADERS = {
+  pubKey: "x-tea-fed-pubkey",
+  timestamp: "x-tea-fed-ts",
+  nonce: "x-tea-fed-nonce",
+  signature: "x-tea-fed-sig",
+} as const;
+
 export type TeaRoomKind = "dm" | "group";
 export type TeaInviteKind = "dm" | "group";
 export type TeaMessageKind = "dm" | "group" | "sender_key_dist";
@@ -85,11 +121,36 @@ export interface TeaPublicIdentity {
   specialties?: string[];
   /** Privacy-safe short public profile bio / introduction. */
   bio?: string;
+  /** Normalized HTTP(S) home Relay base URL when this identity belongs to a remote Relay. */
+  homeRelayUrl?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface TeaFederationDelegationCert {
+  identityId: string;
+  signPublicKey: string;
+  relayFedSignPublicKey: string;
+  homeRelayUrl?: string;
+  issuedAt: number;
+  signature: string;
+}
+
+export interface TeaFederationLocalInfo {
+  federationSignPublicKey: string;
+  publicBaseUrl: string;
+  isLocalOrPrivate: boolean;
+  federationHubUrl: string;
+}
+
+export interface TeaFederationConfigResponse {
+  federationHubUrl: string;
+  isLocalOrPrivate: boolean;
+  publicBaseUrl: string;
+  federationSignPublicKey: string;
 }
 
 export interface TeaDeviceVaultRecord extends TeaSealedVaultEnvelope {
@@ -149,8 +210,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
       isEmptyShell: true,
       deviceLabel,
       summaryLine: deviceLabel
-        ? `检测到你在「${deviceLabel}」开启过茶话会，目前暂无好友与聊天记录`
-        : "检测到云端有一个空的茶话会记录，目前暂无好友与聊天记录",
+        ? `检测到你在「${deviceLabel}」开启过伙伴，目前暂无好友与聊天记录`
+        : "检测到云端有一个空的伙伴记录，目前暂无好友与聊天记录",
     };
   }
   const parts: string[] = [];
@@ -169,8 +230,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
     isEmptyShell: false,
     deviceLabel,
     summaryLine: deviceLabel
-      ? `已在 ${deviceLabel} 初始化过茶话会${countsSuffix}`
-      : `已在其他设备初始化过茶话会${countsSuffix}`,
+      ? `已在 ${deviceLabel} 初始化过伙伴${countsSuffix}`
+      : `已在其他设备初始化过伙伴${countsSuffix}`,
   };
 }
 
@@ -184,6 +245,8 @@ export interface TeaPeerView {
   specialties?: string[];
   /** Privacy-safe short public bio advertised by this peer. */
   bio?: string;
+  /** Normalized HTTP(S) home Relay base URL when this peer lives on a remote Relay. */
+  homeRelayUrl?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -199,6 +262,8 @@ export interface TeaRoomMemberView {
   avatarId?: string;
   specialties?: string[];
   bio?: string;
+  /** Normalized HTTP(S) home Relay base URL when this member belongs to a remote Relay. */
+  homeRelayUrl?: string;
   signPublicKey: string;
   dhPublicKey: string;
   fingerprint: string;
@@ -222,6 +287,10 @@ export interface TeaRoomSummary {
   lastSeq: number;
   createdAt: number;
   updatedAt: number;
+  /** Normalized HTTP(S) Relay URL hosting the canonical federated room (if remote/hub-hosted). */
+  originRelayUrl?: string;
+  /** True when this room spans multiple Relays or uses a zero-knowledge rendezvous Relay. */
+  federated?: boolean;
   members: TeaRoomMemberView[];
 }
 
@@ -266,6 +335,10 @@ export interface TeaInviteCreated {
   createdAt: number;
   expiresAt: number;
   ttlMs: number;
+  /** Public zero-knowledge rendezvous Relay URL when issued via a configured hub. */
+  hubRelayUrl?: string;
+  /** True when issued on a local/private Relay without a configured public rendezvous hub. */
+  localOnlyWarning?: boolean;
   creator: TeaPublicIdentity;
 }
 
@@ -277,6 +350,10 @@ export interface TeaInvitePreview {
   handshakeMac: string;
   createdAt: number;
   expiresAt: number;
+  /** Normalized HTTP(S) Relay base URL hosting this invite. */
+  homeRelayUrl?: string;
+  /** Origin Relay's Ed25519 federation public key (returned by cross-Relay preview). */
+  federationSignPublicKey?: string;
   creator: TeaPublicIdentity;
 }
 
@@ -424,6 +501,171 @@ export function normalizeTeaAccountId(raw: unknown): string {
 export interface ParsedTeaInviteLink {
   token: string;
   handshakeKey?: string;
+  relayBaseUrl?: string;
+}
+
+export interface ParsedTeaInviteLinkWithRelay {
+  token: string;
+  handshakeKey?: string;
+  relayBaseUrl?: string;
+}
+
+/**
+ * Normalizes an HTTP(S) Relay base URL to `<origin>[<pathPrefix>]` without trailing slashes,
+ * rejecting non-HTTP(S) schemes and embedded credentials.
+ */
+export function normalizeTeaRelayBaseUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath === "/" ? "" : cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Compares two Relay base URLs after canonical origin + path normalization. */
+export function isSameTeaRelayBaseUrl(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const na = normalizeTeaRelayBaseUrl(a);
+  const nb = normalizeTeaRelayBaseUrl(b);
+  return Boolean(na && nb && na === nb);
+}
+
+/** Extracts a clean lowercase hostname (no scheme, port, or path) for subtle UI display. */
+export function extractTeaRelayHostname(raw: string | null | undefined): string | null {
+  const normalized = normalizeTeaRelayBaseUrl(raw);
+  if (!normalized) return null;
+  try {
+    const host = new URL(normalized).hostname.replace(/^\[|\]$/g, "").trim().toLowerCase();
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseIpv6HextetsForLocalCheck(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon >= 0 && addr.includes(".")) {
+    const v4Part = addr.slice(lastColon + 1);
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
+    if (!v4) return null;
+    const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (octets.some((n) => n > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(parseInt(seg, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0] ?? "");
+  const right = halves.length === 2 ? parsePart(halves[1] ?? "") : [];
+  if (!left || !right) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Runtime-agnostic check indicating whether a Relay base URL points to localhost, loopback,
+ * link-local, or private intranet address space (non-reachable from the public internet).
+ */
+export function isLocalOrPrivateTeaRelayUrl(raw: string | null | undefined): boolean {
+  const normalized = normalizeTeaRelayBaseUrl(raw);
+  if (!normalized) return true;
+  let host: string;
+  try {
+    host = new URL(normalized).hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").trim().toLowerCase();
+  } catch {
+    return true;
+  }
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home") ||
+    host.endsWith(".arpa")
+  ) {
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    const c = Number(v4[3]);
+    const d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return isBlockedIpv4Octets(a, b, c);
+  }
+  if (host.includes(":")) {
+    const clean = host.split("%")[0] ?? host;
+    const h = parseIpv6HextetsForLocalCheck(clean);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [number, number, number, number, number, number, number, number];
+    // Unspecified (::/128), loopback (::1/128), and deprecated IPv4-compatible IPv6 (::/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      return isBlockedIpv4Octets((h6 >>> 8) & 0xff, h6 & 0xff, (h7 >>> 8) & 0xff);
+    }
+    // IPv4-translated IPv6 (::ffff:0:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return isBlockedIpv4Octets((h6 >>> 8) & 0xff, h6 & 0xff, (h7 >>> 8) & 0xff);
+    }
+    // NAT64 well-known prefix (64:ff9b::/96, non-BGP-routable synthesis prefix) & local-use (64:ff9b:1::/48)
+    if (h0 === 0x0064 && h1 === 0xff9b) {
+      if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+      if (h2 === 0x0001) return true;
+    }
+    // Discard-only (100::/64)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 6to4 (2002::/16) carrying embedded private IPv4
+    if (h0 === 0x2002 && isBlockedIpv4Octets((h1 >>> 8) & 0xff, h1 & 0xff, (h2 >>> 8) & 0xff)) return true;
+    // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
+    if ((h0 & 0xfe00) === 0xfc00) return true;
+    if ((h0 & 0xffc0) === 0xfe80) return true;
+    if ((h0 & 0xffc0) === 0xfec0) return true;
+    if ((h0 & 0xff00) === 0xff00) return true;
+  }
+  return false;
 }
 
 /**
@@ -441,13 +683,101 @@ export function buildTeaInviteUrl(token: string, handshakeKey: string, webOrigin
 }
 
 /**
+ * Builds a custom-scheme Tea House deep link preserving the originating Relay base URL in
+ * `?relay=` (whenever valid HTTP(S)) while keeping `#k=` strictly in the client-only fragment.
+ */
+export function buildTeaDeepLinkUrl(
+  token: string,
+  handshakeKey?: string,
+  relayBaseUrl?: string,
+  scheme: "herdrpocket" | "herdr" = "herdrpocket",
+): string {
+  const safeToken = encodeURIComponent(token.trim());
+  const normalizedRelay = normalizeTeaRelayBaseUrl(relayBaseUrl);
+  const query = normalizedRelay ? `?relay=${encodeURIComponent(normalizedRelay)}` : "";
+  const cleanKey = typeof handshakeKey === "string" ? handshakeKey.trim() : "";
+  const frag = cleanKey ? `#k=${encodeURIComponent(cleanKey)}` : "";
+  return `${scheme}://tea/invite/${safeToken}${query}${frag}`;
+}
+
+/**
+ * Extracts and normalizes the originating HTTP(S) Relay base URL from any Tea House invite link,
+ * or returns `null` when the link carries no Relay origin (e.g. bare token or legacy deep link).
+ */
+export function extractTeaInviteRelayBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /^[A-Za-z0-9_-]{12,96}$/.test(trimmed)) return null;
+
+  const hashIdx = trimmed.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+
+  const schemeMatch = /^(?:herdrpocket|herdr):\/\/tea\/invite\/[A-Za-z0-9_-]{12,96}\/?(?:\?(.*))?$/i.exec(beforeHash);
+  if (schemeMatch) {
+    const queryStr = schemeMatch[1];
+    if (!queryStr) return null;
+    const relayParam = new URLSearchParams(queryStr).get("relay");
+    return normalizeTeaRelayBaseUrl(relayParam);
+  }
+
+  try {
+    const url = new URL(beforeHash);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const explicitRelay = normalizeTeaRelayBaseUrl(url.searchParams.get("relay"));
+    if (explicitRelay) return explicitRelay;
+
+    const pathMatch = /^(.*?)(?:\/|^)tea(?:\/invite)?\/([A-Za-z0-9_-]{12,96})\/?$/i.exec(url.pathname);
+    if (pathMatch) {
+      const prefix = (pathMatch[1] ?? "").replace(/\/+$/, "");
+      return normalizeTeaRelayBaseUrl(`${url.origin}${prefix}`);
+    }
+
+    const queryToken = url.searchParams.get("teaInvite")?.trim();
+    if (queryToken && /^[A-Za-z0-9_-]{12,96}$/.test(queryToken)) {
+      const cleanPath = url.pathname.replace(/\/+$/, "");
+      return normalizeTeaRelayBaseUrl(`${url.origin}${cleanPath}`);
+    }
+
+    const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+    if (hashPart) {
+      const hashParams = new URLSearchParams(hashPart);
+      const teaInHash = (hashParams.get("tea") ?? hashParams.get("teaInvite"))?.trim();
+      if (teaInHash && /^[A-Za-z0-9_-]{12,96}$/.test(teaInHash)) {
+        const cleanPath = url.pathname.replace(/\/+$/, "");
+        return normalizeTeaRelayBaseUrl(`${url.origin}${cleanPath}`);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function attachNonEnumerableRelayBaseUrl(
+  parsed: ParsedTeaInviteLink,
+  relayBaseUrl: string | null,
+): ParsedTeaInviteLink {
+  if (relayBaseUrl) {
+    Object.defineProperty(parsed, "relayBaseUrl", {
+      value: relayBaseUrl,
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+  }
+  return parsed;
+}
+
+/**
  * Parses any Tea House invite link or bare invite token:
  * - `https://example.com/tea/invite/<token>#k=<secret>` (and sub-path prefixes)
  * - `https://example.com/?teaInvite=<token>#k=<secret>`
  * - `https://example.com/#tea=<token>&k=<secret>`
- * - `herdrpocket://tea/invite/<token>#k=<secret>`
- * - `herdr://tea/invite/<token>#k=<secret>`
+ * - `herdrpocket://tea/invite/<token>[?relay=<encoded>]#k=<secret>`
+ * - `herdr://tea/invite/<token>[?relay=<encoded>]#k=<secret>`
  * - bare token `t_...`
+ *
+ * Preserves the exact enumerable `{ token, handshakeKey? }` shape for legacy callers while exposing
+ * `relayBaseUrl` non-enumerably; prefer `parseTeaInviteLinkWithRelay` when serializing `relayBaseUrl`.
  */
 export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
   const trimmed = raw.trim();
@@ -480,10 +810,15 @@ export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
     }
   }
 
+  const relayBaseUrl = extractTeaInviteRelayBaseUrl(trimmed);
+
   // Custom schemes: herdrpocket://tea/invite/<token> or herdr://tea/invite/<token>
   const schemeMatch = /^(?:herdrpocket|herdr):\/\/tea\/invite\/([A-Za-z0-9_-]{12,96})\/?(?:\?.*)?$/i.exec(beforeHash);
   if (schemeMatch) {
-    return { token: schemeMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
+    return attachNonEnumerableRelayBaseUrl(
+      { token: schemeMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) },
+      relayBaseUrl,
+    );
   }
 
   // HTTP/HTTPS URL with ?teaInvite=<token>, .../tea/invite/<token>, .../tea/<token>, or #tea=<token>
@@ -492,20 +827,44 @@ export function parseTeaInviteLink(raw: string): ParsedTeaInviteLink | null {
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     const queryToken = url.searchParams.get("teaInvite")?.trim();
     if (queryToken && /^[A-Za-z0-9_-]{12,96}$/.test(queryToken)) {
-      return { token: queryToken, ...(handshakeKey ? { handshakeKey } : {}) };
+      return attachNonEnumerableRelayBaseUrl(
+        { token: queryToken, ...(handshakeKey ? { handshakeKey } : {}) },
+        relayBaseUrl,
+      );
     }
     const pathMatch = /(?:^|\/)tea(?:\/invite)?\/([A-Za-z0-9_-]{12,96})\/?$/i.exec(url.pathname);
     if (pathMatch) {
-      return { token: pathMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) };
+      return attachNonEnumerableRelayBaseUrl(
+        { token: pathMatch[1]!, ...(handshakeKey ? { handshakeKey } : {}) },
+        relayBaseUrl,
+      );
     }
     if (hashToken) {
-      return { token: hashToken, ...(handshakeKey ? { handshakeKey } : {}) };
+      return attachNonEnumerableRelayBaseUrl(
+        { token: hashToken, ...(handshakeKey ? { handshakeKey } : {}) },
+        relayBaseUrl,
+      );
     }
   } catch {
     return null;
   }
 
   return null;
+}
+
+/**
+ * Parses a Tea House invite link and returns an enumerable `{ token, handshakeKey?, relayBaseUrl? }`
+ * object for cross-Relay routing and deep-link propagation.
+ */
+export function parseTeaInviteLinkWithRelay(raw: string): ParsedTeaInviteLinkWithRelay | null {
+  const base = parseTeaInviteLink(raw);
+  if (!base) return null;
+  const relayBaseUrl = extractTeaInviteRelayBaseUrl(raw);
+  return {
+    token: base.token,
+    ...(base.handshakeKey ? { handshakeKey: base.handshakeKey } : {}),
+    ...(relayBaseUrl ? { relayBaseUrl } : {}),
+  };
 }
 
 /** Deterministic DM room ID derived from two sorted Tea House identity IDs. */

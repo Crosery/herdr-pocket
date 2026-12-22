@@ -50,7 +50,7 @@ describe("Track 2 Protocol: Tea House Origin, Owner Activity Frames, and Unified
     assert.equal(normalizeOriginChannel("茶话会"), "tea");
     assert.equal(normalizeOriginChannel("TeaHouse"), "tea");
     assert.equal(normalizeOriginChannel("日历"), "calendar");
-    assert.equal(channelDisplayLabel("tea"), "茶话会");
+    assert.equal(channelDisplayLabel("tea"), "伙伴");
     assert.equal(channelDisplayLabel("calendar"), "日历");
 
     const cleanTeaOrigin = sanitizeAssistantOrigin({
@@ -104,7 +104,7 @@ describe("Track 2 Protocol: Tea House Origin, Owner Activity Frames, and Unified
     assert.equal(normalizeOwnerActivitySurface("ios"), "mobile");
     assert.equal(normalizeOwnerActivitySurface("茶话会"), "tea");
     assert.equal(ownerActivitySurfaceLabel("desktop"), "桌面端");
-    assert.equal(ownerActivitySurfaceLabel("tea"), "茶话会");
+    assert.equal(ownerActivitySurfaceLabel("tea"), "伙伴");
   });
 
   test("formatUnifiedSourceAtlasPrompt produces truthful, heading-free KV-cache-safe atlas text", () => {

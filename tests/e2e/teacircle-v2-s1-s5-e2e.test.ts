@@ -250,7 +250,7 @@ test("S1: Universal Invite Link -> Monochrome Hairline Landing + Real Animated W
     const html = await landingRes.text();
 
     // Clean copy & ZERO awkward copy / technical jargon / pink gradients
-    assert.ok(html.includes("小羊 邀请你加入茶话会"));
+    assert.ok(html.includes("小羊 邀请你加入伙伴"));
     assert.ok(html.includes("前端架构"));
     assert.ok(html.includes("排障调试"));
     assert.ok(html.includes(`herdrpocket://tea/invite/${encodeURIComponent(created.invite.token)}`));

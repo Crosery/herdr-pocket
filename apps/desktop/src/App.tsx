@@ -88,6 +88,7 @@ import {
 } from "./lib/teaHouse";
 import { logger } from "./lib/log";
 import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
+import { scheduleMonacoIdlePrewarm } from "./lib/monacoPrewarm";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import { installDesktopOwnerActivityReporter } from "./lib/ownerActivityReporter";
 import {
@@ -498,6 +499,11 @@ function PocketAppShell() {
     if (boot !== "ready" || isH5Web() || isHarmony()) return;
     return startAutoUpdateChecks();
   }, [boot]);
+
+  useEffect(() => {
+    if (boot !== "ready" || mobileLayout) return;
+    return scheduleMonacoIdlePrewarm();
+  }, [boot, mobileLayout]);
 
   const vpCompletedSeq = voiceAiDownloadStore.use((s) => s.completedSeq);
   const vpCompletedLabel = voiceAiDownloadStore.use((s) => s.completedLabel);
@@ -1043,7 +1049,7 @@ function PocketAppShell() {
             />
             <div className="tea-incoming-toast-body">
               <div className="tea-incoming-toast-top">
-                <span className="tea-incoming-toast-tag">茶话会消息</span>
+                <span className="tea-incoming-toast-tag">伙伴消息</span>
                 <span className="tea-incoming-toast-name truncate">{teaIncomingAlert.senderName}</span>
               </div>
               <div className="tea-incoming-toast-msg truncate">{teaIncomingAlert.preview}</div>
@@ -1053,7 +1059,7 @@ function PocketAppShell() {
             type="button"
             className="tea-incoming-toast-close"
             data-testid="tea-incoming-alert-close-btn"
-            aria-label="关闭茶话会新消息提醒"
+            aria-label="关闭伙伴新消息提醒"
             onClick={dismissTeaIncomingAlert}
           >
             <X size={13} />

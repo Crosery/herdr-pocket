@@ -317,7 +317,7 @@ describe("Tea House Mobile Wave 7 Track 2: Real User Profile & TYPE Cards", () =
     assert.equal(useAssistant.getState().teaHouseEnabled, false);
     await assert.rejects(
       () => updateMobileTeaProfile({ displayName: "不应成功" }),
-      /茶会功能未开启/,
+      /伙伴功能未开启/,
     );
     assert.equal(useTeaHouse.getState().ready, false);
 
@@ -489,14 +489,14 @@ describe("Tea House Mobile Wave 7 Track 2: Real User Profile & TYPE Cards", () =
       "TEA_CARD_TEST_IDS.group",
       "TEA_CARD_TEST_IDS.invite",
       "我的账号",
-      "茶友私聊",
-      "茶桌群聊",
+      "好友消息",
+      "群聊",
       "临时邀请与添加好友",
       "我的显示名称",
       "我的个人状态/签名",
       "Ed25519+X25519",
       "多端同步密钥",
-      "+ 新建茶桌群",
+      "+ 新建群聊",
       "tea-account-avatar-picker",
       "tea-account-display-name-input",
       "tea-account-status-input",

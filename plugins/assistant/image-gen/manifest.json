@@ -7,7 +7,7 @@
   "nameZh": "AI 生图",
   "version": "1.0.0",
   "summary": "Generate, restyle, and refine images via OpenAI-compatible, Gemini, or custom HTTP endpoints.",
-  "summaryZh": "支持 OpenAI 兼容、Gemini 与自定义 HTTP 接口生成与改图，并自动存入媒体库",
+  "summaryZh": "文生图与改图，自动入库",
   "icon": "image",
   "defaultEnabled": false,
   "configFields": [

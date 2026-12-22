@@ -11,8 +11,10 @@
  * - Zero magic time-window throttles (`lastSentRef` 500ms hack removed); reconciliation
  *   uses deterministic `baselineUserIds` identity fencing.
  */
-import { Platform } from "react-native";
+import * as ReactNative from "react-native";
 import { create } from "zustand";
+
+const { Platform } = ReactNative;
 import {
   ALL_ASSISTANT_PLUGIN_IDS,
   SDK_ASSISTANT_PLUGIN_IDS,
@@ -232,9 +234,21 @@ const ASSISTANT_API_TIMEOUT_MS = 15_000;
 /** Extended HTTP upload timeout when sending multimodal image attachments over cellular/Wi-Fi uplinks. */
 const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
 const MAX_RENDER_KEY_ALIASES = 256;
-const WARM_SNAPSHOT_MAX_ITEMS = 30;
+/** Maximum canonical assistant items retained in AsyncStorage warm cache for Frame-0 hydration. */
+export const WARM_SNAPSHOT_MAX_ITEMS = 40;
+/** Maximum UTF-8 serialized byte size of the warm snapshot to eliminate JS-thread serialization freezes. */
+export const WARM_SNAPSHOT_MAX_BYTES = 128 * 1024;
+/** Trailing debounce window (ms) coalescing rapid streaming updates into a single AsyncStorage write. */
+export const WARM_SNAPSHOT_SAVE_DEBOUNCE_MS = 1_500;
+/** Maximum trace steps kept per item in persisted warm snapshots (live state keeps full trace). */
+const WARM_SNAPSHOT_TRACE_MAX_STEPS = 12;
+/** Maximum characters kept per trace step detail/summary inside persisted warm snapshots. */
+const WARM_SNAPSHOT_TRACE_DETAIL_MAX_CHARS = 200;
+/** Maximum thinking prose characters kept per item inside persisted warm snapshots. */
+const WARM_SNAPSHOT_THINKING_MAX_CHARS = 512;
+/** Maximum message text characters kept per item inside persisted warm snapshots. */
+const WARM_SNAPSHOT_TEXT_MAX_CHARS = 8 * 1024;
 const WARM_SNAPSHOT_STORAGE_PREFIX = "herdr.assistant.warm.v1:";
-const WARM_SNAPSHOT_SAVE_DEBOUNCE_MS = 300;
 
 interface PendingOptimisticSend {
   optId: string;
@@ -304,6 +318,8 @@ const itemMutationSeqById = new Map<string, number>();
 const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
 const canonicalToRenderKey = new Map<string, string>();
 let warmSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let warmInteractionCancel: (() => void) | null = null;
+let pendingWarmSave: { key: string; items: readonly AssistantItem[] } | null = null;
 let inFlightLoadController: AbortController | null = null;
 let lastObservedServer: string | null = useSettings.getState().server;
 
@@ -457,36 +473,184 @@ function warmSnapshotStorageKey(server: string): string {
   return `${WARM_SNAPSHOT_STORAGE_PREFIX}${server}`;
 }
 
+const warmUtf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+function utf8ByteLength(text: string): number {
+  if (warmUtf8Encoder) return warmUtf8Encoder.encode(text).byteLength;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function clipWarmText(raw: string, maxChars: number): string {
+  if (raw.length <= maxChars) return raw;
+  let end = maxChars;
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return `${raw.slice(0, end)}…`;
+}
+
+function trimWarmTraceStep(step: NonNullable<AssistantItem["traceSteps"]>[number]): NonNullable<AssistantItem["traceSteps"]>[number] {
+  const copy: Record<string, unknown> = { ...step };
+  for (const field of ["detail", "summary", "text", "output", "input"] as const) {
+    const val = copy[field];
+    if (typeof val === "string" && val.length > WARM_SNAPSHOT_TRACE_DETAIL_MAX_CHARS) {
+      copy[field] = clipWarmText(val, WARM_SNAPSHOT_TRACE_DETAIL_MAX_CHARS);
+    }
+  }
+  return copy as unknown as NonNullable<AssistantItem["traceSteps"]>[number];
+}
+
+function trimWarmAssistantItem(item: AssistantItem): AssistantItem {
+  let next: AssistantItem = item;
+  if (item.attachments?.length) {
+    next = { ...next, attachments: stripWarmAttachmentPreviewUrls(item.attachments) };
+  }
+  if (item.traceSteps && item.traceSteps.length > 0) {
+    const trimmedSteps = item.traceSteps
+      .slice(-WARM_SNAPSHOT_TRACE_MAX_STEPS)
+      .map(trimWarmTraceStep);
+    next = { ...next, traceSteps: trimmedSteps };
+  }
+  if (typeof item.thinking === "string" && item.thinking.length > WARM_SNAPSHOT_THINKING_MAX_CHARS) {
+    next = { ...next, thinking: clipWarmText(item.thinking, WARM_SNAPSHOT_THINKING_MAX_CHARS) };
+  }
+  if (item.text.length > WARM_SNAPSHOT_TEXT_MAX_CHARS) {
+    next = { ...next, text: clipWarmText(item.text, WARM_SNAPSHOT_TEXT_MAX_CHARS) };
+  }
+  return next;
+}
+
+/**
+ * Produces a strictly bounded warm snapshot payload (`<= WARM_SNAPSHOT_MAX_ITEMS` items and
+ * `<= WARM_SNAPSHOT_MAX_BYTES` serialized UTF-8 bytes) without mutating live store items.
+ */
+export function buildBoundedWarmSnapshot(
+  items: readonly AssistantItem[],
+): { items: AssistantItem[]; json: string; bytes: number } {
+  const trimmed = items
+    .filter((it) => !isOptimisticAssistantItem(it))
+    .slice(-WARM_SNAPSHOT_MAX_ITEMS)
+    .map(trimWarmAssistantItem);
+  if (trimmed.length === 0) {
+    return { items: [], json: "[]", bytes: 2 };
+  }
+
+  let kept = trimmed;
+  let json = JSON.stringify(kept);
+  let bytes = utf8ByteLength(json);
+
+  while (kept.length > 1 && bytes > WARM_SNAPSHOT_MAX_BYTES) {
+    // Drop oldest entries progressively until the serialized UTF-8 footprint fits the cap.
+    const dropCount = kept.length > 4 && bytes > WARM_SNAPSHOT_MAX_BYTES * 2 ? Math.ceil(kept.length / 4) : 1;
+    kept = kept.slice(Math.min(kept.length - 1, dropCount));
+    json = JSON.stringify(kept);
+    bytes = utf8ByteLength(json);
+  }
+
+  if (kept.length === 1 && bytes > WARM_SNAPSHOT_MAX_BYTES) {
+    const only = kept[0]!;
+    const stripped: AssistantItem = {
+      id: only.id,
+      ts: only.ts,
+      role: only.role,
+      text: clipWarmText(only.text, WARM_SNAPSHOT_TEXT_MAX_CHARS),
+      ...(only.via ? { via: only.via } : {}),
+    };
+    kept = [stripped];
+    json = JSON.stringify(kept);
+    bytes = utf8ByteLength(json);
+    if (bytes > WARM_SNAPSHOT_MAX_BYTES) {
+      return { items: [], json: "[]", bytes: 2 };
+    }
+  }
+
+  return { items: kept, json, bytes };
+}
+
+function runAfterInteractionsSafe(task: () => void): () => void {
+  const im = (
+    ReactNative as unknown as {
+      InteractionManager?: {
+        runAfterInteractions?: (cb: () => void) => { cancel?: () => void } | void;
+      };
+    }
+  ).InteractionManager;
+  if (im && typeof im.runAfterInteractions === "function") {
+    let cancelled = false;
+    const handle = im.runAfterInteractions(() => {
+      if (!cancelled) task();
+    });
+    return () => {
+      cancelled = true;
+      handle?.cancel?.();
+    };
+  }
+  task();
+  return () => {};
+}
+
 function cancelPendingWarmSnapshotSave(): void {
   if (warmSaveTimer !== null) {
     clearTimeout(warmSaveTimer);
     warmSaveTimer = null;
   }
+  if (warmInteractionCancel !== null) {
+    warmInteractionCancel();
+    warmInteractionCancel = null;
+  }
+  pendingWarmSave = null;
+}
+
+function persistWarmSnapshotEntry(entry: { key: string; items: readonly AssistantItem[] }): void {
+  try {
+    const bounded = buildBoundedWarmSnapshot(entry.items);
+    if (bounded.items.length === 0) {
+      void Promise.resolve(safeAsyncStorage.removeItem(entry.key)).catch(() => {});
+    } else {
+      void Promise.resolve(safeAsyncStorage.setItem(entry.key, bounded.json)).catch(() => {});
+    }
+  } catch {
+    // Ignore storage failures in restricted or mocked environments.
+  }
+}
+
+function flushPendingWarmSnapshotSaveNow(expectedServer?: string | null): void {
+  const entry = pendingWarmSave;
+  cancelPendingWarmSnapshotSave();
+  if (!entry) return;
+  if (!expectedServer || entry.key !== warmSnapshotStorageKey(expectedServer)) return;
+  persistWarmSnapshotEntry(entry);
 }
 
 function scheduleWarmSnapshotSave(server: string | null, items: readonly AssistantItem[]): void {
   if (!server || isMockServer(server)) return;
   cancelPendingWarmSnapshotSave();
-  const canonical = items
-    .filter((it) => !isOptimisticAssistantItem(it))
-    .slice(-WARM_SNAPSHOT_MAX_ITEMS)
-    .map((it) =>
-      it.attachments?.length
-        ? { ...it, attachments: stripWarmAttachmentPreviewUrls(it.attachments) }
-        : it,
-    );
   const key = warmSnapshotStorageKey(server);
+  pendingWarmSave = { key, items };
   warmSaveTimer = setTimeout(() => {
     warmSaveTimer = null;
-    try {
-      if (canonical.length === 0) {
-        void Promise.resolve(safeAsyncStorage.removeItem(key)).catch(() => {});
-      } else {
-        void Promise.resolve(safeAsyncStorage.setItem(key, JSON.stringify(canonical))).catch(() => {});
-      }
-    } catch {
-      // Ignore storage failures in restricted or mocked environments.
-    }
+    const entry = pendingWarmSave;
+    if (!entry) return;
+    warmInteractionCancel = runAfterInteractionsSafe(() => {
+      warmInteractionCancel = null;
+      if (pendingWarmSave !== entry) return;
+      pendingWarmSave = null;
+      if (useSettings.getState().server !== server) return;
+      persistWarmSnapshotEntry(entry);
+    });
   }, WARM_SNAPSHOT_SAVE_DEBOUNCE_MS);
 }
 
@@ -647,9 +811,13 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   itemMutationSeqById.clear();
   canonicalToRenderKey.clear();
   clearMobileAssistantAttachmentCache();
-  cancelPendingWarmSnapshotSave();
   if (mode === "reset-clear" || mode === "remote-reset") {
     clearWarmSnapshot(activeServer);
+  } else {
+    // On logout (`activeServer === null`) or server switch (`serverA -> serverB`), `useSettings.subscribe`
+    // has already cancelled the pending write and `flushPendingWarmSnapshotSaveNow` refuses any write
+    // whose key does not match a non-empty `activeServer` (0 stale write-backs).
+    flushPendingWarmSnapshotSaveNow(activeServer);
   }
   serverBusy = false;
   serverBusyLabel = null;
@@ -689,6 +857,7 @@ useSettings.subscribe(() => {
   const nextServer = useSettings.getState().server;
   if (nextServer !== lastObservedServer) {
     lastObservedServer = nextServer;
+    cancelPendingWarmSnapshotSave();
     resetAssistantThreadFences("server-switch");
   }
 });

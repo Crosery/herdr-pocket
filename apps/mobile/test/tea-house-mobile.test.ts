@@ -263,7 +263,7 @@ describe("Tea House Mobile: Flag, Zero Footprint, E2EE Store, UI & Hygiene", () 
         { key: "chat", label: "对话" },
         { key: "today", label: "今日" },
         { key: "calendar", label: "日历" },
-        { key: "teahouse", label: "茶会" },
+        { key: "teahouse", label: "伙伴" },
       ],
     );
 
@@ -617,9 +617,9 @@ describe("Tea House Mobile: Flag, Zero Footprint, E2EE Store, UI & Hygiene", () 
     const teaHelpersSrc = readMobileText("src/lib/teaHouseHelpers.ts");
 
     // Settings experimental toggle wiring
-    assert.match(settingsSrc, /茶会（实验性）/);
+    assert.match(settingsSrc, /伙伴（实验性）/);
     assert.match(settingsSrc, /setTeaHouseEnabled/);
-    assert.match(settingsSrc, /多端同步的端到端加密好友私聊与茶桌群聊（默认关闭，开启后在助理顶部显示茶会栏目）/);
+    assert.match(settingsSrc, /多端同步的好友私聊与群聊（默认关闭，开启后在助理顶部显示伙伴栏目）/);
 
     // Index segment gating + deep link + fallback
     assert.match(indexSrc, /MobileTeaHouseView/);
@@ -635,8 +635,8 @@ describe("Tea House Mobile: Flag, Zero Footprint, E2EE Store, UI & Hygiene", () 
     assert.match(teaViewSrc, /PocketInput/);
     assert.match(teaViewSrc, /SendPill/);
     assert.match(teaViewSrc, /安全核验/);
-    assert.match(teaViewSrc, /新建茶桌群聊/);
-    assert.match(teaViewSrc, /确认添加茶友/);
+    assert.match(teaViewSrc, /新建群聊/);
+    assert.match(teaViewSrc, /确认添加好友/);
     assert.match(teaViewSrc, /确认加入群聊/);
     assert.match(teaViewSrc, /星野 · 团子/);
     assert.match(teaViewSrc, /filterPinnedPeersExcludingSelf/);

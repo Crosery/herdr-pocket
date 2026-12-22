@@ -19,6 +19,7 @@ import {
 export async function dispatchTeaInviteDeepLinkRoute(input: {
   token?: string | string[] | null;
   k?: string | string[] | null;
+  relay?: string | string[] | null;
   liveUrl?: string | null;
 }): Promise<{ fullUrl: string | null; outcome: "buffered" | "prompt_enable" | "queued" | "ignored" }> {
   let initialUrl: string | null = null;
@@ -30,6 +31,7 @@ export async function dispatchTeaInviteDeepLinkRoute(input: {
   const fullUrl = reconstructMobileTeaInviteUrl({
     token: input.token,
     k: input.k,
+    relay: input.relay,
     rawUrl: input.liveUrl,
     candidateUrls: [getLastObservedIncomingUrl(), initialUrl],
   });
@@ -41,7 +43,11 @@ export async function dispatchTeaInviteDeepLinkRoute(input: {
 }
 
 export default function TeaInviteDeepLinkScreen() {
-  const params = useLocalSearchParams<{ token?: string | string[]; k?: string | string[] }>();
+  const params = useLocalSearchParams<{
+    token?: string | string[];
+    k?: string | string[];
+    relay?: string | string[];
+  }>();
   const liveUrl = typeof Linking.useURL === "function" ? Linking.useURL() : null;
   const dispatchedRef = useRef(false);
 
@@ -51,9 +57,10 @@ export default function TeaInviteDeepLinkScreen() {
     void dispatchTeaInviteDeepLinkRoute({
       token: params.token,
       k: params.k,
+      relay: params.relay,
       liveUrl,
     });
-  }, [params.token, params.k, liveUrl]);
+  }, [params.token, params.k, params.relay, liveUrl]);
 
   return (
     <PageBackground>

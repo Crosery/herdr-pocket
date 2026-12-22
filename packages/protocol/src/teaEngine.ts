@@ -20,12 +20,16 @@ import {
   encryptTeaDmMessage,
   encryptTeaGroupMessage,
   generateGroupSenderKey,
+  generateTeaFederationNonce,
   generateTeaIdentityKeys,
   generateTeaInviteHandshakeKey,
   generateTeaMessageId,
   openTeaDeviceVault,
   sealTeaDeviceVault,
   signTeaDeviceBindProof,
+  signTeaFederationAcceptProof,
+  signTeaFederationDelegation,
+  signTeaFederationHubInviteProof,
   unwrapGroupSenderKey,
   verifyTeaInviteHandshakeMac,
   wrapGroupSenderKey,
@@ -39,18 +43,22 @@ import {
   buildTeaInviteUrl,
   deterministicTeaDmRoomId,
   TEA_FALLBACK_DISPLAY_NAME,
+  isSameTeaRelayBaseUrl,
   normalizeTeaAccountId,
   normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaRelayBaseUrl,
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
-  parseTeaInviteLink,
+  parseTeaInviteLinkWithRelay,
   type TeaBootstrapResponse,
   type TeaCatchupResponse,
   type TeaDecryptedMessage,
   type TeaDeviceVaultRecord,
   type TeaEncryptedMessageEnvelope,
+  type TeaFederationConfigResponse,
+  type TeaFederationLocalInfo,
   type TeaIdentityResetResponse,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -72,6 +80,7 @@ export interface TeaTransportRequestOptions {
 }
 
 export interface TeaTransport {
+  readonly isDemo?: boolean;
   request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T>;
 }
 
@@ -110,6 +119,8 @@ export interface TeaEngineOptions {
   webOrigin?: string;
   /** Optional HTTP(S) Relay base URL used to generate clickable `https://<relay>/tea/invite/<token>#k=<key>` invite links. */
   universalInviteBaseUrl?: string;
+  /** True when backed by local offline demo transport (cannot reach remote Relays). */
+  isDemoMode?: boolean;
   storage?: TeaKeyStorage;
   onChange?: (snapshot: TeaEngineSnapshot) => void;
   /** Fires whenever a newly decrypted live message arrives from another user/assistant. */
@@ -138,6 +149,7 @@ export class TeaHouseEngine {
   private pairSecret: string;
   private readonly webOrigin?: string;
   private readonly universalInviteBaseUrl?: string;
+  private readonly isDemo: boolean;
   private readonly storage?: TeaKeyStorage;
   private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
   private readonly onIncomingMessage?: (message: TeaDecryptedMessage, room: TeaRoomSummary | null) => void;
@@ -146,6 +158,7 @@ export class TeaHouseEngine {
   private avatarId?: string;
   private keys: TeaIdentityKeys | null = null;
   private identity: TeaPublicIdentity | null = null;
+  private localFedInfo: TeaFederationLocalInfo | null = null;
   private peers: TeaPeerView[] = [];
   private rooms = new Map<string, TeaRoomSummary>();
   private messagesByRoom = new Map<string, TeaDecryptedMessage[]>();
@@ -176,6 +189,7 @@ export class TeaHouseEngine {
     this.avatarId = opts.avatarId;
     this.webOrigin = opts.webOrigin;
     this.universalInviteBaseUrl = opts.universalInviteBaseUrl;
+    this.isDemo = Boolean(opts.isDemoMode || opts.transport.isDemo);
     this.storage = opts.storage;
     this.onChange = opts.onChange;
     this.onIncomingMessage = opts.onIncomingMessage;
@@ -412,6 +426,7 @@ export class TeaHouseEngine {
     this.vaultLocked = false;
     this.vaultMeta = null;
     this.vaultVersion = 0;
+    this.localFedInfo = null;
     this.error = null;
   }
 
@@ -506,7 +521,7 @@ export class TeaHouseEngine {
   async updateProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
     const clean = normalizeTeaProfilePatch(patch);
     if (!clean) throw new Error("请填写有效的显示名称、个人状态或内置头像");
-    if (!this.ready || !this.keys) throw new Error("茶会加密身份尚未就绪，请稍后再试");
+    if (!this.ready || !this.keys) throw new Error("伙伴加密身份尚未就绪，请稍后再试");
     const resp = await this.transport.request<{ identity: TeaPublicIdentity }>("/v1/tea/identity", {
       method: "PATCH",
       body: { accountId: this.accountId, ...clean },
@@ -607,7 +622,7 @@ export class TeaHouseEngine {
           `/v1/tea/rooms/${encodeURIComponent(roomId)}/messages?sinceSeq=${cursor}&limit=${TEA_DEFAULT_CATCHUP_LIMIT}`,
         );
         for (const env of resp.messages) {
-          await this.ingestEncryptedEnvelope(env, { isLivePush: false });
+          await this.ingestEncryptedEnvelope(env, { isLivePush: false, isCatchUp: true });
           if (env.roomSeq > cursor) cursor = env.roomSeq;
         }
         if (resp.lastSeq > cursor && resp.messages.length === 0) {
@@ -773,17 +788,45 @@ export class TeaHouseEngine {
     };
   }
 
+  private advanceContiguousSeqWatermark(roomId: string, envRoomSeq: number, isCatchUp: boolean): void {
+    const prev = this.lastSeqByRoom.get(roomId) ?? 0;
+    if (isCatchUp) {
+      if (envRoomSeq > prev) {
+        this.lastSeqByRoom.set(roomId, envRoomSeq);
+      }
+      return;
+    }
+    // Out-of-band ingestion (sendMessage response or live WS push): ONLY advance the catch-up
+    // cursor contiguously so a concurrent incoming message at `prev + 1` is never skipped.
+    const msgs = this.messagesByRoom.get(roomId);
+    if (!msgs || msgs.length === 0) {
+      if (envRoomSeq === prev + 1) {
+        this.lastSeqByRoom.set(roomId, envRoomSeq);
+      }
+      return;
+    }
+    let watermark = prev;
+    const seqs = new Set(msgs.map((m) => m.roomSeq));
+    while (seqs.has(watermark + 1)) {
+      watermark += 1;
+    }
+    if (watermark > prev) {
+      this.lastSeqByRoom.set(roomId, watermark);
+    }
+  }
+
   private async ingestEncryptedEnvelope(
     env: TeaEncryptedMessageEnvelope,
-    opts: { isLivePush: boolean },
+    opts: { isLivePush: boolean; isCatchUp?: boolean },
   ): Promise<TeaDecryptedMessage | null> {
+    const isCatchUp = opts.isCatchUp === true;
     let seen = this.msgIdsByRoom.get(env.roomId);
     if (!seen) {
       seen = new Set<string>();
       this.msgIdsByRoom.set(env.roomId, seen);
     }
     if (seen.has(env.msgId)) {
-      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
       return null;
     }
 
@@ -800,7 +843,7 @@ export class TeaHouseEngine {
 
     // Re-check dedup in case concurrent catch-up ingested the same msgId while we awaited.
     if (seen.has(env.msgId)) {
-      this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+      this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
       return null;
     }
 
@@ -808,7 +851,7 @@ export class TeaHouseEngine {
     const list = this.messagesByRoom.get(env.roomId) ?? [];
     const next = [...list, decrypted].sort((a, b) => a.roomSeq - b.roomSeq);
     this.messagesByRoom.set(env.roomId, next);
-    this.lastSeqByRoom.set(env.roomId, Math.max(this.lastSeqByRoom.get(env.roomId) ?? 0, env.roomSeq));
+    this.advanceContiguousSeqWatermark(env.roomId, env.roomSeq, isCatchUp);
 
     const existingRoom = this.rooms.get(env.roomId);
     if (existingRoom) {
@@ -927,7 +970,7 @@ export class TeaHouseEngine {
       await this.refreshRoomMetadataOnly();
       room = this.rooms.get(roomId);
     }
-    if (!room) throw new Error("未找到对应的茶会会话");
+    if (!room) throw new Error("未找到对应的伙伴会话");
 
     const msgId = customMsgId ?? generateTeaMessageId();
     let payload: { nonce: string; ciphertext: string; signature: string; aad: string };
@@ -1050,6 +1093,79 @@ export class TeaHouseEngine {
     this.emit();
   }
 
+  async getFederationLocalInfo(forceRefresh = false): Promise<TeaFederationLocalInfo | null> {
+    if (this.isDemo) return null;
+    if (!forceRefresh && this.localFedInfo) return this.localFedInfo;
+    try {
+      const info = await this.transport.request<TeaFederationLocalInfo>("/v1/tea/federation/local-info");
+      if (info && typeof info.federationSignPublicKey === "string" && info.federationSignPublicKey) {
+        this.localFedInfo = {
+          federationSignPublicKey: info.federationSignPublicKey,
+          publicBaseUrl: typeof info.publicBaseUrl === "string" ? info.publicBaseUrl : "",
+          isLocalOrPrivate: Boolean(info.isLocalOrPrivate),
+          federationHubUrl: typeof info.federationHubUrl === "string" ? info.federationHubUrl : "",
+        };
+        return this.localFedInfo;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async setFederationHubUrl(federationHubUrl: string): Promise<TeaFederationConfigResponse> {
+    if (this.isDemo) {
+      throw new Error("当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。");
+    }
+    const resp = await this.transport.request<TeaFederationConfigResponse>("/v1/tea/federation/config", {
+      method: "PUT",
+      body: { federationHubUrl },
+    });
+    this.localFedInfo = {
+      federationSignPublicKey: resp.federationSignPublicKey,
+      publicBaseUrl: resp.publicBaseUrl,
+      isLocalOrPrivate: resp.isLocalOrPrivate,
+      federationHubUrl: resp.federationHubUrl,
+    };
+    return resp;
+  }
+
+  private async isCrossRelayInviteTarget(remoteRelayUrl: string | undefined): Promise<boolean> {
+    const normalizedRemote = normalizeTeaRelayBaseUrl(remoteRelayUrl);
+    if (!normalizedRemote) return false;
+    if (this.isDemo) return true;
+    const configuredRelay = normalizeTeaRelayBaseUrl(this.universalInviteBaseUrl);
+    const configuredWeb = normalizeTeaRelayBaseUrl(this.webOrigin);
+    if (configuredRelay && isSameTeaRelayBaseUrl(normalizedRemote, configuredRelay)) {
+      return false;
+    }
+    if (configuredWeb && isSameTeaRelayBaseUrl(normalizedRemote, configuredWeb)) {
+      return false;
+    }
+    const localInfo = await this.getFederationLocalInfo();
+    if (localInfo?.publicBaseUrl && isSameTeaRelayBaseUrl(normalizedRemote, localInfo.publicBaseUrl)) {
+      return false;
+    }
+    if (configuredRelay || configuredWeb) {
+      return true;
+    }
+    if (!localInfo) return false;
+    if (!localInfo.publicBaseUrl) return true;
+    return !isSameTeaRelayBaseUrl(normalizedRemote, localInfo.publicBaseUrl);
+  }
+
+  private mapOlderRelayFederationError(err: unknown): Error {
+    const e = err as { status?: number; code?: string; message?: string } | null;
+    if (
+      e &&
+      e.status === 404 &&
+      (e.code === "not_found" || (!e.code && /not found|暂未启用(?:伙伴|茶会)接口/i.test(String(e.message ?? ""))))
+    ) {
+      return new Error("你当前连接的中继版本暂不支持跨中继联邦，请升级中继至最新版后再试。");
+    }
+    return err instanceof Error ? err : new Error(String(err));
+  }
+
   async createInvite(
     kind: TeaInviteKind,
     roomId?: string,
@@ -1064,6 +1180,40 @@ export class TeaHouseEngine {
       kind,
       roomId,
     });
+
+    let hubAuthBody: Record<string, unknown> = {};
+    if (!this.isDemo) {
+      const localInfo = await this.getFederationLocalInfo(true);
+      if (localInfo?.isLocalOrPrivate && localInfo.federationHubUrl) {
+        const timestampMs = Date.now();
+        const nonce = generateTeaFederationNonce();
+        const hubInviteProof = signTeaFederationHubInviteProof({
+          signPrivateKey: this.keys!.signPrivateKey,
+          creatorIdentityId: this.keys!.identityId,
+          kind,
+          roomId,
+          handshakeMac,
+          ttlMs,
+          timestampMs,
+          nonce,
+        });
+        const delegationCert = signTeaFederationDelegation({
+          identityId: this.keys!.identityId,
+          signPublicKey: this.keys!.signPublicKey,
+          signPrivateKey: this.keys!.signPrivateKey,
+          relayFedSignPublicKey: localInfo.federationSignPublicKey,
+          homeRelayUrl: "",
+          issuedAt: timestampMs,
+        });
+        hubAuthBody = {
+          hubInviteProof,
+          delegationCert,
+          timestampMs,
+          nonce,
+        };
+      }
+    }
+
     const invite = await this.transport.request<TeaInviteCreated>("/v1/tea/invites", {
       method: "POST",
       body: {
@@ -1071,10 +1221,12 @@ export class TeaHouseEngine {
         ...(roomId ? { roomId } : {}),
         ttlMs,
         handshakeMac,
+        ...hubAuthBody,
       },
     });
-    const url = this.universalInviteBaseUrl
-      ? buildTeaUniversalInviteUrl(this.universalInviteBaseUrl, invite.token, handshakeKey)
+    const effectiveBase = invite.hubRelayUrl || this.universalInviteBaseUrl;
+    const url = effectiveBase
+      ? buildTeaUniversalInviteUrl(effectiveBase, invite.token, handshakeKey)
       : buildTeaInviteUrl(invite.token, handshakeKey, this.webOrigin);
     return { invite, url, handshakeKey };
   }
@@ -1085,14 +1237,37 @@ export class TeaHouseEngine {
     handshakeKey: string;
   }> {
     if (!this.keys) await this.init();
-    const parsed = parseTeaInviteLink(linkOrToken);
+    const parsed = parseTeaInviteLinkWithRelay(linkOrToken);
     if (!parsed) throw new Error("邀请链接格式无效");
     if (!parsed.handshakeKey) {
       throw new Error("邀请链接缺少端到端握手密钥（#k=），已拒绝连接");
     }
-    const preview = await this.transport.request<TeaInvitePreview>(
-      `/v1/tea/invites/${encodeURIComponent(parsed.token)}`,
-    );
+
+    const crossRelay = await this.isCrossRelayInviteTarget(parsed.relayBaseUrl);
+    let preview: TeaInvitePreview;
+    if (crossRelay) {
+      if (this.isDemo) {
+        throw new Error(
+          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。",
+        );
+      }
+      try {
+        preview = await this.transport.request<TeaInvitePreview>("/v1/tea/invites/remote-preview", {
+          method: "POST",
+          body: {
+            remoteRelayUrl: parsed.relayBaseUrl,
+            token: parsed.token,
+          },
+        });
+      } catch (err) {
+        throw this.mapOlderRelayFederationError(err);
+      }
+    } else {
+      preview = await this.transport.request<TeaInvitePreview>(
+        `/v1/tea/invites/${encodeURIComponent(parsed.token)}`,
+      );
+    }
+
     const macValid = verifyTeaInviteHandshakeMac(parsed.handshakeKey, preview.handshakeMac, {
       identityId: preview.creator.identityId,
       signPublicKey: preview.creator.signPublicKey,
@@ -1113,14 +1288,89 @@ export class TeaHouseEngine {
 
   async acceptInvite(linkOrToken: string): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
     if (!this.keys) await this.init();
-    const parsed = parseTeaInviteLink(linkOrToken);
+    const parsed = parseTeaInviteLinkWithRelay(linkOrToken);
     if (!parsed) throw new Error("邀请链接格式无效");
     // Fail closed: authenticate creator public keys against `#k=` handshake secret BEFORE consuming.
     const verified = await this.previewInvite(linkOrToken);
-    const resp = await this.transport.request<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>(
-      `/v1/tea/invites/${encodeURIComponent(parsed.token)}/accept`,
-      { method: "POST" },
-    );
+    let crossRelay = await this.isCrossRelayInviteTarget(parsed.relayBaseUrl);
+    if (crossRelay && !this.isDemo) {
+      const localInfo = await this.getFederationLocalInfo();
+      if (
+        localInfo &&
+        verified.preview.federationSignPublicKey &&
+        verified.preview.federationSignPublicKey === localInfo.federationSignPublicKey
+      ) {
+        crossRelay = false;
+      } else if (
+        localInfo?.publicBaseUrl &&
+        verified.preview.homeRelayUrl &&
+        isSameTeaRelayBaseUrl(verified.preview.homeRelayUrl, localInfo.publicBaseUrl)
+      ) {
+        crossRelay = false;
+      }
+    }
+
+    let resp: { room: TeaRoomSummary; peer: TeaPublicIdentity };
+    if (crossRelay) {
+      if (this.isDemo) {
+        throw new Error(
+          "当前处于本地演示模式，无法连接远程中继邀请。请先连接或部署自己的 Herdr Pocket 中继后再添加好友。",
+        );
+      }
+      const localInfo = await this.getFederationLocalInfo();
+      if (!localInfo) {
+        throw new Error("你当前连接的中继版本暂不支持跨中继联邦，请升级中继至最新版后再试。");
+      }
+      const timestampMs = Date.now();
+      const nonce = generateTeaFederationNonce();
+      const acceptorRelayUrl = localInfo.isLocalOrPrivate ? "" : localInfo.publicBaseUrl;
+      const originRelayUrl = normalizeTeaRelayBaseUrl(verified.preview.homeRelayUrl ?? parsed.relayBaseUrl) ?? parsed.relayBaseUrl!;
+      const acceptProof = signTeaFederationAcceptProof({
+        signPrivateKey: this.keys!.signPrivateKey,
+        token: parsed.token,
+        originRelayUrl,
+        acceptor: {
+          identityId: this.keys!.identityId,
+          signPublicKey: this.keys!.signPublicKey,
+          dhPublicKey: this.keys!.dhPublicKey,
+        },
+        acceptorRelayUrl,
+        timestampMs,
+        nonce,
+      });
+      const delegationCert = signTeaFederationDelegation({
+        identityId: this.keys!.identityId,
+        signPublicKey: this.keys!.signPublicKey,
+        signPrivateKey: this.keys!.signPrivateKey,
+        relayFedSignPublicKey: localInfo.federationSignPublicKey,
+        homeRelayUrl: acceptorRelayUrl,
+        issuedAt: timestampMs,
+      });
+      try {
+        resp = await this.transport.request<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>(
+          "/v1/tea/invites/remote-accept",
+          {
+            method: "POST",
+            body: {
+              remoteRelayUrl: parsed.relayBaseUrl,
+              token: parsed.token,
+              acceptProof,
+              delegationCert,
+              timestampMs,
+              nonce,
+            },
+          },
+        );
+      } catch (err) {
+        throw this.mapOlderRelayFederationError(err);
+      }
+    } else {
+      resp = await this.transport.request<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>(
+        `/v1/tea/invites/${encodeURIComponent(parsed.token)}/accept`,
+        { method: "POST" },
+      );
+    }
+
     if (
       resp.peer.identityId !== verified.preview.creator.identityId ||
       resp.peer.signPublicKey !== verified.preview.creator.signPublicKey ||
@@ -1173,8 +1423,12 @@ export class TeaHouseEngine {
     }
     if (!this.ready || !this.keys) return false;
     if (frame.type === "tea_message" && frame.message) {
-      await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true });
+      const prevWatermark = this.lastSeqByRoom.get(frame.message.roomId) ?? 0;
+      await this.ingestEncryptedEnvelope(frame.message, { isLivePush: true, isCatchUp: false });
       this.emit();
+      if (frame.message.roomSeq > prevWatermark + 1) {
+        void this.catchUpRoom(frame.message.roomId).catch(() => {});
+      }
       return true;
     }
     if (frame.type === "tea_room_update") {
@@ -1307,8 +1561,8 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     keys: generateTeaIdentityKeys(),
     displayName: "星野 · 团子",
     avatarId: "kuro-cat",
-    status: "刚刚加入茶话会",
-    statusText: "刚刚加入茶话会",
+    status: "刚刚加入伙伴",
+    statusText: "刚刚加入伙伴",
     specialties: ["设计评审", "日常效率"],
     bio: "喜欢整理灵感、梳理节奏和一起聊产品体验",
     pinned: false,
@@ -1416,7 +1670,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
 
       const greeting =
         actor.displayName.startsWith("林溪")
-          ? "茶话会已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
+          ? "伙伴已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
           : actor.displayName.startsWith("知夏")
             ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
             : "晚点在周末研发群聊里一起过一下发版清单。";
@@ -1445,7 +1699,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       ]);
     }
 
-    // Seed one E2EE Group room ("周末研发茶话会") with real Sender Keys!
+    // Seed one E2EE Group room ("周末研发伙伴群") with real Sender Keys!
     const grpId = "grp_demo_weekend_tea";
     const fox = demoPeers[0]!;
     const shiba = demoPeers[1]!;
@@ -1461,7 +1715,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     const grpRoom: TeaRoomSummary = {
       id: grpId,
       kind: "group",
-      title: "周末研发茶话会",
+      title: "周末研发伙伴群",
       createdBy: owner.identityId,
       lastSeq: 1,
       createdAt: now - 1_800_000,
@@ -1522,7 +1776,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       senderKeys: fox.keys,
       senderDeviceId: `demo-dev-${fox.keys.identityId.slice(4, 10)}`,
       senderKeyBytes: foxSk,
-      plaintext: "欢迎来到周末研发茶话会！大家可以在这里同步进展、互相交流想法。",
+      plaintext: "欢迎来到周末研发伙伴群！大家可以在这里同步进展、互相交流想法。",
     });
     messagesByRoom.set(grpId, [
       {
@@ -1541,6 +1795,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
   };
 
   const transport: TeaTransport = {
+    isDemo: true,
     async request<T>(path: string, opts?: TeaTransportRequestOptions): Promise<T> {
       const method = opts?.method ?? (opts?.body !== undefined ? "POST" : "GET");
       const body = (opts?.body ?? {}) as Record<string, unknown>;
@@ -1568,7 +1823,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       }
       if (path === "/v1/tea/identity/reset" && method === "POST") {
         if (body.confirmReset !== true) {
-          throw Object.assign(new Error("重置茶会身份必须显式确认 confirmReset: true"), {
+          throw Object.assign(new Error("重置伙伴身份必须显式确认 confirmReset: true"), {
             status: 400,
             code: "confirm_reset_required",
           });
@@ -1980,7 +2235,7 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
           dhPublicKey: actor.keys.dhPublicKey,
           fingerprint: actor.keys.fingerprint,
           pinned: false,
-          status: "刚刚加入茶话会",
+          status: "刚刚加入伙伴",
           createdAt: now,
           updatedAt: now,
         });

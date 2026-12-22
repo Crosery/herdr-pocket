@@ -6,6 +6,7 @@ import { join, sep } from "node:path";
 import { isDirectRun, normalizeCliArgs, REPO_ROOT } from "./lib.mjs";
 
 const UI_GUARD = "tests/guardrails/brand-and-ui-qa-gates.test.ts";
+const RENAME_COMPAT_TEST = "tests/contracts/rename-partner-connections-compat.test.ts";
 const DELIVERY_TEST = "tests/guardrails/delivery-report-and-qa-0333.test.ts";
 const WAKE_TEST = "tests/guardrails/seamless-dormant-no-manual-recovery.test.ts";
 const BRAND = "scripts/verify/brand-hygiene-watchdog.mjs";
@@ -21,6 +22,12 @@ const RUN_TIMEOUT_MS = 60_000; // Hard ceiling per isolated test process, never 
 const cases = [
   { id: "brand/drop-finding", file: BRAND, test: UI_GUARD,
     target: /brand sentinel detects/, from: "for (const match of text.matchAll(rule.regex)) {", to: "for (const match of [].slice(0)) {" },
+  { id: "brand/drop-retired-partner-word", file: BRAND, test: RENAME_COMPAT_TEST,
+    target: /brand watchdog rejects retired partner and connection wording/,
+    from: "\\u8336\\u8bdd\\u4f1a|\\u793e\\u4ea4\\u8d26\\u53f7", to: "\\u793e\\u4ea4\\u8d26\\u53f7" },
+  { id: "brand/drop-retired-connection-word", file: BRAND, test: RENAME_COMPAT_TEST,
+    target: /brand watchdog rejects retired partner and connection wording/,
+    from: "\\u8336\\u8bdd\\u4f1a|\\u793e\\u4ea4\\u8d26\\u53f7", to: "\\u8336\\u8bdd\\u4f1a" },
   { id: "peer/omit-reset", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
     target: /seeded bare peer command property/, from: "new|clear|reset|fresh|compact", to: "new|clear|fresh|compact" },
   { id: "peer/allow-new", file: "apps/hostd/src/peers.ts", test: PEER_TEST,
@@ -48,6 +55,26 @@ const cases = [
     test: "apps/relay/test/v0341-task-auto-completion-and-pbt.test.ts",
     target: /matchOpenTasksForAgentCompletion/, from: 'if (ctx.verdict !== "ok") return [];',
     to: "if (false) return [];" },
+  { id: "portalCodec/sps-zero-reorder", file: "packages/protocol/src/portalVideoCodec.ts",
+    test: "packages/protocol/test/p0-portal-binary-codec-and-sps-zero-reorder.test.ts",
+    target: /H\.264 SPS bit-level rewriter enforces max_num_reorder_frames=0/,
+    from: "w.writeUE(0); // max_num_reorder_frames = 0",
+    to: "w.writeUE(4); // max_num_reorder_frames = 0" },
+  { id: "portalSim/blackhole-drop", file: "packages/protocol/src/portalSim.ts",
+    test: "packages/protocol/test/p0-portal-binary-codec-and-sps-zero-reorder.test.ts",
+    target: /PortalWeakNetSimulator is 100% seed-deterministic/,
+    from: "if (this.isInBlackhole(nowMs)) {",
+    to: "if (false && this.isInBlackhole(nowMs)) {" },
+  { id: "portalRelay/drop-oldest-gop-backpressure", file: "apps/relay/src/binaryPortalQueue.ts",
+    test: "apps/relay/test/p0-relay-binary-portal-fastpath-and-backpressure.test.ts",
+    target: /RelayBinaryPortalQueue enforces micro-batching/,
+    from: "// Slow-consumer backpressure: NEVER accumulate a multi-second FIFO queue.\n    if (buffered > this.highWaterBytes) {",
+    to: "// Slow-consumer backpressure: NEVER accumulate a multi-second FIFO queue.\n    if (false && buffered > this.highWaterBytes) {" },
+  { id: "portalWebCodecs/stall-escalation", file: "apps/desktop/src/lib/portalWebCodecs.ts",
+    test: "apps/desktop/test/p0-portal-webcodecs-stall-recovery-and-crisp-stage.test.ts",
+    target: /G2-WCD-STALL: 20-round WebCodecs silent stall injection/,
+    from: 'if (input.activeCodec !== "h264") {',
+    to: "if (false) {" },
 ];
 
 const deliveryCases = [

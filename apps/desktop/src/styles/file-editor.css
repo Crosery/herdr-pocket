@@ -164,6 +164,7 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   background: var(--surface);
 }
@@ -182,6 +183,7 @@
   min-height: 0;
   border-left: 1px solid var(--divider);
   overflow: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
 }
 
@@ -782,6 +784,10 @@
   gap: 2px;
 }
 
+.pocket-monaco-popover-body > * {
+  flex-shrink: 0;
+}
+
 .pocket-monaco-popover-section {
   padding: 4px 8px 3px;
   font-size: calc(10.5px * var(--ts, 1));
@@ -898,10 +904,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 30px;
-  padding: 4px 12px;
+  min-height: 26px;
+  padding: 3px 10px;
   border-bottom: 1px solid var(--divider);
-  background: var(--surface-2);
+  background: var(--surface);
 }
 
 .viewer-isolated-html-badge {
@@ -909,12 +915,12 @@
   align-items: center;
   gap: 5px;
   height: 20px;
-  padding: 0 8px;
-  border-radius: var(--r-pill);
-  background: var(--mint-soft);
-  color: var(--mint-text);
+  padding: 0 4px;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--muted);
   font-size: calc(11px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
 }

@@ -59,7 +59,7 @@ export const MOBILE_BUILTIN_COMPUTER_USE_PACK: PluginPackV1 = {
   category: "capability",
   icon: "monitor",
   description: "Cross-platform desktop & Android automation powered by Daily-AC/opencu (MIT).",
-  descriptionZh: "跨平台桌面与 Android 自动化操控，支持实时画面预览、虚拟光标与一键人工接管/急停",
+  descriptionZh: "桌面与 Android 自动化操控",
   tags: ["computer-use", "desktop", "android", "opencu"],
   platforms: ["desktop", "h5", "mobile"],
   optional: true,

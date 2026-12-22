@@ -28,7 +28,7 @@ export const MobileTeaInviteEnableGate = memo(function MobileTeaInviteEnableGate
       useTeaHouse.getState().consumePendingOpenTeaHouseTab();
       router.replace(TEA_SCAN_TARGET_ROUTE);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "开启茶话会或查看邀请失败";
+      const msg = err instanceof Error ? err.message : "开启伙伴或查看邀请失败";
       showAppToast(msg, { tone: "error" });
     } finally {
       setBusy(false);
@@ -39,8 +39,8 @@ export const MobileTeaInviteEnableGate = memo(function MobileTeaInviteEnableGate
     <PocketDialog
       visible={Boolean(inviteEnablePromptUrl)}
       onDismiss={handleDismiss}
-      title="收到茶会邀请"
-      body="收到茶会好友邀请，是否开启茶会并查看？开启后将自动加载对方名片供你确认添加。"
+      title="收到伙伴邀请"
+      body="收到伙伴好友邀请，是否开启伙伴并查看？开启后将自动加载对方名片供你确认添加。"
       actions={[
         {
           label: "暂不开启",

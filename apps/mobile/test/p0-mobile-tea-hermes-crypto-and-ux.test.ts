@@ -478,9 +478,9 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
         const groupIdx = html.indexOf(`data-testid="${TEA_CARD_TEST_IDS.group}"`);
         const inviteIdx = html.indexOf(`data-testid="${TEA_CARD_TEST_IDS.invite}"`);
         assert.ok(accountIdx >= 0 && dmIdx > accountIdx && groupIdx > dmIdx && inviteIdx > groupIdx);
-        assert.ok(html.includes("茶友私聊"), `${label}: missing 茶友私聊 heading`);
-        assert.ok(html.includes("茶桌群聊"), `${label}: missing 茶桌群聊 heading`);
-        assert.ok(html.includes("+ 新建茶桌群"), `${label}: missing 1-tap + 新建茶桌群 button`);
+        assert.ok(html.includes("好友消息"), `${label}: missing 好友消息 heading`);
+        assert.ok(html.includes("群聊"), `${label}: missing 群聊 heading`);
+        assert.ok(html.includes("+ 新建群聊"), `${label}: missing 1-tap + 新建群聊 button`);
         assert.ok(html.includes("posters/fox-architect.webp"), `${label}: peer avatars must be visible on first screen`);
       }
 
@@ -663,7 +663,7 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
       const emptyShellHtml = renderMobileTea("light");
       assert.ok(emptyShellHtml.includes('data-testid="tea-mobile-vault-guide"'));
       assert.ok(emptyShellHtml.includes('data-testid="tea-mobile-one-click-init-btn"'));
-      assert.ok(emptyShellHtml.includes("一键初始化茶话会"));
+      assert.ok(emptyShellHtml.includes("一键初始化伙伴"));
       assert.equal(emptyShellHtml.includes("重试连接"), false, "vaultLocked must not show generic transport error banner");
 
       // (b) Populated locked vault -> auto-expands inline sync-key unlock input + dual choice

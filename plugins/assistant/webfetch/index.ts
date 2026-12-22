@@ -5,7 +5,7 @@ export const manifest: PluginManifest = {
   scope: "assistant",
   category: "tools",
   name: "网络搜索与网页阅读",
-  summary: "支持多引擎网络搜索与公开网页正文抓取，供小羊实时调研参考",
+  summary: "联网搜索与网页正文阅读",
   defaultEnabled: false,
   tools: ["web_search", "fetch_webpage"],
   icon: "book-open",

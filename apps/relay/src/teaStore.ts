@@ -11,6 +11,10 @@ import {
   TEA_DEFAULT_ACCOUNT_ID,
   TEA_DEFAULT_CATCHUP_LIMIT,
   TEA_FALLBACK_DISPLAY_NAME,
+  TEA_FEDERATION_HUB_WATCH_RETENTION_MS,
+  TEA_FEDERATION_MAX_CLOCK_SKEW_MS,
+  TEA_FEDERATION_MAX_SYNC_ROOMS,
+  TEA_FEDERATION_NONCE_TTL_MS,
   TEA_INVITE_MIN_TTL_MS,
   TEA_INVITE_TTL_MS,
   TEA_MAX_CATCHUP_LIMIT,
@@ -22,17 +26,27 @@ import {
   computeTeaFingerprint,
   deriveTeaIdentityId,
   deterministicTeaDmRoomId,
+  generateTeaFederationKeyPair,
+  isSameTeaRelayBaseUrl,
   normalizeTeaAccountId,
   normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaRelayBaseUrl,
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
   verifyTeaDeviceBindProof,
+  verifyTeaFederationAcceptProof,
+  verifyTeaFederationDelegation,
+  verifyTeaFederationHubInviteProof,
+  verifyTeaMessageEnvelopeSignature,
+  verifyTeaSenderKeyWrapSignature,
   type TeaBootstrapResponse,
   type TeaCatchupResponse,
   type TeaDeviceVaultRecord,
   type TeaEncryptedMessageEnvelope,
+  type TeaFederationDelegationCert,
+  type TeaFederationKeyPair,
   type TeaIdentityResetResponse,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -46,6 +60,7 @@ import {
   type TeaSenderKeyWrapEnvelope,
   type TeaVaultGetResponse,
 } from "@herdr-pocket/protocol";
+import { Sealer } from "./assistant/configstore.ts";
 
 export class TeaHttpError extends Error {
   readonly status: number;
@@ -66,6 +81,9 @@ interface IdentityRow {
   status_text: string | null;
   specialties_json: string | null;
   bio: string | null;
+  home_relay_url: string | null;
+  federation_pubkey: string | null;
+  delegation_cert_json: string | null;
   sign_public_key: string;
   dh_public_key: string;
   fingerprint: string;
@@ -107,6 +125,9 @@ interface RoomRow {
   last_seq: number;
   created_at: number;
   updated_at: number;
+  origin_relay_url: string | null;
+  origin_federation_pubkey: string | null;
+  remote_pull_seq: number | null;
 }
 
 interface RoomMemberRow {
@@ -121,6 +142,7 @@ interface RoomMemberRow {
   avatar_id: string | null;
   specialties_json: string | null;
   bio: string | null;
+  home_relay_url: string | null;
   sign_public_key: string;
   dh_public_key: string;
   fingerprint: string;
@@ -180,9 +202,12 @@ function isBase64UrlToken(s: unknown, minLen: number, maxLen: number): s is stri
 
 export class TeaStore {
   private readonly db: DatabaseSync;
+  private readonly sealer: Sealer;
+  private cachedFederationKeys: TeaFederationKeyPair | null = null;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, sealer?: Sealer) {
     this.db = db;
+    this.sealer = sealer ?? new Sealer(null);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS tea_identities (
         identity_id TEXT PRIMARY KEY,
@@ -295,9 +320,34 @@ export class TeaStore {
         replied_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS tea_consults_participants ON tea_consults (requester_identity_id, target_identity_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS tea_federation_keys (
+        key_id TEXT PRIMARY KEY,
+        sign_public_key TEXT NOT NULL,
+        sign_private_key_enc TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tea_federation_nonces (
+        nonce_key TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS tea_federation_nonces_expires ON tea_federation_nonces (expires_at);
+
+      CREATE TABLE IF NOT EXISTS tea_federation_hub_watches (
+        hub_relay_url TEXT NOT NULL,
+        member_identity_id TEXT NOT NULL,
+        hub_federation_pubkey TEXT NOT NULL,
+        delegation_cert_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        poll_until INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (hub_relay_url, member_identity_id)
+      );
+      CREATE INDEX IF NOT EXISTS tea_federation_hub_watches_expires ON tea_federation_hub_watches (expires_at);
     `);
 
-    // Idempotent schema migrations for databases created before kdf/handshake_mac/profile columns existed.
+    // Idempotent schema migrations for databases created before kdf/handshake_mac/profile/federation columns existed.
     this.ensureColumn("tea_device_vault", "kdf", "TEXT NOT NULL DEFAULT 'pbkdf2-sha256'");
     this.ensureColumn("tea_device_vault", "kdf_iterations", `INTEGER NOT NULL DEFAULT ${TEA_VAULT_PBKDF2_ITERATIONS}`);
     this.ensureColumn("tea_invites", "handshake_mac", "TEXT NOT NULL DEFAULT ''");
@@ -306,6 +356,14 @@ export class TeaStore {
     // Public privacy-safe capability card for Assistant Social Consultation Circle.
     this.ensureColumn("tea_identities", "specialties_json", "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn("tea_identities", "bio", "TEXT NOT NULL DEFAULT ''");
+    // Cross-Relay zero-knowledge federation columns.
+    this.ensureColumn("tea_identities", "home_relay_url", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tea_identities", "federation_pubkey", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tea_identities", "delegation_cert_json", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tea_rooms", "origin_relay_url", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tea_rooms", "origin_federation_pubkey", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("tea_rooms", "remote_pull_seq", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tea_federation_hub_watches", "poll_until", "INTEGER NOT NULL DEFAULT 0");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -344,6 +402,7 @@ export class TeaStore {
   private mapIdentity(row: IdentityRow): TeaPublicIdentity {
     const specialties = this.parseSpecialtiesJson(row.specialties_json);
     const bio = row.bio ? normalizeTeaBio(row.bio) : "";
+    const homeRelayUrl = row.home_relay_url ? normalizeTeaRelayBaseUrl(row.home_relay_url) : null;
     return {
       identityId: row.identity_id,
       accountId: row.account_id,
@@ -352,6 +411,7 @@ export class TeaStore {
       ...(row.status_text ? { statusText: row.status_text } : {}),
       ...(specialties.length > 0 ? { specialties } : {}),
       ...(bio ? { bio } : {}),
+      ...(homeRelayUrl ? { homeRelayUrl } : {}),
       signPublicKey: row.sign_public_key,
       dhPublicKey: row.dh_public_key,
       fingerprint: row.fingerprint,
@@ -417,7 +477,7 @@ export class TeaStore {
   requireBoundIdentity(deviceId: string): TeaPublicIdentity {
     const id = this.getBoundIdentityForDevice(deviceId);
     if (!id) {
-      throw new TeaHttpError(400, "tea_identity_required", "请先初始化茶会加密身份");
+      throw new TeaHttpError(400, "tea_identity_required", "请先初始化伙伴加密身份");
     }
     return id;
   }
@@ -456,7 +516,7 @@ export class TeaStore {
       !isBase64UrlToken(params.dhPublicKey, 40, 64) ||
       !isBase64UrlToken(params.proofSignature, 80, 128)
     ) {
-      throw new TeaHttpError(400, "invalid_key_material", "茶会身份公钥或签名证明格式无效");
+      throw new TeaHttpError(400, "invalid_key_material", "伙伴身份公钥或签名证明格式无效");
     }
     const identityId = deriveTeaIdentityId(params.signPublicKey, params.dhPublicKey);
     const verified = verifyTeaDeviceBindProof(
@@ -467,7 +527,7 @@ export class TeaStore {
       params.proofSignature,
     );
     if (!verified) {
-      throw new TeaHttpError(403, "invalid_proof", "茶会身份签名校验失败，拒绝绑定设备");
+      throw new TeaHttpError(403, "invalid_proof", "伙伴身份签名校验失败，拒绝绑定设备");
     }
 
     const accountId = normalizeTeaAccountId(params.accountId);
@@ -651,7 +711,7 @@ export class TeaStore {
       };
     }
     if (binding && vaultRow.identity_id !== binding.identity_id) {
-      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他茶会身份，禁止读取该密钥保险箱");
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他伙伴身份，禁止读取该密钥保险箱");
     }
     const idRow = this.db
       .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
@@ -724,7 +784,7 @@ export class TeaStore {
     cleared: TeaIdentityResetResponse["cleared"];
   } {
     if (params.confirmReset !== true) {
-      throw new TeaHttpError(400, "confirm_reset_required", "重置茶会身份必须显式确认 confirmReset: true");
+      throw new TeaHttpError(400, "confirm_reset_required", "重置伙伴身份必须显式确认 confirmReset: true");
     }
 
     const binding = this.db
@@ -735,7 +795,7 @@ export class TeaStore {
         ? normalizeTeaAccountId(params.accountId)
         : (binding?.account_id ?? TEA_DEFAULT_ACCOUNT_ID);
     if (binding && binding.account_id !== accountId) {
-      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止重置该账号茶会身份");
+      throw new TeaHttpError(403, "vault_account_mismatch", "当前设备已绑定其他账号，禁止重置该账号伙伴身份");
     }
 
     const resetAt = Date.now();
@@ -991,7 +1051,7 @@ export class TeaStore {
         .prepare("SELECT * FROM tea_device_vault WHERE account_id = ?")
         .get(accountId) as VaultRow | undefined;
       if (existing && existing.identity_id !== caller.identityId) {
-        throw new TeaHttpError(409, "vault_identity_conflict", "该账号已绑定其他茶会身份");
+        throw new TeaHttpError(409, "vault_identity_conflict", "该账号已绑定其他伙伴身份");
       }
       this.db
         .prepare(
@@ -1028,7 +1088,7 @@ export class TeaStore {
     const memberRows = this.db
       .prepare(
         `SELECT m.room_id, m.identity_id, m.role, m.joined_at, m.left_at, m.key_epoch, m.sender_key_wraps_json,
-                i.display_name, i.avatar_id, i.specialties_json, i.bio, i.sign_public_key, i.dh_public_key, i.fingerprint
+                i.display_name, i.avatar_id, i.specialties_json, i.bio, i.home_relay_url, i.sign_public_key, i.dh_public_key, i.fingerprint
          FROM tea_room_members m
          JOIN tea_identities i ON i.identity_id = m.identity_id
          WHERE m.room_id = ?
@@ -1069,12 +1129,14 @@ export class TeaStore {
       }
       const specialties = this.parseSpecialtiesJson(m.specialties_json);
       const bio = m.bio ? normalizeTeaBio(m.bio) : "";
+      const homeRelayUrl = m.home_relay_url ? normalizeTeaRelayBaseUrl(m.home_relay_url) : null;
       return {
         identityId: m.identity_id,
         displayName: m.display_name,
         ...(m.avatar_id ? { avatarId: m.avatar_id } : {}),
         ...(specialties.length > 0 ? { specialties } : {}),
         ...(bio ? { bio } : {}),
+        ...(homeRelayUrl ? { homeRelayUrl } : {}),
         signPublicKey: m.sign_public_key,
         dhPublicKey: m.dh_public_key,
         fingerprint: m.fingerprint,
@@ -1092,6 +1154,9 @@ export class TeaStore {
       if (peer) title = peer.displayName;
     }
 
+    const originRelayUrl = roomRow.origin_relay_url ? normalizeTeaRelayBaseUrl(roomRow.origin_relay_url) : null;
+    const isFederated = Boolean(originRelayUrl || members.some((m) => Boolean(m.homeRelayUrl)));
+
     return {
       id: roomRow.id,
       kind: roomRow.kind as "dm" | "group",
@@ -1100,6 +1165,8 @@ export class TeaStore {
       lastSeq: roomRow.last_seq,
       createdAt: roomRow.created_at,
       updatedAt: roomRow.updated_at,
+      ...(originRelayUrl ? { originRelayUrl } : {}),
+      ...(isFederated ? { federated: true } : {}),
       members,
     };
   }
@@ -1112,7 +1179,7 @@ export class TeaStore {
     const peerRows = this.db
       .prepare(
         `SELECT p.peer_identity_id, p.pinned, p.status, p.created_at, p.updated_at,
-                i.display_name, i.avatar_id, i.status_text, i.specialties_json, i.bio, i.sign_public_key, i.dh_public_key, i.fingerprint
+                i.display_name, i.avatar_id, i.status_text, i.specialties_json, i.bio, i.home_relay_url, i.sign_public_key, i.dh_public_key, i.fingerprint
          FROM tea_peers p
          JOIN tea_identities i ON i.identity_id = p.peer_identity_id
          WHERE p.owner_identity_id = ?
@@ -1129,6 +1196,7 @@ export class TeaStore {
       status_text: string | null;
       specialties_json: string | null;
       bio: string | null;
+      home_relay_url: string | null;
       sign_public_key: string;
       dh_public_key: string;
       fingerprint: string;
@@ -1137,6 +1205,7 @@ export class TeaStore {
     const peers: TeaPeerView[] = peerRows.map((p) => {
       const specialties = this.parseSpecialtiesJson(p.specialties_json);
       const bio = p.bio ? normalizeTeaBio(p.bio) : "";
+      const homeRelayUrl = p.home_relay_url ? normalizeTeaRelayBaseUrl(p.home_relay_url) : null;
       return {
         peerIdentityId: p.peer_identity_id,
         displayName: p.display_name,
@@ -1144,6 +1213,7 @@ export class TeaStore {
         ...(p.status_text ? { statusText: p.status_text } : {}),
         ...(specialties.length > 0 ? { specialties } : {}),
         ...(bio ? { bio } : {}),
+        ...(homeRelayUrl ? { homeRelayUrl } : {}),
         signPublicKey: p.sign_public_key,
         dhPublicKey: p.dh_public_key,
         fingerprint: p.fingerprint,
@@ -1606,7 +1676,7 @@ export class TeaStore {
         .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
         .get(roomId, caller.identityId) as { left_at: number | null } | undefined;
       if (!member || member.left_at !== null) {
-        throw new TeaHttpError(404, "not_room_member", "当前不在该茶会房间中");
+        throw new TeaHttpError(404, "not_room_member", "当前不在该伙伴房间中");
       }
       this.db
         .prepare("UPDATE tea_room_members SET left_at = ? WHERE room_id = ? AND identity_id = ?")
@@ -1661,7 +1731,7 @@ export class TeaStore {
     return this.runInTx(() => {
       const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
       if (!room) {
-        throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+        throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
       }
       const member = this.db
         .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
@@ -1746,7 +1816,7 @@ export class TeaStore {
     const caller = this.requireBoundIdentity(deviceId);
     const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
     if (!room) {
-      throw new TeaHttpError(404, "room_not_found", "茶会房间不存在");
+      throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
     }
     const member = this.db
       .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
@@ -1952,5 +2022,1526 @@ export class TeaStore {
       )
       .all(identityId, identityId, safeLimit) as unknown as ConsultRow[];
     return rows.map((r) => this.mapConsult(r));
+  }
+
+  // -------------------------------------------------------------------------
+  // Cross-Relay Zero-Knowledge Federation Storage & Strict S2S Authorization
+  // -------------------------------------------------------------------------
+
+  /** Returns this Relay's persistent Ed25519 federation keypair (private key sealed via Sealer). */
+  getOrCreateFederationKeyPair(): TeaFederationKeyPair {
+    if (this.cachedFederationKeys) return this.cachedFederationKeys;
+    const row = this.db
+      .prepare("SELECT sign_public_key, sign_private_key_enc FROM tea_federation_keys WHERE key_id = 'default'")
+      .get() as { sign_public_key: string; sign_private_key_enc: string } | undefined;
+    if (row) {
+      try {
+        const sealed = JSON.parse(row.sign_private_key_enc) as { iv: string; tag: string; data: string };
+        const opened = this.sealer.open(sealed);
+        if (opened && isBase64UrlToken(opened, 40, 64)) {
+          this.cachedFederationKeys = {
+            signPublicKey: row.sign_public_key,
+            signPrivateKey: opened,
+          };
+          return this.cachedFederationKeys;
+        }
+      } catch {
+        // Fall through to regenerate if sealing key rotated or record damaged.
+      }
+    }
+    const fresh = generateTeaFederationKeyPair();
+    const sealedStr = JSON.stringify(this.sealer.seal(fresh.signPrivateKey));
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO tea_federation_keys (key_id, sign_public_key, sign_private_key_enc, created_at)
+         VALUES ('default', ?, ?, ?)`,
+      )
+      .run(fresh.signPublicKey, sealedStr, now);
+    this.cachedFederationKeys = fresh;
+    return fresh;
+  }
+
+  /** Atomically consumes a federation anti-replay nonce; returns false on replay. */
+  consumeFederationNonce(pubKey: string, nonce: string, now = Date.now()): boolean {
+    this.db.prepare("DELETE FROM tea_federation_nonces WHERE expires_at <= ?").run(now);
+    const nonceKey = sha256Hex(`${pubKey}:${nonce}`);
+    const res = this.db
+      .prepare("INSERT OR IGNORE INTO tea_federation_nonces (nonce_key, expires_at) VALUES (?, ?)")
+      .run(nonceKey, now + TEA_FEDERATION_NONCE_TTL_MS);
+    return Number(res.changes) === 1;
+  }
+
+  private upsertRemoteIdentityRaw(params: {
+    identity: {
+      identityId: string;
+      displayName: string;
+      avatarId?: string;
+      statusText?: string;
+      specialties?: string[];
+      bio?: string;
+      signPublicKey: string;
+      dhPublicKey: string;
+    };
+    homeRelayUrl: string;
+    federationPubKey: string;
+    delegationCert?: TeaFederationDelegationCert;
+    now: number;
+  }): TeaPublicIdentity {
+    const id = params.identity;
+    if (!isBase64UrlToken(id.signPublicKey, 40, 64) || !isBase64UrlToken(id.dhPublicKey, 40, 64)) {
+      throw new TeaHttpError(400, "invalid_key_material", "远程身份公钥格式无效");
+    }
+    const derived = deriveTeaIdentityId(id.signPublicKey, id.dhPublicKey);
+    if (derived !== id.identityId) {
+      throw new TeaHttpError(400, "identity_key_mismatch", "远程身份标识与公钥不匹配");
+    }
+    let delegationCertJson = "";
+    if (params.delegationCert) {
+      const ok = verifyTeaFederationDelegation(params.delegationCert, {
+        identityId: derived,
+        signPublicKey: id.signPublicKey,
+        relayFedSignPublicKey: params.federationPubKey,
+      });
+      if (!ok) {
+        throw new TeaHttpError(403, "invalid_delegation_cert", "远程中继委托证明校验失败");
+      }
+      delegationCertJson = JSON.stringify(params.delegationCert);
+    }
+
+    const cleanHome = params.homeRelayUrl ? (normalizeTeaRelayBaseUrl(params.homeRelayUrl) ?? "") : "";
+    const cleanFedPub = isBase64UrlToken(params.federationPubKey, 40, 64) ? params.federationPubKey : "";
+    const displayName = normalizeTeaTitle(id.displayName, TEA_FALLBACK_DISPLAY_NAME) || TEA_FALLBACK_DISPLAY_NAME;
+    const avatarId = typeof id.avatarId === "string" && id.avatarId.trim() ? id.avatarId.trim().slice(0, 64) : null;
+    const statusText = normalizeTeaStatusText(id.statusText ?? "");
+    const specialtiesJson = JSON.stringify(normalizeTeaSpecialties(id.specialties) ?? []);
+    const bio = normalizeTeaBio(id.bio ?? "");
+    const fingerprint = computeTeaFingerprint(id.signPublicKey, id.dhPublicKey);
+
+    const existing = this.db
+      .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
+      .get(derived) as IdentityRow | undefined;
+    if (existing) {
+      // Never overwrite a locally-bound account's identity keys or local account_id.
+      if (existing.sign_public_key !== id.signPublicKey || existing.dh_public_key !== id.dhPublicKey) {
+        throw new TeaHttpError(409, "identity_key_conflict", "身份公钥与已存储记录不一致");
+      }
+      const isLocal = existing.account_id !== "remote";
+      if (!isLocal) {
+        this.db
+          .prepare(
+            `UPDATE tea_identities
+             SET display_name = ?, avatar_id = COALESCE(?, avatar_id), status_text = ?,
+                 specialties_json = ?, bio = ?,
+                 home_relay_url = CASE WHEN ? != '' THEN ? ELSE home_relay_url END,
+                 federation_pubkey = CASE WHEN ? != '' THEN ? ELSE federation_pubkey END,
+                 delegation_cert_json = CASE WHEN ? != '' THEN ? ELSE delegation_cert_json END,
+                 updated_at = ?
+             WHERE identity_id = ?`,
+          )
+          .run(
+            displayName,
+            avatarId,
+            statusText,
+            specialtiesJson,
+            bio,
+            cleanHome,
+            cleanHome,
+            cleanFedPub,
+            cleanFedPub,
+            delegationCertJson,
+            delegationCertJson,
+            params.now,
+            derived,
+          );
+      }
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO tea_identities
+           (identity_id, account_id, display_name, avatar_id, status_text, specialties_json, bio,
+            home_relay_url, federation_pubkey, delegation_cert_json,
+            sign_public_key, dh_public_key, fingerprint, created_at, updated_at)
+           VALUES (?, 'remote', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          derived,
+          displayName,
+          avatarId,
+          statusText,
+          specialtiesJson,
+          bio,
+          cleanHome,
+          cleanFedPub,
+          delegationCertJson,
+          id.signPublicKey,
+          id.dhPublicKey,
+          fingerprint,
+          params.now,
+          params.now,
+        );
+    }
+
+    const saved = this.db
+      .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
+      .get(derived) as unknown as IdentityRow;
+    return this.mapIdentity(saved);
+  }
+
+  upsertRemoteIdentity(params: {
+    identity: {
+      identityId: string;
+      displayName: string;
+      avatarId?: string;
+      statusText?: string;
+      specialties?: string[];
+      bio?: string;
+      signPublicKey: string;
+      dhPublicKey: string;
+    };
+    homeRelayUrl: string;
+    federationPubKey: string;
+    delegationCert?: TeaFederationDelegationCert;
+    now?: number;
+  }): TeaPublicIdentity {
+    return this.runInTx(() => this.upsertRemoteIdentityRaw({ ...params, now: params.now ?? Date.now() }));
+  }
+
+  saveLocalIdentityDelegation(
+    identityId: string,
+    federationPubKey: string,
+    delegationCert: TeaFederationDelegationCert,
+  ): void {
+    const idRow = this.db
+      .prepare("SELECT * FROM tea_identities WHERE identity_id = ?")
+      .get(identityId) as IdentityRow | undefined;
+    if (!idRow) return;
+    if (
+      !verifyTeaFederationDelegation(delegationCert, {
+        identityId,
+        signPublicKey: idRow.sign_public_key,
+        relayFedSignPublicKey: federationPubKey,
+      })
+    ) {
+      throw new TeaHttpError(403, "invalid_delegation_cert", "本地中继委托证明校验失败");
+    }
+    this.db
+      .prepare("UPDATE tea_identities SET federation_pubkey = ?, delegation_cert_json = ? WHERE identity_id = ?")
+      .run(federationPubKey, JSON.stringify(delegationCert), identityId);
+  }
+
+  /**
+   * Strictly verifies that `remoteFedPubKey` holds a stored, client-signed `delegationCert`
+   * for `memberIdentityId`. Never accepts unverified or self-signed keys.
+   */
+  verifyAuthorizedMemberFederationKey(memberIdentityId: string, remoteFedPubKey: string): boolean {
+    if (!isBase64UrlToken(remoteFedPubKey, 40, 64)) return false;
+    const row = this.db
+      .prepare("SELECT identity_id, sign_public_key, delegation_cert_json FROM tea_identities WHERE identity_id = ?")
+      .get(memberIdentityId) as
+      | { identity_id: string; sign_public_key: string; delegation_cert_json: string | null }
+      | undefined;
+    if (!row || !row.delegation_cert_json) return false;
+    try {
+      const cert = JSON.parse(row.delegation_cert_json) as TeaFederationDelegationCert;
+      return verifyTeaFederationDelegation(cert, {
+        identityId: row.identity_id,
+        signPublicKey: row.sign_public_key,
+        relayFedSignPublicKey: remoteFedPubKey,
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private isAuthorizedFederationRoomCaller(
+    room: RoomRow,
+    actorIdentityId: string,
+    remoteFedPubKey: string,
+  ): boolean {
+    if (this.verifyAuthorizedMemberFederationKey(actorIdentityId, remoteFedPubKey)) {
+      return true;
+    }
+    if (room.origin_federation_pubkey && room.origin_federation_pubkey === remoteFedPubKey) {
+      return true;
+    }
+    return false;
+  }
+
+  /** True when this Relay itself issued `token` (used to short-circuit self-federation aliases). */
+  hasLocalInviteToken(token: string): boolean {
+    if (!isBase64UrlToken(token, 12, 96)) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM tea_invites WHERE token_hash = ?")
+      .get(sha256Hex(token)) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  /** True when a local account identity has persisted a client-signed federation delegation cert. */
+  hasLocalDelegationCert(identityId: string): boolean {
+    const row = this.db
+      .prepare("SELECT delegation_cert_json FROM tea_identities WHERE identity_id = ? AND account_id != 'remote'")
+      .get(identityId) as { delegation_cert_json: string | null } | undefined;
+    return Boolean(row?.delegation_cert_json);
+  }
+
+  recordHubInviteWatch(params: {
+    hubRelayUrl: string;
+    memberIdentityId: string;
+    hubFederationPubKey: string;
+    delegationCert: TeaFederationDelegationCert;
+    expiresAt: number;
+    now?: number;
+  }): void {
+    const cleanHub = normalizeTeaRelayBaseUrl(params.hubRelayUrl);
+    if (!cleanHub) return;
+    const now = params.now ?? Date.now();
+    // Decouple discovery retention (7 days, matching offline ciphertext retention) from the
+    // short 15-minute invite TTL (`poll_until`) so a sleeping local Relay never loses an accepted
+    // friend after waking up >15 minutes later while high-frequency active polling stays bounded.
+    const pollUntil = Math.max(now, params.expiresAt);
+    const retainUntil = Math.max(pollUntil, now + TEA_FEDERATION_HUB_WATCH_RETENTION_MS);
+    this.db.prepare("DELETE FROM tea_federation_hub_watches WHERE expires_at <= ?").run(now);
+    this.db
+      .prepare(
+        `INSERT INTO tea_federation_hub_watches
+         (hub_relay_url, member_identity_id, hub_federation_pubkey, delegation_cert_json, expires_at, poll_until, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(hub_relay_url, member_identity_id) DO UPDATE SET
+           hub_federation_pubkey = excluded.hub_federation_pubkey,
+           delegation_cert_json = excluded.delegation_cert_json,
+           expires_at = MAX(expires_at, excluded.expires_at),
+           poll_until = MAX(poll_until, excluded.poll_until)`,
+      )
+      .run(
+        cleanHub,
+        params.memberIdentityId,
+        params.hubFederationPubKey,
+        JSON.stringify(params.delegationCert),
+        retainUntil,
+        pollUntil,
+        now,
+      );
+  }
+
+  listActiveHubWatches(
+    identityId?: string,
+    now = Date.now(),
+    opts?: { pollingOnly?: boolean },
+  ): Array<{
+    hubRelayUrl: string;
+    memberIdentityId: string;
+    hubFederationPubKey: string;
+  }> {
+    this.db.prepare("DELETE FROM tea_federation_hub_watches WHERE expires_at <= ?").run(now);
+    const pollingOnly = opts?.pollingOnly === true;
+    const rows = identityId
+      ? pollingOnly
+        ? (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE member_identity_id = ? AND expires_at > ? AND poll_until > ?`,
+            )
+            .all(identityId, now, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE member_identity_id = ? AND expires_at > ?`,
+            )
+            .all(identityId, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+      : pollingOnly
+        ? (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE expires_at > ? AND poll_until > ?`,
+            )
+            .all(now, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE expires_at > ?`,
+            )
+            .all(now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>);
+    return rows.map((r) => ({
+      hubRelayUrl: r.hub_relay_url,
+      memberIdentityId: r.member_identity_id,
+      hubFederationPubKey: r.hub_federation_pubkey,
+    }));
+  }
+
+  markRoomOriginRelay(roomId: string, originRelayUrl: string, originFederationPubKey: string): void {
+    const cleanOrigin = normalizeTeaRelayBaseUrl(originRelayUrl) ?? "";
+    if (!cleanOrigin) return;
+    this.db
+      .prepare("UPDATE tea_rooms SET origin_relay_url = ?, origin_federation_pubkey = ? WHERE id = ?")
+      .run(cleanOrigin, originFederationPubKey, roomId);
+  }
+
+  getLocalGroupRoomForHubPublish(
+    deviceId: string,
+    roomId: string,
+  ): {
+    room: RoomRow;
+    creatorWrapsByEpoch: Array<{ keyEpoch: number; wraps: TeaSenderKeyWrapEnvelope[] }>;
+  } {
+    const caller = this.requireBoundIdentity(deviceId);
+    const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
+    if (!room || room.kind !== "group") {
+      throw new TeaHttpError(404, "room_not_found", "群聊房间不存在");
+    }
+    const member = this.db
+      .prepare("SELECT left_at, sender_key_wraps_json FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+      .get(roomId, caller.identityId) as { left_at: number | null; sender_key_wraps_json: string } | undefined;
+    if (!member || member.left_at !== null) {
+      throw new TeaHttpError(403, "not_group_member", "仅群成员可创建该群聊的临时邀请链接");
+    }
+    const creatorWrapsByEpoch: Array<{ keyEpoch: number; wraps: TeaSenderKeyWrapEnvelope[] }> = [];
+    try {
+      const parsed = JSON.parse(member.sender_key_wraps_json || "{}") as StoredSenderKeyWrapsByEpoch;
+      for (const [epochStr, byRecipient] of Object.entries(parsed)) {
+        const keyEpoch = Number(epochStr);
+        const wraps = Object.values(byRecipient ?? {});
+        if (Number.isInteger(keyEpoch) && keyEpoch > 0 && wraps.length > 0) {
+          creatorWrapsByEpoch.push({ keyEpoch, wraps });
+        }
+      }
+      creatorWrapsByEpoch.sort((a, b) => a.keyEpoch - b.keyEpoch);
+    } catch {
+      // ignore invalid json
+    }
+    return { room, creatorWrapsByEpoch };
+  }
+
+  /**
+   * Publishes a zero-knowledge ephemeral invite on a public rendezvous Hub Relay on behalf
+   * of a remote/local Relay whose client signed `hubInviteProof` + `delegationCert`.
+   */
+  createHubFederatedInvite(params: {
+    creator: {
+      identityId: string;
+      displayName: string;
+      avatarId?: string;
+      statusText?: string;
+      specialties?: string[];
+      bio?: string;
+      signPublicKey: string;
+      dhPublicKey: string;
+    };
+    kind: TeaInviteKind;
+    roomId?: string;
+    roomTitle?: string;
+    ttlMs?: number;
+    handshakeMac: string;
+    hubInviteProof: string;
+    delegationCert: TeaFederationDelegationCert;
+    creatorRelayFedPubKey: string;
+    creatorHomeRelayUrl: string;
+    timestampMs: number;
+    nonce: string;
+    initialSenderKeys?: Array<{ keyEpoch: number; wraps: TeaSenderKeyWrapEnvelope[] }>;
+    now?: number;
+  }): TeaInviteCreated {
+    if (!isBase64UrlToken(params.handshakeMac, 40, 64)) {
+      throw new TeaHttpError(400, "invalid_handshake_mac", "缺少有效的邀请握手校验码");
+    }
+    const kind: TeaInviteKind = params.kind === "group" ? "group" : "dm";
+    const rawTtl =
+      typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs : TEA_INVITE_TTL_MS;
+    const ttlMs = Math.min(Math.max(Math.round(rawTtl), TEA_INVITE_MIN_TTL_MS), TEA_INVITE_TTL_MS);
+    const now = params.now ?? Date.now();
+
+    if (
+      !Number.isSafeInteger(params.timestampMs) ||
+      Math.abs(now - params.timestampMs) > TEA_FEDERATION_MAX_CLOCK_SKEW_MS
+    ) {
+      throw new TeaHttpError(401, "fed_clock_skew", "客户端邀请签发证明时间戳超出允许误差");
+    }
+    if (!isBase64UrlToken(params.nonce, 12, 96)) {
+      throw new TeaHttpError(400, "invalid_nonce", "客户端邀请签发证明随机数格式无效");
+    }
+
+    if (
+      !verifyTeaFederationDelegation(params.delegationCert, {
+        identityId: params.creator.identityId,
+        signPublicKey: params.creator.signPublicKey,
+        relayFedSignPublicKey: params.creatorRelayFedPubKey,
+      })
+    ) {
+      throw new TeaHttpError(403, "invalid_delegation_cert", "远程中继委托证明校验失败");
+    }
+
+    if (
+      !verifyTeaFederationHubInviteProof({
+        signature: params.hubInviteProof,
+        creatorIdentityId: params.creator.identityId,
+        creatorSignPublicKey: params.creator.signPublicKey,
+        creatorDhPublicKey: params.creator.dhPublicKey,
+        kind,
+        roomId: params.roomId,
+        handshakeMac: params.handshakeMac,
+        ttlMs: params.ttlMs ?? TEA_INVITE_TTL_MS,
+        timestampMs: params.timestampMs,
+        nonce: params.nonce,
+      })
+    ) {
+      throw new TeaHttpError(403, "invalid_hub_invite_proof", "客户端邀请签发证明校验失败");
+    }
+
+    return this.runInTx(() => {
+      if (!this.consumeFederationNonce(`hub-invite:${params.creator.identityId}`, params.nonce, now)) {
+        throw new TeaHttpError(409, "fed_nonce_replay", "检测到重复提交的客户端邀请签发证明");
+      }
+      const creatorPub = this.upsertRemoteIdentityRaw({
+        identity: params.creator,
+        homeRelayUrl: params.creatorHomeRelayUrl,
+        federationPubKey: params.creatorRelayFedPubKey,
+        delegationCert: params.delegationCert,
+        now,
+      });
+
+      let roomId: string | null = null;
+      let roomTitle: string | null = null;
+      if (kind === "group") {
+        if (!params.roomId || !/^grp_[A-Za-z0-9_-]{6,92}$/.test(params.roomId)) {
+          throw new TeaHttpError(400, "invalid_room_id", "群聊房间标识无效");
+        }
+        roomId = params.roomId;
+        roomTitle = normalizeTeaTitle(params.roomTitle, "伙伴群聊") || "伙伴群聊";
+        const existingRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(roomId) as RoomRow | undefined;
+        if (existingRoom) {
+          if (existingRoom.kind !== "group") {
+            throw new TeaHttpError(400, "room_kind_mismatch", "房间类型不匹配");
+          }
+          const existingMember = this.db
+            .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+            .get(roomId, creatorPub.identityId) as { left_at: number | null } | undefined;
+          if (!existingMember || existingMember.left_at !== null) {
+            throw new TeaHttpError(403, "not_group_member", "仅群成员可发布该群聊邀请");
+          }
+          roomTitle = existingRoom.title;
+        } else {
+          this.db
+            .prepare(
+              `INSERT INTO tea_rooms (id, kind, title, created_by, last_seq, created_at, updated_at, origin_relay_url, origin_federation_pubkey, remote_pull_seq)
+               VALUES (?, 'group', ?, ?, 0, ?, ?, '', '', 0)`,
+            )
+            .run(roomId, roomTitle, creatorPub.identityId, now, now);
+          this.db
+            .prepare(
+              `INSERT INTO tea_room_members (room_id, identity_id, role, joined_at, left_at, key_epoch, sender_key_wraps_json)
+               VALUES (?, ?, 'owner', ?, NULL, 0, '{}')`,
+            )
+            .run(roomId, creatorPub.identityId, now);
+        }
+
+        if (Array.isArray(params.initialSenderKeys)) {
+          for (const sk of params.initialSenderKeys) {
+            if (!Number.isInteger(sk.keyEpoch) || sk.keyEpoch < 1 || !Array.isArray(sk.wraps)) continue;
+            this.mergeVerifiedSenderKeyWrapsInTx(roomId, creatorPub.identityId, creatorPub.signPublicKey, sk.keyEpoch, sk.wraps, now);
+          }
+        }
+      }
+
+      const expiresAt = now + ttlMs;
+      const token = `t_${bytesToBase64Url(randomBytes(18))}`;
+      const tokenHash = sha256Hex(token);
+      this.db
+        .prepare(
+          `INSERT INTO tea_invites
+           (token_hash, kind, room_id, room_title, handshake_mac, creator_identity_id, created_at, expires_at, consumed_at, consumed_by_identity_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(tokenHash, kind, roomId, roomTitle, params.handshakeMac, creatorPub.identityId, now, expiresAt);
+
+      return {
+        token,
+        kind,
+        ...(roomId ? { roomId } : {}),
+        ...(roomTitle ? { roomTitle } : {}),
+        handshakeMac: params.handshakeMac,
+        createdAt: now,
+        expiresAt,
+        ttlMs,
+        creator: creatorPub,
+      };
+    });
+  }
+
+  /**
+   * Atomically accepts a cross-Relay invite on the origin/hub Relay after verifying the
+   * acceptor's Ed25519 `acceptProof` and Relay `delegationCert`.
+   */
+  acceptFederatedInvite(params: {
+    token: string;
+    originRelayUrl: string;
+    acceptor: {
+      identityId: string;
+      displayName: string;
+      avatarId?: string;
+      statusText?: string;
+      specialties?: string[];
+      bio?: string;
+      signPublicKey: string;
+      dhPublicKey: string;
+    };
+    acceptProof: string;
+    delegationCert: TeaFederationDelegationCert;
+    acceptorRelayUrl: string;
+    acceptorRelayFedPubKey: string;
+    timestampMs: number;
+    nonce: string;
+    now?: number;
+  }): {
+    room: TeaRoomSummary;
+    peer: TeaPublicIdentity;
+    inviteKind: TeaInviteKind;
+    affectedLocalIdentityIds: string[];
+    remoteNotifyTargets: Array<{ relayUrl: string; federationPubKey: string }>;
+  } {
+    if (!isBase64UrlToken(params.token, 12, 96)) {
+      throw new TeaHttpError(400, "invalid_token", "邀请链接口令格式无效");
+    }
+    const cleanOrigin = normalizeTeaRelayBaseUrl(params.originRelayUrl);
+    if (!cleanOrigin) {
+      throw new TeaHttpError(400, "invalid_origin_url", "邀请来源中继地址无效");
+    }
+    const cleanAcceptorRelay = params.acceptorRelayUrl
+      ? (normalizeTeaRelayBaseUrl(params.acceptorRelayUrl) ?? "")
+      : "";
+    const now = params.now ?? Date.now();
+
+    if (
+      !Number.isSafeInteger(params.timestampMs) ||
+      Math.abs(now - params.timestampMs) > TEA_FEDERATION_MAX_CLOCK_SKEW_MS
+    ) {
+      throw new TeaHttpError(401, "fed_clock_skew", "好友邀请接受证明时间戳超出允许误差");
+    }
+    if (!isBase64UrlToken(params.nonce, 12, 96)) {
+      throw new TeaHttpError(400, "invalid_nonce", "好友邀请接受证明随机数格式无效");
+    }
+
+    if (
+      !verifyTeaFederationDelegation(params.delegationCert, {
+        identityId: params.acceptor.identityId,
+        signPublicKey: params.acceptor.signPublicKey,
+        relayFedSignPublicKey: params.acceptorRelayFedPubKey,
+      })
+    ) {
+      throw new TeaHttpError(403, "invalid_delegation_cert", "远程中继委托证明校验失败");
+    }
+
+    if (
+      !verifyTeaFederationAcceptProof({
+        signature: params.acceptProof,
+        token: params.token,
+        originRelayUrl: cleanOrigin,
+        acceptor: {
+          identityId: params.acceptor.identityId,
+          signPublicKey: params.acceptor.signPublicKey,
+          dhPublicKey: params.acceptor.dhPublicKey,
+        },
+        acceptorRelayUrl: cleanAcceptorRelay,
+        timestampMs: params.timestampMs,
+        nonce: params.nonce,
+      })
+    ) {
+      throw new TeaHttpError(403, "invalid_accept_proof", "好友邀请接受签名校验失败");
+    }
+
+    const tokenHash = sha256Hex(params.token);
+
+    return this.runInTx(() => {
+      if (!this.consumeFederationNonce(`accept:${params.acceptor.identityId}`, params.nonce, now)) {
+        throw new TeaHttpError(409, "fed_nonce_replay", "检测到重复提交的好友邀请接受证明");
+      }
+      const existing = this.db
+        .prepare("SELECT * FROM tea_invites WHERE token_hash = ?")
+        .get(tokenHash) as InviteRow | undefined;
+      if (!existing) {
+        throw new TeaHttpError(404, "invite_not_found", "未找到该临时邀请链接");
+      }
+      if (existing.creator_identity_id === params.acceptor.identityId) {
+        throw new TeaHttpError(400, "cannot_accept_own_invite", "不能接受自己发起的临时邀请链接");
+      }
+
+      // Atomic CAS: strictly ONE concurrent caller wins; all others get 410.
+      const cas = this.db
+        .prepare(
+          `UPDATE tea_invites
+           SET consumed_at = ?, consumed_by_identity_id = ?
+           WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ?`,
+        )
+        .run(now, params.acceptor.identityId, tokenHash, now);
+      if (Number(cas.changes) !== 1) {
+        const latest = this.db
+          .prepare("SELECT consumed_at, expires_at FROM tea_invites WHERE token_hash = ?")
+          .get(tokenHash) as { consumed_at: number | null; expires_at: number } | undefined;
+        if (latest && latest.consumed_at !== null) {
+          throw new TeaHttpError(410, "invite_consumed", "该临时邀请链接已被使用并自动失效");
+        }
+        throw new TeaHttpError(410, "invite_expired", "该临时邀请链接已过期");
+      }
+
+      const creator = this.getIdentityById(existing.creator_identity_id);
+      if (!creator) {
+        throw new TeaHttpError(404, "creator_not_found", "邀请发起方身份不存在");
+      }
+
+      const acceptorPub = this.upsertRemoteIdentityRaw({
+        identity: params.acceptor,
+        homeRelayUrl: cleanAcceptorRelay,
+        federationPubKey: params.acceptorRelayFedPubKey,
+        delegationCert: params.delegationCert,
+        now,
+      });
+
+      const upsertPeer = this.db.prepare(
+        `INSERT INTO tea_peers (owner_identity_id, peer_identity_id, pinned, status, created_at, updated_at)
+         VALUES (?, ?, 0, '在线', ?, ?)
+         ON CONFLICT(owner_identity_id, peer_identity_id) DO UPDATE SET updated_at = excluded.updated_at`,
+      );
+      upsertPeer.run(creator.identityId, acceptorPub.identityId, now, now);
+      upsertPeer.run(acceptorPub.identityId, creator.identityId, now, now);
+
+      let roomRow: RoomRow;
+      let affectedIdentityIds: string[];
+
+      if (existing.kind === "dm") {
+        const dmRoomId = deterministicTeaDmRoomId(creator.identityId, acceptorPub.identityId);
+        const curRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(dmRoomId) as RoomRow | undefined;
+        if (!curRoom) {
+          this.db
+            .prepare(
+              `INSERT INTO tea_rooms (id, kind, title, created_by, last_seq, created_at, updated_at, origin_relay_url, origin_federation_pubkey, remote_pull_seq)
+               VALUES (?, 'dm', ?, ?, 0, ?, ?, '', '', 0)`,
+            )
+            .run(dmRoomId, creator.displayName, creator.identityId, now, now);
+        } else {
+          this.db.prepare("UPDATE tea_rooms SET updated_at = ? WHERE id = ?").run(now, dmRoomId);
+        }
+        const addMember = this.db.prepare(
+          `INSERT INTO tea_room_members (room_id, identity_id, role, joined_at, left_at, key_epoch, sender_key_wraps_json)
+           VALUES (?, ?, ?, ?, NULL, 0, '{}')
+           ON CONFLICT(room_id, identity_id) DO UPDATE SET left_at = NULL`,
+        );
+        addMember.run(dmRoomId, creator.identityId, "owner", now);
+        addMember.run(dmRoomId, acceptorPub.identityId, "member", now);
+        roomRow = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(dmRoomId) as unknown as RoomRow;
+        affectedIdentityIds = [creator.identityId, acceptorPub.identityId];
+      } else {
+        const groupId = existing.room_id;
+        if (!groupId) {
+          throw new TeaHttpError(404, "room_not_found", "群聊房间不存在");
+        }
+        const curRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(groupId) as RoomRow | undefined;
+        if (!curRoom || curRoom.kind !== "group") {
+          throw new TeaHttpError(404, "room_not_found", "群聊房间不存在");
+        }
+        const activeCountRow = this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+          .get(groupId) as { cnt: number };
+        if (activeCountRow.cnt >= TEA_MAX_GROUP_MEMBERS) {
+          throw new TeaHttpError(400, "group_full", `群成员已达上限（${TEA_MAX_GROUP_MEMBERS} 人）`);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO tea_room_members (room_id, identity_id, role, joined_at, left_at, key_epoch, sender_key_wraps_json)
+             VALUES (?, ?, 'member', ?, NULL, 0, '{}')
+             ON CONFLICT(room_id, identity_id) DO UPDATE SET left_at = NULL, joined_at = excluded.joined_at`,
+          )
+          .run(groupId, acceptorPub.identityId, now);
+        this.db.prepare("UPDATE tea_rooms SET updated_at = ? WHERE id = ?").run(now, groupId);
+        roomRow = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(groupId) as unknown as RoomRow;
+        const memberRows = this.db
+          .prepare("SELECT identity_id FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+          .all(groupId) as Array<{ identity_id: string }>;
+        affectedIdentityIds = memberRows.map((r) => r.identity_id);
+      }
+
+      const remoteNotifyTargets = this.getRoomFederationPushTargetsInTx(
+        roomRow.id,
+        cleanAcceptorRelay || undefined,
+        params.acceptorRelayFedPubKey,
+      );
+
+      return {
+        room: this.buildRoomSummary(roomRow, acceptorPub.identityId),
+        peer: creator,
+        inviteKind: existing.kind as TeaInviteKind,
+        affectedLocalIdentityIds: affectedIdentityIds,
+        remoteNotifyTargets,
+      };
+    });
+  }
+
+  private mirrorRemoteRoomMembersAndWrapsInTx(
+    room: TeaRoomSummary,
+    localIdentityId: string,
+    remoteRelayUrl: string,
+    remoteFederationPubKey: string,
+    now: number,
+  ): boolean {
+    let changed = false;
+    const existingRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(room.id) as RoomRow | undefined;
+    if (!existingRoom) {
+      this.db
+        .prepare(
+          `INSERT INTO tea_rooms
+           (id, kind, title, created_by, last_seq, created_at, updated_at, origin_relay_url, origin_federation_pubkey, remote_pull_seq)
+           VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0)`,
+        )
+        .run(
+          room.id,
+          room.kind,
+          normalizeTeaTitle(room.title, room.kind === "group" ? "伙伴群聊" : "好友") || "伙伴",
+          room.createdBy,
+          room.createdAt || now,
+          now,
+          remoteRelayUrl,
+          remoteFederationPubKey,
+        );
+      changed = true;
+    } else {
+      const existingOrigin = normalizeTeaRelayBaseUrl(existingRoom.origin_relay_url);
+      if (!existingOrigin || !isSameTeaRelayBaseUrl(existingOrigin, remoteRelayUrl)) {
+        // Defense-in-depth: never let an external Hub or third-party Relay hijack a room
+        // that is already locally owned (`origin_relay_url === ""`) or already pinned to a
+        // different canonical origin Relay.
+        return false;
+      }
+      if (
+        existingRoom.origin_relay_url !== remoteRelayUrl ||
+        (remoteFederationPubKey && existingRoom.origin_federation_pubkey !== remoteFederationPubKey)
+      ) {
+        this.db
+          .prepare("UPDATE tea_rooms SET origin_relay_url = ?, origin_federation_pubkey = ?, updated_at = ? WHERE id = ?")
+          .run(remoteRelayUrl, remoteFederationPubKey || existingRoom.origin_federation_pubkey, now, room.id);
+        changed = true;
+      }
+    }
+
+    for (const member of room.members) {
+      if (member.identityId !== localIdentityId) {
+        const memberHome = member.homeRelayUrl
+          ? (normalizeTeaRelayBaseUrl(member.homeRelayUrl) ?? "")
+          : "";
+        this.upsertRemoteIdentityRaw({
+          identity: {
+            identityId: member.identityId,
+            displayName: member.displayName,
+            avatarId: member.avatarId,
+            specialties: member.specialties,
+            bio: member.bio,
+            signPublicKey: member.signPublicKey,
+            dhPublicKey: member.dhPublicKey,
+          },
+          homeRelayUrl: memberHome,
+          federationPubKey: "",
+          now,
+        });
+      }
+
+      const curMem = this.db
+        .prepare("SELECT left_at, key_epoch, sender_key_wraps_json FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+        .get(room.id, member.identityId) as
+        | { left_at: number | null; key_epoch: number; sender_key_wraps_json: string }
+        | undefined;
+      if (!curMem) {
+        this.db
+          .prepare(
+            `INSERT INTO tea_room_members (room_id, identity_id, role, joined_at, left_at, key_epoch, sender_key_wraps_json)
+             VALUES (?, ?, ?, ?, ?, ?, '{}')`,
+          )
+          .run(
+            room.id,
+            member.identityId,
+            member.role === "owner" ? "owner" : "member",
+            member.joinedAt || now,
+            member.leftAt ?? null,
+            member.keyEpoch ?? 0,
+          );
+        changed = true;
+      } else if (curMem.left_at !== (member.leftAt ?? null)) {
+        this.db
+          .prepare("UPDATE tea_room_members SET left_at = ? WHERE room_id = ? AND identity_id = ?")
+          .run(member.leftAt ?? null, room.id, member.identityId);
+        changed = true;
+      }
+
+      if (room.kind === "group" && member.senderKeyWraps?.length) {
+        for (const entry of member.senderKeyWraps) {
+          if (entry.wrap && Number.isInteger(entry.keyEpoch) && entry.keyEpoch > 0) {
+            const merged = this.mergeVerifiedSenderKeyWrapsInTx(
+              room.id,
+              member.identityId,
+              member.signPublicKey,
+              entry.keyEpoch,
+              [entry.wrap],
+              now,
+            );
+            if (merged) changed = true;
+          }
+        }
+      }
+    }
+
+    if (room.kind === "dm") {
+      const counterpart = room.members.find((m) => m.identityId !== localIdentityId);
+      if (counterpart) {
+        const upsertPeer = this.db.prepare(
+          `INSERT INTO tea_peers (owner_identity_id, peer_identity_id, pinned, status, created_at, updated_at)
+           VALUES (?, ?, 0, '在线', ?, ?)
+           ON CONFLICT(owner_identity_id, peer_identity_id) DO UPDATE SET updated_at = excluded.updated_at`,
+        );
+        upsertPeer.run(localIdentityId, counterpart.identityId, now, now);
+        upsertPeer.run(counterpart.identityId, localIdentityId, now, now);
+      }
+    }
+
+    return changed;
+  }
+
+  /**
+   * Mirrors an accepted remote room + creator identity onto the acceptor's local Relay B.
+   */
+  recordAcceptedRemoteRoom(
+    localDeviceId: string,
+    params: {
+      remoteRelayUrl: string;
+      remoteFederationPubKey: string;
+      room: TeaRoomSummary;
+      peer: TeaPublicIdentity;
+      localDelegationCert: TeaFederationDelegationCert;
+      localFederationPubKey: string;
+      now?: number;
+    },
+  ): { room: TeaRoomSummary; peer: TeaPublicIdentity; affectedLocalIdentityIds: string[] } {
+    const caller = this.requireBoundIdentity(localDeviceId);
+    const cleanRemote = normalizeTeaRelayBaseUrl(params.remoteRelayUrl);
+    if (!cleanRemote) {
+      throw new TeaHttpError(400, "invalid_relay_url", "远程中继地址无效");
+    }
+    const now = params.now ?? Date.now();
+
+    return this.runInTx(() => {
+      const savedPeer = this.upsertRemoteIdentityRaw({
+        identity: {
+          identityId: params.peer.identityId,
+          displayName: params.peer.displayName,
+          avatarId: params.peer.avatarId,
+          statusText: params.peer.statusText,
+          specialties: params.peer.specialties,
+          bio: params.peer.bio,
+          signPublicKey: params.peer.signPublicKey,
+          dhPublicKey: params.peer.dhPublicKey,
+        },
+        homeRelayUrl: params.peer.homeRelayUrl || cleanRemote,
+        federationPubKey: params.remoteFederationPubKey,
+        now,
+      });
+
+      const upsertPeer = this.db.prepare(
+        `INSERT INTO tea_peers (owner_identity_id, peer_identity_id, pinned, status, created_at, updated_at)
+         VALUES (?, ?, 0, '在线', ?, ?)
+         ON CONFLICT(owner_identity_id, peer_identity_id) DO UPDATE SET updated_at = excluded.updated_at`,
+      );
+      upsertPeer.run(caller.identityId, savedPeer.identityId, now, now);
+      upsertPeer.run(savedPeer.identityId, caller.identityId, now, now);
+
+      this.mirrorRemoteRoomMembersAndWrapsInTx(
+        params.room,
+        caller.identityId,
+        cleanRemote,
+        params.remoteFederationPubKey,
+        now,
+      );
+
+      this.saveLocalIdentityDelegation(
+        caller.identityId,
+        params.localFederationPubKey,
+        params.localDelegationCert,
+      );
+
+      const savedRoom = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.room.id) as unknown as RoomRow;
+      return {
+        room: this.buildRoomSummary(savedRoom, caller.identityId),
+        peer: savedPeer,
+        affectedLocalIdentityIds: [caller.identityId],
+      };
+    });
+  }
+
+  /**
+   * Mirrors rooms discovered from a public rendezvous Hub Relay onto a local/NAT Relay.
+   */
+  syncDiscoveredHubRooms(params: {
+    localIdentityId: string;
+    hubRelayUrl: string;
+    hubFederationPubKey: string;
+    remoteRooms: readonly TeaRoomSummary[];
+    now?: number;
+  }): { updatedRoomIds: string[]; affectedLocalIdentityIds: string[] } {
+    const cleanHub = normalizeTeaRelayBaseUrl(params.hubRelayUrl);
+    if (!cleanHub || params.remoteRooms.length === 0) {
+      return { updatedRoomIds: [], affectedLocalIdentityIds: [] };
+    }
+    const now = params.now ?? Date.now();
+    return this.runInTx(() => {
+      const updatedRoomIds: string[] = [];
+      for (const room of params.remoteRooms) {
+        const isMember = room.members.some((m) => m.identityId === params.localIdentityId && m.leftAt === null);
+        if (!isMember) continue;
+        const changed = this.mirrorRemoteRoomMembersAndWrapsInTx(
+          room,
+          params.localIdentityId,
+          cleanHub,
+          params.hubFederationPubKey,
+          now,
+        );
+        if (changed) updatedRoomIds.push(room.id);
+      }
+      return {
+        updatedRoomIds,
+        affectedLocalIdentityIds: updatedRoomIds.length > 0 ? [params.localIdentityId] : [],
+      };
+    });
+  }
+
+  private mergeVerifiedSenderKeyWrapsInTx(
+    roomId: string,
+    senderIdentityId: string,
+    senderSignPublicKey: string,
+    keyEpoch: number,
+    wraps: readonly TeaSenderKeyWrapEnvelope[],
+    now: number,
+  ): boolean {
+    if (!Number.isInteger(keyEpoch) || keyEpoch < 1 || wraps.length === 0) return false;
+    for (const w of wraps) {
+      if (
+        typeof w?.recipientIdentityId !== "string" ||
+        !isBase64UrlToken(w.nonce, 12, 32) ||
+        !isBase64UrlToken(w.ciphertext, 32, 1024) ||
+        !isBase64UrlToken(w.signature, 80, 128)
+      ) {
+        throw new TeaHttpError(400, "invalid_sender_key_wrap", "群发送者密钥包裹格式无效");
+      }
+      const sigOk = verifyTeaSenderKeyWrapSignature({
+        roomId,
+        keyEpoch,
+        senderIdentityId,
+        senderSignPublicKey,
+        wrap: w,
+      });
+      if (!sigOk) {
+        throw new TeaHttpError(403, "invalid_sender_key_signature", "群发送者密钥包裹签名校验失败");
+      }
+    }
+
+    const member = this.db
+      .prepare("SELECT key_epoch, sender_key_wraps_json, left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+      .get(roomId, senderIdentityId) as
+      | { key_epoch: number; sender_key_wraps_json: string; left_at: number | null }
+      | undefined;
+    if (!member || member.left_at !== null) return false;
+
+    let stored: StoredSenderKeyWrapsByEpoch = {};
+    try {
+      stored = JSON.parse(member.sender_key_wraps_json || "{}") as StoredSenderKeyWrapsByEpoch;
+    } catch {
+      stored = {};
+    }
+    const epochKey = String(keyEpoch);
+    const existingEpochMap = stored[epochKey] ?? {};
+    let changed = false;
+    for (const w of wraps) {
+      const prev = existingEpochMap[w.recipientIdentityId];
+      if (!prev || prev.ciphertext !== w.ciphertext || prev.signature !== w.signature) {
+        existingEpochMap[w.recipientIdentityId] = {
+          recipientIdentityId: w.recipientIdentityId,
+          nonce: w.nonce,
+          ciphertext: w.ciphertext,
+          signature: w.signature,
+        };
+        changed = true;
+      }
+    }
+    stored[epochKey] = existingEpochMap;
+    const nextEpoch = Math.max(member.key_epoch, keyEpoch);
+    if (nextEpoch !== member.key_epoch) changed = true;
+
+    if (changed) {
+      this.db
+        .prepare("UPDATE tea_room_members SET key_epoch = ?, sender_key_wraps_json = ? WHERE room_id = ? AND identity_id = ?")
+        .run(nextEpoch, JSON.stringify(stored), roomId, senderIdentityId);
+      this.db.prepare("UPDATE tea_rooms SET updated_at = ? WHERE id = ?").run(now, roomId);
+    }
+    return changed;
+  }
+
+  /**
+   * Verifies and idempotently ingests an encrypted message envelope pushed or pulled from a
+   * federated peer/origin/hub Relay.
+   */
+  ingestFederatedMessage(params: {
+    roomId: string;
+    envelope: TeaEncryptedMessageEnvelope;
+    remoteFedPubKey: string;
+    fromOriginPull?: boolean;
+    now?: number;
+  }): {
+    message: TeaEncryptedMessageEnvelope;
+    isDuplicate: boolean;
+    affectedLocalIdentityIds: string[];
+    forwardTargets: Array<{ relayUrl: string; federationPubKey: string }>;
+  } {
+    const env = params.envelope;
+    if (!env || typeof env !== "object") {
+      throw new TeaHttpError(400, "invalid_cipher_envelope", "端到端密文信封格式无效");
+    }
+    if (env.roomId !== params.roomId) {
+      throw new TeaHttpError(400, "room_id_mismatch", "消息房间标识与目标房间不一致");
+    }
+    if (!isBase64UrlToken(env.msgId, 8, 96)) {
+      throw new TeaHttpError(400, "invalid_msg_id", "msgId 格式无效");
+    }
+    if (env.kind !== "dm" && env.kind !== "group" && env.kind !== "sender_key_dist") {
+      throw new TeaHttpError(400, "invalid_kind", "消息类型无效");
+    }
+    if (
+      !isBase64UrlToken(env.nonce, 12, 32) ||
+      !isBase64UrlToken(env.ciphertext, 16, TEA_MAX_CIPHERTEXT_BYTES) ||
+      !isBase64UrlToken(env.signature, 80, 128) ||
+      typeof env.aad !== "string" ||
+      env.aad.length === 0 ||
+      env.aad.length > 512 ||
+      typeof env.senderDeviceId !== "string" ||
+      !env.senderDeviceId
+    ) {
+      throw new TeaHttpError(400, "invalid_cipher_envelope", "端到端密文信封格式无效");
+    }
+    const keyEpoch = Number.isInteger(env.keyEpoch) && env.keyEpoch >= 0 ? env.keyEpoch : 0;
+    const now = params.now ?? Date.now();
+
+    return this.runInTx(() => {
+      const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.roomId) as RoomRow | undefined;
+      if (!room) {
+        throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
+      }
+      const member = this.db
+        .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+        .get(params.roomId, env.senderIdentityId) as { left_at: number | null } | undefined;
+      if (!member || member.left_at !== null) {
+        throw new TeaHttpError(403, "not_room_member", "发送方不是该伙伴房间活跃成员");
+      }
+      if (!params.fromOriginPull && !this.isAuthorizedFederationRoomCaller(room, env.senderIdentityId, params.remoteFedPubKey)) {
+        throw new TeaHttpError(403, "fed_unauthorized", "来源中继未获得该成员的合法委托授权");
+      }
+
+      const kindMatches =
+        (room.kind === "dm" && env.kind === "dm") ||
+        (room.kind === "group" && (env.kind === "group" || env.kind === "sender_key_dist"));
+      if (!kindMatches) {
+        throw new TeaHttpError(400, "kind_mismatch", "消息加密类型与房间类型不匹配");
+      }
+
+      const sender = this.getIdentityById(env.senderIdentityId);
+      if (!sender) {
+        throw new TeaHttpError(404, "sender_not_found", "未找到消息发送方身份");
+      }
+      const sigOk = verifyTeaMessageEnvelopeSignature({
+        roomId: params.roomId,
+        kind: env.kind,
+        keyEpoch,
+        msgId: env.msgId,
+        senderIdentityId: env.senderIdentityId,
+        senderDeviceId: env.senderDeviceId,
+        senderSignPublicKey: sender.signPublicKey,
+        nonce: env.nonce,
+        ciphertext: env.ciphertext,
+        signature: env.signature,
+        aad: env.aad,
+      });
+      if (!sigOk) {
+        throw new TeaHttpError(403, "invalid_message_signature", "跨中继消息 Ed25519 签名校验失败");
+      }
+
+      const activeMembers = this.db
+        .prepare("SELECT identity_id FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+        .all(params.roomId) as Array<{ identity_id: string }>;
+      const affectedLocalIdentityIds = activeMembers.map((m) => m.identity_id);
+
+      if (params.fromOriginPull && Number.isInteger(env.roomSeq) && env.roomSeq > 0) {
+        const nextPull = Math.max(room.remote_pull_seq ?? 0, env.roomSeq);
+        if (nextPull !== (room.remote_pull_seq ?? 0)) {
+          this.db.prepare("UPDATE tea_rooms SET remote_pull_seq = ? WHERE id = ?").run(nextPull, params.roomId);
+        }
+      }
+
+      const existing = this.db
+        .prepare("SELECT * FROM tea_messages WHERE room_id = ? AND msg_id = ?")
+        .get(params.roomId, env.msgId) as MessageRow | undefined;
+      if (existing) {
+        if (existing.sender_identity_id !== env.senderIdentityId) {
+          throw new TeaHttpError(409, "msg_id_conflict", "msgId 已被其他成员占用");
+        }
+        return {
+          message: this.mapMessage(existing),
+          isDuplicate: true,
+          affectedLocalIdentityIds,
+          forwardTargets: [],
+        };
+      }
+
+      this.db.prepare("DELETE FROM tea_messages WHERE expires_at <= ?").run(now);
+      const nextSeq = room.last_seq + 1;
+      const createdAt = Number.isFinite(env.createdAt) && env.createdAt > 0 ? Math.min(env.createdAt, now + 60_000) : now;
+      const expiresAt = Math.max(createdAt, now) + TEA_MESSAGE_RETENTION_MS;
+
+      this.db.prepare("UPDATE tea_rooms SET last_seq = ?, updated_at = ? WHERE id = ?").run(nextSeq, now, params.roomId);
+      this.db
+        .prepare(
+          `INSERT INTO tea_messages
+           (room_id, room_seq, msg_id, sender_identity_id, sender_device_id, kind, key_epoch, nonce, ciphertext, signature, aad, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.roomId,
+          nextSeq,
+          env.msgId,
+          env.senderIdentityId,
+          env.senderDeviceId,
+          env.kind,
+          keyEpoch,
+          env.nonce,
+          env.ciphertext,
+          env.signature,
+          env.aad,
+          createdAt,
+          expiresAt,
+        );
+
+      const inserted = this.db
+        .prepare("SELECT * FROM tea_messages WHERE room_id = ? AND room_seq = ?")
+        .get(params.roomId, nextSeq) as unknown as MessageRow;
+
+      // Forward to other publicly reachable remote Relays in this room (excluding sender's Relay)
+      // when acting as an origin or rendezvous Hub Relay.
+      const forwardTargets = params.fromOriginPull
+        ? []
+        : this.getRoomFederationPushTargetsInTx(params.roomId, undefined, params.remoteFedPubKey);
+
+      return {
+        message: this.mapMessage(inserted),
+        isDuplicate: false,
+        affectedLocalIdentityIds,
+        forwardTargets,
+      };
+    });
+  }
+
+  /**
+   * Verifies and ingests federated group Sender Key wraps pushed from a peer/origin/hub Relay.
+   */
+  ingestFederatedSenderKeys(params: {
+    roomId: string;
+    senderIdentityId: string;
+    keyEpoch: number;
+    wraps: readonly TeaSenderKeyWrapEnvelope[];
+    remoteFedPubKey: string;
+    now?: number;
+  }): {
+    changed: boolean;
+    affectedLocalIdentityIds: string[];
+    forwardTargets: Array<{ relayUrl: string; federationPubKey: string }>;
+  } {
+    const now = params.now ?? Date.now();
+    return this.runInTx(() => {
+      const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.roomId) as RoomRow | undefined;
+      if (!room || room.kind !== "group") {
+        throw new TeaHttpError(404, "room_not_found", "群聊房间不存在");
+      }
+      const member = this.db
+        .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+        .get(params.roomId, params.senderIdentityId) as { left_at: number | null } | undefined;
+      if (!member || member.left_at !== null) {
+        throw new TeaHttpError(403, "not_room_member", "发送方不是该群聊活跃成员");
+      }
+      if (!this.isAuthorizedFederationRoomCaller(room, params.senderIdentityId, params.remoteFedPubKey)) {
+        throw new TeaHttpError(403, "fed_unauthorized", "来源中继未获得该群成员的合法委托授权");
+      }
+      const sender = this.getIdentityById(params.senderIdentityId);
+      if (!sender) {
+        throw new TeaHttpError(404, "sender_not_found", "未找到群成员身份");
+      }
+      const changed = this.mergeVerifiedSenderKeyWrapsInTx(
+        params.roomId,
+        params.senderIdentityId,
+        sender.signPublicKey,
+        params.keyEpoch,
+        params.wraps,
+        now,
+      );
+      const activeMembers = this.db
+        .prepare("SELECT identity_id FROM tea_room_members WHERE room_id = ? AND left_at IS NULL")
+        .all(params.roomId) as Array<{ identity_id: string }>;
+      const forwardTargets = changed
+        ? this.getRoomFederationPushTargetsInTx(params.roomId, undefined, params.remoteFedPubKey)
+        : [];
+      return {
+        changed,
+        affectedLocalIdentityIds: activeMembers.map((m) => m.identity_id),
+        forwardTargets,
+      };
+    });
+  }
+
+  /**
+   * Authenticated NAT pull endpoint: strictly verifies `remoteFedPubKey` matches the stored
+   * client-signed `delegationCert` for `memberIdentityId`, verifies room membership, and returns
+   * encrypted envelopes after `sinceSeq` plus the latest room summary (including Sender Key wraps).
+   */
+  listFederatedRoomMessagesForMember(params: {
+    roomId: string;
+    memberIdentityId: string;
+    remoteFedPubKey: string;
+    sinceSeq: number;
+    limit: number;
+    now?: number;
+  }): TeaCatchupResponse & { room: TeaRoomSummary } {
+    if (!this.verifyAuthorizedMemberFederationKey(params.memberIdentityId, params.remoteFedPubKey)) {
+      throw new TeaHttpError(403, "fed_unauthorized", "无权代表该成员拉取跨中继密文记录");
+    }
+    const room = this.db.prepare("SELECT * FROM tea_rooms WHERE id = ?").get(params.roomId) as RoomRow | undefined;
+    if (!room) {
+      throw new TeaHttpError(404, "room_not_found", "伙伴房间不存在");
+    }
+    const member = this.db
+      .prepare("SELECT left_at FROM tea_room_members WHERE room_id = ? AND identity_id = ?")
+      .get(params.roomId, params.memberIdentityId) as { left_at: number | null } | undefined;
+    if (!member || member.left_at !== null) {
+      throw new TeaHttpError(403, "not_room_member", "该成员不在目标伙伴房间中");
+    }
+
+    const now = params.now ?? Date.now();
+    this.db.prepare("DELETE FROM tea_messages WHERE expires_at <= ?").run(now);
+    const sinceSeq = Number.isFinite(params.sinceSeq) && params.sinceSeq > 0 ? Math.floor(params.sinceSeq) : 0;
+    const limit = Math.min(
+      Math.max(Number.isFinite(params.limit) && params.limit > 0 ? Math.floor(params.limit) : TEA_DEFAULT_CATCHUP_LIMIT, 1),
+      TEA_MAX_CATCHUP_LIMIT,
+    );
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tea_messages
+         WHERE room_id = ? AND room_seq > ? AND expires_at > ?
+         ORDER BY room_seq ASC
+         LIMIT ?`,
+      )
+      .all(params.roomId, sinceSeq, now, limit + 1) as unknown as MessageRow[];
+
+    const hasMore = rows.length > limit;
+    const slice = hasMore ? rows.slice(0, limit) : rows;
+    return {
+      roomId: params.roomId,
+      messages: slice.map((r) => this.mapMessage(r)),
+      lastSeq: room.last_seq,
+      hasMore,
+      room: this.buildRoomSummary(room, params.memberIdentityId),
+    };
+  }
+
+  /**
+   * Authenticated Hub room discovery endpoint: strictly verifies `remoteFedPubKey` matches the
+   * stored `delegationCert` for `memberIdentityId`, returning active rooms for that member.
+   */
+  listFederatedRoomsForMember(params: {
+    memberIdentityId: string;
+    remoteFedPubKey: string;
+  }): { rooms: TeaRoomSummary[] } {
+    if (!this.verifyAuthorizedMemberFederationKey(params.memberIdentityId, params.remoteFedPubKey)) {
+      throw new TeaHttpError(403, "fed_unauthorized", "无权代表该成员查询会合房间列表");
+    }
+    const roomRows = this.db
+      .prepare(
+        `SELECT r.* FROM tea_rooms r
+         JOIN tea_room_members m ON m.room_id = r.id
+         WHERE m.identity_id = ? AND m.left_at IS NULL AND r.origin_relay_url = ''
+         ORDER BY r.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(params.memberIdentityId, TEA_FEDERATION_MAX_SYNC_ROOMS) as unknown as RoomRow[];
+    return {
+      rooms: roomRows.map((r) => this.buildRoomSummary(r, params.memberIdentityId)),
+    };
+  }
+
+  private getRoomFederationPushTargetsInTx(
+    roomId: string,
+    excludeRelayUrl?: string,
+    excludeFedPubKey?: string,
+  ): Array<{ relayUrl: string; federationPubKey: string }> {
+    const out: Array<{ relayUrl: string; federationPubKey: string }> = [];
+    const seenUrls = new Set<string>();
+    const add = (rawUrl: string | null | undefined, fedPubKey: string | null | undefined) => {
+      const clean = normalizeTeaRelayBaseUrl(rawUrl);
+      if (!clean) return;
+      if (excludeRelayUrl && isSameTeaRelayBaseUrl(clean, excludeRelayUrl)) return;
+      if (excludeFedPubKey && fedPubKey && fedPubKey === excludeFedPubKey) return;
+      if (seenUrls.has(clean)) return;
+      seenUrls.add(clean);
+      out.push({ relayUrl: clean, federationPubKey: fedPubKey ?? "" });
+    };
+
+    const room = this.db
+      .prepare("SELECT origin_relay_url, origin_federation_pubkey FROM tea_rooms WHERE id = ?")
+      .get(roomId) as { origin_relay_url: string | null; origin_federation_pubkey: string | null } | undefined;
+    if (room?.origin_relay_url) {
+      // Mirror/participant Relay: route exclusively through the canonical origin/hub Relay,
+      // which authenticates our delegationCert and fans out to other remote members.
+      add(room.origin_relay_url, room.origin_federation_pubkey);
+      return out;
+    }
+
+    // Canonical origin/hub Relay: fan out to all publicly reachable remote member Relays.
+    const memberRows = this.db
+      .prepare(
+        `SELECT i.home_relay_url, i.federation_pubkey
+         FROM tea_room_members m
+         JOIN tea_identities i ON i.identity_id = m.identity_id
+         WHERE m.room_id = ? AND m.left_at IS NULL AND i.home_relay_url != ''`,
+      )
+      .all(roomId) as Array<{ home_relay_url: string; federation_pubkey: string }>;
+    for (const row of memberRows) {
+      add(row.home_relay_url, row.federation_pubkey);
+    }
+    return out;
+  }
+
+  listFederatedPeerTargetsForRoom(
+    roomId: string,
+    excludeRelayUrl?: string,
+    excludeFedPubKey?: string,
+  ): Array<{ relayUrl: string; federationPubKey: string }> {
+    return this.getRoomFederationPushTargetsInTx(roomId, excludeRelayUrl, excludeFedPubKey);
+  }
+
+  listFederatedRoomsForIdentity(identityId?: string): Array<{
+    roomId: string;
+    originRelayUrl: string;
+    originFederationPubKey: string;
+    memberIdentityId: string;
+    remotePullSeq: number;
+  }> {
+    const rows = identityId
+      ? (this.db
+          .prepare(
+            `SELECT r.id AS room_id, r.origin_relay_url, r.origin_federation_pubkey, r.remote_pull_seq, m.identity_id AS member_identity_id
+             FROM tea_rooms r
+             JOIN tea_room_members m ON m.room_id = r.id
+             WHERE m.identity_id = ? AND m.left_at IS NULL AND r.origin_relay_url != ''
+             ORDER BY r.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(identityId, TEA_FEDERATION_MAX_SYNC_ROOMS) as Array<{
+          room_id: string;
+          origin_relay_url: string;
+          origin_federation_pubkey: string;
+          remote_pull_seq: number;
+          member_identity_id: string;
+        }>)
+      : (this.db
+          .prepare(
+            `SELECT DISTINCT r.id AS room_id, r.origin_relay_url, r.origin_federation_pubkey, r.remote_pull_seq, m.identity_id AS member_identity_id
+             FROM tea_rooms r
+             JOIN tea_room_members m ON m.room_id = r.id
+             JOIN tea_identities i ON i.identity_id = m.identity_id
+             WHERE i.account_id != 'remote' AND m.left_at IS NULL AND r.origin_relay_url != ''
+             ORDER BY r.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(TEA_FEDERATION_MAX_SYNC_ROOMS) as Array<{
+          room_id: string;
+          origin_relay_url: string;
+          origin_federation_pubkey: string;
+          remote_pull_seq: number;
+          member_identity_id: string;
+        }>);
+    return rows.map((r) => ({
+      roomId: r.room_id,
+      originRelayUrl: r.origin_relay_url,
+      originFederationPubKey: r.origin_federation_pubkey,
+      memberIdentityId: r.member_identity_id,
+      remotePullSeq: Number(r.remote_pull_seq ?? 0),
+    }));
+  }
+
+  getFederatedRoomPullInfo(
+    roomId: string,
+    memberIdentityId: string,
+  ): {
+    roomId: string;
+    originRelayUrl: string;
+    originFederationPubKey: string;
+    memberIdentityId: string;
+    remotePullSeq: number;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT r.id AS room_id, r.origin_relay_url, r.origin_federation_pubkey, r.remote_pull_seq
+         FROM tea_rooms r
+         JOIN tea_room_members m ON m.room_id = r.id
+         WHERE r.id = ? AND m.identity_id = ? AND m.left_at IS NULL AND r.origin_relay_url != ''`,
+      )
+      .get(roomId, memberIdentityId) as
+      | { room_id: string; origin_relay_url: string; origin_federation_pubkey: string; remote_pull_seq: number }
+      | undefined;
+    if (!row) return null;
+    return {
+      roomId: row.room_id,
+      originRelayUrl: row.origin_relay_url,
+      originFederationPubKey: row.origin_federation_pubkey,
+      memberIdentityId,
+      remotePullSeq: Number(row.remote_pull_seq ?? 0),
+    };
+  }
+
+  applyPulledRoomMetadata(params: {
+    localIdentityId: string;
+    remoteRoom: TeaRoomSummary;
+    originRelayUrl: string;
+    originFederationPubKey: string;
+    now?: number;
+  }): boolean {
+    const cleanOrigin = normalizeTeaRelayBaseUrl(params.originRelayUrl);
+    if (!cleanOrigin) return false;
+    return this.runInTx(() =>
+      this.mirrorRemoteRoomMembersAndWrapsInTx(
+        params.remoteRoom,
+        params.localIdentityId,
+        cleanOrigin,
+        params.originFederationPubKey,
+        params.now ?? Date.now(),
+      ),
+    );
   }
 }

@@ -573,7 +573,7 @@ export default function AssistantScreen() {
           </View>
         </View>
 
-        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 茶会 when experimental flag is ON) */}
+        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 伙伴 when experimental flag is ON) */}
         <View
           accessibilityRole="tablist"
           style={{
@@ -3136,6 +3136,7 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
   const p = usePalette();
   const a = item.action!;
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const pending = a.state === "pending";
   async function decide(d: "confirm" | "cancel") {
     setWorking(d);
@@ -3154,6 +3155,62 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
   const head = send && who ? `发给「${who}」` : a.summary;
   const where = send ? [a.deviceName, a.agentTitle && a.agentTitle !== who ? a.agentTitle : undefined].filter(Boolean).join(" · ") : "";
   const agent = a.agent ? findAgent(a.agent) : undefined;
+  if (!pending) {
+    const settledHead =
+      a.kind === "send" && who
+        ? a.state === "done"
+          ? `已发给「${who}」`
+          : a.state === "cancelled"
+            ? `已取消发给「${who}」`
+            : a.state === "failed"
+              ? `发给「${who}」失败`
+              : `发给「${who}」`
+        : a.summary.replace(/\s+/g, " ").trim();
+    const statusText = stateLine(a);
+    const statusColor = a.state === "failed" ? p.error : p.faint;
+    return (
+      <View style={{ gap: 4, paddingVertical: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityLabel={`${settledHead}，${statusText}`}
+            accessibilityHint={expanded ? "点按收起详情" : "点按展开详情"}
+            onPress={() => setExpanded((v) => !v)}
+            hitSlop={6}
+            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}
+          >
+            <MaterialCommunityIcons name={icon} size={14} color={statusColor} />
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+              {settledHead}
+            </Text>
+            {statusText ? (
+              <>
+                <Text style={{ color: p.faint, fontSize: 12 }}>·</Text>
+                <Text numberOfLines={1} style={{ color: statusColor, fontSize: 12 }}>
+                  {statusText}
+                </Text>
+              </>
+            ) : null}
+            <MaterialCommunityIcons name={expanded ? "chevron-up" : "chevron-down"} size={14} color={p.faint} />
+          </Pressable>
+          {agent ? <AgentLink agentKey={agent.key} compact /> : null}
+        </View>
+        {expanded ? (
+          <View style={{ marginLeft: 8, paddingLeft: 10, paddingVertical: 4, borderLeftWidth: 1.5, borderLeftColor: p.divider, gap: 4 }}>
+            <Text style={{ color: p.ink, fontSize: 12.5, lineHeight: 18 }}>{a.summary}</Text>
+            {where ? <Text style={{ color: p.faint, fontSize: 12 }}>{where}</Text> : null}
+            {send ? (
+              <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 19 }}>
+                {a.text}
+              </Text>
+            ) : null}
+            {a.said ? <SaidLine said={a.said} /> : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
   return (
     <Card style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2, borderWidth: pending ? 1.5 : 1, borderColor: pending ? p.accentBorder : p.divider }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -3177,16 +3234,14 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
       {send && a.said ? <SaidLine said={a.said} /> : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
         <Text style={{ flexGrow: 1, flexShrink: 1, minWidth: 120, color: tone, fontSize: 12.5, fontFamily: fonts.bodySemi }}>{stateLine(a)}</Text>
-        {pending ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0, marginLeft: "auto" }}>
-            <PocketButton size="sm" variant="ghost" disabled={!!working} loading={working === "cancel"} onPress={() => void decide("cancel")}>
-              取消
-            </PocketButton>
-            <PocketButton size="sm" icon="check" disabled={!!working} loading={working === "confirm"} onPress={() => void decide("confirm")}>
-              确认执行
-            </PocketButton>
-          </View>
-        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0, marginLeft: "auto" }}>
+          <PocketButton size="sm" variant="ghost" disabled={!!working} loading={working === "cancel"} onPress={() => void decide("cancel")}>
+            取消
+          </PocketButton>
+          <PocketButton size="sm" icon="check" disabled={!!working} loading={working === "confirm"} onPress={() => void decide("confirm")}>
+            确认执行
+          </PocketButton>
+        </View>
       </View>
       {agent ? <AgentLink agentKey={agent.key} /> : null}
     </Card>

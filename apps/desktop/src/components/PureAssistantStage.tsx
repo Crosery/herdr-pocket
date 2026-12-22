@@ -209,12 +209,12 @@ const DRAWER_TITLES = {
   abilities: "能力",
   plugins: "助理插件",
   subscriptions: "消息订阅",
-  social: "社交账号",
+  social: "连接",
   tools: "办事工具",
   automation: "日程与提醒",
   config: "助理设置",
   memories: "记忆",
-  connectors: "社交账号",
+  connectors: "连接",
   onboarding: "使用引导",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
@@ -327,11 +327,10 @@ export const AssistantHeader = memo(function AssistantHeader({
           <PocketButton
             variant="ghost"
             data-testid="assistant-teahouse-btn"
-            data-compat-label="茶会"
             aria-pressed={active === "teahouse"}
             onClick={() => onSelectTeaHouse?.()}
           >
-            <span>茶话会</span>
+            <span>伙伴</span>
             {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
           </PocketButton>
         ) : null}
@@ -415,11 +414,6 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
     [query],
   );
 
-  const enabledCount = useMemo(
-    () => OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => activePlugins[entry.id] === true).length,
-    [activePlugins],
-  );
-
   const handleTogglePlugin = async (id: AssistantPluginId, next: boolean) => {
     if (!server) {
       toast("请先连接中继", true);
@@ -439,16 +433,13 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-plugins-space">
       <div className="v3-asst-plugins-head">
-        <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；点选任一插件查看详情与参数设置。
-        </div>
         <div className="pm-search-box" data-testid="assistant-plugins-search-box">
           <Search size={14} aria-hidden="true" />
           <input
             type="text"
             className="pm-search-input"
             value={query}
-            placeholder="搜索小羊插件（生图、生视频、表情包、RSS…）"
+            placeholder="搜索插件"
             data-testid="assistant-plugins-search-input"
             onChange={(e) => setQuery(e.target.value)}
             spellCheck={false}
@@ -512,7 +503,7 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
           data-testid="assistant-plugins-open-marketplace-btn"
           onClick={() => openSettingsFrame("plugins")}
         >
-          <span>打开扩展市场查看更多主题与智能体插件</span>
+          <span>前往扩展市场</span>
           <ArrowUpRight size={13} />
         </PocketButton>
       </div>
@@ -644,9 +635,6 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
                   <ChevronRight size={13} />
                 </PocketButton>
               </div>
-              <div className="v3-abilities-hero-sub">
-                点按即可快速开关或填写密钥，让小羊帮你生图、做表情包、剪短片与追热点。
-              </div>
               <div className="v3-abilities-chip-grid">
                 {quickPlugins.map((entry) => {
                   const isOn = activePlugins[entry.id] === true;
@@ -692,15 +680,15 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
                 <MessageSquare size={17} />
                 <span>
                   <span className="v3-ability-title-row">
-                    <strong>社交账号</strong>
+                    <strong>连接</strong>
                     {activeSocialLabels.length > 0 ? (
                       <PocketBadge tone="mint">{activeSocialLabels.slice(0, 3).join(" · ")}</PocketBadge>
                     ) : null}
                   </span>
                   <span>
                     {activeSocialLabels.length > 0
-                      ? `已接入 ${activeSocialLabels.length} 个渠道，支持双向收发消息与急事追联。`
-                      : "连接微信、QQ、飞书、企微、钉钉等聊天软件，让小羊收发消息。"}
+                      ? `已接入 ${activeSocialLabels.length} 个外部平台`
+                      : "接入微信、QQ、飞书、企微与钉钉"}
                   </span>
                 </span>
                 <ChevronRight size={15} />
@@ -717,7 +705,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
                     <strong>消息订阅</strong>
                     <PocketBadge tone="neutral">已启 {builtinSubCount} 项</PocketBadge>
                   </span>
-                  <span>电脑动态、日历排期已内置订阅，也可随时添加网站或项目更新。</span>
+                  <span>内置电脑与日历动态，可添加新源</span>
                 </span>
                 <ChevronRight size={15} />
               </PocketButton>
@@ -733,7 +721,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
                     <strong>办事工具</strong>
                     <PocketBadge tone="sky">通用 · 智能体与小羊</PocketBadge>
                   </span>
-                  <span>单独管理联网搜索、网页阅读、AI 浏览器与操控电脑权限。</span>
+                  <span>管理联网、浏览器与桌面操控权限</span>
                 </span>
                 <ChevronRight size={15} />
               </PocketButton>
@@ -1190,16 +1178,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setProfileOpen(false);
     setNavStack([]);
     setActiveSpace("chat");
-    setTeaStageOpen((prev) => {
-      const next = !prev;
-      if (!isOutboundUiStateSyncSuppressed()) {
-        recordLocalFocusPosition({
-          workbenchMode: "assistant",
-          assistantSection: next ? "teahouse" : "chat",
-        });
-      }
-      return next;
-    });
+    setTeaStageOpen(true);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      recordLocalFocusPosition({
+        workbenchMode: "assistant",
+        assistantSection: "teahouse",
+      });
+    }
   }, [inlineBrowser, teaHouseEnabled]);
   const expandTeaToFull = useCallback(() => {
     if (!teaHouseEnabled) return;
@@ -2031,7 +2016,7 @@ function AssistantToolsPanel({ onCloseDrawer }: { onCloseDrawer: () => void }) {
         id: "webhooks",
         pluginId: "webhooks",
         title: "通知转发",
-        about: "把摘要和进度发到你已连接的社交账号。",
+        about: "把摘要和进度发到已连接的外部平台。",
         scope: "外联",
         icon: Webhook,
       },
@@ -2077,9 +2062,6 @@ function AssistantToolsPanel({ onCloseDrawer }: { onCloseDrawer: () => void }) {
 
   return (
     <div className="v3-asst-inline-page" data-testid="assistant-tools-panel">
-      <div className="faint" style={{ fontSize: 12.5 }}>
-        单独控制小羊可以动用的能力，与消息订阅和社交账号彼此独立。
-      </div>
       <div className="v3-tool-list">
         {toolSpecs.map((tool) => {
           const Icon = tool.icon;

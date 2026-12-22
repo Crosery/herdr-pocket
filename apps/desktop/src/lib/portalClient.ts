@@ -2615,6 +2615,7 @@ export function subscribePortalFrames(
         });
       }, 350);
 
+      const canDecodeWebCodecs = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
       unsubStream = subscribeStream(
         hostId,
         "portal",
@@ -2622,6 +2623,8 @@ export function subscribePortalFrames(
           portalId,
           fps,
           binaryFrames: true,
+          relayBinary: true,
+          ...(canDecodeWebCodecs ? { videoCodecs: ["h264"] } : {}),
           ...(opts.maxWidth ? { maxWidth: opts.maxWidth } : {}),
           ...(opts.quality ? { quality: opts.quality } : {}),
           ...(opts.showCursor !== undefined ? { showCursor: opts.showCursor } : {}),

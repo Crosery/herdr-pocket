@@ -5,7 +5,7 @@ export const manifest: PluginManifest = {
   scope: "assistant",
   category: "tools",
   name: "Herdr",
-  summary: "管理空间、标签、终端与运行中的 Agent",
+  summary: "管理空间、终端与智能体",
   defaultEnabled: true,
   tools: [
     "list_agents",

@@ -78,9 +78,9 @@ export function ExperimentalPane() {
       setTeaHouseBusy(true);
       try {
         await updateAssistantSettings({ teaHouseEnabled: checked });
-        toast(checked ? "已开启茶话会（实验性），可在右侧侧栏与顶部茶话会栏目使用" : "已关闭茶话会（实验性）");
+        toast(checked ? "已开启伙伴（实验性），可在右侧侧栏与顶部伙伴栏目使用" : "已关闭伙伴（实验性）");
       } catch (err) {
-        toast((err as Error).message || "更新茶话会开关失败", true);
+        toast((err as Error).message || "更新伙伴开关失败", true);
       } finally {
         setTeaHouseBusy(false);
       }
@@ -296,12 +296,12 @@ export function ExperimentalPane() {
       </div>
 
       {/* 6. Tea Circle Experimental Multi-Device Social Space (default OFF) */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house" data-compat-label="茶会（实验性）">
+      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <Lock size={15} />
-              <span>茶话会（实验性）</span>
+              <span>伙伴（实验性）</span>
               <PocketBadge tone={teaHouseOn ? "mint" : "neutral"}>
                 {teaHouseOn ? "已开启" : "已关闭"}
               </PocketBadge>
@@ -314,7 +314,7 @@ export function ExperimentalPane() {
             checked={teaHouseOn}
             disabled={teaHouseBusy}
             onCheckedChange={(v) => void handleToggleTeaHouse(v)}
-            label="茶话会（实验性）"
+            label="伙伴（实验性）"
             data-testid="exp-tea-house-switch"
           />
         </div>

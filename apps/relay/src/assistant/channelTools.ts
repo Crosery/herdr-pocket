@@ -146,7 +146,7 @@ const ACK_INCIDENT_TOOL_DEF: ToolDef = {
 const LIST_SOCIAL_CHANNELS_TOOL_DEF: ToolDef = {
   name: LIST_SOCIAL_CHANNELS_TOOL_NAME,
   description:
-    "只读查看当前全部已接入社交渠道（微信、QQ、飞书、企业微信、钉钉）与茶话会的实时在线/认主状态、对应主动发送工具名，以及主人当前活跃所在的端（Herdr Pocket 或某社交软件）。",
+    "只读查看当前全部已接入社交渠道（微信、QQ、飞书、企业微信、钉钉）与伙伴（tea）的实时在线/认主状态、对应主动发送工具名，以及主人当前活跃所在的端（Herdr Pocket 或某社交软件）。",
   input_schema: {
     type: "object",
     properties: {},

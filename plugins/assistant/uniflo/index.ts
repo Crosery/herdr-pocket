@@ -5,7 +5,7 @@ export const manifest: PluginManifest = {
   scope: "assistant",
   category: "tools",
   name: "Uniflo",
-  summary: "检索各 AI 工具的历史会话、上下文与用量",
+  summary: "检索历史会话、上下文与用量",
   defaultEnabled: true,
   tools: [
     "search_sessions",

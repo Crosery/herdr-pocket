@@ -373,7 +373,7 @@ test("Real React render of <PluginsScreen />: renders horizontal 6-tab bar, all 
   const emptyHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
   assert.match(emptyHtml, /data-rn="ScrollView"[^>]*data-horizontal="true"/, "6-tab bar must render inside a horizontal ScrollView");
   assert.match(emptyHtml, /data-ui="PocketSegmented"[^>]*data-count="6"/, "PocketSegmented must render all 6 market tabs");
-  assert.match(emptyHtml, /社交账号（扫码快速接入）/);
+  assert.match(emptyHtml, /data-ui="SectionHeader">连接</);
   for (const label of ["微信", "飞书 / Lark", "QQ", "企业微信", "钉钉"]) {
     assert.ok(emptyHtml.includes(`data-title="${label}"`), `rendered PluginsScreen must include ${label} row`);
   }

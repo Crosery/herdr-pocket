@@ -60,6 +60,8 @@ import {
   buildSubagentRelayMessage,
   classifySlashAction,
   encodeBinaryPortalStreamFrame,
+  encodePortalVideoFrame,
+  portalMimeToCodec,
   extractTerminalQueuedMessages,
   getRewindCapabilityInfo,
   isAntigravityHarness,
@@ -736,6 +738,7 @@ export class Host {
 
   private ws: WebSocket | null = null;
   private welcomedSocket: WebSocket | null = null;
+  private relaySupportsBinaryPortal = false;
   private calls = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private callSeq = 0;
   private streamStops = new Map<string, () => void>();
@@ -2802,7 +2805,10 @@ export class Host {
       if (f.type === "welcome") {
         if (this.ws !== ws || !f.device || typeof f.device.id !== "string") return;
         const refresh = f.device.kind === "host" && this.welcomedSocket !== ws;
-        if (f.device.kind === "host") this.welcomedSocket = ws;
+        if (f.device.kind === "host") {
+          this.welcomedSocket = ws;
+          this.relaySupportsBinaryPortal = Boolean(f.binaryPortal);
+        }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
@@ -3102,9 +3108,32 @@ export class Host {
         }
         const imageBytes = pf.rawBytes ?? (pf.data ? Buffer.from(pf.data, "base64") : undefined);
         if (imageBytes?.byteLength) {
-          const { kind: _k, data: _d, rawBytes: _r, ...restMeta } = pf;
-          const meta: PortalBinaryFrameMeta = { ...restMeta, byteLength: imageBytes.byteLength };
-          binTarget.send(encodeBinaryPortalStreamFrame(binTarget.wireId, meta, imageBytes));
+          const isVideo = pf.mime === "video/h264" || pf.mime === "video/hevc";
+          if (isVideo) {
+            binTarget.send(
+              encodePortalVideoFrame({
+                streamId: binTarget.wireId,
+                portalId: pf.portalId,
+                codec: pf.codec ?? portalMimeToCodec(pf.mime),
+                keyframe: Boolean(pf.keyframe),
+                lengthPrefixed: pf.streamFormat === "avcc" || pf.streamFormat === "hvcc",
+                srgb: true,
+                refinement: Boolean(pf.refinementPass && pf.refinementPass > 0),
+                qpHint: pf.qpHint ?? 0,
+                seq: pf.seq,
+                width: pf.width,
+                height: pf.height,
+                logicalWidth: pf.logicalWidth ?? pf.width,
+                logicalHeight: pf.logicalHeight ?? pf.height,
+                timestampUs: pf.captureUs ?? pf.at * 1_000,
+                payload: imageBytes,
+              }),
+            );
+          } else {
+            const { kind: _k, data: _d, rawBytes: _r, ...restMeta } = pf;
+            const meta: PortalBinaryFrameMeta = { ...restMeta, byteLength: imageBytes.byteLength };
+            binTarget.send(encodeBinaryPortalStreamFrame(binTarget.wireId, meta, imageBytes));
+          }
           this.streamSentPortalFrame?.add(id);
           return;
         }
@@ -4071,9 +4100,27 @@ export class Host {
         this.streamMeta.set(f.id, meta);
         if (reply) this.streamReply.set(f.id, reply);
         if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
-        if (p.binaryFrames === true && replyBinary) {
-          this.streamReplyBinary?.set(f.id, replyBinary);
+        const effectiveReplyBinary =
+          replyBinary ??
+          (p.binaryFrames === true &&
+          p.relayBinary === true &&
+          this.relaySupportsBinaryPortal &&
+          !reply
+            ? {
+                wireId: f.id,
+                send: (pkt: Uint8Array) => {
+                  if (this.ws?.readyState === WebSocket.OPEN) {
+                    this.ws.send(pkt, { binary: true, compress: false });
+                  }
+                },
+              }
+            : undefined);
+        if (p.binaryFrames === true && effectiveReplyBinary) {
+          this.streamReplyBinary?.set(f.id, effectiveReplyBinary);
         }
+        const rawVideoCodecs = Array.isArray(p.videoCodecs)
+          ? p.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc")
+          : undefined;
         const stop = this.portal.subscribe(
           f.id,
           {
@@ -4083,8 +4130,9 @@ export class Host {
             ...(typeof p.maxWidth === "number" ? { maxWidth: p.maxWidth } : {}),
             ...(typeof p.quality === "number" ? { quality: p.quality } : {}),
             ...(typeof p.showCursor === "boolean" ? { showCursor: p.showCursor } : {}),
-            ...(p.binaryFrames === true && replyBinary ? { binaryFrames: true } : {}),
+            ...(p.binaryFrames === true && effectiveReplyBinary ? { binaryFrames: true } : {}),
             ...(p.binaryFrames === true ? { adaptiveWindow: true } : {}),
+            ...(rawVideoCodecs?.length && effectiveReplyBinary ? { videoCodecs: rawVideoCodecs } : {}),
           },
           (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
           f.from,

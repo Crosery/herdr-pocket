@@ -428,7 +428,7 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
     assert.ok(videoDot, `dark=${dark}: missing cover badge dot for video-gen`);
     assert.equal(flattenStyle(videoDot.props?.style).backgroundColor, palette.warn, `dark=${dark}: needs_config cover badge dot must use warn tone`);
     assert.notEqual(flattenStyle(videoDot.props?.style).backgroundColor, palette.accentText);
-    assert.ok(collectText([videoCard]).includes("官方 · 待设置"));
+    assert.ok(collectText([videoCard]).includes("官方"));
     assert.ok(collectText([videoCard]).includes("参数设置"));
 
     // Ready enabled plugin (diagram-craft) renders "已启用" + accentText dot; disabled plugin (image-gen) renders no badge
@@ -478,9 +478,9 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
     assert.equal(galleryText.includes("SDK v1"), false, `dark=${dark}: gallery must hide SDK v1`);
     assert.equal(RETIRED_COPY_RE.test(galleryText), false, `dark=${dark}: gallery must emit 0 retired words`);
     assert.equal(EMOJI_RE.test(galleryText), false, `dark=${dark}: gallery must emit 0 emoji`);
-    assert.ok(galleryText.includes("创意媒体"));
-    assert.ok(galleryText.includes("效率工具"));
-    assert.ok(galleryText.includes("通用能力"));
+    assert.equal(galleryText.includes("创意媒体"), false);
+    assert.equal(galleryText.includes("效率工具"), false);
+    assert.equal(galleryText.includes("通用能力"), false);
     assert.ok(galleryText.includes("官方 · 联动 AI 生图"));
 
     for (const colorVal of collectAllStyleStrings(tree)) {
@@ -569,9 +569,9 @@ test("PluginsScreen renders full gallery marketplace across SDK, shared packs, n
 
     // 2. Quiet single-line section headers & ZERO nested SDK sub-group headers
     const screenText = collectText(tree);
-    assert.ok(screenText.includes("小羊专属 · 创意与效率"));
-    assert.ok(screenText.includes("智能体与小羊通用 · 跨端执行与核心能力"));
-    assert.ok(screenText.includes("消息推送与通知 · 常用群通知模板"));
+    assert.ok(screenText.includes("小羊专属"));
+    assert.ok(screenText.includes("通用能力"));
+    assert.ok(screenText.includes("消息通知"));
     const themeHeader = findNodes(tree, (n) => n.tag === "SectionHeader" && n.props?.title === "主题")[0];
     assert.ok(themeHeader, `dark=${dark}: must preserve SectionHeader title="主题"`);
     assert.equal(

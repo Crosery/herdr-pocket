@@ -17,7 +17,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Default pure-white minimalism with crisp neutral surfaces and restrained cobalt accents, paired with a carbon dark mode.",
-    "descriptionZh": "默认极简纯白主题：纯白画布搭配克制中性灰与蓝灰点缀，浅色纯净通透、深色沉稳耐看。",
+    "descriptionZh": "纯白画布与中性灰点缀",
     "tags": [
       "default",
       "minimal",
@@ -227,8 +227,8 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
-    "description": "Neutral Linear-inspired graphite dark mode with high-clarity indigo accents and a soft stone light mode.",
-    "descriptionZh": "中性无色偏石墨深色（Linear / Raycast 质感），搭配素雅雾灰浅色模式。",
+    "description": "Neutral graphite dark mode with high-clarity indigo accents and a soft stone light mode.",
+    "descriptionZh": "无色偏石墨暗色与雾灰浅色",
     "tags": [
       "dark",
       "minimal",
@@ -437,7 +437,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Herdr Pocket's classic warm blush pink & lavender light and dark theme.",
-    "descriptionZh": "Herdr Pocket 经典樱粉与浅紫设计语言，柔和通透、辨识度高。",
+    "descriptionZh": "经典樱粉与柔和浅紫配色",
     "tags": [
       "classic",
       "pink",
@@ -647,7 +647,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "GitHub Primer-inspired light and dark themes built for code reviews and long terminal sessions.",
-    "descriptionZh": "GitHub Primer 风格高清晰度配色，适合代码审阅与多终端长时间协作。",
+    "descriptionZh": "高清工程风，适合代码审阅",
     "tags": [
       "github",
       "clean",
@@ -856,7 +856,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Soothing pastel theme pairing Catppuccin Latte (light) with Catppuccin Mocha (dark).",
-    "descriptionZh": "经典小猫 Catppuccin 配色，浅色为 Latte、深色为 Mocha，温和护眼且语法区分清晰。",
+    "descriptionZh": "温和柔彩双模式，护眼耐看",
     "tags": [
       "catppuccin",
       "pastel",
@@ -1066,7 +1066,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Retro groove warm earth-tone theme with Soft Light and Dark variants.",
-    "descriptionZh": "复古暖调大地色系 Gruvbox，浅色温润纸感、深色沉稳护眼。",
+    "descriptionZh": "复古暖调大地色，温润护眼",
     "tags": [
       "gruvbox",
       "warm",
@@ -1275,7 +1275,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Clean indigo night aesthetic pairing Tokyo Night Day (light) and Tokyo Night (dark).",
-    "descriptionZh": "高人气 Tokyo Night 开发者配色，深靛蓝夜色搭配清透日间浅色变体。",
+    "descriptionZh": "深靛蓝夜色与清透日间配色",
     "tags": [
       "tokyo-night",
       "blue",
@@ -1484,8 +1484,8 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
       "url": "https://github.com/Crosery/herdr-pocket-themes"
     },
     "license": "MIT",
-    "description": "Classic Atom / VS Code One Dark Pro & One Light palette with crisp balanced syntax hues.",
-    "descriptionZh": "经典的 Atom / VS Code One Dark Pro 与 One Light 双模式配色，语法层次清晰、耐看顺眼。",
+    "description": "Classic One Dark Pro & One Light dual-mode editor palette with crisp balanced syntax hues.",
+    "descriptionZh": "经典编辑器双模式语法配色",
     "tags": [
       "one-dark",
       "atom",
@@ -1696,7 +1696,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Arctic bluish-gray calm pairing Snow Storm (light) with Polar Night (dark).",
-    "descriptionZh": "经典 Nord 北欧极地冷蓝灰配色，柔和克制、低视觉疲劳。",
+    "descriptionZh": "北欧极地冷蓝灰，低视觉疲劳",
     "tags": [
       "nord",
       "arctic",
@@ -1905,7 +1905,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Iconic high-contrast Dracula dark theme paired with a crisp Alucard light theme.",
-    "descriptionZh": "经典高辨识度 Dracula 暗紫主题，配以清爽 Alucard 浅色变体。",
+    "descriptionZh": "高辨识暗紫与清爽浅色双版",
     "tags": [
       "dracula",
       "purple",
@@ -2114,7 +2114,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "All natural pine, faux fur and a bit of soho vibes — Dawn (light) and Main (dark).",
-    "descriptionZh": "松木、柔雾与暖金诗意调色，提供 Dawn 浅色与 Main 深色双版本。",
+    "descriptionZh": "松木柔雾与暖金双模式调色",
     "tags": [
       "rose-pine",
       "warm",
@@ -2323,7 +2323,7 @@ export const BUILTIN_THEME_JSON: readonly unknown[] = [
     },
     "license": "MIT",
     "description": "Precision low-glare Solarized Light and Solarized Dark palettes.",
-    "descriptionZh": "经典低眩光 Solarized 暖米浅色与深青深色配色，久看舒适不刺眼。",
+    "descriptionZh": "低眩光暖米与深青双模式",
     "tags": [
       "solarized",
       "low-glare",

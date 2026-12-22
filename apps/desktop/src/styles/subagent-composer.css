@@ -901,6 +901,10 @@
   flex-direction: column;
 }
 
+.sub-pop-scroll-body > * {
+  flex-shrink: 0;
+}
+
 .sub-pop.is-swarm-hive .sub-pop-scroll-body .swarm-roster-panel,
 .inst-pop-body .swarm-roster-panel {
   flex: none;

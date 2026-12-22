@@ -21,6 +21,8 @@ import {
   type ServerFrame,
   type TeaDecryptedMessage,
   type TeaEngineSnapshot,
+  type TeaFederationConfigResponse,
+  type TeaFederationLocalInfo,
   type TeaIncomingServerFrame,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -73,7 +75,7 @@ export interface TeaIncomingMessageAlert {
 }
 
 export interface TeaHouseStoreState extends TeaEngineSnapshot {
-  /** Active tab inside the unified right-hand side card (`#assistant-profile`): `助理` | `茶话会`. */
+  /** Active tab inside the unified right-hand side card (`#assistant-profile`): `助理` | `伙伴`. */
   sideTab: TeaSideCardTab;
   /** Sub-view inside the phone-proportioned Tea Circle companion panel (`消息` | `好友` | `名片`). */
   sideSubView: TeaSideSubView;
@@ -90,11 +92,15 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   inviteModalKind: TeaInviteKind;
   inviteModalRoomId: string | null;
   activeInvite: TeaActiveInviteState | null;
+  /** Error surfaced when generating or refreshing an invite fails (modal keeps hub controls interactive). */
+  inviteError: string | null;
   confirmInvite: TeaPendingConfirmInvite | null;
   createGroupOpen: boolean;
   e2eeModalOpen: boolean;
   resetConfirmOpen: boolean;
   isDemoMode: boolean;
+  /** Local Relay reachability & hub metadata (null in demo mode or older Relays). */
+  federationLocalInfo: TeaFederationLocalInfo | null;
   /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
   vaultSyncKey: string | null;
   /** Most recent non-intrusive incoming message alert when a friend/assistant messages while user is elsewhere. */
@@ -133,11 +139,13 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   inviteModalKind: "dm",
   inviteModalRoomId: null,
   activeInvite: null,
+  inviteError: null,
   confirmInvite: null,
   createGroupOpen: false,
   e2eeModalOpen: false,
   resetConfirmOpen: false,
   isDemoMode: false,
+  federationLocalInfo: null,
   vaultSyncKey: null,
   latestIncomingAlert: null,
   pendingOpenRoomId: null,
@@ -154,7 +162,7 @@ let nextTeaSurfaceTokenSeq = 1;
 const LEGACY_SURFACE_TOKEN = "__legacy__";
 
 const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
-const DEMO_DEFAULT_USER_NAME = "我的茶话会";
+const DEMO_DEFAULT_USER_NAME = "我的伙伴";
 const DEFAULT_TEA_AVATAR_ID: TeaProfileAvatarId = DEFAULT_ASSISTANT_AVATAR_ID;
 const LIVE_ANIMATED_XIAOYANG_ASSET = "companions/color-xiaoyang/working.webp";
 const SAFE_TEA_CUSTOM_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
@@ -481,6 +489,7 @@ function capturePendingLocationInvite(): string | null {
     const hasTeaHash = /(?:^|[#&])tea(?:Invite)?=/i.test(url.hash);
     if (!hasTeaParam && !hasTeaPath && !hasTeaHash) return null;
     url.searchParams.delete("teaInvite");
+    url.searchParams.delete("relay");
     if (hasTeaHash || url.hash.startsWith("#k=")) url.hash = "";
     const nextPath = hasTeaPath ? "/" : url.pathname;
     window.history.replaceState({}, "", nextPath + url.search + url.hash);
@@ -653,6 +662,17 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
   return engine;
 }
 
+async function hydrateFederationLocalInfo(
+  eng: TeaHouseEngine,
+  forceRefresh = false,
+): Promise<TeaFederationLocalInfo | null> {
+  const fedInfo = await eng.getFederationLocalInfo(forceRefresh).catch(() => null);
+  if (activeEngine === eng && fedInfo) {
+    teaHouseStore.set((prev) => ({ ...prev, federationLocalInfo: fedInfo }));
+  }
+  return fedInfo;
+}
+
 export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   const engine = attachTeaHouseEngine();
   if (!engine) return null;
@@ -673,6 +693,10 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   }
 
   reconcileSyncedProtocolAvatar(engine);
+
+  if (!teaHouseStore.get().isDemoMode) {
+    void hydrateFederationLocalInfo(engine, false);
+  }
 
   // Check if the page was opened via a ?teaInvite=...#k=... link
   const pendingUrl = capturePendingLocationInvite();
@@ -728,7 +752,7 @@ export function resolveTeaSelfName(
   const realName = identity?.displayName?.trim();
   if (realName && realName !== TEA_FALLBACK_DISPLAY_NAME) return realName;
   if (opts?.vaultLocked) {
-    return opts.hasSocialData === false ? "茶话会待初始化" : "多端同步待解锁";
+    return opts.hasSocialData === false ? "伙伴待初始化" : "多端同步待解锁";
   }
   const customAsst = opts?.assistantCustomName?.trim();
   if (customAsst) return customAsst;
@@ -815,7 +839,7 @@ export function selectTeaFullRoom(roomId: string): void {
  */
 export async function updateTeaProfile(patch: TeaProfilePatch): Promise<TeaPublicIdentity> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const hasExplicitAvatar = patch.avatarId !== undefined;
   const previousOverride = explicitAvatarOverride;
   if (hasExplicitAvatar) {
@@ -833,13 +857,13 @@ export async function updateTeaProfile(patch: TeaProfilePatch): Promise<TeaPubli
 
 export async function sendTeaMessage(roomId: string, text: string): Promise<TeaDecryptedMessage> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   return eng.sendMessage(roomId, text);
 }
 
 export async function createTeaGroup(title: string, memberIds: string[]): Promise<TeaRoomSummary> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const room = await eng.createGroup(title, memberIds);
   eng.setActiveRoom(room.id);
   teaHouseStore.set((prev) => ({
@@ -852,7 +876,7 @@ export async function createTeaGroup(title: string, memberIds: string[]): Promis
 
 export async function leaveTeaRoom(roomId: string): Promise<void> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   await eng.leaveRoom(roomId);
   teaHouseStore.set((prev) => ({
     ...prev,
@@ -862,7 +886,7 @@ export async function leaveTeaRoom(roomId: string): Promise<void> {
 
 export async function removeTeaPeer(peerIdentityId: string): Promise<void> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   await eng.removePeer(peerIdentityId);
   const snap = eng.getSnapshot();
   teaHouseStore.set((prev) => ({
@@ -883,56 +907,130 @@ export async function generateTeaInvite(
   roomId?: string,
 ): Promise<TeaActiveInviteState> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const prev = teaHouseStore.get().activeInvite;
   if (prev) {
     await eng.revokeInvite(prev.invite.token).catch(() => {});
   }
-  const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
-  teaHouseStore.set((s) => ({
-    ...s,
-    inviteModalKind: kind,
-    inviteModalRoomId: roomId ?? null,
-    activeInvite: created,
-  }));
-  return created;
+  teaHouseStore.set((s) => ({ ...s, inviteError: null }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+    teaHouseStore.set((s) => ({
+      ...s,
+      inviteModalKind: kind,
+      inviteModalRoomId: roomId ?? null,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? s.federationLocalInfo,
+    }));
+    return created;
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "生成邀请链接失败，请稍后重试";
+    teaHouseStore.set((s) => ({
+      ...s,
+      inviteModalKind: kind,
+      inviteModalRoomId: roomId ?? null,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? s.federationLocalInfo,
+    }));
+    throw err;
+  }
 }
 
 export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: string): Promise<void> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   teaHouseStore.set((prev) => ({
     ...prev,
     inviteModalOpen: true,
     inviteModalKind: kind,
     inviteModalRoomId: roomId ?? null,
     activeInvite: null,
+    inviteError: null,
   }));
-  const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
-  teaHouseStore.set((prev) => ({
-    ...prev,
-    activeInvite: created,
-  }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "生成邀请链接失败，请检查会合中继或稍后重试";
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+  }
 }
 
 export async function rotateTeaInvite(): Promise<TeaActiveInviteState> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const st = teaHouseStore.get();
   if (st.activeInvite) {
     await eng.revokeInvite(st.activeInvite.invite.token).catch(() => {});
   }
-  const created = await eng.createInvite(
-    st.inviteModalKind,
-    st.inviteModalRoomId ?? undefined,
-    TEA_INVITE_TTL_MS,
-  );
-  teaHouseStore.set((prev) => ({ ...prev, activeInvite: created }));
-  return created;
+  teaHouseStore.set((prev) => ({ ...prev, inviteError: null }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(
+      st.inviteModalKind,
+      st.inviteModalRoomId ?? undefined,
+      TEA_INVITE_TTL_MS,
+    );
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+    return created;
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "刷新邀请链接失败，请检查会合中继或稍后重试";
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+    throw err;
+  }
+}
+
+/**
+ * Saves or clears the public hub Relay URL for local/private Relays and automatically
+ * re-issues the active invite in-place so link & QR update immediately.
+ */
+export async function saveTeaFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
+  const eng = await ensureTeaHouseStarted();
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
+  const updated = await eng.setFederationHubUrl(hubUrl.trim());
+  const st = teaHouseStore.get();
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    inviteError: null,
+    federationLocalInfo: {
+      federationSignPublicKey: updated.federationSignPublicKey,
+      publicBaseUrl: updated.publicBaseUrl,
+      isLocalOrPrivate: updated.isLocalOrPrivate,
+      federationHubUrl: updated.federationHubUrl,
+    },
+  }));
+  if (st.inviteModalOpen || st.activeInvite || st.inviteError) {
+    await rotateTeaInvite();
+  }
+  return updated;
 }
 
 export function closeTeaInviteModal(): void {
-  teaHouseStore.set((prev) => ({ ...prev, inviteModalOpen: false }));
+  teaHouseStore.set((prev) => ({ ...prev, inviteModalOpen: false, inviteError: null }));
 }
 
 export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingConfirmInvite> {
@@ -940,9 +1038,9 @@ export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingC
   const parsed = parseTeaInviteLink(clean);
   if (!parsed) throw new Error("邀请链接格式无效，请粘贴完整的临时邀请链接");
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   if (eng.getSnapshot().vaultLocked) {
-    throw new Error("茶话会多端同步待解锁，请先前往茶会解锁或一键初始化后再添加好友");
+    throw new Error("伙伴多端同步待解锁，请先前往伙伴解锁或一键初始化后再添加好友");
   }
   inFlightPreviewInviteUrl = clean;
   try {
@@ -979,7 +1077,7 @@ export async function triggerDemoIncomingTeaInvite(): Promise<TeaPendingConfirmI
 
 export async function acceptPendingTeaInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
   const eng = await ensureTeaHouseStarted();
-  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const pending = teaHouseStore.get().confirmInvite;
   if (!pending) throw new Error("当前没有待确认的邀请");
   const accepted = await eng.acceptInvite(pending.rawLink);
@@ -1118,7 +1216,7 @@ export async function handleIncomingTeaInviteUrl(rawUrl: string): Promise<boolea
 }
 
 /**
- * 1-click action from the「收到茶会邀请」enable guide modal:
+ * 1-click action from the「收到伙伴邀请」enable guide modal:
  * enables Tea House via Relay settings, initializes identity, previews the invite,
  * and seamlessly transitions into the Friend Invite Confirmation Card.
  */
@@ -1144,7 +1242,7 @@ export async function enableTeaHouseAndPreviewInvite(
     await updateAssistantSettings({ teaHouseEnabled: true });
     enabledOk = true;
     const eng = await ensureTeaHouseStarted();
-    if (!eng) throw new Error("茶话会初始化失败，请稍后重试");
+    if (!eng) throw new Error("伙伴初始化失败，请稍后重试");
     const pending = await previewTeaInviteLink(target);
     teaHouseStore.set((prev) => ({
       ...prev,
@@ -1260,7 +1358,7 @@ export function setTeaResetConfirmOpen(open: boolean): void {
  */
 export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
   const engine = attachTeaHouseEngine();
-  if (!engine) throw new Error("请先在实验性功能中开启茶话会");
+  if (!engine) throw new Error("请先在实验性功能中开启伙伴");
   const st = settingsStore.get();
   const server = st.server || "demo://local";
   const demoMode = isMockServer(server);

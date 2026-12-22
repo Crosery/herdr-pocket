@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Cpu,
   FileCode2,
@@ -2749,6 +2750,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
+  const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -2797,29 +2799,29 @@ const AssistantBubble = memo(function AssistantBubble({
         setWorking(null);
       }
     };
-    return (
-      <div className="bubble-row assistant is-card">
-        <PocketCard soft>
-          <div className="stack" style={{ gap: 8 }}>
-            <div style={{ fontWeight: 700 }}>{a.summary}</div>
-            {a.said ? <div className="faint">你的原话：{a.said}</div> : null}
-            <div className="between wrap" style={{ gap: 6, minWidth: 0, maxWidth: "100%" }}>
-              <PocketBadge
-                tone={a.state === "done" ? "mint" : a.state === "failed" ? "blush" : "lav"}
-                style={{
-                  whiteSpace: "normal",
-                  overflowWrap: "anywhere",
-                  maxWidth: "100%",
-                  height: "auto",
-                  lineHeight: 1.45,
-                  padding: "4px 9px",
-                  borderRadius: 10,
-                  textAlign: "left",
-                }}
-              >
-                {a.result || (pending ? "等待确认" : a.state)}
-              </PocketBadge>
-              {pending ? (
+    if (pending) {
+      return (
+        <div className="bubble-row assistant is-card" data-testid="assistant-action-pending">
+          <PocketCard soft>
+            <div className="stack" style={{ gap: 8 }}>
+              <div style={{ fontWeight: 700 }}>{a.summary}</div>
+              {a.said ? <div className="faint">你的原话：{a.said}</div> : null}
+              <div className="between wrap" style={{ gap: 6, minWidth: 0, maxWidth: "100%" }}>
+                <PocketBadge
+                  tone="lav"
+                  style={{
+                    whiteSpace: "normal",
+                    overflowWrap: "anywhere",
+                    maxWidth: "100%",
+                    height: "auto",
+                    lineHeight: 1.45,
+                    padding: "4px 9px",
+                    borderRadius: 10,
+                    textAlign: "left",
+                  }}
+                >
+                  {a.result || "等待确认"}
+                </PocketBadge>
                 <div className="row" style={{ gap: 6 }}>
                   <PocketButton size="sm" variant="ghost" disabled={Boolean(working)} onClick={() => void decide("cancel")}>取消</PocketButton>
                   <PocketButton size="sm" variant="primary" disabled={Boolean(working)} onClick={() => void decide("confirm")}>
@@ -2827,13 +2829,92 @@ const AssistantBubble = memo(function AssistantBubble({
                     <span>确认执行</span>
                   </PocketButton>
                 </div>
+              </div>
+              {a.agent ? (
+                <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(a.agent!)}>
+                  <span>查看目标 Agent</span>
+                  <ChevronRight size={13} />
+                </button>
               ) : null}
             </div>
-            {a.agent ? (
-              <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(a.agent!)}>
-                <span>查看目标 Agent</span>
-                <ChevronRight size={13} />
-              </button>
+          </PocketCard>
+        </div>
+      );
+    }
+
+    const settledStateLabelMap: Record<string, string> = {
+      done: "已完成",
+      running: "执行中",
+      cancelled: "已取消",
+      expired: "已作废",
+      failed: "失败",
+    };
+    const who = (a.agentName || a.agentTitle || "").trim();
+    const compactSummary =
+      a.kind === "send" && who
+        ? a.state === "done"
+          ? `已发给「${who}」`
+          : a.state === "cancelled"
+            ? `已取消发给「${who}」`
+            : a.state === "failed"
+              ? `发给「${who}」失败`
+              : `发给「${who}」`
+        : a.summary.replace(/\s+/g, " ").trim();
+    const compactResult = (a.result ?? "").trim() || settledStateLabelMap[a.state] || a.state;
+    const stateIcon =
+      a.state === "failed" ? (
+        <AlertTriangle size={13} />
+      ) : a.state === "cancelled" || a.state === "expired" ? (
+        <X size={13} />
+      ) : (
+        <Check size={13} />
+      );
+    return (
+      <div
+        className="bubble-row assistant is-card is-action-settled"
+        data-testid="assistant-action-settled"
+        data-action-state={a.state}
+      >
+        <PocketCard soft className="asst-action-settled-card">
+          <div className="stack asst-action-settled-stack">
+            <div className="asst-action-settled-row">
+              <span className="asst-action-settled-main">
+                <span className={`asst-action-settled-ic is-${a.state}`} aria-hidden="true">
+                  {stateIcon}
+                </span>
+                <span className="asst-action-settled-summary truncate">{compactSummary}</span>
+                <span className="asst-action-settled-sep" aria-hidden="true">·</span>
+                <span className={`asst-action-settled-status truncate is-${a.state}`}>{compactResult}</span>
+              </span>
+              <span className="asst-action-settled-actions">
+                {a.agent ? (
+                  <button
+                    type="button"
+                    className="assistant-card-cta asst-action-settled-link"
+                    onClick={() => onOpenAgent(a.agent!)}
+                  >
+                    <span>查看目标 Agent</span>
+                    <ChevronRight size={12} />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="asst-action-settled-toggle"
+                  aria-expanded={actionDetailsOpen}
+                  onClick={() => setActionDetailsOpen((v) => !v)}
+                >
+                  <span>{actionDetailsOpen ? "收起" : "详情"}</span>
+                  {actionDetailsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                </button>
+              </span>
+            </div>
+            {actionDetailsOpen ? (
+              <div className="asst-action-settled-details" data-testid="assistant-action-settled-details">
+                <div className="asst-action-settled-detail-summary">{a.summary}</div>
+                {a.text ? <div className="asst-action-settled-detail-text">{a.text}</div> : null}
+                {a.said ? <div className="asst-action-settled-detail-said">你的原话：{a.said}</div> : null}
+                {a.result ? <div className="asst-action-settled-detail-result">结果：{a.result}</div> : null}
+              </div>
             ) : null}
           </div>
         </PocketCard>

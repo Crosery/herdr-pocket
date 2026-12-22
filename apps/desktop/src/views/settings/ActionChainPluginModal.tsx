@@ -425,7 +425,7 @@ export function ActionChainPluginPanel({
               placeholder="例如 gemini-decision-2 / gpt-4.1-mini"
               spellCheck={false}
             />
-            <span className="ac-field-hint">填写目标模型 ID；留空时使用服务端默认决策模型</span>
+            <span className="ac-field-hint">留空用默认模型</span>
           </div>
 
           <div className="ac-field">
@@ -444,7 +444,7 @@ export function ActionChainPluginPanel({
               placeholder="https://decision.example.com/v1"
               spellCheck={false}
             />
-            <span className="ac-field-hint">仅支持 http:// 或 https://，拒绝内嵌账号密码凭据</span>
+            <span className="ac-field-hint">仅限 http/https</span>
           </div>
 
           <div className="ac-field">
@@ -463,7 +463,7 @@ export function ActionChainPluginPanel({
               placeholder="例如 GEMINI_API_KEY / DECISION_API_KEY"
               spellCheck={false}
             />
-            <span className="ac-field-hint">若使用宿主机环境变量，仅填大写变量名，严禁填入明文密钥</span>
+            <span className="ac-field-hint">填大写变量名，勿填明文</span>
           </div>
         </div>
 
@@ -506,16 +506,14 @@ export function ActionChainPluginPanel({
               </PocketButton>
             ) : null}
           </div>
-          <span className="ac-field-hint">
-            中继加密保存，多端自动同步，留空保持当前密钥
-          </span>
+          <span className="ac-field-hint">加密同步，留空不变</span>
         </div>
 
         <div className="ac-switch-row">
           <div className="ac-switch-item">
             <div className="ac-switch-copy">
               <span className="ac-field-label">跳过本机代理直连</span>
-              <span className="ac-field-hint">直连局域网或自建决策网关，不走系统代理</span>
+              <span className="ac-field-hint">直连不走代理</span>
             </div>
             <PocketSwitch
               checked={Boolean(bypassProxy)}
@@ -531,7 +529,7 @@ export function ActionChainPluginPanel({
           <div className="ac-switch-item">
             <div className="ac-switch-copy">
               <span className="ac-field-label">发送屏幕图像帧</span>
-              <span className="ac-field-hint">多模态决策模型可附带当前画面截图提升命中率</span>
+              <span className="ac-field-hint">附带截图辅助决策</span>
             </div>
             <PocketSwitch
               checked={Boolean(supportsImages)}
@@ -567,11 +565,7 @@ export function ActionChainPluginPanel({
           </div>
         ) : null}
 
-        <div className="ac-card-foot">
-          <span className="ac-foot-note">
-            <ShieldCheck size={13} />
-            <span>多端同步，保存即生效，不重置对话</span>
-          </span>
+        <div className="ac-card-foot" style={{ justifyContent: "flex-end" }}>
           <div className="ac-foot-actions">
             {onProbeBackend ? (
               <PocketButton
@@ -664,21 +658,22 @@ export function ActionChainPluginPanel({
           </div>
         ) : null}
 
-        <div className="ac-bench-grid" data-testid="action-chain-benchmark-table" role="list">
-          {ACTION_CHAIN_DESKTOP_BENCHMARK.map((sc) => (
-            <div key={sc.id} className="ac-bench-row" role="listitem">
-              <span className="ac-bench-id mono">{sc.id}</span>
-              <div className="ac-bench-copy">
-                <div className="ac-bench-title">{sc.titleZh}</div>
-                <div className="ac-bench-desc">{sc.verifiesZh}</div>
-              </div>
+        <details className="mkt-detail-fold" data-testid="action-chain-benchmark-details">
+          <summary className="mkt-detail-fold-summary">查看 12 项校验清单</summary>
+          <div className="mkt-detail-fold-body">
+            <div className="ac-bench-grid" data-testid="action-chain-benchmark-table" role="list">
+              {ACTION_CHAIN_DESKTOP_BENCHMARK.map((sc) => (
+                <div key={sc.id} className="ac-bench-row" role="listitem">
+                  <span className="ac-bench-id mono">{sc.id}</span>
+                  <div className="ac-bench-copy">
+                    <div className="ac-bench-title">{sc.titleZh}</div>
+                    <div className="ac-bench-desc">{sc.verifiesZh}</div>
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-
-        <div className="ac-bench-footnote faint">
-          内置 12 项安全与定位校验，自检不会移动鼠标或键盘。
-        </div>
+          </div>
+        </details>
       </PocketCard>
     </div>
   );

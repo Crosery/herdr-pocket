@@ -7,7 +7,7 @@
   "nameZh": "多语境精准翻译",
   "version": "1.0.0",
   "summary": "Prepare domain-aware translation briefs with locked glossaries and verify term consistency.",
-  "summaryZh": "构建带术语锁定的多语境翻译说明，自动校验占位符、数字与专有名词一致性",
+  "summaryZh": "多语境翻译与术语一致校验",
   "icon": "languages",
   "defaultEnabled": false,
   "configFields": [

@@ -1612,7 +1612,7 @@ export async function scanAgentListeningPorts(
         continue;
       }
       if (hasForeignEnvMarker(env)) {
-        // HARD VETO: listener belongs to iTerm2 / Terminal / VS Code / Kitty / WezTerm / Alacritty / Ghostty / Orca / non-Herdr macOS bundle.
+        // HARD VETO: listener belongs to a foreign terminal/IDE or non-Herdr macOS app bundle.
         continue;
       }
       if (hasForeignAppAncestor(listener.pid, procs)) {

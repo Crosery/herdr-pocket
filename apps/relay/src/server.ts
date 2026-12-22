@@ -3,7 +3,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
 import QRCode from "qrcode";
 import {
   ACP_DISCOVERY_HTTP_TIMEOUT_MS,
@@ -13,6 +13,9 @@ import {
   ASSISTANT_MEDIA_PREFIX,
   PROTOCOL_VERSION,
   STATUS_INDICATOR_SKINS,
+  TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS,
+  TEA_FEDERATION_MAX_BODY_BYTES,
+  TEA_FEDERATION_PULL_COOLDOWN_MS,
   TEA_FORBIDDEN_PLAINTEXT_FIELDS,
   WORKSPACE_PATH,
   HOST_TASKS_PATH,
@@ -23,7 +26,9 @@ import {
   formatAcpHarnessLabel,
   formatUserModelDisplayName,
   isJoinId,
+  isLocalOrPrivateTeaRelayUrl,
   isPairCode,
+  isSameTeaRelayBaseUrl,
   joinLink,
   normalizeLiveAvatarRigConfig,
   normalizeOriginChannel,
@@ -31,6 +36,7 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
+  normalizeTeaRelayBaseUrl,
   parseLiveAvatarRigConfig,
   sanitizeDecisionBackendConfig,
   sanitizeViewerActivityFrame,
@@ -40,13 +46,27 @@ import {
   parsePairInput,
   parseVersion,
   voiceCatalogFor,
+  type TeaCatchupResponse,
+  type TeaEncryptedMessageEnvelope,
+  type TeaFederationConfigResponse,
+  type TeaFederationDelegationCert,
+  type TeaFederationLocalInfo,
+  type TeaInviteCreated,
   type TeaInviteKind,
+  type TeaInvitePreview,
   type TeaMessageKind,
+  type TeaPublicIdentity,
+  type TeaRoomSummary,
   type TeaSenderKeyWrapEnvelope,
   type Agent,
   type ClientFrame,
   type Device,
   type DeviceKind,
+  type StreamKind,
+  decodeBinaryPortalBatch,
+  inspectBinaryPortalPacket,
+  isPortalBatchPacket,
+  rewriteBinaryPortalStreamId,
   type JoinClaim,
   type JoinRequest,
   type JoinTicket,
@@ -82,7 +102,17 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
+import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
+import {
+  TeaFederationRateLimiter,
+  assertNoForbiddenPlaintextFields,
+  federationFetchJson,
+  runBoundedConcurrency,
+  validateFederationHubConfigUrl,
+  validateFederationRelayUrl,
+  verifyInboundFederationHttpRequest,
+} from "./teaFederation.ts";
 import {
   TEA_CONSULT_DEFAULT_WAIT_MS,
   TEA_CONSULT_MAX_WAIT_MS,
@@ -209,6 +239,16 @@ export interface RelayOptions {
       | "maxConcurrentHostReadsPerDevice"
     >
   >;
+  /** Optional public zero-knowledge rendezvous Hub Relay URL (`POCKET_TEA_FEDERATION_HUB`). */
+  teaFederationHubUrl?: string;
+  /** Test-only flag permitting loopback HTTP federation targets (`127.0.0.1` / `::1`); strictly false in prod. */
+  federationAllowLoopback?: boolean;
+  /** Optional test override for federation per-room pull cooldown (default `TEA_FEDERATION_PULL_COOLDOWN_MS`). */
+  federationPullCooldownMs?: number;
+  /** Optional test override for active-viewer federation poll cadence (default `TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS`). */
+  federationActivePollIntervalMs?: number;
+  /** Optional test override for federation per-IP rate limit cap. */
+  federationRateLimitMax?: number;
 }
 
 interface Conn {
@@ -349,6 +389,8 @@ interface StreamPending {
   callerId: string;
   target: string;
   targetConn: Conn;
+  stream: StreamKind;
+  binaryQueue?: RelayBinaryPortalQueue;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -596,6 +638,13 @@ export class Relay {
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly tea: TeaStore;
+  private readonly teaFedRateLimiter: TeaFederationRateLimiter;
+  private readonly teaFedPullLastAt = new Map<string, number>();
+  private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
+  private readonly teaFedHubDiscoverInFlight = new Map<string, Promise<void>>();
+  private readonly teaFedHubPubKeyCache = new Map<string, string>();
+  private readonly teaFedActiveControllers = new Set<AbortController>();
+  private teaFedPollTimer: ReturnType<typeof setInterval> | null = null;
   private unregisterTeaTools: (() => void) | null = null;
   private teaPeerConsultHandler:
     | ((req: {
@@ -680,7 +729,10 @@ export class Relay {
       store: this.store,
       dbPath: opts.dbPath,
     });
-    this.tea = this.store.tea();
+    this.tea = this.store.tea(sealer);
+    this.teaFedRateLimiter = new TeaFederationRateLimiter(
+      opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined,
+    );
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
       targets: opts.assistant?.targets ?? [],
@@ -1343,6 +1395,11 @@ export class Relay {
     });
   }
 
+  /** Updates the advertised public base URL at runtime (used by ephemeral-port tests). */
+  setPublicUrl(url: string | undefined): void {
+    this.opts.publicUrl = url;
+  }
+
   private closing = false;
 
   async close(): Promise<void> {
@@ -1350,9 +1407,25 @@ export class Relay {
     this.unregisterTeaTools = null;
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
+    this.stopTeaFederationPollLoop();
+    for (const ctrl of this.teaFedActiveControllers) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.teaFedActiveControllers.clear();
+    this.teaFedPullLastAt.clear();
+    this.teaFedPullInFlight.clear();
+    this.teaFedHubDiscoverInFlight.clear();
+    this.teaFedHubPubKeyCache.clear();
     this.syncHeartbeat();
     this.socialProvisioner.close();
     this.portalStreams.close();
+    for (const s of this.streams.values()) {
+      s.binaryQueue?.dispose();
+    }
     this.feishuBridge?.close();
     this.wechatBridge?.close();
     this.qqBridge?.close();
@@ -1532,6 +1605,17 @@ export class Relay {
           "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
       });
       res.end(req.method === "HEAD" ? undefined : html);
+      return;
+    }
+
+    // Public / S2S Cross-Relay Zero-Knowledge Tea House Federation endpoints
+    // (client-authenticated `/v1/tea/federation/local-info` and `/v1/tea/federation/config` stay under Bearer auth).
+    if (
+      path.startsWith("/v1/tea/federation/") &&
+      path !== "/v1/tea/federation/local-info" &&
+      path !== "/v1/tea/federation/config"
+    ) {
+      await this.handleTeaFederationS2S(req, res, path, url);
       return;
     }
 
@@ -4151,7 +4235,7 @@ export class Relay {
     auth: Device | "admin" | null,
   ): Promise<void> {
     if (!auth || auth === "admin" || auth.kind !== "viewer") {
-      sendError(res, 401, "unauthorized", "茶会接口仅允许已配对的客户端设备访问");
+      sendError(res, 401, "unauthorized", "伙伴接口仅允许已配对的客户端设备访问");
       return;
     }
     try {
@@ -4280,7 +4364,35 @@ export class Relay {
         }
       }
 
+      if (path === "/v1/tea/federation/local-info" && req.method === "GET") {
+        sendJson(res, 200, this.getTeaFederationLocalInfo(req));
+        return;
+      }
+
+      if (path === "/v1/tea/federation/config") {
+        if (req.method === "GET") {
+          sendJson(res, 200, this.getTeaFederationLocalInfo(req));
+          return;
+        }
+        if (req.method === "PUT") {
+          const body = (await readJson(req, 16 * 1024)) ?? {};
+          const rawHub = typeof body.federationHubUrl === "string" ? body.federationHubUrl : "";
+          const ownUrl = normalizeTeaRelayBaseUrl(this.opts.publicUrl || this.publicUrl(req));
+          const validatedHub = await validateFederationHubConfigUrl(rawHub, ownUrl, {
+            allowLoopbackForTest: this.opts.federationAllowLoopback,
+          });
+          this.store.putSetting("tea.federation_hub_url", validatedHub);
+          const nextInfo: TeaFederationConfigResponse = this.getTeaFederationLocalInfo(req);
+          sendJson(res, 200, nextInfo);
+          return;
+        }
+      }
+
       if (path === "/v1/tea/bootstrap" && req.method === "GET") {
+        const caller = this.tea.getBoundIdentityForDevice(auth.id);
+        if (caller) {
+          await this.syncFederatedUpdatesForIdentity(caller.identityId).catch(() => {});
+        }
         sendJson(res, 200, this.tea.getBootstrap(auth.id));
         return;
       }
@@ -4328,7 +4440,7 @@ export class Relay {
             this.ownerActivity.record({
               surface: "tea",
               kind: "im_message",
-              label: "茶话会请教",
+              label: "伙伴请教",
               deviceId: auth.id,
               deviceName: auth.name,
             });
@@ -4403,15 +4515,255 @@ export class Relay {
       }
 
       if (path === "/v1/tea/invites" && req.method === "POST") {
-        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const body = (await readJson(req, 64 * 1024)) ?? {};
         const kind: TeaInviteKind = body.kind === "group" ? "group" : "dm";
+        const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
+        const ttlMs = typeof body.ttlMs === "number" ? body.ttlMs : undefined;
+        const handshakeMac = typeof body.handshakeMac === "string" ? body.handshakeMac : "";
+        const localInfo = this.getTeaFederationLocalInfo(req);
+
+        // Local/private Relay with a configured public Zero-Knowledge Rendezvous Hub:
+        // transparently issue a globally clickable invite through the Hub using client-signed proofs.
+        if (
+          localInfo.isLocalOrPrivate &&
+          localInfo.federationHubUrl &&
+          typeof body.hubInviteProof === "string" &&
+          body.delegationCert &&
+          typeof body.delegationCert === "object"
+        ) {
+          const caller = this.tea.requireBoundIdentity(auth.id);
+          const kp = this.tea.getOrCreateFederationKeyPair();
+          const delegationCert = body.delegationCert as TeaFederationDelegationCert;
+          this.tea.saveLocalIdentityDelegation(caller.identityId, kp.signPublicKey, delegationCert);
+
+          let groupTitle: string | undefined;
+          let initialSenderKeys: Array<{ keyEpoch: number; wraps: TeaSenderKeyWrapEnvelope[] }> | undefined;
+          if (kind === "group") {
+            if (!roomId) {
+              throw new TeaHttpError(400, "room_id_required", "群聊邀请需要指定 roomId");
+            }
+            const grp = this.tea.getLocalGroupRoomForHubPublish(auth.id, roomId);
+            groupTitle = grp.room.title;
+            initialSenderKeys = grp.creatorWrapsByEpoch;
+          }
+
+          const hubResp = await federationFetchJson<
+            TeaInviteCreated & { hubBaseUrl?: string; hubFederationSignPublicKey?: string }
+          >({
+            targetRelayUrl: localInfo.federationHubUrl,
+            method: "POST",
+            pathWithQuery: "/v1/tea/federation/hub/invites",
+            body: {
+              creator: caller,
+              kind,
+              ...(roomId ? { roomId } : {}),
+              ...(groupTitle ? { roomTitle: groupTitle } : {}),
+              ...(ttlMs !== undefined ? { ttlMs } : {}),
+              handshakeMac,
+              hubInviteProof: body.hubInviteProof,
+              delegationCert,
+              creatorHomeRelayUrl: "",
+              timestampMs: Number(body.timestampMs ?? 0),
+              nonce: typeof body.nonce === "string" ? body.nonce : "",
+              ...(initialSenderKeys && initialSenderKeys.length > 0 ? { initialSenderKeys } : {}),
+            },
+            signer: kp,
+            allowLoopbackForTest: this.opts.federationAllowLoopback,
+            activeControllers: this.teaFedActiveControllers,
+          });
+
+          const hubBaseUrl = normalizeTeaRelayBaseUrl(hubResp.hubBaseUrl || localInfo.federationHubUrl) ?? localInfo.federationHubUrl;
+          const hubFedPubKey = typeof hubResp.hubFederationSignPublicKey === "string" ? hubResp.hubFederationSignPublicKey : "";
+          if (hubBaseUrl && hubFedPubKey) {
+            this.teaFedHubPubKeyCache.set(hubBaseUrl, hubFedPubKey);
+          }
+          this.tea.recordHubInviteWatch({
+            hubRelayUrl: hubBaseUrl,
+            memberIdentityId: caller.identityId,
+            hubFederationPubKey: hubFedPubKey,
+            delegationCert,
+            expiresAt: hubResp.expiresAt,
+          });
+          if (kind === "group" && roomId && hubFedPubKey) {
+            this.tea.markRoomOriginRelay(roomId, hubBaseUrl, hubFedPubKey);
+          }
+          this.ensureTeaFederationPollLoop();
+          sendJson(res, 200, {
+            token: hubResp.token,
+            kind: hubResp.kind,
+            ...(hubResp.roomId ? { roomId: hubResp.roomId } : {}),
+            ...(hubResp.roomTitle ? { roomTitle: hubResp.roomTitle } : {}),
+            handshakeMac: hubResp.handshakeMac,
+            createdAt: hubResp.createdAt,
+            expiresAt: hubResp.expiresAt,
+            ttlMs: hubResp.ttlMs,
+            hubRelayUrl: hubBaseUrl,
+            creator: caller,
+          });
+          return;
+        }
+
         const invite = this.tea.createInvite(auth.id, {
           kind,
-          roomId: typeof body.roomId === "string" ? body.roomId : undefined,
-          ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : undefined,
-          handshakeMac: typeof body.handshakeMac === "string" ? body.handshakeMac : "",
+          roomId,
+          ttlMs,
+          handshakeMac,
         });
-        sendJson(res, 200, invite);
+        sendJson(res, 200, {
+          ...invite,
+          ...(localInfo.isLocalOrPrivate && !localInfo.federationHubUrl ? { localOnlyWarning: true } : {}),
+        });
+        return;
+      }
+
+      if (path === "/v1/tea/invites/remote-preview" && req.method === "POST") {
+        const body = (await readJson(req, 16 * 1024)) ?? {};
+        const remoteRelayUrl = typeof body.remoteRelayUrl === "string" ? body.remoteRelayUrl : "";
+        const token = typeof body.token === "string" ? body.token.trim() : "";
+        if (!token || !/^[A-Za-z0-9_-]{12,96}$/.test(token)) {
+          throw new TeaHttpError(400, "invalid_token", "邀请链接口令格式无效");
+        }
+        const localInfo = this.getTeaFederationLocalInfo(req);
+        const ownReqUrl = normalizeTeaRelayBaseUrl(this.publicUrl(req));
+        const normRemote = normalizeTeaRelayBaseUrl(remoteRelayUrl);
+        const isSelfTarget = Boolean(
+          normRemote &&
+            ((localInfo.publicBaseUrl && isSameTeaRelayBaseUrl(normRemote, localInfo.publicBaseUrl)) ||
+              (ownReqUrl && isSameTeaRelayBaseUrl(normRemote, ownReqUrl)) ||
+              this.tea.hasLocalInviteToken(token)),
+        );
+        if (isSelfTarget) {
+          sendJson(res, 200, this.tea.previewInvite(token));
+          return;
+        }
+        const validated = await validateFederationRelayUrl(remoteRelayUrl, {
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          purpose: "remote_invite",
+        });
+        const preview = await federationFetchJson<TeaInvitePreview>({
+          targetRelayUrl: validated.normalizedUrl,
+          method: "GET",
+          pathWithQuery: `/v1/tea/federation/invites/${encodeURIComponent(token)}`,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+        if (preview.federationSignPublicKey === localInfo.federationSignPublicKey) {
+          sendJson(res, 200, this.tea.previewInvite(token));
+          return;
+        }
+        sendJson(res, 200, {
+          ...preview,
+          homeRelayUrl: normalizeTeaRelayBaseUrl(preview.homeRelayUrl) ?? validated.normalizedUrl,
+        });
+        return;
+      }
+
+      if (path === "/v1/tea/invites/remote-accept" && req.method === "POST") {
+        const body = (await readJson(req, 64 * 1024)) ?? {};
+        const caller = this.tea.requireBoundIdentity(auth.id);
+        const remoteRelayUrl = typeof body.remoteRelayUrl === "string" ? body.remoteRelayUrl : "";
+        const token = typeof body.token === "string" ? body.token.trim() : "";
+        const acceptProof = typeof body.acceptProof === "string" ? body.acceptProof : "";
+        const delegationCert = body.delegationCert as TeaFederationDelegationCert | undefined;
+        const timestampMs = Number(body.timestampMs ?? 0);
+        const nonce = typeof body.nonce === "string" ? body.nonce : "";
+        if (!token || !/^[A-Za-z0-9_-]{12,96}$/.test(token)) {
+          throw new TeaHttpError(400, "invalid_token", "邀请链接口令格式无效");
+        }
+        const localInfo = this.getTeaFederationLocalInfo(req);
+        const ownReqUrl = normalizeTeaRelayBaseUrl(this.publicUrl(req));
+        const normRemote = normalizeTeaRelayBaseUrl(remoteRelayUrl);
+        const isSelfTarget = Boolean(
+          normRemote &&
+            ((localInfo.publicBaseUrl && isSameTeaRelayBaseUrl(normRemote, localInfo.publicBaseUrl)) ||
+              (ownReqUrl && isSameTeaRelayBaseUrl(normRemote, ownReqUrl)) ||
+              this.tea.hasLocalInviteToken(token)),
+        );
+        if (isSelfTarget) {
+          const result = this.tea.acceptInvite(auth.id, token);
+          const targetDevices = this.tea.devicesForIdentities(result.affectedIdentityIds);
+          this.sendToViewerDevices(targetDevices, {
+            type: "tea_room_update",
+            roomId: result.room.id,
+            reason: result.inviteKind === "dm" ? "peer_accepted" : "member_joined",
+          });
+          this.sendToViewerDevices(targetDevices, {
+            type: "tea_event",
+            event: {
+              kind: "invite_consumed",
+              roomId: result.room.id,
+              inviteKind: result.inviteKind,
+              peerIdentityId: result.peer.identityId,
+            },
+          });
+          sendJson(res, 200, { room: result.room, peer: result.peer });
+          return;
+        }
+        if (!acceptProof || !delegationCert || typeof delegationCert !== "object") {
+          throw new TeaHttpError(400, "invalid_federation_accept", "缺少有效的跨中继接受签名或委托证明");
+        }
+
+        const validated = await validateFederationRelayUrl(remoteRelayUrl, {
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          purpose: "remote_invite",
+        });
+        const kp = this.tea.getOrCreateFederationKeyPair();
+        const acceptorRelayUrl = localInfo.isLocalOrPrivate ? "" : localInfo.publicBaseUrl;
+
+        const remoteResp = await federationFetchJson<{
+          room: TeaRoomSummary;
+          peer: TeaPublicIdentity;
+          originRelayUrl?: string;
+          originFederationSignPublicKey: string;
+        }>({
+          targetRelayUrl: validated.normalizedUrl,
+          method: "POST",
+          pathWithQuery: `/v1/tea/federation/invites/${encodeURIComponent(token)}/accept`,
+          body: {
+            acceptor: caller,
+            acceptProof,
+            delegationCert,
+            acceptorRelayUrl,
+            timestampMs,
+            nonce,
+          },
+          signer: kp,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+
+        if (remoteResp.originFederationSignPublicKey === kp.signPublicKey) {
+          throw new TeaHttpError(400, "self_federation_forbidden", "不能与当前中继自身建立跨中继会话");
+        }
+
+        const canonicalOrigin =
+          normalizeTeaRelayBaseUrl(remoteResp.originRelayUrl) ?? validated.normalizedUrl;
+        const recorded = this.tea.recordAcceptedRemoteRoom(auth.id, {
+          remoteRelayUrl: canonicalOrigin,
+          remoteFederationPubKey: remoteResp.originFederationSignPublicKey,
+          room: remoteResp.room,
+          peer: remoteResp.peer,
+          localDelegationCert: delegationCert,
+          localFederationPubKey: kp.signPublicKey,
+        });
+
+        const targetDevices = this.tea.devicesForIdentities(recorded.affectedLocalIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId: recorded.room.id,
+          reason: recorded.room.kind === "dm" ? "peer_accepted" : "member_joined",
+        });
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_event",
+          event: {
+            kind: "invite_consumed",
+            roomId: recorded.room.id,
+            inviteKind: recorded.room.kind,
+            peerIdentityId: recorded.peer.identityId,
+          },
+        });
+        this.ensureTeaFederationPollLoop();
+        sendJson(res, 200, { room: recorded.room, peer: recorded.peer });
         return;
       }
 
@@ -4474,8 +4826,10 @@ export class Relay {
         const roomId = decodeURIComponent(skMatch[1]!);
         const body = (await readJson(req, 128 * 1024)) ?? {};
         const wraps = Array.isArray(body.wraps) ? (body.wraps as TeaSenderKeyWrapEnvelope[]) : [];
+        const keyEpoch = Number(body.keyEpoch ?? 0);
+        const caller = this.tea.requireBoundIdentity(auth.id);
         const { room, affectedIdentityIds } = this.tea.publishSenderKeys(auth.id, roomId, {
-          keyEpoch: Number(body.keyEpoch ?? 0),
+          keyEpoch,
           wraps,
         });
         const targetDevices = this.tea.devicesForIdentities(affectedIdentityIds);
@@ -4484,6 +4838,7 @@ export class Relay {
           roomId: room.id,
           reason: "sender_key_rotated",
         });
+        void this.fanoutFederatedSenderKeys(roomId, caller.identityId, keyEpoch, wraps);
         sendJson(res, 200, { room });
         return;
       }
@@ -4508,6 +4863,10 @@ export class Relay {
         if (req.method === "GET") {
           const sinceSeq = Number(url.searchParams.get("sinceSeq") ?? "0");
           const limit = Number(url.searchParams.get("limit") ?? "200");
+          const caller = this.tea.getBoundIdentityForDevice(auth.id);
+          if (caller) {
+            await this.pullFederatedRoomUpdates(roomId, caller.identityId).catch(() => {});
+          }
           sendJson(res, 200, this.tea.listRoomMessages(auth.id, roomId, sinceSeq, limit));
           return;
         }
@@ -4537,7 +4896,7 @@ export class Relay {
               this.ownerActivity.record({
                 surface: "tea",
                 kind: "im_message",
-                label: "茶话会消息",
+                label: "伙伴消息",
                 deviceId: auth.id,
                 deviceName: auth.name,
               });
@@ -4548,6 +4907,7 @@ export class Relay {
               roomId,
               message,
             });
+            void this.fanoutFederatedMessage(roomId, message);
           }
           sendJson(res, 200, { message, deduplicated });
           return;
@@ -4561,6 +4921,760 @@ export class Relay {
         return;
       }
       throw err;
+    }
+  }
+
+  private getTeaFederationLocalInfo(req?: IncomingMessage): TeaFederationLocalInfo {
+    const kp = this.tea.getOrCreateFederationKeyPair();
+    const savedHub = this.store.getSetting<string>("tea.federation_hub_url");
+    const federationHubUrl =
+      typeof savedHub === "string"
+        ? savedHub
+        : (normalizeTeaRelayBaseUrl(this.opts.teaFederationHubUrl) ?? "");
+
+    let publicBaseUrl = "";
+    let isLocalOrPrivate = true;
+    if (this.opts.publicUrl !== undefined) {
+      if (this.opts.publicUrl === "") {
+        isLocalOrPrivate = true;
+        publicBaseUrl = "";
+      } else {
+        const norm = normalizeTeaRelayBaseUrl(this.opts.publicUrl);
+        if (norm && this.opts.federationAllowLoopback === true) {
+          isLocalOrPrivate = false;
+          publicBaseUrl = norm;
+        } else if (norm && !isLocalOrPrivateTeaRelayUrl(norm)) {
+          isLocalOrPrivate = false;
+          publicBaseUrl = norm;
+        }
+      }
+    } else if (req) {
+      const candidate = normalizeTeaRelayBaseUrl(this.publicUrl(req));
+      if (candidate && !isLocalOrPrivateTeaRelayUrl(candidate)) {
+        isLocalOrPrivate = false;
+        publicBaseUrl = candidate;
+      }
+    }
+
+    return {
+      federationSignPublicKey: kp.signPublicKey,
+      publicBaseUrl,
+      isLocalOrPrivate,
+      federationHubUrl,
+    };
+  }
+
+  private async handleTeaFederationS2S(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    url: URL,
+  ): Promise<void> {
+    const ip = this.clientIp(req);
+    if (this.teaFedRateLimiter.isRateLimited(ip)) {
+      sendJson(res, 429, {
+        error: { code: "rate_limited", message: "跨中继请求过于频繁，请稍后再试" },
+      });
+      return;
+    }
+
+    try {
+      const localInfo = this.getTeaFederationLocalInfo(req);
+
+      if (path === "/v1/tea/federation/info" && req.method === "GET") {
+        sendJson(res, 200, {
+          ok: true,
+          federationSignPublicKey: localInfo.federationSignPublicKey,
+          publicBaseUrl: localInfo.publicBaseUrl,
+        });
+        return;
+      }
+
+      const invPreviewMatch = /^\/v1\/tea\/federation\/invites\/([^/]+)$/.exec(path);
+      if (invPreviewMatch && req.method === "GET") {
+        const token = decodeURIComponent(invPreviewMatch[1]!);
+        const preview = this.tea.previewInvite(token);
+        const advertisedBase =
+          localInfo.publicBaseUrl || normalizeTeaRelayBaseUrl(this.publicUrl(req)) || "";
+        sendJson(res, 200, {
+          ...preview,
+          ...(advertisedBase ? { homeRelayUrl: advertisedBase } : {}),
+          federationSignPublicKey: localInfo.federationSignPublicKey,
+        });
+        return;
+      }
+
+      const invAcceptMatch = /^\/v1\/tea\/federation\/invites\/([^/]+)\/accept$/.exec(path);
+      if (invAcceptMatch && req.method === "POST") {
+        const token = decodeURIComponent(invAcceptMatch[1]!);
+        const buf = await readBody(req, TEA_FEDERATION_MAX_BODY_BYTES);
+        if (!buf) {
+          sendJson(res, 413, { error: { code: "payload_too_large", message: "请求体超出大小限制" } });
+          return;
+        }
+        const bodyRaw = buf.toString("utf8");
+        const verifiedAuth = verifyInboundFederationHttpRequest({
+          headers: req.headers,
+          method: "POST",
+          pathWithQuery: `${path}${url.search}`,
+          bodyRaw,
+          consumeNonce: (pubKey, nonce, now) => this.tea.consumeFederationNonce(pubKey, nonce, now),
+        });
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(bodyRaw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("not object");
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          throw new TeaHttpError(400, "invalid_json", "跨中继请求 JSON 格式无效");
+        }
+        assertNoForbiddenPlaintextFields(body);
+
+        const originRelayUrl =
+          localInfo.publicBaseUrl || normalizeTeaRelayBaseUrl(this.publicUrl(req)) || "";
+        const result = this.tea.acceptFederatedInvite({
+          token,
+          originRelayUrl,
+          acceptor: body.acceptor as {
+            identityId: string;
+            displayName: string;
+            avatarId?: string;
+            statusText?: string;
+            specialties?: string[];
+            bio?: string;
+            signPublicKey: string;
+            dhPublicKey: string;
+          },
+          acceptProof: typeof body.acceptProof === "string" ? body.acceptProof : "",
+          delegationCert: body.delegationCert as TeaFederationDelegationCert,
+          acceptorRelayUrl: typeof body.acceptorRelayUrl === "string" ? body.acceptorRelayUrl : "",
+          acceptorRelayFedPubKey: verifiedAuth.remoteFedPubKey,
+          timestampMs: Number(body.timestampMs ?? 0),
+          nonce: typeof body.nonce === "string" ? body.nonce : "",
+        });
+
+        const targetDevices = this.tea.devicesForIdentities(result.affectedLocalIdentityIds);
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_room_update",
+          roomId: result.room.id,
+          reason: result.inviteKind === "dm" ? "peer_accepted" : "member_joined",
+        });
+        this.sendToViewerDevices(targetDevices, {
+          type: "tea_event",
+          event: {
+            kind: "invite_consumed",
+            roomId: result.room.id,
+            inviteKind: result.inviteKind,
+            peerIdentityId: result.peer.identityId,
+          },
+        });
+        if (result.remoteNotifyTargets.length > 0) {
+          void this.fanoutFederatedRoomSync(result.room.id, result.remoteNotifyTargets);
+        }
+        sendJson(res, 200, {
+          room: result.room,
+          peer: result.peer,
+          originRelayUrl,
+          originFederationSignPublicKey: localInfo.federationSignPublicKey,
+        });
+        return;
+      }
+
+      if (path === "/v1/tea/federation/hub/invites" && req.method === "POST") {
+        const buf = await readBody(req, TEA_FEDERATION_MAX_BODY_BYTES);
+        if (!buf) {
+          sendJson(res, 413, { error: { code: "payload_too_large", message: "请求体超出大小限制" } });
+          return;
+        }
+        const bodyRaw = buf.toString("utf8");
+        const verifiedAuth = verifyInboundFederationHttpRequest({
+          headers: req.headers,
+          method: "POST",
+          pathWithQuery: `${path}${url.search}`,
+          bodyRaw,
+          consumeNonce: (pubKey, nonce, now) => this.tea.consumeFederationNonce(pubKey, nonce, now),
+        });
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(bodyRaw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("not object");
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          throw new TeaHttpError(400, "invalid_json", "跨中继请求 JSON 格式无效");
+        }
+        assertNoForbiddenPlaintextFields(body);
+
+        const created = this.tea.createHubFederatedInvite({
+          creator: body.creator as {
+            identityId: string;
+            displayName: string;
+            avatarId?: string;
+            statusText?: string;
+            specialties?: string[];
+            bio?: string;
+            signPublicKey: string;
+            dhPublicKey: string;
+          },
+          kind: body.kind === "group" ? "group" : "dm",
+          roomId: typeof body.roomId === "string" ? body.roomId : undefined,
+          roomTitle: typeof body.roomTitle === "string" ? body.roomTitle : undefined,
+          ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : undefined,
+          handshakeMac: typeof body.handshakeMac === "string" ? body.handshakeMac : "",
+          hubInviteProof: typeof body.hubInviteProof === "string" ? body.hubInviteProof : "",
+          delegationCert: body.delegationCert as TeaFederationDelegationCert,
+          creatorRelayFedPubKey: verifiedAuth.remoteFedPubKey,
+          creatorHomeRelayUrl: typeof body.creatorHomeRelayUrl === "string" ? body.creatorHomeRelayUrl : "",
+          timestampMs: Number(body.timestampMs ?? 0),
+          nonce: typeof body.nonce === "string" ? body.nonce : "",
+          initialSenderKeys: Array.isArray(body.initialSenderKeys)
+            ? (body.initialSenderKeys as Array<{ keyEpoch: number; wraps: TeaSenderKeyWrapEnvelope[] }>)
+            : undefined,
+        });
+        const hubBaseUrl =
+          localInfo.publicBaseUrl || normalizeTeaRelayBaseUrl(this.publicUrl(req)) || "";
+        sendJson(res, 200, {
+          ...created,
+          hubBaseUrl,
+          hubFederationSignPublicKey: localInfo.federationSignPublicKey,
+        });
+        return;
+      }
+
+      if (path === "/v1/tea/federation/inbox" && req.method === "POST") {
+        const buf = await readBody(req, TEA_FEDERATION_MAX_BODY_BYTES);
+        if (!buf) {
+          sendJson(res, 413, { error: { code: "payload_too_large", message: "请求体超出大小限制" } });
+          return;
+        }
+        const bodyRaw = buf.toString("utf8");
+        const verifiedAuth = verifyInboundFederationHttpRequest({
+          headers: req.headers,
+          method: "POST",
+          pathWithQuery: `${path}${url.search}`,
+          bodyRaw,
+          consumeNonce: (pubKey, nonce, now) => this.tea.consumeFederationNonce(pubKey, nonce, now),
+        });
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(bodyRaw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("not object");
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          throw new TeaHttpError(400, "invalid_json", "跨中继请求 JSON 格式无效");
+        }
+        assertNoForbiddenPlaintextFields(body);
+
+        const kind = typeof body.kind === "string" ? body.kind : "";
+        const roomId = typeof body.roomId === "string" ? body.roomId : "";
+        if (!roomId) {
+          throw new TeaHttpError(400, "room_id_required", "缺少目标房间标识");
+        }
+
+        if (kind === "message") {
+          const ingested = this.tea.ingestFederatedMessage({
+            roomId,
+            envelope: body.envelope as TeaEncryptedMessageEnvelope,
+            remoteFedPubKey: verifiedAuth.remoteFedPubKey,
+          });
+          if (!ingested.isDuplicate) {
+            const targetDevices = this.tea.devicesForIdentities(ingested.affectedLocalIdentityIds);
+            this.sendToViewerDevices(targetDevices, {
+              type: "tea_message",
+              roomId,
+              message: ingested.message,
+            });
+            if (ingested.forwardTargets.length > 0) {
+              void this.fanoutFederatedMessageToTargets(roomId, ingested.message, ingested.forwardTargets);
+            }
+          }
+          sendJson(res, 200, { ok: true, deduplicated: ingested.isDuplicate });
+          return;
+        }
+
+        if (kind === "sender_keys") {
+          const senderIdentityId = typeof body.senderIdentityId === "string" ? body.senderIdentityId : "";
+          const keyEpoch = Number(body.keyEpoch ?? 0);
+          const wraps = Array.isArray(body.wraps) ? (body.wraps as TeaSenderKeyWrapEnvelope[]) : [];
+          const ingested = this.tea.ingestFederatedSenderKeys({
+            roomId,
+            senderIdentityId,
+            keyEpoch,
+            wraps,
+            remoteFedPubKey: verifiedAuth.remoteFedPubKey,
+          });
+          if (ingested.changed) {
+            const targetDevices = this.tea.devicesForIdentities(ingested.affectedLocalIdentityIds);
+            this.sendToViewerDevices(targetDevices, {
+              type: "tea_room_update",
+              roomId,
+              reason: "sender_key_rotated",
+            });
+            if (ingested.forwardTargets.length > 0) {
+              void this.fanoutFederatedSenderKeysToTargets(
+                roomId,
+                senderIdentityId,
+                keyEpoch,
+                wraps,
+                ingested.forwardTargets,
+              );
+            }
+          }
+          sendJson(res, 200, { ok: true, changed: ingested.changed });
+          return;
+        }
+
+        if (kind === "room_sync") {
+          const localRooms = this.tea.listFederatedRoomsForIdentity();
+          const matched = localRooms.find(
+            (r) => r.roomId === roomId && r.originFederationPubKey === verifiedAuth.remoteFedPubKey,
+          );
+          if (!matched) {
+            throw new TeaHttpError(403, "fed_unauthorized", "来源中继无权触发该房间同步");
+          }
+          void this.pullFederatedRoomUpdates(roomId, matched.memberIdentityId, { bypassCooldown: true }).catch(() => {});
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        throw new TeaHttpError(400, "invalid_inbox_kind", "不支持的跨中继投递事件类型");
+      }
+
+      const pullMsgsMatch = /^\/v1\/tea\/federation\/rooms\/([^/]+)\/messages$/.exec(path);
+      if (pullMsgsMatch && req.method === "GET") {
+        const roomId = decodeURIComponent(pullMsgsMatch[1]!);
+        const verifiedAuth = verifyInboundFederationHttpRequest({
+          headers: req.headers,
+          method: "GET",
+          pathWithQuery: `${path}${url.search}`,
+          bodyRaw: "",
+          consumeNonce: (pubKey, nonce, now) => this.tea.consumeFederationNonce(pubKey, nonce, now),
+        });
+        const memberIdentityId = url.searchParams.get("memberIdentityId")?.trim() ?? "";
+        if (!memberIdentityId) {
+          throw new TeaHttpError(400, "member_identity_required", "缺少成员身份标识");
+        }
+        const sinceSeq = Number(url.searchParams.get("sinceSeq") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "200");
+        const out = this.tea.listFederatedRoomMessagesForMember({
+          roomId,
+          memberIdentityId,
+          remoteFedPubKey: verifiedAuth.remoteFedPubKey,
+          sinceSeq,
+          limit,
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (path === "/v1/tea/federation/rooms" && req.method === "GET") {
+        const verifiedAuth = verifyInboundFederationHttpRequest({
+          headers: req.headers,
+          method: "GET",
+          pathWithQuery: `${path}${url.search}`,
+          bodyRaw: "",
+          consumeNonce: (pubKey, nonce, now) => this.tea.consumeFederationNonce(pubKey, nonce, now),
+        });
+        const memberIdentityId = url.searchParams.get("memberIdentityId")?.trim() ?? "";
+        if (!memberIdentityId) {
+          throw new TeaHttpError(400, "member_identity_required", "缺少成员身份标识");
+        }
+        sendJson(
+          res,
+          200,
+          this.tea.listFederatedRoomsForMember({
+            memberIdentityId,
+            remoteFedPubKey: verifiedAuth.remoteFedPubKey,
+          }),
+        );
+        return;
+      }
+
+      sendError(res, 404, "not_found", "not found");
+    } catch (err) {
+      if (err instanceof TeaHttpError) {
+        sendJson(res, err.status, { error: { code: err.code, message: err.message } });
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async fanoutFederatedMessage(
+    roomId: string,
+    envelope: TeaEncryptedMessageEnvelope,
+  ): Promise<void> {
+    if (this.closing) return;
+    const localInfo = this.getTeaFederationLocalInfo();
+    const targets = this.tea.listFederatedPeerTargetsForRoom(
+      roomId,
+      localInfo.publicBaseUrl || undefined,
+      localInfo.federationSignPublicKey,
+    );
+    await this.fanoutFederatedMessageToTargets(roomId, envelope, targets);
+  }
+
+  private async fanoutFederatedMessageToTargets(
+    roomId: string,
+    envelope: TeaEncryptedMessageEnvelope,
+    targets: ReadonlyArray<{ relayUrl: string; federationPubKey: string }>,
+  ): Promise<void> {
+    if (this.closing || targets.length === 0) return;
+    const kp = this.tea.getOrCreateFederationKeyPair();
+    await runBoundedConcurrency(targets, async (target) => {
+      if (this.closing) return;
+      try {
+        await federationFetchJson({
+          targetRelayUrl: target.relayUrl,
+          method: "POST",
+          pathWithQuery: "/v1/tea/federation/inbox",
+          body: { kind: "message", roomId, envelope },
+          signer: kp,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+      } catch (err) {
+        if (!this.closing) {
+          this.log(`tea-federation: message push failed for ${target.relayUrl}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    });
+  }
+
+  private async fanoutFederatedSenderKeys(
+    roomId: string,
+    senderIdentityId: string,
+    keyEpoch: number,
+    wraps: readonly TeaSenderKeyWrapEnvelope[],
+  ): Promise<void> {
+    if (this.closing) return;
+    const localInfo = this.getTeaFederationLocalInfo();
+    const targets = this.tea.listFederatedPeerTargetsForRoom(
+      roomId,
+      localInfo.publicBaseUrl || undefined,
+      localInfo.federationSignPublicKey,
+    );
+    await this.fanoutFederatedSenderKeysToTargets(roomId, senderIdentityId, keyEpoch, wraps, targets);
+  }
+
+  private async fanoutFederatedSenderKeysToTargets(
+    roomId: string,
+    senderIdentityId: string,
+    keyEpoch: number,
+    wraps: readonly TeaSenderKeyWrapEnvelope[],
+    targets: ReadonlyArray<{ relayUrl: string; federationPubKey: string }>,
+  ): Promise<void> {
+    if (this.closing || targets.length === 0) return;
+    const kp = this.tea.getOrCreateFederationKeyPair();
+    await runBoundedConcurrency(targets, async (target) => {
+      if (this.closing) return;
+      try {
+        await federationFetchJson({
+          targetRelayUrl: target.relayUrl,
+          method: "POST",
+          pathWithQuery: "/v1/tea/federation/inbox",
+          body: { kind: "sender_keys", roomId, senderIdentityId, keyEpoch, wraps },
+          signer: kp,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+      } catch (err) {
+        if (!this.closing) {
+          this.log(`tea-federation: sender-key push failed for ${target.relayUrl}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    });
+  }
+
+  private async fanoutFederatedRoomSync(
+    roomId: string,
+    targets: ReadonlyArray<{ relayUrl: string; federationPubKey: string }>,
+  ): Promise<void> {
+    if (this.closing || targets.length === 0) return;
+    const kp = this.tea.getOrCreateFederationKeyPair();
+    await runBoundedConcurrency(targets, async (target) => {
+      if (this.closing) return;
+      try {
+        await federationFetchJson({
+          targetRelayUrl: target.relayUrl,
+          method: "POST",
+          pathWithQuery: "/v1/tea/federation/inbox",
+          body: { kind: "room_sync", roomId },
+          signer: kp,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+      } catch {
+        // Non-fatal: peer can catch up via pull.
+      }
+    });
+  }
+
+  private async pullFederatedRoomUpdates(
+    roomId: string,
+    memberIdentityId: string,
+    opts?: { bypassCooldown?: boolean },
+  ): Promise<void> {
+    if (this.closing) return;
+    const pullInfo = this.tea.getFederatedRoomPullInfo(roomId, memberIdentityId);
+    if (!pullInfo) return;
+
+    const flightKey = `${roomId}:${memberIdentityId}`;
+    const existing = this.teaFedPullInFlight.get(flightKey);
+    if (existing) return existing;
+
+    const cooldownMs = this.opts.federationPullCooldownMs ?? TEA_FEDERATION_PULL_COOLDOWN_MS;
+    const lastAt = this.teaFedPullLastAt.get(flightKey) ?? 0;
+    const now = Date.now();
+    if (!opts?.bypassCooldown && lastAt > 0 && now - lastAt < cooldownMs) {
+      return;
+    }
+
+    const run = (async () => {
+      try {
+        const kp = this.tea.getOrCreateFederationKeyPair();
+        const qs = new URLSearchParams({
+          sinceSeq: String(pullInfo.remotePullSeq),
+          limit: "200",
+          memberIdentityId,
+        });
+        const resp = await federationFetchJson<TeaCatchupResponse & { room?: TeaRoomSummary }>({
+          targetRelayUrl: pullInfo.originRelayUrl,
+          method: "GET",
+          pathWithQuery: `/v1/tea/federation/rooms/${encodeURIComponent(roomId)}/messages?${qs.toString()}`,
+          signer: kp,
+          allowLoopbackForTest: this.opts.federationAllowLoopback,
+          activeControllers: this.teaFedActiveControllers,
+        });
+        if (this.closing) return;
+        this.teaFedPullLastAt.set(flightKey, Date.now());
+
+        let metaChanged = false;
+        if (resp.room) {
+          metaChanged = this.tea.applyPulledRoomMetadata({
+            localIdentityId: memberIdentityId,
+            remoteRoom: resp.room,
+            originRelayUrl: pullInfo.originRelayUrl,
+            originFederationPubKey: pullInfo.originFederationPubKey,
+          });
+        }
+        const targetDevices = this.tea.devicesForIdentities([memberIdentityId]);
+        if (metaChanged) {
+          this.sendToViewerDevices(targetDevices, {
+            type: "tea_room_update",
+            roomId,
+            reason: "sender_key_rotated",
+          });
+        }
+        for (const env of resp.messages ?? []) {
+          try {
+            const ingested = this.tea.ingestFederatedMessage({
+              roomId,
+              envelope: env,
+              remoteFedPubKey: pullInfo.originFederationPubKey,
+              fromOriginPull: true,
+            });
+            if (!ingested.isDuplicate) {
+              this.sendToViewerDevices(targetDevices, {
+                type: "tea_message",
+                roomId,
+                message: ingested.message,
+              });
+            }
+          } catch (err) {
+            this.log(`tea-federation: skipped invalid pulled envelope in ${roomId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      } catch (err) {
+        if (!this.closing) {
+          this.log(`tea-federation: pull failed for ${roomId}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    })();
+
+    this.teaFedPullInFlight.set(flightKey, run);
+    try {
+      await run;
+    } finally {
+      this.teaFedPullInFlight.delete(flightKey);
+    }
+  }
+
+  private async discoverHubRoomsForIdentity(
+    memberIdentityId: string,
+    opts?: { pollingOnly?: boolean; includeConfiguredHubFallback?: boolean },
+  ): Promise<void> {
+    if (this.closing) return;
+    const watches = this.tea.listActiveHubWatches(memberIdentityId, Date.now(), {
+      pollingOnly: opts?.pollingOnly,
+    });
+    const targets: Array<{
+      hubRelayUrl: string;
+      memberIdentityId: string;
+      hubFederationPubKey: string;
+    }> = [...watches];
+
+    if (opts?.includeConfiguredHubFallback !== false) {
+      const localInfo = this.getTeaFederationLocalInfo();
+      if (
+        localInfo.isLocalOrPrivate &&
+        localInfo.federationHubUrl &&
+        this.tea.hasLocalDelegationCert(memberIdentityId) &&
+        !targets.some((t) => isSameTeaRelayBaseUrl(t.hubRelayUrl, localInfo.federationHubUrl))
+      ) {
+        targets.push({
+          hubRelayUrl: localInfo.federationHubUrl,
+          memberIdentityId,
+          hubFederationPubKey: this.teaFedHubPubKeyCache.get(localInfo.federationHubUrl) ?? "",
+        });
+      }
+    }
+    if (targets.length === 0) return;
+
+    const kp = this.tea.getOrCreateFederationKeyPair();
+    await runBoundedConcurrency(targets, async (watch) => {
+      if (this.closing) return;
+      const key = `${watch.hubRelayUrl}:${watch.memberIdentityId}`;
+      const existing = this.teaFedHubDiscoverInFlight.get(key);
+      if (existing) return existing;
+
+      const run = (async () => {
+        try {
+          let hubFedPubKey = watch.hubFederationPubKey || this.teaFedHubPubKeyCache.get(watch.hubRelayUrl) || "";
+          if (!hubFedPubKey) {
+            const info = await federationFetchJson<{ federationSignPublicKey?: string }>({
+              targetRelayUrl: watch.hubRelayUrl,
+              method: "GET",
+              pathWithQuery: "/v1/tea/federation/info",
+              allowLoopbackForTest: this.opts.federationAllowLoopback,
+              activeControllers: this.teaFedActiveControllers,
+            });
+            if (typeof info.federationSignPublicKey === "string" && info.federationSignPublicKey) {
+              hubFedPubKey = info.federationSignPublicKey;
+              this.teaFedHubPubKeyCache.set(watch.hubRelayUrl, hubFedPubKey);
+            }
+          }
+          if (!hubFedPubKey || this.closing) return;
+
+          const qs = new URLSearchParams({ memberIdentityId: watch.memberIdentityId });
+          const resp = await federationFetchJson<{ rooms?: TeaRoomSummary[] }>({
+            targetRelayUrl: watch.hubRelayUrl,
+            method: "GET",
+            pathWithQuery: `/v1/tea/federation/rooms?${qs.toString()}`,
+            signer: kp,
+            allowLoopbackForTest: this.opts.federationAllowLoopback,
+            activeControllers: this.teaFedActiveControllers,
+          });
+          if (this.closing || !Array.isArray(resp.rooms) || resp.rooms.length === 0) return;
+          const synced = this.tea.syncDiscoveredHubRooms({
+            localIdentityId: watch.memberIdentityId,
+            hubRelayUrl: watch.hubRelayUrl,
+            hubFederationPubKey: hubFedPubKey,
+            remoteRooms: resp.rooms,
+          });
+          if (synced.updatedRoomIds.length > 0) {
+            const targetDevices = this.tea.devicesForIdentities(synced.affectedLocalIdentityIds);
+            for (const rid of synced.updatedRoomIds) {
+              this.sendToViewerDevices(targetDevices, {
+                type: "tea_room_update",
+                roomId: rid,
+                reason: "member_joined",
+              });
+            }
+            this.ensureTeaFederationPollLoop();
+          }
+        } catch (err) {
+          if (!this.closing) {
+            this.log(`tea-federation: hub room discovery failed for ${watch.hubRelayUrl}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      })();
+
+      this.teaFedHubDiscoverInFlight.set(key, run);
+      try {
+        await run;
+      } finally {
+        this.teaFedHubDiscoverInFlight.delete(key);
+      }
+    });
+  }
+
+  private async syncFederatedUpdatesForIdentity(
+    identityId: string,
+    opts?: { pollingOnly?: boolean },
+  ): Promise<void> {
+    if (this.closing) return;
+    await this.discoverHubRoomsForIdentity(identityId, {
+      pollingOnly: opts?.pollingOnly,
+      includeConfiguredHubFallback: !opts?.pollingOnly,
+    });
+    const rooms = this.tea.listFederatedRoomsForIdentity(identityId);
+    await runBoundedConcurrency(rooms, async (r) => {
+      await this.pullFederatedRoomUpdates(r.roomId, r.memberIdentityId);
+    });
+  }
+
+  private onViewerConnectedForTeaFederation(deviceId: string): void {
+    if (this.closing) return;
+    const bound = this.tea.getBoundIdentityForDevice(deviceId);
+    if (!bound) return;
+    const localInfo = this.getTeaFederationLocalInfo();
+    const hasFed =
+      this.tea.listFederatedRoomsForIdentity(bound.identityId).length > 0 ||
+      this.tea.listActiveHubWatches(bound.identityId).length > 0 ||
+      (localInfo.isLocalOrPrivate &&
+        Boolean(localInfo.federationHubUrl) &&
+        this.tea.hasLocalDelegationCert(bound.identityId));
+    if (!hasFed) return;
+    void this.syncFederatedUpdatesForIdentity(bound.identityId).catch(() => {});
+    this.ensureTeaFederationPollLoop();
+  }
+
+  private ensureTeaFederationPollLoop(): void {
+    if (this.closing || this.teaFedPollTimer) return;
+    const localInfo = this.getTeaFederationLocalInfo();
+    // Background polling runs ONLY when this Relay is non-public (NAT/local) and at least one
+    // federated room or active (non-expired) Hub invite watch exists, pausing immediately when no viewer is online.
+    if (!localInfo.isLocalOrPrivate) return;
+    if (this.viewerConns.size === 0) return;
+    const hasWork =
+      this.tea.listFederatedRoomsForIdentity().length > 0 ||
+      this.tea.listActiveHubWatches(undefined, Date.now(), { pollingOnly: true }).length > 0;
+    if (!hasWork) return;
+
+    const intervalMs = this.opts.federationActivePollIntervalMs ?? TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS;
+    this.teaFedPollTimer = setInterval(() => {
+      if (this.closing || this.viewerConns.size === 0) {
+        this.stopTeaFederationPollLoop();
+        return;
+      }
+      const watches = this.tea.listActiveHubWatches(undefined, Date.now(), { pollingOnly: true });
+      const fedRooms = this.tea.listFederatedRoomsForIdentity();
+      if (watches.length === 0 && fedRooms.length === 0) {
+        this.stopTeaFederationPollLoop();
+        return;
+      }
+      const activeIdentities = new Set<string>();
+      for (const devId of this.viewerConns.keys()) {
+        const id = this.tea.getBoundIdentityForDevice(devId);
+        if (id) activeIdentities.add(id.identityId);
+      }
+      for (const id of activeIdentities) {
+        void this.syncFederatedUpdatesForIdentity(id, { pollingOnly: true }).catch(() => {});
+      }
+    }, intervalMs);
+    this.teaFedPollTimer.unref?.();
+  }
+
+  private stopTeaFederationPollLoop(): void {
+    if (this.teaFedPollTimer) {
+      clearInterval(this.teaFedPollTimer);
+      this.teaFedPollTimer = null;
     }
   }
 
@@ -4612,7 +5726,7 @@ export class Relay {
       askPeer: async (params): Promise<TeaConsultResult> => {
         const ownerId = resolveOwnerId(params.requesterIdentityId);
         if (!ownerId) {
-          throw new TeaHttpError(400, "tea_identity_required", "请先在茶会初始化身份并添加好友");
+          throw new TeaHttpError(400, "tea_identity_required", "请先在伙伴初始化身份并添加好友");
         }
         return this.executePeerConsult({
           requesterIdentityId: ownerId,
@@ -5062,8 +6176,11 @@ export class Relay {
     ws.on("pong", () => (conn.missedPongs = 0));
     ws.on("message", (data, isBinary) => {
       conn.missedPongs = 0;
-      if (isBinary) return;
       if (!this.isActiveConn(conn)) return;
+      if (isBinary) {
+        this.onBinaryMessage(conn, data);
+        return;
+      }
       const rawText = typeof data === "string" ? data : data.toString();
       let raw: unknown;
       try {
@@ -5107,6 +6224,9 @@ export class Relay {
       this.endStreams(conn);
       if (curSet.size === 0) {
         this.viewerConns.delete(device.id);
+        if (this.viewerConns.size === 0) {
+          this.stopTeaFederationPollLoop();
+        }
         this.ownerActivity.markViewerDisconnected();
         this.syncHeartbeat();
         this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
@@ -5121,6 +6241,7 @@ export class Relay {
       type: "welcome",
       version: PROTOCOL_VERSION,
       serverVersion: VERSION,
+      binaryPortal: true,
       ...(latestRel ? { latestRelease: latestRel } : {}),
       tutorialStatus: this.getTutorialStatus(),
       lifecycle: this.config.lifecycle(),
@@ -5131,6 +6252,9 @@ export class Relay {
     this.send(conn, { type: "snapshot", seq: this.seq, devices: this.devices(), agents: this.allAgents() });
     if (announceOnline) {
       this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(conn.device) }, device.id);
+    }
+    if (device.kind === "viewer") {
+      this.onViewerConnectedForTeaFederation(device.id);
     }
   }
 
@@ -5202,6 +6326,7 @@ export class Relay {
         if (!s || s.target !== conn.device.id || s.targetConn !== conn) return;
         this.send(s.caller, { ...frame, id: s.callerId });
         if (frame.error) {
+          s.binaryQueue?.dispose();
           this.streams.delete(frame.id);
           const byCaller = this.callerStreams.get(s.caller);
           if (byCaller?.get(s.callerId) === frame.id) {
@@ -5320,7 +6445,7 @@ export class Relay {
     while (this.streams.has(relayId)) {
       relayId = `vs${++this.streamSeq}:${frame.id}`;
     }
-    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target });
+    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream });
     byCaller.set(frame.id, relayId);
     this.send(target, { type: "stream_subscribe", id: relayId, from: caller.device.id, stream: frame.stream, params: frame.params });
   }
@@ -5335,6 +6460,7 @@ export class Relay {
       for (const relayId of byCaller.values()) {
         const s = this.streams.get(relayId);
         if (!s) continue;
+        s.binaryQueue?.dispose();
         this.streams.delete(relayId);
         const target = this.hostConns.get(s.target);
         if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: conn.device.id });
@@ -5344,6 +6470,7 @@ export class Relay {
     if (conn.device.kind !== "host") return;
     for (const [relayId, s] of this.streams) {
       if (s.target === conn.device.id && s.targetConn === conn) {
+        s.binaryQueue?.dispose();
         this.streams.delete(relayId);
         const callerMap = this.callerStreams.get(s.caller);
         if (callerMap?.get(s.callerId) === relayId) {
@@ -5363,6 +6490,7 @@ export class Relay {
     if (byCaller!.size === 0) this.callerStreams.delete(caller);
     const s = this.streams.get(relayId);
     if (!s || s.caller !== caller) return;
+    s.binaryQueue?.dispose();
     this.streams.delete(relayId);
     const target = this.hostConns.get(s.target);
     if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: caller.device.id });
@@ -5603,6 +6731,80 @@ export class Relay {
     }
   }
 
+  /**
+   * Authenticated zero-Base64 / zero-JSON binary portal video fast-path.
+   * Accepts single `PKV2`/`PKF1` frames or `PKB2` micro-batches from authenticated host sockets
+   * only, verifies stream ownership, rewrites streamId zero-copy when unchanged, and routes
+   * through per-stream latest-frame/GOP-safe backpressure + micro-batching (`<= 3` frames / `<= 48 KiB`).
+   */
+  private onBinaryMessage(conn: Conn, rawData: RawData): void {
+    if (conn.device.kind !== "host") return;
+    let bytes: Uint8Array;
+    if (Buffer.isBuffer(rawData)) {
+      bytes = rawData;
+    } else if (rawData instanceof ArrayBuffer) {
+      bytes = new Uint8Array(rawData);
+    } else if (Array.isArray(rawData)) {
+      bytes = Buffer.concat(rawData);
+    } else {
+      return;
+    }
+    if (bytes.byteLength < 8) return;
+
+    const frames = isPortalBatchPacket(bytes) ? decodeBinaryPortalBatch(bytes) : [bytes];
+    if (!frames || frames.length === 0) return;
+
+    const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
+    for (const frame of frames) {
+      const summary = inspectBinaryPortalPacket(frame);
+      if (!summary) continue;
+      const s = this.streams.get(summary.streamId);
+      if (!s || s.stream !== "portal" || s.target !== conn.device.id || s.targetConn !== conn) continue;
+      if (s.caller.ws.readyState !== WebSocket.OPEN) continue;
+
+      const wireFrame = rewriteBinaryPortalStreamId(frame, s.callerId);
+      if (!wireFrame) continue;
+
+      if (!s.binaryQueue) {
+        const callerConn = s.caller;
+        s.binaryQueue = new RelayBinaryPortalQueue(
+          {
+            isOpen: () => callerConn.ws.readyState === WebSocket.OPEN,
+            bufferedAmount: () => callerConn.ws.bufferedAmount,
+            sendBinary: (payload) => {
+              if (callerConn.ws.readyState !== WebSocket.OPEN) return;
+              if (callerConn.dropped) {
+                this.log(
+                  `${callerConn.device.name} (${callerConn.device.id}) caught up; ${callerConn.dropped} stream events were dropped while it was behind`,
+                );
+                callerConn.dropped = 0;
+              }
+              callerConn.ws.send(payload, { binary: true, compress: false });
+            },
+            terminate: () => {
+              this.log(
+                `${callerConn.device.name} (${callerConn.device.id}) is too far behind on binary portal stream; closing its socket to free relay memory`,
+              );
+              callerConn.ws.terminate();
+            },
+          },
+          limit,
+          (droppedDelta, buffered) => {
+            const wasZero = !callerConn.dropped;
+            callerConn.dropped = (callerConn.dropped ?? 0) + droppedDelta;
+            if (wasZero) {
+              this.log(
+                `${callerConn.device.name} (${callerConn.device.id}) is ${Math.round(buffered / 1024)} KB behind; applying latest-frame/GOP backpressure on binary portal stream`,
+              );
+            }
+          },
+        );
+      }
+
+      s.binaryQueue.enqueue(wireFrame, summary.keyframe);
+    }
+  }
+
   /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
   private sendData(conn: Conn, data: string | Buffer, frameType: string, parsedEventKind?: string | null): void {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
@@ -5747,7 +6949,10 @@ function renderTeaInviteLandingHtml(
   const safeName = escapeTeaHtml(preview.creator.displayName);
   const safeToken = encodeURIComponent(preview.token);
   const baseServer = serverUrl.replace(/\/+$/, "");
-  const deepBase = `herdrpocket://tea/invite/${safeToken}`;
+  const normalizedServer = normalizeTeaRelayBaseUrl(baseServer);
+  const deepBase = normalizedServer
+    ? `herdrpocket://tea/invite/${safeToken}?relay=${encodeURIComponent(normalizedServer)}`
+    : `herdrpocket://tea/invite/${safeToken}`;
   const webBase = `${baseServer}/?teaInvite=${safeToken}`;
   const avatarSlug = resolveTeaLandingAvatarSlug(preview.creator.avatarId);
   const avatarUrl = computeTeaInviteAvatarHref(rawPathname, avatarSlug);
@@ -5755,11 +6960,11 @@ function renderTeaInviteLandingHtml(
   const bioLine =
     preview.creator.bio ||
     preview.creator.statusText ||
-    "确认后，你们和各自的助理都可以在茶话会里即时互通";
+    "确认后，你们和各自的助理都可以在伙伴空间即时互通";
   const isGroup = preview.kind === "group" && Boolean(preview.roomTitle);
   const titleHeading = isGroup
     ? `邀请你加入群聊「${escapeTeaHtml(preview.roomTitle!)}」`
-    : `${safeName} 邀请你加入茶话会`;
+    : `${safeName} 邀请你加入伙伴`;
   const bridgeLeft = isGroup ? escapeTeaHtml(preview.roomTitle!) : safeName;
   const specTagsHtml = specs.length
     ? `<div class="specs">${specs.map((s) => `<span class="spec">${escapeTeaHtml(s)}</span>`).join("")}</div>`
@@ -5770,7 +6975,7 @@ function renderTeaInviteLandingHtml(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${safeName} 邀请你加入 Herdr Pocket 茶话会</title>
+  <title>${safeName} 邀请你加入 Herdr Pocket 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -6108,7 +7313,7 @@ function renderTeaInviteLandingHtml(
 <body>
   <div class="aura" aria-hidden="true"></div>
   <main class="card" data-testid="tea-invite-landing-card">
-    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 茶话会</div>
+    <div class="brand-pill"><span class="brand-dot" aria-hidden="true"></span>Herdr Pocket · 伙伴</div>
     <div class="orbit-stage">
       <div class="orbit-ring r2" aria-hidden="true"></div>
       <div class="orbit-ring r1" aria-hidden="true"></div>
@@ -6219,7 +7424,7 @@ function renderTeaInviteErrorHtml(serverUrl: string, message: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>邀请链接已失效 · Herdr Pocket 茶话会</title>
+  <title>邀请链接已失效 · Herdr Pocket 伙伴</title>
   <style>
     :root {
       color-scheme: light dark;

@@ -328,7 +328,7 @@ export function ActiveAgentIconThemeRow({
     >
       <div className="ts-active-text">
         <div className="ts-active-title">智能体图标主题</div>
-        <div className="ts-active-about">切换侧栏、标签页与助理选择器中各编程智能体的图标风格</div>
+        <div className="ts-active-about">已安装 {localThemes.length} 套</div>
         <div
           className="ait-preview-strip"
           aria-label="当前智能体图标主题预览"
@@ -466,21 +466,18 @@ export function AgentIconThemeStorePanel({
                   {card.descriptionZh}
                 </p>
                 <div className="mkt-card-foot">
-                  <span className="mkt-cat-chip">
-                    <Blocks size={11} aria-hidden="true" />
-                    <span className="truncate">图标主题</span>
-                  </span>
+                  {externalQuery.trim() ? (
+                    <span className="mkt-cat-chip">
+                      <Blocks size={11} aria-hidden="true" />
+                      <span className="truncate">图标主题</span>
+                    </span>
+                  ) : null}
                   <div className="mkt-card-actions">
-                    {active ? (
-                      <span className="mkt-card-state-tag">
-                        <Check size={12} aria-hidden="true" />
-                        <span>使用中</span>
-                      </span>
-                    ) : (
+                    {!active ? (
                       <button type="button" className="mkt-card-btn" onClick={activateTheme}>
                         启用
                       </button>
-                    )}
+                    ) : null}
                     {removable ? (
                       <button
                         type="button"
@@ -503,7 +500,7 @@ export function AgentIconThemeStorePanel({
         })}
       </div>
       <div className="ait-custom-bar">
-        <span className="faint ait-custom-hint">支持导入自定义安全矢量 JSON 包，覆盖单个或多个智能体图标</span>
+        <span className="faint ait-custom-hint">自定义图标包</span>
         <div className="ait-custom-actions">
           <PocketButton size="sm" variant="soft" onClick={() => void handleExport()}>
             <Download size={13} />
@@ -605,7 +602,7 @@ export function FileIconThemeStorePanel({
         <div className="ts-toolbar">
           <div className="ts-search">
             <Search size={14} />
-            <PocketInput value={query} placeholder="搜索图标主题（如 Material、Seti、Symbols）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+            <PocketInput value={query} placeholder="搜索图标主题" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
           </div>
           <div className="segmented" role="radiogroup" aria-label="图标主题筛选">
             {(
@@ -669,18 +666,15 @@ export function FileIconThemeStorePanel({
                   {card.descriptionZh}
                 </p>
                 <div className="mkt-card-foot">
-                  <span className="mkt-cat-chip">
-                    <Blocks size={11} aria-hidden="true" />
-                    <span className="truncate">文件图标</span>
-                  </span>
+                  {effQuery.trim() ? (
+                    <span className="mkt-cat-chip">
+                      <Blocks size={11} aria-hidden="true" />
+                      <span className="truncate">文件图标</span>
+                    </span>
+                  ) : null}
                   <div className="mkt-card-actions">
                     {local ? (
-                      active ? (
-                        <span className="mkt-card-state-tag">
-                          <Check size={12} aria-hidden="true" />
-                          <span>使用中</span>
-                        </span>
-                      ) : (
+                      !active ? (
                         <button
                           type="button"
                           className="mkt-card-btn"
@@ -691,7 +685,7 @@ export function FileIconThemeStorePanel({
                         >
                           启用
                         </button>
-                      )
+                      ) : null
                     ) : (
                       <button type="button" className="mkt-card-btn" disabled={isBusy} onClick={() => void install(card)}>
                         {isBusy ? "安装中…" : "安装"}
@@ -1030,7 +1024,7 @@ export function ThemeStorePanel({
         <div className="ts-toolbar">
           <div className="ts-search">
             <Search size={14} />
-            <PocketInput value={query} placeholder="搜索主题（如 Gruvbox、小猫、Tokyo）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+            <PocketInput value={query} placeholder="搜索主题" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
           </div>
           <div className="segmented" role="radiogroup" aria-label="主题筛选">
             {(
@@ -1095,18 +1089,15 @@ export function ThemeStorePanel({
                   {card.descriptionZh}
                 </p>
                 <div className="mkt-card-foot">
-                  <span className="mkt-cat-chip">
-                    <Palette size={11} aria-hidden="true" />
-                    <span className="truncate">外观主题</span>
-                  </span>
+                  {effQuery.trim() ? (
+                    <span className="mkt-cat-chip">
+                      <Palette size={11} aria-hidden="true" />
+                      <span className="truncate">外观主题</span>
+                    </span>
+                  ) : null}
                   <div className="mkt-card-actions">
                     {local ? (
-                      active ? (
-                        <span className="mkt-card-state-tag">
-                          <Check size={12} aria-hidden="true" />
-                          <span>使用中</span>
-                        </span>
-                      ) : (
+                      !active ? (
                         <button
                           type="button"
                           className="mkt-card-btn"
@@ -1117,7 +1108,7 @@ export function ThemeStorePanel({
                         >
                           启用
                         </button>
-                      )
+                      ) : null
                     ) : (
                       <button type="button" className="mkt-card-btn" disabled={isBusy} onClick={() => void install(card)}>
                         {isBusy ? "安装中…" : "安装"}

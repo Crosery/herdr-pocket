@@ -55,6 +55,7 @@ const relay = new Relay({
   ...(connBufferMb !== undefined ? { connBufferBytes: Math.round(connBufferMb * 1024 * 1024) } : {}),
   adminToken: env.POCKET_ADMIN_TOKEN,
   publicUrl: env.POCKET_PUBLIC_URL,
+  teaFederationHubUrl: env.POCKET_TEA_FEDERATION_HUB,
   trustProxy: env.POCKET_TRUST_PROXY === "1",
   // Text assistant: models tried in order, each at its provider.
   assistant: models.assistant,

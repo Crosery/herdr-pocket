@@ -496,8 +496,8 @@ export function SdkPluginDetailView({
                         </span>
                         <span className="sdk-detail-callout-sub">
                           {depEnabled
-                            ? "联动插件已开启，可直接协同输出。"
-                            : "当前未开启联动插件，将使用本地兜底能力；开启后效果更完整。"}
+                            ? "已开启联动"
+                            : "未开启，当前使用本地兜底"}
                         </span>
                       </div>
                     </div>
@@ -848,6 +848,11 @@ export function SdkPluginCenterSection({
             const actionLabel = galleryActionLabelFor(enabled, readiness.state);
             const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
             const coverBadgeTone = readiness.state === "needs_config" ? "warn" : "active";
+            const depLabels = (entry.requires ?? []).map(
+              (depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`,
+            );
+            const metaLine = depLabels.length > 0 ? `官方 · ${depLabels.join(" · ")}` : "官方";
+            const showCategoryChip = queryWords.length > 0;
 
             return (
               <article
@@ -881,15 +886,17 @@ export function SdkPluginCenterSection({
                     </h4>
                     <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                   </div>
-                  <div className="mkt-card-meta">官方 · {readiness.label}</div>
+                  <div className="mkt-card-meta">{metaLine}</div>
                   <p className="mkt-card-desc" title={entry.summaryZh}>
                     {entry.summaryZh}
                   </p>
                   <div className="mkt-card-foot">
-                    <span className="mkt-cat-chip">
-                      <CatIcon size={11} aria-hidden="true" />
-                      <span className="truncate">{catLabel}</span>
-                    </span>
+                    {showCategoryChip ? (
+                      <span className="mkt-cat-chip">
+                        <CatIcon size={11} aria-hidden="true" />
+                        <span className="truncate">{catLabel}</span>
+                      </span>
+                    ) : null}
                     <div className="mkt-card-actions">
                       <button
                         type="button"
@@ -1033,7 +1040,6 @@ export function SdkPluginCenterSection({
               <span className="sdk-plugin-group-title">
                 {group.labelZh}（{group.items.length}）
               </span>
-              <span className="sdk-plugin-group-sub">{group.summaryZh}</span>
             </div>
             <div className="sdk-catalog-grid">
               {group.items.map((entry) => {

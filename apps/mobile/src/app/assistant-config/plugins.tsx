@@ -89,7 +89,7 @@ type MarketTab = "all" | "social" | "themes" | "plugins" | "installed" | "source
 const MARKET_TAB_MIN_ITEM_WIDTH_PX = 74;
 const MARKET_TABS: Array<{ value: MarketTab; label: string }> = [
   { value: "all", label: "全部" },
-  { value: "social", label: "社交账号" },
+  { value: "social", label: "连接" },
   { value: "themes", label: "主题" },
   { value: "plugins", label: "插件" },
   { value: "installed", label: "已安装" },
@@ -276,7 +276,7 @@ export default function PluginsScreen() {
           else if (next.status !== "expired") setSocialQrError(null);
           if (isSocialProvisionCompleteStatus(next.status)) {
             socialAttemptIdRef.current = null;
-            setToast(`已接入「${next.connectorLabel || "社交账号"}」`);
+            setToast(`已接入「${next.connectorLabel || "连接"}」`);
             void loadConfig();
           }
         })
@@ -978,17 +978,10 @@ export default function PluginsScreen() {
         const catChip = isNotify
           ? { label: "消息通知", icon: "bell-outline" }
           : { label: "通用能力", icon: "layers-outline" };
-        const stateText = item.statusLabel
-          ? item.statusLabel
-          : item.installed
-            ? item.enabled
-              ? "已启用"
-              : "已暂停"
-            : "未安装";
         const metaLine =
           item.isActionChain && actionChainBackend?.model
-            ? `官方 · v${item.version} · ${stateText} · ${actionChainBackend.model}`
-            : `官方 · v${item.version} · ${stateText}`;
+            ? `官方 · v${item.version} · ${actionChainBackend.model}`
+            : `官方 · v${item.version}`;
 
         const coverAndMeta = (
           <>
@@ -1067,29 +1060,31 @@ export default function PluginsScreen() {
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "space-between",
+                  justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
                   gap: 8,
                   paddingTop: 2,
                 }}
               >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    height: 22,
-                    paddingHorizontal: 7,
-                    borderRadius: 4,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                    backgroundColor: p.surface2,
-                  }}
-                >
-                  <MaterialCommunityIcons name={catChip.icon as never} size={11} color={p.muted} />
-                  <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                    {catChip.label}
-                  </Text>
-                </View>
+                {queryWords.length > 0 ? (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      height: 22,
+                      paddingHorizontal: 7,
+                      borderRadius: 4,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      backgroundColor: p.surface2,
+                    }}
+                  >
+                    <MaterialCommunityIcons name={catChip.icon as never} size={11} color={p.muted} />
+                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
+                      {catChip.label}
+                    </Text>
+                  </View>
+                ) : null}
 
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   {item.installed ? (
@@ -1316,7 +1311,7 @@ export default function PluginsScreen() {
               onChangeText={setQuery}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
-              placeholder="搜索小羊插件、通用能力、社交账号或主题"
+              placeholder="搜索扩展"
               autoCapitalize="none"
               style={{
                 flex: 1,
@@ -1432,7 +1427,7 @@ export default function PluginsScreen() {
           otherMobilePlugins.length > 0 ||
           (audienceFilter === "assistant" && notificationMobilePlugins.length === 0)) ? (
           <View testID="mobile-mkt-section-assistant-sdk" style={{ gap: space.sm }}>
-            <SectionHeader title="小羊专属 · 创意与效率" />
+            <SectionHeader title="小羊专属" />
             {mobileAudienceCounts.assistantSdk === 0 && otherMobilePlugins.length === 0 ? (
               <Card>
                 <Text style={{ fontSize: 12.5, color: p.muted }}>
@@ -1482,7 +1477,7 @@ export default function PluginsScreen() {
           mobileAudienceCounts.sharedSdk > 0 ||
           audienceFilter === "shared") ? (
           <View testID="mobile-mkt-section-shared" style={{ gap: space.sm }}>
-            <SectionHeader title="智能体与小羊通用 · 跨端执行与核心能力" />
+            <SectionHeader title="通用能力" />
             {sharedMobilePlugins.length === 0 && mobileAudienceCounts.sharedSdk === 0 ? (
               <Card>
                 <Text style={{ fontSize: 12.5, color: p.muted }}>
@@ -1529,7 +1524,7 @@ export default function PluginsScreen() {
 
         {showAssistantSlice && notificationMobilePlugins.length > 0 ? (
           <View testID="mobile-mkt-section-notifications" style={{ gap: space.sm }}>
-            <SectionHeader title="消息推送与通知 · 常用群通知模板" />
+            <SectionHeader title="消息通知" />
             {renderMobilePluginCardList(notificationMobilePlugins)}
           </View>
         ) : null}
@@ -1544,10 +1539,10 @@ export default function PluginsScreen() {
 
         {showSocialSection && (tab === "social" || audienceFilter === "all") ? (
           <>
-            {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码快速接入）" /> : null}
+            {showSectionTitles || tab === "social" ? <SectionHeader title="连接" /> : null}
             {filteredSocialPlatforms.length === 0 ? (
               <Card style={{ padding: space.lg }}>
-                <Text style={{ color: p.muted, textAlign: "center" }}>无匹配社交平台</Text>
+                <Text style={{ color: p.muted, textAlign: "center" }}>无匹配连接</Text>
               </Card>
             ) : (
               <Card style={{ paddingVertical: space.xs }}>
@@ -1579,12 +1574,7 @@ export default function PluginsScreen() {
 
         {showThemes && (tab === "themes" || audienceFilter === "all") ? (
           <>
-            {showSectionTitles ? (
-              <SectionHeader
-                title="主题"
-                right={<Text style={{ fontSize: 11.5, color: p.faint ?? p.muted }}>外观与图标主题</Text>}
-              />
-            ) : null}
+            {showSectionTitles ? <SectionHeader title="主题" /> : null}
             {themeCards.length === 0 ? (
               <Card style={{ padding: space.lg }}>
                 <Text style={{ color: p.muted, textAlign: "center" }}>
@@ -1596,9 +1586,7 @@ export default function PluginsScreen() {
                 {themeCards.map((card) => {
                   const active = ext.activeThemeId === card.id;
                   const removable = card.local && card.source !== "builtin" && card.id !== DEFAULT_MOBILE_THEME_ID;
-                  const themeMeta = `${card.source === "builtin" ? "官方内置" : "社区扩展"} · v${card.version} · ${
-                    active ? "使用中" : card.local ? "已安装" : "未安装"
-                  }`;
+                  const themeMeta = `${card.source === "builtin" ? "官方内置" : "社区扩展"} · v${card.version}`;
                   const handleActivateTheme = () => {
                     if (!card.local || active) return;
                     ext.setActiveTheme(card.id);
@@ -1654,46 +1642,34 @@ export default function PluginsScreen() {
                           style={{
                             flexDirection: "row",
                             alignItems: "center",
-                            justifyContent: "space-between",
+                            justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
                             gap: space.sm,
                             marginTop: 6,
                           }}
                         >
-                          <View
-                            style={{
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 4,
-                              height: 22,
-                              paddingHorizontal: 7,
-                              borderRadius: 4,
-                              borderWidth: 1,
-                              borderColor: p.divider,
-                              backgroundColor: p.surface2,
-                            }}
-                          >
-                            <MaterialCommunityIcons name="palette-outline" size={11} color={p.muted} />
-                            <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                              外观主题
-                            </Text>
-                          </View>
+                          {queryWords.length > 0 ? (
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 4,
+                                height: 22,
+                                paddingHorizontal: 7,
+                                borderRadius: 4,
+                                borderWidth: 1,
+                                borderColor: p.divider,
+                                backgroundColor: p.surface2,
+                              }}
+                            >
+                              <MaterialCommunityIcons name="palette-outline" size={11} color={p.muted} />
+                              <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
+                                外观主题
+                              </Text>
+                            </View>
+                          ) : null}
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                             {card.local ? (
-                              active ? (
-                                <View
-                                  style={{
-                                    height: 28,
-                                    paddingHorizontal: 10,
-                                    borderRadius: 6,
-                                    borderWidth: 1,
-                                    borderColor: p.divider,
-                                    backgroundColor: p.surface2,
-                                    justifyContent: "center",
-                                  }}
-                                >
-                                  <Text style={{ fontSize: 12, fontWeight: "600", color: p.accentText }}>使用中</Text>
-                                </View>
-                              ) : (
+                              !active ? (
                                 <Pressable
                                   accessibilityRole="button"
                                   onPress={handleActivateTheme}
@@ -1709,7 +1685,7 @@ export default function PluginsScreen() {
                                 >
                                   <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 12 }}>启用</Text>
                                 </Pressable>
-                              )
+                              ) : null
                             ) : (
                               <Pressable
                                 accessibilityRole="button"
@@ -2059,7 +2035,7 @@ export default function PluginsScreen() {
                   ))}
               </PocketChips>
             </Field>
-            <Field title="决策模型名称" hint="填写目标模型 ID；留空时使用服务端默认决策模型">
+            <Field title="决策模型名称" hint="留空用默认模型">
               <Input
                 value={acModel}
                 onChangeText={(v) => {
@@ -2070,7 +2046,7 @@ export default function PluginsScreen() {
                 autoCapitalize="none"
               />
             </Field>
-            <Field title="决策服务地址 URL" hint="仅支持 http:// 或 https://，拒绝内嵌账号密码">
+            <Field title="决策服务地址 URL" hint="仅限 http/https">
               <Input
                 value={acBaseUrl}
                 onChangeText={(v) => {
@@ -2083,7 +2059,7 @@ export default function PluginsScreen() {
             </Field>
             <Field
               title={actionChainHasApiKey ? `API Key（中继加密同步 · 已保存${actionChainKeyPreview ? ` ${actionChainKeyPreview}` : ""}）` : "API Key（中继加密同步）"}
-              hint="中继加密保存，多端自动同步，留空保持当前密钥"
+              hint="加密同步，留空不变"
             >
               <Input
                 value={acApiKey}
@@ -2108,7 +2084,7 @@ export default function PluginsScreen() {
                 </View>
               ) : null}
             </Field>
-            <Field title="宿主机环境变量名（可选）" hint="仅保存大写环境变量名，严禁填写明文密钥">
+            <Field title="宿主机环境变量名（可选）" hint="填大写变量名，勿填明文">
               <Input
                 value={acKeyEnv}
                 onChangeText={(v) => {
@@ -2122,7 +2098,7 @@ export default function PluginsScreen() {
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <View style={{ flex: 1 }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>跳过本机代理直连</Text>
-                <Text style={{ fontSize: 11.5, color: p.muted }}>直连局域网或自建决策网关，不走系统代理</Text>
+                <Text style={{ fontSize: 11.5, color: p.muted }}>直连不走代理</Text>
               </View>
               <Toggle
                 label="跳过本机代理直连"
@@ -2136,7 +2112,7 @@ export default function PluginsScreen() {
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <View style={{ flex: 1 }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>发送屏幕图像帧</Text>
-                <Text style={{ fontSize: 11.5, color: p.muted }}>多模态决策模型可附带当前画面截图</Text>
+                <Text style={{ fontSize: 11.5, color: p.muted }}>附带截图辅助决策</Text>
               </View>
               <Toggle
                 label="发送屏幕图像帧"
@@ -2216,7 +2192,7 @@ export default function PluginsScreen() {
       <PocketSheet
         visible={Boolean(activeSocial)}
         onDismiss={closeSocialSheet}
-        title={activeSocial ? `${activeSocial.name} · 扫码接入` : "社交账号"}
+        title={activeSocial ? `${activeSocial.name} · 扫码接入` : "连接"}
         sub={activeSocial?.tagline}
       >
         {activeSocial ? (
@@ -2368,7 +2344,7 @@ export default function PluginsScreen() {
                 </View>
                 <Text style={{ fontSize: 13, color: p.ink, textAlign: "center", lineHeight: 19 }}>
                   {socialQrComplete
-                    ? `已接入 ${activeSocial.name}，正在返回社交账号列表…`
+                    ? `已接入 ${activeSocial.name}，正在返回连接列表…`
                     : activeSocial.instruction}
                 </Text>
                 <Text style={{ fontSize: 12, color: p.muted, textAlign: "center" }}>

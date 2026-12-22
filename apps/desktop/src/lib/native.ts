@@ -1490,6 +1490,17 @@ export const native = {
       html,
     });
   },
+  /**
+   * Registers in-memory HTML content with the Rust `issue_mem_html_preview_url` capability registry
+   * (`register_mem_html_preview`) so remote/in-memory HTML runs in process-isolated `<IsolatedHtmlPreviewStage>`.
+   */
+  issueMemHtmlPreviewUrl: async (html: string, title?: string): Promise<string | null> => {
+    if (!inTauri() || !html) return null;
+    return invoke<string>("register_mem_html_preview", {
+      fileName: title?.trim() || "preview.html",
+      html,
+    });
+  },
   readOsDragPaths: async (): Promise<DraggedOsItemNative[]> =>
     inTauri() ? invoke<DraggedOsItemNative[]>("read_os_drag_paths").catch(() => []) : [],
   readClipboardAttachments: async (includeBase64?: boolean): Promise<ClipboardAttachmentNative[]> =>

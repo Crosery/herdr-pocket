@@ -8,15 +8,18 @@ import {
   TEA_INVITE_MIN_TTL_MS,
   TEA_INVITE_TTL_MS,
   TEA_PROFILE_AVATAR_IDS,
+  buildTeaDeepLinkUrl,
   deterministicTeaDmRoomId,
   isLiveAvatarId,
   isTeaProfileAvatarId,
   normalizeTeaBio,
   normalizeTeaProfilePatch,
+  normalizeTeaRelayBaseUrl,
   normalizeTeaSpecialties,
   normalizeTeaStatusText,
   normalizeTeaTitle,
   parseTeaInviteLink,
+  parseTeaInviteLinkWithRelay,
   type LiveAvatarBuiltinPresetId,
   type LiveAvatarRigConfigV1,
   type TeaDecryptedMessage,
@@ -511,38 +514,55 @@ function firstNonEmptyParam(raw: string | string[] | null | undefined): string {
 
 /**
  * Reconstructs the canonical Tea House invite URL for Expo Router `/tea/invite/[token]`,
- * preserving the `#k=` handshake secret fragment from OS deep-link URLs (`Linking.getInitialURL()`,
- * `Linking.useURL()`, or the global `Linking.addEventListener("url")` cache) whenever Expo Router
- * strips URL fragments from `useLocalSearchParams()`.
+ * preserving both `?relay=<origin>` and the `#k=` secret fragment from OS deep-link URLs
+ * (`Linking.getInitialURL()`, `Linking.useURL()`, or the global `Linking.addEventListener("url")`
+ * cache) whenever Expo Router strips URL fragments or query params from `useLocalSearchParams()`.
  */
 export function reconstructMobileTeaInviteUrl(input: {
   token?: string | string[] | null;
   k?: string | string[] | null;
+  relay?: string | string[] | null;
   rawUrl?: string | null;
   candidateUrls?: ReadonlyArray<string | null | undefined>;
 }): string | null {
   const rawTokenParam = firstNonEmptyParam(input.token);
   const rawKeyParam = firstNonEmptyParam(input.k);
+  const rawRelayParam = firstNonEmptyParam(input.relay);
 
   let token = rawTokenParam;
   let embeddedKey = "";
-  const hashIdx = rawTokenParam.indexOf("#");
+  let embeddedRelay = "";
+  const hashIdx = token.indexOf("#");
   if (hashIdx >= 0) {
-    token = rawTokenParam.slice(0, hashIdx).trim();
-    const frag = rawTokenParam.slice(hashIdx + 1);
+    const frag = token.slice(hashIdx + 1);
+    token = token.slice(0, hashIdx).trim();
     embeddedKey = new URLSearchParams(frag).get("k")?.trim() ?? "";
   }
+  const queryIdx = token.indexOf("?");
+  if (queryIdx >= 0) {
+    const query = token.slice(queryIdx + 1);
+    token = token.slice(0, queryIdx).trim();
+    embeddedRelay = new URLSearchParams(query).get("relay")?.trim() ?? "";
+  }
 
+  const normalizedParamRelay = normalizeTeaRelayBaseUrl(rawRelayParam || embeddedRelay);
   const candidates = [input.rawUrl, ...(input.candidateUrls ?? [])];
   let matchedWithoutKey: string | null = null;
+  let candidateRelay: string | null = null;
 
   for (const cand of candidates) {
     if (!cand || typeof cand !== "string") continue;
     const normalized = normalizeMobileTeaInviteUrl(cand);
-    const parsed = parseTeaInviteLink(normalized);
+    const parsed = parseTeaInviteLinkWithRelay(normalized);
     if (!parsed) continue;
     if (token && parsed.token !== token) continue;
+    if (parsed.relayBaseUrl && !candidateRelay) {
+      candidateRelay = parsed.relayBaseUrl;
+    }
     if (parsed.handshakeKey) {
+      if (!parsed.relayBaseUrl && normalizedParamRelay) {
+        return buildTeaDeepLinkUrl(parsed.token, parsed.handshakeKey, normalizedParamRelay, "herdr");
+      }
       return normalized;
     }
     if (!matchedWithoutKey) {
@@ -551,13 +571,27 @@ export function reconstructMobileTeaInviteUrl(input: {
   }
 
   const effectiveKey = rawKeyParam || embeddedKey;
+  const effectiveRelay = normalizedParamRelay || candidateRelay;
   if (token && effectiveKey) {
-    const built = `herdr://tea/invite/${token}#k=${effectiveKey}`;
+    const built = buildTeaDeepLinkUrl(token, effectiveKey, effectiveRelay ?? undefined, "herdr");
     if (parseTeaInviteLink(built)) return built;
   }
-  if (matchedWithoutKey) return matchedWithoutKey;
+  if (matchedWithoutKey) {
+    if (effectiveRelay && !parseTeaInviteLinkWithRelay(matchedWithoutKey)?.relayBaseUrl) {
+      const parsedMatched = parseTeaInviteLinkWithRelay(matchedWithoutKey);
+      if (parsedMatched) {
+        return buildTeaDeepLinkUrl(
+          parsedMatched.token,
+          parsedMatched.handshakeKey,
+          effectiveRelay,
+          "herdr",
+        );
+      }
+    }
+    return matchedWithoutKey;
+  }
   if (token) {
-    const built = `herdr://tea/invite/${token}`;
+    const built = buildTeaDeepLinkUrl(token, undefined, effectiveRelay ?? undefined, "herdr");
     if (parseTeaInviteLink(built)) return built;
   }
   return null;

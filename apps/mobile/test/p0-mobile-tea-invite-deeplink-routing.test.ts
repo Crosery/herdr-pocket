@@ -243,7 +243,7 @@ describe("P0 Track 4 (TICK-B6-5) Mobile: /tea/invite/[token] Route, #k= Preserva
 
       // Root <MobileTeaInviteEnableGate /> renders the enable prompt dialog
       const visibleHtml = renderMobileElementToStaticMarkup(MobileTeaInviteEnableGate);
-      assert.ok(visibleHtml.includes("收到茶会邀请"), `Expected dialog title, got: ${visibleHtml}`);
+      assert.ok(visibleHtml.includes("收到伙伴邀请"), `Expected dialog title, got: ${visibleHtml}`);
       assert.ok(visibleHtml.includes("开启并查看"), `Expected 1-click CTA button, got: ${visibleHtml}`);
       assert.ok(visibleHtml.includes("暂不开启"), `Expected dismiss CTA button, got: ${visibleHtml}`);
 

@@ -575,11 +575,17 @@
 .mm-pick-list {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   max-height: 300px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: var(--r-sm);
   border: 1px solid var(--divider);
   background: var(--surface);
+}
+
+.mm-pick-list > * {
+  flex-shrink: 0;
 }
 
 .mm-pick {
@@ -1142,8 +1148,10 @@
 }
 
 .xy-scan-list {
+  min-height: 0;
   max-height: 236px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--divider);
   border-radius: 8px;
   background: var(--surface);
@@ -1151,6 +1159,10 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.xy-scan-list > * {
+  flex-shrink: 0;
 }
 
 .xy-scan-row {
@@ -1317,8 +1329,14 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-height: 0;
   max-height: 440px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.pv-rail-list > * {
+  flex-shrink: 0;
 }
 
 .pv-rail-row {
@@ -1790,9 +1808,14 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-height: 0;
   max-height: 220px;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.pv-harness-sessions > * {
+  flex-shrink: 0;
 }
 
 .pv-harness-session-row {

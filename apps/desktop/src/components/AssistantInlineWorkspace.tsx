@@ -417,7 +417,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label={activeSideTab === "teahouse" ? "茶话会侧栏卡片" : "助理资料与设备"}
+      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : "助理资料与设备"}
     >
       {activeSideTab === "teahouse" ? (
         <>
@@ -431,7 +431,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <ArrowLeft size={14} aria-hidden="true" />
               <span>返回</span>
             </button>
-            <strong className="v3-dot-tea-title truncate">茶话会</strong>
+            <strong className="v3-dot-tea-title truncate">伙伴</strong>
             <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
           </div>
           <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
@@ -454,7 +454,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <Inbox size={14} /><span>消息订阅</span>
             </PocketButton>
             <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>
-              <MessageSquare size={14} /><span>{socialCount > 0 ? `社交账号 · ${socialCount}` : "社交账号"}</span>
+              <MessageSquare size={14} /><span>{socialCount > 0 ? `连接 · ${socialCount}` : "连接"}</span>
             </PocketButton>
           </div>
           <div className="v3-dot-notify-row">
@@ -476,11 +476,10 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
             <PocketButton
               variant="ghost"
               data-testid="dot-teahouse-row"
-              data-compat-label="茶会"
               onClick={() => setTeaSideTab("teahouse")}
             >
               <Users size={15} />
-              <span>茶话会</span>
+              <span>伙伴</span>
               {teaUnread > 0 ? <em className="tea-tab-dot num">{teaUnread}</em> : null}
               <ChevronRight size={14} />
             </PocketButton>
@@ -1379,7 +1378,7 @@ export function AssistantSocialAccountsSpace() {
           }
           if (isSocialProvisionCompleteStatus(next.status)) {
             activeAttemptIdRef.current = null;
-            toast(`已接入「${next.connectorLabel || "社交账号"}」`);
+            toast(`已接入「${next.connectorLabel || "连接"}」`);
             void loadAssistantConfig();
           }
         })
@@ -1484,7 +1483,7 @@ export function AssistantSocialAccountsSpace() {
           void loadAssistantConfig();
         }
         setQrAttempt(next);
-        toast(`已接入「${next.connectorLabel || "社交账号"}」（演示模式）`);
+        toast(`已接入「${next.connectorLabel || "连接"}」（演示模式）`);
       }
     } finally {
       if (startSeqRef.current === seq) {
@@ -1499,13 +1498,13 @@ export function AssistantSocialAccountsSpace() {
     try {
       const saved = await saveAssistantConfig({ rev: cfg.rev, connectors: next });
       if (saved.connectors?.length !== next.length || next.some(c => !saved.connectors?.some(x => x.id === c.id && x.enabled === c.enabled))) {
-        toast("未能确认是否保存，请重新读取社交账号", true);
+        toast("未能确认是否保存，请重新读取连接", true);
         return false;
       }
       toast(msg);
       return true;
     } catch (e) {
-      toast(assistantActionError(e, "保存社交账号失败"), true);
+      toast(assistantActionError(e, "保存连接失败"), true);
       return false;
     } finally {
       setSaving(false);
@@ -1887,7 +1886,7 @@ export function AssistantSocialAccountsSpace() {
               )}
             </div>
             <p className="v3-social-qr-instr">
-              {qrComplete ? `已接入 ${activeSpec.name}，正在返回社交账号列表…` : (activeSpec.qrHint || qrAttempt?.instruction)}
+              {qrComplete ? `已接入 ${activeSpec.name}，正在返回连接列表…` : (activeSpec.qrHint || qrAttempt?.instruction)}
             </p>
             <span className="faint" style={{ fontSize: 12 }}>
               {qrComplete
@@ -2163,9 +2162,9 @@ export function AssistantSocialAccountsSpace() {
         点选下方平台即可快速接入，支持扫码自动初始化机器人或手动填写凭证。
       </div>
       {!cfg && <div className="row">
-        <span className="faint">{loading ? "正在读取…" : "暂时无法读取社交账号"}</span>
+        <span className="faint">{loading ? "正在读取…" : "暂时无法读取连接"}</span>
         <PocketButton size="sm" variant="ghost" disabled={loading} onClick={async () => {
-          if (!await loadAssistantConfig()) toast("暂时无法读取社交账号，请检查连接后重试", true);
+          if (!await loadAssistantConfig()) toast("暂时无法读取连接，请检查网络后重试", true);
         }}>重新加载</PocketButton>
       </div>}
 
