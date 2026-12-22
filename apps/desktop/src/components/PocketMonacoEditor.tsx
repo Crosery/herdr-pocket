@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -34,8 +35,11 @@ import {
   readPocketEditorTypography,
   resolveMonacoLanguageId,
 } from "../lib/monacoSetup";
+import { getPrewarmedMonacoBundleSync, registerLoadedMonacoBundle } from "../lib/monacoPrewarm";
 import type { CodeLanguage } from "../lib/syntaxHighlight";
 import { PocketSelect, overlayStore, useToast, type SelectOption } from "./PocketUI";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 type MonacoModule = typeof MonacoNs;
 type StatusPopoverKind = "indent" | "eol" | "encoding";
@@ -277,9 +281,22 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     const syncThemesRef = useRef<((monaco: MonacoModule, scheme: "light" | "dark") => string) | null>(null);
     const editorRef = useRef<MonacoNs.editor.IStandaloneCodeEditor | null>(null);
     const modelRef = useRef<MonacoNs.editor.ITextModel | null>(null);
+    const modelDisposablesRef = useRef<Array<{ dispose(): void }>>([]);
+    const mountedFileKeyRef = useRef<string | null>(null);
+    const mountedLangIdRef = useRef<string | null>(null);
+    const mountedFilePathRef = useRef<string | null>(null);
+    const lastKnownEolRef = useRef<"LF" | "CRLF">(value.includes("\r\n") ? "CRLF" : "LF");
+    const lastAppliedTypoRef = useRef<string | null>(null);
     const suppressChangeRef = useRef(false);
     const pendingCursorRef = useRef<MonacoInitialCursor | null>(initialCursor ?? null);
+    const initialCursorRef = useRef<MonacoInitialCursor | null>(initialCursor ?? null);
+    initialCursorRef.current = initialCursor ?? null;
+    const appliedCursorRef = useRef<MonacoInitialCursor | null>(null);
 
+    const fileKeyRef = useRef(fileKey);
+    fileKeyRef.current = fileKey;
+    const filePathRef = useRef(filePath);
+    filePathRef.current = filePath;
     const valueRef = useRef(value);
     valueRef.current = value;
     const onChangeRef = useRef(onChange);
@@ -307,8 +324,10 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     const approxBytesRef = useRef<number>(0);
 
     const detectedLangId = useMemo(() => resolveMonacoLanguageId(filePath, codeLang), [codeLang, filePath]);
+    const detectedLangIdRef = useRef(detectedLangId);
+    detectedLangIdRef.current = detectedLangId;
 
-    const [ready, setReady] = useState(false);
+    const [ready, setReady] = useState<boolean>(() => getPrewarmedMonacoBundleSync() !== null);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [languageId, setLanguageId] = useState<string>(detectedLangId);
     const [wordWrap, setWordWrap] = useState<boolean>(false);
@@ -343,17 +362,6 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     useEffect(() => {
       setLocalFallbackEncoding(encoding);
     }, [encoding]);
-
-    // Reset language, popovers, encoding action tab, and initial cursor when switching files.
-    useEffect(() => {
-      setLanguageId(detectedLangId);
-      setMinimapEnabled(!largeProfileRef.current.disableMinimap);
-      setWordWrap(false);
-      setOpenMenu(null);
-      setMenuPlacement(null);
-      setEncodingActionTab("reopen");
-      pendingCursorRef.current = initialCursor ?? null;
-    }, [detectedLangId, fileKey]);
 
     useEffect(() => {
       if (initialCursor) {
@@ -720,51 +728,177 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       editorRef.current?.focus();
     }, []);
 
-    // Lazy-load Monaco and mount the editor + model with ResizeObserver+rAF layout and strict disposal.
-    useEffect(() => {
+    const disposeModelListeners = useCallback(() => {
+      const list = modelDisposablesRef.current;
+      for (let i = 0; i < list.length; i += 1) {
+        try {
+          list[i]!.dispose();
+        } catch {
+          // ignore
+        }
+      }
+      list.length = 0;
+    }, []);
+
+    // Defer detached model disposal across two microtask ticks after editor detach so Monaco's in-flight
+    // `WordHighlighter._run()` -> `InMemoryTextModelService._acquire()` (`await Promise.resolve()` + caller
+    // continuation) completes and releases its model reference before `model.dispose()` runs (0 errors, 0 leaks).
+    const disposeDetachedModel = useCallback((model: MonacoNs.editor.ITextModel | null) => {
+      if (!model || model.isDisposed()) return;
+      const runDispose = () => {
+        if (!model.isDisposed()) {
+          try {
+            model.dispose();
+          } catch {
+            // ignore
+          }
+        }
+      };
+      if (typeof queueMicrotask === "function") {
+        queueMicrotask(() => queueMicrotask(runDispose));
+      } else {
+        void Promise.resolve().then(() => Promise.resolve().then(runDispose));
+      }
+    }, []);
+
+    const syncCursorAndSelection = useCallback(() => {
+      const editor = editorRef.current;
+      const model = modelRef.current;
+      if (!editor || !model || model.isDisposed()) return;
+      const pos = editor.getPosition() ?? { lineNumber: 1, column: 1 };
+      const sels = editor.getSelections() ?? [];
+      let selectedChars = 0;
+      let selectedLines = 0;
+      for (let i = 0; i < sels.length; i += 1) {
+        const s = sels[i]!;
+        if (!s.isEmpty()) {
+          selectedChars += model.getValueLengthInRange(s);
+          selectedLines += s.endLineNumber - s.startLineNumber + 1;
+        }
+      }
+      const fullRange = model.getFullModelRange();
+      const isAllSelected =
+        sels.length === 1 &&
+        Boolean(sels[0]) &&
+        !sels[0]!.isEmpty() &&
+        sels[0]!.equalsRange(fullRange) &&
+        model.getValueLength() > 0;
+      onAllSelectedChangeRef.current?.(isAllSelected);
+      setCursorStatus({
+        lineNumber: pos.lineNumber,
+        column: pos.column,
+        cursorCount: Math.max(1, sels.length),
+        selectedChars,
+        selectedLines,
+      });
+    }, []);
+
+    const bindActiveModel = useCallback(
+      (model: MonacoNs.editor.ITextModel, initialText: string) => {
+        disposeModelListeners();
+        modelRef.current = model;
+        const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+        approxBytesRef.current = utf8Encoder ? utf8Encoder.encode(initialText).byteLength : initialText.length;
+
+        model.detectIndentation(true, MONACO_DEFAULT_TAB_SIZE);
+        const resolvedOpts = model.getOptions();
+        setInsertSpaces(resolvedOpts.insertSpaces);
+        setTabSize(resolvedOpts.tabSize);
+        const initialEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+        lastKnownEolRef.current = initialEol;
+        setEol(initialEol);
+        onDocStatsChangeRef.current?.({
+          lineCount: model.getLineCount(),
+          byteSize: approxBytesRef.current,
+        });
+
+        modelDisposablesRef.current.push(
+          model.onDidChangeContent((ev) => {
+            if (suppressChangeRef.current || model.isDisposed() || modelRef.current !== model) return;
+            const nextVal = model.getValue();
+            valueRef.current = nextVal;
+            const currentEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+            let byteDelta = 0;
+            if (ev.changes.length === 0 && currentEol !== lastKnownEolRef.current) {
+              const lineBreaks = Math.max(0, model.getLineCount() - 1);
+              byteDelta = currentEol === "CRLF" ? lineBreaks : -lineBreaks;
+            } else {
+              // O(1) incremental byte delta + O(1) model.getLineCount() — zero full-document scan on keystrokes.
+              for (let i = 0; i < ev.changes.length; i += 1) {
+                const ch = ev.changes[i]!;
+                const addedBytes = utf8Encoder ? utf8Encoder.encode(ch.text).byteLength : ch.text.length;
+                byteDelta += addedBytes - ch.rangeLength;
+              }
+            }
+            lastKnownEolRef.current = currentEol;
+            setEol(currentEol);
+            approxBytesRef.current = Math.max(0, approxBytesRef.current + byteDelta);
+            onDocStatsChangeRef.current?.({
+              lineCount: model.getLineCount(),
+              byteSize: approxBytesRef.current,
+            });
+            onChangeRef.current(nextVal);
+          }),
+        );
+
+        modelDisposablesRef.current.push(
+          model.onDidChangeOptions(() => {
+            if (model.isDisposed() || modelRef.current !== model) return;
+            const opts = model.getOptions();
+            setInsertSpaces(opts.insertSpaces);
+            setTabSize(opts.tabSize);
+            const nextEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+            lastKnownEolRef.current = nextEol;
+            setEol(nextEol);
+          }),
+        );
+      },
+      [disposeModelListeners],
+    );
+
+    // Effect A (Editor Instance Lifecycle): runs ONCE on mount/unmount (never torn down on fileKey/language switches).
+    // When Monaco is already prewarmed, synchronously creates model + editor inside useLayoutEffect BEFORE first paint.
+    useIsomorphicLayoutEffect(() => {
       let cancelled = false;
       let rafId: number | null = null;
       let resizeObs: ResizeObserver | null = null;
       let editor: MonacoNs.editor.IStandaloneCodeEditor | null = null;
-      let model: MonacoNs.editor.ITextModel | null = null;
-      const disposables: Array<{ dispose(): void }> = [];
+      const editorDisposables: Array<{ dispose(): void }> = [];
 
-      setReady(false);
-      setLoadError(null);
+      const mountEditorInstance = (
+        monaco: MonacoModule,
+        syncThemes: (m: MonacoModule, scheme: "light" | "dark") => string,
+      ) => {
+        if (cancelled) return;
+        const stageEl = stageRef.current;
+        if (!stageEl) return;
 
-      void import("../lib/monacoLoader")
-        .then(async (loader) => {
-          const monaco = await loader.loadMonacoEngine();
-          if (cancelled) return;
-          const stageEl = stageRef.current;
-          if (!stageEl) return;
+        monacoRef.current = monaco;
+        syncThemesRef.current = syncThemes;
+        const activeTheme = syncThemes(monaco, colorSchemeRef.current);
+        const typo = readPocketEditorTypography();
+        lastAppliedTypoRef.current = `${typo.fontSize}|${typo.lineHeight}|${typo.fontFamily}`;
 
-          monacoRef.current = monaco;
-          syncThemesRef.current = loader.syncPocketMonacoThemes;
-          const activeTheme = loader.syncPocketMonacoThemes(monaco, colorSchemeRef.current);
-          const typo = readPocketEditorTypography();
-          const profile = largeProfileRef.current;
+        const currentFileKey = fileKeyRef.current;
+        const currentFilePath = filePathRef.current;
+        const currentLangId = detectedLangIdRef.current;
+        const currentValue = valueRef.current;
+        const profile = largeProfileRef.current;
 
-          model = monaco.editor.createModel(valueRef.current, detectedLangId);
-          model.updateOptions({
-            tabSize: MONACO_DEFAULT_TAB_SIZE,
-            insertSpaces: true,
-          });
-          modelRef.current = model;
-          const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
-          approxBytesRef.current = utf8Encoder
-            ? utf8Encoder.encode(valueRef.current).byteLength
-            : valueRef.current.length;
-          onDocStatsChangeRef.current?.({
-            lineCount: model.getLineCount(),
-            byteSize: approxBytesRef.current,
-          });
+        const initialModel = monaco.editor.createModel(currentValue, currentLangId);
+        initialModel.updateOptions({
+          tabSize: MONACO_DEFAULT_TAB_SIZE,
+          insertSpaces: true,
+        });
+        modelRef.current = initialModel;
 
-          const effectiveWrap = wordWrapRef.current && !profile.disableWordWrap;
-          const effectiveMinimap = minimapRef.current && !profile.disableMinimap;
+        const effectiveWrap = wordWrapRef.current && !profile.disableWordWrap;
+        const effectiveMinimap = minimapRef.current && !profile.disableMinimap;
 
+        suppressChangeRef.current = true;
+        try {
           editor = monaco.editor.create(stageEl, {
-            model,
+            model: initialModel,
             theme: activeTheme,
             // Disabled intentionally: automaticLayout polls via 100ms setInterval (triggers WebKit CPU burn).
             // Layout is driven strictly by ResizeObserver coalesced into requestAnimationFrame below.
@@ -820,201 +954,154 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
             fixedOverflowWidgets: true,
             largeFileOptimizations: true,
             maxTokenizationLineLength: profile.maxTokenizationLineLength,
-            ariaLabel: `编辑 ${filePath}`,
+            ariaLabel: `编辑 ${currentFilePath}`,
             scrollbar: {
               verticalScrollbarSize: 10,
               horizontalScrollbarSize: 10,
               useShadows: false,
             },
           });
-          editorRef.current = editor;
+        } finally {
+          suppressChangeRef.current = false;
+        }
 
-          // Sync auto-detected indentation & EOL back to status bar.
-          model.detectIndentation(true, MONACO_DEFAULT_TAB_SIZE);
-          const resolvedOpts = model.getOptions();
-          setInsertSpaces(resolvedOpts.insertSpaces);
-          setTabSize(resolvedOpts.tabSize);
-          let lastKnownEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
-          setEol(lastKnownEol);
+        editorRef.current = editor;
+        mountedFileKeyRef.current = currentFileKey;
+        mountedLangIdRef.current = currentLangId;
+        mountedFilePathRef.current = currentFilePath;
 
-          // Bind core commands directly inside Monaco so platform parity is 100% deterministic.
-          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-            onSaveRef.current();
-          });
-          editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyZ, () => {
-            toggleWordWrap();
-          });
-          editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, () => {
-            editor?.trigger("pocket", "editor.action.startFindReplaceAction", null);
-          });
+        bindActiveModel(initialModel, currentValue);
 
-          // Escape hierarchy: close Pocket popover -> close Monaco overlay -> collapse multi-cursor / selection -> exit edit mode.
-          disposables.push(
-            editor.onKeyDown((ev) => {
-              if (!editor || !model) return;
-              const mod = ev.metaKey || ev.ctrlKey;
+        // Bind core commands directly inside Monaco so platform parity is 100% deterministic.
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+          onSaveRef.current();
+        });
+        editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.KeyZ, () => {
+          toggleWordWrap();
+        });
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, () => {
+          editorRef.current?.trigger("pocket", "editor.action.startFindReplaceAction", null);
+        });
 
-              // Non-blocking large-selection copy offload.
-              if (mod && !ev.altKey && !ev.shiftKey && ev.keyCode === monaco.KeyCode.KeyC) {
-                const sel = editor.getSelection();
-                if (sel && !sel.isEmpty()) {
-                  const selectedText = model.getValueInRange(sel);
-                  if (selectedText.length >= LARGE_EDITOR_FAST_COPY_CHARS) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    void copyToClipboard(selectedText).then((ok) =>
-                      toast(ok ? "已复制选中源码" : "复制失败", !ok),
-                    );
-                    return;
-                  }
-                }
-              }
+        // Escape hierarchy: close Pocket popover -> close Monaco overlay -> collapse multi-cursor / selection -> exit edit mode.
+        editorDisposables.push(
+          editor.onKeyDown((ev) => {
+            const activeEditor = editorRef.current;
+            const activeModel = modelRef.current;
+            if (!activeEditor || !activeModel || activeModel.isDisposed()) return;
+            const mod = ev.metaKey || ev.ctrlKey;
 
-              if (
-                ev.keyCode === monaco.KeyCode.Escape &&
-                !ev.ctrlKey &&
-                !ev.metaKey &&
-                !ev.altKey &&
-                !ev.shiftKey
-              ) {
-                if (openMenuRef.current !== null) {
+            // Non-blocking large-selection copy offload.
+            if (mod && !ev.altKey && !ev.shiftKey && ev.keyCode === monaco.KeyCode.KeyC) {
+              const sel = activeEditor.getSelection();
+              if (sel && !sel.isEmpty()) {
+                const selectedText = activeModel.getValueInRange(sel);
+                if (selectedText.length >= LARGE_EDITOR_FAST_COPY_CHARS) {
                   ev.preventDefault();
                   ev.stopPropagation();
-                  setOpenMenu(null);
-                  setMenuPlacement(null);
-                  setEncodingActionTab("reopen");
+                  void copyToClipboard(selectedText).then((ok) =>
+                    toast(ok ? "已复制选中源码" : "复制失败", !ok),
+                  );
                   return;
                 }
-                if (hasVisibleMonacoOverlay(hostRef.current)) {
-                  return;
-                }
-                const sels = editor.getSelections() ?? [];
-                if (sels.length > 1) {
-                  return;
-                }
-                if (sels.length === 1 && sels[0] && !sels[0].isEmpty()) {
-                  return;
-                }
-                ev.preventDefault();
-                ev.stopPropagation();
-                onRequestExitRef.current();
-              }
-            }),
-          );
-
-          disposables.push(
-            model.onDidChangeContent((ev) => {
-              if (suppressChangeRef.current || !model || model.isDisposed()) return;
-              const nextVal = model.getValue();
-              valueRef.current = nextVal;
-              const currentEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
-              let byteDelta = 0;
-              if (ev.changes.length === 0 && currentEol !== lastKnownEol) {
-                const lineBreaks = Math.max(0, model.getLineCount() - 1);
-                byteDelta = currentEol === "CRLF" ? lineBreaks : -lineBreaks;
-              } else {
-                // O(1) incremental byte delta + O(1) model.getLineCount() — zero full-document scan on keystrokes.
-                for (let i = 0; i < ev.changes.length; i += 1) {
-                  const ch = ev.changes[i]!;
-                  const addedBytes = utf8Encoder ? utf8Encoder.encode(ch.text).byteLength : ch.text.length;
-                  byteDelta += addedBytes - ch.rangeLength;
-                }
-              }
-              lastKnownEol = currentEol;
-              setEol(currentEol);
-              approxBytesRef.current = Math.max(0, approxBytesRef.current + byteDelta);
-              onDocStatsChangeRef.current?.({
-                lineCount: model.getLineCount(),
-                byteSize: approxBytesRef.current,
-              });
-              onChangeRef.current(nextVal);
-            }),
-          );
-
-          disposables.push(
-            model.onDidChangeOptions(() => {
-              if (!model || model.isDisposed()) return;
-              const opts = model.getOptions();
-              setInsertSpaces(opts.insertSpaces);
-              setTabSize(opts.tabSize);
-              const nextEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
-              lastKnownEol = nextEol;
-              setEol(nextEol);
-            }),
-          );
-
-          const syncCursorAndSelection = () => {
-            if (!editor || !model || model.isDisposed()) return;
-            const pos = editor.getPosition() ?? { lineNumber: 1, column: 1 };
-            const sels = editor.getSelections() ?? [];
-            let selectedChars = 0;
-            let selectedLines = 0;
-            for (let i = 0; i < sels.length; i += 1) {
-              const s = sels[i]!;
-              if (!s.isEmpty()) {
-                selectedChars += model.getValueLengthInRange(s);
-                selectedLines += s.endLineNumber - s.startLineNumber + 1;
               }
             }
-            const fullRange = model.getFullModelRange();
-            const isAllSelected =
-              sels.length === 1 &&
-              Boolean(sels[0]) &&
-              !sels[0]!.isEmpty() &&
-              sels[0]!.equalsRange(fullRange) &&
-              model.getValueLength() > 0;
-            onAllSelectedChangeRef.current?.(isAllSelected);
-            setCursorStatus({
-              lineNumber: pos.lineNumber,
-              column: pos.column,
-              cursorCount: Math.max(1, sels.length),
-              selectedChars,
-              selectedLines,
-            });
-          };
 
-          disposables.push(editor.onDidChangeCursorSelection(syncCursorAndSelection));
-          disposables.push(editor.onDidChangeCursorPosition(syncCursorAndSelection));
-
-          // Coalesced ResizeObserver -> requestAnimationFrame layout (zero polling).
-          const requestCoalescedLayout = () => {
-            if (rafId !== null) return;
-            rafId = window.requestAnimationFrame(() => {
-              rafId = null;
-              if (cancelled || !editor || !stageRef.current) return;
-              const rect = stageRef.current.getBoundingClientRect();
-              if (rect.width > 0 && rect.height > 0) {
-                editor.layout({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+            if (
+              ev.keyCode === monaco.KeyCode.Escape &&
+              !ev.ctrlKey &&
+              !ev.metaKey &&
+              !ev.altKey &&
+              !ev.shiftKey
+            ) {
+              if (openMenuRef.current !== null) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                setOpenMenu(null);
+                setMenuPlacement(null);
+                setEncodingActionTab("reopen");
+                return;
               }
+              if (hasVisibleMonacoOverlay(hostRef.current)) {
+                return;
+              }
+              const sels = activeEditor.getSelections() ?? [];
+              if (sels.length > 1) {
+                return;
+              }
+              if (sels.length === 1 && sels[0] && !sels[0].isEmpty()) {
+                return;
+              }
+              ev.preventDefault();
+              ev.stopPropagation();
+              onRequestExitRef.current();
+            }
+          }),
+        );
+
+        editorDisposables.push(editor.onDidChangeCursorSelection(syncCursorAndSelection));
+        editorDisposables.push(editor.onDidChangeCursorPosition(syncCursorAndSelection));
+
+        // Coalesced ResizeObserver -> requestAnimationFrame layout (zero polling).
+        const requestCoalescedLayout = () => {
+          if (rafId !== null) return;
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            if (cancelled || !editor || !stageRef.current) return;
+            const rect = stageRef.current.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              editor.layout({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+            }
+          });
+        };
+
+        if (typeof ResizeObserver !== "undefined") {
+          resizeObs = new ResizeObserver(requestCoalescedLayout);
+          resizeObs.observe(stageEl);
+        }
+
+        scheduleLayout();
+        requestCoalescedLayout();
+        syncCursorAndSelection();
+
+        const shouldFocusOnMount =
+          activeRef.current &&
+          (autoFocusRef.current === true ||
+            (autoFocusRef.current === "gentle" && canGentleAutoFocusMonaco(stageEl)));
+        const initialTarget = pendingCursorRef.current ?? initialCursorRef.current;
+        if (initialTarget) {
+          pendingCursorRef.current = null;
+          appliedCursorRef.current = initialTarget;
+          applyCursorTarget(initialTarget, shouldFocusOnMount);
+        } else if (shouldFocusOnMount) {
+          editor.focus();
+        }
+      };
+
+      const prewarmed = getPrewarmedMonacoBundleSync();
+      if (prewarmed) {
+        setLoadError(null);
+        mountEditorInstance(prewarmed.monaco, prewarmed.syncPocketMonacoThemes);
+        setReady(true);
+      } else {
+        setReady(false);
+        setLoadError(null);
+        void import("../lib/monacoLoader")
+          .then(async (loader) => {
+            const monaco = await loader.loadMonacoEngine();
+            registerLoadedMonacoBundle({
+              monaco,
+              syncPocketMonacoThemes: loader.syncPocketMonacoThemes,
             });
-          };
-
-          if (typeof ResizeObserver !== "undefined") {
-            resizeObs = new ResizeObserver(requestCoalescedLayout);
-            resizeObs.observe(stageEl);
-          }
-
-          requestCoalescedLayout();
-          syncCursorAndSelection();
-
-          const shouldFocusOnMount =
-            activeRef.current &&
-            (autoFocusRef.current === true ||
-              (autoFocusRef.current === "gentle" && canGentleAutoFocusMonaco(stageEl)));
-          const initialTarget = pendingCursorRef.current;
-          if (initialTarget) {
-            pendingCursorRef.current = null;
-            applyCursorTarget(initialTarget, shouldFocusOnMount);
-          } else if (shouldFocusOnMount) {
-            editor.focus();
-          }
-
-          setReady(true);
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          setLoadError(err instanceof Error ? err.message : String(err));
-        });
+            if (cancelled) return;
+            mountEditorInstance(monaco, loader.syncPocketMonacoThemes);
+            setReady(true);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setLoadError(err instanceof Error ? err.message : String(err));
+          });
+      }
 
       return () => {
         cancelled = true;
@@ -1025,14 +1112,16 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         resizeObs?.disconnect();
         resizeObs = null;
         onAllSelectedChangeRef.current?.(false);
-        for (const d of disposables) {
+        disposeModelListeners();
+        for (const d of editorDisposables) {
           try {
             d.dispose();
           } catch {
             // ignore
           }
         }
-        disposables.length = 0;
+        editorDisposables.length = 0;
+        const model = modelRef.current;
         if (editor) {
           try {
             editor.dispose();
@@ -1040,17 +1129,168 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
             // ignore
           }
         }
-        if (model) {
-          try {
-            model.dispose();
-          } catch {
-            // ignore
-          }
-        }
+        disposeDetachedModel(model);
         if (editorRef.current === editor) editorRef.current = null;
         if (modelRef.current === model) modelRef.current = null;
+        mountedFileKeyRef.current = null;
+        mountedLangIdRef.current = null;
+        mountedFilePathRef.current = null;
       };
-    }, [applyCursorTarget, detectedLangId, fileKey, filePath, toast, toggleWordWrap]);
+    }, [
+      applyCursorTarget,
+      bindActiveModel,
+      disposeDetachedModel,
+      disposeModelListeners,
+      scheduleLayout,
+      syncCursorAndSelection,
+      toast,
+      toggleWordWrap,
+    ]);
+
+    // Effect B (In-Place Model Swap & Language Update): runs BEFORE passive value sync so switching files
+    // reuses the mounted `.monaco-editor` DOM node with zero loading flash, isolated undo stack, and zero false dirty edits.
+    useIsomorphicLayoutEffect(() => {
+      const monaco = monacoRef.current;
+      const editor = editorRef.current;
+      const isFileChange = mountedFileKeyRef.current !== null && mountedFileKeyRef.current !== fileKey;
+      const isLangChange = mountedLangIdRef.current !== null && mountedLangIdRef.current !== detectedLangId;
+
+      if (!monaco || !editor) {
+        // Editor is still initializing (cold path); keep local UI state synced with latest props.
+        setLanguageId(detectedLangId);
+        setMinimapEnabled(!largeProfileRef.current.disableMinimap);
+        setWordWrap(false);
+        setOpenMenu(null);
+        setMenuPlacement(null);
+        setEncodingActionTab("reopen");
+        pendingCursorRef.current = initialCursorRef.current;
+        return;
+      }
+
+      if (isFileChange) {
+        const profile = largeProfileRef.current;
+        const nextMinimap = !profile.disableMinimap;
+        wordWrapRef.current = false;
+        minimapRef.current = nextMinimap;
+
+        setLanguageId(detectedLangId);
+        setMinimapEnabled(nextMinimap);
+        setWordWrap(false);
+        setOpenMenu(null);
+        setMenuPlacement(null);
+        setEncodingActionTab("reopen");
+
+        editor.updateOptions({
+          wordWrap: "off",
+          minimap: {
+            enabled: nextMinimap,
+            renderCharacters: false,
+            maxColumn: 100,
+            showSlider: "mouseover",
+          },
+          stickyScroll: {
+            enabled: !profile.disableStickyScroll,
+            maxLineCount: 4,
+          },
+          folding: !profile.disableFolding,
+          foldingHighlight: !profile.disableFolding,
+          bracketPairColorization: {
+            enabled: !profile.isLargeFile,
+          },
+          guides: {
+            bracketPairs: !profile.isLargeFile,
+            indentation: true,
+            highlightActiveIndentation: true,
+          },
+          occurrencesHighlight: profile.isLargeFile ? "off" : "singleFile",
+          selectionHighlight: !profile.isLargeFile,
+          maxTokenizationLineLength: profile.maxTokenizationLineLength,
+          ariaLabel: `编辑 ${filePath}`,
+        });
+
+        disposeModelListeners();
+        const currentValue = valueRef.current;
+        const nextModel = monaco.editor.createModel(currentValue, detectedLangId);
+        nextModel.updateOptions({
+          tabSize: MONACO_DEFAULT_TAB_SIZE,
+          insertSpaces: true,
+        });
+
+        const model = modelRef.current;
+        modelRef.current = nextModel;
+        mountedFileKeyRef.current = fileKey;
+        mountedLangIdRef.current = detectedLangId;
+        mountedFilePathRef.current = filePath;
+
+        suppressChangeRef.current = true;
+        try {
+          editor.setModel(nextModel);
+        } finally {
+          suppressChangeRef.current = false;
+        }
+
+        if (model && model !== nextModel) {
+          disposeDetachedModel(model);
+        }
+
+        bindActiveModel(nextModel, currentValue);
+
+        const shouldFocusOnSwap =
+          activeRef.current &&
+          (autoFocusRef.current === true ||
+            (autoFocusRef.current === "gentle" && canGentleAutoFocusMonaco(stageRef.current)));
+        const swapCursor = initialCursorRef.current;
+        if (swapCursor) {
+          pendingCursorRef.current = null;
+          appliedCursorRef.current = swapCursor;
+          applyCursorTarget(swapCursor, shouldFocusOnSwap);
+        } else {
+          pendingCursorRef.current = null;
+          appliedCursorRef.current = null;
+          const curPos = editor.getPosition();
+          if (!curPos || curPos.lineNumber !== 1 || curPos.column !== 1) {
+            editor.setPosition({ lineNumber: 1, column: 1 });
+          }
+          const curSel = editor.getSelection();
+          if (curSel && !curSel.isEmpty()) {
+            editor.setSelection(new monaco.Selection(1, 1, 1, 1));
+          }
+          if (editor.getScrollTop() !== 0) editor.setScrollTop(0);
+          if (editor.getScrollLeft() !== 0) editor.setScrollLeft(0);
+          if (shouldFocusOnSwap) {
+            editor.focus();
+          }
+        }
+
+        syncCursorAndSelection();
+        scheduleLayout();
+        return;
+      }
+
+      if (isLangChange) {
+        mountedLangIdRef.current = detectedLangId;
+        setLanguageId(detectedLangId);
+        const currentModel = modelRef.current;
+        if (currentModel && !currentModel.isDisposed()) {
+          monaco.editor.setModelLanguage(currentModel, detectedLangId);
+        }
+      }
+
+      if (mountedFilePathRef.current !== filePath) {
+        mountedFilePathRef.current = filePath;
+        editor.updateOptions({ ariaLabel: `编辑 ${filePath}` });
+      }
+    }, [
+      applyCursorTarget,
+      bindActiveModel,
+      detectedLangId,
+      disposeDetachedModel,
+      disposeModelListeners,
+      fileKey,
+      filePath,
+      scheduleLayout,
+      syncCursorAndSelection,
+    ]);
 
     // Sync external value changes (e.g., reloading from conflict modal, reopening with another encoding, or discarding edits).
     useEffect(() => {
@@ -1064,7 +1304,9 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         const opts = model.getOptions();
         setInsertSpaces(opts.insertSpaces);
         setTabSize(opts.tabSize);
-        setEol(model.getEOL() === "\r\n" ? "CRLF" : "LF");
+        const nextEol: "LF" | "CRLF" = model.getEOL() === "\r\n" ? "CRLF" : "LF";
+        lastKnownEolRef.current = nextEol;
+        setEol(nextEol);
         const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
         approxBytesRef.current = utf8Encoder ? utf8Encoder.encode(value).byteLength : value.length;
         onDocStatsChangeRef.current?.({
@@ -1084,11 +1326,15 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
         if (!monaco || !editor) return;
         syncThemesRef.current?.(monaco, colorScheme);
         const typo = readPocketEditorTypography();
-        editor.updateOptions({
-          fontSize: typo.fontSize,
-          lineHeight: typo.lineHeight,
-          fontFamily: typo.fontFamily,
-        });
+        const typoSig = `${typo.fontSize}|${typo.lineHeight}|${typo.fontFamily}`;
+        if (lastAppliedTypoRef.current !== typoSig) {
+          lastAppliedTypoRef.current = typoSig;
+          editor.updateOptions({
+            fontSize: typo.fontSize,
+            lineHeight: typo.lineHeight,
+            fontFamily: typo.fontFamily,
+          });
+        }
       };
 
       syncVisuals();
@@ -1099,7 +1345,7 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
       });
       obs.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ["data-theme", "data-preset", "style"],
+        attributeFilter: ["data-theme", "data-preset", "data-pocket-theme", "style"],
       });
       return () => obs.disconnect();
     }, [colorScheme, ready]);
@@ -1114,7 +1360,9 @@ export const PocketMonacoEditor = forwardRef<PocketMonacoEditorHandle, PocketMon
     // Apply updated initialCursor if editor is already mounted.
     useEffect(() => {
       if (!ready || !initialCursor) return;
+      if (appliedCursorRef.current === initialCursor) return;
       pendingCursorRef.current = null;
+      appliedCursorRef.current = initialCursor;
       applyCursorTarget(initialCursor);
     }, [applyCursorTarget, initialCursor, ready]);
 

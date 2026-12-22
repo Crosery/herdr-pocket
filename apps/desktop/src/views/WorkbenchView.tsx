@@ -83,6 +83,7 @@ import {
   type MonacoInitialCursor,
   type PocketMonacoEditorHandle,
 } from "../components/PocketMonacoEditor";
+import { prewarmMonacoEngine } from "../lib/monacoPrewarm";
 import { formatIsolatedHtmlSurfaceId, IsolatedHtmlPreviewStage } from "../components/IsolatedHtmlPreviewStage";
 import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
@@ -3756,6 +3757,13 @@ export function FileViewer({
 
   const fileLoadKey = `${agentKey ?? "local"}\u0000${tab.absPath || tab.path}\u0000${data?.resolvedPath ?? data?.path ?? ""}\u0000${retryRev}`;
 
+  // Prewarm the Monaco engine as soon as a readable/editable text or code file opens so entering Edit mode is instant.
+  const isLikelyTextOrCodeFile = !isDirectStreamMedia && !isDirectFetchBinary && !isDocExt && !isDirView && !data?.binary;
+  useEffect(() => {
+    if (!isLikelyTextOrCodeFile && !canEdit) return;
+    void prewarmMonacoEngine();
+  }, [canEdit, isLikelyTextOrCodeFile]);
+
   // Zero-click direct edit: auto-enter Monaco editor once an editable non-previewable text/code file finishes loading.
   useEffect(() => {
     if (!data || error) return;
@@ -4609,11 +4617,26 @@ export function FileViewer({
                 <button type="button" className={!editing && !preview ? "active" : ""} onClick={() => requestPreviewMode(false)}>源码</button>
               ) : null}
               {canEdit ? (
-                <button type="button" className={editing ? "active" : ""} onClick={() => { if (!editing) startEdit(); }}>编辑</button>
+                <button
+                  type="button"
+                  className={editing ? "active" : ""}
+                  onPointerEnter={() => void prewarmMonacoEngine()}
+                  onFocus={() => void prewarmMonacoEngine()}
+                  onClick={() => { if (!editing) startEdit(); }}
+                >
+                  编辑
+                </button>
               ) : null}
             </div>
           ) : editability.canEdit && !editing ? (
-            <PocketButton size="sm" variant="soft" onClick={startEdit} title="在线编辑该文件">
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onPointerEnter={() => void prewarmMonacoEngine()}
+              onFocus={() => void prewarmMonacoEngine()}
+              onClick={startEdit}
+              title="在线编辑该文件"
+            >
               <Pencil size={12} />
               <span>编辑</span>
             </PocketButton>

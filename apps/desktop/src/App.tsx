@@ -88,6 +88,7 @@ import {
 } from "./lib/teaHouse";
 import { logger } from "./lib/log";
 import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
+import { scheduleMonacoIdlePrewarm } from "./lib/monacoPrewarm";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import { installDesktopOwnerActivityReporter } from "./lib/ownerActivityReporter";
 import {
@@ -498,6 +499,11 @@ function PocketAppShell() {
     if (boot !== "ready" || isH5Web() || isHarmony()) return;
     return startAutoUpdateChecks();
   }, [boot]);
+
+  useEffect(() => {
+    if (boot !== "ready" || mobileLayout) return;
+    return scheduleMonacoIdlePrewarm();
+  }, [boot, mobileLayout]);
 
   const vpCompletedSeq = voiceAiDownloadStore.use((s) => s.completedSeq);
   const vpCompletedLabel = voiceAiDownloadStore.use((s) => s.completedLabel);
