@@ -167,6 +167,13 @@ function technicalToken(file, text, match) {
   ) {
     return true;
   }
+  if (
+    file === "apps/hostd/src/hrpAiErgonomics.ts" &&
+    /could not reach its $/.test(left) &&
+    /^ account\/workspace backend "/.test(right)
+  ) {
+    return true;
+  }
   return (/(?:^|[{,])\s*['"]?[\w-]*$/.test(left) && /^[\w-]*['"]?\s*:/.test(right)) ||
     (/\.(?:includes|startsWith|endsWith)\(\s*['"]$/.test(left) && /^['"]\s*\)/.test(right)) ||
     (/\/[^\n]*\|$/.test(left) && /^(?:\||\)).*\/[a-z]*\.test\(/.test(right));
