@@ -939,4 +939,188 @@ describe("P0 Mobile WebRTC Quality Gate, Fast Relay Failover, RTT Stability & Wa
       mock.timers.reset();
     }
   });
+
+  test("P1-1: cancelPendingPing stops 100ms driftTimer on suspend/non-pong with 0 leaked timers, false-stall=false, and ceiling auto-stop", () => {
+    let nowMs = 500_000;
+    const activeTimers = new Map<number, { at: number; fn: () => void }>();
+    let seq = 1;
+    const setTimeoutFn = (fn: () => void, ms: number) => {
+      const id = seq++;
+      activeTimers.set(id, { at: nowMs + Math.max(0, ms), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    const clearTimeoutFn = (id: ReturnType<typeof setTimeout>) => {
+      activeTimers.delete(id as unknown as number);
+    };
+    const advanceBy = (deltaMs: number) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let bestId: number | null = null;
+        let bestAt = Infinity;
+        for (const [id, entry] of activeTimers) {
+          if (entry.at <= target && entry.at < bestAt) {
+            bestAt = entry.at;
+            bestId = id;
+          }
+        }
+        if (bestId === null) break;
+        const entry = activeTimers.get(bestId)!;
+        activeTimers.delete(bestId);
+        nowMs = entry.at;
+        entry.fn();
+      }
+      nowMs = target;
+    };
+
+    const tracker = netResilienceMod.createMobileRttTracker({
+      windowSize: netResilienceMod.RTT_MEDIAN_WINDOW,
+      maxProbeDurationMs: 1_000,
+      now: () => nowMs,
+      setTimeoutFn,
+      clearTimeoutFn,
+    });
+
+    // Seed clean median RTT samples [35, 41, 38] -> median 38ms.
+    for (const rtt of [35, 41, 38]) {
+      const t0 = nowMs;
+      tracker.onPingSent(t0);
+      nowMs += rtt;
+      tracker.onPongReceived(t0);
+    }
+    assert.equal(tracker.getMedianRttMs(), 38);
+    assert.equal(activeTimers.size, 0);
+
+    // 1. Start a ping, then suspend/cancel via cancelPendingPing() -> 0 leaked timers, preserved median, hasRecentJsStall === false even after 60s screen lock!
+    tracker.onPingSent(nowMs);
+    assert.equal(activeTimers.size, 1, "in-flight ping arms 1 driftTimer");
+    tracker.cancelPendingPing();
+    assert.equal(activeTimers.size, 0, "cancelPendingPing must leave 0 leaked timers");
+    nowMs += 60_000;
+    assert.equal(tracker.hasRecentJsStall(), false, "cancelPendingPing must NOT set lastJsStallAt across screen lock");
+    assert.equal(tracker.getMedianRttMs(), 38, "cancelPendingPing must preserve valid median samples");
+
+    // 2. Orphaned ping without pong or cancel MUST auto-stop once maxProbeDurationMs ceiling is reached (0 indefinite timer leak!).
+    tracker.onPingSent(nowMs);
+    assert.equal(activeTimers.size, 1);
+    advanceBy(1_500);
+    assert.equal(activeTimers.size, 0, "driftTimer must auto-stop after maxProbeDurationMs ceiling");
+  });
+
+  test("P1-2: single degraded WebRTC timeout inside SocketLink immediately evicts PeerConnection (0 zombie) and enters 60s -> 300s backoff", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 600_000 });
+    rtcPeers.length = 0;
+    relayRpcMode = "ok";
+    rtcPingBehavior = { mode: "healthy", rttMs: 15 };
+    appStateHarness.currentState = "active";
+    try {
+      relayMod.startLink(SERVER_URL, "tok_p1_2");
+      activeWs.onopen?.();
+      storeMod.useLive.setState({ rttMs: 36 });
+
+      // Active terminal stream (no portal stream pinned on direct link).
+      const stopTerm = relayMod.subscribe(HOST_ID, "terminal", { agent: "a1" }, () => {});
+      activeWs.sendSnapshot([HOST_ID]);
+      await flush();
+
+      assert.equal(rtcPeers.length, 1);
+      assert.equal(rtcPeers[0]!.closed, false);
+      assert.equal(relayMod.getDirectTransportInfo(HOST_ID).kind, "webrtc-p2p");
+
+      // Now WebRTC RPC path hangs silently while Relay remains healthy.
+      rtcPingBehavior = { mode: "hang_rpc", rttMs: 15 };
+      const req = relayMod.call(HOST_ID, "session.events", { agent: "a1", limit: 20 }, 15_000);
+      mock.timers.tick(directMod.MOBILE_DIRECT_READ_FAILOVER_MS + 10);
+      await flush();
+      const res = (await req) as unknown as { source: string };
+      assert.equal(res.source, "relay", "single timeout fails over seamlessly to Relay at 2.5s");
+
+      // Single degraded timeout MUST immediately evict PeerConnection (0 permanent zombie PeerConnection!)
+      assert.equal(rtcPeers[0]!.closed, true, "degraded WebRTC PeerConnection must be closed/evicted immediately");
+      const info = relayMod.getDirectTransportInfo(HOST_ID);
+      assert.equal(info.kind, "relay");
+      assert.equal(info.rttMs, 36);
+
+      // Exponential stall backoff #1 = 60s: at 59s still 0 redial; at 61s retries peer #2!
+      mock.timers.tick(59_000);
+      await flush();
+      assert.equal(rtcPeers.length, 1, "must stay in 60s stall backoff after single-timeout eviction");
+
+      rtcPingBehavior = { mode: "healthy", rttMs: 15 };
+      mock.timers.tick(2_000);
+      await flush();
+      assert.equal(rtcPeers.length, 2, "must redial cleanly after 60s stall backoff elapses");
+      assert.equal(rtcPeers[1]!.closed, false);
+
+      // Fail peer #2 too -> backoff #2 = 300s!
+      rtcPingBehavior = { mode: "hang_rpc", rttMs: 15 };
+      const req2 = relayMod.call(HOST_ID, "agents.list", {}, 15_000);
+      mock.timers.tick(directMod.MOBILE_DIRECT_READ_FAILOVER_MS + 10);
+      await flush();
+      await req2;
+      assert.equal(rtcPeers[1]!.closed, true, "second degraded WebRTC PeerConnection must also evict immediately");
+
+      mock.timers.tick(295_000);
+      await flush();
+      assert.equal(rtcPeers.length, 2, "second eviction must enforce 300s stall backoff");
+
+      stopTerm();
+    } finally {
+      relayMod.stopLink();
+      mock.timers.reset();
+    }
+  });
+
+  test("P1-3: pending debounced warm-snapshot write produces strictly 0 AsyncStorage.setItem calls after logout and after server switch", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 900_000 });
+    storageAudit.reset();
+    try {
+      // Scenario A: Logout (`serverA` -> `null`) cancels pending debounced write with strictly 0 setItem calls!
+      storeMod.useSettings.getState().set({ server: "https://server-a.example.com", deviceId: "phone-1" });
+      assistantMod.resetAssistantThreadFences("reset-clear");
+      storageAudit.reset();
+
+      assistantMod.applyAssistantState(
+        makeAssistantState([
+          { id: "logout_u1", ts: 1000, role: "user", text: "登出前待落盘消息", via: "text" },
+        ]),
+      );
+      assert.equal(storageAudit.setCalls.length, 0);
+
+      // User logs out before the 1,500ms debounce fires.
+      storeMod.useSettings.getState().set({ server: null });
+      mock.timers.tick(10_000);
+      await flush();
+      assert.equal(
+        storageAudit.setCalls.length,
+        0,
+        "logout must produce strictly 0 AsyncStorage.setItem calls for stale warm snapshot",
+      );
+
+      // Scenario B: Server switch (`serverA` -> `serverB`) cancels pending debounced write with strictly 0 setItem calls!
+      storeMod.useSettings.getState().set({ server: "https://server-a.example.com", deviceId: "phone-1" });
+      assistantMod.resetAssistantThreadFences("reset-clear");
+      storageAudit.reset();
+
+      assistantMod.applyAssistantState(
+        makeAssistantState([
+          { id: "switch_u1", ts: 2000, role: "user", text: "切服前待落盘消息", via: "text" },
+        ]),
+      );
+      assert.equal(storageAudit.setCalls.length, 0);
+
+      // User switches to serverB before the 1,500ms debounce fires.
+      storeMod.useSettings.getState().set({ server: "https://server-b.example.com" });
+      mock.timers.tick(10_000);
+      await flush();
+      assert.equal(
+        storageAudit.setCalls.length,
+        0,
+        "server switch must produce strictly 0 AsyncStorage.setItem calls for stale serverA warm snapshot",
+      );
+    } finally {
+      storeMod.useSettings.getState().set({ server: null });
+      assistantMod.resetAssistantThreadFences("reset-clear");
+      mock.timers.reset();
+    }
+  });
 });

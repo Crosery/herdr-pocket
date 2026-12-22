@@ -609,7 +609,10 @@ class SocketLink implements Link {
   constructor(server: string, token: string) {
     this.server = server;
     this.token = token;
-    this.rttTracker = createMobileRttTracker({ windowSize: RTT_MEDIAN_WINDOW });
+    this.rttTracker = createMobileRttTracker({
+      windowSize: RTT_MEDIAN_WINDOW,
+      maxProbeDurationMs: PONG_WAIT_MS,
+    });
     this.hb = createMobileHeartbeatPolicy({
       pongWaitMs: PONG_WAIT_MS,
       maxMissedPongs: 2,
@@ -657,8 +660,9 @@ class SocketLink implements Link {
       const action = mobileLinkPriority.onAppStateChange(s, readyState);
       switch (action.kind) {
         case "suspend":
-          // Timers stop in the background; a pong check started now would only misfire on return.
+          // Timers stop in the background; a pong check or drift probe started now would only misfire on return.
           this.clearPongWait();
+          this.rttTracker.cancelPendingPing();
           this.clearPingScheduleTimers();
           for (const d of this.direct.values()) d.setSuspended(true);
           this.cancelDials();
@@ -803,10 +807,18 @@ class SocketLink implements Link {
       let frame: ServerFrame;
       try {
         const parsed = JSON.parse(String(ev.data)) as unknown;
-        if (!parsed || typeof parsed !== "object") return;
+        if (!parsed || typeof parsed !== "object") {
+          this.rttTracker.cancelPendingPing();
+          return;
+        }
         frame = parsed as ServerFrame;
       } catch {
+        this.rttTracker.cancelPendingPing();
         return;
+      }
+      if (frame.type !== "pong") {
+        // Non-pong inbound activity satisfied hb.onInboundActivity(); stop any in-flight drift probe cleanly.
+        this.rttTracker.cancelPendingPing();
       }
       this.onFrame(frame);
     };
@@ -914,6 +926,7 @@ class SocketLink implements Link {
 
   private clearPongWait() {
     this.hb.reset();
+    this.rttTracker.cancelPendingPing();
   }
 
   private onFrame(f: ServerFrame) {
@@ -1058,8 +1071,8 @@ class SocketLink implements Link {
         break;
       }
       case "pong": {
-        this.clearPongWait();
         const outcome = this.rttTracker.onPongReceived(f.t);
+        this.clearPongWait();
         if (outcome.accepted && outcome.medianRttMs !== null) {
           useLive.setState({ rttMs: outcome.medianRttMs });
         } else if (outcome.stalled && outcome.needsFollowupPing && !this.stallFollowupPingTimer) {
@@ -1389,6 +1402,13 @@ class SocketLink implements Link {
     }, MOBILE_DIRECT_HEALTHY_RESET_MS);
   }
 
+  private hasActivePortalStreamOnDirect(to: string, link: DirectLink): boolean {
+    for (const s of this.streams.values()) {
+      if (s.to === to && s.stream === "portal" && s.via === link) return true;
+    }
+    return false;
+  }
+
   private directDegraded(link: DirectLink, reason: string) {
     if (this.closed || this.direct.get(link.to) !== link) return;
     if (this.ws?.readyState !== WebSocket.OPEN) return;
@@ -1400,6 +1420,11 @@ class SocketLink implements Link {
       return { direct };
     });
     this.rehome(link.to);
+    if (link.kind === "webrtc-p2p" && !this.hasActivePortalStreamOnDirect(link.to, link)) {
+      // Evict degraded WebRTC PeerConnection immediately when no portal stream is pinned on it
+      // so a single timeout never leaves a permanent battery-draining zombie PeerConnection.
+      link.evictForStall(reason);
+    }
   }
 
   /** Keep the relay active while negotiating. Every attempt belongs to exactly one device generation. */

@@ -9,6 +9,8 @@
 export const RTT_MEDIAN_WINDOW = 3;
 /** Event-loop drift probe interval (ms) active only while a ping is in flight. */
 export const JS_LOOP_DRIFT_PROBE_TICK_MS = 100;
+/** Hard wall-clock ceiling (ms) for a single drift probe chain so orphaned timers can never leak indefinitely. */
+export const JS_LOOP_DRIFT_PROBE_MAX_MS = 9_000;
 /** Event-loop drift threshold (ms) above which a local JS main-thread stall is detected. */
 export const JS_LOOP_STALL_DRIFT_THRESHOLD_MS = 500;
 /** Delay (ms) after welcome/first snapshot hydration before firing baseline Relay RTT ping. */
@@ -24,6 +26,7 @@ export interface MobileRttTrackerConfig {
   windowSize?: number;
   stallDriftThresholdMs?: number;
   probeTickMs?: number;
+  maxProbeDurationMs?: number;
   stallRecencyWindowMs?: number;
   now?: () => number;
   setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -42,6 +45,8 @@ export interface MobileRttSampleOutcome {
 export interface MobileRttTracker {
   onPingSent: (sentAt?: number) => void;
   onPongReceived: (echoedT: number) => MobileRttSampleOutcome;
+  /** Cancels any in-flight ping drift probe without touching samples or setting `lastJsStallAt`. */
+  cancelPendingPing: () => void;
   hasRecentJsStall: () => boolean;
   getMedianRttMs: () => number | null;
   getSamples: () => readonly number[];
@@ -66,6 +71,7 @@ export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttT
   const windowSize = Math.max(1, Math.floor(cfg?.windowSize ?? RTT_MEDIAN_WINDOW));
   const stallDriftThresholdMs = Math.max(50, cfg?.stallDriftThresholdMs ?? JS_LOOP_STALL_DRIFT_THRESHOLD_MS);
   const probeTickMs = Math.max(20, cfg?.probeTickMs ?? JS_LOOP_DRIFT_PROBE_TICK_MS);
+  const maxProbeDurationMs = Math.max(probeTickMs, cfg?.maxProbeDurationMs ?? JS_LOOP_DRIFT_PROBE_MAX_MS);
   const stallRecencyWindowMs = Math.max(stallDriftThresholdMs, cfg?.stallRecencyWindowMs ?? JS_STALL_RECENCY_WINDOW_MS);
   const nowFn = cfg?.now ?? (() => Date.now());
   const setTimer = cfg?.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
@@ -74,6 +80,7 @@ export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttT
   const samples: number[] = [];
   let driftTimer: ReturnType<typeof setTimeout> | null = null;
   let probeExpectedAt = 0;
+  let probeStartedAt = 0;
   let maxObservedDriftMs = 0;
   let lastJsStallAt = 0;
   let followupPendingForStall = false;
@@ -84,11 +91,21 @@ export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttT
       driftTimer = null;
     }
     probeExpectedAt = 0;
+    probeStartedAt = 0;
   };
 
   const armDriftProbe = () => {
-    stopDriftProbe();
-    const expected = nowFn() + probeTickMs;
+    if (driftTimer !== null) {
+      clearTimer(driftTimer);
+      driftTimer = null;
+    }
+    const tickStart = nowFn();
+    if (probeStartedAt > 0 && tickStart - probeStartedAt >= maxProbeDurationMs) {
+      probeExpectedAt = 0;
+      probeStartedAt = 0;
+      return;
+    }
+    const expected = tickStart + probeTickMs;
     probeExpectedAt = expected;
     driftTimer = setTimer(() => {
       driftTimer = null;
@@ -98,13 +115,24 @@ export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttT
       if (drift >= stallDriftThresholdMs) {
         lastJsStallAt = tickNow;
       }
+      if (probeStartedAt > 0 && tickNow - probeStartedAt >= maxProbeDurationMs) {
+        probeExpectedAt = 0;
+        probeStartedAt = 0;
+        return;
+      }
       armDriftProbe();
     }, probeTickMs);
   };
 
-  const onPingSent = (_sentAt?: number) => {
+  const onPingSent = (sentAt?: number) => {
     maxObservedDriftMs = 0;
+    probeStartedAt = typeof sentAt === "number" && Number.isFinite(sentAt) ? sentAt : nowFn();
     armDriftProbe();
+  };
+
+  const cancelPendingPing = () => {
+    stopDriftProbe();
+    maxObservedDriftMs = 0;
   };
 
   const onPongReceived = (echoedT: number): MobileRttSampleOutcome => {
@@ -163,6 +191,7 @@ export function createMobileRttTracker(cfg?: MobileRttTrackerConfig): MobileRttT
   return {
     onPingSent,
     onPongReceived,
+    cancelPendingPing,
     hasRecentJsStall,
     getMedianRttMs: () => computeMedian(samples),
     getSamples: () => [...samples],

@@ -631,7 +631,7 @@ function flushPendingWarmSnapshotSaveNow(expectedServer?: string | null): void {
   const entry = pendingWarmSave;
   cancelPendingWarmSnapshotSave();
   if (!entry) return;
-  if (expectedServer && entry.key !== warmSnapshotStorageKey(expectedServer)) return;
+  if (!expectedServer || entry.key !== warmSnapshotStorageKey(expectedServer)) return;
   persistWarmSnapshotEntry(entry);
 }
 
@@ -648,6 +648,7 @@ function scheduleWarmSnapshotSave(server: string | null, items: readonly Assista
       warmInteractionCancel = null;
       if (pendingWarmSave !== entry) return;
       pendingWarmSave = null;
+      if (useSettings.getState().server !== server) return;
       persistWarmSnapshotEntry(entry);
     });
   }, WARM_SNAPSHOT_SAVE_DEBOUNCE_MS);
@@ -813,6 +814,9 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   if (mode === "reset-clear" || mode === "remote-reset") {
     clearWarmSnapshot(activeServer);
   } else {
+    // On logout (`activeServer === null`) or server switch (`serverA -> serverB`), `useSettings.subscribe`
+    // has already cancelled the pending write and `flushPendingWarmSnapshotSaveNow` refuses any write
+    // whose key does not match a non-empty `activeServer` (0 stale write-backs).
     flushPendingWarmSnapshotSaveNow(activeServer);
   }
   serverBusy = false;
@@ -853,6 +857,7 @@ useSettings.subscribe(() => {
   const nextServer = useSettings.getState().server;
   if (nextServer !== lastObservedServer) {
     lastObservedServer = nextServer;
+    cancelPendingWarmSnapshotSave();
     resetAssistantThreadFences("server-switch");
   }
 });
