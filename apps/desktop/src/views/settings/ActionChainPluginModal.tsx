@@ -73,7 +73,7 @@ export interface ActionChainPluginModalProps {
 }
 
 const ACTION_CHAIN_HUMAN_SUBTITLE =
-  "识屏多步操作，动鼠标即接管";
+  "结合屏幕识别快速执行桌面多步操作，移动鼠标即可随时接管。";
 
 export function ActionChainPluginPanel({
   installed,

@@ -1178,16 +1178,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setProfileOpen(false);
     setNavStack([]);
     setActiveSpace("chat");
-    setTeaStageOpen((prev) => {
-      const next = !prev;
-      if (!isOutboundUiStateSyncSuppressed()) {
-        recordLocalFocusPosition({
-          workbenchMode: "assistant",
-          assistantSection: next ? "teahouse" : "chat",
-        });
-      }
-      return next;
-    });
+    setTeaStageOpen(true);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      recordLocalFocusPosition({
+        workbenchMode: "assistant",
+        assistantSection: "teahouse",
+      });
+    }
   }, [inlineBrowser, teaHouseEnabled]);
   const expandTeaToFull = useCallback(() => {
     if (!teaHouseEnabled) return;

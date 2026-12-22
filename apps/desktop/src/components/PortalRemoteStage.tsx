@@ -677,7 +677,7 @@ export function PortalRemoteStage({
   useEffect(() => {
     const portalKey = `${item.hostId}\u0000${item.id}`;
     const prevPortalKey = activePortalKeyRef.current;
-    const switchedPortal = prevPortalKey !== portalKey;
+    const switchedPortal = activePortalKeyRef.current !== portalKey;
     const sessionToken = portalSessionLifecycleGuard.acquire(portalKey);
     activePortalKeyRef.current = portalKey;
 
@@ -687,6 +687,19 @@ export function PortalRemoteStage({
     lastSeqRef.current = -1;
 
     if (switchedPortal) {
+      stageWheel.clear();
+      videoDecoderRef.current?.reset();
+      // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
+      // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
+      decodeSeqRef.current += 1;
+      decodingInFlightRef.current = false;
+      pendingDecodeFrameRef.current = null;
+      const prevSrc = latestSourceRef.current;
+      latestSourceRef.current = null;
+      if (prevSrc && "close" in prevSrc && typeof prevSrc.close === "function") {
+        prevSrc.close();
+      }
+      liveFrameRef.current = undefined;
       // Save non-black 0ms handoff snapshot of the outgoing portal before clearing canvas.
       const outCanvas = canvasRef.current;
       if (outCanvas && prevPortalKey && hasLiveFrameRef.current) {
@@ -706,19 +719,6 @@ export function PortalRemoteStage({
           );
         if (snap) portalSnapshotHandoff.save(snap);
       }
-      stageWheel.clear();
-      videoDecoderRef.current?.reset();
-      // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
-      // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
-      decodeSeqRef.current += 1;
-      decodingInFlightRef.current = false;
-      pendingDecodeFrameRef.current = null;
-      const prevSrc = latestSourceRef.current;
-      latestSourceRef.current = null;
-      if (prevSrc && "close" in prevSrc && typeof prevSrc.close === "function") {
-        prevSrc.close();
-      }
-      liveFrameRef.current = undefined;
       const canvas = canvasRef.current;
       if (canvas) {
         const ctx = canvas.getContext("2d", { alpha: false });
