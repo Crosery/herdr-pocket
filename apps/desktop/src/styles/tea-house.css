@@ -2261,6 +2261,28 @@ html[data-user-idle] .tea-friend-card {
   cursor: default;
 }
 
+.tea-side-hub-notice {
+  padding: 5px 8px;
+  font-size: calc(11px * var(--ts, 1));
+}
+
+.tea-invite-url.is-error {
+  border-color: var(--err, #dc2626);
+}
+
+.tea-invite-error-note {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--err, #dc2626);
+  color: var(--err, #dc2626);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.45;
+  text-align: left;
+  word-break: break-word;
+}
+
 .tea-friend-card-sub {
   font-size: calc(12.5px * var(--ts, 1));
   color: var(--tea-muted);
@@ -2302,6 +2324,16 @@ html[data-user-idle] .tea-friend-card {
 [data-testid="tea-invite-enable-prompt-modal"] .pk-btn.primary:hover:not(:disabled) {
   background: var(--tea-mono-primary-hover);
   border-color: var(--tea-mono-primary-hover);
+}
+
+.tea-friend-card-actions .pk-btn.primary:disabled,
+[data-testid="tea-invite-modal"] .pk-btn.primary:disabled,
+[data-testid="tea-create-group-modal"] .pk-btn.primary:disabled,
+[data-testid="tea-e2ee-modal"] .pk-btn.primary:disabled,
+[data-testid="tea-reset-confirm-modal"] .pk-btn.primary:disabled,
+[data-testid="tea-confirm-invite-modal"] .pk-btn.primary:disabled,
+[data-testid="tea-invite-enable-prompt-modal"] .pk-btn.primary:disabled {
+  border-color: var(--tea-line);
 }
 
 .tea-full .pk-btn.soft,

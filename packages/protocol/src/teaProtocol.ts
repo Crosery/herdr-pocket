@@ -91,6 +91,12 @@ export const TEA_FEDERATION_RATE_LIMIT_MAX_ENTRIES = 4_096;
 export const TEA_FEDERATION_FANOUT_CONCURRENCY = 4;
 /** Maximum federated rooms synchronized in a single background catch-up sweep. */
 export const TEA_FEDERATION_MAX_SYNC_ROOMS = 32;
+/**
+ * Discovery retention window (7 days, matching offline ciphertext retention) for local/private
+ * Relay Hub invite watches so a sleeping local Relay still discovers accepted friends and
+ * pending encrypted messages after the 15-minute invite TTL expires.
+ */
+export const TEA_FEDERATION_HUB_WATCH_RETENTION_MS = TEA_MESSAGE_RETENTION_MS;
 /** Standard lowercase HTTP header names carrying Ed25519 cross-Relay authentication metadata. */
 export const TEA_FEDERATION_HEADERS = {
   pubKey: "x-tea-fed-pubkey",
@@ -559,6 +565,42 @@ function isBlockedIpv4Octets(a: number, b: number, c: number): boolean {
   return false;
 }
 
+function parseIpv6HextetsForLocalCheck(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon >= 0 && addr.includes(".")) {
+    const v4Part = addr.slice(lastColon + 1);
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
+    if (!v4) return null;
+    const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (octets.some((n) => n > 255)) return null;
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(parseInt(seg, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0] ?? "");
+  const right = halves.length === 2 ? parsePart(halves[1] ?? "") : [];
+  if (!left || !right) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
 /**
  * Runtime-agnostic check indicating whether a Relay base URL points to localhost, loopback,
  * link-local, or private intranet address space (non-reachable from the public internet).
@@ -595,19 +637,33 @@ export function isLocalOrPrivateTeaRelayUrl(raw: string | null | undefined): boo
   }
   if (host.includes(":")) {
     const clean = host.split("%")[0] ?? host;
-    if (clean === "::" || clean === "::1") return true;
-    if (/^(?:fc|fd|fe[89ab]|fec|fed|fee|fef|ff)/i.test(clean)) return true;
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(clean);
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1]!, 16);
-      const lo = parseInt(mappedHex[2]!, 16);
-      return isBlockedIpv4Octets((hi >>> 8) & 0xff, hi & 0xff, (lo >>> 8) & 0xff);
+    const h = parseIpv6HextetsForLocalCheck(clean);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [number, number, number, number, number, number, number, number];
+    // Unspecified (::/128), loopback (::1/128), and deprecated IPv4-compatible IPv6 (::/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      return isBlockedIpv4Octets((h6 >>> 8) & 0xff, h6 & 0xff, (h7 >>> 8) & 0xff);
     }
-    const mappedDot = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(clean);
-    if (mappedDot) {
-      return isBlockedIpv4Octets(Number(mappedDot[1]), Number(mappedDot[2]), Number(mappedDot[3]));
+    // IPv4-translated IPv6 (::ffff:0:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return isBlockedIpv4Octets((h6 >>> 8) & 0xff, h6 & 0xff, (h7 >>> 8) & 0xff);
     }
-    if (/^0*:0*:0*:0*:0*:0*:/.test(clean)) return true;
+    // NAT64 well-known prefix (64:ff9b::/96, non-BGP-routable synthesis prefix) & local-use (64:ff9b:1::/48)
+    if (h0 === 0x0064 && h1 === 0xff9b) {
+      if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+      if (h2 === 0x0001) return true;
+    }
+    // Discard-only (100::/64)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 6to4 (2002::/16) carrying embedded private IPv4
+    if (h0 === 0x2002 && isBlockedIpv4Octets((h1 >>> 8) & 0xff, h1 & 0xff, (h2 >>> 8) & 0xff)) return true;
+    // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
+    if ((h0 & 0xfe00) === 0xfc00) return true;
+    if ((h0 & 0xffc0) === 0xfe80) return true;
+    if ((h0 & 0xffc0) === 0xfec0) return true;
+    if ((h0 & 0xff00) === 0xff00) return true;
   }
   return false;
 }

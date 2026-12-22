@@ -22,10 +22,12 @@ import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { describe } from "node:test";
 import { WebSocket } from "ws";
 import {
   TEA_FEDERATION_HEADERS,
+  TEA_INVITE_MIN_TTL_MS,
   TeaHouseEngine,
   generateTeaFederationKeyPair,
   generateTeaFederationNonce,
@@ -1108,5 +1110,401 @@ describe("P0 Track 1 Relay: Cross-Relay Zero-Knowledge E2EE Federation (All 5 To
       }
     }
     assert.equal(saw429, true, "Expected per-IP rate limiter to return HTTP 429");
+  });
+
+  test("7. P1-1 Regression: Client hubInviteProof & acceptProof Enforce Timestamp Skew (401) & Atomic Nonce Replay (409)", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hp-fed-p1-replay-"));
+    const nodeHub = await startTestRelay({ dir, name: "p1-hub", mode: "public" });
+    t.after(async () => {
+      await nodeHub.relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const signedPost = async (
+      reqPath: string,
+      bodyObj: Record<string, unknown>,
+      signer: { signPublicKey: string; signPrivateKey: string },
+    ) => {
+      const bodyRaw = JSON.stringify(bodyObj);
+      const outerTs = Date.now();
+      const outerNonce = generateTeaFederationNonce();
+      const outerSig = signTeaFederationRequest({
+        signPrivateKey: signer.signPrivateKey,
+        method: "POST",
+        pathWithQuery: reqPath,
+        bodyRaw,
+        timestampMs: outerTs,
+        nonce: outerNonce,
+      });
+      return fetch(`${nodeHub.baseUrl}${reqPath}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [TEA_FEDERATION_HEADERS.pubKey]: signer.signPublicKey,
+          [TEA_FEDERATION_HEADERS.timestamp]: String(outerTs),
+          [TEA_FEDERATION_HEADERS.nonce]: outerNonce,
+          [TEA_FEDERATION_HEADERS.signature]: outerSig,
+        },
+        body: bodyRaw,
+      });
+    };
+
+    const aliceKeys = generateTeaIdentityKeys();
+    const bobKeys = generateTeaIdentityKeys();
+    const relayAFed = generateTeaFederationKeyPair();
+    const relayBFed = generateTeaFederationKeyPair();
+    const now = Date.now();
+    const hk = generateTeaInviteHandshakeKey();
+    const hmac = computeTeaInviteHandshakeMac(hk, {
+      identityId: aliceKeys.identityId,
+      signPublicKey: aliceKeys.signPublicKey,
+      dhPublicKey: aliceKeys.dhPublicKey,
+      kind: "dm",
+    });
+    const aliceCert = signTeaFederationDelegation({
+      identityId: aliceKeys.identityId,
+      signPublicKey: aliceKeys.signPublicKey,
+      signPrivateKey: aliceKeys.signPrivateKey,
+      relayFedSignPublicKey: relayAFed.signPublicKey,
+      homeRelayUrl: "",
+      issuedAt: now,
+    });
+    const bobCert = signTeaFederationDelegation({
+      identityId: bobKeys.identityId,
+      signPublicKey: bobKeys.signPublicKey,
+      signPrivateKey: bobKeys.signPrivateKey,
+      relayFedSignPublicKey: relayBFed.signPublicKey,
+      homeRelayUrl: "",
+      issuedAt: now,
+    });
+
+    // 1. Stale 24h-old hubInviteProof with fresh outer S2S headers -> 401 fed_clock_skew
+    const stale24hTs = now - 24 * 60 * 60 * 1000;
+    const staleHubNonce = generateTeaFederationNonce();
+    const staleHubProof = signTeaFederationHubInviteProof({
+      signPrivateKey: aliceKeys.signPrivateKey,
+      creatorIdentityId: aliceKeys.identityId,
+      kind: "dm",
+      handshakeMac: hmac,
+      ttlMs: 60_000,
+      timestampMs: stale24hTs,
+      nonce: staleHubNonce,
+    });
+    const staleHubRes = await signedPost(
+      "/v1/tea/federation/hub/invites",
+      {
+        creator: {
+          identityId: aliceKeys.identityId,
+          displayName: "Alice Replay Guard",
+          signPublicKey: aliceKeys.signPublicKey,
+          dhPublicKey: aliceKeys.dhPublicKey,
+        },
+        kind: "dm",
+        ttlMs: 60_000,
+        handshakeMac: hmac,
+        hubInviteProof: staleHubProof,
+        delegationCert: aliceCert,
+        creatorHomeRelayUrl: "",
+        timestampMs: stale24hTs,
+        nonce: staleHubNonce,
+      },
+      relayAFed,
+    );
+    assert.equal(staleHubRes.status, 401);
+    assert.equal(((await staleHubRes.json()) as { error?: { code?: string } }).error?.code, "fed_clock_skew");
+
+    // 2. Replayed hubInviteProof nonce with fresh outer S2S headers -> first 200, second 409 fed_nonce_replay!
+    const freshHubNonce = generateTeaFederationNonce();
+    const freshHubProof = signTeaFederationHubInviteProof({
+      signPrivateKey: aliceKeys.signPrivateKey,
+      creatorIdentityId: aliceKeys.identityId,
+      kind: "dm",
+      handshakeMac: hmac,
+      ttlMs: 60_000,
+      timestampMs: now,
+      nonce: freshHubNonce,
+    });
+    const hubPayload = {
+      creator: {
+        identityId: aliceKeys.identityId,
+        displayName: "Alice Replay Guard",
+        signPublicKey: aliceKeys.signPublicKey,
+        dhPublicKey: aliceKeys.dhPublicKey,
+      },
+      kind: "dm",
+      ttlMs: 60_000,
+      handshakeMac: hmac,
+      hubInviteProof: freshHubProof,
+      delegationCert: aliceCert,
+      creatorHomeRelayUrl: "",
+      timestampMs: now,
+      nonce: freshHubNonce,
+    };
+    const hubFirst = await signedPost("/v1/tea/federation/hub/invites", hubPayload, relayAFed);
+    assert.equal(hubFirst.status, 200);
+    const createdInv = (await hubFirst.json()) as { token: string };
+    assert.ok(createdInv.token.startsWith("t_"));
+
+    const hubReplay = await signedPost("/v1/tea/federation/hub/invites", hubPayload, relayAFed);
+    assert.equal(hubReplay.status, 409, "Replaying hubInviteProof nonce with fresh outer S2S headers MUST return 409");
+    assert.equal(((await hubReplay.json()) as { error?: { code?: string } }).error?.code, "fed_nonce_replay");
+
+    // 3. Stale 24h-old acceptProof with fresh outer S2S headers -> 401 fed_clock_skew
+    const acceptPath = `/v1/tea/federation/invites/${encodeURIComponent(createdInv.token)}/accept`;
+    const staleAcceptNonce = generateTeaFederationNonce();
+    const staleAcceptProof = signTeaFederationAcceptProof({
+      signPrivateKey: bobKeys.signPrivateKey,
+      token: createdInv.token,
+      originRelayUrl: nodeHub.baseUrl,
+      acceptor: {
+        identityId: bobKeys.identityId,
+        signPublicKey: bobKeys.signPublicKey,
+        dhPublicKey: bobKeys.dhPublicKey,
+      },
+      acceptorRelayUrl: "",
+      timestampMs: stale24hTs,
+      nonce: staleAcceptNonce,
+    });
+    const staleAcceptRes = await signedPost(
+      acceptPath,
+      {
+        acceptor: {
+          identityId: bobKeys.identityId,
+          displayName: "Bob Replay Guard",
+          signPublicKey: bobKeys.signPublicKey,
+          dhPublicKey: bobKeys.dhPublicKey,
+        },
+        acceptProof: staleAcceptProof,
+        delegationCert: bobCert,
+        acceptorRelayUrl: "",
+        timestampMs: stale24hTs,
+        nonce: staleAcceptNonce,
+      },
+      relayBFed,
+    );
+    assert.equal(staleAcceptRes.status, 401);
+    assert.equal(((await staleAcceptRes.json()) as { error?: { code?: string } }).error?.code, "fed_clock_skew");
+
+    // 4. Replayed acceptProof nonce with fresh outer S2S headers -> first 200, second 409 fed_nonce_replay!
+    const freshAcceptNonce = generateTeaFederationNonce();
+    const freshAcceptProof = signTeaFederationAcceptProof({
+      signPrivateKey: bobKeys.signPrivateKey,
+      token: createdInv.token,
+      originRelayUrl: nodeHub.baseUrl,
+      acceptor: {
+        identityId: bobKeys.identityId,
+        signPublicKey: bobKeys.signPublicKey,
+        dhPublicKey: bobKeys.dhPublicKey,
+      },
+      acceptorRelayUrl: "",
+      timestampMs: now,
+      nonce: freshAcceptNonce,
+    });
+    const acceptPayload = {
+      acceptor: {
+        identityId: bobKeys.identityId,
+        displayName: "Bob Replay Guard",
+        signPublicKey: bobKeys.signPublicKey,
+        dhPublicKey: bobKeys.dhPublicKey,
+      },
+      acceptProof: freshAcceptProof,
+      delegationCert: bobCert,
+      acceptorRelayUrl: "",
+      timestampMs: now,
+      nonce: freshAcceptNonce,
+    };
+    const acceptFirst = await signedPost(acceptPath, acceptPayload, relayBFed);
+    assert.equal(acceptFirst.status, 200);
+
+    const acceptReplay = await signedPost(acceptPath, acceptPayload, relayBFed);
+    assert.equal(acceptReplay.status, 409, "Replaying acceptProof nonce with fresh outer S2S headers MUST return 409");
+    assert.equal(((await acceptReplay.json()) as { error?: { code?: string } }).error?.code, "fed_nonce_replay");
+  });
+
+  test("8. P1-2 Regression: Sleeping Local/NAT Relay Still Discovers Accepted Hub Friend After Invite TTL Expiry", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hp-fed-p1-watch-"));
+    const nodeHub = await startTestRelay({ dir, name: "watch-hub", mode: "public" });
+    const nodeNatA = await startTestRelay({ dir, name: "watch-nat-a", mode: "nat", federationPullCooldownMs: 50 });
+    const nodeNatB = await startTestRelay({ dir, name: "watch-nat-b", mode: "nat", federationPullCooldownMs: 50 });
+    t.after(async () => {
+      await nodeNatA.relay.close();
+      await nodeNatB.relay.close();
+      await nodeHub.relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const devA = nodeNatA.relay.store.createDevice({ kind: "viewer", name: "Sleeping Alice" });
+    const devB = nodeNatB.relay.store.createDevice({ kind: "viewer", name: "Bob Accepted" });
+
+    const alice = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeNatA.baseUrl, devA.token),
+      deviceId: devA.device.id,
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Alice Sleep",
+      universalInviteBaseUrl: nodeNatA.baseUrl,
+    });
+    const bob = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeNatB.baseUrl, devB.token),
+      deviceId: devB.device.id,
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Bob Early",
+      universalInviteBaseUrl: nodeNatB.baseUrl,
+    });
+    await alice.init();
+    await bob.init();
+    await alice.setFederationHubUrl(nodeHub.baseUrl);
+
+    // Alice issues a short-TTL (1s = TEA_INVITE_MIN_TTL_MS) Hub invite while offline (no WS open).
+    const inv = await alice.createInvite("dm", undefined, TEA_INVITE_MIN_TTL_MS);
+    assert.equal(inv.invite.hubRelayUrl, nodeHub.baseUrl);
+
+    // Bob accepts BEFORE the 1s invite expires and immediately sends a secret DM.
+    const accepted = await bob.acceptInvite(inv.url);
+    const wakeSecret = "醒来之后也能收到这条离线密文消息-P1-2";
+    await bob.sendMessage(accepted.room.id, wakeSecret);
+
+    // Wait strictly past the 1s invite expiry (`poll_until` expired, simulating Alice sleeping >15m).
+    await new Promise((r) => setTimeout(r, TEA_INVITE_MIN_TTL_MS + 180));
+    const aliceId = alice.getSnapshot().identity!.identityId;
+    assert.equal(
+      nodeNatA.relay.tea.listActiveHubWatches(aliceId, Date.now(), { pollingOnly: true }).length,
+      0,
+      "High-frequency polling window should expire once invite TTL passes",
+    );
+    assert.equal(
+      nodeNatA.relay.tea.listActiveHubWatches(aliceId, Date.now()).length,
+      1,
+      "7-day discovery retention watch must remain intact after invite TTL passes",
+    );
+
+    // Alice wakes up and calls bootstrap/syncAll -> MUST discover the room and decrypt Bob's message!
+    await alice.syncAll();
+    const aliceMsgs = alice.getSnapshot().messagesByRoom[accepted.room.id] ?? [];
+    assert.ok(
+      aliceMsgs.some((m) => m.verified && m.text === wakeSecret),
+      "Alice MUST discover Hub room and decrypt Bob's message even after waking up past invite TTL",
+    );
+
+    // Also verify configured-Hub fallback when watch table is emptied while delegationCert remains persisted!
+    const devC = nodeNatB.relay.store.createDevice({ kind: "viewer", name: "Carol Fallback" });
+    const carol = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeNatB.baseUrl, devC.token),
+      deviceId: devC.device.id,
+      accountId: "carol-fallback",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Carol Fallback",
+      universalInviteBaseUrl: nodeNatB.baseUrl,
+    });
+    await carol.init();
+    const inv2 = await alice.createInvite("dm", undefined, TEA_INVITE_MIN_TTL_MS);
+    const accepted2 = await carol.acceptInvite(inv2.url);
+    const fallbackSecret = "回退探测也能找回好友-P1-2";
+    await carol.sendMessage(accepted2.room.id, fallbackSecret);
+
+    // Simulate all watches aged out while local delegationCert + configured Hub still exist.
+    const natADb = new DatabaseSync(nodeNatA.dbPath);
+    try {
+      natADb.prepare("DELETE FROM tea_federation_hub_watches").run();
+    } finally {
+      natADb.close();
+    }
+    assert.equal(nodeNatA.relay.tea.listActiveHubWatches(aliceId).length, 0);
+
+    await alice.syncAll();
+    const aliceMsgs2 = alice.getSnapshot().messagesByRoom[accepted2.room.id] ?? [];
+    assert.ok(
+      aliceMsgs2.some((m) => m.verified && m.text === fallbackSecret),
+      "Configured-Hub fallback MUST still discover room & decrypt message when watch row is absent",
+    );
+    assertDbContainsZeroSecrets(nodeHub.dbPath, [wakeSecret, fallbackSecret], "Hub C (P1-2)");
+  });
+
+  test("9. P1-3 Regression: Self-Federation Loop Prevented Across Localhost & Public-URL Aliases", async (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "hp-fed-p1-self-"));
+    const nodeA = await startTestRelay({ dir, name: "self-alias-a", mode: "public" });
+    // Advertise a public HTTPS alias while local clients connect via `http://127.0.0.1:<port>`.
+    const publicAlias = "https://alias-a.example.com";
+    nodeA.relay.setPublicUrl(publicAlias);
+    t.after(async () => {
+      await nodeA.relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const devAlice = nodeA.relay.store.createDevice({ kind: "viewer", name: "Alias Alice" });
+    const devBob = nodeA.relay.store.createDevice({ kind: "viewer", name: "Alias Bob" });
+    const alice = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeA.baseUrl, devAlice.token),
+      deviceId: devAlice.device.id,
+      accountId: "alias-alice",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Alias Alice",
+      universalInviteBaseUrl: publicAlias,
+    });
+    const bob = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeA.baseUrl, devBob.token),
+      deviceId: devBob.device.id,
+      accountId: "alias-bob",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Alias Bob",
+      universalInviteBaseUrl: nodeA.baseUrl, // Connects via 127.0.0.1 while invite uses publicAlias!
+    });
+    await alice.init();
+    await bob.init();
+
+    // Case A: Client-side engine recognizes localInfo.publicBaseUrl and accepts locally.
+    const inv1 = await alice.createInvite("dm");
+    assert.ok(inv1.url.startsWith(`${publicAlias}/tea/invite/`));
+    const accepted1 = await bob.acceptInvite(inv1.url);
+    assert.equal(accepted1.room.originRelayUrl, undefined, "Same-Relay alias accept MUST NOT set originRelayUrl");
+    assert.equal(accepted1.room.federated, undefined, "Same-Relay alias accept MUST NOT mark room federated");
+
+    // Case B: Server defense-in-depth — direct POST to /v1/tea/invites/remote-preview and remote-accept
+    // targeting own public alias OR localhost alias MUST route directly to local invite without S2S loop!
+    const devCarol = nodeA.relay.store.createDevice({ kind: "viewer", name: "Alias Carol" });
+    const carol = new TeaHouseEngine({
+      transport: makeRelayHttpTransport(nodeA.baseUrl, devCarol.token),
+      deviceId: devCarol.device.id,
+      accountId: "alias-carol",
+      pairSecret: generateTeaVaultSyncKey(),
+      displayName: "Alias Carol",
+      universalInviteBaseUrl: nodeA.baseUrl,
+    });
+    await carol.init();
+    const inv2 = await alice.createInvite("dm");
+    const localhostAlias = `http://localhost:${nodeA.port}`;
+
+    const directPreview = await fetch(`${nodeA.baseUrl}/v1/tea/invites/remote-preview`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${devCarol.token}` },
+      body: JSON.stringify({ remoteRelayUrl: localhostAlias, token: inv2.invite.token }),
+    });
+    assert.equal(directPreview.status, 200);
+    const previewJson = (await directPreview.json()) as { homeRelayUrl?: string; token?: string };
+    assert.equal(previewJson.homeRelayUrl, undefined, "Self-alias remote-preview must return local preview");
+
+    const directAccept = await fetch(`${nodeA.baseUrl}/v1/tea/invites/remote-accept`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${devCarol.token}` },
+      body: JSON.stringify({ remoteRelayUrl: localhostAlias, token: inv2.invite.token }),
+    });
+    assert.equal(directAccept.status, 200);
+    const acceptJson = (await directAccept.json()) as { room: { id: string; originRelayUrl?: string; federated?: boolean } };
+    assert.equal(acceptJson.room.originRelayUrl, undefined);
+    assert.equal(acceptJson.room.federated, undefined);
+
+    // Verify SQLite has ZERO self-federated rooms (`origin_relay_url != ''`)
+    assert.equal(nodeA.relay.tea.listFederatedRoomsForIdentity().length, 0);
+    const nodeADb = new DatabaseSync(nodeA.dbPath);
+    let fedRoomCount = -1;
+    try {
+      fedRoomCount = (
+        nodeADb.prepare("SELECT COUNT(*) AS cnt FROM tea_rooms WHERE origin_relay_url != ''").get() as {
+          cnt: number;
+        }
+      ).cnt;
+    } finally {
+      nodeADb.close();
+    }
+    assert.equal(fedRoomCount, 0, "Zero self-federated rooms may exist in SQLite");
   });
 });

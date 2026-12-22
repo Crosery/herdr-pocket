@@ -8,6 +8,7 @@ import test, { describe } from "node:test";
 import {
   TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS,
   TEA_FEDERATION_FANOUT_CONCURRENCY,
+  TEA_FEDERATION_HUB_WATCH_RETENTION_MS,
   TEA_FEDERATION_HTTP_TIMEOUT_MS,
   TEA_FEDERATION_MAX_BODY_BYTES,
   TEA_FEDERATION_MAX_CLOCK_SKEW_MS,
@@ -15,6 +16,7 @@ import {
   TEA_FEDERATION_PULL_COOLDOWN_MS,
   TEA_FEDERATION_RATE_LIMIT_MAX_REQUESTS,
   TEA_FEDERATION_RATE_LIMIT_WINDOW_MS,
+  TEA_MESSAGE_RETENTION_MS,
   TeaHouseEngine,
   buildTeaDeepLinkUrl,
   buildTeaInviteUrl,
@@ -60,6 +62,7 @@ describe("P0 Track 1 Protocol: Cross-Relay Invite Link Propagation & URL Normali
     assert.ok(TEA_FEDERATION_RATE_LIMIT_WINDOW_MS > 0);
     assert.ok(TEA_FEDERATION_RATE_LIMIT_MAX_REQUESTS > 0);
     assert.ok(TEA_FEDERATION_FANOUT_CONCURRENCY >= 1);
+    assert.equal(TEA_FEDERATION_HUB_WATCH_RETENTION_MS, TEA_MESSAGE_RETENTION_MS);
   });
 
   test("parseTeaInviteLinkWithRelay & buildTeaDeepLinkUrl round-trip all link formats while keeping parseTeaInviteLink legacy shape", () => {
@@ -169,11 +172,16 @@ describe("P0 Track 1 Protocol: Cross-Relay Invite Link Propagation & URL Normali
     assert.equal(isLocalOrPrivateTeaRelayUrl("http://my-mac.local:7420"), true);
     assert.equal(isLocalOrPrivateTeaRelayUrl("http://[fd12:3456::1]:7420"), true);
     assert.equal(isLocalOrPrivateTeaRelayUrl("http://[::ffff:127.0.0.1]:7420"), true);
+    assert.equal(isLocalOrPrivateTeaRelayUrl("https://[64:ff9b::127.0.0.1]"), true);
+    assert.equal(isLocalOrPrivateTeaRelayUrl("https://[64:ff9b::10.0.0.1]"), true);
+    assert.equal(isLocalOrPrivateTeaRelayUrl("https://[64:ff9b::8.8.8.8]"), true);
+    assert.equal(isLocalOrPrivateTeaRelayUrl("https://[64:ff9b:1::1]"), true);
     assert.equal(isLocalOrPrivateTeaRelayUrl(""), true);
 
     // Public domains & IPs
     assert.equal(isLocalOrPrivateTeaRelayUrl("https://pocket.example.com"), false);
     assert.equal(isLocalOrPrivateTeaRelayUrl("https://203.0.113.10:8443"), false);
+    assert.equal(isLocalOrPrivateTeaRelayUrl("https://[2606:4700:4700::1111]"), false);
   });
 });
 
@@ -537,5 +545,43 @@ describe("P0 Track 1 Protocol: Zero-Knowledge Federation Ed25519 Cryptography", 
     );
     assert.equal(hitLocalInviteGet, true, "Split-origin app URL must hit local /v1/tea/invites/:token");
     assert.equal(hitRemotePreviewPost, false, "Split-origin app URL must NOT misroute to remote-preview");
+
+    // 4. Localhost/LAN alias targeting same Relay's advertised publicBaseUrl MUST stay local (no self-federation!)
+    let aliasHitLocal = false;
+    let aliasHitRemote = false;
+    const aliasTransport: TeaTransport = {
+      async request<T>(path: string): Promise<T> {
+        if (path === "/v1/tea/federation/local-info") {
+          return {
+            federationSignPublicKey: generateTeaFederationKeyPair().signPublicKey,
+            publicBaseUrl: "https://self-public.example.com",
+            isLocalOrPrivate: false,
+            federationHubUrl: "",
+          } as T;
+        }
+        if (path === "/v1/tea/invites/remote-preview") {
+          aliasHitRemote = true;
+          throw Object.assign(new Error("remote-preview-called"), { status: 400 });
+        }
+        if (path.startsWith("/v1/tea/invites/t_alias_local_1234")) {
+          aliasHitLocal = true;
+          throw Object.assign(new Error("invite_not_found"), { status: 404, code: "invite_not_found" });
+        }
+        return olderRelayTransport.request<T>(path);
+      },
+    };
+    const aliasEngine = new TeaHouseEngine({
+      transport: aliasTransport,
+      deviceId: "alias-self-dev",
+      pairSecret: "alias-self-secret-2026",
+      universalInviteBaseUrl: "http://127.0.0.1:7420",
+    });
+    await aliasEngine.init();
+    await assert.rejects(
+      () => aliasEngine.previewInvite("https://self-public.example.com/tea/invite/t_alias_local_1234#k=secretKey123456"),
+      /invite_not_found/,
+    );
+    assert.equal(aliasHitLocal, true, "Invite matching localInfo.publicBaseUrl must use local invite endpoint");
+    assert.equal(aliasHitRemote, false, "Invite matching localInfo.publicBaseUrl must NOT self-federate");
   });
 });

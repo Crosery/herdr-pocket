@@ -104,6 +104,7 @@ export interface TeaHouseStoreState {
   totalUnread: number;
   activeRoomId: string | null;
   activeInvite: TeaActiveInvite | null;
+  inviteError: string | null;
   pendingInvitePreview: TeaPendingInvitePreview | null;
   queuedInviteLink: string | null;
   /** Valid incoming Tea invite URL buffered before `useAssistant.settingsHydrated` becomes true. */
@@ -170,6 +171,7 @@ function emptyStoreData() {
     totalUnread: 0,
     activeRoomId: null as string | null,
     activeInvite: null as TeaActiveInvite | null,
+    inviteError: null as string | null,
     pendingInvitePreview: null as TeaPendingInvitePreview | null,
     queuedInviteLink: null as string | null,
     pendingIncomingInviteUrl: null as string | null,
@@ -490,6 +492,16 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           return false;
         }
         applyEngineSnapshot(gen, engine.getSnapshot());
+        if (!isDemo) {
+          void engine
+            .getFederationLocalInfo(false)
+            .then((fedInfo) => {
+              if (gen === engineGeneration && fedInfo) {
+                set({ federationLocalInfo: fedInfo });
+              }
+            })
+            .catch(() => {});
+        }
         return true;
       } catch (err) {
         if (gen === engineGeneration) {
@@ -606,12 +618,20 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (!ok || !activeEngine) {
       throw new Error(get().error || "茶会尚未就绪");
     }
-    const [created, fedInfo] = await Promise.all([
-      activeEngine.createInvite(kind, roomId, ttlMs),
-      activeEngine.getFederationLocalInfo(true).catch(() => null),
-    ]);
-    set({ activeInvite: created, federationLocalInfo: fedInfo });
-    return created;
+    set({ inviteError: null });
+    const fedInfo = await activeEngine.getFederationLocalInfo(true).catch(() => get().federationLocalInfo);
+    if (fedInfo) {
+      set({ federationLocalInfo: fedInfo });
+    }
+    try {
+      const created = await activeEngine.createInvite(kind, roomId, ttlMs);
+      set({ activeInvite: created, inviteError: null, ...(fedInfo ? { federationLocalInfo: fedInfo } : {}) });
+      return created;
+    } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : "生成临时邀请链接失败";
+      set({ activeInvite: null, inviteError: message, ...(fedInfo ? { federationLocalInfo: fedInfo } : {}) });
+      throw err;
+    }
   },
 
   async saveFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
@@ -623,7 +643,9 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       throw new Error(get().error || "茶会尚未就绪");
     }
     const updated = await activeEngine.setFederationHubUrl(hubUrl.trim());
+    const hadInviteError = Boolean(get().inviteError);
     set({
+      inviteError: null,
       federationLocalInfo: {
         federationSignPublicKey: updated.federationSignPublicKey,
         publicBaseUrl: updated.publicBaseUrl,
@@ -633,7 +655,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     });
     const scope = get().inviteSheetScope;
     const prev = get().activeInvite;
-    if (scope || prev) {
+    if (scope || prev || hadInviteError) {
       const targetKind = scope?.kind ?? prev?.invite.kind ?? "dm";
       const targetRoomId = scope?.roomId ?? prev?.invite.roomId;
       await get().revokeActiveInvite();
@@ -704,7 +726,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
   },
 
   setInviteSheetScope(scope: TeaInviteSheetScope | null): void {
-    set({ inviteSheetScope: scope });
+    set({ inviteSheetScope: scope, ...(scope === null ? { inviteError: null } : {}) });
   },
 
   dismissIncomingAlert(): void {

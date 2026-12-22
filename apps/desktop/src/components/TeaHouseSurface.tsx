@@ -693,8 +693,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     try {
       await generateTeaInvite("dm");
       toast("已生成 15 分钟单次邀请链接");
-    } catch {
-      toast("生成邀请链接失败", true);
+    } catch (err) {
+      toast(err instanceof Error && err.message ? err.message : "生成邀请链接失败", true);
     } finally {
       setInviteBusy(false);
     }
@@ -705,8 +705,8 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     try {
       await rotateTeaInvite();
       toast("已换发新的邀请链接");
-    } catch {
-      toast("刷新邀请链接失败", true);
+    } catch (err) {
+      toast(err instanceof Error && err.message ? err.message : "刷新邀请链接失败", true);
     } finally {
       setInviteBusy(false);
     }
@@ -719,8 +719,11 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
     try {
       await previewTeaInviteLink(clean);
       setPasteLink("");
-    } catch {
-      toast("邀请链接无效或已过期，请核对完整链接", true);
+    } catch (err) {
+      toast(
+        err instanceof Error && err.message ? err.message : "邀请链接无效或已过期，请核对完整链接",
+        true,
+      );
     } finally {
       setInviteBusy(false);
     }
@@ -1563,6 +1566,24 @@ export const TeaHouseSideCardPanel = memo(function TeaHouseSideCardPanel({
               </PocketButton>
             )}
 
+            {!state.isDemoMode && state.federationLocalInfo?.isLocalOrPrivate ? (
+              <div className="tea-hub-active-bar tea-side-hub-notice" data-testid="tea-side-hub-notice">
+                <span className="truncate">
+                  {state.federationLocalInfo.federationHubUrl
+                    ? `通过会合中继 ${extractTeaRelayHostname(state.federationLocalInfo.federationHubUrl) ?? "公网中继"} 签发`
+                    : "当前中继在本地/内网，外网无法直连"}
+                </span>
+                <button
+                  type="button"
+                  className="tea-hub-link-btn"
+                  data-testid="tea-side-hub-action-btn"
+                  onClick={() => void openTeaInviteModal("dm").catch(() => {})}
+                >
+                  {state.federationLocalInfo.federationHubUrl ? "更改" : "设置会合中继"}
+                </button>
+              </div>
+            ) : null}
+
             <div className="tea-invite-paste">
               <PocketInput
                 data-testid="tea-side-paste-invite-input"
@@ -2361,8 +2382,8 @@ export const TeaHouseModals = memo(function TeaHouseModals({
     try {
       await rotateTeaInvite();
       toast("已作废旧链接并换发新邀请链接");
-    } catch {
-      toast("刷新链接失败", true);
+    } catch (err) {
+      toast(err instanceof Error && err.message ? err.message : "刷新链接失败", true);
     } finally {
       setBusyAction(false);
     }
@@ -2528,18 +2549,31 @@ export const TeaHouseModals = memo(function TeaHouseModals({
             <div style={{ fontSize: 12, color: "var(--tea-muted)" }}>
               确认后，你们和各自的助理都可以在茶话会里即时互通
             </div>
-            <div className="tea-invite-url">
+            <div className={`tea-invite-url${state.inviteError && !state.activeInvite ? " is-error" : ""}`}>
               <span className="truncate" data-testid="tea-invite-url-text">
-                {state.activeInvite ? state.activeInvite.url : "正在生成好友邀请链接…"}
+                {state.activeInvite
+                  ? state.activeInvite.url
+                  : state.inviteError
+                    ? "邀请链接生成失败"
+                    : "正在生成好友邀请链接…"}
               </span>
               <span
                 className="num"
                 data-testid="tea-invite-countdown"
                 style={{ fontWeight: 700, color: "var(--tea-ink)", flexShrink: 0 }}
               >
-                {state.activeInvite ? formatTeaCountdown(state.activeInvite.invite.expiresAt, now) : "15:00"}
+                {state.activeInvite
+                  ? formatTeaCountdown(state.activeInvite.invite.expiresAt, now)
+                  : state.inviteError
+                    ? "--:--"
+                    : "15:00"}
               </span>
             </div>
+            {state.inviteError && !state.activeInvite ? (
+              <div className="tea-invite-error-note" data-testid="tea-invite-error-note">
+                {state.inviteError}
+              </div>
+            ) : null}
             <div className="tea-invite-pills">
               <span className="tea-invite-pill">单次有效</span>
               <span className="tea-invite-pill">15 分钟自动过期</span>
@@ -2565,7 +2599,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
               onClick={() => void handleRotate()}
             >
               <RefreshCw size={13} />
-              <span>换新链接</span>
+              <span>{state.inviteError && !state.activeInvite ? "重试" : "换新链接"}</span>
             </PocketButton>
           </div>
 

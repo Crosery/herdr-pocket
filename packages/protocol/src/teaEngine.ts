@@ -1114,10 +1114,13 @@ export class TeaHouseEngine {
     if (configuredWeb && isSameTeaRelayBaseUrl(normalizedRemote, configuredWeb)) {
       return false;
     }
+    const localInfo = await this.getFederationLocalInfo();
+    if (localInfo?.publicBaseUrl && isSameTeaRelayBaseUrl(normalizedRemote, localInfo.publicBaseUrl)) {
+      return false;
+    }
     if (configuredRelay || configuredWeb) {
       return true;
     }
-    const localInfo = await this.getFederationLocalInfo();
     if (!localInfo) return false;
     if (!localInfo.publicBaseUrl) return true;
     return !isSameTeaRelayBaseUrl(normalizedRemote, localInfo.publicBaseUrl);
@@ -1261,7 +1264,23 @@ export class TeaHouseEngine {
     if (!parsed) throw new Error("邀请链接格式无效");
     // Fail closed: authenticate creator public keys against `#k=` handshake secret BEFORE consuming.
     const verified = await this.previewInvite(linkOrToken);
-    const crossRelay = await this.isCrossRelayInviteTarget(parsed.relayBaseUrl);
+    let crossRelay = await this.isCrossRelayInviteTarget(parsed.relayBaseUrl);
+    if (crossRelay && !this.isDemo) {
+      const localInfo = await this.getFederationLocalInfo();
+      if (
+        localInfo &&
+        verified.preview.federationSignPublicKey &&
+        verified.preview.federationSignPublicKey === localInfo.federationSignPublicKey
+      ) {
+        crossRelay = false;
+      } else if (
+        localInfo?.publicBaseUrl &&
+        verified.preview.homeRelayUrl &&
+        isSameTeaRelayBaseUrl(verified.preview.homeRelayUrl, localInfo.publicBaseUrl)
+      ) {
+        crossRelay = false;
+      }
+    }
 
     let resp: { room: TeaRoomSummary; peer: TeaPublicIdentity };
     if (crossRelay) {

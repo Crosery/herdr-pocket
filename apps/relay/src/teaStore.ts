@@ -11,6 +11,8 @@ import {
   TEA_DEFAULT_ACCOUNT_ID,
   TEA_DEFAULT_CATCHUP_LIMIT,
   TEA_FALLBACK_DISPLAY_NAME,
+  TEA_FEDERATION_HUB_WATCH_RETENTION_MS,
+  TEA_FEDERATION_MAX_CLOCK_SKEW_MS,
   TEA_FEDERATION_MAX_SYNC_ROOMS,
   TEA_FEDERATION_NONCE_TTL_MS,
   TEA_INVITE_MIN_TTL_MS,
@@ -338,6 +340,7 @@ export class TeaStore {
         hub_federation_pubkey TEXT NOT NULL,
         delegation_cert_json TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
+        poll_until INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (hub_relay_url, member_identity_id)
       );
@@ -360,6 +363,7 @@ export class TeaStore {
     this.ensureColumn("tea_rooms", "origin_relay_url", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tea_rooms", "origin_federation_pubkey", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tea_rooms", "remote_pull_seq", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tea_federation_hub_watches", "poll_until", "INTEGER NOT NULL DEFAULT 0");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -2264,6 +2268,23 @@ export class TeaStore {
     return false;
   }
 
+  /** True when this Relay itself issued `token` (used to short-circuit self-federation aliases). */
+  hasLocalInviteToken(token: string): boolean {
+    if (!isBase64UrlToken(token, 12, 96)) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM tea_invites WHERE token_hash = ?")
+      .get(sha256Hex(token)) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  /** True when a local account identity has persisted a client-signed federation delegation cert. */
+  hasLocalDelegationCert(identityId: string): boolean {
+    const row = this.db
+      .prepare("SELECT delegation_cert_json FROM tea_identities WHERE identity_id = ? AND account_id != 'remote'")
+      .get(identityId) as { delegation_cert_json: string | null } | undefined;
+    return Boolean(row?.delegation_cert_json);
+  }
+
   recordHubInviteWatch(params: {
     hubRelayUrl: string;
     memberIdentityId: string;
@@ -2275,23 +2296,30 @@ export class TeaStore {
     const cleanHub = normalizeTeaRelayBaseUrl(params.hubRelayUrl);
     if (!cleanHub) return;
     const now = params.now ?? Date.now();
+    // Decouple discovery retention (7 days, matching offline ciphertext retention) from the
+    // short 15-minute invite TTL (`poll_until`) so a sleeping local Relay never loses an accepted
+    // friend after waking up >15 minutes later while high-frequency active polling stays bounded.
+    const pollUntil = Math.max(now, params.expiresAt);
+    const retainUntil = Math.max(pollUntil, now + TEA_FEDERATION_HUB_WATCH_RETENTION_MS);
     this.db.prepare("DELETE FROM tea_federation_hub_watches WHERE expires_at <= ?").run(now);
     this.db
       .prepare(
         `INSERT INTO tea_federation_hub_watches
-         (hub_relay_url, member_identity_id, hub_federation_pubkey, delegation_cert_json, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+         (hub_relay_url, member_identity_id, hub_federation_pubkey, delegation_cert_json, expires_at, poll_until, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(hub_relay_url, member_identity_id) DO UPDATE SET
            hub_federation_pubkey = excluded.hub_federation_pubkey,
            delegation_cert_json = excluded.delegation_cert_json,
-           expires_at = MAX(expires_at, excluded.expires_at)`,
+           expires_at = MAX(expires_at, excluded.expires_at),
+           poll_until = MAX(poll_until, excluded.poll_until)`,
       )
       .run(
         cleanHub,
         params.memberIdentityId,
         params.hubFederationPubKey,
         JSON.stringify(params.delegationCert),
-        params.expiresAt,
+        retainUntil,
+        pollUntil,
         now,
       );
   }
@@ -2299,35 +2327,61 @@ export class TeaStore {
   listActiveHubWatches(
     identityId?: string,
     now = Date.now(),
+    opts?: { pollingOnly?: boolean },
   ): Array<{
     hubRelayUrl: string;
     memberIdentityId: string;
     hubFederationPubKey: string;
   }> {
     this.db.prepare("DELETE FROM tea_federation_hub_watches WHERE expires_at <= ?").run(now);
+    const pollingOnly = opts?.pollingOnly === true;
     const rows = identityId
-      ? (this.db
-          .prepare(
-            `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
-             FROM tea_federation_hub_watches
-             WHERE member_identity_id = ? AND expires_at > ?`,
-          )
-          .all(identityId, now) as Array<{
-          hub_relay_url: string;
-          member_identity_id: string;
-          hub_federation_pubkey: string;
-        }>)
-      : (this.db
-          .prepare(
-            `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
-             FROM tea_federation_hub_watches
-             WHERE expires_at > ?`,
-          )
-          .all(now) as Array<{
-          hub_relay_url: string;
-          member_identity_id: string;
-          hub_federation_pubkey: string;
-        }>);
+      ? pollingOnly
+        ? (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE member_identity_id = ? AND expires_at > ? AND poll_until > ?`,
+            )
+            .all(identityId, now, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE member_identity_id = ? AND expires_at > ?`,
+            )
+            .all(identityId, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+      : pollingOnly
+        ? (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE expires_at > ? AND poll_until > ?`,
+            )
+            .all(now, now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>)
+        : (this.db
+            .prepare(
+              `SELECT hub_relay_url, member_identity_id, hub_federation_pubkey
+               FROM tea_federation_hub_watches
+               WHERE expires_at > ?`,
+            )
+            .all(now) as Array<{
+            hub_relay_url: string;
+            member_identity_id: string;
+            hub_federation_pubkey: string;
+          }>);
     return rows.map((r) => ({
       hubRelayUrl: r.hub_relay_url,
       memberIdentityId: r.member_identity_id,
@@ -2414,6 +2468,17 @@ export class TeaStore {
     const rawTtl =
       typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs : TEA_INVITE_TTL_MS;
     const ttlMs = Math.min(Math.max(Math.round(rawTtl), TEA_INVITE_MIN_TTL_MS), TEA_INVITE_TTL_MS);
+    const now = params.now ?? Date.now();
+
+    if (
+      !Number.isSafeInteger(params.timestampMs) ||
+      Math.abs(now - params.timestampMs) > TEA_FEDERATION_MAX_CLOCK_SKEW_MS
+    ) {
+      throw new TeaHttpError(401, "fed_clock_skew", "客户端邀请签发证明时间戳超出允许误差");
+    }
+    if (!isBase64UrlToken(params.nonce, 12, 96)) {
+      throw new TeaHttpError(400, "invalid_nonce", "客户端邀请签发证明随机数格式无效");
+    }
 
     if (
       !verifyTeaFederationDelegation(params.delegationCert, {
@@ -2442,8 +2507,10 @@ export class TeaStore {
       throw new TeaHttpError(403, "invalid_hub_invite_proof", "客户端邀请签发证明校验失败");
     }
 
-    const now = params.now ?? Date.now();
     return this.runInTx(() => {
+      if (!this.consumeFederationNonce(`hub-invite:${params.creator.identityId}`, params.nonce, now)) {
+        throw new TeaHttpError(409, "fed_nonce_replay", "检测到重复提交的客户端邀请签发证明");
+      }
       const creatorPub = this.upsertRemoteIdentityRaw({
         identity: params.creator,
         homeRelayUrl: params.creatorHomeRelayUrl,
@@ -2561,6 +2628,17 @@ export class TeaStore {
     const cleanAcceptorRelay = params.acceptorRelayUrl
       ? (normalizeTeaRelayBaseUrl(params.acceptorRelayUrl) ?? "")
       : "";
+    const now = params.now ?? Date.now();
+
+    if (
+      !Number.isSafeInteger(params.timestampMs) ||
+      Math.abs(now - params.timestampMs) > TEA_FEDERATION_MAX_CLOCK_SKEW_MS
+    ) {
+      throw new TeaHttpError(401, "fed_clock_skew", "好友邀请接受证明时间戳超出允许误差");
+    }
+    if (!isBase64UrlToken(params.nonce, 12, 96)) {
+      throw new TeaHttpError(400, "invalid_nonce", "好友邀请接受证明随机数格式无效");
+    }
 
     if (
       !verifyTeaFederationDelegation(params.delegationCert, {
@@ -2591,9 +2669,11 @@ export class TeaStore {
     }
 
     const tokenHash = sha256Hex(params.token);
-    const now = params.now ?? Date.now();
 
     return this.runInTx(() => {
+      if (!this.consumeFederationNonce(`accept:${params.acceptor.identityId}`, params.nonce, now)) {
+        throw new TeaHttpError(409, "fed_nonce_replay", "检测到重复提交的好友邀请接受证明");
+      }
       const existing = this.db
         .prepare("SELECT * FROM tea_invites WHERE token_hash = ?")
         .get(tokenHash) as InviteRow | undefined;

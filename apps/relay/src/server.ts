@@ -28,6 +28,7 @@ import {
   isJoinId,
   isLocalOrPrivateTeaRelayUrl,
   isPairCode,
+  isSameTeaRelayBaseUrl,
   joinLink,
   normalizeLiveAvatarRigConfig,
   normalizeOriginChannel,
@@ -633,6 +634,7 @@ export class Relay {
   private readonly teaFedPullLastAt = new Map<string, number>();
   private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
   private readonly teaFedHubDiscoverInFlight = new Map<string, Promise<void>>();
+  private readonly teaFedHubPubKeyCache = new Map<string, string>();
   private readonly teaFedActiveControllers = new Set<AbortController>();
   private teaFedPollTimer: ReturnType<typeof setInterval> | null = null;
   private unregisterTeaTools: (() => void) | null = null;
@@ -1409,6 +1411,7 @@ export class Relay {
     this.teaFedPullLastAt.clear();
     this.teaFedPullInFlight.clear();
     this.teaFedHubDiscoverInFlight.clear();
+    this.teaFedHubPubKeyCache.clear();
     this.syncHeartbeat();
     this.socialProvisioner.close();
     this.portalStreams.close();
@@ -4560,6 +4563,9 @@ export class Relay {
 
           const hubBaseUrl = normalizeTeaRelayBaseUrl(hubResp.hubBaseUrl || localInfo.federationHubUrl) ?? localInfo.federationHubUrl;
           const hubFedPubKey = typeof hubResp.hubFederationSignPublicKey === "string" ? hubResp.hubFederationSignPublicKey : "";
+          if (hubBaseUrl && hubFedPubKey) {
+            this.teaFedHubPubKeyCache.set(hubBaseUrl, hubFedPubKey);
+          }
           this.tea.recordHubInviteWatch({
             hubRelayUrl: hubBaseUrl,
             memberIdentityId: caller.identityId,
@@ -4606,6 +4612,19 @@ export class Relay {
         if (!token || !/^[A-Za-z0-9_-]{12,96}$/.test(token)) {
           throw new TeaHttpError(400, "invalid_token", "邀请链接口令格式无效");
         }
+        const localInfo = this.getTeaFederationLocalInfo(req);
+        const ownReqUrl = normalizeTeaRelayBaseUrl(this.publicUrl(req));
+        const normRemote = normalizeTeaRelayBaseUrl(remoteRelayUrl);
+        const isSelfTarget = Boolean(
+          normRemote &&
+            ((localInfo.publicBaseUrl && isSameTeaRelayBaseUrl(normRemote, localInfo.publicBaseUrl)) ||
+              (ownReqUrl && isSameTeaRelayBaseUrl(normRemote, ownReqUrl)) ||
+              this.tea.hasLocalInviteToken(token)),
+        );
+        if (isSelfTarget) {
+          sendJson(res, 200, this.tea.previewInvite(token));
+          return;
+        }
         const validated = await validateFederationRelayUrl(remoteRelayUrl, {
           allowLoopbackForTest: this.opts.federationAllowLoopback,
           purpose: "remote_invite",
@@ -4617,6 +4636,10 @@ export class Relay {
           allowLoopbackForTest: this.opts.federationAllowLoopback,
           activeControllers: this.teaFedActiveControllers,
         });
+        if (preview.federationSignPublicKey === localInfo.federationSignPublicKey) {
+          sendJson(res, 200, this.tea.previewInvite(token));
+          return;
+        }
         sendJson(res, 200, {
           ...preview,
           homeRelayUrl: normalizeTeaRelayBaseUrl(preview.homeRelayUrl) ?? validated.normalizedUrl,
@@ -4636,6 +4659,35 @@ export class Relay {
         if (!token || !/^[A-Za-z0-9_-]{12,96}$/.test(token)) {
           throw new TeaHttpError(400, "invalid_token", "邀请链接口令格式无效");
         }
+        const localInfo = this.getTeaFederationLocalInfo(req);
+        const ownReqUrl = normalizeTeaRelayBaseUrl(this.publicUrl(req));
+        const normRemote = normalizeTeaRelayBaseUrl(remoteRelayUrl);
+        const isSelfTarget = Boolean(
+          normRemote &&
+            ((localInfo.publicBaseUrl && isSameTeaRelayBaseUrl(normRemote, localInfo.publicBaseUrl)) ||
+              (ownReqUrl && isSameTeaRelayBaseUrl(normRemote, ownReqUrl)) ||
+              this.tea.hasLocalInviteToken(token)),
+        );
+        if (isSelfTarget) {
+          const result = this.tea.acceptInvite(auth.id, token);
+          const targetDevices = this.tea.devicesForIdentities(result.affectedIdentityIds);
+          this.sendToViewerDevices(targetDevices, {
+            type: "tea_room_update",
+            roomId: result.room.id,
+            reason: result.inviteKind === "dm" ? "peer_accepted" : "member_joined",
+          });
+          this.sendToViewerDevices(targetDevices, {
+            type: "tea_event",
+            event: {
+              kind: "invite_consumed",
+              roomId: result.room.id,
+              inviteKind: result.inviteKind,
+              peerIdentityId: result.peer.identityId,
+            },
+          });
+          sendJson(res, 200, { room: result.room, peer: result.peer });
+          return;
+        }
         if (!acceptProof || !delegationCert || typeof delegationCert !== "object") {
           throw new TeaHttpError(400, "invalid_federation_accept", "缺少有效的跨中继接受签名或委托证明");
         }
@@ -4644,7 +4696,6 @@ export class Relay {
           allowLoopbackForTest: this.opts.federationAllowLoopback,
           purpose: "remote_invite",
         });
-        const localInfo = this.getTeaFederationLocalInfo(req);
         const kp = this.tea.getOrCreateFederationKeyPair();
         const acceptorRelayUrl = localInfo.isLocalOrPrivate ? "" : localInfo.publicBaseUrl;
 
@@ -4669,6 +4720,10 @@ export class Relay {
           allowLoopbackForTest: this.opts.federationAllowLoopback,
           activeControllers: this.teaFedActiveControllers,
         });
+
+        if (remoteResp.originFederationSignPublicKey === kp.signPublicKey) {
+          throw new TeaHttpError(400, "self_federation_forbidden", "不能与当前中继自身建立跨中继会话");
+        }
 
         const canonicalOrigin =
           normalizeTeaRelayBaseUrl(remoteResp.originRelayUrl) ?? validated.normalizedUrl;
@@ -5439,13 +5494,39 @@ export class Relay {
     }
   }
 
-  private async discoverHubRoomsForIdentity(memberIdentityId: string): Promise<void> {
+  private async discoverHubRoomsForIdentity(
+    memberIdentityId: string,
+    opts?: { pollingOnly?: boolean; includeConfiguredHubFallback?: boolean },
+  ): Promise<void> {
     if (this.closing) return;
-    const watches = this.tea.listActiveHubWatches(memberIdentityId);
-    if (watches.length === 0) return;
+    const watches = this.tea.listActiveHubWatches(memberIdentityId, Date.now(), {
+      pollingOnly: opts?.pollingOnly,
+    });
+    const targets: Array<{
+      hubRelayUrl: string;
+      memberIdentityId: string;
+      hubFederationPubKey: string;
+    }> = [...watches];
+
+    if (opts?.includeConfiguredHubFallback !== false) {
+      const localInfo = this.getTeaFederationLocalInfo();
+      if (
+        localInfo.isLocalOrPrivate &&
+        localInfo.federationHubUrl &&
+        this.tea.hasLocalDelegationCert(memberIdentityId) &&
+        !targets.some((t) => isSameTeaRelayBaseUrl(t.hubRelayUrl, localInfo.federationHubUrl))
+      ) {
+        targets.push({
+          hubRelayUrl: localInfo.federationHubUrl,
+          memberIdentityId,
+          hubFederationPubKey: this.teaFedHubPubKeyCache.get(localInfo.federationHubUrl) ?? "",
+        });
+      }
+    }
+    if (targets.length === 0) return;
 
     const kp = this.tea.getOrCreateFederationKeyPair();
-    await runBoundedConcurrency(watches, async (watch) => {
+    await runBoundedConcurrency(targets, async (watch) => {
       if (this.closing) return;
       const key = `${watch.hubRelayUrl}:${watch.memberIdentityId}`;
       const existing = this.teaFedHubDiscoverInFlight.get(key);
@@ -5453,6 +5534,22 @@ export class Relay {
 
       const run = (async () => {
         try {
+          let hubFedPubKey = watch.hubFederationPubKey || this.teaFedHubPubKeyCache.get(watch.hubRelayUrl) || "";
+          if (!hubFedPubKey) {
+            const info = await federationFetchJson<{ federationSignPublicKey?: string }>({
+              targetRelayUrl: watch.hubRelayUrl,
+              method: "GET",
+              pathWithQuery: "/v1/tea/federation/info",
+              allowLoopbackForTest: this.opts.federationAllowLoopback,
+              activeControllers: this.teaFedActiveControllers,
+            });
+            if (typeof info.federationSignPublicKey === "string" && info.federationSignPublicKey) {
+              hubFedPubKey = info.federationSignPublicKey;
+              this.teaFedHubPubKeyCache.set(watch.hubRelayUrl, hubFedPubKey);
+            }
+          }
+          if (!hubFedPubKey || this.closing) return;
+
           const qs = new URLSearchParams({ memberIdentityId: watch.memberIdentityId });
           const resp = await federationFetchJson<{ rooms?: TeaRoomSummary[] }>({
             targetRelayUrl: watch.hubRelayUrl,
@@ -5466,7 +5563,7 @@ export class Relay {
           const synced = this.tea.syncDiscoveredHubRooms({
             localIdentityId: watch.memberIdentityId,
             hubRelayUrl: watch.hubRelayUrl,
-            hubFederationPubKey: watch.hubFederationPubKey,
+            hubFederationPubKey: hubFedPubKey,
             remoteRooms: resp.rooms,
           });
           if (synced.updatedRoomIds.length > 0) {
@@ -5478,6 +5575,7 @@ export class Relay {
                 reason: "member_joined",
               });
             }
+            this.ensureTeaFederationPollLoop();
           }
         } catch (err) {
           if (!this.closing) {
@@ -5495,9 +5593,15 @@ export class Relay {
     });
   }
 
-  private async syncFederatedUpdatesForIdentity(identityId: string): Promise<void> {
+  private async syncFederatedUpdatesForIdentity(
+    identityId: string,
+    opts?: { pollingOnly?: boolean },
+  ): Promise<void> {
     if (this.closing) return;
-    await this.discoverHubRoomsForIdentity(identityId);
+    await this.discoverHubRoomsForIdentity(identityId, {
+      pollingOnly: opts?.pollingOnly,
+      includeConfiguredHubFallback: !opts?.pollingOnly,
+    });
     const rooms = this.tea.listFederatedRoomsForIdentity(identityId);
     await runBoundedConcurrency(rooms, async (r) => {
       await this.pullFederatedRoomUpdates(r.roomId, r.memberIdentityId);
@@ -5508,9 +5612,13 @@ export class Relay {
     if (this.closing) return;
     const bound = this.tea.getBoundIdentityForDevice(deviceId);
     if (!bound) return;
+    const localInfo = this.getTeaFederationLocalInfo();
     const hasFed =
       this.tea.listFederatedRoomsForIdentity(bound.identityId).length > 0 ||
-      this.tea.listActiveHubWatches(bound.identityId).length > 0;
+      this.tea.listActiveHubWatches(bound.identityId).length > 0 ||
+      (localInfo.isLocalOrPrivate &&
+        Boolean(localInfo.federationHubUrl) &&
+        this.tea.hasLocalDelegationCert(bound.identityId));
     if (!hasFed) return;
     void this.syncFederatedUpdatesForIdentity(bound.identityId).catch(() => {});
     this.ensureTeaFederationPollLoop();
@@ -5520,12 +5628,12 @@ export class Relay {
     if (this.closing || this.teaFedPollTimer) return;
     const localInfo = this.getTeaFederationLocalInfo();
     // Background polling runs ONLY when this Relay is non-public (NAT/local) and at least one
-    // federated room or active Hub watch exists, and pauses immediately when no viewer is online.
+    // federated room or active (non-expired) Hub invite watch exists, pausing immediately when no viewer is online.
     if (!localInfo.isLocalOrPrivate) return;
     if (this.viewerConns.size === 0) return;
     const hasWork =
       this.tea.listFederatedRoomsForIdentity().length > 0 ||
-      this.tea.listActiveHubWatches().length > 0;
+      this.tea.listActiveHubWatches(undefined, Date.now(), { pollingOnly: true }).length > 0;
     if (!hasWork) return;
 
     const intervalMs = this.opts.federationActivePollIntervalMs ?? TEA_FEDERATION_ACTIVE_POLL_INTERVAL_MS;
@@ -5534,7 +5642,7 @@ export class Relay {
         this.stopTeaFederationPollLoop();
         return;
       }
-      const watches = this.tea.listActiveHubWatches();
+      const watches = this.tea.listActiveHubWatches(undefined, Date.now(), { pollingOnly: true });
       const fedRooms = this.tea.listFederatedRoomsForIdentity();
       if (watches.length === 0 && fedRooms.length === 0) {
         this.stopTeaFederationPollLoop();
@@ -5546,7 +5654,7 @@ export class Relay {
         if (id) activeIdentities.add(id.identityId);
       }
       for (const id of activeIdentities) {
-        void this.syncFederatedUpdatesForIdentity(id).catch(() => {});
+        void this.syncFederatedUpdatesForIdentity(id, { pollingOnly: true }).catch(() => {});
       }
     }, intervalMs);
     this.teaFedPollTimer.unref?.();

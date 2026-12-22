@@ -357,6 +357,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const unreadByRoom = useTeaHouse((s) => s.unreadByRoom);
   const activeRoomId = useTeaHouse((s) => s.activeRoomId);
   const activeInvite = useTeaHouse((s) => s.activeInvite);
+  const inviteError = useTeaHouse((s) => s.inviteError);
   const pendingInvitePreview = useTeaHouse((s) => s.pendingInvitePreview);
   const queuedInviteLink = useTeaHouse((s) => s.queuedInviteLink);
   const vaultSyncKey = useTeaHouse((s) => s.vaultSyncKey);
@@ -2833,7 +2834,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         variant="ghost"
                         icon="refresh"
                         loading={inviteBusy}
-                        disabled={!ready}
+                        disabled={!ready || hubBusy}
                         onPress={() => void handleGenerateDmInvite(true)}
                       >
                         重新生成
@@ -2843,9 +2844,26 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 </>
               ) : (
                 <>
-                  <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                    点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊（{TEA_INVITE_TTL_MINUTES} 分钟内单次有效）。
-                  </Text>
+                  {inviteError ? (
+                    <View
+                      testID="tea-home-invite-error"
+                      style={{
+                        padding: space.sm,
+                        borderRadius: radius.sm,
+                        backgroundColor: p.surface,
+                        borderWidth: 1,
+                        borderColor: p.error,
+                      }}
+                    >
+                      <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.error }}>
+                        {inviteError}
+                      </Text>
+                    </View>
+                  ) : (
+                    <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
+                      点一下「邀请好友」发个链接，对方打开 Herdr Pocket 就能加上你的小羊（{TEA_INVITE_TTL_MINUTES} 分钟内单次有效）。
+                    </Text>
+                  )}
                   <View testID="tea-invite-generate-btn">
                     <PocketButton
                       block
@@ -2853,14 +2871,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                       variant="primary"
                       icon="link-plus"
                       loading={inviteBusy}
-                      disabled={!ready}
+                      disabled={!ready || hubBusy}
                       onPress={() => void handleGenerateDmInvite(false)}
                     >
-                      邀请好友（生成链接）
+                      {inviteError ? "重试生成链接" : "邀请好友（生成链接）"}
                     </PocketButton>
                   </View>
                 </>
               )}
+              {renderFederationHubBlock("home")}
             </View>
 
             {/* Paste Incoming Invite Link -> Verify -> SAS Confirm */}
@@ -2959,6 +2978,96 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
     );
   };
 
+  const renderFederationHubBlock = (variant: "home" | "sheet") => {
+    if (isDemo || !federationLocalInfo?.isLocalOrPrivate) return null;
+    if (federationLocalInfo.federationHubUrl && !hubEditorOpen) {
+      return (
+        <View
+          testID={variant === "sheet" ? "tea-hub-active-note" : "tea-home-hub-active-note"}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: space.sm,
+            paddingHorizontal: space.sm,
+            paddingVertical: 7,
+            borderRadius: radius.sm,
+            backgroundColor: p.surface,
+            borderWidth: 1,
+            borderColor: m.hairline,
+          }}
+        >
+          <Text
+            numberOfLines={1}
+            style={{ fontFamily: fonts.body, fontSize: 11.5, color: m.muted, flex: 1 }}
+          >
+            通过会合中继 {extractTeaRelayHostname(federationLocalInfo.federationHubUrl) ?? "公网中继"} 签发 · 仅转发密文
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <Pressable
+              disabled={hubBusy}
+              onPress={() => {
+                setHubUrlDraft(federationLocalInfo.federationHubUrl);
+                setHubEditorOpen(true);
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.ink }}>更改</Text>
+            </Pressable>
+            <Pressable disabled={hubBusy} onPress={() => void handleSaveHubUrl("")}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.muted }}>清除</Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+    return (
+      <View
+        testID={variant === "sheet" ? "tea-local-hub-banner" : "tea-home-local-hub-banner"}
+        style={{
+          gap: space.xs,
+          padding: space.sm,
+          borderRadius: radius.sm,
+          backgroundColor: p.surface,
+          borderWidth: 1,
+          borderColor: m.hairline,
+        }}
+      >
+        <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: m.muted }}>
+          当前中继在本地/内网运行，外网好友无法直连；填写任意公网中继地址作为零知识会合点即可跨网互通（仅转发密文），或让公网好友发邀请给你。
+        </Text>
+        <PocketInput
+          mono
+          value={hubUrlDraft}
+          onChangeText={setHubUrlDraft}
+          placeholder="https://pocket.example.com"
+          autoCapitalize="none"
+        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <PocketButton
+            grow
+            size="sm"
+            variant="primary"
+            loading={hubBusy}
+            disabled={!hubUrlDraft.trim() || hubBusy}
+            onPress={() => void handleSaveHubUrl(hubUrlDraft)}
+          >
+            保存并更新邀请
+          </PocketButton>
+          {hubEditorOpen ? (
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              disabled={hubBusy}
+              onPress={() => setHubEditorOpen(false)}
+            >
+              取消
+            </PocketButton>
+          ) : null}
+        </View>
+      </View>
+    );
+  };
+
   return (
     <View style={{ flex: 1 }}>
       {activeRoom ? renderChatView(activeRoom) : renderRosterView()}
@@ -2978,16 +3087,27 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         <Card flat style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-              <MaterialCommunityIcons name="clock-outline" size={16} color={inviteExpired ? p.error : m.ink} />
+              <MaterialCommunityIcons
+                name={inviteError && !activeInvite ? "alert-circle-outline" : "clock-outline"}
+                size={16}
+                color={inviteExpired || (inviteError && !activeInvite) ? p.error : m.ink}
+              />
               <Text
                 numberOfLines={1}
-                style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: inviteExpired ? p.error : p.ink, flexShrink: 1 }}
+                style={{
+                  fontFamily: fonts.bodyBold,
+                  fontSize: 13.5,
+                  color: inviteExpired || (inviteError && !activeInvite) ? p.error : p.ink,
+                  flexShrink: 1,
+                }}
               >
                 {inviteBusy
                   ? "正在生成临时邀请…"
-                  : inviteExpired
-                    ? "当前邀请已过期"
-                    : `剩余有效时间 ${formatInviteCountdownMmSs(inviteRemainingMs)}`}
+                  : inviteError && !activeInvite
+                    ? "生成临时邀请失败"
+                    : inviteExpired
+                      ? "当前邀请已过期"
+                      : `剩余有效时间 ${formatInviteCountdownMmSs(inviteRemainingMs)}`}
               </Text>
             </View>
             <View
@@ -3027,6 +3147,21 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 style={{ fontFamily: fonts.mono, fontSize: 12, lineHeight: 18, color: p.ink }}
               >
                 {activeInvite.url}
+              </Text>
+            </View>
+          ) : inviteError ? (
+            <View
+              testID="tea-sheet-invite-error"
+              style={{
+                padding: space.sm,
+                borderRadius: radius.sm,
+                backgroundColor: p.surface,
+                borderWidth: 1,
+                borderColor: p.error,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.error }}>
+                {inviteError}
               </Text>
             </View>
           ) : null}
@@ -3071,95 +3206,11 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               disabled={hubBusy}
               onPress={() => void regenerateScopedInvite()}
             >
-              重新生成
+              {inviteError && !activeInvite ? "重试" : "重新生成"}
             </PocketButton>
           </View>
 
-          {!isDemo && federationLocalInfo?.isLocalOrPrivate ? (
-            federationLocalInfo.federationHubUrl && !hubEditorOpen ? (
-              <View
-                testID="tea-hub-active-note"
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: space.sm,
-                  paddingHorizontal: space.sm,
-                  paddingVertical: 7,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.surface,
-                  borderWidth: 1,
-                  borderColor: m.hairline,
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{ fontFamily: fonts.body, fontSize: 11.5, color: m.muted, flex: 1 }}
-                >
-                  通过会合中继 {extractTeaRelayHostname(federationLocalInfo.federationHubUrl) ?? "公网中继"} 签发 · 仅转发密文
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                  <Pressable
-                    disabled={hubBusy}
-                    onPress={() => {
-                      setHubUrlDraft(federationLocalInfo.federationHubUrl);
-                      setHubEditorOpen(true);
-                    }}
-                  >
-                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.ink }}>更改</Text>
-                  </Pressable>
-                  <Pressable disabled={hubBusy} onPress={() => void handleSaveHubUrl("")}>
-                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.muted }}>清除</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : (
-              <View
-                testID="tea-local-hub-banner"
-                style={{
-                  gap: space.xs,
-                  padding: space.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.surface,
-                  borderWidth: 1,
-                  borderColor: m.hairline,
-                }}
-              >
-                <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: m.muted }}>
-                  当前中继在本地/内网运行，外网好友无法直连；填写任意公网中继地址作为零知识会合点即可跨网互通（仅转发密文），或让公网好友发邀请给你。
-                </Text>
-                <PocketInput
-                  mono
-                  value={hubUrlDraft}
-                  onChangeText={setHubUrlDraft}
-                  placeholder="https://pocket.example.com"
-                  autoCapitalize="none"
-                />
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                  <PocketButton
-                    grow
-                    size="sm"
-                    variant="primary"
-                    loading={hubBusy}
-                    disabled={!hubUrlDraft.trim() || hubBusy}
-                    onPress={() => void handleSaveHubUrl(hubUrlDraft)}
-                  >
-                    保存并更新邀请
-                  </PocketButton>
-                  {hubEditorOpen ? (
-                    <PocketButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={hubBusy}
-                      onPress={() => setHubEditorOpen(false)}
-                    >
-                      取消
-                    </PocketButton>
-                  ) : null}
-                </View>
-              </View>
-            )
-          ) : null}
+          {renderFederationHubBlock("sheet")}
         </Card>
 
         {inviteScope.kind === "dm" ? (
