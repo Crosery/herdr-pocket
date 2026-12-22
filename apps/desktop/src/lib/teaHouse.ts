@@ -21,6 +21,8 @@ import {
   type ServerFrame,
   type TeaDecryptedMessage,
   type TeaEngineSnapshot,
+  type TeaFederationConfigResponse,
+  type TeaFederationLocalInfo,
   type TeaIncomingServerFrame,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -90,11 +92,15 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   inviteModalKind: TeaInviteKind;
   inviteModalRoomId: string | null;
   activeInvite: TeaActiveInviteState | null;
+  /** Error surfaced when generating or refreshing an invite fails (modal keeps hub controls interactive). */
+  inviteError: string | null;
   confirmInvite: TeaPendingConfirmInvite | null;
   createGroupOpen: boolean;
   e2eeModalOpen: boolean;
   resetConfirmOpen: boolean;
   isDemoMode: boolean;
+  /** Local Relay reachability & hub metadata (null in demo mode or older Relays). */
+  federationLocalInfo: TeaFederationLocalInfo | null;
   /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
   vaultSyncKey: string | null;
   /** Most recent non-intrusive incoming message alert when a friend/assistant messages while user is elsewhere. */
@@ -133,11 +139,13 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   inviteModalKind: "dm",
   inviteModalRoomId: null,
   activeInvite: null,
+  inviteError: null,
   confirmInvite: null,
   createGroupOpen: false,
   e2eeModalOpen: false,
   resetConfirmOpen: false,
   isDemoMode: false,
+  federationLocalInfo: null,
   vaultSyncKey: null,
   latestIncomingAlert: null,
   pendingOpenRoomId: null,
@@ -481,6 +489,7 @@ function capturePendingLocationInvite(): string | null {
     const hasTeaHash = /(?:^|[#&])tea(?:Invite)?=/i.test(url.hash);
     if (!hasTeaParam && !hasTeaPath && !hasTeaHash) return null;
     url.searchParams.delete("teaInvite");
+    url.searchParams.delete("relay");
     if (hasTeaHash || url.hash.startsWith("#k=")) url.hash = "";
     const nextPath = hasTeaPath ? "/" : url.pathname;
     window.history.replaceState({}, "", nextPath + url.search + url.hash);
@@ -653,6 +662,17 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
   return engine;
 }
 
+async function hydrateFederationLocalInfo(
+  eng: TeaHouseEngine,
+  forceRefresh = false,
+): Promise<TeaFederationLocalInfo | null> {
+  const fedInfo = await eng.getFederationLocalInfo(forceRefresh).catch(() => null);
+  if (activeEngine === eng && fedInfo) {
+    teaHouseStore.set((prev) => ({ ...prev, federationLocalInfo: fedInfo }));
+  }
+  return fedInfo;
+}
+
 export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   const engine = attachTeaHouseEngine();
   if (!engine) return null;
@@ -673,6 +693,10 @@ export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
   }
 
   reconcileSyncedProtocolAvatar(engine);
+
+  if (!teaHouseStore.get().isDemoMode) {
+    void hydrateFederationLocalInfo(engine, false);
+  }
 
   // Check if the page was opened via a ?teaInvite=...#k=... link
   const pendingUrl = capturePendingLocationInvite();
@@ -888,14 +912,31 @@ export async function generateTeaInvite(
   if (prev) {
     await eng.revokeInvite(prev.invite.token).catch(() => {});
   }
-  const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
-  teaHouseStore.set((s) => ({
-    ...s,
-    inviteModalKind: kind,
-    inviteModalRoomId: roomId ?? null,
-    activeInvite: created,
-  }));
-  return created;
+  teaHouseStore.set((s) => ({ ...s, inviteError: null }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+    teaHouseStore.set((s) => ({
+      ...s,
+      inviteModalKind: kind,
+      inviteModalRoomId: roomId ?? null,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? s.federationLocalInfo,
+    }));
+    return created;
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "生成邀请链接失败，请稍后重试";
+    teaHouseStore.set((s) => ({
+      ...s,
+      inviteModalKind: kind,
+      inviteModalRoomId: roomId ?? null,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? s.federationLocalInfo,
+    }));
+    throw err;
+  }
 }
 
 export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: string): Promise<void> {
@@ -907,12 +948,26 @@ export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: st
     inviteModalKind: kind,
     inviteModalRoomId: roomId ?? null,
     activeInvite: null,
+    inviteError: null,
   }));
-  const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
-  teaHouseStore.set((prev) => ({
-    ...prev,
-    activeInvite: created,
-  }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "生成邀请链接失败，请检查会合中继或稍后重试";
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+  }
 }
 
 export async function rotateTeaInvite(): Promise<TeaActiveInviteState> {
@@ -922,17 +977,60 @@ export async function rotateTeaInvite(): Promise<TeaActiveInviteState> {
   if (st.activeInvite) {
     await eng.revokeInvite(st.activeInvite.invite.token).catch(() => {});
   }
-  const created = await eng.createInvite(
-    st.inviteModalKind,
-    st.inviteModalRoomId ?? undefined,
-    TEA_INVITE_TTL_MS,
-  );
-  teaHouseStore.set((prev) => ({ ...prev, activeInvite: created }));
-  return created;
+  teaHouseStore.set((prev) => ({ ...prev, inviteError: null }));
+  const fedInfo = await hydrateFederationLocalInfo(eng, true);
+  try {
+    const created = await eng.createInvite(
+      st.inviteModalKind,
+      st.inviteModalRoomId ?? undefined,
+      TEA_INVITE_TTL_MS,
+    );
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: created,
+      inviteError: null,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+    return created;
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "刷新邀请链接失败，请检查会合中继或稍后重试";
+    teaHouseStore.set((prev) => ({
+      ...prev,
+      activeInvite: null,
+      inviteError: message,
+      federationLocalInfo: fedInfo ?? prev.federationLocalInfo,
+    }));
+    throw err;
+  }
+}
+
+/**
+ * Saves or clears the public hub Relay URL for local/private Relays and automatically
+ * re-issues the active invite in-place so link & QR update immediately.
+ */
+export async function saveTeaFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
+  const eng = await ensureTeaHouseStarted();
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  const updated = await eng.setFederationHubUrl(hubUrl.trim());
+  const st = teaHouseStore.get();
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    inviteError: null,
+    federationLocalInfo: {
+      federationSignPublicKey: updated.federationSignPublicKey,
+      publicBaseUrl: updated.publicBaseUrl,
+      isLocalOrPrivate: updated.isLocalOrPrivate,
+      federationHubUrl: updated.federationHubUrl,
+    },
+  }));
+  if (st.inviteModalOpen || st.activeInvite || st.inviteError) {
+    await rotateTeaInvite();
+  }
+  return updated;
 }
 
 export function closeTeaInviteModal(): void {
-  teaHouseStore.set((prev) => ({ ...prev, inviteModalOpen: false }));
+  teaHouseStore.set((prev) => ({ ...prev, inviteModalOpen: false, inviteError: null }));
 }
 
 export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingConfirmInvite> {

@@ -1657,3 +1657,305 @@ export function buildTeaUniversalInviteUrl(
   }
   return `herdrpocket://tea/invite/${safeToken}#k=${safeKey}`;
 }
+
+// ============================================================================
+// Cross-Relay Zero-Knowledge Federation Ed25519 Primitives
+// ============================================================================
+
+export interface TeaFederationKeyPair {
+  signPublicKey: string;
+  signPrivateKey: string;
+}
+
+export interface TeaFederationAcceptProofInput {
+  token: string;
+  originRelayUrl: string;
+  acceptor: {
+    identityId: string;
+    signPublicKey: string;
+    dhPublicKey: string;
+  };
+  acceptorRelayUrl?: string;
+  timestampMs: number;
+  nonce: string;
+}
+
+export interface TeaFederationDelegationInput {
+  identityId: string;
+  signPublicKey: string;
+  relayFedSignPublicKey: string;
+  homeRelayUrl?: string;
+  issuedAt: number;
+}
+
+export interface TeaFederationDelegationSigned extends TeaFederationDelegationInput {
+  signature: string;
+}
+
+export interface TeaFederationHubInviteProofInput {
+  creatorIdentityId: string;
+  kind: "dm" | "group";
+  roomId?: string;
+  handshakeMac: string;
+  ttlMs: number;
+  timestampMs: number;
+  nonce: string;
+}
+
+export interface TeaFederationRequestSignInput {
+  method: string;
+  pathWithQuery: string;
+  bodyRaw: string;
+  timestampMs: number;
+  nonce: string;
+}
+
+/** Generates a persistent Ed25519 server federation keypair for a Relay instance. */
+export function generateTeaFederationKeyPair(): TeaFederationKeyPair {
+  const seed = teaRandomBytes(TEA_ED25519_SEED_BYTES);
+  const pub = ed25519GetPublicKey(seed);
+  return {
+    signPublicKey: bytesToBase64Url(pub),
+    signPrivateKey: bytesToBase64Url(seed),
+  };
+}
+
+/** Generates a cryptographically random anti-replay nonce for federation requests and proofs. */
+export function generateTeaFederationNonce(): string {
+  return bytesToBase64Url(teaRandomBytes(18));
+}
+
+function buildTeaFederationAcceptPayload(input: TeaFederationAcceptProofInput): Uint8Array {
+  return teaUtf8Encode(
+    `herdr-tea-fed-accept-v1|${input.token}|${input.originRelayUrl}|${input.acceptor.identityId}|${input.acceptor.signPublicKey}|${input.acceptor.dhPublicKey}|${input.acceptorRelayUrl ?? ""}|${input.timestampMs}|${input.nonce}`,
+  );
+}
+
+/** Signs acceptor consent & key ownership for accepting a cross-Relay invite. */
+export function signTeaFederationAcceptProof(
+  params: TeaFederationAcceptProofInput & { signPrivateKey: string },
+): string {
+  const payload = buildTeaFederationAcceptPayload(params);
+  return bytesToBase64Url(ed25519Sign(payload, base64UrlToBytes(params.signPrivateKey)));
+}
+
+/** Verifies an acceptor's Ed25519 proof and confirms identityId matches its public keys. */
+export function verifyTeaFederationAcceptProof(
+  params: TeaFederationAcceptProofInput & { signature: string },
+): boolean {
+  try {
+    if (!Number.isFinite(params.timestampMs) || !params.token || !params.originRelayUrl || !params.nonce) {
+      return false;
+    }
+    if (deriveTeaIdentityId(params.acceptor.signPublicKey, params.acceptor.dhPublicKey) !== params.acceptor.identityId) {
+      return false;
+    }
+    const payload = buildTeaFederationAcceptPayload(params);
+    return ed25519Verify(
+      base64UrlToBytes(params.signature),
+      payload,
+      base64UrlToBytes(params.acceptor.signPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildTeaFederationDelegationPayload(input: TeaFederationDelegationInput): Uint8Array {
+  return teaUtf8Encode(
+    `herdr-tea-fed-delegate-v1|${input.identityId}|${input.signPublicKey}|${input.relayFedSignPublicKey}|${input.homeRelayUrl ?? ""}|${input.issuedAt}`,
+  );
+}
+
+/**
+ * Signs a client-authored delegation certificate authorizing the user's Relay federation key
+ * to push/pull opaque encrypted envelopes on their behalf (transport-only; zero decryption rights).
+ */
+export function signTeaFederationDelegation(
+  params: TeaFederationDelegationInput & { signPrivateKey: string },
+): TeaFederationDelegationSigned {
+  const payload = buildTeaFederationDelegationPayload(params);
+  const signature = bytesToBase64Url(ed25519Sign(payload, base64UrlToBytes(params.signPrivateKey)));
+  return {
+    identityId: params.identityId,
+    signPublicKey: params.signPublicKey,
+    relayFedSignPublicKey: params.relayFedSignPublicKey,
+    ...(params.homeRelayUrl ? { homeRelayUrl: params.homeRelayUrl } : {}),
+    issuedAt: params.issuedAt,
+    signature,
+  };
+}
+
+/** Verifies a client-authored Relay delegation certificate and optional expected bindings. */
+export function verifyTeaFederationDelegation(
+  cert: Partial<TeaFederationDelegationSigned> | null | undefined,
+  expected?: {
+    identityId?: string;
+    signPublicKey?: string;
+    relayFedSignPublicKey?: string;
+  },
+): boolean {
+  if (!cert || typeof cert !== "object") return false;
+  if (
+    typeof cert.identityId !== "string" ||
+    typeof cert.signPublicKey !== "string" ||
+    typeof cert.relayFedSignPublicKey !== "string" ||
+    typeof cert.signature !== "string" ||
+    typeof cert.issuedAt !== "number" ||
+    !Number.isFinite(cert.issuedAt) ||
+    cert.issuedAt <= 0
+  ) {
+    return false;
+  }
+  if (expected?.identityId && cert.identityId !== expected.identityId) return false;
+  if (expected?.signPublicKey && cert.signPublicKey !== expected.signPublicKey) return false;
+  if (expected?.relayFedSignPublicKey && cert.relayFedSignPublicKey !== expected.relayFedSignPublicKey) return false;
+  try {
+    const payload = buildTeaFederationDelegationPayload({
+      identityId: cert.identityId,
+      signPublicKey: cert.signPublicKey,
+      relayFedSignPublicKey: cert.relayFedSignPublicKey,
+      homeRelayUrl: typeof cert.homeRelayUrl === "string" ? cert.homeRelayUrl : "",
+      issuedAt: cert.issuedAt,
+    });
+    return ed25519Verify(
+      base64UrlToBytes(cert.signature),
+      payload,
+      base64UrlToBytes(cert.signPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildTeaFederationHubInvitePayload(input: TeaFederationHubInviteProofInput): Uint8Array {
+  return teaUtf8Encode(
+    `tea-fed-hub-invite-v1|${input.creatorIdentityId}|${input.kind}|${input.roomId ?? ""}|${input.handshakeMac}|${input.ttlMs}|${input.timestampMs}|${input.nonce}`,
+  );
+}
+
+/** Signs client consent to publish an ephemeral invite through a public zero-knowledge rendezvous Relay. */
+export function signTeaFederationHubInviteProof(
+  params: TeaFederationHubInviteProofInput & { signPrivateKey: string },
+): string {
+  const payload = buildTeaFederationHubInvitePayload(params);
+  return bytesToBase64Url(ed25519Sign(payload, base64UrlToBytes(params.signPrivateKey)));
+}
+
+/** Verifies client consent for publishing an invite on a public zero-knowledge rendezvous Relay. */
+export function verifyTeaFederationHubInviteProof(
+  params: TeaFederationHubInviteProofInput & {
+    creatorSignPublicKey: string;
+    creatorDhPublicKey: string;
+    signature: string;
+  },
+): boolean {
+  try {
+    if (!Number.isFinite(params.timestampMs) || !Number.isFinite(params.ttlMs) || !params.handshakeMac || !params.nonce) {
+      return false;
+    }
+    if (deriveTeaIdentityId(params.creatorSignPublicKey, params.creatorDhPublicKey) !== params.creatorIdentityId) {
+      return false;
+    }
+    const payload = buildTeaFederationHubInvitePayload(params);
+    return ed25519Verify(
+      base64UrlToBytes(params.signature),
+      payload,
+      base64UrlToBytes(params.creatorSignPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildTeaFederationRequestPayload(input: TeaFederationRequestSignInput): Uint8Array {
+  const bodyHashHex = bytesToHex(sha256(teaUtf8Encode(input.bodyRaw)));
+  return teaUtf8Encode(
+    `herdr-tea-fed-http-v1|${input.method.toUpperCase()}|${input.pathWithQuery}|${bodyHashHex}|${input.timestampMs}|${input.nonce}`,
+  );
+}
+
+/** Signs an outbound server-to-server federation HTTP request with the Relay's Ed25519 key. */
+export function signTeaFederationRequest(
+  params: TeaFederationRequestSignInput & { signPrivateKey: string },
+): string {
+  const payload = buildTeaFederationRequestPayload(params);
+  return bytesToBase64Url(ed25519Sign(payload, base64UrlToBytes(params.signPrivateKey)));
+}
+
+/** Verifies an inbound server-to-server federation HTTP request signature. */
+export function verifyTeaFederationRequest(
+  params: TeaFederationRequestSignInput & { signPublicKey: string; signature: string },
+): boolean {
+  try {
+    if (!Number.isFinite(params.timestampMs) || !params.method || !params.pathWithQuery || !params.nonce) {
+      return false;
+    }
+    const payload = buildTeaFederationRequestPayload(params);
+    return ed25519Verify(
+      base64UrlToBytes(params.signature),
+      payload,
+      base64UrlToBytes(params.signPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies a client-authored encrypted message envelope's Ed25519 signature and AAD room binding
+ * without ever decrypting the ciphertext (zero-knowledge Relay integrity check).
+ */
+export function verifyTeaMessageEnvelopeSignature(params: {
+  roomId: string;
+  kind: "dm" | "group" | "sender_key_dist";
+  keyEpoch: number;
+  msgId: string;
+  senderIdentityId: string;
+  senderDeviceId: string;
+  senderSignPublicKey: string;
+  nonce: string;
+  ciphertext: string;
+  signature: string;
+  aad: string;
+}): boolean {
+  try {
+    const expectedAad =
+      params.kind === "dm"
+        ? `dm:v1:${params.roomId}:${params.senderIdentityId}:${params.senderDeviceId}:${params.msgId}`
+        : `grp:v1:${params.roomId}:e${params.keyEpoch}:${params.senderIdentityId}:${params.senderDeviceId}:${params.msgId}`;
+    if (params.aad !== expectedAad) return false;
+    const sigInput = buildMessageSignatureInput(params.aad, params.nonce, params.ciphertext);
+    return ed25519Verify(
+      base64UrlToBytes(params.signature),
+      sigInput,
+      base64UrlToBytes(params.senderSignPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies a client-authored group Sender Key wrap's Ed25519 signature without unwrapping it.
+ */
+export function verifyTeaSenderKeyWrapSignature(params: {
+  roomId: string;
+  keyEpoch: number;
+  senderIdentityId: string;
+  senderSignPublicKey: string;
+  wrap: TeaSenderKeyWrapEnvelope;
+}): boolean {
+  try {
+    if (!params.wrap?.recipientIdentityId) return false;
+    const aad = `skwrap:v1:${params.roomId}:e${params.keyEpoch}:${params.senderIdentityId}:${params.wrap.recipientIdentityId}`;
+    const sigInput = buildMessageSignatureInput(aad, params.wrap.nonce, params.wrap.ciphertext);
+    return ed25519Verify(
+      base64UrlToBytes(params.wrap.signature),
+      sigInput,
+      base64UrlToBytes(params.senderSignPublicKey),
+    );
+  } catch {
+    return false;
+  }
+}

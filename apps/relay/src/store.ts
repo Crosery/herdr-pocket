@@ -191,8 +191,9 @@ export class Store {
     return new MemoryMeshStore(this.db, activeSealer, opts);
   }
 
-  tea(): TeaStore {
-    return new TeaStore(this.db);
+  tea(sealer?: Sealer): TeaStore {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new TeaStore(this.db, activeSealer);
   }
 
   // Settings changed at run time (e.g. from the app): one JSON value per key.
