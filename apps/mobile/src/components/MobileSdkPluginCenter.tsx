@@ -297,10 +297,15 @@ export function MobileSdkPluginCenter({
                     : undefined;
                 const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
                 const badgeStyle = badgeColorsForTone(readiness.tone, p);
+                const isDarkSurface = /^#[012]/i.test(p.surface.trim());
                 const audienceColors =
                   entry.audience === "shared"
-                    ? badgeColorsForTone("sky", p)
-                    : { bg: p.accentContainer ?? p.surface2, fg: p.accentText };
+                    ? isDarkSurface
+                      ? { bg: "rgba(99,102,241,0.22)", fg: "#A5B4FC" }
+                      : { bg: "rgba(79,70,229,0.12)", fg: "#4338CA" }
+                    : isDarkSurface
+                      ? { bg: "rgba(244,63,94,0.20)", fg: "#FDA4AF" }
+                      : { bg: "rgba(225,29,72,0.12)", fg: "#BE185D" };
                 const audienceLabel = entry.audience === "shared" ? "通用 · 助理与智能体" : "小羊专属";
                 const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
                 const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
@@ -326,7 +331,7 @@ export function MobileSdkPluginCenter({
                             width: 32,
                             height: 32,
                             borderRadius: 10,
-                            backgroundColor: entry.audience === "shared" ? audienceColors.bg : p.accentContainer ?? p.surface2,
+                            backgroundColor: audienceColors.bg,
                             alignItems: "center",
                             justifyContent: "center",
                           }}

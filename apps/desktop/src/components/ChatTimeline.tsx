@@ -104,7 +104,7 @@ import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
 import { CompactTraceViewport } from "./CompactTraceViewport";
-import { useCompactTraceStyle } from "../lib/compactTraceMode";
+import { sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
 import "../styles/chat-stream.css";
@@ -1521,7 +1521,10 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
   instant?: boolean;
   streamKey?: string;
 }) {
-  const rawPreview = useMemo(() => extractThinkingPreview(text, streaming), [streaming, text]);
+  const rawPreview = useMemo(() => {
+    const extracted = extractThinkingPreview(text, streaming);
+    return sanitizeThinkingPreviewText(extracted) || sanitizeThinkingPreviewText(text);
+  }, [streaming, text]);
   const { displayedText, isAnimating } = useSmoothStreamText(rawPreview, streaming, {
     instant,
     animateFromStart,
@@ -2062,10 +2065,17 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
       ? `${friendlyStepLabel(row.activeStep.name)} · ${row.activeStep.summary}`
       : friendlyStepLabel(row.activeStep.name)
     : row.latestThought
-      ? extractThinkingPreview(row.latestThought, groupStreamingThinking)
+      ? sanitizeThinkingPreviewText(extractThinkingPreview(row.latestThought, groupStreamingThinking)) ||
+        sanitizeThinkingPreviewText(row.latestThought) ||
+        undefined
       : row.thoughts.length
-        ? extractThinkingPreview(row.thoughts[row.thoughts.length - 1]!, groupStreamingThinking)
+        ? sanitizeThinkingPreviewText(
+            extractThinkingPreview(row.thoughts[row.thoughts.length - 1]!, groupStreamingThinking),
+          ) ||
+          sanitizeThinkingPreviewText(row.thoughts[row.thoughts.length - 1]!) ||
+          undefined
         : undefined;
+  const sanitizedDetailLine = row.detailLine ? sanitizeThinkingPreviewText(row.detailLine) : "";
   const compactSeries = row.series
     .map((s) => {
       const lbl = friendlyStepLabel(s.name);
@@ -2133,12 +2143,12 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
             {headerTitle}
           </span>
           {compactSeries ? (
-            <span className="t3-work-summary truncate" title={row.detailLine || compactSeries}>
+            <span className="t3-work-summary truncate" title={sanitizedDetailLine || compactSeries}>
               {compactSeries}
             </span>
-          ) : row.detailLine ? (
-            <span className="t3-work-summary truncate" title={row.detailLine}>
-              {row.detailLine}
+          ) : sanitizedDetailLine ? (
+            <span className="t3-work-summary truncate" title={sanitizedDetailLine}>
+              {sanitizedDetailLine}
             </span>
           ) : (
             <span className="t3-work-summary" />

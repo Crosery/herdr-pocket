@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Blocks,
   BookOpen,
@@ -105,6 +105,8 @@ export interface SdkPluginCenterSectionProps {
   initialExpandedId?: string | null;
   /** Optional root testid override when mounting multiple non-overlapping audience slices. */
   testId?: string;
+  /** Optional empty-state label when no plugins match the active filter/query. */
+  emptyText?: string;
 }
 
 export function SdkPluginCenterSection({
@@ -119,8 +121,10 @@ export function SdkPluginCenterSection({
   compact = false,
   initialExpandedId = null,
   testId = "sdk-plugin-center",
+  emptyText,
 }: SdkPluginCenterSectionProps) {
   const toast = useToast();
+  const cardRefs = useRef<Record<string, HTMLElement | null>>({});
   const [expandedId, setExpandedId] = useState<string | null>(initialExpandedId);
   const [drafts, setDrafts] = useState<Record<string, PluginFormDraft>>({});
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
@@ -133,10 +137,17 @@ export function SdkPluginCenterSection({
     const entry = getOfficialAssistantPluginMeta(initialExpandedId);
     if (!entry) return;
     setExpandedId(entry.id);
-    setDrafts((prev) => ({
-      ...prev,
-      [entry.id]: buildInitialDraft(entry, loadedConfigs[entry.id] ?? pluginConfigs?.[entry.id]),
-    }));
+    // Drop any unedited stale draft so rendering always reflects freshly fetched effectiveConfigs.
+    setDrafts((prev) => {
+      if (!(entry.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[entry.id];
+      return next;
+    });
+    const rafId = requestAnimationFrame(() => {
+      cardRefs.current[entry.id]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [initialExpandedId]);
 
   useEffect(() => {
@@ -190,10 +201,13 @@ export function SdkPluginCenterSection({
       setExpandedId(null);
       return;
     }
-    setDrafts((prev) => ({
-      ...prev,
-      [entry.id]: buildInitialDraft(entry, effectiveConfigs[entry.id]),
-    }));
+    // Clear any prior draft so the form derives live saved values until the user edits a field.
+    setDrafts((prev) => {
+      if (!(entry.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[entry.id];
+      return next;
+    });
     setExpandedId(entry.id);
   };
 
@@ -315,7 +329,29 @@ export function SdkPluginCenterSection({
     }
   };
 
-  if (filteredCatalog.length === 0) return null;
+  if (filteredCatalog.length === 0) {
+    if (!emptyText) return null;
+    return (
+      <div className="faint" data-testid={`${testId}-empty`} style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "12px 2px" }}>
+        {emptyText}
+      </div>
+    );
+  }
+
+  const displayGroups =
+    audienceFilter === "shared"
+      ? [
+          {
+            id: "shared-core",
+            labelZh: "通用核心能力",
+            summaryZh: "网页检索、终端协同、会话记忆、AI 浏览器与代码巡检",
+            items: filteredCatalog,
+          },
+        ]
+      : ASSISTANT_PLUGIN_CATEGORY_GROUPS.map((group) => ({
+          ...group,
+          items: filteredCatalog.filter((entry) => entry.group === group.id),
+        })).filter((g) => g.items.length > 0);
 
   return (
     <div
@@ -323,9 +359,8 @@ export function SdkPluginCenterSection({
       data-testid={testId}
       data-audience-filter={audienceFilter}
     >
-      {ASSISTANT_PLUGIN_CATEGORY_GROUPS.map((group) => {
-        const items = filteredCatalog.filter((entry) => entry.group === group.id);
-        if (items.length === 0) return null;
+      {displayGroups.map((group) => {
+        const items = group.items;
         return (
           <section
             key={group.id}
@@ -353,6 +388,9 @@ export function SdkPluginCenterSection({
                 return (
                   <article
                     key={entry.id}
+                    ref={(node) => {
+                      cardRefs.current[entry.id] = node;
+                    }}
                     className={`sdk-plugin-card${enabled ? " is-enabled" : ""}`}
                     data-testid={`sdk-plugin-card-${entry.id}`}
                     data-audience={entry.audience}
@@ -360,7 +398,7 @@ export function SdkPluginCenterSection({
                     <div className="sdk-plugin-card-head">
                       <div className="sdk-plugin-card-ident">
                         <span
-                          className={`sdk-plugin-icon-box${entry.audience === "shared" ? " is-shared" : ""}`}
+                          className={`sdk-plugin-icon-box${entry.audience === "shared" ? " is-shared" : " is-assistant"}`}
                           aria-hidden="true"
                         >
                           <Icon size={16} />
@@ -372,7 +410,10 @@ export function SdkPluginCenterSection({
                           </div>
                           <div className="sdk-plugin-badges">
                             <PocketBadge tone={readiness.tone}>{readiness.label}</PocketBadge>
-                            <PocketBadge tone={entry.audience === "shared" ? "sky" : "pink"}>
+                            <PocketBadge
+                              tone={entry.audience === "shared" ? "sky" : "pink"}
+                              className={`sdk-audience-badge is-${entry.audience}`}
+                            >
                               {audienceLabel}
                             </PocketBadge>
                             {(entry.requires ?? []).map((depId) => {

@@ -483,6 +483,7 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
         compact
         audienceFilter={audience}
         initialExpandedId={initialExpandedId}
+        emptyText="无匹配的助理插件"
         plugins={activePlugins}
         pluginConfigs={assistantSettings.pluginConfigs}
         serverConnected={Boolean(server)}

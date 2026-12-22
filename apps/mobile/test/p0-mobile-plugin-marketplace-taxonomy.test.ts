@@ -18,8 +18,17 @@ import { installMobileTsxHooks, renderToStaticMarkup } from "./_tsxRenderHelper.
 
 const pushedRoutes: string[] = [];
 const capturedPressHandlers = new Map<string, () => void>();
+const mockSearchParams: { tab?: string } = {};
+let mockAssistantPlugins: Record<string, boolean> = {
+  herdr: true,
+  uniflo: true,
+  "image-gen": true,
+  "sticker-studio": true,
+};
 (globalThis as Record<string, unknown>).__hpBeta5PushedRoutes = pushedRoutes;
 (globalThis as Record<string, unknown>).__hpBeta5PressHandlers = capturedPressHandlers;
+(globalThis as Record<string, unknown>).__hpBeta5SearchParams = mockSearchParams;
+(globalThis as Record<string, unknown>).__hpBeta5PluginsRef = () => mockAssistantPlugins;
 
 const STUBS: Record<string, string> = {
   "react-native": `
@@ -56,7 +65,7 @@ const STUBS: Record<string, string> = {
     import React from "react";
     export const Stack = { Screen: () => null };
     export const router = { push: (to) => { globalThis.__hpBeta5PushedRoutes.push(String(to)); } };
-    export const useLocalSearchParams = () => ({});
+    export const useLocalSearchParams = () => globalThis.__hpBeta5SearchParams || {};
     export const useFocusEffect = () => {};
     export const useSegments = () => ["(tabs)"];
   `,
@@ -128,8 +137,7 @@ const STUBS: Record<string, string> = {
     export const space = { xs: 4, sm: 8, md: 12, lg: 16, xl: 20 };
   `,
   "../../lib/assistant": `
-    const state = {
-      plugins: { herdr: true, uniflo: true, "image-gen": true, "sticker-studio": true },
+    const baseState = {
       pluginConfigs: {},
       webhooks: [],
       loaded: true,
@@ -145,6 +153,7 @@ const STUBS: Record<string, string> = {
       actionChainHasApiKey: false,
       actionChainKeyPreview: "",
     };
+    const getState = () => ({ ...baseState, plugins: globalThis.__hpBeta5PluginsRef() });
     export const MOBILE_SOCIAL_PLATFORMS = [
       { id: "wechat", name: "微信", icon: "wechat", tagline: "扫码接入微信" },
       { id: "qq", name: "QQ", icon: "qqchat", tagline: "扫码接入 QQ" },
@@ -166,8 +175,8 @@ const STUBS: Record<string, string> = {
     export const testSocialConnector = async () => ({ ok: true, message: "ok" });
     export const updateActionChainSettings = async () => {};
     export const updateAssistantPlugins = async () => {};
-    export const useAssistant = (sel) => (sel ? sel(state) : state);
-    useAssistant.getState = () => state;
+    export const useAssistant = (sel) => (sel ? sel(getState()) : getState());
+    useAssistant.getState = getState;
   `,
   "../../lib/assistantConfig": `
     const cfgState = { config: { rev: 1, connectors: [] }, configStale: false };
@@ -297,4 +306,49 @@ test("MobileSdkPluginCenter audienceFilter accurately slices assistant (10) vs s
   assert.equal(asstHtml.includes('data-testid="mobile-sdk-card-herdr"'), false);
   assert.ok(sharedHtml.includes('data-testid="mobile-sdk-card-herdr"'));
   assert.equal(sharedHtml.includes('data-testid="mobile-sdk-card-image-gen"'), false);
+});
+
+test("Mobile PluginsScreen hides ghost empty plugin headers on tab=installed with 0 enabled plugins and keeps audience search counts consistent", () => {
+  const prevPlugins = mockAssistantPlugins;
+  try {
+    mockSearchParams.tab = "installed";
+    mockAssistantPlugins = {};
+    const installedHtml = renderToStaticMarkup(React.createElement(PluginsScreen));
+    assert.equal(
+      installedHtml.includes('data-testid="mobile-mkt-section-assistant-sdk"'),
+      false,
+      "tab=installed with 0 enabled assistant plugins must hide empty assistant section header",
+    );
+    assert.equal(
+      installedHtml.includes('data-testid="mobile-mkt-section-shared"'),
+      false,
+      "tab=installed with 0 enabled shared plugins must hide empty shared section header",
+    );
+    assert.ok(installedHtml.includes("暂无已启用的插件"), "tab=installed with 0 plugins should render clean empty message");
+  } finally {
+    delete mockSearchParams.tab;
+    mockAssistantPlugins = prevPlugins;
+  }
+
+  const palette = {
+    ink: "#111827",
+    muted: "#52525B",
+    primary: "#E11D48",
+    onPrimary: "#FFFFFF",
+    divider: "#E5E7EB",
+    surface: "#FFFFFF",
+    surface2: "#F8F9FA",
+    accentText: "#BE123C",
+    accentContainer: "#FFF1F2",
+  };
+  const searchHtml = renderToStaticMarkup(
+    React.createElement(MobileSdkPluginCenter, {
+      palette,
+      plugins: { "image-gen": true },
+      audienceFilter: "assistant",
+      queryWords: ["小羊专属"],
+      onTogglePlugin: () => {},
+    }),
+  );
+  assert.equal((searchHtml.match(/data-testid="mobile-sdk-card-/g) ?? []).length, 10);
 });

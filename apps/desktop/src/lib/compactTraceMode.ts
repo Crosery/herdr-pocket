@@ -228,8 +228,8 @@ function truncateInline(raw: string, maxChars = COMPACT_TRACE_SNIPPET_MAX_CHARS)
 }
 
 const INTERNAL_CHANNEL_PROMPT_PREFIX_RES: readonly RegExp[] = [
-  /^(?:Private\s+direct\s+message|Direct\s+message|Group\s+message|Channel\s+message|Incoming\s+message)\s+received\s+from\s+[^\n.。!！]*[.。!！]?\s*/i,
-  /^(?:Direct\s+natural\s+language(?:\s+reply|\s+response|\s+conversation)?|Reply\s+directly\s+in\s+natural\s+language|Respond\s+directly\s+in\s+natural\s+language|Do\s+not\s+expose\s+internal)[^\n.。!！]*[.。!！]?\s*/i,
+  /^(?:Private\s+direct\s+message|Direct\s+message|Group\s+message|Channel\s+message|Incoming\s+message)\s+received\s+from\s+[^\n.。!！…]*[.。!！…]*\s*/i,
+  /^(?:Direct\s+natural\s+langua[^\n.。!！…]*|Reply\s+directly\s+in\s+natural\s+langua[^\n.。!！…]*|Respond\s+directly\s+in\s+natural\s+langua[^\n.。!！…]*|Do\s+not\s+expose\s+internal[^\n.。!！…]*)[.。!！…]*\s*/i,
   /^\[(?:internal|system|channel)\s+context\][^\n]*\s*/i,
 ];
 

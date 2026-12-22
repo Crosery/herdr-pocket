@@ -138,27 +138,6 @@ const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
   blocks: Blocks,
 };
 
-const CATEGORY_LABELS: Record<PluginMarketplaceItem["category"], string> = {
-  capability: "能力",
-  webhook: "通知",
-  commands: "指令",
-  workflow: "工作流",
-};
-
-/** Built-in assistant plugins installed by default. AI Browser is NOT built-in; it is installed from the store. */
-const BASE_ASSISTANT_PLUGINS: Array<{
-  id: AssistantPluginId;
-  title: string;
-  about: string;
-  icon: typeof Globe;
-}> = [
-  { id: "herdr", title: "Herdr", about: "空间、终端与会话管理", icon: Terminal },
-  { id: "uniflo", title: "Uniflo", about: "会话历史、检索与用量", icon: Database },
-  { id: "workspace", title: "代码与 Git", about: "文件读取、搜索与 Git 状态", icon: FolderSearch },
-  { id: "webfetch", title: "网页阅读", about: "抓取公开网页正文", icon: BookOpen },
-  { id: "webhooks", title: "Webhook", about: "通知外部服务", icon: Webhook },
-];
-
 /** Built-in Agent & Harness workflow plugins configurable locally on desktop/mobile. */
 const AGENT_WORKFLOW_PLUGINS_KEY = "herdr-pocket-workflow-plugins-v1";
 const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
@@ -786,10 +765,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
 
   const filteredWorkflowPlugins = useMemo(
     () =>
-      AGENT_WORKFLOW_PLUGINS.filter((item) =>
-        matchesQuery(`${item.id} ${item.title} ${item.about} 智能体协同 智能体专用`),
-      ),
-    [queryWords],
+      AGENT_WORKFLOW_PLUGINS.filter((item) => {
+        if (tab === "installed" && (workflowPluginState[item.id] ?? item.defaultOn) !== true) {
+          return false;
+        }
+        return matchesQuery(`${item.id} ${item.title} ${item.about} 智能体协同 智能体专用`);
+      }),
+    [queryWords, tab, workflowPluginState],
   );
 
   const { sharedCapabilityPlugins, notificationPlugins, extraAssistantStorePlugins, extraAgentStorePlugins } = useMemo(() => {
@@ -1568,7 +1550,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             <div className="ts-card-desc faint" title={item.descriptionZh}>{item.descriptionZh}</div>
             <div className="ts-uni-foot" style={{ minHeight: PLUGIN_CARD_FOOT_MIN_HEIGHT_PX }}>
               <div className="ts-card-badges" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
-                <PocketBadge tone={audienceBadge.tone}>{audienceBadge.label}</PocketBadge>
+                <PocketBadge
+                  tone={audienceBadge.tone}
+                  className={
+                    audienceBadge.tone === "pink"
+                      ? "sdk-audience-badge is-assistant"
+                      : audienceBadge.tone === "sky"
+                        ? "sdk-audience-badge is-shared"
+                        : ""
+                  }
+                >
+                  {audienceBadge.label}
+                </PocketBadge>
                 {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
               </div>
               <div className="ts-card-actions">
@@ -1701,7 +1694,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                   className="ts-card-badges ext-plugin-badges"
                   style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}
                 >
-                  <PocketBadge tone={audienceBadge.tone}>{audienceBadge.label}</PocketBadge>
+                  <PocketBadge
+                    tone={audienceBadge.tone}
+                    className={
+                      audienceBadge.tone === "pink"
+                        ? "sdk-audience-badge is-assistant"
+                        : audienceBadge.tone === "sky"
+                          ? "sdk-audience-badge is-shared"
+                          : ""
+                    }
+                  >
+                    {audienceBadge.label}
+                  </PocketBadge>
                   {statusBadge ? <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge> : null}
                 </div>
               </div>
@@ -1938,7 +1942,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </div>
       ) : null}
 
-      {showAssistantSlice ? (
+      {showAssistantSlice &&
+      (audienceCounts.assistantSdk > 0 ||
+        extraAssistantStorePlugins.length > 0 ||
+        (audienceFilter === "assistant" && notificationPlugins.length === 0)) ? (
         <section className="ext-mkt-sec" data-testid="mkt-section-assistant-sdk">
           <div className="ext-sec-row">
             <SetHeading>小羊专属插件（创意与效率）</SetHeading>
@@ -1984,7 +1991,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </section>
       ) : null}
 
-      {showSharedSlice ? (
+      {showSharedSlice &&
+      (sharedCapabilityPlugins.length > 0 ||
+        audienceCounts.sharedSdk > 0 ||
+        audienceFilter === "shared") ? (
         <section className="ext-mkt-sec" data-testid="mkt-section-shared">
           <div className="ext-sec-row">
             <SetHeading>智能体与小羊通用能力</SetHeading>
@@ -2030,6 +2040,12 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             </div>
           )}
         </section>
+      ) : null}
+
+      {showPlugins && audienceFilter === "all" && audienceCounts.all === 0 && tab !== "all" ? (
+        <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "8px 0" }}>
+          {tab === "installed" ? "暂无已启用的插件" : "无匹配的插件"}
+        </div>
       ) : null}
 
       {showAssistantSlice && notificationPlugins.length > 0 ? (

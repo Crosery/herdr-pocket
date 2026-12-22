@@ -310,6 +310,17 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       "Private direct message received from QQ. Direct natural language reply. Do not expose internal routing.";
     assert.equal(sanitizeThinkingPreviewText(pureBoilerplate), "");
 
+    // P1-5: Streaming / truncated English prompt wrappers from real screenshot image-19 must also be stripped.
+    assert.equal(
+      sanitizeThinkingPreviewText("Private direct message received from QQ. Direct natural languag..."),
+      "",
+    );
+    assert.equal(sanitizeThinkingPreviewText("Direct natural languag…"), "");
+    assert.equal(
+      sanitizeThinkingPreviewText("Private direct message received from QQ. Direct natural languag...\n先核对发布进度"),
+      "先核对发布进度",
+    );
+
     const groupBoilerplate = "Group message received from Feishu. 先整理群里的 3 条待办";
     assert.equal(sanitizeThinkingPreviewText(groupBoilerplate), "先整理群里的 3 条待办");
 
@@ -372,8 +383,90 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       }
       (window as unknown as Record<string, unknown>).WebSocket = DummySocket;
 
+      // Track real /v1/assistant/plugins/configs GET count & delayed async config save payload (P1-1, P1-4).
+      let configsFetchCount = 0;
+      let savedPluginPayloads: Array<{ id: string; body: unknown }> = [];
+      let resolveDelayedConfigs: (() => void) | null = null;
+      const origFetch = window.fetch.bind(window);
+      (window as unknown as Record<string, unknown>).__BETA5_STATS__ = {
+        getConfigsFetchCount: () => configsFetchCount,
+        getSavedPayloads: () => savedPluginPayloads,
+        enableDelayedConfigs: () => {
+          (window as unknown as Record<string, unknown>).__DELAY_CFG__ = true;
+        },
+        releaseDelayedConfigs: () => {
+          resolveDelayedConfigs?.();
+          resolveDelayedConfigs = null;
+        },
+      };
+      window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+        if (url.includes("/v1/assistant/plugins/configs") && method === "GET") {
+          configsFetchCount += 1;
+          if ((window as unknown as Record<string, unknown>).__DELAY_CFG__) {
+            await new Promise<void>((res) => {
+              resolveDelayedConfigs = res;
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              configs: {
+                "image-gen": {
+                  values: { provider: "openai_compat", baseUrl: "https://api.example.com/v1", model: "gpt-image-1" },
+                  secrets: { apiKey: { set: true, hint: "9001" } },
+                  health: { ok: true, state: "ready", message: "接口已就绪" },
+                },
+                "rss-radar": {
+                  values: { defaultFeeds: "https://feeds.example.com/tech.xml", maxItemsPerFeed: 12 },
+                  secrets: {},
+                  health: { ok: true, state: "ready", message: "已订阅 RSS" },
+                },
+              },
+              health: {
+                "image-gen": { ok: true, state: "ready", message: "接口已就绪" },
+                "rss-radar": { ok: true, state: "ready", message: "已订阅 RSS" },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("/v1/assistant/plugins/") && url.endsWith("/config") && (method === "POST" || method === "PUT")) {
+          const tail = url.split("/v1/assistant/plugins/")[1] || "";
+          const id = tail.split(/[/?#]/)[0] || "";
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          savedPluginPayloads.push({ id, body });
+          return new Response(
+            JSON.stringify({
+              config: { values: body.values ?? {}, secrets: {} },
+              health: { ok: true, state: "ready", message: "已保存" },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.includes("raw.githubusercontent.com") || url.includes("cdn.jsdelivr.net")) {
+          return new Response(JSON.stringify({ schemaVersion: 1, themes: [], iconThemes: [], plugins: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/v1/assistant/settings")) {
+          return new Response(JSON.stringify(assistantStore.get().settings), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/v1/assistant/")) {
+          return new Response(JSON.stringify({ ok: true, prompts: [], items: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      };
+
       settingsStore.set({
-        server: "demo://herdr-pocket",
+        server: "https://pocket.example.com",
         deviceId: "desktop-beta5-qa",
         experimental: { teaHouse: true },
       });
@@ -496,7 +589,7 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
                 <PureAssistantStage />
               </div>
             ) : (
-              <div style={{ padding: 20, maxWidth: 420 }}>
+              <div style={{ padding: 12, width: 440, maxWidth: "100%", display: "flex", flexDirection: "column" }}>
                 <AssistantInlineProseNotice
                   notice={{
                     id: "n-anchor-1",
@@ -631,7 +724,12 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       assert.equal(mktAudit.hasForbiddenWord, false, "Marketplace copy must never emit retired wording");
       assert.equal(mktAudit.hasAudienceFilter, true);
 
+      // P1-4: Mounting two SdkPluginCenterSection slices simultaneously must single-flight to exactly 1 configs request
+      const initialFetchCount = await cdp.evalJson<number>(`window.__BETA5_STATS__.getConfigsFetchCount()`);
+      assert.equal(initialFetchCount, 1, `Expected single-flight GET /v1/assistant/plugins/configs count=1, got ${initialFetchCount}`);
+
       // Expand 参数设置 on image-gen -> tool names & SDK v1 appear cleanly inside expanded form
+      // AND .sdk-plugin-grid align-items: start ensures neighbor cards do NOT stretch vertically!
       await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-params-btn-image-gen"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-tools-meta-image-gen\"]'))");
       const expandedMetaText = await cdp.evalJson<string>(
@@ -639,6 +737,80 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       );
       assert.match(expandedMetaText, /image_generate/);
       assert.match(expandedMetaText, /SDK v1/);
+
+      const gridAlignCheck = await cdp.evalJson<{ alignItems: string; imgH: number; vidH: number }>(`(() => {
+        const grid = document.querySelector('[data-testid="mkt-section-assistant-sdk"] .sdk-plugin-grid');
+        const imgCard = document.querySelector('[data-testid="sdk-plugin-card-image-gen"]');
+        const vidCard = document.querySelector('[data-testid="sdk-plugin-card-video-gen"]');
+        return {
+          alignItems: grid ? getComputedStyle(grid).alignItems : '',
+          imgH: Math.round(imgCard?.getBoundingClientRect().height || 0),
+          vidH: Math.round(vidCard?.getBoundingClientRect().height || 0),
+        };
+      })()`);
+      assert.equal(gridAlignCheck.alignItems, "start");
+      assert.ok(gridAlignCheck.imgH - gridAlignCheck.vidH > 120, `Neighbor card must stay compact when image-gen expands: ${JSON.stringify(gridAlignCheck)}`);
+
+      // Light+Dark x Wide+Narrow geometry & occlusion audit for PluginsPane
+      for (const theme of ["light", "dark"] as const) {
+        for (const [vw, vh] of [
+          [1440, 900],
+          [960, 780],
+        ] as const) {
+          await cdp.setViewport(vw, vh);
+          await cdp.evalJson(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
+          await new Promise((r) => setTimeout(r, 30));
+          const mktGeom = await cdp.evalJson<{ overflowX: boolean; clipped: string[]; occluded: string[] }>(`(() => {
+            const clipped = [];
+            const occluded = [];
+            const controls = [...document.querySelectorAll('.mkt-audience-pill, .ext-mkt-tabs button')];
+            for (const el of controls) {
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.left < -1 || r.right > window.innerWidth + 1) clipped.push((el.textContent || '').trim());
+              if (r.top >= 0 && r.bottom <= window.innerHeight) {
+                const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) occluded.push((el.textContent || '').trim());
+              }
+            }
+            return {
+              overflowX: document.documentElement.scrollWidth > window.innerWidth + 2,
+              clipped,
+              occluded,
+            };
+          })()`);
+          assert.equal(mktGeom.overflowX, false, `PluginsPane must have 0 horizontal overflow (${theme} ${vw}x${vh})`);
+          assert.deepEqual(mktGeom.clipped, [], `No clipped marketplace header controls (${theme} ${vw}x${vh})`);
+          assert.deepEqual(mktGeom.occluded, [], `No occluded marketplace header controls (${theme} ${vw}x${vh})`);
+        }
+      }
+      await cdp.setViewport(1440, 900);
+      await cdp.evalJson(`document.documentElement.setAttribute('data-theme', 'light')`);
+
+      // P1-4: Search non-plugin query hides ghost empty plugin headers on tab="all"
+      await cdp.evalJson(`(() => {
+        const input = document.querySelector('.ext-mkt-head input');
+        if (!input) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'nonexistent-xyz-beta5');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.waitFor("!document.querySelector('[data-testid=\"mkt-section-assistant-sdk\"]') && !document.querySelector('[data-testid=\"mkt-section-shared\"]')");
+      await cdp.evalJson(`(() => {
+        const input = document.querySelector('.ext-mkt-head input');
+        if (!input) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, '');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"mkt-section-assistant-sdk\"]'))");
+
+      // P1-4: Disabling an agent workflow switch hides it under tab="installed"
+      await cdp.evalJson(`document.querySelector('[data-testid="agent-workflow-plugins"] [role="switch"]')?.click()`);
+      await cdp.evalJson(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find(b => b.textContent?.trim() === '已安装'))?.click()`);
+      await cdp.waitFor("document.querySelectorAll('[data-testid=\"agent-workflow-plugins\"] [role=\"switch\"]').length === 4");
+      await cdp.evalJson(`([...document.querySelectorAll('.ext-mkt-tabs [role="tab"]')].find(b => b.textContent?.trim() === '全部'))?.click()`);
+      await cdp.waitFor("document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15");
 
       // Interactive audience filter checks
       await cdp.evalJson(`document.querySelector('[data-testid="marketplace-audience-shared"]')?.click()`);
@@ -756,10 +928,46 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       assert.match(abilitiesText, /办事工具/);
       assert.match(abilitiesText, /定时与主动提醒/);
 
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-plugin-chip-image-gen"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-form-image-gen\"]'))");
+      // P1-1 & P1-2: Clicking lower quick chip (rss-radar) while /configs is still in-flight must NOT lock empty draft,
+      // must populate fetched feeds URL once resolved, must call scrollIntoView, and saving must preserve saved Relay values!
+      await cdp.evalJson(`(() => {
+        window.__BETA5_STATS__.enableDelayedConfigs();
+        window.__SCROLL_CALLED_FOR__ = [];
+        const origScrollIntoView = Element.prototype.scrollIntoView;
+        Element.prototype.scrollIntoView = function(...args) {
+          const tid = this.getAttribute?.('data-testid');
+          if (tid) window.__SCROLL_CALLED_FOR__.push(tid);
+          return origScrollIntoView.apply(this, args);
+        };
+      })()`);
+      await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-plugin-chip-rss-radar"]')?.click()`);
+      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"sdk-plugin-form-rss-radar\"]'))");
+      await cdp.evalJson(`window.__BETA5_STATS__.releaseDelayedConfigs()`);
+      await cdp.waitFor(`(() => {
+        const inp = document.querySelector('[data-testid="sdk-plugin-form-rss-radar"] input');
+        return Boolean(inp && inp.value.includes('feeds.example.com/tech.xml'));
+      })()`);
+      const scrollCalled = await cdp.evalJson<string[]>(`window.__SCROLL_CALLED_FOR__`);
+      assert.ok(scrollCalled.includes("sdk-plugin-card-rss-radar"), `Expected scrollIntoView on rss-radar card, got ${JSON.stringify(scrollCalled)}`);
 
-      // 3. Inline anchor polish: "Assistant" renders cleanly without clipping
+      // Clicking save without re-typing must preserve feeds.example.com/tech.xml (NOT overwrite with null!)
+      await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-save-btn-rss-radar"]')?.click()`);
+      await cdp.waitFor(`window.__BETA5_STATS__.getSavedPayloads().some(p => p.id === 'rss-radar')`);
+      const savedPayloads = await cdp.evalJson<Array<{ id: string; body: { values?: Record<string, unknown> } }>>(`window.__BETA5_STATS__.getSavedPayloads()`);
+      const rssSave = savedPayloads.find((p) => p.id === "rss-radar");
+      assert.equal(rssSave?.body?.values?.defaultFeeds, "https://feeds.example.com/tech.xml", "Saving after quick-chip jump must preserve fetched Relay config values");
+
+      // P2-1: AssistantPluginsSpace renders explicit empty state when search has 0 matches
+      await cdp.evalJson(`(() => {
+        const input = document.querySelector('[data-testid="assistant-plugins-search-input"]');
+        if (!input) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'no-such-plugin-zzz');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await cdp.waitFor(`(document.querySelector('[data-testid="assistant-plugins-space"]')?.textContent || '').includes('无匹配的助理插件')`);
+
+      // 3. Inline anchor polish: "Assistant" renders cleanly inside 440px split pane without clipping
       await cdp.evalJson(`document.querySelector('[data-testid="switch-anchor"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"inline-prose-anchor\"]'))");
       const anchorCheck = await cdp.evalJson<{ text: string; truncated: boolean }>(`(() => {

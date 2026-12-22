@@ -11,6 +11,7 @@ import {
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   ACTION_CHAIN_QUICK_PRESETS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
+  PLUGIN_AUDIENCE_META,
   QR_COMPLETE_AUTO_RETURN_MS,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
@@ -132,20 +133,6 @@ const BUILT_IN_ASSISTANT_CAPABILITY_IDS = new Set([
   "xiaoyang-webfetch",
   "xiaoyang-webhooks",
 ]);
-
-/** Built-in assistant plugins installed by default. AI Browser is NOT built-in; install it from the store. */
-const BASE_ASSISTANT_PLUGINS: Array<{
-  id: AssistantPluginId;
-  icon: RowIcon;
-  title: string;
-  sub: string;
-}> = [
-  { id: "herdr", icon: "console", title: "Herdr", sub: "空间、终端与会话管理" },
-  { id: "uniflo", icon: "database-search-outline", title: "Uniflo", sub: "会话历史、检索与用量" },
-  { id: "workspace", icon: "source-branch", title: "代码与 Git", sub: "文件读取、搜索与 Git 状态" },
-  { id: "webfetch", icon: "book-open-page-variant-outline", title: "网页阅读", sub: "抓取公开网页正文" },
-  { id: "webhooks", icon: "webhook", title: "Webhook", sub: "通知外部服务" },
-];
 
 function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
   const base =
@@ -785,11 +772,6 @@ export default function PluginsScreen() {
     );
   }, [actionChainState.enabled, actionChainState.installed, actionChainState.label, ext.installedPlugins, ext.plugins.computerUse, plugins.browser, queryWords, storePluginById, storePlugins, tab]);
 
-  const filteredBasePlugins = useMemo(
-    () => BASE_ASSISTANT_PLUGINS.filter((item) => matches(`${item.id} ${item.title} ${item.sub}`)),
-    [queryWords],
-  );
-
   const webhookPresets = useMemo(() => getMobilePluginWebhookPresets(ext), [ext]);
   const loadingAny = ext.sources.some((s) => s.enabled && ext.catalogs[s.id]?.status === "loading");
 
@@ -1054,12 +1036,15 @@ export default function PluginsScreen() {
         if (entry.audience !== aud) return false;
         if (tab === "installed" && plugins[entry.id] !== true) return false;
         if (queryWords.length === 0) return true;
-        const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${entry.tools.join(" ")}`.toLowerCase();
+        const audLabel = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
+        const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${audLabel} ${entry.tools.join(" ")}`.toLowerCase();
         return queryWords.every((w) => hay.includes(w));
       }).length;
-    const assistant = countSdk("assistant") + notificationMobilePlugins.length + otherMobilePlugins.length;
-    const shared = countSdk("shared") + sharedMobilePlugins.length;
-    return { all: assistant + shared, assistant, shared };
+    const assistantSdk = countSdk("assistant");
+    const sharedSdk = countSdk("shared");
+    const assistant = assistantSdk + notificationMobilePlugins.length + otherMobilePlugins.length;
+    const shared = sharedSdk + sharedMobilePlugins.length;
+    return { all: assistant + shared, assistant, shared, assistantSdk, sharedSdk };
   }, [notificationMobilePlugins.length, otherMobilePlugins.length, plugins, queryWords, sharedMobilePlugins.length, tab]);
 
   const renderMobilePluginCardList = (items: typeof pluginCards) => (
@@ -1317,73 +1302,99 @@ export default function PluginsScreen() {
           </View>
         ) : null}
 
-        {showAssistantSlice ? (
+        {showAssistantSlice &&
+        (mobileAudienceCounts.assistantSdk > 0 ||
+          otherMobilePlugins.length > 0 ||
+          (audienceFilter === "assistant" && notificationMobilePlugins.length === 0)) ? (
           <View testID="mobile-mkt-section-assistant-sdk" style={{ gap: space.sm }}>
             <SectionHeader title="小羊专属插件（创意与效率）" />
-            <MobileSdkPluginCenter
-              palette={p}
-              plugins={plugins}
-              pluginConfigs={pluginConfigs}
-              savingId={saving}
-              queryWords={queryWords}
-              audienceFilter="assistant"
-              enabledOnly={tab === "installed"}
-              testID="mobile-sdk-plugin-center"
-              onTogglePlugin={toggle}
-              onSavePluginConfig={saveMobilePluginConfig}
-              onTestPluginConfig={testMobilePluginConfig}
-              onToast={setToast}
-              ui={{
-                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
-                  <Input
-                    value={value}
-                    onChangeText={onChangeText}
-                    placeholder={placeholder}
-                    secureTextEntry={secureTextEntry}
-                    autoCapitalize="none"
-                  />
-                ),
-                renderToggle: ({ value, disabled, label, onChange }) => (
-                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
-                ),
-              }}
-            />
-            {otherMobilePlugins.length > 0 ? renderMobilePluginCardList(otherMobilePlugins) : null}
+            {mobileAudienceCounts.assistantSdk === 0 && otherMobilePlugins.length === 0 ? (
+              <Card>
+                <Text style={{ fontSize: 12.5, color: p.muted }}>
+                  {tab === "installed" ? "暂无已启用的小羊专属插件" : "无匹配的小羊专属插件"}
+                </Text>
+              </Card>
+            ) : (
+              <>
+                <MobileSdkPluginCenter
+                  palette={p}
+                  plugins={plugins}
+                  pluginConfigs={pluginConfigs}
+                  savingId={saving}
+                  queryWords={queryWords}
+                  audienceFilter="assistant"
+                  enabledOnly={tab === "installed"}
+                  testID="mobile-sdk-plugin-center"
+                  onTogglePlugin={toggle}
+                  onSavePluginConfig={saveMobilePluginConfig}
+                  onTestPluginConfig={testMobilePluginConfig}
+                  onToast={setToast}
+                  ui={{
+                    renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                      <Input
+                        value={value}
+                        onChangeText={onChangeText}
+                        placeholder={placeholder}
+                        secureTextEntry={secureTextEntry}
+                        autoCapitalize="none"
+                      />
+                    ),
+                    renderToggle: ({ value, disabled, label, onChange }) => (
+                      <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                    ),
+                  }}
+                />
+                {otherMobilePlugins.length > 0 ? renderMobilePluginCardList(otherMobilePlugins) : null}
+              </>
+            )}
           </View>
         ) : null}
 
-        {showSharedSlice ? (
+        {showSharedSlice &&
+        (sharedMobilePlugins.length > 0 ||
+          mobileAudienceCounts.sharedSdk > 0 ||
+          audienceFilter === "shared") ? (
           <View testID="mobile-mkt-section-shared" style={{ gap: space.sm }}>
             <SectionHeader title="智能体与小羊通用能力" />
-            {sharedMobilePlugins.length > 0 ? renderMobilePluginCardList(sharedMobilePlugins) : null}
-            <MobileSdkPluginCenter
-              palette={p}
-              plugins={plugins}
-              pluginConfigs={pluginConfigs}
-              savingId={saving}
-              queryWords={queryWords}
-              audienceFilter="shared"
-              enabledOnly={tab === "installed"}
-              testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
-              onTogglePlugin={toggle}
-              onSavePluginConfig={saveMobilePluginConfig}
-              onTestPluginConfig={testMobilePluginConfig}
-              onToast={setToast}
-              ui={{
-                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
-                  <Input
-                    value={value}
-                    onChangeText={onChangeText}
-                    placeholder={placeholder}
-                    secureTextEntry={secureTextEntry}
-                    autoCapitalize="none"
-                  />
-                ),
-                renderToggle: ({ value, disabled, label, onChange }) => (
-                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
-                ),
-              }}
-            />
+            {sharedMobilePlugins.length === 0 && mobileAudienceCounts.sharedSdk === 0 ? (
+              <Card>
+                <Text style={{ fontSize: 12.5, color: p.muted }}>
+                  {tab === "installed" ? "暂无已启用的通用能力插件" : "无匹配的通用能力插件"}
+                </Text>
+              </Card>
+            ) : (
+              <>
+                {sharedMobilePlugins.length > 0 ? renderMobilePluginCardList(sharedMobilePlugins) : null}
+                <MobileSdkPluginCenter
+                  palette={p}
+                  plugins={plugins}
+                  pluginConfigs={pluginConfigs}
+                  savingId={saving}
+                  queryWords={queryWords}
+                  audienceFilter="shared"
+                  enabledOnly={tab === "installed"}
+                  testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
+                  onTogglePlugin={toggle}
+                  onSavePluginConfig={saveMobilePluginConfig}
+                  onTestPluginConfig={testMobilePluginConfig}
+                  onToast={setToast}
+                  ui={{
+                    renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                      <Input
+                        value={value}
+                        onChangeText={onChangeText}
+                        placeholder={placeholder}
+                        secureTextEntry={secureTextEntry}
+                        autoCapitalize="none"
+                      />
+                    ),
+                    renderToggle: ({ value, disabled, label, onChange }) => (
+                      <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                    ),
+                  }}
+                />
+              </>
+            )}
           </View>
         ) : null}
 
@@ -1392,6 +1403,14 @@ export default function PluginsScreen() {
             <SectionHeader title="消息推送与通知" />
             {renderMobilePluginCardList(notificationMobilePlugins)}
           </View>
+        ) : null}
+
+        {showPlugins && audienceFilter === "all" && mobileAudienceCounts.all === 0 && tab !== "all" ? (
+          <Card>
+            <Text style={{ fontSize: 12.5, color: p.muted }}>
+              {tab === "installed" ? "暂无已启用的插件" : "无匹配的插件"}
+            </Text>
+          </Card>
         ) : null}
 
         {showSocialSection && (tab === "social" || audienceFilter === "all") ? (

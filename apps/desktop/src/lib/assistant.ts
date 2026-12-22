@@ -2880,10 +2880,13 @@ function evaluateMockPluginHealth(
   return { ok: true, state: "ready", message: "参数检查通过（演示环境就绪）" };
 }
 
-export async function loadAssistantPluginConfigs(): Promise<{
+type AssistantPluginConfigsResult = {
   configs: Record<string, AssistantPluginConfigView>;
   health: Record<string, AssistantPluginHealth>;
-}> {
+};
+let inflightPluginConfigsReq: { server: string; promise: Promise<AssistantPluginConfigsResult> } | null = null;
+
+export async function loadAssistantPluginConfigs(): Promise<AssistantPluginConfigsResult> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) {
     const configs = { ...(assistantStore.get().settings.pluginConfigs ?? {}), ...mockPluginConfigsById };
@@ -2893,18 +2896,27 @@ export async function loadAssistantPluginConfigs(): Promise<{
     }
     return { configs, health };
   }
-  const res = await assistantApi<{
-    configs: Record<string, AssistantPluginConfigView>;
-    health: Record<string, AssistantPluginHealth>;
-  }>("/v1/assistant/plugins/configs");
-  const prevSettings = assistantStore.get().settings;
-  assistantStore.set({
-    settings: {
-      ...prevSettings,
-      pluginConfigs: res.configs,
-    },
-  });
-  return res;
+  if (inflightPluginConfigsReq && inflightPluginConfigsReq.server === server) {
+    return inflightPluginConfigsReq.promise;
+  }
+  const promise = assistantApi<AssistantPluginConfigsResult>("/v1/assistant/plugins/configs")
+    .then((res) => {
+      const prevSettings = assistantStore.get().settings;
+      assistantStore.set({
+        settings: {
+          ...prevSettings,
+          pluginConfigs: res.configs,
+        },
+      });
+      return res;
+    })
+    .finally(() => {
+      if (inflightPluginConfigsReq?.promise === promise) {
+        inflightPluginConfigsReq = null;
+      }
+    });
+  inflightPluginConfigsReq = { server, promise };
+  return promise;
 }
 
 export async function saveAssistantPluginConfig(
