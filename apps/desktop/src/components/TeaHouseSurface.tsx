@@ -30,7 +30,9 @@ import {
   TEA_MAX_TITLE_LEN,
   TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
+  extractTeaRelayHostname,
   formatTeaVaultSummary,
+  isSameTeaRelayBaseUrl,
   normalizeTeaSpecialties,
   type TeaDecryptedMessage,
   type TeaPeerView,
@@ -68,6 +70,7 @@ import {
   resolveTeaSelfAvatar,
   resolveTeaSelfName,
   rotateTeaInvite,
+  saveTeaFederationHubUrl,
   selectPinnedTeaPeers,
   selectTeaFullRoom,
   sendTeaMessage,
@@ -2314,6 +2317,9 @@ export const TeaHouseModals = memo(function TeaHouseModals({
   const [revealVaultKey, setRevealVaultKey] = useState(false);
   const [vaultKeyBusy, setVaultKeyBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
+  const [hubUrlInput, setHubUrlInput] = useState("");
+  const [hubEditorOpen, setHubEditorOpen] = useState(false);
+  const [hubBusy, setHubBusy] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -2368,10 +2374,28 @@ export const TeaHouseModals = memo(function TeaHouseModals({
     try {
       await previewTeaInviteLink(pasteLink.trim());
       setPasteLink("");
-    } catch {
-      toast("解析邀请链接失败，请确认链接完整且未过期", true);
+    } catch (err) {
+      toast((err instanceof Error && err.message) ? err.message : "解析邀请链接失败，请确认链接完整且未过期", true);
     } finally {
       setBusyAction(false);
+    }
+  };
+
+  const handleSaveHubUrl = async (nextUrl: string) => {
+    setHubBusy(true);
+    try {
+      const updated = await saveTeaFederationHubUrl(nextUrl);
+      setHubEditorOpen(false);
+      setHubUrlInput(updated.federationHubUrl);
+      toast(
+        updated.federationHubUrl
+          ? "已保存会合中继并自动更新邀请链接"
+          : "已清除会合中继并切换回本地邀请链接",
+      );
+    } catch (err) {
+      toast((err instanceof Error && err.message) ? err.message : "请填写可从公网访问的 HTTPS 中继地址", true);
+    } finally {
+      setHubBusy(false);
     }
   };
 
@@ -2537,13 +2561,81 @@ export const TeaHouseModals = memo(function TeaHouseModals({
             <PocketButton
               variant="ghost"
               data-testid="tea-rotate-invite-btn"
-              disabled={busyAction}
+              disabled={busyAction || hubBusy}
               onClick={() => void handleRotate()}
             >
               <RefreshCw size={13} />
               <span>换新链接</span>
             </PocketButton>
           </div>
+
+          {!state.isDemoMode && state.federationLocalInfo?.isLocalOrPrivate ? (
+            state.federationLocalInfo.federationHubUrl && !hubEditorOpen ? (
+              <div className="tea-hub-active-bar" data-testid="tea-hub-active-note">
+                <span className="truncate">
+                  通过会合中继 {extractTeaRelayHostname(state.federationLocalInfo.federationHubUrl) ?? "公网中继"} 签发 · 仅转发密文
+                </span>
+                <span className="tea-hub-active-actions">
+                  <button
+                    type="button"
+                    className="tea-hub-link-btn"
+                    data-testid="tea-hub-change-btn"
+                    disabled={hubBusy}
+                    onClick={() => {
+                      setHubUrlInput(state.federationLocalInfo?.federationHubUrl ?? "");
+                      setHubEditorOpen(true);
+                    }}
+                  >
+                    更改
+                  </button>
+                  <button
+                    type="button"
+                    className="tea-hub-link-btn"
+                    data-testid="tea-hub-clear-btn"
+                    disabled={hubBusy}
+                    onClick={() => void handleSaveHubUrl("")}
+                  >
+                    清除
+                  </button>
+                </span>
+              </div>
+            ) : (
+              <div className="tea-hub-panel" data-testid="tea-local-hub-banner">
+                <div className="tea-hub-panel-text">
+                  当前中继在本地/内网运行，外网好友无法直连；填写任意公网中继地址作为零知识会合点即可跨网互通（仅转发密文），或让公网好友发邀请给你。
+                </div>
+                <div className="row">
+                  <PocketInput
+                    data-testid="tea-hub-url-input"
+                    value={hubUrlInput}
+                    onChange={(e) => setHubUrlInput(e.target.value)}
+                    placeholder="https://pocket.example.com"
+                  />
+                  <PocketButton
+                    variant="primary"
+                    data-testid="tea-hub-save-btn"
+                    disabled={!hubUrlInput.trim() || hubBusy}
+                    onClick={() => void handleSaveHubUrl(hubUrlInput)}
+                  >
+                    保存并更新邀请
+                  </PocketButton>
+                </div>
+                {hubEditorOpen ? (
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      className="tea-hub-link-btn"
+                      data-testid="tea-hub-cancel-edit-btn"
+                      disabled={hubBusy}
+                      onClick={() => setHubEditorOpen(false)}
+                    >
+                      取消更改
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            )
+          ) : null}
 
           <div style={{ borderTop: "1px solid var(--tea-line)", paddingTop: 12 }} className="stack">
             <div style={{ fontSize: 12, fontWeight: 650, color: "var(--tea-muted)" }}>
@@ -2847,8 +2939,8 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
           ? `已加入群聊「${res.room.title}」`
           : `已添加 ${res.peer.displayName} 为好友`,
       );
-    } catch {
-      toast("添加好友失败，请确认邀请链接未过期", true);
+    } catch (err) {
+      toast((err instanceof Error && err.message) ? err.message : "添加好友失败，请确认邀请链接未过期", true);
     } finally {
       setBusy(false);
     }
@@ -2871,6 +2963,12 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
   const creator = confirmInvite?.preview.creator;
   const specs = creator?.specialties ?? [];
   const bioLine = creator?.bio || creator?.statusText || "确认后，你们和各自的助理都可以在茶话会里即时互通";
+  const currentServerUrl = settingsStore.use((s) => s.server);
+  const crossRelayHost = useMemo(() => {
+    const remote = confirmInvite?.preview.homeRelayUrl;
+    if (!remote || isSameTeaRelayBaseUrl(remote, currentServerUrl)) return null;
+    return extractTeaRelayHostname(remote);
+  }, [confirmInvite?.preview.homeRelayUrl, currentServerUrl]);
 
   return (
     <PocketModal
@@ -2915,6 +3013,11 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
             </div>
           </div>
           <div className="tea-friend-card-name">{creator.displayName}</div>
+          {crossRelayHost ? (
+            <div className="tea-friend-card-origin" data-testid="tea-confirm-relay-origin">
+              来自跨中继 · {crossRelayHost}
+            </div>
+          ) : null}
           <div className="tea-friend-card-sub">
             {confirmInvite.preview.kind === "group"
               ? `邀请你加入群聊「${confirmInvite.preview.roomTitle || "茶话会群聊"}」`

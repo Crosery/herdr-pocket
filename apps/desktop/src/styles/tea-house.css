@@ -2199,6 +2199,68 @@ html[data-user-idle] .tea-friend-card {
   letter-spacing: -0.02em;
 }
 
+.tea-friend-card-origin {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 550;
+  color: var(--tea-muted);
+  letter-spacing: 0.01em;
+}
+
+.tea-hub-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-hairline);
+}
+
+.tea-hub-panel-text {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--tea-muted);
+  line-height: 1.5;
+}
+
+.tea-hub-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--tea-surface-2);
+  border: 1px solid var(--tea-line);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--tea-muted);
+}
+
+.tea-hub-active-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tea-hub-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--tea-ink);
+  cursor: pointer;
+}
+
+.tea-hub-link-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.tea-hub-link-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .tea-friend-card-sub {
   font-size: calc(12.5px * var(--ts, 1));
   color: var(--tea-muted);

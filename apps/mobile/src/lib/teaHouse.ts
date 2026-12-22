@@ -24,6 +24,8 @@ import {
   type ServerFrame,
   type TeaDecryptedMessage,
   type TeaEngineSnapshot,
+  type TeaFederationConfigResponse,
+  type TeaFederationLocalInfo,
   type TeaIncomingServerFrame,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -93,6 +95,7 @@ export interface TeaHouseStoreState {
   vaultMeta: TeaVaultMeta | null;
   error: string | null;
   isDemo: boolean;
+  federationLocalInfo: TeaFederationLocalInfo | null;
   identity: TeaPublicIdentity | null;
   peers: TeaPeerView[];
   rooms: TeaRoomSummary[];
@@ -130,6 +133,7 @@ export interface TeaHouseStoreState {
   setPeerPinned: (peerIdentityId: string, pinned: boolean) => Promise<void>;
   removePeer: (peerIdentityId: string) => Promise<void>;
   createInvite: (kind: TeaInviteKind, roomId?: string, ttlMs?: number) => Promise<TeaActiveInvite>;
+  saveFederationHubUrl: (hubUrl: string) => Promise<TeaFederationConfigResponse>;
   revokeActiveInvite: () => Promise<void>;
   previewInvite: (linkOrToken: string) => Promise<TeaPendingInvitePreview>;
   acceptPendingInvite: () => Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }>;
@@ -157,6 +161,7 @@ function emptyStoreData() {
     vaultMeta: null as TeaVaultMeta | null,
     error: null as string | null,
     isDemo: false,
+    federationLocalInfo: null as TeaFederationLocalInfo | null,
     identity: null as TeaPublicIdentity | null,
     peers: [] as TeaPeerView[],
     rooms: [] as TeaRoomSummary[],
@@ -601,9 +606,40 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
     if (!ok || !activeEngine) {
       throw new Error(get().error || "茶会尚未就绪");
     }
-    const created = await activeEngine.createInvite(kind, roomId, ttlMs);
-    set({ activeInvite: created });
+    const [created, fedInfo] = await Promise.all([
+      activeEngine.createInvite(kind, roomId, ttlMs),
+      activeEngine.getFederationLocalInfo(true).catch(() => null),
+    ]);
+    set({ activeInvite: created, federationLocalInfo: fedInfo });
     return created;
+  },
+
+  async saveFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
+    if (useAssistant.getState().teaHouseEnabled !== true) {
+      throw new Error("茶会功能未开启");
+    }
+    const ok = await get().ensureInitialized();
+    if (!ok || !activeEngine) {
+      throw new Error(get().error || "茶会尚未就绪");
+    }
+    const updated = await activeEngine.setFederationHubUrl(hubUrl.trim());
+    set({
+      federationLocalInfo: {
+        federationSignPublicKey: updated.federationSignPublicKey,
+        publicBaseUrl: updated.publicBaseUrl,
+        isLocalOrPrivate: updated.isLocalOrPrivate,
+        federationHubUrl: updated.federationHubUrl,
+      },
+    });
+    const scope = get().inviteSheetScope;
+    const prev = get().activeInvite;
+    if (scope || prev) {
+      const targetKind = scope?.kind ?? prev?.invite.kind ?? "dm";
+      const targetRoomId = scope?.roomId ?? prev?.invite.roomId;
+      await get().revokeActiveInvite();
+      await get().createInvite(targetKind, targetRoomId);
+    }
+    return updated;
   },
 
   async revokeActiveInvite(): Promise<void> {

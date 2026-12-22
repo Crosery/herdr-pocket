@@ -25,7 +25,9 @@ import {
   TEA_MAX_TITLE_LEN,
   TEA_SPECIALTY_PRESETS,
   TEA_STATUS_PRESETS,
+  extractTeaRelayHostname,
   formatTeaVaultSummary,
+  isSameTeaRelayBaseUrl,
   normalizeTeaSpecialties,
   normalizeTeaTitle,
   type TeaDecryptedMessage,
@@ -347,6 +349,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const vaultMeta = useTeaHouse((s) => s.vaultMeta);
   const error = useTeaHouse((s) => s.error);
   const isDemo = useTeaHouse((s) => s.isDemo);
+  const federationLocalInfo = useTeaHouse((s) => s.federationLocalInfo);
   const identity = useTeaHouse((s) => s.identity);
   const peers = useTeaHouse((s) => s.peers);
   const rooms = useTeaHouse((s) => s.rooms);
@@ -403,6 +406,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
   const [inviteInput, setInviteInput] = useState("");
   const [invitePreviewBusy, setInvitePreviewBusy] = useState(false);
   const [acceptingInvite, setAcceptingInvite] = useState(false);
+  const [hubUrlDraft, setHubUrlDraft] = useState("");
+  const [hubEditorOpen, setHubEditorOpen] = useState(false);
+  const [hubBusy, setHubBusy] = useState(false);
+  const currentServerUrl = useSettings((s) => s.server);
+  const pendingOriginHost = useMemo(() => {
+    const remote = pendingInvitePreview?.preview.homeRelayUrl;
+    if (!remote || isSameTeaRelayBaseUrl(remote, currentServerUrl)) return null;
+    return extractTeaRelayHostname(remote);
+  }, [pendingInvitePreview?.preview.homeRelayUrl, currentServerUrl]);
 
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [groupTitle, setGroupTitle] = useState("");
@@ -717,6 +729,29 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
       setInviteBusy(false);
     }
   }, [inviteScope.kind, inviteScope.roomId, onToast]);
+
+  const handleSaveHubUrl = useCallback(
+    async (nextUrl: string) => {
+      Keyboard.dismiss();
+      setHubBusy(true);
+      try {
+        const updated = await useTeaHouse.getState().saveFederationHubUrl(nextUrl);
+        setHubEditorOpen(false);
+        setHubUrlDraft(updated.federationHubUrl);
+        setCountdownNow(Date.now());
+        onToast(
+          updated.federationHubUrl
+            ? "已保存会合中继并自动更新邀请链接"
+            : "已清除会合中继并切换回本地邀请链接",
+        );
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "请填写可从公网访问的 HTTPS 中继地址");
+      } finally {
+        setHubBusy(false);
+      }
+    },
+    [onToast],
+  );
 
   const handlePreviewInviteInput = useCallback(async () => {
     const raw = inviteInput.trim();
@@ -3033,11 +3068,98 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               variant="ghost"
               icon="refresh"
               loading={inviteBusy}
+              disabled={hubBusy}
               onPress={() => void regenerateScopedInvite()}
             >
               重新生成
             </PocketButton>
           </View>
+
+          {!isDemo && federationLocalInfo?.isLocalOrPrivate ? (
+            federationLocalInfo.federationHubUrl && !hubEditorOpen ? (
+              <View
+                testID="tea-hub-active-note"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: space.sm,
+                  paddingHorizontal: space.sm,
+                  paddingVertical: 7,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.surface,
+                  borderWidth: 1,
+                  borderColor: m.hairline,
+                }}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{ fontFamily: fonts.body, fontSize: 11.5, color: m.muted, flex: 1 }}
+                >
+                  通过会合中继 {extractTeaRelayHostname(federationLocalInfo.federationHubUrl) ?? "公网中继"} 签发 · 仅转发密文
+                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  <Pressable
+                    disabled={hubBusy}
+                    onPress={() => {
+                      setHubUrlDraft(federationLocalInfo.federationHubUrl);
+                      setHubEditorOpen(true);
+                    }}
+                  >
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.ink }}>更改</Text>
+                  </Pressable>
+                  <Pressable disabled={hubBusy} onPress={() => void handleSaveHubUrl("")}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: m.muted }}>清除</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <View
+                testID="tea-local-hub-banner"
+                style={{
+                  gap: space.xs,
+                  padding: space.sm,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.surface,
+                  borderWidth: 1,
+                  borderColor: m.hairline,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: m.muted }}>
+                  当前中继在本地/内网运行，外网好友无法直连；填写任意公网中继地址作为零知识会合点即可跨网互通（仅转发密文），或让公网好友发邀请给你。
+                </Text>
+                <PocketInput
+                  mono
+                  value={hubUrlDraft}
+                  onChangeText={setHubUrlDraft}
+                  placeholder="https://pocket.example.com"
+                  autoCapitalize="none"
+                />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                  <PocketButton
+                    grow
+                    size="sm"
+                    variant="primary"
+                    loading={hubBusy}
+                    disabled={!hubUrlDraft.trim() || hubBusy}
+                    onPress={() => void handleSaveHubUrl(hubUrlDraft)}
+                  >
+                    保存并更新邀请
+                  </PocketButton>
+                  {hubEditorOpen ? (
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      disabled={hubBusy}
+                      onPress={() => setHubEditorOpen(false)}
+                    >
+                      取消
+                    </PocketButton>
+                  ) : null}
+                </View>
+              </View>
+            )
+          ) : null}
         </Card>
 
         {inviteScope.kind === "dm" ? (
@@ -3132,6 +3254,15 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: m.ink }}>
               {pendingInvitePreview.preview.creator.displayName}
             </Text>
+            {pendingOriginHost ? (
+              <Text
+                testID="tea-confirm-relay-origin"
+                numberOfLines={1}
+                style={{ fontFamily: fonts.body, fontSize: 11.5, color: m.muted }}
+              >
+                来自跨中继 · {pendingOriginHost}
+              </Text>
+            ) : null}
             <Text
               numberOfLines={2}
               style={{ fontFamily: fonts.body, fontSize: 13, color: m.muted, textAlign: "center", lineHeight: 19 }}

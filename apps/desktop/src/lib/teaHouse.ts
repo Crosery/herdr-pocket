@@ -21,6 +21,8 @@ import {
   type ServerFrame,
   type TeaDecryptedMessage,
   type TeaEngineSnapshot,
+  type TeaFederationConfigResponse,
+  type TeaFederationLocalInfo,
   type TeaIncomingServerFrame,
   type TeaInviteCreated,
   type TeaInviteKind,
@@ -95,6 +97,8 @@ export interface TeaHouseStoreState extends TeaEngineSnapshot {
   e2eeModalOpen: boolean;
   resetConfirmOpen: boolean;
   isDemoMode: boolean;
+  /** Local Relay reachability & rendezvous hub metadata (null in demo mode or older Relays). */
+  federationLocalInfo: TeaFederationLocalInfo | null;
   /** Client-only high-entropy sync key (or user sync passphrase); NEVER transmitted to Relay. */
   vaultSyncKey: string | null;
   /** Most recent non-intrusive incoming message alert when a friend/assistant messages while user is elsewhere. */
@@ -138,6 +142,7 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   e2eeModalOpen: false,
   resetConfirmOpen: false,
   isDemoMode: false,
+  federationLocalInfo: null,
   vaultSyncKey: null,
   latestIncomingAlert: null,
   pendingOpenRoomId: null,
@@ -481,6 +486,7 @@ function capturePendingLocationInvite(): string | null {
     const hasTeaHash = /(?:^|[#&])tea(?:Invite)?=/i.test(url.hash);
     if (!hasTeaParam && !hasTeaPath && !hasTeaHash) return null;
     url.searchParams.delete("teaInvite");
+    url.searchParams.delete("relay");
     if (hasTeaHash || url.hash.startsWith("#k=")) url.hash = "";
     const nextPath = hasTeaPath ? "/" : url.pathname;
     window.history.replaceState({}, "", nextPath + url.search + url.hash);
@@ -889,11 +895,13 @@ export async function generateTeaInvite(
     await eng.revokeInvite(prev.invite.token).catch(() => {});
   }
   const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+  const fedInfo = await eng.getFederationLocalInfo().catch(() => null);
   teaHouseStore.set((s) => ({
     ...s,
     inviteModalKind: kind,
     inviteModalRoomId: roomId ?? null,
     activeInvite: created,
+    federationLocalInfo: fedInfo,
   }));
   return created;
 }
@@ -908,10 +916,14 @@ export async function openTeaInviteModal(kind: TeaInviteKind = "dm", roomId?: st
     inviteModalRoomId: roomId ?? null,
     activeInvite: null,
   }));
-  const created = await eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS);
+  const [created, fedInfo] = await Promise.all([
+    eng.createInvite(kind, roomId, TEA_INVITE_TTL_MS),
+    eng.getFederationLocalInfo(true).catch(() => null),
+  ]);
   teaHouseStore.set((prev) => ({
     ...prev,
     activeInvite: created,
+    federationLocalInfo: fedInfo,
   }));
 }
 
@@ -922,13 +934,44 @@ export async function rotateTeaInvite(): Promise<TeaActiveInviteState> {
   if (st.activeInvite) {
     await eng.revokeInvite(st.activeInvite.invite.token).catch(() => {});
   }
-  const created = await eng.createInvite(
-    st.inviteModalKind,
-    st.inviteModalRoomId ?? undefined,
-    TEA_INVITE_TTL_MS,
-  );
-  teaHouseStore.set((prev) => ({ ...prev, activeInvite: created }));
+  const [created, fedInfo] = await Promise.all([
+    eng.createInvite(
+      st.inviteModalKind,
+      st.inviteModalRoomId ?? undefined,
+      TEA_INVITE_TTL_MS,
+    ),
+    eng.getFederationLocalInfo(true).catch(() => null),
+  ]);
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    activeInvite: created,
+    federationLocalInfo: fedInfo,
+  }));
   return created;
+}
+
+/**
+ * Saves or clears the public zero-knowledge rendezvous hub Relay URL for local/private Relays
+ * and automatically re-issues the active invite in-place so link & QR update immediately.
+ */
+export async function saveTeaFederationHubUrl(hubUrl: string): Promise<TeaFederationConfigResponse> {
+  const eng = await ensureTeaHouseStarted();
+  if (!eng) throw new Error("请先在实验性功能中开启茶话会");
+  const updated = await eng.setFederationHubUrl(hubUrl.trim());
+  const st = teaHouseStore.get();
+  teaHouseStore.set((prev) => ({
+    ...prev,
+    federationLocalInfo: {
+      federationSignPublicKey: updated.federationSignPublicKey,
+      publicBaseUrl: updated.publicBaseUrl,
+      isLocalOrPrivate: updated.isLocalOrPrivate,
+      federationHubUrl: updated.federationHubUrl,
+    },
+  }));
+  if (st.inviteModalOpen || st.activeInvite) {
+    await rotateTeaInvite();
+  }
+  return updated;
 }
 
 export function closeTeaInviteModal(): void {
