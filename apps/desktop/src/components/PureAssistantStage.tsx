@@ -440,7 +440,7 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
     <div className="v3-asst-inline-page" data-testid="assistant-plugins-space">
       <div className="v3-asst-plugins-head">
         <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；点选任一插件在右侧查看详情与参数设置。
+          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；点选任一插件查看详情与参数设置。
         </div>
         <div className="pm-search-box" data-testid="assistant-plugins-search-box">
           <Search size={14} aria-hidden="true" />

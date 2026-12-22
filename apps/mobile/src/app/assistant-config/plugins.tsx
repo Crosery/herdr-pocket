@@ -1248,6 +1248,7 @@ export default function PluginsScreen() {
         <Stack.Screen options={{ title: activeSdkPlugin.nameZh }} />
         <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
           <MobileSdkPluginDetailPage
+            key={activeSdkPlugin.id}
             palette={p}
             entry={activeSdkPlugin}
             plugins={plugins}

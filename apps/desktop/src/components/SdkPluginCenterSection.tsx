@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -167,150 +167,180 @@ export function useSdkPluginConfigsController(
     return out;
   }, [loadedConfigs, pluginConfigs, testResults]);
 
-  const resetDraft = (pluginId: string) => {
+  const resetDraft = useCallback((pluginId: string) => {
     setDrafts((prev) => {
       if (!(pluginId in prev)) return prev;
       const next = { ...prev };
       delete next[pluginId];
       return next;
     });
-  };
+  }, []);
 
-  const updateFieldValue = (pluginId: string, key: string, value: string | number | boolean) => {
-    setDrafts((prev) => {
-      const entry = getOfficialAssistantPluginMeta(pluginId);
-      const cur =
-        prev[pluginId] ??
-        (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
-      return {
-        ...prev,
-        [pluginId]: {
-          ...cur,
-          values: { ...cur.values, [key]: value },
-        },
-      };
-    });
-  };
+  const updateFieldValue = useCallback(
+    (pluginId: string, key: string, value: string | number | boolean) => {
+      setDrafts((prev) => {
+        const entry = getOfficialAssistantPluginMeta(pluginId);
+        const cur =
+          prev[pluginId] ??
+          (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
+        return {
+          ...prev,
+          [pluginId]: {
+            ...cur,
+            values: { ...cur.values, [key]: value },
+          },
+        };
+      });
+    },
+    [effectiveConfigs],
+  );
 
-  const updateSecretValue = (pluginId: string, key: string, value: string) => {
-    setDrafts((prev) => {
-      const entry = getOfficialAssistantPluginMeta(pluginId);
-      const cur =
-        prev[pluginId] ??
-        (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
-      const nextClear = { ...cur.clearSecrets };
-      delete nextClear[key];
-      return {
-        ...prev,
-        [pluginId]: {
-          ...cur,
-          secrets: { ...cur.secrets, [key]: value },
-          clearSecrets: nextClear,
-        },
-      };
-    });
-  };
+  const updateSecretValue = useCallback(
+    (pluginId: string, key: string, value: string) => {
+      setDrafts((prev) => {
+        const entry = getOfficialAssistantPluginMeta(pluginId);
+        const cur =
+          prev[pluginId] ??
+          (entry ? buildInitialDraft(entry, effectiveConfigs[pluginId]) : { values: {}, secrets: {}, clearSecrets: {} });
+        const nextClear = { ...cur.clearSecrets };
+        delete nextClear[key];
+        return {
+          ...prev,
+          [pluginId]: {
+            ...cur,
+            secrets: { ...cur.secrets, [key]: value },
+            clearSecrets: nextClear,
+          },
+        };
+      });
+    },
+    [effectiveConfigs],
+  );
 
-  const handleSaveForm = async (entry: OfficialAssistantPluginCatalogEntry) => {
-    const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
-    const valuesPayload: Record<string, string | number | boolean | null> = {};
-    const secretsPayload: Record<string, string | null> = {};
-    for (const field of entry.configFields ?? []) {
-      if (field.type === "secret") {
-        if (draft.clearSecrets[field.key]) {
-          secretsPayload[field.key] = null;
+  const handleSaveForm = useCallback(
+    async (entry: OfficialAssistantPluginCatalogEntry) => {
+      const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
+      const valuesPayload: Record<string, string | number | boolean | null> = {};
+      const secretsPayload: Record<string, string | null> = {};
+      for (const field of entry.configFields ?? []) {
+        if (field.type === "secret") {
+          if (draft.clearSecrets[field.key]) {
+            secretsPayload[field.key] = null;
+          } else {
+            const raw = (draft.secrets[field.key] ?? "").trim();
+            if (raw) secretsPayload[field.key] = raw;
+          }
         } else {
+          const raw = draft.values[field.key];
+          if (field.type === "number") {
+            const num = typeof raw === "number" ? raw : Number(raw);
+            valuesPayload[field.key] = Number.isFinite(num) ? num : null;
+          } else if (field.type === "boolean") {
+            valuesPayload[field.key] = raw === true;
+          } else {
+            const str = String(raw ?? "").trim();
+            valuesPayload[field.key] = str || null;
+          }
+        }
+      }
+
+      setBusyPluginId(entry.id);
+      try {
+        const res = await saveAssistantPluginConfig(entry.id, {
+          values: valuesPayload,
+          ...(Object.keys(secretsPayload).length > 0 ? { secrets: secretsPayload } : {}),
+        });
+        setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
+        setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
+        setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
+        toast(`已保存「${entry.nameZh}」参数`);
+      } catch (err) {
+        toast((err as Error).message || "保存参数失败", true);
+      } finally {
+        setBusyPluginId(null);
+      }
+    },
+    [drafts, effectiveConfigs, toast],
+  );
+
+  const handleClearSecret = useCallback(
+    async (entry: OfficialAssistantPluginCatalogEntry, fieldKey: string) => {
+      setBusyPluginId(entry.id);
+      try {
+        const res = await saveAssistantPluginConfig(entry.id, {
+          secrets: { [fieldKey]: null },
+        });
+        setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
+        setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
+        setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
+        toast(`已清除「${entry.nameZh}」密钥`);
+      } catch (err) {
+        toast((err as Error).message || "清除密钥失败", true);
+      } finally {
+        setBusyPluginId(null);
+      }
+    },
+    [toast],
+  );
+
+  const handleTestConnection = useCallback(
+    async (entry: OfficialAssistantPluginCatalogEntry) => {
+      const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
+      const values: Record<string, string | number | boolean> = {};
+      const secrets: Record<string, string> = {};
+      for (const field of entry.configFields ?? []) {
+        if (field.type === "secret") {
           const raw = (draft.secrets[field.key] ?? "").trim();
-          if (raw) secretsPayload[field.key] = raw;
-        }
-      } else {
-        const raw = draft.values[field.key];
-        if (field.type === "number") {
-          const num = typeof raw === "number" ? raw : Number(raw);
-          valuesPayload[field.key] = Number.isFinite(num) ? num : null;
-        } else if (field.type === "boolean") {
-          valuesPayload[field.key] = raw === true;
+          if (raw) secrets[field.key] = raw;
         } else {
-          const str = String(raw ?? "").trim();
-          valuesPayload[field.key] = str || null;
+          const raw = draft.values[field.key];
+          if (raw !== undefined && raw !== "") values[field.key] = raw;
         }
       }
-    }
-
-    setBusyPluginId(entry.id);
-    try {
-      const res = await saveAssistantPluginConfig(entry.id, {
-        values: valuesPayload,
-        ...(Object.keys(secretsPayload).length > 0 ? { secrets: secretsPayload } : {}),
-      });
-      setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
-      setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
-      setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
-      toast(`已保存「${entry.nameZh}」参数`);
-    } catch (err) {
-      toast((err as Error).message || "保存参数失败", true);
-    } finally {
-      setBusyPluginId(null);
-    }
-  };
-
-  const handleClearSecret = async (entry: OfficialAssistantPluginCatalogEntry, fieldKey: string) => {
-    setBusyPluginId(entry.id);
-    try {
-      const res = await saveAssistantPluginConfig(entry.id, {
-        secrets: { [fieldKey]: null },
-      });
-      setLoadedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
-      setTestResults((prev) => ({ ...prev, [entry.id]: res.health }));
-      setDrafts((prev) => ({ ...prev, [entry.id]: buildInitialDraft(entry, res.config) }));
-      toast(`已清除「${entry.nameZh}」密钥`);
-    } catch (err) {
-      toast((err as Error).message || "清除密钥失败", true);
-    } finally {
-      setBusyPluginId(null);
-    }
-  };
-
-  const handleTestConnection = async (entry: OfficialAssistantPluginCatalogEntry) => {
-    const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
-    const values: Record<string, string | number | boolean> = {};
-    const secrets: Record<string, string> = {};
-    for (const field of entry.configFields ?? []) {
-      if (field.type === "secret") {
-        const raw = (draft.secrets[field.key] ?? "").trim();
-        if (raw) secrets[field.key] = raw;
-      } else {
-        const raw = draft.values[field.key];
-        if (raw !== undefined && raw !== "") values[field.key] = raw;
+      setTestingId(entry.id);
+      try {
+        const res = await testAssistantPluginConfig(entry.id, { values, secrets });
+        setTestResults((prev) => ({ ...prev, [entry.id]: res }));
+        toast(`${entry.nameZh}：${res.message}`, !res.ok);
+      } catch (err) {
+        const msg = (err as Error).message || "测试连接失败";
+        setTestResults((prev) => ({ ...prev, [entry.id]: { ok: false, state: "error", message: msg } }));
+        toast(msg, true);
+      } finally {
+        setTestingId(null);
       }
-    }
-    setTestingId(entry.id);
-    try {
-      const res = await testAssistantPluginConfig(entry.id, { values, secrets });
-      setTestResults((prev) => ({ ...prev, [entry.id]: res }));
-      toast(`${entry.nameZh}：${res.message}`, !res.ok);
-    } catch (err) {
-      const msg = (err as Error).message || "测试连接失败";
-      setTestResults((prev) => ({ ...prev, [entry.id]: { ok: false, state: "error", message: msg } }));
-      toast(msg, true);
-    } finally {
-      setTestingId(null);
-    }
-  };
+    },
+    [drafts, effectiveConfigs, toast],
+  );
 
-  return {
-    effectiveConfigs,
-    drafts,
-    busyPluginId,
-    testingId,
-    testResults,
-    resetDraft,
-    updateFieldValue,
-    updateSecretValue,
-    handleSaveForm,
-    handleClearSecret,
-    handleTestConnection,
-  };
+  return useMemo(
+    () => ({
+      effectiveConfigs,
+      drafts,
+      busyPluginId,
+      testingId,
+      testResults,
+      resetDraft,
+      updateFieldValue,
+      updateSecretValue,
+      handleSaveForm,
+      handleClearSecret,
+      handleTestConnection,
+    }),
+    [
+      busyPluginId,
+      drafts,
+      effectiveConfigs,
+      handleClearSecret,
+      handleSaveForm,
+      handleTestConnection,
+      resetDraft,
+      testResults,
+      testingId,
+      updateFieldValue,
+      updateSecretValue,
+    ],
+  );
 }
 
 export interface SdkPluginDetailViewProps {
@@ -392,17 +422,6 @@ export function SdkPluginDetailView({
           </div>
         </div>
         <div className="sdk-detail-head-actions">
-          {hasFields ? (
-            <PocketButton
-              size="sm"
-              variant="soft"
-              disabled={controller.testingId === entry.id}
-              data-testid={`sdk-plugin-test-btn-${entry.id}`}
-              onClick={() => void controller.handleTestConnection(entry)}
-            >
-              {controller.testingId === entry.id ? "测试中…" : "测试连接"}
-            </PocketButton>
-          ) : null}
           <PocketSwitch
             checked={enabled}
             disabled={!serverConnected || savingKey === entry.id}
@@ -559,6 +578,7 @@ export function SdkPluginDetailView({
                 size="sm"
                 variant="soft"
                 disabled={controller.testingId === entry.id}
+                data-testid={`sdk-plugin-test-btn-${entry.id}`}
                 onClick={() => void controller.handleTestConnection(entry)}
               >
                 {controller.testingId === entry.id ? "测试中…" : "测试连接"}
@@ -724,6 +744,7 @@ export function SdkPluginCenterSection({
   /* ---- Mode A: 2-Pane Master–Detail Split (AssistantPluginsSpace) ---- */
   if (layout === "master-detail") {
     return (
+      <div className="sdk-md-host">
       <div
         className={`sdk-md-shell${narrowDetailOpen ? " is-narrow-detail" : ""}`}
         data-testid={testId}
@@ -749,6 +770,7 @@ export function SdkPluginCenterSection({
                   const isActive = activeEntry?.id === entry.id;
                   const depText = (entry.requires ?? [])
                     .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
+                    .filter((depLabel) => !entry.summaryZh.includes(depLabel))
                     .join(" · ");
 
                   return (
@@ -816,6 +838,7 @@ export function SdkPluginCenterSection({
           ) : null}
         </main>
       </div>
+      </div>
     );
   }
 
@@ -849,9 +872,9 @@ export function SdkPluginCenterSection({
                 const savedCfg = controller.effectiveConfigs[entry.id];
                 const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
                 const isSelected = activeEntry?.id === entry.id;
-                const depNames = (entry.requires ?? []).map(
-                  (depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`,
-                );
+                const depNames = (entry.requires ?? [])
+                  .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
+                  .filter((depLabel) => !entry.summaryZh.includes(depLabel));
 
                 return (
                   <article

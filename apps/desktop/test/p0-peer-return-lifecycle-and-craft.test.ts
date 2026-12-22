@@ -36,9 +36,9 @@ test("PeerReturn renders compact centered strip on 1920px pane and auto-clears p
     import "./src/styles/app.css";
     import "./src/styles/chat-tools.css";
     import { ToastProvider } from "./src/components/PocketUI";
-    import { PeerMessageRow, PeerReturn } from "./src/components/PeerMessageRow";
+    import { PeerMessageRow, PeerNavigator, PeerReturn } from "./src/components/PeerMessageRow";
     import { liveStore } from "./src/lib/store";
-    import { openAgentTab, openTasksTab, shellStore } from "./src/shell/shellStore";
+    import { openAgentTab, openTasksTab, setWorkbenchMode, shellStore } from "./src/shell/shellStore";
     import type { Agent, PeerRow } from "@herdr-pocket/protocol";
 
     const AGENT_A: Agent = {
@@ -101,9 +101,31 @@ test("PeerReturn renders compact centered strip on 1920px pane and auto-clears p
 
     function Harness() {
       const activeId = shellStore.use((s) => s.active);
+      const workbenchMode = shellStore.use((s) => s.workbenchMode);
       const tabs = shellStore.use((s) => s.tabs);
       const activeTab = tabs.find((tab) => tab.id === activeId);
       const activeAgentKey = activeTab?.kind === "agent" ? activeTab.agentKey : null;
+      const [mobileMode, setMobileMode] = React.useState(false);
+      const [mobileAgent, setMobileAgent] = React.useState(AGENT_A.key);
+
+      if (mobileMode) {
+        return (
+          <ToastProvider>
+            <PeerNavigator.Provider value={(k) => setMobileAgent(k)}>
+              <div style={{ padding: 12 }}>
+                <button type="button" data-testid="trigger-unrelated-shell" onClick={() => openTasksTab()}>unrelated shell</button>
+                {mobileAgent === AGENT_A.key ? (
+                  <PeerMessageRow row={SAMPLE_ROW} origin={AGENT_A.key} />
+                ) : (
+                  <div data-testid="mobile-agent-b">
+                    <PeerReturn agentKey={AGENT_B.key} />
+                  </div>
+                )}
+              </div>
+            </PeerNavigator.Provider>
+          </ToastProvider>
+        );
+      }
 
       return (
         <ToastProvider>
@@ -113,8 +135,13 @@ test("PeerReturn renders compact centered strip on 1920px pane and auto-clears p
               <button type="button" data-testid="tab-b" onClick={() => openAgentTab(AGENT_B.key, "chat")}>Agent B</button>
               <button type="button" data-testid="tab-c" onClick={() => openAgentTab(AGENT_C.key, "chat")}>Agent C</button>
               <button type="button" data-testid="tab-tasks" onClick={() => openTasksTab()}>Tasks</button>
+              <button type="button" data-testid="mode-asst" onClick={() => setWorkbenchMode("assistant")}>Assistant Mode</button>
+              <button type="button" data-testid="mode-work" onClick={() => setWorkbenchMode("work")}>Work Mode</button>
+              <button type="button" data-testid="enter-mobile" onClick={() => { setMobileAgent(AGENT_A.key); setMobileMode(true); }}>Mobile Nav</button>
             </div>
-            {activeAgentKey === AGENT_A.key ? (
+            {workbenchMode === "assistant" ? (
+              <div data-testid="assistant-mode-view" style={{ flex: 1, padding: 16 }}>Assistant Mode</div>
+            ) : activeAgentKey === AGENT_A.key ? (
               <div className="chat-scroll" style={{ flex: 1, overflowY: "auto", padding: 16 }}>
                 <PeerMessageRow row={SAMPLE_ROW} origin={AGENT_A.key} />
               </div>
@@ -267,6 +294,32 @@ test("PeerReturn renders compact centered strip on 1920px pane and auto-clears p
       `Boolean(document.querySelector('[data-testid="peer-return-bar"]'))`,
     );
     assert.equal(afterTasksReturn, false, "Zombie .peer-return bar must clear when opening TaskBoard");
+
+    // 4. Re-jump A -> B, switch to Assistant workbenchMode -> back to Work mode -> MUST clear!
+    await cdp.evalJson(`document.querySelector('[data-testid="tab-a"]')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('.peer-sender'))");
+    await cdp.evalJson(`document.querySelector('.peer-sender')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"peer-return-bar\"]'))");
+    await cdp.evalJson(`document.querySelector('[data-testid="mode-asst"]')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-mode-view\"]'))");
+    await cdp.evalJson(`document.querySelector('[data-testid="mode-work"]')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"chat-stream-b\"]'))");
+    const afterAssistantModeReturn = await cdp.evalJson<boolean>(
+      `Boolean(document.querySelector('[data-testid="peer-return-bar"]'))`,
+    );
+    assert.equal(afterAssistantModeReturn, false, "Switching to Assistant mode must permanently clear .peer-return");
+
+    // 5. Mobile PeerNavigator jump MUST NOT be wiped by unrelated desktop shellStore mutations!
+    await cdp.evalJson(`document.querySelector('[data-testid="enter-mobile"]')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('.peer-sender'))");
+    await cdp.evalJson(`document.querySelector('.peer-sender')?.click()`);
+    await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"mobile-agent-b\"] [data-testid=\"peer-return-bar\"]'))");
+    await cdp.evalJson(`document.querySelector('[data-testid="trigger-unrelated-shell"]')?.click()`);
+    await new Promise((r) => setTimeout(r, 40));
+    const mobileBarIntact = await cdp.evalJson<boolean>(
+      `Boolean(document.querySelector('[data-testid="mobile-agent-b"] [data-testid="peer-return-bar"]'))`,
+    );
+    assert.equal(mobileBarIntact, true, "Unrelated desktop shellStore updates must NEVER clear Mobile PeerNavigator return bar");
 
     assert.deepEqual(cdp.pageErrors, []);
     assert.deepEqual(cdp.consoleErrors, []);

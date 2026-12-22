@@ -152,25 +152,58 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
   const distBlockRef = useRef<HTMLDivElement>(null);
   const lastLoadedUsageRef = useRef<AggregatedHostUsage | null>(null);
   const peakHeightRef = useRef<number>(0);
+  const lastWidthRef = useRef<number>(0);
   const [latchedMinHeight, setLatchedMinHeight] = useState<number>(0);
 
   if (usage.available) {
     lastLoadedUsageRef.current = usage;
   }
 
-  const isRefreshing = usage.loading && !usage.available && Boolean(lastLoadedUsageRef.current);
+  // Keep previous snapshot during both Frame-0 (`!anyLoaded && !loading`, before effect starts RPC)
+  // AND active RPC fetch (`loading`), while still showing true empty state once `anyLoaded && !loading`.
+  const isRefreshing =
+    !usage.available && (usage.loading || !usage.anyLoaded) && Boolean(lastLoadedUsageRef.current);
   const displayUsage = isRefreshing ? lastLoadedUsageRef.current! : usage;
+
+  useEffect(() => {
+    if (compact) return;
+    const el = panelRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) > 2) {
+        lastWidthRef.current = w;
+        peakHeightRef.current = 0;
+        setLatchedMinHeight(0);
+      } else if (w > 0 && lastWidthRef.current === 0) {
+        lastWidthRef.current = w;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
 
   useIsomorphicLayoutEffect(() => {
     if (compact) return;
     const el = panelRef.current;
     if (!el) return;
-    const h = Math.ceil(el.getBoundingClientRect().height);
+    const rect = el.getBoundingClientRect();
+    const w = Math.round(rect.width);
+    if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) > 2) {
+      lastWidthRef.current = w;
+      peakHeightRef.current = 0;
+      setLatchedMinHeight(0);
+      return;
+    }
+    if (w > 0 && lastWidthRef.current === 0) {
+      lastWidthRef.current = w;
+    }
+    const h = Math.ceil(rect.height);
     if (h > peakHeightRef.current) {
       peakHeightRef.current = h;
       setLatchedMinHeight(h);
     }
-  }, [compact, dimension, displayUsage.byDay.length, displayUsage.byHarness.length, displayUsage.byModel.length, displayUsage.byProject.length, window]);
+  }, [compact, dimension, displayUsage.byDay.length, displayUsage.byHarness.length, displayUsage.byModel.length, displayUsage.byProject.length, latchedMinHeight, window]);
 
   const preventFocusScroll = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();

@@ -343,8 +343,14 @@
 
 /* ---- 2-Pane Master–Detail Split (AssistantPluginsSpace) ---- */
 
-.sdk-md-shell {
+/* Container query host MUST wrap `.sdk-md-shell` because CSS Containment Level 3 forbids self-querying. */
+.sdk-md-host {
   container-type: inline-size;
+  min-width: 0;
+  width: 100%;
+}
+
+.sdk-md-shell {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   min-height: 460px;

@@ -788,14 +788,29 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       // 1-click dependency jump from sticker-studio -> image-gen dedicated detail subpage
       await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-dep-jump-image-gen"]')?.click()`);
       await cdp.waitFor("document.querySelector('[data-testid=\"sdk-plugin-detail-page\"]')?.getAttribute('data-plugin-detail') === 'image-gen'");
-      const imageDetailText = await cdp.evalJson<string>(
-        `document.querySelector('[data-testid="sdk-plugin-tools-meta-image-gen"]')?.textContent || ''`,
-      );
-      assert.match(imageDetailText, /image_generate/);
+      const imageDetailCheck = await cdp.evalJson<{ toolsText: string; testBtnCount: number }>(`(() => ({
+        toolsText: document.querySelector('[data-testid="sdk-plugin-tools-meta-image-gen"]')?.textContent || '',
+        testBtnCount: [...document.querySelectorAll('[data-testid="sdk-plugin-detail-page"] button')].filter(b => (b.textContent || '').trim() === '测试连接').length,
+      }))()`);
+      assert.match(imageDetailCheck.toolsText, /image_generate/);
+      assert.equal(imageDetailCheck.testBtnCount, 1, "Detail page must render exactly 1 测试连接 button (never duplicate in header + footer)");
 
       // Bidirectional reversibility: click Back returns cleanly to full 15-plugin catalog
       await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-detail-back"]')?.click()`);
       await cdp.waitFor("document.querySelectorAll('[data-testid^=\"sdk-plugin-card-\"]').length === 15");
+
+      // P1-2: sticker-studio card must NOT duplicate "联动 AI 生图" and must stay identical height to neighbor row
+      const stickerRowCheck = await cdp.evalJson<{ text: string; imgH: number; stickerH: number }>(`(() => {
+        const img = document.querySelector('[data-testid="sdk-plugin-card-image-gen"]');
+        const stk = document.querySelector('[data-testid="sdk-plugin-card-sticker-studio"]');
+        return {
+          text: stk?.textContent || '',
+          imgH: Math.round(img?.getBoundingClientRect().height || 0),
+          stickerH: Math.round(stk?.getBoundingClientRect().height || 0),
+        };
+      })()`);
+      assert.equal((stickerRowCheck.text.match(/联动 AI 生图/g) ?? []).length, 1, `Duplicate dep label in sticker-studio: ${stickerRowCheck.text}`);
+      assert.ok(Math.abs(stickerRowCheck.imgH - stickerRowCheck.stickerH) <= 2, `Catalog rows must have uniform height: img=${stickerRowCheck.imgH}, sticker=${stickerRowCheck.stickerH}`);
 
       // Light+Dark x Wide+Narrow geometry & occlusion audit for PluginsPane
       for (const theme of ["light", "dark"] as const) {
@@ -924,8 +939,11 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
             clipped: string[];
             occluded: string[];
             twoCardsSameRow: boolean;
+            stageW: number;
+            listW: number;
           }>(`(() => {
             const stage = document.querySelector('.v3-dot-drawer-stage');
+            const mdList = document.querySelector('[data-testid="assistant-plugins-space"] .sdk-md-list');
             const cards = [...document.querySelectorAll('[data-testid="assistant-plugins-space"] [data-testid^="sdk-plugin-card-"]')];
             const firstRect = cards[0]?.getBoundingClientRect();
             const secondRect = cards[1]?.getBoundingClientRect();
@@ -952,11 +970,17 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
               clipped,
               occluded,
               twoCardsSameRow: Boolean(firstRect && secondRect && Math.abs(firstRect.top - secondRect.top) < 4),
+              stageW: Math.round(stageRect?.width || 0),
+              listW: Math.round(mdList?.getBoundingClientRect().width || 0),
             };
           })()`);
           assert.equal(drawerGeom.cardCount, 15, `Expected 15 plugins in inline drawer (${theme} ${vw}x${vh})`);
           assert.equal(drawerGeom.overflowX, false, `Inline plugins drawer must have 0 horizontal overflow (${theme} ${vw}x${vh})`);
           assert.equal(drawerGeom.twoCardsSameRow, false, `Inline plugins drawer must stay single-column (${theme} ${vw}x${vh})`);
+          assert.ok(
+            drawerGeom.listW >= drawerGeom.stageW - 60,
+            `P0-1: Narrow drawer .sdk-md-list must span full drawer width (not squeezed to 280px): listW=${drawerGeom.listW}, stageW=${drawerGeom.stageW}`,
+          );
           assert.deepEqual(drawerGeom.clipped, [], `No clipped drawer controls (${theme} ${vw}x${vh})`);
           assert.deepEqual(drawerGeom.occluded, [], `No occluded drawer controls (${theme} ${vw}x${vh})`);
         }
@@ -1000,6 +1024,16 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       const savedPayloads = await cdp.evalJson<Array<{ id: string; body: { values?: Record<string, unknown> } }>>(`window.__BETA5_STATS__.getSavedPayloads()`);
       const rssSave = savedPayloads.find((p) => p.id === "rss-radar");
       assert.equal(rssSave?.body?.values?.defaultFeeds, "https://feeds.example.com/tech.xml", "Saving after quick-chip jump must preserve fetched Relay config values");
+
+      // P0-1: In narrow drawer detail view, detail pane MUST also span full drawer width (not squeezed to 280px)
+      const narrowDetailWidth = await cdp.evalJson<{ detailW: number; stageW: number }>(`(() => ({
+        detailW: Math.round(document.querySelector('[data-testid="sdk-plugin-detail-page"]')?.getBoundingClientRect().width || 0),
+        stageW: Math.round(document.querySelector('.v3-dot-drawer-stage')?.getBoundingClientRect().width || 0),
+      }))()`);
+      assert.ok(
+        narrowDetailWidth.detailW >= narrowDetailWidth.stageW - 60,
+        `Narrow drawer detail pane must fill drawer width: detailW=${narrowDetailWidth.detailW}, stageW=${narrowDetailWidth.stageW}`,
+      );
 
       // In narrow drawer detail view, Back button returns cleanly to the master list
       await cdp.evalJson(`document.querySelector('[data-testid="sdk-plugin-detail-back"]')?.click()`);

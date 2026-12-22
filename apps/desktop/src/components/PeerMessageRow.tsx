@@ -99,6 +99,7 @@ const navigation = createStore<{
     source: PeerAgentRef;
     tab?: string;
     pane?: string;
+    mobile?: boolean;
     scroll?: number;
     focus?: WeakRef<HTMLElement>;
   };
@@ -107,6 +108,7 @@ let peerJumpNavigationInFlight = false;
 
 function activeAgentKeyInShell(): string | null {
   const s = shellStore.get();
+  if (s.workbenchMode !== "work") return null;
   const tab = s.tabs.find((t) => t.id === s.active);
   if (!tab) return null;
   const leaf = focusedLeafOfTab(tab);
@@ -116,7 +118,7 @@ function activeAgentKeyInShell(): string | null {
 shellStore.subscribe(() => {
   if (peerJumpNavigationInFlight) return;
   const curJump = navigation.get().jump;
-  if (!curJump) return;
+  if (!curJump || curJump.mobile) return;
   if (activeAgentKeyInShell() !== curJump.target.agent) {
     navigation.set({ jump: undefined });
   }
@@ -124,16 +126,17 @@ shellStore.subscribe(() => {
 
 export function PeerReturn({ agentKey }: { agentKey: string }) {
   const mobileOpen = useContext(PeerNavigator);
+  const mobileOpenRef = useRef(mobileOpen);
+  mobileOpenRef.current = mobileOpen;
   const jump = navigation.use((s) => s.jump);
   const agents = liveStore.use((s) => s.agents);
   useEffect(() => {
-    if (!mobileOpen) return;
     return () => {
-      if (navigation.get().jump?.target.agent === agentKey) {
+      if (mobileOpenRef.current && navigation.get().jump?.target.agent === agentKey) {
         navigation.set({ jump: undefined });
       }
     };
-  }, [agentKey, mobileOpen]);
+  }, [agentKey]);
   if (
     jump?.target.agent !== agentKey ||
     jump.source.agent === agentKey ||
@@ -324,6 +327,7 @@ export function PeerMessageRow({
           source,
           tab: tab?.id,
           pane: pane?.origin ?? button.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId,
+          mobile: Boolean(mobileOpen),
           scroll: button.closest(".chat-scroll")?.scrollTop,
           focus: new WeakRef(button),
         },

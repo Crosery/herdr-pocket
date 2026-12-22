@@ -51,62 +51,73 @@ test("SpendOverviewPanel inside bottom-scrolled .sf-body keeps |ΔscrollTop| <= 
     }
 
     const USAGE_30D: AggregatedHostUsage = {
+      window: "30d",
       available: true,
       loading: false,
-      total: { costUsd: 184.6, sessions: 96, input: 12_400_000, output: 3_900_000, cacheRead: 2_100_000, cacheWrite: 0 },
+      anyLoaded: true,
+      updatedAt: 1,
+      total: { costUsd: 184.6, sessions: 96, prompts: 0, steps: 0, key: "total", label: "total", input: 12_400_000, output: 3_900_000, cacheRead: 2_100_000, cacheWrite: 0 },
       byDay: makeDays(28, 1),
       byProject: Array.from({ length: 8 }, (_, i) => ({
         key: "proj-" + i,
         label: "project-alpha-" + (i + 1),
         costUsd: Number((38 - i * 3.5).toFixed(2)),
         sessions: 14 - i,
+        prompts: 0,
+        steps: 0,
         input: 1_200_000,
         output: 380_000,
         cacheRead: 200_000,
         cacheWrite: 0,
       })),
       byHarness: [
-        { key: "claude", label: "Claude", costUsd: 112.4, sessions: 56, input: 8_000_000, output: 2_400_000, cacheRead: 1_500_000, cacheWrite: 0 },
-        { key: "codex", label: "Codex", costUsd: 52.2, sessions: 28, input: 3_200_000, output: 1_100_000, cacheRead: 400_000, cacheWrite: 0 },
-        { key: "gemini", label: "Gemini", costUsd: 20.0, sessions: 12, input: 1_200_000, output: 400_000, cacheRead: 200_000, cacheWrite: 0 },
+        { key: "claude", label: "Claude", costUsd: 112.4, sessions: 56, prompts: 0, steps: 0, input: 8_000_000, output: 2_400_000, cacheRead: 1_500_000, cacheWrite: 0 },
+        { key: "codex", label: "Codex", costUsd: 52.2, sessions: 28, prompts: 0, steps: 0, input: 3_200_000, output: 1_100_000, cacheRead: 400_000, cacheWrite: 0 },
+        { key: "gemini", label: "Gemini", costUsd: 20.0, sessions: 12, prompts: 0, steps: 0, input: 1_200_000, output: 400_000, cacheRead: 200_000, cacheWrite: 0 },
       ],
       byModel: [
-        { key: "claude-opus-4-6", label: "claude-opus-4-6", costUsd: 132.4, sessions: 64, input: 9_100_000, output: 2_800_000, cacheRead: 1_700_000, cacheWrite: 0 },
-        { key: "gpt-5.3-codex", label: "gpt-5.3-codex", costUsd: 52.2, sessions: 32, input: 3_300_000, output: 1_100_000, cacheRead: 400_000, cacheWrite: 0 },
+        { key: "claude-opus-4-6", label: "claude-opus-4-6", costUsd: 132.4, sessions: 64, prompts: 0, steps: 0, input: 9_100_000, output: 2_800_000, cacheRead: 1_700_000, cacheWrite: 0 },
+        { key: "gpt-5.3-codex", label: "gpt-5.3-codex", costUsd: 52.2, sessions: 32, prompts: 0, steps: 0, input: 3_300_000, output: 1_100_000, cacheRead: 400_000, cacheWrite: 0 },
       ],
-      hostCount: 1,
-      availableHosts: 1,
     };
 
-    const USAGE_LOADING_EMPTY: AggregatedHostUsage = {
+    // Exact Frame-0 state returned by aggregateMultiHostUsage before useEffect dispatches RPC.
+    const USAGE_FRAME0_UNCACHED: AggregatedHostUsage = {
+      window: "24h",
       available: false,
-      loading: true,
-      total: { costUsd: 0, sessions: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      loading: false,
+      anyLoaded: false,
+      updatedAt: 0,
+      total: { key: "total", label: "total", costUsd: 0, sessions: 0, prompts: 0, steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       byDay: [],
       byProject: [],
       byHarness: [],
       byModel: [],
-      hostCount: 1,
-      availableHosts: 0,
+    };
+
+    const USAGE_LOADING_EMPTY: AggregatedHostUsage = {
+      ...USAGE_FRAME0_UNCACHED,
+      loading: true,
     };
 
     const USAGE_24H: AggregatedHostUsage = {
+      window: "24h",
       available: true,
       loading: false,
-      total: { costUsd: 8.4, sessions: 5, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
+      anyLoaded: true,
+      updatedAt: 2,
+      total: { key: "total", label: "total", costUsd: 8.4, sessions: 5, prompts: 0, steps: 0, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
       byDay: makeDays(1, 0.5),
       byProject: [
-        { key: "proj-0", label: "herdr-pocket", costUsd: 6.2, sessions: 4, input: 300_000, output: 80_000, cacheRead: 60_000, cacheWrite: 0 },
-        { key: "proj-1", label: "relay-ops", costUsd: 2.2, sessions: 1, input: 120_000, output: 30_000, cacheRead: 20_000, cacheWrite: 0 },
+        { key: "proj-0", label: "herdr-pocket", costUsd: 6.2, sessions: 4, prompts: 0, steps: 0, input: 300_000, output: 80_000, cacheRead: 60_000, cacheWrite: 0 },
+        { key: "proj-1", label: "relay-ops", costUsd: 2.2, sessions: 1, prompts: 0, steps: 0, input: 120_000, output: 30_000, cacheRead: 20_000, cacheWrite: 0 },
       ],
       byHarness: [
-        { key: "claude", label: "Claude", costUsd: 8.4, sessions: 5, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
+        { key: "claude", label: "Claude", costUsd: 8.4, sessions: 5, prompts: 0, steps: 0, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
       ],
       byModel: [
-        { key: "claude-opus-4-6", label: "claude-opus-4-6", costUsd: 8.4, sessions: 5, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
+        { key: "claude-opus-4-6", label: "claude-opus-4-6", costUsd: 8.4, sessions: 5, prompts: 0, steps: 0, input: 420_000, output: 110_000, cacheRead: 80_000, cacheWrite: 0 },
       ],
-      hostCount: 1,
-      availableHosts: 1,
     };
 
     function Harness() {
@@ -116,9 +127,12 @@ test("SpendOverviewPanel inside bottom-scrolled .sf-body keeps |ΔscrollTop| <= 
       const handleWindowChange = (next: HostUsageWindow) => {
         setWin(next);
         if (next === "24h") {
-          // Simulate uncached RPC delay (120ms empty loading state).
-          setUsage(USAGE_LOADING_EMPTY);
-          window.setTimeout(() => setUsage(USAGE_24H), 120);
+          // Stage 1: Frame-0 before RPC begins (available:false, loading:false, anyLoaded:false)
+          setUsage(USAGE_FRAME0_UNCACHED);
+          // Stage 2: In-flight RPC loading state
+          window.setTimeout(() => setUsage(USAGE_LOADING_EMPTY), 60);
+          // Stage 3: RPC resolved
+          window.setTimeout(() => setUsage(USAGE_24H), 140);
         } else {
           setUsage(USAGE_30D);
         }
@@ -216,13 +230,26 @@ test("SpendOverviewPanel inside bottom-scrolled .sf-body keeps |ΔscrollTop| <= 
     })()`);
     assert.ok(beforeScrollTop > 100, `Expected non-trivial bottom scrollTop, got ${beforeScrollTop}`);
 
-    // 1. Click `今日` -> verify heat grid stays mounted during 120ms loading AND |ΔscrollTop| <= 1 both during and after fetch.
+    // 1. Click `今日` -> check Frame-0 (available:false, loading:false, anyLoaded:false), then mid-loading, then resolved!
     await cdp.evalJson(`(() => {
       const btn = [...document.querySelectorAll('.spend-seg-btn')].find(b => b.textContent?.trim() === '今日');
       btn?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
       btn?.click();
     })()`);
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 15));
+    const frame0 = await cdp.evalJson<{ scrollTop: number; hasHeat: boolean; isRefreshing: boolean }>(`(() => ({
+      scrollTop: document.querySelector('[data-testid="sf-body-scroll"]').scrollTop,
+      hasHeat: Boolean(document.querySelector('[data-testid="spend-heat-grid"]')),
+      isRefreshing: document.querySelector('[data-testid="quotas-spend-panel"]').classList.contains('is-refreshing'),
+    }))()`);
+    assert.equal(frame0.hasHeat, true, "Frame-0 (!anyLoaded, !loading) must keep heat grid mounted without flashing empty");
+    assert.equal(frame0.isRefreshing, true, "Frame-0 must enter refreshing state");
+    assert.ok(
+      Math.abs(frame0.scrollTop - beforeScrollTop) <= 1,
+      `Scroll jumped on Frame-0: before=${beforeScrollTop}, frame0=${frame0.scrollTop}`,
+    );
+
+    await new Promise((r) => setTimeout(r, 70));
     const midLoading = await cdp.evalJson<{ scrollTop: number; hasHeat: boolean; isRefreshing: boolean }>(`(() => ({
       scrollTop: document.querySelector('[data-testid="sf-body-scroll"]').scrollTop,
       hasHeat: Boolean(document.querySelector('[data-testid="spend-heat-grid"]')),
