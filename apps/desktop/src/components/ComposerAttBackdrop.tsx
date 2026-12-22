@@ -128,7 +128,12 @@ export function ComposerAttBackdrop({
     };
     verify();
     const raf = requestAnimationFrame(verify);
-    return () => cancelAnimationFrame(raf);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(verify) : null;
+    ro?.observe(ta);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
   }, [backdropRef, shown, textareaRef, tokens, visible]);
 
   return (
