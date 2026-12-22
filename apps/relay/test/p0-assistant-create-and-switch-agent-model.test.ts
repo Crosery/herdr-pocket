@@ -378,6 +378,29 @@ test("Relay Assistant E2E: create_agent with model+effort, model-only launcher i
     assert.match(ambiguousOut!, /有多个已安装程序都提供「Claude Opus 5.5」/);
     assert.match(ambiguousOut!, /antigravity.*claude|claude.*antigravity/);
 
+    // 4b. create_space with model-only infers launcher cleanly; multi-match asks; no launcher+no model still defaults to shell!
+    const [spaceInferredOut] = await turn(phone, viewer, "新建一个调研2空间用 Gemini Helium", [
+      ["create_space", { device: "Mac Studio", name: "调研2", model: "Gemini Helium", effort: "high" }],
+    ]);
+    const spaceCreateRpc = calls.filter((c) => c.method === "agent.create").at(-1)!;
+    assert.equal(spaceCreateRpc.params.launcher, "antigravity");
+    assert.equal(spaceCreateRpc.params.spaceName, "调研2");
+    assert.equal(spaceCreateRpc.params.model, "Gemini Helium");
+    assert.equal(spaceCreateRpc.params.effort, "high");
+    assert.match(spaceInferredOut!, /已按 gemini-helium（high）启动/);
+
+    const [spaceAmbiguousOut] = await turn(phone, viewer, "新建一个测试2空间用 Claude Opus 5.5", [
+      ["create_space", { device: "Mac Studio", name: "测试2", model: "Claude Opus 5.5" }],
+    ]);
+    assert.match(spaceAmbiguousOut!, /有多个已安装程序都提供「Claude Opus 5.5」/);
+
+    await turn(phone, viewer, "新建一个空白空间叫沙盒", [
+      ["create_space", { device: "Mac Studio", name: "沙盒" }],
+    ]);
+    const blankSpaceRpc = calls.filter((c) => c.method === "agent.create").at(-1)!;
+    assert.equal(blankSpaceRpc.params.launcher, "shell");
+    assert.equal(blankSpaceRpc.params.spaceName, "沙盒");
+
     // 5. set_agent_model live switch via AssistantAction (kind: "set_model") in BOTH direct and ask-first modes.
     const [switchOut] = await turn(phone, viewer, "把调研任务切到 Gemini Carbon 中等强度", [
       ["set_agent_model", { agent: "调研任务", model: "gemini-4-carbon", effort: "medium" }],
@@ -398,10 +421,20 @@ test("Relay Assistant E2E: create_agent with model+effort, model-only launcher i
     assert.equal(switchCard.effort, "medium");
     assert.doesNotMatch(switchCard.result ?? "", RAW_ENUM_LEAK_RE);
 
-    // Ask-first confirmation preserves model & effort across pending -> confirm!
+    // Ask-first confirmation preserves model & effort across pending -> confirm (including effort-only summary wording!).
     await api("/v1/assistant/settings", { token: phone.token, body: { confirm: "always" } });
     try {
       await viewer.next((f) => f.type === "assistant_reset");
+      await turn(phone, viewer, "开一个高思考强度的 agy", [
+        ["create_agent", { device: "Mac Studio", launcher: "agy", effort: "high" }],
+      ]);
+      items = (await api("/v1/assistant", { token: phone.token })).json.items as AssistantItem[];
+      const effortOnlyPending = items.find((i) => i.action?.kind === "create" && i.action.state === "pending")!.action!;
+      assert.equal(effortOnlyPending.model, undefined);
+      assert.equal(effortOnlyPending.effort, "high");
+      assert.match(effortOnlyPending.summary, /Antigravity（思考等级 high）/);
+      await relay.assistant.decide(effortOnlyPending.id, "cancel");
+
       await turn(phone, viewer, "切到 gemini-helium xhigh", [
         ["set_agent_model", { agent: "调研任务", model: "gemini-helium", effort: "xhigh" }],
       ]);

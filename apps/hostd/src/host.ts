@@ -6856,17 +6856,6 @@ export class Host {
           }
         }
       }
-      const worktreeBranch = str(p.worktreeBranch, 120);
-      if (worktreeBranch) {
-        if (p.space) throw new RpcFailure("bad_request", "在已有空间里不能再创建独立 Git Worktree");
-        if (!folder) throw new RpcFailure("bad_request", "创建 Git Worktree 需要先指定仓库目录");
-        try {
-          folder = await createWorktreeFolder(folder, worktreeBranch);
-        } catch (e) {
-          throw new RpcFailure("bad_request", (e as Error).message);
-        }
-      }
-      const task = str(p.task, 20_000);
       let modelPlan: ReturnType<typeof resolveLauncherModelSelection>;
       let launchArgv: string[];
       try {
@@ -6882,6 +6871,17 @@ export class Host {
       } catch (e) {
         throw new RpcFailure("bad_request", (e as Error).message);
       }
+      const worktreeBranch = str(p.worktreeBranch, 120);
+      if (worktreeBranch) {
+        if (p.space) throw new RpcFailure("bad_request", "在已有空间里不能再创建独立 Git Worktree");
+        if (!folder) throw new RpcFailure("bad_request", "创建 Git Worktree 需要先指定仓库目录");
+        try {
+          folder = await createWorktreeFolder(folder, worktreeBranch);
+        } catch (e) {
+          throw new RpcFailure("bad_request", (e as Error).message);
+        }
+      }
+      const task = str(p.task, 20_000);
       const hasModelRequest = Boolean(modelPlan.requestedModel || modelPlan.requestedEffort);
       const modelTelemetry = (
         applied?: "argv" | "switched" | "unsupported" | "failed",

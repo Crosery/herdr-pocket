@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { AgentModelOption } from "@herdr-pocket/protocol";
+import type { Agent, AgentModelOption } from "@herdr-pocket/protocol";
 import {
   HerdrApp,
   launcherArgv,
@@ -17,6 +18,7 @@ import {
   getHarnessModels,
   readCachedHarnessModelsSync,
   resolveLauncherModelSelection,
+  setAgentModelAndThinking,
   summarizeLauncherModelsSync,
 } from "../src/models.ts";
 
@@ -520,4 +522,84 @@ test("non-blocking ACP disk cache discovery & harness.models RPC return cached m
   assert.equal(rpcModels.supportsLaunchEffort, true);
   assert.ok(rpcModels.models.length > 0);
   host.stop();
+});
+
+test("Host agent.create validates model/effort BEFORE createWorktreeFolder so invalid inputs create 0 git branches or worktrees", async () => {
+  const parentDir = join(tmp, "wt-guard-parent");
+  const repoDir = join(parentDir, "demo-repo");
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["-C", repoDir, "init", "-q"]);
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "demo@pocket.example.com"]);
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Demo"]);
+  writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+  execFileSync("git", ["-C", repoDir, "add", "README.md"]);
+  execFileSync("git", ["-C", repoDir, "commit", "-q", "-m", "init"]);
+
+  const host = new Host({
+    config: { server: "http://127.0.0.1:9", token: "t", deviceId: "dev-wt", name: "mac-wt" },
+    log: () => {},
+  });
+  host.sources = ["hc"];
+  (host as any).launchersCache = {
+    at: Date.now(),
+    list: Promise.resolve([
+      { id: "antigravity", label: "Antigravity", takesTask: false, supportsLaunchModel: true, supportsLaunchEffort: true },
+    ]),
+  };
+  let spawns = 0;
+  host.app.create = async () => {
+    spawns += 1;
+    return { space: "sp1", tab: "tb1", terminal: "t1" };
+  };
+
+  await assert.rejects(
+    () =>
+      (host as any).handlers["agent.create"](
+        {
+          launcher: "antigravity",
+          folder: repoDir,
+          worktreeBranch: "feat/should-never-exist",
+          model: "$(whoami)",
+        },
+        "viewer",
+      ),
+    (e: any) => e?.code === "bad_request",
+  );
+  assert.equal(spawns, 0, "invalid model must never spawn terminal");
+  assert.equal(existsSync(join(parentDir, ".herdr-worktrees")), false, "invalid model must never create worktree directory on disk");
+  const branches = execFileSync("git", ["-C", repoDir, "branch", "--list", "feat/should-never-exist"], { encoding: "utf8" }).trim();
+  assert.equal(branches, "", "invalid model must never create git branch");
+  host.stop();
+});
+
+test("setAgentModelAndThinking auto-fills extractedEffort from human phrase alias when thinkingLevel is omitted", async () => {
+  const sent: string[] = [];
+  const agyAgent: Agent = {
+    key: "dev-1/hc:t7",
+    deviceId: "dev-1",
+    source: "hc",
+    localId: "t7",
+    harness: "antigravity",
+    status: "idle",
+    isShell: false,
+    updatedAt: Date.now(),
+  };
+  const res = await setAgentModelAndThinking(
+    agyAgent,
+    { modelId: "Gemini Helium high" },
+    {
+      agyCatalog: AGY_SAMPLE_CATALOG,
+      hc: {
+        send: async (_addr, text) => {
+          sent.push(text);
+        },
+        input: async () => {},
+        keys: async () => {},
+        snapshotText: async () => "antigravity ready > ",
+      },
+    },
+  );
+  assert.equal(res.currentModel, "gemini-helium-high");
+  assert.equal(res.currentThinking, "high");
+  assert.ok(sent.some((cmd) => cmd.includes("/model gemini-helium-high")), `expected /model gemini-helium-high in ${JSON.stringify(sent)}`);
 });

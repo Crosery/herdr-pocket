@@ -2993,7 +2993,7 @@ export async function setAgentModelAndThinking(
   }
 
   let modelId = rawModelId;
-  const thinkingLevel = rawThinkingLevel;
+  let thinkingLevel = rawThinkingLevel;
 
   if (modelId && (/\s/.test(modelId) || hNorm === "antigravity")) {
     const catalog =
@@ -3003,6 +3003,9 @@ export async function setAgentModelAndThinking(
     const aliasHit = resolveHumanModelAlias(hNorm, modelId, catalog);
     if (aliasHit.matchedCatalog && aliasHit.modelId) {
       modelId = aliasHit.modelId;
+      if (!thinkingLevel && aliasHit.extractedEffort) {
+        thinkingLevel = aliasHit.extractedEffort;
+      }
     }
   }
 

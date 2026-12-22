@@ -6612,12 +6612,17 @@ export class Assistant {
         if (!offer.canCreate) throw new Error(`「${this.deviceName(id)}」现在不能新开：${offer.reason ?? "原因不明"}`);
         const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
         const effort = typeof input.effort === "string" && input.effort.trim() ? input.effort.trim().toLowerCase().slice(0, 32) : undefined;
-        // A space of its own starts with a plain terminal unless a program is named.
-        const wanted = typeof input.launcher === "string" && input.launcher.trim() ? input.launcher.trim() : name === "create_space" ? "shell" : "";
+        // A space of its own starts with a plain terminal unless a program or model is named.
+        const wanted =
+          typeof input.launcher === "string" && input.launcher.trim()
+            ? input.launcher.trim()
+            : name === "create_space" && !model
+              ? "shell"
+              : "";
         let launcher: LaunchOption;
         if (wanted) {
           launcher = offer.launchers.find((l) => l.id === wanted) ?? pickLauncher(offer.launchers, wanted);
-        } else if (name === "create_agent" && model) {
+        } else if (model) {
           launcher = inferLauncherFromModel(offer.launchers, model);
         } else {
           throw new Error(`需要 launcher。这台电脑能开：${offer.launchers.map((l) => `${l.id}（${l.label}）`).join("、")}`);
@@ -6639,7 +6644,13 @@ export class Assistant {
               ? "普通终端不接任务，任务没交给它。"
               : `${launcher.label} 启动时不能带任务，这台电脑的 hostd 也还不会替它打进去（要更新），任务没交给它；等它起来再用 send_to_agent 发。`
             : "";
-        const modelSpecText = [model, effort].filter(Boolean).join(" · ");
+        const modelSpecText = model
+          ? effort
+            ? `${model} · ${effort}`
+            : model
+          : effort
+            ? `思考等级 ${effort}`
+            : "";
         const metaParen = modelSpecText
           ? `（${[modelSpecText, folder].filter(Boolean).join("，")}）`
           : folder
