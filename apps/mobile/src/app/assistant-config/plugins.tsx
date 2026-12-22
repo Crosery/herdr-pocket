@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Linking, Pressable, ScrollView, View, type ImageSourcePropType } from "react-native";
+import { Linking, Pressable, ScrollView, StyleSheet, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
 import * as Clipboard from "expo-clipboard";
@@ -1261,40 +1261,63 @@ export default function PluginsScreen() {
         {showPlugins ? (
           <View
             testID="mobile-marketplace-audience-filter"
-            style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}
+            accessibilityRole="tablist"
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 18,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: p.divider,
+            }}
           >
             {(
               [
-                ["all", `全部插件 ${mobileAudienceCounts.all}`],
-                ["assistant", `小羊专属 ${mobileAudienceCounts.assistant}`],
-                ["shared", `智能体与小羊通用 ${mobileAudienceCounts.shared}`],
+                ["all", "全部插件", mobileAudienceCounts.all],
+                ["assistant", "小羊专属", mobileAudienceCounts.assistant],
+                ["shared", "智能体与小羊通用", mobileAudienceCounts.shared],
               ] as const
-            ).map(([id, label]) => {
+            ).map(([id, label, count]) => {
               const active = audienceFilter === id;
               return (
                 <Pressable
                   key={id}
                   testID={`mobile-audience-${id}`}
-                  accessibilityRole="button"
+                  accessibilityRole="tab"
                   accessibilityState={{ selected: active }}
                   onPress={() => setAudienceFilter(id)}
                   style={{
-                    paddingHorizontal: 11,
-                    paddingVertical: 6,
-                    borderRadius: radius.pill,
-                    backgroundColor: active ? p.accentContainer : p.surface,
-                    borderWidth: 1,
-                    borderColor: active ? p.primary : p.divider,
+                    flexDirection: "row",
+                    alignItems: "baseline",
+                    gap: 4,
+                    paddingHorizontal: 2,
+                    paddingTop: 6,
+                    paddingBottom: 9,
+                    marginBottom: -StyleSheet.hairlineWidth,
+                    borderRadius: 0,
+                    borderWidth: 0,
+                    borderBottomWidth: 2,
+                    borderBottomColor: active ? p.ink : "transparent",
+                    backgroundColor: "transparent",
                   }}
                 >
                   <Text
                     style={{
-                      fontSize: 12,
+                      fontSize: 13.5,
                       fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
-                      color: active ? p.accentText : p.muted,
+                      color: active ? p.ink : p.muted,
                     }}
                   >
                     {label}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontFamily: fonts.mono,
+                      color: active ? p.muted : p.faint,
+                    }}
+                  >
+                    {String(count)}
                   </Text>
                 </Pressable>
               );

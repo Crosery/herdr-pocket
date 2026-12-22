@@ -42,11 +42,22 @@ const STUBS: Record<string, string> = {
     export const FlatList = ({ ListHeaderComponent }) => React.createElement("div", { "data-rn": "FlatList" }, typeof ListHeaderComponent === "function" ? React.createElement(ListHeaderComponent) : ListHeaderComponent);
     export const Image = ({ testID }) => React.createElement("img", { "data-rn": "Image", "data-testid": testID });
     export const TextInput = ({ value, placeholder }) => React.createElement("input", { value: value || "", placeholder: placeholder || "", readOnly: true });
-    export const Pressable = ({ children, testID, accessibilityLabel, onPress }) => {
+    export const Pressable = ({ children, testID, accessibilityLabel, accessibilityRole, style, onPress }) => {
       if (testID && typeof onPress === "function") globalThis.__hpBeta5PressHandlers.set(testID, onPress);
+      const flat = typeof style === "function" ? style({ pressed: false }) : style;
       return React.createElement(
         "button",
-        { type: "button", "data-rn": "Pressable", "data-testid": testID, "aria-label": accessibilityLabel },
+        {
+          type: "button",
+          "data-rn": "Pressable",
+          "data-testid": testID,
+          "aria-label": accessibilityLabel,
+          role: accessibilityRole,
+          "data-border-radius": flat && flat.borderRadius !== undefined ? String(flat.borderRadius) : "",
+          "data-border-width": flat && flat.borderWidth !== undefined ? String(flat.borderWidth) : "",
+          "data-bg": flat && flat.backgroundColor !== undefined ? String(flat.backgroundColor) : "",
+          "data-border-bottom-width": flat && flat.borderBottomWidth !== undefined ? String(flat.borderBottomWidth) : "",
+        },
         typeof children === "function" ? children({ pressed: false }) : children,
       );
     };
@@ -240,11 +251,16 @@ const { MobileSdkPluginCenter } = await import("../src/components/MobileSdkPlugi
 test("Mobile PluginsScreen places Assistant SDK & Shared Capability plugins at top above Themes, separates webhook notifications, and renders audience filter", () => {
   const html = renderToStaticMarkup(React.createElement(PluginsScreen));
 
-  // 1. Audience filter bar present with all 3 human-friendly pills
+  // 1. Audience filter bar uses minimal borderless underline text tabs (ZERO oval pill borders!)
   assert.ok(html.includes('data-testid="mobile-marketplace-audience-filter"'));
   assert.ok(html.includes('data-testid="mobile-audience-all"'));
   assert.ok(html.includes('data-testid="mobile-audience-assistant"'));
   assert.ok(html.includes('data-testid="mobile-audience-shared"'));
+  assert.match(
+    html,
+    /data-testid="mobile-audience-all"[^>]*role="tab"[^>]*data-border-radius="0"[^>]*data-border-width="0"[^>]*data-bg="transparent"[^>]*data-border-bottom-width="2"/,
+    "Mobile audience filter must render borderless underline text tabs, never rounded pills",
+  );
 
   // 2. Section order: Assistant SDK -> Shared Capabilities -> Notifications -> Themes (never buried below Themes!)
   const asstIdx = html.indexOf('data-testid="mobile-mkt-section-assistant-sdk"');

@@ -726,6 +726,33 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       assert.equal(mktAudit.hasForbiddenWord, false, "Marketplace copy must never emit retired wording");
       assert.equal(mktAudit.hasAudienceFilter, true);
 
+      // User preference guardrail: Audience filter MUST be minimal borderless underline text tabs (ZERO oval pill borders!)
+      const mktTabStyle = await cdp.evalJson<{
+        borderRadius: string;
+        bg: string;
+        topW: string;
+        leftW: string;
+        rightW: string;
+        activeBottomW: string;
+      }>(`(() => {
+        const el = document.querySelector('[data-testid="marketplace-audience-all"]');
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          borderRadius: cs?.borderRadius || '',
+          bg: cs?.backgroundColor || '',
+          topW: cs?.borderTopWidth || '',
+          leftW: cs?.borderLeftWidth || '',
+          rightW: cs?.borderRightWidth || '',
+          activeBottomW: cs?.borderBottomWidth || '',
+        };
+      })()`);
+      assert.equal(mktTabStyle.borderRadius, "0px", "Marketplace audience tabs must NOT be rounded pills");
+      assert.equal(mktTabStyle.bg, "rgba(0, 0, 0, 0)", "Marketplace audience tabs must have transparent background");
+      assert.equal(mktTabStyle.topW, "0px");
+      assert.equal(mktTabStyle.leftW, "0px");
+      assert.equal(mktTabStyle.rightW, "0px");
+      assert.equal(mktTabStyle.activeBottomW, "2px", "Active audience tab must show 2px bottom underline");
+
       // P1-4: Mounting two SdkPluginCenterSection slices simultaneously must single-flight to exactly 1 configs request
       const initialFetchCount = await cdp.evalJson<number>(`window.__BETA5_STATS__.getConfigsFetchCount()`);
       assert.equal(initialFetchCount, 1, `Expected single-flight GET /v1/assistant/plugins/configs count=1, got ${initialFetchCount}`);
@@ -858,6 +885,19 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       // Click dot-plugins-row -> opens inline plugins drawer in clean 1-column layout
       await cdp.evalJson(`document.querySelector('[data-testid="dot-plugins-row"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-plugins-space\"]'))");
+
+      const drawerTabStyle = await cdp.evalJson<{ borderRadius: string; bg: string; activeBottomW: string }>(`(() => {
+        const el = document.querySelector('[data-testid="assistant-plugins-audience-all"]');
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          borderRadius: cs?.borderRadius || '',
+          bg: cs?.backgroundColor || '',
+          activeBottomW: cs?.borderBottomWidth || '',
+        };
+      })()`);
+      assert.equal(drawerTabStyle.borderRadius, "0px", "Inline plugins drawer audience tabs must NOT be rounded pills");
+      assert.equal(drawerTabStyle.bg, "rgba(0, 0, 0, 0)");
+      assert.equal(drawerTabStyle.activeBottomW, "2px");
 
       for (const theme of ["light", "dark"] as const) {
         for (const [vw, vh] of [

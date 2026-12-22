@@ -201,57 +201,63 @@
   color: var(--faint);
 }
 
-/* ---- Extension Marketplace Audience Filter Bar & Section Hierarchy ---- */
+/* ---- Extension Marketplace Audience Filter Bar (Minimal Borderless Underline Tabs) ---- */
 
 .mkt-audience-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 20px;
   flex-wrap: wrap;
-  padding: 2px 0 4px;
+  padding: 0;
+  border-bottom: 1px solid var(--divider);
 }
 
 .mkt-audience-pill {
   appearance: none;
+  position: relative;
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--divider);
-  background: var(--surface);
+  align-items: baseline;
+  gap: 5px;
+  padding: 7px 2px 9px;
+  margin-bottom: -1px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
   color: var(--muted);
   font-family: inherit;
-  font-size: calc(12px * var(--ts, 1));
-  font-weight: 600;
-  line-height: 1.3;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 500;
+  line-height: 1.35;
   cursor: pointer;
-  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  transition: color 140ms var(--ease-out), border-color 140ms var(--ease-out);
 }
 
 .mkt-audience-pill:hover {
-  background: var(--surface-2);
+  background: transparent;
   color: var(--ink);
 }
 
 .mkt-audience-pill.is-active {
-  background: var(--accent-soft);
-  border-color: var(--line-pink);
-  color: var(--accent-text);
+  background: transparent;
+  border-bottom-color: var(--ink);
+  color: var(--ink);
+  font-weight: 700;
 }
 
 .mkt-audience-count {
   font-family: var(--font-mono);
-  font-size: calc(10.5px * var(--ts, 1));
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--surface-2);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 500;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--faint);
 }
 
 .mkt-audience-pill.is-active .mkt-audience-count {
-  background: color-mix(in srgb, var(--primary) 16%, transparent);
-  color: var(--accent-text);
+  background: transparent;
+  color: var(--muted);
 }
 
 .mkt-sec-sub {
