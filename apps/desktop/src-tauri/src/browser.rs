@@ -4543,4 +4543,38 @@ mod tests {
             "about:srcdoc must route to an allowed search URL instead of hitting REFUSED"
         );
     }
+
+    #[test]
+    fn label_for_enforces_surface_id_contract_and_accepts_hashed_html_ids() {
+        assert_eq!(
+            label_for("html:1:7f9a3c21b04e"),
+            Ok("browser-html:1:7f9a3c21b04e".to_string())
+        );
+        assert_eq!(
+            label_for("html:n:0123456789abcdef"),
+            Ok("browser-html:n:0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            label_for("html-preview-1"),
+            Ok("browser-html-preview-1".to_string())
+        );
+        assert_eq!(label_for(""), Err("浏览器页面的编号不对".to_string()));
+        assert_eq!(
+            label_for("file-html:1:local:/workspace/v0.3.46-beta.5-delivery-report.html"),
+            Err("浏览器页面的编号不对".to_string())
+        );
+        assert_eq!(
+            label_for("delivery-report.html"),
+            Err("浏览器页面的编号不对".to_string())
+        );
+        assert_eq!(
+            label_for("path/with/slash"),
+            Err("浏览器页面的编号不对".to_string())
+        );
+        let overlong = "a".repeat(33);
+        assert_eq!(
+            label_for(&overlong),
+            Err("浏览器页面的编号不对".to_string())
+        );
+    }
 }

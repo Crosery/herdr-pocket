@@ -4609,9 +4609,15 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
 
 .peer-return {
   flex-shrink: 0;
-  padding: 2px 12px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--divider);
+  align-self: center;
+  width: fit-content;
+  max-width: min(440px, calc(100% - 24px));
+  margin: 6px auto 2px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface) 92%, var(--surface-2));
+  box-shadow: var(--shadow-sm);
 }
 
 /* Keep the Pocket controls and their keyboard behavior, but use one shared
@@ -4631,8 +4637,13 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
   gap: 6px;
 }
 
-.peer-head .pk-btn.peer-sender, .peer-return .pk-btn.ghost {
+.peer-head .pk-btn.peer-sender {
   margin-inline-start: -5px;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.peer-return .pk-btn.ghost {
   color: var(--ink);
   font-weight: 600;
 }
@@ -4662,8 +4673,8 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
 }
 .peer-head .pk-icon-btn, .peer-return .pk-icon-btn { flex: none; }
 .peer-head .pk-icon-btn.sm, .peer-return .pk-icon-btn.sm { width: 26px; }
-.peer-return .pk-icon-btn { margin-inline-start: auto; }
-.peer-return-name { color: var(--ink); font-weight: 600; }
+.peer-return .pk-icon-btn { margin-inline-start: 2px; }
+.peer-return-name { color: var(--ink); font-weight: 600; max-width: 280px; }
 
 .peer-direction {
   flex-shrink: 0;

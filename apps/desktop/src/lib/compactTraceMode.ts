@@ -227,9 +227,48 @@ function truncateInline(raw: string, maxChars = COMPACT_TRACE_SNIPPET_MAX_CHARS)
   return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact;
 }
 
+const INTERNAL_CHANNEL_PROMPT_PREFIX_RES: readonly RegExp[] = [
+  /^(?:Private\s+direct\s+message|Direct\s+message|Group\s+message|Channel\s+message|Incoming\s+message)\s+received\s+from\s+[^\n.。!！…]*[.。!！…]*\s*/i,
+  /^(?:Direct\s+natural\s+langua[^\n.。!！…]*|Reply\s+directly\s+in\s+natural\s+langua[^\n.。!！…]*|Respond\s+directly\s+in\s+natural\s+langua[^\n.。!！…]*|Do\s+not\s+expose\s+internal[^\n.。!！…]*)[.。!！…]*\s*/i,
+  /^\[(?:internal|system|channel)\s+context\][^\n]*\s*/i,
+];
+
+/**
+ * Strips internal English channel-routing wrapper boilerplate (e.g.
+ * `"Private direct message received from QQ. Direct natural language..."`)
+ * from user-visible thinking preview snippets while preserving real Chinese/English reasoning.
+ */
+export function sanitizeThinkingPreviewText(raw: string): string {
+  if (!raw) return "";
+  const lines = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
+  for (const rawLine of lines) {
+    let cleaned = stripInlineMarkdownNoise(rawLine);
+    if (!cleaned) continue;
+    let changed = true;
+    while (changed && cleaned) {
+      changed = false;
+      for (const re of INTERNAL_CHANNEL_PROMPT_PREFIX_RES) {
+        const next = cleaned.replace(re, "").trim();
+        if (next !== cleaned) {
+          cleaned = next;
+          changed = true;
+        }
+      }
+    }
+    if (cleaned && !GENERIC_THINKING_PLACEHOLDERS.has(cleaned)) {
+      return cleaned;
+    }
+  }
+  return "";
+}
+
 function extractCleanThinkingSummary(raw: string, streaming: boolean): string {
   const preview = extractThinkingPreview(raw, streaming);
-  const compact = truncateInline(preview);
+  const sanitized = sanitizeThinkingPreviewText(preview) || sanitizeThinkingPreviewText(raw);
+  const compact = truncateInline(sanitized);
   if (!compact || GENERIC_THINKING_PLACEHOLDERS.has(compact)) return "";
   return compact;
 }
@@ -474,7 +513,7 @@ export function buildDeepSeekHeaderSummary(
         stripRedundantVerbPrefix(activeActionVerb ?? "", rawActiveSnippet),
       )
     : "";
-  const fallbackDetail = truncateInline(row.detailLine || "");
+  const fallbackDetail = truncateInline(sanitizeThinkingPreviewText(row.detailLine || "") || "");
   const cleanFallbackDetail = GENERIC_THINKING_PLACEHOLDERS.has(fallbackDetail) ? "" : fallbackDetail;
   const snippet = row.activeStep
     ? activeSnippet

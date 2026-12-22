@@ -1,9 +1,11 @@
-import { memo, useCallback, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FolderGit2 } from "lucide-react";
 import type { HostUsageWindow, UsageRow } from "@herdr-pocket/protocol";
 import type { AggregatedHostUsage } from "../lib/hostUsageStore";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+
+const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
 
 type SpendDimension = "project" | "harness" | "model";
 
@@ -145,8 +147,67 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
   const [dimension, setDimension] = useState<SpendDimension>("project");
   const [hoveredDay, setHoveredDay] = useState<{ row: UsageRow; anchorPx: number; topPx: number } | null>(null);
   const [hoveredEntity, setHoveredEntity] = useState<FloatingHoverDetail | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const heatStageRef = useRef<HTMLDivElement>(null);
   const distBlockRef = useRef<HTMLDivElement>(null);
+  const lastLoadedUsageRef = useRef<AggregatedHostUsage | null>(null);
+  const peakHeightRef = useRef<number>(0);
+  const lastWidthRef = useRef<number>(0);
+  const [latchedMinHeight, setLatchedMinHeight] = useState<number>(0);
+
+  if (usage.available) {
+    lastLoadedUsageRef.current = usage;
+  }
+
+  // Keep previous snapshot during both Frame-0 (`!anyLoaded && !loading`, before effect starts RPC)
+  // AND active RPC fetch (`loading`), while still showing true empty state once `anyLoaded && !loading`.
+  const isRefreshing =
+    !usage.available && (usage.loading || !usage.anyLoaded) && Boolean(lastLoadedUsageRef.current);
+  const displayUsage = isRefreshing ? lastLoadedUsageRef.current! : usage;
+
+  useEffect(() => {
+    if (compact) return;
+    const el = panelRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) > 2) {
+        lastWidthRef.current = w;
+        peakHeightRef.current = 0;
+        setLatchedMinHeight(0);
+      } else if (w > 0 && lastWidthRef.current === 0) {
+        lastWidthRef.current = w;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [compact]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (compact) return;
+    const el = panelRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const w = Math.round(rect.width);
+    if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) > 2) {
+      lastWidthRef.current = w;
+      peakHeightRef.current = 0;
+      setLatchedMinHeight(0);
+      return;
+    }
+    if (w > 0 && lastWidthRef.current === 0) {
+      lastWidthRef.current = w;
+    }
+    const h = Math.ceil(rect.height);
+    if (h > peakHeightRef.current) {
+      peakHeightRef.current = h;
+      setLatchedMinHeight(h);
+    }
+  }, [compact, dimension, displayUsage.byDay.length, displayUsage.byHarness.length, displayUsage.byModel.length, displayUsage.byProject.length, latchedMinHeight, window]);
+
+  const preventFocusScroll = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+  }, []);
 
   const computeAnchoredPx = useCallback((el: HTMLElement, container: HTMLElement | null, fallbackPct: number) => {
     if (!container) return { anchorPx: 112, topPx: 0 };
@@ -160,18 +221,18 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
     return { anchorPx: Math.round(clamped), topPx: Math.round(topPx) };
   }, []);
 
-  const totalCost = usage.available ? usage.total.costUsd : fallbackCostUsd;
-  const totalTokens = usage.available ? usage.total.input + usage.total.output : 0;
+  const totalCost = displayUsage.available ? displayUsage.total.costUsd : fallbackCostUsd;
+  const totalTokens = displayUsage.available ? displayUsage.total.input + displayUsage.total.output : 0;
 
   const activeRows = useMemo(() => {
     const src =
       dimension === "project"
-        ? usage.byProject
+        ? displayUsage.byProject
         : dimension === "harness"
-          ? usage.byHarness
-          : usage.byModel;
+          ? displayUsage.byHarness
+          : displayUsage.byModel;
     return src.filter((r) => r.costUsd > 0 || r.input + r.output > 0);
-  }, [dimension, usage.byHarness, usage.byModel, usage.byProject]);
+  }, [dimension, displayUsage.byHarness, displayUsage.byModel, displayUsage.byProject]);
 
   const maxTiles = compact ? COMPACT_MAX_TILES : FULL_MAX_TILES;
   const visibleRows = activeRows.slice(0, maxTiles);
@@ -179,17 +240,19 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
 
   const heatCells = useMemo(() => {
     const cap = compact ? COMPACT_HEAT_CELLS : FULL_HEAT_CELLS;
-    const list = usage.byDay.slice(-cap);
+    const list = displayUsage.byDay.slice(-cap);
     const maxCost = list.reduce((m, r) => Math.max(m, r.costUsd), 0);
     return { list, maxCost };
-  }, [compact, usage.byDay]);
+  }, [compact, displayUsage.byDay]);
 
   const latestDay = heatCells.list.at(-1) ?? null;
 
   return (
     <div
-      className={`spend-panel${compact ? " is-compact" : ""}`}
+      ref={panelRef}
+      className={`spend-panel${compact ? " is-compact" : ""}${isRefreshing ? " is-refreshing" : ""}`}
       data-testid={compact ? "qov-spend-panel" : "quotas-spend-panel"}
+      style={!compact && latchedMinHeight > 0 ? { minHeight: `${latchedMinHeight}px` } : undefined}
     >
       {/* Top hero strip: total spend + window tabs */}
       <div className="spend-head">
@@ -198,13 +261,15 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
             {formatSpendUsd(totalCost)}
           </span>
           <span className="spend-hero-meta mono num">
-            {usage.available
-              ? `${formatCompactTokens(totalTokens)} tok · ${usage.total.sessions} 会话`
-              : fallbackCostUsd > 0
-                ? "当前会话"
-                : usage.loading
-                  ? "同步中…"
-                  : "暂无花费"}
+            {isRefreshing
+              ? "同步中…"
+              : displayUsage.available
+                ? `${formatCompactTokens(totalTokens)} tok · ${displayUsage.total.sessions} 会话`
+                : fallbackCostUsd > 0
+                  ? "当前会话"
+                  : usage.loading
+                    ? "同步中…"
+                    : "暂无花费"}
           </span>
         </div>
         <div className="spend-seg" role="tablist" aria-label="花费时间范围">
@@ -215,6 +280,7 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
               role="tab"
               aria-selected={window === tab.id}
               className={`spend-seg-btn${window === tab.id ? " is-active" : ""}`}
+              onMouseDown={preventFocusScroll}
               onClick={() => onWindowChange(tab.id)}
             >
               {tab.label}
@@ -288,6 +354,7 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                     role="listitem"
                     className={`spend-heat-cell lv-${lvl}${isHovered ? " is-active" : ""}`}
                     aria-label={`${formatDayLabel(day.key)} 花费 ${formatSpendUsd(day.costUsd)}`}
+                    onMouseDown={preventFocusScroll}
                     onMouseEnter={(e) => openDayHover(e.currentTarget)}
                     onFocus={(e) => openDayHover(e.currentTarget)}
                     onBlur={() => setHoveredDay((cur) => (cur?.row.key === day.key ? null : cur))}
@@ -340,6 +407,7 @@ export const SpendOverviewPanel = memo(function SpendOverviewPanel({
                   role="tab"
                   aria-selected={dimension === dim.id}
                   className={`spend-dim-btn${dimension === dim.id ? " is-active" : ""}`}
+                  onMouseDown={preventFocusScroll}
                   onClick={() => {
                     setDimension(dim.id);
                     setHoveredEntity(null);

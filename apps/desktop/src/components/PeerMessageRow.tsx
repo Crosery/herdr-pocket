@@ -4,7 +4,7 @@ import { livePeer, peerLabel, resolvePeerAgent, sanitizePlausibleModelId, type P
 import { createStore, findAgent, liveStore } from "../lib/store";
 import { rpcCall } from "../lib/relay";
 import { peerPane } from "../lib/peerPane";
-import { focusTabPane, openAgentTab, shellStore, tabLeaves } from "../shell/shellStore";
+import { focusTabPane, focusedLeafOfTab, openAgentTab, shellStore, tabLeaves } from "../shell/shellStore";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { PocketButton, PocketIconButton, PocketTextarea, useToast } from "./PocketUI";
 
@@ -99,18 +99,55 @@ const navigation = createStore<{
     source: PeerAgentRef;
     tab?: string;
     pane?: string;
+    mobile?: boolean;
     scroll?: number;
     focus?: WeakRef<HTMLElement>;
   };
 }>({});
+let peerJumpNavigationInFlight = false;
+
+function activeAgentKeyInShell(): string | null {
+  const s = shellStore.get();
+  if (s.workbenchMode !== "work") return null;
+  const tab = s.tabs.find((t) => t.id === s.active);
+  if (!tab) return null;
+  const leaf = focusedLeafOfTab(tab);
+  return leaf.content.kind === "agent" ? leaf.content.agentKey : null;
+}
+
+shellStore.subscribe(() => {
+  if (peerJumpNavigationInFlight) return;
+  const curJump = navigation.get().jump;
+  if (!curJump || curJump.mobile) return;
+  if (activeAgentKeyInShell() !== curJump.target.agent) {
+    navigation.set({ jump: undefined });
+  }
+});
+
 export function PeerReturn({ agentKey }: { agentKey: string }) {
   const mobileOpen = useContext(PeerNavigator);
+  const mobileOpenRef = useRef(mobileOpen);
+  mobileOpenRef.current = mobileOpen;
   const jump = navigation.use((s) => s.jump);
   const agents = liveStore.use((s) => s.agents);
-  if (jump?.target.agent !== agentKey || !livePeer(jump.target, agents) || !livePeer(jump.source, agents)) return null;
+  useEffect(() => {
+    return () => {
+      if (mobileOpenRef.current && navigation.get().jump?.target.agent === agentKey) {
+        navigation.set({ jump: undefined });
+      }
+    };
+  }, [agentKey]);
+  if (
+    jump?.target.agent !== agentKey ||
+    jump.source.agent === agentKey ||
+    !livePeer(jump.target, agents) ||
+    !livePeer(jump.source, agents)
+  ) {
+    return null;
+  }
   const name = peerLabel({ sender: jump.source, id: "" }, agents);
   return (
-    <div className="peer-return">
+    <div className="peer-return" data-testid="peer-return-bar">
       <PocketButton
         title={`返回 ${name}`}
         variant="ghost"
@@ -277,24 +314,30 @@ export function PeerMessageRow({
             programPid: live.programPid,
             sessionClearedAt: live.sessionClearedAt,
           };
-    navigation.set({
-      returning: undefined,
-      jump: {
-        row: row.id,
-        draft,
-        open,
-        reply,
-        target: jumpTarget,
-        source,
-        tab: tab?.id,
-        pane: pane?.origin ?? button.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId,
-        scroll: button.closest(".chat-scroll")?.scrollTop,
-        focus: new WeakRef(button),
-      },
-    });
-    if (mobileOpen) mobileOpen(live.key);
-    else if (pane && tab) focusTabPane(tab.id, pane.id);
-    else openAgentTab(live.key, "chat");
+    peerJumpNavigationInFlight = true;
+    try {
+      navigation.set({
+        returning: undefined,
+        jump: {
+          row: row.id,
+          draft,
+          open,
+          reply,
+          target: jumpTarget,
+          source,
+          tab: tab?.id,
+          pane: pane?.origin ?? button.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId,
+          mobile: Boolean(mobileOpen),
+          scroll: button.closest(".chat-scroll")?.scrollTop,
+          focus: new WeakRef(button),
+        },
+      });
+      if (mobileOpen) mobileOpen(live.key);
+      else if (pane && tab) focusTabPane(tab.id, pane.id);
+      else openAgentTab(live.key, "chat");
+    } finally {
+      peerJumpNavigationInFlight = false;
+    }
   };
   async function send() {
     const live = resolvePeerAgent(sender, liveStore.get().agents, origin);

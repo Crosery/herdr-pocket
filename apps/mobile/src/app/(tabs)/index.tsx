@@ -483,7 +483,7 @@ export default function AssistantScreen() {
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
           {/* Left balanced spacer matching right action cluster width so the living companion stays optically centered */}
-          <View style={{ width: 78 }} pointerEvents="none" />
+          <View style={{ width: 114 }} pointerEvents="none" />
 
           {/* Pure centered living companion avatar (zero right-side title/mood/status text chrome) */}
           <AssistantHeaderCompanion
@@ -499,8 +499,30 @@ export default function AssistantScreen() {
             onPress={() => setPickerOpen(true)}
           />
 
-          {/* Right balanced actions: subtle Memory Mesh shortcut + Reminders bell */}
-          <View style={{ width: 78, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+          {/* Right balanced actions: Assistant Plugins shortcut + Memory Mesh shortcut + Reminders bell */}
+          <View style={{ width: 114, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+            <Pressable
+              testID="mobile-assistant-plugins-btn"
+              accessibilityRole="button"
+              accessibilityLabel="助理插件"
+              hitSlop={6}
+              onPress={() => {
+                Keyboard.dismiss();
+                router.push("/assistant-config/plugins?tab=plugins" as Href);
+              }}
+              style={({ pressed }) => ({
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: p.divider,
+              })}
+            >
+              <MaterialCommunityIcons name="puzzle-outline" size={17} color={p.ink} />
+            </Pressable>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="记忆网"
@@ -510,9 +532,9 @@ export default function AssistantScreen() {
                 router.push("/assistant-config/memories" as Href);
               }}
               style={({ pressed }) => ({
-                width: 36,
-                height: 36,
-                borderRadius: 18,
+                width: 34,
+                height: 34,
+                borderRadius: 17,
                 alignItems: "center",
                 justifyContent: "center",
                 backgroundColor: pressed ? p.surface3 : p.surface2,
@@ -520,14 +542,14 @@ export default function AssistantScreen() {
                 borderColor: p.divider,
               })}
             >
-              <MaterialCommunityIcons name="graph-outline" size={18} color={p.ink} />
+              <MaterialCommunityIcons name="graph-outline" size={17} color={p.ink} />
             </Pressable>
             <View>
               <IconTile
                 icon="bell"
                 tone="plain"
-                size={36}
-                iconSize={18}
+                size={34}
+                iconSize={17}
                 onPress={() => setShowReminders(true)}
                 a11y={`提醒，${reminders.length} 个`}
               />

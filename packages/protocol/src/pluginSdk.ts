@@ -492,8 +492,39 @@ export const ASSISTANT_PLUGIN_CATEGORY_GROUPS: readonly PluginCenterGroupMeta[] 
   },
 ] as const;
 
+export type AssistantPluginAudience = "assistant" | "shared" | "agent";
+
+export interface PluginAudienceMeta {
+  id: AssistantPluginAudience;
+  labelZh: string;
+  shortLabelZh: string;
+  descriptionZh: string;
+}
+
+export const PLUGIN_AUDIENCE_META: Readonly<Record<AssistantPluginAudience, PluginAudienceMeta>> = {
+  shared: {
+    id: "shared",
+    labelZh: "智能体与小羊通用",
+    shortLabelZh: "通用",
+    descriptionZh: "电脑里的编码智能体与私人助理小羊都能直接调用的能力",
+  },
+  assistant: {
+    id: "assistant",
+    labelZh: "小羊专属插件",
+    shortLabelZh: "小羊专属",
+    descriptionZh: "专供私人助理小羊调用的创意生图、生视频、表情包、资讯与推送工具",
+  },
+  agent: {
+    id: "agent",
+    labelZh: "智能体协同守护",
+    shortLabelZh: "智能体专用",
+    descriptionZh: "守护终端智能体稳定续跑、多机额度监控与工蜂协同",
+  },
+};
+
 export interface OfficialAssistantPluginCatalogEntry {
   id: (typeof ALL_ASSISTANT_PLUGIN_IDS)[number];
+  audience: "assistant" | "shared";
   group: PluginCenterGroupId;
   category: SdkPluginCategory | "tools";
   name: string;
@@ -515,6 +546,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   // ---- Creative & Media (5) ----
   {
     id: "image-gen",
+    audience: "assistant",
     group: "creative-media",
     category: "media",
     name: "AI Image Studio",
@@ -564,6 +596,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "video-gen",
+    audience: "assistant",
     group: "creative-media",
     category: "media",
     name: "AI Video Studio",
@@ -612,6 +645,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "sticker-studio",
+    audience: "assistant",
     group: "creative-media",
     category: "creative",
     name: "Sticker Studio",
@@ -650,6 +684,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "audio-tts",
+    audience: "assistant",
     group: "creative-media",
     category: "media",
     name: "Audio TTS",
@@ -705,6 +740,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "diagram-craft",
+    audience: "assistant",
     group: "creative-media",
     category: "creative",
     name: "Diagram Craft",
@@ -735,6 +771,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   // ---- Productivity & Research (4) ----
   {
     id: "doc-digest",
+    audience: "assistant",
     group: "productivity-research",
     category: "productivity",
     name: "Doc Digest",
@@ -759,6 +796,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "translate-pro",
+    audience: "assistant",
     group: "productivity-research",
     category: "productivity",
     name: "Translate Pro",
@@ -788,6 +826,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "rss-radar",
+    audience: "assistant",
     group: "productivity-research",
     category: "research",
     name: "RSS Radar",
@@ -818,6 +857,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "webfetch",
+    audience: "shared",
     group: "productivity-research",
     category: "tools",
     name: "Web Search & Reader",
@@ -834,6 +874,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   // ---- Dev & Computer (4) ----
   {
     id: "herdr",
+    audience: "shared",
     group: "dev-computer",
     category: "tools",
     name: "Herdr",
@@ -862,6 +903,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "uniflo",
+    audience: "shared",
     group: "dev-computer",
     category: "tools",
     name: "Uniflo",
@@ -876,6 +918,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "browser",
+    audience: "shared",
     group: "dev-computer",
     category: "tools",
     name: "AI Browser Control",
@@ -890,6 +933,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "workspace",
+    audience: "shared",
     group: "dev-computer",
     category: "tools",
     name: "Workspace & Git",
@@ -906,6 +950,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   // ---- Automation (2) ----
   {
     id: "schedule-brief",
+    audience: "assistant",
     group: "automation",
     category: "automation",
     name: "Schedule Brief",
@@ -945,6 +990,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
   },
   {
     id: "webhooks",
+    audience: "assistant",
     group: "automation",
     category: "tools",
     name: "Webhook",
@@ -963,6 +1009,44 @@ export function getOfficialAssistantPluginMeta(
   id: string,
 ): OfficialAssistantPluginCatalogEntry | undefined {
   return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.find((p) => p.id === id);
+}
+
+const SHARED_MARKETPLACE_CAPABILITY_RE = /(?:^|[-_])(?:ai-browser|browser|computer-use|opencu|action-chain)(?:$|[-_])/i;
+
+/**
+ * Resolves the canonical usage audience (`assistant` | `shared` | `agent`) for an official
+ * assistant plugin ID.
+ */
+export function resolveAssistantPluginAudience(id: string): AssistantPluginAudience {
+  const clean = id.trim().toLowerCase();
+  const entry = getOfficialAssistantPluginMeta(clean);
+  if (entry) return entry.audience;
+  if (SHARED_MARKETPLACE_CAPABILITY_RE.test(clean)) return "shared";
+  return "assistant";
+}
+
+/**
+ * Classifies any extension marketplace item into its canonical human-facing audience bucket:
+ * - Webhook / push integrations (`category === "webhook"`) -> `"assistant"` (notification push).
+ * - Host capability packs (`ai-browser`, `computer-use`, `action-chain`) -> `"shared"`.
+ * - Official assistant catalog IDs -> exact entry audience (`"assistant"` or `"shared"`).
+ * - Agent-only workflow / command extensions -> `"agent"`.
+ */
+export function resolveMarketplaceItemAudience(item: {
+  id: string;
+  category?: string;
+}): AssistantPluginAudience {
+  const cleanId = item.id.trim().toLowerCase();
+  const category = (item.category ?? "").trim().toLowerCase();
+  if (category === "webhook" || category === "notification" || category === "notifications") {
+    return "assistant";
+  }
+  const catalogEntry = getOfficialAssistantPluginMeta(cleanId);
+  if (catalogEntry) return catalogEntry.audience;
+  if (SHARED_MARKETPLACE_CAPABILITY_RE.test(cleanId)) return "shared";
+  if (category === "commands" || category === "workflow" || category === "agent") return "agent";
+  if (category === "tools" || category === "browser" || category === "desktop") return "shared";
+  return "assistant";
 }
 
 export type PluginReadinessTone = "mint" | "sky" | "warn" | "blush" | "neutral";

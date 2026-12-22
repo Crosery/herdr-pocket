@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.crosery.herdrpocket",
     "vendor": "crosery",
-    "versionCode": 304604,
-    "versionName": "0.3.46-beta.4",
+    "versionCode": 304605,
+    "versionName": "0.3.46-beta.5",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }
