@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import {
   ArrowLeft,
   ArrowUpRight,
+  Blocks,
   Calendar,
   ChevronRight,
   Clock,
@@ -29,7 +30,13 @@ import {
   Trash2,
   Webhook,
 } from "lucide-react";
-import type { Agent, AssistantPluginId, PortalItem } from "@herdr-pocket/protocol";
+import {
+  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
+  resolveAssistantPluginReadiness,
+  type Agent,
+  type AssistantPluginId,
+  type PortalItem,
+} from "@herdr-pocket/protocol";
 import {
   ASSISTANT_SOURCE_META,
   addAssistantSource,
@@ -43,6 +50,7 @@ import {
 } from "../lib/assistantSourcesStore";
 import {
   assistantActionError,
+  assistantConfigStore,
   assistantStore,
   loadAssistantSettings,
   loadAssistantWebSearch,
@@ -140,6 +148,7 @@ import { listGroup } from "../shell/agentInfo";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
 import { WebPane } from "../views/WorkbenchView";
 import { VendorIcon } from "./MascotAndVendor";
+import { SdkPluginCenterSection } from "./SdkPluginCenterSection";
 import {
   overlayStore,
   PocketBadge,
@@ -198,6 +207,7 @@ function useFleet() {
 
 const DRAWER_TITLES = {
   abilities: "能力",
+  plugins: "助理插件",
   subscriptions: "消息订阅",
   social: "社交账号",
   tools: "办事工具",
@@ -209,6 +219,15 @@ const DRAWER_TITLES = {
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
 type SelectSpace = (space: AssistantSpaceId) => void;
+
+const ABILITIES_QUICK_PLUGIN_IDS: readonly AssistantPluginId[] = [
+  "image-gen",
+  "video-gen",
+  "sticker-studio",
+  "audio-tts",
+  "diagram-craft",
+  "rss-radar",
+];
 
 const ASSISTANT_SECTIONS = [
   { id: "chat", label: "对话", testId: "assistant-chat-btn" },
@@ -255,7 +274,8 @@ export const AssistantHeader = memo(function AssistantHeader({
           drawer === "automation" ||
           drawer === "subscriptions" ||
           drawer === "social" ||
-          drawer === "tools"
+          drawer === "tools" ||
+          drawer === "plugins"
         ? "abilities"
         : drawer ?? "chat";
   const switcherIdx =
@@ -370,6 +390,122 @@ export const AssistantHeader = memo(function AssistantHeader({
   );
 });
 
+const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
+  initialExpandedId = null,
+}: {
+  initialExpandedId?: string | null;
+}) {
+  const toast = useToast();
+  const server = settingsStore.use((s) => s.server);
+  const assistantSettings = assistantStore.use((s) => s.settings);
+  const activePlugins = useMemo(
+    () => resolveAssistantPlugins(assistantSettings.plugins),
+    [assistantSettings.plugins],
+  );
+  const [query, setQuery] = useState("");
+  const [audience, setAudience] = useState<"all" | "assistant" | "shared">("all");
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (server) void loadAssistantSettings().catch(() => undefined);
+  }, [server]);
+
+  const queryWords = useMemo(
+    () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
+    [query],
+  );
+
+  const enabledCount = useMemo(
+    () => OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => activePlugins[entry.id] === true).length,
+    [activePlugins],
+  );
+
+  const handleTogglePlugin = async (id: AssistantPluginId, next: boolean) => {
+    if (!server) {
+      toast("请先连接中继", true);
+      return;
+    }
+    setSavingKey(id);
+    try {
+      await updateAssistantSettings({ plugins: { ...activePlugins, [id]: next } });
+      toast(next ? "已启用插件" : "已停用插件");
+    } catch (e) {
+      toast(assistantActionError(e, "更新插件状态失败"), true);
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  return (
+    <div className="v3-asst-inline-page" data-testid="assistant-plugins-space">
+      <div className="v3-asst-plugins-head">
+        <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+          共 {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length} 个官方标准插件，当前已启用 {enabledCount} 个；随时开关并设置接口密钥。
+        </div>
+        <div className="ts-search">
+          <Search size={14} />
+          <PocketInput
+            value={query}
+            placeholder="搜索小羊插件（生图、生视频、表情包、RSS…）"
+            data-testid="assistant-plugins-search-input"
+            onChange={(e) => setQuery(e.target.value)}
+            spellCheck={false}
+          />
+        </div>
+        <div
+          className="mkt-audience-bar"
+          data-testid="assistant-plugins-audience-filter"
+          role="group"
+          aria-label="按适用范围筛选助理插件"
+        >
+          {(
+            [
+              ["all", "全部"],
+              ["assistant", "小羊专属"],
+              ["shared", "通用能力"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`mkt-audience-pill${audience === id ? " is-active" : ""}`}
+              data-testid={`assistant-plugins-audience-${id}`}
+              aria-pressed={audience === id}
+              onClick={() => setAudience(id)}
+            >
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <SdkPluginCenterSection
+        compact
+        audienceFilter={audience}
+        initialExpandedId={initialExpandedId}
+        plugins={activePlugins}
+        pluginConfigs={assistantSettings.pluginConfigs}
+        serverConnected={Boolean(server)}
+        savingKey={savingKey}
+        queryWords={queryWords}
+        onTogglePlugin={handleTogglePlugin}
+      />
+
+      <div className="v3-asst-plugins-footer">
+        <PocketButton
+          size="sm"
+          variant="soft"
+          data-testid="assistant-plugins-open-marketplace-btn"
+          onClick={() => openSettingsFrame("plugins")}
+        >
+          <span>打开扩展市场查看更多主题与智能体插件</span>
+          <ArrowUpRight size={13} />
+        </PocketButton>
+      </div>
+    </div>
+  );
+});
+
 const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, onOpenCard, selectSpace, subTab, onSubTab }: {
   drawer: DrawerId;
   motionPhase: "entering" | "open" | "closing";
@@ -382,16 +518,42 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
 }) {
   const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const [focusPluginId, setFocusPluginId] = useState<string | null>(null);
   const inAbilities =
     drawer === "automation" ||
     drawer === "subscriptions" ||
     drawer === "social" ||
     drawer === "tools" ||
+    drawer === "plugins" ||
     drawer === "connectors";
   const resolvedBackLabel = backLabel ?? (inAbilities ? "能力" : "资料卡");
   const handleBackClick = backLabel ? onBack : inAbilities ? () => selectSpace("abilities") : onOpenCard;
   const sourcesState = assistantSourcesStore.use((s) => s);
+  const assistantSettings = assistantStore.use((s) => s.settings);
+  const connectors = assistantConfigStore.use((s) => s.config?.connectors);
+  const activePlugins = useMemo(
+    () => resolveAssistantPlugins(assistantSettings.plugins),
+    [assistantSettings.plugins],
+  );
+  const enabledPluginCount = useMemo(
+    () => OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => activePlugins[entry.id] === true).length,
+    [activePlugins],
+  );
+  const activeSocialLabels = useMemo(
+    () => (connectors ?? []).filter((c) => c.enabled && c.kind !== "rss").map((c) => c.label),
+    [connectors],
+  );
+  const quickPlugins = useMemo(
+    () =>
+      ABILITIES_QUICK_PLUGIN_IDS.map((id) =>
+        OFFICIAL_ASSISTANT_PLUGIN_CATALOG.find((entry) => entry.id === id),
+      ).filter((entry): entry is (typeof OFFICIAL_ASSISTANT_PLUGIN_CATALOG)[number] => Boolean(entry)),
+    [],
+  );
   const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
+  useEffect(() => {
+    if (drawer !== "plugins") setFocusPluginId(null);
+  }, [drawer]);
   useLayoutEffect(() => {
     const last = document.activeElement;
     closeButton.current?.focus({ preventScroll: true });
@@ -446,48 +608,127 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
       <div className="v3-dot-drawer-stage" key={drawer}>
         {drawer === "abilities" && (
           <div className="v3-asst-inline-page v3-asst-abilities" data-testid="assistant-abilities-space">
+            <section className="v3-abilities-hero" data-testid="assistant-abilities-plugins-card">
+              <div className="v3-abilities-hero-head">
+                <span className="v3-abilities-hero-title">
+                  <Blocks size={15} />
+                  <span>小羊插件工具包</span>
+                  <PocketBadge tone="pink">
+                    已启 {enabledPluginCount} / {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}
+                  </PocketBadge>
+                </span>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  data-testid="assistant-plugins-open-btn"
+                  onClick={() => {
+                    setFocusPluginId(null);
+                    selectSpace("plugins");
+                  }}
+                >
+                  <span>全部管理</span>
+                  <ChevronRight size={13} />
+                </PocketButton>
+              </div>
+              <div className="v3-abilities-hero-sub">
+                点按即可快速开关或填写密钥，让小羊帮你生图、做表情包、剪短片与追热点。
+              </div>
+              <div className="v3-abilities-chip-grid">
+                {quickPlugins.map((entry) => {
+                  const isOn = activePlugins[entry.id] === true;
+                  const readiness = resolveAssistantPluginReadiness(
+                    entry,
+                    isOn,
+                    assistantSettings.pluginConfigs?.[entry.id],
+                    activePlugins,
+                  );
+                  const dotClass =
+                    readiness.state === "ready" || readiness.state === "fallback"
+                      ? "is-ready"
+                      : readiness.state === "needs_config" || readiness.state === "needs_dep"
+                        ? "is-warn"
+                        : "";
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      className="v3-abilities-plugin-chip"
+                      data-testid={`assistant-abilities-plugin-chip-${entry.id}`}
+                      onClick={() => {
+                        setFocusPluginId(entry.id);
+                        selectSpace("plugins");
+                      }}
+                    >
+                      <span className={`v3-abilities-status-dot ${dotClass}`} aria-hidden="true" />
+                      <span className="truncate">{entry.nameZh}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="v3-abilities-group-card" data-testid="assistant-abilities-comm-group">
+              <div className="v3-abilities-group-label">对外沟通与通用能力</div>
+              <PocketButton
+                variant="ghost"
+                className="v3-ability-link"
+                data-testid="assistant-space-tab-connectors"
+                onClick={() => selectSpace("social")}
+              >
+                <MessageSquare size={17} />
+                <span>
+                  <span className="v3-ability-title-row">
+                    <strong>社交账号</strong>
+                    {activeSocialLabels.length > 0 ? (
+                      <PocketBadge tone="mint">{activeSocialLabels.slice(0, 3).join(" · ")}</PocketBadge>
+                    ) : null}
+                  </span>
+                  <span>
+                    {activeSocialLabels.length > 0
+                      ? `已接入 ${activeSocialLabels.length} 个渠道，支持双向收发消息与急事追联。`
+                      : "连接微信、QQ、飞书、企微、钉钉等聊天软件，让小羊收发消息。"}
+                  </span>
+                </span>
+                <ChevronRight size={15} />
+              </PocketButton>
+              <PocketButton
+                variant="ghost"
+                className="v3-ability-link"
+                data-testid="assistant-space-tab-subscriptions"
+                onClick={() => selectSpace("subscriptions")}
+              >
+                <Inbox size={17} />
+                <span>
+                  <span className="v3-ability-title-row">
+                    <strong>消息订阅</strong>
+                    <PocketBadge tone="neutral">已启 {builtinSubCount} 项</PocketBadge>
+                  </span>
+                  <span>电脑动态、日历排期已内置订阅，也可随时添加网站或项目更新。</span>
+                </span>
+                <ChevronRight size={15} />
+              </PocketButton>
+              <PocketButton
+                variant="ghost"
+                className="v3-ability-link"
+                data-testid="assistant-tools-open-btn"
+                onClick={() => selectSpace("tools")}
+              >
+                <SlidersHorizontal size={17} />
+                <span>
+                  <span className="v3-ability-title-row">
+                    <strong>办事工具</strong>
+                    <PocketBadge tone="sky">通用 · 智能体与小羊</PocketBadge>
+                  </span>
+                  <span>单独管理联网搜索、网页阅读、AI 浏览器与操控电脑权限。</span>
+                </span>
+                <ChevronRight size={15} />
+              </PocketButton>
+            </section>
+
             <AssistantPresets onSchedule={() => selectSpace("automation")} />
-            <PocketButton
-              variant="ghost"
-              className="v3-ability-link"
-              data-testid="assistant-space-tab-subscriptions"
-              onClick={() => selectSpace("subscriptions")}
-            >
-              <Inbox size={17} />
-              <span>
-                <strong>消息订阅 · 已启 {builtinSubCount} 项</strong>
-                <span>电脑动态、日历排期已内置订阅，也可随时添加网站或项目更新。</span>
-              </span>
-              <ChevronRight size={15} />
-            </PocketButton>
-            <PocketButton
-              variant="ghost"
-              className="v3-ability-link"
-              data-testid="assistant-space-tab-connectors"
-              onClick={() => selectSpace("social")}
-            >
-              <MessageSquare size={17} />
-              <span>
-                <strong>社交账号</strong>
-                <span>连接飞书、微信、Slack、Telegram 等聊天软件，让小羊收发消息。</span>
-              </span>
-              <ChevronRight size={15} />
-            </PocketButton>
-            <PocketButton
-              variant="ghost"
-              className="v3-ability-link"
-              data-testid="assistant-tools-open-btn"
-              onClick={() => selectSpace("tools")}
-            >
-              <SlidersHorizontal size={17} />
-              <span>
-                <strong>办事工具</strong>
-                <span>单独管理联网搜索、网页阅读、AI 浏览器与操控电脑权限。</span>
-              </span>
-              <ChevronRight size={15} />
-            </PocketButton>
           </div>
         )}
+        {drawer === "plugins" && <AssistantPluginsSpace initialExpandedId={focusPluginId} />}
         {drawer === "subscriptions" && <AssistantSubscriptionsPanel onCloseDrawer={dismiss} />}
         {(drawer === "social" || drawer === "connectors") && <AssistantSocialAccountsSpace />}
         {drawer === "tools" && <AssistantToolsPanel onCloseDrawer={dismiss} />}

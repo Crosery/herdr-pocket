@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeft,
   Bell,
+  Blocks,
   Calendar,
   Check,
   ChevronRight,
@@ -38,6 +39,7 @@ import {
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
   COMMON_ACP_HARNESS_CATALOG,
+  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
   QR_COMPLETE_AUTO_RETURN_MS,
   clampAcpModelEffort,
   filterAndWindowAcpModels,
@@ -79,6 +81,7 @@ import {
   fetchSideAssistantAudit,
   loadAssistantConfig,
   pollSocialProvision,
+  resolveAssistantPlugins,
   saveAssistantConfig,
   startSocialProvision,
   testAssistantConnector,
@@ -149,6 +152,7 @@ export type AssistantSpaceId =
   | "chat"
   | "memories"
   | "abilities"
+  | "plugins"
   | "subscriptions"
   | "social"
   | "tools"
@@ -359,6 +363,11 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
   const socialCount = (connectors ?? []).filter(c => c.enabled && c.kind !== "rss").length;
+  const rawAssistantPlugins = assistantStore.use(s => s.settings.plugins);
+  const enabledPluginCount = useMemo(() => {
+    const resolved = resolveAssistantPlugins(rawAssistantPlugins);
+    return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => resolved[entry.id] === true).length;
+  }, [rawAssistantPlugins]);
   const agentMode = assistantDriverStore.use(s => s.mode === "agent");
   const driverBusy = assistantDriverStore.use(s => s.busy);
   const serverBusy = assistantStore.use(s => s.busy);
@@ -476,6 +485,16 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <ChevronRight size={14} />
             </PocketButton>
           ) : null}
+          <PocketButton
+            variant="ghost"
+            data-testid="dot-plugins-row"
+            onClick={() => onSelectSpace("plugins")}
+          >
+            <Blocks size={15} />
+            <span>助理插件</span>
+            <em className="v3-dot-row-badge num">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</em>
+            <ChevronRight size={14} />
+          </PocketButton>
           <DotDevices checks={checks} />
         </>
       )}
@@ -2291,8 +2310,11 @@ export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {
           return (
             <div key={preset.id} className="v3-asst-preset-row" data-preset={preset.id}>
               <div className="v3-asst-preset-meta">
-                <strong>{preset.title}</strong>
-                <span className="faint">每天 {task?.scheduledTime || preset.schedule} · 自动执行 · {preset.desc}</span>
+                <span className="v3-ability-title-row">
+                  <strong>{preset.title}</strong>
+                  <PocketBadge tone={task ? "pink" : "neutral"}>每日 {task?.scheduledTime || preset.schedule}</PocketBadge>
+                </span>
+                <span className="faint">自动执行 · {preset.desc}</span>
               </div>
               {onSchedule ? (
                 <PocketSwitch label={preset.title} checked={!!task} disabled={seedingId !== null}

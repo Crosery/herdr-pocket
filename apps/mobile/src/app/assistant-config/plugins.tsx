@@ -10,6 +10,7 @@ import {
   ACTION_CHAIN_PLUGIN_ID,
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   ACTION_CHAIN_QUICK_PRESETS,
+  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
   QR_COMPLETE_AUTO_RETURN_MS,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
@@ -18,6 +19,7 @@ import {
   isNewerSemver,
   isSocialProvisionCompleteStatus,
   resolveActionChainPluginState,
+  resolveMarketplaceItemAudience,
   runActionChainBuiltInSelfCheck,
   validateActionChainManualForm,
   type ActionChainSelfCheckResult,
@@ -230,6 +232,7 @@ export default function PluginsScreen() {
 
   const ext = useExtensions();
   const [tab, setTab] = useState<MarketTab>(() => parseTabParam(params.tab));
+  const [audienceFilter, setAudienceFilter] = useState<"all" | "assistant" | "shared">("all");
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
@@ -1021,6 +1024,228 @@ export default function PluginsScreen() {
   const filteredSocialPlatforms = useMemo(() => filterMobileSocialPlatforms(query), [query]);
   const showSocialSection = shouldShowMobileSocialSection(tab, filteredSocialPlatforms.length);
 
+  const { sharedMobilePlugins, notificationMobilePlugins, otherMobilePlugins } = useMemo(() => {
+    const shared: typeof pluginCards = [];
+    const notify: typeof pluginCards = [];
+    const other: typeof pluginCards = [];
+    for (const item of pluginCards) {
+      const aud = resolveMarketplaceItemAudience({ id: item.id, category: item.category });
+      if (item.category === "webhook") {
+        notify.push(item);
+      } else if (aud === "shared") {
+        shared.push(item);
+      } else {
+        other.push(item);
+      }
+    }
+    return {
+      sharedMobilePlugins: shared,
+      notificationMobilePlugins: notify,
+      otherMobilePlugins: other,
+    };
+  }, [pluginCards]);
+
+  const showAssistantSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "assistant");
+  const showSharedSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "shared");
+
+  const mobileAudienceCounts = useMemo(() => {
+    const countSdk = (aud: "assistant" | "shared") =>
+      OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
+        if (entry.audience !== aud) return false;
+        if (tab === "installed" && plugins[entry.id] !== true) return false;
+        if (queryWords.length === 0) return true;
+        const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${entry.tools.join(" ")}`.toLowerCase();
+        return queryWords.every((w) => hay.includes(w));
+      }).length;
+    const assistant = countSdk("assistant") + notificationMobilePlugins.length + otherMobilePlugins.length;
+    const shared = countSdk("shared") + sharedMobilePlugins.length;
+    return { all: assistant + shared, assistant, shared };
+  }, [notificationMobilePlugins.length, otherMobilePlugins.length, plugins, queryWords, sharedMobilePlugins.length, tab]);
+
+  const renderMobilePluginCardList = (items: typeof pluginCards) => (
+    <Card style={{ paddingVertical: space.xs }}>
+      {items.map((item, idx) => (
+        <View key={item.id}>
+          {idx > 0 ? <RowDivider /> : null}
+          <Row
+            icon={item.isActionChain ? "lightning-bolt-outline" : PLUGIN_ICON_MAP[item.icon] ?? "puzzle-outline"}
+            avatarSource={
+              item.isAiBrowser
+                ? CAPABILITY_PLUGIN_AVATARS.aiBrowser
+                : item.isComputerUse
+                  ? CAPABILITY_PLUGIN_AVATARS.openCu
+                  : item.isActionChain
+                    ? CAPABILITY_PLUGIN_AVATARS.actionChain
+                    : undefined
+            }
+            title={`${item.nameZh} · v${item.version}`}
+            sub={item.statusLabel ? `${item.statusLabel} · ${item.descriptionZh}` : item.descriptionZh}
+            right={
+              item.installed ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Toggle
+                    value={item.enabled}
+                    label={item.nameZh}
+                    onChange={async (v) => {
+                      if (item.isActionChain) {
+                        await handleToggleActionChain(v);
+                        return;
+                      }
+                      if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
+                        ext.setPluginEnabled(item.id, v);
+                      }
+                      if (item.isAiBrowser) {
+                        ext.setPocketPluginEnabled("ai-browser", v);
+                        await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
+                      }
+                      if (item.isComputerUse) {
+                        ext.setPocketPluginEnabled("computer-use", v);
+                      }
+                      setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+                    }}
+                  />
+                  <RowAction
+                    icon="trash-can-outline"
+                    danger
+                    a11y={`卸载 ${item.nameZh}`}
+                    onPress={async () => {
+                      if (item.isActionChain) {
+                        await handleUninstallActionChain();
+                        return;
+                      }
+                      ext.uninstallPlugin(item.id);
+                      if (item.isAiBrowser) {
+                        ext.setPocketPluginEnabled("ai-browser", false);
+                        if (plugins.browser) {
+                          await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                        }
+                      }
+                      if (item.isComputerUse) {
+                        ext.setPocketPluginEnabled("computer-use", false);
+                      }
+                      setToast(`已卸载「${item.nameZh}」`);
+                    }}
+                  />
+                </View>
+              ) : (
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  loading={busyId === item.id}
+                  onPress={async () => {
+                    if (item.isActionChain) {
+                      await handleInstallActionChain();
+                      return;
+                    }
+                    if (!item.store && !item.isComputerUse) return;
+                    setBusyId(item.id);
+                    try {
+                      const pack = item.store
+                        ? await ext.installPlugin(item.store.sourceId, item.store.entry)
+                        : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
+                      if (item.isAiBrowser) {
+                        ext.setPocketPluginEnabled("ai-browser", true);
+                        await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
+                      }
+                      if (item.isComputerUse) {
+                        ext.setPocketPluginEnabled("computer-use", true);
+                      }
+                      setToast(`已安装「${pack.nameZh}」`);
+                    } catch (e) {
+                      setToast((e as Error).message);
+                    } finally {
+                      setBusyId(null);
+                    }
+                  }}
+                >
+                  <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
+                </PocketButton>
+              )
+            }
+          >
+            {item.isActionChain ? (
+              <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm }}>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  onPress={() => setActionChainSheetOpen(true)}
+                >
+                  <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                    模型参数与自检
+                  </Text>
+                </PocketButton>
+                {actionChainBackend?.model ? (
+                  <Pill text={actionChainBackend.model} tone="soft" />
+                ) : null}
+              </View>
+            ) : null}
+            {item.upstream ? (
+              <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                <Pressable
+                  accessibilityRole="link"
+                  accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                  onPress={() => {
+                    const repoUrl = item.upstream?.repoUrl;
+                    if (repoUrl && /^https:\/\//.test(repoUrl)) {
+                      void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
+                    }
+                  }}
+                  hitSlop={6}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.pill,
+                    backgroundColor: pressed ? p.surface3 : p.surface2,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                  })}
+                >
+                  <MaterialCommunityIcons name="open-in-new" size={12} color={p.accentText} />
+                  <Text style={{ fontSize: 11.5, color: p.accentText, fontFamily: fonts.bodySemi }}>
+                    {`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                  </Text>
+                </Pressable>
+                {item.upstream.copyright ? (
+                  <Text numberOfLines={1} style={{ fontSize: 11, color: p.faint }}>
+                    {item.upstream.copyright}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+            {item.installed && item.updateVersion && item.store ? (
+              <View style={{ paddingTop: space.xs }}>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  loading={busyId === item.id}
+                  onPress={async () => {
+                    if (!item.store) return;
+                    setBusyId(item.id);
+                    try {
+                      const pack = await ext.installPlugin(item.store.sourceId, item.store.entry);
+                      setToast(`已更新至 v${pack.version}`);
+                    } catch (e) {
+                      setToast((e as Error).message);
+                    } finally {
+                      setBusyId(null);
+                    }
+                  }}
+                >
+                  <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                    更新 v{item.updateVersion}
+                  </Text>
+                </PocketButton>
+              </View>
+            ) : null}
+          </Row>
+        </View>
+      ))}
+    </Card>
+  );
+
   return (
     <PageBackground>
       <Stack.Screen options={{ title: "扩展市场" }} />
@@ -1043,12 +1268,133 @@ export default function PluginsScreen() {
           <Input
             value={query}
             onChangeText={setQuery}
-            placeholder="搜索社交账号、主题或插件"
+            placeholder="搜索小羊插件、通用能力、社交账号或主题"
             autoCapitalize="none"
           />
         ) : null}
 
-        {showSocialSection ? (
+        {showPlugins ? (
+          <View
+            testID="mobile-marketplace-audience-filter"
+            style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}
+          >
+            {(
+              [
+                ["all", `全部插件 ${mobileAudienceCounts.all}`],
+                ["assistant", `小羊专属 ${mobileAudienceCounts.assistant}`],
+                ["shared", `智能体与小羊通用 ${mobileAudienceCounts.shared}`],
+              ] as const
+            ).map(([id, label]) => {
+              const active = audienceFilter === id;
+              return (
+                <Pressable
+                  key={id}
+                  testID={`mobile-audience-${id}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setAudienceFilter(id)}
+                  style={{
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: radius.pill,
+                    backgroundColor: active ? p.accentContainer : p.surface,
+                    borderWidth: 1,
+                    borderColor: active ? p.primary : p.divider,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
+                      color: active ? p.accentText : p.muted,
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {showAssistantSlice ? (
+          <View testID="mobile-mkt-section-assistant-sdk" style={{ gap: space.sm }}>
+            <SectionHeader title="小羊专属插件（创意与效率）" />
+            <MobileSdkPluginCenter
+              palette={p}
+              plugins={plugins}
+              pluginConfigs={pluginConfigs}
+              savingId={saving}
+              queryWords={queryWords}
+              audienceFilter="assistant"
+              enabledOnly={tab === "installed"}
+              testID="mobile-sdk-plugin-center"
+              onTogglePlugin={toggle}
+              onSavePluginConfig={saveMobilePluginConfig}
+              onTestPluginConfig={testMobilePluginConfig}
+              onToast={setToast}
+              ui={{
+                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                  <Input
+                    value={value}
+                    onChangeText={onChangeText}
+                    placeholder={placeholder}
+                    secureTextEntry={secureTextEntry}
+                    autoCapitalize="none"
+                  />
+                ),
+                renderToggle: ({ value, disabled, label, onChange }) => (
+                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                ),
+              }}
+            />
+            {otherMobilePlugins.length > 0 ? renderMobilePluginCardList(otherMobilePlugins) : null}
+          </View>
+        ) : null}
+
+        {showSharedSlice ? (
+          <View testID="mobile-mkt-section-shared" style={{ gap: space.sm }}>
+            <SectionHeader title="智能体与小羊通用能力" />
+            {sharedMobilePlugins.length > 0 ? renderMobilePluginCardList(sharedMobilePlugins) : null}
+            <MobileSdkPluginCenter
+              palette={p}
+              plugins={plugins}
+              pluginConfigs={pluginConfigs}
+              savingId={saving}
+              queryWords={queryWords}
+              audienceFilter="shared"
+              enabledOnly={tab === "installed"}
+              testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
+              onTogglePlugin={toggle}
+              onSavePluginConfig={saveMobilePluginConfig}
+              onTestPluginConfig={testMobilePluginConfig}
+              onToast={setToast}
+              ui={{
+                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
+                  <Input
+                    value={value}
+                    onChangeText={onChangeText}
+                    placeholder={placeholder}
+                    secureTextEntry={secureTextEntry}
+                    autoCapitalize="none"
+                  />
+                ),
+                renderToggle: ({ value, disabled, label, onChange }) => (
+                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
+                ),
+              }}
+            />
+          </View>
+        ) : null}
+
+        {showAssistantSlice && notificationMobilePlugins.length > 0 ? (
+          <View testID="mobile-mkt-section-notifications" style={{ gap: space.sm }}>
+            <SectionHeader title="消息推送与通知" />
+            {renderMobilePluginCardList(notificationMobilePlugins)}
+          </View>
+        ) : null}
+
+        {showSocialSection && (tab === "social" || audienceFilter === "all") ? (
           <>
             {showSectionTitles || tab === "social" ? <SectionHeader title="社交账号（扫码快速接入）" /> : null}
             {filteredSocialPlatforms.length === 0 ? (
@@ -1083,7 +1429,7 @@ export default function PluginsScreen() {
           </>
         ) : null}
 
-        {showThemes ? (
+        {showThemes && (tab === "themes" || audienceFilter === "all") ? (
           <>
             {showSectionTitles ? <SectionHeader title="主题" /> : null}
             {themeCards.length === 0 ? (
@@ -1209,225 +1555,8 @@ export default function PluginsScreen() {
           </>
         ) : null}
 
-        {showPlugins ? (
+        {showPlugins && showAssistantSlice ? (
           <>
-            {showSectionTitles ? <SectionHeader title="插件" /> : null}
-            {pluginCards.length === 0 ? (
-              <Card style={{ padding: space.lg }}>
-                <Text style={{ color: p.muted, textAlign: "center" }}>
-                  {loadingAny ? "加载中…" : tab === "installed" ? "暂无已安装扩展插件" : "无匹配插件"}
-                </Text>
-              </Card>
-            ) : (
-              <Card style={{ paddingVertical: space.xs }}>
-                {pluginCards.map((item, idx) => (
-                  <View key={item.id}>
-                    {idx > 0 ? <RowDivider /> : null}
-                    <Row
-                      icon={item.isActionChain ? "lightning-bolt-outline" : PLUGIN_ICON_MAP[item.icon] ?? "puzzle-outline"}
-                      avatarSource={
-                        item.isAiBrowser
-                          ? CAPABILITY_PLUGIN_AVATARS.aiBrowser
-                          : item.isComputerUse
-                            ? CAPABILITY_PLUGIN_AVATARS.openCu
-                            : item.isActionChain
-                              ? CAPABILITY_PLUGIN_AVATARS.actionChain
-                              : undefined
-                      }
-                      title={`${item.nameZh} · v${item.version}`}
-                      sub={item.statusLabel ? `${item.statusLabel} · ${item.descriptionZh}` : item.descriptionZh}
-                      right={
-                        item.installed ? (
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <Toggle
-                              value={item.enabled}
-                              label={item.nameZh}
-                              onChange={async (v) => {
-                                if (item.isActionChain) {
-                                  await handleToggleActionChain(v);
-                                  return;
-                                }
-                                if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
-                                  ext.setPluginEnabled(item.id, v);
-                                }
-                                if (item.isAiBrowser) {
-                                  ext.setPocketPluginEnabled("ai-browser", v);
-                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
-                                }
-                                if (item.isComputerUse) {
-                                  ext.setPocketPluginEnabled("computer-use", v);
-                                }
-                                setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
-                              }}
-                            />
-                            <RowAction
-                              icon="trash-can-outline"
-                              danger
-                              a11y={`卸载 ${item.nameZh}`}
-                              onPress={async () => {
-                                if (item.isActionChain) {
-                                  await handleUninstallActionChain();
-                                  return;
-                                }
-                                ext.uninstallPlugin(item.id);
-                                if (item.isAiBrowser) {
-                                  ext.setPocketPluginEnabled("ai-browser", false);
-                                  if (plugins.browser) {
-                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
-                                  }
-                                }
-                                if (item.isComputerUse) {
-                                  ext.setPocketPluginEnabled("computer-use", false);
-                                }
-                                setToast(`已卸载「${item.nameZh}」`);
-                              }}
-                            />
-                          </View>
-                        ) : (
-                          <PocketButton
-                            size="sm"
-                            variant="primary"
-                            loading={busyId === item.id}
-                            onPress={async () => {
-                              if (item.isActionChain) {
-                                await handleInstallActionChain();
-                                return;
-                              }
-                              if (!item.store && !item.isComputerUse) return;
-                              setBusyId(item.id);
-                              try {
-                                const pack = item.store
-                                  ? await ext.installPlugin(item.store.sourceId, item.store.entry)
-                                  : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
-                                if (item.isAiBrowser) {
-                                  ext.setPocketPluginEnabled("ai-browser", true);
-                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
-                                }
-                                if (item.isComputerUse) {
-                                  ext.setPocketPluginEnabled("computer-use", true);
-                                }
-                                setToast(`已安装「${pack.nameZh}」`);
-                              } catch (e) {
-                                setToast((e as Error).message);
-                              } finally {
-                                setBusyId(null);
-                              }
-                            }}
-                          >
-                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
-                          </PocketButton>
-                        )
-                      }
-                    >
-                      {item.isActionChain ? (
-                        <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm }}>
-                          <PocketButton
-                            size="sm"
-                            variant="soft"
-                            onPress={() => setActionChainSheetOpen(true)}
-                          >
-                            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
-                              模型参数与自检
-                            </Text>
-                          </PocketButton>
-                          {actionChainBackend?.model ? (
-                            <Pill text={actionChainBackend.model} tone="soft" />
-                          ) : null}
-                        </View>
-                      ) : null}
-                      {item.upstream ? (
-                        <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <Pressable
-                            accessibilityRole="link"
-                            accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
-                            onPress={() => {
-                              const repoUrl = item.upstream?.repoUrl;
-                              if (repoUrl && /^https:\/\//.test(repoUrl)) {
-                                void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
-                              }
-                            }}
-                            hitSlop={6}
-                            style={({ pressed }) => ({
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 4,
-                              paddingHorizontal: 8,
-                              paddingVertical: 3,
-                              borderRadius: radius.pill,
-                              backgroundColor: pressed ? p.surface3 : p.surface2,
-                              borderWidth: 1,
-                              borderColor: p.divider,
-                            })}
-                          >
-                            <MaterialCommunityIcons name="open-in-new" size={12} color={p.accentText} />
-                            <Text style={{ fontSize: 11.5, color: p.accentText, fontFamily: fonts.bodySemi }}>
-                              {`Powered by ${item.upstream.name} · ${item.upstream.license}`}
-                            </Text>
-                          </Pressable>
-                          {item.upstream.copyright ? (
-                            <Text numberOfLines={1} style={{ fontSize: 11, color: p.faint }}>
-                              {item.upstream.copyright}
-                            </Text>
-                          ) : null}
-                        </View>
-                      ) : null}
-                      {item.installed && item.updateVersion && item.store ? (
-                        <View style={{ paddingTop: space.xs }}>
-                          <PocketButton
-                            size="sm"
-                            variant="soft"
-                            loading={busyId === item.id}
-                            onPress={async () => {
-                              if (!item.store) return;
-                              setBusyId(item.id);
-                              try {
-                                const pack = await ext.installPlugin(item.store.sourceId, item.store.entry);
-                                setToast(`已更新至 v${pack.version}`);
-                              } catch (e) {
-                                setToast((e as Error).message);
-                              } finally {
-                                setBusyId(null);
-                              }
-                            }}
-                          >
-                            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
-                              更新 v{item.updateVersion}
-                            </Text>
-                          </PocketButton>
-                        </View>
-                      ) : null}
-                    </Row>
-                  </View>
-                ))}
-              </Card>
-            )}
-
-            <SectionHeader title="助理插件中心（15 个官方插件）" />
-            <MobileSdkPluginCenter
-              palette={p}
-              plugins={plugins}
-              pluginConfigs={pluginConfigs}
-              savingId={saving}
-              queryWords={queryWords}
-              onTogglePlugin={toggle}
-              onSavePluginConfig={saveMobilePluginConfig}
-              onTestPluginConfig={testMobilePluginConfig}
-              onToast={setToast}
-              ui={{
-                renderInput: ({ value, onChangeText, placeholder, secureTextEntry }) => (
-                  <Input
-                    value={value}
-                    onChangeText={onChangeText}
-                    placeholder={placeholder}
-                    secureTextEntry={secureTextEntry}
-                    autoCapitalize="none"
-                  />
-                ),
-                renderToggle: ({ value, disabled, label, onChange }) => (
-                  <Toggle value={value} disabled={disabled} label={label} onChange={onChange} />
-                ),
-              }}
-            />
 
             {plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0 ? (
               <>

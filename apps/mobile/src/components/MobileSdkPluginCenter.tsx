@@ -5,6 +5,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
+  PLUGIN_AUDIENCE_META,
   getOfficialAssistantPluginMeta,
   resolveAssistantPluginReadiness,
   type AssistantPluginConfigPatch,
@@ -67,6 +68,9 @@ export interface MobileSdkPluginCenterProps {
   pluginConfigs?: Record<string, AssistantPluginConfigView>;
   savingId?: string | null;
   queryWords?: readonly string[];
+  audienceFilter?: "all" | "assistant" | "shared";
+  enabledOnly?: boolean;
+  testID?: string;
   onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
   onSavePluginConfig?: (
     pluginId: string,
@@ -122,6 +126,9 @@ export function MobileSdkPluginCenter({
   pluginConfigs,
   savingId,
   queryWords = [],
+  audienceFilter = "all",
+  enabledOnly = false,
+  testID = "mobile-sdk-plugin-center",
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
@@ -135,12 +142,15 @@ export function MobileSdkPluginCenter({
   const [healthById, setHealthById] = useState<Record<string, AssistantPluginHealth>>({});
 
   const filtered = useMemo(() => {
-    if (queryWords.length === 0) return OFFICIAL_ASSISTANT_PLUGIN_CATALOG;
     return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
-      const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${entry.tools.join(" ")}`.toLowerCase();
+      if (audienceFilter !== "all" && entry.audience !== audienceFilter) return false;
+      if (enabledOnly && plugins[entry.id] !== true) return false;
+      if (queryWords.length === 0) return true;
+      const audienceLabel = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
+      const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${audienceLabel} ${entry.tools.join(" ")}`.toLowerCase();
       return queryWords.every((w) => hay.includes(w));
     });
-  }, [queryWords]);
+  }, [audienceFilter, enabledOnly, plugins, queryWords]);
 
   if (filtered.length === 0) return null;
 
@@ -254,7 +264,7 @@ export function MobileSdkPluginCenter({
   };
 
   return (
-    <View testID="mobile-sdk-plugin-center" style={{ gap: 14 }}>
+    <View testID={testID} style={{ gap: 14 }}>
       {ASSISTANT_PLUGIN_CATEGORY_GROUPS.map((group) => {
         const items = filtered.filter((entry) => entry.group === group.id);
         if (items.length === 0) return null;
@@ -287,6 +297,11 @@ export function MobileSdkPluginCenter({
                     : undefined;
                 const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
                 const badgeStyle = badgeColorsForTone(readiness.tone, p);
+                const audienceColors =
+                  entry.audience === "shared"
+                    ? badgeColorsForTone("sky", p)
+                    : { bg: p.accentContainer ?? p.surface2, fg: p.accentText };
+                const audienceLabel = entry.audience === "shared" ? "通用 · 助理与智能体" : "小羊专属";
                 const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
                 const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
                 const isExpanded = expandedId === entry.id;
@@ -311,26 +326,28 @@ export function MobileSdkPluginCenter({
                             width: 32,
                             height: 32,
                             borderRadius: 10,
-                            backgroundColor: p.accentContainer ?? p.surface2,
+                            backgroundColor: entry.audience === "shared" ? audienceColors.bg : p.accentContainer ?? p.surface2,
                             alignItems: "center",
                             justifyContent: "center",
                           }}
                         >
-                          <MaterialCommunityIcons name={iconName} size={17} color={p.accentText} />
+                          <MaterialCommunityIcons
+                            name={iconName}
+                            size={17}
+                            color={entry.audience === "shared" ? audienceColors.fg : p.accentText}
+                          />
                         </View>
                         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>{entry.nameZh}</Text>
                             <Text style={{ fontSize: 11, color: p.muted }}>{`v${entry.version}`}</Text>
-                            {entry.isSdkPlugin ? (
-                              <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 999, backgroundColor: p.surface2 }}>
-                                <Text style={{ fontSize: 10, color: p.accentText, fontWeight: "600" }}>SDK v1</Text>
-                              </View>
-                            ) : null}
                           </View>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: badgeStyle.bg }}>
                               <Text style={{ fontSize: 10.5, fontWeight: "600", color: badgeStyle.fg }}>{readiness.label}</Text>
+                            </View>
+                            <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: audienceColors.bg }}>
+                              <Text style={{ fontSize: 10.5, fontWeight: "600", color: audienceColors.fg }}>{audienceLabel}</Text>
                             </View>
                             {(entry.requires ?? []).map((depId) => {
                               const depMeta = getOfficialAssistantPluginMeta(depId);
@@ -376,62 +393,41 @@ export function MobileSdkPluginCenter({
                       )}
                     </View>
 
-                    <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>{entry.summaryZh}</Text>
+                    <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>
+                      {entry.summaryZh}
+                    </Text>
 
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-                      {entry.tools.slice(0, 4).map((tool) => (
-                        <View
-                          key={tool}
-                          style={{
-                            paddingHorizontal: 6,
-                            paddingVertical: 2,
-                            borderRadius: 6,
-                            backgroundColor: p.surface2,
-                            borderWidth: 1,
-                            borderColor: p.divider,
-                          }}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
+                      <Pressable
+                        testID={`mobile-sdk-params-btn-${entry.id}`}
+                        accessibilityLabel={`${hasFields ? "参数设置" : "查看详情"} · ${entry.tools.join(", ")}`}
+                        onPress={() => openForm(entry)}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 999,
+                          backgroundColor: p.surface2,
+                          borderWidth: 1,
+                          borderColor: p.divider,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: "600", color: p.accentText }}>
+                          {hasFields ? (isExpanded ? "收起参数" : "参数设置") : (isExpanded ? "收起详情" : "查看详情")}
+                        </Text>
+                      </Pressable>
+                      {hasFields && onTestPluginConfig ? (
+                        <Pressable
+                          onPress={() => void handleTest(entry)}
+                          style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: p.surface2 }}
                         >
-                          <Text style={{ fontSize: 10.5, color: p.muted }}>{tool}</Text>
-                        </View>
-                      ))}
-                      {entry.tools.length > 4 ? (
-                        <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: p.surface2 }}>
-                          <Text style={{ fontSize: 10.5, color: p.muted }}>{`+${entry.tools.length - 4}`}</Text>
-                        </View>
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: p.muted }}>
+                            {testingId === entry.id ? "测试中…" : "测试连接"}
+                          </Text>
+                        </Pressable>
                       ) : null}
                     </View>
 
-                    {hasFields ? (
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 2 }}>
-                        <Pressable
-                          onPress={() => openForm(entry)}
-                          style={{
-                            paddingHorizontal: 10,
-                            paddingVertical: 5,
-                            borderRadius: 999,
-                            backgroundColor: p.surface2,
-                            borderWidth: 1,
-                            borderColor: p.divider,
-                          }}
-                        >
-                          <Text style={{ fontSize: 12, fontWeight: "600", color: p.accentText }}>
-                            {isExpanded ? "收起参数" : "参数设置"}
-                          </Text>
-                        </Pressable>
-                        {onTestPluginConfig ? (
-                          <Pressable
-                            onPress={() => void handleTest(entry)}
-                            style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: p.surface2 }}
-                          >
-                            <Text style={{ fontSize: 12, fontWeight: "600", color: p.muted }}>
-                              {testingId === entry.id ? "测试中…" : "测试连接"}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </View>
-                    ) : null}
-
-                    {hasFields && isExpanded ? (
+                    {isExpanded ? (
                       <View
                         testID={`mobile-sdk-form-${entry.id}`}
                         style={{
@@ -443,158 +439,192 @@ export function MobileSdkPluginCenter({
                           gap: 10,
                         }}
                       >
-                        {(entry.configFields ?? []).map((field) => {
-                          if (field.type === "select" && field.options) {
-                            const curVal = String(draft.values[field.key] ?? field.defaultValue ?? "");
-                            return (
-                              <View key={field.key} style={{ gap: 5 }}>
-                                <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                                  {field.options.map((opt) => {
-                                    const selected = curVal === opt.value;
-                                    return (
-                                      <Pressable
-                                        key={opt.value}
-                                        onPress={() => setFieldVal(entry.id, field.key, opt.value)}
-                                        style={{
-                                          paddingHorizontal: 10,
-                                          paddingVertical: 5,
-                                          borderRadius: 999,
-                                          backgroundColor: selected ? p.primary : p.surface,
-                                          borderWidth: 1,
-                                          borderColor: selected ? p.primary : p.divider,
-                                        }}
-                                      >
-                                        <Text
-                                          style={{
-                                            fontSize: 11.5,
-                                            fontWeight: "600",
-                                            color: selected ? p.onPrimary : p.ink,
-                                          }}
-                                        >
-                                          {opt.label}
-                                        </Text>
+                        {hasFields ? (
+                          <>
+                            {(entry.configFields ?? []).map((field) => {
+                              if (field.type === "select" && field.options) {
+                                const curVal = String(draft.values[field.key] ?? field.defaultValue ?? "");
+                                return (
+                                  <View key={field.key} style={{ gap: 5 }}>
+                                    <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
+                                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                      {field.options.map((opt) => {
+                                        const selected = curVal === opt.value;
+                                        return (
+                                          <Pressable
+                                            key={opt.value}
+                                            onPress={() => setFieldVal(entry.id, field.key, opt.value)}
+                                            style={{
+                                              paddingHorizontal: 10,
+                                              paddingVertical: 5,
+                                              borderRadius: 999,
+                                              backgroundColor: selected ? p.primary : p.surface,
+                                              borderWidth: 1,
+                                              borderColor: selected ? p.primary : p.divider,
+                                            }}
+                                          >
+                                            <Text
+                                              style={{
+                                                fontSize: 11.5,
+                                                fontWeight: "600",
+                                                color: selected ? p.onPrimary : p.ink,
+                                              }}
+                                            >
+                                              {opt.label}
+                                            </Text>
+                                          </Pressable>
+                                        );
+                                      })}
+                                    </View>
+                                  </View>
+                                );
+                              }
+                              if (field.type === "boolean") {
+                                const checked = draft.values[field.key] === true;
+                                return (
+                                  <View
+                                    key={field.key}
+                                    style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+                                  >
+                                    <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
+                                    {ui?.renderToggle ? (
+                                      ui.renderToggle({
+                                        value: checked,
+                                        label: field.label,
+                                        onChange: (v) => setFieldVal(entry.id, field.key, v),
+                                      })
+                                    ) : (
+                                      <Pressable onPress={() => setFieldVal(entry.id, field.key, !checked)}>
+                                        <Text style={{ fontSize: 12, color: p.accentText }}>{checked ? "开启" : "关闭"}</Text>
                                       </Pressable>
-                                    );
-                                  })}
-                                </View>
-                              </View>
-                            );
-                          }
-                          if (field.type === "boolean") {
-                            const checked = draft.values[field.key] === true;
-                            return (
-                              <View
-                                key={field.key}
-                                style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
-                              >
-                                <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                                {ui?.renderToggle ? (
-                                  ui.renderToggle({
-                                    value: checked,
-                                    label: field.label,
-                                    onChange: (v) => setFieldVal(entry.id, field.key, v),
-                                  })
-                                ) : (
-                                  <Pressable onPress={() => setFieldVal(entry.id, field.key, !checked)}>
-                                    <Text style={{ fontSize: 12, color: p.accentText }}>{checked ? "开启" : "关闭"}</Text>
-                                  </Pressable>
-                                )}
-                              </View>
-                            );
-                          }
-                          const isSecret = field.type === "secret";
-                          const secretView = isSecret ? savedCfg?.secrets?.[field.key] : undefined;
-                          const inputVal = isSecret
-                            ? (draft.secrets[field.key] ?? "")
-                            : String(draft.values[field.key] ?? "");
-                          return (
-                            <View key={field.key} style={{ gap: 4 }}>
-                              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                                <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                                {secretView?.set ? (
-                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                                    <Text style={{ fontSize: 10.5, color: "#15803D", fontWeight: "600" }}>
-                                      {`已封存${secretView.hint ? ` · ••••${secretView.hint}` : ""}`}
-                                    </Text>
-                                    {onSavePluginConfig ? (
-                                      <Pressable
-                                        testID={`mobile-sdk-clear-secret-${entry.id}-${field.key}`}
-                                        onPress={() => void handleClearSecret(entry, field.key)}
-                                      >
-                                        <Text style={{ fontSize: 10.5, color: p.accentText, fontWeight: "700" }}>
-                                          清除密钥
+                                    )}
+                                  </View>
+                                );
+                              }
+                              const isSecret = field.type === "secret";
+                              const secretView = isSecret ? savedCfg?.secrets?.[field.key] : undefined;
+                              const inputVal = isSecret
+                                ? (draft.secrets[field.key] ?? "")
+                                : String(draft.values[field.key] ?? "");
+                              return (
+                                <View key={field.key} style={{ gap: 4 }}>
+                                  <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                                    <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{field.label}</Text>
+                                    {secretView?.set ? (
+                                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                        <Text style={{ fontSize: 10.5, color: "#15803D", fontWeight: "600" }}>
+                                          {`已封存${secretView.hint ? ` · ••••${secretView.hint}` : ""}`}
                                         </Text>
-                                      </Pressable>
+                                        {onSavePluginConfig ? (
+                                          <Pressable
+                                            testID={`mobile-sdk-clear-secret-${entry.id}-${field.key}`}
+                                            onPress={() => void handleClearSecret(entry, field.key)}
+                                          >
+                                            <Text style={{ fontSize: 10.5, color: p.accentText, fontWeight: "700" }}>
+                                              清除密钥
+                                            </Text>
+                                          </Pressable>
+                                        ) : null}
+                                      </View>
                                     ) : null}
                                   </View>
-                                ) : null}
-                              </View>
-                              {ui?.renderInput ? (
-                                ui.renderInput({
-                                  value: inputVal,
-                                  placeholder: isSecret && secretView?.set ? "留空保持已封存密钥" : field.placeholder,
-                                  secureTextEntry: isSecret,
-                                  onChangeText: (v) =>
-                                    isSecret ? setSecretVal(entry.id, field.key, v) : setFieldVal(entry.id, field.key, v),
-                                })
-                              ) : (
-                                <View
+                                  {ui?.renderInput ? (
+                                    ui.renderInput({
+                                      value: inputVal,
+                                      placeholder: isSecret && secretView?.set ? "留空保持已封存密钥" : field.placeholder,
+                                      secureTextEntry: isSecret,
+                                      onChangeText: (v) =>
+                                        isSecret ? setSecretVal(entry.id, field.key, v) : setFieldVal(entry.id, field.key, v),
+                                    })
+                                  ) : (
+                                    <View
+                                      style={{
+                                        paddingHorizontal: 10,
+                                        paddingVertical: 7,
+                                        borderRadius: 8,
+                                        backgroundColor: p.surface,
+                                        borderWidth: 1,
+                                        borderColor: p.divider,
+                                      }}
+                                    >
+                                      <Text style={{ fontSize: 12, color: inputVal ? p.ink : p.muted }}>
+                                        {inputVal || field.placeholder || ""}
+                                      </Text>
+                                    </View>
+                                  )}
+                                </View>
+                              );
+                            })}
+
+                            {healthMsg ? (
+                              <Text style={{ fontSize: 12, color: p.accentText }}>{healthMsg}</Text>
+                            ) : null}
+
+                            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                              {onTestPluginConfig ? (
+                                <Pressable
+                                  onPress={() => void handleTest(entry)}
                                   style={{
-                                    paddingHorizontal: 10,
-                                    paddingVertical: 7,
-                                    borderRadius: 8,
+                                    paddingHorizontal: 12,
+                                    paddingVertical: 6,
+                                    borderRadius: 999,
                                     backgroundColor: p.surface,
                                     borderWidth: 1,
                                     borderColor: p.divider,
                                   }}
                                 >
-                                  <Text style={{ fontSize: 12, color: inputVal ? p.ink : p.muted }}>
-                                    {inputVal || field.placeholder || ""}
+                                  <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>
+                                    {testingId === entry.id ? "测试中…" : "测试连接"}
                                   </Text>
-                                </View>
-                              )}
+                                </Pressable>
+                              ) : null}
+                              {onSavePluginConfig ? (
+                                <Pressable
+                                  onPress={() => void handleSave(entry)}
+                                  style={{
+                                    paddingHorizontal: 12,
+                                    paddingVertical: 6,
+                                    borderRadius: 999,
+                                    backgroundColor: p.primary,
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 12, fontWeight: "700", color: p.onPrimary }}>
+                                    {savingCfgId === entry.id ? "保存中…" : "保存参数"}
+                                  </Text>
+                                </Pressable>
+                              ) : null}
                             </View>
-                          );
-                        })}
-
-                        {healthMsg ? (
-                          <Text style={{ fontSize: 12, color: p.accentText }}>{healthMsg}</Text>
+                          </>
                         ) : null}
 
-                        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-                          {onTestPluginConfig ? (
-                            <Pressable
-                              onPress={() => void handleTest(entry)}
-                              style={{
-                                paddingHorizontal: 12,
-                                paddingVertical: 6,
-                                borderRadius: 999,
-                                backgroundColor: p.surface,
-                                borderWidth: 1,
-                                borderColor: p.divider,
-                              }}
-                            >
-                              <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>
-                                {testingId === entry.id ? "测试中…" : "测试连接"}
+                        <View style={{ gap: 6, paddingTop: hasFields ? 6 : 0, borderTopWidth: hasFields ? 1 : 0, borderTopColor: p.divider }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <Text style={{ fontSize: 11, fontWeight: "600", color: p.muted }}>
+                              {`可用能力接口（${entry.tools.length}）`}
+                            </Text>
+                            <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 999, backgroundColor: p.surface }}>
+                              <Text style={{ fontSize: 10, color: p.accentText, fontWeight: "600" }}>
+                                {entry.isSdkPlugin ? "SDK v1" : "内置标准能力"}
                               </Text>
-                            </Pressable>
-                          ) : null}
-                          {onSavePluginConfig ? (
-                            <Pressable
-                              onPress={() => void handleSave(entry)}
-                              style={{
-                                paddingHorizontal: 12,
-                                paddingVertical: 6,
-                                borderRadius: 999,
-                                backgroundColor: p.primary,
-                              }}
-                            >
-                              <Text style={{ fontSize: 12, fontWeight: "700", color: p.onPrimary }}>
-                                {savingCfgId === entry.id ? "保存中…" : "保存参数"}
-                              </Text>
-                            </Pressable>
-                          ) : null}
+                            </View>
+                          </View>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                            {entry.tools.map((tool) => (
+                              <View
+                                key={tool}
+                                style={{
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 2,
+                                  borderRadius: 6,
+                                  backgroundColor: p.surface,
+                                  borderWidth: 1,
+                                  borderColor: p.divider,
+                                }}
+                              >
+                                <Text style={{ fontSize: 10.5, color: p.muted }}>{tool}</Text>
+                              </View>
+                            ))}
+                          </View>
                         </View>
                       </View>
                     ) : null}
