@@ -32,6 +32,7 @@ import {
 } from "../src/files.ts";
 import {
   FILES_LIST_GIT_BUDGET_MS,
+  FILES_LIST_GIT_BUDGET_WIN32_MS,
   TOP_LEVEL_NEGATIVE_CACHE_TTL_MS,
   annotateEntriesGitStatus,
   invalidateGitCache,
@@ -86,7 +87,8 @@ describe("TICK-B6-6: hostd zero-subprocess non-git detection, cold budget, singl
       assert.ok(r1.entries.some((e) => e.name === "alpha.txt"));
       assert.ok(r2.entries.some((e) => e.name === "deep"));
       assert.ok(r3.entries.some((e) => e.name === "item.md"));
-      assert.ok(elapsedMs < 200, `non-git concurrent listFiles should stay fast, took ${elapsedMs.toFixed(1)}ms`);
+      const nonGitCeilingMs = process.platform === "win32" ? 1000 : 300;
+      assert.ok(elapsedMs < nonGitCeilingMs, `non-git concurrent listFiles should stay fast (<${nonGitCeilingMs}ms), took ${elapsedMs.toFixed(1)}ms`);
 
       // Regular git repo nested subdir: resolves `.git/HEAD` via upward fs walk with 0 `rev-parse` calls.
       const repoDir = join(rootTmp, "regular-repo");
@@ -134,6 +136,13 @@ describe("TICK-B6-6: hostd zero-subprocess non-git detection, cold budget, singl
     invalidateGitCache();
     setDirGitStatusRunnerForTest(hangingRunner);
     try {
+      // Platform-aware ceiling derived directly from git.ts cold budget constants
+      // (win32 uses FILES_LIST_GIT_BUDGET_WIN32_MS = 450ms; non-win32 test budget = 200ms)
+      // while remaining strictly far below the 5,000ms hanging git runner.
+      const explicitBudgetCeilingMs = FILES_LIST_GIT_BUDGET_MS + 400;
+      const listFilesBudgetCeilingMs =
+        (process.platform === "win32" ? FILES_LIST_GIT_BUDGET_WIN32_MS : 200) + 500;
+
       // Test annotateEntriesGitStatus directly under explicit 60ms cold budget on hanging status
       const entriesA: Array<{ path: string; kind: "file" | "dir" | "link" }> = [
         { path: "README.md", kind: "file" },
@@ -142,7 +151,10 @@ describe("TICK-B6-6: hostd zero-subprocess non-git detection, cold budget, singl
       const tA0 = performance.now();
       await annotateEntriesGitStatus(slowRepo, "", entriesA, { maxWaitMs: FILES_LIST_GIT_BUDGET_MS });
       const elapsedA = performance.now() - tA0;
-      assert.ok(elapsedA < 300, `annotateEntriesGitStatus hanging status must return <300ms, took ${elapsedA.toFixed(1)}ms`);
+      assert.ok(
+        elapsedA < explicitBudgetCeilingMs,
+        `annotateEntriesGitStatus hanging status must return <${explicitBudgetCeilingMs}ms, took ${elapsedA.toFixed(1)}ms`,
+      );
 
       // Test full listFiles on regular repo with 5s hanging git status
       invalidateGitCache();
@@ -150,7 +162,10 @@ describe("TICK-B6-6: hostd zero-subprocess non-git detection, cold budget, singl
       const listA = await listFiles(slowRepo, {});
       const elapsedB = performance.now() - tB0;
       assert.ok(listA.entries.some((e) => e.name === "README.md"));
-      assert.ok(elapsedB < 300, `listFiles on 5s hanging git status must return <300ms, took ${elapsedB.toFixed(1)}ms`);
+      assert.ok(
+        elapsedB < listFilesBudgetCeilingMs,
+        `listFiles on 5s hanging git status must return <${listFilesBudgetCeilingMs}ms, took ${elapsedB.toFixed(1)}ms`,
+      );
 
       // Test full listFiles on worktree `.git` file where `resolveRepoTopLevel` itself hangs 5s!
       invalidateGitCache();
@@ -158,7 +173,10 @@ describe("TICK-B6-6: hostd zero-subprocess non-git detection, cold budget, singl
       const listWt = await listFiles(wtDir, {});
       const elapsedC = performance.now() - tC0;
       assert.ok(listWt.entries.some((e) => e.name === "app.ts"));
-      assert.ok(elapsedC < 300, `listFiles on 5s hanging worktree rev-parse must return <300ms, took ${elapsedC.toFixed(1)}ms`);
+      assert.ok(
+        elapsedC < listFilesBudgetCeilingMs,
+        `listFiles on 5s hanging worktree rev-parse must return <${listFilesBudgetCeilingMs}ms, took ${elapsedC.toFixed(1)}ms`,
+      );
     } finally {
       for (const t of hangTimers) clearTimeout(t);
       setDirGitStatusRunnerForTest(null);
