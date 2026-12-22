@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Linking, Pressable, ScrollView, StyleSheet, View, type ImageSourcePropType } from "react-native";
+import { Linking, Pressable, ScrollView, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
 import * as Clipboard from "expo-clipboard";
@@ -1267,7 +1267,7 @@ export default function PluginsScreen() {
               flexWrap: "wrap",
               alignItems: "center",
               gap: 18,
-              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomWidth: 1,
               borderBottomColor: p.divider,
             }}
           >
@@ -1293,7 +1293,7 @@ export default function PluginsScreen() {
                     paddingHorizontal: 2,
                     paddingTop: 6,
                     paddingBottom: 9,
-                    marginBottom: -StyleSheet.hairlineWidth,
+                    marginBottom: -1,
                     borderRadius: 0,
                     borderWidth: 0,
                     borderBottomWidth: 2,
