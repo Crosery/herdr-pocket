@@ -12229,3 +12229,168 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   margin: 4px 0;
 }
 
+/* Compact single-row settled/historical assistant action strip (matches .asst-exec-chain craft) */
+.bubble-row.is-action-settled {
+  max-width: min(100%, 680px);
+}
+
+.pk-card.soft.asst-action-settled-card,
+.asst-action-settled-card {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 2px 0;
+  border-radius: 0;
+}
+
+.asst-action-settled-stack {
+  gap: 4px;
+}
+
+.asst-action-settled-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 28px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--muted);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.4;
+}
+
+.asst-action-settled-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.asst-action-settled-ic {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--faint);
+  flex: none;
+}
+
+.asst-action-settled-ic.is-failed {
+  color: var(--blush-text);
+}
+
+.asst-action-settled-summary {
+  color: var(--muted);
+  font-weight: 500;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.asst-action-settled-sep {
+  color: var(--faint);
+  opacity: 0.7;
+  flex: none;
+}
+
+.asst-action-settled-status {
+  color: var(--faint);
+  font-weight: 400;
+  max-width: 96px;
+  flex: 0 1 auto;
+}
+
+.asst-action-settled-status.is-failed {
+  color: var(--blush-text);
+}
+
+.asst-action-settled-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+}
+
+.pk-card.asst-action-settled-card .assistant-card-cta.asst-action-settled-link {
+  position: static;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 2px 5px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+  line-height: 1.35;
+  gap: 2px;
+}
+
+.pk-card.asst-action-settled-card .assistant-card-cta.asst-action-settled-link:hover {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  color: var(--ink);
+}
+
+.asst-action-settled-toggle {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  border-radius: 6px;
+  padding: 2px 5px;
+  font-family: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.asst-action-settled-toggle:hover {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  color: var(--ink);
+}
+
+.asst-action-settled-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.asst-action-settled-details {
+  margin: 2px 0 4px 8px;
+  padding: 4px 0 4px 12px;
+  border-left: 1.5px solid color-mix(in srgb, var(--divider) 85%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.asst-action-settled-detail-summary {
+  color: var(--ink);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.asst-action-settled-detail-text {
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.asst-action-settled-detail-said,
+.asst-action-settled-detail-result {
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+
+

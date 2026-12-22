@@ -68,17 +68,53 @@ export function NoticeIcon({ look, size }: { look: { icon: CuteIconName; fg: str
 }
 
 /** "去看看": opens the agent's own screen, from a notice or from what the assistant did to it. */
-export function AgentLink({ agentKey }: { agentKey: string }) {
+export function AgentLink({ agentKey, compact = false }: { agentKey: string; compact?: boolean }) {
   const p = usePalette();
   return (
     <Pressable
       accessibilityRole="button"
       onPress={() => router.push({ pathname: "/agent/[key]", params: { key: agentKey } })}
       hitSlop={8}
-      style={({ pressed }) => ({ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 2, minHeight: 32, paddingLeft: 12, paddingRight: 8, borderRadius: radius.pill, backgroundColor: pressed ? p.accentPressed : p.accentContainer })}
+      style={({ pressed }) =>
+        compact
+          ? {
+              alignSelf: "center",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 2,
+              minHeight: 28,
+              paddingHorizontal: 6,
+              borderRadius: radius.sm,
+              backgroundColor: pressed ? p.surface2 : "transparent",
+            }
+          : {
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 2,
+              minHeight: 32,
+              paddingLeft: 12,
+              paddingRight: 8,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.accentPressed : p.accentContainer,
+            }
+      }
     >
-      <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13.5 }}>去看看</Text>
-      <CuteIcon name="chevronRight" size={15} color={p.accentText} strokeWidth={2.6} />
+      <Text
+        style={
+          compact
+            ? { color: p.muted, fontFamily: fonts.bodySemi, fontSize: 12 }
+            : { color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13.5 }
+        }
+      >
+        去看看
+      </Text>
+      <CuteIcon
+        name="chevronRight"
+        size={compact ? 13 : 15}
+        color={compact ? p.muted : p.accentText}
+        strokeWidth={2.4}
+      />
     </Pressable>
   );
 }

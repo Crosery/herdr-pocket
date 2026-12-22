@@ -196,10 +196,128 @@ const PONG_WAIT_MS = 10_000;
 const ACTIVE_RTC_PROBE_MS = 2_500;
 const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
+/** Initial post-open delay (ms) before background direct ping/burst-probe warmup. */
+export const MOBILE_DIRECT_INIT_PING_DELAY_MS = 60;
+/** Upper bound (ms) clamped for reported direct link RTT. */
+const DIRECT_RTT_MAX_MS = 9_999;
+/** EWMA smoothing weight for previous rolling direct RTT (matches Desktop direct.ts). */
+const ROLLING_RTT_PREV_WEIGHT = 0.65;
+/** EWMA smoothing weight for latest direct RTT sample (matches Desktop direct.ts). */
+const ROLLING_RTT_SAMPLE_WEIGHT = 0.35;
+
+/** Sample count for the pre-enable/pre-rehome WebRTC burst health probe (matches Desktop). */
+export const MOBILE_WEBRTC_BURST_PROBE_COUNT = 3;
+/** UDP/ping loss rate threshold (>2%) above which WebRTC is deemed degraded for interactive traffic. */
+export const MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD = 0.02;
+/** Floor RTT threshold (ms) for interactive WebRTC quality gate (matches Desktop 250ms). */
+export const MOBILE_WEBRTC_INTERACTIVE_RTT_MIN_MS = 250;
+/** Relay RTT multiplier for interactive WebRTC quality gate (`max(250ms, 2 * relayRtt)`). */
+export const MOBILE_WEBRTC_INTERACTIVE_RTT_RELAY_MULT = 2;
+/** Fallback Relay RTT (ms) used when Relay RTT has not been measured yet. */
+export const MOBILE_WEBRTC_FALLBACK_RELAY_RTT_MS = 120;
+/** Completed or in-flight RPC duration (ms) above which a WebRTC link marks slow-RPC degradation. */
+export const MOBILE_WEBRTC_SLOW_RPC_MS = 600;
+/** Decay window (ms) for slow-RPC and high-loss degradation counters (30s, matches Desktop). */
+export const MOBILE_WEBRTC_SLOW_DECAY_MS = 30_000;
+/** Fast failover deadline (ms) for all SAFE_AGAIN read-only RPCs routed over WebRTC when Relay is open. */
+export const MOBILE_DIRECT_READ_FAILOVER_MS = 2_500;
+/** Tight failover deadline (ms) for idempotent interactive terminal.input RPCs when Relay is open. */
+export const MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS = 1_800;
+/** Exponential cooldown steps (ms) after WebRTC burst-probe failure or stall eviction: 60s -> 5m -> 30m. */
+export const MOBILE_DIRECT_STALL_BACKOFF_MS = [60_000, 300_000, 1_800_000] as const;
+/** Minimum sustained healthy connection duration (ms) before resetting direct failure/stall counters. */
+export const MOBILE_DIRECT_HEALTHY_RESET_MS = 30_000;
+/** Minimum remaining RPC timeout budget (ms) required before issuing a transient retry (eliminates 100ms doomed retries). */
+export const MOBILE_RPC_MIN_RETRY_BUDGET_MS = 1_500;
+/** Default per-ping timeout (ms) for WebRTC burst probe when Relay RTT is unavailable. */
+export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS = 600;
+/** Floor/ceiling & Relay RTT multiplier for per-ping burst probe deadline. */
+export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS = 250;
+export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS = 700;
+export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULT = 2;
+/** Percentile rank used to evaluate burst probe RTT latency. */
+export const MOBILE_WEBRTC_BURST_PROBE_PERCENTILE = 0.95;
+
+/**
+ * Heavy host-side backend read/scan RPCs whose latency reflects disk/SQLite/Uniflo work
+ * rather than WebRTC transport congestion (matches Desktop `WEBRTC_LONG_SERVER_METHODS`).
+ */
+export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
+  "agent.create",
+  "tools.update",
+  "sessions.resume",
+  "cu.act",
+  "cu.install",
+  "cu.setup",
+  "cu.doctor",
+  "session.events",
+  "session.children",
+  "sessions.list",
+  "sessions.search",
+  "sessions.read",
+  "sessions.usage",
+  "agent.usage",
+  "agent.runtime",
+  "host.quotas",
+  "host.usage",
+  "agent.models",
+  "agent.commands",
+  "spaces.list",
+  "portal.frame",
+  "files.read",
+  "files.readChunk",
+  "git.status",
+  "git.diff",
+  "git.log",
+]);
+
 /** Wall-clock timer overrun threshold indicating OS lockscreen/background timer suspension (matches Desktop direct.ts). */
 export const WAKE_TIMER_GAP_MS = 6_000;
 /** Single-shot wake grace granted when an RPC timeout fires late after lockscreen/background timer suspension. */
 export const WAKE_RPC_GRACE_MS = 6_000;
+
+/** Computes the interactive RTT degradation threshold from Relay RTT: `max(250ms, 2 * relayRtt)`. */
+export function computeMobileInteractiveRttThresholdMs(relayRttMs?: number | null): number {
+  const baseRelayMs =
+    relayRttMs && Number.isFinite(relayRttMs) && relayRttMs > 0
+      ? relayRttMs
+      : MOBILE_WEBRTC_FALLBACK_RELAY_RTT_MS;
+  return Math.max(
+    MOBILE_WEBRTC_INTERACTIVE_RTT_MIN_MS,
+    Math.round(baseRelayMs * MOBILE_WEBRTC_INTERACTIVE_RTT_RELAY_MULT),
+  );
+}
+
+/** Computes exponential stall backoff (60s -> 300s -> 1800s) for evicted or burst-failed WebRTC peers. */
+export function computeMobileDirectStallBackoffMs(evictions: number): number {
+  const idx = Math.max(
+    0,
+    Math.min(MOBILE_DIRECT_STALL_BACKOFF_MS.length - 1, Math.floor(evictions) - 1),
+  );
+  return MOBILE_DIRECT_STALL_BACKOFF_MS[idx]!;
+}
+
+/** Computes per-ping burst-probe deadline bounded to `[250ms, 700ms]` from Relay RTT. */
+export function computeMobileBurstProbeTimeoutMs(relayRttMs?: number | null): number {
+  if (relayRttMs && Number.isFinite(relayRttMs) && relayRttMs > 0) {
+    return Math.max(
+      MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS,
+      Math.min(
+        MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
+        Math.round(relayRttMs * MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULT),
+      ),
+    );
+  }
+  return MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
+}
+
+export interface MobileWebRtcBurstProbeResult {
+  ok: boolean;
+  lossRate: number;
+  p95Ms: number | null;
+  transportFailed: boolean;
+  samples: number[];
+}
 
 export interface DirectRpcTimeoutInput {
   firedAt: number;
@@ -255,6 +373,10 @@ export interface DirectHandlers {
   onStream: (frame: Frame) => void;
   /** The link is gone (closed, dead, replaced). Called once. */
   onClose: (link: DirectLink) => void;
+  /** Fired once when a WebRTC link fails quality gating (loss, slow RPC, timeout, or high RTT). */
+  onDegraded?: (link: DirectLink, reason: string) => void;
+  /** Optional provider for the latest Relay RTT (ms) for runtime quality comparisons. */
+  getRelayRttMs?: () => number | null | undefined;
 }
 
 export class DirectLink {
@@ -269,7 +391,14 @@ export class DirectLink {
   private handlers: DirectHandlers;
   private pending = new Map<
     string,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; wakeExtended?: boolean }
+    {
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      startedAt: number;
+      method: RpcMethod;
+      wakeExtended?: boolean;
+    }
   >();
   private seq = 0;
   private pingTimer?: ReturnType<typeof setInterval>;
@@ -279,7 +408,17 @@ export class DirectLink {
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private lastBidirectionalRxAt = Date.now();
   private lastPingSentAt = 0;
+  private readonly openedAt = Date.now();
   private rttMs: number | null = null;
+  private rollingAppRttMs: number | null = null;
+  private udpLossRate = 0;
+  private lastHighLossAt = 0;
+  private slowRpcCount = 0;
+  private lastSlowRpcAt = 0;
+  private burstProbeFailed = false;
+  private degradedNotified = false;
+  private evictedForStall = false;
+  private pongWaiters: Array<(rttMs: number | null) => void> = [];
   private missedPongs = 0;
   private consecutiveTimeouts = 0;
   private closed = false;
@@ -291,7 +430,7 @@ export class DirectLink {
     this.initPingTimer = setTimeout(() => {
       this.initPingTimer = null;
       this.ping();
-    }, 60);
+    }, MOBILE_DIRECT_INIT_PING_DELAY_MS);
     if ("rtc" in transport) {
       this.kind = "webrtc-p2p";
       this.addr = "WebRTC";
@@ -374,8 +513,191 @@ export class DirectLink {
     return this.rttMs;
   }
 
+  get connectedDurationMs(): number {
+    return Math.max(0, Date.now() - this.openedAt);
+  }
+
+  get wasEvictedForStall(): boolean {
+    return this.evictedForStall;
+  }
+
   pingNow(): void {
     this.ping();
+  }
+
+  /** Reports measured UDP loss rate (0..1) and trips interactive degradation when >2%. */
+  reportUdpLoss(lossRate: number): void {
+    if (!Number.isFinite(lossRate) || lossRate < 0) return;
+    this.udpLossRate = Math.min(1, lossRate);
+    if (this.kind === "webrtc-p2p" && this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) {
+      this.lastHighLossAt = Date.now();
+      this.notifyDegradedOnce(`udp-loss-${Math.round(this.udpLossRate * 100)}pct`);
+    }
+  }
+
+  private hasSlowInFlightRpc(now = Date.now()): boolean {
+    for (const p of this.pending.values()) {
+      if (!MOBILE_WEBRTC_LONG_SERVER_METHODS.has(p.method) && now - p.startedAt >= MOBILE_WEBRTC_SLOW_RPC_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private notifyDegradedOnce(reason: string): void {
+    if (this.degradedNotified || this.closed) return;
+    this.degradedNotified = true;
+    this.handlers.onDegraded?.(this, reason);
+  }
+
+  /**
+   * Runtime interactive quality gate aligned with Desktop `DirectLink.isDegradedForInteractive`:
+   * returns true when a WebRTC link has active timeouts, burst-probe failure, >2% loss,
+   * slow RPCs (>=600ms within 30s decay window), or RTT exceeding `max(250ms, 2 * relayRtt)`.
+   */
+  isDegradedForInteractive(relayRttMs?: number | null): boolean {
+    if (!this.open) return true;
+    if (this.kind !== "webrtc-p2p") {
+      return this.consecutiveTimeouts > 0;
+    }
+    const now = Date.now();
+    if (this.consecutiveTimeouts > 0) return true;
+    if (this.burstProbeFailed) return true;
+    if (
+      this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD &&
+      (this.lastHighLossAt === 0 || now - this.lastHighLossAt < MOBILE_WEBRTC_SLOW_DECAY_MS)
+    ) {
+      return true;
+    }
+    if (this.slowRpcCount > 0 && now - this.lastSlowRpcAt < MOBILE_WEBRTC_SLOW_DECAY_MS) {
+      return true;
+    }
+    if (this.hasSlowInFlightRpc(now)) {
+      return true;
+    }
+    const effectiveRtt =
+      this.rollingAppRttMs !== null && this.rttMs !== null
+        ? Math.max(this.rollingAppRttMs, this.rttMs)
+        : (this.rollingAppRttMs ?? this.rttMs);
+    if (effectiveRtt !== null) {
+      const thresholdMs = computeMobileInteractiveRttThresholdMs(
+        relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.(),
+      );
+      if (effectiveRtt > thresholdMs) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Returns true when this link should carry the given stream kind.
+   * Non-portal interactive/terminal streams route through healthy Relay whenever WebRTC is degraded.
+   */
+  canHostStream(stream: StreamKind, relayRttMs?: number | null): boolean {
+    if (!this.open) return false;
+    if (this.kind !== "webrtc-p2p") return true;
+    if (this.burstProbeFailed || this.consecutiveTimeouts > 0) return false;
+    if (this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
+    if (stream === "portal") {
+      return true;
+    }
+    return !this.isDegradedForInteractive(relayRttMs);
+  }
+
+  /** Actively measures direct RTT via one ping/pong round trip (resolves `null` on timeout or close). */
+  measureRtt(timeoutMs = MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS): Promise<number | null> {
+    if (!this.open) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => {
+        const idx = this.pongWaiters.indexOf(done);
+        if (idx >= 0) this.pongWaiters.splice(idx, 1);
+        done(null);
+      }, timeoutMs);
+      this.pongWaiters.push(done);
+      const sentAt = Date.now();
+      this.lastPingSentAt = sentAt;
+      if (!this.send({ type: "ping", t: sentAt })) {
+        const idx = this.pongWaiters.indexOf(done);
+        if (idx >= 0) this.pongWaiters.splice(idx, 1);
+        done(null);
+      }
+    });
+  }
+
+  /**
+   * Runs a 3-packet burst ping probe before enabling/rehoming onto a WebRTC link.
+   * Rejects links with loss > 2% or p95 RTT exceeding the interactive threshold vs `relayRttMs`.
+   */
+  async runBurstHealthProbe(
+    relayRttMs?: number | null,
+    count = MOBILE_WEBRTC_BURST_PROBE_COUNT,
+  ): Promise<MobileWebRtcBurstProbeResult> {
+    if (this.kind !== "webrtc-p2p") {
+      return { ok: this.open, lossRate: 0, p95Ms: this.rttMs, transportFailed: !this.open, samples: [] };
+    }
+    if (!this.open) {
+      this.burstProbeFailed = true;
+      return { ok: false, lossRate: 1, p95Ms: null, transportFailed: true, samples: [] };
+    }
+    // Avoid duplicate background init ping racing the explicit burst probe.
+    if (this.initPingTimer) {
+      clearTimeout(this.initPingTimer);
+      this.initPingTimer = null;
+    }
+    const probeTimeoutMs = computeMobileBurstProbeTimeoutMs(relayRttMs);
+    const samples: number[] = [];
+    let failed = 0;
+    for (let i = 0; i < count; i += 1) {
+      if (!this.open) {
+        failed += count - i;
+        break;
+      }
+      const rtt = await this.measureRtt(probeTimeoutMs);
+      if (rtt === null) {
+        failed += 1;
+        break;
+      }
+      samples.push(rtt);
+    }
+    const sorted = [...samples].sort((a, b) => a - b);
+    const p95Ms =
+      sorted.length > 0
+        ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * MOBILE_WEBRTC_BURST_PROBE_PERCENTILE) - 1)]!
+        : null;
+    const pingLoss = count > 0 ? failed / count : 1;
+    const lossRate = Math.max(this.udpLossRate, pingLoss);
+    const thresholdMs = computeMobileInteractiveRttThresholdMs(relayRttMs);
+    const transportFailed =
+      !this.open ||
+      failed > 0 ||
+      p95Ms === null ||
+      lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD;
+    const highRtt = p95Ms !== null && p95Ms > thresholdMs;
+    const ok = !transportFailed && !highRtt && !this.isDegradedForInteractive(relayRttMs);
+    if (!ok) {
+      this.burstProbeFailed = true;
+      if (lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) {
+        this.udpLossRate = lossRate;
+        this.lastHighLossAt = Date.now();
+      }
+      this.notifyDegradedOnce(
+        `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`,
+      );
+    }
+    return { ok, lossRate, p95Ms, transportFailed: transportFailed || highRtt, samples };
+  }
+
+  /** Marks this direct link as stall-evicted and tears it down so SocketLink applies stall backoff. */
+  evictForStall(_reason = "stall"): void {
+    if (this.closed) return;
+    this.evictedForStall = true;
+    this.close();
   }
 
   /**
@@ -544,19 +866,48 @@ export class DirectLink {
       if (!p) return;
       this.pending.delete(f.id);
       clearTimeout(p.timer);
+      const rpcElapsedMs = Math.max(0, now - p.startedAt);
+      if (
+        this.kind === "webrtc-p2p" &&
+        !MOBILE_WEBRTC_LONG_SERVER_METHODS.has(p.method) &&
+        rpcElapsedMs >= MOBILE_WEBRTC_SLOW_RPC_MS
+      ) {
+        if (this.lastSlowRpcAt > 0 && now - this.lastSlowRpcAt >= MOBILE_WEBRTC_SLOW_DECAY_MS) {
+          this.slowRpcCount = 0;
+        }
+        this.slowRpcCount += 1;
+        this.lastSlowRpcAt = now;
+        this.notifyDegradedOnce(`slow-rpc-${p.method}-${rpcElapsedMs}ms`);
+      }
       if (f.error) p.reject(new DirectError(f.error.code, f.error.message));
       else p.resolve(f.result);
     } else if (f.type === "pong") {
       this.lastBidirectionalRxAt = now;
       this.missedPongs = 0;
-      this.consecutiveTimeouts = 0;
       if (this.pongTimer) {
         clearTimeout(this.pongTimer);
         this.pongTimer = null;
       }
       const echoedT = typeof f.t === "number" ? f.t : this.lastPingSentAt;
+      let sampleMs: number | null = null;
       if (echoedT > 0) {
-        this.rttMs = Math.max(1, Math.min(9999, now - echoedT));
+        sampleMs = Math.max(1, Math.min(DIRECT_RTT_MAX_MS, now - echoedT));
+        this.rttMs = sampleMs;
+        this.rollingAppRttMs =
+          this.rollingAppRttMs === null
+            ? sampleMs
+            : Math.round(this.rollingAppRttMs * ROLLING_RTT_PREV_WEIGHT + sampleMs * ROLLING_RTT_SAMPLE_WEIGHT);
+      }
+      if (this.pongWaiters.length > 0) {
+        const waiters = this.pongWaiters.splice(0);
+        for (const w of waiters) w(sampleMs);
+      }
+      if (
+        this.kind === "webrtc-p2p" &&
+        sampleMs !== null &&
+        this.isDegradedForInteractive(this.handlers.getRelayRttMs?.())
+      ) {
+        this.notifyDegradedOnce(`high-rtt-${sampleMs}ms`);
       }
     } else if (f.type === "stream_open" || f.type === "stream_event") {
       if (this.rtc) {
@@ -581,6 +932,10 @@ export class DirectLink {
   setSuspended(value: boolean) {
     if (this.suspended === value || this.closed) return;
     this.suspended = value;
+    if (value && this.initPingTimer) {
+      clearTimeout(this.initPingTimer);
+      this.initPingTimer = null;
+    }
     this.clearPongWait();
     this.restartPing();
     if (!value) this.ping();
@@ -611,6 +966,7 @@ export class DirectLink {
         this.ping();
         return;
       }
+      this.evictedForStall = true;
       this.close();
     }, wait);
     if (!this.send({ type: "ping", t: now })) this.clearPongWait();
@@ -631,6 +987,8 @@ export class DirectLink {
         resolve,
         reject,
         timer: 0 as unknown as ReturnType<typeof setTimeout>,
+        startedAt,
+        method,
         wakeExtended: false,
       };
       const onTimeout = () => {
@@ -655,10 +1013,16 @@ export class DirectLink {
         this.pending.delete(id);
         const timerThrottled = wakeExtended;
         this.consecutiveTimeouts += 1;
+        if (this.kind === "webrtc-p2p" && !timerThrottled) {
+          this.slowRpcCount += 1;
+          this.lastSlowRpcAt = firedAt;
+          this.notifyDegradedOnce(`rpc-timeout-${method}`);
+        }
         const staleBidirectional =
           !timerThrottled && firedAt - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
         reject(new DirectError("timeout", "电脑那边没有及时回应", true, timerThrottled || undefined));
         if (this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT || staleBidirectional) {
+          if (!timerThrottled) this.evictedForStall = true;
           this.close();
         } else {
           this.ping();
@@ -718,6 +1082,10 @@ export class DirectLink {
     if (this.pongTimer) {
       clearTimeout(this.pongTimer);
       this.pongTimer = null;
+    }
+    if (this.pongWaiters.length > 0) {
+      const waiters = this.pongWaiters.splice(0);
+      for (const w of waiters) w(null);
     }
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);

@@ -24,7 +24,7 @@ import {
   thermalStateLabel,
   type HostMetricSeverity,
 } from "../lib/hostMetricsFormat";
-import { call } from "../lib/relay";
+import { call, getDirectTransportInfo } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { useLive } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -420,8 +420,10 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
   const diskTone = severityColors(diskSev, p);
   const swapPct = computeSwapUsagePct(metrics.memory);
   const thermalText = thermalStateLabel(metrics.thermalState);
-  const netLabel = directAddr ? "直连" : "中继";
-  const netValue = rttMs != null ? `${rttMs}ms` : netLabel;
+  const transport = getDirectTransportInfo(host.id);
+  const effectiveRttMs = transport.isDirect && transport.rttMs != null ? transport.rttMs : rttMs;
+  const netLabel = directAddr && transport.isDirect ? "直连" : "中继";
+  const netValue = effectiveRttMs != null ? `${effectiveRttMs}ms` : netLabel;
 
   return (
     <View style={{ gap: space.md }}>

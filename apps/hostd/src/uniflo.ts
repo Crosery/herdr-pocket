@@ -87,10 +87,68 @@ const SUB_SESSIONS_GLOBAL_LIMIT = 300;
 const MAX_SEEN_WATERMARK_IDS_PER_SESSION = 512;
 /** Maximum sessions tracked in causal watermark maps. */
 const MAX_WATERMARK_SESSIONS = 512;
-/** Default timeout for Uniflo JSON GET requests. */
-const UNIFLO_GET_TIMEOUT_MS = 8_000;
+/** Default timeout for Uniflo JSON GET requests (strictly below client RPC timeouts to fail fast on stalls). */
+export const UNIFLO_GET_TIMEOUT_MS = 5_000;
 /** Default timeout for Uniflo harness SVG icon requests. */
 const UNIFLO_ICON_TIMEOUT_MS = 5_000;
+/** Maximum concurrent interactive Uniflo HTTP GET requests (`session.events`, `children`, `usage`) to `:7311`. */
+export const UNIFLO_INTERACTIVE_MAX_CONCURRENCY = 6;
+/** Maximum concurrent background Uniflo HTTP GET requests (named refresh, subagent rollups) to `:7311`. */
+export const UNIFLO_BACKGROUND_MAX_CONCURRENCY = 3;
+
+/** Bounded FIFO async semaphore preventing 56-agent bursts from head-of-line starving `:7311`. */
+class BoundedUnifloSemaphore {
+  private readonly limit: number;
+  private active = 0;
+  private readonly queue: Array<{ resolve: (release: () => void) => void; reject: (err: Error) => void; timer?: NodeJS.Timeout }> = [];
+
+  constructor(limit: number) {
+    this.limit = Math.max(1, Math.floor(limit));
+  }
+
+  get inFlight(): number {
+    return this.active;
+  }
+
+  acquire(timeoutMs: number): Promise<() => void> {
+    if (this.active < this.limit) {
+      this.active += 1;
+      return Promise.resolve(this.makeRelease());
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: { resolve: (release: () => void) => void; reject: (err: Error) => void; timer?: NodeJS.Timeout } = {
+        resolve,
+        reject,
+      };
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          const idx = this.queue.indexOf(waiter);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          const err = new Error(`Uniflo concurrency wait timed out after ${timeoutMs}ms`);
+          err.name = "TimeoutError";
+          reject(err);
+        }, timeoutMs);
+        waiter.timer.unref?.();
+      }
+      this.queue.push(waiter);
+    });
+  }
+
+  private makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.queue.shift();
+      if (next) {
+        if (next.timer) clearTimeout(next.timer);
+        next.resolve(this.makeRelease());
+      } else {
+        this.active = Math.max(0, this.active - 1);
+      }
+    };
+  }
+}
 /** Consecutive 5xx / timeout failures on a session's `/events` endpoint before activating cooldown backoff. */
 export const EVENTS_FAILURE_COOLDOWN_THRESHOLD = 2;
 /** Base cooldown window (ms) after consecutive `/events` 5xx/timeout failures on the same sessionKey. */
@@ -1966,6 +2024,9 @@ export class UnifloAdapter {
   requestTimeoutMs = UNIFLO_GET_TIMEOUT_MS;
   /** Configurable base cooldown (ms) after consecutive `/events` 5xx/timeout failures. */
   eventsFailureCooldownBaseMs = EVENTS_FAILURE_COOLDOWN_BASE_MS;
+  private readonly interactiveSem = new BoundedUnifloSemaphore(UNIFLO_INTERACTIVE_MAX_CONCURRENCY);
+  private readonly backgroundSem = new BoundedUnifloSemaphore(UNIFLO_BACKGROUND_MAX_CONCURRENCY);
+  private childrenInflight = new Map<string, Promise<SubSession[]>>();
   private eventsEpoch = new Map<string, number>();
   private nextEventsEpoch = 0;
   private evictedEventsEpochFloor = 0;
@@ -2821,7 +2882,7 @@ export class UnifloAdapter {
         const results = await Promise.allSettled(
           entries.map(async ([key, old]) => {
             // By its full key: the name may have been a short prefix.
-            const s = (await this.get(`/v1/sessions/${encodeURIComponent(old.key)}`)) as UnifloSession;
+            const s = (await this.get(`/v1/sessions/${encodeURIComponent(old.key)}`, "background")) as UnifloSession;
             return { key, old, s };
           }),
         );
@@ -2869,13 +2930,28 @@ export class UnifloAdapter {
   }
 
   private async get(path: string, priority: "interactive" | "background" = "interactive"): Promise<any> {
-    const res = await this.requestText(this.base + path, {
-      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      timeoutMs: this.requestTimeoutMs,
-      priority,
-    });
-    if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
-    return JSON.parse(res.body);
+    const sem = priority === "background" ? this.backgroundSem : this.interactiveSem;
+    const totalTimeoutMs = this.requestTimeoutMs;
+    const startedAt = Date.now();
+    const release = await sem.acquire(totalTimeoutMs);
+    try {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const remainingTimeoutMs = totalTimeoutMs > 0 ? Math.max(1, totalTimeoutMs - elapsedMs) : totalTimeoutMs;
+      if (totalTimeoutMs > 0 && elapsedMs >= totalTimeoutMs) {
+        const err = new Error(`Request timed out after ${totalTimeoutMs}ms`);
+        err.name = "TimeoutError";
+        throw err;
+      }
+      const res = await this.requestText(this.base + path, {
+        headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+        timeoutMs: remainingTimeoutMs,
+        priority,
+      });
+      if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
+      return JSON.parse(res.body);
+    } finally {
+      release();
+    }
   }
 
   private setEventsFailureState(
@@ -3910,7 +3986,7 @@ export class UnifloAdapter {
         const lists = await Promise.all(
           batch.map((pk) => {
             const q = new URLSearchParams({ q: `parent:${pk}`, limit: "100" });
-            return (this.get(`/v1/sessions?${q}`).catch(() => []) as Promise<UnifloSession[]>);
+            return (this.get(`/v1/sessions?${q}`, "background").catch(() => []) as Promise<UnifloSession[]>);
           }),
         );
         for (const list of lists) {
@@ -3966,7 +4042,7 @@ export class UnifloAdapter {
         const sliced = crossDayChildren.slice(0, 12);
         const childDetails = await Promise.all(
           sliced.map((c) =>
-            (this.get(`/v1/sessions/${encodeURIComponent(c.key)}/usage`).catch(() => null) as Promise<{
+            (this.get(`/v1/sessions/${encodeURIComponent(c.key)}/usage`, "background").catch(() => null) as Promise<{
               steps?: Array<Record<string, unknown>>;
             } | null>),
           ),
@@ -4079,7 +4155,7 @@ export class UnifloAdapter {
     };
   }
 
-  /** Direct children of a session, newest first. */
+  /** Direct children of a session, newest first (single-flight deduplicated per parentKey). */
   async children(parentKey: string): Promise<SubSession[]> {
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
       rows.filter(s => !s.parent || s.parent === parentKey).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
@@ -4099,9 +4175,19 @@ export class UnifloAdapter {
       rows.sort((a, b) => b.updated_at - a.updated_at);
       return convert(rows);
     }
-    const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
-    const list = (await this.get(`/v1/sessions?${q}`)) as UnifloSession[];
-    return convert(list);
+    const inflight = this.childrenInflight.get(parentKey);
+    if (inflight) return inflight;
+    const job = (async () => {
+      const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
+      const list = (await this.get(`/v1/sessions?${q}`)) as UnifloSession[];
+      return convert(list);
+    })().finally(() => {
+      if (this.childrenInflight.get(parentKey) === job) {
+        this.childrenInflight.delete(parentKey);
+      }
+    });
+    this.childrenInflight.set(parentKey, job);
+    return job;
   }
 
   /** True when `key` is `root` or a descendant of it (walks up at most 8 parents). */
