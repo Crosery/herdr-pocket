@@ -3,7 +3,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
 import QRCode from "qrcode";
 import {
   ACP_DISCOVERY_HTTP_TIMEOUT_MS,
@@ -62,6 +62,11 @@ import {
   type ClientFrame,
   type Device,
   type DeviceKind,
+  type StreamKind,
+  decodeBinaryPortalBatch,
+  inspectBinaryPortalPacket,
+  isPortalBatchPacket,
+  rewriteBinaryPortalStreamId,
   type JoinClaim,
   type JoinRequest,
   type JoinTicket,
@@ -97,6 +102,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
+import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
   TeaFederationRateLimiter,
@@ -383,6 +389,8 @@ interface StreamPending {
   callerId: string;
   target: string;
   targetConn: Conn;
+  stream: StreamKind;
+  binaryQueue?: RelayBinaryPortalQueue;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -1415,6 +1423,9 @@ export class Relay {
     this.syncHeartbeat();
     this.socialProvisioner.close();
     this.portalStreams.close();
+    for (const s of this.streams.values()) {
+      s.binaryQueue?.dispose();
+    }
     this.feishuBridge?.close();
     this.wechatBridge?.close();
     this.qqBridge?.close();
@@ -6165,8 +6176,11 @@ export class Relay {
     ws.on("pong", () => (conn.missedPongs = 0));
     ws.on("message", (data, isBinary) => {
       conn.missedPongs = 0;
-      if (isBinary) return;
       if (!this.isActiveConn(conn)) return;
+      if (isBinary) {
+        this.onBinaryMessage(conn, data);
+        return;
+      }
       const rawText = typeof data === "string" ? data : data.toString();
       let raw: unknown;
       try {
@@ -6227,6 +6241,7 @@ export class Relay {
       type: "welcome",
       version: PROTOCOL_VERSION,
       serverVersion: VERSION,
+      binaryPortal: true,
       ...(latestRel ? { latestRelease: latestRel } : {}),
       tutorialStatus: this.getTutorialStatus(),
       lifecycle: this.config.lifecycle(),
@@ -6311,6 +6326,7 @@ export class Relay {
         if (!s || s.target !== conn.device.id || s.targetConn !== conn) return;
         this.send(s.caller, { ...frame, id: s.callerId });
         if (frame.error) {
+          s.binaryQueue?.dispose();
           this.streams.delete(frame.id);
           const byCaller = this.callerStreams.get(s.caller);
           if (byCaller?.get(s.callerId) === frame.id) {
@@ -6429,7 +6445,7 @@ export class Relay {
     while (this.streams.has(relayId)) {
       relayId = `vs${++this.streamSeq}:${frame.id}`;
     }
-    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target });
+    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream });
     byCaller.set(frame.id, relayId);
     this.send(target, { type: "stream_subscribe", id: relayId, from: caller.device.id, stream: frame.stream, params: frame.params });
   }
@@ -6444,6 +6460,7 @@ export class Relay {
       for (const relayId of byCaller.values()) {
         const s = this.streams.get(relayId);
         if (!s) continue;
+        s.binaryQueue?.dispose();
         this.streams.delete(relayId);
         const target = this.hostConns.get(s.target);
         if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: conn.device.id });
@@ -6453,6 +6470,7 @@ export class Relay {
     if (conn.device.kind !== "host") return;
     for (const [relayId, s] of this.streams) {
       if (s.target === conn.device.id && s.targetConn === conn) {
+        s.binaryQueue?.dispose();
         this.streams.delete(relayId);
         const callerMap = this.callerStreams.get(s.caller);
         if (callerMap?.get(s.callerId) === relayId) {
@@ -6472,6 +6490,7 @@ export class Relay {
     if (byCaller!.size === 0) this.callerStreams.delete(caller);
     const s = this.streams.get(relayId);
     if (!s || s.caller !== caller) return;
+    s.binaryQueue?.dispose();
     this.streams.delete(relayId);
     const target = this.hostConns.get(s.target);
     if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: caller.device.id });
@@ -6709,6 +6728,80 @@ export class Relay {
         data = devices >= SHARED_FRAME_MIN_DEVICES && frame.type !== "stream_event" ? Buffer.from(text) : text;
       }
       this.sendData(c, data, frame.type);
+    }
+  }
+
+  /**
+   * Authenticated zero-Base64 / zero-JSON binary portal video fast-path.
+   * Accepts single `PKV2`/`PKF1` frames or `PKB2` micro-batches from authenticated host sockets
+   * only, verifies stream ownership, rewrites streamId zero-copy when unchanged, and routes
+   * through per-stream latest-frame/GOP-safe backpressure + micro-batching (`<= 3` frames / `<= 48 KiB`).
+   */
+  private onBinaryMessage(conn: Conn, rawData: RawData): void {
+    if (conn.device.kind !== "host") return;
+    let bytes: Uint8Array;
+    if (Buffer.isBuffer(rawData)) {
+      bytes = rawData;
+    } else if (rawData instanceof ArrayBuffer) {
+      bytes = new Uint8Array(rawData);
+    } else if (Array.isArray(rawData)) {
+      bytes = Buffer.concat(rawData);
+    } else {
+      return;
+    }
+    if (bytes.byteLength < 8) return;
+
+    const frames = isPortalBatchPacket(bytes) ? decodeBinaryPortalBatch(bytes) : [bytes];
+    if (!frames || frames.length === 0) return;
+
+    const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
+    for (const frame of frames) {
+      const summary = inspectBinaryPortalPacket(frame);
+      if (!summary) continue;
+      const s = this.streams.get(summary.streamId);
+      if (!s || s.stream !== "portal" || s.target !== conn.device.id || s.targetConn !== conn) continue;
+      if (s.caller.ws.readyState !== WebSocket.OPEN) continue;
+
+      const wireFrame = rewriteBinaryPortalStreamId(frame, s.callerId);
+      if (!wireFrame) continue;
+
+      if (!s.binaryQueue) {
+        const callerConn = s.caller;
+        s.binaryQueue = new RelayBinaryPortalQueue(
+          {
+            isOpen: () => callerConn.ws.readyState === WebSocket.OPEN,
+            bufferedAmount: () => callerConn.ws.bufferedAmount,
+            sendBinary: (payload) => {
+              if (callerConn.ws.readyState !== WebSocket.OPEN) return;
+              if (callerConn.dropped) {
+                this.log(
+                  `${callerConn.device.name} (${callerConn.device.id}) caught up; ${callerConn.dropped} stream events were dropped while it was behind`,
+                );
+                callerConn.dropped = 0;
+              }
+              callerConn.ws.send(payload, { binary: true, compress: false });
+            },
+            terminate: () => {
+              this.log(
+                `${callerConn.device.name} (${callerConn.device.id}) is too far behind on binary portal stream; closing its socket to free relay memory`,
+              );
+              callerConn.ws.terminate();
+            },
+          },
+          limit,
+          (droppedDelta, buffered) => {
+            const wasZero = !callerConn.dropped;
+            callerConn.dropped = (callerConn.dropped ?? 0) + droppedDelta;
+            if (wasZero) {
+              this.log(
+                `${callerConn.device.name} (${callerConn.device.id}) is ${Math.round(buffered / 1024)} KB behind; applying latest-frame/GOP backpressure on binary portal stream`,
+              );
+            }
+          },
+        );
+      }
+
+      s.binaryQueue.enqueue(wireFrame, summary.keyframe);
     }
   }
 

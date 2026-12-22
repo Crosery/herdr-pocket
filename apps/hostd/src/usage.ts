@@ -140,7 +140,7 @@ const ANTHROPIC_OFFICIAL_HOST = "api.anthropic.com";
 const ANTHROPIC_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 /** Required Anthropic beta header for OAuth usage queries. */
 const ANTHROPIC_OAUTH_BETA_HEADER = "oauth-2025-04-20";
-/** Official ChatGPT/Codex OAuth usage endpoint for the currently signed-in account. */
+/** Official Codex OAuth usage endpoint for the currently signed-in account. */
 const CODEX_WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 /** Official GitHub Copilot internal user/quota endpoint. */
 const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
@@ -1145,7 +1145,7 @@ export function detectGeminiCliOAuth(homeDir = homedir(), nowMs = Date.now()): G
 }
 
 /**
- * Detects whether Codex CLI is configured with ChatGPT OAuth (`~/.codex/auth.json`)
+ * Detects whether Codex CLI is configured with Codex OAuth (`~/.codex/auth.json`)
  * rather than plain `OPENAI_API_KEY` mode. Never leaks tokens into `accountLabel`.
  */
 export function detectCodexOAuth(codexHome = defaultCodexHome()): CodexOAuthDetection {
@@ -1329,7 +1329,7 @@ function parseCodexWindow(
 
 /**
  * Parses Codex rollout `event_msg` (`token_count`) `payload.rate_limits` objects
- * as well as ChatGPT `/backend-api/wham/usage` payloads into `AgentQuotaBar[]`.
+ * as well as Codex OAuth `/backend-api/wham/usage` payloads into `AgentQuotaBar[]`.
  */
 export function parseCodexRateLimits(rateLimits: unknown, account?: string): AgentQuotaBar[] {
   if (!isRecord(rateLimits)) return [];
@@ -1360,7 +1360,7 @@ export function parseCodexRateLimits(rateLimits: unknown, account?: string): Age
   return bars;
 }
 
-/** Parses ChatGPT `/backend-api/wham/usage` JSON body into `AgentQuotaBar[]`. */
+/** Parses Codex OAuth `/backend-api/wham/usage` JSON body into `AgentQuotaBar[]`. */
 export function parseCodexWhamUsageJson(raw: string, account?: string): AgentQuotaBar[] {
   let parsed: unknown;
   try {
@@ -1777,7 +1777,7 @@ async function fetchCodexWhamQuotasWithStatus(opts: {
 }
 
 /**
- * HTTP reader for Codex OAuth quotas (`chatgpt.com/backend-api/wham/usage`),
+ * HTTP reader for Codex OAuth quotas (`CODEX_WHAM_USAGE_URL`),
  * strictly bounded by `QUOTA_HTTP_TIMEOUT_MS` and never logging tokens or headers.
  */
 export async function fetchCodexWhamQuotas(opts: {

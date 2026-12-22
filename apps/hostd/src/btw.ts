@@ -1423,7 +1423,7 @@ function nativeCodexFromNpmEntry(entry: string): string | null {
   return null;
 }
 
-/** Resolves the native `codex` binary, skipping `cmux` wrappers and resolving npm `.js`/`.cmd` shims. */
+/** Resolves the native `codex` binary, skipping third-party wrapper shims and resolving npm `.js`/`.cmd` shims. */
 export function resolveCodexBin(
   foundPath?: string,
   env: NodeJS.ProcessEnv = process.env,

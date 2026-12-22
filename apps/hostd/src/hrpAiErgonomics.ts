@@ -761,9 +761,9 @@ export function diagnoseStartupFailure(screen: string, harness: string): Startup
       kind: "codex_account_routing",
       lastLine,
       hint:
-        "Codex exited during startup because it could not reach its ChatGPT account/workspace backend " +
+        "Codex exited during startup because it could not reach its Codex OAuth account/workspace backend " +
         "(proxy not listening, offline, or login expired). Fix the network/proxy or run `codex login status`, " +
-        "or use a provider that does not require ChatGPT auth, then relaunch Codex in that pane.",
+        "or use a provider that does not require OAuth login, then relaunch Codex in that pane.",
     };
   }
   if (/command not found|no such file or directory|not recognized as an internal|ENOENT/i.test(joined)) {

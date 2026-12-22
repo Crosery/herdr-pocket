@@ -3244,14 +3244,26 @@ export type PortalFrameTransport = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p
 export interface PortalFramePayload {
   portalId: string;
   seq: number;
-  mime: "image/jpeg" | "image/png" | "image/webp";
+  mime: "image/jpeg" | "image/png" | "image/webp" | "video/h264" | "video/hevc";
   data: string;
-  /** Optional raw binary image payload attached client-side for zero-copy Blob/createImageBitmap decoding. */
+  /** Optional raw binary image or video access unit payload attached client-side for zero-copy decoding. */
   rawBytes?: Uint8Array;
-  /** Actual encoded byte length of the image frame. */
+  /** Actual encoded byte length of the frame. */
   byteLength?: number;
   /** Actual transport path that delivered this frame. */
   transport?: PortalFrameTransport;
+  /** Additive video codec hint when `mime` is `video/h264` or `video/hevc`. */
+  codec?: "jpeg" | "png" | "webp" | "h264" | "hevc";
+  /** True for IDR / IRAP keyframes and independent image frames. */
+  keyframe?: boolean;
+  /** Bitstream framing format (`annexb` | `avcc` | `hvcc` | `image`). */
+  streamFormat?: "image" | "annexb" | "avcc" | "hvcc";
+  /** Monotonic capture timestamp in microseconds for G2G latency measurement. */
+  captureUs?: number;
+  /** Optional encoder QP hint (`<= 22` during Post-IDR / Post-Motion text sharpening passes). */
+  qpHint?: number;
+  /** Refinement pass index (`0` normal, `1..2` low-QP text sharpening pass). */
+  refinementPass?: number;
   width: number;
   height: number;
   /** Canonical logical window width in points (prevents 1x/2x stage zoom oscillation). */
@@ -3346,7 +3358,15 @@ export type PortalInputAction =
   | { type: "key"; key: string; modifiers?: string[]; action?: "press" | "down" | "up" }
   | { type: "text"; text: string }
   | { type: "clipboard"; action: "get" | "set"; text?: string }
-  | { type: "config"; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean }
+  | {
+      type: "config";
+      fps?: number;
+      maxWidth?: number;
+      quality?: number;
+      showCursor?: boolean;
+      videoCodecs?: Array<"h264" | "hevc">;
+      keyframe?: boolean;
+    }
   | { type: "viewport"; width: number; height: number; dpr?: number }
   | { type: "promptPermission"; kind: "accessibility" | "screenRecording" }
   | { type: "navigate"; action: "goto" | "back" | "forward" | "reload"; url?: string }
@@ -6165,6 +6185,8 @@ export type ServerFrame =
       type: "welcome";
       version: number;
       serverVersion?: string;
+      /** Advertises authenticated binary WebSocket portal video forwarding (`PKV2` / `PKB2` / `PKF1`). */
+      binaryPortal?: boolean;
       latestRelease?: string;
       tutorialStatus?: TutorialStatus;
       lifecycle?: UserLifecycleState;
@@ -9774,3 +9796,5 @@ export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
 export * from "./onboardingRecommend.ts";
 export * from "./pluginSdk.ts";
+export * from "./portalVideoCodec.ts";
+export * from "./portalSim.ts";

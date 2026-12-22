@@ -27,6 +27,7 @@ import {
 } from "./lib.mjs";
 
 const PERF_SUITE_REL = "tests/bugs/perf-latency-bugs.test.ts";
+const PORTAL_BENCH_SUITE_REL = "tests/simulation/portal-lowlatency-perf-bench.test.ts";
 const PERF_MARKER = "__PERF_RESULT__:";
 
 const USAGE = `Usage: node scripts/verify/perf.mjs [options]
@@ -37,6 +38,7 @@ Runs deterministic end-to-end and component performance benchmarks
 Options:
   --report-only       Capture and display baseline metrics table and exit 0
                       even when performance budgets currently fail
+  --suite <name>      Suite to run: all (default), bugs, or portal
   --filter <pattern>  Run only matching scenario(s) (forwarded to --test-name-pattern)
   --json              Emit machine-readable JSON benchmark report to stdout
   -h, --help          Show this help message
@@ -75,17 +77,26 @@ function formatMeasured(value, unit) {
 }
 
 export function runPerfBenchmarks(options = {}) {
-  const { reportOnly = false, json = false, filter = "" } = options;
-  const suiteAbs = join(REPO_ROOT, PERF_SUITE_REL);
-  if (!existsSync(suiteAbs)) {
-    throw new Error(`Performance suite not found: ${PERF_SUITE_REL}`);
+  const { reportOnly = false, json = false, filter = "", suite = "all" } = options;
+  const suites = [];
+  if (suite === "all" || suite === "bugs") {
+    const suiteAbs = join(REPO_ROOT, PERF_SUITE_REL);
+    if (!existsSync(suiteAbs)) {
+      throw new Error(`Performance suite not found: ${PERF_SUITE_REL}`);
+    }
+    suites.push(PERF_SUITE_REL);
   }
-
+  if ((suite === "all" || suite === "portal") && existsSync(join(REPO_ROOT, PORTAL_BENCH_SUITE_REL))) {
+    suites.push(PORTAL_BENCH_SUITE_REL);
+  }
+  if (suites.length === 0) {
+    throw new Error(`Unknown or missing performance suite: ${suite}`);
+  }
   const nodeArgs = ["--test", "--test-reporter=tap"];
   if (filter) {
     nodeArgs.push("--test-name-pattern", filter);
   }
-  nodeArgs.push(PERF_SUITE_REL);
+  nodeArgs.push(...suites);
 
   const started = performance.now();
   const res = spawnSync(process.execPath, nodeArgs, {
@@ -195,6 +206,7 @@ function main() {
       allowPositionals: false,
       options: {
         "report-only": { type: "boolean", default: false },
+        suite: { type: "string", default: "all" },
         filter: { type: "string", default: "" },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -214,6 +226,7 @@ function main() {
   try {
     const report = runPerfBenchmarks({
       reportOnly: values["report-only"],
+      suite: values.suite,
       filter: values.filter,
       json: values.json,
     });

@@ -236,6 +236,10 @@ interface PortalWatcher {
   showCursor: boolean;
   binaryFrames?: boolean;
   adaptiveWindow?: boolean;
+  /** Negotiated hardware video codecs advertised by viewer (e.g. `["h264", "hevc"]`). */
+  videoCodecs?: Array<"h264" | "hevc">;
+  /** Edge-triggered flag requesting an immediate IDR keyframe on next video frame. */
+  pendingKeyframe?: boolean;
   lastNativeSeq?: string;
   lastHash?: string;
   lastSentAt?: number;
@@ -1729,6 +1733,8 @@ export class PortalManager {
       sinceNativeSeq?: string;
       freshSinceMs?: number;
       skipBase64?: boolean;
+      preferredVideoCodec?: "h264" | "hevc";
+      forceKeyframe?: boolean;
     },
     isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
@@ -1877,7 +1883,8 @@ export class PortalManager {
       if (cap.unchanged) {
         return { frame: null, item, unchanged: true, nativeSeq: cap.nativeSeq };
       }
-      const dataStr = opts?.skipBase64 ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
+      const isVideoFrame = cap.mime === "video/h264" || cap.mime === "video/hevc";
+      const dataStr = opts?.skipBase64 || isVideoFrame ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
       const geom = this.applyCanonicalFrameGeometry(item, cap.width, cap.height, "os_capture", cap.bounds);
       const frame: PortalFramePayload = {
         portalId,
@@ -1885,6 +1892,11 @@ export class PortalManager {
         mime: cap.mime,
         data: dataStr,
         ...(cap.rawBytes ? { rawBytes: cap.rawBytes, byteLength: cap.rawBytes.byteLength } : {}),
+        ...(cap.codec ? { codec: cap.codec } : {}),
+        ...(cap.keyframe !== undefined ? { keyframe: cap.keyframe } : {}),
+        ...(isVideoFrame ? { streamFormat: "annexb" as const } : {}),
+        ...(cap.captureUs !== undefined ? { captureUs: cap.captureUs } : {}),
+        ...(cap.refinementPass !== undefined ? { refinementPass: cap.refinementPass } : {}),
         width: geom.width,
         height: geom.height,
         logicalWidth: geom.logicalWidth,
@@ -2049,6 +2061,8 @@ export class PortalManager {
       }
       const startedAt = Date.now();
       const isCaptureStale = () => this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen;
+      const preferredVideoCodec = w.binaryFrames && w.videoCodecs?.length ? w.videoCodecs[0] : undefined;
+      const wantForceKey = Boolean(preferredVideoCodec && (w.pendingKeyframe || w.lastSentSeq === 0));
       void this.captureFrame(
         portalId,
         {
@@ -2058,6 +2072,7 @@ export class PortalManager {
           fps: w.fps,
           sinceNativeSeq: w.lastNativeSeq,
           skipBase64: Boolean(w.binaryFrames),
+          ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey } : {}),
         },
         isCaptureStale,
       )
@@ -2069,6 +2084,13 @@ export class PortalManager {
           }
           if (frame) {
             if (nativeSeq) w.lastNativeSeq = nativeSeq;
+            // Only clear `pendingKeyframe` AFTER an actual keyframe (or independent image fallback) is emitted.
+            if (
+              wantForceKey &&
+              (frame.keyframe === true || (frame.mime !== "video/h264" && frame.mime !== "video/hevc"))
+            ) {
+              w.pendingKeyframe = false;
+            }
             this.sendFrameToWatcher(w, frame, true);
           } else {
             lastErrCapAt = Date.now();
@@ -2332,6 +2354,15 @@ export class PortalManager {
         if (typeof input.showCursor === "boolean") {
           w.showCursor = input.showCursor;
         }
+        if (Array.isArray(input.videoCodecs)) {
+          w.videoCodecs = input.videoCodecs.filter(
+            (c): c is "h264" | "hevc" => c === "h264" || c === "hevc",
+          );
+          w.pendingKeyframe = true;
+        }
+        if (input.keyframe === true) {
+          w.pendingKeyframe = true;
+        }
         w.slowStreak = 0;
         w.fastStreak = 0;
         resetMotionSample(w);
@@ -2534,6 +2565,7 @@ export class PortalManager {
       showCursor?: boolean;
       binaryFrames?: boolean;
       adaptiveWindow?: boolean;
+      videoCodecs?: Array<"h264" | "hevc">;
     },
     send: (ev: PortalStreamEvent) => void,
     viewerId?: string,
@@ -2542,6 +2574,9 @@ export class PortalManager {
     const maxWidth = Math.min(3840, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
     const quality = Math.min(92, Math.max(40, Number(params.quality ?? 72) || 72));
     const showCursor = typeof params.showCursor === "boolean" ? params.showCursor : true;
+    const videoCodecs = Array.isArray(params.videoCodecs)
+      ? params.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc")
+      : undefined;
     const entry: PortalWatcher = {
       viewerId,
       portalId: params.portalId,
@@ -2553,6 +2588,7 @@ export class PortalManager {
       showCursor,
       ...(params.binaryFrames ? { binaryFrames: true } : {}),
       ...(params.adaptiveWindow ? { adaptiveWindow: true } : {}),
+      ...(videoCodecs?.length ? { videoCodecs, pendingKeyframe: true } : {}),
       lastSentSeq: 0,
       lastAckedSeq: 0,
       sentAtBySeq: new Map(),
@@ -3111,7 +3147,7 @@ export class PortalManager {
       title?: string;
       url?: string;
       cap: {
-        mime: "image/jpeg" | "image/png";
+        mime: "image/jpeg" | "image/png" | "video/h264" | "video/hevc";
         data: string;
         rawBytes?: Buffer;
         width: number;

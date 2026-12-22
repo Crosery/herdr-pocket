@@ -7,7 +7,17 @@ import {
   trackBrowserFrameCadence,
   trackBrowserStageGeometry,
 } from "../lib/browserDiagTelemetry";
-import { createStreamMeter, decodePortalJpeg } from "../lib/portalFramePipeline";
+import {
+  PortalCrispRenderer,
+  PortalWebCodecsDecoder,
+  WEBCODECS_STALL_QUEUE_MS,
+  captureCanvasHandoffSnapshot,
+  createStreamMeter,
+  decodePortalJpeg,
+  portalSessionLifecycleGuard,
+  portalSnapshotHandoff,
+  type PortalDrawableSource,
+} from "../lib/portalFramePipeline";
 import { displayRefreshRateStore } from "../lib/displayRefreshRate";
 import { createStageWheelQueue, wheelPixels } from "../lib/browserUx";
 import { localHostIdStore } from "../lib/fonts";
@@ -125,7 +135,19 @@ export function PortalRemoteStage({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const latestSourceRef = useRef<ImageBitmap | HTMLImageElement | VideoFrame | null>(null);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const forceDirect2dRef = useRef(false);
+  const rendererRef = useRef<PortalCrispRenderer | null>(null);
+  const videoDecoderRef = useRef<PortalWebCodecsDecoder | null>(null);
+  const devicePixelSizeRef = useRef<{ width?: number; height?: number }>({});
+  const latestSourceRef = useRef<PortalDrawableSource | null>(null);
+  const latestVideoIncomingRef = useRef<PortalFramePayload | null>(null);
+  const onSendInputRef = useRef(onSendInput);
+  onSendInputRef.current = onSendInput;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const panRef = useRef(pan);
+  panRef.current = pan;
   const liveFrameRef = useRef<PortalFramePayload | undefined>(frame);
   const [hasLiveFrame, setHasLiveFrame] = useState(Boolean(frame));
   const [frameCursorVisible, setFrameCursorVisible] = useState(Boolean(frame?.cursorVisible));
@@ -196,25 +218,34 @@ export function PortalRemoteStage({
 
   const imgW = liveDims.w || frame?.width || item.width || 1280;
   const imgH = liveDims.h || frame?.height || item.height || 820;
+  const imgDimsRef = useRef({ w: imgW, h: imgH });
+  imgDimsRef.current = { w: imgW, h: imgH };
+
+  const ensureRenderer = useCallback((canvas: HTMLCanvasElement): PortalCrispRenderer => {
+    if (!rendererRef.current) {
+      rendererRef.current = new PortalCrispRenderer({
+        preferDirect2d: forceDirect2dRef.current,
+        onRequireCanvasRemount: () => {
+          forceDirect2dRef.current = true;
+          rendererRef.current?.dispose();
+          rendererRef.current = null;
+          setCanvasEpoch((e) => e + 1);
+        },
+      });
+    }
+    rendererRef.current.attach(canvas);
+    return rendererRef.current;
+  }, []);
 
   const drawCurrentFrame = useCallback(() => {
     const canvas = canvasRef.current;
+    if (!canvas) return;
     const src = latestSourceRef.current;
-    if (!canvas || !src) return;
     // ResizeObserver owns layout. Decoding another frame must not force a layout pass.
     const { width: w, height: h } = stageSizeRef.current;
     const contentW = liveDimsRef.current.w || imgW;
     const contentH = liveDimsRef.current.h || imgH;
-    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
-    const cw = Math.round(w * dpr);
-    const ch = Math.round(h * dpr);
-    if (canvas.width !== cw || canvas.height !== ch) {
-      canvas.width = cw;
-      canvas.height = ch;
-    }
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const dpr = typeof window !== "undefined" ? Math.min(3, window.devicePixelRatio || 1) : 1;
 
     const frameRect = computePortalFrameRect({
       stageWidth: w,
@@ -225,38 +256,28 @@ export function PortalRemoteStage({
       panX: pan.x,
       panY: pan.y,
     });
-    const coversFullStage =
-      Math.abs(frameRect.left) < 0.75 &&
-      Math.abs(frameRect.top) < 0.75 &&
-      Math.abs(frameRect.width - w) < 1.5 &&
-      Math.abs(frameRect.height - h) < 1.5;
-    if (!coversFullStage) {
-      const pageBg =
-        typeof window !== "undefined" && stageRef.current
-          ? getComputedStyle(stageRef.current).backgroundColor
-          : "";
-      ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
-      ctx.fillRect(0, 0, w, h);
+    const pageBg =
+      typeof window !== "undefined" && stageRef.current
+        ? getComputedStyle(stageRef.current).backgroundColor
+        : "";
+    const layout = {
+      stageWidth: w,
+      stageHeight: h,
+      dpr,
+      devicePixelWidth: devicePixelSizeRef.current.width,
+      devicePixelHeight: devicePixelSizeRef.current.height,
+      frameRect,
+      zoom,
+      backgroundColor: pageBg,
+    };
+    const renderer = ensureRenderer(canvas);
+    if (src) {
+      renderer.present(src, layout);
+    } else if (renderer.hasResidentFrame()) {
+      // Immediately re-project retained WebGL2 video texture on zoom, pan, resize, or theme change.
+      renderer.redrawWithLayout(layout);
     }
-    const srcW = "displayWidth" in src ? src.displayWidth : "naturalWidth" in src ? src.naturalWidth : src.width;
-    const srcH = "displayHeight" in src ? src.displayHeight : "naturalHeight" in src ? src.naturalHeight : src.height;
-    const destPxW = Math.round(frameRect.width * dpr);
-    const destPxH = Math.round(frameRect.height * dpr);
-    const isPixelExact =
-      srcW > 0 &&
-      srcH > 0 &&
-      Math.abs(srcW - destPxW) <= 2 &&
-      Math.abs(srcH - destPxH) <= 2 &&
-      Math.abs(zoom - 1) <= 0.005;
-    if (isPixelExact) {
-      // Exact 1:1 physical Retina/HiDPI pixel match: disable interpolation for razor-sharp text.
-      ctx.imageSmoothingEnabled = false;
-    } else {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-    }
-    ctx.drawImage(src, frameRect.left, frameRect.top, frameRect.width, frameRect.height);
-  }, [imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom]);
+  }, [ensureRenderer, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
@@ -268,7 +289,18 @@ export function PortalRemoteStage({
     if (!el) return;
     let vpTimer: ReturnType<typeof setTimeout> | null = null;
     const updateSize = (entries?: ResizeObserverEntry[]) => {
-      const measured = measureUntransformedStageSize(el, entries?.[0]);
+      const entry = entries?.[0] as
+        | (ResizeObserverEntry & {
+            devicePixelContentBoxSize?: ReadonlyArray<{ inlineSize: number; blockSize: number }>;
+          })
+        | undefined;
+      const dpBox = entry?.devicePixelContentBoxSize?.[0];
+      if (dpBox && dpBox.inlineSize > 0 && dpBox.blockSize > 0) {
+        devicePixelSizeRef.current = { width: dpBox.inlineSize, height: dpBox.blockSize };
+      } else {
+        devicePixelSizeRef.current = {};
+      }
+      const measured = measureUntransformedStageSize(el, entry);
       if (measured.width > 0 && measured.height > 0) {
         const { width: w, height: h } = measured;
         stageSizeRef.current = { width: w, height: h };
@@ -298,7 +330,11 @@ export function PortalRemoteStage({
       };
     }
     const ro = new ResizeObserver((entries) => updateSize(entries));
-    ro.observe(el);
+    try {
+      ro.observe(el, { box: "device-pixel-content-box" });
+    } catch {
+      ro.observe(el);
+    }
     // Moving a window to a different display can change DPR without resizing its CSS box.
     const watchDisplay = Boolean(onViewportChangeRef.current);
     const handleWindowResize = () => updateSize();
@@ -405,6 +441,106 @@ export function PortalRemoteStage({
       ) {
         cursorPosRef.current = { nx: incoming.cursorX, ny: incoming.cursorY };
         setCursorNxNy({ nx: incoming.cursorX, ny: incoming.cursorY });
+      }
+
+      if (
+        (incoming.mime === "video/h264" || incoming.mime === "video/hevc") &&
+        incoming.rawBytes &&
+        incoming.rawBytes.byteLength > 0
+      ) {
+        latestVideoIncomingRef.current = incoming;
+        const videoCodec = incoming.mime === "video/hevc" ? "hevc" : "h264";
+        if (!videoDecoderRef.current) {
+          videoDecoderRef.current = new PortalWebCodecsDecoder({
+            onFrame: (vf, meta) => {
+              const canvas = canvasRef.current;
+              if (!canvas) return;
+              // Always read live refs (never stale initial-mount closure values!) for zoom, pan, dims & theme bg.
+              const curIncoming = latestVideoIncomingRef.current;
+              const layoutW =
+                curIncoming?.logicalWidth && curIncoming.logicalWidth > 0
+                  ? Math.round(curIncoming.logicalWidth)
+                  : meta.width || curIncoming?.width || imgDimsRef.current.w;
+              const layoutH =
+                curIncoming?.logicalHeight && curIncoming.logicalHeight > 0
+                  ? Math.round(curIncoming.logicalHeight)
+                  : meta.height || curIncoming?.height || imgDimsRef.current.h;
+              if (
+                layoutW > 0 &&
+                layoutH > 0 &&
+                (liveDimsRef.current.w !== layoutW || liveDimsRef.current.h !== layoutH)
+              ) {
+                liveDimsRef.current = { w: layoutW, h: layoutH };
+                setLiveDims(liveDimsRef.current);
+              }
+              if (blankStartedAtRef.current !== null) {
+                const blankMs = Date.now() - blankStartedAtRef.current;
+                blankStartedAtRef.current = null;
+                trackBrowserBlankStage({
+                  engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
+                  spaceId: itemAiSpaceIdRef.current,
+                  portalId: itemIdRef.current,
+                  blankMs,
+                  recovered: true,
+                });
+              }
+              const renderer = ensureRenderer(canvas);
+              const { width: w, height: h } = stageSizeRef.current;
+              const dpr = typeof window !== "undefined" ? Math.min(3, window.devicePixelRatio || 1) : 1;
+              const liveZoom = zoomRef.current;
+              const livePan = panRef.current;
+              const pageBg =
+                typeof window !== "undefined" && stageRef.current
+                  ? getComputedStyle(stageRef.current).backgroundColor
+                  : "";
+              const frameRect = computePortalFrameRect({
+                stageWidth: w,
+                stageHeight: h,
+                contentWidth: liveDimsRef.current.w || layoutW || imgDimsRef.current.w,
+                contentHeight: liveDimsRef.current.h || layoutH || imgDimsRef.current.h,
+                zoom: liveZoom,
+                panX: livePan.x,
+                panY: livePan.y,
+              });
+              // Present synchronously while `vf` is alive; PortalWebCodecsDecoder closes `vf` in `finally`.
+              renderer.present(vf as unknown as VideoFrame, {
+                stageWidth: w,
+                stageHeight: h,
+                dpr,
+                devicePixelWidth: devicePixelSizeRef.current.width,
+                devicePixelHeight: devicePixelSizeRef.current.height,
+                frameRect,
+                zoom: liveZoom,
+                backgroundColor: pageBg,
+              });
+            },
+            onRequestKeyframe: () => {
+              void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+            },
+            onCodecDowngrade: (nextCodec) => {
+              void Promise.resolve(
+                onSendInputRef.current({ type: "config", videoCodecs: [nextCodec], keyframe: true }),
+              ).catch(() => {});
+            },
+            onFallbackToImageStream: () => {
+              void Promise.resolve(
+                onSendInputRef.current({ type: "config", videoCodecs: [] }),
+              ).catch(() => {});
+            },
+          });
+        }
+        if (videoDecoderRef.current.isAvailable()) {
+          videoDecoderRef.current.decodeAnnexB({
+            codec: videoCodec,
+            seq: incoming.seq,
+            data: incoming.rawBytes,
+            width: incoming.width,
+            height: incoming.height,
+            captureUs: incoming.captureUs,
+            keyframeHint: incoming.keyframe,
+          });
+          return;
+        }
       }
 
       // Single-slot latest-frame-wins decode queue: never pile up overlapping createImageBitmap
@@ -540,7 +676,9 @@ export function PortalRemoteStage({
 
   useEffect(() => {
     const portalKey = `${item.hostId}\u0000${item.id}`;
-    const switchedPortal = activePortalKeyRef.current !== portalKey;
+    const prevPortalKey = activePortalKeyRef.current;
+    const switchedPortal = prevPortalKey !== portalKey;
+    const sessionToken = portalSessionLifecycleGuard.acquire(portalKey);
     activePortalKeyRef.current = portalKey;
 
     frameDeltasRef.current = [];
@@ -549,7 +687,27 @@ export function PortalRemoteStage({
     lastSeqRef.current = -1;
 
     if (switchedPortal) {
+      // Save non-black 0ms handoff snapshot of the outgoing portal before clearing canvas.
+      const outCanvas = canvasRef.current;
+      if (outCanvas && prevPortalKey && hasLiveFrameRef.current) {
+        const snap =
+          rendererRef.current?.captureHandoffSnapshot(
+            prevPortalKey,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          ) ??
+          captureCanvasHandoffSnapshot(
+            prevPortalKey,
+            outCanvas,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          );
+        if (snap) portalSnapshotHandoff.save(snap);
+      }
       stageWheel.clear();
+      videoDecoderRef.current?.reset();
       // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
       // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
       decodeSeqRef.current += 1;
@@ -576,9 +734,20 @@ export function PortalRemoteStage({
       }
     }
 
+    // 0ms PiP <-> Fullscreen snapshot handoff: paint cached snapshot immediately on mount/switch.
+    const handoffSnap = portalSnapshotHandoff.get(portalKey);
+    if (handoffSnap && !(handoffSnap.surface instanceof Uint8ClampedArray)) {
+      latestSourceRef.current = handoffSnap.surface;
+      liveDimsRef.current = { w: handoffSnap.width, h: handoffSnap.height };
+      setLiveDims(liveDimsRef.current);
+      hasLiveFrameRef.current = true;
+      setHasLiveFrame(true);
+      drawCurrentFrameRef.current();
+    }
+
     const propFrame = frame && (!frame.portalId || frame.portalId === item.id) ? frame : undefined;
     const cachedFrame = propFrame ?? selectPortalFrame(portalStore.get(), item.hostId, item.id);
-    const hasInitial = Boolean(cachedFrame || (!switchedPortal && latestSourceRef.current));
+    const hasInitial = Boolean(handoffSnap || cachedFrame || (!switchedPortal && latestSourceRef.current));
     hasLiveFrameRef.current = hasInitial;
     setHasLiveFrame(hasInitial);
     if (!hasInitial) {
@@ -590,11 +759,44 @@ export function PortalRemoteStage({
     setFrameCursorVisible(frameCursorVisibleRef.current);
     if (cachedFrame) {
       decodeIncomingFrame(cachedFrame);
-    } else if (item.width && item.height) {
+    } else if (!handoffSnap && item.width && item.height) {
       liveDimsRef.current = { w: item.width, h: item.height };
       setLiveDims(liveDimsRef.current);
     }
-    return subscribePortalFrameDirect(item.hostId, item.id, decodeIncomingFrame);
+    const stallWatchTimer = setInterval(() => {
+      if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
+      videoDecoderRef.current?.checkStall();
+    }, Math.round(WEBCODECS_STALL_QUEUE_MS / 2));
+    const unsubDirect = subscribePortalFrameDirect(item.hostId, item.id, (nextFrame) => {
+      if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
+      decodeIncomingFrame(nextFrame);
+    });
+    return () => {
+      clearInterval(stallWatchTimer);
+      unsubDirect();
+      const outCanvas = canvasRef.current;
+      if (outCanvas && hasLiveFrameRef.current) {
+        const snap =
+          rendererRef.current?.captureHandoffSnapshot(
+            portalKey,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          ) ??
+          captureCanvasHandoffSnapshot(
+            portalKey,
+            outCanvas,
+            liveDimsRef.current.w,
+            liveDimsRef.current.h,
+            lastSeqRef.current,
+          );
+        if (snap) portalSnapshotHandoff.save(snap);
+      }
+      // Reconnect race guard: only tear down decoder if no newer attachment owns this portalKey.
+      if (portalSessionLifecycleGuard.releaseIfCurrent(portalKey, sessionToken)) {
+        videoDecoderRef.current?.reset();
+      }
+    };
   }, [decodeIncomingFrame, item.hostId, item.id, stageWheel]);
 
   useEffect(() => {
@@ -610,6 +812,10 @@ export function PortalRemoteStage({
       decodingInFlightRef.current = false;
       pendingDecodeFrameRef.current = null;
       liveFrameRef.current = undefined;
+      videoDecoderRef.current?.dispose();
+      videoDecoderRef.current = null;
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
       const prev = latestSourceRef.current;
       latestSourceRef.current = null;
       if (prev && "close" in prev && typeof prev.close === "function") prev.close();
@@ -1130,7 +1336,7 @@ export function PortalRemoteStage({
         }}
       />
       {hasLiveFrame ? (
-        <canvas ref={canvasRef} className="portal-stage-canvas" />
+        <canvas key={canvasEpoch} ref={canvasRef} className="portal-stage-canvas" />
       ) : (
         placeholder
       )}

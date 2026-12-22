@@ -6,8 +6,11 @@ import { REPO_ROOT, isDirectRun, toPosixPath } from "./lib.mjs";
 
 const SCAN_DIRS = [
   "apps/desktop/src",
+  "apps/desktop/src-tauri/src",
   "apps/mobile/src",
-  "apps/relay/src/assistant",
+  "apps/hostd/src",
+  "apps/relay/src",
+  "apps/harmony",
   "packages/protocol/src",
   "apps/site/src",
   "docs/releases",
@@ -16,7 +19,10 @@ const SCAN_DIRS = [
 
 const SCAN_EXTENSIONS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".css", ".scss", ".md", ".mdx", ".html", ".json", ".txt", ".svg",
+  ".rs", ".m", ".mm", ".c", ".h", ".cpp", ".swift", ".kt", ".ets",
 ]);
+
+const SKIP_DIRS = new Set(["node_modules", "dist", "target", "build", "rawfile"]);
 
 // The policy itself must stay free of literal examples. Use Unicode regex escapes for
 // denied tokens and ASCII word boundaries so identifiers remain intact beside CJK copy.
@@ -24,7 +30,7 @@ export const FORBIDDEN_BRAND_PATTERNS = [
   {
     id: "external_name",
     label: "External project or product name",
-    regex: /\b(?:\u004frca|\u0049buki|\u00543[\s_-]*Code|\u0043odex[\s_-]*Dot|\u0043hatGPT|\u0043odexBar|\u0063mux|(?:Open)?\u004duse|\u0043herry\s*Studio|\u0064sh-(?:bili|drop)|\u0050rime[-_ ]Agent|\u0058C[-_ ]Reminder)\b|\u4f0a\u5439|\u5c0f\u5439|\u8c46\u5305|\u963f\u58a8/giu,
+    regex: /\b(?:\u004frca|\u0049buki|\u00543[\s_-]*Code|\u0043odex[\s_-]*Dot|\u0043hatGPT|\u0043odexBar|\u0063mux|(?:Open)?\u004duse|\u0043herry\s*Studio|\u0064sh-(?:bili|drop)|\u0050rime[-_ ]Agent|\u0058C[-_ ]Reminder|\u006b\u0075\u006b\u0075(?:[-_ ]?(?:remote|gfx|tile|lite|mac|win|linux|vdec|mft|privacy|capture))?)\b|\u006b\u0075\u006b\u0075(?:remote|gfx|tile)|\u4f0a\u5439|\u5c0f\u5439|\u8c46\u5305|\u963f\u58a8/giu,
   },
   {
     id: "external_reference",
@@ -62,15 +68,18 @@ export const FORBIDDEN_BRAND_PATTERNS = [
   },
 ];
 
-function walkFiles(root, dir, out) {
+function walkFiles(root, dir, out, seen) {
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith(".")) continue;
+    if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) walkFiles(root, full, out);
+    if (entry.isDirectory()) walkFiles(root, full, out, seen);
     else if (entry.isFile()) {
       const rel = toPosixPath(relative(root, full));
-      if (SCAN_EXTENSIONS.has(extname(rel).toLowerCase())) out.push({ full, rel });
+      if (!seen.has(rel) && SCAN_EXTENSIONS.has(extname(rel).toLowerCase())) {
+        seen.add(rel);
+        out.push({ full, rel });
+      }
     }
   }
 }
@@ -83,7 +92,7 @@ function normalizeCopy(file, source) {
       return n > 31 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
     })
     .replace(/&(?:ZeroWidthSpace|zwnj|zwj);/gi, "").replace(/&nbsp;/gi, " ");
-  if (/\.[cm]?[jt]sx?$|\.json$/i.test(file)) {
+  if (/\.(?:[cm]?[jt]sx?|json|rs|m|mm|c|h|cpp|swift|kt|ets)$/i.test(file)) {
     text = text.replace(/\\(?:u\{([\da-f]{1,6})\}|u([\da-f]{4})|x([\da-f]{2}))/gi, (all, a, b, c) => {
       const n = parseInt(a ?? b ?? c, 16);
       return n > 31 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
@@ -103,7 +112,7 @@ function technicalToken(file, text, match) {
   if (/(?:^|[\s'"`(])--[\w-]*$/.test(left) && /^(?:[\w-]*)(?:[=\s'"`,)]|$)/.test(right)) return true;
   if (/\b(?:class(?:Name)?|data-testid)\s*=\s*['"][\w\s-]*$/.test(left) && /^[\w\s-]*['"]/.test(right)) return true;
   if (/\.(?:s?css|html)$/i.test(file) && /[.#][\w-]*$/.test(left) && /^[\w-]*[\s:,{.#>]/.test(right)) return true;
-  if (!/\.[cm]?[jt]sx?$|\.json$/i.test(file) || /\/\/|\/\*|^\s*\*/.test(left)) return false;
+  if (!/\.(?:[cm]?[jt]sx?|json|rs)$/i.test(file) || /(?:^|[^:])\/\/|\/\*|^\s*\*/.test(left)) return false;
   // A boolean prop may be destructured, typed, tested or passed in JSX.
   if (/^(?:\u0061lma|\u006fvis)$/.test(match[0])) {
     return (!left.trim() && /^(?:,|\??:\s*boolean[;,])\s*$/.test(right)) ||
@@ -113,7 +122,7 @@ function technicalToken(file, text, match) {
   // A retired input sentinel and supported harness registrations are not product copy.
   if (/^\u963f\u58a8$/.test(match[0]) && /^\s*const RETIRED_SERVER_DEFAULT\s*=\s*['"]$/.test(left) && /^['"];/.test(right)) return true;
   if (/^\u0050rime[-_ ]Agent$/i.test(match[0])) {
-    return /(?:\bprime:\s*\{\s*label:\s*|\["prime",\s*)"$/.test(left) ||
+    return /(?:\bprime:\s*\{\s*label:\s*|\["prime",\s*|\bcommand:\s*)"$/.test(left) ||
       (/\bid:\s*"prime",\s*label:\s*"$/.test(text.slice(text.lastIndexOf("{", match.index), match.index)) && /^",/.test(right)) ||
       /^\s*(?:aliases|argvPathMarkers):\s*\[/.test(left);
   }
@@ -140,8 +149,24 @@ function technicalToken(file, text, match) {
     }
     return false;
   }
-  // These aliases are consumed by the provider matcher, never rendered as a product label.
+  // Runtime OS process / binary wrapper filters (never user-facing copy).
+  if (file === "apps/hostd/src/ports.ts" && /^(?:\u004frca|\u0049buki)$/i.test(match[0])) {
+    return (/^\s*['"]$/.test(left) && /^(?:\s+helper)?['"],?\s*$/.test(right)) ||
+      (/\/\(\?:$/.test(left) && /^\|/.test(right));
+  }
+  if ((file === "apps/hostd/src/btw.ts" || file === "apps/desktop/src-tauri/src/local_btw.rs") && /^\u0063mux$/i.test(match[0])) {
+    return /(?:\.contains\(\s*"|\blet\s+is_|\/)$/.test(left) && /^(?:"\)|\/i\.test\()/.test(right);
+  }
+  // These aliases are consumed by the provider matcher or official Codex OAuth endpoint/header, never rendered as a product label.
   if (!/^\u0043hatGPT$/i.test(match[0])) return false;
+  if (
+    file === "apps/hostd/src/usage.ts" &&
+    ((/https:\/\/$/.test(left) && /^\.com\/backend-api\//.test(right)) ||
+      (/headers\["$/.test(left) && /^-Account-Id"\]/.test(right)) ||
+      (/===\s*"$/.test(left) && /^"/.test(right)))
+  ) {
+    return true;
+  }
   return (/(?:^|[{,])\s*['"]?[\w-]*$/.test(left) && /^[\w-]*['"]?\s*:/.test(right)) ||
     (/\.(?:includes|startsWith|endsWith)\(\s*['"]$/.test(left) && /^['"]\s*\)/.test(right)) ||
     (/\/[^\n]*\|$/.test(left) && /^(?:\||\)).*\/[a-z]*\.test\(/.test(right));
@@ -186,7 +211,8 @@ export function scanBrandText(file, source) {
 
 export function scanBrandHygiene(rootDir = REPO_ROOT) {
   const files = [];
-  for (const dir of SCAN_DIRS) walkFiles(rootDir, join(rootDir, dir), files);
+  const seen = new Set();
+  for (const dir of SCAN_DIRS) walkFiles(rootDir, join(rootDir, dir), files, seen);
   const findings = files.flatMap(({ full, rel }) => scanBrandText(rel, readFileSync(full, "utf8")));
   return { scannedFiles: files.length, findings };
 }
