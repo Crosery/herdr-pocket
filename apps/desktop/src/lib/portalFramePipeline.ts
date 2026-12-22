@@ -62,3 +62,41 @@ export async function decodePortalJpeg(bytes: Uint8Array, Decoder: typeof ImageD
     decoder.close();
   }
 }
+
+export {
+  PortalWebCodecsDecoder,
+  WEBCODECS_DESKTOP_MAX_IN_FLIGHT,
+  WEBCODECS_PLI_THROTTLE_MS,
+  WEBCODECS_STALL_FIRST_FRAME_MS,
+  WEBCODECS_STALL_QUEUE_MS,
+  WEBCODECS_SW_FATAL_STALL_LIMIT,
+  decideWebCodecsStallAction,
+  isWebCodecsQueueWedged,
+  type DecodedPortalVideoMeta,
+  type PortalWebCodecsDecoderOptions,
+  type PortalWebCodecsStats,
+  type WebCodecsActiveCodec,
+  type WebCodecsHwAccel,
+  type WebCodecsStallAction,
+} from "./portalWebCodecs";
+
+export {
+  PORTAL_CAS_DOWNSCALE_STRENGTH,
+  PORTAL_CAS_FRAGMENT_SHADER,
+  PORTAL_CAS_UPSCALE_STRENGTH,
+  PORTAL_CAS_VERTEX_SHADER,
+  PORTAL_SNAPSHOT_HANDOFF_SLOTS,
+  PortalCrispRenderer,
+  PortalSessionLifecycleGuard,
+  PortalSnapshotHandoffCache,
+  captureCanvasHandoffSnapshot,
+  isIntegerPhysicalScale,
+  portalSessionLifecycleGuard,
+  portalSnapshotHandoff,
+  snapCssCoordToDevicePixel,
+  snapStageBackingDimensions,
+  type PortalDrawableSource,
+  type PortalHandoffSnapshot,
+  type PortalRenderBackend,
+  type SnappedBackingMetrics,
+} from "./portalCrispRenderer";

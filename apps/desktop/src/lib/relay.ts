@@ -1,6 +1,12 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import {
   PROTOCOL_VERSION,
+  decodeBinaryPortalBatch,
+  decodeBinaryPortalStreamFrame,
+  decodePortalVideoFrame,
+  isPortalBatchPacket,
+  isPortalVideoPacket,
+  portalCodecToMime,
   portalFrameAckBudgetMs,
   sanitizeUserLifecycleState,
   type Agent,
@@ -988,6 +994,7 @@ class SocketClient {
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrlFor(this.server, "/v1/ws", this.token));
+      ws.binaryType = "arraybuffer";
     } catch (err) {
       // Without this the retry chain would end here: no socket, so no close event, no next try.
       this.dropSocket(`cannot open socket: ${String(err)}`);
@@ -1001,7 +1008,12 @@ class SocketClient {
       this.send({ type: "hello", version: PROTOCOL_VERSION, platform: detectPlatform(), appVersion: appVersion() });
     };
     ws.onmessage = (ev) => {
-      if (this.ws !== ws || typeof ev.data !== "string") return;
+      if (this.ws !== ws) return;
+      if (typeof ev.data !== "string") {
+        this.lastSeen = Date.now();
+        this.handleRelayBinaryData(ev.data);
+        return;
+      }
       transportTraffic.add("relay", "rx", ev.data);
       this.lastSeen = Date.now();
       try {
@@ -1016,6 +1028,70 @@ class SocketClient {
       if (this.ws !== ws) return;
       this.dropSocket(`socket closed (code ${ev.code}${ev.reason ? `, ${ev.reason}` : ""})`, ev.code);
     };
+  }
+
+  private handleRelayBinaryData(raw: unknown): void {
+    const emitBytes = (bytes: Uint8Array) => {
+      transportTraffic.add("relay", "rx", bytes);
+      const packets = isPortalBatchPacket(bytes) ? decodeBinaryPortalBatch(bytes) : [bytes];
+      if (!packets) return;
+      for (const pkt of packets) {
+        if (isPortalVideoPacket(pkt)) {
+          const v = decodePortalVideoFrame(pkt);
+          if (!v) continue;
+          const mime = portalCodecToMime(v.codec);
+          const isVideo = mime === "video/h264" || mime === "video/hevc";
+          this.onFrame({
+            type: "stream_event",
+            id: v.streamId,
+            event: {
+              kind: "portal_frame",
+              portalId: v.portalId,
+              seq: v.seq,
+              mime,
+              codec: v.codec,
+              keyframe: v.keyframe,
+              streamFormat: isVideo ? (v.lengthPrefixed ? "avcc" : "annexb") : "image",
+              captureUs: v.timestampUs,
+              qpHint: v.qpHint,
+              refinementPass: v.refinement ? 1 : 0,
+              data: "",
+              rawBytes: v.payload,
+              byteLength: v.payload.byteLength,
+              transport: "relay",
+              width: v.width,
+              height: v.height,
+              logicalWidth: v.logicalWidth,
+              logicalHeight: v.logicalHeight,
+              at: Date.now(),
+            },
+          });
+          continue;
+        }
+        const legacy = decodeBinaryPortalStreamFrame(pkt);
+        if (!legacy) continue;
+        this.onFrame({
+          type: "stream_event",
+          id: legacy.id,
+          event: {
+            kind: "portal_frame",
+            ...legacy.meta,
+            data: "",
+            rawBytes: legacy.bytes,
+            byteLength: legacy.bytes.byteLength,
+            transport: "relay",
+          },
+        });
+      }
+    };
+
+    if (raw instanceof ArrayBuffer) {
+      emitBytes(new Uint8Array(raw));
+    } else if (ArrayBuffer.isView(raw)) {
+      emitBytes(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    } else if (typeof Blob !== "undefined" && raw instanceof Blob) {
+      void raw.arrayBuffer().then((ab) => emitBytes(new Uint8Array(ab))).catch(() => {});
+    }
   }
 
   private pauseRemoteRelayKeepLocal(reason: string): void {

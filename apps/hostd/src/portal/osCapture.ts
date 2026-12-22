@@ -1308,6 +1308,7 @@ import CoreMedia
 import Foundation
 import ImageIO
 import ScreenCaptureKit
+import VideoToolbox
 
 func activatePid(_ pid: Int32) {
   if pid <= 0 { return }
@@ -1543,6 +1544,179 @@ func runSync<T>(_ body: @escaping @Sendable () async throws -> T) throws -> T {
 }
 
 @available(macOS 14.0, *)
+private final class VideoToolboxEncoder {
+  let codec: String
+  let width: Int
+  let height: Int
+  let fps: Int
+  private var session: VTCompressionSession?
+  private let lock = NSLock()
+  private var lastUnit: (data: Data, isKeyframe: Bool)?
+  private var lastMaxQp: Int = 0
+  private var postIdrRefineLeft: Int = 0
+  private var postMotionRefineLeft: Int = 0
+  private var hasEmittedFirst: Bool = false
+
+  init?(codec: String, width: Int, height: Int, fps: Int) {
+    let fourcc: CMVideoCodecType = codec == "hevc" ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+    self.codec = codec == "hevc" ? "hevc" : "h264"
+    self.width = max(16, width & ~1)
+    self.height = max(16, height & ~1)
+    self.fps = max(1, min(120, fps))
+    var created: VTCompressionSession?
+    let refcon = Unmanaged.passUnretained(self).toOpaque()
+    let cb: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+      guard status == noErr, let refcon = refcon, let sbuf = sampleBuffer else { return }
+      let enc = Unmanaged<VideoToolboxEncoder>.fromOpaque(refcon).takeUnretainedValue()
+      enc.handleEncodedSample(sbuf)
+    }
+    let st = VTCompressionSessionCreate(
+      allocator: kCFAllocatorDefault,
+      width: Int32(self.width),
+      height: Int32(self.height),
+      codecType: fourcc,
+      encoderSpecification: nil,
+      imageBufferAttributes: nil,
+      compressedDataAllocator: nil,
+      outputCallback: cb,
+      refcon: refcon,
+      compressionSessionOut: &created
+    )
+    guard st == noErr, let sess = created else { return nil }
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: self.fps))
+    let bitrate = max(2_000_000, min(24_000_000, self.width * self.height * 4))
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+    VTCompressionSessionPrepareToEncodeFrames(sess)
+    self.session = sess
+  }
+
+  deinit {
+    if let sess = session {
+      VTCompressionSessionInvalidate(sess)
+    }
+  }
+
+  private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
+    var isKey = true
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+       let notSync = attachments.first?[kCMSampleAttachmentKey_NotSync] as? Bool, notSync {
+      isKey = false
+    }
+    var out = Data()
+    var nalHeaderLen: Int32 = 4
+    if let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+      var paramCount = 0
+      if codec == "hevc" {
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLen)
+        if isKey {
+          for idx in 0..<paramCount {
+            var ptr: UnsafePointer<UInt8>?
+            var sz = 0
+            if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+               let p = ptr, sz > 0 {
+              out.append(contentsOf: [0, 0, 0, 1])
+              out.append(p, count: sz)
+            }
+          }
+        }
+      } else {
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLen)
+        if isKey {
+          for idx in 0..<paramCount {
+            var ptr: UnsafePointer<UInt8>?
+            var sz = 0
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &sz, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+               let p = ptr, sz > 0 {
+              out.append(contentsOf: [0, 0, 0, 1])
+              out.append(p, count: sz)
+            }
+          }
+        }
+      }
+    }
+    guard let dataBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+    let totalLen = CMBlockBufferGetDataLength(dataBuf)
+    guard totalLen > 0 else { return }
+    var raw = Data(count: totalLen)
+    let copySt = raw.withUnsafeMutableBytes { buf -> OSStatus in
+      guard let base = buf.baseAddress else { return -1 }
+      return CMBlockBufferCopyDataBytes(dataBuf, atOffset: 0, dataLength: totalLen, destination: base)
+    }
+    guard copySt == noErr else { return }
+    let lenBytes = (nalHeaderLen == 1 || nalHeaderLen == 2 || nalHeaderLen == 4) ? Int(nalHeaderLen) : 4
+    var offset = 0
+    while offset + lenBytes <= raw.count {
+      var nalLen = 0
+      for b in 0..<lenBytes {
+        nalLen = (nalLen << 8) | Int(raw[offset + b])
+      }
+      offset += lenBytes
+      if nalLen <= 0 || offset + nalLen > raw.count { break }
+      out.append(contentsOf: [0, 0, 0, 1])
+      out.append(raw[offset..<(offset + nalLen)])
+      offset += nalLen
+    }
+    if !out.isEmpty {
+      lock.lock()
+      lastUnit = (out, isKey)
+      lock.unlock()
+    }
+  }
+
+  /// Returns nil when unchanged and all Post-IDR/Post-Motion sharpening passes finished (0 B/s idle silence).
+  func encode(pixelBuffer: CVImageBuffer, hasDirty: Bool, forceKey: Bool) -> (data: Data, isKeyframe: Bool, refinementPass: Int)? {
+    guard let sess = session else { return nil }
+    var wantKey = forceKey || !hasEmittedFirst
+    var maxQp = 34
+    var refinementPass = 0
+    if wantKey {
+      hasEmittedFirst = true
+      postIdrRefineLeft = 2
+      postMotionRefineLeft = 0
+    } else if hasDirty {
+      postMotionRefineLeft = 1
+    } else if postIdrRefineLeft > 0 {
+      refinementPass = 3 - postIdrRefineLeft
+      postIdrRefineLeft -= 1
+      maxQp = 22
+    } else if postMotionRefineLeft > 0 {
+      refinementPass = 1
+      postMotionRefineLeft -= 1
+      maxQp = 22
+    } else {
+      return nil
+    }
+    if maxQp != lastMaxQp {
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: maxQp))
+      lastMaxQp = maxQp
+    }
+    lock.lock()
+    lastUnit = nil
+    lock.unlock()
+    let nowUs = Int64((Date().timeIntervalSince1970 * 1_000_000.0).rounded())
+    let pts = CMTime(value: nowUs, timescale: 1_000_000)
+    let frameProps: CFDictionary? = wantKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+    let encSt = VTCompressionSessionEncodeFrame(sess, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    guard encSt == noErr else { return nil }
+    let flushSt = VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid)
+    guard flushSt == noErr else { return nil }
+    lock.lock()
+    let unit = lastUnit
+    lastUnit = nil
+    lock.unlock()
+    guard let u = unit else { return nil }
+    return (u.data, u.isKeyframe, refinementPass)
+  }
+}
+
+@available(macOS 14.0, *)
 private final class StreamSlot {
   let target: String
   var cfgKey: String
@@ -1550,6 +1724,8 @@ private final class StreamSlot {
   var receiver: StreamReceiver
   var bounds: CGRect
   var cachedFrameJpeg: (seq: UInt64, key: String, data: Data, w: Int, h: Int)?
+  var vtEncoder: VideoToolboxEncoder?
+  var lastEncodedSeq: UInt64 = 0
   var lastAccessAt: Date
 
   init(target: String, cfgKey: String, stream: SCStream, receiver: StreamReceiver, bounds: CGRect, lastAccessAt: Date) {
@@ -1685,12 +1861,12 @@ final class PortalEngine: @unchecked Sendable {
   }
 
   @available(macOS 14.0, *)
-  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0, freshSinceMs: Int64 = 0) -> (code: Int32, out: Data, err: String) {
+  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0, freshSinceMs: Int64 = 0, videoCodec: String = "jpeg", forceKey: Bool = false) -> (code: Int32, out: Data, err: String) {
     if !CGPreflightScreenCaptureAccess() {
       return (2, Data(), "screen_recording_denied\\n")
     }
     let now = Date()
-    let clampedFps = max(1, min(480, fps))
+    let clampedFps = max(1, min(120, fps))
 
     var content: SCShareableContent
     do {
@@ -1836,6 +2012,28 @@ final class PortalEngine: @unchecked Sendable {
         let w = CVPixelBufferGetWidth(pxBuf)
         let h = CVPixelBufferGetHeight(pxBuf)
         if abs(w - outW) <= 2 && abs(h - outH) <= 2 {
+          if videoCodec == "h264" || videoCodec == "hevc" {
+            capLock.lock()
+            active.lastAccessAt = Date()
+            if active.vtEncoder == nil || active.vtEncoder?.codec != videoCodec || active.vtEncoder?.width != (w & ~1) || active.vtEncoder?.height != (h & ~1) {
+              active.vtEncoder = VideoToolboxEncoder(codec: videoCodec, width: w, height: h, fps: clampedFps)
+              active.lastEncodedSeq = 0
+            }
+            let enc = active.vtEncoder
+            let hasDirty = seq != active.lastEncodedSeq
+            active.lastEncodedSeq = seq
+            capLock.unlock()
+            if let vtEnc = enc {
+              if let encoded = vtEnc.encode(pixelBuffer: pxBuf, hasDirty: hasDirty, forceKey: forceKey) {
+                let meta = "codec:\\(vtEnc.codec)\\nkeyframe:\\(encoded.isKeyframe ? 1 : 0)\\nrefinement:\\(encoded.refinementPass)\\n" + cursorMetaString(w: w, h: h, bounds: bounds, seq: seq)
+                return (0, encoded.data, meta)
+              }
+              if !hasDirty && !forceKey {
+                let meta = "unchanged\\ncodec:\\(vtEnc.codec)\\n" + cursorMetaString(w: w, h: h, bounds: bounds, seq: seq)
+                return (0, Data(), meta)
+              }
+            }
+          }
           let cacheKey = "\\(cfgKey):q\\(Int((quality * 100).rounded()))"
           capLock.lock()
           active.lastAccessAt = Date()
@@ -2089,8 +2287,10 @@ final class PortalEngine: @unchecked Sendable {
       let fps = args.count >= 6 ? (Int(args[5]) ?? 30) : 30
       let sinceSeq = args.count >= 7 ? (UInt64(args[6]) ?? 0) : 0
       let freshSinceMs = args.count >= 8 ? (Int64(args[7]) ?? 0) : 0
+      let videoCodec = args.count >= 9 ? args[8].lowercased() : "jpeg"
+      let forceKey = args.count >= 10 ? (args[9] == "1") : false
       if #available(macOS 14.0, *) {
-        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq, freshSinceMs: freshSinceMs)
+        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq, freshSinceMs: freshSinceMs, videoCodec: videoCodec, forceKey: forceKey)
       } else {
         return (1, Data(), "unsupported_macos_version\\n")
       }
@@ -2218,7 +2418,7 @@ if cliArgs.first == "serve-bin" {
 `;
 
 export type CaptureWindowResult = {
-  mime: "image/jpeg" | "image/png";
+  mime: "image/jpeg" | "image/png" | "video/h264" | "video/hevc";
   data: string;
   rawBytes?: Buffer;
   width: number;
@@ -2231,6 +2431,10 @@ export type CaptureWindowResult = {
   captureMs?: number;
   nativeSeq?: string;
   unchanged?: boolean;
+  codec?: "jpeg" | "png" | "h264" | "hevc";
+  keyframe?: boolean;
+  refinementPass?: number;
+  captureUs?: number;
 };
 
 export interface CaptureWindowOptions {
@@ -2242,6 +2446,10 @@ export interface CaptureWindowOptions {
   /** Minimum epoch ms timestamp required from persistent SCStream before falling back to SCScreenshotManager. */
   freshSinceMs?: number;
   skipBase64?: boolean;
+  /** Optional negotiated hardware video codec (`"h264"` | `"hevc"`), falling back cleanly to JPEG. */
+  preferredVideoCodec?: "h264" | "hevc";
+  /** Forces an immediate IDR keyframe when encoding hardware video. */
+  forceKeyframe?: boolean;
 }
 
 /** Persistent keep-alive Unix domain socket client that degrades cleanly on one-shot mock servers. */
@@ -2253,7 +2461,12 @@ class PersistBridgeSocket {
   private chain: Promise<void> = Promise.resolve();
   private disposed = false;
 
-  request(sockPath: string, args: string[], timeoutMs: number): Promise<CaptureExecResult | null> {
+  request(
+    sockPath: string,
+    args: string[],
+    timeoutMs: number,
+    binaryResponse = false,
+  ): Promise<CaptureExecResult | null> {
     if (this.disposed) return Promise.resolve(null);
     const run = async (): Promise<CaptureExecResult | null> => {
       if (this.disposed) return null;
@@ -2318,7 +2531,8 @@ class PersistBridgeSocket {
           const writeReq = (s: Socket) => {
             clearTimeout(connectTimer);
             try {
-              s.write(`${JSON.stringify({ args, timeoutMs })}\n`);
+              const payload = binaryResponse ? { args, timeoutMs, binaryResponse: true } : { args, timeoutMs };
+              s.write(`${JSON.stringify(payload)}\n`);
             } catch {
               finish(null, true, false);
             }
@@ -2345,24 +2559,50 @@ class PersistBridgeSocket {
           this.sock = sock;
           this.rxChunks = [];
 
-          const drainLines = () => {
-            let nl = -1;
-            let buf: Buffer | null = null;
-            const ensureBuf = () => {
-              if (!buf && this.rxChunks.length > 0) {
-                buf = this.rxChunks.length === 1 ? this.rxChunks[0]! : Buffer.concat(this.rxChunks);
-                this.rxChunks = buf.length > 0 ? [buf] : [];
-              }
-              return buf;
-            };
-            const merged = ensureBuf();
-            if (!merged) return;
+          const drainIncoming = () => {
+            if (this.rxChunks.length === 0) return;
+            const merged = this.rxChunks.length === 1 ? this.rxChunks[0]! : Buffer.concat(this.rxChunks);
             let offset = 0;
-            nl = merged.indexOf(0x0a, offset);
-            while (nl >= 0) {
+            while (offset < merged.length && this.active) {
+              // Binary HPB2 zero-Base64 frame:
+              // [4B "HPB2"][4B code][1B codec][1B flags][2B w][2B h][4B seq][8B tsUs][4B metaLen][4B outLen][meta][payload]
+              if (
+                merged.length - offset >= 4 &&
+                merged[offset] === 0x48 &&
+                merged[offset + 1] === 0x50 &&
+                merged[offset + 2] === 0x42 &&
+                merged[offset + 3] === 0x32
+              ) {
+                if (merged.length - offset < 34) break;
+                const code = merged.readInt32BE(offset + 4);
+                const metaLen = merged.readUInt32BE(offset + 26);
+                const outLen = merged.readUInt32BE(offset + 30);
+                if (metaLen > 1024 * 1024 || outLen > 64 * 1024 * 1024) {
+                  this.resetSocket();
+                  this.active.finish(null);
+                  return;
+                }
+                const totalLen = 34 + metaLen + outLen;
+                if (merged.length - offset < totalLen) break;
+                const stderr = metaLen > 0 ? merged.toString("utf8", offset + 34, offset + 34 + metaLen) : "";
+                const stdout =
+                  outLen > 0
+                    ? Buffer.from(merged.subarray(offset + 34 + metaLen, offset + totalLen))
+                    : Buffer.alloc(0);
+                offset += totalLen;
+                if (stderr !== "helper_missing") {
+                  delivered = true;
+                  finish({ code, stdout, stderr }, false, true);
+                } else {
+                  delivered = true;
+                  finish(null, false, true);
+                }
+                continue;
+              }
+              const nl = merged.indexOf(0x0a, offset);
+              if (nl < 0) break;
               const line = merged.toString("utf8", offset, nl).trim();
               offset = nl + 1;
-              nl = merged.indexOf(0x0a, offset);
               if (!line || !this.active) continue;
               try {
                 const parsed = JSON.parse(line) as {
@@ -2376,16 +2616,14 @@ class PersistBridgeSocket {
                 this.active.finish(null);
               }
             }
-            if (offset > 0) {
-              this.rxChunks = offset < merged.length ? [merged.subarray(offset)] : [];
-            }
+            this.rxChunks = offset < merged.length ? [merged.subarray(offset)] : [];
           };
 
           sock.on("data", (chunk: Buffer | string) => {
             if (this.sock !== sock) return;
             const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
             this.rxChunks.push(b);
-            if (b.includes(0x0a)) drainLines();
+            drainIncoming();
           });
 
           sock.once("end", () => {
@@ -2677,22 +2915,32 @@ function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number):
   cursorVisible?: boolean;
   seq?: string;
   unchanged?: boolean;
+  codec?: "jpeg" | "png" | "h264" | "hevc";
+  keyframe?: boolean;
+  refinementPass?: number;
 } {
   const dims = /dims:(\d+)x(\d+)/.exec(stderr);
   const bnd = /bounds:(-?\d+),(-?\d+),(\d+),(\d+)/.exec(stderr);
   const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(stderr);
   const seq = /seq:(\d+)/.exec(stderr);
+  const codecMatch = /(?:^|\n)codec:(h264|hevc|jpeg|png)\b/i.exec(stderr);
+  const keyMatch = /(?:^|\n)keyframe:([01])\b/.exec(stderr);
+  const refineMatch = /(?:^|\n)refinement:(\d+)\b/.exec(stderr);
   const unchanged = /(?:^|\n)unchanged\b/.test(stderr);
   const bounds =
     bnd && Number(bnd[3]) > 0 && Number(bnd[4]) > 0
       ? { x: Number(bnd[1]), y: Number(bnd[2]), width: Number(bnd[3]), height: Number(bnd[4]) }
       : undefined;
+  const parsedCodec = codecMatch ? (codecMatch[1]!.toLowerCase() as "jpeg" | "png" | "h264" | "hevc") : undefined;
   return {
     width: dims ? Number(dims[1]) : fallbackW,
     height: dims ? Number(dims[2]) : fallbackH,
     ...(bounds ? { bounds } : {}),
     ...(seq && seq[1] !== "0" ? { seq: seq[1] } : {}),
     ...(unchanged ? { unchanged: true } : {}),
+    ...(parsedCodec ? { codec: parsedCodec } : {}),
+    ...(keyMatch ? { keyframe: keyMatch[1] === "1" } : {}),
+    ...(refineMatch ? { refinementPass: Number(refineMatch[1]) } : {}),
     ...(cur
       ? {
           cursorX: Math.min(1, Math.max(0, Number(cur[1]))),
@@ -3063,6 +3311,8 @@ export class OsCaptureDriver {
     return this.pathExists(this.resolvePortalBridgeSocket());
   }
 
+  private macBridgeSupportsBinary = false;
+
   private async execViaDesktopBridge(
     args: string[],
     timeoutMs: number,
@@ -3072,7 +3322,8 @@ export class OsCaptureDriver {
     const sockPath = this.resolvePortalBridgeSocket();
     if (!this.pathExists(sockPath)) return null;
     const client = channel === "capture" ? this.bridgeCapture : this.bridgeControl;
-    return client.request(sockPath, args, timeoutMs);
+    const wantBinary = channel === "capture" && this.macBridgeSupportsBinary;
+    return client.request(sockPath, args, timeoutMs, wantBinary);
   }
 
   private async execMacHelper(
@@ -3164,9 +3415,11 @@ export class OsCaptureDriver {
           screenCapture?: boolean;
           accessibility?: boolean;
           bridgeVersion?: number;
+          binaryBridge?: boolean;
         };
         if (execOut.viaBridge) {
           this.desktopBridgeVersion = typeof parsed.bridgeVersion === "number" ? parsed.bridgeVersion : 1;
+          this.macBridgeSupportsBinary = parsed.binaryBridge === true;
         }
         const rawDenied = parsed.screenCapture === false;
         const accessibility = parsed.accessibility !== false;
@@ -3602,10 +3855,12 @@ export class OsCaptureDriver {
         ? Math.floor(opts.freshSinceMs)
         : undefined;
     const skipBase64 = Boolean(opts?.skipBase64);
-    const cacheKey = `${windowId}:${maxWidth}:${quality}:${showCursor ? 1 : 0}`;
+    const preferredVideoCodec = opts?.preferredVideoCodec;
+    const forceKeyframe = Boolean(opts?.forceKeyframe);
+    const cacheKey = `${windowId}:${maxWidth}:${quality}:${showCursor ? 1 : 0}:${preferredVideoCodec ?? "img"}`;
     const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 120 ? 1 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
 
-    const cached = !sinceNativeSeq && !freshSinceMs ? this.lastFrameCache.get(cacheKey) : undefined;
+    const cached = !sinceNativeSeq && !freshSinceMs && !preferredVideoCodec ? this.lastFrameCache.get(cacheKey) : undefined;
     if (cached && cached.frame && !cached.frame.unchanged) {
       const ageMs = this.monotonicNowMs() - cached.at;
       if (ageMs >= 0 && ageMs < cacheTtlMs) {
@@ -3614,11 +3869,13 @@ export class OsCaptureDriver {
       }
     }
 
-    const inflightKey = freshSinceMs
-      ? `${cacheKey}:f${freshSinceMs}`
-      : sinceNativeSeq
-        ? `${cacheKey}:s${sinceNativeSeq}`
-        : cacheKey;
+    const inflightKey = preferredVideoCodec
+      ? `${cacheKey}:v:${sinceNativeSeq ?? "0"}:${forceKeyframe ? "k" : "p"}`
+      : freshSinceMs
+        ? `${cacheKey}:f${freshSinceMs}`
+        : sinceNativeSeq
+          ? `${cacheKey}:s${sinceNativeSeq}`
+          : cacheKey;
     const existing = this.captureInflight.get(inflightKey);
     if (existing) {
       const f = await existing;
@@ -3634,6 +3891,8 @@ export class OsCaptureDriver {
       sinceNativeSeq,
       freshSinceMs,
       skipBase64,
+      preferredVideoCodec,
+      forceKeyframe,
     })
       .then((frame) => {
         // A new desktop may reuse the same window id and capture options.
@@ -3667,9 +3926,12 @@ export class OsCaptureDriver {
       sinceNativeSeq?: string;
       freshSinceMs?: number;
       skipBase64: boolean;
+      preferredVideoCodec?: "h264" | "hevc";
+      forceKeyframe?: boolean;
     },
   ): Promise<CaptureWindowResult | null> {
     const t0 = Date.now();
+    const captureUs = Math.round(performance.now() * 1_000);
     const x11 = this.x11;
     const info = await detectActivePortalSession(this.deps);
     let list: RemoteWindowInfo[] = [];
@@ -3693,11 +3955,18 @@ export class OsCaptureDriver {
             String(opts.quality),
             opts.showCursor ? "1" : "0",
             String(opts.fps),
-            ...(opts.freshSinceMs
-              ? [opts.sinceNativeSeq ?? "0", String(opts.freshSinceMs)]
-              : opts.sinceNativeSeq
-                ? [opts.sinceNativeSeq]
-                : []),
+            ...(opts.preferredVideoCodec
+              ? [
+                  opts.sinceNativeSeq ?? "0",
+                  String(opts.freshSinceMs ?? 0),
+                  opts.preferredVideoCodec,
+                  opts.forceKeyframe ? "1" : "0",
+                ]
+              : opts.freshSinceMs
+                ? [opts.sinceNativeSeq ?? "0", String(opts.freshSinceMs)]
+                : opts.sinceNativeSeq
+                  ? [opts.sinceNativeSeq]
+                  : []),
           ];
           const execOut = await this.execMacHelper(helper, macArgs, 4800);
           if (execOut) {
@@ -3743,12 +4012,25 @@ export class OsCaptureDriver {
                 viaBridge,
                 at: Date.now(),
               };
+              const resolvedMime: CaptureWindowResult["mime"] =
+                meta.codec === "h264"
+                  ? "video/h264"
+                  : meta.codec === "hevc"
+                    ? "video/hevc"
+                    : meta.codec === "png"
+                      ? "image/png"
+                      : "image/jpeg";
+              const isVideo = resolvedMime === "video/h264" || resolvedMime === "video/hevc";
               return {
-                mime: "image/jpeg",
-                data: opts.skipBase64 ? "" : r.stdout.toString("base64"),
+                mime: resolvedMime,
+                data: opts.skipBase64 || isVideo ? "" : r.stdout.toString("base64"),
                 rawBytes: r.stdout,
                 width: meta.width,
                 height: meta.height,
+                ...(meta.codec ? { codec: meta.codec } : {}),
+                ...(meta.keyframe !== undefined ? { keyframe: meta.keyframe } : isVideo ? {} : { keyframe: true }),
+                ...(meta.refinementPass !== undefined ? { refinementPass: meta.refinementPass } : {}),
+                captureUs,
                 ...(meta.seq ? { nativeSeq: meta.seq } : {}),
                 ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
                 captureMs: Math.max(1, Date.now() - t0),

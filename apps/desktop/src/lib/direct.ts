@@ -17,7 +17,12 @@ import {
   portalFrameAckBudgetMs,
   selectWebRtcStunUrls,
   WEBRTC_GATHER_BUDGET_MS,
+  decodeBinaryPortalBatch,
   decodeBinaryPortalStreamFrame,
+  decodePortalVideoFrame,
+  isPortalBatchPacket,
+  isPortalVideoPacket,
+  portalCodecToMime,
   jsChaCha20Poly1305,
   utf8Decode,
   type DirectOffer,
@@ -2070,6 +2075,48 @@ export class DirectLink {
   }
 
   private decodeAndEmitBinaryFrame(pkt: Uint8Array, transport: PortalFrameTransport): boolean {
+    if (isPortalBatchPacket(pkt)) {
+      const items = decodeBinaryPortalBatch(pkt);
+      if (!items) return false;
+      let any = false;
+      for (const item of items) {
+        if (this.decodeAndEmitBinaryFrame(item, transport)) any = true;
+      }
+      return any;
+    }
+    if (isPortalVideoPacket(pkt)) {
+      const v = decodePortalVideoFrame(pkt);
+      if (!v) return false;
+      const mime = portalCodecToMime(v.codec);
+      const isVideo = mime === "video/h264" || mime === "video/hevc";
+      const eventFrame: ServerFrame = {
+        type: "stream_event",
+        id: v.streamId,
+        event: {
+          kind: "portal_frame",
+          portalId: v.portalId,
+          seq: v.seq,
+          mime,
+          codec: v.codec,
+          keyframe: v.keyframe,
+          streamFormat: isVideo ? (v.lengthPrefixed ? "avcc" : "annexb") : "image",
+          captureUs: v.timestampUs,
+          qpHint: v.qpHint,
+          refinementPass: v.refinement ? 1 : 0,
+          data: "",
+          rawBytes: v.payload,
+          byteLength: v.payload.byteLength,
+          transport,
+          width: v.width,
+          height: v.height,
+          logicalWidth: v.logicalWidth,
+          logicalHeight: v.logicalHeight,
+          at: Date.now(),
+        },
+      };
+      this.onDecodedFrame(eventFrame);
+      return true;
+    }
     const decoded = decodeBinaryPortalStreamFrame(pkt);
     if (!decoded) return false;
     // Both the decrypted WS packet and the reassembled RTC packet own stable storage.
