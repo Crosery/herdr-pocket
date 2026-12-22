@@ -1044,6 +1044,7 @@ const READ_ONLY_TOOLS = new Set([
   "list_files",
   "read_file",
   "list_launchers",
+  "list_agent_models",
   "list_spaces",
   "search_sessions",
   "list_sessions",
@@ -6228,7 +6229,13 @@ export class Assistant {
     if (act.state !== "done") return `没办成：${act.summary}。原因：${act.result ?? "不清楚"}。照实告诉我没成和原因，不要说办了。`;
     const head = `办了：${act.summary}。结果：${act.result ?? "成了"}。`;
     if (act.kind === "send") return `${head}它还没有回复：不要说它回了什么。要知道它怎么回，等它停下来再用 read_agent 读；我要你盯着就用 set_reminder（until=finished），它停下时会自动告诉我。`;
-    if (act.kind === "create" || act.kind === "resume") return `${head}新 agent 过几秒会出现在列表里。`;
+    if (act.kind === "create" || act.kind === "resume") {
+      const modelWarn =
+        act.kind === "create" && /未能指定|未能生效|未回报模型是否生效/.test(act.result ?? "")
+          ? "注意：所请求的模型或思考等级没有生效，请如实向对方说明原因，不要声称已按指定模型启动，可建议改用 set_agent_model 或换一个支持的程序。"
+          : "";
+      return `${head}${modelWarn}新 agent 过几秒会出现在列表里。`;
+    }
     return head;
   }
 
@@ -6251,6 +6258,13 @@ export class Assistant {
         return target ? `浏览器 ${op} ${target}` : `浏览器 ${op}`;
       }
       return `操作浏览器${dev}`;
+    }
+    if (name === "list_agent_models") {
+      return `查询可用模型${dev}`;
+    }
+    if (name === "set_agent_model") {
+      const target = typeof input.agent === "string" && input.agent.trim() ? `「${clip(oneLine(input.agent), 20)}」` : "";
+      return `切换${target}模型`;
     }
     if (name === "web_search" && typeof input.query === "string" && input.query.trim()) {
       return `联网检索 ${clip(oneLine(input.query), 36)}`;
@@ -6451,7 +6465,7 @@ export class Assistant {
               const progs = r.launchers.filter((l) => l.id !== "shell");
               return [
                 `【${this.deviceName(id)}】${r.canCreate ? "可以新建" : `现在不能新建：${r.reason ?? "未知原因"}`}`,
-                `装了 ${progs.length} 个 agent 程序：${progs.map((l) => `${l.id}（${l.label}，${launchTaskNote(l, r.typesTask)}）`).join("、") || "无"}；另外能开普通终端`,
+                `装了 ${progs.length} 个 agent 程序：${progs.map((l) => formatLauncherLine(l, r.typesTask)).join("、") || "无"}；另外能开普通终端`,
                 `空间：${r.spaces.map((s) => `${s.id}=${s.name}${s.folder ? `（${s.folder}）` : ""}`).join("、") || "无"}`,
                 `常用文件夹：${r.folders.slice(0, 10).join("、") || "无"}`,
               ].join("\n");
@@ -6461,6 +6475,90 @@ export class Assistant {
           }),
         );
         return { out: blocks.join("\n\n"), step: ids.length === 1 ? `看了「${this.deviceName(ids[0]!)}」能开什么` : `看了 ${ids.length} 台电脑能开什么` };
+      }
+      case "list_agent_models": {
+        const agentRef = typeof input.agent === "string" ? input.agent.trim() : "";
+        const launcherRef = typeof input.launcher === "string" ? input.launcher.trim() : "";
+        if (agentRef) {
+          const a = this.resolveAgent(agentRef);
+          const r = await this.ask(a.deviceId, "agent.models", { agent: a.key }, 15_000);
+          const cap = r.canSwitch ? "支持切换模型" : `不支持切换：${r.reason ?? "受限"}`;
+          const curParts: string[] = [];
+          if (r.currentModel) curParts.push(`当前模型：${r.currentModel}`);
+          if (r.currentThinking) curParts.push(`当前思考等级：${r.currentThinking}`);
+          if (r.thinkingLevels?.length) curParts.push(`可选等级：${r.thinkingLevels.join("/")}`);
+          const shown = r.models.slice(0, 25);
+          const modelLines = shown.map((m) => {
+            const labelPart = m.label && m.label !== m.id ? `（${m.label}）` : "";
+            const levelPart = m.thinkingLevels?.length ? ` [等级: ${m.thinkingLevels.join("/")}]` : "";
+            return `- ${m.id}${labelPart}${levelPart}`;
+          });
+          if (r.models.length > shown.length) {
+            modelLines.push(`…（共 ${r.models.length} 个可用模型，以上列出前 ${shown.length} 个）`);
+          }
+          const lines = [
+            `「${titleOf(a)}」（${r.harness}，${cap}）`,
+            ...(curParts.length ? [curParts.join("；")] : []),
+            ...(modelLines.length ? ["可用模型：", ...modelLines] : ["暂未发现可列出的模型。"]),
+          ];
+          return { out: lines.join("\n"), step: `查了「${this.handleOf(a)}」的可用模型` };
+        }
+        if (launcherRef) {
+          const id = this.resolveDevice(input.device);
+          let resolvedLauncher = launcherRef;
+          try {
+            const offer = await this.ask(id, "spaces.list", {}, 15_000);
+            const direct = offer.launchers.find((l) => l.id === launcherRef);
+            resolvedLauncher = direct ? direct.id : pickLauncher(offer.launchers, launcherRef).id;
+          } catch {
+            // Fall back to direct launcher string if spaces.list is unavailable; hostd validates it.
+            resolvedLauncher = launcherRef.toLowerCase() === "agy" ? "antigravity" : launcherRef;
+          }
+          const r = await this.ask(
+            id,
+            "harness.models",
+            { launcher: resolvedLauncher, ...(input.refresh === true ? { refresh: true } : {}) },
+            20_000,
+          );
+          const shown = r.models.slice(0, 25);
+          const modelLines = shown.map((m) => {
+            const labelPart = m.label && m.label !== m.id ? `（${m.label}）` : "";
+            const levelPart = m.thinkingLevels?.length ? ` [等级: ${m.thinkingLevels.join("/")}]` : "";
+            return `- ${m.id}${labelPart}${levelPart}`;
+          });
+          if (r.models.length > shown.length) {
+            modelLines.push(`…（共 ${r.models.length} 个可用模型，以上列出前 ${shown.length} 个）`);
+          }
+          const lines = [
+            `【${this.deviceName(id)}】${r.launcher}（启动指定模型：${r.supportsLaunchModel ? "支持" : "不支持"}；启动指定思考等级：${r.supportsLaunchEffort ? "支持" : "不支持"}）`,
+            ...(modelLines.length ? ["可用模型：", ...modelLines] : ["暂未缓存模型列表，可传 refresh=true 重新查询。"]),
+          ];
+          return { out: lines.join("\n"), step: `查了「${this.deviceName(id)}」${r.launcher} 的可用模型` };
+        }
+        throw new Error("请提供 agent（运行中的 agent）或 launcher（程序 id，如 antigravity、claude、codex）");
+      }
+      case "set_agent_model": {
+        const a = this.resolveAgent(input.agent);
+        const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
+        const effort = typeof input.effort === "string" && input.effort.trim() ? input.effort.trim().toLowerCase().slice(0, 32) : undefined;
+        if (!model && !effort) throw new Error("请至少指定 model（模型）或 effort（思考等级）");
+        const targetSpec = model && effort ? `${model}（${effort}）` : model ? model : `思考等级 ${effort}`;
+        return this.act(
+          {
+            kind: "set_model",
+            agent: a.key,
+            agentTitle: titleOf(a),
+            agentName: this.handleOf(a),
+            device: a.deviceId,
+            deviceName: this.deviceName(a.deviceId),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            summary: `将「${titleOf(a)}」切换到 ${targetSpec}`,
+          },
+          turn,
+          "先用一句话问要不要切换；得到明确同意后再调用 confirm_action。",
+          `切换了「${this.handleOf(a)}」的模型`,
+        );
       }
       case "send_to_agent": {
         const a = this.resolveAgent(input.agent);
@@ -6512,10 +6610,18 @@ export class Assistant {
         const id = this.resolveDevice(input.device);
         const offer = await this.ask(id, "spaces.list", {});
         if (!offer.canCreate) throw new Error(`「${this.deviceName(id)}」现在不能新开：${offer.reason ?? "原因不明"}`);
+        const model = typeof input.model === "string" && input.model.trim() ? input.model.trim().slice(0, 120) : undefined;
+        const effort = typeof input.effort === "string" && input.effort.trim() ? input.effort.trim().toLowerCase().slice(0, 32) : undefined;
         // A space of its own starts with a plain terminal unless a program is named.
         const wanted = typeof input.launcher === "string" && input.launcher.trim() ? input.launcher.trim() : name === "create_space" ? "shell" : "";
-        if (!wanted) throw new Error(`需要 launcher。这台电脑能开：${offer.launchers.map((l) => `${l.id}（${l.label}）`).join("、")}`);
-        const launcher = offer.launchers.find((l) => l.id === wanted) ?? pickLauncher(offer.launchers, wanted);
+        let launcher: LaunchOption;
+        if (wanted) {
+          launcher = offer.launchers.find((l) => l.id === wanted) ?? pickLauncher(offer.launchers, wanted);
+        } else if (name === "create_agent" && model) {
+          launcher = inferLauncherFromModel(offer.launchers, model);
+        } else {
+          throw new Error(`需要 launcher。这台电脑能开：${offer.launchers.map((l) => `${l.id}（${l.label}）`).join("、")}`);
+        }
         const folder = typeof input.folder === "string" && input.folder ? input.folder : undefined;
         const task = typeof input.task === "string" && input.task.trim() ? input.task.trim().slice(0, 4000) : undefined;
         const short = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 60) : undefined);
@@ -6533,6 +6639,12 @@ export class Assistant {
               ? "普通终端不接任务，任务没交给它。"
               : `${launcher.label} 启动时不能带任务，这台电脑的 hostd 也还不会替它打进去（要更新），任务没交给它；等它起来再用 send_to_agent 发。`
             : "";
+        const modelSpecText = [model, effort].filter(Boolean).join(" · ");
+        const metaParen = modelSpecText
+          ? `（${[modelSpecText, folder].filter(Boolean).join("，")}）`
+          : folder
+            ? `（${folder}）`
+            : "";
         const r = await this.act(
           {
             kind: "create",
@@ -6540,13 +6652,15 @@ export class Assistant {
             deviceName: this.deviceName(id),
             launcher: launcher.id,
             folder,
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
             text: carries ? task : undefined,
             // Keep the choice on the action card through confirmation. It is local to the relay.
             ...(name === "create_agent" && carries && input.watch !== false ? { args: { watch: true } } : {}),
             space: space?.id,
             spaceName: space ? undefined : spaceName,
             tabName,
-            summary: `在「${this.deviceName(id)}」${place}开一个 ${launcher.label}${folder ? `（${folder}）` : ""}${carries ? `，任务：${clip(task!, 60)}${launcher.takesTask ? "" : "（等它启动好后打进去）"}` : ""}`,
+            summary: `在「${this.deviceName(id)}」${place}开一个 ${launcher.label}${metaParen}${carries ? `，任务：${clip(task!, 60)}${launcher.takesTask ? "" : "（等它启动好后打进去）"}` : ""}`,
           },
           turn,
           "先用一句话问要不要开；得到明确同意后再调用 confirm_action。",
@@ -7928,13 +8042,51 @@ export class Assistant {
         const r = await this.ask(act.device!, "sessions.resume", { session: act.session!, space: act.space }, 30_000);
         void r;
         result = "重新打开了";
+      } else if (act.kind === "set_model") {
+        const r = await this.ask(
+          act.device!,
+          "agent.setModel",
+          {
+            agent: act.agent!,
+            ...(act.model ? { modelId: act.model } : {}),
+            ...(act.effort ? { thinkingLevel: act.effort } : {}),
+          },
+          30_000,
+        );
+        const appliedModel = r.currentModel ?? act.model;
+        const appliedEffort = r.currentThinking ?? act.effort;
+        const spec = appliedModel
+          ? appliedEffort
+            ? `${appliedModel}（${appliedEffort}）`
+            : appliedModel
+          : appliedEffort
+            ? `思考等级 ${appliedEffort}`
+            : "";
+        if (r.application === "observed" || r.application === "configured") {
+          result = spec ? `已切换到 ${spec}` : "已切换完成";
+        } else if (spec) {
+          result = `已提交切换到 ${spec}${r.note ? `（${r.note}）` : ""}`;
+        } else {
+          result = r.note ? `已提交切换（${r.note}）` : "已提交模型切换";
+        }
+        if (act.agent) this.touched.set(act.agent, this.now());
       } else {
         // With a task the computer may wait for the program to come up before typing it (about a minute at most).
+        const createParams = {
+          launcher: act.launcher!,
+          ...(act.folder !== undefined ? { folder: act.folder } : {}),
+          ...(act.text !== undefined ? { task: act.text } : {}),
+          ...(act.space !== undefined ? { space: act.space } : {}),
+          ...(act.spaceName !== undefined ? { spaceName: act.spaceName } : {}),
+          ...(act.tabName !== undefined ? { tabName: act.tabName } : {}),
+          ...(act.model !== undefined ? { model: act.model } : {}),
+          ...(act.effort !== undefined ? { effort: act.effort } : {}),
+        };
         const r = await this.host.call(
           act.device!,
           "agent.create",
-          { launcher: act.launcher!, folder: act.folder, task: act.text, space: act.space, spaceName: act.spaceName, tabName: act.tabName },
-          act.text ? 90_000 : 30_000,
+          createParams,
+          act.text || act.model || act.effort ? 90_000 : 30_000,
         );
         result = !act.text
           ? "开好了"
@@ -7943,6 +8095,29 @@ export class Assistant {
             : r?.task === "failed"
               ? `开好了，但任务没交给它：${r.taskNote ?? "原因不明"}。它现在空着，没在做这件事`
               : "开好了，任务随启动一起交给它了";
+        if (act.model || act.effort) {
+          const shownModel = r?.resolvedModel ?? act.model;
+          const shownEffort = r?.resolvedEffort ?? act.effort;
+          const shownSpec = shownModel
+            ? shownEffort
+              ? `${shownModel}（${shownEffort}）`
+              : shownModel
+            : shownEffort
+              ? `思考等级 ${shownEffort}`
+              : "";
+          if (r?.modelApplied === "argv") {
+            const sep = shownSpec && /[A-Za-z0-9]$/.test(shownSpec) ? " " : "";
+            result += shownSpec ? `，已按 ${shownSpec}${sep}启动` : "，已按指定模型参数启动";
+          } else if (r?.modelApplied === "switched") {
+            result += shownSpec ? `，启动后已自动切换到 ${shownSpec}` : "，启动后已自动切换模型";
+          } else if (r?.modelApplied === "unsupported") {
+            result += `；但未能指定所请求的模型或思考等级（${r.modelNote ?? "该程序不支持指定模型"}）`;
+          } else if (r?.modelApplied === "failed") {
+            result += `；但指定的模型或思考等级未能生效（${r.modelNote ?? "启动后切换失败"}）`;
+          } else {
+            result += "；但该电脑未回报模型是否生效，请核实后再考虑切换模型";
+          }
+        }
         if (r?.agent) this.touched.set(r.agent, this.now());
         if (act.text && act.args?.watch === true && r?.task !== "failed") {
           if (!r?.agent?.startsWith(`${act.device}/`)) {
@@ -11748,17 +11923,45 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "list_launchers",
-    description: "查看在线电脑已安装的 agent 程序、空间与常用目录（新建 agent 前先查）。",
+    description: "查看在线电脑已安装的 agent 程序、空间、常用目录及缓存模型概览（新建 agent 前先查）。",
     input_schema: { type: "object", properties: { device: { type: "string", description: "电脑名或 id；不填列全部在线电脑" } } },
   },
   {
+    name: "list_agent_models",
+    description: "查询运行中 agent 或已安装程序的可用模型 ID、名称、当前模型及支持的思考等级（启动前指定模型或切换模型前可先查）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "运行中的 agent 名称或 key（查某个正在跑的 agent 时传）" },
+        device: { type: "string", description: "目标电脑名或 id（按 launcher 查时可选）" },
+        launcher: { type: "string", description: "程序 id 或名称（如 antigravity、claude、codex、omp）" },
+        refresh: { type: "boolean", description: "true 强制刷新模型缓存，默认 false" },
+      },
+    },
+  },
+  {
+    name: "set_agent_model",
+    description: "切换运行中 agent 的模型或思考等级（model 和 effort 至少传一个；拿不准准确 ID 时先调 list_agent_models）。" + SETTING_NOTE,
+    input_schema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "目标运行中 agent 名称、空间名或 key" },
+        model: { type: "string", description: "目标模型 ID 或名称（如 gemini-helium、claude-opus-5-5）" },
+        effort: { type: "string", description: "目标思考等级（如 low、medium、high、xhigh、max、off）" },
+      },
+      required: ["agent"],
+    },
+  },
+  {
     name: "create_agent",
-    description: "在指定电脑新开一个 agent（可带首条任务，开在已有空间新标签或新建空间）。" + SETTING_NOTE,
+    description: "在指定电脑新开一个 agent（支持直接指定启动 model 与 effort 思考等级，可带首条任务，开在已有空间新标签或新建空间）。" + SETTING_NOTE,
     input_schema: {
       type: "object",
       properties: {
         device: { type: "string" },
-        launcher: { type: "string", description: "list_launchers 返回的程序 id 或名称" },
+        launcher: { type: "string", description: "list_launchers 返回的程序 id 或名称；若已传 model 且电脑上仅有一个程序提供该模型可省略" },
+        model: { type: "string", description: "可选指定启动模型 ID 或名称（如 gemini-helium、Gemini Helium、claude-opus-5-5）；拿不准先查 list_agent_models" },
+        effort: { type: "string", description: "可选指定启动思考等级（如 low、medium、high、xhigh、max、off）" },
         folder: { type: "string", description: "工作目录，如 ~/work_file/xxx" },
         task: { type: "string", description: "首条整理后的任务" },
         watch: { type: "boolean", description: "派发任务后是否默认汇报结果，仅明确不要时传 false" },
@@ -11766,7 +11969,7 @@ const TOOLS: ToolDef[] = [
         space_name: { type: "string", description: "新建空间名" },
         tab_name: { type: "string", description: "新标签名" },
       },
-      required: ["device", "launcher"],
+      required: ["device"],
     },
   },
   {
@@ -11889,7 +12092,7 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "create_space",
-    description: "在电脑桌面 herdr 新建空间（可选指定 launcher 启动程序并带首条任务）。" + SETTING_NOTE,
+    description: "在电脑桌面 herdr 新建空间（可选指定 launcher、model 与 effort 启动程序并带首条任务）。" + SETTING_NOTE,
     input_schema: {
       type: "object",
       properties: {
@@ -11897,6 +12100,8 @@ const TOOLS: ToolDef[] = [
         name: { type: "string", description: "空间名" },
         folder: { type: "string", description: "工作目录" },
         launcher: { type: "string", description: "程序 id 或名；不填开终端" },
+        model: { type: "string", description: "可选指定启动模型 ID 或名称" },
+        effort: { type: "string", description: "可选指定启动思考等级" },
         task: { type: "string", description: "首条任务" },
         tab_name: { type: "string" },
       },
@@ -12378,9 +12583,97 @@ function launchTaskNote(l: LaunchOption, typesTask: boolean | undefined): string
   return typesTask ? "开好后把任务打进去" : "开好后要另发任务";
 }
 
-/** A program by id or by the name people say ("Claude Code", "克劳德"); the error lists what this computer has. */
+function formatLauncherLine(l: LaunchOption, typesTask: boolean | undefined): string {
+  const hasModelMeta =
+    l.supportsLaunchModel !== undefined || l.supportsLaunchEffort !== undefined || (l.models?.length ?? 0) > 0;
+  if (!hasModelMeta) {
+    return `${l.id}（${l.label}，${launchTaskNote(l, typesTask)}）`;
+  }
+  const parts = [l.label, launchTaskNote(l, typesTask)];
+  if (l.supportsLaunchModel && l.supportsLaunchEffort) parts.push("支持启动指定模型/强度");
+  else if (l.supportsLaunchModel) parts.push("支持启动指定模型");
+  if (l.models?.length) {
+    const preview = l.models
+      .slice(0, 6)
+      .map((m) => m.id)
+      .join("、");
+    parts.push(`可选：${preview}${l.models.length > 6 ? "…" : ""}`);
+  }
+  return `${l.id}（${parts.join("，")}）`;
+}
+
+function compactModelLookupKey(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+const LAUNCHER_MODEL_FAMILY_HINTS: ReadonlyArray<{ re: RegExp; launchers: readonly string[] }> = [
+  { re: /(?:^|[-_\s])(?:helium|gemini[-_\s]?4[-_\s]?(?:neon|carbon|hydrogen)|orchestrator)(?:$|[-_\s])/i, launchers: ["antigravity"] },
+  { re: /(?:^|[-_\s])(?:claude|opus|sonnet|haiku)(?:$|[-_\s0-9.])/i, launchers: ["claude", "antigravity", "omp", "pi"] },
+  { re: /(?:^|[-_\s])(?:gpt[-_\s]?\d|o3|o4|codex)(?:$|[-_\s.])/i, launchers: ["codex", "omp", "pi"] },
+  { re: /(?:^|[-_\s])gemini[-_\s]?[23]\./i, launchers: ["gemini", "omp", "pi"] },
+  { re: /(?:^|[-_\s])kimi/i, launchers: ["kimi"] },
+  { re: /(?:^|[-_\s])deepseek/i, launchers: ["dsh"] },
+  { re: /(?:^|[-_\s])minimax/i, launchers: ["minimax"] },
+  { re: /(?:^|[-_\s])mimo/i, launchers: ["mimocode"] },
+];
+
+/** Infers a unique installed launcher when the user names only a model (e.g. "用 helium 跑一个任务"). */
+function inferLauncherFromModel(launchers: LaunchOption[], rawModel: string): LaunchOption {
+  const progs = launchers.filter((l) => l.id !== "shell");
+  const qCompact = compactModelLookupKey(rawModel);
+  const qLow = rawModel.trim().toLowerCase();
+
+  const cacheHits = progs.filter((l) =>
+    (l.models ?? []).some((m) => {
+      const idLow = m.id.toLowerCase();
+      const labelLow = (m.label ?? "").toLowerCase();
+      if (idLow === qLow || labelLow === qLow) return true;
+      if (qCompact.length >= 3) {
+        const idC = compactModelLookupKey(m.id);
+        const labelC = compactModelLookupKey(m.label ?? "");
+        if (idC === qCompact || labelC === qCompact || idC.includes(qCompact) || labelC.includes(qCompact)) {
+          return true;
+        }
+      }
+      return false;
+    }),
+  );
+
+  if (cacheHits.length === 1) return cacheHits[0]!;
+  if (cacheHits.length > 1) {
+    throw new Error(
+      `有多个已安装程序都提供「${rawModel}」：${cacheHits.map((l) => `${l.id}（${l.label}）`).join("、")}，请用一句话向对方确认要开哪一个。`,
+    );
+  }
+
+  for (const hint of LAUNCHER_MODEL_FAMILY_HINTS) {
+    if (!hint.re.test(rawModel)) continue;
+    const matched = progs.filter((l) => hint.launchers.includes(l.id));
+    if (matched.length === 1) return matched[0]!;
+    if (matched.length > 1) {
+      throw new Error(
+        `有多个已安装程序都可能支持「${rawModel}」：${matched.map((l) => `${l.id}（${l.label}）`).join("、")}，请用一句话向对方确认要开哪一个。`,
+      );
+    }
+  }
+
+  throw new Error(
+    `这台电脑已安装的程序里没找到直接匹配「${rawModel}」的项。当前能开：${progs.map((l) => `${l.id}（${l.label}）`).join("、") || "无"}；请先用 list_agent_models 查清或向对方确认。`,
+  );
+}
+
+const LAUNCHER_EXTRA_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  antigravity: ["agy"],
+  minimax: ["mcode"],
+  mimocode: ["mimo"],
+};
+
+/** A program by id or by the name people say ("Claude Code", "克劳德", "agy"); the error lists what this computer has. */
 function pickLauncher<L extends { id: string; label: string }>(launchers: L[], ref: string): L {
-  const pick = pickOne(ref, launchers, (l) => [l.id, l.label]);
+  const low = ref.trim().toLowerCase();
+  const aliasDirect = launchers.find((l) => (LAUNCHER_EXTRA_ALIASES[l.id] ?? []).includes(low));
+  if (aliasDirect) return aliasDirect;
+  const pick = pickOne(ref, launchers, (l) => [l.id, l.label, ...(LAUNCHER_EXTRA_ALIASES[l.id] ?? [])]);
   if ("hit" in pick) return pick.hit;
   throw new Error(`这台电脑上没有「${ref}」。能开的：${launchers.map((l) => `${l.id}（${l.label}）`).join("、") || "没有"}`);
 }

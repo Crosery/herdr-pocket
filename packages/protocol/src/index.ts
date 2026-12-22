@@ -313,6 +313,12 @@ export interface LaunchOption {
    * shell: they type it in once the program is up.
    */
   takesTask: boolean;
+  /** Whether this launcher accepts a model flag at process start (`--model` / `-m`). */
+  supportsLaunchModel?: boolean;
+  /** Whether this launcher accepts a reasoning/thinking effort flag at process start. */
+  supportsLaunchEffort?: boolean;
+  /** Non-blocking cached model summary for immediate launcher discovery. */
+  models?: Array<{ id: string; label?: string; thinkingLevels?: string[] }>;
 }
 
 /**
@@ -1612,8 +1618,34 @@ export interface RpcMethods {
    * isolated Git worktree inside the repo before launching. Shown at once in the desktop app.
    */
   "agent.create": {
-    params: { space?: string; spaceName?: string; tabName?: string; folder?: string; launcher: string; task?: string; worktreeBranch?: string; includeTiming?: boolean };
-    result: { agent: string; space: string; tab?: string; terminal: string; task?: FirstTask; taskNote?: string; folder?: string; hostSpawnMs?: number };
+    params: {
+      space?: string;
+      spaceName?: string;
+      tabName?: string;
+      folder?: string;
+      launcher: string;
+      task?: string;
+      worktreeBranch?: string;
+      includeTiming?: boolean;
+      model?: string;
+      effort?: string;
+    };
+    result: {
+      agent: string;
+      space: string;
+      tab?: string;
+      terminal: string;
+      task?: FirstTask;
+      taskNote?: string;
+      folder?: string;
+      hostSpawnMs?: number;
+      requestedModel?: string;
+      resolvedModel?: string;
+      requestedEffort?: string;
+      resolvedEffort?: string;
+      modelApplied?: "argv" | "switched" | "unsupported" | "failed";
+      modelNote?: string;
+    };
   };
   "host.info": {
     params: Record<string, never>;
@@ -1898,6 +1930,16 @@ export interface RpcMethods {
   "agent.models": {
     params: { agent: string };
     result: AgentModelsResult;
+  };
+  /** Discover available models and launch-flag capabilities for an installed launcher/harness. */
+  "harness.models": {
+    params: { launcher: string; refresh?: boolean };
+    result: {
+      launcher: string;
+      models: AgentModelOption[];
+      supportsLaunchModel: boolean;
+      supportsLaunchEffort: boolean;
+    };
   };
   /** Switch an agent's active model, thinking/reasoning effort level, or OMP role slot cleanly per harness. */
   "agent.setModel": {
@@ -3948,6 +3990,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "agent.commands",
   "agent.usage",
   "agent.models",
+  "harness.models",
   "agent.btw",
   "git.status",
   "git.diff",
@@ -4885,8 +4928,9 @@ export interface AssistantAction {
   /**
    * send / keys: input to an agent. create: a new agent. interrupt: the stop key.
    * close: end the terminal. herdr: a desktop herdr command. resume: reopen a session.
+   * set_model: switch a running agent's model or reasoning effort.
    */
-  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume";
+  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume" | "set_model";
   /** Target agent key (send / keys / interrupt / close). */
   agent?: string;
   agentTitle?: string;
@@ -4905,6 +4949,10 @@ export interface AssistantAction {
   keys?: string[];
   launcher?: string;
   folder?: string;
+  /** create / set_agent_model: optional requested model id or alias. */
+  model?: string;
+  /** create / set_agent_model: optional requested reasoning/thinking effort level. */
+  effort?: string;
   /** create / resume: the space to add a tab to (id); absent = a new space. */
   space?: string;
   /** create: name for the new space / the new tab. */

@@ -892,6 +892,8 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
       "send_to_agent",
       "press_keys",
       "list_launchers",
+      "list_agent_models",
+      "set_agent_model",
       "create_agent",
       "interrupt_agent",
       "close_agent",
