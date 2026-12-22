@@ -165,6 +165,10 @@ describe("TICK-B6-4: Hostd 5h inline quota / rate-limit false-positive guards", 
       "Gemini Hydrogen (Low) · 40% ctx · reviewing",
       "Gemini 3 Pro · 10% ctx · idle",
       "Gemini 2.5 Flash · 15% ctx · idle",
+      "gemini-4-neon-high · 24% ctx · idle",
+      "gemini-3-pro · 12% ctx · idle",
+      "gemini-2.5-flash · 16% ctx · idle",
+      "gemini-helium-xhigh · 19% ctx · idle",
     ];
     for (const footer of geminiFooters) {
       const staleThirdPartyOnGemini = [

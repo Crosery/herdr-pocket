@@ -23,6 +23,7 @@ import react from "@vitejs/plugin-react";
 import {
   aggregateMultiHostQuotas,
   groupHostQuotasForStatusBar,
+  isPrimaryQuotaBar,
   selectStatusChipWindows,
   type AgentQuotaBar,
   type HostQuotaGroupBar,
@@ -234,6 +235,46 @@ describe("TICK-B6-4: selectStatusChipWindows third-party 5h non-poisoning guard"
     assert.equal(wins[1]!.remainPct, 60);
     assert.equal(wins[1]!.tone, "ok");
   });
+
+  test("non-AGY / non-Google providers (e.g. openrouter with third-party label or note) are NOT hijacked as secondary AGY pools", () => {
+    const openrouterThirdPartyBar: AgentQuotaBar = {
+      provider: "openrouter",
+      source: "openrouter",
+      account: "al***@example.com",
+      label: "5h · Third-Party",
+      note: "third-party upstream routing",
+      usedPct: 88,
+      windowMinutes: WINDOW_5H_MIN,
+      resetAt: BASE_NOW_MS + 2 * HOUR_MS,
+    };
+    const openai3pBar: AgentQuotaBar = {
+      provider: "openai",
+      source: "codex",
+      label: "5h · 3P",
+      usedPct: 90,
+      windowMinutes: WINDOW_5H_MIN,
+      resetAt: BASE_NOW_MS + 2 * HOUR_MS,
+    };
+    assert.equal(isPrimaryQuotaBar(openrouterThirdPartyBar), true, "openrouter third-party bar must remain primary");
+    assert.equal(isPrimaryQuotaBar(openai3pBar), true, "native openai bar must not be misclassified as secondary AGY");
+
+    const agg = aggregateMultiHostQuotas(
+      [
+        {
+          hostId: "h1",
+          hostName: "Workstation",
+          quotas: [openrouterThirdPartyBar],
+          updatedAt: BASE_NOW_MS,
+        },
+      ],
+      { nowMs: BASE_NOW_MS, warnRemainingPct: 20 },
+    );
+    const orGroup = agg.groups.find((g) => g.providerKey === "openrouter");
+    assert.ok(orGroup, "openrouter group must stay primary and visible");
+    assert.equal(orGroup.bars.length, 1);
+    assert.equal(orGroup.secondaryBars, undefined);
+    assert.equal(agg.alerts.length, 1, "low openrouter primary bar must still emit alert");
+  });
 });
 
 describe("TICK-B6-4 Real Headless Chrome: StatusQuotaStrip independent dual-window tone coloring (Light & Dark)", () => {
@@ -259,7 +300,7 @@ describe("TICK-B6-4 Real Headless Chrome: StatusQuotaStrip independent dual-wind
       const HOUR_MS = ${HOUR_MS};
       const DAY_MS = ${DAY_MS};
 
-      type Scenario = "mixed-ok-bad" | "mixed-ok-warn" | "both-bad" | "both-ok" | "single-bad";
+      type Scenario = "mixed-ok-bad" | "mixed-bad-ok" | "mixed-ok-warn" | "both-bad" | "both-ok" | "single-bad";
 
       const SCENARIO_QUOTAS: Record<Scenario, { harness: string; quotas: AgentQuotaBar[] }> = {
         "mixed-ok-bad": {
@@ -297,6 +338,33 @@ describe("TICK-B6-4 Real Headless Chrome: StatusQuotaStrip independent dual-wind
               usedPct: 100,
               windowMinutes: 300,
               resetAt: NOW_MS + 3 * HOUR_MS,
+            },
+          ],
+        },
+        "mixed-bad-ok": {
+          harness: "antigravity",
+          quotas: [
+            {
+              provider: "google",
+              source: "agy",
+              originProvider: "antigravity",
+              focusTier: "primary",
+              account: "al***@example.com",
+              label: "5h · Gemini",
+              usedPct: 100,
+              windowMinutes: 300,
+              resetAt: NOW_MS + 2 * HOUR_MS,
+            },
+            {
+              provider: "google",
+              source: "agy",
+              originProvider: "antigravity",
+              focusTier: "primary",
+              account: "al***@example.com",
+              label: "7d · Gemini",
+              usedPct: 20,
+              windowMinutes: 10080,
+              resetAt: NOW_MS + 5 * DAY_MS,
             },
           ],
         },
@@ -621,6 +689,24 @@ describe("TICK-B6-4 Real Headless Chrome: StatusQuotaStrip independent dual-wind
       assert.notEqual(segWeek.segBg, "rgba(0, 0, 0, 0)", `[${theme}] critical 周 segment highlights with soft alert tint`);
       assert.notEqual(seg5h.pctColor, segWeek.pctColor, `[${theme}] 5h and 周 pct colors MUST differ`);
       assert.ok(seg5h.rect.right <= segWeek.rect.left + 1, `[${theme}] 5h and 周 segments must never overlap`);
+
+      // 1b. Mixed exhausted 5h (0% 已用完) + healthy week (80%) -> ONLY 5h turns red, 周 80% stays neutral!
+      await cdp.evalJson(`window.__setState({ scenario: "mixed-bad-ok" })`);
+      await cdp.waitFor(`(document.querySelector('[data-window-kind="5h"]')?.textContent || '').includes('已用完') && (document.querySelector('[data-window-kind="week"]')?.textContent || '').includes('80%')`);
+      await cdp.evalJson(settleTransitionsJs);
+      const mixedBadOk = await cdp.evalJson(inspectChipJs);
+      assert.equal(mixedBadOk.chip.chipTone, "ok", `[${theme}] mixed-bad-ok outer chip must stay neutral`);
+      assert.equal(mixedBadOk.chip.bg, mixedBadOk.tokens.surface2, `[${theme}] mixed-bad-ok outer bg stays surface-2`);
+      assert.equal(mixedBadOk.segs[0].kind, "5h");
+      assert.equal(mixedBadOk.segs[0].tone, "bad");
+      assert.equal(mixedBadOk.segs[0].pctColor, mixedBadOk.tokens.blushText, `[${theme}] exhausted 5h renders crimson`);
+      assert.notEqual(mixedBadOk.segs[0].segBg, "rgba(0, 0, 0, 0)", `[${theme}] exhausted 5h gets soft alert tint`);
+      assert.equal(mixedBadOk.segs[1].kind, "week");
+      assert.equal(mixedBadOk.segs[1].tone, "ok");
+      assert.equal(mixedBadOk.segs[1].pctColor, mixedBadOk.tokens.ink, `[${theme}] healthy 周 80% MUST stay neutral --ink`);
+      assert.equal(mixedBadOk.segs[1].tagColor, mixedBadOk.tokens.muted, `[${theme}] healthy 周 tag MUST stay neutral --muted`);
+      assert.equal(mixedBadOk.segs[1].segBg, "rgba(0, 0, 0, 0)", `[${theme}] healthy 周 80% MUST keep transparent bg`);
+      assert.notEqual(mixedBadOk.segs[1].pctColor, mixedBadOk.tokens.blushText, `[${theme}] healthy 周 80% MUST NEVER turn crimson`);
 
       // 2. Mixed healthy 5h (75%) + warn week (35%)
       await cdp.evalJson(`window.__setState({ scenario: "mixed-ok-warn" })`);

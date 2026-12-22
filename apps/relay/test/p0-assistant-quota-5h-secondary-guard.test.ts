@@ -245,4 +245,71 @@ describe("TICK-B6-4: Relay Assistant alerts & quotas tools secondary 5h bucket g
       h.cleanup();
     }
   });
+
+  test("stale post-reset 0% primary bar (resetAt <= now) emits ZERO [订阅额度告警] in alerts AND ZERO [已耗尽/紧急告警] in quotas", async () => {
+    const now = Date.UTC(2026, 11, 22, 11, 24, 11);
+    let round = 0;
+    let capturedMessages = "";
+
+    const h = makeAssistantHarness({
+      now,
+      onLlm: (req) => {
+        round += 1;
+        if (round === 1) {
+          return {
+            stopReason: "tool_use",
+            model: "test-model",
+            content: [
+              { type: "tool_use", id: "t-alerts-stale", name: "alerts", input: { include_quotas: true } },
+              { type: "tool_use", id: "t-quotas-stale", name: "quotas", input: {} },
+            ],
+          };
+        }
+        capturedMessages = JSON.stringify(req.messages);
+        return {
+          stopReason: "end_turn",
+          model: "test-model",
+          content: [{ type: "text", text: "已过重置时间的缓存旧值未触发误报。" }],
+        };
+      },
+      onQuotas: () => ({
+        updatedAt: now - 600_000,
+        sources: ["agy"],
+        accounts: [
+          {
+            id: "acc-agy",
+            provider: "google",
+            source: "agy",
+            account: "al***@example.com",
+            plan: "Google AI Ultra",
+            status: "ok",
+            quotaCount: 1,
+          },
+        ],
+        quotas: [
+          {
+            provider: "google",
+            source: "agy",
+            originProvider: "antigravity",
+            focusTier: "primary",
+            account: "al***@example.com",
+            label: "5h · Gemini",
+            usedPct: 100,
+            windowMinutes: 300,
+            resetAt: now - 120_000,
+          },
+        ],
+      }),
+    });
+
+    try {
+      await runTurn(h.assistant, "查一下告警和额度");
+      assert.match(capturedMessages, /当前无告警/, "stale post-reset 0% bar must not fire alerts");
+      assert.doesNotMatch(capturedMessages, /订阅额度告警/, "stale post-reset 0% bar must not emit [订阅额度告警]");
+      assert.doesNotMatch(capturedMessages, /已耗尽\/紧急告警/, "formatQuotasReport must NOT slap [已耗尽/紧急告警] onto post-reset stale bar");
+      assert.match(capturedMessages, /\[缓存旧值\]/, "formatQuotasReport marks post-reset stale bar honestly as [缓存旧值]");
+    } finally {
+      h.cleanup();
+    }
+  });
 });

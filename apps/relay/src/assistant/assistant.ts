@@ -11539,10 +11539,20 @@ export class Assistant {
           const remaining = 100 - used;
           const label = formatQuotaWindowLabel(bar.label, bar.windowMinutes);
           const resetStr = formatResetAt(bar.resetAt, now);
+          const stalePostResetExhausted =
+            remaining === 0 &&
+            typeof bar.resetAt === "number" &&
+            Number.isFinite(bar.resetAt) &&
+            bar.resetAt > 0 &&
+            bar.resetAt <= now;
           const isPrimary = isPrimaryQuotaBar(bar);
-          const alertTag = isPrimary ? formatQuotaAlertTag(remaining) : "[次要模型池]";
+          const alertTag = !isPrimary
+            ? "[次要模型池]"
+            : stalePostResetExhausted
+              ? ""
+              : formatQuotaAlertTag(remaining);
           const hostNote = hosts.size > 0 && hosts.size < g.hosts.size ? `（${[...hosts].join("、")}）` : "";
-          const staleTag = bar.stale ? " [缓存旧值]" : "";
+          const staleTag = bar.stale || stalePostResetExhausted ? " [缓存旧值]" : "";
           const noteStr = bar.note ? `（${clip(oneLine(bar.note), 80)}）` : "";
           lines.push(
             `  - ${label}${hostNote}：剩余 ${remaining}%（已用 ${used}%）${resetStr ? ` | 重置 ${resetStr}` : ""}${alertTag ? ` ${alertTag}` : ""}${staleTag}${noteStr}`,

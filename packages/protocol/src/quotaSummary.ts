@@ -879,7 +879,12 @@ function isLegacySecondaryAntigravityBar(
       return true;
     }
   }
-  if (label && !GEMINI_LABEL_RE.test(label) && THIRD_PARTY_SECONDARY_TOKEN_RE.test(label)) {
+  if (
+    (isAgySourceOrOrigin || isAgyProvider || isAgyNote || providerLow === "google" || providerLow === "gemini") &&
+    label &&
+    !GEMINI_LABEL_RE.test(label) &&
+    THIRD_PARTY_SECONDARY_TOKEN_RE.test(label)
+  ) {
     return true;
   }
   if ((isAgySourceOrOrigin || isAgyProvider) && noteLow && !GEMINI_LABEL_RE.test(label)) {

@@ -383,7 +383,7 @@ const INLINE_QUOTA_THIRD_PARTY_LIMIT_RE =
   /\b(?:third[\s_-]?party|3p)\b[^\n]{0,48}\b(?:usage\s+)?limit\b|\b(?:usage\s+)?limit\b[^\n]{0,48}\b(?:third[\s_-]?party|3p)\b/i;
 /** Active non-third-party Gemini model indicator in the composer footer that vetoes stale third-party alerts. */
 const INLINE_QUOTA_ACTIVE_GEMINI_FOOTER_RE =
-  /\bGemini(?:\s+\d+(?:\.\d+)?)?[\s-]+(?:Helium|Neon|Carbon|Hydrogen|Pro|Flash)\b/i;
+  /\bGemini(?:[\s-]+\d+(?:\.\d+)?)?[\s-]+(?:Helium|Neon|Carbon|Hydrogen|Pro|Flash)\b/i;
 /** Completed progress/tool lines emitted after an agent recovers and keeps working, stopping upward error scan. */
 const INLINE_QUOTA_POST_RECOVERY_ACTIVITY_RE =
   /^[○●⏺•]\s+(?:Thought\s+for\b|Ran\s+|Used\s+|Edited\s+|Read\s+|Wrote\s+|SwarmWait\b)/i;
