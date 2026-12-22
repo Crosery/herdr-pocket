@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -150,6 +150,7 @@ import { WebPane } from "../views/WorkbenchView";
 import { VendorIcon } from "./MascotAndVendor";
 import { SdkPluginCenterSection } from "./SdkPluginCenterSection";
 import {
+  ModalOverlayDepthContext,
   overlayStore,
   PocketBadge,
   PocketButton,
@@ -556,6 +557,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
     [],
   );
   const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
+  const parentOverlayDepth = useContext(ModalOverlayDepthContext);
   useEffect(() => {
     if (drawer !== "plugins") setFocusPluginId(null);
   }, [drawer]);
@@ -576,8 +578,9 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
     return () => window.removeEventListener("keydown", escape);
   }, [dismiss]);
   return (
-    <aside
-      className="v3-dot-drawer"
+    <ModalOverlayDepthContext.Provider value={parentOverlayDepth + 1}>
+      <aside
+        className="v3-dot-drawer"
       aria-label={DRAWER_TITLES[drawer]}
       data-testid="assistant-drawer"
       data-space={drawer}
@@ -739,7 +742,8 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
         {drawer === "config" && <AssistantInlineConfigSpace subTab={subTab} onSubTab={onSubTab} />}
         {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
       </div>
-    </aside>
+      </aside>
+    </ModalOverlayDepthContext.Provider>
   );
 });
 

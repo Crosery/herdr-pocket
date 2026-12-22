@@ -971,9 +971,24 @@ export function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInter
   let flushing = false;
   let flushAgain = false;
 
+  /** Max byte size of a JSON heartbeat frame (`ping`/`pong`/`welcome`) granted high-priority bypass on `hp-rpc`. */
+  const MAX_HEARTBEAT_BYPASS_BYTES = 4096;
+  const isControlHeartbeatPayload = (userData: Buffer | undefined): boolean => {
+    if (!userData || userData.length === 0 || userData.length > MAX_HEARTBEAT_BYPASS_BYTES) return false;
+    const prefix = userData.subarray(0, Math.min(userData.length, 32)).toString("utf8");
+    return (
+      prefix.startsWith('{"type":"pong"') ||
+      prefix.startsWith('{"type":"ping"') ||
+      prefix.startsWith('{"type":"welcome"')
+    );
+  };
+
   const isHighPriority = (
     entry: NonNullable<WeriftSctpTransportInternals["dataChannelQueue"]>[number],
-  ): boolean => entry[1] === WEBRTC_DCEP_PPID || entry[0]?.label === WEBRTC_FAST_CHANNEL;
+  ): boolean =>
+    entry[1] === WEBRTC_DCEP_PPID ||
+    entry[0]?.label === WEBRTC_FAST_CHANNEL ||
+    (entry[0]?.label === WEBRTC_RPC_CHANNEL && isControlHeartbeatPayload(entry[2]));
 
   const pickNextIndex = (
     queue: NonNullable<WeriftSctpTransportInternals["dataChannelQueue"]>,
@@ -1682,14 +1697,22 @@ export class WebRtcDirectServer {
     };
 
     const readQueueStats = (): DirectQueueStats => {
-      const openChannels = [active.rpcDc, active.fastDc, active.bulkDc, active.portalDc].filter(
+      // Interactive queue telemetry strictly measures control channels (`hp-fast` / `hp-rpc`),
+      // excluding `bulkLane`, `hp-bulk`, and `hp-portal` so healthy file/media transfers never
+      // pollute Desktop's 32 KiB interactive congestion gate.
+      const interactiveChannels = [active.fastDc, active.rpcDc].filter(
         (c): c is RTCDataChannel => Boolean(c && c.readyState === "open"),
       );
-      const bufferedBytes = openChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), bulkLane.bytes);
+      const bufferedBytes = interactiveChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), 0);
+      const bulkChannels = [active.bulkDc, active.portalDc].filter(
+        (c): c is RTCDataChannel => Boolean(c && c.readyState === "open"),
+      );
+      const bulkQueueBytes = bulkChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), bulkLane.bytes);
       const sctpTransport = (active.pc as unknown as { sctpTransport?: WeriftSctpTransportInternals }).sctpTransport;
       const sctp = sctpTransport?.sctp;
       return {
         bufferedBytes,
+        bulkQueueBytes,
         ...(sctp?.outboundQueue ? { sctpOutboundChunks: sctp.outboundQueue.length } : {}),
         ...(sctp?.sentQueue ? { sctpSentChunks: sctp.sentQueue.length } : {}),
         ...(typeof sctp?.flightSize === "number" ? { sctpFlightBytes: sctp.flightSize } : {}),

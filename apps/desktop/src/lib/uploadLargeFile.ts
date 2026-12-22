@@ -40,6 +40,189 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 export const DIRECT_PUT_TIMEOUT_MS = 120_000;
 const DIRECT_PUT_STALL_MS = 30_000;
+/** Bounded concurrent `terminal.putChunk` RPC workers for fallback chunk uploads. */
+export const UPLOAD_RELAY_CONCURRENCY = 4;
+/** Maximum transient retry attempts per chunk during concurrent `terminal.putChunk` uploads. */
+export const UPLOAD_CHUNK_MAX_RETRIES = 3;
+/** Base exponential backoff delay (ms) between retries of a failed upload chunk. */
+export const UPLOAD_CHUNK_RETRY_BASE_DELAY_MS = 200;
+/** Maximum exponential backoff delay (ms) between retries of a failed upload chunk. */
+export const UPLOAD_CHUNK_RETRY_MAX_DELAY_MS = 2_000;
+/** Minimum chunk size (256 KiB) honored when partitioning files for `terminal.putChunk`. */
+const UPLOAD_MIN_CHUNK_BYTES = 256 * 1024;
+/** Default chunk size (2 MiB) when host does not specify `chunkBytes`. */
+const UPLOAD_DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
+/** RPC timeout (ms) per `terminal.putChunk` upload call. */
+const UPLOAD_CHUNK_RPC_TIMEOUT_MS = 60_000;
+/**
+ * Binary P2P/LAN upload threshold (256 KiB): when a direct P2P or LAN link is open, images and
+ * files larger than 256 KiB route directly over `uploadRemoteFile` (`hp-put` / `direct-put`)
+ * instead of Base64-inflating up to 5 MiB inside `terminal.put`.
+ */
+export const DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES = 256 * 1024;
+
+function isUploadAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { name?: unknown }).name === "AbortError");
+}
+
+function isNonRetryableUploadError(err: unknown): boolean {
+  if (isUploadAbortError(err)) return true;
+  if (!err || typeof err !== "object") return false;
+  const code = typeof (err as { code?: unknown }).code === "string"
+    ? String((err as { code: string }).code).toLowerCase()
+    : "";
+  return code === "bad_request" || code === "forbidden" || code === "not_found" || code === "unsupported";
+}
+
+function defaultUploadSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface ConcurrentChunkUploadOptions {
+  file: Blob;
+  chunkBytes: number;
+  concurrency?: number;
+  maxRetries?: number;
+  baseRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  putChunk: (index: number, dataB64: string, byteLength: number, signal: AbortSignal) => Promise<void>;
+  onProgress?: (completedBytes: number, totalBytes: number, pct: number) => void;
+}
+
+export interface ConcurrentChunkUploadStats {
+  chunksUploaded: number;
+  peakInFlight: number;
+  retries: number;
+}
+
+/**
+ * Bounded sliding-window concurrent chunk uploader with exponential backoff retries,
+ * abort/error fast cancellation across sibling workers, and strictly monotonic aggregate progress.
+ */
+export async function uploadChunksConcurrent(
+  opts: ConcurrentChunkUploadOptions,
+): Promise<ConcurrentChunkUploadStats> {
+  const totalSize = opts.file.size;
+  if (totalSize <= 0) {
+    return { chunksUploaded: 0, peakInFlight: 0, retries: 0 };
+  }
+  const chunkBytes = Math.max(1, Math.floor(opts.chunkBytes));
+  const concurrency = Math.max(1, Math.floor(opts.concurrency ?? UPLOAD_RELAY_CONCURRENCY));
+  const maxRetries = Math.max(0, Math.floor(opts.maxRetries ?? UPLOAD_CHUNK_MAX_RETRIES));
+  const baseDelayMs = Math.max(0, Math.floor(opts.baseRetryDelayMs ?? UPLOAD_CHUNK_RETRY_BASE_DELAY_MS));
+  const maxDelayMs = Math.max(baseDelayMs, Math.floor(opts.maxRetryDelayMs ?? UPLOAD_CHUNK_RETRY_MAX_DELAY_MS));
+  const sleep = opts.sleep ?? defaultUploadSleep;
+
+  const tasks: Array<{ index: number; offset: number; end: number }> = [];
+  for (let offset = 0, index = 0; offset < totalSize; offset += chunkBytes, index += 1) {
+    tasks.push({ index, offset, end: Math.min(totalSize, offset + chunkBytes) });
+  }
+
+  const internalCtrl = new AbortController();
+  const onParentAbort = () => internalCtrl.abort(opts.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      onParentAbort();
+    } else {
+      opts.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  let cursor = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let retries = 0;
+  let completedBytes = 0;
+  let lastReportedPct = 0;
+  let fatalError: unknown = null;
+
+  const worker = async (): Promise<void> => {
+    while (fatalError === null && !internalCtrl.signal.aborted) {
+      const taskIdx = cursor;
+      if (taskIdx >= tasks.length) return;
+      cursor += 1;
+      const task = tasks[taskIdx]!;
+
+      const slice = opts.file.slice(task.offset, task.end);
+      const buf = new Uint8Array(await slice.arrayBuffer());
+      const dataB64 = bytesToBase64(buf);
+
+      let attempt = 0;
+      for (;;) {
+        if (fatalError !== null || internalCtrl.signal.aborted) return;
+        inFlight += 1;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        try {
+          await opts.putChunk(task.index, dataB64, buf.byteLength, internalCtrl.signal);
+          break;
+        } catch (err) {
+          if (internalCtrl.signal.aborted) {
+            if (fatalError === null) fatalError = internalCtrl.signal.reason ?? err;
+            return;
+          }
+          if (isNonRetryableUploadError(err) || attempt >= maxRetries) {
+            if (fatalError === null) fatalError = err;
+            internalCtrl.abort(err);
+            return;
+          }
+          attempt += 1;
+          retries += 1;
+          const delayMs = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
+          try {
+            await sleep(delayMs, internalCtrl.signal);
+          } catch (sleepErr) {
+            if (fatalError === null) fatalError = sleepErr;
+            return;
+          }
+        } finally {
+          inFlight -= 1;
+        }
+      }
+
+      if (fatalError !== null || internalCtrl.signal.aborted) return;
+      completedBytes = Math.min(totalSize, completedBytes + buf.byteLength);
+      const nextPct = Math.max(
+        lastReportedPct,
+        Math.min(99, Math.round((completedBytes / Math.max(1, totalSize)) * 100)),
+      );
+      lastReportedPct = nextPct;
+      opts.onProgress?.(completedBytes, totalSize, nextPct);
+    }
+  };
+
+  try {
+    const workerCount = Math.min(concurrency, tasks.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (fatalError !== null) throw fatalError;
+    if (internalCtrl.signal.aborted) {
+      throw internalCtrl.signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    return {
+      chunksUploaded: tasks.length,
+      peakInFlight,
+      retries,
+    };
+  } finally {
+    opts.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
 
 /** Formats an IPv4/IPv6/hostname for an HTTP URL without double-bracketing IPv6 addresses (`[::1]`). */
 export function formatDirectHttpHost(rawAddr: string): string {
@@ -121,13 +304,14 @@ async function waitDirectLink(deviceId: string, waitMs: number): Promise<DirectL
  * Uploads a non-image or large file onto a remote computer using:
  * 1. Direct WebRTC binary DataChannel (`hp-put`, works across NAT and HTTPS H5);
  * 2. Direct P2P HTTP (`POST /v1/direct-put/<token>` via native tunnel or LAN);
- * 3. Sequential `terminal.putChunk` RPC fallback (routed over DirectLink if connected, else Relay).
+ * 3. Bounded concurrent `terminal.putChunk` RPC fallback (4-lane window with retry & abort).
  */
 export async function uploadRemoteFile(
   deviceId: string,
   agentKey: string,
   file: File,
   onProgress?: (pct: number, viaDirect: boolean, mode: UploadProgressMode) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   const startedAt = Date.now();
   const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId().catch(() => null));
@@ -156,7 +340,7 @@ export async function uploadRemoteFile(
     if (begin.directToken) {
       const link = await waitDirectLink(deviceId, 1200);
       if (link?.open) {
-        if (link.transportKind === "webrtc" && !isLocalHost) {
+        if (link.transportKind === "webrtc" && !isLocalHost && !link.isDegradedForFileTransfer()) {
           mode = "p2p";
           onProgress?.(0, true, mode);
           uploadedDirect = await link.putFile(begin.directToken, file, (pct) => onProgress?.(pct, true, "p2p"));
@@ -186,30 +370,32 @@ export async function uploadRemoteFile(
       const directNow = isDirectConnected(deviceId);
       if (directNow) transport = "direct-rpc";
       mode = classifyUploadMode({ isLocalHost, viaDirect: directNow });
-      const chunkBytes = Math.max(256 * 1024, begin.chunkBytes || 2 * 1024 * 1024);
-      const total = Math.max(1, file.size);
-      for (let offset = 0, index = 0; offset < file.size; offset += chunkBytes, index += 1) {
-        const slice = file.slice(offset, Math.min(file.size, offset + chunkBytes));
-        const buf = new Uint8Array(await slice.arrayBuffer());
-        await rpcCall(
-          deviceId,
-          "terminal.putChunk",
-          {
-            uploadId: begin.uploadId,
-            index,
-            data: bytesToBase64(buf),
-          },
-          60_000,
-        );
-        const directChunk = isDirectConnected(deviceId);
-        const chunkMode = classifyUploadMode({ isLocalHost, viaDirect: directChunk });
-        mode = chunkMode;
-        onProgress?.(
-          Math.min(99, Math.round((Math.min(file.size, offset + buf.byteLength) / total) * 100)),
-          directChunk,
-          chunkMode,
-        );
-      }
+      const chunkBytes = Math.max(UPLOAD_MIN_CHUNK_BYTES, begin.chunkBytes || UPLOAD_DEFAULT_CHUNK_BYTES);
+      await uploadChunksConcurrent({
+        file,
+        chunkBytes,
+        concurrency: UPLOAD_RELAY_CONCURRENCY,
+        maxRetries: UPLOAD_CHUNK_MAX_RETRIES,
+        signal,
+        putChunk: async (index, dataB64) => {
+          await rpcCall(
+            deviceId,
+            "terminal.putChunk",
+            {
+              uploadId: begin.uploadId,
+              index,
+              data: dataB64,
+            },
+            UPLOAD_CHUNK_RPC_TIMEOUT_MS,
+          );
+        },
+        onProgress: (_completedBytes, _totalBytes, pct) => {
+          const directChunk = isDirectConnected(deviceId);
+          const chunkMode = classifyUploadMode({ isLocalHost, viaDirect: directChunk });
+          mode = chunkMode;
+          onProgress?.(pct, directChunk, chunkMode);
+        },
+      });
     }
 
     const fin = await rpcCall(deviceId, "terminal.putFinish", { uploadId: begin.uploadId }, 60_000);

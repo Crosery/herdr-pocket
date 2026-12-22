@@ -51,3 +51,22 @@ export function normalizeBrowserSurfaceId(rawId: string): string {
   if (isValidBrowserSurfaceId(rawId)) return rawId;
   return `html:n:${fnv1a64Hex(rawId)}`;
 }
+
+/**
+ * Pure visibility predicate ensuring native child WebViews NEVER occlude higher-layer modals,
+ * popovers, background tabs, or hidden windows, while allowing previews hosted inside a topmost
+ * modal (such as `PortalViewerModal`, `baseOverlayDepth = 1`) to render normally until a nested
+ * dialog or menu opens above them (`overlaysOpen > baseOverlayDepth`).
+ */
+export function resolveIsolatedHtmlVisibility(opts: {
+  active: boolean;
+  hidden: boolean;
+  overlaysOpen: number;
+  baseOverlayDepth?: number;
+}): boolean {
+  const baseDepth =
+    typeof opts.baseOverlayDepth === "number" && opts.baseOverlayDepth > 0
+      ? opts.baseOverlayDepth
+      : 0;
+  return Boolean(opts.active && !opts.hidden && opts.overlaysOpen <= baseDepth);
+}

@@ -41,7 +41,16 @@ import { native } from "./native";
 import { getDirectLink, isDirectConnected, rpcCall } from "./relay";
 import { getCachedSessionEvents, listCachedSessionEvents } from "./sessionEventsCache";
 import { allAgents, createStore, liveStore } from "./store";
-import { formatUploadProgressLabel, uploadRemoteFile } from "./uploadLargeFile";
+import {
+  DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES,
+  formatUploadProgressLabel,
+  uploadRemoteFile,
+} from "./uploadLargeFile";
+
+/** WebRTC P2P binary DataChannel (`hp-put`) streaming threshold (64 KiB) avoiding Base64 JSON framing. */
+const WEBRTC_BINARY_UPLOAD_THRESHOLD_BYTES = 64 * 1024;
+/** Threshold (512 KiB) for streaming non-image attachments over Relay in Web/H5 mode. */
+const RELAY_NON_IMAGE_UPLOAD_THRESHOLD_BYTES = 512 * 1024;
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "./workspacePersist";
 
 export {
@@ -655,15 +664,17 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       } else {
         const direct = getDirectLink(send.deviceId);
         const isWebRtcDirect = Boolean(direct?.open && direct.transportKind === "webrtc");
+        const isDirectActive = Boolean(direct?.open || isDirectConnected(send.deviceId));
         const preferStream = (att: StagedAttachment) =>
           Boolean(
             !att.hostRef &&
               att.file &&
               (!att.put ||
-                (isWebRtcDirect && att.file.size > 64 * 1024) ||
+                (isWebRtcDirect && att.file.size > WEBRTC_BINARY_UPLOAD_THRESHOLD_BYTES) ||
+                (isDirectActive && att.file.size > DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES) ||
                 (att.kind !== "image" &&
-                  att.file.size > 512 * 1024 &&
-                  (!native.available() || isDirectConnected(send.deviceId)))),
+                  att.file.size > RELAY_NON_IMAGE_UPLOAD_THRESHOLD_BYTES &&
+                  !native.available())),
           );
         const toUpload = send.attachments.filter((s) => !s.hostRef && s.put && !preferStream(s));
         const uploaded = toUpload.length

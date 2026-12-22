@@ -237,7 +237,16 @@ import {
 } from "../lib/terminalActivation";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
 import { getInteractiveRpcRoute, isDirectConnected, rpcCall, subscribeStream } from "../lib/relay";
-import { uploadRemoteFile } from "../lib/uploadLargeFile";
+import {
+  DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES,
+  formatUploadProgressLabel,
+  uploadRemoteFile,
+} from "../lib/uploadLargeFile";
+
+/** Threshold (512 KiB) for streaming non-image attachments over Relay in Web/H5 mode. */
+const RELAY_NON_RASTER_STREAM_THRESHOLD_BYTES = 512 * 1024;
+/** Progress step (%) throttling terminal large-file upload toast notifications. */
+const LARGE_UPLOAD_PROGRESS_TOAST_STEP_PCT = 25;
 import { settingsStore } from "../lib/store";
 import {
   deleteKittyPlacementsScoped,
@@ -1266,9 +1275,11 @@ export function TerminalSurface({
           continue;
         }
         const isRaster = f.type.startsWith("image/") || /\.(?:jpe?g|png|webp|gif)$/i.test(f.name);
+        const directActive = isDirectConnected(agent.deviceId);
         const streamOverP2p =
           f.size > PUT_LIMITS.fileBytes ||
-          (f.size > 512 * 1024 && !isRaster && (!native.available() || isDirectConnected(agent.deviceId)));
+          (directActive && f.size > DIRECT_BINARY_UPLOAD_THRESHOLD_BYTES) ||
+          (f.size > RELAY_NON_RASTER_STREAM_THRESHOLD_BYTES && !isRaster && !native.available());
         if (streamOverP2p) largeFiles.push(f);
         else smallFiles.push(f);
       }
@@ -1290,9 +1301,22 @@ export function TerminalSurface({
           landedPaths.push(...res.paths);
         }
         for (const lf of largeFiles) {
-          toast(`正在发送大文件「${lf.name}」…`);
-          const path = await uploadRemoteFile(agent.deviceId, agent.key, lf);
+          toast(`正在上传「${lf.name}」…`);
+          let lastToastStep = 0;
+          const path = await uploadRemoteFile(agent.deviceId, agent.key, lf, (pct, _viaDirect, mode) => {
+            const step = Math.floor(pct / LARGE_UPLOAD_PROGRESS_TOAST_STEP_PCT);
+            if (pct > 0 && pct < 100 && step > lastToastStep) {
+              lastToastStep = step;
+              toast(formatUploadProgressLabel(lf.name, pct, mode));
+            }
+          });
           landedPaths.push(path);
+          if (largeFiles.length === 1) {
+            toast(`已上传「${lf.name}」`);
+          }
+        }
+        if (largeFiles.length > 1) {
+          toast(`已上传 ${largeFiles.length} 个文件`);
         }
         if (landedPaths.length) {
           await sendInput(`${landedPaths.map(shellQuotePath).join(" ")} `);
