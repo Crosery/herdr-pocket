@@ -145,20 +145,204 @@ export function withProgramPath(argv: string[]): string[] {
   return argv.length ? [programPaths.get(argv[0]!) ?? argv[0]!, ...argv.slice(1)] : argv;
 }
 
-/** What a launcher runs (empty: the computer's own shell). */
-export function launcherArgv(id: string): string[] {
-  const l = LAUNCHERS.find((x) => x.id === id);
-  if (!l) throw new Error("不支持启动这个程序");
-  return withProgramPath(l.argv);
+export interface LauncherModelCapability {
+  supportsLaunchModel: boolean;
+  supportsLaunchEffort: boolean;
+  modelFlag?: "--model" | "-m";
+  effortStyle?: "effort" | "thinking" | "codex_config";
+  /** Allowed effort tokens accepted directly by the CLI flag (lowercase). */
+  cliEfforts?: readonly string[];
 }
 
-/** Which launchers exist here (the shell is always there). */
-export async function installedLaunchers(): Promise<LaunchOption[]> {
+export const LAUNCHER_MODEL_CAPABILITIES: Readonly<Record<string, LauncherModelCapability>> = {
+  antigravity: {
+    supportsLaunchModel: true,
+    supportsLaunchEffort: true,
+    modelFlag: "--model",
+    effortStyle: "effort",
+    cliEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+  },
+  claude: {
+    supportsLaunchModel: true,
+    supportsLaunchEffort: true,
+    modelFlag: "--model",
+    effortStyle: "effort",
+    cliEfforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+  codex: {
+    supportsLaunchModel: true,
+    supportsLaunchEffort: true,
+    modelFlag: "-m",
+    effortStyle: "codex_config",
+    cliEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"],
+  },
+  omp: {
+    supportsLaunchModel: true,
+    supportsLaunchEffort: true,
+    modelFlag: "--model",
+    effortStyle: "thinking",
+    cliEfforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  },
+  pi: {
+    supportsLaunchModel: true,
+    supportsLaunchEffort: true,
+    modelFlag: "--model",
+    effortStyle: "thinking",
+    cliEfforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  },
+  gemini: { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "-m" },
+  opencode: { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "-m" },
+  kimi: { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "-m" },
+  minimax: { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "-m" },
+  mimocode: { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "-m" },
+  "cursor-agent": { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "--model" },
+};
+
+const MAX_LAUNCH_MODEL_CHARS = 120;
+const UNSAFE_LAUNCH_MODEL_RE = /[\x00-\x1f\x7f;|&$`<>(){}\\'"\r\n]/;
+export const SAFE_RESOLVED_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,119}$/;
+export const ALLOWED_LAUNCH_EFFORTS: ReadonlySet<string> = new Set([
+  "none",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "auto",
+  "persistent",
+]);
+const AGY_EFFORT_SUFFIX_LAUNCH_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+const COLON_EFFORT_SUFFIX_LAUNCH_RE = /^(.+):(none|off|minimal|low|medium|high|xhigh|max|auto|persistent)$/i;
+
+/** Returns verified CLI launch-flag capabilities for a launcher ID. */
+export function launcherLaunchCapabilities(id: string): LauncherModelCapability {
+  const key = id.trim().toLowerCase();
+  return Object.hasOwn(LAUNCHER_MODEL_CAPABILITIES, key)
+    ? LAUNCHER_MODEL_CAPABILITIES[key]!
+    : { supportsLaunchModel: false, supportsLaunchEffort: false };
+}
+
+/** Validates raw model/effort launch inputs before alias resolution or process spawn. */
+export function validateLaunchModelSpec(
+  launcherId: string,
+  opts?: { model?: unknown; effort?: unknown },
+): { model?: string; effort?: string } {
+  let model: string | undefined;
+  if (opts?.model !== undefined && opts.model !== null) {
+    if (typeof opts.model !== "string") {
+      throw new Error("模型参数格式不正确");
+    }
+    const trimmed = opts.model.trim();
+    if (trimmed) {
+      if (trimmed.length > MAX_LAUNCH_MODEL_CHARS) {
+        throw new Error(`模型名称过长（最多 ${MAX_LAUNCH_MODEL_CHARS} 个字符）`);
+      }
+      if (UNSAFE_LAUNCH_MODEL_RE.test(trimmed)) {
+        throw new Error("模型名称包含不允许的控制或命令字符");
+      }
+      if (trimmed.startsWith("-")) {
+        throw new Error("模型名称不能以连字符 '-' 开头");
+      }
+      model = trimmed;
+    }
+  }
+
+  let effort: string | undefined;
+  if (opts?.effort !== undefined && opts.effort !== null) {
+    if (typeof opts.effort !== "string") {
+      throw new Error("思考等级参数格式不正确");
+    }
+    const trimmed = opts.effort.trim().toLowerCase();
+    if (trimmed) {
+      if (!ALLOWED_LAUNCH_EFFORTS.has(trimmed)) {
+        throw new Error(`不支持的思考等级「${opts.effort.trim()}」`);
+      }
+      if (trimmed === "persistent" && launcherId.trim().toLowerCase() !== "codex") {
+        throw new Error("仅 Codex 支持 persistent 持续思考模式");
+      }
+      effort = trimmed;
+    }
+  }
+
+  return { model, effort };
+}
+
+/** Maps a validated effort level onto the exact CLI token accepted by `launcherId`, or `undefined` when unsupported by CLI flags. */
+export function normalizeLaunchEffortForCli(launcherId: string, effort: string | undefined): string | undefined {
+  if (!effort) return undefined;
+  const key = launcherId.trim().toLowerCase();
+  const cap = launcherLaunchCapabilities(key);
+  if (!cap.supportsLaunchEffort || !cap.cliEfforts?.length) return undefined;
+  let mapped = effort.trim().toLowerCase();
+  if ((key === "antigravity" || key === "codex") && mapped === "off") mapped = "none";
+  if ((key === "omp" || key === "pi") && mapped === "none") mapped = "off";
+  return cap.cliEfforts.includes(mapped) ? mapped : undefined;
+}
+
+/** What a launcher runs (empty: the computer's own shell), with verified model/effort flags placed strictly before any positional task. */
+export function launcherArgv(id: string, opts?: { model?: string; effort?: string; task?: string }): string[] {
+  const l = LAUNCHERS.find((x) => x.id === id);
+  if (!l) throw new Error("不支持启动这个程序");
+  const baseArgv = withProgramPath(l.argv);
+  if (!baseArgv.length) return [];
+
+  const { model, effort } = validateLaunchModelSpec(l.id, opts);
+  const out = [...baseArgv];
+  const cap = launcherLaunchCapabilities(l.id);
+  const cliEffort = normalizeLaunchEffortForCli(l.id, effort);
+
+  if (model && cap.supportsLaunchModel && cap.modelFlag) {
+    let finalModel = model;
+    if (l.id === "antigravity" && cliEffort) {
+      const suf = AGY_EFFORT_SUFFIX_LAUNCH_RE.exec(finalModel);
+      if (suf?.[1]) finalModel = suf[1];
+    } else if ((l.id === "omp" || l.id === "pi") && cliEffort) {
+      const suf = COLON_EFFORT_SUFFIX_LAUNCH_RE.exec(finalModel);
+      if (suf?.[1]) finalModel = suf[1];
+    }
+    if (!SAFE_RESOLVED_MODEL_ID_RE.test(finalModel)) {
+      throw new Error(`模型标识「${finalModel}」格式无效`);
+    }
+    out.push(cap.modelFlag, finalModel);
+  }
+
+  if (cliEffort && cap.supportsLaunchEffort) {
+    if (cap.effortStyle === "effort") {
+      out.push("--effort", cliEffort);
+    } else if (cap.effortStyle === "thinking") {
+      out.push("--thinking", cliEffort);
+    } else if (cap.effortStyle === "codex_config") {
+      out.push("-c", `model_reasoning_effort=${cliEffort}`);
+    }
+  }
+
+  const task = opts?.task?.trim();
+  if (task && l.takesTask) {
+    out.push(task);
+  }
+  return out;
+}
+
+/** Which launchers exist here (the shell is always there), enriched non-blockingly with launch capabilities and cached models. */
+export async function installedLaunchers(opts?: {
+  enrichModelCache?: (launcherId: string) => LaunchOption["models"];
+}): Promise<LaunchOption[]> {
   const names = LAUNCHERS.filter((l) => l.argv.length).map((l) => l.argv[0]!);
   const found = await findPrograms(names);
   programPaths.clear();
   for (const [k, v] of found) programPaths.set(k, v);
-  return LAUNCHERS.filter((l) => !l.argv.length || found.has(l.argv[0]!)).map(({ argv: _argv, ...o }) => o);
+  return LAUNCHERS.filter((l) => !l.argv.length || found.has(l.argv[0]!)).map(({ argv: _argv, ...o }) => {
+    const cap = launcherLaunchCapabilities(o.id);
+    const models = o.id === "shell" ? undefined : opts?.enrichModelCache?.(o.id);
+    return {
+      ...o,
+      supportsLaunchModel: cap.supportsLaunchModel,
+      supportsLaunchEffort: cap.supportsLaunchEffort,
+      ...(models?.length ? { models } : {}),
+    };
+  });
 }
 
 /** `~`-expanded absolute folder that exists, or an error message. */
@@ -911,12 +1095,21 @@ export class HerdrApp {
    * New space (`space` absent) or new tab in a space, with the chosen program
    * and its first message. Returns the new terminal address.
    */
-  async create(o: { space?: string; spaceName?: string; tabName?: string; folder?: string; launcher: string; task?: string }): Promise<{
+  async create(o: {
+    space?: string;
+    spaceName?: string;
+    tabName?: string;
+    folder?: string;
+    launcher: string;
+    task?: string;
+    model?: string;
+    effort?: string;
+  }): Promise<{
     space: string;
     tab: string;
     terminal: string;
   }> {
-    const argv = launcherArgv(o.launcher);
+    const argv = launcherArgv(o.launcher, { model: o.model, effort: o.effort });
     const task = o.task?.trim();
     return this.open({ ...o, argv, task: task && argv.length ? task : undefined });
   }

@@ -29,12 +29,15 @@
 /* Zero-reflow composite layer for instant Terminal <-> ChatUI switching without display:none reflows */
 .chat-pane-layer.is-active {
   flex: 1;
+  width: 100%;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   position: relative;
   z-index: 1;
+  container-type: inline-size;
+  container-name: chat-stage;
 }
 
 .chat-pane-layer.is-hidden {
@@ -2210,7 +2213,8 @@
 
 .t3-chat-column {
   width: 100%;
-  max-width: 48rem;
+  max-width: clamp(46rem, 66cqi, 64rem);
+  max-width: round(nearest, clamp(46rem, 66cqi, 64rem), 2px);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -2221,7 +2225,8 @@
   position: relative;
   z-index: 8;
   width: 100%;
-  max-width: 48rem;
+  max-width: clamp(46rem, 66cqi, 64rem);
+  max-width: round(nearest, clamp(46rem, 66cqi, 64rem), 2px);
   margin: 0 auto;
   padding: 4px 20px 12px;
   flex-shrink: 0;

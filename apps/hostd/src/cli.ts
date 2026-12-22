@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./uvThreadpool.ts";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";

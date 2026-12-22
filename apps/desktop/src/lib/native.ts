@@ -1106,6 +1106,8 @@ export const native = {
   uploadLogsNow: (): Promise<number> => (inTauri() ? invoke<number>("log_upload_now") : Promise.resolve(0)),
 
   // Local terminal direct `hc connect` bridge --------------------------------
+  takePendingOpenUrls: async (): Promise<string[]> =>
+    inTauri() ? invoke<string[]>("take_pending_open_urls").catch(() => []) : [],
   localHostDeviceId: async (): Promise<string | null> =>
     inTauri() ? invoke<string | null>("local_host_device_id").catch(() => null) : null,
   /**
@@ -1279,6 +1281,44 @@ export const native = {
       return await mod.invoke<DraggedOsItemNative>("stage_local_attachment", raw, { headers });
     } catch (err) {
       throw new Error(typeof err === "string" ? err : (err as Error)?.message || String(err));
+    }
+  },
+  localListFiles: async (params: {
+    cwd: string;
+    path?: string;
+    hidden?: boolean;
+    all?: boolean;
+    limit?: number;
+  }): Promise<RpcResult<"files.list"> | null> => {
+    if (!inTauri()) return null;
+    try {
+      return await invoke<RpcResult<"files.list">>("local_list_files", {
+        cwd: params.cwd,
+        path: params.path ?? null,
+        hidden: params.hidden ?? null,
+        all: params.all ?? null,
+        limit: params.limit ?? null,
+      });
+    } catch (err) {
+      const raw = typeof err === "string" ? err : (err as Error)?.message || String(err);
+      const codedPrefixes: Array<[string, string]> = [
+        ["FORBIDDEN:", "forbidden"],
+        ["NOT_FOUND:", "not_found"],
+        ["BAD_REQUEST:", "bad_request"],
+      ];
+      for (const [prefix, code] of codedPrefixes) {
+        if (raw.startsWith(prefix)) {
+          const coded = new Error(raw.slice(prefix.length).trim() || raw) as Error & { code?: string };
+          coded.code = code;
+          throw coded;
+        }
+      }
+      if (/command\s+local_list_files\s+not\s+found|unknown\s+command/i.test(raw)) {
+        const unsupported = new Error(raw) as Error & { code?: string };
+        unsupported.code = "unsupported";
+        throw unsupported;
+      }
+      throw new Error(raw);
     }
   },
   localReadFile: async (params: {

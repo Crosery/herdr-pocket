@@ -549,14 +549,16 @@ function PocketAppShell() {
         // ignore
       }
     }
-    const handleOpenUrl = (url: string) => {
-      if (parseTeaInviteLink(url)) {
-        void handleIncomingTeaInviteUrl(url).catch((e) => {
+    const dispatchOpenUrl = (url: string) => {
+      const clean = url.trim();
+      if (!clean) return;
+      if (parseTeaInviteLink(clean)) {
+        void handleIncomingTeaInviteUrl(clean).catch((e) => {
           toast((e as Error).message || "邀请链接已失效或过期", true);
         });
         return;
       }
-      const hit = parsePairLink(url);
+      const hit = parsePairLink(clean);
       if (hit) {
         void completePairing(hit.server, hit.code, undefined, "link").then(
           (res) => {
@@ -567,18 +569,40 @@ function PocketAppShell() {
         );
       }
     };
-    window.__POCKET_OPEN_URL__ = handleOpenUrl;
-    const pendingUrl = window.__POCKET_PENDING_OPEN_URL__ || window.PocketHarmony?.consumePendingOpenUrl?.() || "";
-    if (pendingUrl) {
-      window.__POCKET_PENDING_OPEN_URL__ = undefined;
-      handleOpenUrl(pendingUrl);
+    const drainNativeOpenUrls = () => {
+      if (!isTauri()) return;
+      void native.takePendingOpenUrls().then((urls) => {
+        for (const u of urls) {
+          dispatchOpenUrl(u);
+        }
+      }).catch(() => {});
+    };
+    window.__POCKET_OPEN_URL__ = dispatchOpenUrl;
+    window.__POCKET_DRAIN_OPEN_URLS__ = drainNativeOpenUrls;
+    if (isTauri()) {
+      drainNativeOpenUrls();
+    } else {
+      const pendingUrl = window.__POCKET_PENDING_OPEN_URL__ || window.PocketHarmony?.consumePendingOpenUrl?.() || "";
+      if (pendingUrl) {
+        window.__POCKET_PENDING_OPEN_URL__ = undefined;
+        dispatchOpenUrl(pendingUrl);
+      }
     }
-    void checkLocationForTeaInvite().catch(() => {});
+    void checkLocationForTeaInvite().catch((e) => {
+      toast((e as Error).message || "邀请链接已失效或过期", true);
+    });
     const onHashInvite = () => {
-      void checkLocationForTeaInvite().catch(() => {});
+      void checkLocationForTeaInvite().catch((e) => {
+        toast((e as Error).message || "邀请链接已失效或过期", true);
+      });
     };
     window.addEventListener("hashchange", onHashInvite);
-    return () => window.removeEventListener("hashchange", onHashInvite);
+    return () => {
+      window.removeEventListener("hashchange", onHashInvite);
+      if (window.__POCKET_DRAIN_OPEN_URLS__ === drainNativeOpenUrls) {
+        window.__POCKET_DRAIN_OPEN_URLS__ = undefined;
+      }
+    };
   }, [maybePromptH5Passkey, toast]);
 
   // Startup never waits on the network: a saved session connects in the background, and a
@@ -996,7 +1020,7 @@ function PocketAppShell() {
 
   const overlays = (
     <>
-      {!mobileLayout && workbenchMode !== "assistant" ? <TeaHouseFriendConfirmModal /> : null}
+      <TeaHouseFriendConfirmModal />
       {teaIncomingAlert && !teaSurfaceActive ? (
         <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
           <button

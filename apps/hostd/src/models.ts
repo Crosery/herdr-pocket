@@ -34,9 +34,18 @@ import {
   type AgentModelOption,
   type AgentModelsResult,
   type AgentThinkingLevel,
+  type LaunchOption,
   type OmpModelRole,
 } from "@herdr-pocket/protocol";
-import { findPrograms } from "./create.ts";
+import {
+  findPrograms,
+  LAUNCHERS,
+  launcherLaunchCapabilities,
+  normalizeLaunchEffortForCli,
+  SAFE_RESOLVED_MODEL_ID_RE,
+  validateLaunchModelSpec,
+} from "./create.ts";
+import { readAcpCatalogDiskCache, resolveAcpCatalogCachePath } from "./acpAssistantRunner.ts";
 import { endsInPanel } from "./hc.ts";
 import { harnessId, readCodexSessionTurn, readJsonlModelAndThinkingTail } from "./uniflo.ts";
 
@@ -55,6 +64,7 @@ const SESSION_TAIL_BYTES = 128 * 1024;
 const cliCatalogCache = new Map<string, { at: number; models: AgentModelOption[] }>();
 const cliCatalogInflight = new Map<string, Promise<AgentModelOption[]>>();
 const cliCatalogFailUntil = new Map<string, number>();
+const acpDiskCatalogCache = new Map<string, { fileKey: string; models: AgentModelOption[] }>();
 let recentModelsSwrCache = new WeakMap<ModelsUnifloLike, Map<string, { at: number; models: string[] }>>();
 let recentModelsSwrInflight = new WeakMap<ModelsUnifloLike, Map<string, Promise<string[]>>>();
 let brainDirCache: { root: string; at: number; dirs: string[] } | null = null;
@@ -1285,6 +1295,12 @@ const FALLBACK_PRESETS: Record<string, AgentModelOption[]> = {
     { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash High", provider: "google", source: "catalog" },
   ],
   antigravity: [
+    { id: "gemini-helium", label: "Gemini Helium", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
+    { id: "gemini-4-neon", label: "Gemini Neon", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
+    { id: "gemini-4-carbon", label: "Gemini Carbon", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
     { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", provider: "google", source: "catalog" },
     { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", provider: "google", source: "catalog" },
     { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", provider: "google", source: "catalog" },
@@ -1371,6 +1387,7 @@ export function clearModelsCacheForTest(): void {
   cliCatalogCache.clear();
   cliCatalogInflight.clear();
   cliCatalogFailUntil.clear();
+  acpDiskCatalogCache.clear();
   localConfiguredCache.clear();
   ompLocalConfigCache.clear();
   sessionJsonlPathCache.clear();
@@ -1378,6 +1395,560 @@ export function clearModelsCacheForTest(): void {
   recentModelsSwrInflight = new WeakMap();
   brainDirCache = null;
   ompRefreshInflight = null;
+}
+
+const LAUNCHER_SUMMARY_MAX_MODELS = 12;
+const ACP_DISK_HARNESS_ALIAS: Readonly<Record<string, string>> = {
+  "cursor-agent": "cursor",
+  agy: "antigravity",
+  "claude-code": "claude",
+  "oh-my-pi": "omp",
+};
+
+function acpDiskHarnessKey(launcherId: string): string {
+  const clean = launcherId.trim().toLowerCase();
+  if (Object.hasOwn(ACP_DISK_HARNESS_ALIAS, clean)) return ACP_DISK_HARNESS_ALIAS[clean]!;
+  return normHarnessKey(clean) || clean;
+}
+
+/** Reads per-harness ACP disk catalog cache synchronously with stat-based memoization (0 subprocesses). */
+export function readAcpDiskCatalogModelsSync(
+  launcherId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AgentModelOption[] {
+  const key = acpDiskHarnessKey(launcherId);
+  if (!key || key === "shell") return [];
+  const cachePath = resolveAcpCatalogCachePath(key, env);
+  const fileKey = statFileCacheKey(cachePath);
+  const memoKey = `${cachePath}\0${key}`;
+  const hit = acpDiskCatalogCache.get(memoKey);
+  if (hit && hit.fileKey === fileKey) {
+    return hit.models;
+  }
+  if (fileKey === "missing") {
+    acpDiskCatalogCache.set(memoKey, { fileKey, models: [] });
+    return [];
+  }
+  const entry = readAcpCatalogDiskCache(key, env);
+  const models: AgentModelOption[] = (entry?.models ?? []).map((m) => ({
+    id: m.id,
+    label: m.label || m.id,
+    provider: key,
+    ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
+    ...(m.thinkingLevels?.length ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+    source: "catalog" as const,
+  }));
+  acpDiskCatalogCache.set(memoKey, { fileKey, models });
+  return models;
+}
+
+/** Non-blocking synchronous model discovery across ACP disk cache, in-memory CLI cache, local configs, and fallback presets. */
+export function readCachedHarnessModelsSync(
+  launcherId: string,
+  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number } = {},
+): AgentModelOption[] {
+  const hNorm = normHarnessKey(launcherId);
+  if (!hNorm || hNorm === "shell") return [];
+  const cap = Math.max(1, Math.min(opts.maxItems ?? MAX_MODELS, MAX_MODELS));
+  const merged: AgentModelOption[] = [];
+  const byLowId = new Map<string, number>();
+
+  const push = (opt: AgentModelOption) => {
+    const id = opt.id.trim();
+    if (!id || !isPlausibleModelId(id)) return;
+    const low = id.toLowerCase();
+    const existingIdx = byLowId.get(low);
+    if (existingIdx !== undefined) {
+      const cur = merged[existingIdx]!;
+      merged[existingIdx] = {
+        ...cur,
+        ...(cur.label === cur.id && opt.label && opt.label !== opt.id ? { label: opt.label } : {}),
+        ...(!cur.thinkingLevels?.length && opt.thinkingLevels?.length ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
+        ...(!cur.effortModelMap && opt.effortModelMap ? { effortModelMap: opt.effortModelMap } : {}),
+        ...(cur.reasoning === undefined && opt.reasoning !== undefined ? { reasoning: opt.reasoning } : {}),
+      };
+      return;
+    }
+    if (merged.length >= cap) return;
+    byLowId.set(low, merged.length);
+    merged.push({ ...opt, id });
+  };
+
+  for (const m of readAcpDiskCatalogModelsSync(launcherId, opts.env)) push(m);
+  for (const m of cliCatalogCache.get(hNorm)?.models ?? []) push(m);
+  const localCfg = readLocalConfiguredDetails(opts.homeDir);
+  for (const m of localCfg.models) {
+    if (!m.provider || normHarnessKey(m.provider) === hNorm) push(m);
+  }
+  if (hNorm === "omp") {
+    for (const m of readOmpModelsYml(opts.homeDir)) push(m);
+  }
+  if (merged.length < 3) {
+    for (const preset of FALLBACK_PRESETS[hNorm] ?? []) push(preset);
+  }
+
+  for (let i = 0; i < merged.length; i++) {
+    const item = merged[i]!;
+    if (item.thinkingLevels === undefined && item.reasoning !== false) {
+      const levels = inferModelThinkingLevels(hNorm, item.id, { reasoning: item.reasoning });
+      if (levels.length > 0) {
+        merged[i] = { ...item, reasoning: item.reasoning ?? true, thinkingLevels: levels };
+      } else if (isNonReasoningModelName(item.id)) {
+        merged[i] = { ...item, reasoning: false };
+      }
+    }
+  }
+  return merged;
+}
+
+/** Compact non-blocking cached model list attached to `LaunchOption.models` inside `installedLaunchers()`. */
+export function summarizeLauncherModelsSync(
+  launcherId: string,
+  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number } = {},
+): NonNullable<LaunchOption["models"]> {
+  const hNorm = normHarnessKey(launcherId);
+  if (!hNorm || hNorm === "shell") return [];
+  const full = readCachedHarnessModelsSync(launcherId, { ...opts, maxItems: MAX_MODELS });
+  if (!full.length) return [];
+  const limit = Math.max(1, opts.maxItems ?? LAUNCHER_SUMMARY_MAX_MODELS);
+  const seen = new Set<string>();
+  const out: NonNullable<LaunchOption["models"]> = [];
+
+  // For Antigravity, surface deduplicated base families first so summaries don't crowd out distinct models with 4x effort variants.
+  if (hNorm === "antigravity") {
+    const basePresent = new Set<string>();
+    for (const m of full) {
+      if (!AGY_EFFORT_SUFFIX_RE.test(m.id)) basePresent.add(m.id.toLowerCase());
+    }
+    for (const m of full) {
+      if (out.length >= limit) break;
+      const suf = AGY_EFFORT_SUFFIX_RE.exec(m.id);
+      if (suf?.[1] && basePresent.has(suf[1].toLowerCase())) continue;
+      const key = m.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: m.id,
+        ...(m.label && m.label !== m.id ? { label: m.label } : {}),
+        ...(m.thinkingLevels?.length ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+      });
+    }
+    if (out.length > 0) return out;
+  }
+
+  for (const m of full) {
+    if (out.length >= limit) break;
+    const key = m.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: m.id,
+      ...(m.label && m.label !== m.id ? { label: m.label } : {}),
+      ...(m.thinkingLevels?.length ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+    });
+  }
+  return out;
+}
+
+const HUMAN_MODEL_ALIASES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  antigravity: {
+    helium: "gemini-helium",
+    geminihelium: "gemini-helium",
+    neon: "gemini-4-neon",
+    geminineon: "gemini-4-neon",
+    gemini4neon: "gemini-4-neon",
+    carbon: "gemini-4-carbon",
+    geminicarbon: "gemini-4-carbon",
+    gemini4carbon: "gemini-4-carbon",
+    hydrogen: "gemini-4-hydrogen",
+    geminihydrogen: "gemini-4-hydrogen",
+    gemini4hydrogen: "gemini-4-hydrogen",
+    opus55: "claude-opus-5-5",
+    claudeopus55: "claude-opus-5-5",
+    sonnet55: "claude-sonnet-5-5",
+    claudesonnet55: "claude-sonnet-5-5",
+    orchestratorneon: "gemini-pro-orchestrator-neon",
+    orchestratorcarbon: "gemini-pro-orchestrator",
+    orchestrator: "gemini-pro-orchestrator",
+  },
+  claude: {
+    opus55: "claude-opus-5-5",
+    claudeopus55: "claude-opus-5-5",
+    opus46: "claude-opus-4-6",
+    claudeopus46: "claude-opus-4-6",
+    sonnet5: "claude-sonnet-5",
+    claudesonnet5: "claude-sonnet-5",
+    sonnet46: "claude-sonnet-4-6",
+    claudesonnet46: "claude-sonnet-4-6",
+    haiku55: "claude-haiku-5-5",
+    claudehaiku55: "claude-haiku-5-5",
+    haiku45: "claude-haiku-4-5",
+    claudehaiku45: "claude-haiku-4-5",
+  },
+  gemini: {
+    gemini35pro: "gemini-3.5-pro",
+    gemini38flash: "gemini-3.8-flash",
+    gemini25pro: "gemini-2.5-pro",
+  },
+};
+
+function normalizeHumanModelLabel(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[()[\]{}]+/g, " ")
+    .replace(/[_/.-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function compactModelKey(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** Resolves human-friendly labels & aliases (e.g. `"Gemini Helium"`, `"Opus 5.5"`) against a launcher's catalog. */
+export function resolveHumanModelAlias(
+  launcherId: string,
+  rawModel: string,
+  catalog: readonly AgentModelOption[],
+): { modelId: string; matchedCatalog: boolean; extractedEffort?: string } {
+  const trimmed = rawModel.trim();
+  const hNorm = normHarnessKey(launcherId);
+  if (!trimmed) return { modelId: "", matchedCatalog: false };
+
+  // 1. Exact case-insensitive catalog ID hit
+  const exactId = catalog.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
+  if (exactId) return { modelId: exactId.id, matchedCatalog: true };
+
+  // 2. Fast structural catalog match (provider/leaf/speed tier)
+  if (!/\s/.test(trimmed)) {
+    const structHit = findCatalogMatch(trimmed, catalog);
+    if (structHit) return { modelId: structHit.id, matchedCatalog: true };
+  }
+
+  // 3. Exact normalized label or compact key match (prefer non-suffixed base model when multiple match)
+  const normQ = normalizeHumanModelLabel(trimmed);
+  const compactQ = compactModelKey(trimmed);
+  const isSuffixedId = (id: string) => hNorm === "antigravity" && AGY_EFFORT_SUFFIX_RE.test(id);
+  const preferBase = (hits: AgentModelOption[]): AgentModelOption | undefined =>
+    hits.find((m) => !isSuffixedId(m.id)) ?? hits[0];
+
+  const labelHits = catalog.filter(
+    (m) =>
+      normalizeHumanModelLabel(m.label) === normQ ||
+      normalizeHumanModelLabel(m.id) === normQ ||
+      compactModelKey(m.label) === compactQ ||
+      compactModelKey(m.id) === compactQ,
+  );
+  if (labelHits.length > 0) {
+    return { modelId: preferBase(labelHits)!.id, matchedCatalog: true };
+  }
+
+  // 4. Known canonical human alias table (re-matched against catalog when present)
+  const aliasMap = HUMAN_MODEL_ALIASES[hNorm];
+  if (aliasMap && Object.hasOwn(aliasMap, compactQ)) {
+    const target = aliasMap[compactQ]!;
+    const catHit = catalog.find((m) => m.id.toLowerCase() === target.toLowerCase());
+    return { modelId: catHit?.id ?? target, matchedCatalog: true };
+  }
+
+  // 5. Trailing effort word inside human phrase (e.g. "Gemini Helium high" -> base "gemini-helium" + effort "high")
+  const trailingEffort = /^(.+?)\s+(none|off|minimal|low|medium|high|xhigh|max|auto)$/i.exec(trimmed);
+  if (trailingEffort?.[1] && trailingEffort[2]) {
+    const baseTry = resolveHumanModelAlias(launcherId, trailingEffort[1], catalog);
+    if (baseTry.matchedCatalog) {
+      return {
+        modelId: baseTry.modelId,
+        matchedCatalog: true,
+        extractedEffort: trailingEffort[2].toLowerCase(),
+      };
+    }
+  }
+
+  // 6. Unique base-family partial match in catalog (e.g. "helium" -> "gemini-helium")
+  if (compactQ.length >= 3) {
+    const basePool = catalog.filter((m) => !isSuffixedId(m.id));
+    const searchPool = basePool.length > 0 ? basePool : catalog;
+    const partialHits = searchPool.filter(
+      (m) => compactModelKey(m.id).includes(compactQ) || compactModelKey(m.label).includes(compactQ),
+    );
+    const uniqueStems = new Set(
+      partialHits.map((m) => {
+        const suf = hNorm === "antigravity" ? AGY_EFFORT_SUFFIX_RE.exec(m.id) : null;
+        return (suf?.[1] ?? m.id).toLowerCase();
+      }),
+    );
+    if (partialHits.length > 0 && uniqueStems.size === 1) {
+      return { modelId: preferBase(partialHits)!.id, matchedCatalog: true };
+    }
+  }
+
+  return { modelId: trimmed, matchedCatalog: false };
+}
+
+export interface ResolvedLauncherModelSelection {
+  requestedModel?: string;
+  resolvedModel?: string;
+  requestedEffort?: string;
+  resolvedEffort?: string;
+  argvModel?: string;
+  argvEffort?: string;
+  postStartModel?: string;
+  postStartEffort?: string;
+  needsPostStartSwitch: boolean;
+  modelApplied?: "argv" | "switched" | "unsupported" | "failed";
+  modelNote?: string;
+}
+
+/**
+ * Validates, resolves aliases against local cached catalogs, eliminates conflicting CLI effort suffixes,
+ * and plans CLI argv vs post-start switch vs honest unsupported telemetry for `agent.create`.
+ */
+export function resolveLauncherModelSelection(opts: {
+  launcherId: string;
+  rawModel?: unknown;
+  rawEffort?: unknown;
+  catalog?: readonly AgentModelOption[];
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): ResolvedLauncherModelSelection {
+  const launcherId = opts.launcherId.trim().toLowerCase();
+  const { model: requestedModel, effort: validatedEffort } = validateLaunchModelSpec(launcherId, {
+    model: opts.rawModel,
+    effort: opts.rawEffort,
+  });
+
+  if (!requestedModel && !validatedEffort) {
+    return { needsPostStartSwitch: false };
+  }
+
+  const catalog = opts.catalog ?? readCachedHarnessModelsSync(launcherId, { homeDir: opts.homeDir, env: opts.env });
+  let resolvedModel: string | undefined;
+  let requestedEffort = validatedEffort;
+
+  if (requestedModel) {
+    const aliasRes = resolveHumanModelAlias(launcherId, requestedModel, catalog);
+    if (!aliasRes.matchedCatalog && !SAFE_RESOLVED_MODEL_ID_RE.test(aliasRes.modelId)) {
+      throw new Error(`无法识别模型名称「${requestedModel}」，请先查询可用模型列表确认准确 ID`);
+    }
+    resolvedModel = aliasRes.modelId;
+    if (!requestedEffort && aliasRes.extractedEffort) {
+      requestedEffort = aliasRes.extractedEffort;
+    }
+  }
+
+  const cap = launcherLaunchCapabilities(launcherId);
+  let argvModel: string | undefined;
+  let argvEffort: string | undefined;
+  let resolvedEffort: string | undefined = requestedEffort;
+
+  if (launcherId === "antigravity") {
+    const agySuf = resolvedModel ? AGY_EFFORT_SUFFIX_RE.exec(resolvedModel) : null;
+    if (requestedEffort) {
+      // Explicit effort wins: strip any conflicting effort suffix on the model ID before passing `--model <base> --effort <level>`.
+      if (agySuf?.[1]) {
+        resolvedModel = agySuf[1];
+      }
+      argvModel = resolvedModel;
+      argvEffort = normalizeLaunchEffortForCli("antigravity", requestedEffort);
+      resolvedEffort = argvEffort ?? requestedEffort;
+    } else if (agySuf?.[1] && agySuf[2]) {
+      // Suffixed model with no separate effort flag: pass the suffixed ID cleanly with zero duplicate `--effort`.
+      argvModel = resolvedModel;
+      argvEffort = undefined;
+      resolvedEffort = agySuf[2].toLowerCase();
+    } else {
+      argvModel = resolvedModel;
+      argvEffort = undefined;
+    }
+  } else if (launcherId === "omp" || launcherId === "pi") {
+    if (resolvedModel) {
+      const split = splitModelAndEffort(resolvedModel);
+      if (requestedEffort) {
+        resolvedModel = split.id;
+        argvModel = split.id;
+        argvEffort = normalizeLaunchEffortForCli(launcherId, requestedEffort);
+        resolvedEffort = argvEffort ?? requestedEffort;
+      } else if (split.effort) {
+        resolvedModel = split.id;
+        argvModel = split.id;
+        argvEffort = normalizeLaunchEffortForCli(launcherId, split.effort);
+        resolvedEffort = argvEffort ?? split.effort;
+      } else {
+        argvModel = resolvedModel;
+      }
+    } else if (requestedEffort) {
+      argvEffort = normalizeLaunchEffortForCli(launcherId, requestedEffort);
+      resolvedEffort = argvEffort ?? requestedEffort;
+    }
+  } else {
+    if (resolvedModel && cap.supportsLaunchModel) {
+      argvModel = resolvedModel;
+    }
+    if (requestedEffort && cap.supportsLaunchEffort) {
+      argvEffort = normalizeLaunchEffortForCli(launcherId, requestedEffort);
+      resolvedEffort = argvEffort ?? requestedEffort;
+    }
+  }
+
+  const modelSatisfiedByArgv = !requestedModel || Boolean(argvModel && cap.supportsLaunchModel);
+  const effortSatisfiedByArgv = !requestedEffort || Boolean(argvEffort && cap.supportsLaunchEffort);
+
+  if (modelSatisfiedByArgv && effortSatisfiedByArgv) {
+    return {
+      ...(requestedModel ? { requestedModel } : {}),
+      ...(resolvedModel ? { resolvedModel } : {}),
+      ...(requestedEffort ? { requestedEffort } : {}),
+      ...(resolvedEffort ? { resolvedEffort } : {}),
+      ...(argvModel ? { argvModel } : {}),
+      ...(argvEffort ? { argvEffort } : {}),
+      needsPostStartSwitch: false,
+      modelApplied: "argv",
+    };
+  }
+
+  if (launcherId === "shell") {
+    return {
+      ...(requestedModel ? { requestedModel } : {}),
+      ...(requestedEffort ? { requestedEffort } : {}),
+      needsPostStartSwitch: false,
+      modelApplied: "unsupported",
+      modelNote: "普通终端不支持指定模型或思考等级",
+    };
+  }
+
+  const launcherLabel = LAUNCHERS.find((l) => l.id === launcherId)?.label ?? launcherId;
+  if (isKnownAgentHarness(launcherId)) {
+    const postStartModel = !modelSatisfiedByArgv ? resolvedModel : undefined;
+    const postStartEffort = !effortSatisfiedByArgv ? requestedEffort : undefined;
+    return {
+      ...(requestedModel ? { requestedModel } : {}),
+      ...(resolvedModel ? { resolvedModel } : {}),
+      ...(requestedEffort ? { requestedEffort } : {}),
+      ...(resolvedEffort ? { resolvedEffort } : {}),
+      ...(argvModel ? { argvModel } : {}),
+      ...(argvEffort ? { argvEffort } : {}),
+      ...(postStartModel ? { postStartModel } : {}),
+      ...(postStartEffort ? { postStartEffort } : {}),
+      needsPostStartSwitch: true,
+    };
+  }
+
+  return {
+    ...(requestedModel ? { requestedModel } : {}),
+    ...(resolvedModel ? { resolvedModel } : {}),
+    ...(requestedEffort ? { requestedEffort } : {}),
+    ...(resolvedEffort ? { resolvedEffort } : {}),
+    ...(argvModel ? { argvModel } : {}),
+    ...(argvEffort ? { argvEffort } : {}),
+    needsPostStartSwitch: false,
+    modelApplied: "unsupported",
+    modelNote: `${launcherLabel} 不支持在启动时指定或自动切换模型`,
+  };
+}
+
+/** Discovers full model catalog and launch-flag capabilities for an installed launcher (`harness.models` RPC). */
+export async function getHarnessModels(
+  launcherId: string,
+  opts: {
+    refresh?: boolean;
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    uniflo?: ModelsUnifloLike;
+    unifloReady?: boolean;
+  } = {},
+): Promise<{
+  launcher: string;
+  models: AgentModelOption[];
+  supportsLaunchModel: boolean;
+  supportsLaunchEffort: boolean;
+}> {
+  const cleanId = launcherId.trim().toLowerCase();
+  const hNorm = normHarnessKey(cleanId);
+  const canonicalLauncher =
+    LAUNCHERS.find((l) => l.id === cleanId)?.id ??
+    LAUNCHERS.find((l) => l.argv[0] === cleanId)?.id ??
+    LAUNCHERS.find((l) => normHarnessKey(l.id) === hNorm)?.id ??
+    cleanId;
+  const cap = launcherLaunchCapabilities(canonicalLauncher);
+
+  if (canonicalLauncher === "shell") {
+    return {
+      launcher: canonicalLauncher,
+      models: [],
+      supportsLaunchModel: false,
+      supportsLaunchEffort: false,
+    };
+  }
+
+  if (opts.refresh) {
+    cliCatalogCache.delete(hNorm);
+    cliCatalogFailUntil.delete(hNorm);
+    acpDiskCatalogCache.clear();
+  }
+
+  const cachedSync = readCachedHarnessModelsSync(canonicalLauncher, {
+    homeDir: opts.homeDir,
+    env: opts.env,
+    maxItems: MAX_MODELS,
+  });
+
+  let cliModels: AgentModelOption[] = [];
+  if (opts.refresh || cachedSync.length === 0) {
+    if (hNorm === "antigravity") cliModels = await getAgyCatalog().catch(() => []);
+    else if (hNorm === "omp") cliModels = await getOmpCatalog().catch(() => []);
+    else if (hNorm === "pi") cliModels = await getPiCatalog().catch(() => []);
+    else if (hNorm === "opencode") cliModels = await getOpencodeCatalog().catch(() => []);
+  }
+
+  const uniflo = opts.unifloReady === false ? undefined : opts.uniflo;
+  const hQuery = (harnessId(canonicalLauncher) ?? canonicalLauncher).trim();
+  const recentIds = uniflo && hQuery ? await readRecentModelsSwr(uniflo, hQuery).catch(() => []) : [];
+
+  const merged: AgentModelOption[] = [];
+  const byLow = new Map<string, number>();
+  const push = (opt: AgentModelOption) => {
+    const id = opt.id.trim();
+    if (!id || !isPlausibleModelId(id)) return;
+    const low = id.toLowerCase();
+    const idx = byLow.get(low);
+    if (idx !== undefined) {
+      const cur = merged[idx]!;
+      merged[idx] = {
+        ...cur,
+        ...(cur.label === cur.id && opt.label && opt.label !== opt.id ? { label: opt.label } : {}),
+        ...(!cur.thinkingLevels?.length && opt.thinkingLevels?.length ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
+        ...(!cur.effortModelMap && opt.effortModelMap ? { effortModelMap: opt.effortModelMap } : {}),
+      };
+      return;
+    }
+    if (merged.length >= MAX_MODELS) return;
+    byLow.set(low, merged.length);
+    merged.push({ ...opt, id });
+  };
+
+  for (const m of cachedSync) push(m);
+  for (const m of cliModels) push(m);
+  for (const id of recentIds) push({ id, label: id, source: "recent" });
+
+  for (let i = 0; i < merged.length; i++) {
+    const item = merged[i]!;
+    if (item.thinkingLevels === undefined && item.reasoning !== false) {
+      const levels = inferModelThinkingLevels(canonicalLauncher, item.id, { reasoning: item.reasoning });
+      if (levels.length > 0) {
+        merged[i] = { ...item, reasoning: item.reasoning ?? true, thinkingLevels: levels };
+      } else if (isNonReasoningModelName(item.id)) {
+        merged[i] = { ...item, reasoning: false };
+      }
+    }
+  }
+
+  return {
+    launcher: canonicalLauncher,
+    models: merged,
+    supportsLaunchModel: cap.supportsLaunchModel,
+    supportsLaunchEffort: cap.supportsLaunchEffort,
+  };
 }
 
 /**
@@ -2422,7 +2993,21 @@ export async function setAgentModelAndThinking(
   }
 
   let modelId = rawModelId;
-  const thinkingLevel = rawThinkingLevel;
+  let thinkingLevel = rawThinkingLevel;
+
+  if (modelId && (/\s/.test(modelId) || hNorm === "antigravity")) {
+    const catalog =
+      transport.agyCatalog && hNorm === "antigravity"
+        ? transport.agyCatalog
+        : readCachedHarnessModelsSync(hNorm, { homeDir: home });
+    const aliasHit = resolveHumanModelAlias(hNorm, modelId, catalog);
+    if (aliasHit.matchedCatalog && aliasHit.modelId) {
+      modelId = aliasHit.modelId;
+      if (!thinkingLevel && aliasHit.extractedEffort) {
+        thinkingLevel = aliasHit.extractedEffort;
+      }
+    }
+  }
 
   if (hNorm === "antigravity" && thinkingLevel) {
     const baseCandidate = modelId || agent.model?.trim() || "";

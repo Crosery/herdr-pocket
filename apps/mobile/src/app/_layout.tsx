@@ -1,7 +1,9 @@
 import "../lib/cryptoPolyfill";
 import { memo, useEffect } from "react";
 import { Platform, View } from "react-native";
-import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
+import * as Linking from "expo-linking";
+import { router, Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
+import { parseTeaInviteLink } from "@herdr-pocket/protocol";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as SplashScreen from "expo-splash-screen";
@@ -21,8 +23,11 @@ import { startMobilePerfTelemetry } from "../lib/perfTelemetry";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
 import { EmptyState, PageBackground, PocketStackHeader, PocketToast } from "../components/ui";
+import { MobileTeaInviteEnableGate } from "../components/MobileTeaInviteEnableGate";
 import { PocketButton } from "../components/pocket";
 import { useHarnessIconSync } from "../lib/harnessRemote";
+import { recordLastObservedIncomingUrl, useTeaHouse } from "../lib/teaHouse";
+import { TEA_SCAN_TARGET_ROUTE, normalizeMobileTeaInviteUrl } from "../lib/teaHouseHelpers";
 import { syncNativeVoice } from "../lib/voice";
 import { ensureMobileQueueWatcher } from "../lib/chatQueue";
 
@@ -72,10 +77,50 @@ function useRelayLink() {
   }, [hydrated, server, deviceId]);
 }
 
+/** Global deep-link listener for Tea House invite links from ANY tab or cold start. */
+function useGlobalTeaInviteDeepLinks() {
+  const pendingOpenTeaHouseTab = useTeaHouse((s) => s.pendingOpenTeaHouseTab);
+
+  useEffect(() => {
+    let cancelled = false;
+    const handleIncomingUrl = (rawUrl: string | null | undefined) => {
+      if (!rawUrl) return;
+      recordLastObservedIncomingUrl(rawUrl);
+      const normalized = normalizeMobileTeaInviteUrl(rawUrl);
+      if (!parseTeaInviteLink(normalized)) return;
+      const outcome = useTeaHouse.getState().receiveIncomingInviteUrl(normalized);
+      if (outcome === "queued") {
+        useTeaHouse.getState().consumePendingOpenTeaHouseTab();
+        router.replace(TEA_SCAN_TARGET_ROUTE);
+      }
+    };
+    void Linking.getInitialURL()
+      .then((initialUrl) => {
+        if (!cancelled && initialUrl) handleIncomingUrl(initialUrl);
+      })
+      .catch(() => {});
+    const sub = Linking.addEventListener("url", ({ url }) => {
+      handleIncomingUrl(url);
+    });
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingOpenTeaHouseTab) return;
+    if (useTeaHouse.getState().consumePendingOpenTeaHouseTab()) {
+      router.replace(TEA_SCAN_TARGET_ROUTE);
+    }
+  }, [pendingOpenTeaHouseTab]);
+}
+
 /** Isolated side-effect controller so route/alert/relay store changes never re-render the root Stack. */
 const RootServices = memo(function RootServices() {
   useRelayLink();
   useRoutePageTelemetry();
+  useGlobalTeaInviteDeepLinks();
   useAlertSync();
   useHarnessIconSync();
   useEffect(() => {
@@ -133,7 +178,9 @@ function Navigator() {
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
         <Stack.Screen name="display-settings" options={{ title: "显示与排版" }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
+        <Stack.Screen name="tea/invite/[token]" options={{ headerShown: false, animation: "none" }} />
       </Stack>
+      <MobileTeaInviteEnableGate />
       <AppToastHost />
     </>
   );

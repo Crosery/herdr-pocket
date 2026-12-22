@@ -20,9 +20,9 @@
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 160;
-  width: clamp(640px, 56vw, 960px);
-  /* 66vh as in Herdr; never shorter than the section list (560) unless the window is. */
-  height: clamp(min(560px, calc(100vh - 48px)), 66vh, 760px);
+  width: clamp(min(640px, calc(100vw - 32px)), 68vw, 1360px);
+  /* Scale smoothly from compact laptops to 5K2K ultrawide while keeping section list legible. */
+  height: clamp(min(540px, calc(100vh - 48px)), 76vh, 920px);
   max-width: calc(100vw - 32px);
   max-height: calc(100vh - 32px);
   display: flex;
@@ -736,6 +736,12 @@
   border-radius: 999px;
   background: currentColor;
   flex-shrink: 0;
+}
+
+@container sfpage (max-width: 560px) {
+  .settings-frame .sf-net-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 640px) {

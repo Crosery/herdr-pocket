@@ -264,30 +264,27 @@ export default function AssistantScreen() {
     [teaHouseEnabled],
   );
 
-  // Handle Tea House invite deep links (`herdr://tea/invite/<token>#k=<secret>`) ONLY when enabled.
+  // Handle Tea House invite links (`teaInvite` param & deep links), delegating to the global deduped store flow.
   const handledInviteUrlsRef = useRef(new Set<string>());
-  const routeIncomingTeaInvite = useCallback(
-    (rawUrl: string | null | undefined) => {
-      if (!teaHouseEnabled || !rawUrl) return;
-      const normalized = normalizeMobileTeaInviteUrl(rawUrl);
-      if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
-      if (!parseTeaInviteLink(normalized)) return;
-      handledInviteUrlsRef.current.add(normalized);
+  const routeIncomingTeaInvite = useCallback((rawUrl: string | null | undefined) => {
+    if (!rawUrl) return;
+    const normalized = normalizeMobileTeaInviteUrl(rawUrl);
+    if (!normalized || handledInviteUrlsRef.current.has(normalized)) return;
+    if (!parseTeaInviteLink(normalized)) return;
+    handledInviteUrlsRef.current.add(normalized);
+    const outcome = useTeaHouse.getState().receiveIncomingInviteUrl(normalized);
+    if (outcome === "queued") {
       setSegment("teahouse");
-      useTeaHouse.getState().queueInviteLink(normalized);
-    },
-    [teaHouseEnabled],
-  );
+    }
+  }, []);
 
   useEffect(() => {
-    if (!teaHouseEnabled) return;
     if (teaInviteParams.teaInvite) {
       routeIncomingTeaInvite(teaInviteParams.teaInvite);
     }
-  }, [teaHouseEnabled, teaInviteParams.teaInvite, routeIncomingTeaInvite]);
+  }, [teaInviteParams.teaInvite, routeIncomingTeaInvite]);
 
   useEffect(() => {
-    if (!teaHouseEnabled) return;
     let cancelled = false;
     void Linking.getInitialURL()
       .then((initialUrl) => {
@@ -301,7 +298,7 @@ export default function AssistantScreen() {
       cancelled = true;
       sub.remove();
     };
-  }, [teaHouseEnabled, routeIncomingTeaInvite]);
+  }, [routeIncomingTeaInvite]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [sendScrollSeq, setSendScrollSeq] = useState(0);
@@ -3124,7 +3121,7 @@ function Meta({ item }: { item: AssistantItem }) {
 const ACTION_STATE: Record<string, string> = { pending: "等你确认", running: "正在执行", done: "已完成", cancelled: "已取消", failed: "失败了", expired: "已作废" };
 
 /** One icon per kind of thing the assistant asks to do. */
-const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore"> = {
+const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore" | "tune-variant"> = {
   send: "send-outline",
   keys: "keyboard-outline",
   create: "plus-circle-outline",
@@ -3132,6 +3129,7 @@ const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-o
   close: "close-circle-outline",
   herdr: "view-dashboard-outline",
   resume: "restore",
+  set_model: "tune-variant",
 };
 
 function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: string) => void }) {

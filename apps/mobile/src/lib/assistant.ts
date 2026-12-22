@@ -158,6 +158,8 @@ interface AssistantStore {
   webhooks: AssistantWebhookTool[];
   /** Experimental E2EE Tea House social flag (default OFF, synced via Relay assistant settings). */
   teaHouseEnabled: boolean;
+  /** True once real/mock assistant settings have hydrated for the current server. */
+  settingsHydrated: boolean;
   actionChainEnabled: boolean;
   actionChainBackend: DecisionBackendConfig | null;
   actionChainHasApiKey: boolean;
@@ -181,6 +183,7 @@ export const useAssistant = create<AssistantStore>()(() => ({
   pluginConfigs: {},
   webhooks: [],
   teaHouseEnabled: false,
+  settingsHydrated: false,
   actionChainEnabled: false,
   actionChainBackend: null,
   actionChainHasApiKey: false,
@@ -662,6 +665,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
       busyLabel: null,
       reminders: [],
       teaHouseEnabled: false,
+      settingsHydrated: false,
       loaded: false,
       error: null,
       unread: 0,
@@ -976,6 +980,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextPluginConfigs === prev.pluginConfigs &&
       nextWebhooks === prev.webhooks &&
       nextTeaHouseEnabled === prev.teaHouseEnabled &&
+      prev.settingsHydrated === true &&
       nextActionChainEnabled === prev.actionChainEnabled &&
       sameBackend &&
       prev.loaded === true &&
@@ -997,6 +1002,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       pluginConfigs: nextPluginConfigs,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTeaHouseEnabled,
+      settingsHydrated: true,
       actionChainEnabled: nextActionChainEnabled,
       actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
       actionChainHasApiKey: s.settings?.actionChainHasApiKey === true,
@@ -1172,6 +1178,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           nextPluginConfigs === prev.pluginConfigs &&
           nextWebhooks === prev.webhooks &&
           nextTeaHouseEnabled === prev.teaHouseEnabled &&
+          prev.settingsHydrated === true &&
           nextActionChainEnabled === prev.actionChainEnabled &&
           sameBackend
         ) {
@@ -1183,6 +1190,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           pluginConfigs: nextPluginConfigs,
           webhooks: nextWebhooks,
           teaHouseEnabled: nextTeaHouseEnabled,
+          settingsHydrated: true,
           actionChainEnabled: nextActionChainEnabled,
           actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
           actionChainHasApiKey: f.settings.actionChainHasApiKey === true,
@@ -1651,6 +1659,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
       if (
         prev.teaHouseEnabled === nextTea &&
+        prev.settingsHydrated === true &&
         prev.actionChainEnabled === nextActionChainEnabled &&
         sameBackend
       ) {
@@ -1658,6 +1667,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       }
       return {
         teaHouseEnabled: nextTea,
+        settingsHydrated: true,
         actionChainEnabled: nextActionChainEnabled,
         actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
       };
@@ -1693,6 +1703,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       nextPluginConfigs === prev.pluginConfigs &&
       nextWebhooks === prev.webhooks &&
       nextTea === prev.teaHouseEnabled &&
+      prev.settingsHydrated === true &&
       nextActionChainEnabled === prev.actionChainEnabled &&
       sameBackend
     ) {
@@ -1704,6 +1715,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       pluginConfigs: nextPluginConfigs,
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTea,
+      settingsHydrated: true,
       actionChainEnabled: nextActionChainEnabled,
       actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
       actionChainHasApiKey: r.actionChainHasApiKey === true,
@@ -1756,19 +1768,19 @@ export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
   const server = useSettings.getState().server;
   localTeaHouseMutationSeq += 1;
   liveMutationSeq += 1;
-  useAssistant.setState({ teaHouseEnabled: enabled });
+  useAssistant.setState({ teaHouseEnabled: enabled, settingsHydrated: true });
   try {
     if (isMockServer(server)) {
       const updated = mockAssistant.setTeaHouseEnabled(enabled);
       const next = normalizeTeaHouseEnabled(updated.teaHouseEnabled) ?? enabled;
-      useAssistant.setState({ teaHouseEnabled: next });
+      useAssistant.setState({ teaHouseEnabled: next, settingsHydrated: true });
       return next;
     }
     const r = await api<AssistantSettings>("/v1/assistant/settings", {
       body: { teaHouseEnabled: enabled },
     });
     const next = normalizeTeaHouseEnabled(r.teaHouseEnabled) ?? enabled;
-    useAssistant.setState({ teaHouseEnabled: next });
+    useAssistant.setState({ teaHouseEnabled: next, settingsHydrated: true });
     return next;
   } catch (e) {
     useAssistant.setState({ teaHouseEnabled: before });

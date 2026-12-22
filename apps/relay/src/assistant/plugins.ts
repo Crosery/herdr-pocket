@@ -82,6 +82,8 @@ export const HERDR_PLUGIN_TOOLS = new Set([
   "send_to_agent",
   "press_keys",
   "list_launchers",
+  "list_agent_models",
+  "set_agent_model",
   "create_agent",
   "interrupt_agent",
   "close_agent",

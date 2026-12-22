@@ -328,7 +328,7 @@ const INLINE_QUOTA_ERROR_PATTERNS: ReadonlyArray<{
 }> = [
   {
     kind: "quota",
-    re: /\b(?:you(?:'ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:'ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:'re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex)\s+(?:usage\s+)?limit\s+reached|you(?:'ve| have)\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?!\s+(?:responses?|errors?|exceptions?|messages?|events?|cases?|scenarios?|handling|handler|status|codes?|logs?|metrics?|alerts?)\b)(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|billing_hard_limit_reached|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
+    re: /\b(?:you(?:'ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:'ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:'re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex|third[\s_-]?party|3p)\s+(?:(?:third[\s_-]?party|3p)\s+)?(?:usage\s+)?limit\s+reached|you(?:'ve| have)\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?!\s+(?:responses?|errors?|exceptions?|messages?|events?|cases?|scenarios?|handling|handler|status|codes?|logs?|metrics?|alerts?)\b)(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|billing_hard_limit_reached|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
   },
   {
     kind: "credits",
@@ -360,6 +360,7 @@ const INLINE_QUOTA_RESET_PATTERNS: readonly RegExp[] = [
 const INLINE_QUOTA_PROVIDER_HINTS: ReadonlyArray<{ re: RegExp; label: string }> = [
   { re: /\bgoogle\s+ai\s+ultra\b/i, label: "Google AI Ultra" },
   { re: /\bgoogle\s+ai\s+pro\b/i, label: "Google AI Pro" },
+  { re: /\b(?:third[\s_-]?party|3p)\b/i, label: "第三方模型" },
   { re: /\bantigravity\b/i, label: "Antigravity" },
   { re: /\bclaude\b/i, label: "Claude" },
   { re: /\bcodex\b/i, label: "Codex" },
@@ -371,6 +372,32 @@ const INLINE_QUOTA_PROVIDER_HINTS: ReadonlyArray<{ re: RegExp; label: string }> 
   { re: /\bcodebuddy\b/i, label: "CodeBuddy" },
   { re: /\bopenai\b/i, label: "OpenAI" },
 ];
+/**
+ * Strips recovery/switch clauses (e.g. `Switch to Gemini models` / `Switch to Gemini mode` /
+ * `Fallback to Claude models`) before inferring which provider hit its quota limit.
+ */
+const INLINE_QUOTA_RECOVERY_CLAUSE_RE =
+  /\b(?:(?:switch|fallback|fall\s+back)\s+to|(?:try(?:\s+using)?|use)\s+(?!of\b))(?:to\s+)?[A-Za-z0-9\s._-]{1,32}?(?:models?|mode)\b|\b(?:switch|fallback|fall\s+back)\s+to\s+(?:gemini|claude|openai|codex|antigravity|kimi|minimax|deepseek)\b/gi;
+/** Matches quota errors explicitly scoped to a third-party / 3P model pool. */
+const INLINE_QUOTA_THIRD_PARTY_LIMIT_RE =
+  /\b(?:third[\s_-]?party|3p)\b[^\n]{0,48}\b(?:usage\s+)?limit\b|\b(?:usage\s+)?limit\b[^\n]{0,48}\b(?:third[\s_-]?party|3p)\b/i;
+/** Active non-third-party Gemini model indicator in the composer footer that vetoes stale third-party alerts. */
+const INLINE_QUOTA_ACTIVE_GEMINI_FOOTER_RE =
+  /\bGemini(?:[\s-]+\d+(?:\.\d+)?)?[\s-]+(?:Helium|Neon|Carbon|Hydrogen|Pro|Flash)\b/i;
+/** Completed progress/tool lines emitted after an agent recovers and keeps working, stopping upward error scan. */
+const INLINE_QUOTA_POST_RECOVERY_ACTIVITY_RE =
+  /^[○●⏺•]\s+(?:Thought\s+for\b|Ran\s+|Used\s+|Edited\s+|Read\s+|Wrote\s+|SwarmWait\b)/i;
+/** Inline error lines scoped to a Swarm worker or subagent rather than the parent coordinator. */
+const INLINE_QUOTA_SUBAGENT_ERROR_LINE_RE =
+  /\bError\s+from\s+Swarm\s+Worker\b|\bThe\s+subagent\b[^\n]{0,80}\b(?:encountered\s+an\s+error|failed)\b|\bSwarm\s+Worker\b[^\n]{0,40}\b(?:error|failed|limit|quota)\b|\bSubagent\b[^\n]{0,40}\b(?:error|failed)\b|^[●○⏺•]\s*Swarm\(/i;
+/** Preceding header lines that introduce a multi-line Swarm worker or subagent error body. */
+const INLINE_QUOTA_SUBAGENT_ERROR_HEADER_RE =
+  /\bError\s+from\s+Swarm\s+Worker\b|\bThe\s+subagent\b[^\n]{0,80}\b(?:encountered\s+an\s+error|failed)\b|\bSubagent\b[^\n]{0,40}\b(?:encountered\s+an\s+error|error\s*[:：]|failed\s*[:：])/i;
+/** Tool invocation headers whose tree-indented (`⎿`/`└`) error output belongs strictly to a child subagent/worker. */
+const INLINE_QUOTA_SUBAGENT_TOOL_HEADER_RE =
+  /^[●○⏺•]\s*(?:Swarm\(|SwarmWait\b|Used\s+SwarmWait\b|Agent\(|Subagent\b)/i;
+const INLINE_QUOTA_TOOL_RESULT_PREFIX_RE = /^[└├╰⎿]\s+/;
+const INLINE_QUOTA_SUBAGENT_LOOKBACK_LINES = 4;
 const INLINE_EMAIL_REDACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const INLINE_URL_REDACT_RE = /https?:\/\/\S+/gi;
 const INLINE_QUERY_SECRET_REDACT_RE =
@@ -471,7 +498,7 @@ function extractInlineQuotaResetText(lines: readonly string[]): string | undefin
 }
 
 function extractInlineQuotaProviderHint(lines: readonly string[], harness?: string): string | undefined {
-  const joined = lines.join(" ");
+  const joined = lines.join(" ").replace(INLINE_QUOTA_RECOVERY_CLAUSE_RE, " ");
   for (const entry of INLINE_QUOTA_PROVIDER_HINTS) {
     if (entry.re.test(joined)) return entry.label;
   }
@@ -484,6 +511,35 @@ function extractInlineQuotaProviderHint(lines: readonly string[], harness?: stri
   if (h === "workbuddy") return "WorkBuddy";
   if (h === "codebuddy") return "CodeBuddy";
   return undefined;
+}
+
+function isSubagentScopedQuotaError(
+  replySlice: ReadonlyArray<{ text: string; inCodeFence: boolean }>,
+  idx: number,
+): boolean {
+  const line = replySlice[idx]?.text ?? "";
+  if (INLINE_QUOTA_SUBAGENT_ERROR_LINE_RE.test(line)) return true;
+
+  let sawToolResultPrefix = INLINE_QUOTA_TOOL_RESULT_PREFIX_RE.test(line);
+  const lookbackMin = Math.max(0, idx - INLINE_QUOTA_SUBAGENT_LOOKBACK_LINES);
+  for (let up = idx - 1; up >= lookbackMin; up -= 1) {
+    const upText = replySlice[up]?.text ?? "";
+    if (!upText) continue;
+    if (INLINE_QUOTA_USER_TURN_RE.test(upText)) break;
+    if (INLINE_QUOTA_SUBAGENT_ERROR_HEADER_RE.test(upText)) return true;
+    if (INLINE_QUOTA_TOOL_RESULT_PREFIX_RE.test(upText)) {
+      sawToolResultPrefix = true;
+      continue;
+    }
+    if (INLINE_QUOTA_SUBAGENT_TOOL_HEADER_RE.test(upText)) {
+      if (sawToolResultPrefix) return true;
+      break;
+    }
+    if (/^[●○⏺•]\s+/.test(upText)) {
+      break;
+    }
+  }
+  return false;
 }
 
 function findComposerBoundaryIndex(lines: readonly string[], harness?: string): number {
@@ -600,6 +656,8 @@ export function detectScreenInlineQuotaError(
     return null;
   }
 
+  const hasActiveGeminiFooter = belowBoundary.some((l) => INLINE_QUOTA_ACTIVE_GEMINI_FOOTER_RE.test(l));
+
   let trailingProseLines = 0;
   for (let i = replySlice.length - 1; i >= 0; i -= 1) {
     const entry = replySlice[i]!;
@@ -614,8 +672,16 @@ export function detectScreenInlineQuotaError(
     if (INLINE_QUOTA_USER_TURN_RE.test(line)) {
       break;
     }
+    // Crossing newer completed thought/tool activity proves the agent recovered and moved on.
+    if (INLINE_QUOTA_POST_RECOVERY_ACTIVITY_RE.test(line)) {
+      break;
+    }
 
-    if (!entry.inCodeFence && !INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(line)) {
+    if (
+      !entry.inCodeFence &&
+      !INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(line) &&
+      !isSubagentScopedQuotaError(replySlice, i)
+    ) {
       const isJsonError = isStructuredJsonErrorLine(line);
       const hasExplicitErrorMarker = INLINE_ERROR_LEADING_MARKER_RE.test(line) || isJsonError;
       const isBulletLine = INLINE_QUOTA_MARKDOWN_BULLET_RE.test(line);
@@ -642,7 +708,19 @@ export function detectScreenInlineQuotaError(
             const lookbackStart = Math.max(0, i - 2);
             for (let up = i - 1; up >= lookbackStart; up -= 1) {
               const upEntry = replySlice[up]!;
-              if (upEntry.inCodeFence || INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(upEntry.text)) continue;
+              if (
+                INLINE_QUOTA_USER_TURN_RE.test(upEntry.text) ||
+                INLINE_QUOTA_POST_RECOVERY_ACTIVITY_RE.test(upEntry.text)
+              ) {
+                break;
+              }
+              if (
+                upEntry.inCodeFence ||
+                INLINE_QUOTA_CODE_OR_DIFF_LINE_RE.test(upEntry.text) ||
+                isSubagentScopedQuotaError(replySlice, up)
+              ) {
+                continue;
+              }
               const upIsJsonError = isStructuredJsonErrorLine(upEntry.text);
               const quotaPat = INLINE_QUOTA_ERROR_PATTERNS[0]!;
               const upMatch = quotaPat.re.exec(upEntry.text);
@@ -666,6 +744,14 @@ export function detectScreenInlineQuotaError(
             .slice(bestIdx, continuationEnd)
             .filter((e) => !e.inCodeFence)
             .map((e) => e.text);
+
+          // Veto stale third-party limit errors when the active composer footer is already running a Gemini model.
+          if (
+            hasActiveGeminiFooter &&
+            INLINE_QUOTA_THIRD_PARTY_LIMIT_RE.test(contextLines.join(" "))
+          ) {
+            return null;
+          }
           const rawResetText = extractInlineQuotaResetText(contextLines);
           const resetText = rawResetText ? redactInlineQuotaText(rawResetText) || undefined : undefined;
           const providerHint = extractInlineQuotaProviderHint(contextLines, opts?.harness);

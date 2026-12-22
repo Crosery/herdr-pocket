@@ -288,6 +288,13 @@
   min-width: 0;
 }
 
+@container chat-stage (min-width: 760px) {
+  .btw-drawer {
+    width: min(calc(100% - 40px), calc(clamp(46rem, 66cqi, 64rem) - 40px));
+    max-width: calc(clamp(46rem, 66cqi, 64rem) - 40px);
+  }
+}
+
 .t3-composer-shell .btw-drawer {
   width: 100%;
   max-width: 100%;
@@ -296,8 +303,8 @@
 
 @media (max-width: 700px) {
   .btw-drawer {
-    width: min(calc(100% - 24px), calc(48rem - 24px));
-    max-width: calc(48rem - 24px);
+    width: min(calc(100% - 24px), calc(clamp(46rem, 66cqi, 64rem) - 24px));
+    max-width: calc(clamp(46rem, 66cqi, 64rem) - 24px);
     margin: 0 auto 6px;
   }
 

@@ -94,7 +94,10 @@ export function syncComposerMirrorGeometry(
 ): ComposerMirrorDriftReport {
   const innerWidth = textarea.clientWidth;
   if (innerWidth > 0) {
-    const target = `${innerWidth}px`;
+    const scrollbarWidth = Math.max(0, textarea.offsetWidth - innerWidth);
+    // Keep subpixel parity with `textarea { width: 100% }` inside fluid/cqi containers:
+    // assigning an integer `px` width at a fractional left edge can round `clientWidth` off by 1px.
+    const target = scrollbarWidth > 0 ? `calc(100% - ${scrollbarWidth}px)` : "100%";
     if (backdrop.style.width !== target) {
       backdrop.style.width = target;
     }

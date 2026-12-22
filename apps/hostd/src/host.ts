@@ -40,11 +40,12 @@ import { HostMetricsSampler } from "./hostMetrics.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  FILES_LIMITS,
   SILENT_USAGE_SAMPLE_LIMIT,
   SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
@@ -98,6 +99,7 @@ import {
   type RpcError,
   type RpcMethod,
   type RpcMethods,
+  type RpcResult,
   type ServerFrame,
   type StreamKind,
   type TerminalDataEvent,
@@ -210,7 +212,14 @@ import { HotRead } from "./hotRead.ts";
 import { binding, ObservedModels, readSwitchReceipt, reconcilePostSwitchObservedModel } from "./observedModels.ts";
 import { defaultListProcessParents } from "./ports.ts";
 import { switchCodexEffort } from "./codexEffort.ts";
-import { getAgentModels, setAgentModelAndThinking, validateModelSelection } from "./models.ts";
+import {
+  getAgentModels,
+  getHarnessModels,
+  resolveLauncherModelSelection,
+  setAgentModelAndThinking,
+  summarizeLauncherModelsSync,
+  validateModelSelection,
+} from "./models.ts";
 import {
   getAgentUsageReport,
   getHostOAuthQuotas,
@@ -511,12 +520,14 @@ export function classifyRpcHandlerError(e: unknown): RpcError {
   return { code: "internal", message };
 }
 
+const UNSAFE_LAUNCHER_ID_RE = /[\x00-\x1f\x7f;|&$`<>(){}\\'"\r\n]/;
+
 /** What a call was about, short: never more than 200 characters of anyone's message. */
 function callSummary(params: unknown, result?: unknown): Record<string, unknown> | undefined {
   const out: Record<string, unknown> = {};
   if (params && typeof params === "object") {
     const p = params as Record<string, unknown>;
-    for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
+    for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "model", "effort", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
     if (typeof p.text === "string") out.text = clipChars(p.text, 200);
     if (typeof p.task === "string") out.task = clipChars(p.task, 200);
     if (Array.isArray(p.keys)) out.keys = p.keys.slice(0, 16).join(" ");
@@ -526,7 +537,21 @@ function callSummary(params: unknown, result?: unknown): Record<string, unknown>
   }
   if (result && typeof result === "object") {
     const r = result as Record<string, unknown>;
-    for (const k of ["agent", "terminal", "position", "waiting", "agentStatus", "task", "taskNote"]) if (r[k] !== undefined && typeof r[k] !== "object") out[`result.${k}`] = r[k];
+    for (const k of [
+      "agent",
+      "terminal",
+      "position",
+      "waiting",
+      "agentStatus",
+      "task",
+      "taskNote",
+      "requestedModel",
+      "resolvedModel",
+      "requestedEffort",
+      "resolvedEffort",
+      "modelApplied",
+      "modelNote",
+    ]) if (r[k] !== undefined && typeof r[k] !== "object") out[`result.${k}`] = r[k];
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -688,7 +713,7 @@ export class Host {
   /** Installed programs, re-checked every 10 minutes so a newly installed agent shows up without a restart. */
   private get launchers(): ReturnType<typeof installedLaunchers> {
     if (!this.launchersCache || Date.now() - this.launchersCache.at > 10 * 60_000) {
-      const list = installedLaunchers();
+      const list = installedLaunchers({ enrichModelCache: summarizeLauncherModelsSync });
       this.launchersCache = { at: Date.now(), list };
     }
     const { list } = this.launchersCache;
@@ -1262,6 +1287,8 @@ export class Host {
   private coUpgradeChain: Promise<void> = Promise.resolve();
   /** Single-flight hc terminal refresh used when `files.list` races a freshly split local terminal. */
   private filesListHcRefreshInFlight: Promise<void> | null = null;
+  /** Single-flight coalescing map for concurrent identical `files.list` directory scans. */
+  private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -5753,6 +5780,31 @@ export class Host {
     }
   }
 
+  /** Coalesces concurrent identical `files.list` scans into 1 disk read to prevent multi-pane thundering herds. */
+  private listFilesSingleFlight(
+    scope: "host" | "agent",
+    resolvedRoot: string | undefined,
+    p: { path?: string; hidden?: boolean; all?: boolean; limit?: number },
+    opts: Parameters<typeof listFiles>[2],
+  ): Promise<RpcResult<"files.list">> {
+    const normRoot = resolvedRoot ? resolve(resolvedRoot) : "";
+    const normPath = typeof p.path === "string" ? p.path : "";
+    const normLimit =
+      typeof p.limit === "number" && Number.isFinite(p.limit)
+        ? Math.min(FILES_LIMITS.listMax, Math.max(1, Math.floor(p.limit)))
+        : FILES_LIMITS.list;
+    const key = `${scope}\0${normRoot}\0${normPath}\0${p.hidden ? 1 : 0}\0${p.all ? 1 : 0}\0${normLimit}`;
+    const existing = this.filesListInFlight.get(key);
+    if (existing) return existing;
+    const task = this.files(() => listFiles(resolvedRoot, p, opts)).finally(() => {
+      if (this.filesListInFlight.get(key) === task) {
+        this.filesListInFlight.delete(key);
+      }
+    });
+    this.filesListInFlight.set(key, task);
+    return task;
+  }
+
   /** herdr's and Uniflo's versions for host.info (hc's comes with its adapter). Missing programs stay out. */
   private async lookUpTools(): Promise<void> {
     const generation = this.upstreamGeneration;
@@ -6833,6 +6885,21 @@ export class Host {
           }
         }
       }
+      let modelPlan: ReturnType<typeof resolveLauncherModelSelection>;
+      let launchArgv: string[];
+      try {
+        modelPlan = resolveLauncherModelSelection({
+          launcherId: launcher.id,
+          rawModel: p.model,
+          rawEffort: p.effort,
+        });
+        launchArgv = launcherArgv(launcher.id, {
+          model: modelPlan.argvModel,
+          effort: modelPlan.argvEffort,
+        });
+      } catch (e) {
+        throw new RpcFailure("bad_request", (e as Error).message);
+      }
       const worktreeBranch = str(p.worktreeBranch, 120);
       if (worktreeBranch) {
         if (p.space) throw new RpcFailure("bad_request", "在已有空间里不能再创建独立 Git Worktree");
@@ -6844,8 +6911,31 @@ export class Host {
         }
       }
       const task = str(p.task, 20_000);
+      const hasModelRequest = Boolean(modelPlan.requestedModel || modelPlan.requestedEffort);
+      const modelTelemetry = (
+        applied?: "argv" | "switched" | "unsupported" | "failed",
+        note?: string,
+        resolvedModelOverride?: string,
+        resolvedEffortOverride?: string,
+      ) => {
+        if (!hasModelRequest) return {};
+        const rm = resolvedModelOverride ?? modelPlan.resolvedModel;
+        const re = resolvedEffortOverride ?? modelPlan.resolvedEffort;
+        const app = applied ?? modelPlan.modelApplied;
+        const mn = note ?? modelPlan.modelNote;
+        return {
+          ...(modelPlan.requestedModel ? { requestedModel: modelPlan.requestedModel } : {}),
+          ...(rm ? { resolvedModel: rm } : {}),
+          ...(modelPlan.requestedEffort ? { requestedEffort: modelPlan.requestedEffort } : {}),
+          ...(re ? { resolvedEffort: re } : {}),
+          ...(app ? { modelApplied: app } : {}),
+          ...(mn ? { modelNote: mn } : {}),
+        };
+      };
+
       const receipt: { terminal?: HcTerminal } = {};
       const spawnStartedAt = Date.now();
+      const passTaskAtLaunch = launcher.takesTask && !modelPlan.needsPostStartSwitch;
       const r = await this.newTerminal(
         () =>
           this.app.create({
@@ -6854,10 +6944,12 @@ export class Host {
             tabName: str(p.tabName, 60),
             folder,
             launcher: launcher.id,
-            // Only programs that take it on their command line get it at start; the others have it typed in below.
-            task: launcher.takesTask ? task : undefined,
+            // Only programs that take it on their command line (and don't need a post-start model switch) get it at start.
+            task: passTaskAtLaunch ? task : undefined,
+            model: modelPlan.argvModel,
+            effort: modelPlan.argvEffort,
           }),
-        launcherArgv(launcher.id),
+        launchArgv,
         folder,
         {
           space: str(p.space, 100),
@@ -6889,18 +6981,96 @@ export class Host {
         this.postCreateRefreshInFlight = p;
         return p;
       };
+      if (modelPlan.needsPostStartSwitch) {
+        const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
+        await refreshPostCreate();
+        let firstPoll = true;
+        let postApplied: "switched" | "unsupported" | "failed" | undefined;
+        let postNote: string | undefined;
+        let switchedModel: string | undefined;
+        let switchedEffort: string | undefined;
+        const typed = await typeFirstTask(
+          task ?? "__pocket_post_start_model_switch__",
+          {
+            initial,
+            launcher: launcher.id,
+            terminal: async () => {
+              const cached = this.hc.terminals.get(r.terminal);
+              const refresh = !cached || (!firstPoll && waitingForAgent(cached));
+              firstPoll = false;
+              if (refresh) await this.hc.list().catch(() => undefined);
+              return this.hc.terminals.get(r.terminal);
+            },
+            screen: async () => (await this.hc.read(r.terminal, 0)).text,
+            type: async (_text, target) => {
+              const createdAgent: Agent =
+                this.agents.find((a) => a.localId === r.terminal) ?? {
+                  key: made.agent,
+                  deviceId: this.deviceId,
+                  source: "hc",
+                  localId: r.terminal,
+                  harness: launcher.id,
+                  status: "idle",
+                  isShell: false,
+                  updatedAt: Date.now(),
+                  ...(modelPlan.argvModel ? { model: modelPlan.argvModel } : {}),
+                };
+              try {
+                const switched = await setAgentModelAndThinking(
+                  createdAgent,
+                  {
+                    ...(modelPlan.postStartModel ? { modelId: modelPlan.postStartModel } : {}),
+                    ...(modelPlan.postStartEffort ? { thinkingLevel: modelPlan.postStartEffort } : {}),
+                  },
+                  { hc: this.hc, herdr: this.herdr },
+                );
+                postApplied = "switched";
+                switchedModel = switched.currentModel ?? modelPlan.resolvedModel;
+                switchedEffort = switched.currentThinking ?? modelPlan.resolvedEffort;
+                if (switched.note) postNote = switched.note;
+              } catch (err) {
+                const msg = (err as Error).message || "启动后自动切换模型失败";
+                postApplied = /不支持|未声明|不能通过/.test(msg) ? "unsupported" : "failed";
+                postNote = msg;
+              }
+              if (task) {
+                await this.hc.send(r.terminal, task, true, { harness: launcher.id }, target);
+              }
+            },
+            now: () => Date.now(),
+            sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
+          },
+          this.firstTaskOptions,
+        );
+        if (!postApplied) {
+          postApplied = "failed";
+          postNote = typed.ok ? "启动后未能完成模型切换" : typed.reason;
+        }
+        const telemetry = modelTelemetry(postApplied, postNote, switchedModel, switchedEffort);
+        if (!task) {
+          return { ...made, ...telemetry };
+        }
+        this.note(typed.ok ? "info" : "warn", "create", typed.ok ? `first task typed into ${launcher.id} ${r.terminal} after ${typed.waitedMs}ms (${typed.how})` : `first task for ${launcher.id} ${r.terminal} not typed after ${typed.waitedMs}ms: ${typed.reason}`, {
+          task: clipChars(task, 200),
+          ...telemetry,
+        });
+        return typed.ok
+          ? { ...made, task: "typed" as const, ...telemetry }
+          : { ...made, task: "failed" as const, taskNote: typed.reason, ...telemetry };
+      }
+      const telemetry = modelTelemetry();
       if (!task) {
         void refreshPostCreate();
-        return made;
+        return { ...made, ...telemetry };
       }
       // `hc run` starts the bare program: the task is typed in like for any other.
       if (launcher.takesTask && !r.direct) {
         void refreshPostCreate();
-        return { ...made, task: "started" as const };
+        return { ...made, task: "started" as const, ...telemetry };
       }
       if (launcher.id === "shell") {
         void refreshPostCreate();
-        return { ...made, task: "failed" as const, taskNote: "终端不接任务" };
+        return { ...made, task: "failed" as const, taskNote: "终端不接任务", ...telemetry };
       }
       const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
       await refreshPostCreate();
@@ -6928,8 +7098,11 @@ export class Host {
       );
       this.note(typed.ok ? "info" : "warn", "create", typed.ok ? `first task typed into ${launcher.id} ${r.terminal} after ${typed.waitedMs}ms (${typed.how})` : `first task for ${launcher.id} ${r.terminal} not typed after ${typed.waitedMs}ms: ${typed.reason}`, {
         task: clipChars(task, 200),
+        ...telemetry,
       });
-      return typed.ok ? { ...made, task: "typed" as const } : { ...made, task: "failed" as const, taskNote: typed.reason };
+      return typed.ok
+        ? { ...made, task: "typed" as const, ...telemetry }
+        : { ...made, task: "failed" as const, taskNote: typed.reason, ...telemetry };
     },
     "host.metrics": async (params) => {
       if (typeof params !== "object" || Array.isArray(params) || Object.keys(params).length) {
@@ -6964,7 +7137,7 @@ export class Host {
         const safeRoot = cwdRaw
           ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real
           : homedir();
-        const r = await this.files(() => listFiles(safeRoot, p, { privateDirs, extraRoots }));
+        const r = await this.listFilesSingleFlight("host", safeRoot, p, { privateDirs, extraRoots });
         this.note("debug", "files", `files.list host "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`);
         return r;
       }
@@ -6993,7 +7166,7 @@ export class Host {
           throw e;
         }
       }
-      const r = await this.files(() => listFiles(a.cwd, p, { privateDirs: this.privateDirs }));
+      const r = await this.listFilesSingleFlight("agent", a.cwd, p, { privateDirs: this.privateDirs });
       this.note("debug", "files", `files.list ${a.localId} "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`, { agent: a.key });
       return r;
     },
@@ -7574,6 +7747,30 @@ export class Host {
         }
       };
       return readModelsOnce(true);
+    },
+    "harness.models": async (p) => {
+      const rawLauncher = typeof p?.launcher === "string" ? p.launcher.trim() : "";
+      if (
+        !rawLauncher ||
+        rawLauncher.length > 64 ||
+        UNSAFE_LAUNCHER_ID_RE.test(rawLauncher) ||
+        rawLauncher.startsWith("-")
+      ) {
+        throw new RpcFailure("bad_request", "无效的 launcher 参数");
+      }
+      const installed = await this.launchers;
+      const low = rawLauncher.toLowerCase();
+      const matched =
+        installed.find((l) => l.id.toLowerCase() === low) ??
+        LAUNCHERS.find((l) => l.argv[0]?.toLowerCase() === low && installed.some((i) => i.id === l.id));
+      if (!matched) {
+        throw new RpcFailure("not_found", `这台电脑上没有安装程序「${rawLauncher}」`);
+      }
+      return await getHarnessModels(matched.id, {
+        refresh: p.refresh === true,
+        uniflo: this.uniflo,
+        unifloReady: this.sources.includes("uniflo"),
+      });
     },
     "agent.setModel": async (p) => {
       this.writable();
