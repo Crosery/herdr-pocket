@@ -81,9 +81,14 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.settings-frame .sf-nav-list > * {
+  flex-shrink: 0;
 }
 
 .settings-frame .sf-nav-item {

@@ -201,6 +201,7 @@
 }
 
 .ctv-ds-viewport {
+  min-height: 0;
   max-height: 276px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -211,6 +212,10 @@
   min-width: 0;
   scrollbar-width: thin;
   scrollbar-color: var(--ctv-scroll-thumb) transparent;
+}
+
+.ctv-ds-viewport > * {
+  flex-shrink: 0;
 }
 
 .ctv-ds-viewport::-webkit-scrollbar {
@@ -958,12 +963,17 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-height: 0;
   max-height: 290px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--ctv-scroll-thumb) transparent;
   min-width: 0;
+}
+
+.ctv-t3-cards > * {
+  flex-shrink: 0;
 }
 
 .ctv-t3-step-card {

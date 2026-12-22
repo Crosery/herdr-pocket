@@ -241,11 +241,17 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 0;
   max-height: 490px;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-right: 2px;
   min-width: 0;
+}
+
+.amm-list-col > * {
+  flex-shrink: 0;
 }
 
 .amm-item {

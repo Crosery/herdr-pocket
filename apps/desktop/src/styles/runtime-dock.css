@@ -1198,9 +1198,11 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-height: 0;
   max-height: min(480px, 60vh);
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-width: thin;
   padding: 0 0 8px;
   border-radius: 14px;
@@ -1211,6 +1213,10 @@
   max-width: 100%;
   box-sizing: border-box;
   transform-origin: bottom center;
+}
+
+.rt-pin-drawer > * {
+  flex-shrink: 0;
 }
 
 /* Inside split/sized pane bodies, cap drawer height to remaining container height above the bar */
@@ -1651,8 +1657,13 @@
   gap: 10px;
   padding: 10px 12px 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
   min-width: 0;
+}
+
+.proc-modal-body > * {
+  flex-shrink: 0;
 }
 
 .proc-modal-metrics {

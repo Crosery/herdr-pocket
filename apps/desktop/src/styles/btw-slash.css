@@ -438,9 +438,14 @@
   flex-direction: column;
   gap: 10px;
   padding: 10px 14px 12px;
+  min-height: 0;
   max-height: min(260px, 36vh);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.btw-drawer-body > * {
+  flex-shrink: 0;
 }
 
 .btw-turn {

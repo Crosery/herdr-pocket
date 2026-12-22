@@ -447,7 +447,9 @@
   position: absolute;
   inset: 0;
   z-index: 30;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--page);
   background-image: var(--aura);
   display: flex;
@@ -1173,8 +1175,14 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
   max-height: 210px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.asst-driver-agent-list > * {
+  flex-shrink: 0;
 }
 
 .asst-driver-opt {
@@ -1981,9 +1989,15 @@ html[data-app-focused="false"] .asst-think-media-video,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+.asst-exec-chain.is-chatui .asst-exec-steps > * {
+  flex-shrink: 0;
 }
 
 .asst-exec-chain.is-chatui .asst-exec-step {
@@ -2718,6 +2732,7 @@ html[data-app-focused="false"] .asst-think-media-video,
 .asst-avatar-picker-sheet {
   position: relative;
   width: min(440px, calc(100vw - 32px));
+  min-height: 0;
   max-height: min(720px, calc(100dvh - 40px));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2734,6 +2749,10 @@ html[data-app-focused="false"] .asst-think-media-video,
   transition:
     opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.asst-avatar-picker-sheet > * {
+  flex-shrink: 0;
 }
 .asst-avatar-picker-sheet[data-motion="open"] {
   opacity: 1;
@@ -3747,6 +3766,7 @@ html[data-app-focused="false"] .asst-think-pill,
 .v3-ump-rail {
   width: 144px;
   flex: 0 0 144px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -3757,6 +3777,10 @@ html[data-app-focused="false"] .asst-think-pill,
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+.v3-ump-rail > * {
+  flex-shrink: 0;
 }
 
 .v3-ump-rail::-webkit-scrollbar {
@@ -3852,6 +3876,7 @@ html[data-app-focused="false"] .asst-think-pill,
 .v3-ump-list {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -3859,6 +3884,10 @@ html[data-app-focused="false"] .asst-think-pill,
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+}
+
+.v3-ump-list > * {
+  flex-shrink: 0;
 }
 
 .v3-ump-pane-hd {
@@ -5262,8 +5291,14 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-height: 0;
   max-height: 210px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.v3-onb-alt-list > * {
+  flex-shrink: 0;
 }
 
 .v3-onb-alt-row {

@@ -374,8 +374,14 @@
   padding: 12px 10px;
   border-right: 1px solid var(--divider);
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: min(74vh, 840px);
   min-width: 0;
+  min-height: 0;
+}
+
+.sdk-md-list > * {
+  flex-shrink: 0;
 }
 
 .sdk-md-group {
