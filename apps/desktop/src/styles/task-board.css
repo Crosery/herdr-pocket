@@ -459,6 +459,7 @@
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 392px;
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
 
@@ -483,14 +484,40 @@
 @container tb-stage (max-width: 820px) {
   .tb-month-layout {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .tb-month-layout > .tb-month-main {
+    overflow-y: visible;
+  }
+  .tb-month-layout > .tb-month-side {
+    border-left: 0;
+    border-top: 1px solid var(--divider);
+  }
+  .tb-month-layout .tb-side-list {
+    flex: none;
+    overflow-y: visible;
   }
 }
 
 @media (max-width: 780px) {
   .tb-month-layout {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
     overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .tb-month-layout > .tb-month-main {
+    overflow-y: visible;
+  }
+  .tb-month-layout > .tb-month-side {
+    border-left: 0;
+    border-top: 1px solid var(--divider);
+  }
+  .tb-month-layout .tb-side-list {
+    flex: none;
+    overflow-y: visible;
   }
 }
 
@@ -502,6 +529,7 @@
   padding: 12px 16px 16px;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--page);
 }
 
@@ -1053,10 +1081,15 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-bottom: 16px;
+}
+
+.tb-side-list > * {
+  flex-shrink: 0;
 }
 
 .tb-side-empty,
@@ -1112,6 +1145,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .tb-side-routine-head {
@@ -1167,6 +1201,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 5px;
   min-width: 0;
   max-width: 100%;
@@ -1795,10 +1830,15 @@
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.tb-col-list > * {
+  flex-shrink: 0;
 }
 
 .tb-col-assistant-divider {
@@ -3006,10 +3046,15 @@ html[data-user-idle] .pk-dialog.tb-detail-sheet {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 20px 22px 24px;
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+.tb-drawer-scroll > * {
+  flex-shrink: 0;
 }
 
 /* Detail Hero */

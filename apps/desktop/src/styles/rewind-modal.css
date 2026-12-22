@@ -100,12 +100,18 @@
 }
 
 .rwm-list {
+  min-height: 0;
   max-height: min(44vh, 340px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-right: 2px;
+}
+
+.rwm-list > * {
+  flex-shrink: 0;
 }
 
 .rwm-turn {

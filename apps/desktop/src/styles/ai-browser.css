@@ -985,6 +985,7 @@
 .aib-net-body {
   display: grid;
   grid-template-columns: minmax(280px, 1.15fr) minmax(260px, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
@@ -992,6 +993,7 @@
 
 .aib-net-list {
   overflow-y: auto;
+  overscroll-behavior: contain;
   border-right: 1px solid var(--divider);
   min-width: 0;
   min-height: 0;
@@ -1086,9 +1088,11 @@
 .aib-net-code {
   flex: 1 1 auto;
   min-height: 0;
+  box-sizing: border-box;
   margin: 0;
   padding: 10px 12px;
   overflow: auto;
+  overscroll-behavior: contain;
   font-size: calc(11.5px * var(--ts, 1));
   line-height: 1.5;
   color: var(--ink);
@@ -1109,14 +1113,32 @@
 
 /* Container-query adaptation for narrow split panes (zero clipping down to 300px) */
 @container (max-width: 560px) {
+  .aib-net-drawer {
+    height: 54%;
+    min-height: 260px;
+  }
+
   .aib-net-body {
     grid-template-columns: 1fr;
-    grid-template-rows: 1fr 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   }
 
   .aib-net-list {
     border-right: 0;
     border-bottom: 1px solid var(--divider);
+  }
+
+  .aib-net-detail-head {
+    padding: 4px 8px;
+  }
+
+  .aib-net-detail-url {
+    padding: 4px 8px;
+    max-height: 34px;
+  }
+
+  .aib-net-code {
+    padding: 6px 10px;
   }
 
   .aib-net-row {
