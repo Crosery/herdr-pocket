@@ -14,6 +14,11 @@ import {
   type AssistantPluginId,
   type OfficialAssistantPluginCatalogEntry,
 } from "@herdr-pocket/protocol";
+import {
+  MOBILE_COVER_DEFAULT_HEIGHT,
+  MOBILE_COVER_DETAIL_HEIGHT,
+  MobilePluginCoverArt,
+} from "./MobilePluginCoverArt";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
   image: "image-outline",
@@ -71,6 +76,8 @@ export interface MobileSdkPluginCenterProps {
   queryWords?: readonly string[];
   audienceFilter?: "all" | "assistant" | "shared";
   enabledOnly?: boolean;
+  /** Visual layout: "catalog" preserves 4-category grouped rows (default); "gallery" renders flat dotted-cover visual cards. */
+  layout?: "catalog" | "gallery";
   testID?: string;
   /** Optional external detail-page navigation callback (used by Mobile plugins.tsx for full-screen detail subpage). */
   onOpenPlugin?: (id: AssistantPluginId) => void;
@@ -112,7 +119,7 @@ function statusInkColor(tone: string, p: MobileSdkPluginPalette): string {
   const isDark = p.dark ?? /^#[0123]/i.test(p.surface.trim());
   switch (tone) {
     case "mint":
-      return isDark ? "#4ADE80" : "#15803D";
+      return p.accentText;
     case "sky":
       return isDark ? "#38BDF8" : "#0369A1";
     case "warn":
@@ -122,6 +129,41 @@ function statusInkColor(tone: string, p: MobileSdkPluginPalette): string {
     default:
       return p.faint ?? p.muted;
   }
+}
+
+function galleryCategoryChip(entry: OfficialAssistantPluginCatalogEntry): { label: string; icon: string } {
+  if (entry.audience === "shared") return { label: "通用能力", icon: "layers-outline" };
+  if (entry.group === "creative-media") return { label: "创意媒体", icon: "palette-outline" };
+  if (entry.id === "webhooks") return { label: "消息通知", icon: "bell-outline" };
+  return { label: "效率工具", icon: "lightning-bolt-outline" };
+}
+
+type PluginReadiness = ReturnType<typeof resolveAssistantPluginReadiness>;
+
+function galleryMetaLine(
+  entry: OfficialAssistantPluginCatalogEntry,
+  enabled: boolean,
+  readiness: PluginReadiness,
+  plugins: Partial<Record<AssistantPluginId, boolean>>,
+): string {
+  const firstDepId = entry.requires?.[0];
+  const depMeta = firstDepId ? getOfficialAssistantPluginMeta(firstDepId) : undefined;
+  if (enabled) {
+    if (readiness.state === "needs_config") return "官方 · 待设置";
+    if (depMeta && plugins[depMeta.id] !== true) return `官方 · 联动 ${depMeta.nameZh}`;
+    return "官方 · 已启用";
+  }
+  if (depMeta) return `官方 · 联动 ${depMeta.nameZh}`;
+  return "官方 · 未启用";
+}
+
+function galleryActionLabel(
+  enabled: boolean,
+  readiness: PluginReadiness,
+): string {
+  if (!enabled) return "查看与启用";
+  if (readiness.state === "needs_config") return "参数设置";
+  return "管理";
 }
 
 function iconTintColors(audience: string, p: MobileSdkPluginPalette): { bg: string; fg: string } {
@@ -325,71 +367,86 @@ export function MobileSdkPluginDetailPage({
         <Text style={{ fontSize: 11.5, color: p.faint ?? p.muted }}>{groupLabelFor(entry.group)}</Text>
       </View>
 
-      {/* Identity & Master Toggle */}
+      {/* Identity & Master Toggle with Hero Visual Cover Banner */}
       <View
         style={{
           borderRadius: 14,
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
-          padding: 16,
-          gap: 12,
+          overflow: "hidden",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-            <View
-              style={{
-                width: 48,
-                height: 48,
-                borderRadius: 13,
-                backgroundColor: iconColors.bg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <MaterialCommunityIcons name={iconName} size={24} color={iconColors.fg} />
-            </View>
-            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-              <Text style={{ fontSize: 16.5, fontWeight: "700", color: p.ink }}>{entry.nameZh}</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                <Text style={{ fontSize: 12, color: p.muted }}>{audienceShort}</Text>
-                <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
-                <Text style={{ fontSize: 12, color: p.muted }}>{`v${entry.version}`}</Text>
-                <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
-                <Text style={{ fontSize: 12, fontWeight: "600", color: statusInkColor(readiness.tone, p) }}>
-                  {readiness.label}
-                </Text>
+        <MobilePluginCoverArt
+          pluginId={entry.id}
+          kind="sdk"
+          palette={p}
+          height={MOBILE_COVER_DETAIL_HEIGHT}
+          badgeLabel={enabled ? "已启用" : undefined}
+          badgeActive={enabled}
+          testID={`mobile-sdk-detail-cover-${entry.id}`}
+        />
+        <View style={{ padding: 16, gap: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
+              <View
+                style={{
+                  width: 46,
+                  height: 46,
+                  borderRadius: 12,
+                  backgroundColor: iconColors.bg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <MaterialCommunityIcons name={iconName} size={23} color={iconColors.fg} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  <Text numberOfLines={1} style={{ fontSize: 16.5, fontWeight: "700", color: p.ink, flexShrink: 1 }}>
+                    {entry.nameZh}
+                  </Text>
+                  <MaterialCommunityIcons name="check-decagram-outline" size={15} color={p.faint ?? p.muted} />
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                  <Text style={{ fontSize: 12, color: p.muted }}>{audienceShort}</Text>
+                  <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
+                  <Text style={{ fontSize: 12, color: p.muted }}>{`v${entry.version}`}</Text>
+                  <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: statusInkColor(readiness.tone, p) }}>
+                    {readiness.label}
+                  </Text>
+                </View>
               </View>
             </View>
+            {ui?.renderToggle ? (
+              ui.renderToggle({
+                value: enabled,
+                disabled: savingId === entry.id,
+                label: entry.nameZh,
+                onChange: (v) => void onTogglePlugin(entry.id, v),
+              })
+            ) : (
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel={entry.nameZh}
+                accessibilityState={{ checked: enabled }}
+                onPress={() => void onTogglePlugin(entry.id, !enabled)}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  backgroundColor: enabled ? p.primary : p.surface2,
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
+                  {enabled ? "已开启" : "已关闭"}
+                </Text>
+              </Pressable>
+            )}
           </View>
-          {ui?.renderToggle ? (
-            ui.renderToggle({
-              value: enabled,
-              disabled: savingId === entry.id,
-              label: entry.nameZh,
-              onChange: (v) => void onTogglePlugin(entry.id, v),
-            })
-          ) : (
-            <Pressable
-              accessibilityRole="switch"
-              accessibilityLabel={entry.nameZh}
-              accessibilityState={{ checked: enabled }}
-              onPress={() => void onTogglePlugin(entry.id, !enabled)}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: 999,
-                backgroundColor: enabled ? p.primary : p.surface2,
-              }}
-            >
-              <Text style={{ fontSize: 12, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
-                {enabled ? "已开启" : "已关闭"}
-              </Text>
-            </Pressable>
-          )}
+          <Text style={{ fontSize: 13.5, lineHeight: 20, color: p.muted }}>{entry.summaryZh}</Text>
         </View>
-        <Text style={{ fontSize: 13.5, lineHeight: 20, color: p.muted }}>{entry.summaryZh}</Text>
       </View>
 
       {/* Dependency callout with 1-tap jump */}
@@ -603,6 +660,55 @@ export function MobileSdkPluginDetailPage({
         </View>
       ) : null}
 
+      {/* Structured Metadata Info Box */}
+      <View
+        testID={`mobile-sdk-detail-meta-${entry.id}`}
+        style={{
+          borderRadius: 14,
+          backgroundColor: p.surface,
+          borderWidth: 1,
+          borderColor: p.divider,
+          padding: 16,
+          gap: 10,
+        }}
+      >
+        <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>插件信息</Text>
+        {(
+          [
+            ["版本", `v${entry.version}`, p.ink],
+            ["使用对象", entry.audience === "shared" ? "智能体与小羊通用" : "小羊专属", p.ink],
+            ["所属分类", groupLabelFor(entry.group), p.ink],
+            [
+              "联动依赖",
+              (entry.requires ?? []).length > 0
+                ? (entry.requires ?? []).map((depId) => getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId).join("、")
+                : "无",
+              p.ink,
+            ],
+            ["来源", "官方内置", p.ink],
+            ["当前状态", readiness.label, statusInkColor(readiness.tone, p)],
+          ] as const
+        ).map(([k, v, valueColor], idx) => (
+          <View
+            key={k}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              paddingTop: idx > 0 ? 8 : 0,
+              borderTopWidth: idx > 0 ? 1 : 0,
+              borderTopColor: p.divider,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, color: p.muted }}>{k}</Text>
+            <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: "600", color: valueColor, flexShrink: 1 }}>
+              {v}
+            </Text>
+          </View>
+        ))}
+      </View>
+
       {/* Capabilities List */}
       <View
         style={{
@@ -649,6 +755,7 @@ export function MobileSdkPluginCenter({
   queryWords = [],
   audienceFilter = "all",
   enabledOnly = false,
+  layout = "catalog",
   testID = "mobile-sdk-plugin-center",
   onOpenPlugin,
   onTogglePlugin,
@@ -704,6 +811,110 @@ export function MobileSdkPluginCenter({
       setLocalSelectedId(entry.id);
     }
   };
+
+  if (layout === "gallery") {
+    return (
+      <View testID={testID} style={{ gap: 12 }}>
+        {filtered.map((entry) => {
+          const enabled = plugins[entry.id] === true;
+          const savedCfg = pluginConfigs?.[entry.id];
+          const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+          const metaLine = galleryMetaLine(entry, enabled, readiness, plugins);
+          const actionLabel = galleryActionLabel(enabled, readiness);
+          const cat = galleryCategoryChip(entry);
+
+          return (
+            <View
+              key={entry.id}
+              testID={`mobile-sdk-card-${entry.id}`}
+              style={{
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: p.divider,
+                backgroundColor: p.surface,
+                overflow: "hidden",
+              }}
+            >
+              <Pressable
+                testID={`mobile-sdk-params-btn-${entry.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={`${entry.nameZh} ${metaLine} ${actionLabel}`}
+                onPress={() => openDetail(entry)}
+                style={({ pressed }) => ({ opacity: pressed ? 0.92 : 1 })}
+              >
+                <MobilePluginCoverArt
+                  pluginId={entry.id}
+                  kind="sdk"
+                  palette={p}
+                  height={MOBILE_COVER_DEFAULT_HEIGHT}
+                  badgeLabel={enabled ? "已启用" : undefined}
+                  badgeActive={enabled}
+                />
+                <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 4 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "700", color: p.ink, flexShrink: 1 }}>
+                      {entry.nameZh}
+                    </Text>
+                    <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.faint ?? p.muted} />
+                  </View>
+                  <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
+                    {metaLine}
+                  </Text>
+                  <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, minHeight: 36, color: p.muted, marginTop: 2 }}>
+                    {entry.summaryZh}
+                  </Text>
+                  <View
+                    style={{
+                      marginTop: 6,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        height: 22,
+                        paddingHorizontal: 7,
+                        borderRadius: 4,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        backgroundColor: p.surface2,
+                      }}
+                    >
+                      <MaterialCommunityIcons name={cat.icon as never} size={11} color={p.muted} />
+                      <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
+                        {cat.label}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 3,
+                        height: 28,
+                        paddingHorizontal: 10,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        backgroundColor: p.surface,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{actionLabel}</Text>
+                      <MaterialCommunityIcons name="chevron-right" size={14} color={p.faint ?? p.muted} />
+                    </View>
+                  </View>
+                </View>
+              </Pressable>
+            </View>
+          );
+        })}
+      </View>
+    );
+  }
 
   return (
     <View testID={testID} style={{ gap: 14 }}>

@@ -200,6 +200,18 @@
   container: sfpage / inline-size;
 }
 
+/* Dedicated 1152px wide gallery canvas for Extension Marketplace without altering other sections. */
+.settings-frame.is-plugins-wide {
+  width: clamp(min(640px, calc(100vw - 32px)), calc(100vw - 48px), 1360px);
+  height: clamp(min(540px, calc(100vh - 48px)), 84vh, 960px);
+}
+
+.settings-frame.is-plugins-wide .sf-page {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 20px 28px 40px;
+}
+
 .settings-frame .sf-close {
   position: absolute;
   top: 10px;

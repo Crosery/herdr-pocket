@@ -326,7 +326,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
           data-modal-suspended={suspended ? "true" : undefined}
         />
         <Dialog.Content
-          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${suspended ? " pk-modal-suspended" : ""}`}
+          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${section === "plugins" ? " is-plugins-wide" : ""}${suspended ? " pk-modal-suspended" : ""}`}
           data-tour="settings-frame"
           data-modal-suspended={suspended ? "true" : undefined}
           aria-describedby={undefined}
@@ -430,7 +430,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
               </Dialog.Close>
             </div>
             <div className="sf-body tinted" ref={bodyRef} role="region" aria-label={title} tabIndex={-1} style={{ minHeight: 0 }}>
-              <div className="sf-page" style={{ paddingTop: 16 }}>
+              <div className="sf-page" style={section === "plugins" ? undefined : { paddingTop: 16 }}>
                 {pane}
               </div>
             </div>

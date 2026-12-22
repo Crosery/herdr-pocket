@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  BadgeCheck,
   Blocks,
   BookOpen,
   CalendarClock,
@@ -14,12 +15,15 @@ import {
   Globe,
   Image as ImageIcon,
   Languages,
+  Layers,
   Link2,
   Rss,
   Smile,
+  Sparkles,
   Terminal,
   Volume2,
   Webhook,
+  Zap,
 } from "lucide-react";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
@@ -45,6 +49,7 @@ import {
   PocketSwitch,
   useToast,
 } from "./PocketUI";
+import { PluginCoverArt } from "./PluginCoverArt";
 
 const SDK_ICON_MAP: Record<string, typeof Blocks> = {
   image: ImageIcon,
@@ -89,6 +94,32 @@ function buildInitialDraft(
 
 function groupLabelFor(groupId: string): string {
   return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
+}
+
+function galleryCategoryChipFor(entry: OfficialAssistantPluginCatalogEntry): {
+  label: string;
+  Icon: typeof Blocks;
+} {
+  if (entry.audience === "shared") return { label: "通用能力", Icon: Layers };
+  switch (entry.group) {
+    case "creative-media":
+      return { label: "创意媒体", Icon: Sparkles };
+    case "productivity-research":
+      return { label: "效率工具", Icon: BookOpen };
+    case "automation":
+      return { label: "自动化", Icon: Zap };
+    default:
+      return { label: "小羊能力", Icon: Blocks };
+  }
+}
+
+function galleryActionLabelFor(
+  enabled: boolean,
+  readinessState: string,
+): string {
+  if (!enabled) return "查看与启用";
+  if (readinessState === "needs_config") return "参数设置";
+  return "管理";
 }
 
 function readinessToneClass(tone: string): string {
@@ -376,8 +407,9 @@ export function SdkPluginDetailView({
   const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
   const draft = controller.drafts[entry.id] ?? buildInitialDraft(entry, savedCfg);
   const testResult = controller.testResults[entry.id];
-  const audienceShort = entry.audience === "shared" ? "通用 · 助理与智能体" : "小羊专属";
+  const audienceShort = entry.audience === "shared" ? "智能体与小羊通用" : "小羊专属";
   const groupName = groupLabelFor(entry.group);
+  const depNames = (entry.requires ?? []).map((depId) => getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId);
 
   return (
     <section
@@ -393,8 +425,10 @@ export function SdkPluginDetailView({
             data-testid="sdk-plugin-detail-back"
             onClick={onBack}
           >
-            <ArrowLeft size={14} aria-hidden="true" />
-            <span>{backLabel ?? "返回"}</span>
+            <span className="sdk-detail-back-circle" aria-hidden="true">
+              <ArrowLeft size={14} />
+            </span>
+            <span>{backLabel ?? "返回扩展市场"}</span>
           </button>
           <span className="sdk-detail-crumb">{groupName}</span>
         </div>
@@ -409,13 +443,14 @@ export function SdkPluginDetailView({
             <Icon size={20} />
           </span>
           <div className="sdk-detail-title-wrap">
-            <h1 className="sdk-detail-title">{entry.nameZh}</h1>
+            <div className="sdk-detail-title-line">
+              <h1 className="sdk-detail-title">{entry.nameZh}</h1>
+              <BadgeCheck size={16} className="sdk-detail-verified" aria-hidden="true" />
+            </div>
             <div className="sdk-detail-meta">
               <span>{audienceShort}</span>
               <span aria-hidden="true">·</span>
               <span className="mono">v{entry.version}</span>
-              <span aria-hidden="true">·</span>
-              <span>{groupName}</span>
               <span aria-hidden="true">·</span>
               <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>{readiness.label}</span>
             </div>
@@ -432,184 +467,231 @@ export function SdkPluginDetailView({
         </div>
       </header>
 
-      <div className="sdk-detail-body" data-testid={`sdk-plugin-form-${entry.id}`}>
-        <p className="sdk-detail-desc">{entry.summaryZh}</p>
-
-        {(entry.requires ?? []).length > 0 ? (
-          <div className="sdk-detail-deps">
-            {(entry.requires ?? []).map((depId) => {
-              const depMeta = getOfficialAssistantPluginMeta(depId);
-              const depEnabled = plugins[depId as AssistantPluginId] === true;
-              return (
-                <div key={depId} className="sdk-detail-callout">
-                  <div className="sdk-detail-callout-main">
-                    <Link2 size={14} className="sdk-detail-callout-icon" aria-hidden="true" />
-                    <div className="sdk-detail-callout-copy">
-                      <span className="sdk-detail-callout-title">
-                        联动「{depMeta?.nameZh ?? depId}」
-                      </span>
-                      <span className="sdk-detail-callout-sub">
-                        {depEnabled
-                          ? "联动插件已开启，可直接协同输出。"
-                          : "当前未开启联动插件，将使用本地兜底能力；开启后效果更完整。"}
-                      </span>
-                    </div>
-                  </div>
-                  {onNavigatePlugin && depMeta ? (
-                    <button
-                      type="button"
-                      className="sdk-detail-dep-link"
-                      data-testid={`sdk-plugin-dep-jump-${depMeta.id}`}
-                      onClick={() => onNavigatePlugin(depMeta.id)}
-                    >
-                      <span>前往设置 {depMeta.nameZh}</span>
-                      <ArrowRight size={13} aria-hidden="true" />
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
+      <div className="sdk-detail-grid">
+        <div className="sdk-detail-body" data-testid={`sdk-plugin-form-${entry.id}`}>
+          <div className="sdk-detail-cover-banner">
+            <PluginCoverArt
+              pluginId={entry.id}
+              category={entry.category}
+              variant="banner"
+              badgeLabel={enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null}
+              badgeTone={readiness.state === "needs_config" ? "warn" : "active"}
+            />
           </div>
-        ) : null}
 
-        {hasFields ? (
-          <div className="sdk-detail-section">
-            <h2 className="sdk-detail-sec-title">参数设置</h2>
-            <div className="sdk-setting-rows">
-              {(entry.configFields ?? []).map((field) => {
-                if (field.type === "select" && field.options) {
-                  const val = String(
-                    draft.values[field.key] ?? field.defaultValue ?? field.options[0]?.value ?? "",
-                  );
-                  return (
-                    <div key={field.key} className="sdk-setting-row">
-                      <div className="sdk-setting-row-head">
-                        <span className="sdk-setting-label">{field.label}</span>
-                      </div>
-                      <PocketSelect
-                        size="sm"
-                        ariaLabel={field.label}
-                        value={val}
-                        options={field.options.map((opt) => ({ value: opt.value, label: opt.label }))}
-                        onValueChange={(nextVal) => controller.updateFieldValue(entry.id, field.key, nextVal)}
-                      />
-                    </div>
-                  );
-                }
-                if (field.type === "boolean") {
-                  const checked = draft.values[field.key] === true;
-                  return (
-                    <div key={field.key} className="sdk-setting-row is-inline">
-                      <span className="sdk-setting-label">{field.label}</span>
-                      <PocketSwitch
-                        checked={checked}
-                        label={field.label}
-                        onCheckedChange={(nextBool) => controller.updateFieldValue(entry.id, field.key, nextBool)}
-                      />
-                    </div>
-                  );
-                }
-                if (field.type === "secret") {
-                  const secretView = savedCfg?.secrets?.[field.key];
-                  return (
-                    <div key={field.key} className="sdk-setting-row">
-                      <div className="sdk-setting-row-head">
-                        <span className="sdk-setting-label">{field.label}</span>
-                        {secretView?.set ? (
-                          <span className="sdk-secret-inline">
-                            <span className="sdk-status-word is-mint">
-                              已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
-                            </span>
-                            <button
-                              type="button"
-                              className="sdk-text-action"
-                              disabled={controller.busyPluginId === entry.id}
-                              data-testid={`sdk-plugin-clear-secret-${entry.id}-${field.key}`}
-                              onClick={() => void controller.handleClearSecret(entry, field.key)}
-                            >
-                              清除密钥
-                            </button>
-                          </span>
-                        ) : null}
-                      </div>
-                      <PocketInput
-                        type="password"
-                        autoComplete="off"
-                        className="sdk-detail-input"
-                        value={draft.secrets[field.key] ?? ""}
-                        placeholder={secretView?.set ? "留空保持已封存密钥不变" : field.placeholder || "输入密钥"}
-                        data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
-                        onChange={(e) => controller.updateSecretValue(entry.id, field.key, e.target.value)}
-                      />
-                    </div>
-                  );
-                }
+          <p className="sdk-detail-desc">{entry.summaryZh}</p>
+
+          {(entry.requires ?? []).length > 0 ? (
+            <div className="sdk-detail-deps">
+              {(entry.requires ?? []).map((depId) => {
+                const depMeta = getOfficialAssistantPluginMeta(depId);
+                const depEnabled = plugins[depId as AssistantPluginId] === true;
                 return (
-                  <div key={field.key} className="sdk-setting-row">
-                    <div className="sdk-setting-row-head">
-                      <span className="sdk-setting-label">{field.label}</span>
+                  <div key={depId} className="sdk-detail-callout">
+                    <div className="sdk-detail-callout-main">
+                      <Link2 size={14} className="sdk-detail-callout-icon" aria-hidden="true" />
+                      <div className="sdk-detail-callout-copy">
+                        <span className="sdk-detail-callout-title">
+                          联动「{depMeta?.nameZh ?? depId}」
+                        </span>
+                        <span className="sdk-detail-callout-sub">
+                          {depEnabled
+                            ? "联动插件已开启，可直接协同输出。"
+                            : "当前未开启联动插件，将使用本地兜底能力；开启后效果更完整。"}
+                        </span>
+                      </div>
                     </div>
-                    <PocketInput
-                      type={field.type === "number" ? "number" : "text"}
-                      className="sdk-detail-input"
-                      value={String(draft.values[field.key] ?? "")}
-                      placeholder={field.placeholder ?? ""}
-                      data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
-                      onChange={(e) => controller.updateFieldValue(entry.id, field.key, e.target.value)}
-                    />
+                    {onNavigatePlugin && depMeta ? (
+                      <button
+                        type="button"
+                        className="sdk-detail-dep-link"
+                        data-testid={`sdk-plugin-dep-jump-${depMeta.id}`}
+                        onClick={() => onNavigatePlugin(depMeta.id)}
+                      >
+                        <span>前往设置 {depMeta.nameZh}</span>
+                        <ArrowRight size={13} aria-hidden="true" />
+                      </button>
+                    ) : null}
                   </div>
                 );
               })}
             </div>
+          ) : null}
 
-            {testResult ? (
-              <div
-                className={`sdk-plugin-test-banner ${
-                  testResult.ok ? "is-ok" : testResult.state === "needs_config" ? "is-warn" : "is-err"
-                }`}
-                data-testid={`sdk-plugin-test-result-${entry.id}`}
-              >
-                {testResult.message}
+          {hasFields ? (
+            <div className="sdk-detail-section">
+              <h2 className="sdk-detail-sec-title">参数设置</h2>
+              <div className="sdk-setting-rows">
+                {(entry.configFields ?? []).map((field) => {
+                  if (field.type === "select" && field.options) {
+                    const val = String(
+                      draft.values[field.key] ?? field.defaultValue ?? field.options[0]?.value ?? "",
+                    );
+                    return (
+                      <div key={field.key} className="sdk-setting-row">
+                        <div className="sdk-setting-row-head">
+                          <span className="sdk-setting-label">{field.label}</span>
+                        </div>
+                        <PocketSelect
+                          size="sm"
+                          ariaLabel={field.label}
+                          value={val}
+                          options={field.options.map((opt) => ({ value: opt.value, label: opt.label }))}
+                          onValueChange={(nextVal) => controller.updateFieldValue(entry.id, field.key, nextVal)}
+                        />
+                      </div>
+                    );
+                  }
+                  if (field.type === "boolean") {
+                    const checked = draft.values[field.key] === true;
+                    return (
+                      <div key={field.key} className="sdk-setting-row is-inline">
+                        <span className="sdk-setting-label">{field.label}</span>
+                        <PocketSwitch
+                          checked={checked}
+                          label={field.label}
+                          onCheckedChange={(nextBool) => controller.updateFieldValue(entry.id, field.key, nextBool)}
+                        />
+                      </div>
+                    );
+                  }
+                  if (field.type === "secret") {
+                    const secretView = savedCfg?.secrets?.[field.key];
+                    return (
+                      <div key={field.key} className="sdk-setting-row">
+                        <div className="sdk-setting-row-head">
+                          <span className="sdk-setting-label">{field.label}</span>
+                          {secretView?.set ? (
+                            <span className="sdk-secret-inline">
+                              <span className="sdk-status-word is-accent">
+                                已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="sdk-text-action"
+                                disabled={controller.busyPluginId === entry.id}
+                                data-testid={`sdk-plugin-clear-secret-${entry.id}-${field.key}`}
+                                onClick={() => void controller.handleClearSecret(entry, field.key)}
+                              >
+                                清除密钥
+                              </button>
+                            </span>
+                          ) : null}
+                        </div>
+                        <PocketInput
+                          type="password"
+                          autoComplete="off"
+                          className="sdk-detail-input"
+                          value={draft.secrets[field.key] ?? ""}
+                          placeholder={secretView?.set ? "留空保持已封存密钥不变" : field.placeholder || "输入密钥"}
+                          data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
+                          onChange={(e) => controller.updateSecretValue(entry.id, field.key, e.target.value)}
+                        />
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={field.key} className="sdk-setting-row">
+                      <div className="sdk-setting-row-head">
+                        <span className="sdk-setting-label">{field.label}</span>
+                      </div>
+                      <PocketInput
+                        type={field.type === "number" ? "number" : "text"}
+                        className="sdk-detail-input"
+                        value={String(draft.values[field.key] ?? "")}
+                        placeholder={field.placeholder ?? ""}
+                        data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
+                        onChange={(e) => controller.updateFieldValue(entry.id, field.key, e.target.value)}
+                      />
+                    </div>
+                  );
+                })}
               </div>
-            ) : null}
 
-            <div className="sdk-detail-form-actions">
-              <PocketButton
-                size="sm"
-                variant="soft"
-                disabled={controller.testingId === entry.id}
-                data-testid={`sdk-plugin-test-btn-${entry.id}`}
-                onClick={() => void controller.handleTestConnection(entry)}
-              >
-                {controller.testingId === entry.id ? "测试中…" : "测试连接"}
-              </PocketButton>
-              <PocketButton
-                size="sm"
-                variant="primary"
-                disabled={controller.busyPluginId === entry.id}
-                data-testid={`sdk-plugin-save-btn-${entry.id}`}
-                onClick={() => void controller.handleSaveForm(entry)}
-              >
-                {controller.busyPluginId === entry.id ? "保存中…" : "保存参数"}
-              </PocketButton>
+              {testResult ? (
+                <div
+                  className={`sdk-plugin-test-banner ${
+                    testResult.ok ? "is-ok" : testResult.state === "needs_config" ? "is-warn" : "is-err"
+                  }`}
+                  data-testid={`sdk-plugin-test-result-${entry.id}`}
+                >
+                  {testResult.message}
+                </div>
+              ) : null}
+
+              <div className="sdk-detail-form-actions">
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  disabled={controller.testingId === entry.id}
+                  data-testid={`sdk-plugin-test-btn-${entry.id}`}
+                  onClick={() => void controller.handleTestConnection(entry)}
+                >
+                  {controller.testingId === entry.id ? "测试中…" : "测试连接"}
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  disabled={controller.busyPluginId === entry.id}
+                  data-testid={`sdk-plugin-save-btn-${entry.id}`}
+                  onClick={() => void controller.handleSaveForm(entry)}
+                >
+                  {controller.busyPluginId === entry.id ? "保存中…" : "保存参数"}
+                </PocketButton>
+              </div>
             </div>
-          </div>
-        ) : null}
+          ) : null}
 
-        <div className="sdk-detail-section" data-testid={`sdk-plugin-tools-meta-${entry.id}`}>
-          <div className="sdk-detail-sec-head">
-            <h2 className="sdk-detail-sec-title">提供的能力</h2>
-            <span className="sdk-detail-sec-count">共 {entry.tools.length} 项</span>
-          </div>
-          <div className="sdk-detail-cap-list" aria-label="能力接口清单">
-            {entry.tools.map((tool) => (
-              <div key={tool} className="sdk-detail-cap-row">
-                <code className="sdk-detail-cap-name">{tool}</code>
-                <span className="sdk-detail-cap-kind">{entry.isSdkPlugin ? "标准接口" : "内置能力"}</span>
-              </div>
-            ))}
-          </div>
+          <details
+            className="sdk-detail-cap-fold"
+            data-testid={`sdk-plugin-tools-meta-${entry.id}`}
+          >
+            <summary className="sdk-detail-cap-summary">
+              <ChevronRight size={14} className="sdk-detail-cap-chev" aria-hidden="true" />
+              <span className="sdk-detail-sec-title">包含能力（{entry.tools.length} 项）</span>
+            </summary>
+            <div className="sdk-detail-cap-list" aria-label="能力接口清单">
+              {entry.tools.map((tool) => (
+                <div key={tool} className="sdk-detail-cap-row">
+                  <code className="sdk-detail-cap-name">{tool}</code>
+                  <span className="sdk-detail-cap-kind">{entry.isSdkPlugin ? "标准接口" : "内置能力"}</span>
+                </div>
+              ))}
+            </div>
+          </details>
         </div>
+
+        <aside className="sdk-detail-aside" data-testid="sdk-plugin-detail-aside" aria-label="插件元信息">
+          <div className="sdk-detail-aside-title">插件信息</div>
+          <dl className="sdk-detail-info-list">
+            <div className="sdk-detail-info-row">
+              <dt>版本</dt>
+              <dd className="mono">v{entry.version}</dd>
+            </div>
+            <div className="sdk-detail-info-row">
+              <dt>使用对象</dt>
+              <dd>{audienceShort}</dd>
+            </div>
+            <div className="sdk-detail-info-row">
+              <dt>所属分类</dt>
+              <dd>{groupName}</dd>
+            </div>
+            <div className="sdk-detail-info-row">
+              <dt>联动依赖</dt>
+              <dd>{depNames.length > 0 ? depNames.join("、") : "无"}</dd>
+            </div>
+            <div className="sdk-detail-info-row">
+              <dt>来源</dt>
+              <dd>官方内置</dd>
+            </div>
+            <div className="sdk-detail-info-row">
+              <dt>当前状态</dt>
+              <dd>
+                <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>{readiness.label}</span>
+              </dd>
+            </div>
+          </dl>
+        </aside>
       </div>
     </section>
   );
@@ -624,10 +706,14 @@ export interface SdkPluginCenterSectionProps {
   onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
   /** Optional shared controller (used by PluginsPane to keep single-flight across slices + detail page). */
   controller?: SdkPluginConfigsController;
-  /** `"catalog"` = uniform 2-col catalog rows (PluginsPane / standalone); `"master-detail"` = 2-pane split (AssistantPluginsSpace). */
-  layout?: "catalog" | "master-detail";
+  /** `"catalog"` = 4-group standalone rows; `"master-detail"` = 2-pane split; `"gallery"` = flat 4-col visual cover cards. */
+  layout?: "catalog" | "master-detail" | "gallery";
   /** Optional external detail-page navigation callback (used by PluginsPane to open full-pane subpage). */
   onOpenPlugin?: (id: AssistantPluginId) => void;
+  /** Optional cards prepended into the same gallery grid (used to unify shared extension packs + shared SDK plugins). */
+  leadingCards?: ReactNode;
+  /** Optional cards appended into the same gallery grid. */
+  trailingCards?: ReactNode;
   /** Optional audience filter (`"all"` by default shows all 15 official plugins). */
   audienceFilter?: "all" | "assistant" | "shared";
   /** When true, only renders currently enabled official plugins (for the Installed tab). */
@@ -652,6 +738,8 @@ export function SdkPluginCenterSection({
   controller: externalController,
   layout = "catalog",
   onOpenPlugin,
+  leadingCards,
+  trailingCards,
   audienceFilter = "all",
   enabledOnly = false,
   compact = false,
@@ -728,7 +816,7 @@ export function SdkPluginCenterSection({
     setNarrowDetailOpen(true);
   };
 
-  if (filteredCatalog.length === 0) {
+  if (filteredCatalog.length === 0 && !leadingCards && !trailingCards) {
     if (!emptyText) return null;
     return (
       <div
@@ -737,6 +825,88 @@ export function SdkPluginCenterSection({
         style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "14px 2px" }}
       >
         {emptyText}
+      </div>
+    );
+  }
+
+  /* ---- Mode G: Flat Visual Cover Gallery (Extension Marketplace) ---- */
+  if (layout === "gallery") {
+    return (
+      <div
+        className="sdk-plugin-gallery-wrap"
+        data-testid={testId}
+        data-layout="gallery"
+        data-audience-filter={audienceFilter}
+      >
+        <div className="mkt-gallery-grid sdk-catalog-grid" role="list">
+          {leadingCards}
+          {filteredCatalog.map((entry) => {
+            const enabled = plugins[entry.id] === true;
+            const savedCfg = controller.effectiveConfigs[entry.id];
+            const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+            const { label: catLabel, Icon: CatIcon } = galleryCategoryChipFor(entry);
+            const actionLabel = galleryActionLabelFor(enabled, readiness.state);
+            const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
+            const coverBadgeTone = readiness.state === "needs_config" ? "warn" : "active";
+
+            return (
+              <article
+                key={entry.id}
+                ref={(node) => {
+                  rowRefs.current[entry.id] = node;
+                }}
+                role="listitem"
+                className={`mkt-card${enabled ? " is-installed" : ""}`}
+                data-testid={`sdk-plugin-card-${entry.id}`}
+                data-audience={entry.audience}
+                data-plugin-id={entry.id}
+              >
+                <PluginCoverArt
+                  pluginId={entry.id}
+                  category={entry.category}
+                  badgeLabel={coverBadge}
+                  badgeTone={coverBadgeTone}
+                />
+                <div className="mkt-card-body">
+                  <div className="mkt-card-title-row">
+                    <h4 className="mkt-card-title">
+                      <button
+                        type="button"
+                        className="mkt-card-open-hit"
+                        data-card-trigger={`sdk:${entry.id}`}
+                        onClick={() => selectPlugin(entry)}
+                      >
+                        {entry.nameZh}
+                      </button>
+                    </h4>
+                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
+                  </div>
+                  <div className="mkt-card-meta">官方 · {readiness.label}</div>
+                  <p className="mkt-card-desc" title={entry.summaryZh}>
+                    {entry.summaryZh}
+                  </p>
+                  <div className="mkt-card-foot">
+                    <span className="mkt-cat-chip">
+                      <CatIcon size={11} aria-hidden="true" />
+                      <span className="truncate">{catLabel}</span>
+                    </span>
+                    <div className="mkt-card-actions">
+                      <button
+                        type="button"
+                        className="mkt-card-btn"
+                        data-testid={`sdk-plugin-params-btn-${entry.id}`}
+                        onClick={() => selectPlugin(entry)}
+                      >
+                        {actionLabel}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+          {trailingCards}
+        </div>
       </div>
     );
   }
