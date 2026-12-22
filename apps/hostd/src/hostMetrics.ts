@@ -7,10 +7,19 @@ import type { HostMetrics, HostDiskMetrics, HostGpuMetrics, HostMemoryMetrics } 
 import { HotRead } from "./hotRead.ts";
 
 // A visible panel polls every 2–3 seconds. Coalesce bursts without keeping a background sampler alive.
-const CACHE_MS = 1_000;
-const CPU_INTERVAL_MS = 200; // Span several scheduler ticks even on coarse Windows counters.
-const COMMAND_MS = 1_500; // Leave headroom for the next refresh on machines with slow CIM drivers.
-const PROBE_MS = 1_800;
+export const HOST_METRICS_CACHE_MS = 1_000;
+/** CPU delta sampling window (ms) spanning scheduler ticks even on coarse counters. */
+export const HOST_METRICS_CPU_INTERVAL_MS = 200;
+/** Per-subprocess hard timeout (ms) leaving headroom inside the overall sample budget. */
+export const HOST_METRICS_COMMAND_TIMEOUT_MS = 1_500;
+/** Per-probe budget (ms) so slow sub-collectors fail gracefully inside the total sample budget. */
+export const HOST_METRICS_PROBE_BUDGET_MS = 1_600;
+/** Strict overall wall-clock budget (ms) for one `host.metrics` sample so mobile clients never stall to 6s timeouts. */
+export const HOST_METRICS_TOTAL_BUDGET_MS = 2_000;
+const CACHE_MS = HOST_METRICS_CACHE_MS;
+const CPU_INTERVAL_MS = HOST_METRICS_CPU_INTERVAL_MS;
+const COMMAND_MS = HOST_METRICS_COMMAND_TIMEOUT_MS;
+const PROBE_MS = HOST_METRICS_PROBE_BUDGET_MS;
 const MAX_OUTPUT = 64 * 1024; // Only small numeric command reports are expected.
 const MAX_DISKS = 8; // Limit per-refresh filesystem work independently of the number of open agents.
 const MAX_SENSORS = 32; // Bound sysfs fanout even on large multi-socket servers.
@@ -101,6 +110,7 @@ async function disks(
   s: MetricsSources,
   workspaces: Workspaces,
   inspect: (path: string, primary: boolean) => Promise<Volume | null | undefined>,
+  onCollected?: (disk: HostDiskMetrics) => void,
 ): Promise<HostDiskMetrics[]> {
   const windows = s.platform === "win32";
   const root = windows ? win32.parse(s.systemRoot || s.home).root : "/";
@@ -137,13 +147,15 @@ async function disks(
         : dir === s.home
           ? "Home"
           : `Workspace ${result.length + 1}`;
-    result.push({
+    const entry: HostDiskMetrics = {
       mount,
       totalBytes: blocks * bsize,
       usedBytes: (blocks - bfree) * bsize,
       availableBytes: bavail * bsize,
       usagePct: round((100 * (blocks - bfree)) / blocks),
-    });
+    };
+    result.push(entry);
+    onCollected?.(entry);
   }
   return result;
 }
@@ -262,29 +274,42 @@ function macBytes(raw: string) {
   const exponent = ["", "K", "M", "G", "T"].indexOf(match[2]!.toUpperCase());
   return Math.round(Number(match[1]) * 1024 ** exponent);
 }
-async function macInfo(s: MetricsSources): Promise<PlatformInfo> {
-  const run = (cmd: string, ...args: string[]) => s.run(cmd, args).catch(() => "");
-  const [memory, usage, battery, thermal] = await Promise.all([
-    run("/usr/bin/vm_stat"),
-    run("/usr/sbin/sysctl", "-n", "vm.swapusage"),
-    run("/usr/bin/pmset", "-g", "batt"),
-    run(
+async function macInfo(
+  s: MetricsSources,
+  runProbe?: <T>(key: string, collect: () => Promise<T>, fallback: T) => Promise<T>,
+  partialOut?: PlatformInfo,
+): Promise<PlatformInfo> {
+  const out: PlatformInfo = partialOut ?? { temperatures: [] };
+  const runCmd = (key: string, cmd: string, ...args: string[]) => {
+    const exec = () => s.run(cmd, args).catch(() => "");
+    return runProbe ? runProbe(key, exec, "") : exec();
+  };
+  await Promise.all([
+    runCmd("mac:vm_stat", "/usr/bin/vm_stat").then((memory) => {
+      // Inactive pages are reclaimable. vm_stat's free counter already includes speculative pages.
+      const size = numeric(/page size of (\d+) bytes/.exec(memory)?.[1]);
+      const free = numeric(/Pages free:\s*(\d+)/.exec(memory)?.[1]);
+      const inactive = numeric(/Pages inactive:\s*(\d+)/.exec(memory)?.[1]);
+      if (size && free !== undefined && inactive !== undefined) out.availableBytes = size * (free + inactive);
+    }),
+    runCmd("mac:swap", "/usr/sbin/sysctl", "-n", "vm.swapusage").then((usage) => {
+      swap(out, macBytes(/total\s*=\s*(\S+)/.exec(usage)?.[1] ?? ""), macBytes(/used\s*=\s*(\S+)/.exec(usage)?.[1] ?? ""));
+    }),
+    runCmd("mac:batt", "/usr/bin/pmset", "-g", "batt").then((battery) => {
+      const pct = percent(numeric(/\b(\d+)%/.exec(battery)?.[1]));
+      if (pct !== undefined) out.batteryPct = pct;
+    }),
+    runCmd(
+      "mac:thermal",
       "/usr/bin/osascript",
       "-l",
       "JavaScript",
       "-e",
       'ObjC.import("Foundation"); String($.NSProcessInfo.processInfo.thermalState)',
-    ),
+    ).then((thermal) => {
+      if (/^[0-3]$/.test(thermal.trim())) out.thermalState = ["nominal", "fair", "serious", "critical"][Number(thermal)];
+    }),
   ]);
-  const out: PlatformInfo = { temperatures: [] };
-  // Inactive pages are reclaimable. vm_stat's free counter already includes speculative pages.
-  const size = numeric(/page size of (\d+) bytes/.exec(memory)?.[1]);
-  const free = numeric(/Pages free:\s*(\d+)/.exec(memory)?.[1]),
-    inactive = numeric(/Pages inactive:\s*(\d+)/.exec(memory)?.[1]);
-  if (size && free !== undefined && inactive !== undefined) out.availableBytes = size * (free + inactive);
-  swap(out, macBytes(/total\s*=\s*(\S+)/.exec(usage)?.[1] ?? ""), macBytes(/used\s*=\s*(\S+)/.exec(usage)?.[1] ?? ""));
-  out.batteryPct = percent(numeric(/\b(\d+)%/.exec(battery)?.[1]));
-  if (/^[0-3]$/.test(thermal.trim())) out.thermalState = ["nominal", "fair", "serious", "critical"][Number(thermal)];
   return out;
 }
 
@@ -331,8 +356,10 @@ export class HostMetricsSampler {
   private readonly cache = new HotRead<HostMetrics>(CACHE_MS);
   private readonly active = new Set<string>();
   private readonly source: MetricsSources;
-  constructor(overrides?: Partial<MetricsSources>) {
+  private readonly totalBudgetMs: number;
+  constructor(overrides?: Partial<MetricsSources>, opts?: { totalBudgetMs?: number }) {
     this.source = overrides ? { ...sources, ...overrides } : sources;
+    this.totalBudgetMs = Math.max(100, opts?.totalBudgetMs ?? HOST_METRICS_TOTAL_BUDGET_MS);
   }
   read(workspaces: Workspaces) {
     return this.cache.get("host", () => this.sample(workspaces));
@@ -351,6 +378,7 @@ export class HostMetricsSampler {
         result,
         new Promise<T>((resolve) => {
           timer = setTimeout(() => resolve(fallback), budget);
+          timer.unref?.();
         }),
       ]);
     } finally {
@@ -360,32 +388,100 @@ export class HostMetricsSampler {
   private async sample(workspaces: Workspaces): Promise<HostMetrics> {
     const s = this.source;
     const initial = s.cpus();
-    const platform =
-      s.platform === "linux"
-        ? linuxInfo
-        : s.platform === "darwin"
-          ? macInfo
-          : s.platform === "win32"
-            ? windowsInfo
-            : undefined;
-    const diskDeadline = performance.now() + PROBE_MS;
-    const [latest, volumes, graphics, info] = await Promise.all([
-      s.wait(CPU_INTERVAL_MS).then(() => s.cpus()),
-      // Give the system volume its own slot. A hung network mount must not hide
-      // completed volumes or prevent future samples from reading the system disk.
-      disks(s, workspaces, (path, primary) =>
+    const sampleStartedAt = performance.now();
+    const totalBudgetMs = this.totalBudgetMs;
+    const probeBudgetMs = Math.min(PROBE_MS, totalBudgetMs);
+    const sampleDeadline = sampleStartedAt + totalBudgetMs;
+    const remainingBudgetMs = () => Math.max(0, sampleDeadline - performance.now());
+
+    let settled = false;
+    let latest: os.CpuInfo[] = initial;
+    let volumes: HostDiskMetrics[] = [];
+    let graphics: HostGpuMetrics[] = [];
+    const partialInfo: PlatformInfo = { temperatures: [] };
+
+    const cpuTask = s
+      .wait(CPU_INTERVAL_MS)
+      .then(() => {
+        if (!settled) latest = s.cpus();
+      })
+      .catch(() => {});
+
+    const diskDeadline = sampleStartedAt + probeBudgetMs;
+    const disksTask = disks(
+      s,
+      workspaces,
+      (path, primary) =>
         this.probe(
           primary ? "root" : "secondary",
           () => s.disk(path).catch(() => undefined),
           null,
-          diskDeadline - performance.now(),
+          Math.min(diskDeadline - performance.now(), remainingBudgetMs()),
         ),
-      ),
-      this.probe("gpu", () => gpus(s), []),
-      this.probe<PlatformInfo>("system", async () => (platform ? platform(s) : { temperatures: [] }), {
-        temperatures: [],
-      }),
-    ]);
+      (disk) => {
+        if (!settled) volumes.push(disk);
+      },
+    ).catch(() => {});
+
+    const gpuTask = this.probe("gpu", () => gpus(s), [], Math.min(probeBudgetMs, remainingBudgetMs()))
+      .then((res) => {
+        if (!settled) graphics = res;
+      })
+      .catch(() => {});
+
+    const infoTask = (async () => {
+      if (s.platform === "darwin") {
+        // Collect each macOS command independently so a slow osascript thermal probe never discards
+        // vm_stat/sysctl/pmset metrics or stalls the sample past the overall wall-clock budget.
+        await macInfo(
+          s,
+          (key, collect, fallback) =>
+            this.probe(key, collect, fallback, Math.min(probeBudgetMs, remainingBudgetMs())),
+          partialInfo,
+        );
+        return;
+      }
+      const platformFn =
+        s.platform === "linux" ? linuxInfo : s.platform === "win32" ? windowsInfo : undefined;
+      if (!platformFn) return;
+      const res = await this.probe<PlatformInfo>(
+        "system",
+        () => platformFn(s),
+        { temperatures: [] },
+        Math.min(probeBudgetMs, remainingBudgetMs()),
+      );
+      if (!settled) {
+        partialInfo.temperatures = res.temperatures;
+        if (res.availableBytes !== undefined) partialInfo.availableBytes = res.availableBytes;
+        if (res.swapTotalBytes !== undefined) partialInfo.swapTotalBytes = res.swapTotalBytes;
+        if (res.swapUsedBytes !== undefined) partialInfo.swapUsedBytes = res.swapUsedBytes;
+        if (res.batteryPct !== undefined) partialInfo.batteryPct = res.batteryPct;
+        if (res.thermalState !== undefined) partialInfo.thermalState = res.thermalState;
+      }
+    })().catch(() => {});
+
+    let budgetTimer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([cpuTask, disksTask, gpuTask, infoTask]),
+        new Promise<void>((resolve) => {
+          budgetTimer = setTimeout(resolve, totalBudgetMs);
+          budgetTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(budgetTimer);
+      settled = true;
+    }
+
+    const info: PlatformInfo = {
+      temperatures: partialInfo.temperatures.map((t) => ({ ...t })),
+      ...(partialInfo.availableBytes !== undefined ? { availableBytes: partialInfo.availableBytes } : {}),
+      ...(partialInfo.swapTotalBytes !== undefined ? { swapTotalBytes: partialInfo.swapTotalBytes } : {}),
+      ...(partialInfo.swapUsedBytes !== undefined ? { swapUsedBytes: partialInfo.swapUsedBytes } : {}),
+      ...(partialInfo.batteryPct !== undefined ? { batteryPct: partialInfo.batteryPct } : {}),
+      ...(partialInfo.thermalState !== undefined ? { thermalState: partialInfo.thermalState } : {}),
+    };
     const totalBytes = s.totalmem();
     const availableBytes =
       info.availableBytes !== undefined && info.availableBytes >= 0 && info.availableBytes <= totalBytes
@@ -411,9 +507,9 @@ export class HostMetricsSampler {
       uptimeSec: Math.floor(s.uptime()),
       cpu,
       memory,
-      disks: volumes,
+      disks: volumes.map((v) => ({ ...v })),
       temperatures: info.temperatures,
-      gpus: graphics,
+      gpus: graphics.map((g) => ({ ...g })),
       ...(info.batteryPct !== undefined ? { batteryPct: info.batteryPct } : {}),
       ...(info.thermalState ? { thermalState: info.thermalState } : {}),
     };
