@@ -595,7 +595,7 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
                     id: "n-anchor-1",
                     kind: "alert",
                     title: "进展同步",
-                    text: "刚核对完 [[anchor:a1]] 的状态，一切正常。",
+                    body: "刚核对完 [[anchor:a1]] 的状态，一切正常。",
                     ts: Date.now(),
                     anchors: [
                       {
@@ -607,6 +607,8 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
                       },
                     ],
                   }}
+                  onOpenAgent={() => undefined}
+                  onOpenTask={() => undefined}
                 />
               </div>
             )}
@@ -947,6 +949,7 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
         const inp = document.querySelector('[data-testid="sdk-plugin-form-rss-radar"] input');
         return Boolean(inp && inp.value.includes('feeds.example.com/tech.xml'));
       })()`);
+      await cdp.waitFor(`window.__SCROLL_CALLED_FOR__.includes('sdk-plugin-card-rss-radar')`);
       const scrollCalled = await cdp.evalJson<string[]>(`window.__SCROLL_CALLED_FOR__`);
       assert.ok(scrollCalled.includes("sdk-plugin-card-rss-radar"), `Expected scrollIntoView on rss-radar card, got ${JSON.stringify(scrollCalled)}`);
 

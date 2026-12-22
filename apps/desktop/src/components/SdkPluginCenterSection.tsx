@@ -144,10 +144,8 @@ export function SdkPluginCenterSection({
       delete next[entry.id];
       return next;
     });
-    const rafId = requestAnimationFrame(() => {
-      cardRefs.current[entry.id]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    });
-    return () => cancelAnimationFrame(rafId);
+    // DOM is already committed in useEffect; scroll directly to avoid throttled headless/background rAF.
+    cardRefs.current[entry.id]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [initialExpandedId]);
 
   useEffect(() => {

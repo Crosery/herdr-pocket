@@ -2073,13 +2073,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         </section>
       ) : null}
 
-      {showAgentSlice && (filteredWorkflowPlugins.length > 0 || extraAgentStorePlugins.length > 0) ? (
+      {showAgentSlice && (filteredWorkflowPlugins.length > 0 || extraAgentStorePlugins.length > 0 || audienceFilter === "agent") ? (
         <section className="ext-mkt-sec">
           <div className="ext-sec-row">
             <SetHeading>智能体协同守护</SetHeading>
             <PocketBadge tone="lav">智能体专用</PocketBadge>
           </div>
           <div className="mkt-sec-sub">{PLUGIN_AUDIENCE_META.agent.descriptionZh}</div>
+          {filteredWorkflowPlugins.length === 0 && extraAgentStorePlugins.length === 0 ? (
+            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+              {tab === "installed" ? "暂无已启用的智能体协同守护插件" : "无匹配的智能体协同守护插件"}
+            </div>
+          ) : null}
           {extraAgentStorePlugins.length > 0
             ? tab === "all"
               ? renderUnifiedPluginCards(extraAgentStorePlugins, { label: "智能体专用", tone: "lav" })

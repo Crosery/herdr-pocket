@@ -35,6 +35,7 @@ const MOBILE_SDK_ICON_MAP: Record<string, string> = {
 };
 
 export interface MobileSdkPluginPalette {
+  dark?: boolean;
   ink: string;
   muted: string;
   faint?: string;
@@ -297,7 +298,7 @@ export function MobileSdkPluginCenter({
                     : undefined;
                 const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
                 const badgeStyle = badgeColorsForTone(readiness.tone, p);
-                const isDarkSurface = /^#[012]/i.test(p.surface.trim());
+                const isDarkSurface = p.dark ?? /^#[0123]/i.test(p.surface.trim());
                 const audienceColors =
                   entry.audience === "shared"
                     ? isDarkSurface
