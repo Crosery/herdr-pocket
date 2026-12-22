@@ -276,8 +276,8 @@
 /* /btw Sidechannel Floating Drawer --------------------------------------------------------------------- */
 
 .btw-drawer {
-  width: min(calc(100% - 40px), calc(clamp(46rem, 66cqi, 64rem) - 40px));
-  max-width: calc(clamp(46rem, 66cqi, 64rem) - 40px);
+  width: min(calc(100% - 40px), calc(48rem - 40px));
+  max-width: calc(48rem - 40px);
   margin: 0 auto 8px;
   border-radius: 16px;
   border: 1px solid var(--line-pink);
@@ -286,6 +286,13 @@
   overflow: hidden;
   flex-shrink: 0;
   min-width: 0;
+}
+
+@container chat-stage (min-width: 760px) {
+  .btw-drawer {
+    width: min(calc(100% - 40px), calc(clamp(46rem, 66cqi, 64rem) - 40px));
+    max-width: calc(clamp(46rem, 66cqi, 64rem) - 40px);
+  }
 }
 
 .t3-composer-shell .btw-drawer {
