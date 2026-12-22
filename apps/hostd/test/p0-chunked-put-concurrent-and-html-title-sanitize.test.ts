@@ -121,6 +121,69 @@ describe("TICK-B9-XFER Hostd: ChunkedPutManager concurrency, HTML title sanitiza
       /缺失|不完整/,
       "finish() MUST reject uploads with missing interior chunk holes",
     );
+
+    // [QA P1-1] Exact chunk length guard: reject oversized/shortened middle & tail chunks BEFORE write
+    // so an oversized chunk #0 can NEVER overwrite chunk #1 and silently commit a corrupted file!
+    const exactBegin = await mgr.begin({
+      agentKey: "d/herdr:t1",
+      source: "herdr",
+      localId: "t1",
+      name: "exact-len-guard.bin",
+      mime: "application/octet-stream",
+      totalBytes: customChunkBytes * 2 + 1234, // 3 chunks: 32 KiB, 32 KiB, 1234 B
+    });
+    const exactSession = (mgr as unknown as { sessions: Map<string, { chunkBytes: number }> }).sessions.get(exactBegin.uploadId)!;
+    exactSession.chunkBytes = customChunkBytes;
+
+    const c0Valid = Buffer.alloc(customChunkBytes, 0x11);
+    const c1Valid = Buffer.alloc(customChunkBytes, 0x22);
+    const c2Valid = Buffer.alloc(1234, 0x33);
+
+    // Upload chunk #1 first
+    await mgr.writeChunk(exactBegin.uploadId, 1, c1Valid.toString("base64"));
+
+    // Oversized middle chunk #0 (would spill into chunk #1 bytes if written!) MUST be rejected
+    const c0Oversized = Buffer.alloc(customChunkBytes + 512, 0xee);
+    await assert.rejects(
+      () => mgr.writeChunk(exactBegin.uploadId, 0, c0Oversized.toString("base64")),
+      /长度不匹配/,
+      "oversized middle chunk #0 MUST be rejected before touching disk",
+    );
+
+    // Truncated middle chunk #0 MUST be rejected
+    const c0Short = Buffer.alloc(customChunkBytes - 1, 0xdd);
+    await assert.rejects(
+      () => mgr.writeChunk(exactBegin.uploadId, 0, c0Short.toString("base64")),
+      /长度不匹配/,
+      "shortened middle chunk #0 MUST be rejected",
+    );
+
+    // Oversized tail chunk #2 MUST be rejected
+    await assert.rejects(
+      () => mgr.writeChunk(exactBegin.uploadId, 2, Buffer.alloc(1235, 0xcc).toString("base64")),
+      /长度不匹配/,
+      "oversized tail chunk MUST be rejected",
+    );
+
+    // Truncated tail chunk #2 MUST be rejected
+    await assert.rejects(
+      () => mgr.writeChunk(exactBegin.uploadId, 2, Buffer.alloc(1233, 0xbb).toString("base64")),
+      /长度不匹配/,
+      "truncated tail chunk MUST be rejected",
+    );
+
+    // Supply valid chunk #0 and #2 -> finish succeeds and chunk #1 is 100% uncorrupted (all 0x22)!
+    await mgr.writeChunk(exactBegin.uploadId, 0, c0Valid.toString("base64"));
+    await mgr.writeChunk(exactBegin.uploadId, 2, c2Valid.toString("base64"));
+    const exactFin = await mgr.finish(exactBegin.uploadId);
+    const exactDisk = readFileSync(exactFin.path);
+    const exactExpected = Buffer.concat([c0Valid, c1Valid, c2Valid]);
+    assert.equal(exactDisk.byteLength, exactExpected.byteLength);
+    assert.equal(
+      createHash("sha256").update(exactDisk).digest("hex"),
+      createHash("sha256").update(exactExpected).digest("hex"),
+      "rejected oversized chunk #0 must leave chunk #1 completely intact",
+    );
   });
 
   test("bundleHtmlForRelay & sanitizeBundledHtmlTitle strip multiline \\r\\n\\t and control chars from <title>", async (t) => {

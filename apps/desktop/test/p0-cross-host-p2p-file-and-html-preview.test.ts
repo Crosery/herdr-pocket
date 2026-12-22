@@ -66,6 +66,7 @@ import {
   fetchRemoteHtmlBundleWithFallback,
   loadRemoteTextFileConcurrent,
   resolveRemoteP2pFilePreview,
+  shouldRunRemotePreviewResolver,
 } from "../src/lib/remoteFileFetch.ts";
 import { resolveIsolatedHtmlVisibility } from "../src/lib/isolatedHtmlSurfaceId.ts";
 import { liveStore } from "../src/lib/store.ts";
@@ -373,6 +374,33 @@ describe("TICK-B9-XFER: Cross-Host P2P File/HTML Preview, Healthy WebRTC & Modal
       assert.equal(dropInfo.id, "bomb-id");
       assert.equal(dropInfo.rpcId, bombRpcId);
       assert.equal(dropInfo.reason, "entry-cap-exceeded");
+
+      // (e) [QA P1-3] Adversarial `total > MAX_WEBRTC_CHUNK_PARTS` (2049) MUST extract rpcId from idx=0 and reject pending RPC immediately (0 silent hang!)
+      capturedIds.length = 0;
+      const tooManyPartsRpc = link.call("portal.bundleHtml", { path: "many-parts.html" }, 15_000);
+      assert.equal(capturedIds.length, 1);
+      const tooManyRpcId = capturedIds[0]!;
+      const tMany = Date.now();
+      rpcDc.onmessage?.({
+        data: JSON.stringify({
+          type: "__chunk",
+          id: "many-parts-id",
+          idx: 0,
+          total: 2049,
+          part: `{"type":"rpc_result","id":"${tooManyRpcId}","result":{"html":"<html>`,
+        }),
+      });
+      await assert.rejects(
+        () => tooManyPartsRpc,
+        (err: unknown) => err instanceof DirectError && err.code === "offline",
+        "total > MAX_WEBRTC_CHUNK_PARTS MUST reject pending RPC immediately instead of hanging 15s",
+      );
+      assert.ok(Date.now() - tMany < 1_000, "too-many-parts rejection must happen immediately without waiting 15s");
+      const manyDropInfo = link.getLastDroppedChunkError();
+      assert.ok(manyDropInfo);
+      assert.equal(manyDropInfo.id, "many-parts-id");
+      assert.equal(manyDropInfo.rpcId, tooManyRpcId);
+      assert.equal(manyDropInfo.reason, "too-many-parts");
     } finally {
       restore();
     }
@@ -979,6 +1007,143 @@ describe("TICK-B9-XFER: Cross-Host P2P File/HTML Preview, Healthy WebRTC & Modal
     assert.equal(webLanRes.title, "LAN Doc");
     assert.ok(webLanRes.html.includes("<body>ok</body>"));
 
+    // (a4) [QA P1-4(a)] 12-32 MiB HTML when WebRTC hp-get fails in P2P stage -> sets `webrtcHtmlAttemptedFailed: true`,
+    //      and `fetchRemoteHtmlBundleWithFallback` with `prefetchedTicket` + `skipWebRtcHpGet: true` issues
+    //      ZERO extra `portal.bundleHtml`, ZERO extra `portal.fileTicket`, and ZERO duplicate `hp-get` calls, jumping straight to 4-concurrent `files.readChunk`!
+    let p2pHpGetFailCalls = 0;
+    const p2pFailedHtmlRes = await resolveRemoteP2pFilePreview({
+      ticket: htmlTicket,
+      fallbackTitle: "v0.3.46-beta.8-delivery-report.html",
+      isDirectStreamMedia: false,
+      isDirectFetchBinary: false,
+      isHtml: true,
+      nativeAvailable: true,
+      hasHealthyWebRtc: true,
+      buildLanHttpUrl: () => null,
+      fetchWebRtcFile: async () => {
+        p2pHpGetFailCalls += 1;
+        return null;
+      },
+      requestRelayStreamUrl: async () => null,
+    });
+    assert.equal(p2pFailedHtmlRes.kind, "none");
+    assert.equal(p2pFailedHtmlRes.webrtcHtmlAttemptedFailed, true);
+    assert.equal(p2pHpGetFailCalls, 1);
+
+    let dupBundleCalls = 0;
+    let dupTicketCalls = 0;
+    let dupHpGetCalls = 0;
+    let dedupPeakChunks = 0;
+    let dedupInFlight = 0;
+    const dedupFallbackRes = await fetchRemoteHtmlBundleWithFallback({
+      fallbackTitle: "v0.3.46-beta.8-delivery-report.html",
+      knownSize: htmlTicket.size,
+      prefetchedTicket: htmlTicket,
+      skipWebRtcHpGet: Boolean(p2pFailedHtmlRes.webrtcHtmlAttemptedFailed),
+      hasHealthyWebRtc: true,
+      callBundleHtml: async () => {
+        dupBundleCalls += 1;
+        throw new Error("should not call bundleHtml for >12 MiB HTML");
+      },
+      callFileTicket: async () => {
+        dupTicketCalls += 1;
+        return htmlTicket;
+      },
+      fetchWebRtcFile: async () => {
+        dupHpGetCalls += 1;
+        return null;
+      },
+      readChunk: async (offset, length) => {
+        dedupInFlight += 1;
+        if (dedupInFlight > dedupPeakChunks) dedupPeakChunks = dedupInFlight;
+        await new Promise((r) => setTimeout(r, 3));
+        dedupInFlight -= 1;
+        const slice = bigHtmlBytes.subarray(offset, Math.min(bigHtmlBytes.byteLength, offset + length));
+        return {
+          offset,
+          bytes: slice.byteLength,
+          size: bigHtmlBytes.byteLength,
+          mtime: 1_750_000_000_000,
+          mime: "text/html; charset=utf-8",
+          base64: slice.toString("base64"),
+          eof: offset + slice.byteLength >= bigHtmlBytes.byteLength,
+        };
+      },
+    });
+    assert.equal(dupBundleCalls, 0, "knownSize >12 MiB must skip portal.bundleHtml");
+    assert.equal(dupTicketCalls, 0, "prefetchedTicket must avoid duplicate portal.fileTicket RPC");
+    assert.equal(dupHpGetCalls, 0, "skipWebRtcHpGet must avoid 2nd wasted 6-15s hp-get attempt");
+    assert.ok(dedupPeakChunks >= 3, `expected >= 3 concurrent files.readChunk lanes on immediate fallback, got ${dedupPeakChunks}`);
+    assert.equal(dedupFallbackRes.via, "relay-chunks");
+    assert.equal(dedupFallbackRes.html.length, bigHtml.length);
+
+    // (a5) [QA P1-4(b)] Pure Relay (hasDirectRoute=false) STILL routes remote media (>32 MiB video/audio) to Relay HTTP Range stream!
+    assert.equal(
+      shouldRunRemotePreviewResolver({
+        checkingOwner: false,
+        isLocalOwner: false,
+        streamError: false,
+        effectiveRemoteDeviceId: "host-relay-only",
+        hasDirectRoute: false,
+        hasRelayStreamAuth: true,
+        isDirectStreamMedia: true,
+        isDirectFetchBinary: false,
+        isHtml: false,
+      }),
+      true,
+      "pure Relay media MUST enter remote preview resolver for Relay HTTP Range streaming",
+    );
+    assert.equal(
+      shouldRunRemotePreviewResolver({
+        checkingOwner: false,
+        isLocalOwner: false,
+        streamError: false,
+        effectiveRemoteDeviceId: "host-relay-only",
+        hasDirectRoute: false,
+        hasRelayStreamAuth: false,
+        isDirectStreamMedia: true,
+        isDirectFetchBinary: false,
+        isHtml: false,
+      }),
+      false,
+      "pure Relay media without Relay auth must not run resolver",
+    );
+    assert.equal(
+      shouldRunRemotePreviewResolver({
+        checkingOwner: false,
+        isLocalOwner: false,
+        streamError: false,
+        effectiveRemoteDeviceId: "host-relay-only",
+        hasDirectRoute: false,
+        hasRelayStreamAuth: true,
+        isDirectStreamMedia: false,
+        isDirectFetchBinary: false,
+        isHtml: true,
+      }),
+      false,
+      "pure Relay HTML without direct route goes directly to htmlKey bundle/chunk path",
+    );
+    let pureRelayMediaStreamCalls = 0;
+    const pureRelayMediaRes = await resolveRemoteP2pFilePreview({
+      ticket: null,
+      fallbackTitle: "concert-180mb.mp4",
+      isDirectStreamMedia: true,
+      isDirectFetchBinary: false,
+      isHtml: false,
+      nativeAvailable: true,
+      hasHealthyWebRtc: false,
+      buildLanHttpUrl: () => null,
+      fetchWebRtcFile: async () => null,
+      requestRelayStreamUrl: async () => {
+        pureRelayMediaStreamCalls += 1;
+        return "https://pocket.example.com/v1/portal-fs/stream/tok-relay/concert-180mb.mp4";
+      },
+    });
+    assert.equal(pureRelayMediaStreamCalls, 1);
+    assert.equal(pureRelayMediaRes.kind, "stream-url");
+    assert.equal(pureRelayMediaRes.via, "relay-stream");
+    assert.equal(pureRelayMediaRes.url, "https://pocket.example.com/v1/portal-fs/stream/tok-relay/concert-180mb.mp4");
+
     // (b) Pure Relay 19.9 MB HTML: `portal.bundleHtml` rejects with limit -> auto falls back to 4-concurrent `files.readChunk` + `registerMemHtmlPreview`
     let bundleAttempts = 0;
     let inFlightChunks = 0;
@@ -1078,29 +1243,48 @@ describe("TICK-B9-XFER: Cross-Host P2P File/HTML Preview, Healthy WebRTC & Modal
     }
 
     const harnessEntry = `
-      import React, { useMemo, useState } from "react";
+      import React, { useContext, useEffect, useMemo, useState } from "react";
       import { createRoot } from "react-dom/client";
       import "./src/styles/tokens.css";
       import "./src/styles/app.css";
       import "./src/styles/file-editor.css";
       import { IsolatedHtmlPreviewStage } from "./src/components/IsolatedHtmlPreviewStage";
-      import { PocketModal, ToastProvider, overlayStore } from "./src/components/PocketUI";
+      import { ModalOverlayDepthContext, PocketModal, ToastProvider, overlayStore } from "./src/components/PocketUI";
 
       const calls: Array<{ op: string; id: string; detail?: unknown }> = [];
       const w = window as unknown as Record<string, unknown>;
       w.__MODAL_IPC_CALLS__ = calls;
       w.__OVERLAY_STORE__ = overlayStore;
 
+      function OuterNonModalOverlay({ children }: { children: React.ReactNode }) {
+        const parentDepth = useContext(ModalOverlayDepthContext);
+        useEffect(() => {
+          overlayStore.set((s) => ({ open: s.open + 1 }));
+          return () => {
+            overlayStore.set((s) => ({ open: Math.max(0, s.open - 1) }));
+          };
+        }, []);
+        return (
+          <ModalOverlayDepthContext.Provider value={parentDepth + 1}>
+            <div data-testid="outer-peek-overlay" style={{ position: "fixed", inset: 0 }}>
+              {children}
+            </div>
+          </ModalOverlayDepthContext.Provider>
+        );
+      }
+
       function Harness() {
-        const [scenario, setScenario] = useState<"portal-modal" | "workspace">("portal-modal");
+        const [scenario, setScenario] = useState<"portal-modal" | "workspace" | "peek-nested-modal">("portal-modal");
         const [portalOpen, setPortalOpen] = useState(true);
         const [confirmOpen, setConfirmOpen] = useState(false);
         const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+        const [thirdLayerOpen, setThirdLayerOpen] = useState(false);
 
         w.__SET_SCENARIO__ = setScenario;
         w.__SET_PORTAL_OPEN__ = setPortalOpen;
         w.__SET_CONFIRM_OPEN__ = setConfirmOpen;
         w.__SET_WORKSPACE_MODAL_OPEN__ = setWorkspaceModalOpen;
+        w.__SET_THIRD_LAYER_OPEN__ = setThirdLayerOpen;
 
         const adapter = useMemo(
           () => ({
@@ -1143,6 +1327,26 @@ describe("TICK-B9-XFER: Cross-Host P2P File/HTML Preview, Healthy WebRTC & Modal
                   <div data-testid="nested-confirm-body">Confirm action?</div>
                 </PocketModal>
               </PocketModal>
+            ) : scenario === "peek-nested-modal" ? (
+              <OuterNonModalOverlay>
+                <PocketModal open={true} onOpenChange={() => {}} title="Peek -> PortalViewerModal" width={920}>
+                  <div style={{ width: 820, height: 480, display: "flex", flexDirection: "column" }}>
+                    <IsolatedHtmlPreviewStage
+                      surfaceId="hp-peek-modal-preview-01"
+                      url="pocket-local://localhost/cap/mem-a1b2c3d4/peek-report.html"
+                      title="peek-report.html"
+                      byteSize={20_866_662}
+                      active={true}
+                      hidden={false}
+                      onViewSource={() => {}}
+                      nativeAdapter={adapter}
+                    />
+                  </div>
+                  <PocketModal open={thirdLayerOpen} onOpenChange={setThirdLayerOpen} title="Third Layer Dialog" width={420}>
+                    <div data-testid="third-layer-body">Third layer overlay</div>
+                  </PocketModal>
+                </PocketModal>
+              </OuterNonModalOverlay>
             ) : (
               <div style={{ width: 820, height: 480, display: "flex", flexDirection: "column" }}>
                 <IsolatedHtmlPreviewStage
@@ -1306,6 +1510,56 @@ describe("TICK-B9-XFER: Cross-Host P2P File/HTML Preview, Healthy WebRTC & Modal
       return vis.length ? vis[vis.length - 1].detail : null;
     })()`);
     assert.equal(step4LastVis, false, "main workspace (baseOverlayDepth=0) MUST still hide on any modal (overlaysOpen=1)");
+
+    // 5) [QA P1-2] Outer non-PocketModal overlay (PeekOverlay / PureAssistantStage drawer: increments overlayStore + provides parentDepth+1)
+    //    wrapping PocketModal + IsolatedHtmlPreviewStage -> overlaysOpen=2, baseDepth=2 renders normally (0 pause deadlock),
+    //    3rd-layer dialog (overlaysOpen=3) immediately hides, closing 3rd layer restores immediately!
+    await cdp.evalJson(`window.__SET_WORKSPACE_MODAL_OPEN__(false); window.__SET_SCENARIO__('peek-nested-modal')`);
+    await cdp.waitFor(
+      "window.__OVERLAY_STORE__.get().open === 2 && window.__MODAL_IPC_CALLS__.some(c => c.op === 'open' && c.id === 'hp-peek-modal-preview-01') && document.querySelector('[data-surface-id=\"hp-peek-modal-preview-01\"]')?.getAttribute('data-visible') === '1'",
+    );
+    const step5 = await cdp.evalJson<{
+      overlaysOpen: number;
+      visibleAttr: string | null;
+      text: string;
+      lastVisible: unknown;
+    }>(`(() => {
+      const root = document.querySelector('[data-surface-id="hp-peek-modal-preview-01"]');
+      const vis = window.__MODAL_IPC_CALLS__.filter(c => c.id === 'hp-peek-modal-preview-01' && c.op === 'visible');
+      return {
+        overlaysOpen: window.__OVERLAY_STORE__.get().open,
+        visibleAttr: root?.getAttribute('data-visible') ?? null,
+        text: root?.textContent ?? '',
+        lastVisible: vis.length ? vis[vis.length - 1].detail : null,
+      };
+    })()`);
+    assert.equal(step5.overlaysOpen, 2);
+    assert.equal(step5.visibleAttr, "1", "PeekOverlay/drawer -> PocketModal -> IsolatedHtmlPreviewStage MUST stay visible at overlaysOpen=2, baseDepth=2");
+    assert.equal(step5.lastVisible, true);
+    assert.equal(step5.text.includes("预览已暂停"), false, "MUST NOT deadlock on pause placeholder inside PeekOverlay -> PortalViewerModal");
+
+    // Open 3rd-layer dialog (`overlaysOpen === 3`) -> MUST hide immediately!
+    await cdp.evalJson(`window.__SET_THIRD_LAYER_OPEN__(true)`);
+    await cdp.waitFor(
+      "window.__OVERLAY_STORE__.get().open === 3 && document.querySelector('[data-surface-id=\"hp-peek-modal-preview-01\"]')?.getAttribute('data-visible') === '0'",
+    );
+    const step5bLastVis = await cdp.evalJson<unknown>(`(() => {
+      const vis = window.__MODAL_IPC_CALLS__.filter(c => c.id === 'hp-peek-modal-preview-01' && c.op === 'visible');
+      return vis.length ? vis[vis.length - 1].detail : null;
+    })()`);
+    assert.equal(step5bLastVis, false, "3rd-layer dialog (overlaysOpen=3 > baseDepth=2) MUST hide child WebView");
+
+    // Close 3rd-layer dialog (`overlaysOpen === 2`) -> MUST restore immediately!
+    await cdp.evalJson(`window.__SET_THIRD_LAYER_OPEN__(false)`);
+    await cdp.waitFor(
+      "window.__OVERLAY_STORE__.get().open === 2 && document.querySelector('[data-surface-id=\"hp-peek-modal-preview-01\"]')?.getAttribute('data-visible') === '1'",
+    );
+    const step5cLastVis = await cdp.evalJson<unknown>(`(() => {
+      const vis = window.__MODAL_IPC_CALLS__.filter(c => c.id === 'hp-peek-modal-preview-01' && c.op === 'visible');
+      return vis.length ? vis[vis.length - 1].detail : null;
+    })()`);
+    assert.equal(step5cLastVis, true, "closing 3rd-layer dialog MUST restore browserSetVisible(true)");
+
     assert.deepEqual(cdp.pageErrors, [], `unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
     assert.deepEqual(cdp.consoleErrors, [], `unexpected console errors: ${JSON.stringify(cdp.consoleErrors)}`);
   });

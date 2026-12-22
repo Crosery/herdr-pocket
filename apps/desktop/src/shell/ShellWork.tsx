@@ -1,8 +1,8 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, lazy, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Lock, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
-import { PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
+import { ModalOverlayDepthContext, PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ProcessDetailModalHost } from "../components/ProcessDetailModal";
 import { ChatTimelineRows } from "../components/ChatTimeline";
@@ -6046,6 +6046,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
 
 /** An agent shown over the work area without opening a tab (Herdr's peek). */
 export const PeekOverlay = memo(function PeekOverlay() {
+  const parentOverlayDepth = useContext(ModalOverlayDepthContext);
   const key = shellStore.use((s) => s.peek);
   const agent = useAgent(key);
   const [peekMode, setPeekMode] = useState<AgentPaneMode | undefined>(undefined);
@@ -6089,7 +6090,8 @@ export const PeekOverlay = memo(function PeekOverlay() {
   }, [inSubView, key, mode]);
   if (!key) return null;
   return (
-    <div className="v3-peek-backdrop" onPointerDown={(e) => e.target === e.currentTarget && setPeek(null)}>
+    <ModalOverlayDepthContext.Provider value={parentOverlayDepth + 1}>
+      <div className="v3-peek-backdrop" onPointerDown={(e) => e.target === e.currentTarget && setPeek(null)}>
       <section className="v3-pane v3-peek" role="dialog" aria-label="预览 Agent">
         <div className="v3-pane-head">
           {agent ? <VendorIcon harness={agent.harness} isShell={agent.isShell} size={14} /> : null}
@@ -6152,6 +6154,7 @@ export const PeekOverlay = memo(function PeekOverlay() {
         </div>
         {agent ? <ProcessDetailModalHost agent={agent} /> : null}
       </section>
-    </div>
+      </div>
+    </ModalOverlayDepthContext.Provider>
   );
 });

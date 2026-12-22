@@ -348,9 +348,14 @@ export class ChunkedPutManager {
     if (dataB64.length > maxChunkB64) throw new Error("单个分片超过大小上限");
     const buf = Buffer.from(dataB64, "base64");
     const offset = index * session.chunkBytes;
-    const expectedChunks = Math.ceil(session.totalBytes / session.chunkBytes);
+    const expectedChunks = Math.max(1, Math.ceil(session.totalBytes / session.chunkBytes));
     if (index >= expectedChunks || offset + buf.length > session.totalBytes + 4096) {
       throw new Error("上传数据超出声明大小");
+    }
+    const expectedLen =
+      index < expectedChunks - 1 ? session.chunkBytes : session.totalBytes - offset;
+    if (buf.length !== expectedLen) {
+      throw new Error(`分片长度不匹配（分片 #${index} 期望 ${expectedLen} 字节，实际 ${buf.length} 字节）`);
     }
     const fh = await open(session.partPath, "r+");
     try {

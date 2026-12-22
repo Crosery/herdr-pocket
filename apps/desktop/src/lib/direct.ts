@@ -2412,7 +2412,6 @@ export class DirectLink {
         !Number.isInteger(idx) ||
         !Number.isInteger(total) ||
         total <= 0 ||
-        total > MAX_WEBRTC_CHUNK_PARTS ||
         idx < 0 ||
         idx >= total ||
         part === null
@@ -2424,6 +2423,12 @@ export class DirectLink {
       }
       const partRpcId = idx === 0 ? extractRpcResultIdFromChunkPart(part) : undefined;
       const chunkBytes = part.length * 2;
+      if (total > MAX_WEBRTC_CHUNK_PARTS) {
+        const existing = this.partials.get(id);
+        deletePartial(id);
+        this.failDroppedPartial(id, "too-many-parts", chunkBytes, existing?.rpcId ?? partRpcId);
+        return;
+      }
       const singleEntryByteCap = Math.min(RPC_MAX_PARTIAL_BYTES, MAX_WEBRTC_PARTIALS_BYTES);
       if (chunkBytes > singleEntryByteCap) {
         const existing = this.partials.get(id);

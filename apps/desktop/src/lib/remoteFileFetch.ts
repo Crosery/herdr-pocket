@@ -56,10 +56,37 @@ export type RemoteP2pPreviewResolution =
   | { kind: "media-blob"; blob: Blob; size: number; via: "webrtc" }
   | { kind: "binary-bytes"; bytes: Uint8Array; size: number; via: "webrtc" }
   | { kind: "p2p-html"; html: string; title: string; size: number; via: "webrtc" }
-  | { kind: "none"; size: number };
+  | { kind: "none"; size: number; webrtcHtmlAttemptedFailed?: boolean };
+
+/**
+ * Pure gate deciding whether a remote file tab should enter the P2P/HTTP-stream preview resolver:
+ * - When a direct route (`LAN`/`VPN`/`WebRTC`) is open: handles media, PDF/Office binaries, and HTML.
+ * - On pure Relay (no direct route): STILL allows remote media (`isDirectStreamMedia`) when Relay
+ *   auth is available so >32 MiB audio/video streams via `POST /v1/portal-fs/stream-session` (4-block prefetch).
+ */
+export function shouldRunRemotePreviewResolver(opts: {
+  checkingOwner: boolean;
+  isLocalOwner: boolean;
+  streamError: boolean;
+  effectiveRemoteDeviceId?: string;
+  hasDirectRoute: boolean;
+  hasRelayStreamAuth: boolean;
+  isDirectStreamMedia: boolean;
+  isDirectFetchBinary: boolean;
+  isHtml: boolean;
+}): boolean {
+  if (opts.checkingOwner || opts.isLocalOwner || opts.streamError || !opts.effectiveRemoteDeviceId) {
+    return false;
+  }
+  if (opts.hasDirectRoute && (opts.isDirectStreamMedia || opts.isDirectFetchBinary || opts.isHtml)) {
+    return true;
+  }
+  return Boolean(opts.isDirectStreamMedia && opts.hasRelayStreamAuth);
+}
 
 export interface ResolveRemoteP2pFilePreviewOptions {
-  ticket: PortalFileTicket;
+  /** Host file ticket; optional (`null`) on pure-Relay media streams where Relay mints the ticket directly. */
+  ticket: PortalFileTicket | null;
   fallbackTitle: string;
   isDirectStreamMedia: boolean;
   isDirectFetchBinary: boolean;
@@ -86,25 +113,26 @@ export interface ResolveRemoteP2pFilePreviewOptions {
  *    - media `<= 64 MiB` (`WEBRTC_MEDIA_DIRECT_PREFETCH_MAX_BYTES`)
  *    - PDF/Office binaries `<= 128 MiB`
  *    - HTML `12 MiB < size <= 32 MiB` (bypasses 12 MiB `portal.bundleHtml` ceiling immediately)
- * 3. Relay HTTP Range streaming fallback (media only, e.g. >64 MiB video or when P2P fails/unavailable).
+ * 3. Relay HTTP Range streaming fallback (media only: pure Relay without P2P, >64 MiB video, or `hp-get` failed).
  */
 export async function resolveRemoteP2pFilePreview(
   opts: ResolveRemoteP2pFilePreviewOptions,
 ): Promise<RemoteP2pPreviewResolution> {
   const { ticket } = opts;
-  if (ticket.isDir) return { kind: "none", size: 0 };
+  if (ticket?.isDir) return { kind: "none", size: 0 };
+  const ticketSize = ticket?.size ?? 0;
   const fetchFn = opts.fetchFn ?? fetch;
 
   // Priority 1: LAN/VPN direct HTTP (0-copy)
-  const candidateUrl = opts.buildLanHttpUrl();
-  if (candidateUrl) {
+  const candidateUrl = ticket ? opts.buildLanHttpUrl() : null;
+  if (candidateUrl && ticket) {
     const headOk = await fetchFn(candidateUrl, {
       method: "HEAD",
       ...(opts.probeSignal ? { signal: opts.probeSignal } : {}),
     })
       .then((r) => r.ok)
       .catch(() => false);
-    if (opts.signal?.aborted) return { kind: "none", size: ticket.size };
+    if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
     if (headOk) {
       if (opts.isHtml && !opts.nativeAvailable && isCrossOriginHttpUrl(candidateUrl, opts.currentOrigin)) {
         const htmlText = await fetchFn(candidateUrl, {
@@ -117,19 +145,21 @@ export async function resolveRemoteP2pFilePreview(
             kind: "web-blob-html",
             html: htmlText,
             title: extractHtmlTitleFromText(htmlText, opts.fallbackTitle),
-            size: ticket.size,
+            size: ticketSize,
             via: "http-p2p-blob",
           };
         }
       }
-      return { kind: "stream-url", url: candidateUrl, size: ticket.size, via: "http-p2p" };
+      return { kind: "stream-url", url: candidateUrl, size: ticketSize, via: "http-p2p" };
     }
   }
 
-  if (opts.signal?.aborted) return { kind: "none", size: ticket.size };
+  if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
+
+  let webrtcHtmlAttemptedFailed = false;
 
   // Priority 2: WebRTC P2P binary `hp-get` BEFORE Relay HTTP stream
-  if (opts.hasHealthyWebRtc) {
+  if (ticket && opts.hasHealthyWebRtc) {
     if (opts.isDirectStreamMedia && ticket.size <= WEBRTC_MEDIA_DIRECT_PREFETCH_MAX_BYTES) {
       const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
       if (got) {
@@ -170,20 +200,25 @@ export async function resolveRemoteP2pFilePreview(
           via: "webrtc",
         };
       }
+      webrtcHtmlAttemptedFailed = true;
     }
   }
 
-  if (opts.signal?.aborted) return { kind: "none", size: ticket.size };
+  if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
 
-  // Priority 3: Relay HTTP Range stream fallback (media only: >64 MiB video or P2P unavailable/failed)
+  // Priority 3: Relay HTTP Range stream fallback (media only: pure Relay, >64 MiB video, or P2P unavailable/failed)
   if (opts.isDirectStreamMedia) {
     const relayUrl = await opts.requestRelayStreamUrl(opts.signal).catch(() => null);
     if (relayUrl) {
-      return { kind: "stream-url", url: relayUrl, size: ticket.size, via: "relay-stream" };
+      return { kind: "stream-url", url: relayUrl, size: ticketSize, via: "relay-stream" };
     }
   }
 
-  return { kind: "none", size: ticket.size };
+  return {
+    kind: "none",
+    size: ticketSize,
+    ...(webrtcHtmlAttemptedFailed ? { webrtcHtmlAttemptedFailed: true } : {}),
+  };
 }
 
 function isPermanentHtmlFetchError(err: unknown): boolean {
@@ -197,6 +232,10 @@ function isPermanentHtmlFetchError(err: unknown): boolean {
 export interface FetchRemoteHtmlBundleOptions {
   fallbackTitle: string;
   knownSize?: number | null;
+  /** Reuses a previously fetched ticket for the same file/retry cycle to avoid duplicate `portal.fileTicket` RPCs. */
+  prefetchedTicket?: PortalFileTicket | null;
+  /** Skips WebRTC `hp-get` when the P2P stage already attempted and failed it for this file/retry cycle. */
+  skipWebRtcHpGet?: boolean;
   signal?: AbortSignal;
   hasHealthyWebRtc?: boolean;
   onProgress?: (loadedBytes: number, totalBytes: number) => void;
@@ -251,10 +290,14 @@ export async function fetchRemoteHtmlBundleWithFallback(
 
   // Fallback path for 12-32 MiB HTML or failed/oversized `portal.bundleHtml`
   let ticket: PortalFileTicket;
-  try {
-    ticket = await opts.callFileTicket();
-  } catch (ticketErr) {
-    throw bundleErr ?? ticketErr;
+  if (opts.prefetchedTicket) {
+    ticket = opts.prefetchedTicket;
+  } else {
+    try {
+      ticket = await opts.callFileTicket();
+    } catch (ticketErr) {
+      throw bundleErr ?? ticketErr;
+    }
   }
   if (opts.signal?.aborted) {
     throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
@@ -274,7 +317,7 @@ export async function fetchRemoteHtmlBundleWithFallback(
     throw new Error("超过中继预览上限，请用直连或下载查看");
   }
 
-  if (opts.hasHealthyWebRtc && opts.fetchWebRtcFile) {
+  if (!opts.skipWebRtcHpGet && opts.hasHealthyWebRtc && opts.fetchWebRtcFile) {
     const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
     if (got) {
       const rawBytes = new Uint8Array(await got.blob.arrayBuffer());
