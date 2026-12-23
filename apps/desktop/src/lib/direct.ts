@@ -25,6 +25,8 @@ import {
   portalCodecToMime,
   jsChaCha20Poly1305,
   utf8Decode,
+  computeInteractiveRttThresholdMs,
+  detectWebRtcProxyHairpin,
   type DirectOffer,
   type PortalFrameTransport,
   type RpcError,
@@ -33,9 +35,18 @@ import {
   type StreamKind,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
+  type WebRtcProxyHairpinReason,
+  type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
+import {
+  canPortalUseWebRtc,
+  canStreamUseDirectTransport,
+  extractSelectedCandidatePair,
+  type DirectStreamPolicyInput,
+  type PortalWebRtcPolicyInput,
+} from "./directRouting";
 
-export { formatDirectWsHost };
+export { formatDirectWsHost, canPortalUseWebRtc, canStreamUseDirectTransport, type DirectStreamPolicyInput, type PortalWebRtcPolicyInput };
 import { native, type LocalDirectBootstrap } from "./native";
 import { logger } from "./log";
 import { transportTraffic } from "./transportTraffic";
@@ -250,28 +261,8 @@ export interface WebRtcQualitySnapshot {
   slowRpcCount: number;
   hostQueueBytes: number;
   degraded: boolean;
-}
-
-function maskCandidateAddress(raw: string): string {
-  const h = raw.trim();
-  if (
-    !h ||
-    h === "?" ||
-    h === "127.0.0.1" ||
-    h === "::1" ||
-    h.startsWith("10.") ||
-    h.startsWith("192.168.") ||
-    /^172\.(?:1[6-9]|2\d|3[01])\./.test(h) ||
-    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) ||
-    /^198\.18\./.test(h) ||
-    h.endsWith(".local")
-  ) {
-    return h;
-  }
-  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(h);
-  if (v4) return `${v4[1]}.x.x`;
-  if (h.includes(":")) return `${h.split(":").slice(0, 2).join(":")}:xxxx`;
-  return h;
+  proxyHairpin?: boolean;
+  hairpinReason?: WebRtcProxyHairpinReason | null;
 }
 
 interface PartialRpcChunk {
@@ -401,52 +392,6 @@ export function computeWebRtcStreamRttBudgetMs(relayRttMs?: number | null): numb
   return relayRttMs && relayRttMs > 0
     ? Math.max(WEBRTC_BURST_PROBE_MIN_BUDGET_MS, relayRttMs * WEBRTC_BURST_PROBE_RELAY_MULTIPLIER)
     : WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS;
-}
-
-export interface PortalWebRtcPolicyInput {
-  open: boolean;
-  burstProbeTimedOut: boolean;
-  udpLossRate: number;
-  rttMs: number | null;
-  consecutiveTimeouts?: number;
-  bufferedAmount?: number;
-}
-
-export interface DirectStreamPolicyInput extends PortalWebRtcPolicyInput {
-  stream: StreamKind;
-  transportKind: "ws" | "webrtc";
-  streamProbePassed: boolean;
-  degradedForInteractive: boolean;
-}
-
-/**
- * Portal video media streams (`hp-portal`, unreliable binary channel) prefer healthy WebRTC P2P even
- * when RTT (e.g. 36-110ms) exceeds the strict LAN-relay burst-probe budget, as long as the link is
- * open, did not time out on burst probe, has low UDP loss, and stays within the 250ms default budget.
- */
-export function canPortalUseWebRtc(input: PortalWebRtcPolicyInput): boolean {
-  if (!input.open) return false;
-  if (input.burstProbeTimedOut) return false;
-  if ((input.consecutiveTimeouts ?? 0) > 0) return false;
-  if ((input.bufferedAmount ?? 0) > WEBRTC_CONGESTED_BYTES) return false;
-  if (!Number.isFinite(input.udpLossRate) || input.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
-  if (input.rttMs === null || !Number.isFinite(input.rttMs) || input.rttMs <= 0) return false;
-  return input.rttMs <= WEBRTC_BURST_PROBE_DEFAULT_BUDGET_MS;
-}
-
-/**
- * Policy deciding whether a stream subscription should use a DirectLink instead of Relay:
- * - Non-WebRTC (`local` / `lan-p2p` / `vpn-p2p`) links host all streams whenever open.
- * - `portal` streams prefer WebRTC P2P whenever `canPortalUseWebRtc` holds.
- * - Non-portal control/terminal streams strictly keep full burst-probe and interactive quality-gate protection.
- */
-export function canStreamUseDirectTransport(input: DirectStreamPolicyInput): boolean {
-  if (!input.open) return false;
-  if (input.transportKind !== "webrtc") return true;
-  if (input.stream === "portal") {
-    return canPortalUseWebRtc(input);
-  }
-  return input.streamProbePassed && !input.degradedForInteractive;
 }
 
 export interface WebRtcRecoverySampleInput {
@@ -1268,6 +1213,11 @@ export class DirectLink {
   private rttMs: number | null = null;
   private rollingAppRttMs: number | null = null;
   private iceRttMs: number | null = null;
+  private selectedLocalCandType: string | null = null;
+  private selectedRemoteCandType: string | null = null;
+  private selectedLocalIp: string | null = null;
+  private selectedRemoteIp: string | null = null;
+  private proxyHairpinReason: WebRtcProxyHairpinReason | null = null;
   private udpLossRate = 0;
   private lastHighLossAt = 0;
   private prevStatsReqSent: number | null = null;
@@ -1287,6 +1237,7 @@ export class DirectLink {
   private missedPongs = 0;
   private activeRxPongReprobes = 0;
   private consecutiveTimeouts = 0;
+  private readTimeoutPendingProbe = false;
   private slowRpcCount = 0;
   private lastSlowRpcAt = 0;
   private provenHealthyTraffic = false;
@@ -1503,24 +1454,54 @@ export class DirectLink {
     return this.transportKind !== "webrtc" || this.streamProbePassed;
   }
 
+  /** Evaluates proxy-hairpin routing status from selected ICE candidate pair + RTT telemetry. */
+  getProxyHairpinVerdict(relayRttMs?: number | null): WebRtcProxyHairpinVerdict {
+    if (this.transportKind !== "webrtc") return { isHairpin: false, effectiveRttMs: this.rttMs };
+    const resolvedRelayRtt =
+      relayRttMs !== undefined ? relayRttMs : (this.handlers.getRelayRttMs?.() ?? this.lastKnownRelayRttMs);
+    const verdict = detectWebRtcProxyHairpin({
+      localCandidateType: this.selectedLocalCandType,
+      remoteCandidateType: this.selectedRemoteCandType,
+      localIp: this.selectedLocalIp,
+      remoteIp: this.selectedRemoteIp,
+      iceRttMs: this.iceRttMs,
+      appRttMs: this.rttMs,
+      relayRttMs: resolvedRelayRtt,
+    });
+    if (verdict.isHairpin) return verdict;
+    if (this.proxyHairpinReason !== null) {
+      return { isHairpin: true, reason: this.proxyHairpinReason, effectiveRttMs: verdict.effectiveRttMs };
+    }
+    return verdict;
+  }
+
+  /** True when this WebRTC link is flagged as an overseas proxy hairpin or far slower than Relay. */
+  isProxyHairpin(relayRttMs?: number | null): boolean {
+    return this.getProxyHairpinVerdict(relayRttMs).isHairpin;
+  }
+
   /**
    * True when this direct link is eligible to host the specified `stream` kind.
-   * Portal media streams (`stream === "portal"`) prefer healthy WebRTC P2P (`hp-portal`) even when
-   * steady RTT exceeds the strict LAN-relay burst-probe budget; non-portal streams keep full gating.
+   * Portal media streams (`stream === "portal"`) prefer healthy domestic WebRTC P2P (`hp-portal`)
+   * while blocking proxy hairpins, `>=2%` loss, and slow-vs-Relay routes.
    */
   canHostStream(stream?: StreamKind, relayRttMs?: number | null): boolean {
+    const resolvedRelayRtt =
+      relayRttMs !== undefined ? relayRttMs : (this.handlers.getRelayRttMs?.() ?? this.lastKnownRelayRttMs);
     const effectiveRtt = this.rttMs ?? this.iceRttMs;
     return canStreamUseDirectTransport({
       stream: stream ?? "terminal",
       open: this.open,
       transportKind: this.transportKind,
       streamProbePassed: this.streamProbePassed,
-      degradedForInteractive: this.isDegradedForInteractive(relayRttMs),
+      degradedForInteractive: this.isDegradedForInteractive(resolvedRelayRtt),
       burstProbeTimedOut: this.burstProbeTimedOut,
       udpLossRate: this.udpLossRate,
       rttMs: effectiveRtt,
+      relayRttMs: resolvedRelayRtt,
       consecutiveTimeouts: this.consecutiveTimeouts,
       bufferedAmount: this.getBufferedAmount(),
+      hairpin: this.getProxyHairpinVerdict(resolvedRelayRtt),
     });
   }
 
@@ -1562,6 +1543,12 @@ export class DirectLink {
     if (this.transportKind !== "webrtc" || this.closed || !this.open) return;
     if (this.burstProbeInFlight || !this.initialBurstProbeCompleted || this.burstProbeTimedOut) return;
     const relayRttMs = this.handlers.getRelayRttMs?.() ?? this.lastKnownRelayRttMs;
+    const hairpin = this.getProxyHairpinVerdict(relayRttMs);
+    if (hairpin.isHairpin) {
+      this.healthyRecoverySamples = 0;
+      this.healthyPortalRecoverySamples = 0;
+      return;
+    }
     const decayCleared =
       (this.slowRpcCount === 0 || now - this.lastSlowRpcAt >= WEBRTC_SLOW_DECAY_MS) &&
       (this.lastHighLossAt === 0 || now - this.lastHighLossAt >= WEBRTC_SLOW_DECAY_MS);
@@ -1612,8 +1599,10 @@ export class DirectLink {
           burstProbeTimedOut: this.burstProbeTimedOut,
           udpLossRate: this.udpLossRate,
           rttMs: measuredRttMs,
+          relayRttMs,
           consecutiveTimeouts: this.consecutiveTimeouts,
           bufferedAmount: this.getBufferedAmount(),
+          hairpin,
         });
       if (cleanPortalSample) {
         this.healthyPortalRecoverySamples += 1;
@@ -1648,29 +1637,25 @@ export class DirectLink {
    * (`hp-get`, `hp-put`, `portal.fileTicket`, `files.read*`, `portal.bundleHtml`) from interactive
    * RTT budgets and interactive/bulk queue depth.
    */
-  isDegradedForFileTransfer(): boolean {
+  isDegradedForFileTransfer(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
     if (this.transportKind !== "webrtc") return this.consecutiveTimeouts > 0;
-    if (this.consecutiveTimeouts > 0) return true;
-    if (this.burstProbeTimedOut) return true;
-    if (!Number.isFinite(this.udpLossRate) || this.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) {
-      return true;
-    }
-    return false;
+    if (this.consecutiveTimeouts > 0 || this.readTimeoutPendingProbe || this.burstProbeTimedOut) return true;
+    if (this.isProxyHairpin(relayRttMs)) return true;
+    return !Number.isFinite(this.udpLossRate) || this.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD;
   }
 
   /**
    * Adaptive WebRTC-vs-Relay Quality Gate:
-   * Returns true immediately when WebRTC P2P shows >2% UDP loss, slow/stalled RPCs (>=600ms on any
-   * monitored RPC, completed or in-flight), SCTP/host queue congestion, or rolling RTT exceeding
-   * `max(250ms, 2 * relayRtt)` so interactive traffic routes cleanly over Relay.
+   * Returns true immediately on proxy hairpin, pending post-timeout liveness probe, >2% UDP loss,
+   * slow/stalled RPCs (>=600ms), SCTP/host queue congestion, or RTT > `computeInteractiveRttThresholdMs`.
    */
   isDegradedForInteractive(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
     if (this.transportKind !== "webrtc") return this.isCongested();
     const now = Date.now();
-    if (this.consecutiveTimeouts > 0) return true;
-    if (this.burstProbeTimedOut) return true;
+    const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
+    if (this.consecutiveTimeouts > 0 || this.readTimeoutPendingProbe || this.burstProbeTimedOut || this.isProxyHairpin(resolvedRelayRtt)) return true;
     if (this.getInteractiveBufferedAmount() > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
     if (this.hostQueueBytes > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
     if (this.udpLossRate > WEBRTC_LOSS_DEGRADE_THRESHOLD && now - this.lastHighLossAt < WEBRTC_SLOW_DECAY_MS) {
@@ -1686,14 +1671,8 @@ export class DirectLink {
       this.rollingAppRttMs !== null && this.rttMs !== null
         ? Math.max(this.rollingAppRttMs, this.rttMs)
         : (this.rollingAppRttMs ?? this.rttMs);
-    if (effectiveRtt !== null) {
-      const baseRelayMs =
-        relayRttMs && relayRttMs > 0 ? relayRttMs : WEBRTC_INTERACTIVE_RTT_FALLBACK_RELAY_MS;
-      const thresholdMs = Math.max(
-        WEBRTC_INTERACTIVE_RTT_MIN_THRESHOLD_MS,
-        baseRelayMs * WEBRTC_INTERACTIVE_RTT_RELAY_MULTIPLIER,
-      );
-      if (effectiveRtt > thresholdMs) return true;
+    if (effectiveRtt !== null && effectiveRtt > computeInteractiveRttThresholdMs(resolvedRelayRtt)) {
+      return true;
     }
     return false;
   }
@@ -1710,6 +1689,7 @@ export class DirectLink {
 
   /** Snapshot of the continuous WebRTC quality monitor for diagnostics and routing decisions. */
   getQualitySnapshot(relayRttMs?: number | null): WebRtcQualitySnapshot {
+    const hairpin = this.getProxyHairpinVerdict(relayRttMs);
     return {
       udpLossRate: this.udpLossRate,
       iceRttMs: this.iceRttMs,
@@ -1718,18 +1698,27 @@ export class DirectLink {
       slowRpcCount: this.slowRpcCount,
       hostQueueBytes: this.hostQueueBytes,
       degraded: this.isDegradedForInteractive(relayRttMs),
+      proxyHairpin: hairpin.isHairpin,
+      hairpinReason: hairpin.reason ?? this.proxyHairpinReason,
     };
   }
 
   /**
    * Runs a burst health probe (rapid ping burst + `pc.getStats()`) before migrating active streams
-   * onto a WebRTC link. Separates actual transport failures (ping timeout / packet loss) from
-   * healthy-but-slower-than-LAN-relay paths so healthy P2P links never fire false degraded alerts.
+   * onto a WebRTC link. Separates actual transport failures (ping timeout / packet loss / proxy hairpin)
+   * from healthy-but-slower-than-LAN-relay paths so healthy P2P links never fire false degraded alerts.
    */
   async runBurstHealthProbe(
     relayRttMs?: number | null,
     count = WEBRTC_BURST_PROBE_DEFAULT_COUNT,
-  ): Promise<{ ok: boolean; lossRate: number; p95Ms: number | null; transportFailed: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    lossRate: number;
+    p95Ms: number | null;
+    transportFailed: boolean;
+    proxyHairpin?: boolean;
+    hairpinReason?: WebRtcProxyHairpinReason;
+  }> {
     if (this.transportKind !== "webrtc") {
       return { ok: this.open, lossRate: 0, p95Ms: this.rttMs, transportFailed: !this.open };
     }
@@ -1813,6 +1802,25 @@ export class DirectLink {
       }
       const pingLoss = count > 0 ? failed / count : 1;
       const lossRate = Math.max(this.udpLossRate, pingLoss);
+      const medianMs = sorted.length > 0 ? sorted[Math.floor(sorted.length / 2)]! : null;
+      if (
+        failed === 0 &&
+        samples.length >= 2 &&
+        medianMs !== null &&
+        samples[0]! > medianMs * 2 &&
+        medianMs <= computeInteractiveRttThresholdMs(relayRttMs)
+      ) {
+        this.rollingAppRttMs = medianMs;
+      }
+      const hairpin = this.getProxyHairpinVerdict(relayRttMs);
+      if (hairpin.isHairpin) {
+        const reason = hairpin.reason ?? "far_slower_than_relay";
+        this.proxyHairpinReason = reason;
+        this.streamProbePassed = false;
+        this.portalWebRtcEligibleNotified = false;
+        this.notifyDegradedOnce(`proxy-hairpin:${reason}`);
+        return { ok: false, lossRate, p95Ms, transportFailed: true, proxyHairpin: true, hairpinReason: reason };
+      }
       const rttBudget = computeWebRtcStreamRttBudgetMs(relayRttMs);
       const timedOut = !this.open || failed > 0 || p95Ms === null;
       this.burstProbeTimedOut = timedOut;
@@ -1847,44 +1855,18 @@ export class DirectLink {
     const pc = this.pc;
     if (!pc || typeof pc.getStats !== "function") return;
     try {
-      const report = await pc.getStats();
-      let selectedPair: Record<string, unknown> | null = null;
-      const locals = new Map<string, Record<string, unknown>>();
-      const remotes = new Map<string, Record<string, unknown>>();
-      report.forEach((rawStat: unknown) => {
-        const s = rawStat as Record<string, unknown>;
-        if (s.type === "local-candidate" && typeof s.id === "string") locals.set(s.id, s);
-        else if (s.type === "remote-candidate" && typeof s.id === "string") remotes.set(s.id, s);
-        else if (s.type === "candidate-pair") {
-          if (s.nominated || s.selected) {
-            selectedPair = s;
-          } else if (!selectedPair && s.state === "succeeded") {
-            selectedPair = s;
-          }
-        }
-      });
-      if (!selectedPair) return;
-      const pair = selectedPair as Record<string, unknown>;
-      const loc = typeof pair.localCandidateId === "string" ? locals.get(pair.localCandidateId) : undefined;
-      const rem = typeof pair.remoteCandidateId === "string" ? remotes.get(pair.remoteCandidateId) : undefined;
-      const fmtCand = (c?: Record<string, unknown>) => {
-        if (!c) return "unknown";
-        const addr = maskCandidateAddress(String(c.address ?? c.ip ?? "?"));
-        const port = c.port !== undefined ? `:${c.port}` : "";
-        return `${String(c.candidateType ?? "?")} ${String(c.protocol ?? "udp")} ${addr}${port}`;
-      };
-      const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
-      if (rttSec !== null && Number.isFinite(rttSec) && rttSec >= 0) {
-        this.iceRttMs = Math.round(rttSec * 1000);
+      const pair = extractSelectedCandidatePair(await pc.getStats());
+      if (!pair) return;
+      this.selectedLocalCandType = pair.localCandidateType;
+      this.selectedRemoteCandType = pair.remoteCandidateType;
+      this.selectedLocalIp = pair.localIp;
+      this.selectedRemoteIp = pair.remoteIp;
+      if (pair.iceRttMs !== null) {
+        this.iceRttMs = pair.iceRttMs;
         this.lastIceStatsAt = Date.now();
       }
       const rttLabel = this.iceRttMs !== null ? `${this.iceRttMs}ms` : "n/a";
-      const sent = typeof pair.bytesSent === "number" ? pair.bytesSent : 0;
-      const recv = typeof pair.bytesReceived === "number" ? pair.bytesReceived : 0;
-      const reqSent = typeof pair.requestsSent === "number" ? pair.requestsSent : undefined;
-      const resRecv = typeof pair.responsesReceived === "number" ? pair.responsesReceived : undefined;
-      const pktsSent = typeof pair.packetsSent === "number" ? pair.packetsSent : undefined;
-      const pktsLost = typeof pair.packetsLost === "number" ? pair.packetsLost : undefined;
+      const { bytesSent: sent, bytesReceived: recv, requestsSent: reqSent, responsesReceived: resRecv, packetsSent: pktsSent, packetsLost: pktsLost } = pair;
 
       let measuredLoss: number | null = null;
       if (reqSent !== undefined && resRecv !== undefined) {
@@ -1931,10 +1913,18 @@ export class DirectLink {
         }
       }
 
+      const hairpin = this.getProxyHairpinVerdict();
+      if (hairpin.isHairpin) {
+        this.proxyHairpinReason = hairpin.reason ?? "far_slower_than_relay";
+        this.streamProbePassed = false;
+        this.portalWebRtcEligibleNotified = false;
+        this.notifyDegradedOnce(`proxy-hairpin:${this.proxyHairpinReason}`);
+      }
+
       if (logReason) {
         logger.info(
           "link.webrtc",
-          `[${logReason}] ${this.to} pair: ${fmtCand(loc)} -> ${fmtCand(rem)} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, dualDc=${this.fastDcConfirmed ? "fast" : "rpc"}/${this.bulkDcConfirmed ? "bulk" : "rpc"}, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
+          `[${logReason}] ${this.to} pair: ${pair.localSummary} -> ${pair.remoteSummary} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, dualDc=${this.fastDcConfirmed ? "fast" : "rpc"}/${this.bulkDcConfirmed ? "bulk" : "rpc"}, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
         );
       }
     } catch {
@@ -2591,6 +2581,7 @@ export class DirectLink {
       this.missedPongs = 0;
       this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      this.readTimeoutPendingProbe = false;
       if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const rawQueue =
@@ -2612,8 +2603,14 @@ export class DirectLink {
         this.recordAppRttSample(measured);
         this.handlers.onRtt?.(this, measured);
         for (const w of this.pongWaiters.splice(0)) w(measured);
-        if (this.transportKind === "webrtc" && !this.burstProbeInFlight && this.initialBurstProbeCompleted) {
-          this.evaluateWebRtcRecovery(measured, now);
+        if (this.transportKind === "webrtc" && !this.burstProbeInFlight) {
+          const hairpin = this.getProxyHairpinVerdict();
+          if (hairpin.isHairpin) {
+            this.proxyHairpinReason = hairpin.reason ?? "far_slower_than_relay";
+            this.notifyDegradedOnce(`proxy-hairpin:${this.proxyHairpinReason}`);
+          } else if (this.initialBurstProbeCompleted) {
+            this.evaluateWebRtcRecovery(measured, now);
+          }
         }
       } else {
         for (const w of this.pongWaiters.splice(0)) w(this.rttMs);
@@ -2626,6 +2623,7 @@ export class DirectLink {
       this.missedPongs = 0;
       this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      this.readTimeoutPendingProbe = false;
       if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const p = this.pending.get(frame.id);
@@ -3093,10 +3091,12 @@ export class DirectLink {
         ) {
           logger.info(
             "link.direct",
-            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); keeping P2P link open and probing liveness`,
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); bypassing reads until liveness pong confirms`,
           );
+          if (!timerThrottled) this.readTimeoutPendingProbe = true;
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
-          this.sendPing(true);
+          // Never clear an already in-flight pongTimer so staggered 3s read timeouts cannot stall missedPongs eviction.
+          if (!this.pongTimer && !this.pongGraceTimer) this.sendPing(true);
           return;
         }
         if (
@@ -3167,7 +3167,7 @@ export class DirectLink {
             `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${buffered}B)`,
           );
           this.evictForStall("evict");
-        } else {
+        } else if (!this.pongTimer && !this.pongGraceTimer) {
           this.sendPing(isWebRtc);
         }
       };

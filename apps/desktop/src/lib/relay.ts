@@ -6,8 +6,10 @@ import {
   decodePortalVideoFrame,
   isPortalBatchPacket,
   isPortalVideoPacket,
+  isProxyHairpinEvictReason,
   portalCodecToMime,
   portalFrameAckBudgetMs,
+  resolveReadRpcWebRtcTimeoutMs,
   sanitizeUserLifecycleState,
   type Agent,
   type ClientFrame,
@@ -51,6 +53,31 @@ import {
   shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
+import {
+  DIRECT_STALL_BACKOFF_MAX_MS,
+  PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
+  RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
+  RELAY_FAILOVER_MIN_TIMEOUT_MS,
+  WEBRTC_STALL_BACKOFF_STEPS_MS,
+  computeRelayFailoverTimeoutMs as computeRelayFailoverTimeoutWithLongCheck,
+  computeWebRtcStallEvictionBackoffMs,
+  shouldNudgeDirectForPortal,
+  webrtcStallBackoffMs,
+  type PortalDirectNudgeInput,
+  type WebRtcStallEvictionBackoffInput,
+} from "./directRouting";
+export {
+  DIRECT_STALL_BACKOFF_MAX_MS,
+  PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
+  RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
+  RELAY_FAILOVER_MIN_TIMEOUT_MS,
+  WEBRTC_STALL_BACKOFF_STEPS_MS,
+  computeWebRtcStallEvictionBackoffMs,
+  shouldNudgeDirectForPortal,
+  webrtcStallBackoffMs,
+  type PortalDirectNudgeInput,
+  type WebRtcStallEvictionBackoffInput,
+};
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
@@ -747,53 +774,11 @@ interface DirectTryState {
   lastFailAt: number;
   lastStallEvictAt: number;
   lastPortalNudgeAt: number;
+  hairpinBlockedUntil?: number;
   lastError: string | null;
 }
 
-/** Minimum cooldown (ms) after the last direct failure, hard stall eviction, or portal nudge before opening a Portal may reprobe P2P. */
-export const PORTAL_DIRECT_REPROBE_COOLDOWN_MS = 15_000;
-
-export interface PortalDirectNudgeInput {
-  now: number;
-  hasOpenDirect: boolean;
-  busy: boolean;
-  nextAllowedAt: number;
-  lastFailAt: number;
-  lastStallEvictAt: number;
-  lastPortalNudgeAt: number;
-  cooldownMs?: number;
-}
-
-/**
- * Policy deciding whether opening a Portal viewport may politely reprobe P2P ahead of long
- * background backoff (`remoteDirectRetryBackoffMs` / `webrtcStallBackoffMs`) while strictly
- * respecting a cooldown after recent failures, hard stall evictions, or prior portal nudges.
- */
-export function shouldNudgeDirectForPortal(input: PortalDirectNudgeInput): boolean {
-  if (input.hasOpenDirect || input.busy) return false;
-  if (input.nextAllowedAt === Infinity) return false;
-  const cooldownMs = input.cooldownMs ?? PORTAL_DIRECT_REPROBE_COOLDOWN_MS;
-  const lastBlockedAt = Math.max(input.lastFailAt, input.lastStallEvictAt, input.lastPortalNudgeAt);
-  if (lastBlockedAt > 0 && input.now - lastBlockedAt < cooldownMs) return false;
-  return true;
-}
-
-export const WEBRTC_STALL_BACKOFF_STEPS_MS = [
-  60_000,
-  5 * 60_000,
-  15 * 60_000,
-  30 * 60_000,
-] as const;
 const WEBRTC_STALL_RESET_AFTER_CONNECTED_MS = 10 * 60_000;
-/**
- * Maximum stall backoff (5 min) for a WebRTC link that previously proved healthy zero-loss traffic
- * and was NOT evicted by `burst-probe-failed`, avoiding 30-minute bans after transient data spikes.
- */
-export const DIRECT_STALL_BACKOFF_MAX_MS = 5 * 60_000;
-/** Minimum timeout (ms) granted when failing a standard RPC over from direct link to Relay. */
-export const RELAY_FAILOVER_MIN_TIMEOUT_MS = 12_000;
-/** Minimum timeout (ms) granted when failing a heavy server RPC (`WEBRTC_LONG_SERVER_METHODS`) over to Relay. */
-export const RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS = 20_000;
 
 /**
  * Computes the Relay failover timeout budget after a direct RPC fails, ensuring remote Relay calls
@@ -805,54 +790,7 @@ export function computeRelayFailoverTimeoutMs(opts: {
   directElapsedMs: number;
   timerThrottled: boolean;
 }): number {
-  const isLongRpc = WEBRTC_LONG_SERVER_METHODS.has(opts.method);
-  const minFailoverMs = isLongRpc
-    ? RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS
-    : RELAY_FAILOVER_MIN_TIMEOUT_MS;
-  if (opts.timerThrottled) {
-    return Math.max(minFailoverMs, Math.min(opts.requestedTimeoutMs, DIRECT_RPC_WAKE_GRACE_MS));
-  }
-  const remaining = opts.requestedTimeoutMs - Math.round(opts.directElapsedMs);
-  return Math.max(minFailoverMs, Math.min(opts.requestedTimeoutMs, remaining));
-}
-
-/** Exponential cooldown after WebRTC stall evictions: 60s -> 5m -> 15m -> 30m. */
-export function webrtcStallBackoffMs(evictions: number): number {
-  const idx = Math.max(0, Math.min(WEBRTC_STALL_BACKOFF_STEPS_MS.length - 1, Math.floor(evictions) - 1));
-  return WEBRTC_STALL_BACKOFF_STEPS_MS[idx]!;
-}
-
-export interface WebRtcStallEvictionBackoffInput {
-  nextEvictions: number;
-  hasProvenHealthyTraffic: boolean;
-  lastEvictReason: string | null;
-  udpLossRate: number;
-  rttMs: number | null;
-  lastBurstProbeP95Ms?: number | null;
-}
-
-/**
- * Computes the WebRTC stall backoff duration (ms) on eviction.
- * Caps backoff at `DIRECT_STALL_BACKOFF_MAX_MS` (300s, never 1800s) when:
- * - the link previously proved healthy zero-loss traffic and was not evicted by `burst-probe-failed`, OR
- * - `burst-probe-failed` fired while UDP loss is 0% and a valid RTT sample was already observed
- *   (transient cold-start jitter / timer stall rather than a permanently broken UDP path).
- */
-export function computeWebRtcStallEvictionBackoffMs(input: WebRtcStallEvictionBackoffInput): number {
-  const rawBackoffMs = webrtcStallBackoffMs(input.nextEvictions);
-  const hasValidRttSample =
-    (input.rttMs !== null && Number.isFinite(input.rttMs) && input.rttMs > 0) ||
-    (input.lastBurstProbeP95Ms != null &&
-      Number.isFinite(input.lastBurstProbeP95Ms) &&
-      input.lastBurstProbeP95Ms > 0);
-  const isZeroLossSampledBurstProbe =
-    input.lastEvictReason === "burst-probe-failed" &&
-    input.udpLossRate === 0 &&
-    hasValidRttSample;
-  const shouldCap =
-    (input.hasProvenHealthyTraffic && input.lastEvictReason !== "burst-probe-failed") ||
-    isZeroLossSampledBurstProbe;
-  return shouldCap ? Math.min(rawBackoffMs, DIRECT_STALL_BACKOFF_MAX_MS) : rawBackoffMs;
+  return computeRelayFailoverTimeoutWithLongCheck(opts, (m) => WEBRTC_LONG_SERVER_METHODS.has(m), DIRECT_RPC_WAKE_GRACE_MS);
 }
 
 /** Long-horizon backoff for persistently unreachable remote LAN/VPN hosts (5s..30m); resets on network online or host reconnect. */
@@ -1818,6 +1756,15 @@ class SocketClient {
     ) {
       return { ...(s.params as Record<string, unknown>), history: 0 };
     }
+    if (
+      s.stream === "portal" &&
+      s.params &&
+      typeof s.params === "object" &&
+      !Array.isArray(s.params)
+    ) {
+      const transport = s.via ? (s.via.linkKind === "local" ? "local" : "p2p") : "relay";
+      return { ...(s.params as Record<string, unknown>), transport };
+    }
     return s.params;
   }
 
@@ -1906,6 +1853,9 @@ class SocketClient {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     logger.warn("link", `webrtc quality gate degraded for ${link.to} (${reason}); routing interactive traffic & streams over relay`);
     this.rehome(link.to, false);
+    if (isProxyHairpinEvictReason(reason)) {
+      link.evictForStall(reason);
+    }
   }
 
   private directStreamEligible(link: DirectLink, reason: string): void {
@@ -1920,6 +1870,14 @@ class SocketClient {
     if (this.closed || this.direct.get(to) !== link || !link.open) return;
     if (probe.ok) {
       this.rehome(to, true);
+    } else if (probe.proxyHairpin) {
+      const reason = `proxy-hairpin:${probe.hairpinReason ?? "detected"}`;
+      logger.warn(
+        "link",
+        `webrtc proxy hairpin detected for ${to} (${reason}, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); evicting link with hairpin backoff`,
+      );
+      if (this.ws?.readyState === WebSocket.OPEN) this.rehome(to, false);
+      link.evictForStall(reason);
     } else if (probe.transportFailed) {
       logger.warn(
         "link",
@@ -2220,11 +2178,11 @@ class SocketClient {
     }
     const t = this.directTry.get(to);
     if (t) {
-      if (!manual && Date.now() < t.next) {
-        return;
-      }
-      if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) {
-        return;
+      if (!manual && Date.now() < t.next) return;
+      if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) return;
+      if (manual) {
+        t.hairpinBlockedUntil = 0;
+        t.stallEvictions = 0;
       }
       if (manual || t.next !== Infinity) t.next = 0;
     }
@@ -2270,6 +2228,7 @@ class SocketClient {
         lastFailAt: t.lastFailAt,
         lastStallEvictAt: t.lastStallEvictAt,
         lastPortalNudgeAt: t.lastPortalNudgeAt,
+        hairpinBlockedUntil: t.hairpinBlockedUntil,
       })
     ) {
       return false;
@@ -2326,11 +2285,15 @@ class SocketClient {
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
-    if (now && t.fails > 0) {
-      // Explicit network change, host online transition, or manual retry starts a fresh probe ladder.
-      t.fails = 0;
-      t.next = 0;
-      t.lastError = null;
+    if (now) {
+      // Explicit network change, host online transition, or manual retry clears hairpin cooldown & resets ladder.
+      t.hairpinBlockedUntil = 0;
+      if (t.fails > 0 || t.stallEvictions > 0) {
+        t.fails = 0;
+        t.stallEvictions = 0;
+        t.next = 0;
+        t.lastError = null;
+      }
     }
     t.busy = true;
     let job: Promise<DirectLink | null> | null = null;
@@ -2529,6 +2492,9 @@ class SocketClient {
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       state.stallEvictions = nextEvictions;
       state.lastStallEvictAt = evictedAt;
+      if (isProxyHairpinEvictReason(link.lastEvictReason)) {
+        state.hairpinBlockedUntil = evictedAt + backoffMs;
+      }
       if (state.next !== Infinity) state.next = evictedAt + backoffMs;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
@@ -2655,6 +2621,7 @@ class SocketClient {
     }
     const link = this.direct.get(to);
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    const relayRtt = liveStore.get().rttMs;
     const isFileTransferMethod = WEBRTC_FILE_TRANSFER_METHODS.has(method);
     const avoidWebRtcBulkOnRpc =
       relayReady &&
@@ -2663,15 +2630,15 @@ class SocketClient {
     const bypassCongestedDirect = Boolean(
       relayReady &&
         link?.open &&
-        (isFileTransferMethod ? link.isDegradedForFileTransfer() : link.isCongested()),
+        (isFileTransferMethod ? link.isDegradedForFileTransfer(relayRtt) : link.isCongested()),
     );
     const webRtcDegraded = Boolean(
       relayReady &&
         link?.open &&
         link.transportKind === "webrtc" &&
         (isFileTransferMethod
-          ? link.isDegradedForFileTransfer()
-          : link.isDegradedForInteractive(liveStore.get().rttMs)),
+          ? link.isDegradedForFileTransfer(relayRtt)
+          : link.isDegradedForInteractive(relayRtt)),
     );
 
     const route = chooseRpcRoute({
@@ -2703,7 +2670,11 @@ class SocketClient {
         throw err;
       }
     }
-    const directTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady);
+    const baseDirectTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady);
+    const directTimeoutMs =
+      link.transportKind === "webrtc"
+        ? resolveReadRpcWebRtcTimeoutMs(method, baseDirectTimeoutMs, relayReady, false)
+        : baseDirectTimeoutMs;
     try {
       const out = await link.call(method, params, directTimeoutMs);
       const dur = elapsed();
