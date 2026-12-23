@@ -305,6 +305,35 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
     assert.ok(snapFullExplicit.snapshot.includes("Dashboard Control Action Item #45"));
     assert.ok(snapFullExplicit.snapshot.includes("[Readable Content]"));
 
+    // 4b. Explicit `scope: "full_page"` always returns complete full page (e.g. post-scroll infinite-feed reads)
+    //     unless the caller also explicitly requests `diff: true`
+    const fullPageFirst = await fx.engine.act({
+      op: "snapshot",
+      spaceId: spId,
+      scope: "full_page",
+      agentKey: "agent-diff",
+    });
+    assert.equal(fullPageFirst.ok, true);
+    assert.ok(fullPageFirst.snapshot && !fullPageFirst.snapshot.includes("--- diff vs "));
+    const fullPageRepeat = await fx.engine.act({
+      op: "snapshot",
+      spaceId: spId,
+      scope: "full_page",
+      agentKey: "agent-diff",
+    });
+    assert.equal(fullPageRepeat.ok, true);
+    assert.ok(fullPageRepeat.snapshot && !fullPageRepeat.snapshot.includes("--- diff vs "));
+    assert.ok(fullPageRepeat.snapshot.includes("Dashboard Control Action Item #45"));
+    const fullPageExplicitDiff = await fx.engine.act({
+      op: "snapshot",
+      spaceId: spId,
+      scope: "full_page",
+      diff: true,
+      agentKey: "agent-diff",
+    });
+    assert.equal(fullPageExplicitDiff.ok, true);
+    assert.ok(fullPageExplicitDiff.snapshot && fullPageExplicitDiff.snapshot.includes("unchanged, 0 changes"));
+
     // 5. Cross-navigation automatically falls back to full snapshot
     const nav = await fx.engine.act({
       op: "navigate",

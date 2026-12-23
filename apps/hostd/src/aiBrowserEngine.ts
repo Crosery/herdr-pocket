@@ -3386,7 +3386,7 @@ export class AiBrowserEngine {
       fullText: res.text,
       baselineSnapshotId: prevSnapshotId,
       diffFlag: params.diff,
-      autoDiff: opts?.autoDiff ?? true,
+      autoDiff: (opts?.autoDiff ?? true) && params.scope !== "full_page",
       optionsMatched: curPg.lastSnapshotOptions === snapOpts,
       generationMatched: curPg.lastSnapshotGeneration === curPg.documentGeneration,
     });
