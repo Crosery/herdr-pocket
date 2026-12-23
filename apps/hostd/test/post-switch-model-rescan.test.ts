@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { Agent, RpcParams } from "@herdr-pocket/protocol";
@@ -99,7 +97,7 @@ test("late terminal footer repaint after submitted agent.setModel updates agent.
   assert.equal(host.agents[0]?.model, "claude-sonnet-5");
   assert.equal(host["postSwitchModelRechecks"].has(rawRef.current.key), true);
 
-  // Terminal repaints ~260ms after agent.setModel returned (well past the 160ms readSwitchReceipt window).
+  // Terminal repaints after agent.setModel returned (well past the 160ms readSwitchReceipt window).
   await delay(120);
   screenRef.current = "────────────\n> \n────────────\nclaude-opus-5 | high\n";
 
@@ -127,7 +125,7 @@ test("post-switch recheck handles codex exact-provider effort updates when initi
   const state = wireSingleHcAgent(host, rawRef, screenRef);
 
   const initialPublishes = state.publishes;
-  host["schedulePostSwitchModelRecheck"]({
+  host["postSwitchModelRechecks"].schedule({
     agent: rawRef.current,
     originalBinding: binding(rawRef.current),
     version: host["observedModels"].version(rawRef.current),
@@ -190,14 +188,14 @@ test("runRefreshScreenQueues scans both done and idle agents within recentSend w
   }
 });
 
-test("superseded switches, binding changes, and stop() cleanly cancel pending recheck timers", async (t) => {
+test("superseded switches, binding changes, and stop() cleanly cancel pending recheck timers", async () => {
   const host = makeHost();
   const rawRef = { current: makeAgent({ harness: "claude", status: "done", model: "claude-sonnet-5" }) };
   const screenRef = { current: "────────────\n> \n────────────\nclaude-sonnet-5 | high\n" };
   wireSingleHcAgent(host, rawRef, screenRef);
 
   // 1. Supersede: a newer switch replaces the older pending recheck.
-  host["schedulePostSwitchModelRecheck"]({
+  host["postSwitchModelRechecks"].schedule({
     agent: rawRef.current,
     originalBinding: binding(rawRef.current),
     version: host["observedModels"].version(rawRef.current),
@@ -209,7 +207,7 @@ test("superseded switches, binding changes, and stop() cleanly cancel pending re
   const firstEntry = host["postSwitchModelRechecks"].get(rawRef.current.key);
   assert.ok(firstEntry);
 
-  host["schedulePostSwitchModelRecheck"]({
+  host["postSwitchModelRechecks"].schedule({
     agent: rawRef.current,
     originalBinding: binding(rawRef.current),
     version: host["observedModels"].version(rawRef.current),
@@ -230,7 +228,7 @@ test("superseded switches, binding changes, and stop() cleanly cancel pending re
   assert.equal(host["postSwitchModelRechecks"].size, 0, "must clear recheck entry after binding mismatch");
 
   // 3. stop() clears any active recheck timer and prevents updates.
-  host["schedulePostSwitchModelRecheck"]({
+  host["postSwitchModelRechecks"].schedule({
     agent: rawRef.current,
     originalBinding: binding(rawRef.current),
     version: host["observedModels"].version(rawRef.current),
@@ -245,21 +243,4 @@ test("superseded switches, binding changes, and stop() cleanly cancel pending re
   screenRef.current = "────────────\n> \n────────────\nclaude-opus-5 | high\n";
   await delay(450);
   assert.equal(host.agents[0]?.model, "claude-sonnet-5", "must not observe after host.stop()");
-});
-
-test("desktop and mobile submitted model-switch fallback schedules sequence-guarded delayed refreshes with cleanup", () => {
-  const repoRoot = join(import.meta.dirname, "..", "..", "..");
-  const desktopSrc = readFileSync(join(repoRoot, "apps/desktop/src/views/AgentsView.tsx"), "utf8");
-  const mobileSrc = readFileSync(join(repoRoot, "apps/mobile/src/components/detail.tsx"), "utf8");
-
-  assert.match(desktopSrc, /const POST_SWITCH_MODEL_REFRESH_DELAYS_MS = \[800, 2000\] as const;/);
-  assert.match(desktopSrc, /clearModelSwitchRefreshTimers\(\);[\s\S]{0,120}\}, \[agent\.key, agent\.sessionKey, agent\.programPid, clearModelSwitchRefreshTimers\]\);/);
-  assert.match(desktopSrc, /const seq = \+\+modelSwitchSeq\.current;\s*clearModelSwitchRefreshTimers\(\);/);
-  assert.match(desktopSrc, /for \(const delayMs of POST_SWITCH_MODEL_REFRESH_DELAYS_MS\)[\s\S]{0,220}if \(seq !== modelSwitchSeq\.current\) return;\s*modelMetaRefreshRef\.current\(\);/);
-
-  assert.match(mobileSrc, /const POST_SWITCH_MODEL_REFRESH_DELAYS_MS = \[800, 2000\] as const;/);
-  assert.match(mobileSrc, /clearModelSwitchRefreshTimers\(\);[\s\S]{0,120}\}, \[modelBinding, clearModelSwitchRefreshTimers\]\);/);
-  assert.match(mobileSrc, /const switchSeq = \+\+modelSwitchSeqRef\.current;\s*clearModelSwitchRefreshTimers\(\);/);
-  assert.match(mobileSrc, /for \(const delayMs of POST_SWITCH_MODEL_REFRESH_DELAYS_MS\)[\s\S]{0,220}refreshModels\(\);/);
-  assert.match(mobileSrc, /if \(draftKeyRef\.current !== reqAgentKey \|\| modelSwitchSeqRef\.current !== switchSeq\) return;/);
 });

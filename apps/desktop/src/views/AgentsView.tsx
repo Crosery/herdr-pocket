@@ -331,6 +331,7 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
@@ -382,7 +383,6 @@ function clip(s: string, max: number): string {
 }
 
 const USAGE_POLL_SETTLE_DELAY_MS = 150;
-const POST_SWITCH_MODEL_REFRESH_DELAYS_MS = [800, 2000] as const;
 const USAGE_POLL_STEADY_DELAY_MS = 500;
 const USAGE_POLL_MIN_INTERVAL_MS = 2_500;
 const USAGE_POLL_COALESCE_WINDOW_MS = 120;
@@ -1216,18 +1216,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     return modelMeta.thinkingLevels ?? [];
   }, [agent.isShell, modelMeta.canSwitchThinking, modelMeta.thinkingLevels]);
-  const modelSwitchSeq = useRef(0);
-  const modelSwitchRefreshTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  const modelMetaRefreshRef = useRef(modelMeta.refresh);
-  modelMetaRefreshRef.current = modelMeta.refresh;
-  const clearModelSwitchRefreshTimers = useCallback(() => {
-    for (const timer of modelSwitchRefreshTimers.current) clearTimeout(timer);
-    modelSwitchRefreshTimers.current = [];
-  }, []);
-  useEffect(() => () => {
-    modelSwitchSeq.current++;
-    clearModelSwitchRefreshTimers();
-  }, [agent.key, agent.sessionKey, agent.programPid, clearModelSwitchRefreshTimers]);
+  const modelSwitchSeq = useRef(0), [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher()), modelMetaRefreshRef = useRef(modelMeta.refresh); modelMetaRefreshRef.current = modelMeta.refresh;
+  useEffect(() => () => { modelSwitchSeq.current++; modelSwitchRefresher.clear(); }, [agent.key, agent.sessionKey, agent.programPid, modelSwitchRefresher]);
   const applyModelMetaOverride = modelMeta.applyOverride;
   const clearModelMetaOverride = modelMeta.clearOverride;
   const [btwTurnsByAgent, setBtwTurnsByAgent] = useState<Record<string, BtwTurn[]>>({});
@@ -3942,13 +3932,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = true;
       setAtBottom(true);
       cancelPendingModelSwitch(agent.key);
-      logAction("model", "model.switch", {
-        harness: agent.harness,
-        hasModel: Boolean(modelId),
-        hasThinking: Boolean(thinkingLevel),
-      });
-      const seq = ++modelSwitchSeq.current;
-      clearModelSwitchRefreshTimers();
+      logAction("model", "model.switch", { harness: agent.harness, hasModel: Boolean(modelId), hasThinking: Boolean(thinkingLevel) });
+      const seq = ++modelSwitchSeq.current; modelSwitchRefresher.clear();
       setSending(true);
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
@@ -3959,15 +3944,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         });
         if (seq !== modelSwitchSeq.current) return;
         if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
-          modelMetaRefreshRef.current();
-          for (const delayMs of POST_SWITCH_MODEL_REFRESH_DELAYS_MS) {
-            const timer = setTimeout(() => {
-              modelSwitchRefreshTimers.current = modelSwitchRefreshTimers.current.filter((t) => t !== timer);
-              if (seq !== modelSwitchSeq.current) return;
-              modelMetaRefreshRef.current();
-            }, delayMs);
-            modelSwitchRefreshTimers.current.push(timer);
-          }
+          modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
           toast("已提交，等待终端确认");
           return;
         }
@@ -4010,7 +3987,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (seq === modelSwitchSeq.current) setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, clearModelSwitchRefreshTimers, effectiveModel, isTurnBusy, modelMeta, pendingSwitch, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, toast],
   );
 
   const applyModelSwitch = useCallback(
