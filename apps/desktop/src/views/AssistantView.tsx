@@ -42,7 +42,6 @@ import {
   formatEffortLabel,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
-  groupQuietBackgroundNotices,
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
   normalizeAcpFallbacksOnPrimarySwitch,
@@ -71,7 +70,6 @@ import {
   formatOriginMicroIndicator,
   isInlineProseNotice,
 } from "../components/AssistantInlineProseNotice";
-import { QuietBackgroundNoticeGroup } from "../components/QuietBackgroundNoticeGroup";
 import {
   assistantAvatarStore,
   deriveCompanionExpression,
@@ -2695,23 +2693,7 @@ const AssistantMessages = memo(function AssistantMessages({
   const saveTask = useCallback((title: string, notes?: string) => { createTaskFromAssistant(title, { notes }); toast(`已添加任务：${title}`); }, [toast]);
   const reportError = useCallback((error: unknown) => toast(assistantActionError(error, "操作失败，请稍后再试"), true), [toast]);
   const latestPendingId = useMemo(() => findLatestPendingAssistantItemId(items, busy), [items, busy]);
-  const groupedEntries = useMemo(() => groupQuietBackgroundNotices(items), [items]);
-  const ackIncident = useCallback((incidentKey: string) => ackAssistantIncident(incidentKey, "app"), []);
-  return groupedEntries.map((entry) => {
-    if (entry.kind === "quiet_group") {
-      return (
-        <QuietBackgroundNoticeGroup
-          key={entry.key}
-          items={entry.items}
-          onOpenAgent={onOpenAgent}
-          onOpenTask={() => openTasksTab()}
-          onOpenFile={openAssistantNoticeFile}
-          onAckIncident={ackIncident}
-          onPrefillReply={onPrefillPrompt}
-        />
-      );
-    }
-    const item = entry.item;
+  return items.map((item) => {
     const isTurnActive = resolveIsAssistantTurnActive(item, { busy, isLatestPendingAssistantItem: Boolean(latestPendingId && item.id === latestPendingId) });
     return (
       <AssistantBubble key={item.id} item={item} isTurnActive={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />
@@ -3020,11 +3002,12 @@ const AssistantBubble = memo(function AssistantBubble({
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
-      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+      {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <AssistantInlineExtras
           anchors={item.anchors}
           collapsibleDetails={item.collapsibleDetails}
           actions={item.actions}
+          summaryText={item.text}
           incidentKey={item.incidentKey}
           acknowledged={item.acknowledged}
           onOpenAgent={onOpenAgent}

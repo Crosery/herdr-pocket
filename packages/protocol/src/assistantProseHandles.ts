@@ -13,6 +13,9 @@ export const MAX_CJK_HANDLE_CHARS = 8;
 /** Maximum code points for Latin/ASCII-word or mixed agent handles clipped at word boundaries. */
 export const MAX_ASCII_HANDLE_CHARS = 22;
 
+/** Display width ceiling for whole-word Latin/mixed anchor labels recovered at runtime. */
+export const READABLE_ANCHOR_MAX_ASCII_CHARS = 18;
+
 /** Maximum code points allowed for an inline `Label: summary` prefix on a collapsible detail line. */
 export const MAX_DETAIL_LABEL_CHARS = 14;
 
@@ -23,6 +26,7 @@ const CJK_CHAR_RE = /\p{Script=Han}/u;
 const ASCII_WORD_CHAR_RE = /[A-Za-z0-9]/;
 const HANDLE_BOUNDARY_SEP_RE = /[\s\-_/·:,，、;；—–]/;
 const TRAILING_DANGLING_PUNCT_RE = /[\s\-_/·:,，、;；—–]+$/;
+const TRAILING_TRUNCATION_MARK_RE = /(?:\.{2,}|…)+$/;
 const TRAILING_SINGLE_LETTER_ORPHAN_RE = /[\s\-_/·:,，、;；—–]+[A-Za-z]$/;
 const DETAIL_BULLET_PREFIX_RE = /^[-*•·]\s+/;
 const DETAIL_URL_SCHEME_RE = /^(?:https?|wss?|ftp|file|mailto|ssh)$/i;
@@ -62,7 +66,10 @@ function stripTrailingDanglingPunct(text: string): string {
  *   up to 22 code points, clip strictly on word/separator boundaries without slicing words mid-token,
  *   strip trailing dangling punctuation, and drop truncated trailing single-letter orphans.
  */
-export function clipAgentTitleHandle(rawTitle: string): string {
+export function clipAgentTitleHandle(
+  rawTitle: string,
+  maxAsciiChars: number = MAX_ASCII_HANDLE_CHARS,
+): string {
   const normalized = normalizeSingleLine(rawTitle);
   if (!normalized) return "";
 
@@ -72,12 +79,14 @@ export function clipAgentTitleHandle(rawTitle: string): string {
     return stripTrailingDanglingPunct(clipped);
   }
 
-  if (chars.length <= MAX_ASCII_HANDLE_CHARS) {
+  const asciiLimit =
+    Number.isInteger(maxAsciiChars) && maxAsciiChars > 0 ? maxAsciiChars : MAX_ASCII_HANDLE_CHARS;
+  if (chars.length <= asciiLimit) {
     return stripTrailingDanglingPunct(normalized);
   }
 
-  const head = chars.slice(0, MAX_ASCII_HANDLE_CHARS);
-  const nextChar = chars[MAX_ASCII_HANDLE_CHARS]!;
+  const head = chars.slice(0, asciiLimit);
+  const nextChar = chars[asciiLimit]!;
   const lastHeadChar = head[head.length - 1]!;
   const midWordCut = ASCII_WORD_CHAR_RE.test(lastHeadChar) && ASCII_WORD_CHAR_RE.test(nextChar);
 
@@ -105,6 +114,40 @@ export function clipAgentTitleHandle(rawTitle: string): string {
   }
 
   return candidate || head.join("");
+}
+
+/**
+ * Recovers historically persisted mid-word clipped handles (e.g. `Assistan`, `Colleagu`,
+ * `First Pr`, `Uniflo F`, `AI Real-`) when the live store provides `liveAgentTitle`.
+ */
+export function resolveReadableAnchorLabel(
+  rawLabel: string,
+  liveAgentTitle?: string | null,
+): string {
+  const cleanRaw = normalizeSingleLine(rawLabel);
+  const cleanLive = normalizeSingleLine(liveAgentTitle ?? "");
+  if (!cleanLive) return cleanRaw;
+  if (!cleanRaw) return clipAgentTitleHandle(cleanLive, READABLE_ANCHOR_MAX_ASCII_CHARS);
+
+  const rawStem = stripTrailingDanglingPunct(cleanRaw.replace(TRAILING_TRUNCATION_MARK_RE, "").trim());
+  const rawStemChars = Array.from(rawStem);
+  if (rawStemChars.length < 2) return cleanRaw;
+  if (!cleanLive.toLowerCase().startsWith(rawStem.toLowerCase())) return cleanRaw;
+
+  const liveChars = Array.from(cleanLive);
+  const hasArtifact = rawStem.length < cleanRaw.length || TRAILING_SINGLE_LETTER_ORPHAN_RE.test(cleanRaw);
+  const nextLiveChar = liveChars[rawStemChars.length];
+  const lastStemChar = rawStemChars[rawStemChars.length - 1] ?? "";
+  const isMidWordCut = Boolean(
+    nextLiveChar && ASCII_WORD_CHAR_RE.test(lastStemChar) && ASCII_WORD_CHAR_RE.test(nextLiveChar),
+  );
+  if (!hasArtifact && rawStemChars.length >= liveChars.length) return cleanRaw;
+
+  const recovered = clipAgentTitleHandle(cleanLive, READABLE_ANCHOR_MAX_ASCII_CHARS);
+  if (!recovered) return cleanRaw;
+  return hasArtifact || isMidWordCut || Array.from(recovered).length > Array.from(cleanRaw).length
+    ? recovered
+    : cleanRaw;
 }
 
 /** Calm fallback label for detail index when a line carries no natural `Label: summary` prefix. */
