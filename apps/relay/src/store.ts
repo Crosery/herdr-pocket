@@ -1,5 +1,6 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
 import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
+import { TurnMailbox, type TurnMailboxOptions } from "./assistant/turnMailbox.ts";
 import { Sealer } from "./assistant/configstore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -189,6 +190,11 @@ export class Store {
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new MemoryMeshStore(this.db, activeSealer, opts);
+  }
+
+  turnMailbox(sealer?: Sealer, opts?: TurnMailboxOptions): TurnMailbox {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new TurnMailbox(this.db, activeSealer, opts);
   }
 
   tea(sealer?: Sealer): TeaStore {

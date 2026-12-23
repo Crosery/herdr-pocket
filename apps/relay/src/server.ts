@@ -78,6 +78,7 @@ import {
   type RpcResult,
   type ServerFrame,
   type NotifyFrame,
+  type AssistantBusyMessageMode,
   type AssistantConfirm,
   type AssistantConfigChange,
   type AssistantConnectorConfig,
@@ -134,6 +135,8 @@ import {
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
+import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assistant/queueHttp.ts";
+import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
 import {
   ASSISTANT_ATTACHMENT_ID_RE,
   ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
@@ -644,6 +647,7 @@ export class Relay {
   readonly config: ConfigStore;
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
+  readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
   private readonly teaFedRateLimiter: TeaFederationRateLimiter;
   private readonly teaFedPullLastAt = new Map<string, number>();
@@ -727,6 +731,7 @@ export class Relay {
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
+    this.turnMailbox = this.store.turnMailbox(sealer);
     this.assistantAttachments = new AssistantAttachmentStore({
       store: this.store,
       dbPath: opts.dbPath,
@@ -762,6 +767,7 @@ export class Relay {
       store: this.store,
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
+      turnMailbox: this.turnMailbox,
       attachments: this.assistantAttachments,
       ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(),
@@ -2831,47 +2837,21 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
-      const body = await readJson(req, ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes);
-      if (!body) {
-        sendError(res, 400, "bad_request", "请求体格式无效或超过附件大小上限");
-        return;
-      }
-      const rawText = typeof body.text === "string" ? body.text.slice(0, 4000).trim() : "";
-      if (body.images !== undefined && !Array.isArray(body.images)) {
-        sendError(res, 400, "bad_request", "images 需要是数组");
-        return;
-      }
-      if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
-        sendError(res, 400, "bad_request", "attachments 需要是数组");
-        return;
-      }
-      const rawImages: unknown[] = [
-        ...(Array.isArray(body.images) ? body.images : []),
-        ...(Array.isArray(body.attachments) ? body.attachments : []),
-      ];
-      if (!rawText && rawImages.length === 0) {
-        sendError(res, 400, "bad_request", "消息是空的");
-        return;
-      }
-      let savedAttachments;
-      try {
-        savedAttachments = this.assistantAttachments.saveImageBatch(rawImages);
-      } catch (err) {
-        if (err instanceof AssistantAttachmentError) {
-          sendError(res, err.status, err.code, err.message);
-          return;
-        }
-        throw err;
-      }
-      const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
-      const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body.sourceDevice, this.devices());
-      sendJson(res, 200, {
-        item: this.assistant.say(
-          rawText,
-          asker,
-          sourceDevice,
-          savedAttachments.length > 0 ? savedAttachments : undefined,
-        ),
+      await handleAssistantMessagesHttp({
+        req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
+        recheckViewer: () => {},
+        resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
+      });
+      return;
+    }
+    if (path === "/v1/assistant/queue") {
+      await handleAssistantQueueHttp({
+        req, res, auth, assistant: this.assistant, readJson, sendJson,
+        recheckViewer: () => {
+          const cur = this.authenticate(req, new URL(req.url ?? path, "http://relay"));
+          if (!cur || (cur !== "admin" && cur.kind !== "viewer")) throw new ConfigError(401, "unauthorized", "设备权限已失效");
+        },
+        resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
       });
       return;
     }
@@ -3063,6 +3043,7 @@ export class Relay {
       if (req.method === "POST" || req.method === "PUT") {
         const body = (await readJson(req)) ?? {};
         const hasConfirm = Object.hasOwn(body, "confirm");
+        const hasBusyMessageMode = Object.hasOwn(body, "busyMessageMode");
         const hasPlugins = Object.hasOwn(body, "plugins");
         const hasWebhooks = Object.hasOwn(body, "webhooks");
         const hasAvatarId = Object.hasOwn(body, "avatarId");
@@ -3077,6 +3058,10 @@ export class Relay {
         const hasActionChainApiKey = Object.hasOwn(body, "actionChainApiKey");
         if (hasConfirm && body.confirm !== "never" && body.confirm !== "always") {
           sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
+          return;
+        }
+        if (hasBusyMessageMode && !normalizeBusyMessageMode(body.busyMessageMode)) {
+          sendError(res, 400, "bad_request", "busyMessageMode 需要是 steer 或 queue");
           return;
         }
         if (hasPlugins && (typeof body.plugins !== "object" || body.plugins === null || Array.isArray(body.plugins))) {
@@ -3172,6 +3157,7 @@ export class Relay {
         }
         if (
           !hasConfirm &&
+          !hasBusyMessageMode &&
           !hasPlugins &&
           !hasWebhooks &&
           !hasAvatarId &&
@@ -3200,6 +3186,7 @@ export class Relay {
             this.assistant.updateSettings(
               {
                 ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}),
+                ...(hasBusyMessageMode ? { busyMessageMode: body.busyMessageMode as AssistantBusyMessageMode } : {}),
                 ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}),
                 ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
                 ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),

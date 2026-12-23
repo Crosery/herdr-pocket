@@ -4055,13 +4055,9 @@ export interface RpcError {
 // Assistant (runs on the relay; one shared thread for the owner of all devices)
 // ---------------------------------------------------------------------------
 
-/**
- * Whether the assistant asks before it acts on real agents. `never` (the
- * default): it does what it is told at once and reports the real outcome.
- * `always`: in typed chats every action waits for the person's confirmation.
- * Voice calls never wait for a confirmation.
- */
+/** Whether the assistant acts at once (`never`, default) or asks first in typed chats (`always`). */
 export type AssistantConfirm = "never" | "always";
+export * from "./assistantQueue.ts";
 
 export type AssistantPluginId =
   | "herdr"
@@ -4155,6 +4151,7 @@ export function normalizeSyncedAssistantCustomName(raw: unknown): string | undef
 
 export interface AssistantSettings {
   confirm: AssistantConfirm;
+  busyMessageMode?: import("./assistantQueue.ts").AssistantBusyMessageMode;
   /** Xiaoyang tool-pack plugin states (`herdr`/`uniflo` default true; others default false). */
   plugins?: Partial<Record<AssistantPluginId, boolean>>;
   /** User-configured HTTP POST webhook tools active when `plugins.webhooks` is enabled. */
