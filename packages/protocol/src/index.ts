@@ -4891,7 +4891,6 @@ export interface AssistantConfigChange {
   reset?: boolean;
 }
 
-
 /** One short request to a model, to see that it answers and how fast. */
 export interface ModelTestResult {
   ok: boolean;
@@ -9718,7 +9717,6 @@ export {
   type PluginSlashCommand,
   type PluginWebhookPreset,
 } from "./extensions.ts";
-
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
 export * from "./modelErrors.ts";
@@ -9746,3 +9744,5 @@ export * from "./onboardingRecommend.ts";
 export * from "./pluginSdk.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
+export * from "./assistantUnread.ts";
+export * from "./assistantProse.ts";

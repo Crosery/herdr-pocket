@@ -15,6 +15,7 @@ import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
   ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
+  ASSISTANT_INITIAL_SYNC_LIMIT,
   ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEMORY_LIMITS,
   CHANNEL_COALESCE_WINDOW_MS,
@@ -24,6 +25,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   buildAutoFailoverCandidates,
   channelDisplayLabel,
+  deriveMeaningfulDetailLabel,
   formatUserModelDisplayName,
   isOpaqueProtocolSender,
   isQuotaOrRateLimitErrorText,
@@ -1072,33 +1074,24 @@ export class Assistant {
         this.put(mirrored);
       },
       onUpdateNoticeAck: (incidentKey, ack) => {
-        for (const it of this.items) {
+        const windowStart = Math.max(0, this.items.length - ASSISTANT_INITIAL_SYNC_LIMIT);
+        const ackPatch = { acknowledged: true, acknowledgedAt: ack.acknowledgedAt, acknowledgedBy: ack.acknowledgedBy };
+        for (let idx = 0; idx < this.items.length; idx += 1) {
+          const it = this.items[idx]!;
+          if (it.acknowledged && (!it.notice || it.notice.acknowledged)) continue;
           const matchesNotice = Boolean(
-            it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey),
+            it.notice &&
+              (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey || it.incidentKey === incidentKey),
           );
           const matchesOrdinaryItem = !it.notice && it.incidentKey === incidentKey;
+          if (!matchesNotice && !matchesOrdinaryItem) continue;
+          const broadcast = idx >= windowStart;
           if (matchesNotice && it.notice) {
-            const updatedNotice: Notice = {
-              ...it.notice,
-              acknowledged: true,
-              acknowledgedAt: ack.acknowledgedAt,
-              acknowledgedBy: ack.acknowledgedBy,
-            };
+            const updatedNotice: Notice = { ...it.notice, ...ackPatch };
             this.store.putNotice(updatedNotice.id, updatedNotice.ts, updatedNotice);
-            this.put({
-              ...it,
-              notice: updatedNotice,
-              acknowledged: true,
-              acknowledgedAt: ack.acknowledgedAt,
-              acknowledgedBy: ack.acknowledgedBy,
-            });
-          } else if (matchesOrdinaryItem) {
-            this.put({
-              ...it,
-              acknowledged: true,
-              acknowledgedAt: ack.acknowledgedAt,
-              acknowledgedBy: ack.acknowledgedBy,
-            });
+            this.put({ ...it, notice: updatedNotice, ...ackPatch }, broadcast);
+          } else {
+            this.put({ ...it, ...ackPatch }, broadcast);
           }
         }
       },
@@ -1882,7 +1875,7 @@ export class Assistant {
       ? `ACP · ${this.acpConfig!.harness}${this.acpConfig!.model ? `/${this.acpConfig!.model}` : ""}`
       : this.opts.model;
     return {
-      items: this.items.slice(-120),
+      items: this.items.slice(-ASSISTANT_INITIAL_SYNC_LIMIT),
       busy: this.busy,
       ready: !!this.llm || acpActive,
       voice: !!this.opts.voice,
@@ -9632,7 +9625,14 @@ export class Assistant {
             explicitUrgent: n.urgent,
             boundChannels: this.outboundGateway.availableChannels(),
           });
-    const resolvedTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const baseTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const floorInAppActionable =
+      n.triageTier === undefined &&
+      baseTier === 0 &&
+      (n.kind === "reminder" || n.kind === "blocked" || n.verdict === "decide" || n.verdict === "failed") &&
+      n.verdict !== "running" &&
+      n.verdict !== "paused";
+    const resolvedTier: AssistantTriageTier = floorInAppActionable ? 1 : baseTier;
     const resolvedUrgent = n.urgent ?? resolvedTier === 2;
     const anchorStatus = verdictToAnchorStatus(n.verdict, {
       urgent: resolvedUrgent,
@@ -9697,9 +9697,8 @@ export class Assistant {
           .slice(0, INLINE_PROSE_DETAIL_MAX_ITEMS)
           .map((line, idx) => ({
             id: `det_${idx + 1}`,
-            label: `细节 ${idx + 1}`,
+            ...deriveMeaningfulDetailLabel(line, idx),
             status: anchorStatus,
-            summary: line,
           }));
     const incidentKey = n.incidentKey ?? scopeKey;
     // Natural assistant prose: only keep explicit caller-supplied actions (e.g. confirm_action / reply_channel).

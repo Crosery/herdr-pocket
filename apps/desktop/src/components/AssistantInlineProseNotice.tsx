@@ -3,6 +3,8 @@ import { ArrowUpRight, Check, ChevronDown, CornerDownLeft, X } from "lucide-reac
 import {
   channelDisplayLabel,
   isOpaqueProtocolSender,
+  resolveNoticeVisualTone,
+  stripLeadingDuplicateAnchorPrefix,
   verdictToAnchorStatus,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
@@ -419,13 +421,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
       ) : null}
 
       {secondaryActions.length > 0 ? (
-        <InlineActionButtons
-          actions={secondaryActions}
-          acking={acking}
-          onTrigger={(act) => {
-            void handleAction(act);
-          }}
-        />
+        <InlineActionButtons actions={secondaryActions} acking={acking} onTrigger={(act) => void handleAction(act)} />
       ) : null}
 
       {hasMetaRow ? (
@@ -451,9 +447,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
               disabled={acking}
               className="asst-inline-meta-link asst-inline-ack-link"
               data-testid="inline-action-ack"
-              onClick={() => {
-                void handleAction(ackAction);
-              }}
+              onClick={() => void handleAction(ackAction)}
             >
               <span>不再提醒</span>
             </button>
@@ -471,14 +465,8 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
         <InlineDetailCard
           rows={collapsibleDetails!}
           fallbackStatus="info"
-          onOpenAgent={(key) => {
-            silentAckOnJump();
-            onOpenAgent(key);
-          }}
-          onOpenTask={(id) => {
-            silentAckOnJump();
-            onOpenTask(id);
-          }}
+          onOpenAgent={(key) => { silentAckOnJump(); onOpenAgent(key); }}
+          onOpenTask={(id) => { silentAckOnJump(); onOpenTask(id); }}
         />
       ) : null}
 
@@ -699,25 +687,29 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     [notice.deliveredChannels, notice.origin?.deliveredChannels],
   );
 
+  const noticeTone = useMemo(() => resolveNoticeVisualTone(notice), [notice]);
   const hasEmbeddedAnchors = segments.some((s) => s.kind === "anchor");
   const firstNonEmptySeg = segments.find((s) => s.kind === "anchor" || Boolean(s.text?.trim()));
   const startsImmediatelyWithAnchor =
     (!hasEmbeddedAnchors && unreferencedAnchors.length > 0) ||
     (hasEmbeddedAnchors && firstNonEmptySeg?.kind === "anchor");
   const strippedPlainText = useMemo(
-    () =>
-      segments
-        .filter((s) => s.kind === "text")
-        .map((s) => s.text ?? "")
-        .join(""),
+    () => segments.filter((s) => s.kind === "text").map((s) => s.text ?? "").join(""),
     [segments],
   );
+  const displayPlainText = useMemo(() => {
+    const sanitized = sanitizeInlineDisplayText(strippedPlainText || notice.title);
+    if (hasEmbeddedAnchors || unreferencedAnchors.length === 0) return sanitized;
+    const lead = unreferencedAnchors[0]!;
+    return stripLeadingDuplicateAnchorPrefix(sanitized, formatInlineAnchorLabel(lead.label, lead.channel, lead.targetKind));
+  }, [hasEmbeddedAnchors, notice.title, strippedPlainText, unreferencedAnchors]);
 
   return (
     <div
       className={`bubble-row assistant is-inline-prose${notice.urgent ? " is-urgent" : ""}${notice.acknowledged ? " is-acked" : ""}`}
       data-testid="assistant-inline-prose-item"
       data-triage-tier={notice.triageTier ?? 1}
+      data-notice-tone={noticeTone}
       data-anchor-status={leadStatus}
       data-acked={notice.acknowledged ? "1" : "0"}
     >
@@ -750,7 +742,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
             )
           ) : (
             <span className="asst-inline-prose-text">
-              <RichMarkdown text={sanitizeInlineDisplayText(strippedPlainText || notice.title)} onOpenFile={onOpenFile} />
+              <RichMarkdown text={displayPlainText} onOpenFile={onOpenFile} />
             </span>
           )}
           {hasEmbeddedAnchors && unreferencedAnchors.length > 0 ? (
@@ -785,13 +777,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         ) : null}
 
         {secondaryActions.length > 0 ? (
-          <InlineActionButtons
-            actions={secondaryActions}
-            acking={acking}
-            onTrigger={(act) => {
-              void handleAction(act);
-            }}
-          />
+          <InlineActionButtons actions={secondaryActions} acking={acking} onTrigger={(act) => void handleAction(act)} />
         ) : null}
 
         <div className="asst-inline-meta">
@@ -825,9 +811,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 disabled={acking}
                 className="asst-inline-meta-link asst-inline-ack-link"
                 data-testid="inline-action-ack"
-                onClick={() => {
-                  void handleAction(ackAction);
-                }}
+                onClick={() => void handleAction(ackAction)}
               >
                 <span>不再提醒</span>
               </button>
@@ -848,14 +832,8 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
           <InlineDetailCard
             rows={collapsibleRows}
             fallbackStatus={leadStatus}
-            onOpenAgent={(key) => {
-              silentAckOnJump();
-              onOpenAgent(key);
-            }}
-            onOpenTask={(id) => {
-              silentAckOnJump();
-              onOpenTask(id);
-            }}
+            onOpenAgent={(key) => { silentAckOnJump(); onOpenAgent(key); }}
+            onOpenTask={(id) => { silentAckOnJump(); onOpenTask(id); }}
           />
         ) : null}
 

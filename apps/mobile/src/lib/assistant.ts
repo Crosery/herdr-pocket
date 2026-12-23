@@ -21,6 +21,7 @@ import {
   SOCIAL_QR_PLATFORMS,
   getOfficialAssistantPluginMeta,
   isLiveAvatarId,
+  isSameUnreadNoticeIds,
   normalizeAssistantViewerPlatform,
   normalizeLiveAvatarRigConfig,
   normalizeStatusIndicatorSkin,
@@ -28,6 +29,7 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
+  reconcileAssistantUnreadIds,
   sanitizeDecisionBackendConfig,
   type AssistantConfigView,
   type AssistantConfirm,
@@ -168,6 +170,8 @@ interface AssistantStore {
   actionChainKeyPreview?: string;
   loaded: boolean;
   error: string | null;
+  /** Visible actionable unacknowledged notice IDs contributing to `unread`. */
+  unreadNoticeIds: readonly string[];
   /** Things the assistant brought up on its own while its screen was not in view. */
   unread: number;
 }
@@ -192,6 +196,7 @@ export const useAssistant = create<AssistantStore>()(() => ({
   actionChainKeyPreview: undefined,
   loaded: false,
   error: null,
+  unreadNoticeIds: [],
   unread: 0,
 }));
 
@@ -429,6 +434,8 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     a.thinking === b.thinking &&
     Boolean(a.thinkingStreaming) === Boolean(b.thinkingStreaming) &&
     a.via === b.via &&
+    Boolean(a.acknowledged) === Boolean(b.acknowledged) &&
+    a.triageTier === b.triageTier &&
     equalOptionalStringArray(a.steps, b.steps) &&
     equalOptionalJson(a.traceSteps, b.traceSteps) &&
     equalOptionalJson(a.action, b.action) &&
@@ -803,9 +810,22 @@ function cancelInFlightLoad(): void {
   }
 }
 
+let unreadClearEpoch = 0;
+
+function reconcileMobileUnread(
+  prev: AssistantStore,
+  nextItems: readonly AssistantItem[],
+  incomingItem?: AssistantItem,
+  isNewIncoming?: boolean,
+  isReset?: boolean,
+) {
+  return reconcileAssistantUnreadIds({ prevUnreadIds: prev.unreadNoticeIds, prevUnreadCount: prev.unread, nextItems, incomingItem, isNewIncoming, watching, isReset });
+}
+
 export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   const activeServer = useSettings.getState().server;
   threadResetEpoch += 1;
+  unreadClearEpoch += 1;
   pendingOptimisticSends.clear();
   syncAssistantLinkPriority();
   itemMutationSeqById.clear();
@@ -827,30 +847,19 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   if (mode === "server-switch") {
     localAppearanceMutationSeq += 1;
     localTeaHouseMutationSeq += 1;
-    useAssistant.setState({
-      items: [],
-      busy: false,
-      busyLabel: null,
-      reminders: [],
-      teaHouseEnabled: false,
-      settingsHydrated: false,
-      loaded: false,
-      error: null,
-      unread: 0,
-    });
-  } else if (mode === "reset-clear") {
-    useAssistant.setState({
-      items: [],
-      busy: false,
-      busyLabel: null,
-    });
-  } else {
-    useAssistant.setState((prev) => ({
-      items: prev.items.filter((x) => !isOptimisticAssistantItem(x)),
-      busy: false,
-      busyLabel: null,
-    }));
   }
+  useAssistant.setState((prev) => {
+    const nextItems = mode === "remote-reset" ? prev.items.filter((x) => !isOptimisticAssistantItem(x)) : [];
+    return {
+      items: nextItems,
+      busy: false,
+      busyLabel: null,
+      ...(mode === "server-switch"
+        ? { reminders: [], teaHouseEnabled: false, settingsHydrated: false, loaded: false, error: null }
+        : {}),
+      ...reconcileMobileUnread(prev, nextItems, undefined, undefined, true),
+    };
+  });
 }
 
 useSettings.subscribe(() => {
@@ -865,7 +874,11 @@ useSettings.subscribe(() => {
 /** The assistant screen is in view (or not): what arrives while it is counts as read. */
 export function setAssistantWatching(on: boolean): void {
   watching = on;
-  if (on && useAssistant.getState().unread) useAssistant.setState({ unread: 0 });
+  if (on) unreadClearEpoch += 1;
+  const cur = useAssistant.getState();
+  if (on && (cur.unread > 0 || cur.unreadNoticeIds.length > 0)) {
+    useAssistant.setState(reconcileMobileUnread(cur, cur.items));
+  }
 }
 
 mockAssistant.bind({
@@ -1033,6 +1046,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   const epochAtApply = threadResetEpoch;
   if (meta?.epoch !== undefined && meta.epoch !== epochAtApply) return;
   if (meta?.server !== undefined && meta.server !== activeServer) return;
+  if (watching) unreadClearEpoch += 1;
 
   const startedSeq = meta?.startedMutationSeq;
   const isStaleBusySnapshot =
@@ -1135,6 +1149,9 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const nextActionChainEnabled = s.settings?.actionChainEnabled === true;
     const nextActionChainBackend = sanitizeDecisionBackendConfig(s.settings?.actionChainBackend);
     const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+    const unreadPatch = reconcileMobileUnread(prev, nextItems);
+    const sameUnread =
+      unreadPatch.unread === prev.unread && isSameUnreadNoticeIds(prev.unreadNoticeIds, unreadPatch.unreadNoticeIds);
 
     if (
       nextItems === prev.items &&
@@ -1152,6 +1169,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       prev.settingsHydrated === true &&
       nextActionChainEnabled === prev.actionChainEnabled &&
       sameBackend &&
+      sameUnread &&
       prev.loaded === true &&
       prev.error === null
     ) {
@@ -1178,6 +1196,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       actionChainKeyPreview: s.settings?.actionChainKeyPreview,
       loaded: true,
       error: null,
+      ...(sameUnread ? {} : unreadPatch),
     };
   });
   if (nextItemsForWarmSave !== null) {
@@ -1223,13 +1242,12 @@ export function upsertItem(item: AssistantItem): void {
           : clearsLatchForAssistantItem
             ? computeEffectiveBusyState(activeServer, epochNow, s.ready)
             : null;
-      const busyUnchanged =
-        !busyPatch || (busyPatch.busy === s.busy && busyPatch.busyLabel === s.busyLabel);
-      if (unchangedItem && busyUnchanged) {
-        return s;
-      }
-      if (unchangedItem && busyPatch) {
-        return busyPatch;
+      const busyUnchanged = !busyPatch || (busyPatch.busy === s.busy && busyPatch.busyLabel === s.busyLabel);
+      if (unchangedItem) {
+        const unreadPatch = reconcileMobileUnread(s, s.items, item, false);
+        const sameUnread = unreadPatch.unread === s.unread && isSameUnreadNoticeIds(s.unreadNoticeIds, unreadPatch.unreadNoticeIds);
+        if (busyUnchanged && sameUnread) return s;
+        return { ...(busyPatch ?? {}), ...(sameUnread ? {} : unreadPatch) };
       }
       const items = s.items.slice();
       items[i] = item;
@@ -1239,7 +1257,7 @@ export function upsertItem(item: AssistantItem): void {
       const nextItems = stillInOrder ? items : capAssistantItems(items);
       updatedItemsForWarmSave = nextItems;
       // Only re-sort if the updated timestamp actually crosses an adjacent item; streaming tail chunks stay O(1).
-      return { items: nextItems, ...(busyPatch ?? {}) };
+      return { items: nextItems, ...(busyPatch ?? {}), ...reconcileMobileUnread(s, nextItems, item, false) };
     }
     const matched = findMatchingPendingSend(item, activeServer, epochNow);
     if (matched) {
@@ -1248,15 +1266,10 @@ export function upsertItem(item: AssistantItem): void {
       const optIdx = s.items.findIndex((x) => x.id === matched.optId);
       const next = optIdx >= 0 ? s.items.slice() : [...s.items, item];
       if (optIdx >= 0) next[optIdx] = item;
-      if (!s.ready && optimisticBusyLatch?.ownerOptId === matched.optId) {
-        optimisticBusyLatch = null;
-      }
+      if (!s.ready && optimisticBusyLatch?.ownerOptId === matched.optId) optimisticBusyLatch = null;
       const nextItems = capAssistantItems(next);
       updatedItemsForWarmSave = nextItems;
-      return {
-        items: nextItems,
-        ...computeEffectiveBusyState(activeServer, epochNow, s.ready),
-      };
+      return { items: nextItems, ...computeEffectiveBusyState(activeServer, epochNow, s.ready), ...reconcileMobileUnread(s, nextItems, item, true) };
     }
     // Keep time order: voice lines and notices can arrive slightly out of order.
     const items = capAssistantItems([...s.items, item]);
@@ -1265,15 +1278,12 @@ export function upsertItem(item: AssistantItem): void {
       serverBusy = false;
       serverBusyLabel = null;
       serverBusyMutationSeq = liveMutationSeq;
-      return {
-        items,
-        ...computeEffectiveBusyState(activeServer, epochNow, s.ready),
-      };
+      return { items, ...computeEffectiveBusyState(activeServer, epochNow, s.ready), ...reconcileMobileUnread(s, items, item, true) };
     }
     return {
       items,
       ...(clearsLatchForAssistantItem ? computeEffectiveBusyState(activeServer, epochNow, s.ready) : {}),
-      unread: item.role === "notice" && !watching ? s.unread + 1 : s.unread,
+      ...reconcileMobileUnread(s, items, item, true),
     };
   });
   if (updatedItemsForWarmSave !== null && !isOptimisticAssistantItem(item)) {
@@ -1589,10 +1599,7 @@ export async function sendToAssistant(text: string, opts?: SendMobileAssistantOp
       const capped = capAssistantItems(next);
       const sameArr = capped.length === prev.items.length && capped.every((it, idx) => it === prev.items[idx]);
       reconciledItems = sameArr ? prev.items : capped;
-      return {
-        items: reconciledItems,
-        ...computeEffectiveBusyState(server, sendEpoch, prev.ready),
-      };
+      return { items: reconciledItems, ...computeEffectiveBusyState(server, sendEpoch, prev.ready), ...reconcileMobileUnread(prev, reconciledItems, r.item, !hasCanonical) };
     });
     if (reconciledItems !== null) {
       scheduleWarmSnapshotSave(server, reconciledItems);
@@ -1677,37 +1684,23 @@ export async function ackIncident(
         it.incidentKey === cleanKey,
     );
 
+  const priorSnap = useAssistant.getState();
+  const clearEpochBefore = unreadClearEpoch;
+  const resetEpochBefore = threadResetEpoch;
   const priorById = new Map<string, AssistantItem>();
-  for (const it of useAssistant.getState().items) {
-    if (matchesKey(it)) {
-      priorById.set(it.id, {
-        ...it,
-        ...(it.notice ? { notice: { ...it.notice } } : {}),
-      });
-    }
+  for (const it of priorSnap.items) {
+    if (matchesKey(it)) priorById.set(it.id, { ...it, ...(it.notice ? { notice: { ...it.notice } } : {}) });
   }
+  const priorAckedUnreadIds = priorSnap.unread > 0 ? priorSnap.unreadNoticeIds.filter((id) => priorById.has(id)) : [];
 
-  useAssistant.setState((prev) => ({
-    items: prev.items.map((it) => {
+  useAssistant.setState((prev) => {
+    const nextItems = prev.items.map((it) => {
       if (!matchesKey(it)) return it;
-      return {
-        ...it,
-        acknowledged: true,
-        acknowledgedAt: nowTs,
-        acknowledgedBy: "Herdr Pocket",
-        ...(it.notice
-          ? {
-              notice: {
-                ...it.notice,
-                acknowledged: true,
-                acknowledgedAt: nowTs,
-                acknowledgedBy: "Herdr Pocket",
-              },
-            }
-          : {}),
-      };
-    }),
-  }));
+      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Herdr Pocket" };
+      return { ...it, ...patch, ...(it.notice ? { notice: { ...it.notice, ...patch } } : {}) };
+    });
+    return { items: nextItems, ...reconcileMobileUnread(prev, nextItems) };
+  });
 
   if (isMockServer(useSettings.getState().server)) return { ok: true };
   try {
@@ -1717,19 +1710,19 @@ export async function ackIncident(
     });
     return { ok: true };
   } catch (err) {
-    useAssistant.setState((prev) => ({
-      items: prev.items.map((it) => {
-        const snap = priorById.get(it.id);
-        if (!snap) return it;
-        return {
-          ...it,
-          acknowledged: snap.acknowledged,
-          acknowledgedAt: snap.acknowledgedAt,
-          acknowledgedBy: snap.acknowledgedBy,
-          ...(snap.notice ? { notice: { ...snap.notice } } : {}),
-        };
-      }),
-    }));
+    if (threadResetEpoch === resetEpochBefore) {
+      useAssistant.setState((prev) => {
+        const nextItems = prev.items.map((it) => {
+          const snap = priorById.get(it.id);
+          if (!snap) return it;
+          return { ...it, acknowledged: snap.acknowledged, acknowledgedAt: snap.acknowledgedAt, acknowledgedBy: snap.acknowledgedBy, ...(snap.notice ? { notice: { ...snap.notice } } : {}) };
+        });
+        const baseIds = prev.unread > 0 ? prev.unreadNoticeIds : [];
+        const canRestore = unreadClearEpoch === clearEpochBefore && !watching && priorAckedUnreadIds.length > 0;
+        const mergedIds = canRestore ? [...baseIds, ...priorAckedUnreadIds] : baseIds;
+        return { items: nextItems, ...reconcileAssistantUnreadIds({ prevUnreadIds: mergedIds, prevUnreadCount: mergedIds.length, nextItems, watching }) };
+      });
+    }
     const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
     return {
       ok: false,
