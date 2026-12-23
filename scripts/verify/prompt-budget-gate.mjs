@@ -2,9 +2,10 @@
 /**
  * CI Prompt Budget & Quality Gate (`v0.3.46-beta.11` Track 2).
  *
- * Enforces hard UTF-8 byte ceilings on shipped assistant system prompts so
- * prompt bloat, negative anti-example walls, or accidental woken coupling
- * can never silently regress KV-cache hit rate or TTFT.
+ * Imports the real `systemPrompt()` from `apps/relay/src/assistant/prompts.ts`
+ * and enforces hard UTF-8 byte ceilings on shipped prompts (`base.md`, `text.md`,
+ * `woken.md`, rendered `woken`, rendered `text` confirm=false, and rendered `text`
+ * confirm=true) plus positive-only framing rules.
  *
  * Usage:
  *   node scripts/verify/prompt-budget-gate.mjs [--json] [-h|--help]
@@ -12,15 +13,18 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { systemPrompt } from "../../apps/relay/src/assistant/prompts.ts";
 import { REPO_ROOT, formatTable, isDirectRun, normalizeCliArgs } from "./lib.mjs";
 
 const USAGE = `Usage: node scripts/verify/prompt-budget-gate.mjs [options]
 
-Enforces UTF-8 byte budgets and positive-framing rules on shipped assistant prompts:
+Enforces UTF-8 byte budgets and positive-framing rules on shipped assistant prompts
+via the live systemPrompt() compiler:
   - base.md <= 4,800 B
   - text.md <= 1,100 B (and no negative anti-example wall)
-  - woken.md <= 2,600 B (and rendered woken prompt <= 2,600 B)
-  - Rendered casual chat static system prompt <= 6,500 B
+  - woken.md <= 2,600 B (and rendered systemPrompt(name, 'woken', '') <= 2,600 B)
+  - Rendered systemPrompt(name, 'text', '', { confirm: false }) <= 6,500 B
+  - Rendered systemPrompt(name, 'text', '', { confirm: true }) <= 6,500 B
 
 Options:
   --json      Emit machine-readable JSON report to stdout
@@ -56,28 +60,19 @@ function readPromptFile(promptsDir, id) {
   return readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").replace(/\n$/, "");
 }
 
-function fillSlots(template, slots) {
-  return template.replace(/\{\{(\w+)\}\}/g, (match, key) => (key in slots ? slots[key] : match));
-}
-
 /**
- * Evaluates all prompt byte budgets and framing invariants under `rootDir`.
+ * Evaluates all prompt byte budgets and framing invariants under `rootDir`,
+ * calling the real `systemPrompt()` renderer for live rendered targets.
  */
 export function checkPromptBudgets(rootDir = REPO_ROOT) {
   const promptsDir = join(rootDir, "apps", "relay", "src", "assistant", "prompts");
   const baseRaw = readPromptFile(promptsDir, "base");
-  const actDirectRaw = readPromptFile(promptsDir, "act_direct");
   const textRaw = readPromptFile(promptsDir, "text");
-  const cardsDirectRaw = readPromptFile(promptsDir, "cards_direct");
   const wokenRaw = readPromptFile(promptsDir, "woken");
 
-  const renderedBase = fillSlots(baseRaw, {
-    name: DEFAULT_SAMPLE_ASSISTANT_NAME,
-    acting: actDirectRaw,
-  });
-  const renderedTextOcc = fillSlots(textRaw, { cards: cardsDirectRaw });
-  const renderedTextStatic = [renderedBase, renderedTextOcc].filter((s) => s.trim()).join("\n\n");
-  const renderedWoken = fillSlots(wokenRaw, { name: DEFAULT_SAMPLE_ASSISTANT_NAME });
+  const renderedWoken = systemPrompt(DEFAULT_SAMPLE_ASSISTANT_NAME, "woken", "");
+  const renderedTextDirect = systemPrompt(DEFAULT_SAMPLE_ASSISTANT_NAME, "text", "", { confirm: false });
+  const renderedTextAsk = systemPrompt(DEFAULT_SAMPLE_ASSISTANT_NAME, "text", "", { confirm: true });
 
   const checks = [
     {
@@ -105,9 +100,15 @@ export function checkPromptBudgets(rootDir = REPO_ROOT) {
       maxBytes: PROMPT_BYTE_BUDGETS.renderedWokenMaxBytes,
     },
     {
-      id: "rendered:text-static",
-      path: "systemPrompt(name, 'text', '')",
-      bytes: utf8Bytes(renderedTextStatic),
+      id: "rendered:text(confirm=false)",
+      path: "systemPrompt(name, 'text', '', { confirm: false })",
+      bytes: utf8Bytes(renderedTextDirect),
+      maxBytes: PROMPT_BYTE_BUDGETS.renderedTextStaticMaxBytes,
+    },
+    {
+      id: "rendered:text(confirm=true)",
+      path: "systemPrompt(name, 'text', '', { confirm: true })",
+      bytes: utf8Bytes(renderedTextAsk),
       maxBytes: PROMPT_BYTE_BUDGETS.renderedTextStaticMaxBytes,
     },
   ].map((entry) => ({

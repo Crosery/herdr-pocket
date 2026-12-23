@@ -1,20 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  ACP_CANCEL_RPC_TIMEOUT_MS,
-  ACP_MAX_IMAGE_BASE64_CHARS,
-  ACP_MAX_PROMPT_IMAGES,
-  ASSISTANT_ATTACHMENT_LIMITS,
-  formatUserModelDisplayName,
-  normalizeAcpFallbacksOnPrimarySwitch,
-  type AcpFallbackCandidate,
-  type AcpPromptImageBlock,
-  type AcpPromptStreamEvent,
-  type AssistantAcpConfig,
-  type AssistantTraceStep,
-  type Device,
-  type RpcParams,
-  type RpcResult,
-} from "@herdr-pocket/protocol";
+import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { HANDOFF_MAX_PACKET_CHARS, HANDOFF_MESSAGE_PREFIX } from "./contextHandoff.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
@@ -171,16 +156,10 @@ export function parseAcpStructuredToolCalls(
 export function computeSafeStreamedTextPrefix(rawStreamed: string): string {
   if (!rawStreamed) return "";
   const leadingTrimmed = rawStreamed.trimStart();
-  if (isPotentialQuietPrefix(leadingTrimmed)) {
-    return "";
-  }
+  if (isPotentialQuietPrefix(leadingTrimmed)) return "";
   const compactLeading = leadingTrimmed.replace(/\s+/g, "");
-  if ("{\"tool_calls\":".startsWith(compactLeading) || compactLeading.startsWith("{\"tool_calls\"")) {
-    return "";
-  }
-  if ("```json{\"tool_calls\"".startsWith(compactLeading) || /^```(?:json)?\{\"tool_calls\"/i.test(compactLeading)) {
-    return "";
-  }
+  if ("{\"tool_calls\":".startsWith(compactLeading) || compactLeading.startsWith("{\"tool_calls\"")) return "";
+  if ("```json{\"tool_calls\"".startsWith(compactLeading) || /^```(?:json)?\{\"tool_calls\"/i.test(compactLeading)) return "";
 
   // Cut at any already-confirmed mid-message tool_calls JSON or fenced block
   let cutAt = rawStreamed.length;
@@ -503,8 +482,10 @@ export function formatAcpRoundPrompt(
   };
 
   if (!isToolContinuation) {
-    const volatilePrefix = opts?.volatileContext?.trim() ? `${opts.volatileContext.trim()}\n\n` : "";
-    const senderPrefix = opts?.senderDeviceContext?.trim() ? `${opts.senderDeviceContext.trim()}\n\n` : "";
+    const volatileTrim = opts?.volatileContext?.trim() ?? "";
+    const senderTrim = opts?.senderDeviceContext?.trim() ?? "";
+    const volatilePrefix = volatileTrim ? `${volatileTrim}\n\n` : "";
+    const senderPrefix = senderTrim && !volatileTrim.includes(senderTrim) ? `${senderTrim}\n\n` : "";
     const historyPrefix = buildHistoryPrefix();
     if (!historyPrefix) return `${volatilePrefix}${senderPrefix}${latestText}`;
     return `${historyPrefix}${volatilePrefix}[当前用户消息]\n${senderPrefix}${latestText}`;
@@ -962,17 +943,13 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const exposeRelayTools = req.tools.length > 0 && req.toolChoice !== "none";
     const disableNativeTools = shouldDisableAcpNativeTools(cfg.harness, req.tools.length > 0);
     const { stableSystem, volatileContext } = req.compiledSystem
-      ? {
-          stableSystem:
-            deps.senderDeviceContext && !String(req.compiledSystem.stable).includes(deps.senderDeviceContext)
-              ? `${req.compiledSystem.stable}\n\n${deps.senderDeviceContext}`
-              : String(req.compiledSystem.stable),
-          volatileContext: req.compiledSystem.dynamic ? String(req.compiledSystem.dynamic) : "",
-        }
+      ? { stableSystem: String(req.compiledSystem.stable).trim(), volatileContext: req.compiledSystem.dynamic ? String(req.compiledSystem.dynamic).trim() : "" }
       : splitAcpStableSystemAndVolatileContext(req.system);
-    const systemWithTools = exposeRelayTools
-      ? buildAcpSystemWithRelayToolProtocol(stableSystem, req.tools, { disableNativeTools })
-      : stableSystem;
+    const baseSystemWithTools = exposeRelayTools ? buildAcpSystemWithRelayToolProtocol(stableSystem, req.tools, { disableNativeTools }) : stableSystem;
+    const systemWithTools =
+      deps.senderDeviceContext && !baseSystemWithTools.includes(deps.senderDeviceContext)
+        ? `${baseSystemWithTools}\n\n${deps.senderDeviceContext}`
+        : baseSystemWithTools;
     const forceNewSession = req.forceNewSession === true;
     if (forceNewSession) {
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);

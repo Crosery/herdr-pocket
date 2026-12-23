@@ -237,7 +237,8 @@ describe("Track 2 P0: DeltaBuffer, Quiet Runs, ErrorCopy & ActionGuard Stress Su
   });
 
   test("errorCopy: classifies common failures into human Chinese copy and redacts secrets/tokens", () => {
-    assert.equal(classifyAssistantError(new Error("HTTP 401 unauthorized invalid_api_key")), "auth_required");
+    assert.equal(classifyAssistantError(new Error("HTTP 401 unauthorized invalid_api_key")), "api_auth_error");
+    assert.equal(classifyAssistantError(new Error("ACP session auth_required")), "auth_required");
     assert.equal(classifyAssistantError(new Error("HTTP 429 rate_limit exceeded")), "quota_or_rate_limit");
     assert.equal(classifyAssistantError(new Error("maximum context length exceeded")), "context_overflow");
     assert.equal(classifyAssistantError(new Error("ETIMEDOUT waiting for upstream")), "timeout");
@@ -251,7 +252,7 @@ describe("Track 2 P0: DeltaBuffer, Quiet Runs, ErrorCopy & ActionGuard Stress Su
     const formatted = formatUserFacingAssistantError(new Error(`Authorization: Bearer ${secretToken} failed with HTTP 401`));
     assert.ok(!formatted.includes(secretToken), "error copy must never leak raw bearer/API token");
     assert.ok(!formatted.includes("Bearer"), "error copy must not echo raw Authorization header");
-    assert.ok(formatted.includes("登录") || formatted.includes("授权") || formatted.includes("设置"));
+    assert.ok(formatted.includes("API Key") || formatted.includes("鉴权") || formatted.includes("设置"));
   });
 
   test("ActionGuard: stripHiddenUnicode preserves ZWJ, 50-concurrent decide executes strictly once, 409 mismatch, crash recovery & editAction", async () => {

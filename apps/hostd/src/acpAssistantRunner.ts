@@ -6,11 +6,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "no
 import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { configDir, stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
-import {
-  evaluateAssistantToolPermission,
-  isDangerousToolForFullAuto,
-  pickAutoAllowOptionId,
-} from "./acpToolPolicy.ts";
+import { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId } from "./acpToolPolicy.ts";
 import { extractAcpToolStepMeta, mergeAcpToolStep } from "./acpToolStepMeta.ts";
 export { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId };
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
@@ -922,25 +918,8 @@ interface PreparedHarnessLaunch {
   env: NodeJS.ProcessEnv;
 }
 
-/** Default Claude ACP environment knobs suppressing spurious silent-turn & todo reminder nags. */
-export const CLAUDE_ACP_SILENT_ENV_DEFAULTS: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
-  CLAUDE_CODE_TODO_REMINDER_MODE: "off",
-};
-
-/**
- * Applies Claude ACP silent-mode environment defaults without ever overriding an explicit
- * caller/user environment value (including empty string or `"1"`/`"on"`).
- */
-export function applyClaudeAcpSilentEnvDefaults(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
-  for (const [key, value] of Object.entries(CLAUDE_ACP_SILENT_ENV_DEFAULTS)) {
-    if (env[key] === undefined) {
-      env[key] = value;
-    }
-  }
-  return env;
-}
+import { CLAUDE_ACP_SILENT_ENV_DEFAULTS, applyClaudeAcpSilentEnvDefaults } from "./acpSilentEnv.ts";
+export { CLAUDE_ACP_SILENT_ENV_DEFAULTS, applyClaudeAcpSilentEnvDefaults };
 
 function finalizeHarnessLaunchEnv(
   config: AcpHarnessConfig,
@@ -949,8 +928,7 @@ function finalizeHarnessLaunchEnv(
   resolved: ResolvedHarnessExecutable,
   probe: boolean,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv =
-    config.id === "claude" ? applyClaudeAcpSilentEnvDefaults(baseEnv) : { ...baseEnv };
+  const env: NodeJS.ProcessEnv = config.id === "claude" ? applyClaudeAcpSilentEnvDefaults(baseEnv) : { ...baseEnv };
   if (!deps.spawn) {
     // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
     const existingDirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);

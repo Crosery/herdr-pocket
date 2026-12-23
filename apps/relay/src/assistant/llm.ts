@@ -16,9 +16,35 @@ import {
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
 import { estimateTextTokens, isContextOverflowError } from "./contextHandoff.ts";
 import {
-  escapeTagPayload,
-  type CompiledSystemPrompt,
-} from "./promptCompiler.ts";
+  ANTHROPIC_EPHEMERAL_CACHE_CONTROL,
+  ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS,
+  WIRE_VOLATILE_CONTEXT_HEADER,
+  buildAnthropicSystemPayload,
+  injectVolatileContextIntoWireMessages,
+  isCompiledSystemPrompt,
+  joinByteLockedSystemPrompt,
+  prepareWirePayloadInputs,
+  sortToolsDeterministically,
+  splitWireStableSystemAndVolatileContext,
+  wrapLlmClient,
+  type LlmChatRequest,
+  type LlmClient,
+  type WireSplitSystemResult,
+} from "./llmPromptBlocks.ts";
+import type { CompiledSystemPrompt } from "./promptCompiler.ts";
+
+export {
+  ANTHROPIC_EPHEMERAL_CACHE_CONTROL,
+  ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS,
+  WIRE_VOLATILE_CONTEXT_HEADER,
+  injectVolatileContextIntoWireMessages,
+  isCompiledSystemPrompt,
+  sortToolsDeterministically,
+  splitWireStableSystemAndVolatileContext,
+  type LlmChatRequest,
+  type LlmClient,
+  type WireSplitSystemResult,
+};
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -109,43 +135,9 @@ export interface LlmResult {
 
 export type Llm = (req: LlmRequest) => Promise<LlmResult>;
 
-/** Structured chat request natively accepting branded `CompiledSystemPrompt` or legacy `string`. */
-export type LlmChatRequest = Omit<LlmRequest, "system"> & {
-  system: CompiledSystemPrompt | string;
-};
-
-/** High-level LLM client wrapper accepting `CompiledSystemPrompt | string` on `.chat()`. */
-export interface LlmClient {
-  chat(req: LlmChatRequest): Promise<LlmResult>;
-  readonly raw: Llm;
-}
-
-export function isCompiledSystemPrompt(value: unknown): value is CompiledSystemPrompt {
-  return Boolean(
-    value &&
-      typeof value === "object" &&
-      typeof (value as { stable?: unknown }).stable === "string",
-  );
-}
-
 /** Creates an `LlmClient` whose `.chat()` accepts `CompiledSystemPrompt | string`. */
 export function makeLlmClient(cfg: LlmConfig): LlmClient {
-  const raw = makeLlm(cfg);
-  return {
-    raw,
-    chat(req: LlmChatRequest): Promise<LlmResult> {
-      if (isCompiledSystemPrompt(req.system)) {
-        const compiled = req.system;
-        return raw({
-          ...req,
-          system: compiled.dynamic ? `${compiled.stable}\n\n${compiled.dynamic}` : String(compiled.stable),
-          compiledSystem: compiled,
-          compiledDynamicPlacement: req.compiledDynamicPlacement ?? "system_block",
-        });
-      }
-      return raw({ ...req, system: req.system });
-    },
-  };
+  return wrapLlmClient(makeLlm(cfg));
 }
 
 export type Protocol = ModelProtocol;
@@ -197,29 +189,10 @@ const NOT_FOUND_COOLDOWN_MS = 10 * 60_000;
 export const TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_ANSWER_TOKENS = 1200;
 
-/**
- * Anthropic Messages prompt-caching minimum standalone system-block threshold (1,024 tokens,
- * aligned with Claude Sonnet/Opus prompt-caching floor). Standard slimmed assistant prompts
- * (~1,700+ tokens) cross this floor and emit structured `cache_control` text blocks, while
- * tiny 1-line custom/test system prompts remain plain strings for legacy gateway compatibility.
- */
-export const ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS = 1_024;
-/** Anthropic ephemeral prompt-cache control marker (`5m` TTL). */
-export const ANTHROPIC_EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
 /** Prefix used for deterministic OpenAI Chat & Responses `prompt_cache_key` routing keys. */
 export const OPENAI_PROMPT_CACHE_KEY_PREFIX = "hp-asst";
 /** OpenAI recommended max length for `prompt_cache_key` (<= 64 characters). */
 export const OPENAI_PROMPT_CACHE_KEY_MAX_CHARS = 64;
-/** Section header attached to the tail of the last user message on the wire for stripped volatile context. */
-export const WIRE_VOLATILE_CONTEXT_HEADER = "[本轮实时上下文]";
-
-const WIRE_VOLATILE_STATUS_HEADING_RE = /^(?:# 现况[（(][^\n]*[）)]|# 本轮实时上下文)\s*$/;
-const WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
-const WIRE_MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
-const WIRE_MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
-const WIRE_VOLATILE_ORIGIN_TAG_RE = /^\[(?:来源渠道|消息来源元数据)[：:]/;
-const WIRE_VOLATILE_SENDER_DEVICE_TAG_RE = /^\[当前消息发送设备[：:]/;
-const WIRE_VOLATILE_TIER2_DIRECTIVE_RE = /^-\s*\*\*本轮已检测到\s*Tier\s*2\s*紧急信号/;
 
 const WIRE_COMPAT_HTTP_STATUS_RE = /\bHTTP\s+(?:400|422)\b/i;
 const WIRE_COMPAT_PARAM_HINT_RE = /\b(?:cache_control|stream_options|include_usage|prompt_cache_key)\b/i;
@@ -227,183 +200,6 @@ const STREAM_OPTIONS_ERROR_HINT_RE = /\bstream_options\b|\binclude_usage\b/i;
 const PROMPT_CACHE_KEY_ERROR_HINT_RE = /\bprompt_cache_key\b/i;
 const EXPLICIT_EFFORT_KEYWORD_RE =
   /\b(?:reasoning_effort|reasoning\.effort|thinking_?level|thinking_?budget|thinkingConfig|output_config)\b|(?:reasoning|effort|thinking)[^\n]{0,48}(?:invalid|unsupported|not\s+supported|must\s+be|unknown|one\s+of|does\s+not\s+support)/i;
-
-export interface WireSplitSystemResult {
-  stableSystem: string;
-  volatileContext: string;
-}
-
-/**
- * Deterministically separates byte-stable system instructions from per-minute / per-turn volatile
- * blocks (`# 现况（HH:MM 的快照）`, `当前话题联想到的记忆：`, `[来源渠道...]`, `[当前消息发送设备...]`,
- * and per-turn Tier 2 routing directives) strictly at the HTTP wire serialization boundary.
- * Internal `Llm` callbacks still receive the original `req.system` intact.
- */
-export function splitWireStableSystemAndVolatileContext(system: string): WireSplitSystemResult {
-  if (!system) return { stableSystem: "", volatileContext: "" };
-  const lines = system.split("\n");
-  const stableLines: string[] = [];
-  const volatileChunks: string[] = [];
-
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-
-    if (WIRE_VOLATILE_STATUS_HEADING_RE.test(line)) {
-      const chunk: string[] = [line];
-      i += 1;
-      while (
-        i < lines.length &&
-        !/^#{1,6}\s+/.test(lines[i]!) &&
-        !WIRE_VOLATILE_ORIGIN_TAG_RE.test(lines[i]!.trim()) &&
-        !WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(lines[i]!.trim())
-      ) {
-        chunk.push(lines[i]!);
-        i += 1;
-      }
-      const text = chunk.join("\n").trim();
-      if (text) volatileChunks.push(text);
-      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
-      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
-      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
-      let lastNonEmptyIdx = stableLines.length - 1;
-      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
-        lastNonEmptyIdx -= 1;
-      }
-      if (
-        lastNonEmptyIdx >= 0 &&
-        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
-        i < lines.length &&
-        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
-      ) {
-        stableLines.splice(lastNonEmptyIdx);
-        volatileChunks.push(lines[i]!.trim());
-        i += 1;
-      }
-      continue;
-    }
-
-    if (WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE.test(line)) {
-      const chunk: string[] = [line];
-      i += 1;
-      while (i < lines.length) {
-        const nextLine = lines[i]!;
-        const nextTrimmed = nextLine.trim();
-        if (
-          WIRE_MEMORY_BOUNDARY_LINE_RE.test(nextLine) ||
-          /^#{1,6}\s+/.test(nextLine) ||
-          WIRE_VOLATILE_ORIGIN_TAG_RE.test(nextTrimmed) ||
-          WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(nextTrimmed) ||
-          nextTrimmed === ""
-        ) {
-          break;
-        }
-        chunk.push(nextLine);
-        i += 1;
-      }
-      const text = chunk.join("\n").trim();
-      if (text) volatileChunks.push(text);
-      // If stripping recalled memories leaves `# 关于你我记着的事` with zero stable core lines
-      // immediately followed by `使用边界：...`, collapse that empty shell out of `stableSystem`
-      // so turns with vs without ephemeral recall keep 100% byte-identical `stableSystem`.
-      let lastNonEmptyIdx = stableLines.length - 1;
-      while (lastNonEmptyIdx >= 0 && stableLines[lastNonEmptyIdx]!.trim() === "") {
-        lastNonEmptyIdx -= 1;
-      }
-      if (
-        lastNonEmptyIdx >= 0 &&
-        WIRE_MEMORY_SECTION_HEADING_RE.test(stableLines[lastNonEmptyIdx]!) &&
-        i < lines.length &&
-        WIRE_MEMORY_BOUNDARY_LINE_RE.test(lines[i]!)
-      ) {
-        stableLines.splice(lastNonEmptyIdx);
-        volatileChunks.push(lines[i]!.trim());
-        i += 1;
-      }
-      continue;
-    }
-
-    if (
-      WIRE_VOLATILE_ORIGIN_TAG_RE.test(trimmed) ||
-      WIRE_VOLATILE_SENDER_DEVICE_TAG_RE.test(trimmed) ||
-      WIRE_VOLATILE_TIER2_DIRECTIVE_RE.test(trimmed)
-    ) {
-      volatileChunks.push(line);
-      i += 1;
-      continue;
-    }
-
-    stableLines.push(line);
-    i += 1;
-  }
-
-  if (volatileChunks.length === 0) {
-    return { stableSystem: system, volatileContext: "" };
-  }
-
-  const stableSystem = stableLines
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  const volatileContext = volatileChunks.join("\n\n").trim();
-  return { stableSystem, volatileContext };
-}
-
-function hasMsgToolResultBlock(msg: Msg): boolean {
-  return Array.isArray(msg.content) && msg.content.some((b) => b.type === "tool_result");
-}
-
-/**
- * Attaches stripped per-turn volatile context to the tail of the current turn's last user message
- * (after all cached history `[0..k-1]`), preferring the last non-tool-result user message so
- * multi-round tool loops within the same turn preserve 100% prefix match across rounds.
- */
-export function injectVolatileContextIntoWireMessages(messages: readonly Msg[], volatileContext: string): Msg[] {
-  const cleanVolatile = volatileContext.trim();
-  if (!cleanVolatile) return [...messages];
-
-  const out = [...messages];
-  let targetIdx = -1;
-  for (let i = out.length - 1; i >= 0; i -= 1) {
-    if (out[i]!.role === "user" && !hasMsgToolResultBlock(out[i]!)) {
-      targetIdx = i;
-      break;
-    }
-  }
-  if (targetIdx < 0) {
-    for (let i = out.length - 1; i >= 0; i -= 1) {
-      if (out[i]!.role === "user") {
-        targetIdx = i;
-        break;
-      }
-    }
-  }
-  const blockText = `${WIRE_VOLATILE_CONTEXT_HEADER}\n${cleanVolatile}`;
-  if (targetIdx < 0) {
-    out.push({ role: "user", content: blockText });
-    return out;
-  }
-  const target = out[targetIdx]!;
-  if (typeof target.content === "string") {
-    out[targetIdx] = {
-      ...target,
-      content: target.content ? `${target.content}\n\n${blockText}` : blockText,
-    };
-  } else {
-    out[targetIdx] = {
-      ...target,
-      content: [...target.content, { type: "text", text: blockText }],
-    };
-  }
-  return out;
-}
-
-/** Sorts tool definitions canonically by ASCII name so tool-declaration prefixes remain byte-identical. */
-export function sortToolsDeterministically(tools: readonly ToolDef[]): ToolDef[] {
-  if (tools.length <= 1) return [...tools];
-  return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-}
 
 /** Formats a bounded deterministic `prompt_cache_key` for an assistant scope and handoff epoch. */
 export function formatPromptCacheKey(scope: string, epoch: number): string {
@@ -463,50 +259,6 @@ interface WireCapabilityMemory {
   noCacheControl: Set<string>;
   noStreamOptions: Set<string>;
   noPromptCacheKey: Set<string>;
-}
-
-function prepareWirePayloadInputs(req: LlmRequest): {
-  stableSystem: string;
-  dynamicSystemBlock: string;
-  volatileContext: string;
-  wireMessages: Msg[];
-  sortedTools: ToolDef[];
-  explicitCompiledBlock: boolean;
-} {
-  const sortedTools = sortToolsDeterministically(req.tools);
-  if (req.compiledSystem) {
-    const stableSystem = String(req.compiledSystem.stable);
-    const dynamicRaw = req.compiledSystem.dynamic ? escapeTagPayload(String(req.compiledSystem.dynamic)) : "";
-    if (req.compiledDynamicPlacement === "system_block") {
-      return {
-        stableSystem,
-        dynamicSystemBlock: dynamicRaw,
-        volatileContext: "",
-        wireMessages: [...req.messages],
-        sortedTools,
-        explicitCompiledBlock: true,
-      };
-    }
-    const wireMessages = injectVolatileContextIntoWireMessages(req.messages, dynamicRaw);
-    return {
-      stableSystem,
-      dynamicSystemBlock: "",
-      volatileContext: dynamicRaw,
-      wireMessages,
-      sortedTools,
-      explicitCompiledBlock: false,
-    };
-  }
-  const { stableSystem, volatileContext } = splitWireStableSystemAndVolatileContext(req.system);
-  const wireMessages = injectVolatileContextIntoWireMessages(req.messages, volatileContext);
-  return {
-    stableSystem,
-    dynamicSystemBlock: "",
-    volatileContext,
-    wireMessages,
-    sortedTools,
-    explicitCompiledBlock: false,
-  };
 }
 
 /** Canonical reasoning effort tokens recognized across HTTP LLM wire protocols. */
@@ -1729,19 +1481,10 @@ function anthropicBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOp
     }
   }
 
-  const shouldEmitAnthropicSystemBlocks =
-    useCacheControl &&
-    Boolean(stableSystem) &&
-    (explicitCompiledBlock || estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS);
-
-  const systemField = shouldEmitAnthropicSystemBlocks
-    ? [
-        { type: "text", text: stableSystem, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL },
-        ...(dynamicSystemBlock ? [{ type: "text", text: dynamicSystemBlock }] : []),
-      ]
-    : dynamicSystemBlock
-      ? `${stableSystem}\n\n${dynamicSystemBlock}`
-      : stableSystem;
+  const systemField = buildAnthropicSystemPayload(
+    { stableSystem, dynamicSystemBlock, explicitCompiledBlock },
+    useCacheControl,
+  );
 
   const anthropicMessages = wireMessages.map(({ role, content }) => ({
     role,
@@ -1936,7 +1679,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
 
 function openaiBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
   const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
-  const fullOpenAiSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
+  const fullOpenAiSystem = joinByteLockedSystemPrompt(stableSystem, dynamicSystemBlock);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -2134,7 +1877,7 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
 
 function responsesBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
   const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
-  const fullInstructions = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
+  const fullInstructions = joinByteLockedSystemPrompt(stableSystem, dynamicSystemBlock);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -2301,7 +2044,7 @@ export function toGeminiContents(msgs: Msg[]): Array<Record<string, unknown>> {
 
 function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
-  const fullGeminiSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
+  const fullGeminiSystem = joinByteLockedSystemPrompt(stableSystem, dynamicSystemBlock);
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
   };
@@ -2445,7 +2188,7 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
-  const fullOllamaSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
+  const fullOllamaSystem = joinByteLockedSystemPrompt(stableSystem, dynamicSystemBlock);
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,

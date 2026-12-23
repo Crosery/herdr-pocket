@@ -127,13 +127,17 @@ export const CALENDAR_NOTICE_BODY_MAX_CHARS = 90;
 export const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
 
 const QUIET_EXACT_RE = /^(?:\[\s*)?(?:NO_REPLY|quiet_no_update|不用说)(?:\s*\])?[.。!！\s]*$/i;
+const QUIET_ASCII_EXACT_RE = /^(?:\[\s*)?(?:NO_REPLY|quiet_no_update)(?:\s*\])?[.。!！\s]*$/i;
 
-const QUIET_CANDIDATE_PREFIXES = [
+/**
+ * Only ASCII quiet-exit sentinels are held back during live streaming; Chinese prose
+ * starting with "不用..." (e.g. "不用说客气话") is NEVER held back for 24 chars.
+ */
+const QUIET_STREAM_CANDIDATE_PREFIXES = [
   "NO_REPLY",
   "[NO_REPLY]",
   "quiet_no_update",
   "[quiet_no_update]",
-  "不用说",
 ] as const;
 
 /** Returns true when a completed model reply explicitly requests a quiet/no-op exit. */
@@ -144,19 +148,18 @@ export function isQuietNoUpdateReply(raw: string): boolean {
 }
 
 /**
- * Returns true while `raw` is still an ambiguous prefix of a quiet-exit sentinel
- * (`NO_REPLY`, `quiet_no_update`, `不用说`) so streaming buffers hold back initial bytes.
+ * Returns true while `raw` is still an ambiguous prefix of an ASCII quiet-exit sentinel
+ * (`NO_REPLY`, `quiet_no_update`) so streaming buffers hold back initial bytes without
+ * stalling normal Chinese replies such as "不用说客气话".
  */
 export function isPotentialQuietPrefix(raw: string): boolean {
   const trimmed = raw.trimStart();
   if (!trimmed) return true;
-  if (trimmed.length > QUIET_STREAM_HOLDBACK_CHARS) {
-    return QUIET_EXACT_RE.test(trimmed);
-  }
+  if (QUIET_ASCII_EXACT_RE.test(trimmed)) return true;
+  if (trimmed.length > QUIET_STREAM_HOLDBACK_CHARS) return false;
   const lower = trimmed.toLowerCase();
-  for (const token of QUIET_CANDIDATE_PREFIXES) {
-    const tLow = token.toLowerCase();
-    if (tLow.startsWith(lower) || lower.startsWith(tLow)) {
+  for (const token of QUIET_STREAM_CANDIDATE_PREFIXES) {
+    if (token.toLowerCase().startsWith(lower)) {
       return true;
     }
   }

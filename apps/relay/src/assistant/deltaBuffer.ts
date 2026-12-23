@@ -24,6 +24,10 @@ export const DELTA_PERSIST_INTERVAL_MS = 1_000;
 export const DELTA_INITIAL_HOLDBACK_CHARS = QUIET_STREAM_HOLDBACK_CHARS;
 /** Bounded synchronous retry count for transient SQLITE_BUSY / SQLITE_LOCKED write contention. */
 export const DELTA_SQLITE_BUSY_MAX_RETRIES = 4;
+/** Async retry backoff (ms) when a background batched SQLite persist throws beyond sync retries. */
+export const DELTA_PERSIST_RETRY_BACKOFF_MS = 250;
+/** Max consecutive async timer persist retries before pausing until the next stream write or terminal flush. */
+export const DELTA_PERSIST_MAX_ASYNC_RETRIES = 3;
 
 export const GENERIC_FALLBACK_STEP_TITLE = "执行操作步骤";
 export const THINKING_TRACE_STEP_TITLE = "思考过程";
@@ -59,6 +63,7 @@ export interface DeltaBufferOptions {
   onDelta?: (delta: DeltaIncrementPayload) => void;
   onSnapshot?: (snapshot: DeltaSnapshotPayload, reason: DeltaFlushReason) => void;
   onPersist?: (snapshot: DeltaSnapshotPayload, reason: DeltaFlushReason) => void;
+  onPersistError?: (err: unknown, reason: DeltaFlushReason) => void;
 }
 
 /** Checks whether a streaming prefix could still turn out to be a suppressed quiet token or tool envelope. */
@@ -181,6 +186,7 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
   let lastDeltaEmitMs = -Infinity;
   let lastPersistMs = -Infinity;
   let dirtyForPersist = false;
+  let consecutiveAsyncPersistErrors = 0;
   let streamTimer: ReturnType<typeof setTimeout> | null = null;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -256,6 +262,26 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
     persistWrites += 1;
     lastPersistMs = now();
     dirtyForPersist = false;
+    consecutiveAsyncPersistErrors = 0;
+  };
+
+  const schedulePersistRetry = (delayMs: number) => {
+    if (disposed || !opts.onPersist || persistTimer !== null) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (disposed) return;
+      try {
+        persistNow("timer");
+      } catch (err) {
+        dirtyForPersist = true;
+        consecutiveAsyncPersistErrors += 1;
+        opts.onPersistError?.(err, "timer");
+        if (consecutiveAsyncPersistErrors <= DELTA_PERSIST_MAX_ASYNC_RETRIES) {
+          schedulePersistRetry(DELTA_PERSIST_RETRY_BACKOFF_MS * consecutiveAsyncPersistErrors);
+        }
+      }
+    }, Math.max(0, delayMs));
+    persistTimer.unref?.();
   };
 
   const pendingBytes = (): number => {
@@ -278,11 +304,7 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
     }
     if (persistTimer === null && opts.onPersist && dirtyForPersist) {
       const waitPersist = Math.max(0, persistIntervalMs - (now() - lastPersistMs));
-      persistTimer = setTimeout(() => {
-        persistTimer = null;
-        persistNow("timer");
-      }, waitPersist);
-      persistTimer.unref?.();
+      schedulePersistRetry(waitPersist);
     }
   };
 

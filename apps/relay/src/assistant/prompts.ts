@@ -54,7 +54,7 @@ const META: Record<PromptId, Omit<PromptView, "id" | "text" | "defaultText" | "e
   call: { title: "通话：后台查和办", about: "通话里后台去查、去办，带回“台词 / --- / 备查”。", group: "通话", slots: [] },
   persona: { title: "通话：语音的人设", about: "电话里出声的那个语音模型是谁、怎么说话。", group: "通话", slots: [NAME] },
   voice_rules: { title: "通话：语音怎么干活", about: "语音模型什么自己答、什么交给后台、结果回来怎么说。", group: "通话", slots: [] },
-  woken: { title: "被叫醒", about: "agent 停下时去看一眼，回来写成通知。", group: "被叫醒", slots: [] },
+  woken: { title: "被叫醒", about: "agent 停下时去看一眼，回来写成通知。", group: "被叫醒", slots: [NAME] },
 };
 
 const DEFAULTS = Object.fromEntries(ORDER.map((id) => [id, readFileSync(new URL(`./prompts/${id}.md`, import.meta.url), "utf8").replace(/\n$/, "")])) as Record<PromptId, string>;

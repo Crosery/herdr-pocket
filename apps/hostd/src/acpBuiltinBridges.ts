@@ -10,30 +10,9 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
-
+import { CLAUDE_BRIDGE_CHILD_ENV_FN_JS, CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv } from "./acpSilentEnv.ts";
+export { CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv };
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
-
-/** Default Claude CLI bridge environment variables disabling noisy silent-turn/todo reminders. */
-export const CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
-  CLAUDE_CODE_TODO_REMINDER_MODE: "off",
-};
-
-/** Builds child process env for a built-in CLI bridge, respecting explicit user env overrides. */
-export function buildBuiltinBridgeChildEnv(
-  kind: BuiltinAcpBridgeKind,
-  baseEnv: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
-  if (kind === "claude-cli") {
-    for (const [key, value] of Object.entries(CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS)) {
-      if (env[key] === undefined) {
-        env[key] = value;
-      }
-    }
-  }
-  return env;
-}
 
 /** Per-CLI timeout for live model enumeration inside built-in bridges. */
 export const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8_000;
@@ -44,13 +23,7 @@ export const CODEX_MODEL_LIST_MAX_PAGES = 20;
 /** Upper bound on models emitted by a single built-in bridge process. */
 export const BRIDGE_MAX_DISCOVERED_MODELS = 2048;
 
-export interface BridgeDiscoveredModel {
-  value: string;
-  name: string;
-  description?: string;
-  isDefault?: boolean;
-  thinkingLevels?: string[];
-}
+export interface BridgeDiscoveredModel { value: string; name: string; description?: string; isDefault?: boolean; thinkingLevels?: string[]; }
 
 const PI_ORDERED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -725,18 +698,7 @@ function parseClaudeControlModels(models) {
   return out;
 }
 
-function buildChildEnvForKind() {
-  const env = { ...process.env };
-  if (kind === "claude-cli") {
-    if (env.CLAUDE_CODE_SILENT_TURN_REMINDER === undefined) {
-      env.CLAUDE_CODE_SILENT_TURN_REMINDER = "0";
-    }
-    if (env.CLAUDE_CODE_TODO_REMINDER_MODE === undefined) {
-      env.CLAUDE_CODE_TODO_REMINDER_MODE = "off";
-    }
-  }
-  return env;
-}
+${CLAUDE_BRIDGE_CHILD_ENV_FN_JS}
 
 function probeClaudeLiveModels() {
   return new Promise((resolve) => {

@@ -55,6 +55,7 @@ export type ToolDomainPackId =
   | "memory_extra"
   | "finance_quota"
   | "agent_ops"
+  | "channel"
   | "partner";
 
 export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<string>>> = {
@@ -72,18 +73,29 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     "list_files", "read_file", "list_sessions", "search_sessions", "read_session",
     "resume_session", "set_ask_first", "goal_status", "goal_steer", "goal_stop", "inspect_workspace",
   ]),
+  channel: new Set([
+    LIST_SOCIAL_CHANNELS_TOOL_NAME,
+    NOTIFY_OWNER_TOOL_NAME,
+    ACK_INCIDENT_TOOL_NAME,
+    SEARCH_TOOLS_TOOL_NAME,
+    ...Object.values(CHANNEL_REPLY_TOOL_MAP),
+  ]),
   partner: new Set(["tea_list_peers", "tea_ask_peer", "tea_send_peer_message", "tea_reply_peer", "tea_poll_peer_reply"]),
 };
 
 const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }> = [
-  { pack: "browser", re: /(?:浏览器|网页|网址|打开.+网|搜一下|搜索|查资料|推特|微博|知乎|github|https?:\/\/|browser|web)/i },
+  { pack: "browser", re: /(?:浏览器|网页|页面|网址|打开.+网|搜一下|搜索|查资料|推特|微博|知乎|github|https?:\/\/|browser|web|继续点|点下去|点击.+按钮|点第.+个|点一下|按钮)/i },
   { pack: "opencu", re: /(?:操控桌面|点一下|点击窗口|打开应用|本地应用|微信窗口|安卓|手机屏幕|opencu|action.?chain|桌面操控)/i },
-  { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog)/i },
+  { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog|还有什么事|有什么事)/i },
   { pack: "memory_extra", re: /(?:记忆|忘掉|忘记|删除记忆|修改记忆|关联记忆|记住我|偏好列表)/i },
-  { pack: "finance_quota", re: /(?:花费|费用|多少钱|账单|用量|token|额度|配额|剩余|重置时间|告警|巡检|quota|usage|cost|alert)/i },
+  { pack: "finance_quota", re: /(?:花费|费用|多少钱|价格|账单|用量|token|额度|配额|剩余|重置时间|告警|巡检|盯一下|quota|usage|cost|alert)/i },
   { pack: "agent_ops", re: /(?:新开|启动|创建|关闭|打断|按键|模型|思考等级|空间|标签|herdr|文件|目录|历史会话|日志|后台任务|\/goal)/i },
+  { pack: "channel", re: /(?:飞书|微信|企微|企业微信|钉钉|qq|频道|渠道|私聊|群聊|发消息|通知我|触达)/i },
   { pack: "partner", re: /(?:伙伴|好友|同事|跨节点|协作圈|问问.+那边|peer)/i },
 ];
+
+const SHORT_CONTINUATION_RE =
+  /^(?:好的|好呀|好滴|好|嗯+|哦+|ok|okay|行|可以|继续|继续吧|接着|点第.+个|就这个|按这个来|开始吧)[。！!？?~～\s]*$/i;
 
 export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
   const clean = query.trim();
@@ -98,11 +110,11 @@ export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
 /**
  * Selects tool definitions for a turn:
  * - Explicit `allow` allowlist (e.g. `woken` -> `read_agent`) takes strict priority.
- * - Casual chat (`isCasualChatQuery`), `side_question`, and `background_review` expose only
- *   the Core pack (`<= 16` tools) unless unlocked tools are present (reducing HTTP JSON & ACP
- *   tool summary bytes by >= 65%).
- * - When `strictTiered` is true, exposes Core + intent-matched domain packs + unlocked tools.
- * - Operational `text`/`call` turns retain full plugin-filtered tools for KV-cache invariance.
+ * - Multi-turn continuations ("好的/ok/嗯/继续/点第二个") preserve `stickyTools` from
+ *   recent turns instead of pruning active tools as casual small talk.
+ * - Casual chat (`isCasualChatQuery` with no sticky tools), `side_question`, and
+ *   `background_review` expose Core (`<= 16`) + any matched domain packs without truncating
+ *   matched domain pack tools.
  */
 export function selectToolsForTurn(
   allTools: readonly ToolDef[],
@@ -111,12 +123,15 @@ export function selectToolsForTurn(
     userQuery?: string;
     allow?: ReadonlySet<string>;
     unlockedTools?: ReadonlySet<string>;
+    stickyTools?: ReadonlySet<string>;
     strictTiered?: boolean;
   },
 ): ToolDef[] {
   if (opts.allow) return allTools.filter((t) => opts.allow!.has(t.name));
   const query = opts.userQuery?.trim() ?? "";
-  const casual = opts.occasion === "text" && isCasualChatQuery(query);
+  const hasSticky = Boolean(opts.stickyTools && opts.stickyTools.size > 0);
+  const isContinuation = hasSticky && SHORT_CONTINUATION_RE.test(query);
+  const casual = opts.occasion === "text" && isCasualChatQuery(query) && !isContinuation;
   const lightweightOccasion = opts.occasion === "side_question" || opts.occasion === "background_review";
   if (!opts.strictTiered && !casual && !lightweightOccasion) return [...allTools];
 
@@ -124,13 +139,19 @@ export function selectToolsForTurn(
   if (opts.unlockedTools) {
     for (const name of opts.unlockedTools) allowedNames.add(name);
   }
-  if (!casual) {
-    for (const pack of detectToolIntentPacks(query)) {
-      for (const name of TOOL_DOMAIN_PACKS[pack]) allowedNames.add(name);
-    }
+  if (hasSticky && (isContinuation || opts.strictTiered || lightweightOccasion)) {
+    for (const name of opts.stickyTools!) allowedNames.add(name);
+  }
+  const matchedPacks = casual ? [] : detectToolIntentPacks(query);
+  for (const pack of matchedPacks) {
+    for (const name of TOOL_DOMAIN_PACKS[pack]) allowedNames.add(name);
   }
   const selected = allTools.filter((t) => allowedNames.has(t.name));
-  if ((casual || lightweightOccasion) && !opts.unlockedTools?.size && selected.length > CORE_TOOL_BUDGET_CAP) {
+  const hasExpansion =
+    Boolean(opts.unlockedTools?.size) ||
+    (hasSticky && (isContinuation || opts.strictTiered || lightweightOccasion)) ||
+    matchedPacks.length > 0;
+  if ((casual || lightweightOccasion) && !hasExpansion && selected.length > CORE_TOOL_BUDGET_CAP) {
     return selected.slice(0, CORE_TOOL_BUDGET_CAP);
   }
   return selected;

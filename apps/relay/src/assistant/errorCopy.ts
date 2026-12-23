@@ -16,6 +16,7 @@ export const USER_ERROR_TOOL_LABEL_MAX_CHARS = 72;
 export type AssistantErrorCode =
   | "permission_required"
   | "auth_required"
+  | "api_auth_error"
   | "harness_unavailable"
   | "acp_fallback_network_offline"
   | "acp_fallback_network_timeout"
@@ -83,7 +84,8 @@ export function classifyAssistantError(err: unknown): AssistantErrorCode {
   const isQuota = QUOTA_FAILURE_RE.test(clean);
 
   if (/permission_required|需要确认权限/i.test(clean)) return "permission_required";
-  if (/auth_required|尚未登录|\b401\b|not authenticated|log[ -]?in required/i.test(clean)) return "auth_required";
+  if (/auth_required|尚未登录|not authenticated|log[ -]?in required/i.test(clean)) return "auth_required";
+  if (/\b401\b|invalid_api_key|incorrect api key|unauthorized/i.test(clean)) return "api_auth_error";
   if (/harness_unavailable|未检测到可用的/i.test(clean)) return "harness_unavailable";
   if (/备用模型回退失败/.test(clean) && isNetwork) {
     if (/host_offline/i.test(clean)) return "acp_fallback_network_offline";
@@ -127,6 +129,8 @@ export function formatAssistantErrorByCode(
       return `电脑智能体${harnessName}触发了受限操作权限拦截，本轮已暂停。可在「助理设置 → 回复方式」检查执行权限后重试。`;
     case "auth_required":
       return `电脑智能体${harnessName}尚未登录或登录已过期，请先在对应电脑的终端完成登录后重试。`;
+    case "api_auth_error":
+      return "当前模型接口鉴权失败（401），请前往「助理设置 → 模型」核对 API Key 与权限后重试。";
     case "harness_unavailable":
       return `当前电脑未检测到可用的${harnessName || "本地智能体"}程序，请先确认已安装，或切换其他智能体/模型。`;
     case "acp_fallback_network_offline":
@@ -187,7 +191,7 @@ export function formatAssistantErrorByCode(
     default:
       return isAcp
         ? `电脑智能体${harnessName}本轮未能完成答复，请重试或切换其他智能体/模型。`
-        : "你的消息收到了，但这次模型没能给出答复。";
+        : "你的消息收到了，但这次模型没能给出答复，请再发一次或前往「助理设置」切换模型重试。";
   }
 }
 

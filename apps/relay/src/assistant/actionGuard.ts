@@ -17,6 +17,7 @@ import type {
   RpcParams,
   RpcResult,
 } from "@herdr-pocket/protocol";
+import { formatUserFacingAssistantError } from "./errorCopy.ts";
 import { pickOne } from "./lookup.ts";
 import { clip, noEmoji, oneLine } from "./speech.ts";
 
@@ -120,13 +121,14 @@ export const ASSISTANT_ACTION_TTL_MS = 10 * 60_000;
 
 /**
  * Hidden/invisible Unicode characters stripped from external write payloads:
+ * - Soft hyphen (`U+00AD`) and Arabic letter mark (`U+061C`)
  * - Zero-width space / non-joiner / word-joiner / BOM (`U+200B`, `U+200C`, `U+2060`, `U+FEFF`)
  * - Bidi directional controls & overrides (`U+200E..200F`, `U+202A..202E`, `U+2066..2069`)
  * - Invisible math operators (`U+2061..2064`)
  * - Unicode Tags block (`U+E0000..U+E007F`)
- * Deliberately preserves `U+200D` (ZWJ) so legitimate joined script/emoji sequences stay intact.
+ * Deliberately preserves `U+200D` (ZWJ) so legitimate joined script sequences stay intact.
  */
-const HIDDEN_UNICODE_RE = /[\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
+const HIDDEN_UNICODE_RE = /[\u00AD\u061C\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu;
 
 const AMBIGUOUS_WRITE_TIMEOUT_RE =
   /timed?[-_ ]?out|\btimeout\b|ETIMEDOUT|ECONNRESET|socket hang up|connection closed|disconnected|channel closed|断连|断开|超时/i;
@@ -167,21 +169,9 @@ function sanitizeDeepValue(value: unknown): unknown {
   return value;
 }
 
-/** Sanitizes all string fields in an action payload before hashing and persistence. */
+/** Sanitizes ALL string fields (including nested arrays/records) in an action payload before hashing and persistence. */
 export function sanitizeActionDraft<T extends Omit<AssistantAction, "id" | "state" | "createdAt">>(draft: T): T {
-  return {
-    ...draft,
-    ...(draft.text !== undefined ? { text: stripHiddenUnicode(draft.text) } : {}),
-    ...(draft.said !== undefined ? { said: stripHiddenUnicode(draft.said) } : {}),
-    ...(draft.summary !== undefined ? { summary: stripHiddenUnicode(draft.summary) } : {}),
-    ...(draft.folder !== undefined ? { folder: stripHiddenUnicode(draft.folder) } : {}),
-    ...(draft.spaceName !== undefined ? { spaceName: stripHiddenUnicode(draft.spaceName) } : {}),
-    ...(draft.tabName !== undefined ? { tabName: stripHiddenUnicode(draft.tabName) } : {}),
-    ...(draft.model !== undefined ? { model: stripHiddenUnicode(draft.model) } : {}),
-    ...(draft.effort !== undefined ? { effort: stripHiddenUnicode(draft.effort) } : {}),
-    ...(draft.keys !== undefined ? { keys: draft.keys.map((k) => stripHiddenUnicode(k)) } : {}),
-    ...(draft.args !== undefined ? { args: sanitizeDeepValue(draft.args) as Record<string, unknown> } : {}),
-  };
+  return sanitizeDeepValue(draft) as T;
 }
 
 function canonicalizeJson(value: unknown): unknown {
@@ -404,10 +394,44 @@ export async function runAssistantActionExecution(
       result = "操作发出后连接中断或超时，结果暂不确定；请先查看目标状态后再决定是否重做，系统不会自动重试。";
     } else {
       state = "failed";
-      result = (e as Error).message;
+      const rawMsg = e instanceof Error ? e.message : String(e ?? "");
+      const hasSafeChineseReason = /[\u4e00-\u9fff]/.test(rawMsg) && !/SQLITE_|Bearer\s|sk-|https?:\/\/|\n\s*at\s/i.test(rawMsg);
+      result = hasSafeChineseReason ? clip(oneLine(rawMsg), 160) : formatUserFacingAssistantError(e);
     }
   }
   return { state, result };
+}
+
+/** Validates HTTP action-decision body: strictly rejects empty string / non-string `payloadHash`, allowing only `undefined` for legacy clients. */
+export async function handleAssistantActionDecisionHttp(
+  actionId: string,
+  body: { decision?: unknown; payloadHash?: unknown } | null,
+  decide: (id: string, decision: "confirm" | "cancel", opts?: { payloadHash?: string }) => Promise<AssistantItem>,
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const decision = body?.decision;
+  if (decision !== "confirm" && decision !== "cancel") {
+    return { status: 400, payload: { code: "bad_request", message: "decision 需要是 confirm 或 cancel" } };
+  }
+  let payloadHash: string | undefined;
+  if (body && "payloadHash" in body && body.payloadHash !== undefined) {
+    if (typeof body.payloadHash !== "string" || !body.payloadHash.trim()) {
+      return { status: 400, payload: { code: "bad_request", message: "payloadHash 必须是非空字符串" } };
+    }
+    payloadHash = body.payloadHash.trim();
+  }
+  try {
+    const item = await decide(actionId, decision, payloadHash ? { payloadHash } : undefined);
+    return { status: 200, payload: { item } };
+  } catch (e) {
+    if (e instanceof ActionConflictError) {
+      return { status: 409, payload: { code: "conflict", message: e.message } };
+    }
+    const rawMsg = e instanceof Error ? e.message : String(e ?? "");
+    if (/没有这个操作/.test(rawMsg)) {
+      return { status: 404, payload: { code: "not_found", message: "没有这个操作" } };
+    }
+    return { status: 500, payload: { code: "action_failed", message: formatUserFacingAssistantError(e) } };
+  }
 }
 
 /** Helper building a freshly proposed `AssistantAction` with hidden Unicode stripped and SHA-256 hash sealed. */

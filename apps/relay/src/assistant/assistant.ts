@@ -275,6 +275,7 @@ import {
   SERVER_SHUTDOWN_INTERRUPTED_REPLY,
 } from "./errorCopy.ts";
 import {
+  CrossTurnRollingCompactor,
   buildMessagesFromThread,
   formatActionStateLabel,
   latestUserMessageText,
@@ -666,77 +667,14 @@ function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
-const MINUTES_PER_HOUR = 60;
-const MAX_PRESET_TRACE_MESSAGES = 200;
-
-function utcOffsetMinutes(ts: number): number {
-  const raw = utcOffset(ts);
-  const m = /^([+-])(\d{2}):(\d{2})$/.exec(raw);
-  if (!m) return DEFAULT_SCHEDULE_OFFSET_MINUTES;
-  const sign = m[1] === "-" ? -1 : 1;
-  return sign * (Number(m[2]) * MINUTES_PER_HOUR + Number(m[3]));
-}
-
-function buildDailyPresetRecurrence(scheduledTime: string, now: number): WorkspaceTaskRecurrence {
-  const firstSlot = scheduledTime.split("-")[0]?.trim() || scheduledTime.trim();
-  const normalized = normalizeHHMM(firstSlot) ?? "09:30";
-  return {
-    kind: "daily",
-    times: [normalized],
-    tzOffsetMinutes: utcOffsetMinutes(now),
-  };
-}
-
-function presetWinnerCompare(a: WorkspaceTask, b: WorkspaceTask): number {
-  const aActive = a.status !== "done" ? 0 : 1;
-  const bActive = b.status !== "done" ? 0 : 1;
-  if (aActive !== bActive) return aActive - bActive;
-  const aRec = a.recurrence ? 0 : 1;
-  const bRec = b.recurrence ? 0 : 1;
-  if (aRec !== bRec) return aRec - bRec;
-  if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-  if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
-  return a.id.localeCompare(b.id);
-}
-
-export interface OnboardingPresetSpec {
-  id: "daily_memory_digest" | "morning_briefing" | "rss_source_digest";
-  title: string;
-  description: string;
-  scheduledTime: string;
-  priority: TaskPriority;
-  tags: string[];
-}
-
-export const ASSISTANT_ONBOARDING_PRESETS: readonly OnboardingPresetSpec[] = [
-  {
-    id: "daily_memory_digest",
-    title: "每日全盘复盘与记忆整理",
-    description:
-      "每晚定时汇总今天全机项目、Agent 会话进展与对话记录，去重提炼写入云端记忆网，并检查已完成日历任务自动划掉。（动态定时任务：助理可按你的要求改期或增删）",
-    scheduledTime: "22:30",
-    priority: "p2",
-    tags: ["preset:daily_memory_digest", "dynamic-schedule", "memory-digest"],
-  },
-  {
-    id: "morning_briefing",
-    title: "每日早间待办与项目速览",
-    description:
-      "每天早上汇总今日日历待办、过夜跑完的 Agent 进展以及异常告警，帮你快速决定优先事项。（动态定时任务：可随时让助理调整）",
-    scheduledTime: "09:30",
-    priority: "p2",
-    tags: ["preset:morning_briefing", "dynamic-schedule", "briefing"],
-  },
-  {
-    id: "rss_source_digest",
-    title: "订阅源与连接器动态巡检",
-    description:
-      "定期检查已接入的 RSS / GitHub / IM 连接器动态，交给后台从助理评估：值得留存的记入记忆，紧急或高相关的再唤醒主助理。",
-    scheduledTime: "14:00",
-    priority: "p2",
-    tags: ["preset:rss_source_digest", "dynamic-schedule", "rss-source"],
-  },
-];
+import {
+  ASSISTANT_ONBOARDING_PRESETS,
+  buildDailyPresetRecurrence,
+  runHealOnboardingPresetTasks,
+  utcOffsetMinutes,
+  type OnboardingPresetSpec,
+} from "./onboardingPresets.ts";
+export { ASSISTANT_ONBOARDING_PRESETS, type OnboardingPresetSpec };
 
 export type SideAssistantEnqueueFn = (event: {
   sourceKind: "user_chat" | "voice_call" | "agent_notice" | "calendar_trigger" | "external_source";
@@ -975,6 +913,12 @@ export class Assistant {
   private acpCooldownResetPending = false;
   /** Persisted Relay context handoff checkpoint for slicing long threads cleanly across restarts. */
   private handoffCheckpoint: PersistedHandoffCheckpoint | null = null;
+  /** Stateful cross-turn rolling compactor with atomic tool-exchange slicing & 3-failure breaker. */
+  private readonly rollingCompactor = new CrossTurnRollingCompactor();
+  /** Timestamp of the latest upstream prompt-cache touch for 90% TTL pre-compaction. */
+  private lastCacheTouchMs: number | null = null;
+  /** Sticky tool names used in the most recent turn so short continuations ("好的/继续") retain active tools. */
+  private recentTurnTools: string[] = [];
   /** Monotonic handoff epoch counter used to keep `prompt_cache_key` constant per epoch and rotate cleanly on handoff/reset. */
   private handoffEpoch = 0;
   /** Latest real upstream `inputTokens` reported on the active append-only text epoch (preferred over local char estimate). */
@@ -1602,121 +1546,7 @@ export class Assistant {
    * - Strictly zero-write no-op when tasks are already healthy (safe on repeated restarts & re-toggles).
    */
   healOnboardingPresetTasks(): { healed: number; deduped: number; revived: number } {
-    if (!this.workspace) return { healed: 0, deduped: 0, revived: 0 };
-    const now = this.now();
-    const zone = timeZone();
-    const todayKey = zonedDateKey(now, zone);
-    const currentTasks = this.workspace.listTasks().map((entry) => entry.task);
-    let healed = 0;
-    let deduped = 0;
-    let revived = 0;
-    let lastVersion: number | null = null;
-
-    for (const spec of ASSISTANT_ONBOARDING_PRESETS) {
-      const markerRef = `preset:${spec.id}`;
-      const matches = currentTasks.filter((t) => t.sourceRef === markerRef);
-      if (matches.length === 0) continue;
-
-      const sorted = [...matches].sort(presetWinnerCompare);
-      const winner = sorted[0]!;
-      const duplicates = sorted.slice(1);
-
-      let mergedTrace = winner.trace;
-      for (const dup of duplicates) {
-        if (dup.trace) {
-          const baseMsgs = mergedTrace?.messages ?? [];
-          const seenIds = new Set(baseMsgs.map((m) => m.id));
-          const extraMsgs = (dup.trace.messages ?? []).filter((m) => !seenIds.has(m.id));
-          const combinedMsgs =
-            extraMsgs.length > 0
-              ? [...baseMsgs, ...extraMsgs].sort((x, y) => x.ts - y.ts || x.id.localeCompare(y.id)).slice(-MAX_PRESET_TRACE_MESSAGES)
-              : baseMsgs;
-          const nextExecResult = mergedTrace?.executionResult || dup.trace.executionResult;
-          if (extraMsgs.length > 0 || (!mergedTrace?.executionResult && nextExecResult)) {
-            mergedTrace = {
-              ...(mergedTrace ?? {}),
-              ...(nextExecResult ? { executionResult: nextExecResult } : {}),
-              messages: combinedMsgs,
-            };
-          }
-        }
-        const deleted = this.workspace.deleteTask(dup.id);
-        if (deleted) {
-          lastVersion = deleted.version;
-          deduped += 1;
-        }
-      }
-
-      const rawCustomStart = winner.scheduledTime?.split("-")[0]?.trim() || "";
-      const effectiveTime = normalizeHHMM(rawCustomStart) ?? spec.scheduledTime;
-      const hadRecurrence = Boolean(winner.recurrence);
-      let targetRecurrence: WorkspaceTaskRecurrence;
-      if (winner.recurrence) {
-        if (winner.recurrence.kind === "daily" && (!winner.recurrence.times || winner.recurrence.times.length === 0)) {
-          targetRecurrence = {
-            ...winner.recurrence,
-            times: [effectiveTime],
-            ...(winner.recurrence.tzOffsetMinutes === undefined ? { tzOffsetMinutes: utcOffsetMinutes(now) } : {}),
-          };
-        } else {
-          targetRecurrence = winner.recurrence;
-        }
-      } else {
-        targetRecurrence = buildDailyPresetRecurrence(effectiveTime, now);
-      }
-
-      let nextTask: WorkspaceTask = {
-        ...winner,
-        ...(mergedTrace ? { trace: mergedTrace } : {}),
-        recurrence: targetRecurrence,
-        ...(!hadRecurrence ? { executor: winner.executor ?? "assistant" } : {}),
-      };
-
-      if (!targetRecurrence.paused) {
-        const dueAt = resolveScheduledTaskDueAt(winner, zone);
-        const alreadyFiredThisSlot = dueAt !== null && (winner.lastTriggeredAt ?? 0) >= dueAt;
-        const pastCalendarDate = winner.dateKey === "backlog" || winner.dateKey < todayKey;
-        const legacyExpired = !hadRecurrence && (dueAt === null || dueAt <= now);
-        const needsRevival =
-          winner.status === "done" ||
-          winner.triggerAssistant !== true ||
-          dueAt === null ||
-          alreadyFiredThisSlot ||
-          pastCalendarDate ||
-          legacyExpired;
-
-        if (needsRevival) {
-          const nextOcc = computeNextScheduledOccurrence(targetRecurrence, now, effectiveTime);
-          if (nextOcc) {
-            nextTask = {
-              ...nextTask,
-              dateKey: nextOcc.dateKey,
-              scheduledTime: nextOcc.scheduledTime,
-              triggerAt: nextOcc.triggerAt,
-              triggerAssistant: true,
-              executor: nextTask.executor ?? "assistant",
-              status: "todo",
-              recurrence: targetRecurrence,
-            };
-            if (typeof nextTask.lastTriggeredAt === "number" && nextTask.lastTriggeredAt >= nextOcc.triggerAt) {
-              delete nextTask.lastTriggeredAt;
-            }
-            if (winner.status === "done" || pastCalendarDate || alreadyFiredThisSlot || legacyExpired) {
-              revived += 1;
-            }
-          }
-        }
-      }
-
-      const changed = JSON.stringify(nextTask) !== JSON.stringify(winner);
-      if (changed) {
-        const savedTask: WorkspaceTask = { ...nextTask, updatedAt: now };
-        const row = this.workspace.upsertTask(savedTask);
-        lastVersion = row.version;
-        healed += 1;
-      }
-    }
-
+    const { healed, deduped, revived, lastVersion } = runHealOnboardingPresetTasks(this.workspace, this.now());
     if (lastVersion !== null) {
       this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
       this.event({
@@ -2759,6 +2589,9 @@ export class Assistant {
     this.items = [];
     this.statefulAcpSessions.clear();
     this.clearHandoffCheckpoint();
+    this.rollingCompactor.resetCircuit();
+    this.lastCacheTouchMs = null;
+    this.recentTurnTools = [];
     this.handoffEpoch += 1;
     this.resetReportedUsageTracking();
     this.store.clearAssistantItems();
@@ -2833,6 +2666,22 @@ export class Assistant {
     if (persistNow) this.persist(item);
     if (broadcast) this.host.toViewers({ type: "assistant_item", item });
     return item;
+  }
+
+  /** Retracts any empty/streaming draft bubble left in memory/SQLite when a turn exits quietly. */
+  private retractDraftIfPresent(draftId: string): void {
+    const idx = this.items.findIndex((x) => x.id === draftId);
+    let removed = false;
+    if (idx >= 0) {
+      this.items.splice(idx, 1);
+      removed = true;
+    }
+    if (this.store.deleteAssistantItem(draftId)) {
+      removed = true;
+    }
+    if (removed) {
+      this.host.toViewers({ type: "assistant_reset" });
+    }
   }
 
   private setBusy(busy: boolean, label?: string): void {
@@ -3466,9 +3315,11 @@ export class Assistant {
         }
         const quietDisp = resolveQuietTurnDisposition(run.text, {
           occasion: "text",
+          hasActions: run.hadActions,
           hasAttachments: Boolean(run.attachments?.length),
         });
         if (quietDisp.quiet) {
+          this.retractDraftIfPresent(draftId);
           this.event({
             kind: "assistant.turn",
             msg: `channel(${who}) quiet exit (${quietDisp.reason})`,
@@ -3776,9 +3627,11 @@ export class Assistant {
       }
       const quietDisp = resolveQuietTurnDisposition(run.text, {
         occasion: "text",
+        hasActions: run.hadActions,
         hasAttachments: Boolean(run.attachments?.length),
       });
       if (quietDisp.quiet) {
+        this.retractDraftIfPresent(draftId);
         this.event({
           kind: "assistant.turn",
           msg: `text from ${who} quiet exit (${quietDisp.reason})`,
@@ -3887,7 +3740,7 @@ export class Assistant {
   ): string | null {
     if (isBackgroundGoalStopRequest(asked) && this.activeGoals.size > 0) {
       const stopped = this.stopBackgroundGoal();
-      const summary = stopped.map((g) => `${g.id}（${clip(oneLine(g.objective), 40)}，已跑 ${g.round} 轮）`).join("；");
+      const summary = stopped.map((g) => `「${clip(oneLine(g.objective), 36)}」（已跑 ${g.round} 轮）`).join("；");
       const reply = `已立即停止 ${stopped.length} 个后台长程任务：${summary}。`;
       this.put({
         id: draftId,
@@ -3901,8 +3754,9 @@ export class Assistant {
     const bgParsed = parseBackgroundGoalRequest(asked);
     if (bgParsed.background && bgParsed.goal.active) {
       const launched = this.launchBackgroundGoal(asked, who, bgParsed.goal, sourceDevice);
+      const shortTitle = clip(oneLine(bgParsed.goal.objective), 36);
       const reply = launched.ok
-        ? `已在后台启动长程任务 \`${launched.snapshot.id}\`（追踪 ID \`${launched.snapshot.traceId}\`）：${clip(oneLine(bgParsed.goal.objective), 80)}。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续执行并推送关键进展；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`
+        ? `已在后台启动长程任务「${shortTitle}」（${launched.snapshot.id}）。\n你可以继续和我正常聊天或切去其他窗口，我会在后台持续推进并在关键节点汇报；如遇登录或验证码会自动暂停叫你。随时说「查看后台任务」或「停止后台任务」即可控制。`
         : launched.reason;
       this.put({
         id: draftId,
@@ -3950,8 +3804,10 @@ export class Assistant {
     };
     const entry = { snapshot, abort, steering: [] as string[] };
     this.activeGoals.set(goalId, entry);
+    const shortTitle = clip(oneLine(goalReq.objective), 36);
     const seedMessages = this.messagesFromThread();
     let lastHeartbeatRound = 0;
+    let handoffBubbleEmitted = false;
 
     this.event({
       kind: "goal.lifecycle",
@@ -3964,7 +3820,7 @@ export class Assistant {
       const t0 = Date.now();
       try {
         const result = await this.run(seedMessages, {
-          occasion: "text",
+          occasion: "goal_background",
           reportBusy: false,
           signal: abort.signal,
           goalId,
@@ -3988,12 +3844,13 @@ export class Assistant {
               lastHeartbeatRound = prog.round;
               this.event(buildQuietGoalProgressEvent({ goalId, traceId, ...prog }));
             }
-            if (prog.handoffPending) {
+            if (prog.handoffPending && !handoffBubbleEmitted) {
+              handoffBubbleEmitted = true;
               this.put({
                 id: newId("a"),
                 ts: this.now(),
                 role: "assistant",
-                text: `后台任务「${clip(oneLine(goalReq.objective), 36)}」需要你协助一下：${prog.lastStep}`,
+                text: `后台任务「${shortTitle}」（${goalId}）已暂停，需要你协助一下：${prog.lastStep}`,
                 via: "text",
               });
             }
@@ -4025,14 +3882,16 @@ export class Assistant {
             : finalPhase === "blocked"
               ? "已阻塞暂停"
               : "已完成";
-        this.put({
-          id: newId("a"),
-          ts: this.now(),
-          role: "assistant",
-          text: `后台任务 \`${goalId}\` ${statusLabel}（共 ${result.steps.length} 步，追踪 \`${traceId}\`）：\n${said}`,
-          steps: result.steps,
-          via: "text",
-        });
+        if (!(finalPhase === "resting" && handoffBubbleEmitted)) {
+          this.put({
+            id: newId("a"),
+            ts: this.now(),
+            role: "assistant",
+            text: `后台任务「${shortTitle}」（${goalId}）${statusLabel}（共 ${result.steps.length} 步）：\n${said}`,
+            steps: result.steps,
+            via: "text",
+          });
+        }
         this.event({
           kind: "goal.lifecycle",
           level: finalPhase === "completed" ? "info" : "warn",
@@ -4066,7 +3925,7 @@ export class Assistant {
           id: newId("a"),
           ts: this.now(),
           role: "assistant",
-          text: `后台任务 \`${goalId}\` 中断（追踪 \`${traceId}\`）：${clip(oneLine(errMsg), 160)}`,
+          text: `后台任务「${shortTitle}」中断：${formatUserFacingAssistantError(err)}`,
           error: true,
           via: "text",
         });
@@ -4262,6 +4121,7 @@ export class Assistant {
     thinking?: string;
     traceSteps: AssistantTraceStep[];
     tools: string[];
+    hadActions: boolean;
     guard: string[];
     notes: string[];
     capturedMemoryIds: string[];
@@ -4494,6 +4354,7 @@ export class Assistant {
         userQuery: currentUserQuery,
         allow: opts.allow,
         unlockedTools: turn.unlockedChannelTools,
+        stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined,
       });
       return sortToolsDeterministically(tiered);
     };
@@ -4564,9 +4425,13 @@ export class Assistant {
         ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
         ...usageTelemetryData(turnMetrics.usage),
       });
+      if (used.length > 0 && (opts.occasion === "text" || opts.occasion === "side_question" || opts.occasion === "external_im")) {
+        this.recentTurnTools = [...new Set(used)];
+      }
       return {
         text: g.text,
         steps,
+        hadActions: turn.facts.actions.length > 0,
         ...(turn.generatedAttachments.length > 0 ? { attachments: [...turn.generatedAttachments] } : {}),
         ...(fullThinking.trim() ? { thinking: fullThinking.trim() } : {}),
         traceSteps,
@@ -4833,6 +4698,29 @@ export class Assistant {
       if (usageBeforeRound.shouldTrigger && lastProactiveHandoffRound !== currentRound) {
         lastProactiveHandoffRound = currentRound;
         applyContextHandoff("proactive", usageBeforeRound.usagePct);
+      } else {
+        const rollingWindow = this.opts.contextWindowTokens ?? ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET;
+        const rolling = this.rollingCompactor.compact({
+          messages,
+          contextWindowTokens: rollingWindow,
+          nowMs: this.now(),
+          lastCacheHitMs: this.lastCacheTouchMs ?? undefined,
+        });
+        if (rolling.compacted) {
+          messages = rolling.messages;
+          this.event({
+            kind: "assistant.context_handoff",
+            level: "info",
+            msg: `rolling compaction (${rolling.reason}): tokens=${rolling.tokensBefore}->${rolling.tokensAfter} archived=${rolling.archivedUnits} retained=${rolling.retainedUnits}`,
+            data: {
+              mode: rolling.reason,
+              tokensBefore: rolling.tokensBefore,
+              tokensAfter: rolling.tokensAfter,
+              archivedUnits: rolling.archivedUnits,
+              retainedUnits: rolling.retainedUnits,
+            },
+          });
+        }
       }
       const compactRes = currentRound > 0 ? compactLongHorizonMessages(messages) : null;
       const compacted = compactRes ? compactRes.messages : messages;
@@ -4994,6 +4882,9 @@ export class Assistant {
         }
         if (out.usage) {
           turnMetrics.usage = accumulateTurnUsage(turnMetrics.usage, out.usage);
+          if ((out.usage.cachedTokens ?? 0) > 0 || (out.usage.cacheCreationTokens ?? 0) > 0) {
+            this.lastCacheTouchMs = this.now();
+          }
           if (out.usage.inputTokens > 0) {
             turnRoundReportedInputTokens = out.usage.inputTokens;
             turnRoundReportedMessageCount = compacted.length;
@@ -5085,9 +4976,10 @@ export class Assistant {
         throw err;
       }
     };
-    let text = "";
-    let nudged = false;
-    let lastCallSignature = "";
+    try {
+      let text = "";
+      let nudged = false;
+      let lastCallSignature = "";
     let identicalCallStreak = 0;
     const oscillationSignatures: string[] = [];
     let stagnated = false;
@@ -5451,10 +5343,13 @@ export class Assistant {
     }
     // Nothing came: whatever was done is still reported as it really ended.
     const done = turn.facts.actions.filter((a) => a.state !== "pending");
-    const tail = done.length ? `办了的：${done.map((a) => `${a.title ?? a.kind}${a.state === "done" ? "成了" : "没成"}`).join("，")}。` : "";
+    const tail = done.length ? `办了的：${done.map((a) => `${a.title ?? a.kind}${a.state === "done" ? "成了" : a.state === "outcome_unknown" ? "结果待确认" : "没成"}`).join("，")}。` : "";
     return {
       ...finish(opts.occasion === "text" ? `查了几轮还没理清。${tail}你告诉我具体看哪个 agent？` : opts.occasion === "call" ? `查了几轮还没理清。${tail}你说具体看哪个？` : ""),
     };
+    } finally {
+      deltaBuf?.dispose();
+    }
   }
 
   /** Whether actions in this run happen at once: always in a call, and in chats unless the person wants to be asked. */
@@ -5663,6 +5558,9 @@ export class Assistant {
 
   /** The tool result for an action that ran: only what really happened. */
   private outcome(act: AssistantAction): string {
+    if (act.state === "outcome_unknown") {
+      return `结果待确认：${act.summary}。原因：${act.result ?? "操作发出后连接中断或超时"}。请照实告知对方当前状态不确定，请先查看目标状态再决定是否重做，绝不要声称没办成或自动重试。`;
+    }
     if (act.state !== "done") return `没办成：${act.summary}。原因：${act.result ?? "不清楚"}。照实告诉我没成和原因，不要说办了。`;
     const head = `办了：${act.summary}。结果：${act.result ?? "成了"}。`;
     if (act.kind === "send") return `${head}它还没有回复：不要说它回了什么。要知道它怎么回，等它停下来再用 read_agent 读；我要你盯着就用 set_reminder（until=finished），它停下时会自动告诉我。`;
@@ -6179,15 +6077,46 @@ export class Assistant {
         // The person must have said something after the proposal: the model alone cannot approve.
         const saidSince = this.items.some((x) => x.role === "user" && x.ts > act.createdAt);
         if (!saidSince) throw new Error("这个操作生成之后还没有收到回应。先问，等明确同意。");
-        const done = await this.execute(it);
+        const claim = this.store.claimAssistantAction<AssistantItem>(it.id, act.id, {
+          nowMs: this.now(),
+          ttlMs: ACTION_TTL_MS,
+          targetState: "running",
+        });
+        if (claim.item) {
+          syncActionItemInMemory(this.items, claim.item);
+        }
+        if (claim.status === "expired") {
+          if (claim.item) this.host.toViewers({ type: "assistant_item", item: claim.item });
+          return { out: `这个操作已经是「已作废」了${claim.item?.action?.result ? `：${claim.item.action.result}` : ""}` };
+        }
+        if (claim.status !== "claimed" || !claim.item) {
+          const curAct = claim.item?.action ?? act;
+          return { out: `这个操作已经是「${formatActionStateLabel(curAct.state)}」了${curAct.result ? `：${curAct.result}` : ""}` };
+        }
+        const done = await this.execute(claim.item, true);
         turn.facts.actions.push({ kind: done.kind, state: done.state, agent: done.agent, title: done.agentTitle ?? done.summary, result: done.result, seq: ++turn.facts.seq });
-        return { out: this.outcome(done), step: done.state === "done" ? "执行了确认的操作" : "操作没成功" };
+        const step = done.state === "done" ? "执行了确认的操作" : done.state === "outcome_unknown" ? "操作结果待确认" : "操作没成功";
+        return { out: this.outcome(done), step };
       }
       case "cancel_action": {
         const it = this.findAction(input.id);
-        if (it.action!.state === "pending") {
-          this.put({ ...it, action: { ...it.action!, state: "cancelled", result: "不做了" } });
-          this.event({ kind: "action", msg: `${it.action!.kind} cancelled: ${it.action!.summary}` });
+        const act = it.action!;
+        const claim = this.store.claimAssistantAction<AssistantItem>(it.id, act.id, {
+          nowMs: this.now(),
+          ttlMs: ACTION_TTL_MS,
+          targetState: "cancelled",
+          cancelResult: "不做了",
+        });
+        if (claim.item) {
+          syncActionItemInMemory(this.items, claim.item);
+          this.host.toViewers({ type: "assistant_item", item: claim.item });
+        }
+        if (claim.status === "claimed") {
+          this.event({ kind: "action", msg: `${act.kind} cancelled: ${act.summary}` });
+          return { out: "取消了", step: "取消了一个操作" };
+        }
+        if (claim.status === "expired") {
+          return { out: `这个操作已经作废了${claim.item?.action?.result ? `：${claim.item.action.result}` : ""}`, step: "操作已作废" };
         }
         return { out: "取消了", step: "取消了一个操作" };
       }
@@ -10264,7 +10193,7 @@ export class Assistant {
       }
       // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).
       const r = await this.run([{ role: "user", content: promptLines.join("\n") }], {
-        occasion: "text",
+        occasion: "scheduled_task",
         reportBusy: false,
         browserSpaces: calBrowserSpaces,
         sourceContext: {
@@ -10291,6 +10220,27 @@ export class Assistant {
       }
       const latestTitleShort = clip(currentCheck.latest.title, 28);
       const rawReply = noEmoji(r.text).trim();
+      const calQuiet = resolveQuietTurnDisposition(rawReply, {
+        occasion: "scheduled_task",
+        hasActions: r.hadActions,
+        hasAttachments: Boolean(r.attachments?.length),
+      });
+      if (calQuiet.quiet) {
+        this.event({
+          kind: "reminder",
+          level: "info",
+          msg: `calendar task quiet exit (${calQuiet.reason}): ${currentCheck.latest.id} (${latestTitleShort})`,
+          data: { taskId: currentCheck.latest.id, quietReason: calQuiet.reason },
+        });
+        this.advanceStructuredRecurrence(fence);
+        try {
+          this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
+        } catch {
+          // Non-fatal
+        }
+        calSpan.end("ok");
+        return;
+      }
       const snapshotHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
       const token = calendarInteractionToken(currentCheck.latest);
       if (!rawReply) {

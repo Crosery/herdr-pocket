@@ -120,28 +120,29 @@ export function stripInternalMemoryMarkers(raw: string): string {
 }
 
 const PROMPT_BOUNDARY_TAG_RE =
-  /<(\/?)(system|assistant|user|instructions|tool_call|tool_result|pocket_[a-z0-9_]+)(\s[^>]*)?>/gi;
+  /<\s*(\/?)\s*(system(?:-reminder)?|assistant|user|instructions|tool_call|tool_use|tool_result|function_calls|pocket_[a-z0-9_]+)(\s[^>]*?)?\s*(\/?)\s*>/gi;
+const CHATML_BOUNDARY_TOKEN_RE = /<\|(im_start|im_end|endoftext|system|user|assistant)\|>/gi;
 
 /**
- * Escapes XML-like prompt boundary tags inside untrusted dynamic payloads so external
- * messages, terminal lines, or recalled notes cannot inject synthetic role/system tags.
+ * Escapes XML-like & ChatML prompt boundary tags (including whitespace and self-closing
+ * variants) inside untrusted dynamic and core-memory payloads so external messages,
+ * terminal lines, or recalled notes cannot inject synthetic role/system tags.
  */
 export function escapeTagPayload(raw: string): string {
   if (!raw) return "";
-  return raw.replace(PROMPT_BOUNDARY_TAG_RE, (_all, slash: string, tag: string, attrs?: string) => {
-    const cleanAttrs = attrs ?? "";
-    return `&lt;${slash}${tag}${cleanAttrs}&gt;`;
-  });
+  return raw
+    .replace(PROMPT_BOUNDARY_TAG_RE, (full) => `&lt;${full.slice(1, -1)}&gt;`)
+    .replace(CHATML_BOUNDARY_TOKEN_RE, (_all, tok: string) => `&lt;|${tok}|&gt;`);
 }
 
 const CASUAL_CHAT_PURE_RE =
   /^(?:你好(?:呀|啊|吗|嘛)?|您好|嗨|哈喽|hello|hi|hey|在吗|在不在|在嘛|早安|早上好|中午好|下午好|晚上好|晚安|睡了吗|吃了吗|吃饭了吗|哈哈+|嘿嘿+|谢谢(?:你|啦)?|多谢|辛苦了|辛苦啦|好的|好呀|好滴|嗯+|哦+|ok|okay|没事(?:了|儿)?|没什么|随便聊聊|陪我聊会(?:儿)?天?|今天好累|好累(?:呀|啊)?|有点累|好烦(?:呀|啊)?|今天天气(?:不错|真好|怎么样)|天气(?:不错|真好)|讲个笑话|开心|加油)[。！!？?~～\s]*$/i;
 
 const EXPLICIT_TODO_QUERY_RE =
-  /(?:待办|日历|日程|排期|计划表|安排|todo|backlog|有哪些任务|还有什么任务|未完成任务|划掉|提醒列表)/i;
+  /(?:待办|日历|日程|排期|计划表|安排|todo|backlog|有哪些任务|还有什么任务|未完成任务|还有什么事|有什么事|划掉|提醒列表)/i;
 
 const WORK_OR_OPS_SIGNAL_RE =
-  /(?:agent|终端|电脑|主机|设备|构建|测试|发布|发版|部署|网关|服务|管线|接口|报错|日志|额度|用量|花费|告警|提醒|监控|网页|浏览器|推特|登录|扫码|待办|日历|日程|安排|任务|空间|模型|切换|传话|跟.+说|让.+|帮我|查|看下|看看|检查|巡检|发到|发给|微信|飞书|钉钉|企微|qq|记忆|记住|忘掉|核销|渲染|转写|代码|仓库|提交|pr|issue|\/goal|后台)/i;
+  /(?:agent|终端|电脑|主机|设备|构建|测试|发布|发版|部署|网关|服务|管线|接口|报错|日志|额度|用量|花费|价格|告警|提醒|监控|盯一下|网页|页面|浏览器|推特|登录|扫码|待办|日历|日程|安排|任务|还有什么事|有什么事|空间|模型|切换|传话|跟.+说|让.+|帮我|查|看下|看看|检查|巡检|发到|发给|微信|飞书|钉钉|企微|qq|记忆|记住|忘掉|核销|渲染|转写|代码|仓库|提交|pr|issue|\/goal|后台|继续点|点下去|点击.+按钮|点第.+个)/i;
 
 /** Returns true when `query` is casual conversational small-talk with zero operational/work signals. */
 export function isCasualChatQuery(query: string): boolean {
@@ -168,7 +169,7 @@ export function compileStaticPrefix(inputs: StaticPromptInputs): StaticSystemPre
   const parts = [
     baseBlock.trim(),
     inputs.staticTriageFramework?.trim() || "",
-    inputs.stableCoreMemory.trim(),
+    inputs.stableCoreMemory.trim() ? escapeTagPayload(inputs.stableCoreMemory.trim()) : "",
     inputs.staticPluginHints.trim(),
     inputs.staticGoalRules?.trim() || "",
   ].filter(Boolean);
@@ -260,17 +261,43 @@ export function splitTriageDirectiveStableAndVolatile(rawDirective: string): {
   };
 }
 
+const LOG_OR_STACK_LINE_RE =
+  /^\s*(?:at\s+\S+\s*\(|Traceback\s*\(|File\s+"[^"]+",\s*line\s+\d+|(?:Type|Reference|Syntax|Range|Assertion|Aggregate)?Error:|Caused by:|\[(?:ERROR|WARN|INFO|DEBUG)\]|goroutine\s+\d+|panic:|^\s*\d+\s*\|)/i;
+
+function isRawLogOrStackDump(raw: string): boolean {
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return true;
+  if (/^```[\s\S]*```$/.test(raw.trim())) return true;
+  const logLines = lines.filter((l) => LOG_OR_STACK_LINE_RE.test(l));
+  const tailLine = lines[lines.length - 1] ?? "";
+  const tailHasNaturalCjk = /[\u4e00-\u9fff]{3,}/.test(tailLine) && !LOG_OR_STACK_LINE_RE.test(tailLine);
+  if (tailHasNaturalCjk) return false;
+  return logLines.length >= 2 && logLines.length / lines.length >= 0.5;
+}
+
 /**
- * Builds the 160-character `<pocket_reply_language>` anchor from recent owner utterances
- * so post-compaction replies preserve the owner's natural language, tone, and phrasing.
+ * Builds the 160-character `<pocket_reply_language>` anchor from recent owner utterances:
+ * - Skips pure stack-trace/code dumps when earlier natural-language user utterances exist.
+ * - Slices from the **tail** (most recent 160 chars) so pasted English logs followed by a
+ *   trailing Chinese request preserve the user's actual reply language.
  */
 export function buildReplyLanguageAnchor(recentUserUtterances: readonly string[]): string {
-  const cleaned = recentUserUtterances
-    .map((s) => oneLine(escapeTagPayload(s)).trim())
-    .filter(Boolean);
-  if (cleaned.length === 0) return "";
-  const joined = cleaned.slice(-3).join(" / ");
-  const sample = clip(joined, REPLY_LANGUAGE_ANCHOR_MAX_CHARS);
+  const nonEmpty = recentUserUtterances.map((s) => s.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return "";
+  const natural = nonEmpty.filter((s) => !isRawLogOrStackDump(s));
+  const pool = natural.length > 0 ? natural : nonEmpty;
+  const selected = pool.slice(-2).map((raw) => {
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const nonLogTail = lines.filter((l) => !LOG_OR_STACK_LINE_RE.test(l));
+    const focus = nonLogTail.length > 0 ? nonLogTail.join(" ") : raw;
+    return oneLine(escapeTagPayload(focus)).trim();
+  }).filter(Boolean);
+  if (selected.length === 0) return "";
+  const joined = selected.join(" / ");
+  const sample =
+    joined.length <= REPLY_LANGUAGE_ANCHOR_MAX_CHARS
+      ? joined
+      : joined.slice(joined.length - REPLY_LANGUAGE_ANCHOR_MAX_CHARS).trimStart();
   return `<pocket_reply_language>${sample}</pocket_reply_language>`;
 }
 
