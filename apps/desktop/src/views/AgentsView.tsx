@@ -331,6 +331,7 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
@@ -1215,8 +1216,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     return modelMeta.thinkingLevels ?? [];
   }, [agent.isShell, modelMeta.canSwitchThinking, modelMeta.thinkingLevels]);
-  const modelSwitchSeq = useRef(0);
-  useEffect(() => () => { modelSwitchSeq.current++; }, [agent.key, agent.sessionKey, agent.programPid]);
+  const modelSwitchSeq = useRef(0), [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher()), modelMetaRefreshRef = useRef(modelMeta.refresh); modelMetaRefreshRef.current = modelMeta.refresh;
+  useEffect(() => () => { modelSwitchSeq.current++; modelSwitchRefresher.clear(); }, [agent.key, agent.sessionKey, agent.programPid, modelSwitchRefresher]);
   const applyModelMetaOverride = modelMeta.applyOverride;
   const clearModelMetaOverride = modelMeta.clearOverride;
   const [btwTurnsByAgent, setBtwTurnsByAgent] = useState<Record<string, BtwTurn[]>>({});
@@ -3931,12 +3932,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = true;
       setAtBottom(true);
       cancelPendingModelSwitch(agent.key);
-      logAction("model", "model.switch", {
-        harness: agent.harness,
-        hasModel: Boolean(modelId),
-        hasThinking: Boolean(thinkingLevel),
-      });
-      const seq = ++modelSwitchSeq.current;
+      logAction("model", "model.switch", { harness: agent.harness, hasModel: Boolean(modelId), hasThinking: Boolean(thinkingLevel) });
+      const seq = ++modelSwitchSeq.current; modelSwitchRefresher.clear();
       setSending(true);
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
@@ -3947,7 +3944,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         });
         if (seq !== modelSwitchSeq.current) return;
         if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
-          modelMeta.refresh();
+          modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
           toast("已提交，等待终端确认");
           return;
         }
@@ -3990,7 +3987,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (seq === modelSwitchSeq.current) setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, pendingSwitch, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, toast],
   );
 
   const applyModelSwitch = useCallback(

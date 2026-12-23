@@ -644,6 +644,8 @@ interface CodexScreenHint {
   pending?: Promise<void>;
 }
 
+import { PostSwitchModelRechecker, RECENT_SEND_RESCAN_WINDOW_MS } from "./postSwitchModelRecheck.ts";
+
 const MODEL_FOOTER_LINES = 6; // status footer, never the terminal scrollback
 const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
 const TODO_HISTORY_FETCH_LIMIT = 300; // largest events page accepted by the adapter
@@ -959,6 +961,7 @@ export class Host {
   private selfByKey = new Map<string, Agent>();
   private selfByLocal = new Map<string, Agent | null>();
   private observedModels = new ObservedModels();
+  private postSwitchModelRechecks = new PostSwitchModelRechecker({ isStopped: () => this.stopped, resolve: (k) => this.resolve(k), readModelText: (a) => this.readModelText(a), observedModels: this.observedModels, onObserved: (a) => { this.modelReads.drop(this.modelReadKey(a)); this.publishNow(); } });
   // Match one normal screen scan. Selection changes explicitly invalidate rather than waiting for TTL.
   private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
   private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
@@ -1877,6 +1880,7 @@ export class Host {
     }
     for (const t of this.resetRefreshTimers) clearTimeout(t);
     this.resetRefreshTimers.clear();
+    this.postSwitchModelRechecks.clearAll();
     if (this.namesTimer) clearInterval(this.namesTimer);
     if (this.sourceTimer) clearInterval(this.sourceTimer);
     if (this.logTimer) clearInterval(this.logTimer);
@@ -2065,6 +2069,7 @@ export class Host {
       this.herdrSeenDoneKeys.size ||
       this.sessionClearedByAgent.size ||
       this.lastSendAtByAgent.size ||
+      this.postSwitchModelRechecks.size ||
       this.agentPortsByKey.size
     ) {
       const liveKeys = new Set(unifloEnriched.map((a) => a.key));
@@ -2110,6 +2115,7 @@ export class Host {
       for (const k of [...this.lastSendAtByAgent.keys()]) {
         if (!liveKeys.has(k)) this.lastSendAtByAgent.delete(k);
       }
+      this.postSwitchModelRechecks.prune(liveKeys);
       for (const k of [...this.agentPortsByKey.keys()]) {
         if (!liveKeys.has(k)) this.agentPortsByKey.delete(k);
       }
@@ -5133,16 +5139,16 @@ export class Host {
       ) {
         return true;
       }
-      // Scan newly finished `"done"` turns once per rawSig so inline quota/rate-limit errors
-      // emitted right before a CLI returns to prompt are never missed.
+      // Scan newly finished `"done"` turns once per rawSig, and within the recent-send window for post-switch repaints.
       if (a.status === "done") {
+        if (now - (this.lastSendAtByAgent.get(a.key) ?? 0) <= RECENT_SEND_RESCAN_WINDOW_MS) return true;
         const sig = this.rawHcSig(a.localId, a);
         const prev = this.scannedIdleSigByAgent.get(a.key);
         if (!prev || prev.sig !== sig) return true;
       }
       // H2: skip idle subscribed terminals unless they had recent input or an unscanned recent transition.
       if (a.status === "idle") {
-        const recentSend = now - (this.lastSendAtByAgent.get(a.key) ?? 0) <= 15_000;
+        const recentSend = now - (this.lastSendAtByAgent.get(a.key) ?? 0) <= RECENT_SEND_RESCAN_WINDOW_MS;
         if (recentSend) return true;
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
         const recentSince = Math.max(
@@ -5195,7 +5201,7 @@ export class Host {
           const afterForegroundGen = this.liveForegroundGenByAgent.get(a.key) ?? 0;
           const scanStaleByForeground = afterForegroundGen !== beforeForegroundGen;
 
-          if (!endsInPanel(text) && this.observedModels.observe(a, parseTerminalModelAndThinking(a.harness, text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n")), modelVersion)) {
+          if (this.postSwitchModelRechecks.observeScreenFooter(a, text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n"), endsInPanel(text), modelVersion)) {
             this.modelReads.drop(this.modelReadKey(a));
             changed = true;
           }
@@ -7883,6 +7889,7 @@ export class Host {
         if (!p.roleSlot && isModelSelectionCurrent(p, selection)) {
           return { ok: true as const, application: "observed" as const, ...selection };
         }
+        this.postSwitchModelRechecks.clear(current.key);
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
         if (codex && p.thinkingLevel && !p.roleSlot &&
@@ -7903,13 +7910,10 @@ export class Host {
             checkTarget();
             this.observedModels.invalidate(current);
             const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
-            if (clearedInlineQuota) {
-              this.lastSendAtByAgent.set(current.key, Date.now());
-              this.scannedIdleSigByAgent.delete(current.key);
-              this.scheduleInteractionRescan();
-            }
+            this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
             if (!observed) {
               if (clearedInlineQuota) this.publishNow();
+              this.postSwitchModelRechecks.schedule({ agent: current, originalBinding, version: this.observedModels.version(current), requested: { modelId: p.modelId ?? previousModel, thinkingLevel: p.thinkingLevel }, requestedModel: p.modelId, requestedThinking: p.thinkingLevel, previousModel, previousThinking, exactProvider: true });
               return { ok: true as const, application: "submitted" as const };
             }
             if (this.observedModels.observe(current, observed) || clearedInlineQuota) this.publishNow();
@@ -7919,27 +7923,15 @@ export class Host {
           }
         }
         const assertForeground = () => {
-          const live = this.resolve(p.agent);
-          const fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
-          if (
-            binding(live) !== originalBinding ||
-            live.isShell ||
-            isExitedToShell(live) ||
-            (hc && current.programPid && fg && fg.pid !== current.programPid)
-          ) {
-            throw new RpcFailure("not_found", "会话已更换");
-          }
+          const live = this.resolve(p.agent), fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+          if (binding(live) !== originalBinding || live.isShell || isExitedToShell(live) || (hc && current.programPid && fg && fg.pid !== current.programPid)) throw new RpcFailure("not_found", "会话已更换");
         };
         const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
         this.modelReads.drop(this.modelReadKey(current));
         const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
-        if (clearedInlineQuota) {
-          this.lastSendAtByAgent.set(current.key, Date.now());
-          this.scannedIdleSigByAgent.delete(current.key);
-          this.publishNow();
-          this.scheduleInteractionRescan();
-        }
+        if (clearedInlineQuota) { this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.publishNow(); this.scheduleInteractionRescan(); }
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
+        if (!submitted.modelRoles && !clearedInlineQuota) { this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan(); }
         const version = this.observedModels.version(a);
         const requireRecipient = () => {
           if (binding(this.resolve(p.agent)) !== originalBinding) throw new RpcFailure("not_found", "会话已更换");
@@ -7960,6 +7952,7 @@ export class Host {
         const matched = observed && isModelSelectionCurrent(requested, {
           currentModel: active.model, currentThinking: active.thinkingLevel,
         });
+        if (!submitted.modelRoles && !matched) this.postSwitchModelRechecks.schedule({ agent: active, originalBinding, version: this.observedModels.version(active), requested, requestedModel: p.modelId, requestedThinking: p.thinkingLevel, previousModel, previousThinking, exactProvider: codex });
         return {
           ok: true as const, application: submitted.modelRoles ? "configured" as const : matched ? "observed" as const : "submitted" as const, currentModel: active.model, currentThinking: active.thinkingLevel, ...(submitted.modelRoles ? { modelRoles: submitted.modelRoles } : {}),
           note: submitted.note ?? "命令已提交；当前模型以终端或会话的实际回报为准"
