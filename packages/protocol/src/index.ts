@@ -4891,7 +4891,6 @@ export interface AssistantConfigChange {
   reset?: boolean;
 }
 
-
 /** One short request to a model, to see that it answers and how fast. */
 export interface ModelTestResult {
   ok: boolean;
@@ -9746,3 +9745,4 @@ export * from "./onboardingRecommend.ts";
 export * from "./pluginSdk.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
+export * from "./assistantUnread.ts";
