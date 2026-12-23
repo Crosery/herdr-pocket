@@ -92,6 +92,7 @@ export class Screen {
   private bottom: number;
   private alt: Cell[][] | null = null;
   private _bracketedPaste = false;
+  private _applicationCursorKeys = false;
   private _cursorVisible = true;
   private pending = "";
   private wrapNext = false;
@@ -111,6 +112,10 @@ export class Screen {
 
   get bracketedPaste(): boolean {
     return this._bracketedPaste;
+  }
+
+  get applicationCursorKeys(): boolean {
+    return this._applicationCursorKeys;
   }
 
   get cursorX(): number {
@@ -324,6 +329,7 @@ export class Screen {
         this.saved = { x: 0, y: 0, sgr: "", wrapNext: false };
         this._cursorVisible = true;
         this._bracketedPaste = false;
+        this._applicationCursorKeys = false;
         break;
       default:
         break; // ESC H (tab set), ESC =, ESC > ...
@@ -342,6 +348,7 @@ export class Screen {
       this.saved = { x: 0, y: 0, sgr: "", wrapNext: false };
       this._cursorVisible = true;
       this._bracketedPaste = false;
+      this._applicationCursorKeys = false;
       return;
     }
     const priv = /^[?<=>!]/.test(body) ? body[0] : "";
@@ -355,6 +362,7 @@ export class Screen {
         const on = final === "h";
         for (const m of nums) {
           if (m === 1049 || m === 1047 || m === 47) this.altScreen(on);
+          else if (m === 1) this._applicationCursorKeys = on;
           else if (m === 2004) this._bracketedPaste = on;
           else if (m === 25) this._cursorVisible = on;
         }

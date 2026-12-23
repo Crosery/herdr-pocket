@@ -676,6 +676,7 @@ const OMP_COMMANDS = annotateCatalog(
     c("/usage", "查看当前会话用量与各模型/账号速率额度", "session"),
     c("/stats", "打开本地统计面板与消耗分析", "session"),
     c("/context", "浏览上下文窗口占用明细", "session"),
+    c("/session", "查看当前会话信息、路径与状态", "session", "[info]"),
     c("/clear", "清空对话上下文并保留当前会话", "session"),
     c("/compact", "手动压缩会话上下文", "session", "[focus]"),
     c("/shake", "剥离大块工具输出释放上下文", "session"),

@@ -107,6 +107,50 @@ export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boole
   return onIdx > offIdx;
 }
 
+const DECCKM_TOKEN_RE = /\x1bc|\x1b\[!p|\x1b\[\?([0-9;]+)([hl])/g;
+const DECCKM_INCOMPLETE_TAIL_RE = /\x1b(?:\[(?:!|\?[0-9;]*)?)?$/;
+const DECCKM_TAIL_MAX_BYTES = 64;
+
+function trailingIncompleteDecckmPrefix(chunk: string): string {
+  const m = DECCKM_INCOMPLETE_TAIL_RE.exec(chunk);
+  if (!m) return "";
+  return m[0].length <= DECCKM_TAIL_MAX_BYTES ? m[0] : "";
+}
+
+function scanApplicationCursorKeysToken(
+  chunk: string | Buffer,
+  prev: boolean,
+): { value: boolean; sawExplicit: boolean } {
+  const text = Buffer.isBuffer(chunk) ? chunk.toString("latin1") : chunk;
+  let value = prev;
+  let sawExplicit = false;
+  DECCKM_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DECCKM_TOKEN_RE.exec(text)) !== null) {
+    const raw = match[0];
+    if (raw === "\x1bc" || raw === "\x1b[!p") {
+      value = false;
+      sawExplicit = true;
+      continue;
+    }
+    const params = match[1]!.split(";");
+    if (params.some((p) => p.length > 0 && Number.parseInt(p, 10) === 1)) {
+      value = match[2] === "h";
+      sawExplicit = true;
+    }
+  }
+  return { value, sawExplicit };
+}
+
+/**
+ * Decodes whether the terminal most recently enabled (`?1h`) or disabled (`?1l`)
+ * DECCKM application cursor keys, including compound DEC private mode sequences
+ * (e.g. `\x1b[?1;2004h`, `\x1b[?2004;1l`) and RIS/DECSTR resets (`\x1bc`, `\x1b[!p`).
+ */
+export function scanApplicationCursorKeysMode(chunk: string | Buffer, prev: boolean): boolean {
+  return scanApplicationCursorKeysToken(chunk, prev).value;
+}
+
 /**
  * Returns `true` when sending `text` to `omp` via bracketed paste (`\x1b[200~...\x1b[201~`)
  * would trip `omp` (19.4.4+)'s high-entropy secret detector (`20 <= trimmed.length <= 512`,
@@ -261,6 +305,7 @@ export interface ScreenSnapshot {
   rows: number;
   altScreen?: boolean;
   bracketedPaste?: boolean;
+  applicationCursorKeys?: boolean;
   cursor?: { x: number; y: number; visible: boolean };
 }
 
@@ -278,6 +323,7 @@ interface InputEntry {
   channel: Promise<number>;
   firstPaint: Promise<void>;
   bracketedPaste: boolean;
+  applicationCursorKeys: boolean;
   automaticInput: boolean;
   closed: boolean;
   timer?: NodeJS.Timeout;
@@ -707,6 +753,8 @@ export class HcScreens {
 
     let sawExplicitBpToken = false;
     let snapBpTail: Buffer = Buffer.alloc(0);
+    let sawExplicitDecckmToken = false;
+    let snapDecckmTail = "";
 
     await new Promise<void>((resolve) => {
       let quiet: NodeJS.Timeout | undefined;
@@ -738,6 +786,11 @@ export class HcScreens {
             scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
               ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
               : Buffer.from(scanBuf);
+          const decckmScan = snapDecckmTail + payload.toString("latin1");
+          if (scanApplicationCursorKeysToken(decckmScan, false).sawExplicit) {
+            sawExplicitDecckmToken = true;
+          }
+          snapDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
         }
         screen.write(decoder.decode(payload, { stream: true }));
         clearTimeout(quiet);
@@ -753,9 +806,16 @@ export class HcScreens {
       }
     });
     this.send(channel, CLOSE, Buffer.alloc(0));
-    // Never let an observe-only snapshot lacking mode sequences clobber an already-known `true` bracketed-paste state.
+    // Never let an observe-only snapshot lacking mode sequences clobber an already-known `true` bracketed-paste or DECCKM state.
     if (screen.bracketedPaste || sawExplicitBpToken || !this.knownBracketedPaste.has(terminal)) {
       this.knownBracketedPaste.set(terminal, Boolean(screen.bracketedPaste));
+    }
+    if (
+      screen.applicationCursorKeys ||
+      sawExplicitDecckmToken ||
+      !this.knownApplicationCursorKeys.has(terminal)
+    ) {
+      this.knownApplicationCursorKeys.set(terminal, Boolean(screen.applicationCursorKeys));
     }
     return {
       ansi: screen.toAnsi(history),
@@ -764,6 +824,7 @@ export class HcScreens {
       rows,
       altScreen: screen.isAltScreen,
       bracketedPaste: screen.bracketedPaste,
+      applicationCursorKeys: screen.applicationCursorKeys,
       cursor: screen.cursor,
     };
   }
@@ -793,6 +854,7 @@ export class HcScreens {
     let lastCols = cols;
     let lastRows = rows;
     let consumedBytes = 0;
+    let watchDecckmTail = "";
     const emit = () => {
       timer = undefined;
       if (stopped) return;
@@ -858,6 +920,13 @@ export class HcScreens {
           consumedBytes = 0;
           this.send(channel, CREDIT, ack);
         }
+        const decckmScan = watchDecckmTail + payload.toString("latin1");
+        const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? false;
+        const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
+        if (decckm.sawExplicit) {
+          this.knownApplicationCursorKeys.set(terminal, decckm.value);
+        }
+        watchDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
         screen.write(decoder.decode(payload, { stream: true }));
       }
       // First paint goes out at once; after that at most ~10 frames a second.
@@ -875,13 +944,47 @@ export class HcScreens {
   }
 
   private readonly knownBracketedPaste = new Map<string, boolean>();
+  private readonly knownApplicationCursorKeys = new Map<string, boolean>();
   private readonly knownSizes = new Map<string, { cols: number; rows: number }>();
   private inputs = new Map<string, InputEntry>();
   private pasteQueues = new Map<string, Promise<void>>();
   private activeRaw = new Map<
     string,
-    Set<{ channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean }>
+    Set<{
+      channel: number;
+      cols: number;
+      rows: number;
+      bracketedPaste: boolean;
+      applicationCursorKeys: boolean;
+      automaticInput: boolean;
+    }>
   >();
+
+  /** Returns whether the terminal most recently enabled DECCKM application cursor keys (`?1h`). */
+  isApplicationCursorKeys(terminal: string): boolean {
+    return this.knownApplicationCursorKeys.get(terminal) ?? false;
+  }
+
+  /**
+   * Ensures an input stream exists and briefly settles its initial paint when no mode state
+   * has been observed yet, so the very first arrow key on a cold terminal sees active `?1h`.
+   */
+  async ensureCursorMode(terminal: string, cols?: number, rows?: number): Promise<boolean> {
+    if (this.knownApplicationCursorKeys.has(terminal) || this.activeRaw.get(terminal)?.size) {
+      return this.isApplicationCursorKeys(terminal);
+    }
+    const existing = this.inputs.get(terminal);
+    if (existing && !existing.closed) {
+      await existing.firstPaint;
+      return this.isApplicationCursorKeys(terminal);
+    }
+    const entry = this.openInputEntry(terminal, cols, rows);
+    const [ch] = await Promise.all([entry.channel, entry.firstPaint]);
+    if (!entry.closed && this.inputs.get(terminal) === entry) {
+      this.refreshInputIdleTimer(terminal, entry, ch);
+    }
+    return this.isApplicationCursorKeys(terminal);
+  }
 
   /**
    * Attaches to a terminal and streams raw PTY/VT bytes (`TerminalDataEvent` upstream)
@@ -916,9 +1019,11 @@ export class HcScreens {
       cols: curCols,
       rows: curRows,
       bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
+      applicationCursorKeys: this.knownApplicationCursorKeys.get(terminal) ?? false,
       automaticInput,
     };
     let rawBpTail: Buffer = Buffer.alloc(0);
+    let rawDecckmTail = "";
     let set = this.activeRaw.get(terminal);
     if (!set) {
       set = new Set();
@@ -1019,6 +1124,16 @@ export class HcScreens {
             scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
               ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
               : Buffer.from(scanBuf);
+          const decckmScan = rawDecckmTail + processed.outBytes.toString("latin1");
+          const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? rawEntry.applicationCursorKeys;
+          const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
+          if (decckm.sawExplicit) {
+            rawEntry.applicationCursorKeys = decckm.value;
+            this.knownApplicationCursorKeys.set(terminal, decckm.value);
+          } else {
+            rawEntry.applicationCursorKeys = prevDecckm;
+          }
+          rawDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
           pending.push(processed.outBytes);
           pendingBytes += processed.outBytes.length;
         }
@@ -1142,12 +1257,14 @@ export class HcScreens {
       channel: Promise.resolve(0),
       firstPaint,
       bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
+      applicationCursorKeys: this.knownApplicationCursorKeys.get(terminal) ?? false,
       automaticInput: false,
       closed: false,
     };
 
     let consumedBytes = 0;
     let inputBpTail: Buffer = Buffer.alloc(0);
+    let inputDecckmTail = "";
     const channel = this.call("terminal.attach", {
       terminal,
       cols: attachCols,
@@ -1187,6 +1304,16 @@ export class HcScreens {
               scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
                 ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
                 : Buffer.from(scanBuf);
+            const decckmScan = inputDecckmTail + payload.toString("latin1");
+            const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? entry.applicationCursorKeys;
+            const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
+            if (decckm.sawExplicit) {
+              entry.applicationCursorKeys = decckm.value;
+              this.knownApplicationCursorKeys.set(terminal, decckm.value);
+            } else {
+              entry.applicationCursorKeys = prevDecckm;
+            }
+            inputDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
           }
           if (entry.bracketedPaste || sawExplicitBpToken) {
             donePaint();

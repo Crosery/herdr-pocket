@@ -102,6 +102,7 @@ const ICON_BY_NAME_TABLE: Record<string, SlashIconKind> = {
   vim: "keyboard",
   "vim-mode": "keyboard",
   status: "status",
+  session: "status",
   "session-info": "status",
   info: "status",
   doctor: "status",

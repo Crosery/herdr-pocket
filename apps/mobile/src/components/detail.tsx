@@ -4039,6 +4039,41 @@ export function Composer({
           />
         ) : null}
         <IconTile icon="tune" size={40} tone="plain" onPress={() => setTuning(true)} a11y="调整按键" />
+        {mode === "terminal" && !agent.isShell ? (
+          <Pressable
+            disabled={!online}
+            onPress={() => (modelOpen === "model" ? setModelOpen(false) : openModelPicker("model"))}
+            accessibilityRole="button"
+            accessibilityLabel="切换模型"
+            style={({ pressed }) => [
+              keyStyle,
+              {
+                flexDirection: "row",
+                gap: 5,
+                maxWidth: 168,
+                backgroundColor: pressed || modelOpen === "model" ? p.accentContainer : p.surface,
+                borderWidth: 1,
+                borderColor: modelOpen === "model" ? p.primary : p.divider,
+                opacity: online ? 1 : 0.5,
+                transform: [{ scale: pressed ? 0.94 : 1 }],
+              },
+            ]}
+          >
+            <ModelBrandIcon model={effectiveCurrentModel} provider={agent.harness} size={14} color={modelOpen === "model" ? p.accentText : p.ink} />
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="middle"
+              style={{
+                fontFamily: effectiveCurrentModel ? fonts.mono : fonts.bodySemi,
+                fontSize: 12.5,
+                color: modelOpen === "model" ? p.accentText : p.ink,
+                flexShrink: 1,
+              }}
+            >
+              {effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "模型"}
+            </Text>
+          </Pressable>
+        ) : null}
         {keys.map((k) => (
           <Pressable
             key={k.key}
@@ -4383,7 +4418,7 @@ export function Composer({
         </View>
       ) : null}
       {padOpen ? (
-        <TermKeyboard onSend={direct.push} onSystem={switchToSystem} onClose={closePad} />
+        <TermKeyboard onSend={direct.push} onNamedKey={(k) => void press(k)} onSystem={switchToSystem} onClose={closePad} />
       ) : null}
       {mode === "chat" && pictures.length ? (
         <View style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
@@ -4726,7 +4761,7 @@ export function Composer({
           </ScrollView>
         </View>
       ) : null}
-      {mode === "chat" && modelOpen ? (() => {
+      {!agent.isShell && modelOpen ? (() => {
         const activeModelData = modelData ?? fallbackModelData;
         const currentThinking = effectiveCurrentThinking;
         const thinkingLevels = effectiveThinkingLevels;

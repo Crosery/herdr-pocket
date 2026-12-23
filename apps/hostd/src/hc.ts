@@ -1451,11 +1451,22 @@ const FAST_PTY_KEY_SEQUENCES: Readonly<Record<string, string>> = {
   "alt+enter": "\x1b\r",
 };
 
-export function encodeFastPtyKeys(mappedKeys: readonly string[]): string | null {
+const APP_CURSOR_ARROW_SEQUENCES: Readonly<Record<string, string>> = {
+  up: "\x1bOA",
+  down: "\x1bOB",
+  right: "\x1bOC",
+  left: "\x1bOD",
+};
+
+export function encodeFastPtyKeys(
+  mappedKeys: readonly string[],
+  opts?: { applicationCursorKeys?: boolean },
+): string | null {
   if (mappedKeys.length === 0) return null;
+  const appCursor = Boolean(opts?.applicationCursorKeys);
   let seq = "";
   for (const k of mappedKeys) {
-    const direct = FAST_PTY_KEY_SEQUENCES[k];
+    const direct = (appCursor ? APP_CURSOR_ARROW_SEQUENCES[k] : undefined) ?? FAST_PTY_KEY_SEQUENCES[k];
     if (direct !== undefined) {
       seq += direct;
       continue;
@@ -2626,12 +2637,18 @@ export class HcAdapter extends EventEmitter {
     const mapped = keys.map((k) => KEY_ALIASES[k.toLowerCase()] ?? (k.length === 1 ? k : null));
     if (mapped.some((k) => k === null)) throw new Error(`unknown key in ${JSON.stringify(keys)}`);
     const resolved = mapped as string[];
-    const fastSeq = encodeFastPtyKeys(resolved);
     const t = this.terminals.get(address);
-    if (fastSeq !== null && t) {
+    const hasArrow = resolved.some((k) => k === "up" || k === "down" || k === "left" || k === "right");
+    if (t) {
       try {
-        await this.screens.input(address, fastSeq, t.cols, t.rows, false);
-        return;
+        const applicationCursorKeys = hasArrow
+          ? await this.screens.ensureCursorMode(address, t.cols, t.rows)
+          : this.screens.isApplicationCursorKeys(address);
+        const fastSeq = encodeFastPtyKeys(resolved, { applicationCursorKeys });
+        if (fastSeq !== null) {
+          await this.screens.input(address, fastSeq, t.cols, t.rows, false);
+          return;
+        }
       } catch {
         // Fall through to `hc keys` CLI fallback for non-attachable or remote terminals.
       }
