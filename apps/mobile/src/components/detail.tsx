@@ -166,6 +166,8 @@ import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
 import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
 
+const POST_SWITCH_MODEL_REFRESH_DELAYS_MS = [800, 2000] as const;
+
 function getDetailInteractionRunner(): MobileInteractionRunner | undefined {
   return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
     ?.runAfterInteractions;
@@ -1947,6 +1949,11 @@ export function Composer({
   const modelSwitchGuardRef = useRef<MobileModelSwitchGuard | null>(null);
   modelSwitchGuardRef.current = modelSwitchGuard;
   const modelSwitchSeqRef = useRef(0);
+  const modelSwitchRefreshTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const clearModelSwitchRefreshTimers = useCallback(() => {
+    for (const timer of modelSwitchRefreshTimersRef.current) clearTimeout(timer);
+    modelSwitchRefreshTimersRef.current = [];
+  }, []);
   const activeSwitchGuard = modelSwitchGuard?.key === agent.key ? modelSwitchGuard : null;
   const modelOverride = activeSwitchGuard?.currentModel;
   const thinkingOverride = activeSwitchGuard?.currentThinking;
@@ -2000,7 +2007,10 @@ export function Composer({
     setOmpTab("session");
     setEditingRole(null);
   }
-  useEffect(() => () => { modelSwitchSeqRef.current += 1; }, [modelBinding]);
+  useEffect(() => () => {
+    modelSwitchSeqRef.current += 1;
+    clearModelSwitchRefreshTimers();
+  }, [modelBinding, clearModelSwitchRefreshTimers]);
 
   const { key: modelKey, model: reportedModel, thinkingLevel: reportedEffort, harness: modelHarness } = agent;
   useEffect(() => {
@@ -2502,6 +2512,7 @@ export function Composer({
     cancelMobilePendingSwitch(agent.key);
     const reqAgentKey = agent.key;
     const switchSeq = ++modelSwitchSeqRef.current;
+    clearModelSwitchRefreshTimers();
     const samePrevGuard = prevGuard?.key === reqAgentKey ? prevGuard : null;
     const optimisticGuard: MobileModelSwitchGuard = {
       key: reqAgentKey,
@@ -2524,9 +2535,22 @@ export function Composer({
         if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
         if (!isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking }, res)) {
           setToast("已提交，等待终端确认");
-          void loadModelsRef.current().then(data => {
-            if (modelSwitchSeqRef.current === switchSeq) commitFetchedModelDataRef.current(data, reqAgentKey);
-          });
+          const refreshModels = () => {
+            if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
+            void loadModelsRef.current().then(data => {
+              if (draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq) {
+                commitFetchedModelDataRef.current(data, reqAgentKey);
+              }
+            });
+          };
+          refreshModels();
+          for (const delayMs of POST_SWITCH_MODEL_REFRESH_DELAYS_MS) {
+            const timer = setTimeout(() => {
+              modelSwitchRefreshTimersRef.current = modelSwitchRefreshTimersRef.current.filter((t) => t !== timer);
+              refreshModels();
+            }, delayMs);
+            modelSwitchRefreshTimersRef.current.push(timer);
+          }
           return;
         }
         const reconciled = reconcileMobilePostSwitchModel({
