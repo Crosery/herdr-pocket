@@ -426,9 +426,7 @@ function classifyBaseActionKind(
     if (sub === "list" || sub === "status" || sub === "reload") return "viewer";
     return "interactive_picker";
   }
-  if (command === "/session") {
-    return !hasArgs || lowerArgs === "info" ? "viewer" : "prompt_turn";
-  }
+  if (command === "/session") return !hasArgs || lowerArgs === "info" ? "viewer" : "prompt_turn";
   if (command === "/swarm") {
     return !hasArgs || lowerArgs === "board" || lowerArgs === "status" ? "viewer" : "prompt_turn";
   }

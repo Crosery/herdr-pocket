@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   builtinSlashCommands,
   classifySlashAction,
   getBuiltinSlashCommands,
   slashCommandIconKind,
 } from "../src/lib/slashCommands.ts";
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(HERE, "..", "..", "..");
+import {
+  dispatchTermKeyboardKey,
+  dispatchTermKeyboardRepeat,
+  isTermArrowKey,
+} from "../src/lib/termKeyboardRouting.ts";
+import {
+  formatTerminalModelButtonLabel,
+  shouldShowModelPicker,
+  shouldShowTerminalModelButton,
+} from "../src/lib/terminalModeUi.ts";
 
 test("OMP builtin slash commands include /session with viewer classification and status icon", () => {
   const fromProtocol = getBuiltinSlashCommands("omp");
@@ -33,49 +37,59 @@ test("OMP builtin slash commands include /session with viewer classification and
   assert.equal(classifySlashAction("/session", "omp")?.actionKind, "viewer");
   assert.equal(classifySlashAction("/session info", "omp")?.actionKind, "viewer");
   assert.equal(classifySlashAction("/session explain this", "omp")?.actionKind, "prompt_turn");
-
-  const desktopSlashSrc = readFileSync(
-    resolve(REPO_ROOT, "apps/desktop/src/lib/slashCommands.ts"),
-    "utf8",
-  );
-  assert.match(desktopSlashSrc, /^\s*session:\s*"status",$/m);
-  const mobileSlashSrc = readFileSync(
-    resolve(REPO_ROOT, "apps/mobile/src/lib/slashCommands.ts"),
-    "utf8",
-  );
-  assert.match(mobileSlashSrc, /^\s*session:\s*"status",$/m);
 });
 
-test("TermKeyboard routes unmodified arrow keys and arrow repeat via optional onNamedKey", () => {
-  const src = readFileSync(
-    resolve(REPO_ROOT, "apps/mobile/src/components/TermKeyboard.tsx"),
-    "utf8",
-  );
-  assert.match(src, /onNamedKey\?:\s*\(key:\s*string\)\s*=>\s*void/);
-  assert.match(src, /const isArrowKey = \(key: string\) => key === "up" \|\| key === "down" \|\| key === "left" \|\| key === "right";/);
-  assert.match(
-    src,
-    /if\s*\(onNamedKey\s*&&\s*k\.kind\s*===\s*"special"\s*&&\s*!mods\.ctrl\s*&&\s*!mods\.shift\s*&&\s*isArrowKey\(k\.key\)\)\s*\{\s*onNamedKey\(k\.key\);\s*\}\s*else\s*\{\s*onSend\(k\.kind === "char" \? padChar\(k\.ch, mods\) : padSpecial\(k\.key, mods\)\);\s*\}/,
-  );
-  assert.match(
-    src,
-    /if\s*\(onNamedKeyRef\.current\s*&&\s*isArrowKey\(held\)\)\s*\{\s*onNamedKeyRef\.current\(held\);\s*\}\s*else\s*\{\s*onSend\(padSpecial\(held, \{\}\)\);\s*\}/,
-  );
+test("termKeyboardRouting sends unmodified arrow presses and repeats via onNamedKey while preserving onSend", () => {
+  const sent: string[] = [];
+  const named: string[] = [];
+  const onSend = (data: string) => sent.push(data);
+  const onNamedKey = (key: string) => named.push(key);
+
+  assert.equal(isTermArrowKey("up"), true);
+  assert.equal(isTermArrowKey("down"), true);
+  assert.equal(isTermArrowKey("left"), true);
+  assert.equal(isTermArrowKey("right"), true);
+  assert.equal(isTermArrowKey("backspace"), false);
+
+  dispatchTermKeyboardKey({ kind: "special", key: "up", label: "↑", a11y: "向上" }, { ctrl: false, shift: false }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "special", key: "down", label: "↓", a11y: "向下" }, { ctrl: false, shift: false }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "special", key: "left", label: "←", a11y: "向左" }, { ctrl: false, shift: false }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "special", key: "right", label: "→", a11y: "向右" }, { ctrl: false, shift: false }, onSend, onNamedKey);
+  assert.deepEqual(named, ["up", "down", "left", "right"]);
+  assert.deepEqual(sent, []);
+
+  // Modified arrows and non-arrow keys stay on onSend raw bytes.
+  dispatchTermKeyboardKey({ kind: "special", key: "left", label: "←", a11y: "向左" }, { ctrl: true, shift: false }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "special", key: "right", label: "→", a11y: "向右" }, { ctrl: false, shift: true }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "special", key: "enter", label: "回车", a11y: "回车" }, { ctrl: false, shift: false }, onSend, onNamedKey);
+  dispatchTermKeyboardKey({ kind: "char", ch: "c" }, { ctrl: true, shift: false }, onSend, onNamedKey);
+  assert.deepEqual(sent, ["\x1b[1;5D", "\x1b[1;2C", "\r", "\x03"]);
+  assert.deepEqual(named, ["up", "down", "left", "right"]);
+
+  // Without onNamedKey, unmodified arrows remain backward compatible on onSend.
+  const fallbackSent: string[] = [];
+  dispatchTermKeyboardKey({ kind: "special", key: "up", label: "↑", a11y: "向上" }, { ctrl: false, shift: false }, (d) => fallbackSent.push(d));
+  assert.deepEqual(fallbackSent, ["\x1b[A"]);
+
+  // Long-press repeat routes arrows via onNamedKey and backspace via onSend.
+  dispatchTermKeyboardRepeat("down", onSend, onNamedKey);
+  dispatchTermKeyboardRepeat("backspace", onSend, onNamedKey);
+  assert.deepEqual(named, ["up", "down", "left", "right", "down"]);
+  assert.equal(sent[sent.length - 1], "\x7f");
 });
 
-test("Mobile detail.tsx enables model picker in terminal mode and wires TermKeyboard onNamedKey", () => {
-  const src = readFileSync(
-    resolve(REPO_ROOT, "apps/mobile/src/components/detail.tsx"),
-    "utf8",
-  );
-  assert.match(
-    src,
-    /<TermKeyboard onSend=\{direct\.push\} onNamedKey=\{\(k\) => void press\(k\)\} onSystem=\{switchToSystem\} onClose=\{closePad\} \/>/,
-  );
-  assert.match(src, /\{!agent\.isShell && modelOpen \? \(\(\) => \{/);
-  assert.doesNotMatch(src, /\{mode === "chat" && modelOpen \? \(\(\) => \{/);
-  assert.match(
-    src,
-    /\{mode === "terminal" && !agent\.isShell \? \(\s*<Pressable[\s\S]*?disabled=\{!online\}[\s\S]*?openModelPicker\("model"\)[\s\S]*?accessibilityLabel="切换模型"/,
-  );
+test("terminalModeUi enables model picker and button for non-shell terminal agents", () => {
+  assert.equal(shouldShowModelPicker(false, false), false);
+  assert.equal(shouldShowModelPicker(false, "model"), true);
+  assert.equal(shouldShowModelPicker(false, "thinking"), true);
+  assert.equal(shouldShowModelPicker(true, "model"), false);
+
+  assert.equal(shouldShowTerminalModelButton("terminal", false), true);
+  assert.equal(shouldShowTerminalModelButton("terminal", true), false);
+  assert.equal(shouldShowTerminalModelButton("chat", false), false);
+
+  assert.equal(formatTerminalModelButtonLabel("anthropic/claude-sonnet-4"), "claude-sonnet-4");
+  assert.equal(formatTerminalModelButtonLabel("gpt-5"), "gpt-5");
+  assert.equal(formatTerminalModelButtonLabel(undefined), "模型");
+  assert.equal(formatTerminalModelButtonLabel("  "), "模型");
 });

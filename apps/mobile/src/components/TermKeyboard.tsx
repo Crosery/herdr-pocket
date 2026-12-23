@@ -4,13 +4,13 @@ import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSettings } from "../lib/store";
-import { clampPadRow, PAD_PAGES, PAD_SNIPPETS, padChar, padSpecial, type PadKey } from "../lib/termpad";
+import { clampPadRow, PAD_PAGES, PAD_SNIPPETS, type PadKey } from "../lib/termpad";
+import { dispatchTermKeyboardKey, dispatchTermKeyboardRepeat } from "../lib/termKeyboardRouting";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
 const GAP = 4;
 const ROWS = 5;
-const isArrowKey = (key: string) => key === "up" || key === "down" || key === "left" || key === "right";
 
 /**
  * The phone's own keyboard for the terminal: about two thirds of the system
@@ -99,11 +99,7 @@ export function TermKeyboard({
     if (k.kind === "ctrl") return setCtrl((v) => !v);
     if (k.kind === "page") return setPage((x) => (x === "letters" ? "symbols" : "letters"));
     const mods = { ctrl, shift: shift !== "off" };
-    if (onNamedKey && k.kind === "special" && !mods.ctrl && !mods.shift && isArrowKey(k.key)) {
-      onNamedKey(k.key);
-    } else {
-      onSend(k.kind === "char" ? padChar(k.ch, mods) : padSpecial(k.key, mods));
-    }
+    dispatchTermKeyboardKey(k, mods, onSend, onNamedKey);
     setCtrl(false);
     if (shift === "once") setShift("off");
   }
@@ -156,11 +152,7 @@ export function TermKeyboard({
             ? () => {
                 stopRepeat();
                 repeat.current = setInterval(() => {
-                  if (onNamedKeyRef.current && isArrowKey(held)) {
-                    onNamedKeyRef.current(held);
-                  } else {
-                    onSend(padSpecial(held, {}));
-                  }
+                  dispatchTermKeyboardRepeat(held, onSend, onNamedKeyRef.current);
                 }, 70);
               }
             : undefined

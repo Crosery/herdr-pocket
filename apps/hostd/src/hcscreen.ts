@@ -1,8 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { TerminalDisplay } from "@herdr-pocket/protocol";
+import { DecckmTracker, scanApplicationCursorKeysMode } from "./decckm.ts";
+import { shouldAvoidOmpSecretPasteTrap, shouldAvoidOmpTokenSecretPasteTrap } from "./ompPasteGuard.ts";
 import { KittyHostStream } from "./kittyHost.ts";
 import { defaultHcBin } from "./platform.ts";
 import { Screen } from "./vt.ts";
+
+export { scanApplicationCursorKeysMode, shouldAvoidOmpSecretPasteTrap, shouldAvoidOmpTokenSecretPasteTrap };
 
 /** Frame kinds of `hc connect` in framed mode (herdr-app src/hc.rs). */
 const DATA = 0;
@@ -107,155 +111,6 @@ export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boole
   return onIdx > offIdx;
 }
 
-const DECCKM_TOKEN_RE = /\x1bc|\x1b\[!p|\x1b\[\?([0-9;]+)([hl])/g;
-const DECCKM_INCOMPLETE_TAIL_RE = /\x1b(?:\[(?:!|\?[0-9;]*)?)?$/;
-const DECCKM_TAIL_MAX_BYTES = 64;
-
-function trailingIncompleteDecckmPrefix(chunk: string): string {
-  const m = DECCKM_INCOMPLETE_TAIL_RE.exec(chunk);
-  if (!m) return "";
-  return m[0].length <= DECCKM_TAIL_MAX_BYTES ? m[0] : "";
-}
-
-function scanApplicationCursorKeysToken(
-  chunk: string | Buffer,
-  prev: boolean,
-): { value: boolean; sawExplicit: boolean } {
-  const text = Buffer.isBuffer(chunk) ? chunk.toString("latin1") : chunk;
-  let value = prev;
-  let sawExplicit = false;
-  DECCKM_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = DECCKM_TOKEN_RE.exec(text)) !== null) {
-    const raw = match[0];
-    if (raw === "\x1bc" || raw === "\x1b[!p") {
-      value = false;
-      sawExplicit = true;
-      continue;
-    }
-    const params = match[1]!.split(";");
-    if (params.some((p) => p.length > 0 && Number.parseInt(p, 10) === 1)) {
-      value = match[2] === "h";
-      sawExplicit = true;
-    }
-  }
-  return { value, sawExplicit };
-}
-
-/**
- * Decodes whether the terminal most recently enabled (`?1h`) or disabled (`?1l`)
- * DECCKM application cursor keys, including compound DEC private mode sequences
- * (e.g. `\x1b[?1;2004h`, `\x1b[?2004;1l`) and RIS/DECSTR resets (`\x1bc`, `\x1b[!p`).
- */
-export function scanApplicationCursorKeysMode(chunk: string | Buffer, prev: boolean): boolean {
-  return scanApplicationCursorKeysToken(chunk, prev).value;
-}
-
-/**
- * Returns `true` when sending `text` to `omp` via bracketed paste (`\x1b[200~...\x1b[201~`)
- * would trip `omp` (19.4.4+)'s high-entropy secret detector (`20 <= trimmed.length <= 512`,
- * spaceless, >= 3 char classes — which normal spaceless CJK + ASCII/digit sentences exceed).
- * Sending such single-line non-ASCII prompts unbracketed avoids popping the `Secret detected`
- * modal (whose confirmation swallows the prompt into an unsubmitted `[LOCK]` token) while
- * leaving pure-ASCII secrets, multi-line prompts, `@` mentions, command sigils, and other
- * harnesses on standard bracketed paste.
- */
-export function shouldAvoidOmpSecretPasteTrap(harness: string | undefined, text: string): boolean {
-  if (typeof harness !== "string" || harness.trim().toLowerCase() !== "omp") return false;
-  if (typeof text !== "string") return false;
-  const trimmed = text.trim();
-  if (trimmed.length < 20 || trimmed.length > 512) return false;
-  if (/\s/.test(trimmed)) return false;
-  if (!/[^\x00-\x7f]/.test(trimmed)) return false;
-  if (/(?:^|\s)@/.test(trimmed)) return false;
-  if (/^[\/!$:\\\->]/.test(trimmed)) return false;
-  return true;
-}
-
-// Built programmatically so repository hygiene scanners never flag literal secret prefixes.
-const KNOWN_ASCII_SECRET_RE = new RegExp(
-  [
-    `(?:^|[^A-Za-z0-9])${"AK"}${"IA"}[0-9A-Z]{16}`,
-    `(?:^|[^A-Za-z0-9])${"sk"}-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`,
-    `(?:^|[^A-Za-z0-9])${"gh"}[pousr]_[A-Za-z0-9]{20,}`,
-    `(?:^|[^A-Za-z0-9])${"github_pat"}_[A-Za-z0-9_]{20,}`,
-    `(?:^|[^A-Za-z0-9])${"xox"}[baprs]-[A-Za-z0-9-]{20,}`,
-    `(?:^|[^A-Za-z0-9])${"AI"}${"za"}[0-9A-Za-z_-]{35}`,
-    `(?:^|[^A-Za-z0-9])${"eyJ"}[A-Za-z0-9_-]{8,}\\.${"eyJ"}[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}`,
-  ].join("|"),
-);
-
-function asciiCharClasses(s: string): number {
-  let c = 0;
-  if (/[a-z]/.test(s)) c++;
-  if (/[A-Z]/.test(s)) c++;
-  if (/[0-9]/.test(s)) c++;
-  if (/[^a-zA-Z0-9\s]/.test(s)) c++;
-  return c;
-}
-
-function asciiShannonEntropy(s: string): number {
-  const counts = new Uint16Array(128);
-  const len = s.length;
-  for (let i = 0; i < len; i++) {
-    const code = s.charCodeAt(i);
-    if (code < 128) counts[code] = counts[code]! + 1;
-  }
-  let h = 0;
-  for (let i = 0; i < 128; i++) {
-    const count = counts[i]!;
-    if (count > 0) {
-      const p = count / len;
-      h -= p * Math.log2(p);
-    }
-  }
-  return h;
-}
-
-function isPureAsciiHighEntropySecretToken(tok: string): boolean {
-  if (tok.length < 20 || tok.length > 512) return false;
-  return asciiCharClasses(tok) >= 3 && asciiShannonEntropy(tok) >= 4.0;
-}
-
-/**
- * Per-token superset of `shouldAvoidOmpSecretPasteTrap` used by `HcScreens.paste()` (Issue #21).
- * `omp` (19.4.x+) scans each whitespace-delimited token of length 20-512 independently for
- * high-entropy secrets, so a single-line non-ASCII prompt containing spaces elsewhere still
- * trips `omp`'s `Secret detected` redaction modal under bracketed paste.
- *
- * Returns `true` iff `harness` is `"omp"`, `text` is single-line (no `\r`/`\n`), has no `@`
- * file mention or leading command/sigil, contains at least one 20-512 char non-ASCII
- * whitespace-delimited token, and contains no known/high-entropy ASCII secret token (so real
- * secrets stay bracketed and protected by `omp`).
- */
-export function shouldAvoidOmpTokenSecretPasteTrap(harness: string | undefined, text: string): boolean {
-  if (typeof harness !== "string" || harness.trim().toLowerCase() !== "omp") return false;
-  if (typeof text !== "string") return false;
-  if (/[\r\n]/.test(text)) return false;
-  const trimmed = text.trim();
-  if (trimmed.length < 20) return false;
-  if (/(?:^|\s)@/.test(trimmed)) return false;
-  if (/^[\/!$:\\\->]/.test(trimmed)) return false;
-
-  let hasNonAsciiTrapToken = false;
-  const tokenRe = /\S+/g;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(trimmed)) !== null) {
-    const tok = match[0];
-    if (tok.length >= 20 && tok.length <= 4096 && KNOWN_ASCII_SECRET_RE.test(tok)) {
-      return false;
-    }
-    if (/[^\x00-\x7f]/.test(tok)) {
-      if (tok.length >= 20 && tok.length <= 512) {
-        hasNonAsciiTrapToken = true;
-      }
-    } else if (isPureAsciiHighEntropySecretToken(tok)) {
-      return false;
-    }
-  }
-  return hasNonAsciiTrapToken;
-}
-
 export interface PasteOptions {
   /** Fresh foreground query at each write boundary, after all preparation. */
   verifyForeground?: () => Promise<void>;
@@ -323,7 +178,6 @@ interface InputEntry {
   channel: Promise<number>;
   firstPaint: Promise<void>;
   bracketedPaste: boolean;
-  applicationCursorKeys: boolean;
   automaticInput: boolean;
   closed: boolean;
   timer?: NodeJS.Timeout;
@@ -786,11 +640,9 @@ export class HcScreens {
             scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
               ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
               : Buffer.from(scanBuf);
-          const decckmScan = snapDecckmTail + payload.toString("latin1");
-          if (scanApplicationCursorKeysToken(decckmScan, false).sawExplicit) {
-            sawExplicitDecckmToken = true;
-          }
-          snapDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
+          const d = this.decckm.scanTail(snapDecckmTail, payload);
+          if (d.sawExplicit) sawExplicitDecckmToken = true;
+          snapDecckmTail = d.nextTail;
         }
         screen.write(decoder.decode(payload, { stream: true }));
         clearTimeout(quiet);
@@ -810,13 +662,7 @@ export class HcScreens {
     if (screen.bracketedPaste || sawExplicitBpToken || !this.knownBracketedPaste.has(terminal)) {
       this.knownBracketedPaste.set(terminal, Boolean(screen.bracketedPaste));
     }
-    if (
-      screen.applicationCursorKeys ||
-      sawExplicitDecckmToken ||
-      !this.knownApplicationCursorKeys.has(terminal)
-    ) {
-      this.knownApplicationCursorKeys.set(terminal, Boolean(screen.applicationCursorKeys));
-    }
+    this.decckm.finalizeSnapshot(terminal, screen.applicationCursorKeys, sawExplicitDecckmToken);
     return {
       ansi: screen.toAnsi(history),
       text: screen.toText(history),
@@ -920,13 +766,7 @@ export class HcScreens {
           consumedBytes = 0;
           this.send(channel, CREDIT, ack);
         }
-        const decckmScan = watchDecckmTail + payload.toString("latin1");
-        const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? false;
-        const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
-        if (decckm.sawExplicit) {
-          this.knownApplicationCursorKeys.set(terminal, decckm.value);
-        }
-        watchDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
+        watchDecckmTail = this.decckm.trackChunk(terminal, watchDecckmTail, payload).nextTail;
         screen.write(decoder.decode(payload, { stream: true }));
       }
       // First paint goes out at once; after that at most ~10 frames a second.
@@ -944,25 +784,18 @@ export class HcScreens {
   }
 
   private readonly knownBracketedPaste = new Map<string, boolean>();
-  private readonly knownApplicationCursorKeys = new Map<string, boolean>();
+  private readonly decckm = new DecckmTracker();
   private readonly knownSizes = new Map<string, { cols: number; rows: number }>();
   private inputs = new Map<string, InputEntry>();
   private pasteQueues = new Map<string, Promise<void>>();
   private activeRaw = new Map<
     string,
-    Set<{
-      channel: number;
-      cols: number;
-      rows: number;
-      bracketedPaste: boolean;
-      applicationCursorKeys: boolean;
-      automaticInput: boolean;
-    }>
+    Set<{ channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean }>
   >();
 
   /** Returns whether the terminal most recently enabled DECCKM application cursor keys (`?1h`). */
   isApplicationCursorKeys(terminal: string): boolean {
-    return this.knownApplicationCursorKeys.get(terminal) ?? false;
+    return this.decckm.isEnabled(terminal);
   }
 
   /**
@@ -970,20 +803,20 @@ export class HcScreens {
    * has been observed yet, so the very first arrow key on a cold terminal sees active `?1h`.
    */
   async ensureCursorMode(terminal: string, cols?: number, rows?: number): Promise<boolean> {
-    if (this.knownApplicationCursorKeys.has(terminal) || this.activeRaw.get(terminal)?.size) {
-      return this.isApplicationCursorKeys(terminal);
+    if (this.decckm.hasKnown(terminal) || this.activeRaw.get(terminal)?.size) {
+      return this.decckm.isEnabled(terminal);
     }
     const existing = this.inputs.get(terminal);
     if (existing && !existing.closed) {
       await existing.firstPaint;
-      return this.isApplicationCursorKeys(terminal);
+      return this.decckm.isEnabled(terminal);
     }
     const entry = this.openInputEntry(terminal, cols, rows);
     const [ch] = await Promise.all([entry.channel, entry.firstPaint]);
     if (!entry.closed && this.inputs.get(terminal) === entry) {
       this.refreshInputIdleTimer(terminal, entry, ch);
     }
-    return this.isApplicationCursorKeys(terminal);
+    return this.decckm.isEnabled(terminal);
   }
 
   /**
@@ -1019,7 +852,6 @@ export class HcScreens {
       cols: curCols,
       rows: curRows,
       bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
-      applicationCursorKeys: this.knownApplicationCursorKeys.get(terminal) ?? false,
       automaticInput,
     };
     let rawBpTail: Buffer = Buffer.alloc(0);
@@ -1124,16 +956,7 @@ export class HcScreens {
             scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
               ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
               : Buffer.from(scanBuf);
-          const decckmScan = rawDecckmTail + processed.outBytes.toString("latin1");
-          const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? rawEntry.applicationCursorKeys;
-          const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
-          if (decckm.sawExplicit) {
-            rawEntry.applicationCursorKeys = decckm.value;
-            this.knownApplicationCursorKeys.set(terminal, decckm.value);
-          } else {
-            rawEntry.applicationCursorKeys = prevDecckm;
-          }
-          rawDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
+          rawDecckmTail = this.decckm.trackChunk(terminal, rawDecckmTail, processed.outBytes).nextTail;
           pending.push(processed.outBytes);
           pendingBytes += processed.outBytes.length;
         }
@@ -1257,7 +1080,6 @@ export class HcScreens {
       channel: Promise.resolve(0),
       firstPaint,
       bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
-      applicationCursorKeys: this.knownApplicationCursorKeys.get(terminal) ?? false,
       automaticInput: false,
       closed: false,
     };
@@ -1304,16 +1126,7 @@ export class HcScreens {
               scanBuf.length > BRACKETED_PASTE_TAIL_BYTES
                 ? Buffer.from(scanBuf.subarray(scanBuf.length - BRACKETED_PASTE_TAIL_BYTES))
                 : Buffer.from(scanBuf);
-            const decckmScan = inputDecckmTail + payload.toString("latin1");
-            const prevDecckm = this.knownApplicationCursorKeys.get(terminal) ?? entry.applicationCursorKeys;
-            const decckm = scanApplicationCursorKeysToken(decckmScan, prevDecckm);
-            if (decckm.sawExplicit) {
-              entry.applicationCursorKeys = decckm.value;
-              this.knownApplicationCursorKeys.set(terminal, decckm.value);
-            } else {
-              entry.applicationCursorKeys = prevDecckm;
-            }
-            inputDecckmTail = trailingIncompleteDecckmPrefix(decckmScan);
+            inputDecckmTail = this.decckm.trackChunk(terminal, inputDecckmTail, payload).nextTail;
           }
           if (entry.bracketedPaste || sawExplicitBpToken) {
             donePaint();
