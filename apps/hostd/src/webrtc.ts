@@ -11,6 +11,7 @@ import {
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
+  WEBRTC_STUN_URLS_CN,
   selectWebRtcStunUrls,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
@@ -26,6 +27,7 @@ import {
   type DirectPeer,
   type DirectQueueStats,
 } from "./direct.ts";
+import { resolveAntiTunIceInterfaceAddresses } from "./webrtcAntiTun.ts";
 import type { ChunkedPutManager, DirectUploadWriter } from "./put.ts";
 import type { PortalFileTicketStore } from "./portal/p2pFiles.ts";
 
@@ -81,9 +83,8 @@ const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
 const RPC_MAX_PARTIAL_ENTRIES = 16;
 const RPC_PARTIAL_TTL_MS = 30_000;
 const PEER_IDLE_TIMEOUT_MS = 90_000;
-// The current pools contain up to three endpoints. A user-supplied list must
-// not multiply an offer into unbounded work on a multi-interface machine.
-const MAX_STUN_PER_INTERFACE = 3;
+// The CN pool plus an optional relay-advertised STUN spans up to four active endpoints.
+const MAX_STUN_PER_INTERFACE = 4;
 const MAX_STUN_INTERFACES = 4;
 // werift 0.22 starts at 50ms; four retransmissions span the full gather budget.
 const STUN_RETRANSMISSIONS = 4;
@@ -109,6 +110,7 @@ export interface WebRtcDirectServerOptions {
   chunkedPut: ChunkedPutManager;
   portalTickets: PortalFileTicketStore;
   iceServers?: Array<{ urls: string }>;
+  relayStunUrls?: readonly string[];
   log?: (level: "info" | "warn", kind: string, msg: string, data?: Record<string, unknown>) => void;
 }
 
@@ -1231,6 +1233,7 @@ const CHANNEL_CLOSE_BUDGET_MS = HP_SCTP_RTO_INITIAL_S * 1_000 * 3;
 export class WebRtcDirectServer {
   private draining = new Set<() => void>();
   private opts: WebRtcDirectServerOptions;
+  private relayStunUrls: string[] = [];
   private peers = new Map<string, ActivePeer>();
   private seq = 0;
   private sweeper: NodeJS.Timeout;
@@ -1238,20 +1241,26 @@ export class WebRtcDirectServer {
 
   constructor(opts: WebRtcDirectServerOptions) {
     this.opts = opts;
+    this.setRelayStunUrls(opts.relayStunUrls);
     this.sweeper = setInterval(() => {
       const cutoff = Date.now() - PEER_IDLE_TIMEOUT_MS;
-      for (const p of [...this.peers.values()]) {
-        if (p.lastActiveAt < cutoff) {
-          p.cleanup("idle timeout");
-        }
-      }
+      for (const p of [...this.peers.values()]) if (p.lastActiveAt < cutoff) p.cleanup("idle timeout");
     }, 30_000);
     this.sweeper.unref?.();
   }
 
-  connected(): string[] {
-    return [...this.peers.values()].filter((p) => !p.closed).map((p) => p.deviceId);
+  setRelayStunUrls(urls?: readonly string[]): void {
+    this.relayStunUrls = (urls ?? []).map((u) => u.trim()).filter((u) => /^stun:[^\s]+$/i.test(u));
   }
+
+  resolveIceServers(reqPool?: "cn" | "global"): Array<{ urls: string }> {
+    return this.opts.iceServers ?? selectWebRtcStunUrls({
+      ...(reqPool ? { pool: reqPool } : {}),
+      ...(this.relayStunUrls.length > 0 ? { relayStunUrls: this.relayStunUrls } : {}),
+    }).map((urls) => ({ urls }));
+  }
+
+  connected(): string[] { return [...this.peers.values()].filter((p) => !p.closed).map((p) => p.deviceId); }
 
   async acceptOffer(deviceId: string, params: WebRtcOfferParams): Promise<WebRtcAnswerResult> {
     if (this.stopped) throw new Error("direct links are off");
@@ -1261,35 +1270,33 @@ export class WebRtcDirectServer {
 
     const peerId = `rtc-${randomBytes(8).toString("hex")}`;
     const reqPool = params.stunPool === "cn" || params.stunPool === "global" ? params.stunPool : undefined;
-    const iceServers =
-      this.opts.iceServers ??
-      (selectWebRtcStunUrls(reqPool ? { pool: reqPool } : undefined).map((urls) => ({ urls })) satisfies Array<{
-        urls: string;
-      }>);
+    const effectivePool: "cn" | "global" = reqPool ?? (selectWebRtcStunUrls() === WEBRTC_STUN_URLS_CN ? "cn" : "global");
+    const iceServers = this.resolveIceServers(reqPool);
 
     const nets = networkInterfaces();
-    const hostAddrs = directAddrs(nets);
+    let hostAddrs = directAddrs(nets);
     const virtualBridgeIps = collectVirtualBridgeAddresses(nets);
-    // Only enforce virtual-bridge IP exclusion when at least one non-virtual host address exists;
-    // on a virtual-interface-only container or test host, fall back gracefully rather than leaving 0 candidates.
     const enforcedVirtualBridgeIps = hostAddrs.length > 0 ? virtualBridgeIps : new Set<string>();
-    // werift's `iceInterfaceAddresses` pins every UDP socket bind to a single IP per address family.
-    // Only pass it when there is a single clean physical IPv4 interface and NO TUN/VPN interfaces
-    // (`utun*`, `tun*`, `wg*`, `tailscale*`, `198.18.*`), so macOS/VPN hosts keep `0.0.0.0` UDP
-    // reachability and route STUN cleanly through TUN while `patchIceConnections` filters candidates.
-    const singlePhysicalIceInterfaceAddresses = selectSinglePhysicalIceInterfaceAddresses(nets);
+    const stunUrlList = [...new Set(iceServers.map((s) => s.urls).filter((u) => u.startsWith("stun:")))].slice(0, MAX_STUN_PER_INTERFACE);
+    const antiTun = await resolveAntiTunIceInterfaceAddresses({
+      ifaces: nets, stunPool: effectivePool, stunUrls: stunUrlList,
+      hasTunOrVpn: hasTunOrVpnInterface(nets), singlePhysicalFallback: selectSinglePhysicalIceInterfaceAddresses(nets),
+    });
+    if (this.stopped) throw new Error("direct links are off");
+    if (antiTun.source === "anti_tun_physical" && antiTun.iceInterfaceAddresses?.udp4) {
+      const boundIp = antiTun.iceInterfaceAddresses.udp4;
+      hostAddrs = [boundIp, ...hostAddrs.filter((ip) => ip !== boundIp)];
+    }
 
     const { RTCPeerConnection: PeerConnection, parseIceServers, serverReflexiveCandidate } = await loadWerift();
     if (this.stopped) throw new Error("direct links are off");
-    const stunEndpoints = [...new Set(iceServers.map(s => s.urls).filter(u => u.startsWith("stun:")))]
-      .slice(0, MAX_STUN_PER_INTERFACE)
-      .flatMap(urls => {
-        const addr = parseIceServers([{ urls }]).stunServer;
-        return addr && Number.isInteger(addr[1]) ? [addr] : [];
-      });
+    const stunEndpoints = stunUrlList.flatMap((urls) => {
+      const addr = parseIceServers([{ urls }]).stunServer;
+      return addr && Number.isInteger(addr[1]) ? [addr] : [];
+    });
     const pc = new PeerConnection({
       iceServers,
-      iceInterfaceAddresses: singlePhysicalIceInterfaceAddresses,
+      iceInterfaceAddresses: antiTun.iceInterfaceAddresses,
       iceAdditionalHostAddresses: hostAddrs.length > 0 ? hostAddrs : undefined,
       iceFilterCandidatePair: (pair) => {
         const localCand = pair.localCandidate;
@@ -1554,20 +1561,12 @@ export class WebRtcDirectServer {
               if (!socket) return;
               const txIds = new Set<string>();
               const cancelPendingStun = (): void => {
-                const txMap = (socket as unknown as {
-                  transactions?: Record<string, { cancel?: () => void }>;
-                }).transactions;
-                if (!txMap) {
-                  txIds.clear();
-                  return;
-                }
-                for (const id of txIds) {
-                  try {
-                    txMap[id]?.cancel?.();
-                  } catch {
-                    // ignore
+                const txMap = (socket as unknown as { transactions?: Record<string, { cancel?: () => void }> }).transactions;
+                if (txMap) {
+                  for (const id of txIds) {
+                    try { txMap[id]?.cancel?.(); } catch { /* ignore */ }
+                    delete txMap[id];
                   }
-                  delete txMap[id];
                 }
                 txIds.clear();
               };
@@ -1657,6 +1656,7 @@ export class WebRtcDirectServer {
         remoteHasSrflx: /\styp\s+srflx\b/.test(sanitizedOfferSdp),
         gatherMs: Math.round(performance.now() - gatherStarted),
         stunCount: stunEndpoints.length,
+        iceBindSource: antiTun.source,
         pool: this.opts.iceServers ? "configured" : reqPool ?? "auto",
       });
       return { peerId, type: "answer", sdp: finalSdp };

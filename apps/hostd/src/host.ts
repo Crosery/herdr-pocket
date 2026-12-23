@@ -2828,16 +2828,14 @@ export class Host {
         if (f.device.kind === "host") {
           this.welcomedSocket = ws;
           this.relaySupportsBinaryPortal = Boolean(f.binaryPortal);
+          this.webrtc.setRelayStunUrls(f.relayStunUrls);
         }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
         this.recordRelayRelease(pickNewerSemver(f.latestRelease, f.serverVersion));
         if (refresh) this.refreshConnectedTools();
-      }
-      else if (f.type === "release_update") {
-        this.recordRelayRelease(f.version);
-      }
+      } else if (f.type === "release_update") { this.recordRelayRelease(f.version); }
       else if (f.type === "rpc") void this.handleRpc(f);
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
       else if (f.type === "stream_unsubscribe") this.stopStream(f.id);
