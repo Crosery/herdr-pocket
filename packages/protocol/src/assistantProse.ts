@@ -7,6 +7,7 @@
  *    exact single-source predicate from `assistantUnread.ts`.
  */
 import { isActionableUnreadNotice } from "./assistantUnread.ts";
+import { deriveMeaningfulDetailLabel } from "./assistantProseHandles.ts";
 import type {
   AssistantCollapsibleDetail,
   AssistantItem,
@@ -19,6 +20,7 @@ export const MAX_INLINE_DETAIL_ROWS = 3;
 
 const EMPTY_INLINE_DETAIL_FILLER_RE =
   /^(?:无|暂无|无补充|无详情|无额外(?:信息|细节|说明)|正常|一切正常|仍在运行|还在跑|继续运行|运行正常|暂时不用管|不用管|无需(?:操作|介入|处理)|无异常|ok|none|n\/a)$/i;
+const MECHANICAL_DETAIL_LABEL_RE = /^(?:细节|要点)\s*\d+$/;
 const INLINE_DETAIL_ANCHOR_TOKEN_RE = /\[\[anchor:[^\]]+\]\]/g;
 const INLINE_DETAIL_DEDUP_STRIP_RE = /[\s`*_~，。、；：！？,.;:!?·•—–\-（）()「」【】"'/\\]+/g;
 const INLINE_DETAIL_OVERLAP_THRESHOLD = 0.78;
@@ -160,6 +162,134 @@ export function stripLeadingDuplicateAnchorPrefix(prose: string, leadAnchorLabel
   return prose;
 }
 
+function collectMultiWordPrefixes(label: string): string[] {
+  const out: string[] = [];
+  const wsRe = /\s+/g;
+  const breakIndices: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = wsRe.exec(label)) !== null) {
+    if (m.index > 0) breakIndices.push(m.index);
+  }
+  // Keep multi-word prefixes (>= 2 words) from longest to shortest.
+  for (let i = breakIndices.length - 1; i >= 1; i -= 1) {
+    const prefix = label.slice(0, breakIndices[i]!).trim();
+    if (Array.from(prefix).length >= MIN_ANCHOR_PREFIX_CHARS) {
+      out.push(prefix);
+    }
+  }
+  return out;
+}
+
+function tryStripCandidateFromProse(
+  trimmedProse: string,
+  lowerProse: string,
+  candidate: string,
+  wrapper: readonly [string, string] | undefined,
+): { stripped: string | null; blockedCompound: boolean } {
+  const lowerCand = candidate.toLowerCase();
+  if (wrapper) {
+    const [open, close] = wrapper;
+    const wrappedPrefix = `${open}${lowerCand}${close}`;
+    if (!lowerProse.startsWith(wrappedPrefix)) return { stripped: null, blockedCompound: false };
+    const afterRaw = trimmedProse.slice(open.length + candidate.length + close.length);
+    const stripped = afterRaw.replace(LEADING_CONNECTOR_RE, "");
+    return {
+      stripped: countVisibleChars(stripped) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? stripped : null,
+      blockedCompound: false,
+    };
+  }
+  if (!lowerProse.startsWith(lowerCand)) return { stripped: null, blockedCompound: false };
+  const afterRaw = trimmedProse.slice(candidate.length);
+  if (breaksAsciiCompoundBoundary(candidate, afterRaw)) {
+    return { stripped: null, blockedCompound: true };
+  }
+  const stripped = afterRaw.replace(LEADING_CONNECTOR_RE, "");
+  return {
+    stripped: countVisibleChars(stripped) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? stripped : null,
+    blockedCompound: false,
+  };
+}
+
+/**
+ * Strips a redundant leading anchor label across multiple candidate variants (e.g.
+ * `[liveTitle, resolvedLabel, rawLabel]`):
+ * - Pass 1 tries every full candidate longest-first so whole titles (`Colleague Communication`)
+ *   and clipped persisted handles (`Uniflo F`) never leave dangling trailing words.
+ * - Pass 2 tries progressive multi-word prefixes (`AI Real-time`, `Analyze Build`) longest-first.
+ * - Pass 3 falls back to legacy 8-char and first-segment prefixes only if earlier passes miss.
+ */
+export function stripLeadingDuplicateAnchorPrefixFromCandidates(
+  prose: string,
+  candidateLabels: readonly (string | null | undefined)[],
+): string {
+  if (!prose || !candidateLabels.length) return prose;
+  const trimmedProse = prose.trimStart();
+  if (!trimmedProse) return prose;
+
+  const fullLabels: string[] = [];
+  const seenFull = new Set<string>();
+  for (const raw of candidateLabels) {
+    if (!raw) continue;
+    const clean = raw.replace(/\s+/g, " ").trim();
+    if (Array.from(clean).length < MIN_ANCHOR_PREFIX_CHARS) continue;
+    const key = clean.toLowerCase();
+    if (seenFull.has(key)) continue;
+    seenFull.add(key);
+    fullLabels.push(clean);
+  }
+  if (fullLabels.length === 0) return prose;
+
+  fullLabels.sort((a, b) => Array.from(b).length - Array.from(a).length);
+  const lowerProse = trimmedProse.toLowerCase();
+  const wrapper = PAIRED_HANDLE_WRAPPERS.find(([open]) => trimmedProse.startsWith(open));
+  const blockedSubtokenSources = new Set<string>();
+
+  // Pass 1: longest exact full candidate across all provided labels
+  for (const label of fullLabels) {
+    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, label, wrapper);
+    if (res.stripped !== null) return res.stripped;
+    if (res.blockedCompound) blockedSubtokenSources.add(label.toLowerCase());
+  }
+
+  // Pass 2: multi-word progressive prefixes (e.g. "AI Real-time", "Analyze Build"), longest first
+  const multiWordCandidates: string[] = [];
+  const seenMulti = new Set<string>(seenFull);
+  for (const label of fullLabels) {
+    if (blockedSubtokenSources.has(label.toLowerCase())) continue;
+    for (const prefix of collectMultiWordPrefixes(label)) {
+      const key = prefix.toLowerCase();
+      if (seenMulti.has(key)) continue;
+      seenMulti.add(key);
+      multiWordCandidates.push(prefix);
+    }
+  }
+  multiWordCandidates.sort((a, b) => Array.from(b).length - Array.from(a).length);
+  for (const cand of multiWordCandidates) {
+    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, cand, wrapper);
+    if (res.stripped !== null) return res.stripped;
+  }
+
+  // Pass 3: legacy 8-char and first-segment fallback, longest first
+  const fallbackCandidates: string[] = [];
+  const seenFallback = new Set<string>(seenMulti);
+  for (const label of fullLabels) {
+    if (blockedSubtokenSources.has(label.toLowerCase())) continue;
+    for (const cand of buildAnchorPrefixCandidates(label)) {
+      const key = cand.toLowerCase();
+      if (seenFallback.has(key)) continue;
+      seenFallback.add(key);
+      fallbackCandidates.push(cand);
+    }
+  }
+  fallbackCandidates.sort((a, b) => Array.from(b).length - Array.from(a).length);
+  for (const cand of fallbackCandidates) {
+    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, cand, wrapper);
+    if (res.stripped !== null) return res.stripped;
+  }
+
+  return prose;
+}
+
 /**
  * Resolves the semantic visual hierarchy tone of a proactive notice for Desktop and Mobile:
  * - `"urgent"`: `urgent === true` or `verdict === "failed"`
@@ -291,8 +421,10 @@ function isRedundantInlineDetail(normSummary: string, normCombined: string, norm
 
 /**
  * Selects genuinely useful, non-redundant detail rows for direct inline rendering (no
- * forced click-to-expand): drops empty filler, drops lines that merely repeat the main
- * prose summary, deduplicates repeated rows, and caps cleanly at `maxItems` (default 3).
+ * forced click-to-expand): drops empty filler (while preserving jumpable agent/task rows),
+ * drops lines that merely repeat the main prose summary, isolates inter-row deduplication
+ * by `targetKind:targetId` for jumpable targets, replaces historical mechanical `细节 N` /
+ * `要点 N` labels with natural headings re-indexed after filtering, and caps at `maxItems` (3).
  */
 export function selectUsefulInlineDetails(
   rows: readonly AssistantCollapsibleDetail[] | undefined,
@@ -302,21 +434,35 @@ export function selectUsefulInlineDetails(
   if (!rows?.length || maxItems <= 0) return [];
   const normMain = normalizeInlineDetailDedupText(mainProse ?? "");
   const kept: AssistantCollapsibleDetail[] = [];
-  const seenSummaries: string[] = [];
+  const seenByBucket = new Map<string, string[]>();
 
   for (const row of rows) {
     const cleanSummary = row.summary.trim();
     if (!cleanSummary) continue;
+    const trimmedLabel = row.label.trim();
+    const hasJumpTarget =
+      (row.targetKind === "agent" || row.targetKind === "task") &&
+      Boolean(row.targetId?.trim()) &&
+      trimmedLabel.length > 0;
     const fillerProbe = cleanSummary.replace(/[。！!.]+$/g, "").trim();
-    if (EMPTY_INLINE_DETAIL_FILLER_RE.test(fillerProbe)) continue;
+    if (!hasJumpTarget && EMPTY_INLINE_DETAIL_FILLER_RE.test(fillerProbe)) continue;
 
     const normSummary = normalizeInlineDetailDedupText(cleanSummary);
     if (!normSummary) continue;
-    const normCombined = normalizeInlineDetailDedupText(`${row.label}${cleanSummary}`);
+    const normCombined = normalizeInlineDetailDedupText(`${trimmedLabel}${cleanSummary}`);
 
-    if (isRedundantInlineDetail(normSummary, normCombined, normMain)) continue;
+    if (hasJumpTarget) {
+      if (normMain.length >= 4 && normCombined.length >= 4 && normMain.includes(normCombined)) {
+        continue;
+      }
+    } else if (isRedundantInlineDetail(normSummary, normCombined, normMain)) {
+      continue;
+    }
+
+    const bucketKey = hasJumpTarget ? `${row.targetKind}:${row.targetId!.trim()}` : "";
+    const bucket = seenByBucket.get(bucketKey) ?? [];
     if (
-      seenSummaries.some(
+      bucket.some(
         (prev) =>
           prev === normSummary ||
           (normSummary.length >= 8 && prev.includes(normSummary)) ||
@@ -326,8 +472,15 @@ export function selectUsefulInlineDetails(
       continue;
     }
 
-    seenSummaries.push(normSummary);
-    kept.push(row);
+    bucket.push(normSummary);
+    seenByBucket.set(bucketKey, bucket);
+
+    if (MECHANICAL_DETAIL_LABEL_RE.test(trimmedLabel)) {
+      const derived = deriveMeaningfulDetailLabel(cleanSummary, kept.length);
+      kept.push({ ...row, label: derived.label, summary: derived.summary || cleanSummary });
+    } else {
+      kept.push(row);
+    }
     if (kept.length >= maxItems) break;
   }
 

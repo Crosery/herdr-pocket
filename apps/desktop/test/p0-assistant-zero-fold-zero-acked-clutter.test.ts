@@ -21,6 +21,7 @@ import {
   READABLE_ANCHOR_MAX_ASCII_CHARS,
   resolveReadableAnchorLabel,
   selectUsefulInlineDetails,
+  stripLeadingDuplicateAnchorPrefixFromCandidates,
   type AssistantCollapsibleDetail,
 } from "@herdr-pocket/protocol";
 import { createServer as createViteServer, type Plugin, type ViteDevServer } from "vite";
@@ -57,19 +58,7 @@ import { liveStore } from "./lib/store";
 const BASE_TS = Date.parse("2026-12-23T21:10:00+08:00");
 
 function makeLiveAgent(localId: string, title: string): Agent {
-  return {
-    key: "mac-studio/hc:" + localId,
-    deviceId: "mac-studio",
-    deviceName: "Studio-Mac",
-    localId,
-    title,
-    harness: "claude-code",
-    status: "working",
-    isShell: false,
-    updatedAt: BASE_TS,
-    cwd: "/workspace/demo",
-    source: "hc",
-  } as Agent;
+  return { key: "mac-studio/hc:" + localId, deviceId: "mac-studio", deviceName: "Studio-Mac", localId, title, harness: "claude-code", status: "working", isShell: false, updatedAt: BASE_TS, cwd: "/workspace/demo", source: "hc" } as Agent;
 }
 
 function seedLiveAgents(includeDelayedFirstPrinciples: boolean): void {
@@ -106,7 +95,7 @@ function makeInitialNotices(): Notice[] {
       ts: BASE_TS + 60_000,
       kind: "blocked",
       title: "Colleagu · 核验结果",
-      body: "Colleagu 完成了联调接口核验，只差你确认是否立刻放量。",
+      body: "Colleague Communication 完成了联调接口核验，只差你确认是否立刻放量。",
       verdict: "decide",
       agent: "mac-studio/hc:col1",
       presentation: "inline_prose",
@@ -116,11 +105,11 @@ function makeInitialNotices(): Notice[] {
       acknowledged: false,
       anchors: [{ id: "anc-col", label: "Colleagu", channel: "terminal", targetKind: "agent", targetId: "mac-studio/hc:col1", status: "waiting" }],
       collapsibleDetails: [
-        { id: "dup-repeat", label: "总结", summary: "Colleagu 完成了联调接口核验，只差你确认是否立刻放量。", status: "waiting" },
+        { id: "dup-repeat", label: "细节 1", summary: "Colleague Communication 完成了联调接口核验，只差你确认是否立刻放量。", status: "waiting" },
         { id: "dup-filler", label: "状态", summary: "还在跑", status: "running" },
-        { id: "useful-1", label: "延迟指标", summary: "P99 响应稳定在 38ms 以内", status: "done", targetKind: "agent", targetId: "mac-studio/hc:col1" },
-        { id: "useful-2", label: "回滚预案", summary: "灰度开关支持 10 秒内一键切回旧版", status: "done" },
-        { id: "useful-3", label: "值班同步", summary: "已通知值班同学准备观察首批流量", status: "waiting" },
+        { id: "useful-1", label: "细节 2", summary: "延迟指标：P99 响应稳定在 38ms 以内", status: "done", targetKind: "agent", targetId: "mac-studio/hc:col1" },
+        { id: "useful-2", label: "细节 3", summary: "灰度开关支持 10 秒内一键切回旧版", status: "done" },
+        { id: "useful-3", label: "要点 2", summary: "已通知值班同学准备观察首批流量", status: "waiting" },
         { id: "useful-4-capped", label: "额外日志", summary: "第四条应被上限截断不撑高信息流", status: "info" },
       ],
       actions: [{ id: "act-retry-ack", label: "知道了", kind: "ack", targetId: "incident:b13-retry-ack", primary: true }],
@@ -158,12 +147,17 @@ function makeInitialNotices(): Notice[] {
       ts: BASE_TS + 240_000,
       kind: "done",
       title: "Analyz · 日志采样",
-      body: "Analyz 日志分析完成本轮采样，错误率为零。",
+      body: "Analyze Build 日志分析完成本轮采样，错误率为零。",
       verdict: "ok",
       agent: "mac-studio/hc:ana1",
       presentation: "inline_prose",
       triageTier: 0,
       anchors: [{ id: "anc-ana", label: "Analyz", channel: "terminal", targetKind: "agent", targetId: "mac-studio/hc:ana1", status: "done" }],
+      collapsibleDetails: [
+        { id: "jump-a", label: "网关 A", summary: "正常", status: "done", targetKind: "agent", targetId: "mac-studio/hc:asst1" },
+        { id: "jump-b", label: "网关 B", summary: "正常", status: "done", targetKind: "agent", targetId: "mac-studio/hc:col1" },
+        { id: "jump-c", label: "任务 C", summary: "正常", status: "done", targetKind: "task", targetId: "task-c" },
+      ],
     },
     {
       id: "b13-q4",
@@ -221,20 +215,7 @@ function HarnessApp() {
   };
 
   return (
-    <div
-      key={epoch}
-      className="assistant-pane-root"
-      data-testid="b13-pane-root"
-      style={{
-        width: containerWidth + "px",
-        maxWidth: "100vw",
-        minHeight: "100vh",
-        background: "var(--page)",
-        color: "var(--ink)",
-        padding: containerWidth <= 380 ? "12px" : "18px 24px",
-        boxSizing: "border-box",
-      }}
-    >
+    <div key={epoch} className="assistant-pane-root" data-testid="b13-pane-root" style={{ width: containerWidth + "px", maxWidth: "100vw", minHeight: "100vh", background: "var(--page)", color: "var(--ink)", padding: containerWidth <= 380 ? "12px" : "18px 24px", boxSizing: "border-box" }}>
       <div className="chat-scroll asst-chat-scroll" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
         {notices.map((notice) => (
           <AssistantInlineProseNotice key={notice.id} notice={notice} onOpenAgent={() => {}} onOpenTask={() => {}} onAckIncident={handleAck} />
@@ -248,18 +229,14 @@ function HarnessApp() {
               { id: "ex-keep", label: "校验指纹", summary: "SHA-256 与构建清单完全一致", status: "done" },
             ]}
             actions={[{ id: "ex-ack", label: "知道了", kind: "ack", targetId: "incident:b13-extras" }]}
-            incidentKey="incident:b13-extras"
-            acknowledged={extrasAcked}
-            onOpenAgent={() => {}}
-            onOpenTask={() => {}}
-            onAckIncident={handleAck}
+            incidentKey="incident:b13-extras" acknowledged={extrasAcked}
+            onOpenAgent={() => {}} onOpenTask={() => {}} onAckIncident={handleAck}
           />
         </div>
       </div>
     </div>
   );
 }
-
 createRoot(document.getElementById("root")!).render(<HarnessApp />);
 `;
 
@@ -270,22 +247,13 @@ function harnessPlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         if (req.url !== HARNESS_HTML_PATH) return next();
-        server
-          .transformIndexHtml(HARNESS_HTML_PATH, HARNESS_HTML)
-          .then((html) => {
-            res.statusCode = 200;
-            res.setHeader("Content-Type", "text/html; charset=utf-8");
-            res.end(html);
-          })
+        server.transformIndexHtml(HARNESS_HTML_PATH, HARNESS_HTML)
+          .then((html) => { res.statusCode = 200; res.setHeader("Content-Type", "text/html; charset=utf-8"); res.end(html); })
           .catch(next);
       });
     },
-    resolveId(id) {
-      return id === HARNESS_ENTRY_URL || id === HARNESS_VIRTUAL_FILE ? HARNESS_VIRTUAL_FILE : null;
-    },
-    load(id) {
-      return id === HARNESS_VIRTUAL_FILE ? HARNESS_TSX : null;
-    },
+    resolveId: (id) => (id === HARNESS_ENTRY_URL || id === HARNESS_VIRTUAL_FILE ? HARNESS_VIRTUAL_FILE : null),
+    load: (id) => (id === HARNESS_VIRTUAL_FILE ? HARNESS_TSX : null),
   };
 }
 
@@ -573,6 +541,56 @@ describe("P0 Track 3 Desktop: Zero Fold, Zero Acked Green Clutter, Direct Dedupe
       selectUsefulInlineDetails(detailInputs, "CI 构建刚完成全部验证，准备发布。").map((d) => d.id),
       ["5", "7", "8"],
     );
+
+    // P1-1: mechanical historical labels (细节 N / 要点 N) normalize cleanly & re-index post-filter
+    const mechOut = selectUsefulInlineDetails(
+      [
+        { id: "m1", label: "细节 1", summary: "主正文已经说过这句话。" },
+        { id: "m2", label: "细节 2", summary: "构建阶段：完成签名校验" },
+        { id: "m3", label: "细节 3", summary: "无额外报错记录" },
+        { id: "m4", label: "要点 2", summary: "日志归档已完成" },
+      ],
+      "主正文已经说过这句话。",
+    );
+    assert.deepEqual(
+      mechOut.map((d) => ({ id: d.id, label: d.label, summary: d.summary })),
+      [
+        { id: "m2", label: "构建阶段", summary: "完成签名校验" },
+        { id: "m3", label: "详情", summary: "无额外报错记录" },
+        { id: "m4", label: "补充", summary: "日志归档已完成" },
+      ],
+    );
+    for (const row of mechOut) assert.doesNotMatch(row.label, /^(?:细节|要点)\s*\d+$/);
+
+    // QA P1-1: multi-candidate longest-first prefix stripping leaves 0 dangling fragments
+    assert.equal(
+      stripLeadingDuplicateAnchorPrefixFromCandidates("AI Real-time 在等你确认是否切流", ["AI Real-time Voice Sync", "AI Real-time Voice", "AI Real-"]),
+      "在等你确认是否切流",
+    );
+    assert.equal(
+      stripLeadingDuplicateAnchorPrefixFromCandidates("Uniflo F 已修完等待复测", ["Uniflo FrameworkArchitecture", "Uniflo", "Uniflo F"]),
+      "已修完等待复测",
+    );
+    assert.equal(
+      stripLeadingDuplicateAnchorPrefixFromCandidates("Analyze Build 完成本轮采样", ["Analyze Build Logs", "Analyze Build Logs", "Analyz"]),
+      "完成本轮采样",
+    );
+    assert.equal(
+      stripLeadingDuplicateAnchorPrefixFromCandidates("Colleague Communication 继续只读监听", ["Colleague Communication", "Colleague", "Colleagu"]),
+      "继续只读监听",
+    );
+
+    // QA P1-2: jumpable agent/task rows with distinct targetId keep identical "正常" status & avoid filler drop
+    const multiTargetOut = selectUsefulInlineDetails(
+      [
+        { id: "j1", label: "节点 A", summary: "正常", targetKind: "agent", targetId: "mac/hc:a1" },
+        { id: "j1-dup", label: "节点 A", summary: "正常", targetKind: "agent", targetId: "mac/hc:a1" },
+        { id: "j2", label: "节点 B", summary: "正常", targetKind: "agent", targetId: "mac/hc:a2" },
+        { id: "j3", label: "任务 C", summary: "正常", targetKind: "task", targetId: "task-c" },
+      ],
+      "全部节点检查完毕。",
+    );
+    assert.deepEqual(multiTargetOut.map((d) => d.id), ["j1", "j2", "j3"]);
   });
 
   test("Real Vite + Headless Chrome (Light & Dark x Wide & Narrow): 0 fold toggles, 0 acked clutter, direct deduped details & reactive handle recovery", async (t) => {
@@ -629,6 +647,7 @@ describe("P0 Track 3 Desktop: Zero Fold, Zero Acked Green Clutter, Direct Dedupe
           ackedTagCount: number;
           preAckedMetaText: string;
           dedupRows: string[];
+          jumpRowsCount: number;
           fillerOnlyDetailLists: number;
           extrasRows: string[];
           anchors: Record<string, string>;
@@ -668,6 +687,7 @@ describe("P0 Track 3 Desktop: Zero Fold, Zero Acked Green Clutter, Direct Dedupe
             ackedTagCount: document.querySelectorAll('[data-testid="inline-prose-acked-tag"]').length,
             preAckedMetaText: (preAcked.querySelector('.asst-inline-meta')?.textContent || '').trim(),
             dedupRows: Array.from(dedupNotice.querySelectorAll('[data-testid="inline-prose-detail-list"] .asst-inline-peek-row')).map((r) => (r.textContent || '').trim()),
+            jumpRowsCount: notices[4].querySelectorAll('[data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length,
             fillerOnlyDetailLists: fillerOnly.querySelectorAll('[data-testid="inline-prose-detail-list"]').length,
             extrasRows: Array.from(extrasHost.querySelectorAll('[data-testid="inline-prose-detail-list"] .asst-inline-peek-row')).map((r) => (r.textContent || '').trim()),
             anchors,
@@ -692,18 +712,20 @@ describe("P0 Track 3 Desktop: Zero Fold, Zero Acked Green Clutter, Direct Dedupe
         assert.equal(initial.fullText.includes("展开查看"), false, `[${tag}] zero '展开查看' text`);
         assert.equal(initial.fullText.includes("已收到，后续提醒已停止"), false, `[${tag}] zero '已收到，后续提醒已停止' text`);
 
-        // 2. Direct inline deduplicated details (capped at 3, filler & summary repeats dropped)
+        // 2. Direct inline deduplicated details (capped at 3, filler & summary repeats dropped, 0 mechanical 细节 N / 要点 N, multi-target jump preserved)
         assert.equal(initial.dedupRows.length, 3, `[${tag}] dedup notice must render top 3 useful rows directly inline`);
-        assert.ok(initial.dedupRows[0]?.includes("P99 响应稳定在 38ms 以内"));
-        assert.ok(initial.dedupRows[1]?.includes("灰度开关支持 10 秒内一键切回旧版"));
-        assert.ok(initial.dedupRows[2]?.includes("已通知值班同学准备观察首批流量"));
+        assert.ok(initial.dedupRows[0]?.includes("延迟指标") && initial.dedupRows[0]?.includes("P99 响应稳定在 38ms 以内"));
+        assert.ok(initial.dedupRows[1]?.includes("详情") && initial.dedupRows[1]?.includes("灰度开关支持 10 秒内一键切回旧版"));
+        assert.ok(initial.dedupRows[2]?.includes("补充") && initial.dedupRows[2]?.includes("已通知值班同学准备观察首批流量"));
+        assert.equal(/(?:细节|要点)\s*\d+/.test(initial.fullText), false, `[${tag}] zero mechanical '细节 N' / '要点 N' labels in DOM`);
+        assert.equal(initial.jumpRowsCount, 3, `[${tag}] 3 distinct-targetId jumpable rows with identical '正常' summary must all survive`);
         assert.equal(initial.dedupRows.some((r) => r.includes("还在跑")), false, `[${tag}] empty filler must be dropped`);
         assert.equal(initial.dedupRows.some((r) => r.includes("第四条应被上限截断")), false, `[${tag}] 4th useful row must respect 3-row cap`);
         assert.equal(initial.fillerOnlyDetailLists, 0, `[${tag}] duplicate/filler-only details must render 0 detail list`);
         assert.equal(initial.extrasRows.length, 1, `[${tag}] AssistantInlineExtras must dedupe repeated summary and render 1 useful row`);
         assert.ok(initial.extrasRows[0]?.includes("SHA-256"));
 
-        // 3. Runtime recovery of historically persisted clipped handles from liveStore (and zero stutter)
+        // 3. Runtime recovery of historically persisted clipped handles from liveStore (and zero stutter / zero dangling words)
         assert.equal(initial.anchors["anc-asst"], "Assistant", `[${tag}] 'Assistan' must recover to 'Assistant'`);
         assert.equal(initial.anchors["anc-col"], "Colleague", `[${tag}] 'Colleagu' must recover to 'Colleague'`);
         assert.equal(initial.anchors["anc-uni"], "Uniflo Fix", `[${tag}] 'Uniflo F' must recover to 'Uniflo Fix'`);
@@ -711,8 +733,8 @@ describe("P0 Track 3 Desktop: Zero Fold, Zero Acked Green Clutter, Direct Dedupe
         assert.equal(initial.anchors["ex-uni"], "Uniflo Fix", `[${tag}] AssistantInlineExtras 'Uniflo F' must recover to 'Uniflo Fix'`);
         assert.equal(initial.anchors["anc-fp"], "First Pr", `[${tag}] before live snapshot arrives, 'First Pr' stays safe fallback`);
         assert.equal(initial.asstBodyText.includes("Assistan"), false, `[${tag}] legacy 'Assistan' stutter must be stripped`);
-        assert.equal(initial.colBodyText.includes("Colleagu"), false, `[${tag}] legacy 'Colleagu' stutter must be stripped`);
-        assert.equal(initial.anaBodyText.includes("Analyz"), false, `[${tag}] short legacy 'Analyz' stutter must be stripped`);
+        assert.equal(initial.colBodyText.includes("Communication"), false, `[${tag}] full liveTitle 'Colleague Communication' must strip cleanly with 0 leftover 'Communication'`);
+        assert.equal(initial.anaBodyText.includes("Build"), false, `[${tag}] multi-word 'Analyze Build' must strip cleanly with 0 leftover 'Build'`);
         assert.match(initial.asstBodyText, /^已经整理好今晚切流方案/);
         assert.match(initial.colBodyText, /^完成了联调接口核验/);
         assert.match(initial.anaBodyText, /^日志分析完成本轮采样/);

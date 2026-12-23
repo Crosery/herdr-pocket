@@ -7,7 +7,7 @@ import {
   resolveNoticeVisualTone,
   resolveReadableAnchorLabel,
   selectUsefulInlineDetails,
-  stripLeadingDuplicateAnchorPrefix,
+  stripLeadingDuplicateAnchorPrefixFromCandidates,
   verdictToAnchorStatus,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
@@ -711,12 +711,11 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     const sanitized = sanitizeInlineDisplayText(strippedPlainText || notice.title);
     if (hasEmbeddedAnchors || unreferencedAnchors.length === 0) return sanitized;
     const lead = unreferencedAnchors[0]!;
-    const resolvedLead = resolveAnchorDisplayLabel(lead, agentTitles);
-    const rawLead = formatInlineAnchorLabel(lead.label, lead.channel, lead.targetKind);
-    const stripped = stripLeadingDuplicateAnchorPrefix(sanitized, resolvedLead);
-    return stripped === sanitized && rawLead !== resolvedLead
-      ? stripLeadingDuplicateAnchorPrefix(sanitized, rawLead)
-      : stripped;
+    return stripLeadingDuplicateAnchorPrefixFromCandidates(sanitized, [
+      resolveAnchorLiveTitle(lead, agentTitles),
+      resolveAnchorDisplayLabel(lead, agentTitles),
+      formatInlineAnchorLabel(lead.label, lead.channel, lead.targetKind),
+    ]);
   }, [agentTitles, hasEmbeddedAnchors, liveTitleSig, notice.title, strippedPlainText, unreferencedAnchors]);
 
   return (

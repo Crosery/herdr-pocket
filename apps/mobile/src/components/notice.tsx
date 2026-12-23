@@ -16,7 +16,7 @@ import {
   resolveNoticeVisualTone,
   resolveReadableAnchorLabel,
   selectUsefulInlineDetails,
-  stripLeadingDuplicateAnchorPrefix,
+  stripLeadingDuplicateAnchorPrefixFromCandidates,
   unwrapEnvelopeTitle,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
@@ -36,7 +36,7 @@ import {
   sanitizeMobileInlineText,
   splitMobileProseWithAnchors,
 } from "../lib/assistantInlineProse";
-import { findAgent, useSettings } from "../lib/store";
+import * as storeMod from "../lib/store";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
@@ -133,30 +133,70 @@ function clock(ts: number): string {
 const CAPSULE_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 const META_LINK_HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 } as const;
 
+type MobileAgentLike = { key: string; name?: string; title?: string };
+
+function extractMobileAgentTitle(agent: MobileAgentLike | undefined): string | undefined {
+  const raw = agent ? agent.name || agent.title || "" : "";
+  return raw ? unwrapEnvelopeTitle(raw) || raw : undefined;
+}
+
+const liveStoreHook = (
+  storeMod as {
+    useLive?: <T>(sel: (s: { agents?: Record<string, readonly MobileAgentLike[]> }) => T) => T;
+  }
+).useLive;
+
+function useMobileLiveAgentTitleSig(
+  anchors?: readonly AssistantInlineAnchor[],
+  fallbackAgentKey?: string,
+): string {
+  if (typeof liveStoreHook !== "function") return "";
+  return liveStoreHook((s) => {
+    const agentsByHost = s?.agents;
+    if (!agentsByHost) return "";
+    const keys = new Set<string>(fallbackAgentKey ? [fallbackAgentKey] : []);
+    for (const a of anchors ?? []) if (a.targetKind === "agent" && a.targetId) keys.add(a.targetId);
+    if (keys.size === 0) return "";
+    let sig = "";
+    for (const list of Object.values(agentsByHost)) {
+      for (const a of list) {
+        if (!keys.has(a.key)) continue;
+        const title = extractMobileAgentTitle(a);
+        if (title) sig += `${a.key}=${title}|`;
+      }
+    }
+    return sig;
+  });
+}
+
+function resolveMobileLiveAgentTitle(
+  anchor: AssistantInlineAnchor,
+  agentTitles?: Readonly<Record<string, string>>,
+): string | undefined {
+  if (anchor.targetKind !== "agent" || !anchor.targetId) return undefined;
+  return agentTitles?.[anchor.targetId] ?? extractMobileAgentTitle(storeMod.findAgent(anchor.targetId));
+}
+
 function resolveMobileAnchorDisplayLabel(
   anchor: AssistantInlineAnchor,
   agentTitles?: Readonly<Record<string, string>>,
 ): string {
   const formatted = formatMobileAnchorLabel(anchor.label, anchor.channel, anchor.targetKind);
   if (anchor.targetKind !== "agent" || !anchor.targetId) return formatted;
-  let liveTitle = agentTitles?.[anchor.targetId];
-  if (!liveTitle) {
-    const live = findAgent(anchor.targetId);
-    const raw = live ? live.name || live.title || "" : "";
-    if (raw) liveTitle = unwrapEnvelopeTitle(raw) || raw;
-  }
-  return resolveReadableAnchorLabel(formatted, liveTitle);
+  return resolveReadableAnchorLabel(formatted, resolveMobileLiveAgentTitle(anchor, agentTitles));
 }
 
 export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   anchors,
   quiet = false,
   agentTitles,
+  liveTitleSig: _liveTitleSig,
   onSelectAnchor,
 }: {
   anchors: readonly AssistantInlineAnchor[];
   quiet?: boolean;
   agentTitles?: Readonly<Record<string, string>>;
+  liveTitleSig?: string;
   onSelectAnchor: (anchor: AssistantInlineAnchor) => void;
 }) {
   const p = usePalette();
@@ -438,6 +478,57 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
   );
 });
 
+const MobileAnchorPeekBox = memo(function MobileAnchorPeekBox({
+  palette: p,
+  anchor,
+  displayLabel,
+  onClose,
+}: {
+  palette: Palette;
+  anchor: AssistantInlineAnchor;
+  displayLabel: string;
+  onClose: () => void;
+}) {
+  return (
+    <View
+      testID="mobile-inline-anchor-peek"
+      style={{
+        alignSelf: "stretch",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        borderLeftWidth: 2,
+        borderLeftColor: p.primary,
+        backgroundColor: p.surface2,
+        borderRadius: 8,
+      }}
+    >
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+          {displayLabel}
+        </Text>
+        <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
+          {anchor.detail
+            ? sanitizeMobileInlineText(anchor.detail)
+            : formatMobileFriendlyTarget(anchor.targetId, anchor.channel) ?? "已定位原渠道上下文"}
+        </Text>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="关闭来源预览"
+        onPress={onClose}
+        hitSlop={CAPSULE_HIT_SLOP}
+        style={{ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center" }}
+      >
+        <MaterialCommunityIcons name="close" size={14} color={p.faint} />
+      </Pressable>
+    </View>
+  );
+});
+
 export const MobileInlineExtras = memo(function MobileInlineExtras({
   anchors,
   collapsibleDetails,
@@ -465,6 +556,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
   const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
   const [acking, setAcking] = useState(false);
   const [ackError, setAckError] = useState<string | null>(null);
+  const liveTitleSig = useMobileLiveAgentTitleSig(anchors);
 
   const silentAckOnJump = useCallback(() => {
     if (!incidentKey || acknowledged || acking) return;
@@ -572,46 +664,16 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
   return (
     <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingTop: 2 }}>
       {hasAnchors ? (
-        <InlineAnchorStrip anchors={anchors!} agentTitles={agentTitles} onSelectAnchor={activateAnchor} />
+        <InlineAnchorStrip anchors={anchors!} agentTitles={agentTitles} liveTitleSig={liveTitleSig} onSelectAnchor={activateAnchor} />
       ) : null}
 
       {peekAnchor ? (
-        <View
-          testID="mobile-inline-anchor-peek"
-          style={{
-            alignSelf: "stretch",
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
-            borderLeftWidth: 2,
-            borderLeftColor: p.primary,
-            backgroundColor: p.surface2,
-            borderRadius: 8,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {resolveMobileAnchorDisplayLabel(peekAnchor, agentTitles)}
-            </Text>
-            <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
-              {peekAnchor.detail
-                ? sanitizeMobileInlineText(peekAnchor.detail)
-                : formatMobileFriendlyTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
-            </Text>
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭来源预览"
-            onPress={() => setPeekAnchor(null)}
-            hitSlop={CAPSULE_HIT_SLOP}
-            style={{ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center" }}
-          >
-            <MaterialCommunityIcons name="close" size={14} color={p.faint} />
-          </Pressable>
-        </View>
+        <MobileAnchorPeekBox
+          palette={p}
+          anchor={peekAnchor}
+          displayLabel={resolveMobileAnchorDisplayLabel(peekAnchor, agentTitles)}
+          onClose={() => setPeekAnchor(null)}
+        />
       ) : null}
 
       {hasDetails ? (
@@ -676,10 +738,11 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
   onPrefillReply?: (prompt: string) => void;
 }) {
   const p = usePalette();
-  const scale = useSettings((s) => s.textScale);
+  const scale = storeMod.useSettings((s) => s.textScale);
   const [peekAnchor, setPeekAnchor] = useState<AssistantInlineAnchor | null>(null);
   const [acking, setAcking] = useState(false);
   const [ackError, setAckError] = useState<string | null>(null);
+  const liveTitleSig = useMobileLiveAgentTitleSig(notice.anchors, notice.agent);
 
   const leadStatus = useMemo(() => resolveMobileNoticeAnchorStatus(notice), [notice]);
   const leadDotColor = p[resolveMobileDotColorKey(leadStatus)];
@@ -748,17 +811,15 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       .join("")
       .trim();
     const lead = !hasEmbeddedAnchors ? unreferencedAnchors[0] : undefined;
-    let merged = rawMerged;
-    if (lead) {
-      const resolvedLead = resolveMobileAnchorDisplayLabel(lead, agentTitles);
-      const rawLead = formatMobileAnchorLabel(lead.label, lead.channel, lead.targetKind);
-      merged = stripLeadingDuplicateAnchorPrefix(rawMerged, resolvedLead);
-      if (merged === rawMerged && rawLead !== resolvedLead) {
-        merged = stripLeadingDuplicateAnchorPrefix(rawMerged, rawLead);
-      }
-    }
+    const merged = lead
+      ? stripLeadingDuplicateAnchorPrefixFromCandidates(rawMerged, [
+          resolveMobileLiveAgentTitle(lead, agentTitles),
+          resolveMobileAnchorDisplayLabel(lead, agentTitles),
+          formatMobileAnchorLabel(lead.label, lead.channel, lead.targetKind),
+        ])
+      : rawMerged;
     return parseMobileInlineMarkdownRuns(merged);
-  }, [agentTitles, anchors, notice.body, notice.title]);
+  }, [agentTitles, anchors, liveTitleSig, notice.body, notice.title]);
 
   const detailRows = useMemo<AssistantCollapsibleDetail[]>(() => {
     const rawRows: readonly AssistantCollapsibleDetail[] = notice.collapsibleDetails?.length
@@ -893,46 +954,16 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       </View>
 
       {anchors.length > 0 ? (
-        <InlineAnchorStrip anchors={anchors} quiet={isQuiet} agentTitles={agentTitles} onSelectAnchor={activateAnchor} />
+        <InlineAnchorStrip anchors={anchors} quiet={isQuiet} agentTitles={agentTitles} liveTitleSig={liveTitleSig} onSelectAnchor={activateAnchor} />
       ) : null}
 
       {peekAnchor ? (
-        <View
-          testID="mobile-inline-anchor-peek"
-          style={{
-            alignSelf: "stretch",
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
-            borderLeftWidth: 2,
-            borderLeftColor: p.primary,
-            backgroundColor: p.surface2,
-            borderRadius: 8,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text numberOfLines={1} style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {resolveMobileAnchorDisplayLabel(peekAnchor, agentTitles)}
-            </Text>
-            <Text numberOfLines={2} style={{ color: p.muted, fontSize: 12 }}>
-              {peekAnchor.detail
-                ? sanitizeMobileInlineText(peekAnchor.detail)
-                : formatMobileFriendlyTarget(peekAnchor.targetId, peekAnchor.channel) ?? "已定位原渠道上下文"}
-            </Text>
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭来源预览"
-            onPress={() => setPeekAnchor(null)}
-            hitSlop={CAPSULE_HIT_SLOP}
-            style={{ minWidth: 32, minHeight: 32, alignItems: "center", justifyContent: "center" }}
-          >
-            <MaterialCommunityIcons name="close" size={14} color={p.faint} />
-          </Pressable>
-        </View>
+        <MobileAnchorPeekBox
+          palette={p}
+          anchor={peekAnchor}
+          displayLabel={resolveMobileAnchorDisplayLabel(peekAnchor, agentTitles)}
+          onClose={() => setPeekAnchor(null)}
+        />
       ) : null}
 
       {detailRows.length > 0 ? (
@@ -1005,7 +1036,7 @@ export const NoticeBubble = memo(function NoticeBubble({
   onPrefillReply?: (prompt: string) => void;
 }) {
   const p = usePalette();
-  const scale = useSettings((s) => s.textScale);
+  const scale = storeMod.useSettings((s) => s.textScale);
   const styles = useMemo(() => {
     const md = mdStyles(p, scale * 0.9);
     return { ...md, body: { ...md.body, color: p.muted }, paragraph: { marginTop: 0, marginBottom: 4 } };
@@ -1029,7 +1060,7 @@ export const NoticeBubble = memo(function NoticeBubble({
   }
 
   const look = noticeLook(n, p);
-  const agent = n.agent ? findAgent(n.agent) : undefined;
+  const agent = n.agent ? storeMod.findAgent(n.agent) : undefined;
   const details = n.details?.trim();
 
   return (

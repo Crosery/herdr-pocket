@@ -102,7 +102,7 @@ const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
       },
       collapsibleDetails: {
         type: "array",
-        description: "可选明细列表（默认折叠）",
+        description: "可选补充明细（最多 3 条，直接内联展示，非必要请省略且勿重复摘要）",
         items: {
           type: "object",
           properties: {
