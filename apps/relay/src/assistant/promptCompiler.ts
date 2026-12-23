@@ -50,6 +50,8 @@ export interface StaticPromptInputs {
 export interface DynamicTurnInputs {
   readonly occasion: Occasion;
   readonly userQuery: string;
+  /** True when prior active conversation/tool context exists so short continuations ("好的/ok/嗯/继续") keep dynamic context. */
+  readonly hasActiveContext?: boolean;
   readonly backendBoard?: string;
   /** Lightweight timestamp-free todo snapshot used for explicit todo/schedule queries. */
   readonly todoSnapshot?: string;
@@ -144,6 +146,14 @@ const EXPLICIT_TODO_QUERY_RE =
 const WORK_OR_OPS_SIGNAL_RE =
   /(?:agent|终端|电脑|主机|设备|构建|测试|发布|发版|部署|网关|服务|管线|接口|报错|日志|额度|用量|花费|价格|告警|提醒|监控|盯一下|网页|页面|浏览器|推特|登录|扫码|待办|日历|日程|安排|任务|还有什么事|有什么事|空间|模型|切换|传话|跟.+说|让.+|帮我|查|看下|看看|检查|巡检|发到|发给|微信|飞书|钉钉|企微|qq|记忆|记住|忘掉|核销|渲染|转写|代码|仓库|提交|pr|issue|\/goal|后台|继续点|点下去|点击.+按钮|点第.+个)/i;
 
+const SHORT_CONTINUATION_QUERY_RE =
+  /^(?:好的|好呀|好滴|好|嗯+|哦+|ok|okay|行|可以|继续|继续吧|接着|点第.+个|就这个|按这个来|开始吧)[。！!？?~～\s]*$/i;
+
+/** Returns true when `query` is a brief affirmative or continuation reply ("好的/ok/嗯/继续"). */
+export function isShortContinuationQuery(query: string): boolean {
+  return SHORT_CONTINUATION_QUERY_RE.test(query.trim());
+}
+
 /** Returns true when `query` is casual conversational small-talk with zero operational/work signals. */
 export function isCasualChatQuery(query: string): boolean {
   const clean = query.trim();
@@ -185,7 +195,8 @@ export function compileStaticPrefix(inputs: StaticPromptInputs): StaticSystemPre
  */
 export function compileDynamicContext(inputs: DynamicTurnInputs): DynamicTurnContext | undefined {
   const chunks: string[] = [];
-  const casual = inputs.occasion === "text" && isCasualChatQuery(inputs.userQuery);
+  const isActiveFollowup = inputs.hasActiveContext === true && isShortContinuationQuery(inputs.userQuery);
+  const casual = inputs.occasion === "text" && isCasualChatQuery(inputs.userQuery) && !isActiveFollowup;
   const explicitTodo = isExplicitTodoQuery(inputs.userQuery);
 
   if (inputs.occasion === "call") {
@@ -202,6 +213,8 @@ export function compileDynamicContext(inputs: DynamicTurnInputs): DynamicTurnCon
     chunks.push(`${DYNAMIC_TURN_CONTEXT_HEADING}\n${escapeTagPayload(inputs.todoSnapshot.trim())}`);
   } else if (inputs.backendBoard?.trim()) {
     chunks.push(escapeTagPayload(inputs.backendBoard.trim()));
+  } else if (isActiveFollowup && inputs.todoSnapshot?.trim()) {
+    chunks.push(`${DYNAMIC_TURN_CONTEXT_HEADING}\n${escapeTagPayload(inputs.todoSnapshot.trim())}`);
   }
 
   if (inputs.senderDeviceContext?.trim()) {

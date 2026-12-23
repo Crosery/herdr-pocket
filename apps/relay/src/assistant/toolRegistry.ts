@@ -15,7 +15,7 @@ import {
 } from "./channelTools.ts";
 import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
-import { isCasualChatQuery } from "./promptCompiler.ts";
+import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";
 import { herdrCommandList, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -84,18 +84,15 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
 };
 
 const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }> = [
-  { pack: "browser", re: /(?:浏览器|网页|页面|网址|打开.+网|搜一下|搜索|查资料|推特|微博|知乎|github|https?:\/\/|browser|web|继续点|点下去|点击.+按钮|点第.+个|点一下|按钮)/i },
+  { pack: "browser", re: /(?:浏览器|网页|页面|网址|打开.+网|搜一下|搜索|查资料|推特|微博|知乎|github|https?:\/\/|browser|web|继续点|点下去|点击.+按钮|点第.+个|点一下|按钮|价格|盯一下|盯着)/i },
   { pack: "opencu", re: /(?:操控桌面|点一下|点击窗口|打开应用|本地应用|微信窗口|安卓|手机屏幕|opencu|action.?chain|桌面操控)/i },
-  { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog|还有什么事|有什么事)/i },
+  { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog|还有什么事|有什么事|盯一下|盯着)/i },
   { pack: "memory_extra", re: /(?:记忆|忘掉|忘记|删除记忆|修改记忆|关联记忆|记住我|偏好列表)/i },
-  { pack: "finance_quota", re: /(?:花费|费用|多少钱|价格|账单|用量|token|额度|配额|剩余|重置时间|告警|巡检|盯一下|quota|usage|cost|alert)/i },
+  { pack: "finance_quota", re: /(?:花费|费用|多少钱|账单|预算|用量|token|额度|配额|剩余|重置时间|告警|巡检|quota|usage|cost|alert)/i },
   { pack: "agent_ops", re: /(?:新开|启动|创建|关闭|打断|按键|模型|思考等级|空间|标签|herdr|文件|目录|历史会话|日志|后台任务|\/goal)/i },
   { pack: "channel", re: /(?:飞书|微信|企微|企业微信|钉钉|qq|频道|渠道|私聊|群聊|发消息|通知我|触达)/i },
   { pack: "partner", re: /(?:伙伴|好友|同事|跨节点|协作圈|问问.+那边|peer)/i },
 ];
-
-const SHORT_CONTINUATION_RE =
-  /^(?:好的|好呀|好滴|好|嗯+|哦+|ok|okay|行|可以|继续|继续吧|接着|点第.+个|就这个|按这个来|开始吧)[。！!？?~～\s]*$/i;
 
 export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
   const clean = query.trim();
@@ -110,9 +107,9 @@ export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
 /**
  * Selects tool definitions for a turn:
  * - Explicit `allow` allowlist (e.g. `woken` -> `read_agent`) takes strict priority.
- * - Multi-turn continuations ("好的/ok/嗯/继续/点第二个") preserve `stickyTools` from
- *   recent turns instead of pruning active tools as casual small talk.
- * - Casual chat (`isCasualChatQuery` with no sticky tools), `side_question`, and
+ * - Multi-turn continuations ("好的/ok/嗯/继续/点第二个") with sticky tools or prior active
+ *   conversation context preserve tools instead of pruning them as casual small talk.
+ * - Fresh casual chat (`isCasualChatQuery` with no active context), `side_question`, and
  *   `background_review` expose Core (`<= 16`) + any matched domain packs without truncating
  *   matched domain pack tools.
  */
@@ -124,13 +121,14 @@ export function selectToolsForTurn(
     allow?: ReadonlySet<string>;
     unlockedTools?: ReadonlySet<string>;
     stickyTools?: ReadonlySet<string>;
+    hasActiveContext?: boolean;
     strictTiered?: boolean;
   },
 ): ToolDef[] {
   if (opts.allow) return allTools.filter((t) => opts.allow!.has(t.name));
   const query = opts.userQuery?.trim() ?? "";
   const hasSticky = Boolean(opts.stickyTools && opts.stickyTools.size > 0);
-  const isContinuation = hasSticky && SHORT_CONTINUATION_RE.test(query);
+  const isContinuation = (hasSticky || opts.hasActiveContext === true) && isShortContinuationQuery(query);
   const casual = opts.occasion === "text" && isCasualChatQuery(query) && !isContinuation;
   const lightweightOccasion = opts.occasion === "side_question" || opts.occasion === "background_review";
   if (!opts.strictTiered && !casual && !lightweightOccasion) return [...allTools];

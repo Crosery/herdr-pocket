@@ -4313,6 +4313,10 @@ export class Assistant {
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const nowBoardTs = this.now();
     const presenceLines = [...this.socialChannelBoardLines(), ...this.sourceAtlasBoardLines(nowBoardTs)];
+    const latestPriorItem = priorEndIdx > 0 ? this.items[priorEndIdx - 1] : undefined;
+    const hasActiveContext =
+      this.recentTurnTools.length > 0 ||
+      Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim());
     const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
       {
         assistantName: this.name,
@@ -4325,6 +4329,7 @@ export class Assistant {
       {
         occasion: opts.occasion,
         userQuery: currentUserQuery,
+        hasActiveContext,
         backendBoard: this.backendBoard(),
         todoSnapshot: buildTodoOnlyBoard(nowBoardTs, this.workspace, this.items),
         presenceSnapshot: presenceLines.length ? presenceLines.join("\n") : undefined,
@@ -4355,6 +4360,7 @@ export class Assistant {
         allow: opts.allow,
         unlockedTools: turn.unlockedChannelTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined,
+        hasActiveContext,
       });
       return sortToolsDeterministically(tiered);
     };

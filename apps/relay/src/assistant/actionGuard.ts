@@ -415,7 +415,7 @@ export async function handleAssistantActionDecisionHttp(
   let payloadHash: string | undefined;
   if (body && "payloadHash" in body && body.payloadHash !== undefined) {
     if (typeof body.payloadHash !== "string" || !body.payloadHash.trim()) {
-      return { status: 400, payload: { code: "bad_request", message: "payloadHash 必须是非空字符串" } };
+      return { status: 400, payload: { code: "bad_request", message: "待确认操作的校验参数无效，请刷新确认卡片后再试。" } };
     }
     payloadHash = body.payloadHash.trim();
   }

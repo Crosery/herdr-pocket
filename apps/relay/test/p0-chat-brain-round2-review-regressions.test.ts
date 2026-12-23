@@ -34,6 +34,7 @@ import {
 import { normalizePlugins, pluginToolDefs } from "../src/assistant/plugins.ts";
 import {
   buildReplyLanguageAnchor,
+  compileDynamicContext,
   compileStaticPrefix,
   escapeTagPayload,
   isExplicitTodoQuery,
@@ -408,7 +409,36 @@ describe("Track 2 Round-2 Review Regressions (P0-2..P0-6 & P1-1..P1-5)", () => {
     assert.ok(detectToolIntentPacks("今天还有什么事？").includes("calendar"));
     assert.ok(detectToolIntentPacks("下午有什么事吗").includes("calendar"));
     assert.ok(isExplicitTodoQuery("今天还有什么事？"));
-    assert.ok(detectToolIntentPacks("看看这个接口价格和帮我盯一下").includes("finance_quota"));
+    // Round-3 Product P0-1a: "帮我盯一下价格" must route to browser (price/web lookup) + calendar (scheduled monitoring)
+    const priceWatchPacks = detectToolIntentPacks("帮我盯一下价格");
+    assert.ok(priceWatchPacks.includes("browser"), `expected browser pack for "帮我盯一下价格", got: ${priceWatchPacks.join(",")}`);
+    assert.ok(priceWatchPacks.includes("calendar"), `expected calendar pack for "帮我盯一下价格", got: ${priceWatchPacks.join(",")}`);
+    assert.ok(!priceWatchPacks.includes("finance_quota"), `"帮我盯一下价格" should not falsely trigger quota/billing pack`);
+    assert.ok(detectToolIntentPacks("这个月账单和预算还剩多少额度").includes("finance_quota"));
+
+    // Round-3 Product P0-1b: hasActiveContext=true preserves dynamic backendBoard & tools on "好的"/"继续" after pure-text follow-up,
+    // while fresh casual small-talk (hasActiveContext=false) still omits backendBoard and trims to <=16 core tools!
+    const liveBoard = "# 现况（12:00 的快照）\n电脑：DemoMac（在线）";
+    const freshDyn = compileDynamicContext({ occasion: "text", userQuery: "好的", backendBoard: liveBoard, hasActiveContext: false });
+    assert.equal(freshDyn, undefined, "fresh casual '好的' with hasActiveContext=false must omit backendBoard");
+    const activeDyn = compileDynamicContext({ occasion: "text", userQuery: "好的", backendBoard: liveBoard, hasActiveContext: true });
+    assert.ok(String(activeDyn ?? "").includes("# 现况（12:00 的快照）"), "hasActiveContext=true + '好的' must preserve backendBoard");
+    const activeContinueDyn = compileDynamicContext({ occasion: "text", userQuery: "继续", backendBoard: liveBoard, hasActiveContext: true });
+    assert.ok(String(activeContinueDyn ?? "").includes("# 现况（12:00 的快照）"), "hasActiveContext=true + '继续' must preserve backendBoard");
+    const activeTodoOnlyDyn = compileDynamicContext({
+      occasion: "text",
+      userQuery: "好的",
+      todoSnapshot: "待办：跟进报价单",
+      hasActiveContext: true,
+    });
+    assert.ok(String(activeTodoOnlyDyn ?? "").includes("待办：跟进报价单"), "hasActiveContext=true + '好的' must also retain todoSnapshot when backendBoard is absent");
+
+    const freshTools = selectToolsForTurn(fullCatalog, { occasion: "text", userQuery: "好的", hasActiveContext: false });
+    assert.ok(freshTools.length <= 16, `fresh casual '好的' must trim to <=16 core tools, got ${freshTools.length}`);
+    const activeTools = selectToolsForTurn(fullCatalog, { occasion: "text", userQuery: "好的", hasActiveContext: true });
+    assert.equal(activeTools.length, fullCatalog.length, "hasActiveContext=true + '好的' must retain full tools after pure-text follow-up");
+    const activeContinueTools = selectToolsForTurn(fullCatalog, { occasion: "text", userQuery: "继续", hasActiveContext: true });
+    assert.equal(activeContinueTools.length, fullCatalog.length, "hasActiveContext=true + '继续' must retain full tools");
 
     // side_question must NOT truncate away matched domain pack tools at 16
     const sideBrowser = selectToolsForTurn(fullCatalog, {
@@ -451,6 +481,7 @@ describe("Track 2 Round-2 Review Regressions (P0-2..P0-6 & P1-1..P1-5)", () => {
         },
       );
       assert.equal(res.status, 400, `payloadHash=${JSON.stringify(badHash)} must return HTTP 400`);
+      assert.ok(!String(res.payload.message ?? "").includes("payloadHash"), "400 copy must avoid raw payloadHash jargon");
     }
     const legacyOk = await handleAssistantActionDecisionHttp(
       "act_1",
