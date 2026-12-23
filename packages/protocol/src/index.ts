@@ -9717,7 +9717,6 @@ export {
   type PluginSlashCommand,
   type PluginWebhookPreset,
 } from "./extensions.ts";
-
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
 export * from "./modelErrors.ts";
@@ -9746,3 +9745,4 @@ export * from "./pluginSdk.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
+export * from "./assistantProseHandles.ts";

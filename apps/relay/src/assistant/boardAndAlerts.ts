@@ -4,7 +4,7 @@
  * unified alert collection, and launcher/space resolution helpers.
  */
 import {
-  isPrimaryQuotaBar,
+  clipAgentTitleHandle, isPrimaryQuotaBar,
   type Agent,
   type AgentQuotaBar,
   type AgentStatus,
@@ -96,8 +96,8 @@ export function handlesFor(agents: Agent[], deviceName: (id: string) => string):
       else if (nSpace && nTab.startsWith(nSpace)) list.push(dedupeConsecutiveAnchorSegments(tab));
       else list.push(dedupeConsecutiveAnchorSegments(`${space} ${tab}`));
     }
-    const title = oneLine(a.title || a.preview || "");
-    if (title) list.push(Array.from(title).slice(0, 8).join(""));
+    const title = clipAgentTitleHandle(a.title || a.preview || "");
+    if (title) list.push(title);
     const folder = a.cwd?.split("/").filter(Boolean).pop();
     const program = HARNESS_NAMES[a.harness] ?? a.harness;
     list.push(folder ? `${folder} 的 ${program}` : `${program} ${a.localId}`);

@@ -25,6 +25,7 @@ import {
   TASK_SCHEDULED_TIME_RE,
   buildAutoFailoverCandidates,
   channelDisplayLabel,
+  deriveMeaningfulDetailLabel,
   formatUserModelDisplayName,
   isOpaqueProtocolSender,
   isQuotaOrRateLimitErrorText,
@@ -9696,9 +9697,8 @@ export class Assistant {
           .slice(0, INLINE_PROSE_DETAIL_MAX_ITEMS)
           .map((line, idx) => ({
             id: `det_${idx + 1}`,
-            label: `细节 ${idx + 1}`,
+            ...deriveMeaningfulDetailLabel(line, idx),
             status: anchorStatus,
-            summary: line,
           }));
     const incidentKey = n.incidentKey ?? scopeKey;
     // Natural assistant prose: only keep explicit caller-supplied actions (e.g. confirm_action / reply_channel).
