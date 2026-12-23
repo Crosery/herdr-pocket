@@ -5,10 +5,10 @@ import {
   WEBRTC_GATHER_BUDGET_MS,
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_RPC_CHANNEL,
-  WEBRTC_STUN_URLS_CN,
   decodeBinaryPortalStreamFrame,
   mergeWebRtcCandidates,
   payloadBytes,
+  resolveDefaultWebRtcStunPool,
   selectWebRtcStunUrls,
   splitWebRtcRpcPayload,
   type TransportTraffic,
@@ -177,6 +177,15 @@ interface Channel {
   send(text: string): void;
   close(): void;
 }
+export interface MobileRtcIceStats {
+  localCandidateType: string | null;
+  remoteCandidateType: string | null;
+  localIp: string | null;
+  remoteIp: string | null;
+  iceRttMs: number | null;
+  udpLossRate: number | null;
+}
+
 interface Peer {
   connectionState: string;
   iceGatheringState: string;
@@ -188,6 +197,7 @@ interface Peer {
   createOffer(): Promise<{ type: "offer"; sdp: string }>;
   setLocalDescription(offer: { type: "offer"; sdp: string }): Promise<void>;
   setRemoteDescription(answer: { type: "answer"; sdp: string }): Promise<void>;
+  getStats?(): Promise<{ forEach: (cb: (stat: unknown) => void) => void }>;
   close(): void;
 }
 type CreatePeer = (config: { iceServers: { urls: string }[] }) => Peer;
@@ -195,6 +205,7 @@ type Signaler = (params: WebRtcOfferParams) => Promise<WebRtcAnswerResult>;
 type Options = {
   createPeer?: CreatePeer;
   iceServers?: readonly string[];
+  relayStunUrls?: readonly string[];
   signal?: AbortSignal;
   traffic?: TransportTraffic;
 };
@@ -358,6 +369,54 @@ export class MobileRtc {
     return !this.closed && this.rpc.readyState === "open";
   }
 
+  /** Samples selected candidate-pair IP/type/RTT/loss stats when supported by the underlying Peer. */
+  async sampleIceStats(): Promise<MobileRtcIceStats | null> {
+    if (this.closed || typeof this.pc.getStats !== "function") return null;
+    try {
+      const report = await this.pc.getStats();
+      let selected: Record<string, unknown> | null = null;
+      const locals = new Map<string, Record<string, unknown>>();
+      const remotes = new Map<string, Record<string, unknown>>();
+      report.forEach((raw) => {
+        const s = raw as Record<string, unknown>;
+        if (s.type === "local-candidate" && typeof s.id === "string") locals.set(s.id, s);
+        else if (s.type === "remote-candidate" && typeof s.id === "string") remotes.set(s.id, s);
+        else if (s.type === "candidate-pair") {
+          if (s.nominated || s.selected) selected = s;
+          else if (!selected && s.state === "succeeded") selected = s;
+        }
+      });
+      if (!selected) return null;
+      const pair = selected as Record<string, unknown>;
+      const loc = typeof pair.localCandidateId === "string" ? locals.get(pair.localCandidateId) : undefined;
+      const rem = typeof pair.remoteCandidateId === "string" ? remotes.get(pair.remoteCandidateId) : undefined;
+      const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+      const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
+      const iceRttMs = rttSec !== null && Number.isFinite(rttSec) && rttSec >= 0 ? Math.round(rttSec * 1000) : null;
+      const reqSent = typeof pair.requestsSent === "number" ? pair.requestsSent : undefined;
+      const resRecv = typeof pair.responsesReceived === "number" ? pair.responsesReceived : undefined;
+      const pktsSent = typeof pair.packetsSent === "number" ? pair.packetsSent : undefined;
+      const pktsLost = typeof pair.packetsLost === "number" ? pair.packetsLost : undefined;
+      let udpLossRate: number | null = null;
+      if (reqSent !== undefined && resRecv !== undefined && reqSent >= 4) {
+        const lost = Math.max(0, reqSent - resRecv);
+        udpLossRate = lost >= 2 ? Math.min(1, lost / reqSent) : 0;
+      } else if (pktsSent !== undefined && pktsLost !== undefined && pktsSent >= 4) {
+        udpLossRate = pktsLost >= 2 ? Math.min(1, pktsLost / pktsSent) : 0;
+      }
+      return {
+        localCandidateType: str(loc?.candidateType),
+        remoteCandidateType: str(rem?.candidateType),
+        localIp: str(loc?.address ?? loc?.ip),
+        remoteIp: str(rem?.address ?? rem?.ip),
+        iceRttMs,
+        udpLossRate,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   send(json: string): "sent" | "not_open" | "send_error" | "partial" | "busy" {
     if (!this.open) return "not_open";
     // Reserve the complete encoded batch before the first send. Native acknowledgements are
@@ -417,9 +476,15 @@ async function dialOnce(
   options: Options,
   createPeer: CreatePeer,
   pool?: WebRtcStunPool,
+  includeRelayStun = true,
 ): Promise<MobileRtc> {
   const { signal } = options;
-  const urls = options.iceServers ?? selectWebRtcStunUrls({ pool });
+  const urls =
+    options.iceServers ??
+    selectWebRtcStunUrls({
+      ...(pool && (!includeRelayStun || pool === "cn") ? { pool } : {}),
+      ...(includeRelayStun && options.relayStunUrls?.length ? { relayStunUrls: options.relayStunUrls } : {}),
+    });
   const pc = createPeer({ iceServers: urls.map((url) => ({ urls: url })) });
   let rtc: MobileRtc;
   try {
@@ -502,7 +567,7 @@ export async function dialMobileRtc(to: string, signalWebRtc: Signaler, options:
   if (options.signal?.aborted) throw new Error("cancelled");
   const createPeer = options.createPeer ?? (await loadPeerFactory());
   if (options.signal?.aborted) throw new Error("cancelled");
-  const primary = selectWebRtcStunUrls() === WEBRTC_STUN_URLS_CN ? "cn" : "global";
+  const primary = resolveDefaultWebRtcStunPool();
   try {
     return await dialOnce(
       to,
@@ -510,10 +575,11 @@ export async function dialMobileRtc(to: string, signalWebRtc: Signaler, options:
       options,
       createPeer,
       options.iceServers === undefined ? primary : undefined,
+      true,
     );
   } catch (error) {
     if (options.signal?.aborted || options.iceServers !== undefined || !(error as { retryPool?: boolean })?.retryPool)
       throw error;
-    return dialOnce(to, signalWebRtc, options, createPeer, primary === "cn" ? "global" : "cn");
+    return dialOnce(to, signalWebRtc, options, createPeer, primary === "cn" ? "global" : "cn", false);
   }
 }

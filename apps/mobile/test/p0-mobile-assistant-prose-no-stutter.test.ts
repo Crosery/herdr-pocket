@@ -1,15 +1,15 @@
 /**
- * Permanent P0 Mobile Real React Render & Interaction Suite (v0.3.46-beta.12 Track 4):
- * - Compiles and genuinely renders `<InlineProseNoticeView />`, `<NoticeBubble />`, and
- *   `<MobileQuietBackgroundNoticeGroup />` across BOTH Light and Dark themes.
+ * Permanent P0 Mobile Real React Render & Interaction Suite (v0.3.46-beta.12/13):
+ * - Compiles and genuinely renders `<InlineProseNoticeView />` and `<NoticeBubble />`
+ *   across BOTH Light and Dark themes.
  * - Verifies:
  *   1. Cross-platform stutter elimination on unreferenced lead anchors (`AI Real-time`,
  *      `VOD开发` / `VOD开发 性能压测`, `AI Real-`, `Colleagu`) without stripping meaningful verbs.
  *   2. Visual hierarchy parity: `urgent` 2px error left border + ink, `waiting` 2px warn left
  *      border + ink, `quiet` Tier-0 muted text + 0.84 chip opacity.
- *   3. Bidirectional 1-click expand/collapse of >= 3 consecutive Tier-0 routine notices via
- *      `groupQuietBackgroundNotices` + `<MobileQuietBackgroundNoticeGroup />`.
- *   4. Zero `position: "sticky" | "absolute"` and zero emojis in both rendered trees and source.
+ *   3. Direct chronological flow of consecutive Tier-0 notices with ZERO forced
+ *      `已收起 N 条后台巡检记录 · 展开查看` collapse gates and ZERO `已收到，后续提醒已停止` clutter.
+ *   4. Zero `position: "sticky" | "absolute"` and zero emojis in rendered trees.
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
@@ -74,12 +74,8 @@ installMobileTsxHooks({
   },
 });
 
-const { groupQuietBackgroundNotices } = await import("@herdr-pocket/protocol");
 const { makePalette } = await import("../src/theme/tokens.ts");
 const { InlineProseNoticeView, NoticeBubble } = await import("../src/components/notice.tsx");
-const { MobileQuietBackgroundNoticeGroup } = await import(
-  "../src/components/MobileQuietBackgroundNoticeGroup.tsx"
-);
 
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 const BASE_TS = Date.parse("2026-12-23T15:47:00+08:00");
@@ -213,7 +209,7 @@ describe("P0 Track 4 Mobile UI: Stutter-Free Inline Prose, Visual Hierarchy & Re
     }
   });
 
-  test("MobileQuietBackgroundNoticeGroup collapses 4 consecutive Tier-0 notices and bidirectionally expands/collapses on tap", () => {
+  test("4 consecutive Tier-0 notices render directly in chronological flow without forced collapse or acked clutter", () => {
     const items: AssistantItem[] = [1, 2, 3, 4].map((idx) =>
       makeItem(`mq-${idx}`, idx * 5_000, {
         id: `mn-${idx}`,
@@ -225,6 +221,7 @@ describe("P0 Track 4 Mobile UI: Stutter-Free Inline Prose, Visual Hierarchy & Re
         agent: `host/hc:m${idx}`,
         presentation: "inline_prose",
         triageTier: 0,
+        acknowledged: idx === 1,
         anchors: [
           {
             id: `ma-${idx}`,
@@ -238,65 +235,35 @@ describe("P0 Track 4 Mobile UI: Stutter-Free Inline Prose, Visual Hierarchy & Re
       }),
     );
 
-    const grouped = groupQuietBackgroundNotices(items);
-    assert.equal(grouped.length, 1);
-    assert.equal(grouped[0]?.kind, "quiet_group");
-    const groupEntry = grouped[0]!;
-    if (groupEntry.kind !== "quiet_group") throw new Error("expected quiet_group");
-
     for (const dark of [false, true]) {
-      host.reset();
-      host.setDark(dark);
       const palette = makePalette(dark);
-      const props = {
-        items: groupEntry.items,
-        palette,
-        renderItem: (it: AssistantItem) => NoticeBubble({ item: it }),
-      };
+      const trees = items.map((it) => {
+        host.reset();
+        host.setDark(dark);
+        return host.render(NoticeBubble, { item: it });
+      });
+      const flatNodes = trees.flat();
+      assert.equal(findNodes(flatNodes, (n) => n.props.testID === "mobile-quiet-group").length, 0);
+      assert.equal(findNodes(flatNodes, (n) => n.props.testID === "mobile-inline-fold-toggle").length, 0);
+      assert.equal(findNodes(flatNodes, (n) => n.props.testID === "mobile-inline-acked-tag").length, 0);
+      const quietNodes = findNodes(flatNodes, (n) => n.props.testID === "mobile-inline-prose-quiet");
+      assert.equal(quietNodes.length, 4, `dark=${dark}: all 4 quiet notices must render directly`);
 
-      // Default collapsed
-      const collapsed = host.render(MobileQuietBackgroundNoticeGroup, props);
-      const toggle = findNodes(collapsed, (n) => n.props.testID === "mobile-quiet-group-toggle")[0];
-      assert.ok(toggle, `dark=${dark}: collapsed toggle must render`);
-      assert.equal(collectText([toggle]).trim(), "已收起 4 条后台巡检记录 · 展开查看");
-      assert.equal(findNodes(collapsed, (n) => n.props.testID === "mobile-quiet-group-list").length, 0);
+      const combinedText = collectText(flatNodes);
+      assert.equal(combinedText.includes("展开查看"), false, `dark=${dark}: zero forced expand prompt`);
+      assert.equal(combinedText.includes("已收到，后续提醒已停止"), false, `dark=${dark}: zero green acked clutter`);
+      assert.equal(countOccurrences(combinedText, "Monitor1"), 1, `dark=${dark}: Monitor1 must be stutter-free`);
+      assert.equal(EMOJI_RE.test(combinedText), false);
 
-      // Tap -> expands all 4 notices
-      (toggle.props.onPress as () => void)();
-      const expanded = host.render(MobileQuietBackgroundNoticeGroup, props);
-      const expandedToggle = findNodes(expanded, (n) => n.props.testID === "mobile-quiet-group-toggle")[0]!;
-      const footerToggle = findNodes(expanded, (n) => n.props.testID === "mobile-quiet-group-collapse-footer")[0];
-      assert.equal(collectText([expandedToggle]).trim(), "收起 4 条后台巡检记录");
-      assert.ok(footerToggle, `dark=${dark}: footer collapse button must render for >= 4 items`);
-      const expandedNotices = findNodes(expanded, (n) => n.props.testID === "mobile-inline-prose-quiet");
-      assert.equal(expandedNotices.length, 4, `dark=${dark}: all 4 quiet notices must render on expand`);
-      const expandedText = collectText(expanded);
-      assert.equal(countOccurrences(expandedText, "Monitor1"), 1, `dark=${dark}: expanded Monitor1 must be stutter-free`);
-      assert.equal(EMOJI_RE.test(expandedText), false);
+      const firstBody = findNodes(trees[0]!, (n) => n.tag === "Text" && collectText([n]).includes("后台常规巡检第 1 次通过"))[0];
+      assert.ok(firstBody);
+      assert.equal(flattenStyle(firstBody.props.style).color, palette.muted);
 
-      const stickyOrAbs = findNodes(expanded, (n) => {
+      const stickyOrAbs = findNodes(flatNodes, (n) => {
         const s = flattenStyle(n.props.style);
         return s.position === "sticky" || s.position === "absolute";
       });
-      assert.equal(stickyOrAbs.length, 0, `dark=${dark}: expanded quiet group must have 0 sticky/absolute`);
-
-      // Tap header toggle -> collapses back cleanly
-      (expandedToggle.props.onPress as () => void)();
-      const recollapsed = host.render(MobileQuietBackgroundNoticeGroup, props);
-      assert.equal(findNodes(recollapsed, (n) => n.props.testID === "mobile-quiet-group-list").length, 0);
-      assert.equal(
-        collectText(findNodes(recollapsed, (n) => n.props.testID === "mobile-quiet-group-toggle")).trim(),
-        "已收起 4 条后台巡检记录 · 展开查看",
-      );
-
-      // Re-expand and collapse via footer button as well
-      const toggleAgain = findNodes(recollapsed, (n) => n.props.testID === "mobile-quiet-group-toggle")[0]!;
-      (toggleAgain.props.onPress as () => void)();
-      const expandedAgain = host.render(MobileQuietBackgroundNoticeGroup, props);
-      const footerBtn = findNodes(expandedAgain, (n) => n.props.testID === "mobile-quiet-group-collapse-footer")[0]!;
-      (footerBtn.props.onPress as () => void)();
-      const collapsedViaFooter = host.render(MobileQuietBackgroundNoticeGroup, props);
-      assert.equal(findNodes(collapsedViaFooter, (n) => n.props.testID === "mobile-quiet-group-list").length, 0);
+      assert.equal(stickyOrAbs.length, 0, `dark=${dark}: quiet notices must have 0 sticky/absolute`);
     }
   });
 

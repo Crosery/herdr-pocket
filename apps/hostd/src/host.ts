@@ -2828,16 +2828,14 @@ export class Host {
         if (f.device.kind === "host") {
           this.welcomedSocket = ws;
           this.relaySupportsBinaryPortal = Boolean(f.binaryPortal);
+          this.webrtc.setRelayStunUrls(f.relayStunUrls);
         }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
         this.recordRelayRelease(pickNewerSemver(f.latestRelease, f.serverVersion));
         if (refresh) this.refreshConnectedTools();
-      }
-      else if (f.type === "release_update") {
-        this.recordRelayRelease(f.version);
-      }
+      } else if (f.type === "release_update") { this.recordRelayRelease(f.version); }
       else if (f.type === "rpc") void this.handleRpc(f);
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
       else if (f.type === "stream_unsubscribe") this.stopStream(f.id);
@@ -4138,9 +4136,7 @@ export class Host {
         if (p.binaryFrames === true && effectiveReplyBinary) {
           this.streamReplyBinary?.set(f.id, effectiveReplyBinary);
         }
-        const rawVideoCodecs = Array.isArray(p.videoCodecs)
-          ? p.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc")
-          : undefined;
+        const rawVideoCodecs = Array.isArray(p.videoCodecs) ? p.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc") : undefined;
         const stop = this.portal.subscribe(
           f.id,
           {
@@ -4153,6 +4149,7 @@ export class Host {
             ...(p.binaryFrames === true && effectiveReplyBinary ? { binaryFrames: true } : {}),
             ...(p.binaryFrames === true ? { adaptiveWindow: true } : {}),
             ...(rawVideoCodecs?.length && effectiveReplyBinary ? { videoCodecs: rawVideoCodecs } : {}),
+            transport: !reply ? "relay" : p.transport === "local" ? "local" : "p2p",
           },
           (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
           f.from,

@@ -6133,6 +6133,8 @@ export type ServerFrame =
       serverVersion?: string;
       /** Advertises authenticated binary WebSocket portal video forwarding (`PKV2` / `PKB2` / `PKF1`). */
       binaryPortal?: boolean;
+      /** Optional Relay-advertised custom STUN URLs (e.g. built-in UDP reflector) prepended to ICE STUN pools. */
+      relayStunUrls?: string[];
       latestRelease?: string;
       tutorialStatus?: TutorialStatus;
       lifecycle?: UserLifecycleState;
@@ -6191,12 +6193,8 @@ export type ServerFrame =
   /** Tea House lightweight event push (vault sync, invite consumed, peer pin update). */
   | { type: "tea_event"; event: TeaRelayEvent };
 
-/**
- * GET /v1/notify?token=...&since=<ms> (WebSocket, viewers only): a light push
- * channel for a phone's background service, separate from the main socket so
- * it never replaces it. Server -> phone only, JSON text frames.
- */
-export type NotifyFrame = { type: "notice"; notice: Notice } | { type: "hello"; ts: number };
+/** GET /v1/notify (WebSocket, viewers only): background push channel; server -> phone JSON text frames. */
+export type NotifyFrame = { type: "notice"; notice: Notice } | { type: "hello"; ts: number; relayStunUrls?: string[] };
 
 /**
  * GET /v1/assistant/live?token=... (WebSocket, viewers only): a voice call.
@@ -7789,44 +7787,38 @@ export const DIRECT_LOCAL_BOOTSTRAP_FILE = "hostd-direct.json";
 export const DIRECT_LOCAL_AUTH_LABEL = "herdr-pocket/direct-local/v1/auth:";
 export const DIRECT_LOCAL_KEY_LABEL = "herdr-pocket/direct-local/v1/key:";
 
-/** Domestic China STUN servers (routed DIRECT by GeoSite/GeoIP rules under Clash/mihomo TUN). */
+/** Domestic China STUN servers (routed DIRECT under split-DNS/GeoIP proxy TUN rules). */
 export const WEBRTC_STUN_URLS_CN = [
-  "stun:stun.miwifi.com:3478",
   "stun:stun.douyucdn.cn:18000",
   "stun:stun.chat.bilibili.com:3478",
+  "stun:stun.qq.com:3478",
+  "stun:stun.miwifi.com:3478",
 ] as const;
 
 /** Global STUN servers (used outside Mainland China or as separate retry when CN STUN yields no srflx). */
-export const WEBRTC_STUN_URLS_GLOBAL = [
-  "stun:stun.cloudflare.com:3478",
-  "stun:stun.l.google.com:19302",
-] as const;
+export const WEBRTC_STUN_URLS_GLOBAL = ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] as const;
 
-/**
- * @deprecated Prefer `selectWebRtcStunUrls()` which avoids mixing CN-direct and overseas-proxied
- * STUN servers on a single UDP socket under Clash/mihomo full-cone TUN NAT.
- */
+/** @deprecated Prefer `selectWebRtcStunUrls()` to avoid mixing CN-direct and overseas STUN on one UDP socket. */
 export const WEBRTC_STUN_URLS = [...WEBRTC_STUN_URLS_CN, ...WEBRTC_STUN_URLS_GLOBAL] as const;
 
 export type WebRtcStunPool = "cn" | "global";
 
-/** Selects STUN URLs for an ICE gather without mixing CN-direct and overseas-proxied destinations on one socket. */
-export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGlobal?: boolean; timeZone?: string }): readonly string[] {
-  if (opts?.pool === "cn") return WEBRTC_STUN_URLS_CN;
-  if (opts?.pool === "global" || opts?.preferGlobal) return WEBRTC_STUN_URLS_GLOBAL;
+import { normalizeStunUrlList } from "./stunUrl.ts";
+export { STUN_URL_MAX_LENGTH, STUN_URL_MAX_LIST_SIZE, STUN_URL_MIN_PORT, STUN_URL_MAX_PORT, normalizeStunUrl, normalizeStunUrlList } from "./stunUrl.ts";
+
+/** Resolves default STUN pool ("cn" vs "global") without array reference equality. */
+export function resolveDefaultWebRtcStunPool(opts?: { preferGlobal?: boolean; timeZone?: string }): WebRtcStunPool {
+  if (opts?.preferGlobal) return "global";
   let tz = opts?.timeZone ?? "";
-  if (!tz) {
-    try {
-      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-    } catch {
-      tz = "";
-    }
-  }
-  const isChinaTz = CHINA_TIME_ZONES.has(tz);
-  if (tz && !isChinaTz) {
-    return WEBRTC_STUN_URLS_GLOBAL;
-  }
-  return WEBRTC_STUN_URLS_CN;
+  if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { tz = ""; } }
+  return tz && !CHINA_TIME_ZONES.has(tz) ? "global" : "cn";
+}
+/** Selects STUN URLs without mixing CN and overseas STUN on one UDP socket; never injects relayStunUrls into explicit global fallback. */
+export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGlobal?: boolean; timeZone?: string; relayStunUrls?: readonly string[] }): readonly string[] {
+  const explicitGlobal = opts?.pool === "global" || Boolean(opts?.preferGlobal);
+  const base: readonly string[] = (opts?.pool ?? resolveDefaultWebRtcStunPool(opts)) === "global" ? WEBRTC_STUN_URLS_GLOBAL : WEBRTC_STUN_URLS_CN;
+  const extra = explicitGlobal ? [] : normalizeStunUrlList(opts?.relayStunUrls);
+  return extra.length ? [...extra, ...base.filter((u) => !extra.includes(u))] : base;
 }
 
 /** Non-trickle SDP must cover the initial 500ms STUN RTO and its first
@@ -9696,7 +9688,6 @@ export function formatModelSwitchSummary(sw: { model?: string; thinking?: string
   if (effort) return `已切换思考等级为 ${effort}`;
   return "已切换模型配置";
 }
-
 export {
   EXTENSIONS_REPO_URL,
   LEGACY_OFFICIAL_THEME_SOURCE_URL,
@@ -9746,3 +9737,4 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
 export * from "./assistantProse.ts";
+export * from "./webrtcRouting.ts";

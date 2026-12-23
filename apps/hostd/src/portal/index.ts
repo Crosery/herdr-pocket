@@ -31,6 +31,7 @@ import {
 } from "./egoSpace.ts";
 import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
 import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
+import { computePortalFrameFingerprint, normalizePortalWatcherTransport, resolvePortalTransportBudget, shouldSkipIdenticalPortalFrame, type PortalWatcherTransport } from "./lowBwProfile.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
 import {
   PortalHookServer,
@@ -192,32 +193,11 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function frameFingerprint(frame: PortalFramePayload): string {
-  const byteLen = frame.rawBytes?.byteLength ?? frame.data.length;
-  let head = "";
-  let mid = "";
-  let tail = "";
-  if (frame.data) {
-    const m = frame.data.length >> 1;
-    head = frame.data.slice(0, 32);
-    mid = frame.data.slice(m, m + 32);
-    tail = frame.data.slice(-32);
-  } else if (frame.rawBytes && frame.rawBytes.byteLength > 0) {
-    const rb = frame.rawBytes;
-    const m = rb.byteLength >> 1;
-    const toHex = (s: number, e: number) =>
-      Buffer.from(rb.buffer, rb.byteOffset + s, Math.max(0, e - s)).toString("hex");
-    head = toHex(0, Math.min(24, rb.byteLength));
-    mid = toHex(m, Math.min(m + 24, rb.byteLength));
-    tail = toHex(Math.max(0, rb.byteLength - 24), rb.byteLength);
-  }
-  return `${frame.width}x${frame.height}:${byteLen}:${head}:${mid}:${tail}:${frame.cursorX?.toFixed(3) ?? ""}:${frame.cursorY?.toFixed(3) ?? ""}:${frame.cursorVisible ? 1 : 0}:${frame.url ?? ""}`;
-}
-
 interface PortalWatcher {
   viewerId?: string;
   portalId?: string;
   agentKey?: string;
+  transport: PortalWatcherTransport;
   send: (ev: PortalStreamEvent) => void;
   timer?: NodeJS.Timeout;
   heartbeatTimer?: NodeJS.Timeout;
@@ -1294,25 +1274,37 @@ export class PortalManager {
     return p;
   }
 
+  private watcherBudget(w: PortalWatcher, item?: PortalItem) {
+    const castTotal = w.browser ? w.browser.sent + w.browser.replaced : 0;
+    const width = item?.width ?? w.effectiveMaxWidth;
+    return resolvePortalTransportBudget({
+      transport: w.transport,
+      rttEwmaMs: w.rttEwmaMs,
+      replacementRatio: castTotal > 0 ? w.browser!.replaced / castTotal : 0,
+      width,
+      height: item?.height ?? Math.round(width * 0.625),
+      requestedFps: w.fps,
+    });
+  }
+
   private computeBestBrowserScreencastConfig(portalId: string) {
-    let bestW = 0;
-    let bestQ = 0;
-    let idleWidth = 0;
-    let idleQuality = 0;
+    let bestW = 0, bestQ = 0, idleWidth = 0, idleQuality = 0;
+    const item = this.items.get(portalId);
     for (const w of this.streamWatchers.values()) {
       if (w.portalId !== portalId) continue;
-      if (w.effectiveMaxWidth > bestW) bestW = w.effectiveMaxWidth;
-      if (w.effectiveQuality > bestQ) bestQ = w.effectiveQuality;
-      idleWidth = Math.max(idleWidth, w.maxWidth);
-      idleQuality = Math.max(idleQuality, w.quality);
+      const b = w.transport === "relay" ? this.watcherBudget(w, item) : null;
+      const effW = b ? Math.min(w.effectiveMaxWidth, b.maxWidthCap) : w.effectiveMaxWidth;
+      const effQ = b ? Math.min(w.effectiveQuality, b.qualityCap) : w.effectiveQuality;
+      const maxW = b ? Math.min(w.maxWidth, b.maxWidthCap) : w.maxWidth;
+      const maxQ = b ? Math.min(w.quality, b.qualityCap) : w.quality;
+      if (effW > bestW) bestW = effW;
+      if (effQ > bestQ) bestQ = effQ;
+      idleWidth = Math.max(idleWidth, maxW);
+      idleQuality = Math.max(idleQuality, maxQ);
     }
     if (!bestW || !bestQ) return null;
     const reduced = idleWidth > bestW || idleQuality > bestQ;
-    return {
-      maxWidth: bestW,
-      quality: bestQ,
-      ...(reduced ? { idle: { maxWidth: idleWidth, quality: idleQuality } } : {}),
-    };
+    return { maxWidth: bestW, quality: bestQ, ...(reduced ? { idle: { maxWidth: idleWidth, quality: idleQuality } } : {}) };
   }
 
   private syncBestBrowserScreencastConfig(portalId: string): void {
@@ -1735,6 +1727,7 @@ export class PortalManager {
       skipBase64?: boolean;
       preferredVideoCodec?: "h264" | "hevc";
       forceKeyframe?: boolean;
+      targetBitrateBps?: number;
     },
     isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
@@ -1980,13 +1973,13 @@ export class PortalManager {
     this.sendFrameToWatcher(w, frame, false);
   }
 
-  private sendFrameToWatcher(w: PortalWatcher, frame: PortalFramePayload, allowDedup = true): void {
+  private sendFrameToWatcher(w: PortalWatcher, frame: PortalFramePayload, allowDedup = true, forceKeyframe = false): boolean {
     // Cached replay, explicit capture and a running screencast may race.
-    if (w.lastSentSeq > 0 && frame.seq <= w.lastSentSeq) return;
+    if (w.lastSentSeq > 0 && frame.seq <= w.lastSentSeq) return false;
     const cast = w.browser;
     const frameWindow = browserFrameWindow(w);
     if (cast && w.hasAck && w.sentAtBySeq.size >= frameWindow) {
-      if (cast.pending && frame.seq <= cast.pending.seq) return;
+      if (cast.pending && frame.seq <= cast.pending.seq) return false;
       if (cast.pending?.mime === "image/jpeg" && frame.mime === "image/jpeg") cast.replaced++;
       cast.pending = frame;
       if (!cast.probe) {
@@ -2002,12 +1995,13 @@ export class PortalManager {
         }, PORTAL_HEARTBEAT_MS);
         cast.probe.unref?.();
       }
-      return;
+      return false;
     }
     const now = Date.now();
     if (allowDedup) {
-      const fp = frameFingerprint(frame);
-      if (w.lastHash === fp && now - (w.lastSentAt ?? 0) < 2800) return;
+      const fp = computePortalFrameFingerprint(frame);
+      const isVideoIdr = (frame.mime === "video/h264" || frame.mime === "video/hevc") && frame.keyframe === true;
+      if (shouldSkipIdenticalPortalFrame({ allowDedup, previousFingerprint: w.lastHash, currentFingerprint: fp, forceKeyframe: Boolean(forceKeyframe || w.pendingKeyframe), isExplicitKeyframe: isVideoIdr, mime: frame.mime, keyframe: frame.keyframe })) return false;
       w.lastHash = fp;
     }
     w.lastSentAt = now;
@@ -2016,8 +2010,6 @@ export class PortalManager {
     w.sentAtBySeq.set(frame.seq, now);
     if (w.sentAtBySeq.size > PORTAL_RTT_HISTORY) {
       const history = w.sentAtBySeq.keys();
-      // Keep the opening pair until we know this viewer sends ACKs. A slow initial
-      // round trip can otherwise age out the only evidence of feedback capability.
       if (cast && !w.hasAck) {
         for (let i = 0; i < BROWSER_FRAME_WINDOW; i++) history.next();
       }
@@ -2025,6 +2017,7 @@ export class PortalManager {
       if (oldest !== undefined) w.sentAtBySeq.delete(oldest);
     }
     w.send({ kind: "portal_frame", ...frame });
+    return true;
   }
 
   private startWindowWatcherLoop(streamId: string, w: PortalWatcher): void {
@@ -2037,17 +2030,19 @@ export class PortalManager {
     const portalId = w.portalId;
     if (!portalId) return;
     let lastErrCapAt = 0;
-    const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, w.fps)));
     const pump = () => {
       if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
       const curItem = this.items.get(portalId);
+      const budget = this.watcherBudget(w, curItem);
+      const captureFps = w.transport === "relay" ? budget.targetFps : w.fps;
+      const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, captureFps)));
       if (curItem?.streamError && Date.now() - lastErrCapAt < 2000) {
         w.timer = setTimeout(pump, 200);
         w.timer.unref?.();
         return;
       }
       // Per-watcher outstanding credit window (immune to global windowSeq advancement from other portals/viewers).
-      const maxInflight = w.fps >= 30 ? WINDOW_MAX_INFLIGHT_HIGH_FPS : WINDOW_MAX_INFLIGHT_DEFAULT;
+      const maxInflight = captureFps >= 30 ? WINDOW_MAX_INFLIGHT_HIGH_FPS : WINDOW_MAX_INFLIGHT_DEFAULT;
       if (w.hasAck && w.sentAtBySeq.size >= maxInflight) {
         const stalledFor = Date.now() - (w.lastSentAt ?? 0);
         if (stalledFor < 180) {
@@ -2066,13 +2061,13 @@ export class PortalManager {
       void this.captureFrame(
         portalId,
         {
-          maxWidth: w.effectiveMaxWidth,
-          quality: w.effectiveQuality,
+          maxWidth: w.transport === "relay" ? Math.min(w.effectiveMaxWidth, budget.maxWidthCap) : w.effectiveMaxWidth,
+          quality: w.transport === "relay" ? Math.min(w.effectiveQuality, budget.qualityCap) : w.effectiveQuality,
           showCursor: w.showCursor,
-          fps: w.fps,
+          fps: captureFps,
           sinceNativeSeq: w.lastNativeSeq,
           skipBase64: Boolean(w.binaryFrames),
-          ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey } : {}),
+          ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey, targetBitrateBps: budget.targetBitrateBps } : {}),
         },
         isCaptureStale,
       )
@@ -2084,14 +2079,11 @@ export class PortalManager {
           }
           if (frame) {
             if (nativeSeq) w.lastNativeSeq = nativeSeq;
-            // Only clear `pendingKeyframe` AFTER an actual keyframe (or independent image fallback) is emitted.
-            if (
-              wantForceKey &&
-              (frame.keyframe === true || (frame.mime !== "video/h264" && frame.mime !== "video/hevc"))
-            ) {
+            const sent = this.sendFrameToWatcher(w, frame, true, wantForceKey);
+            // Only clear `pendingKeyframe` AFTER an actual keyframe (or independent image fallback) was sent.
+            if (sent && wantForceKey && (frame.keyframe === true || (frame.mime !== "video/h264" && frame.mime !== "video/hevc"))) {
               w.pendingKeyframe = false;
             }
-            this.sendFrameToWatcher(w, frame, true);
           } else {
             lastErrCapAt = Date.now();
           }
@@ -2129,13 +2121,14 @@ export class PortalManager {
         this.getPortalConfigEpoch(portalId) !== startPortalConfigEpoch ||
         !targets.some(isTargetLive);
       const lead = leadTarget.w;
+      const leadBudget = lead.transport === "relay" ? this.watcherBudget(lead, item) : null;
       void this.captureFrame(
         portalId,
         {
-          maxWidth: lead.effectiveMaxWidth,
-          quality: lead.effectiveQuality,
+          maxWidth: leadBudget ? Math.min(lead.effectiveMaxWidth, leadBudget.maxWidthCap) : lead.effectiveMaxWidth,
+          quality: leadBudget ? Math.min(lead.effectiveQuality, leadBudget.qualityCap) : lead.effectiveQuality,
           showCursor: lead.showCursor,
-          fps: lead.fps,
+          fps: leadBudget ? leadBudget.targetFps : lead.fps,
         },
         isPokeStale,
       )
@@ -2327,8 +2320,8 @@ export class PortalManager {
           } else {
             w.slowStreak = 0;
           }
-          if (abrChanged && item.kind === "browser") {
-            resetMotionSample(w);
+          if ((abrChanged || w.transport === "relay") && item.kind === "browser") {
+            if (abrChanged) resetMotionSample(w);
             this.syncBestBrowserScreencastConfig(portalId);
           }
         }
@@ -2566,6 +2559,7 @@ export class PortalManager {
       binaryFrames?: boolean;
       adaptiveWindow?: boolean;
       videoCodecs?: Array<"h264" | "hevc">;
+      transport?: PortalWatcherTransport;
     },
     send: (ev: PortalStreamEvent) => void,
     viewerId?: string,
@@ -2581,6 +2575,7 @@ export class PortalManager {
       viewerId,
       portalId: params.portalId,
       agentKey: params.agent,
+      transport: normalizePortalWatcherTransport(params.transport),
       send,
       fps,
       maxWidth,

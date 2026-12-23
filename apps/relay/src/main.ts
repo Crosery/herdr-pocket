@@ -6,6 +6,7 @@ import { loadModelSetup } from "./config.ts";
 import { loadTranscribeSettings } from "./transcribe.ts";
 import { setTimeZone } from "./assistant/timezone.ts";
 import { usePromptDir } from "./assistant/prompts.ts";
+import { parseStunPortEnv, parseStunPublicUrlsEnv } from "./stunReflector.ts";
 
 const env = process.env;
 const port = Number(env.POCKET_PORT ?? 7420);
@@ -49,10 +50,20 @@ if (connBufferMb !== undefined && !(Number.isFinite(connBufferMb) && connBufferM
   console.error("[relay] POCKET_CONN_BUFFER_MB must be a positive number of megabytes.");
   process.exit(1);
 }
+const stunPortRaw = env.POCKET_STUN_PORT?.trim();
+const stunPort = parseStunPortEnv(stunPortRaw);
+if (stunPortRaw && stunPort === undefined) {
+  console.error("[relay] POCKET_STUN_PORT must be an integer UDP port in 0..65535.");
+  process.exit(1);
+}
+const stunPublicUrls = parseStunPublicUrlsEnv(env.POCKET_STUN_PUBLIC_URLS);
 
 const relay = new Relay({
   dbPath,
   ...(connBufferMb !== undefined ? { connBufferBytes: Math.round(connBufferMb * 1024 * 1024) } : {}),
+  ...(stunPort !== undefined ? { stunPort } : {}),
+  ...(env.POCKET_STUN_HOST?.trim() ? { stunHost: env.POCKET_STUN_HOST.trim() } : {}),
+  ...(stunPublicUrls.length > 0 ? { stunPublicUrls } : {}),
   adminToken: env.POCKET_ADMIN_TOKEN,
   publicUrl: env.POCKET_PUBLIC_URL,
   teaFederationHubUrl: env.POCKET_TEA_FEDERATION_HUB,

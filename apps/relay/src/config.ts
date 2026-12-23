@@ -86,7 +86,7 @@ interface FileConfig {
 type Env = Record<string, string | undefined>;
 
 /** Words already used by other POCKET_* settings; a provider cannot take them as its id. */
-export const RESERVED = new Set(["assistant", "voice", "moss", "admin", "public", "trust", "port", "host", "db", "config"]);
+export const RESERVED = new Set(["assistant", "voice", "moss", "admin", "public", "trust", "port", "host", "db", "config", "stun"]);
 const PROTOCOLS: Protocol[] = ["openai", "openai-responses", "anthropic", "gemini", "ollama"];
 const AUTHS: AuthStyle[] = ["bearer", "x-api-key", "api-key", "x-goog-api-key", "none"];
 

@@ -1097,27 +1097,20 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
         assert.equal(mdAndDotCheck.hasRawAsterisks, false, `[${passTag}] P1-6: raw ** markdown delimiters must NEVER leak to DOM`);
         assert.equal(mdAndDotCheck.autoDoneLeadDots, 0, `[${passTag}] P2-3: anchor-leading notice must omit duplicate lead dot`);
 
-        // 2. Real interactive click #1 (bidirectional): fold toggle expand -> 3 rows -> collapse
-        await browser.eval(`(() => {
+        // 2. Zero forced fold toggle: autoDone's 3 useful details render directly inline without clicking expand
+        const directDetailsCheck = await browser.eval<{
+          foldToggleCount: number;
+          autoDoneRowCount: number;
+        }>(`(() => {
           const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
           const autoDone = notices.find((el) => el.textContent && el.textContent.includes('日常巡检'));
-          const btn = autoDone.querySelector('[data-testid="inline-prose-fold-toggle"]');
-          btn.scrollIntoView({ block: 'center' });
-          btn.click();
+          return {
+            foldToggleCount: document.querySelectorAll('[data-testid="inline-prose-fold-toggle"]').length,
+            autoDoneRowCount: autoDone ? autoDone.querySelectorAll('[data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length : -1,
+          };
         })()`);
-        await browser.waitFor(
-          `Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]')).find((el) => el.textContent.includes('日常巡检'))?.querySelectorAll('[data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 3`,
-          5_000,
-        );
-        await browser.eval(`(() => {
-          const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
-          const autoDone = notices.find((el) => el.textContent && el.textContent.includes('日常巡检'));
-          autoDone.querySelector('[data-testid="inline-prose-fold-toggle"]').click();
-        })()`);
-        await browser.waitFor(
-          `Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]')).find((el) => el.textContent.includes('日常巡检'))?.querySelector('[data-testid="inline-prose-detail-list"]') === null`,
-          5_000,
-        );
+        assert.equal(directDetailsCheck.foldToggleCount, 0, `[${passTag}] zero forced fold toggle buttons may render`);
+        assert.equal(directDetailsCheck.autoDoneRowCount, 3, `[${passTag}] all 3 useful non-duplicate detail rows must render directly inline`);
 
         // 3. Real interactive click #2 (bidirectional): clickable WeChat channel anchor opens & closes source peek
         await browser.eval(`(() => {
@@ -1169,17 +1162,24 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
           `document.querySelector('[data-testid="assistant-inline-prose-item"][data-acked="1"]') !== null`,
           5_000,
         );
-        const ackState = await browser.eval<{ ackBtnGone: boolean; errGone: boolean; ackedText: string }>(`(() => {
+        const ackState = await browser.eval<{
+          ackBtnGone: boolean;
+          errGone: boolean;
+          ackedTagCount: number;
+          ackedText: string;
+        }>(`(() => {
           const n = document.querySelector('[data-testid="assistant-inline-prose-item"][data-acked="1"]');
           return {
             ackBtnGone: n.querySelector('[data-testid="inline-action-ack"]') === null,
             errGone: n.querySelector('[data-testid="inline-prose-ack-error"]') === null,
+            ackedTagCount: document.querySelectorAll('[data-testid="inline-prose-acked-tag"]').length,
             ackedText: n.innerText,
           };
         })()`);
         assert.equal(ackState.ackBtnGone, true, `[${passTag}] Ack-Stop button must disappear after 200 retry`);
         assert.equal(ackState.errGone, true, `[${passTag}] retry error hint must clear after 200 success`);
-        assert.match(ackState.ackedText, /已收到，后续提醒已停止/, `[${passTag}] Ack-Stop confirmation text must appear`);
+        assert.equal(ackState.ackedTagCount, 0, `[${passTag}] acknowledged state must render 0 right-side acked-tag clutter`);
+        assert.equal(ackState.ackedText.includes("已收到，后续提醒已停止"), false, `[${passTag}] acknowledged state must remain quiet with 0 green acked clutter`);
         assert.equal(receivedAcks.length, ackCountBeforePass + 2, `[${passTag}] expected 1st 500 attempt + 2nd 200 retry`);
         assert.equal(receivedAcks.at(-2)?.status, 500);
         assert.equal(receivedAcks.at(-1)?.status, 200);
@@ -1192,8 +1192,14 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
           btn.click();
         })()`);
         await browser.waitFor(
-          `document.querySelector('.asst-inline-extras [data-testid="inline-prose-acked-tag"]') !== null`,
+          `document.querySelector('.asst-inline-extras [data-testid="inline-action-ack"]') === null`,
           5_000,
+        );
+        assert.equal(receivedAcks.at(-1)?.incidentKey, "incident:ordinary-extra-ack");
+        assert.equal(
+          await browser.eval<boolean>(`(document.body.innerText || '').includes('已收到，后续提醒已停止')`),
+          false,
+          `[${passTag}] AssistantInlineExtras ack must stay quietly silent without 已收到，后续提醒已停止`,
         );
 
         // 5. Real interactive click #4: clickable Agent anchor jumps directly to the linked Agent view cleanly

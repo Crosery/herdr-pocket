@@ -6235,28 +6235,6 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   cursor: default;
 }
 
-.asst-inline-fold-chevron {
-  flex: none;
-  transition: transform 0.16s ease;
-}
-
-.asst-inline-fold-link.is-open .asst-inline-fold-chevron,
-.asst-inline-fold-link[aria-expanded="true"] .asst-inline-fold-chevron {
-  transform: rotate(180deg);
-}
-
-.asst-inline-acked-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--mint-text);
-  font-size: calc(11px * var(--ts, 1));
-  font-weight: 550;
-  line-height: 1.35;
-  opacity: 1;
-  white-space: nowrap;
-}
-
 .asst-inline-ack-error {
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--blush-text);
@@ -6467,7 +6445,6 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .asst-inline-fold-chevron,
   .asst-inline-meta-link,
   .asst-quiet-group-toggle {
     transition: none;

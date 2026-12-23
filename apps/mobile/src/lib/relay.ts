@@ -4,7 +4,10 @@ import {
   TransportTraffic,
   type WebRtcAnswerResult,
   PROTOCOL_VERSION,
+  computeHairpinBackoffMs, normalizeStunUrlList,
+  isProxyHairpinEvictReason,
   portalFrameAckBudgetMs,
+  resolveReadRpcWebRtcTimeoutMs,
   SAFE_IDEMPOTENT_READ_RPCS,
   sanitizeUserLifecycleState,
   type Agent,
@@ -592,7 +595,7 @@ class SocketLink implements Link {
   private wasDirectDeferred = false;
   private closed = false;
   /** Set once the relay greets this socket; a close before that may mean a rejected token. */
-  private welcomed = false;
+  private welcomed = false; private relayStunUrls: string[] = [];
   /** True once any inbound frame has arrived on the current socket. */
   private hasReceivedFrame = false;
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
@@ -749,7 +752,7 @@ class SocketLink implements Link {
   private open() {
     if (this.closed) return;
     useLive.setState({ link: "connecting", hasSnapshot: false });
-    this.welcomed = false;
+    this.welcomed = false; this.relayStunUrls = [];
     this.hasReceivedFrame = false;
     mobileLinkPriority.onSocketConnecting();
     // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
@@ -884,7 +887,7 @@ class SocketLink implements Link {
     this.direct.clear();
     this.cancelDials();
     this.directTry.clear();
-    this.lastGoodDirectAddr.clear();
+    this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
@@ -933,7 +936,7 @@ class SocketLink implements Link {
     if (this.closed || !f || typeof f !== "object") return;
     switch (f.type) {
       case "welcome": {
-        this.welcomed = true;
+        this.welcomed = true; this.relayStunUrls = normalizeStunUrlList(f.relayStunUrls);
         mobileLinkPriority.onSocketWelcome();
         const mergedTutorial =
           f.tutorialStatus !== undefined
@@ -1242,19 +1245,19 @@ class SocketLink implements Link {
   }
 
   private openStream(s: Stream) {
-    if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) {
-      return;
-    }
-    const latestParams = this.resolveStreamParams(s);
+    if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) return;
+    const rawParams = this.resolveStreamParams(s);
+    const withTransport = (via?: DirectLink) =>
+      s.stream === "portal" && rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+        ? { ...(rawParams as Record<string, unknown>), transport: via ? (via.kind === "local" ? "local" : "p2p") : "relay" }
+        : rawParams;
     if (s.via) {
       const id = s.id;
-      if (s.via.subscribe(id, s.stream, latestParams)) return;
-      // A synchronous close may already have moved this stream under a new id.
+      if (s.via.subscribe(id, s.stream, withTransport(s.via))) return;
       if (this.streams.get(id) !== s) return;
-      // No bytes were accepted on a congested peer. Only this stream needs the relay.
       s.via = undefined;
     }
-    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: latestParams });
+    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: withTransport(undefined) });
     if (!sent) s.onState?.({ status: "error", message: "还没连上服务器" });
   }
 
@@ -1420,9 +1423,7 @@ class SocketLink implements Link {
       return { direct };
     });
     this.rehome(link.to);
-    if (link.kind === "webrtc-p2p" && !this.hasActivePortalStreamOnDirect(link.to, link)) {
-      // Evict degraded WebRTC PeerConnection immediately when no portal stream is pinned on it
-      // so a single timeout never leaves a permanent battery-draining zombie PeerConnection.
+    if (link.kind === "webrtc-p2p" && (isProxyHairpinEvictReason(reason) || !this.hasActivePortalStreamOnDirect(link.to, link))) {
       link.evictForStall(reason);
     }
   }
@@ -1448,8 +1449,8 @@ class SocketLink implements Link {
     this.directTry.set(to, t);
     if (t.dial || t.unsupported || t.next === Infinity) return;
     if (!now && Date.now() < t.next) return this.scheduleRetry(to, t);
-    clearTimeout(t.retry);
-    t.retry = undefined;
+    if (now) { t.fails = 0; t.stallEvictions = 0; t.next = 0; }
+    clearTimeout(t.retry); t.retry = undefined;
     const dial = new AbortController();
     t.dial = dial;
     const current = () => !dial.signal.aborted && t.dial === dial && this.directTry.get(to) === t && this.canDial(to);
@@ -1482,7 +1483,7 @@ class SocketLink implements Link {
           if (error instanceof DirectError && (error.code === "forbidden" || error.code === "unauthorized")) throw error;
           const rtc = await dialMobileRtc(to, offer =>
             this.relayCall(to, "webrtc.offer", offer, MOBILE_RTC_SIGNAL_MS, dial.signal) as Promise<WebRtcAnswerResult>,
-            {signal: dial.signal, traffic: this.traffic}).catch(rtcError => {
+            {signal: dial.signal, traffic: this.traffic, relayStunUrls: this.relayStunUrls}).catch(rtcError => {
               if (current() && error instanceof RelayError && error.code === "unsupported" && rtcError?.code === "unsupported") {
                 t.unsupported = true;
               }
@@ -1494,17 +1495,12 @@ class SocketLink implements Link {
         if (link.kind === "webrtc-p2p" && this.subscribed(to)) {
           const probe = await link.runBurstHealthProbe(useLive.getState().rttMs);
           if (!current() || !link.open) return link.close();
-          if (!probe.ok) {
+          if (!probe.ok && (probe.transportFailed || probe.proxyHairpin || !probe.portalEligible)) {
             t.stallEvictions += 1;
             t.fails += 1;
-            const backoffMs = computeMobileDirectStallBackoffMs(t.stallEvictions);
+            const backoffMs = probe.proxyHairpin ? computeHairpinBackoffMs(t.stallEvictions) : computeMobileDirectStallBackoffMs(t.stallEvictions);
             t.next = Date.now() + backoffMs;
-            applog(
-              "warn",
-              "link",
-              `webrtc burst probe failed before rehome (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms); backing off ${Math.round(backoffMs / 1000)}s`,
-              { to },
-            );
+            applog("warn", "link", `webrtc burst probe failed before rehome (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms${probe.proxyHairpin ? `, hairpin=${probe.hairpinReason}` : ""}); backing off ${Math.round(backoffMs / 1000)}s`, { to });
             link.close();
             this.scheduleRetry(to, t);
             return;
@@ -1526,8 +1522,8 @@ class SocketLink implements Link {
             }
             void link.runBurstHealthProbe(useLive.getState().rttMs).then((probe) => {
               if (this.closed || this.direct.get(to) !== link || !link.open) return;
-              if (!probe.ok) {
-                link.evictForStall("burst-probe-failed");
+              if (!probe.ok && (probe.transportFailed || probe.proxyHairpin || !probe.portalEligible)) {
+                link.evictForStall(probe.proxyHairpin ? `proxy-hairpin:${probe.hairpinReason ?? "detected"}` : "burst-probe-failed");
               }
             });
           }, MOBILE_DIRECT_INIT_PING_DELAY_MS);
@@ -1563,14 +1559,9 @@ class SocketLink implements Link {
       if (link.wasEvictedForStall && link.kind === "webrtc-p2p") {
         t.stallEvictions += 1;
         t.fails += 1;
-        const backoffMs = computeMobileDirectStallBackoffMs(t.stallEvictions);
+        const backoffMs = link.wasEvictedForHairpin ? computeHairpinBackoffMs(t.stallEvictions) : computeMobileDirectStallBackoffMs(t.stallEvictions);
         t.next = Date.now() + backoffMs;
-        applog(
-          "warn",
-          "link",
-          `webrtc link evicted for stall (#${t.stallEvictions}), using relay for ${Math.round(backoffMs / 1000)}s`,
-          { to: link.to },
-        );
+        applog("warn", "link", `webrtc link evicted for ${link.wasEvictedForHairpin ? "proxy-hairpin" : "stall"} (#${t.stallEvictions}), using relay for ${Math.round(backoffMs / 1000)}s`, { to: link.to });
       } else {
         applog("info", "link", "direct link closed, using the relay");
         t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
@@ -1682,7 +1673,7 @@ class SocketLink implements Link {
       if (hasDedupInputId) {
         directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
       } else if (link.kind === "webrtc-p2p" && isSafeRead) {
-        directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_READ_FAILOVER_MS);
+        directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, relayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
       }
     }
     const attemptStartedAt = Date.now();
@@ -1745,7 +1736,7 @@ class SocketLink implements Link {
     this.cancelDials();
     for (const attempt of this.directTry.values()) this.clearAttemptAuxTimers(attempt);
     this.directTry.clear();
-    this.lastGoodDirectAddr.clear();
+    this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;

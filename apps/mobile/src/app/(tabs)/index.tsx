@@ -29,7 +29,6 @@ import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
 import {
-  groupQuietBackgroundNotices,
   parseTeaInviteLink,
   stripRedundantChannelPrefix,
   type Agent,
@@ -38,7 +37,6 @@ import {
   type AssistantItemAttachment,
   type AssistantTraceStep,
   type Device,
-  type QuietNoticeGroupEntry,
 } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
@@ -52,7 +50,6 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
-import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -165,7 +162,7 @@ const ASSISTANT_FLATLIST_WINDOW_SIZE = 7;
  * past the top edge. Natural bottom-anchored follow, drag-yield, and 「到最新」 jump
  * live in `chatViewportAnchor.ts` (aligned with `chat.tsx`).
  */
-const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<QuietNoticeGroupEntry<AssistantItem>>["maintainVisibleContentPosition"] = undefined;
+const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<AssistantItem>["maintainVisibleContentPosition"] = undefined;
 const ASSISTANT_JUMP_LATEST_PILL_HEIGHT = 32;
 const ASSISTANT_JUMP_LATEST_PILL_PAD_X = 12;
 const ASSISTANT_JUMP_LATEST_ICON_SIZE = 14;
@@ -311,7 +308,7 @@ export default function AssistantScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const focused = useIsFocused();
-  const list = useRef<FlatList<QuietNoticeGroupEntry<AssistantItem>>>(null);
+  const list = useRef<FlatList<AssistantItem>>(null);
   const atBottomRef = useRef(true);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
   const prevScreenKbOpen = useRef(screenKeyboardOpen);
@@ -865,7 +862,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply,
   onError,
 }: {
-  listRef: React.RefObject<FlatList<QuietNoticeGroupEntry<AssistantItem>> | null>;
+  listRef: React.RefObject<FlatList<AssistantItem> | null>;
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
@@ -922,7 +919,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
-  const data = useMemo(() => [...groupQuietBackgroundNotices(items)].reverse(), [items]);
+  const data = useMemo(() => [...items].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
       paddingLeft: padLeft,
@@ -1052,17 +1049,10 @@ const AssistantChatBody = memo(function AssistantChatBody({
     [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const renderItem = useCallback(
-    ({ item: entry }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
-      entry.kind === "quiet_group"
-        ? <MobileQuietBackgroundNoticeGroup items={entry.items} palette={p} renderItem={renderSingleItem} />
-        : renderSingleItem(entry.item),
-    [p, renderSingleItem],
+    ({ item }: { item: AssistantItem }) => renderSingleItem(item),
+    [renderSingleItem],
   );
-  const keyExtractor = useCallback(
-    (entry: QuietNoticeGroupEntry<AssistantItem>) =>
-      entry.kind === "quiet_group" ? entry.key : getAssistantItemRenderKey(entry.item),
-    [],
-  );
+  const keyExtractor = useCallback((item: AssistantItem) => getAssistantItemRenderKey(item), []);
   const headerNode = useMemo(
     () => (showStandaloneThinking ? <Thinking label={busyLabel} name={companionName} /> : undefined),
     [busyLabel, companionName, showStandaloneThinking],
@@ -3014,11 +3004,12 @@ const Bubble = memo(function Bubble({
           onOpenMedia={openSignedMedia}
         />
       ) : null}
-      {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.acknowledged) ? (
+      {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras
           anchors={item.anchors}
           collapsibleDetails={item.collapsibleDetails}
           actions={item.actions}
+          summaryText={item.text}
           incidentKey={item.incidentKey}
           acknowledged={item.acknowledged}
           onOpenAgent={openAgent}

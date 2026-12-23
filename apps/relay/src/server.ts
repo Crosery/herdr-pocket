@@ -183,12 +183,8 @@ import {
 } from "./identity.ts";
 import { TranscribeError, TranscribeLimiter, audioType, resolveTranscribe, transcribe, transcribeInfo, wavDurationMs, type TranscribeSettings, type TranscribeTarget } from "./transcribe.ts";
 import { ReleaseCache } from "./releases.ts";
-import {
-  PortalStreamManager,
-  RELAY_PORTAL_STREAM_PREFIX,
-  RELAY_PORTAL_STREAM_SESSION_PATH,
-  type PortalStreamManagerDeps,
-} from "./portalStream.ts";
+import { createRelayStunController, type RelayStunController } from "./stunReflector.ts";
+import { PortalStreamManager, RELAY_PORTAL_STREAM_PREFIX, RELAY_PORTAL_STREAM_SESSION_PATH, type PortalStreamManagerDeps } from "./portalStream.ts";
 
 const WEB_APP_CSP =
   "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http:; media-src 'self' blob: data:; connect-src *; frame-src 'self' blob: data:; manifest-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'";
@@ -261,6 +257,8 @@ export interface RelayOptions {
   federationActivePollIntervalMs?: number;
   /** Optional test override for federation per-IP rate limit cap. */
   federationRateLimitMax?: number;
+  /** Optional built-in RFC 5389 UDP STUN reflector port (`POCKET_STUN_PORT`), host, and public URLs (`POCKET_STUN_PUBLIC_URLS`). */
+  stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
 }
 
 interface Conn {
@@ -673,6 +671,7 @@ export class Relay {
   private eff: EffectiveConfig;
   private dictation: TranscribeLimiter;
   private releases: ReleaseCache;
+  private stun: RelayStunController;
   private ownUiBundleSynced = false;
 
   private opts: RelayOptions;
@@ -685,6 +684,7 @@ export class Relay {
     this.events = new EventLog(this.store, { journal, deviceName: (id) => (id === "relay" ? "relay" : this.store.getDevice(id)?.name) });
     // Plain lines ("paired ...", "live: ...") are events too: kind from their prefix, trouble from their words.
     this.log = (m) => this.events.record(plainEvent(m));
+    this.stun = createRelayStunController({ stunPort: opts.stunPort, stunHost: opts.stunHost, stunPublicUrls: opts.stunPublicUrls, log: this.log });
     this.releases = new ReleaseCache({
       dbPath: opts.dbPath,
       cacheDir: opts.releaseCacheDir,
@@ -1370,12 +1370,7 @@ export class Relay {
     return 0;
   }
 
-  private getUiState(): SyncedUiStateV1 {
-    if (!this.cachedUiState) {
-      this.cachedUiState = this.store.getUiState();
-    }
-    return this.cachedUiState;
-  }
+  private getUiState(): SyncedUiStateV1 { return (this.cachedUiState ??= this.store.getUiState()); }
 
   private patchUiState(patch: Record<string, unknown>, sourceDeviceId?: string): SyncedUiStateV1 {
     const prev = this.getUiState();
@@ -1400,19 +1395,24 @@ export class Relay {
     return issueSetupCode(this.store, this.opts.publicUrl, fresh);
   }
 
-  listen(port: number, host = "0.0.0.0"): Promise<number> {
-    return new Promise((resolve) => {
+  async listen(port: number, host = "0.0.0.0"): Promise<number> {
+    const boundPort = await new Promise<number>((resolve) => {
       this.http.listen(port, host, () => {
         const addr = this.http.address();
         resolve(typeof addr === "object" && addr ? addr.port : port);
       });
     });
+    await this.stun.start();
+    return boundPort;
   }
 
+  /** Bound UDP port and host of the optional built-in STUN reflector, or null when disabled. */
+  get stunPort(): number | null { return this.stun.boundPort; }
+  get stunHost(): string | null { return this.stun.boundHost; }
+  relayStunUrls(): string[] { return this.stun.advertisedUrls(this.opts.publicUrl); }
+
   /** Updates the advertised public base URL at runtime (used by ephemeral-port tests). */
-  setPublicUrl(url: string | undefined): void {
-    this.opts.publicUrl = url;
-  }
+  setPublicUrl(url: string | undefined): void { this.opts.publicUrl = url; }
 
   private closing = false;
 
@@ -1422,13 +1422,7 @@ export class Relay {
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
     this.stopTeaFederationPollLoop();
-    for (const ctrl of this.teaFedActiveControllers) {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore
-      }
-    }
+    for (const ctrl of this.teaFedActiveControllers) { try { ctrl.abort(); } catch { /* ignore */ } }
     this.teaFedActiveControllers.clear();
     this.teaFedPullLastAt.clear();
     this.teaFedPullInFlight.clear();
@@ -1437,9 +1431,7 @@ export class Relay {
     this.syncHeartbeat();
     this.socialProvisioner.close();
     this.portalStreams.close();
-    for (const s of this.streams.values()) {
-      s.binaryQueue?.dispose();
-    }
+    for (const s of this.streams.values()) s.binaryQueue?.dispose();
     this.feishuBridge?.close();
     this.wechatBridge?.close();
     this.qqBridge?.close();
@@ -1458,6 +1450,7 @@ export class Relay {
     this.hostConns.clear();
     this.viewerConns.clear();
     this.wss.close();
+    await this.stun.close();
     await new Promise<void>((r) => this.http.close(() => r()));
     this.releases.close();
     this.assistantPluginRuntime.close();
@@ -1705,6 +1698,7 @@ export class Relay {
     }
 
     if (req.method === "GET" && (path === "/v1/health" || path === "/")) {
+      const stunUrls = this.relayStunUrls();
       sendJson(res, 200, {
         ok: true,
         name: "herdr-pocket-relay",
@@ -1712,9 +1706,9 @@ export class Relay {
         protocol: PROTOCOL_VERSION,
         devices: this.store.deviceCount(),
         online: this.onlineDeviceCount(),
-        // Which services are configured (names only, never keys or addresses).
         assistant: [...new Set(this.eff.targets.map((t) => t.provider))],
         voice: this.eff.live ? (this.eff.live.provider ?? "moss-live") : null,
+        ...(stunUrls.length > 0 ? { relayStunUrls: stunUrls } : {}),
       });
       return;
     }
@@ -6125,7 +6119,8 @@ export class Relay {
     ws.on("close", remove);
     ws.on("error", remove);
     const send = (f: NotifyFrame) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(f));
-    send({ type: "hello", ts: Date.now() });
+    const notifyStun = this.relayStunUrls();
+    send({ type: "hello", ts: Date.now(), ...(notifyStun.length > 0 ? { relayStunUrls: notifyStun } : {}) });
     if (since > 0) for (const notice of this.assistant.noticesSince(since)) send({ type: "notice", notice });
   }
 
@@ -6234,11 +6229,13 @@ export class Relay {
     ws.on("error", () => {});
 
     const latestRel = this.releases.latestVersion();
+    const relayStunUrls = this.relayStunUrls();
     this.send(conn, {
       type: "welcome",
       version: PROTOCOL_VERSION,
       serverVersion: VERSION,
       binaryPortal: true,
+      ...(relayStunUrls.length > 0 ? { relayStunUrls } : {}),
       ...(latestRel ? { latestRelease: latestRel } : {}),
       tutorialStatus: this.getTutorialStatus(),
       lifecycle: this.config.lifecycle(),
