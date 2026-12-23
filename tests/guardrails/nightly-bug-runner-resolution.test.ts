@@ -5,9 +5,11 @@
  * consistently under strict pnpm workspace layouts.
  */
 import assert from "node:assert/strict";
-import { delimiter } from "node:path";
+import { existsSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { describe, test } from "node:test";
 import {
+  REPO_ROOT,
   WORKSPACE_RESOLVE_HOOK_IMPORT,
   WORKSPACE_RESOLVE_HOOK_PATH,
   buildBugTestNodeArgs,
@@ -91,13 +93,22 @@ describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Is
     assert.equal(nightlySteps[0]!.id, "tests:bugs");
 
     const fullLedger = collectBugLedger();
+    const hasDesktopDeps = existsSync(join(REPO_ROOT, "apps/desktop/node_modules"));
+    assert.ok(
+      fullLedger.entries.some(
+        (e) =>
+          e.file === "tests/bugs/desktop-v0313-dark-mode-and-zero-flash-switch-bugs.test.ts" &&
+          e.loader === "./apps/desktop/test/_loader.mjs",
+      ),
+      "Expected representative desktop bug suite with desktop loader in ledger",
+    );
     const targetFiles = new Set([
       "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
-      "tests/bugs/desktop-v0313-dark-mode-and-zero-flash-switch-bugs.test.ts",
       "tests/bugs/relay-hostd-bugs.test.ts",
+      ...(hasDesktopDeps ? ["tests/bugs/desktop-v0313-dark-mode-and-zero-flash-switch-bugs.test.ts"] : []),
     ]);
     const subsetEntries = fullLedger.entries.filter((e) => targetFiles.has(e.file));
-    assert.equal(subsetEntries.length, 3, "Expected all 3 representative bug suites in ledger");
+    assert.equal(subsetEntries.length, targetFiles.size, "Expected all representative bug suites in ledger");
 
     const res = await runBugRegressionSuite({
       json: true,
@@ -108,7 +119,7 @@ describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Is
       },
     });
     assert.equal(res.ok, true, `Representative bug suites failed: ${JSON.stringify(res.details.runs, null, 2)}`);
-    assert.equal(res.details.passedFiles, 3);
+    assert.equal(res.details.passedFiles, targetFiles.size);
     assert.equal(res.details.failedFiles, 0);
   });
 });
