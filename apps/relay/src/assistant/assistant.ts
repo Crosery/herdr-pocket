@@ -1079,7 +1079,8 @@ export class Assistant {
           const it = this.items[idx]!;
           if (it.acknowledged && (!it.notice || it.notice.acknowledged)) continue;
           const matchesNotice = Boolean(
-            it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey),
+            it.notice &&
+              (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey || it.incidentKey === incidentKey),
           );
           const matchesOrdinaryItem = !it.notice && it.incidentKey === incidentKey;
           if (!matchesNotice && !matchesOrdinaryItem) continue;
@@ -9623,7 +9624,14 @@ export class Assistant {
             explicitUrgent: n.urgent,
             boundChannels: this.outboundGateway.availableChannels(),
           });
-    const resolvedTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const baseTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const floorInAppActionable =
+      n.triageTier === undefined &&
+      baseTier === 0 &&
+      (n.kind === "reminder" || n.kind === "blocked" || n.verdict === "decide" || n.verdict === "failed") &&
+      n.verdict !== "running" &&
+      n.verdict !== "paused";
+    const resolvedTier: AssistantTriageTier = floorInAppActionable ? 1 : baseTier;
     const resolvedUrgent = n.urgent ?? resolvedTier === 2;
     const anchorStatus = verdictToAnchorStatus(n.verdict, {
       urgent: resolvedUrgent,

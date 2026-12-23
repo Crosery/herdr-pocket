@@ -18,6 +18,8 @@ import {
   type AssistantItem,
   type AssistantTriageTier,
   type Notice,
+  type NoticeKind,
+  type NoticeVerdict,
 } from "../src/index.ts";
 
 const CANONICAL_CAP = 200;
@@ -39,6 +41,8 @@ function makeNoticeItem(
   id: string,
   ts: number,
   opts: {
+    kind?: NoticeKind;
+    verdict?: NoticeVerdict;
     triageTier?: AssistantTriageTier;
     noticeTier?: AssistantTriageTier;
     urgent?: boolean;
@@ -51,10 +55,11 @@ function makeNoticeItem(
   const notice: Notice | undefined = includeNotice
     ? {
         id: `nt-${id}`,
-        kind: "done",
+        kind: opts.kind ?? "done",
         title: `Notice ${id}`,
         body: `Body for ${id}`,
         ts,
+        ...(opts.verdict !== undefined ? { verdict: opts.verdict } : {}),
         ...(opts.noticeTier !== undefined ? { triageTier: opts.noticeTier } : {}),
         ...(opts.urgent !== undefined ? { urgent: opts.urgent } : {}),
         ...(opts.noticeAcknowledged !== undefined ? { acknowledged: opts.noticeAcknowledged } : {}),
@@ -111,13 +116,29 @@ describe("P0 Protocol: Assistant unread-notice set reconciliation & invariants",
       false,
     );
 
-    // Tier 0 non-urgent (top-level or notice-level) never counts
+    // Tier 0 non-urgent noise (`done/ok`, `done/progress`, `done/stopped`, `done/undefined`) never counts
     assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-top", 20, { triageTier: 0 })), false);
     assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-nested", 21, { noticeTier: 0 })), false);
     assert.equal(
       isActionableUnreadNotice(makeNoticeItem("t0-explicit-false", 22, { triageTier: 0, urgent: false })),
       false,
     );
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-ok", 221, { triageTier: 0, kind: "done", verdict: "ok" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-progress", 222, { triageTier: 0, kind: "done", verdict: "progress" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-stopped", 223, { triageTier: 0, kind: "done", verdict: "stopped" })), false);
+
+    // Background running/paused streams NEVER count unless urgent === true
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-running", 224, { triageTier: 0, kind: "done", verdict: "running" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-paused", 225, { triageTier: 0, kind: "done", verdict: "paused" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-blocked-paused", 226, { triageTier: 0, kind: "blocked", verdict: "paused" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-reminder-running", 227, { triageTier: 0, kind: "reminder", verdict: "running" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t1-done-running", 228, { triageTier: 1, kind: "done", verdict: "running" })), false);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-running-urgent", 229, { triageTier: 0, kind: "done", verdict: "running", urgent: true })), true);
+
+    // Product P0: Tier 0 reminders, calendar tasks, blocked approvals/decisions, and failures MUST count!
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-reminder", 230, { triageTier: 0, kind: "reminder" })), true);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-blocked-decide", 231, { triageTier: 0, kind: "blocked", verdict: "decide" })), true);
+    assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-done-failed", 232, { triageTier: 0, kind: "done", verdict: "failed" })), true);
 
     // Tier 0 with urgent: true DOES count
     assert.equal(isActionableUnreadNotice(makeNoticeItem("t0-urgent", 23, { triageTier: 0, urgent: true })), true);
@@ -292,19 +313,48 @@ describe("P0 Protocol: Assistant unread-notice set reconciliation & invariants",
         clockTs += 10;
 
         if (roll < 0.24) {
-          // New notice with randomized tier / urgency / legacy undefined tier
+          // New notice spanning full kind x verdict x tier x urgency matrix
           const id = `n-${seed}-${++seq}`;
+          const kinds: NoticeKind[] = ["done", "blocked", "reminder"];
+          const verdicts: Array<NoticeVerdict | undefined> = [
+            undefined,
+            "ok",
+            "running",
+            "progress",
+            "decide",
+            "paused",
+            "stopped",
+            "failed",
+          ];
+          const kind = kinds[Math.floor(rand() * kinds.length)]!;
+          const verdict = verdicts[Math.floor(rand() * verdicts.length)];
           const tierRoll = rand();
           const item =
-            tierRoll < 0.3
-              ? makeNoticeItem(id, clockTs, { triageTier: 0 })
-              : tierRoll < 0.45
-                ? makeNoticeItem(id, clockTs, { triageTier: 0, urgent: true })
-                : tierRoll < 0.7
-                  ? makeNoticeItem(id, clockTs, { triageTier: 1 })
-                  : tierRoll < 0.85
-                    ? makeNoticeItem(id, clockTs, { triageTier: 2, urgent: true })
+            tierRoll < 0.35
+              ? makeNoticeItem(id, clockTs, { kind, verdict, triageTier: 0 })
+              : tierRoll < 0.48
+                ? makeNoticeItem(id, clockTs, { kind, verdict, triageTier: 0, urgent: true })
+                : tierRoll < 0.72
+                  ? makeNoticeItem(id, clockTs, { kind, verdict, triageTier: 1 })
+                  : tierRoll < 0.88
+                    ? makeNoticeItem(id, clockTs, { kind, verdict, triageTier: 2, urgent: true })
                     : makeNoticeItem(id, clockTs, { includeNoticeObject: false });
+          const expectedActionable = (() => {
+            const urgent = item.notice?.urgent === true;
+            const k = item.notice?.kind;
+            const v = item.notice?.verdict;
+            if ((v === "running" || v === "paused") && !urgent) return false;
+            const t = item.triageTier ?? item.notice?.triageTier;
+            if (t === 0 && !urgent) {
+              return k === "reminder" || k === "blocked" || v === "decide" || v === "failed";
+            }
+            return true;
+          })();
+          assert.equal(
+            isActionableUnreadNotice(item),
+            expectedActionable,
+            `seed=${seed} step=${step}: independent oracle must agree with isActionableUnreadNotice`,
+          );
           const prevUnread = unread;
           const nextItems = capByTime([...items, item]);
           const res = reconcileAssistantUnreadIds({
@@ -318,7 +368,7 @@ describe("P0 Protocol: Assistant unread-notice set reconciliation & invariants",
           items = nextItems;
           unreadNoticeIds = res.unreadNoticeIds;
           unread = res.unread;
-          if (!watching && !isActionableUnreadNotice(item)) {
+          if (!watching && !expectedActionable) {
             assert.ok(unread <= prevUnread, `seed=${seed} step=${step}: non-actionable notice must never increase unread`);
           }
           assertInvariant(step, "new-notice");

@@ -495,6 +495,7 @@ function scheduleLocalAppearanceSync(
 registerGlobalAppearanceSyncPublisher(scheduleLocalAppearanceSync);
 
 let watchRefCount = 0;
+let unreadClearEpoch = 0;
 
 export function isAssistantWatching(): boolean {
   return watchRefCount > 0;
@@ -525,6 +526,7 @@ function reconcileDesktopUnread(
 export function setAssistantWatching(on: boolean): void {
   if (on) {
     watchRefCount += 1;
+    unreadClearEpoch += 1;
     const cur = assistantStore.get();
     if (cur.unread > 0 || cur.unreadNoticeIds.length > 0) {
       assistantStore.set(reconcileDesktopUnread(cur, cur.items));
@@ -667,6 +669,7 @@ function findMatchingPendingSend(
 
 export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   threadResetEpoch += 1;
+  unreadClearEpoch += 1;
   stopEpoch += 1;
   pendingOptimisticSends.clear();
   optimisticBusyTurn = null;
@@ -701,6 +704,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   const epochAtApply = threadResetEpoch;
   if (meta?.epoch !== undefined && meta.epoch !== epochAtApply) return;
   if (meta?.server !== undefined && meta.server !== activeServer) return;
+  if (watchRefCount > 0) unreadClearEpoch += 1;
 
   const appearanceApplied = applySyncedAppearanceSettings(s.settings, {
     fromWs: false,
@@ -1331,12 +1335,15 @@ export async function ackAssistantIncident(
         it.incidentKey === cleanKey,
     );
 
-  // Snapshot prior matching items so failed HTTP calls roll back atomically without losing concurrent updates.
+  // Snapshot prior matching items and only their unread subset so rollback never resurrects unrelated read notices.
   const priorSnap = assistantStore.get();
+  const clearEpochBefore = unreadClearEpoch;
+  const resetEpochBefore = threadResetEpoch;
   const priorById = new Map<string, AssistantItem>();
   for (const it of priorSnap.items) {
     if (matchesKey(it)) priorById.set(it.id, { ...it, ...(it.notice ? { notice: { ...it.notice } } : {}) });
   }
+  const priorAckedUnreadIds = priorSnap.unread > 0 ? priorSnap.unreadNoticeIds.filter((id) => priorById.has(id)) : [];
 
   assistantStore.set((prev) => {
     const nextItems = prev.items.map((it) => {
@@ -1356,30 +1363,30 @@ export async function ackAssistantIncident(
     });
     return { ok: true };
   } catch (err) {
-    // Atomic rollback to pre-ack snapshot on HTTP 500 / network error
-    assistantStore.set((prev) => {
-      const nextItems = prev.items.map((it) => {
-        const snap = priorById.get(it.id);
-        if (!snap) return it;
+    // Atomic rollback to pre-ack snapshot on HTTP 500 / network error without reviving cleared or unrelated notices.
+    if (threadResetEpoch === resetEpochBefore) {
+      assistantStore.set((prev) => {
+        const nextItems = prev.items.map((it) => {
+          const snap = priorById.get(it.id);
+          if (!snap) return it;
+          return {
+            ...it,
+            acknowledged: snap.acknowledged,
+            acknowledgedAt: snap.acknowledgedAt,
+            acknowledgedBy: snap.acknowledgedBy,
+            ...(snap.notice ? { notice: { ...snap.notice } } : {}),
+          };
+        });
+        const baseIds = prev.unread > 0 ? prev.unreadNoticeIds : [];
+        const canRestore = unreadClearEpoch === clearEpochBefore && watchRefCount === 0 && priorAckedUnreadIds.length > 0;
+        const mergedIds = canRestore ? [...baseIds, ...priorAckedUnreadIds] : baseIds;
         return {
-          ...it,
-          acknowledged: snap.acknowledged,
-          acknowledgedAt: snap.acknowledgedAt,
-          acknowledgedBy: snap.acknowledgedBy,
-          ...(snap.notice ? { notice: { ...snap.notice } } : {}),
+          ...prev,
+          items: nextItems,
+          ...reconcileAssistantUnreadIds({ prevUnreadIds: mergedIds, prevUnreadCount: mergedIds.length, nextItems, watching: watchRefCount > 0 }),
         };
       });
-      return {
-        ...prev,
-        items: nextItems,
-        ...reconcileAssistantUnreadIds({
-          prevUnreadIds: [...prev.unreadNoticeIds, ...priorSnap.unreadNoticeIds],
-          prevUnreadCount: prev.unread + priorSnap.unread,
-          nextItems,
-          watching: watchRefCount > 0,
-        }),
-      };
-    });
+    }
     const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
     return {
       ok: false,

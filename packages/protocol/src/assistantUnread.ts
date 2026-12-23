@@ -42,15 +42,24 @@ export interface ReconcileAssistantUnreadResult {
  * Returns true if an `AssistantItem` warrants an attention-badge increment while unwatched:
  * - Only `role === "notice"` items count.
  * - Already acknowledged items (`item.acknowledged` or `item.notice?.acknowledged`) never count.
- * - Explicit Tier-0 non-urgent background/progress notices (`triageTier === 0 && urgent !== true`)
- *   never count.
+ * - Background running/paused status streams (`verdict === "running" | "paused"`) never count
+ *   unless explicitly marked `urgent === true`.
+ * - Explicit Tier-0 non-urgent items still count when they represent user reminders, blocked
+ *   approvals, decisions, or failures (`kind === "reminder" | "blocked"` or `verdict === "decide" | "failed"`);
+ *   all other non-urgent Tier-0 notices (`done/ok`, `done/progress`, `done/stopped`, `done/undefined`) do not.
  * - Tier >= 1, `urgent === true`, or legacy/unspecified `triageTier === undefined` notices count.
  */
 export function isActionableUnreadNotice(item: AssistantItem): boolean {
   if (item.role !== "notice") return false;
   if (item.acknowledged === true || item.notice?.acknowledged === true) return false;
+  const urgent = item.notice?.urgent === true;
+  const kind = item.notice?.kind;
+  const verdict = item.notice?.verdict;
+  if ((verdict === "running" || verdict === "paused") && !urgent) return false;
   const tier = item.triageTier ?? item.notice?.triageTier;
-  if (tier === 0 && item.notice?.urgent !== true) return false;
+  if (tier === 0 && !urgent) {
+    return kind === "reminder" || kind === "blocked" || verdict === "decide" || verdict === "failed";
+  }
   return true;
 }
 

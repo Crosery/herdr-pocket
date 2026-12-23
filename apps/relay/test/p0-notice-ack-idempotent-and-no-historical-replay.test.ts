@@ -272,6 +272,101 @@ describe("P0 Relay: Idempotent Notice Ack-Stop & No Out-Of-Window Historical Rep
         frames.filter((f) => f.type === "assistant_item").length,
         0,
       );
+
+      // QA P2-1: Notice whose incidentKey lives ONLY on top-level `item.incidentKey` (omitted on `item.notice`)
+      const topOnlyKey = "inc-top-level-notice-only";
+      const topOnlyItem: AssistantItem = {
+        id: "notice-top-only-1",
+        ts: BASE_TS + 220_000,
+        role: "notice",
+        text: "Approval needed on top-level incidentKey",
+        triageTier: 1,
+        incidentKey: topOnlyKey,
+        notice: {
+          id: "nt-top-only-1",
+          kind: "blocked",
+          verdict: "decide",
+          title: "审批提醒",
+          body: "Approval needed on top-level incidentKey",
+          ts: BASE_TS + 220_000,
+        },
+      };
+      store.putAssistantItem(topOnlyItem.id, topOnlyItem.ts, topOnlyItem);
+      store.putNotice(topOnlyItem.notice!.id, topOnlyItem.notice!.ts, topOnlyItem.notice!);
+      (asst as unknown as { items: AssistantItem[] }).items.push(topOnlyItem);
+
+      frames.length = 0;
+      asst.acknowledgeIncident(topOnlyKey, { channel: "app", actor: "Owner" });
+      const topOnlyFrames = frames.filter(
+        (f): f is Extract<ServerFrame, { type: "assistant_item" }> => f.type === "assistant_item",
+      );
+      assert.equal(topOnlyFrames.length, 1);
+      assert.equal(topOnlyFrames[0]!.item.id, topOnlyItem.id);
+      assert.equal(topOnlyFrames[0]!.item.acknowledged, true);
+      assert.equal(topOnlyFrames[0]!.item.notice?.acknowledged, true);
+
+      // Repeat ack on top-level incidentKey -> strictly 0 frames
+      frames.length = 0;
+      asst.acknowledgeIncident(topOnlyKey, { channel: "app", actor: "Owner" });
+      assert.equal(frames.filter((f) => f.type === "assistant_item").length, 0);
+    } finally {
+      asst.close();
+      store.close();
+    }
+  });
+
+  test("Product P0: Assistant.emit() floors reminders, blocked approvals, and failures to Tier 1 (never Tier 2) while keeping running/paused at Tier 0", async () => {
+    const store = new Store(":memory:");
+    const frames: ServerFrame[] = [];
+    const asst = createHarness(store, frames);
+    const emitFn = (asst as unknown as { emit: (n: Omit<Notice, "id" | "ts">) => Promise<Notice> }).emit.bind(asst);
+    try {
+      const reminder = await emitFn({
+        kind: "reminder",
+        title: "到点了",
+        body: "到点了：3点开会",
+        dedupKey: "p0-floor-reminder",
+      });
+      assert.equal(reminder.triageTier, 1, "reminder notice must floor at Tier 1 for in-app attention");
+      assert.notEqual(reminder.urgent, true, "reminder floor must never escalate to Tier 2 urgent external spam");
+
+      const approval = await emitFn({
+        kind: "blocked",
+        verdict: "decide",
+        title: "测试环境审批",
+        body: "测试环境发布方案等你确认",
+        dedupKey: "p0-floor-approval",
+      });
+      assert.equal(approval.triageTier, 1, "blocked/decide notice must floor at Tier 1");
+      assert.notEqual(approval.urgent, true);
+
+      const failed = await emitFn({
+        kind: "done",
+        verdict: "failed",
+        title: "单元测试失败",
+        body: "单元测试执行退出码 1",
+        dedupKey: "p0-floor-failed",
+      });
+      assert.equal(failed.triageTier, 1, "done/failed notice must floor at Tier 1");
+      assert.notEqual(failed.urgent, true);
+
+      const running = await emitFn({
+        kind: "done",
+        verdict: "running",
+        title: "构建进行中",
+        body: "后台构建仍在继续，暂时不用管",
+        dedupKey: "p0-keep-running",
+      });
+      assert.equal(running.triageTier, 0, "done/running background status must stay Tier 0");
+
+      const pausedBlocked = await emitFn({
+        kind: "blocked",
+        verdict: "paused",
+        title: "额度冷却中",
+        body: "限流冷却中，稍后自动恢复",
+        dedupKey: "p0-keep-paused",
+      });
+      assert.equal(pausedBlocked.triageTier, 0, "blocked/paused cooldown must stay Tier 0");
     } finally {
       asst.close();
       store.close();

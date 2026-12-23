@@ -810,6 +810,8 @@ function cancelInFlightLoad(): void {
   }
 }
 
+let unreadClearEpoch = 0;
+
 function reconcileMobileUnread(
   prev: AssistantStore,
   nextItems: readonly AssistantItem[],
@@ -823,6 +825,7 @@ function reconcileMobileUnread(
 export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   const activeServer = useSettings.getState().server;
   threadResetEpoch += 1;
+  unreadClearEpoch += 1;
   pendingOptimisticSends.clear();
   syncAssistantLinkPriority();
   itemMutationSeqById.clear();
@@ -871,6 +874,7 @@ useSettings.subscribe(() => {
 /** The assistant screen is in view (or not): what arrives while it is counts as read. */
 export function setAssistantWatching(on: boolean): void {
   watching = on;
+  if (on) unreadClearEpoch += 1;
   const cur = useAssistant.getState();
   if (on && (cur.unread > 0 || cur.unreadNoticeIds.length > 0)) {
     useAssistant.setState(reconcileMobileUnread(cur, cur.items));
@@ -1042,6 +1046,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   const epochAtApply = threadResetEpoch;
   if (meta?.epoch !== undefined && meta.epoch !== epochAtApply) return;
   if (meta?.server !== undefined && meta.server !== activeServer) return;
+  if (watching) unreadClearEpoch += 1;
 
   const startedSeq = meta?.startedMutationSeq;
   const isStaleBusySnapshot =
@@ -1680,10 +1685,13 @@ export async function ackIncident(
     );
 
   const priorSnap = useAssistant.getState();
+  const clearEpochBefore = unreadClearEpoch;
+  const resetEpochBefore = threadResetEpoch;
   const priorById = new Map<string, AssistantItem>();
   for (const it of priorSnap.items) {
     if (matchesKey(it)) priorById.set(it.id, { ...it, ...(it.notice ? { notice: { ...it.notice } } : {}) });
   }
+  const priorAckedUnreadIds = priorSnap.unread > 0 ? priorSnap.unreadNoticeIds.filter((id) => priorById.has(id)) : [];
 
   useAssistant.setState((prev) => {
     const nextItems = prev.items.map((it) => {
@@ -1702,23 +1710,19 @@ export async function ackIncident(
     });
     return { ok: true };
   } catch (err) {
-    useAssistant.setState((prev) => {
-      const nextItems = prev.items.map((it) => {
-        const snap = priorById.get(it.id);
-        if (!snap) return it;
-        return {
-          ...it,
-          acknowledged: snap.acknowledged,
-          acknowledgedAt: snap.acknowledgedAt,
-          acknowledgedBy: snap.acknowledgedBy,
-          ...(snap.notice ? { notice: { ...snap.notice } } : {}),
-        };
+    if (threadResetEpoch === resetEpochBefore) {
+      useAssistant.setState((prev) => {
+        const nextItems = prev.items.map((it) => {
+          const snap = priorById.get(it.id);
+          if (!snap) return it;
+          return { ...it, acknowledged: snap.acknowledged, acknowledgedAt: snap.acknowledgedAt, acknowledgedBy: snap.acknowledgedBy, ...(snap.notice ? { notice: { ...snap.notice } } : {}) };
+        });
+        const baseIds = prev.unread > 0 ? prev.unreadNoticeIds : [];
+        const canRestore = unreadClearEpoch === clearEpochBefore && !watching && priorAckedUnreadIds.length > 0;
+        const mergedIds = canRestore ? [...baseIds, ...priorAckedUnreadIds] : baseIds;
+        return { items: nextItems, ...reconcileAssistantUnreadIds({ prevUnreadIds: mergedIds, prevUnreadCount: mergedIds.length, nextItems, watching }) };
       });
-      return {
-        items: nextItems,
-        ...reconcileAssistantUnreadIds({ prevUnreadIds: [...prev.unreadNoticeIds, ...priorSnap.unreadNoticeIds], prevUnreadCount: prev.unread + priorSnap.unread, nextItems, watching }),
-      };
-    });
+    }
     const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
     return {
       ok: false,

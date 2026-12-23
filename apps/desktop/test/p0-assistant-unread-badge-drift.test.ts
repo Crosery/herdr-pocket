@@ -20,6 +20,8 @@ import {
   type AssistantState,
   type AssistantTriageTier,
   type Notice,
+  type NoticeKind,
+  type NoticeVerdict,
   type ServerFrame,
 } from "@herdr-pocket/protocol";
 import {
@@ -43,6 +45,8 @@ function makeNotice(
   id: string,
   ts: number,
   opts: {
+    kind?: NoticeKind;
+    verdict?: NoticeVerdict;
     triageTier?: AssistantTriageTier;
     noticeTier?: AssistantTriageTier;
     urgent?: boolean;
@@ -57,10 +61,11 @@ function makeNotice(
       ? undefined
       : {
           id: `nt-${id}`,
-          kind: "done",
+          kind: opts.kind ?? "done",
           title: `Notice ${id}`,
           body: `Body ${id}`,
           ts,
+          ...(opts.verdict !== undefined ? { verdict: opts.verdict } : {}),
           ...(opts.noticeTier !== undefined ? { triageTier: opts.noticeTier } : {}),
           ...(opts.urgent !== undefined ? { urgent: opts.urgent } : {}),
           ...(opts.noticeAcknowledged !== undefined ? { acknowledged: opts.noticeAcknowledged } : {}),
@@ -183,10 +188,25 @@ describe("P0 Desktop: Assistant unread badge zero-drift & cross-device Ack-Stop 
       assert.equal(assistantStore.get().unread, 0);
       assert.deepEqual(assistantStore.get().unreadNoticeIds, []);
 
-      // 2. Tier-0 non-urgent notices (top-level or nested) do NOT increment unread
+      // 2. Tier-0 non-urgent silent/running/paused notices do NOT increment unread
       upsertAssistantItem(makeNotice("n-tier0-a", BASE_TS + 2_000, { triageTier: 0 }));
-      upsertAssistantItem(makeNotice("n-tier0-b", BASE_TS + 2_500, { noticeTier: 0, urgent: false }));
+      upsertAssistantItem(makeNotice("n-tier0-b", BASE_TS + 2_100, { noticeTier: 0, urgent: false }));
+      upsertAssistantItem(makeNotice("n-tier0-done-ok", BASE_TS + 2_200, { triageTier: 0, kind: "done", verdict: "ok" }));
+      upsertAssistantItem(makeNotice("n-tier0-done-stopped", BASE_TS + 2_300, { triageTier: 0, kind: "done", verdict: "stopped" }));
+      upsertAssistantItem(makeNotice("n-tier0-done-running", BASE_TS + 2_400, { triageTier: 0, kind: "done", verdict: "running" }));
+      upsertAssistantItem(makeNotice("n-tier0-done-paused", BASE_TS + 2_500, { triageTier: 0, kind: "done", verdict: "paused" }));
+      upsertAssistantItem(makeNotice("n-tier0-blocked-paused", BASE_TS + 2_600, { triageTier: 0, kind: "blocked", verdict: "paused" }));
+      upsertAssistantItem(makeNotice("n-tier0-reminder-running", BASE_TS + 2_700, { triageTier: 0, kind: "reminder", verdict: "running" }));
       assert.equal(assistantStore.get().unread, 0);
+
+      // 2b. Product P0: Tier-0 reminders, blocked approvals/decisions, and failures MUST increment unread
+      upsertAssistantItem(makeNotice("n-t0-reminder", BASE_TS + 2_800, { triageTier: 0, kind: "reminder" }));
+      assert.equal(assistantStore.get().unread, 1);
+      upsertAssistantItem(makeNotice("n-t0-decide", BASE_TS + 2_850, { triageTier: 0, kind: "blocked", verdict: "decide" }));
+      assert.equal(assistantStore.get().unread, 2);
+      upsertAssistantItem(makeNotice("n-t0-failed", BASE_TS + 2_900, { triageTier: 0, kind: "done", verdict: "failed" }));
+      assert.equal(assistantStore.get().unread, 3);
+      resetAssistantThreadFences("reset-clear");
 
       // 3. Tier-0 WITH urgent: true -> unread = 1
       upsertAssistantItem(makeNotice("n-tier0-urgent", BASE_TS + 3_000, { triageTier: 0, urgent: true }));
@@ -289,6 +309,53 @@ describe("P0 Desktop: Assistant unread badge zero-drift & cross-device Ack-Stop 
       assert.equal(okAck.ok, true);
       assert.equal(assistantStore.get().unread, 0, "successful local ack must clear unread badge");
       assert.deepEqual(assistantStore.get().unreadNoticeIds, []);
+
+      // QA P1-1 Case 1: in-flight ack failure after user viewed Assistant (watching true -> false) MUST NOT revive n1 or n2
+      resetAssistantThreadFences("reset-clear");
+      upsertAssistantItem(makeNotice("race-n1", BASE_TS + 60_000, { triageTier: 1, incidentKey: "inc-race-1" }));
+      upsertAssistantItem(makeNotice("race-n2", BASE_TS + 61_000, { triageTier: 1, incidentKey: "inc-race-2" }));
+      assert.equal(assistantStore.get().unread, 2);
+      let resolveFetch1!: (res: Response) => void;
+      globalThis.fetch = (() => new Promise<Response>((resolve) => { resolveFetch1 = resolve; })) as typeof fetch;
+      const pendingAck1 = ackAssistantIncident("inc-race-1", "app");
+      assert.equal(assistantStore.get().unread, 1);
+      // User enters Assistant (clears unread) and leaves while HTTP is still in flight
+      setAssistantWatching(true);
+      assert.equal(assistantStore.get().unread, 0);
+      setAssistantWatching(false);
+      resolveFetch1(new Response("server error", { status: 500 }));
+      const failRace1 = await pendingAck1;
+      assert.equal(failRace1.ok, false);
+      assert.equal(assistantStore.get().unread, 0, "rollback after watch-clear must never revive n1 or n2");
+      assert.deepEqual(assistantStore.get().unreadNoticeIds, []);
+
+      // QA P1-1 Case 2: in-flight ack(inc-1) failure while another device acks n2 restores ONLY n1, never n2
+      resetAssistantThreadFences("reset-clear");
+      const r2n1 = makeNotice("race2-n1", BASE_TS + 70_000, { triageTier: 1, incidentKey: "inc-race2-1" });
+      const r2n2 = makeNotice("race2-n2", BASE_TS + 71_000, { triageTier: 1, incidentKey: "inc-race2-2" });
+      upsertAssistantItem(r2n1);
+      upsertAssistantItem(r2n2);
+      assert.equal(assistantStore.get().unread, 2);
+      let resolveFetch2!: (res: Response) => void;
+      globalThis.fetch = (() => new Promise<Response>((resolve) => { resolveFetch2 = resolve; })) as typeof fetch;
+      const pendingAck2 = ackAssistantIncident("inc-race2-1", "app");
+      assert.equal(assistantStore.get().unread, 1);
+      // Another device acknowledges n2 while inc-1 HTTP is in flight
+      onAssistantFrame({
+        type: "assistant_item",
+        item: makeNotice("race2-n2", BASE_TS + 71_000, {
+          triageTier: 1,
+          incidentKey: "inc-race2-2",
+          acknowledged: true,
+          noticeAcknowledged: true,
+        }),
+      } as ServerFrame);
+      assert.equal(assistantStore.get().unread, 0);
+      resolveFetch2(new Response("server error", { status: 500 }));
+      const failRace2 = await pendingAck2;
+      assert.equal(failRace2.ok, false);
+      assert.equal(assistantStore.get().unread, 1, "rollback must restore ONLY n1, never cross-device-acked n2");
+      assert.deepEqual(assistantStore.get().unreadNoticeIds, ["race2-n1"]);
     } finally {
       globalThis.fetch = origFetch;
       drainWatchers();
