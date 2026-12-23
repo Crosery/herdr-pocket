@@ -4,7 +4,7 @@
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
@@ -12,6 +12,77 @@ import { stripVTControlCharacters } from "node:util";
 export const VERIFY_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(VERIFY_DIR, "..", "..");
 export const IS_WINDOWS = process.platform === "win32";
+export const WORKSPACE_RESOLVE_HOOK_PATH = join(VERIFY_DIR, "workspace-resolve-hook.mjs");
+
+const WORKSPACE_NODE_MODULE_DIRS = [
+  "apps/hostd/node_modules",
+  "apps/relay/node_modules",
+  "apps/desktop/node_modules",
+  "apps/mobile/node_modules",
+  "packages/protocol/node_modules",
+  "packages/update/node_modules",
+];
+
+/**
+ * Builds a deduplicated `NODE_PATH` containing every installed workspace package
+ * `node_modules` directory so CJS `require()` and ESM hooks resolve consistently
+ * across strict pnpm workspaces and CI runners.
+ */
+export function buildWorkspaceNodePath(existing = process.env.NODE_PATH, rootDir = REPO_ROOT) {
+  const dirs = [];
+  const seen = new Set();
+  const add = (dir) => {
+    if (!dir) return;
+    const norm = resolve(dir);
+    if (!seen.has(norm) && existsSync(norm)) {
+      seen.add(norm);
+      dirs.push(norm);
+    }
+  };
+  if (typeof existing === "string" && existing.trim()) {
+    for (const part of existing.split(delimiter)) {
+      if (part.trim()) add(part.trim());
+    }
+  }
+  for (const rel of WORKSPACE_NODE_MODULE_DIRS) {
+    add(join(rootDir, rel));
+  }
+  return dirs.join(delimiter);
+}
+
+/**
+ * Returns a child-process environment augmented with workspace `NODE_PATH`.
+ */
+export function buildWorkspaceTestEnv(baseEnv = process.env, rootDir = REPO_ROOT) {
+  const nextEnv = { ...baseEnv };
+  // Never propagate parent `node --test` worker context into spawned child test runners.
+  delete nextEnv.NODE_TEST_CONTEXT;
+  const nodePath = buildWorkspaceNodePath(nextEnv.NODE_PATH, rootDir);
+  if (nodePath) {
+    nextEnv.NODE_PATH = nodePath;
+  }
+  return nextEnv;
+}
+
+/**
+ * Builds Node CLI arguments for running a root-level bug test file with the
+ * workspace resolution hook, desktop loader (when applicable), and mobile warning flags.
+ */
+export function buildBugTestNodeArgs(entry, options = {}) {
+  const hookPath = options.hookPath ?? WORKSPACE_RESOLVE_HOOK_PATH;
+  const nodeArgs = [];
+  if (hookPath && existsSync(hookPath)) {
+    nodeArgs.push("--import", hookPath);
+  }
+  if (entry.loader) {
+    nodeArgs.push("--import", entry.loader);
+  }
+  if (/(?:^|\/)mobile[^/]*\.test\.ts$/i.test(entry.file)) {
+    nodeArgs.push("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON");
+  }
+  nodeArgs.push("--test", entry.file);
+  return nodeArgs;
+}
 
 /**
  * Normalizes CLI argv by stripping a single leading "--" sentinel that
@@ -563,16 +634,14 @@ export async function runBugLedgerSuite(options = {}) {
   }
 
   const runs = [];
+  const testEnv = buildWorkspaceTestEnv();
   for (const entry of ledger.entries) {
-    const nodeArgs = [];
-    if (entry.loader) {
-      nodeArgs.push("--import", entry.loader);
-    }
-    nodeArgs.push("--test", entry.file);
+    const nodeArgs = buildBugTestNodeArgs(entry);
 
     const started = performance.now();
     const res = spawnSync(process.execPath, nodeArgs, {
       cwd: REPO_ROOT,
+      env: testEnv,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
     });

@@ -1,0 +1,95 @@
+/**
+ * Permanent Guardrail Test (`v0.3.46-beta.11` / Issue #110 #11):
+ * Verifies Nightly / PR bug regression runners resolve workspace dependencies
+ * (`ws`, `react`, `typescript`, `@herdr-pocket/protocol`, desktop `_loader.mjs`)
+ * consistently under strict pnpm workspace layouts.
+ */
+import assert from "node:assert/strict";
+import { delimiter } from "node:path";
+import { describe, test } from "node:test";
+import {
+  WORKSPACE_RESOLVE_HOOK_PATH,
+  buildBugTestNodeArgs,
+  buildWorkspaceNodePath,
+  collectBugLedger,
+} from "../../scripts/verify/lib.mjs";
+import { buildNightlySteps } from "../../scripts/verify/nightly.mjs";
+import { runBugRegressionSuite } from "../../scripts/verify/pr.mjs";
+
+describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Issue #110 #11)", () => {
+  test("buildBugTestNodeArgs wires workspace-resolve-hook + desktop/mobile loaders cleanly", () => {
+    const hostdArgs = buildBugTestNodeArgs({
+      file: "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
+      loader: null,
+    });
+    assert.deepEqual(hostdArgs, [
+      "--import",
+      WORKSPACE_RESOLVE_HOOK_PATH,
+      "--test",
+      "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
+    ]);
+
+    const desktopArgs = buildBugTestNodeArgs({
+      file: "tests/bugs/desktop-bugs.test.ts",
+      loader: "./apps/desktop/test/_loader.mjs",
+    });
+    assert.deepEqual(desktopArgs, [
+      "--import",
+      WORKSPACE_RESOLVE_HOOK_PATH,
+      "--import",
+      "./apps/desktop/test/_loader.mjs",
+      "--test",
+      "tests/bugs/desktop-bugs.test.ts",
+    ]);
+
+    const mobileArgs = buildBugTestNodeArgs({
+      file: "tests/bugs/mobile-bugs.test.ts",
+      loader: null,
+    });
+    assert.deepEqual(mobileArgs, [
+      "--import",
+      WORKSPACE_RESOLVE_HOOK_PATH,
+      "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+      "--test",
+      "tests/bugs/mobile-bugs.test.ts",
+    ]);
+
+    const nodePath = buildWorkspaceNodePath("");
+    const parts = nodePath.split(delimiter);
+    assert.ok(
+      parts.some((p) => p.endsWith("/apps/hostd/node_modules")),
+      `Expected apps/hostd/node_modules in NODE_PATH, got: ${nodePath}`,
+    );
+    assert.ok(
+      parts.some((p) => p.endsWith("/apps/relay/node_modules")),
+      `Expected apps/relay/node_modules in NODE_PATH, got: ${nodePath}`,
+    );
+  });
+
+  test("nightly --bugs-only step and representative hostd/relay/desktop bug suites pass via runBugRegressionSuite", async () => {
+    const nightlySteps = buildNightlySteps({ bugsOnly: true });
+    assert.equal(nightlySteps.length, 1);
+    assert.equal(nightlySteps[0]!.id, "tests:bugs");
+
+    const fullLedger = collectBugLedger();
+    const targetFiles = new Set([
+      "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
+      "tests/bugs/desktop-bugs.test.ts",
+      "tests/bugs/relay-hostd-bugs.test.ts",
+    ]);
+    const subsetEntries = fullLedger.entries.filter((e) => targetFiles.has(e.file));
+    assert.equal(subsetEntries.length, 3, "Expected all 3 representative bug suites in ledger");
+
+    const res = await runBugRegressionSuite({
+      json: true,
+      ledger: {
+        ...fullLedger,
+        entries: subsetEntries,
+        testFiles: subsetEntries.map((e) => e.file),
+      },
+    });
+    assert.equal(res.ok, true, `Representative bug suites failed: ${JSON.stringify(res.details.runs, null, 2)}`);
+    assert.equal(res.details.passedFiles, 3);
+    assert.equal(res.details.failedFiles, 0);
+  });
+});

@@ -29,6 +29,13 @@ import {
   verifyTeaFederationRequest,
 } from "@herdr-pocket/protocol";
 import { isBlockedIp, type LookupFn } from "./assistant/plugins.ts";
+import {
+  pinnedFederationRequest,
+  readBoundedFetchResponseText,
+  resolvePinnedFederationAddresses,
+  type PinnedAddress,
+  type PinnedFederationRequestOptions,
+} from "./pinnedFederationHttp.ts";
 import { TeaHttpError } from "./teaStore.ts";
 
 const defaultLookup: LookupFn = (host) => dns.lookup(host, { all: true });
@@ -78,6 +85,7 @@ export interface ValidatedFederationUrl {
   normalizedUrl: string;
   url: URL;
   isLoopback: boolean;
+  pinnedAddresses: readonly PinnedAddress[];
 }
 
 /**
@@ -160,34 +168,18 @@ export async function validateFederationRelayUrl(
     }
   }
 
-  if (!net.isIP(host) && !loopback) {
-    let records: Array<{ address: string; family: number }>;
-    try {
-      records = await lookup(host);
-    } catch {
-      throw new TeaHttpError(
-        502,
-        "federation_dns_failed",
-        purpose === "hub_config" ? INVALID_HUB_URL_MSG : "无法解析对方中继域名，请检查地址是否正确",
-      );
-    }
-    if (!records || records.length === 0) {
-      throw new TeaHttpError(
-        502,
-        "federation_dns_failed",
-        purpose === "hub_config" ? INVALID_HUB_URL_MSG : "对方中继域名未返回有效网络地址",
-      );
-    }
-    for (const r of records) {
-      if (isBlockedIp(r.address) && !(allowLoopback && isLoopbackIpAddress(r.address))) {
-        throw new TeaHttpError(
-          400,
-          "private_relay_unreachable",
-          purpose === "hub_config" ? INVALID_HUB_URL_MSG : UNREACHABLE_LOCAL_INVITE_MSG,
-        );
-      }
-    }
-  }
+  const pinnedAddresses = await resolvePinnedFederationAddresses({
+    host,
+    loopback,
+    allowLoopback,
+    lookup,
+    hasCustomLookup: Boolean(opts.lookup),
+    isBlockedIp,
+    isLoopbackIp: isLoopbackIpAddress,
+    invalidMsg: purpose === "hub_config" ? INVALID_HUB_URL_MSG : UNREACHABLE_LOCAL_INVITE_MSG,
+    dnsFailedMsg: purpose === "hub_config" ? INVALID_HUB_URL_MSG : "无法解析对方中继域名，请检查地址是否正确",
+    emptyDnsMsg: purpose === "hub_config" ? INVALID_HUB_URL_MSG : "对方中继域名未返回有效网络地址",
+  });
 
   const normalizedUrl = normalizeTeaRelayBaseUrl(trimmed);
   if (!normalizedUrl) {
@@ -197,7 +189,7 @@ export async function validateFederationRelayUrl(
       purpose === "hub_config" ? INVALID_HUB_URL_MSG : "中继地址格式无效",
     );
   }
-  return { normalizedUrl, url: u, isLoopback: loopback };
+  return { normalizedUrl, url: u, isLoopback: loopback, pinnedAddresses };
 }
 
 /**
@@ -366,35 +358,6 @@ export function verifyInboundFederationHttpRequest(params: {
   return { remoteFedPubKey, timestampMs, nonce };
 }
 
-async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
-  if (!res.body) {
-    const txt = await res.text();
-    if (Buffer.byteLength(txt, "utf8") > maxBytes) {
-      throw new TeaHttpError(502, "federation_response_too_large", "对方中继返回内容超出大小限制");
-    }
-    return txt;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new TeaHttpError(502, "federation_response_too_large", "对方中继返回内容超出大小限制");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
 function parseFederationErrorBody(status: number, text: string): TeaHttpError {
   try {
     const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
@@ -421,12 +384,13 @@ export interface OutboundFederationRequestOptions {
   allowLoopbackForTest?: boolean;
   lookup?: LookupFn;
   fetchImpl?: typeof fetch;
+  requestImpl?: PinnedFederationRequestOptions["requestImpl"];
   timeoutMs?: number;
   activeControllers?: Set<AbortController>;
 }
 
 /**
- * Performs a strictly SSRF-checked, redirect-disabled, bounded-size outbound HTTP request to
+ * Performs a strictly SSRF-checked, IP-pinned, redirect-disabled, bounded-size outbound HTTP request to
  * another Herdr Pocket Relay, optionally signed with this Relay's Ed25519 federation keypair.
  */
 export async function federationFetchJson<T>(opts: OutboundFederationRequestOptions): Promise<T> {
@@ -468,28 +432,52 @@ export async function federationFetchJson<T>(opts: OutboundFederationRequestOpti
   const controller = new AbortController();
   opts.activeControllers?.add(controller);
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? TEA_FEDERATION_HTTP_TIMEOUT_MS);
-  const fetchFn = opts.fetchImpl ?? fetch;
 
-  let res: Response;
+  let status: number;
+  let text: string;
   try {
-    res = await fetchFn(fullUrl, {
-      method: opts.method,
-      headers,
-      ...(opts.body !== undefined ? { body: bodyRaw } : {}),
-      redirect: "error",
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err instanceof TeaHttpError) throw err;
-    throw new TeaHttpError(502, "federation_unreachable", "无法连接到对方中继服务器，请确认对方中继在线且可公网访问");
+    if (opts.fetchImpl) {
+      let res: Response;
+      try {
+        res = await opts.fetchImpl(fullUrl, {
+          method: opts.method,
+          headers,
+          ...(opts.body !== undefined ? { body: bodyRaw } : {}),
+          redirect: "error",
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (err instanceof TeaHttpError) throw err;
+        throw new TeaHttpError(502, "federation_unreachable", "无法连接到对方中继服务器，请确认对方中继在线且可公网访问");
+      }
+      status = res.status;
+      try {
+        text = await readBoundedFetchResponseText(res, TEA_FEDERATION_MAX_BODY_BYTES, controller.signal);
+      } catch (err) {
+        if (err instanceof TeaHttpError) throw err;
+        throw new TeaHttpError(502, "federation_unreachable", "无法连接到对方中继服务器，请确认对方中继在线且可公网访问");
+      }
+    } else {
+      const res = await pinnedFederationRequest({
+        url: new URL(fullUrl),
+        pinnedAddresses: validated.pinnedAddresses,
+        method: opts.method,
+        headers,
+        ...(opts.body !== undefined ? { body: bodyRaw } : {}),
+        maxResponseBytes: TEA_FEDERATION_MAX_BODY_BYTES,
+        signal: controller.signal,
+        ...(opts.requestImpl ? { requestImpl: opts.requestImpl } : {}),
+      });
+      status = res.status;
+      text = res.text;
+    }
   } finally {
     clearTimeout(timer);
     opts.activeControllers?.delete(controller);
   }
 
-  const text = await readBoundedResponseText(res, TEA_FEDERATION_MAX_BODY_BYTES);
-  if (!res.ok) {
-    throw parseFederationErrorBody(res.status, text);
+  if (status < 200 || status >= 300) {
+    throw parseFederationErrorBody(status, text);
   }
   try {
     return JSON.parse(text) as T;

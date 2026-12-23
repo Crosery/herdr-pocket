@@ -19,6 +19,8 @@ import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import {
   REPO_ROOT,
+  WORKSPACE_RESOLVE_HOOK_PATH,
+  buildWorkspaceTestEnv,
   formatDuration,
   formatTable,
   isDirectRun,
@@ -92,7 +94,7 @@ export function runPerfBenchmarks(options = {}) {
   if (suites.length === 0) {
     throw new Error(`Unknown or missing performance suite: ${suite}`);
   }
-  const nodeArgs = ["--test", "--test-reporter=tap"];
+  const nodeArgs = ["--import", WORKSPACE_RESOLVE_HOOK_PATH, "--test", "--test-reporter=tap"];
   if (filter) {
     nodeArgs.push("--test-name-pattern", filter);
   }
@@ -101,6 +103,7 @@ export function runPerfBenchmarks(options = {}) {
   const started = performance.now();
   const res = spawnSync(process.execPath, nodeArgs, {
     cwd: REPO_ROOT,
+    env: buildWorkspaceTestEnv(),
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
   });

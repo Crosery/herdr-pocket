@@ -649,6 +649,14 @@ export class Store {
     return rows.map((r) => this.toDevice(r));
   }
 
+  /** Returns the earliest-paired viewer device ID (owner/primary viewer), breaking timestamp ties by insertion order. */
+  getPrimaryViewerDeviceId(): string | null {
+    const row = this.db
+      .prepare("SELECT id FROM devices WHERE kind = 'viewer' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+      .get() as { id: string } | undefined;
+    return row?.id ?? null;
+  }
+
   touch(id: string, platform?: string): void {
     if (platform) {
       this.db.prepare("UPDATE devices SET last_seen_at = ?, platform = ? WHERE id = ?").run(Date.now(), platform, id);

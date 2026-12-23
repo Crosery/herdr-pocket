@@ -102,6 +102,14 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
+import {
+  authenticateRequest,
+  canMutateTeaFederationConfig,
+  readHttpBody as readBody,
+  readHttpJson as readJson,
+  safeEqual,
+  toLegacyAuth,
+} from "./httpAuth.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
@@ -393,7 +401,6 @@ interface StreamPending {
   binaryQueue?: RelayBinaryPortalQueue;
 }
 
-const MAX_BODY = 64 * 1024;
 const MAX_AGENTS = 2000;
 const MAX_GLOBAL_SNAPSHOT_AGENTS = 4_000;
 const MAX_RELAY_PENDING_RPCS = 4_096;
@@ -4234,11 +4241,43 @@ export class Relay {
     url: URL,
     auth: Device | "admin" | null,
   ): Promise<void> {
-    if (!auth || auth === "admin" || auth.kind !== "viewer") {
+    if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
       sendError(res, 401, "unauthorized", "伙伴接口仅允许已配对的客户端设备访问");
       return;
     }
     try {
+      if (path === "/v1/tea/federation/local-info" && req.method === "GET") {
+        sendJson(res, 200, this.getTeaFederationLocalInfo(req));
+        return;
+      }
+
+      if (path === "/v1/tea/federation/config") {
+        if (req.method === "GET") {
+          sendJson(res, 200, this.getTeaFederationLocalInfo(req));
+          return;
+        }
+        if (req.method === "PUT") {
+          if (!canMutateTeaFederationConfig(auth, this.store.getPrimaryViewerDeviceId())) {
+            sendError(res, 403, "forbidden", "仅管理员或主设备可修改全局会合中继配置");
+            return;
+          }
+          const body = (await readJson(req, 16 * 1024)) ?? {};
+          const rawHub = typeof body.federationHubUrl === "string" ? body.federationHubUrl : "";
+          const ownUrl = normalizeTeaRelayBaseUrl(this.opts.publicUrl || this.publicUrl(req));
+          const validatedHub = await validateFederationHubConfigUrl(rawHub, ownUrl, {
+            allowLoopbackForTest: this.opts.federationAllowLoopback,
+          });
+          this.store.putSetting("tea.federation_hub_url", validatedHub);
+          const nextInfo: TeaFederationConfigResponse = this.getTeaFederationLocalInfo(req);
+          sendJson(res, 200, nextInfo);
+          return;
+        }
+      }
+
+      if (auth === "admin") {
+        sendError(res, 401, "unauthorized", "伙伴接口仅允许已配对的客户端设备访问");
+        return;
+      }
       if (path === "/v1/tea/identity" && req.method === "POST") {
         const body = (await readJson(req, 32 * 1024)) ?? {};
         const out = this.tea.registerIdentityAndBindDevice({
@@ -4360,30 +4399,6 @@ export class Relay {
             },
           });
           sendJson(res, 200, { vault });
-          return;
-        }
-      }
-
-      if (path === "/v1/tea/federation/local-info" && req.method === "GET") {
-        sendJson(res, 200, this.getTeaFederationLocalInfo(req));
-        return;
-      }
-
-      if (path === "/v1/tea/federation/config") {
-        if (req.method === "GET") {
-          sendJson(res, 200, this.getTeaFederationLocalInfo(req));
-          return;
-        }
-        if (req.method === "PUT") {
-          const body = (await readJson(req, 16 * 1024)) ?? {};
-          const rawHub = typeof body.federationHubUrl === "string" ? body.federationHubUrl : "";
-          const ownUrl = normalizeTeaRelayBaseUrl(this.opts.publicUrl || this.publicUrl(req));
-          const validatedHub = await validateFederationHubConfigUrl(rawHub, ownUrl, {
-            allowLoopbackForTest: this.opts.federationAllowLoopback,
-          });
-          this.store.putSetting("tea.federation_hub_url", validatedHub);
-          const nextInfo: TeaFederationConfigResponse = this.getTeaFederationLocalInfo(req);
-          sendJson(res, 200, nextInfo);
           return;
         }
       }
@@ -5916,11 +5931,12 @@ export class Relay {
   }
 
   private authenticate(req: IncomingMessage, url: URL): Device | "admin" | null {
-    const header = req.headers.authorization;
-    const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : url.searchParams.get("token");
-    if (!token) return null;
-    if (this.opts.adminToken && safeEqual(token, this.opts.adminToken)) return "admin";
-    return this.store.deviceByToken(token);
+    return toLegacyAuth(
+      authenticateRequest(req, url, {
+        adminToken: this.opts.adminToken,
+        deviceByToken: (token) => this.store.deviceByToken(token),
+      }),
+    );
   }
 
   private publicUrl(req: IncomingMessage): string {
@@ -7557,41 +7573,6 @@ function normalizeRpcError(raw: unknown): RpcError | undefined {
   return { code, message };
 }
 
-/** The whole body, or null once it passes `max` bytes (the rest is not read). */
-async function readBody(req: IncomingMessage, max: number): Promise<Buffer | null> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > max) return null;
-    chunks.push(chunk as Buffer);
-  }
-  return Buffer.concat(chunks);
-}
-
-async function readJson(req: IncomingMessage, max = MAX_BODY): Promise<Record<string, unknown> | null> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > max) return null;
-    chunks.push(chunk as Buffer);
-  }
-  if (!size) return null;
-  try {
-    const v = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
 function str(v: unknown, max: number): string | undefined {
   return typeof v === "string" && v.length > 0 ? v.slice(0, max) : undefined;
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a);
-  const bb = Buffer.from(b);
-  return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
