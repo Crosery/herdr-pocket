@@ -13,6 +13,7 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
+  reconcileAssistantUnreadIds,
   sanitizeAssistantBusyLabel,
   sanitizeDecisionBackendConfig,
   sanitizeUserLifecycleState,
@@ -39,7 +40,6 @@ import {
   type SocialProvisionStatus,
   type SocialQrPlatform,
   type UserLifecycleState,
-
   type AssistantMemoryConsolidationResult,
   type AssistantMemoryCreateInput,
   type AssistantMemoryEdge,
@@ -213,6 +213,7 @@ export interface AssistantStoreState {
   memorySummary: NonNullable<AssistantState["memorySummary"]> | null;
   loaded: boolean;
   error: string | null;
+  unreadNoticeIds: readonly string[];
   unread: number;
   resetSeq: number;
 }
@@ -230,6 +231,7 @@ export const assistantStore = createStore<AssistantStoreState>({
   memorySummary: null,
   loaded: false,
   error: null,
+  unreadNoticeIds: [],
   unread: 0,
   resetSeq: 0,
 });
@@ -502,11 +504,30 @@ export function getAssistantWatchRefCount(): number {
   return watchRefCount;
 }
 
+function reconcileDesktopUnread(
+  prev: AssistantStoreState,
+  nextItems: readonly AssistantItem[],
+  incomingItem?: AssistantItem,
+  isNewIncoming?: boolean,
+  isReset?: boolean,
+) {
+  return reconcileAssistantUnreadIds({
+    prevUnreadIds: prev.unreadNoticeIds,
+    prevUnreadCount: prev.unread,
+    nextItems,
+    incomingItem,
+    isNewIncoming,
+    watching: watchRefCount > 0,
+    isReset,
+  });
+}
+
 export function setAssistantWatching(on: boolean): void {
   if (on) {
     watchRefCount += 1;
-    if (assistantStore.get().unread) {
-      assistantStore.set({ unread: 0 });
+    const cur = assistantStore.get();
+    if (cur.unread > 0 || cur.unreadNoticeIds.length > 0) {
+      assistantStore.set(reconcileDesktopUnread(cur, cur.items));
     }
   } else {
     watchRefCount = Math.max(0, watchRefCount - 1);
@@ -644,7 +665,7 @@ function findMatchingPendingSend(
   return null;
 }
 
-function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
+export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
   threadResetEpoch += 1;
   stopEpoch += 1;
   pendingOptimisticSends.clear();
@@ -654,36 +675,18 @@ function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "rem
   serverBusy = false;
   serverBusyLabel = null;
   serverBusyMutationSeq = ++liveMutationSeq;
-  if (mode === "server-switch") {
-    assistantStore.set((prev) => ({
+  assistantStore.set((prev) => {
+    const nextItems = mode === "remote-reset" ? prev.items.filter((x) => !isOptimisticUserItem(x)) : [];
+    return {
       ...prev,
-      items: [],
+      items: nextItems,
       busy: false,
       busyLabel: null,
-      reminders: [],
-      settingsHydrated: false,
-      loaded: false,
-      error: null,
-      unread: 0,
+      ...(mode === "server-switch" ? { reminders: [], settingsHydrated: false, loaded: false, error: null } : {}),
+      ...reconcileDesktopUnread(prev, nextItems, undefined, undefined, true),
       resetSeq: prev.resetSeq + 1,
-    }));
-  } else if (mode === "reset-clear") {
-    assistantStore.set((prev) => ({
-      ...prev,
-      items: [],
-      busy: false,
-      busyLabel: null,
-      resetSeq: prev.resetSeq + 1,
-    }));
-  } else {
-    assistantStore.set((prev) => ({
-      ...prev,
-      items: prev.items.filter((x) => !isOptimisticUserItem(x)),
-      busy: false,
-      busyLabel: null,
-      resetSeq: prev.resetSeq + 1,
-    }));
-  }
+    };
+  });
 }
 
 export interface ApplyAssistantStateMeta {
@@ -795,6 +798,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       memorySummary: s.memorySummary ?? prev.memorySummary,
       loaded: true,
       error: null,
+      ...reconcileDesktopUnread(prev, merged),
     };
   });
 }
@@ -802,56 +806,37 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
 export function upsertAssistantItem(item: AssistantItem): void {
   const activeServer = settingsStore.get().server;
   const epochNow = threadResetEpoch;
-  if (!isOptimisticUserItem(item)) {
-    itemMutationSeqById.set(item.id, ++liveMutationSeq);
-  }
+  if (!isOptimisticUserItem(item)) itemMutationSeqById.set(item.id, ++liveMutationSeq);
   assistantStore.set((prev) => {
     const i = prev.items.findIndex((x) => x.id === item.id);
     if (i >= 0) {
       const next = prev.items.slice();
       const moved = next[i]!.ts !== item.ts;
       next[i] = item;
-      return { ...prev, items: moved ? byTime(next) : next };
+      const nextItems = moved ? byTime(next) : next;
+      return { ...prev, items: nextItems, ...reconcileDesktopUnread(prev, nextItems, item, false) };
     }
-    // Reconcile a canonical server user item against its pending optimistic bubble in-place.
     const matched = findMatchingPendingSend(item, activeServer, epochNow);
     if (matched) {
       matched.reconciled = true;
       const optIdx = prev.items.findIndex((x) => x.id === matched.optId);
       const next = optIdx >= 0 ? prev.items.slice() : [...prev.items, item];
       if (optIdx >= 0) next[optIdx] = item;
-      if (!prev.ready) {
-        optimisticBusyTurn = null;
-      }
-      const effective = computeEffectiveBusyState(activeServer, epochNow);
-      return {
-        ...prev,
-        items: capAssistantItems(next),
-        ...effective,
-      };
+      if (!prev.ready) optimisticBusyTurn = null;
+      const nextItems = capAssistantItems(next);
+      return { ...prev, items: nextItems, ...computeEffectiveBusyState(activeServer, epochNow), ...reconcileDesktopUnread(prev, nextItems, item, true) };
     }
     const items = capAssistantItems([...prev.items, item]);
     if (item.role === "assistant") {
-      if (!hasActiveUnreconciledSend(activeServer, epochNow)) {
-        optimisticBusyTurn = null;
-      }
+      if (!hasActiveUnreconciledSend(activeServer, epochNow)) optimisticBusyTurn = null;
       if (item.error) {
         serverBusy = false;
         serverBusyLabel = null;
         serverBusyMutationSeq = liveMutationSeq;
       }
-      const effective = computeEffectiveBusyState(activeServer, epochNow);
-      return {
-        ...prev,
-        items,
-        ...effective,
-      };
+      return { ...prev, items, ...computeEffectiveBusyState(activeServer, epochNow), ...reconcileDesktopUnread(prev, items, item, true) };
     }
-    return {
-      ...prev,
-      items,
-      unread: item.role === "notice" && watchRefCount === 0 ? prev.unread + 1 : prev.unread,
-    };
+    return { ...prev, items, ...reconcileDesktopUnread(prev, items, item, true) };
   });
 }
 
@@ -1250,19 +1235,16 @@ export async function sendToAssistant(text: string, opts?: SendToAssistantOption
       if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
         optimisticBusyTurn = null;
       }
+      const capped = capAssistantItems(next);
+      const unreadPatch = reconcileDesktopUnread(prev, capped, r.item, !hasCanonical);
       if (stoppedWhileInFlight) {
         // Explicit Stop ran while this POST was in flight: reconcile the item without
         // ever flipping `busy` back to `true` from the superseded turn.
         const effective = computeEffectiveBusyState(server, sendEpoch);
-        return {
-          ...prev,
-          items: capAssistantItems(next),
-          busy: prev.busy ? effective.busy : false,
-          busyLabel: prev.busy ? effective.busyLabel : null,
-        };
+        return { ...prev, items: capped, busy: prev.busy ? effective.busy : false, busyLabel: prev.busy ? effective.busyLabel : null, ...unreadPatch };
       }
       const effective = computeEffectiveBusyState(server, sendEpoch);
-      return { ...prev, items: capAssistantItems(next), ...effective };
+      return { ...prev, items: capped, ...effective, ...unreadPatch };
     });
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
@@ -1350,38 +1332,20 @@ export async function ackAssistantIncident(
     );
 
   // Snapshot prior matching items so failed HTTP calls roll back atomically without losing concurrent updates.
+  const priorSnap = assistantStore.get();
   const priorById = new Map<string, AssistantItem>();
-  for (const it of assistantStore.get().items) {
-    if (matchesKey(it)) {
-      priorById.set(it.id, {
-        ...it,
-        ...(it.notice ? { notice: { ...it.notice } } : {}),
-      });
-    }
+  for (const it of priorSnap.items) {
+    if (matchesKey(it)) priorById.set(it.id, { ...it, ...(it.notice ? { notice: { ...it.notice } } : {}) });
   }
 
-  assistantStore.set((prev) => ({
-    ...prev,
-    items: prev.items.map((it) => {
+  assistantStore.set((prev) => {
+    const nextItems = prev.items.map((it) => {
       if (!matchesKey(it)) return it;
-      return {
-        ...it,
-        acknowledged: true,
-        acknowledgedAt: nowTs,
-        acknowledgedBy: "Herdr Pocket",
-        ...(it.notice
-          ? {
-              notice: {
-                ...it.notice,
-                acknowledged: true,
-                acknowledgedAt: nowTs,
-                acknowledgedBy: "Herdr Pocket",
-              },
-            }
-          : {}),
-      };
-    }),
-  }));
+      const patch = { acknowledged: true, acknowledgedAt: nowTs, acknowledgedBy: "Herdr Pocket" };
+      return { ...it, ...patch, ...(it.notice ? { notice: { ...it.notice, ...patch } } : {}) };
+    });
+    return { ...prev, items: nextItems, ...reconcileDesktopUnread(prev, nextItems) };
+  });
 
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return { ok: true };
@@ -1393,9 +1357,8 @@ export async function ackAssistantIncident(
     return { ok: true };
   } catch (err) {
     // Atomic rollback to pre-ack snapshot on HTTP 500 / network error
-    assistantStore.set((prev) => ({
-      ...prev,
-      items: prev.items.map((it) => {
+    assistantStore.set((prev) => {
+      const nextItems = prev.items.map((it) => {
         const snap = priorById.get(it.id);
         if (!snap) return it;
         return {
@@ -1405,8 +1368,18 @@ export async function ackAssistantIncident(
           acknowledgedBy: snap.acknowledgedBy,
           ...(snap.notice ? { notice: { ...snap.notice } } : {}),
         };
-      }),
-    }));
+      });
+      return {
+        ...prev,
+        items: nextItems,
+        ...reconcileAssistantUnreadIds({
+          prevUnreadIds: [...prev.unreadNoticeIds, ...priorSnap.unreadNoticeIds],
+          prevUnreadCount: prev.unread + priorSnap.unread,
+          nextItems,
+          watching: watchRefCount > 0,
+        }),
+      };
+    });
     const rawMsg = err instanceof Error ? err.message : String(err || "确认失败");
     return {
       ok: false,
