@@ -42,6 +42,7 @@ import {
   formatEffortLabel,
   formatUserModelDisplayName,
   getCommonAcpHarnessEntry,
+  groupQuietBackgroundNotices,
   inferAgentModelAndThinking,
   mergeAcpHarnessModelChoices,
   normalizeAcpFallbacksOnPrimarySwitch,
@@ -70,6 +71,7 @@ import {
   formatOriginMicroIndicator,
   isInlineProseNotice,
 } from "../components/AssistantInlineProseNotice";
+import { QuietBackgroundNoticeGroup } from "../components/QuietBackgroundNoticeGroup";
 import {
   assistantAvatarStore,
   deriveCompanionExpression,
@@ -2662,6 +2664,20 @@ export function AssistantTurnProgressPreview({
   );
 }
 
+function openAssistantNoticeFile(rawTarget: string, linkedAgentKey?: string): void {
+  if (linkedAgentKey) {
+    const linked = allAgents(liveStore.get().agents).find((a) => a.key === linkedAgentKey);
+    if (linked && openAgentFileTarget(linked, rawTarget)) return;
+  }
+  const parsed = parseFileTarget(rawTarget);
+  if (!parsed) return;
+  openFileTab("local", parsed.path, parsed.title, {
+    absPath: parsed.absPath ?? parsed.path,
+    line: parsed.line,
+    endLine: parsed.endLine,
+  });
+}
+
 const AssistantMessages = memo(function AssistantMessages({
   items,
   busy = false,
@@ -2676,32 +2692,29 @@ const AssistantMessages = memo(function AssistantMessages({
   onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
-  const saveTask = useCallback((title: string, notes?: string) => {
-    createTaskFromAssistant(title, { notes });
-    toast(`已添加任务：${title}`);
-  }, [toast]);
+  const saveTask = useCallback((title: string, notes?: string) => { createTaskFromAssistant(title, { notes }); toast(`已添加任务：${title}`); }, [toast]);
   const reportError = useCallback((error: unknown) => toast(assistantActionError(error, "操作失败，请稍后再试"), true), [toast]);
-  const latestPendingId = useMemo(
-    () => findLatestPendingAssistantItemId(items, busy),
-    [items, busy],
-  );
-  return items.map((item) => {
-    const isLatestPending = Boolean(latestPendingId && item.id === latestPendingId);
-    const isTurnActive = resolveIsAssistantTurnActive(item, {
-      busy,
-      isLatestPendingAssistantItem: isLatestPending,
-    });
+  const latestPendingId = useMemo(() => findLatestPendingAssistantItemId(items, busy), [items, busy]);
+  const groupedEntries = useMemo(() => groupQuietBackgroundNotices(items), [items]);
+  const ackIncident = useCallback((incidentKey: string) => ackAssistantIncident(incidentKey, "app"), []);
+  return groupedEntries.map((entry) => {
+    if (entry.kind === "quiet_group") {
+      return (
+        <QuietBackgroundNoticeGroup
+          key={entry.key}
+          items={entry.items}
+          onOpenAgent={onOpenAgent}
+          onOpenTask={() => openTasksTab()}
+          onOpenFile={openAssistantNoticeFile}
+          onAckIncident={ackIncident}
+          onPrefillReply={onPrefillPrompt}
+        />
+      );
+    }
+    const item = entry.item;
+    const isTurnActive = resolveIsAssistantTurnActive(item, { busy, isLatestPendingAssistantItem: Boolean(latestPendingId && item.id === latestPendingId) });
     return (
-      <AssistantBubble
-        key={item.id}
-        item={item}
-        isTurnActive={isTurnActive}
-        busyLabel={isTurnActive ? busyLabel : null}
-        onOpenAgent={onOpenAgent}
-        onSaveTask={saveTask}
-        onError={reportError}
-        onPrefillPrompt={onPrefillPrompt}
-      />
+      <AssistantBubble key={item.id} item={item} isTurnActive={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />
     );
   });
 });
@@ -2753,9 +2766,7 @@ const AssistantBubble = memo(function AssistantBubble({
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-  }, []);
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
   const handleCopyReply = useCallback(() => {
     const clean = (item.text ?? "").trim();
     if (!clean) return;
@@ -2763,26 +2774,10 @@ const AssistantBubble = memo(function AssistantBubble({
     setCopiedReply(true);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     const REPLY_COPY_FEEDBACK_MS = 1600;
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedReply(false);
-      copyTimerRef.current = null;
-    }, REPLY_COPY_FEEDBACK_MS);
+    copyTimerRef.current = window.setTimeout(() => { setCopiedReply(false); copyTimerRef.current = null; }, REPLY_COPY_FEEDBACK_MS);
   }, [item.text]);
   const handleOpenFile = useCallback(
-    (rawTarget: string) => {
-      const linkedAgentKey = item.notice?.agent ?? item.action?.agent;
-      if (linkedAgentKey) {
-        const linked = allAgents(liveStore.get().agents).find((a) => a.key === linkedAgentKey);
-        if (linked && openAgentFileTarget(linked, rawTarget)) return;
-      }
-      const parsed = parseFileTarget(rawTarget);
-      if (!parsed) return;
-      openFileTab("local", parsed.path, parsed.title, {
-        absPath: parsed.absPath ?? parsed.path,
-        line: parsed.line,
-        endLine: parsed.endLine,
-      });
-    },
+    (rawTarget: string) => openAssistantNoticeFile(rawTarget, item.notice?.agent ?? item.action?.agent),
     [item.action?.agent, item.notice?.agent],
   );
 
@@ -2919,17 +2914,12 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   if (item.notice) {
-    const n = item.notice;
+    const n = item.triageTier !== undefined && item.notice.triageTier === undefined
+      ? { ...item.notice, triageTier: item.triageTier }
+      : item.notice;
     if (isInlineProseNotice(n)) {
       return (
-        <AssistantInlineProseNotice
-          notice={n}
-          onOpenAgent={onOpenAgent}
-          onOpenTask={() => openTasksTab()}
-          onOpenFile={handleOpenFile}
-          onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")}
-          onPrefillReply={onPrefillPrompt}
-        />
+        <AssistantInlineProseNotice notice={n} onOpenAgent={onOpenAgent} onOpenTask={() => openTasksTab()} onOpenFile={handleOpenFile} onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")} onPrefillReply={onPrefillPrompt} />
       );
     }
     const vis = noticeBadgeVisual(n);

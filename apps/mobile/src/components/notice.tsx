@@ -12,6 +12,8 @@ import { router } from "expo-router";
 import {
   channelDisplayLabel,
   isOpaqueProtocolSender,
+  resolveNoticeVisualTone,
+  stripLeadingDuplicateAnchorPrefix,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -129,9 +131,11 @@ const META_LINK_HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 } as const;
 
 export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   anchors,
+  quiet = false,
   onSelectAnchor,
 }: {
   anchors: readonly AssistantInlineAnchor[];
+  quiet?: boolean;
   onSelectAnchor: (anchor: AssistantInlineAnchor) => void;
 }) {
   const p = usePalette();
@@ -170,6 +174,7 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
               borderWidth: StyleSheet.hairlineWidth,
               borderColor: a.status === "urgent" ? p.errorBorder : p.divider,
               maxWidth: "100%",
+              opacity: quiet ? 0.84 : 1,
             })}
           >
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor }} />
@@ -601,14 +606,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
       ) : null}
 
       {secondaryActions.length > 0 ? (
-        <MobileInlineSecondaryActions
-          palette={p}
-          actions={secondaryActions}
-          acking={acking}
-          onAction={(act) => {
-            void handleAction(act);
-          }}
-        />
+        <MobileInlineSecondaryActions palette={p} actions={secondaryActions} acking={acking} onAction={(act) => void handleAction(act)} />
       ) : null}
 
       {hasMetaRow ? (
@@ -652,9 +650,7 @@ export const MobileInlineExtras = memo(function MobileInlineExtras({
               accessibilityRole="button"
               hitSlop={META_LINK_HIT_SLOP}
               disabled={acking}
-              onPress={() => {
-                void handleAction(ackAction);
-              }}
+              onPress={() => void handleAction(ackAction)}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -753,10 +749,20 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     return out;
   }, [leadStatus, notice.agent, notice.anchors, notice.origin, notice.taskId, notice.title]);
 
+  const noticeTone = useMemo(() => resolveNoticeVisualTone(notice, item.triageTier), [item.triageTier, notice]);
+  const isQuiet = noticeTone === "quiet";
+  const toneBorderStyle =
+    noticeTone === "urgent"
+      ? { borderLeftWidth: 2, borderLeftColor: p.error, paddingLeft: 10 }
+      : noticeTone === "waiting"
+        ? { borderLeftWidth: 2, borderLeftColor: p.warn, paddingLeft: 10 }
+        : undefined;
+
   const proseRuns = useMemo(() => {
     const raw = notice.body || notice.title;
-    const { segments } = splitMobileProseWithAnchors(raw, anchors);
-    const merged = segments
+    const { segments, unreferencedAnchors } = splitMobileProseWithAnchors(raw, anchors);
+    const hasEmbeddedAnchors = segments.some((s) => s.kind === "anchor");
+    const rawMerged = segments
       .map((s) =>
         s.kind === "anchor" && s.anchor
           ? `「${formatMobileAnchorLabel(s.anchor.label, s.anchor.channel, s.anchor.targetKind)}」`
@@ -764,6 +770,10 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       )
       .join("")
       .trim();
+    const lead = !hasEmbeddedAnchors ? unreferencedAnchors[0] : undefined;
+    const merged = lead
+      ? stripLeadingDuplicateAnchorPrefix(rawMerged, formatMobileAnchorLabel(lead.label, lead.channel, lead.targetKind))
+      : rawMerged;
     return parseMobileInlineMarkdownRuns(merged);
   }, [anchors, notice.body, notice.title]);
 
@@ -879,48 +889,25 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
     [notice.deliveredChannels, notice.origin?.deliveredChannels],
   );
 
+  const bodyColor = isQuiet ? p.muted : p.ink;
   return (
-    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 6, paddingHorizontal: 2, paddingVertical: 2 }}>
+    <View
+      testID={`mobile-inline-prose-${noticeTone}`}
+      style={[{ alignSelf: "stretch", alignItems: "flex-start", gap: isQuiet ? 4 : 6, paddingHorizontal: 2, paddingVertical: isQuiet ? 1 : 2 }, toneBorderStyle]}
+    >
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, opacity: notice.acknowledged ? 0.86 : 1 }}>
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            backgroundColor: leadDotColor,
-            opacity: notice.acknowledged ? 0.45 : 1,
-            marginTop: 8,
-          }}
-        />
-        <Text style={{ flex: 1, color: p.ink, fontSize: 15 * scale, lineHeight: 22.5 * scale, fontFamily: fonts.body }}>
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: leadDotColor, opacity: notice.acknowledged ? 0.45 : 1, marginTop: isQuiet ? 7 : 8 }} />
+        <Text style={{ flex: 1, color: bodyColor, fontSize: (isQuiet ? 13.5 : 15) * scale, lineHeight: (isQuiet ? 20 : 22.5) * scale, fontFamily: fonts.body }}>
           {proseRuns.map((run, idx) => {
-            if (run.kind === "bold") {
-              return (
-                <Text key={idx} style={{ fontFamily: fonts.bodyBold, color: p.ink }}>
-                  {run.text}
-                </Text>
-              );
-            }
-            if (run.kind === "code") {
-              return (
-                <Text key={idx} style={{ fontFamily: fonts.mono, backgroundColor: p.surface2, color: p.ink }}>
-                  {` ${run.text} `}
-                </Text>
-              );
-            }
-            if (run.kind === "italic") {
-              return (
-                <Text key={idx} style={{ fontStyle: "italic" }}>
-                  {run.text}
-                </Text>
-              );
-            }
+            if (run.kind === "bold") return <Text key={idx} style={{ fontFamily: fonts.bodyBold, color: bodyColor }}>{run.text}</Text>;
+            if (run.kind === "code") return <Text key={idx} style={{ fontFamily: fonts.mono, backgroundColor: p.surface2, color: bodyColor }}>{` ${run.text} `}</Text>;
+            if (run.kind === "italic") return <Text key={idx} style={{ fontStyle: "italic" }}>{run.text}</Text>;
             return <Text key={idx}>{run.text}</Text>;
           })}
         </Text>
       </View>
 
-      {anchors.length > 0 ? <InlineAnchorStrip anchors={anchors} onSelectAnchor={activateAnchor} /> : null}
+      {anchors.length > 0 ? <InlineAnchorStrip anchors={anchors} quiet={isQuiet} onSelectAnchor={activateAnchor} /> : null}
 
       {peekAnchor ? (
         <View
@@ -962,14 +949,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       ) : null}
 
       {secondaryActions.length > 0 ? (
-        <MobileInlineSecondaryActions
-          palette={p}
-          actions={secondaryActions}
-          acking={acking}
-          onAction={(act) => {
-            void handleAction(act);
-          }}
-        />
+        <MobileInlineSecondaryActions palette={p} actions={secondaryActions} acking={acking} onAction={(act) => void handleAction(act)} />
       ) : null}
 
       <View
@@ -1021,9 +1001,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
               accessibilityRole="button"
               hitSlop={META_LINK_HIT_SLOP}
               disabled={acking}
-              onPress={() => {
-                void handleAction(ackAction);
-              }}
+              onPress={() => void handleAction(ackAction)}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -1050,18 +1028,8 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
           palette={p}
           rows={detailRows}
           fallbackStatus={leadStatus}
-          onJumpAgent={(key) => {
-            silentAckOnJump();
-            router.push({ pathname: "/agent/[key]", params: { key } });
-          }}
-          onOpenTask={
-            onOpenTask
-              ? (id) => {
-                  silentAckOnJump();
-                  onOpenTask(id);
-                }
-              : undefined
-          }
+          onJumpAgent={(key) => { silentAckOnJump(); router.push({ pathname: "/agent/[key]", params: { key } }); }}
+          onOpenTask={onOpenTask ? (id) => { silentAckOnJump(); onOpenTask(id); } : undefined}
         />
       ) : null}
 
