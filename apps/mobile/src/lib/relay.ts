@@ -1495,7 +1495,7 @@ class SocketLink implements Link {
         if (link.kind === "webrtc-p2p" && this.subscribed(to)) {
           const probe = await link.runBurstHealthProbe(useLive.getState().rttMs);
           if (!current() || !link.open) return link.close();
-          if (!probe.ok) {
+          if (!probe.ok && (probe.transportFailed || probe.proxyHairpin || !probe.portalEligible)) {
             t.stallEvictions += 1;
             t.fails += 1;
             const backoffMs = probe.proxyHairpin ? computeHairpinBackoffMs(t.stallEvictions) : computeMobileDirectStallBackoffMs(t.stallEvictions);
@@ -1522,7 +1522,7 @@ class SocketLink implements Link {
             }
             void link.runBurstHealthProbe(useLive.getState().rttMs).then((probe) => {
               if (this.closed || this.direct.get(to) !== link || !link.open) return;
-              if (!probe.ok) {
+              if (!probe.ok && (probe.transportFailed || probe.proxyHairpin || !probe.portalEligible)) {
                 link.evictForStall(probe.proxyHairpin ? `proxy-hairpin:${probe.hairpinReason ?? "detected"}` : "burst-probe-failed");
               }
             });

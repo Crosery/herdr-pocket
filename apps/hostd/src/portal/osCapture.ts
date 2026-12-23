@@ -1604,11 +1604,18 @@ private final class VideoToolboxEncoder {
   }
 
   deinit {
-    if let sess = session { VTCompressionSessionInvalidate(sess) }
+    lock.lock()
+    let sess = session
+    session = nil
+    lock.unlock()
+    if let s = sess { VTCompressionSessionInvalidate(s) }
   }
 
   func updateBitrate(_ nextBitrate: Int) {
-    guard nextBitrate > 0, let sess = session else { return }
+    guard nextBitrate > 0 else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    guard let sess = session else { return }
     let clamped = max(400_000, min(24_000_000, nextBitrate))
     if abs(clamped - targetBitrate) * 10 < max(1, targetBitrate) { return }
     targetBitrate = clamped
@@ -2994,6 +3001,7 @@ export class OsCaptureDriver {
   private deps: OsCaptureDeps;
   private macHelperBin: string | null = null;
   private macHelperTried = false;
+  private macHelperInflight: Promise<string | null> | null = null;
   private winHelperBin: string | null = null;
   private winHelperTried = false;
   private macScreenRecordingCache: { denied: boolean; accessibility: boolean; viaBridge: boolean; at: number } | null = null;
@@ -3180,10 +3188,19 @@ export class OsCaptureDriver {
     }
   }
 
-  private async ensureMacHelper(): Promise<string | null> {
-    if (this.macHelperBin && existsSync(this.macHelperBin)) return this.macHelperBin;
-    if (this.macHelperTried) return null;
+  private ensureMacHelper(): Promise<string | null> {
+    if (this.macHelperBin && existsSync(this.macHelperBin)) return Promise.resolve(this.macHelperBin);
+    if (this.macHelperInflight) return this.macHelperInflight;
+    if (this.macHelperTried) return Promise.resolve(null);
     this.macHelperTried = true;
+    const p = this.ensureMacHelperOnce().finally(() => {
+      if (this.macHelperInflight === p) this.macHelperInflight = null;
+    });
+    this.macHelperInflight = p;
+    return p;
+  }
+
+  private async ensureMacHelperOnce(): Promise<string | null> {
     const binDir = this.deps.binDir ?? join(stateDir(), "bin");
     const binPath = join(binDir, "hp-mac-portal-v3");
     const srcPath = join(binDir, "hp-mac-portal-v3.swift");
@@ -3886,13 +3903,10 @@ export class OsCaptureDriver {
       }
     }
 
+    const bitrateKey = typeof opts?.targetBitrateBps === "number" && Number.isFinite(opts.targetBitrateBps) && opts.targetBitrateBps > 0 ? Math.round(opts.targetBitrateBps) : 0;
     const inflightKey = preferredVideoCodec
-      ? `${cacheKey}:v:${sinceNativeSeq ?? "0"}:${forceKeyframe ? "k" : "p"}`
-      : freshSinceMs
-        ? `${cacheKey}:f${freshSinceMs}`
-        : sinceNativeSeq
-          ? `${cacheKey}:s${sinceNativeSeq}`
-          : cacheKey;
+      ? `${cacheKey}:v:${bitrateKey}:${sinceNativeSeq ?? "0"}:${forceKeyframe ? "k" : "p"}`
+      : freshSinceMs ? `${cacheKey}:f${freshSinceMs}` : sinceNativeSeq ? `${cacheKey}:s${sinceNativeSeq}` : cacheKey;
     const existing = this.captureInflight.get(inflightKey);
     if (existing) {
       const f = await existing;

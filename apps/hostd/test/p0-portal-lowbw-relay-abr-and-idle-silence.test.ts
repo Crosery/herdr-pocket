@@ -5,6 +5,9 @@
  * up to `60 fps`), zero-byte static idle silence, and live transport propagation into capture args.
  */
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
   PortalIdleSilenceController,
@@ -21,9 +24,13 @@ import {
   PORTAL_RELAY_CONGESTED_FPS,
   PORTAL_RELAY_MAX_BITRATE_BPS,
   PORTAL_RELAY_MAX_FPS,
+  PORTAL_RELAY_MAX_WIDTH_CAP,
   PORTAL_RELAY_MIN_BITRATE_BPS,
+  PORTAL_RELAY_PRESSURE_QUALITY_CAP,
   PORTAL_RELAY_PRESSURE_REPLACEMENT_RATIO,
   PORTAL_RELAY_PRESSURE_RTT_MS,
+  PORTAL_RELAY_PRESSURE_WIDTH_CAP,
+  PORTAL_RELAY_QUALITY_CAP,
   PORTAL_RELAY_SEVERE_FPS,
   PORTAL_RELAY_SEVERE_RTT_MS,
   buildMacCaptureCliArgs,
@@ -32,7 +39,7 @@ import {
   resolvePortalTransportBudget,
   shouldSkipIdenticalPortalFrame,
 } from "../src/portal/lowBwProfile.ts";
-import { MAC_SWIFT_SRC } from "../src/portal/osCapture.ts";
+import { MAC_SWIFT_SRC, OsCaptureDriver } from "../src/portal/osCapture.ts";
 
 const PBT_SEEDS = 200;
 const STATIC_SILENCE_FRAMES = 500;
@@ -183,6 +190,32 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
     }
     assert.equal(videoIdleBytes, 0, "post-sharpening H.264 idle silence MUST emit strictly 0 bytes");
     assert.equal(cadence.isIdleSilent(), true);
+
+    // 3. [QA P1-3] Full-buffer lossless hash: 16 KB JPEG differing by ONLY 2 middle bytes MUST NOT collide!
+    const jpeg16kA = Buffer.alloc(16 * 1024, 0x55);
+    const jpeg16kB = Buffer.from(jpeg16kA);
+    jpeg16kB[4096] = 0xaa;
+    jpeg16kB[4097] = 0xbb;
+    const fp16kA = computePortalFrameFingerprint({ ...frameA, rawBytes: jpeg16kA, byteLength: jpeg16kA.byteLength });
+    const fp16kB = computePortalFrameFingerprint({ ...frameA, rawBytes: jpeg16kB, byteLength: jpeg16kB.byteLength });
+    assert.notEqual(fp16kA, fp16kB, "2-byte mid-buffer mutation in 16KB JPEG MUST produce distinct full-buffer SHA-256 fingerprint");
+    assert.equal(shouldSkipIdenticalPortalFrame({ allowDedup: true, previousFingerprint: fp16kA, currentFingerprint: fp16kB, mime: "image/jpeg" }), false);
+    assert.equal(shouldSkipIdenticalPortalFrame({ allowDedup: true, previousFingerprint: fp16kA, currentFingerprint: fp16kA, mime: "image/jpeg" }), true);
+
+    // 4. [QA P1-3] Non-IDR inter-frame H.264/HEVC video units MUST NEVER be dropped by byte fingerprint!
+    for (const mime of ["video/h264", "video/hevc"] as const) {
+      assert.equal(
+        shouldSkipIdenticalPortalFrame({
+          allowDedup: true,
+          previousFingerprint: fpA,
+          currentFingerprint: fpA,
+          mime,
+          keyframe: false,
+        }),
+        false,
+        `non-IDR ${mime} P-frame must never be dropped by byte fingerprint (protects reference chain)`,
+      );
+    }
   });
 
   test("PortalManager propagates transport bitrate/FPS into capture CLI args and keeps static Relay stream at 0 duplicate bytes beyond 2.8s", async (t) => {
@@ -197,6 +230,9 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
       cwd: "/workspace/demo",
     } as unknown as Agent;
 
+    const binDir = mkdtempSync(join(tmpdir(), "hp-portal-lowbw-"));
+    writeFileSync(join(binDir, "hp-mac-portal-v3"), "");
+    t.after(() => rmSync(binDir, { recursive: true, force: true }));
     const mgr = new PortalManager({
       hostId: () => "host-lowbw",
       getAgents: () => [fakeAgent],
@@ -207,6 +243,7 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
       onPortalEvent: () => {},
       captureDeps: {
         platform: "darwin",
+        binDir,
         hasCmd: () => true,
         pathExists: () => true,
         execBin: async (_cmd, args) => {
@@ -221,7 +258,10 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
           }
           if (args[0] === "capture") {
             capturedMacArgs.push([...args]);
-            return { code: 0, stderr: `codec:h264\nkeyframe:${capturedMacArgs.length === 1 ? 1 : 0}\ndims:${HD_WIDTH}x${HD_HEIGHT}\n`, stdout: staticBytes };
+            if (capturedMacArgs.length === 1) {
+              return { code: 0, stderr: `codec:h264\nkeyframe:1\nseq:1\ndims:${HD_WIDTH}x${HD_HEIGHT}\n`, stdout: staticBytes };
+            }
+            return { code: 0, stderr: `unchanged\ncodec:h264\nseq:1\ndims:${HD_WIDTH}x${HD_HEIGHT}\n`, stdout: Buffer.alloc(0) };
           }
           return { code: 0, stderr: "", stdout: Buffer.alloc(0) };
         },
@@ -276,7 +316,7 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
     const relayFrames = relayEvents.filter((e) => e.kind === "portal_frame");
     assert.equal(relayFrames.length, 1, "static Relay stream must never resend identical frame payload");
 
-    // 4. Verify CLI arg builder and Swift VideoToolbox bitrate + DataRateLimits wiring
+    // 4. Verify CLI arg builder and thread-safe Swift VideoToolbox bitrate + DataRateLimits wiring
     const built = buildMacCaptureCliArgs("screen:0", {
       maxWidth: 1600,
       quality: 72,
@@ -287,7 +327,93 @@ describe("P0 Hostd Low-Bandwidth Relay Portal ABR & Zero-Byte Idle Silence", () 
       targetBitrateBps: 1_200_000,
     });
     assert.equal(built[10], "1200000");
-    assert.match(MAC_SWIFT_SRC, /func updateBitrate\(_ nextBitrate: Int\)/);
+    assert.match(MAC_SWIFT_SRC, /func updateBitrate\(_ nextBitrate: Int\)\s*\{\s*guard nextBitrate > 0 else \{ return \}\s*lock\.lock\(\)\s*defer \{ lock\.unlock\(\) \}/);
     assert.match(MAC_SWIFT_SRC, /kVTCompressionPropertyKey_DataRateLimits/);
+  });
+
+  test("pendingKeyframe JPEG fallback is never dropped by dedup, CDP browser stream obeys Relay low-BW caps, and OsCaptureDriver separates bitrate inflightKeys", async (t) => {
+    // 1. [QA P1-3] pendingKeyframe JPEG fallback with identical bytes MUST be delivered and cleared ONLY after send!
+    const identicalJpeg = Buffer.from("identical-recovery-jpeg-bytes");
+    let captureNum = 0;
+    const fakeAgent = { key: "host-k/hc:a1", name: "a1", tool: "shell", status: "idle", hostId: "host-k", cwd: "/workspace/demo" } as unknown as Agent;
+    const binDir = mkdtempSync(join(tmpdir(), "hp-portal-p1-"));
+    writeFileSync(join(binDir, "hp-mac-portal-v3"), "");
+    t.after(() => rmSync(binDir, { recursive: true, force: true }));
+    const mgr = new PortalManager({
+      hostId: () => "host-k",
+      getAgents: () => [fakeAgent],
+      getTerminals: () => new Map(),
+      getFilesOptions: () => ({}),
+      getDirectInfo: () => ({ port: null, addrs: [], connectedCount: 0 }),
+      hasRemoteViewers: () => true,
+      onPortalEvent: () => {},
+      captureDeps: {
+        platform: "darwin",
+        binDir,
+        hasCmd: () => true,
+        pathExists: () => true,
+        execBin: async (_cmd, args) => {
+          if (args[0] === "list") {
+            return { code: 0, stderr: "", stdout: Buffer.from(JSON.stringify([{ id: "screen:0", appName: "macOS", title: "Desktop", isScreen: true, bounds: { x: 0, y: 0, width: HD_WIDTH, height: HD_HEIGHT } }])) };
+          }
+          if (args[0] === "capture") {
+            captureNum += 1;
+            return { code: 0, stderr: `seq:${captureNum}\ndims:${HD_WIDTH}x${HD_HEIGHT}\n`, stdout: identicalJpeg };
+          }
+          return { code: 0, stderr: "", stdout: Buffer.alloc(0) };
+        },
+      },
+    });
+    t.after(() => mgr.stop());
+    const opened = await mgr.openPortal({ agentKey: fakeAgent.key, kind: "window", windowId: "screen:0" });
+    const frames: PortalStreamEvent[] = [];
+    const stop = mgr.subscribe("sub-pli", { portalId: opened.item.id, fps: 30, maxWidth: 1600, quality: 72, binaryFrames: true, videoCodecs: ["h264"], transport: "relay" }, (ev) => {
+      if (ev.kind === "portal_frame") frames.push(ev);
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(frames.length, 1, "initial JPEG fallback emitted");
+    // Request explicit keyframe while screen bytes remain identical -> MUST deliver recovery frame (not drop via dedup!)
+    await mgr.sendInput(opened.item.id, { type: "config", keyframe: true }, undefined);
+    await new Promise((r) => setTimeout(r, 80));
+    stop();
+    assert.ok(frames.length >= 2, `forced keyframe JPEG fallback MUST NOT be silently dropped by dedup (got ${frames.length})`);
+
+    // 2. [QA P1-3] CDP browser stream (`computeBestBrowserScreencastConfig`) enforces Relay low-BW caps & RTT step-down!
+    const stopBrowserRelay = mgr.subscribe("sub-br-relay", { portalId: "br-1", fps: 60, maxWidth: 2560, quality: 90, transport: "relay" }, () => {});
+    const cfgHealthy = (mgr as unknown as { computeBestBrowserScreencastConfig: (id: string) => { maxWidth: number; quality: number } | null }).computeBestBrowserScreencastConfig("br-1");
+    assert.ok(cfgHealthy);
+    assert.ok(cfgHealthy.maxWidth <= PORTAL_RELAY_MAX_WIDTH_CAP, `Relay browser maxWidth=${cfgHealthy.maxWidth} must be <= ${PORTAL_RELAY_MAX_WIDTH_CAP}`);
+    assert.ok(cfgHealthy.quality <= PORTAL_RELAY_QUALITY_CAP, `Relay browser quality=${cfgHealthy.quality} must be <= ${PORTAL_RELAY_QUALITY_CAP}`);
+
+    const watcher = (mgr as unknown as { streamWatchers: Map<string, { rttEwmaMs: number }> }).streamWatchers.get("sub-br-relay")!;
+    watcher.rttEwmaMs = PORTAL_RELAY_PRESSURE_RTT_MS + 40;
+    const cfgPressured = (mgr as unknown as { computeBestBrowserScreencastConfig: (id: string) => { maxWidth: number; quality: number } | null }).computeBestBrowserScreencastConfig("br-1");
+    assert.ok(cfgPressured);
+    assert.ok(cfgPressured.maxWidth <= PORTAL_RELAY_PRESSURE_WIDTH_CAP);
+    assert.ok(cfgPressured.quality <= PORTAL_RELAY_PRESSURE_QUALITY_CAP);
+    stopBrowserRelay();
+
+    // 3. [QA P2-1] OsCaptureDriver separates inflightKey by targetBitrateBps AND single-flights cold ensureMacHelper
+    const seenBitrates: string[] = [];
+    const driver = new OsCaptureDriver({
+      platform: "darwin",
+      binDir,
+      hasCmd: () => true,
+      pathExists: () => true,
+      execBin: async (_cmd, args) => {
+        if (args[0] === "capture") {
+          seenBitrates.push(args[10] ?? "0");
+          await new Promise((r) => setTimeout(r, 25));
+          return { code: 0, stderr: "codec:h264\nkeyframe:1\ndims:1280x720\n", stdout: Buffer.from("nal") };
+        }
+        return { code: 0, stderr: "", stdout: Buffer.alloc(0) };
+      },
+    });
+    t.after(() => driver.dispose());
+    await Promise.all([
+      driver.captureWindow("screen:0", { maxWidth: 1280, quality: 72, fps: 30, preferredVideoCodec: "h264", forceKeyframe: true, targetBitrateBps: 1_200_000 }),
+      driver.captureWindow("screen:0", { maxWidth: 1280, quality: 72, fps: 30, preferredVideoCodec: "h264", forceKeyframe: true, targetBitrateBps: 8_000_000 }),
+    ]);
+    assert.deepEqual(seenBitrates.sort(), ["1200000", "8000000"], "Relay & P2P concurrent captures MUST NOT coalesce onto a single wrong-bitrate inflightKey");
   });
 });

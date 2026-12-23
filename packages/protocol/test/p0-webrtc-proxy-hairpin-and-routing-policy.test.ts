@@ -28,6 +28,7 @@ import {
   evaluatePortalWebRtcEligibility,
   isPrivateOrNonPublicIp,
   isProxyHairpinEvictReason,
+  normalizeIpLiteral,
   resolveReadRpcWebRtcTimeoutMs,
   type RpcMethod,
 } from "@herdr-pocket/protocol";
@@ -235,6 +236,57 @@ describe("P0 Protocol WebRTC Proxy-Hairpin & Routing Policy SSOT", () => {
     assert.equal(computeHairpinBackoffMs(12), 1_800_000);
     assert.equal(isProxyHairpinEvictReason("proxy-hairpin:same_public_srflx_high_rtt"), true);
     assert.equal(isProxyHairpinEvictReason("burst-probe-failed"), false);
+  });
+
+  test("IPv4-mapped IPv6 (dotted & hex) and expanded IPv6 loopback/unspecified normalize & classify accurately", () => {
+    // 198.51.100.42 in hex is c633:642a (198=0xc6, 51=0x33, 100=0x64, 42=0x2a)
+    for (const mapped of [
+      "::ffff:198.51.100.42",
+      "::FFFF:198.51.100.42",
+      "[::ffff:198.51.100.42%en0]",
+      "::ffff:c633:642a",
+      "[::FFFF:C633:642A%utun2]",
+      "0:0:0:0:0:ffff:198.51.100.42",
+      "0000:0000:0000:0000:0000:ffff:c633:642a",
+    ]) {
+      assert.equal(normalizeIpLiteral(mapped), DOC_PUBLIC_IP_A, `${mapped} must unwrap to ${DOC_PUBLIC_IP_A}`);
+      assert.equal(isPrivateOrNonPublicIp(mapped), false, `${mapped} is a public RFC 5737 address`);
+      const verdict = detectWebRtcProxyHairpin({
+        localCandidateType: "srflx",
+        remoteCandidateType: "srflx",
+        localIp: DOC_PUBLIC_IP_A,
+        remoteIp: mapped,
+        iceRttMs: HAIRPIN_RTT_MS,
+        relayRttMs: null,
+      });
+      assert.equal(verdict.isHairpin, true, `${mapped} paired with ${DOC_PUBLIC_IP_A} at 240ms must trigger hairpin`);
+      assert.equal(verdict.reason, "same_public_srflx_high_rtt");
+    }
+
+    // Expanded IPv6 loopback, unspecified, and IPv4-mapped private (dotted & hex) MUST be private/non-public
+    const privateMappedAndExpanded = [
+      `::ffff:${makePrivateIpv4(192, 168, 1, 5)}`,
+      "::ffff:c0a8:0105", // 192.168.1.5 in hex
+      "0:0:0:0:0:ffff:0a00:0001", // 10.0.0.1 in hex
+      "0:0:0:0:0:0:0:1",
+      "0000:0000:0000:0000:0000:0000:0000:0001",
+      "[0:0:0:0:0:0:0:1%lo0]",
+      "0:0:0:0:0:0:0:0",
+      "0000:0000:0000:0000:0000:0000:0000:0000",
+      "::0:0:1",
+    ];
+    for (const priv of privateMappedAndExpanded) {
+      assert.equal(isPrivateOrNonPublicIp(priv), true, `${priv} MUST be classified as private/non-public`);
+      const verdict = detectWebRtcProxyHairpin({
+        localCandidateType: "srflx",
+        remoteCandidateType: "srflx",
+        localIp: priv,
+        remoteIp: priv,
+        iceRttMs: HAIRPIN_RTT_MS,
+        relayRttMs: null,
+      });
+      assert.equal(verdict.isHairpin, false, `${priv} must NEVER false-trigger same_public_srflx_high_rtt`);
+    }
   });
 
   test("500-seed deterministic PBT: routing, hairpin, Portal eligibility & backoff invariants never break", () => {

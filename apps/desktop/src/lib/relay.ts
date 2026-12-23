@@ -2178,11 +2178,11 @@ class SocketClient {
     }
     const t = this.directTry.get(to);
     if (t) {
-      if (!manual && Date.now() < t.next) {
-        return;
-      }
-      if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) {
-        return;
+      if (!manual && Date.now() < t.next) return;
+      if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) return;
+      if (manual) {
+        t.hairpinBlockedUntil = 0;
+        t.stallEvictions = 0;
       }
       if (manual || t.next !== Infinity) t.next = 0;
     }
@@ -2285,11 +2285,15 @@ class SocketClient {
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
-    if (now && t.fails > 0) {
-      // Explicit network change, host online transition, or manual retry starts a fresh probe ladder.
-      t.fails = 0;
-      t.next = 0;
-      t.lastError = null;
+    if (now) {
+      // Explicit network change, host online transition, or manual retry clears hairpin cooldown & resets ladder.
+      t.hairpinBlockedUntil = 0;
+      if (t.fails > 0 || t.stallEvictions > 0) {
+        t.fails = 0;
+        t.stallEvictions = 0;
+        t.next = 0;
+        t.lastError = null;
+      }
     }
     t.busy = true;
     let job: Promise<DirectLink | null> | null = null;

@@ -107,16 +107,68 @@ export interface PortalWebRtcEligibilityResult {
 }
 
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-const IPV4_MAPPED_V6_RE = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i;
-const IPV6_ULA_RE = /^f[cd][0-9a-f]{0,2}:/i;
-const IPV6_LINK_LOCAL_RE = /^fe[89ab][0-9a-f]:/i;
-const IPV6_MULTICAST_RE = /^ff[0-9a-f]{0,2}:/i;
+const HEX_GROUP_RE = /^[0-9a-f]{1,4}$/;
 
-function normalizeIpLiteral(raw: string | null | undefined): string {
+function parseIpv4Octets(s: string): [number, number, number, number] | null {
+  const m = IPV4_RE.exec(s);
+  if (!m) return null;
+  const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]), d = Number(m[4]);
+  return a <= 255 && b <= 255 && c <= 255 && d <= 255 ? [a, b, c, d] : null;
+}
+
+function parseIpv6Groups(ip: string): number[] | null {
+  const parts = ip.split("::");
+  if (parts.length > 2) return null;
+  const parseSide = (side: string, allowV4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (allowV4Tail && i === tokens.length - 1 && tok.includes(".")) {
+        const oct = parseIpv4Octets(tok);
+        if (!oct) return null;
+        out.push((oct[0] << 8) | oct[1], (oct[2] << 8) | oct[3]);
+        continue;
+      }
+      if (!HEX_GROUP_RE.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+  const left = parseSide(parts[0]!, parts.length === 1);
+  const right = parts.length === 2 ? parseSide(parts[1]!, true) : [];
+  if (!left || !right) return null;
+  if (parts.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Canonicalizes IPv4/IPv6 candidate literals: strips brackets/zone IDs, unwraps IPv4-mapped IPv6
+ * (both dotted `::ffff:a.b.c.d` and hex `::ffff:hhhh:hhhh` / expanded forms) into dotted IPv4,
+ * and collapses expanded IPv6 loopback (`0:...:1`) / unspecified (`0:...:0`) & hex groups.
+ */
+export function normalizeIpLiteral(raw: string | null | undefined): string {
   if (typeof raw !== "string") return "";
   const stripped = raw.trim().toLowerCase().replace(/^\[|\]$/g, "");
   const zoneIdx = stripped.indexOf("%");
-  return zoneIdx >= 0 ? stripped.slice(0, zoneIdx) : stripped;
+  const clean = zoneIdx >= 0 ? stripped.slice(0, zoneIdx) : stripped;
+  if (!clean) return "";
+  const oct = parseIpv4Octets(clean);
+  if (oct) return `${oct[0]}.${oct[1]}.${oct[2]}.${oct[3]}`;
+  if (clean.includes(":")) {
+    const g = parseIpv6Groups(clean);
+    if (!g) return clean;
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return `${g[6]! >> 8}.${g[6]! & 0xff}.${g[7]! >> 8}.${g[7]! & 0xff}`;
+    }
+    if (g.every((v) => v === 0)) return "::";
+    if (g.slice(0, 7).every((v) => v === 0) && g[7] === 1) return "::1";
+    return g.map((v) => v.toString(16)).join(":");
+  }
+  return clean;
 }
 
 function isPositiveFinite(v: number | null | undefined): v is number {
@@ -125,21 +177,15 @@ function isPositiveFinite(v: number | null | undefined): v is number {
 
 /**
  * Returns true for empty, non-IP, loopback, link-local, RFC 1918, CGNAT/mesh (`100.64.0.0/10`),
- * Fake-IP TUN (`198.18.0.0/15`), multicast, or IPv6 ULA/link-local addresses.
+ * Fake-IP TUN (`198.18.0.0/15`), multicast, or IPv6 ULA/link-local/unspecified addresses.
  * Prevents LAN/same-NAT private addresses from ever false-triggering public `srflx` hairpin checks.
  */
 export function isPrivateOrNonPublicIp(rawIp: string | null | undefined): boolean {
   const ip = normalizeIpLiteral(rawIp);
   if (!ip || ip === "?" || ip.endsWith(".local")) return true;
-  const mapped = IPV4_MAPPED_V6_RE.exec(ip);
-  if (mapped?.[1]) return isPrivateOrNonPublicIp(mapped[1]);
-  const v4 = IPV4_RE.exec(ip);
-  if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    const c = Number(v4[3]);
-    const d = Number(v4[4]);
-    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+  const oct = parseIpv4Octets(ip);
+  if (oct) {
+    const [a, b] = oct;
     if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
     if (a === 169 && b === 254) return true;
@@ -150,7 +196,10 @@ export function isPrivateOrNonPublicIp(rawIp: string | null | undefined): boolea
   }
   if (ip.includes(":")) {
     if (ip === "::" || ip === "::1") return true;
-    if (IPV6_ULA_RE.test(ip) || IPV6_LINK_LOCAL_RE.test(ip) || IPV6_MULTICAST_RE.test(ip)) return true;
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const head = g[0]!;
+    if ((head & 0xfe00) === 0xfc00 || (head & 0xffc0) === 0xfe80 || (head & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;

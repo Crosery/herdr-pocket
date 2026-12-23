@@ -1237,6 +1237,7 @@ export class DirectLink {
   private missedPongs = 0;
   private activeRxPongReprobes = 0;
   private consecutiveTimeouts = 0;
+  private readTimeoutPendingProbe = false;
   private slowRpcCount = 0;
   private lastSlowRpcAt = 0;
   private provenHealthyTraffic = false;
@@ -1639,26 +1640,22 @@ export class DirectLink {
   isDegradedForFileTransfer(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
     if (this.transportKind !== "webrtc") return this.consecutiveTimeouts > 0;
-    if (this.consecutiveTimeouts > 0) return true;
-    if (this.burstProbeTimedOut) return true;
+    if (this.consecutiveTimeouts > 0 || this.readTimeoutPendingProbe || this.burstProbeTimedOut) return true;
     if (this.isProxyHairpin(relayRttMs)) return true;
-    if (!Number.isFinite(this.udpLossRate) || this.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD) {
-      return true;
-    }
-    return false;
+    return !Number.isFinite(this.udpLossRate) || this.udpLossRate >= WEBRTC_LOSS_DEGRADE_THRESHOLD;
   }
 
   /**
    * Adaptive WebRTC-vs-Relay Quality Gate:
-   * Returns true immediately on proxy hairpin, >2% UDP loss, slow/stalled RPCs (>=600ms),
-   * SCTP/host queue congestion, or RTT exceeding `computeInteractiveRttThresholdMs(relayRttMs)`.
+   * Returns true immediately on proxy hairpin, pending post-timeout liveness probe, >2% UDP loss,
+   * slow/stalled RPCs (>=600ms), SCTP/host queue congestion, or RTT > `computeInteractiveRttThresholdMs`.
    */
   isDegradedForInteractive(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
     if (this.transportKind !== "webrtc") return this.isCongested();
     const now = Date.now();
     const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
-    if (this.consecutiveTimeouts > 0 || this.burstProbeTimedOut || this.isProxyHairpin(resolvedRelayRtt)) return true;
+    if (this.consecutiveTimeouts > 0 || this.readTimeoutPendingProbe || this.burstProbeTimedOut || this.isProxyHairpin(resolvedRelayRtt)) return true;
     if (this.getInteractiveBufferedAmount() > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
     if (this.hostQueueBytes > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
     if (this.udpLossRate > WEBRTC_LOSS_DEGRADE_THRESHOLD && now - this.lastHighLossAt < WEBRTC_SLOW_DECAY_MS) {
@@ -2584,6 +2581,7 @@ export class DirectLink {
       this.missedPongs = 0;
       this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      this.readTimeoutPendingProbe = false;
       if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const rawQueue =
@@ -2625,6 +2623,7 @@ export class DirectLink {
       this.missedPongs = 0;
       this.activeRxPongReprobes = 0;
       this.consecutiveTimeouts = 0;
+      this.readTimeoutPendingProbe = false;
       if (this.udpLossRate === 0) this.provenHealthyTraffic = true;
       this.clearPongTimers();
       const p = this.pending.get(frame.id);
@@ -3092,10 +3091,12 @@ export class DirectLink {
         ) {
           logger.info(
             "link.direct",
-            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); keeping P2P link open and probing liveness`,
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); bypassing reads until liveness pong confirms`,
           );
+          if (!timerThrottled) this.readTimeoutPendingProbe = true;
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
-          this.sendPing(true);
+          // Never clear an already in-flight pongTimer so staggered 3s read timeouts cannot stall missedPongs eviction.
+          if (!this.pongTimer && !this.pongGraceTimer) this.sendPing(true);
           return;
         }
         if (
@@ -3166,7 +3167,7 @@ export class DirectLink {
             `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${buffered}B)`,
           );
           this.evictForStall("evict");
-        } else {
+        } else if (!this.pongTimer && !this.pongGraceTimer) {
           this.sendPing(isWebRtc);
         }
       };

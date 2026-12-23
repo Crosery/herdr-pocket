@@ -6,6 +6,7 @@
  * `<= 30 fps`, adaptive step-down under RTT > 120ms or frame replacement > 20%) and enforcing
  * strict `0 B/s` silence on unchanged static screens outside forced keyframes.
  */
+import { createHash } from "node:crypto";
 import type { PortalFramePayload, PortalIdleSilenceController } from "@herdr-pocket/protocol";
 
 export type PortalWatcherTransport = "relay" | "p2p" | "local";
@@ -49,8 +50,6 @@ const MIN_BUDGET_WIDTH = 320;
 const MAX_BUDGET_WIDTH = 3_840;
 const MIN_BUDGET_HEIGHT = 240;
 const MAX_BUDGET_HEIGHT = 2_160;
-const FINGERPRINT_SLICE_CHARS = 32;
-const FINGERPRINT_RAW_SLICE_BYTES = 24;
 
 export interface PortalTransportBudgetInput {
   transport: PortalWatcherTransport;
@@ -80,6 +79,8 @@ export interface PortalIdleSilenceFrameInput {
   currentFingerprint: string;
   forceKeyframe?: boolean;
   isExplicitKeyframe?: boolean;
+  mime?: PortalFramePayload["mime"] | string;
+  keyframe?: boolean;
   idleController?: PortalIdleSilenceController;
 }
 
@@ -127,32 +128,22 @@ export function resolvePortalTransportBudget(input: PortalTransportBudgetInput):
   return { transport: "relay", targetBitrateBps, minBitrateBps: PORTAL_RELAY_MIN_BITRATE_BPS, maxBitrateBps: PORTAL_RELAY_MAX_BITRATE_BPS, targetFps: Math.min(requestedFps, maxFps), maxFps, maxWidthCap, qualityCap, congested, severe };
 }
 
-/** Computes a lightweight structural fingerprint across head/mid/tail payload bytes & cursor/url metadata. */
+/** Computes a lossless full-buffer SHA-256 fingerprint across the entire frame payload & cursor/url metadata. */
 export function computePortalFrameFingerprint(frame: PortalFramePayload): string {
-  const byteLen = frame.rawBytes?.byteLength ?? frame.data.length;
-  let head = "";
-  let mid = "";
-  let tail = "";
-  if (frame.data) {
-    const m = frame.data.length >> 1;
-    head = frame.data.slice(0, FINGERPRINT_SLICE_CHARS);
-    mid = frame.data.slice(m, m + FINGERPRINT_SLICE_CHARS);
-    tail = frame.data.slice(-FINGERPRINT_SLICE_CHARS);
-  } else if (frame.rawBytes && frame.rawBytes.byteLength > 0) {
-    const rb = frame.rawBytes;
-    const m = rb.byteLength >> 1;
-    const toHex = (s: number, e: number) => Buffer.from(rb.buffer, rb.byteOffset + s, Math.max(0, e - s)).toString("hex");
-    head = toHex(0, Math.min(FINGERPRINT_RAW_SLICE_BYTES, rb.byteLength));
-    mid = toHex(m, Math.min(m + FINGERPRINT_RAW_SLICE_BYTES, rb.byteLength));
-    tail = toHex(Math.max(0, rb.byteLength - FINGERPRINT_RAW_SLICE_BYTES), rb.byteLength);
-  }
-  return `${frame.width}x${frame.height}:${byteLen}:${head}:${mid}:${tail}:${frame.cursorX?.toFixed(3) ?? ""}:${frame.cursorY?.toFixed(3) ?? ""}:${frame.cursorVisible ? 1 : 0}:${frame.url ?? ""}`;
+  const hasRaw = Boolean(frame.rawBytes && frame.rawBytes.byteLength > 0);
+  const byteLen = hasRaw ? frame.rawBytes!.byteLength : frame.data.length;
+  const digest = hasRaw
+    ? createHash("sha256").update(frame.rawBytes!).digest("base64url")
+    : createHash("sha256").update(frame.data, "utf8").digest("base64url");
+  return `${frame.mime}:${frame.width}x${frame.height}:${byteLen}:${digest}:${frame.cursorX?.toFixed(3) ?? ""}:${frame.cursorY?.toFixed(3) ?? ""}:${frame.cursorVisible ? 1 : 0}:${frame.url ?? ""}`;
 }
 
 /**
- * Zero-byte idle-silence guard: skips sending frames whose fingerprint matches the previous frame
- * outside forced keyframes / explicit IDR recovery (and integrates with `PortalIdleSilenceController`
- * when video sharpening cadence is active).
+ * Zero-byte idle-silence guard:
+ * - Never drops non-IDR inter-frame video units (`video/h264`, `video/hevc`) by byte fingerprint so
+ *   reference-frame chains remain intact (video encoders report idle via explicit `unchanged` signal).
+ * - Skips identical full-buffer still/image frames outside forced keyframes / explicit IDR recovery.
+ * - Integrates with `PortalIdleSilenceController` when pre-encode video sharpening cadence is supplied.
  */
 export function shouldSkipIdenticalPortalFrame(input: PortalIdleSilenceFrameInput): boolean {
   const sameFingerprint = Boolean(input.previousFingerprint) && input.previousFingerprint === input.currentFingerprint;
@@ -164,6 +155,8 @@ export function shouldSkipIdenticalPortalFrame(input: PortalIdleSilenceFrameInpu
     }
     return input.idleController.step(!sameFingerprint, false).action === "skip_idle";
   }
+  const isInterFrameVideo = input.mime === "video/h264" || input.mime === "video/hevc";
+  if (isInterFrameVideo && input.keyframe !== true) return false;
   if (!input.allowDedup || forceIdr) return false;
   return sameFingerprint;
 }

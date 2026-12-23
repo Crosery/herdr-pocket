@@ -29,7 +29,7 @@ import {
   evaluatePortalWebRtcEligibility,
   resolveReadRpcWebRtcTimeoutMs,
   type RpcMethod,
-} from "@herdr-pocket/protocol";
+} from "../../packages/protocol/src/index.ts";
 import {
   PORTAL_RELAY_MAX_BITRATE_BPS,
   resolvePortalTransportBudget,

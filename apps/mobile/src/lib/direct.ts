@@ -85,61 +85,35 @@ export function createDirectAead(bridgeOverride?: NativeDirectCryptoBridge | nul
 
   return {
     seal: (key, nonce, plain) => {
-      if (key.byteLength !== DIRECT_AEAD_KEY_BYTES || nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES) {
-        throw new RangeError("invalid ChaCha20-Poly1305 key or nonce length");
-      }
-      const bridge = getBridge();
-      if (
-        bridge &&
-        bridge.supportsNativeChaCha20Poly1305 !== false &&
-        typeof bridge.chacha20Poly1305Seal === "function"
-      ) {
-        try {
-          const out = normalizeUint8Array(bridge.chacha20Poly1305Seal(key, nonce, plain));
-          if (out && out.byteLength === plain.byteLength + DIRECT_AEAD_TAG_BYTES) {
-            return out;
-          }
-        } catch {
-          if (bridgeOverride === undefined) nativeAeadDisabled = true;
-        }
-      }
-      return chacha20poly1305(key, nonce).encrypt(plain);
+  if (key.byteLength !== DIRECT_AEAD_KEY_BYTES || nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES) {
+    throw new RangeError("invalid ChaCha20-Poly1305 key or nonce length");
+  }
+  const bridge = getBridge();
+  if (bridge && bridge.supportsNativeChaCha20Poly1305 !== false && typeof bridge.chacha20Poly1305Seal === "function") {
+    try {
+      const out = normalizeUint8Array(bridge.chacha20Poly1305Seal(key, nonce, plain));
+      if (out && out.byteLength === plain.byteLength + DIRECT_AEAD_TAG_BYTES) return out;
+    } catch {
+      if (bridgeOverride === undefined) nativeAeadDisabled = true;
+    }
+  }
+  return chacha20poly1305(key, nonce).encrypt(plain);
     },
     open: (key, nonce, sealed) => {
-      if (
-        key.byteLength !== DIRECT_AEAD_KEY_BYTES ||
-        nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES ||
-        sealed.byteLength < DIRECT_AEAD_TAG_BYTES
-      ) {
-        return null;
-      }
+      if (key.byteLength !== DIRECT_AEAD_KEY_BYTES || nonce.byteLength !== DIRECT_AEAD_NONCE_BYTES || sealed.byteLength < DIRECT_AEAD_TAG_BYTES) return null;
       const bridge = getBridge();
-      if (
-        bridge &&
-        bridge.supportsNativeChaCha20Poly1305 !== false &&
-        typeof bridge.chacha20Poly1305Open === "function"
-      ) {
+      if (bridge && bridge.supportsNativeChaCha20Poly1305 !== false && typeof bridge.chacha20Poly1305Open === "function") {
         try {
           const raw = bridge.chacha20Poly1305Open(key, nonce, sealed);
-          if (raw === null || raw === undefined) {
-            // Native AEAD rejected authentication tag — fail closed immediately.
-            return null;
-          }
+          if (raw === null || raw === undefined) return null;
           const out = normalizeUint8Array(raw);
-          if (!out || out.byteLength !== sealed.byteLength - DIRECT_AEAD_TAG_BYTES) {
-            return null;
-          }
+          if (!out || out.byteLength !== sealed.byteLength - DIRECT_AEAD_TAG_BYTES) return null;
           return out;
         } catch {
-          // Only fall back to verified JS AEAD if the native provider itself is unavailable/threw.
           if (bridgeOverride === undefined) nativeAeadDisabled = true;
         }
       }
-      try {
-        return chacha20poly1305(key, nonce).decrypt(sealed);
-      } catch {
-        return null;
-      }
+      try { return chacha20poly1305(key, nonce).decrypt(sealed); } catch { return null; }
     },
   };
 }
@@ -236,8 +210,8 @@ export const MOBILE_DIRECT_HEALTHY_RESET_MS = 30_000;
 export const MOBILE_RPC_MIN_RETRY_BUDGET_MS = 1_500;
 /** Default per-ping timeout (ms) for WebRTC burst probe when Relay RTT is unavailable. */
 export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS = 600;
-/** Floor/ceiling & Relay RTT multiplier for per-ping burst probe deadline. */
-export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS = 250;
+/** Floor/ceiling & Relay RTT multiplier for per-ping burst probe deadline (`350ms` floor prevents 260–340ms proxy hairpins from timing out before hairpin detection). */
+export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS = 350;
 export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS = 700;
 export const MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULT = 2;
 /** Percentile rank used to evaluate burst probe RTT latency. */
@@ -305,6 +279,7 @@ export interface MobileWebRtcBurstProbeResult {
   lossRate: number;
   p95Ms: number | null;
   transportFailed: boolean;
+  portalEligible?: boolean;
   proxyHairpin?: boolean;
   hairpinReason?: WebRtcProxyHairpinReason;
   samples: number[];
@@ -410,6 +385,7 @@ export class DirectLink {
   private slowRpcCount = 0;
   private lastSlowRpcAt = 0;
   private burstProbeFailed = false;
+  private burstProbeInFlight = false;
   private degradedNotified = false;
   private evictedForStall = false;
   private evictedReason: string | null = null;
@@ -656,13 +632,18 @@ export class DirectLink {
     const probeTimeoutMs = computeMobileBurstProbeTimeoutMs(relayRttMs);
     const samples: number[] = [];
     let failed = 0;
-    for (let i = 0; i < count; i += 1) {
-      if (!this.open) { failed += count - i; break; }
-      const rtt = await this.measureRtt(probeTimeoutMs);
-      if (rtt === null) { failed += 1; break; }
-      samples.push(rtt);
+    this.burstProbeInFlight = true;
+    try {
+      for (let i = 0; i < count; i += 1) {
+        if (!this.open) { failed += count - i; break; }
+        const rtt = await this.measureRtt(probeTimeoutMs);
+        if (rtt === null) { failed += 1; break; }
+        samples.push(rtt);
+      }
+      await this.sampleWebRtcStats();
+    } finally {
+      this.burstProbeInFlight = false;
     }
-    await this.sampleWebRtcStats();
     const sorted = [...samples].sort((a, b) => a - b);
     const p95Ms = sorted.length > 0 ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * MOBILE_WEBRTC_BURST_PROBE_PERCENTILE) - 1)]! : null;
     const pingLoss = count > 0 ? failed / count : 1;
@@ -673,18 +654,20 @@ export class DirectLink {
       this.proxyHairpinReason = reason;
       this.burstProbeFailed = true;
       this.notifyDegradedOnce(`proxy-hairpin:${reason}`);
-      return { ok: false, lossRate, p95Ms, transportFailed: true, proxyHairpin: true, hairpinReason: reason, samples };
+      return { ok: false, lossRate, p95Ms, transportFailed: true, portalEligible: false, proxyHairpin: true, hairpinReason: reason, samples };
     }
     const thresholdMs = computeMobileInteractiveRttThresholdMs(relayRttMs);
     const transportFailed = !this.open || failed > 0 || p95Ms === null || lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD;
     const highRtt = p95Ms !== null && p95Ms > thresholdMs;
+    const portalEligible = !transportFailed && this.canHostStream("portal", relayRttMs);
     const ok = !transportFailed && !highRtt && !this.isDegradedForInteractive(relayRttMs);
-    if (!ok) {
+    if (!ok && (transportFailed || !portalEligible)) {
       this.burstProbeFailed = true;
       if (lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) { this.udpLossRate = lossRate; this.lastHighLossAt = Date.now(); }
       this.notifyDegradedOnce(`burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`);
+      return { ok: false, lossRate, p95Ms, transportFailed: true, portalEligible: false, samples };
     }
-    return { ok, lossRate, p95Ms, transportFailed: transportFailed || highRtt, samples };
+    return { ok, lossRate, p95Ms, transportFailed: false, portalEligible, samples };
   }
 
   /** Marks this direct link as stall-evicted and tears it down so SocketLink applies stall backoff. */
@@ -897,12 +880,13 @@ export class DirectLink {
         const waiters = this.pongWaiters.splice(0);
         for (const w of waiters) w(sampleMs);
       }
-      if (this.kind === "webrtc-p2p" && sampleMs !== null) {
-        const hairpin = this.getProxyHairpinVerdict(this.handlers.getRelayRttMs?.());
+      if (this.kind === "webrtc-p2p" && sampleMs !== null && !this.burstProbeInFlight) {
+        const relayRtt = this.handlers.getRelayRttMs?.();
+        const hairpin = this.getProxyHairpinVerdict(relayRtt);
         if (hairpin.isHairpin) {
           this.proxyHairpinReason = hairpin.reason ?? "far_slower_than_relay";
           this.notifyDegradedOnce(`proxy-hairpin:${this.proxyHairpinReason}`);
-        } else if (this.isDegradedForInteractive(this.handlers.getRelayRttMs?.())) {
+        } else if (this.isDegradedForInteractive(relayRtt) && !this.canHostStream("portal", relayRtt)) {
           this.notifyDegradedOnce(`high-rtt-${sampleMs}ms`);
         }
       }

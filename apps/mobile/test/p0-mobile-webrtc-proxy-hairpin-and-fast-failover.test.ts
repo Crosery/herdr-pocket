@@ -428,4 +428,59 @@ describe("P0 Mobile WebRTC Proxy-Hairpin Circuit Breaker, Backoff & <=3s Failove
       mock.timers.reset();
     }
   });
+
+  test("MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS=350 catches 280ms hairpin directly (300s backoff) and keeps 105ms 0%-loss domestic P2P open for Portal offload", async () => {
+    assert.equal(directMod.MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS, 350);
+    assert.equal(directMod.computeMobileBurstProbeTimeoutMs(FAST_RELAY_RTT_MS), 350);
+
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 900_000 });
+    rtcPeers.length = 0;
+    try {
+      // 1. 105ms (91-119ms band) 0%-loss distinct-IP domestic P2P vs 12ms Relay:
+      //    stays open to offload Portal (transport: "p2p") while interactive/terminal stays on fast 12ms Relay!
+      rtcMode = { kind: "domestic", rttMs: 105 };
+      relayMod.startLink(SERVER_URL, "tok_mob_105ms");
+      activeWs.onopen?.();
+      storeMod.useLive.setState({ rttMs: FAST_RELAY_RTT_MS });
+
+      const stopTerm = relayMod.subscribe(HOST_ID, "terminal", { agent: "a1" }, () => {});
+      const stopPortal = relayMod.subscribe(HOST_ID, "portal", { portalId: "ptl-105", fps: 30 }, () => {});
+      activeWs.sendSnapshot();
+      await flush();
+
+      assert.equal(rtcPeers.length, 1);
+      assert.equal(rtcPeers[0]!.closed, false, "105ms 0%-loss non-hairpin domestic P2P MUST stay open for Portal offload");
+      const rtcPortalSubs = rtcPeers[0]!.rpc.writes.filter((p) => p.type === "stream_subscribe" && p.stream === "portal");
+      const rtcTermSubs = rtcPeers[0]!.rpc.writes.filter((p) => p.type === "stream_subscribe" && p.stream === "terminal");
+      assert.equal(rtcPortalSubs.length, 1, "Portal stream MUST offload onto 105ms healthy domestic P2P");
+      assert.equal(rtcPortalSubs[0]!.params?.transport, "p2p");
+      assert.equal(rtcTermSubs.length, 0, "terminal stream must stay on fast 12ms Relay when P2P is 105ms (>90ms interactive threshold)");
+
+      const interactiveRead = (await relayMod.call(HOST_ID, "files.list", { path: "/" }, 5_000)) as unknown as { via: string };
+      assert.equal(interactiveRead.via, "relay", "interactive RPC must use fast 12ms Relay when P2P is 105ms");
+
+      stopPortal();
+      stopTerm();
+      relayMod.stopLink();
+
+      // 2. 280ms overseas hairpin (inside 260-340ms band) finishes ping inside 350ms floor -> enters 300s hairpin backoff (not 60s!)
+      rtcPeers.length = 0;
+      rtcMode = { kind: "hairpin", rttMs: 280, localIp: HAIRPIN_PUBLIC_IP, remoteIp: HAIRPIN_PUBLIC_IP };
+      relayMod.startLink(SERVER_URL, "tok_mob_280ms");
+      activeWs.onopen?.();
+      storeMod.useLive.setState({ rttMs: FAST_RELAY_RTT_MS });
+      const stopPortal2 = relayMod.subscribe(HOST_ID, "portal", { portalId: "ptl-280", fps: 30 }, () => {});
+      activeWs.sendSnapshot();
+      await flush();
+      assert.equal(rtcPeers.length, 1);
+      assert.equal(rtcPeers[0]!.closed, true);
+      mock.timers.tick(295_000);
+      await flush();
+      assert.equal(rtcPeers.length, 1, "280ms hairpin must enter 300s hairpin backoff (zero 60s redial)");
+      stopPortal2();
+    } finally {
+      relayMod.stopLink();
+      mock.timers.reset();
+    }
+  });
 });

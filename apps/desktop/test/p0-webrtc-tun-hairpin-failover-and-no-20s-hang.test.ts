@@ -20,9 +20,12 @@ import {
   type RpcMethod,
 } from "@herdr-pocket/protocol";
 import { DirectLink } from "../src/lib/direct.ts";
+import { maskCandidateAddress } from "../src/lib/directRouting.ts";
 import {
   computeWebRtcStallEvictionBackoffMs,
+  ensureDirectLinkNow,
   getDirectLink,
+  nudgeDirectForPortal,
   rpcCall,
   shouldNudgeDirectForPortal,
   startRelayLink,
@@ -327,6 +330,7 @@ describe("P0 Desktop WebRTC Proxy-Hairpin Circuit Breaker & <=3s Read Failover",
       assert.equal(b3, 1_800_000);
 
       // Portal reprobe nudge must NOT bypass the 300s hairpin block window!
+      assert.equal(nudgeDirectForPortal(HOST_ID), false, "live nudgeDirectForPortal must stay blocked during 300s hairpin cooldown");
       assert.equal(
         shouldNudgeDirectForPortal({
           now: 100_000,
@@ -341,6 +345,46 @@ describe("P0 Desktop WebRTC Proxy-Hairpin Circuit Breaker & <=3s Read Failover",
         false,
         "Portal reprobe nudge must stay blocked during 300s proxy-hairpin cooldown",
       );
+
+      // Manual reconnect (`ensureDirectLinkNow(to, true)` -> `forceDirectNow(to, true)`) clears hairpinBlockedUntil immediately!
+      activePcConfig = {
+        statsFactory: () =>
+          makeSrflxStats({
+            localIp: HAIRPIN_PUBLIC_IP,
+            remoteIp: REMOTE_DOMESTIC_IP,
+            iceRttMs: DOMESTIC_P2P_RTT_MS,
+            requestsSent: 20,
+            responsesReceived: 20,
+          }),
+        onCreated: (pc) => {
+          createdPcs.push(pc);
+          queueMicrotask(() => {
+            const rpc = pc.channels.get("hp-rpc");
+            if (rpc) {
+              rpc.onSend = (raw) => {
+                if (typeof raw !== "string") return;
+                const f = JSON.parse(raw) as WireFrame;
+                if (f.type === "ping") {
+                  queueMicrotask(() => {
+                    if (rpc.readyState === "open") {
+                      rpc.onmessage?.({ data: JSON.stringify({ type: "pong", t: (f.t ?? Date.now()) - DOMESTIC_P2P_RTT_MS, queueBytes: 0 }) });
+                    }
+                  });
+                }
+              };
+            }
+          });
+        },
+      };
+      ensureDirectLinkNow(HOST_ID, true);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(createdPcs.length, 2, "manual reconnect must clear hairpinBlockedUntil and redial P2P immediately");
+      assert.ok(getDirectLink(HOST_ID)?.open, "after closing proxy TUN + manual reconnect, domestic P2P recovers immediately");
+
+      // IPv4-mapped IPv6 & expanded IPv6 masking parity
+      assert.equal(maskCandidateAddress(`::ffff:${HAIRPIN_PUBLIC_IP}`), "198.51.x.x");
+      assert.equal(maskCandidateAddress("::ffff:c633:642a"), "198.51.x.x");
+      assert.equal(maskCandidateAddress("0:0:0:0:0:0:0:1"), "0:0:0:0:0:0:0:1");
 
       unsubPortal();
     } finally {
@@ -502,22 +546,78 @@ describe("P0 Desktop WebRTC Proxy-Hairpin Circuit Breaker & <=3s Read Failover",
       assert.equal(readRes.via, "relay", "files.read must seamlessly fail over to Relay");
       assert.ok(elapsedMs <= WEBRTC_READ_FAILOVER_WITH_RELAY_MS + 25, `files.read failover took ${elapsedMs}ms (> 3s budget)`);
 
-      // Phase 2: 65% UDP loss measured by stats -> herdr.doc.get bypasses WebRTC IMMEDIATELY (<50ms, zero wait!)
+      // Phase 1b [QA P1-1]: Staggered concurrent 3s read timeouts under 100% UDP blackhole NEVER reset
+      // the in-flight pongTimer (evicts cleanly via missedPongs) AND subsequent reads bypass to Relay in 0ms!
+      const tBypass = Date.now();
+      const bypassRead = (await rpcCall(HOST_ID, "files.read", { path: "second.md" } as never, CALLER_LONG_TIMEOUT_MS)) as { via?: string };
+      assert.equal(bypassRead.via, "relay", "subsequent read while probe is pending MUST bypass straight to Relay");
+      assert.equal(Date.now() - tBypass, 0, "must NOT eat a second 3s timeout stall during the same blackhole window");
+
+      // Advance fake clock past 2x (WEBRTC_PONG_WAIT_MS + 250ms) = 5.5s while firing staggered direct calls ->
+      // dead link MUST evict via missedPongs (no infinite pongTimer reset!)
+      const staggeredA = link.call("files.read", { path: "s1" }, 1_200).catch(() => "timed_out");
+      const staggeredB = link.call("files.readChunk", { path: "s2" }, 2_200).catch(() => "timed_out");
+      for (let step = 0; step < 30 && link.open; step += 1) {
+        clock.tick(250);
+        await flush();
+      }
+      await Promise.all([staggeredA, staggeredB]);
+      assert.equal(link.open, false, "staggered read timeouts under 100% UDP blackhole MUST NOT block missedPongs eviction");
+      assert.equal(link.wasEvictedForStall, true);
+
+      // Verify healthy link clears readTimeoutPendingProbe as soon as a real pong arrives
+      let probePc: MockPc | null = null;
+      let allowPong = false;
+      activePcConfig = {
+        statsFactory: () =>
+          makeSrflxStats({
+            localIp: HAIRPIN_PUBLIC_IP,
+            remoteIp: REMOTE_DOMESTIC_IP,
+            iceRttMs: DOMESTIC_P2P_RTT_MS,
+            requestsSent: 20,
+            responsesReceived: 20,
+          }),
+        onCreated: (pc) => {
+          probePc = pc;
+        },
+      };
+      const probeLink = await DirectLink.open(
+        HOST_ID,
+        null,
+        { onStream: () => {}, onClose: () => {}, getRelayRttMs: () => FAST_RELAY_RTT_MS },
+        { signalWebRtc: async () => ({ sdp: "v=0\r\n", peerId: "peer-probe-clear" }) },
+      );
+      const probeRpc = probePc!.channels.get("hp-rpc")!;
+      probeRpc.onSend = (raw) => {
+        if (typeof raw !== "string") return;
+        const f = JSON.parse(raw) as WireFrame;
+        if (f.type === "ping" && allowPong) {
+          probeRpc.onmessage?.({ data: JSON.stringify({ type: "pong", t: (f.t ?? Date.now()) - DOMESTIC_P2P_RTT_MS, queueBytes: 0 }) });
+        }
+      };
+      // Seed one healthy pong so shouldSkipWebRtcStallPenaltyForLongRpc triggers on slow backend read
+      probeRpc.onmessage?.({ data: JSON.stringify({ type: "pong", t: Date.now() - DOMESTIC_P2P_RTT_MS, queueBytes: 0 }) });
+      const slowReadP = probeLink.call("files.read", { path: "slow-disk.md" }, 3_000).catch(() => "timed_out");
+      clock.tick(3_010);
+      await slowReadP;
+      assert.equal(probeLink.isDegradedForFileTransfer(FAST_RELAY_RTT_MS), true, "after 3s read timeout, reads bypass until pong proves liveness");
+      allowPong = true;
+      probeRpc.onmessage?.({ data: JSON.stringify({ type: "pong", t: Date.now() - DOMESTIC_P2P_RTT_MS, queueBytes: 0 }) });
+      assert.equal(probeLink.isDegradedForFileTransfer(FAST_RELAY_RTT_MS), false, "real pong clears pending-probe bypass on healthy link");
+      probeLink.close();
+
+      // Phase 2: 65% UDP loss + 240ms hairpin measured by stats -> herdr.doc.get bypasses WebRTC IMMEDIATELY (<50ms, zero wait!)
       currentStats = makeSrflxStats({
         localIp: HAIRPIN_PUBLIC_IP,
         remoteIp: REMOTE_DOMESTIC_IP,
         iceRttMs: HAIRPIN_RTT_MS,
         requestsSent: 40,
-        responsesReceived: 27, // 65% incremental loss (20 sent, 7 recv) + 240ms hairpin
+        responsesReceived: 27, // 65% incremental loss + 240ms hairpin
       });
-      await (link as unknown as { sampleWebRtcStats: () => Promise<void> }).sampleWebRtcStats();
-      assert.equal(link.isProxyHairpin(FAST_RELAY_RTT_MS), true);
-      assert.equal(link.canHostStream("portal", FAST_RELAY_RTT_MS), false, "degraded/hairpinned link must immediately drop Portal eligibility");
-
       const tDoc = Date.now();
       const docRes = (await rpcCall(HOST_ID, "herdr.doc.get", { id: "doc-1" } as never, CALLER_LONG_TIMEOUT_MS)) as { via?: string };
       assert.equal(docRes.via, "relay");
-      assert.ok(Date.now() - tDoc < 50, "herdr.doc.get must bypass degraded/hairpinned WebRTC straight to Relay");
+      assert.ok(Date.now() - tDoc < 50, "herdr.doc.get must bypass degraded/evicted WebRTC straight to Relay");
 
       // Direct unit verification: DirectLink detects mid-session proxy hairpin in sampleWebRtcStats
       let midDegraded: string[] = [];

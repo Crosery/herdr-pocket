@@ -11,6 +11,7 @@ import {
   evaluatePortalWebRtcEligibility,
   isPrivateOrNonPublicIp,
   isProxyHairpinEvictReason,
+  normalizeIpLiteral,
   type RpcMethod,
   type StreamKind,
   type WebRtcProxyHairpinInput,
@@ -33,14 +34,15 @@ export interface SelectedCandidatePairSnapshot {
   packetsLost?: number;
 }
 
-/** Masks public IPv4/IPv6 candidate addresses for privacy-safe logs while keeping private literals readable. */
+/** Masks public IPv4/IPv6 candidate addresses (including IPv4-mapped IPv6) for privacy-safe logs. */
 export function maskCandidateAddress(raw: string): string {
   const h = raw.trim();
   if (!h || isPrivateOrNonPublicIp(h)) return h;
-  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(h);
+  const norm = normalizeIpLiteral(h);
+  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(norm);
   if (v4) return `${v4[1]}.x.x`;
-  if (h.includes(":")) return `${h.split(":").slice(0, 2).join(":")}:xxxx`;
-  return h;
+  if (norm.includes(":")) return `${norm.split(":").slice(0, 2).join(":")}:xxxx`;
+  return norm;
 }
 
 function formatCandidateSummary(cand?: Record<string, unknown>): string {
