@@ -1358,6 +1358,8 @@ export class WebRtcDirectServer {
     const cleanup = (reason?: string, graceful = false) => {
       if (active.closed) return;
       active.closed = true;
+      const sctp = (pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp;
+      if (sctp) sctp.__hpOnBulkResume = undefined;
       active.disposePortalBackpressure?.();
       active.bulkLane?.close();
       this.peers.delete(peerId);
@@ -1681,6 +1683,8 @@ export class WebRtcDirectServer {
 
     const clearPortalBackpressure = () => {
       pendingPortalFrames.clear();
+      const sctp = (active.pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp;
+      if (sctp) sctp.__hpOnBulkResume = undefined;
       if (portalDrainTimer) {
         clearInterval(portalDrainTimer);
         portalDrainTimer = null;
@@ -2222,6 +2226,11 @@ export class WebRtcDirectServer {
                   if (!drained) {
                     closed = true;
                     stream?.destroy();
+                    try {
+                      dc.close();
+                    } catch {
+                      // ignore
+                    }
                     break;
                   }
                 }

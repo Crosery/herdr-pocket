@@ -134,15 +134,15 @@ export async function fetchRelayHttpStreamBytes(opts: {
   if (!res.ok) return null;
 
   const rawSizeHeader = Number.parseInt(res.headers.get(PORTAL_STREAM_RAW_SIZE_HEADER) ?? "", 10);
+  const hasRawSizeHeader = Number.isFinite(rawSizeHeader) && rawSizeHeader > 0;
   const contentLenHeader = Number.parseInt(res.headers.get("content-length") ?? "", 10);
-  const declaredTotal =
-    Number.isFinite(rawSizeHeader) && rawSizeHeader > 0
-      ? rawSizeHeader
-      : Number.isFinite(contentLenHeader) && contentLenHeader > 0
-        ? contentLenHeader
-        : typeof opts.expectedSize === "number" && Number.isFinite(opts.expectedSize) && opts.expectedSize > 0
-          ? opts.expectedSize
-          : 0;
+  const declaredTotal = hasRawSizeHeader
+    ? rawSizeHeader
+    : Number.isFinite(contentLenHeader) && contentLenHeader > 0
+      ? contentLenHeader
+      : typeof opts.expectedSize === "number" && Number.isFinite(opts.expectedSize) && opts.expectedSize > 0
+        ? opts.expectedSize
+        : 0;
   if (declaredTotal > opts.maxBytes) {
     throw new Error("超过中继预览上限，请用直连或下载查看");
   }
@@ -182,6 +182,11 @@ export async function fetchRelayHttpStreamBytes(opts: {
       bytes.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    // Guard against cleanly truncated gzip/chunked streams from reverse proxies:
+    // if the Relay declared exact uncompressed `X-Pocket-Raw-Size`, require exact byte parity.
+    if (hasRawSizeHeader && bytes.byteLength !== rawSizeHeader) {
+      return null;
+    }
     return { bytes, size: bytes.byteLength, mime };
   }
 
@@ -190,6 +195,9 @@ export async function fetchRelayHttpStreamBytes(opts: {
     if (buf.byteLength > opts.maxBytes) {
       throw new Error("超过中继预览上限，请用直连或下载查看");
     }
+    if (hasRawSizeHeader && buf.byteLength !== rawSizeHeader) {
+      return null;
+    }
     opts.onProgress?.(buf.byteLength, Math.max(declaredTotal, buf.byteLength));
     return { bytes: buf, size: buf.byteLength, mime };
   } catch (err) {
@@ -197,6 +205,94 @@ export async function fetchRelayHttpStreamBytes(opts: {
     if (err instanceof Error && err.message.includes("上限")) throw err;
     return null;
   }
+}
+
+export interface LockedRemotePreviewState {
+  scopeKey: string;
+  active: boolean;
+  latchedForRoute: boolean;
+}
+
+/**
+ * Locks the remote preview resolver choice per file identity scope so background `hasDirectRoute`
+ * connect/disconnect NEVER clears or re-downloads an active/rendered file, while still allowing a
+ * one-way cold-start hydration (`false -> true`) when pure-Relay media receives Relay auth after
+ * frame-1 boot (`!hasDirectRoute && isDirectStreamMedia && hasRelayStreamAuth`).
+ */
+export function resolveLockedRemotePreviewState(opts: {
+  prev: LockedRemotePreviewState | null;
+  scopeKey: string | null;
+  checkingOwner: boolean;
+  isLocalOwner: boolean;
+  streamError: boolean;
+  hasDirectRoute: boolean;
+  hasRelayStreamAuth: boolean;
+  isDirectStreamMedia: boolean;
+  wantsResolverNow: boolean;
+}): { next: LockedRemotePreviewState | null; active: boolean } {
+  if (opts.streamError || !opts.scopeKey) {
+    return { next: null, active: false };
+  }
+  if (opts.checkingOwner || opts.isLocalOwner) {
+    return { next: opts.prev, active: false };
+  }
+  if (!opts.prev || opts.prev.scopeKey !== opts.scopeKey) {
+    const next: LockedRemotePreviewState = {
+      scopeKey: opts.scopeKey,
+      active: opts.wantsResolverNow,
+      latchedForRoute: opts.hasDirectRoute || opts.hasRelayStreamAuth,
+    };
+    return { next, active: next.active };
+  }
+  if (
+    !opts.prev.active &&
+    !opts.prev.latchedForRoute &&
+    !opts.hasDirectRoute &&
+    opts.isDirectStreamMedia &&
+    opts.hasRelayStreamAuth &&
+    opts.wantsResolverNow
+  ) {
+    const upgraded: LockedRemotePreviewState = {
+      scopeKey: opts.scopeKey,
+      active: true,
+      latchedForRoute: true,
+    };
+    return { next: upgraded, active: true };
+  }
+  return { next: opts.prev, active: opts.prev.active };
+}
+
+/**
+ * Resolves the active HTML preview result for the current tab.
+ * When `htmlKey` is non-null, requires exact `capHtmlResolvedFor === htmlKey` (so `agentCwd` or
+ * `directHtmlUrl` changes never serve a stale URL). When `htmlKey` is temporarily `null`, preserves
+ * the loaded document ONLY when `!streamError` and both `loadedHtmlScopeKey` and `htmlResult.scopeKey`
+ * match `fileIdentityScopeKey`.
+ */
+export function resolveActiveHtmlPreview<
+  T extends { capHtmlResolvedFor: string; scopeKey?: string | null },
+>(opts: {
+  htmlResult: T | null;
+  htmlKey: string | null;
+  streamError: boolean;
+  fileIdentityScopeKey: string | null;
+  loadedHtmlScopeKey: string | null;
+}): T | null {
+  const { htmlResult, htmlKey, streamError, fileIdentityScopeKey, loadedHtmlScopeKey } = opts;
+  if (!htmlResult) return null;
+  if (htmlKey !== null && htmlResult.capHtmlResolvedFor === htmlKey) {
+    return htmlResult;
+  }
+  if (
+    htmlKey === null &&
+    !streamError &&
+    fileIdentityScopeKey !== null &&
+    loadedHtmlScopeKey === fileIdentityScopeKey &&
+    htmlResult.scopeKey === fileIdentityScopeKey
+  ) {
+    return htmlResult;
+  }
+  return null;
 }
 
 export interface ResolveRemoteP2pFilePreviewOptions {

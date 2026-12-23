@@ -1744,6 +1744,12 @@ export class DirectLink {
     this.healthyRecoverySamples = 0;
     this.healthyPortalRecoverySamples = 0;
     let hiddenDuringProbe = isPageHidden();
+    const onVisChange = () => {
+      if (isPageHidden()) hiddenDuringProbe = true;
+    };
+    const docTarget =
+      typeof document !== "undefined" && typeof document.addEventListener === "function" ? document : null;
+    docTarget?.addEventListener("visibilitychange", onVisChange);
     try {
       const samples: number[] = [];
       let failed = 0;
@@ -1827,6 +1833,7 @@ export class DirectLink {
       }
       return { ok, lossRate, p95Ms, transportFailed };
     } finally {
+      docTarget?.removeEventListener("visibilitychange", onVisChange);
       this.burstProbeInFlight = false;
       this.initialBurstProbeCompleted = true;
     }

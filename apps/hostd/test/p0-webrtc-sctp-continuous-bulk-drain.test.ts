@@ -410,7 +410,11 @@ describe("TICK-B10-SPEED Hostd: Continuous SCTP Bulk Drain & Progress-Aware Watc
     let cleanupGraceful: boolean | undefined;
     let cleanupReason: string | undefined;
 
+    const fakeSctp: { __hpOnBulkResume?: () => void } = {
+      __hpOnBulkResume: () => {},
+    };
     const fakePc = {
+      sctpTransport: { sctp: fakeSctp },
       close: async () => {
         pcClosed = true;
         events.push("pc.close");
@@ -463,6 +467,7 @@ describe("TICK-B10-SPEED Hostd: Continuous SCTP Bulk Drain & Progress-Aware Watc
       cleanup: (reason?: string, graceful = false) => {
         if (active.closed) return;
         active.closed = true;
+        (active as unknown as { disposePortalBackpressure?: () => void }).disposePortalBackpressure?.();
         cleanupReason = reason;
         cleanupGraceful = graceful;
         if (graceful && fakeRpcDc.readyState === "open") {
@@ -497,6 +502,7 @@ describe("TICK-B10-SPEED Hostd: Continuous SCTP Bulk Drain & Progress-Aware Watc
     assert.equal(rpcClosed, true, "graceful cleanup must close rpcDc via drainControlChannel first");
     assert.equal(pcClosed, true, "pc.close() must follow rpcDc close");
     assert.deepEqual(events, ["rpcDc.close", "pc.close"]);
+    assert.equal(fakeSctp.__hpOnBulkResume, undefined, "peer teardown must clear sctp.__hpOnBulkResume reference");
 
     // Verify BulkLane directly rejects with failure callback when ready() returns false.
     let directFailures = 0;
@@ -506,5 +512,68 @@ describe("TICK-B10-SPEED Hostd: Continuous SCTP Bulk Drain & Progress-Aware Watc
     lane.push(["pkt-1"], 5, () => {}, async () => false);
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(directFailures, 1);
+
+    // [QA P2-3] Verify stalled `hp-get` channel closes dc explicitly when drain fails!
+    clock.reset();
+    clock.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.UTC(2026, 11, 23, 8, 16, 0) });
+    let getDcClosed = false;
+    let streamDestroyed = false;
+    const getMsgSub = makeSubscribable();
+    let getMsgCb: ((raw: string) => void) | null = null;
+    const fakeGetStream = {
+      destroy() {
+        streamDestroyed = true;
+      },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.alloc(32 * 1024, 0x41);
+        yield Buffer.alloc(32 * 1024, 0x42);
+      },
+    };
+    const getServer = new WebRtcDirectServer({
+      hostId: () => "host-get-stall",
+      onFrame: () => {},
+      onClose: () => {},
+      chunkedPut: {} as never,
+      portalTickets: {
+        openDirectRead: async () => ({
+          stream: fakeGetStream,
+          size: 64 * 1024,
+          mime: "text/html",
+          start: 0,
+          end: 64 * 1024 - 1,
+        }),
+      } as never,
+    });
+    const fakeGetDc = {
+      label: "hp-get",
+      readyState: "open",
+      bufferedAmount: 768 * 1024, // wedged above DC_HIGH_WATER
+      bufferedAmountLowThreshold: LOW_WATER_BYTES,
+      bufferedAmountLow: makeSubscribable(),
+      stateChanged: { subscribe: () => ({ unSubscribe: () => {} }) },
+      onMessage: {
+        subscribe(cb: (raw: string) => void) {
+          getMsgCb = cb;
+          return getMsgSub.subscribe(() => {});
+        },
+      },
+      send() {},
+      close() {
+        getDcClosed = true;
+        fakeGetDc.readyState = "closed";
+      },
+    };
+    (getServer as unknown as { attachGetChannel: (dc: unknown, touch: () => void) => void }).attachGetChannel(
+      fakeGetDc,
+      () => {},
+    );
+    (getMsgCb as ((raw: string) => void) | null)?.(JSON.stringify({ type: "get", token: "tok-stall" }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    clock.tick(WEBRTC_DC_PROGRESS_STALL_MS + 100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(streamDestroyed, true, "stalled hp-get must destroy ReadStream");
+    assert.equal(getDcClosed, true, "stalled hp-get must explicitly close dc so client stops waiting immediately");
+    getServer.stop();
   });
 });

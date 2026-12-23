@@ -100,6 +100,7 @@ import {
 import {
   analyzeHtmlPreviewComplexity,
   DIRECT_PREVIEW_TIMEOUT_MS,
+  hasLocalRelativeHtmlAssets,
   hashHtmlPreviewSource,
   isWebHtmlPreview,
   resolveHtmlPreview,
@@ -178,10 +179,14 @@ import {
   fetchRemoteHtmlBundleWithFallback,
   loadRemoteTextFileConcurrent,
   RELAY_SAFE_CHUNK_BYTES,
+  REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES,
+  resolveActiveHtmlPreview,
+  resolveLockedRemotePreviewState,
   resolveRemoteP2pFilePreview,
   shouldRunRemotePreviewResolver,
   WEBRTC_FILE_TICKET_TIMEOUT_MS,
   WEBRTC_LARGE_TEXT_P2P_MIN_BYTES,
+  type LockedRemotePreviewState,
 } from "../lib/remoteFileFetch";
 import { getActiveToken, getDirectEndpoint, getDirectLink, nudgeDirectForPortal, readCoalescer, rpcCall, RelayError } from "../lib/relay";
 import {
@@ -2847,7 +2852,12 @@ export function FileViewer({
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
   const [progressiveImageSrc, setProgressiveImageSrc] = useState<string | null>(null);
   const [htmlResult, setHtmlResult] = useState<
-    (HtmlPreview & { capHtmlResolvedFor: string; scopeKey?: string | null; complexity?: HtmlPreviewComplexityAnalysis }) | null
+    (HtmlPreview & {
+      capHtmlResolvedFor: string;
+      scopeKey?: string | null;
+      complexity?: HtmlPreviewComplexityAnalysis;
+      hasStreamedRelativeAssets?: boolean;
+    }) | null
   >(null);
   const [forceInlineHtmlKey, setForceInlineHtmlKey] = useState<string | null>(null);
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
@@ -3012,12 +3022,12 @@ export function FileViewer({
     scopeKey: string;
     ticket: PortalFileTicket | null;
     hpGetFailed: boolean;
+    streamedRelativeAssets?: boolean;
   } | null>(null);
   const loadedHtmlScopeRef = useRef<string | null>(null);
-  const p2pLockedScopeRef = useRef<{ scopeKey: string; active: boolean } | null>(null);
+  const p2pLockedScopeRef = useRef<LockedRemotePreviewState | null>(null);
 
   if (streamError || !fileIdentityScopeKey) {
-    p2pLockedScopeRef.current = null;
     if (streamError || loadedHtmlScopeRef.current !== fileIdentityScopeKey) {
       loadedHtmlScopeRef.current = null;
     }
@@ -3037,23 +3047,20 @@ export function FileViewer({
     isHtml,
   });
 
-  if (!checkingOwner && !isLocalOwner && !streamError && fileIdentityScopeKey) {
-    if (p2pLockedScopeRef.current?.scopeKey !== fileIdentityScopeKey) {
-      p2pLockedScopeRef.current = {
-        scopeKey: fileIdentityScopeKey,
-        active: wantsRemotePreviewResolverNow,
-      };
-    }
-  }
+  const lockedPreviewResolution = resolveLockedRemotePreviewState({
+    prev: p2pLockedScopeRef.current,
+    scopeKey: fileIdentityScopeKey,
+    checkingOwner,
+    isLocalOwner,
+    streamError,
+    hasDirectRoute,
+    hasRelayStreamAuth,
+    isDirectStreamMedia,
+    wantsResolverNow: wantsRemotePreviewResolverNow,
+  });
+  p2pLockedScopeRef.current = lockedPreviewResolution.next;
 
-  const remotePreviewResolverActive =
-    !checkingOwner &&
-    !isLocalOwner &&
-    !streamError &&
-    Boolean(fileIdentityScopeKey) &&
-    (p2pLockedScopeRef.current?.scopeKey === fileIdentityScopeKey
-      ? p2pLockedScopeRef.current.active
-      : wantsRemotePreviewResolverNow);
+  const remotePreviewResolverActive = lockedPreviewResolution.active;
 
   const remoteP2pKey = remotePreviewResolverActive && fileIdentityScopeKey ? fileIdentityScopeKey : null;
 
@@ -3200,6 +3207,10 @@ export function FileViewer({
               scopeKey: htmlAttemptScopeKey,
               ticket,
               hpGetFailed: resolved.kind === "none" && Boolean(resolved.webrtcHtmlAttemptedFailed),
+              streamedRelativeAssets:
+                resolved.kind === "p2p-html" && resolved.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES
+                  ? hasLocalRelativeHtmlAssets(resolved.html)
+                  : false,
             };
           }
           setLoadProgress(null);
@@ -3275,16 +3286,17 @@ export function FileViewer({
       htmlAttemptScopeKey && p2pHtmlAttemptRef.current?.scopeKey === htmlAttemptScopeKey
         ? p2pHtmlAttemptRef.current
         : null;
+    let streamedRelativeAssets = Boolean(directHtmlUrl && priorAttempt?.streamedRelativeAssets);
     void resolveHtmlPreview({
       local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
       direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
       bundle: effectiveRemoteDeviceId
-        ? () => {
+        ? async () => {
             const liveLink = getDirectLink(effectiveRemoteDeviceId);
             const hasHealthyWebRtc = Boolean(
               liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
             );
-            return fetchRemoteHtmlBundleWithFallback({
+            const fetched = await fetchRemoteHtmlBundleWithFallback({
               fallbackTitle: tab.title || tab.path,
               knownSize: fetchedSize ?? priorAttempt?.ticket?.size ?? null,
               prefetchedTicket: priorAttempt?.ticket ?? null,
@@ -3335,6 +3347,17 @@ export function FileViewer({
                   length,
                 }),
             });
+            if (
+              (fetched.via === "webrtc" ||
+                fetched.via === "relay-stream" ||
+                fetched.via === "relay-chunks") &&
+              fetched.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES
+            ) {
+              streamedRelativeAssets = hasLocalRelativeHtmlAssets(fetched.html);
+            } else {
+              streamedRelativeAssets = false;
+            }
+            return fetched;
           }
         : undefined,
       fallbackBundleOnLocalMiss: Boolean(effectiveRemoteDeviceId),
@@ -3366,6 +3389,7 @@ export function FileViewer({
           ...result,
           ...(inferredBytes !== undefined ? { size: inferredBytes } : {}),
           ...(bundledComplexity ? { complexity: bundledComplexity } : {}),
+          ...(streamedRelativeAssets ? { hasStreamedRelativeAssets: true } : {}),
           capHtmlResolvedFor: htmlKey,
           scopeKey: fileIdentityScopeKey,
         });
@@ -3379,12 +3403,13 @@ export function FileViewer({
   }, [agentCwd, agentKey, directHtmlSize, directHtmlUrl, effectiveRemoteDeviceId, fileIdentityScopeKey, htmlAttemptScopeKey, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path, tab.title]);
 
   // Only mount the iframe once its own document capability has resolved.
-  const activeHtml =
-    htmlResult &&
-    (htmlResult.capHtmlResolvedFor === htmlKey ||
-      (fileIdentityScopeKey !== null && htmlResult.scopeKey === fileIdentityScopeKey))
-      ? htmlResult
-      : null;
+  const activeHtml = resolveActiveHtmlPreview({
+    htmlResult,
+    htmlKey,
+    streamError,
+    fileIdentityScopeKey,
+    loadedHtmlScopeKey: loadedHtmlScopeRef.current,
+  });
   const activeHtmlUrl = activeHtml?.url ?? null;
   const resolvedHtmlSrcDoc = isHtml && !activeHtmlUrl && activeHtml
     ? resolveHtmlSrcDoc({ bundledHtml: activeHtml.srcDoc ?? null, text, textComplete })
@@ -5895,6 +5920,24 @@ export function FileViewer({
             if (!activeHtml) {
               return renderLoadingProgress("读取中…");
             }
+            const relativeAssetsHintBar = activeHtml.hasStreamedRelativeAssets ? (
+              <div className="viewer-html-web-hint" data-testid="html-relative-assets-hint">
+                <span className="viewer-html-web-hint-text">
+                  此大体积 HTML 引用了本地相对资源，跨机流式预览仅加载主文件；如需完整样式与图片请下载到本地或用局域网直连查看
+                </span>
+                {effectiveRemoteDeviceId ? (
+                  <button
+                    type="button"
+                    className="file-head-btn"
+                    data-testid="html-relative-assets-download-btn"
+                    onClick={handleDownloadRemote}
+                  >
+                    <Download size={12} aria-hidden="true" />
+                    <span>下载</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null;
             const useIsolatedNative = shouldUseIsolatedNativeHtmlPreview({
               browserSupported: native.browserSupported(),
               previewUrl: effectiveIsolatedHtmlUrl,
@@ -5903,7 +5946,7 @@ export function FileViewer({
               complexity: htmlComplexity,
             });
             if (useIsolatedNative && effectiveIsolatedHtmlUrl) {
-              return (
+              const isolatedStage = (
                 <IsolatedHtmlPreviewStage
                   surfaceId={formatIsolatedHtmlSurfaceId(
                     isolatedPreviewInstanceId,
@@ -5919,13 +5962,19 @@ export function FileViewer({
                   onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
                 />
               );
+              return relativeAssetsHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
+                  {isolatedStage}
+                </div>
+              ) : isolatedStage;
             }
             if (pendingMemHtmlUpgrade) {
               return <div className="faint" style={{ padding: 16 }}>正在准备独立进程预览…</div>;
             }
             if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
               const canOpenIsolated = Boolean(canRevealLocal || (activeHtmlUrl && native.browserSupported()));
-              return (
+              const heavyGuardNode = (
                 <div className="viewer-html-safe-guard" data-testid="html-heavy-safe-preview-card">
                   <div className="viewer-html-safe-card">
                     <div className="viewer-html-safe-head">
@@ -6001,6 +6050,12 @@ export function FileViewer({
                   </div>
                 </div>
               );
+              return relativeAssetsHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
+                  {heavyGuardNode}
+                </div>
+              ) : heavyGuardNode;
             }
             const showWebHeavyHint = Boolean(!native.browserSupported() && htmlComplexity?.isHeavy);
             const webHeavyHintBar = showWebHeavyHint ? (
@@ -6030,8 +6085,9 @@ export function FileViewer({
                   onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
                 />
               );
-              return webHeavyHintBar ? (
+              return relativeAssetsHintBar || webHeavyHintBar ? (
                 <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
                   {webHeavyHintBar}
                   {frame}
                 </div>
@@ -6046,8 +6102,9 @@ export function FileViewer({
                   title={tab.title}
                 />
               );
-              return webHeavyHintBar ? (
+              return relativeAssetsHintBar || webHeavyHintBar ? (
                 <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
                   {webHeavyHintBar}
                   {frame}
                 </div>

@@ -50,10 +50,14 @@ import {
   RELAY_SAFE_CHUNK_BYTES,
   REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES,
   WEBRTC_LARGE_TEXT_P2P_MIN_BYTES,
+  fetchRelayHttpStreamBytes,
   fetchRemoteHtmlBundleWithFallback,
   loadRemoteTextFileConcurrent,
+  resolveActiveHtmlPreview,
+  resolveLockedRemotePreviewState,
   resolveRemoteP2pFilePreview,
 } from "../src/lib/remoteFileFetch.ts";
+import { hasLocalRelativeHtmlAssets } from "../src/lib/htmlPreview.ts";
 import {
   findHeadlessChromeBinary,
   HeadlessCdpSession,
@@ -62,6 +66,7 @@ import {
 
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, "..");
 const REPORT_HTML_BYTES = 5_452_595; // Exact 5.2 MB production report size
+const RELATIVE_ASSET_LARGE_HTML_BYTES = 640 * 1024; // >512 KiB streamed HTML referencing local relative assets
 const SMALL_HTML_BYTES = 128 * 1024;
 const LARGE_TEXT_BYTES = 768 * 1024;
 const EXPECTED_INLINE_BUNDLE_MAX_BYTES = 512 * 1024;
@@ -88,16 +93,29 @@ function buildHtmlOfExactBytes(targetBytes: number, marker: string): string {
 
 async function startGzipHtmlHttpServer(
   htmlContent: string,
-  opts?: { chunkDelayMs?: number; streamToken?: string },
+  opts?: { chunkDelayMs?: number; streamToken?: string; extraFiles?: Record<string, string> },
 ): Promise<{
   baseUrl: string;
   sessionCalls: () => number;
   streamGetCalls: () => number;
   close: () => Promise<void>;
 }> {
-  const rawBuf = Buffer.from(htmlContent, "utf8");
+  const defaultBuf = Buffer.from(htmlContent, "utf8");
   const token = opts?.streamToken ?? "opaque_b10_stream_token_0123456789abcdef01234";
   const streamPath = `${RELAY_PORTAL_STREAM_PREFIX}/${token}/report.html`;
+  const extraByToken = new Map<string, { buf: Buffer; name: string; streamPath: string }>();
+  if (opts?.extraFiles) {
+    let idx = 0;
+    for (const [keyPath, content] of Object.entries(opts.extraFiles)) {
+      const fileName = keyPath.split("/").pop() || `extra-${idx}.html`;
+      const extraTok = `opaque_b10_extra_token_${String(++idx).padStart(2, "0")}_0123456789abcdef`;
+      extraByToken.set(keyPath, {
+        buf: Buffer.from(content, "utf8"),
+        name: fileName,
+        streamPath: `${RELAY_PORTAL_STREAM_PREFIX}/${extraTok}/${fileName}`,
+      });
+    }
+  }
   let sessionCalls = 0;
   let streamGetCalls = 0;
 
@@ -116,52 +134,88 @@ async function startGzipHtmlHttpServer(
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "POST" && url.pathname === RELAY_PORTAL_STREAM_SESSION_PATH) {
       sessionCalls += 1;
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({
-          streamUrl: streamPath,
-          size: rawBuf.byteLength,
-          mime: "text/html; charset=utf-8",
-          name: "report.html",
-          expiresAt: Date.now() + 600_000,
-        }),
-      );
+      const bodyChunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => bodyChunks.push(c));
+      req.on("end", () => {
+        let reqPath = "";
+        try {
+          const parsed = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as { path?: string };
+          reqPath = parsed.path ?? "";
+        } catch {
+          // empty body uses default file
+        }
+        let targetBuf = defaultBuf;
+        let targetStreamPath = streamPath;
+        let targetName = "report.html";
+        for (const [k, entry] of extraByToken.entries()) {
+          if (reqPath.endsWith(k)) {
+            targetBuf = entry.buf;
+            targetStreamPath = entry.streamPath;
+            targetName = entry.name;
+            break;
+          }
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            streamUrl: targetStreamPath,
+            size: targetBuf.byteLength,
+            mime: "text/html; charset=utf-8",
+            name: targetName,
+            expiresAt: Date.now() + 600_000,
+          }),
+        );
+      });
       return;
     }
-    if (req.method === "GET" && url.pathname === streamPath) {
-      streamGetCalls += 1;
-      const wantsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
-      const headers: Record<string, string> = {
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": 'attachment; filename="report.html"',
-        "Content-Security-Policy": "default-src 'none'; sandbox",
-        "X-Pocket-Raw-Size": String(rawBuf.byteLength),
-        "Cache-Control": "no-store",
-        ...(wantsGzip
-          ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" }
-          : { "Content-Length": String(rawBuf.byteLength) }),
-      };
-      res.writeHead(200, headers);
-      const sliceBytes = 256 * 1024;
-      const delayMs = opts?.chunkDelayMs ?? 0;
-      const sink = wantsGzip ? createGzip({ level: 1 }) : null;
-      if (sink) sink.pipe(res);
-      void (async () => {
-        try {
-          for (let off = 0; off < rawBuf.byteLength; off += sliceBytes) {
-            if (res.destroyed) break;
-            const part = rawBuf.subarray(off, Math.min(rawBuf.byteLength, off + sliceBytes));
-            if (sink) sink.write(part);
-            else res.write(part);
-            if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    if (req.method === "GET") {
+      let rawBuf: Buffer | null = url.pathname === streamPath ? defaultBuf : null;
+      let fileName = "report.html";
+      if (!rawBuf) {
+        for (const entry of extraByToken.values()) {
+          if (url.pathname === entry.streamPath) {
+            rawBuf = entry.buf;
+            fileName = entry.name;
+            break;
           }
-          if (sink) sink.end();
-          else if (!res.writableEnded) res.end();
-        } catch {
-          if (sink && !sink.destroyed) sink.destroy();
         }
-      })();
-      return;
+      }
+      if (rawBuf) {
+        streamGetCalls += 1;
+        const wantsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+        const headers: Record<string, string> = {
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${fileName}"`,
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+          "X-Pocket-Raw-Size": String(rawBuf.byteLength),
+          "Cache-Control": "no-store",
+          ...(wantsGzip
+            ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" }
+            : { "Content-Length": String(rawBuf.byteLength) }),
+        };
+        res.writeHead(200, headers);
+        const sliceBytes = 256 * 1024;
+        const delayMs = opts?.chunkDelayMs ?? 0;
+        const sink = wantsGzip ? createGzip({ level: 1 }) : null;
+        if (sink) sink.pipe(res);
+        const bufToSend = rawBuf;
+        void (async () => {
+          try {
+            for (let off = 0; off < bufToSend.byteLength; off += sliceBytes) {
+              if (res.destroyed) break;
+              const part = bufToSend.subarray(off, Math.min(bufToSend.byteLength, off + sliceBytes));
+              if (sink) sink.write(part);
+              else res.write(part);
+              if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+            }
+            if (sink) sink.end();
+            else if (!res.writableEnded) res.end();
+          } catch {
+            if (sink && !sink.destroyed) sink.destroy();
+          }
+        })();
+        return;
+      }
     }
     res.writeHead(404).end("not found");
   });
@@ -465,6 +519,257 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
     assert.equal(loadedCode.text, largeCode);
     assert.equal(codeReadChunkCalls, 0);
     assert.ok(codeProgress.length >= 1);
+
+    // (f) [QA P1-1] Truncated HTTP stream (body shorter than declared `X-Pocket-Raw-Size`) MUST return null
+    //     from `fetchRelayHttpStreamBytes` (both ReadableStream reader & arrayBuffer branches) and trigger
+    //     automatic 4-lane `files.readChunk` fallback returning the exact complete HTML!
+    const fullTruncTestHtml = buildHtmlOfExactBytes(700 * 1024, "Truncated-Stream-Fallback");
+    const fullTruncTestBuf = Buffer.from(fullTruncTestHtml, "utf8");
+    const truncatedHalfBuf = fullTruncTestBuf.subarray(0, 320 * 1024);
+
+    // Reader branch mismatch -> null
+    const readerTruncated = await fetchRelayHttpStreamBytes({
+      url: "https://pocket.example.com/v1/portal-fs/stream/tok/trunc.html",
+      expectedSize: fullTruncTestBuf.byteLength,
+      maxBytes: 32 * 1024 * 1024,
+      fetchFn: (async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(truncatedHalfBuf));
+              controller.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-Pocket-Raw-Size": String(fullTruncTestBuf.byteLength),
+            },
+          },
+        )) as typeof fetch,
+    });
+    assert.equal(readerTruncated, null, "truncated ReadableStream with mismatched X-Pocket-Raw-Size MUST return null");
+
+    // arrayBuffer() fallback branch mismatch -> null
+    const arrayBufTruncated = await fetchRelayHttpStreamBytes({
+      url: "https://pocket.example.com/v1/portal-fs/stream/tok/trunc-ab.html",
+      expectedSize: fullTruncTestBuf.byteLength,
+      maxBytes: 32 * 1024 * 1024,
+      fetchFn: (async () =>
+        ({
+          ok: true,
+          headers: new Headers({
+            "Content-Type": "application/octet-stream",
+            "X-Pocket-Raw-Size": String(fullTruncTestBuf.byteLength),
+          }),
+          body: null,
+          arrayBuffer: async () =>
+            truncatedHalfBuf.buffer.slice(
+              truncatedHalfBuf.byteOffset,
+              truncatedHalfBuf.byteOffset + truncatedHalfBuf.byteLength,
+            ),
+        }) as unknown as Response) as typeof fetch,
+    });
+    assert.equal(arrayBufTruncated, null, "truncated arrayBuffer() response with mismatched X-Pocket-Raw-Size MUST return null");
+
+    // End-to-end outer loader fallback on truncated HTTP stream -> recovers full 700 KiB HTML via 4-lane readChunk!
+    let fallbackChunkCalls = 0;
+    const recoveredFromTruncated = await fetchRemoteHtmlBundleWithFallback({
+      fallbackTitle: "trunc.html",
+      probeSizeFirst: true,
+      hasHealthyWebRtc: false,
+      callBundleHtml: async () => {
+        throw new Error("must not call bundleHtml for 700 KiB HTML");
+      },
+      callFileTicket: async () => ({
+        ...ticket52Mb,
+        entryPath: "trunc.html",
+        size: fullTruncTestBuf.byteLength,
+      }),
+      requestRelayStreamUrl: async () => "https://pocket.example.com/v1/portal-fs/stream/tok/trunc.html",
+      fetchFn: (async () =>
+        new Response(truncatedHalfBuf, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Pocket-Raw-Size": String(fullTruncTestBuf.byteLength),
+          },
+        })) as typeof fetch,
+      readChunk: async (offset, length) => {
+        fallbackChunkCalls += 1;
+        const slice = fullTruncTestBuf.subarray(offset, Math.min(fullTruncTestBuf.byteLength, offset + length));
+        return {
+          offset,
+          bytes: slice.byteLength,
+          size: fullTruncTestBuf.byteLength,
+          mtime: 1_750_000_000_000,
+          mime: "text/html",
+          base64: slice.toString("base64"),
+          eof: offset + slice.byteLength >= fullTruncTestBuf.byteLength,
+        };
+      },
+    });
+    assert.equal(recoveredFromTruncated.via, "relay-chunks");
+    assert.ok(fallbackChunkCalls >= 3, "must recover full payload via concurrent files.readChunk");
+    assert.equal(recoveredFromTruncated.html, fullTruncTestHtml);
+  });
+
+  test("Regression 2b [QA P1-3 & Product P1-4]: activeHtml/cold-start resolver guards and O(N) hasLocalRelativeHtmlAssets detection", () => {
+    // (a) [QA P1-3] resolveActiveHtmlPreview: streamError or non-null htmlKey mismatch NEVER returns stale htmlResult!
+    const sampleHtmlRes = {
+      url: "blob:http://127.0.0.1/abc",
+      size: REPORT_HTML_BYTES,
+      capHtmlResolvedFor: "key-cwd-a",
+      scopeKey: "scope-1",
+    };
+    assert.equal(
+      resolveActiveHtmlPreview({
+        htmlResult: sampleHtmlRes,
+        htmlKey: "key-cwd-a",
+        streamError: false,
+        fileIdentityScopeKey: "scope-1",
+        loadedHtmlScopeKey: "scope-1",
+      }),
+      sampleHtmlRes,
+    );
+    assert.equal(
+      resolveActiveHtmlPreview({
+        htmlResult: sampleHtmlRes,
+        htmlKey: null,
+        streamError: false,
+        fileIdentityScopeKey: "scope-1",
+        loadedHtmlScopeKey: "scope-1",
+      }),
+      sampleHtmlRes,
+      "temporary htmlKey=null while healthy & same loaded scope preserves activeHtml",
+    );
+    assert.equal(
+      resolveActiveHtmlPreview({
+        htmlResult: sampleHtmlRes,
+        htmlKey: null,
+        streamError: true,
+        fileIdentityScopeKey: "scope-1",
+        loadedHtmlScopeKey: "scope-1",
+      }),
+      null,
+      "streamError=true MUST immediately clear activeHtml so broken LAN/revoked blob URL never renders",
+    );
+    assert.equal(
+      resolveActiveHtmlPreview({
+        htmlResult: sampleHtmlRes,
+        htmlKey: "key-cwd-b",
+        streamError: false,
+        fileIdentityScopeKey: "scope-1",
+        loadedHtmlScopeKey: "scope-1",
+      }),
+      null,
+      "agentCwd/directHtmlUrl change producing a different non-null htmlKey MUST NOT reuse stale htmlResult",
+    );
+
+    // (b) [QA P1-3] resolveLockedRemotePreviewState: frame-1 cold start before relay auth hydrates upgrades
+    //     pure-Relay media one-way (false -> true), while staying 100% immune to any hasDirectRoute toggle!
+    const frame1Media = resolveLockedRemotePreviewState({
+      prev: null,
+      scopeKey: "media-scope",
+      checkingOwner: false,
+      isLocalOwner: false,
+      streamError: false,
+      hasDirectRoute: false,
+      hasRelayStreamAuth: false,
+      isDirectStreamMedia: true,
+      wantsResolverNow: false,
+    });
+    assert.equal(frame1Media.active, false);
+    const frame2MediaAuthReady = resolveLockedRemotePreviewState({
+      prev: frame1Media.next,
+      scopeKey: "media-scope",
+      checkingOwner: false,
+      isLocalOwner: false,
+      streamError: false,
+      hasDirectRoute: false,
+      hasRelayStreamAuth: true,
+      isDirectStreamMedia: true,
+      wantsResolverNow: true,
+    });
+    assert.equal(frame2MediaAuthReady.active, true, "cold-start auth hydration must enable pure-Relay media streaming");
+    // Subsequent background P2P toggle must keep active=true (0 re-download)
+    const frame3MediaP2pUp = resolveLockedRemotePreviewState({
+      prev: frame2MediaAuthReady.next,
+      scopeKey: "media-scope",
+      checkingOwner: false,
+      isLocalOwner: false,
+      streamError: false,
+      hasDirectRoute: true,
+      hasRelayStreamAuth: true,
+      isDirectStreamMedia: true,
+      wantsResolverNow: true,
+    });
+    assert.equal(frame3MediaP2pUp.active, true);
+
+    // Pure-Relay HTML stays strictly immune to hasDirectRoute false -> true even if frame-1 had no auth yet!
+    const frame1Html = resolveLockedRemotePreviewState({
+      prev: null,
+      scopeKey: "html-scope",
+      checkingOwner: false,
+      isLocalOwner: false,
+      streamError: false,
+      hasDirectRoute: false,
+      hasRelayStreamAuth: false,
+      isDirectStreamMedia: false,
+      wantsResolverNow: false,
+    });
+    const frame2HtmlP2pUp = resolveLockedRemotePreviewState({
+      prev: frame1Html.next,
+      scopeKey: "html-scope",
+      checkingOwner: false,
+      isLocalOwner: false,
+      streamError: false,
+      hasDirectRoute: true,
+      hasRelayStreamAuth: true,
+      isDirectStreamMedia: false,
+      wantsResolverNow: true,
+    });
+    assert.equal(frame2HtmlP2pUp.active, false, "HTML must stay 100% immune to background hasDirectRoute connect");
+
+    // (c) [Product P1-4] hasLocalRelativeHtmlAssets: self-contained -> false, relative assets -> true, O(N) linear!
+    const selfContainedDoc = [
+      "<!doctype html><html><head>",
+      '<link rel="icon" href="./favicon.ico">',
+      '<link rel="stylesheet" href="https://cdn.example.com/app.css">',
+      '<link rel="stylesheet" href="http://cdn.example.com/a.css">',
+      '<link rel="stylesheet" href="//cdn.example.com/b.css">',
+      '<link rel="stylesheet" href="data:text/css,body{}">',
+      "<style>body { background: url(./bg.png); }</style>",
+      "<script>const tpl = '<img src=\"relative-inside-script.png\"><link rel=\"stylesheet\" href=\"./x.css\">';</script>",
+      "</head><body>",
+      '<!-- <img src="commented-out.png"> -->',
+      '<img src="data:image/png;base64,iVBORw0KGgo=">',
+      '<img src="https://example.com/hero.png">',
+      '<img src="blob:https://example.com/123">',
+      '<img src="about:blank">',
+      '<a href="./other.html">link</a>',
+      "</body></html>",
+    ].join("\n");
+    assert.equal(hasLocalRelativeHtmlAssets(selfContainedDoc), false, "self-contained HTML must return false");
+
+    assert.equal(hasLocalRelativeHtmlAssets('<link rel="stylesheet" href="./app.css">'), true);
+    assert.equal(hasLocalRelativeHtmlAssets('<link rel="preload stylesheet" href="styles/theme.css">'), true);
+    assert.equal(hasLocalRelativeHtmlAssets('<img alt="logo" src="assets/logo.png">'), true);
+    assert.equal(hasLocalRelativeHtmlAssets('<script defer src="/static/main.js"></script>'), true);
+    assert.equal(hasLocalRelativeHtmlAssets("<script src='../lib.js'></script>"), true);
+    assert.equal(hasLocalRelativeHtmlAssets("<img src=images/pic.webp>"), true);
+    assert.equal(hasLocalRelativeHtmlAssets('<script src="javascript:void(0)"></script>'), false);
+    assert.equal(hasLocalRelativeHtmlAssets('<link rel="stylesheet" href="#hash">'), false);
+    assert.equal(hasLocalRelativeHtmlAssets('<link rel="stylesheet" href="mailto:test@example.com">'), false);
+
+    // Adversarial ReDoS / unclosed-tag O(N) check (2 MiB malformed tags must finish well under 100ms).
+    const hostileInput = '<img alt="x" src="data:image/png;base64,a" '.repeat(50_000) + '<img src="unclosed';
+    const tScan0 = performance.now();
+    const hostileResult = hasLocalRelativeHtmlAssets(hostileInput);
+    const scanMs = performance.now() - tScan0;
+    assert.equal(hostileResult, false);
+    assert.ok(scanMs < 150, `hasLocalRelativeHtmlAssets must remain strictly O(N) linear; took ${scanMs.toFixed(1)}ms`);
   });
 
   test("Regression 1 [P0-3] (Real Vite + Headless Chrome CDP): FileViewer renders 5.2 MB HTML over Relay HTTP stream with 0 bundleHtml calls and 0 blank/redownload when liveStore.direct toggles post-load AND mid-flight", async (t) => {
@@ -475,7 +780,20 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
     }
 
     const html52Mb = buildHtmlOfExactBytes(REPORT_HTML_BYTES, "B10-CDP-5.2MB");
-    const httpSrv = await startGzipHtmlHttpServer(html52Mb, { chunkDelayMs: 6 });
+    const relHead =
+      '<!doctype html><html><head><meta charset="utf-8"><title>Relative Assets Doc</title><link rel="stylesheet" href="./app.css"></head><body><img src="assets/logo.png">';
+    const relTail = "</body></html>";
+    const relPadLen = RELATIVE_ASSET_LARGE_HTML_BYTES - Buffer.byteLength(relHead + relTail, "utf8");
+    const relChunk = "<p>Relative-Asset-HTML-Line-0123456789</p>";
+    const htmlRelativeLarge = `${relHead}${relChunk.repeat(Math.ceil(relPadLen / relChunk.length)).slice(0, relPadLen)}${relTail}`;
+    assert.equal(Buffer.byteLength(htmlRelativeLarge, "utf8"), RELATIVE_ASSET_LARGE_HTML_BYTES);
+
+    const httpSrv = await startGzipHtmlHttpServer(html52Mb, {
+      chunkDelayMs: 6,
+      extraFiles: {
+        "docs/reports/relative-assets-page.html": htmlRelativeLarge,
+      },
+    });
     const vitePort = await reserveLoopbackPort();
     const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-b10-noredownload-"));
 
@@ -597,19 +915,23 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
               return;
             }
             if (f.method === "portal.fileTicket") {
+              const params = (f as { params?: { path?: string } }).params;
+              const isRelPage = Boolean(params?.path?.includes("relative-assets-page.html"));
               queueMicrotask(() => {
                 this.onmessage?.({
                   data: JSON.stringify({
                     type: "rpc_result",
                     id: f.id,
                     result: {
-                      token: "tkt-cdp-52mb",
-                      entryPath: "docs/reports/v0.3.46-delivery-report.html",
+                      token: isRelPage ? "tkt-cdp-rel-640k" : "tkt-cdp-52mb",
+                      entryPath: isRelPage
+                        ? "docs/reports/relative-assets-page.html"
+                        : "docs/reports/v0.3.46-delivery-report.html",
                       port: null,
                       addrs: [],
                       expiresAt: Date.now() + 600_000,
                       mime: "text/html; charset=utf-8",
-                      size: REPORT_SIZE,
+                      size: isRelPage ? ${RELATIVE_ASSET_LARGE_HTML_BYTES} : REPORT_SIZE,
                       isDir: false,
                     },
                   }),
@@ -666,24 +988,33 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
       function Harness() {
         const [tabPath, setTabPath] = useState("docs/reports/v0.3.46-delivery-report.html");
         const [blankDrops, setBlankDrops] = useState(0);
+        const [sawRenderedState, setSawRenderedState] = useState(false);
         w.__SET_TAB_PATH__ = setTabPath;
         w.__BLANK_DROPS__ = blankDrops;
+        w.__SAW_RENDERED__ = sawRenderedState;
         w.__STOP_RELAY__ = stopRelayLink;
 
         useEffect(() => {
           let sawRendered = false;
-          const observer = new MutationObserver(() => {
+          setSawRenderedState(false);
+          const checkDom = () => {
             const hasPreview = Boolean(
-              document.querySelector(".viewer-html-heavy-guard, .viewer-html-frame, [data-testid='html-heavy-guard']") ||
-                document.body.textContent?.includes("5.2 MB") ||
-                document.body.textContent?.includes("新标签页打开"),
+              document.querySelector(".viewer-html-safe-guard, [data-testid='html-heavy-safe-preview-card'], .viewer-html-frame") ||
+                document.body.textContent?.includes("5.20 MB"),
+            );
+            const isLoading = Boolean(
+              document.querySelector("[data-testid='file-loading-progress']") ||
+                document.body.textContent?.includes("读取中…"),
             );
             if (hasPreview) {
               sawRendered = true;
-            } else if (sawRendered && document.body.textContent?.includes("正在加载")) {
+              setSawRenderedState(true);
+            } else if (sawRendered && isLoading) {
               setBlankDrops((n) => n + 1);
             }
-          });
+          };
+          checkDom();
+          const observer = new MutationObserver(checkDom);
           observer.observe(document.body, { childList: true, subtree: true, characterData: true });
           return () => observer.disconnect();
         }, [tabPath]);
@@ -773,7 +1104,7 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
     await cdp.setViewport(1280, 800);
     await cdp.goto(`http://127.0.0.1:${vitePort}/__p0_b10_no_redownload_harness.html`);
     await cdp.waitFor(
-      "window.__B10_HARNESS_READY__ === true && window.__BLOB_URLS__.length >= 1 && !document.body.textContent.includes('正在加载')",
+      "window.__B10_HARNESS_READY__ === true && window.__BLOB_URLS__.length >= 1 && window.__SAW_RENDERED__ === true && !document.querySelector('[data-testid=\"file-loading-progress\"]')",
     );
 
     const beforeToggle = await cdp.evalJson<{
@@ -781,15 +1112,21 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
       ticketCalls: number;
       blobCount: number;
       blankDrops: number;
+      sawRendered: boolean;
+      hasRelativeHint: boolean;
     }>(`({
       bundleCalls: window.__RPC_COUNTS__['portal.bundleHtml'] || 0,
       ticketCalls: window.__RPC_COUNTS__['portal.fileTicket'] || 0,
       blobCount: window.__BLOB_URLS__.length,
       blankDrops: window.__BLANK_DROPS__ || 0,
+      sawRendered: Boolean(window.__SAW_RENDERED__),
+      hasRelativeHint: Boolean(document.querySelector('[data-testid="html-relative-assets-hint"]')),
     })`);
+    assert.equal(beforeToggle.sawRendered, true, "MutationObserver must observe the actual rendered 5.20 MB preview DOM");
     assert.equal(beforeToggle.bundleCalls, 0, "5.2 MB HTML must NEVER call portal.bundleHtml");
     assert.equal(beforeToggle.ticketCalls, 1, "5.2 MB HTML must call portal.fileTicket exactly once");
     assert.equal(beforeToggle.blobCount, 1, "exactly 1 Blob URL created for 5.2 MB HTML");
+    assert.equal(beforeToggle.hasRelativeHint, false, "self-contained 5.2 MB report MUST NOT show relative-assets hint banner");
     assert.equal(httpSrv.sessionCalls(), 1, "exactly 1 Relay stream-session minted");
     assert.equal(httpSrv.streamGetCalls(), 1, "exactly 1 Relay HTTP stream GET executed");
 
@@ -812,12 +1149,15 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
       ticketCalls: number;
       blobCount: number;
       blankDrops: number;
+      sawRendered: boolean;
     }>(`({
       bundleCalls: window.__RPC_COUNTS__['portal.bundleHtml'] || 0,
       ticketCalls: window.__RPC_COUNTS__['portal.fileTicket'] || 0,
       blobCount: window.__BLOB_URLS__.length,
       blankDrops: window.__BLANK_DROPS__ || 0,
+      sawRendered: Boolean(window.__SAW_RENDERED__),
     })`);
+    assert.equal(afterToggle.sawRendered, true, "preview must remain rendered across all P2P route toggles");
     assert.equal(afterToggle.bundleCalls, 0, "0 portal.bundleHtml calls after P2P route toggles");
     assert.equal(afterToggle.ticketCalls, 1, "0 duplicate portal.fileTicket calls after P2P route toggles");
     assert.equal(afterToggle.blobCount, 1, "0 duplicate HTML Blob registrations after P2P route toggles");
@@ -833,7 +1173,7 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
       window.__SET_TAB_PATH__('docs/reports/v0.3.46-delivery-report-2.html');
     })()`);
     await cdp.waitFor(
-      "window.__BLOB_URLS__.length >= 2 && window.__LIVE_STORE__.get().direct['host-macbook-b10'] === 'WebRTC P2P' && !document.body.textContent.includes('正在加载')",
+      "window.__BLOB_URLS__.length >= 2 && window.__LIVE_STORE__.get().direct['host-macbook-b10'] === 'WebRTC P2P' && window.__SAW_RENDERED__ === true && !document.querySelector('[data-testid=\"file-loading-progress\"]')",
     );
     await new Promise((r) => setTimeout(r, 150));
 
@@ -841,16 +1181,56 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
       bundleCalls: number;
       ticketCalls: number;
       blobCount: number;
+      blankDrops: number;
     }>(`({
       bundleCalls: window.__RPC_COUNTS__['portal.bundleHtml'] || 0,
       ticketCalls: window.__RPC_COUNTS__['portal.fileTicket'] || 0,
       blobCount: window.__BLOB_URLS__.length,
+      blankDrops: window.__BLANK_DROPS__ || 0,
     })`);
     assert.equal(afterMidFlight.bundleCalls, 0);
     assert.equal(afterMidFlight.ticketCalls, 2, "mid-flight P2P connect must NOT re-trigger portal.fileTicket");
     assert.equal(afterMidFlight.blobCount, 2, "mid-flight P2P connect must finish the 1 in-flight download cleanly");
+    assert.equal(afterMidFlight.blankDrops, 0);
     assert.equal(httpSrv.sessionCalls(), 2, "mid-flight P2P connect must NOT re-mint stream-session");
     assert.equal(httpSrv.streamGetCalls(), 2, "mid-flight P2P connect must NOT re-download HTML");
+
+    // [Product P1-4] Open a >512 KiB streamed HTML referencing local relative assets (`./app.css`, `assets/logo.png`)
+    // -> monochrome hint banner MUST render with exact Chinese copy + clickable「下载」button (within viewport & zero occlusion)!
+    await cdp.evalJson(`(() => {
+      window.__LIVE_STORE__.set((prev) => ({ ...prev, direct: {} }));
+      window.__SET_TAB_PATH__('docs/reports/relative-assets-page.html');
+    })()`);
+    await cdp.waitFor(
+      "window.__BLOB_URLS__.length >= 3 && Boolean(document.querySelector('[data-testid=\"html-relative-assets-hint\"]'))",
+    );
+    const relHintAudit = await cdp.evalJson<{
+      text: string;
+      btnText: string;
+      inBounds: boolean;
+      hitSelf: boolean;
+    }>(`(() => {
+      const hint = document.querySelector('[data-testid="html-relative-assets-hint"]');
+      const btn = document.querySelector('[data-testid="html-relative-assets-download-btn"]');
+      if (!hint || !btn) return { text: '', btnText: '', inBounds: false, hitSelf: false };
+      const r = btn.getBoundingClientRect();
+      const inBounds = r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth && r.bottom <= window.innerHeight;
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const hitSelf = Boolean(hit && (hit === btn || btn.contains(hit)));
+      return {
+        text: hint.querySelector('.viewer-html-web-hint-text')?.textContent?.trim() || '',
+        btnText: btn.textContent?.trim() || '',
+        inBounds,
+        hitSelf,
+      };
+    })()`);
+    assert.equal(
+      relHintAudit.text,
+      "此大体积 HTML 引用了本地相对资源，跨机流式预览仅加载主文件；如需完整样式与图片请下载到本地或用局域网直连查看",
+    );
+    assert.equal(relHintAudit.btnText, "下载");
+    assert.equal(relHintAudit.inBounds, true, "relative-assets hint download button must lie within viewport");
+    assert.equal(relHintAudit.hitSelf, true, "relative-assets hint download button must pass elementFromPoint hit-test");
 
     await cdp.evalJson("window.__STOP_RELAY__()");
     assert.deepEqual(cdp.pageErrors, [], `unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
@@ -868,12 +1248,20 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
     const savedPc = (globalThis as Record<string, unknown>).RTCPeerConnection;
     const savedDoc = (globalThis as Record<string, unknown>).document;
     let fakeVisibility: "visible" | "hidden" = "visible";
+    const visListeners = new Set<() => void>();
+    const dispatchVisChange = () => {
+      for (const fn of [...visListeners]) fn();
+    };
     (globalThis as Record<string, unknown>).document = {
       get visibilityState() {
         return fakeVisibility;
       },
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener(ev: string, fn: () => void) {
+        if (ev === "visibilitychange") visListeners.add(fn);
+      },
+      removeEventListener(ev: string, fn: () => void) {
+        if (ev === "visibilitychange") visListeners.delete(fn);
+      },
     };
     (globalThis as Record<string, unknown>).RTCPeerConnection = MockRTCPeerConnection;
     MockRTCPeerConnection.statsMap = () => new Map();
@@ -978,6 +1366,46 @@ describe("TICK-B10-SPEED Desktop: Zero Re-Download on P2P Toggle, HTTP Gzip HTML
           assert.equal(hiddenMid.lossRate, 0);
           assert.ok(hiddenMid.p95Ms !== null && hiddenMid.p95Ms > 0);
           assert.equal(link.isDegradedForInteractive(FAST_LAN_RELAY_RTT_MS), false);
+          assert.deepEqual(degradedReasons, []);
+
+          // Case 3 [QA P1-2]: Transient `visible -> hidden -> visible` (macOS App Nap brief hide/unhide)
+          // while ping #1 is in flight! By the time ping #1 times out, document is visible again —
+          // the temporary `visibilitychange` listener MUST have latched hiddenDuringProbe=true AND removed itself!
+          fakeVisibility = "visible";
+          pingNum = 0;
+          rpcDc.onSend = (raw) => {
+            if (typeof raw !== "string") return;
+            const f = JSON.parse(raw) as { type?: string; t?: number };
+            if (f.type === "ping") {
+              pingNum += 1;
+              if (pingNum === 1) {
+                setTimeout(() => {
+                  rpcDc.onmessage?.({ data: JSON.stringify({ type: "pong", t: f.t ?? Date.now() }) });
+                }, 15);
+              } else if (pingNum === 2) {
+                // Transient hide -> unhide while ping #1 (2nd ping) is in flight and drops!
+                setTimeout(() => {
+                  fakeVisibility = "hidden";
+                  dispatchVisChange();
+                }, 40);
+                setTimeout(() => {
+                  fakeVisibility = "visible";
+                  dispatchVisChange();
+                }, 90);
+              }
+            }
+          };
+          const transientHidden = await link.runBurstHealthProbe(FAST_LAN_RELAY_RTT_MS, 3);
+          assert.equal(fakeVisibility, "visible", "page returned to visible before timeout completed");
+          assert.equal(transientHidden.ok, false);
+          assert.equal(
+            transientHidden.transportFailed,
+            false,
+            "transient visible->hidden->visible during in-flight ping MUST NEVER report transportFailed",
+          );
+          assert.equal(transientHidden.lossRate, 0);
+          assert.equal(link.isDegradedForInteractive(FAST_LAN_RELAY_RTT_MS), false);
+          assert.equal(visListeners.size, 0, "visibilitychange listener MUST be removed unconditionally in finally");
           assert.deepEqual(degradedReasons, []);
         } finally {
           fakeVisibility = "visible";

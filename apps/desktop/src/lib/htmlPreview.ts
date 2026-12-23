@@ -303,6 +303,248 @@ export function extractHtmlTitleFromText(html: string, fallbackName = "preview.h
   return sanitizeHtmlPreviewTitle(match?.[1], fallbackName);
 }
 
+const NON_LOCAL_HTML_ASSET_PREFIXES = [
+  "http:",
+  "https:",
+  "data:",
+  "blob:",
+  "//",
+  "#",
+  "mailto:",
+  "javascript:",
+  "about:",
+] as const;
+
+function isLocalRelativeHtmlAssetUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  for (const prefix of NON_LOCAL_HTML_ASSET_PREFIXES) {
+    if (lower.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isHtmlAttrNameChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // '-'
+    code === 95 || // '_'
+    code === 58 // ':'
+  );
+}
+
+/**
+ * Finds the end index right after the matching closing tag (`</script>` / `</style>`) in strictly
+ * O(N) linear time without regex backtracking. Returns `html.length` if unclosed.
+ */
+function findRawTextElementEnd(html: string, from: number, closeTagLower: string): number {
+  const len = html.length;
+  const tagLen = closeTagLower.length;
+  let pos = from;
+  while (pos < len) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0 || lt + 2 + tagLen > len) return len;
+    if (html.charCodeAt(lt + 1) === 47 /* '/' */) {
+      let matched = true;
+      for (let j = 0; j < tagLen; j += 1) {
+        const c = html.charCodeAt(lt + 2 + j);
+        const lowerC = c >= 65 && c <= 90 ? c + 32 : c;
+        if (lowerC !== closeTagLower.charCodeAt(j)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const afterName = lt + 2 + tagLen;
+        if (afterName < len) {
+          const delim = html.charCodeAt(afterName);
+          if (delim === 62 /* '>' */) return afterName + 1;
+          if (isAsciiWhitespace(delim) || delim === 47 /* '/' */) {
+            const gt = html.indexOf(">", afterName);
+            return gt >= 0 ? gt + 1 : len;
+          }
+        }
+      }
+    }
+    pos = lt + 1;
+  }
+  return len;
+}
+
+/**
+ * Strictly O(N) linear-time scanner detecting whether an HTML document references any local
+ * relative external assets via:
+ * - `<link rel="...stylesheet..." href="...">`
+ * - `<script src="...">`
+ * - `<img src="...">`
+ *
+ * Skips remote/inline/special URL schemes (`http:`, `https:`, `data:`, `blob:`, `//`, `#`,
+ * `mailto:`, `javascript:`, `about:`), HTML comments, and raw `<script>` / `<style>` bodies so
+ * self-contained reports with embedded scripts or `data:` images never trigger false positives.
+ */
+export function hasLocalRelativeHtmlAssets(html: string): boolean {
+  if (!html) return false;
+  const len = html.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0 || lt + 2 >= len) return false;
+
+    // Skip HTML comments `<!-- ... -->`
+    if (
+      html.charCodeAt(lt + 1) === 33 /* '!' */ &&
+      lt + 3 < len &&
+      html.charCodeAt(lt + 2) === 45 /* '-' */ &&
+      html.charCodeAt(lt + 3) === 45 /* '-' */
+    ) {
+      const endComment = html.indexOf("-->", lt + 4);
+      if (endComment < 0) return false;
+      i = endComment + 3;
+      continue;
+    }
+
+    const firstCode = html.charCodeAt(lt + 1);
+    if (!isAsciiLetter(firstCode)) {
+      i = lt + 1;
+      continue;
+    }
+
+    let nameEnd = lt + 2;
+    while (nameEnd < len && isAsciiLetter(html.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    const nameLen = nameEnd - (lt + 1);
+    if (nameEnd < len) {
+      const nextCode = html.charCodeAt(nameEnd);
+      if (!isAsciiWhitespace(nextCode) && nextCode !== 62 /* '>' */ && nextCode !== 47 /* '/' */) {
+        i = nameEnd;
+        continue;
+      }
+    }
+
+    const tagName =
+      nameLen >= 3 && nameLen <= 6 ? html.slice(lt + 1, nameEnd).toLowerCase() : "";
+
+    const inspectTag = tagName === "link" || tagName === "script" || tagName === "img";
+    const skipRawBody = tagName === "script" || tagName === "style";
+
+    if (!inspectTag && !skipRawBody) {
+      i = nameEnd;
+      continue;
+    }
+
+    let pos = nameEnd;
+    let relVal: string | null = null;
+    let hrefVal: string | null = null;
+    let srcVal: string | null = null;
+    let selfClosing = false;
+    let closedTag = false;
+
+    while (pos < len) {
+      while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
+      if (pos >= len) break;
+
+      const ch = html.charCodeAt(pos);
+      if (ch === 62 /* '>' */) {
+        pos += 1;
+        closedTag = true;
+        break;
+      }
+      if (ch === 47 /* '/' */) {
+        if (pos + 1 < len && html.charCodeAt(pos + 1) === 62 /* '>' */) {
+          selfClosing = true;
+          pos += 2;
+          closedTag = true;
+          break;
+        }
+        pos += 1;
+        continue;
+      }
+
+      if (!isHtmlAttrNameChar(ch)) {
+        pos += 1;
+        continue;
+      }
+
+      const attrStart = pos;
+      while (pos < len && isHtmlAttrNameChar(html.charCodeAt(pos))) pos += 1;
+      const attrName = inspectTag ? html.slice(attrStart, pos).toLowerCase() : "";
+
+      while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
+      let attrValue: string | null = null;
+      if (pos < len && html.charCodeAt(pos) === 61 /* '=' */) {
+        pos += 1;
+        while (pos < len && isAsciiWhitespace(html.charCodeAt(pos))) pos += 1;
+        if (pos < len) {
+          const q = html.charCodeAt(pos);
+          if (q === 34 /* '"' */ || q === 39 /* "'" */) {
+            const valStart = pos + 1;
+            const valEnd = html.indexOf(q === 34 ? '"' : "'", valStart);
+            if (valEnd < 0) return false; // unclosed quote reaches EOF cleanly in O(N)
+            if (inspectTag && (attrName === "rel" || attrName === "href" || attrName === "src")) {
+              attrValue = html.slice(valStart, valEnd);
+            }
+            pos = valEnd + 1;
+          } else {
+            const valStart = pos;
+            while (
+              pos < len &&
+              !isAsciiWhitespace(html.charCodeAt(pos)) &&
+              html.charCodeAt(pos) !== 62 /* '>' */
+            ) {
+              pos += 1;
+            }
+            if (inspectTag && (attrName === "rel" || attrName === "href" || attrName === "src")) {
+              attrValue = html.slice(valStart, pos);
+            }
+          }
+        }
+      }
+
+      if (inspectTag && attrValue !== null) {
+        if (attrName === "rel") relVal = attrValue;
+        else if (attrName === "href") hrefVal = attrValue;
+        else if (attrName === "src") srcVal = attrValue;
+      }
+    }
+
+    if (!closedTag) return false;
+
+    if (tagName === "link" && relVal !== null && hrefVal !== null) {
+      const hasStylesheetToken = relVal
+        .toLowerCase()
+        .split(/\s+/)
+        .includes("stylesheet");
+      if (hasStylesheetToken && isLocalRelativeHtmlAssetUrl(hrefVal)) {
+        return true;
+      }
+    } else if ((tagName === "script" || tagName === "img") && srcVal !== null) {
+      if (isLocalRelativeHtmlAssetUrl(srcVal)) {
+        return true;
+      }
+    }
+
+    if (skipRawBody && !selfClosing) {
+      i = findRawTextElementEnd(html, pos, tagName);
+    } else {
+      i = pos;
+    }
+  }
+
+  return false;
+}
+
 /** Dual-lane 32-bit FNV-1a parameters for zero-copy full-content HTML preview fingerprinting. */
 const FNV1A_32_OFFSET_A = 0x811c9dc5;
 const FNV1A_32_PRIME_A = 0x01000193;
