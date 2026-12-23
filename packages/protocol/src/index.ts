@@ -9696,7 +9696,6 @@ export function formatModelSwitchSummary(sw: { model?: string; thinking?: string
   if (effort) return `已切换思考等级为 ${effort}`;
   return "已切换模型配置";
 }
-
 export {
   EXTENSIONS_REPO_URL,
   LEGACY_OFFICIAL_THEME_SOURCE_URL,
@@ -9746,3 +9745,4 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
 export * from "./assistantProse.ts";
+export * from "./webrtcRouting.ts";

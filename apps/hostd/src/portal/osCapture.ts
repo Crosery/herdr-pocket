@@ -16,6 +16,7 @@ import { stateDir } from "@herdr-pocket/update";
 import { sniffJpegDimensions } from "../jpeg.ts";
 import { X11Capture, spawnX11, type X11Spawn } from "./x11Workers.ts";
 import { X11Input, validX11Target } from "./x11Input.ts";
+import { buildMacCaptureCliArgs } from "./lowBwProfile.ts";
 
 export interface CaptureExecResult {
   code: number | null;
@@ -1553,11 +1554,12 @@ private final class VideoToolboxEncoder {
   private let lock = NSLock()
   private var lastUnit: (data: Data, isKeyframe: Bool)?
   private var lastMaxQp: Int = 0
+  private var targetBitrate: Int = 0
   private var postIdrRefineLeft: Int = 0
   private var postMotionRefineLeft: Int = 0
   private var hasEmittedFirst: Bool = false
 
-  init?(codec: String, width: Int, height: Int, fps: Int) {
+  init?(codec: String, width: Int, height: Int, fps: Int, targetBitrate: Int = 0) {
     let fourcc: CMVideoCodecType = codec == "hevc" ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
     self.codec = codec == "hevc" ? "hevc" : "h264"
     self.width = max(16, width & ~1)
@@ -1588,8 +1590,12 @@ private final class VideoToolboxEncoder {
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: self.fps))
-    let bitrate = max(2_000_000, min(24_000_000, self.width * self.height * 4))
-    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+    let defaultBitrate = max(2_000_000, min(24_000_000, self.width * self.height * 4))
+    let initialBitrate = targetBitrate > 0 ? max(400_000, min(24_000_000, targetBitrate)) : defaultBitrate
+    self.targetBitrate = initialBitrate
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: initialBitrate))
+    let byteLimit = max(50_000, initialBitrate / 8)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: byteLimit), NSNumber(value: 1)] as CFArray)
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
     VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -1598,9 +1604,17 @@ private final class VideoToolboxEncoder {
   }
 
   deinit {
-    if let sess = session {
-      VTCompressionSessionInvalidate(sess)
-    }
+    if let sess = session { VTCompressionSessionInvalidate(sess) }
+  }
+
+  func updateBitrate(_ nextBitrate: Int) {
+    guard nextBitrate > 0, let sess = session else { return }
+    let clamped = max(400_000, min(24_000_000, nextBitrate))
+    if abs(clamped - targetBitrate) * 10 < max(1, targetBitrate) { return }
+    targetBitrate = clamped
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: clamped))
+    let byteLimit = max(50_000, clamped / 8)
+    VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: byteLimit), NSNumber(value: 1)] as CFArray)
   }
 
   private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
@@ -1861,7 +1875,7 @@ final class PortalEngine: @unchecked Sendable {
   }
 
   @available(macOS 14.0, *)
-  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0, freshSinceMs: Int64 = 0, videoCodec: String = "jpeg", forceKey: Bool = false) -> (code: Int32, out: Data, err: String) {
+  func capture(target: String, maxDim: Int, quality: Double, showCursor: Bool, fps: Int, persistentStream: Bool, sinceSeq: UInt64 = 0, freshSinceMs: Int64 = 0, videoCodec: String = "jpeg", forceKey: Bool = false, targetBitrate: Int = 0) -> (code: Int32, out: Data, err: String) {
     if !CGPreflightScreenCaptureAccess() {
       return (2, Data(), "screen_recording_denied\\n")
     }
@@ -2016,8 +2030,10 @@ final class PortalEngine: @unchecked Sendable {
             capLock.lock()
             active.lastAccessAt = Date()
             if active.vtEncoder == nil || active.vtEncoder?.codec != videoCodec || active.vtEncoder?.width != (w & ~1) || active.vtEncoder?.height != (h & ~1) {
-              active.vtEncoder = VideoToolboxEncoder(codec: videoCodec, width: w, height: h, fps: clampedFps)
+              active.vtEncoder = VideoToolboxEncoder(codec: videoCodec, width: w, height: h, fps: clampedFps, targetBitrate: targetBitrate)
               active.lastEncodedSeq = 0
+            } else if targetBitrate > 0 {
+              active.vtEncoder?.updateBitrate(targetBitrate)
             }
             let enc = active.vtEncoder
             let hasDirty = seq != active.lastEncodedSeq
@@ -2289,8 +2305,9 @@ final class PortalEngine: @unchecked Sendable {
       let freshSinceMs = args.count >= 8 ? (Int64(args[7]) ?? 0) : 0
       let videoCodec = args.count >= 9 ? args[8].lowercased() : "jpeg"
       let forceKey = args.count >= 10 ? (args[9] == "1") : false
+      let targetBitrate = args.count >= 11 ? (Int(args[10]) ?? 0) : 0
       if #available(macOS 14.0, *) {
-        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq, freshSinceMs: freshSinceMs, videoCodec: videoCodec, forceKey: forceKey)
+        return capture(target: target, maxDim: maxDim, quality: quality, showCursor: showCursor, fps: fps, persistentStream: persistentStream, sinceSeq: sinceSeq, freshSinceMs: freshSinceMs, videoCodec: videoCodec, forceKey: forceKey, targetBitrate: targetBitrate)
       } else {
         return (1, Data(), "unsupported_macos_version\\n")
       }
@@ -2450,6 +2467,8 @@ export interface CaptureWindowOptions {
   preferredVideoCodec?: "h264" | "hevc";
   /** Forces an immediate IDR keyframe when encoding hardware video. */
   forceKeyframe?: boolean;
+  /** Optional transport-aware target bitrate (bps) for hardware video encoding. */
+  targetBitrateBps?: number;
 }
 
 /** Persistent keep-alive Unix domain socket client that degrades cleanly on one-shot mock servers. */
@@ -3882,15 +3901,7 @@ export class OsCaptureDriver {
     }
 
     const p = this.captureWindowUncached(windowId, {
-      maxWidth,
-      quality,
-      showCursor,
-      fps,
-      sinceNativeSeq,
-      freshSinceMs,
-      skipBase64,
-      preferredVideoCodec,
-      forceKeyframe,
+      maxWidth, quality, showCursor, fps, sinceNativeSeq, freshSinceMs, skipBase64, preferredVideoCodec, forceKeyframe, targetBitrateBps: opts?.targetBitrateBps,
     })
       .then((frame) => {
         // A new desktop may reuse the same window id and capture options.
@@ -3916,17 +3927,7 @@ export class OsCaptureDriver {
 
   private async captureWindowUncached(
     windowId: string,
-    opts: {
-      maxWidth: number;
-      quality: number;
-      showCursor: boolean;
-      fps: number;
-      sinceNativeSeq?: string;
-      freshSinceMs?: number;
-      skipBase64: boolean;
-      preferredVideoCodec?: "h264" | "hevc";
-      forceKeyframe?: boolean;
-    },
+    opts: { maxWidth: number; quality: number; showCursor: boolean; fps: number; sinceNativeSeq?: string; freshSinceMs?: number; skipBase64: boolean; preferredVideoCodec?: "h264" | "hevc"; forceKeyframe?: boolean; targetBitrateBps?: number },
   ): Promise<CaptureWindowResult | null> {
     const t0 = Date.now();
     const captureUs = Math.round(performance.now() * 1_000);
@@ -3946,26 +3947,7 @@ export class OsCaptureDriver {
       const helper = await this.ensureMacHelper();
       if (windowId.startsWith("screen:") || windowId.startsWith("display:") || /^\d+$/.test(windowId)) {
         try {
-          const macArgs = [
-            "capture",
-            windowId,
-            String(opts.maxWidth),
-            String(opts.quality),
-            opts.showCursor ? "1" : "0",
-            String(opts.fps),
-            ...(opts.preferredVideoCodec
-              ? [
-                  opts.sinceNativeSeq ?? "0",
-                  String(opts.freshSinceMs ?? 0),
-                  opts.preferredVideoCodec,
-                  opts.forceKeyframe ? "1" : "0",
-                ]
-              : opts.freshSinceMs
-                ? [opts.sinceNativeSeq ?? "0", String(opts.freshSinceMs)]
-                : opts.sinceNativeSeq
-                  ? [opts.sinceNativeSeq]
-                  : []),
-          ];
+          const macArgs = buildMacCaptureCliArgs(windowId, opts);
           const execOut = await this.execMacHelper(helper, macArgs, 4800);
           if (execOut) {
             const { res: r, viaBridge } = execOut;

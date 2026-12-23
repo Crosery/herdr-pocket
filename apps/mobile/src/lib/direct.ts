@@ -8,7 +8,11 @@ import {
   DIRECT_FROM_PHONE,
   DIRECT_PATH,
   DirectCipher,
+  computeInteractiveRttThresholdMs,
   decodeBinaryPortalStreamFrame,
+  detectWebRtcProxyHairpin,
+  evaluatePortalWebRtcEligibility,
+  isProxyHairpinEvictReason,
   portalFrameAckBudgetMs,
   utf8Decode,
   type DirectAead,
@@ -17,9 +21,10 @@ import {
   type RpcMethod,
   type StreamKind,
   type TransportTraffic,
+  type WebRtcProxyHairpinReason,
+  type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
-
-import type { MobileRtc } from "./mobileRtc";
+import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 
 export const DIRECT_AEAD_KEY_BYTES = 32;
 export const DIRECT_AEAD_NONCE_BYTES = 12;
@@ -276,37 +281,21 @@ export const WAKE_TIMER_GAP_MS = 6_000;
 /** Single-shot wake grace granted when an RPC timeout fires late after lockscreen/background timer suspension. */
 export const WAKE_RPC_GRACE_MS = 6_000;
 
-/** Computes the interactive RTT degradation threshold from Relay RTT: `max(250ms, 2 * relayRtt)`. */
+/** Computes the interactive RTT degradation threshold from Relay RTT via shared protocol SSOT. */
 export function computeMobileInteractiveRttThresholdMs(relayRttMs?: number | null): number {
-  const baseRelayMs =
-    relayRttMs && Number.isFinite(relayRttMs) && relayRttMs > 0
-      ? relayRttMs
-      : MOBILE_WEBRTC_FALLBACK_RELAY_RTT_MS;
-  return Math.max(
-    MOBILE_WEBRTC_INTERACTIVE_RTT_MIN_MS,
-    Math.round(baseRelayMs * MOBILE_WEBRTC_INTERACTIVE_RTT_RELAY_MULT),
-  );
+  return computeInteractiveRttThresholdMs(relayRttMs);
 }
 
 /** Computes exponential stall backoff (60s -> 300s -> 1800s) for evicted or burst-failed WebRTC peers. */
 export function computeMobileDirectStallBackoffMs(evictions: number): number {
-  const idx = Math.max(
-    0,
-    Math.min(MOBILE_DIRECT_STALL_BACKOFF_MS.length - 1, Math.floor(evictions) - 1),
-  );
+  const idx = Math.max(0, Math.min(MOBILE_DIRECT_STALL_BACKOFF_MS.length - 1, Math.floor(evictions) - 1));
   return MOBILE_DIRECT_STALL_BACKOFF_MS[idx]!;
 }
 
 /** Computes per-ping burst-probe deadline bounded to `[250ms, 700ms]` from Relay RTT. */
 export function computeMobileBurstProbeTimeoutMs(relayRttMs?: number | null): number {
   if (relayRttMs && Number.isFinite(relayRttMs) && relayRttMs > 0) {
-    return Math.max(
-      MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS,
-      Math.min(
-        MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
-        Math.round(relayRttMs * MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULT),
-      ),
-    );
+    return Math.max(MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS, Math.min(MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS, Math.round(relayRttMs * MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULT)));
   }
   return MOBILE_WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
 }
@@ -316,6 +305,8 @@ export interface MobileWebRtcBurstProbeResult {
   lossRate: number;
   p95Ms: number | null;
   transportFailed: boolean;
+  proxyHairpin?: boolean;
+  hairpinReason?: WebRtcProxyHairpinReason;
   samples: number[];
 }
 
@@ -411,6 +402,9 @@ export class DirectLink {
   private readonly openedAt = Date.now();
   private rttMs: number | null = null;
   private rollingAppRttMs: number | null = null;
+  private iceRttMs: number | null = null;
+  private icePair: MobileRtcIceStats | null = null;
+  private proxyHairpinReason: WebRtcProxyHairpinReason | null = null;
   private udpLossRate = 0;
   private lastHighLossAt = 0;
   private slowRpcCount = 0;
@@ -418,6 +412,7 @@ export class DirectLink {
   private burstProbeFailed = false;
   private degradedNotified = false;
   private evictedForStall = false;
+  private evictedReason: string | null = null;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
   private missedPongs = 0;
   private consecutiveTimeouts = 0;
@@ -509,20 +504,44 @@ export class DirectLink {
     return new DirectLink(to, handlers, {rtc});
   }
 
-  getRttMs(): number | null {
-    return this.rttMs;
+  getRttMs(): number | null { return this.rttMs; }
+  get connectedDurationMs(): number { return Math.max(0, Date.now() - this.openedAt); }
+  get wasEvictedForStall(): boolean { return this.evictedForStall; }
+  get lastEvictReason(): string | null { return this.evictedReason; }
+  get wasEvictedForHairpin(): boolean { return isProxyHairpinEvictReason(this.evictedReason) || this.proxyHairpinReason !== null; }
+  pingNow(): void { this.ping(); }
+
+  /** Evaluates proxy-hairpin status from candidate-pair stats and measured RTT vs Relay. */
+  getProxyHairpinVerdict(relayRttMs?: number | null): WebRtcProxyHairpinVerdict {
+    if (this.kind !== "webrtc-p2p") return { isHairpin: false, effectiveRttMs: this.rttMs };
+    const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
+    const verdict = detectWebRtcProxyHairpin({
+      localCandidateType: this.icePair?.localCandidateType,
+      remoteCandidateType: this.icePair?.remoteCandidateType,
+      localIp: this.icePair?.localIp,
+      remoteIp: this.icePair?.remoteIp,
+      iceRttMs: this.iceRttMs,
+      appRttMs: this.rttMs,
+      relayRttMs: resolvedRelayRtt,
+    });
+    if (verdict.isHairpin) return verdict;
+    return this.proxyHairpinReason !== null ? { isHairpin: true, reason: this.proxyHairpinReason, effectiveRttMs: verdict.effectiveRttMs } : verdict;
   }
 
-  get connectedDurationMs(): number {
-    return Math.max(0, Date.now() - this.openedAt);
-  }
-
-  get wasEvictedForStall(): boolean {
-    return this.evictedForStall;
-  }
-
-  pingNow(): void {
-    this.ping();
+  /** Samples WebRTC selected candidate-pair stats when exposed by the underlying Peer. */
+  async sampleWebRtcStats(): Promise<void> {
+    if (this.kind !== "webrtc-p2p" || !this.rtc) return;
+    const stats = await this.rtc.sampleIceStats();
+    if (!stats) return;
+    this.icePair = stats;
+    if (stats.iceRttMs !== null) this.iceRttMs = stats.iceRttMs;
+    if (stats.udpLossRate !== null) this.reportUdpLoss(stats.udpLossRate);
+    const hairpin = this.getProxyHairpinVerdict();
+    if (hairpin.isHairpin) {
+      this.proxyHairpinReason = hairpin.reason ?? "far_slower_than_relay";
+      this.burstProbeFailed = true;
+      this.notifyDegradedOnce(`proxy-hairpin:${this.proxyHairpinReason}`);
+    }
   }
 
   /** Reports measured UDP loss rate (0..1) and trips interactive degradation when >2%. */
@@ -557,50 +576,34 @@ export class DirectLink {
    */
   isDegradedForInteractive(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
-    if (this.kind !== "webrtc-p2p") {
-      return this.consecutiveTimeouts > 0;
-    }
+    if (this.kind !== "webrtc-p2p") return this.consecutiveTimeouts > 0;
     const now = Date.now();
-    if (this.consecutiveTimeouts > 0) return true;
-    if (this.burstProbeFailed) return true;
-    if (
-      this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD &&
-      (this.lastHighLossAt === 0 || now - this.lastHighLossAt < MOBILE_WEBRTC_SLOW_DECAY_MS)
-    ) {
-      return true;
-    }
-    if (this.slowRpcCount > 0 && now - this.lastSlowRpcAt < MOBILE_WEBRTC_SLOW_DECAY_MS) {
-      return true;
-    }
-    if (this.hasSlowInFlightRpc(now)) {
-      return true;
-    }
-    const effectiveRtt =
-      this.rollingAppRttMs !== null && this.rttMs !== null
-        ? Math.max(this.rollingAppRttMs, this.rttMs)
-        : (this.rollingAppRttMs ?? this.rttMs);
-    if (effectiveRtt !== null) {
-      const thresholdMs = computeMobileInteractiveRttThresholdMs(
-        relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.(),
-      );
-      if (effectiveRtt > thresholdMs) return true;
-    }
-    return false;
+    const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
+    if (this.consecutiveTimeouts > 0 || this.burstProbeFailed || this.getProxyHairpinVerdict(resolvedRelayRtt).isHairpin) return true;
+    if (this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD && (this.lastHighLossAt === 0 || now - this.lastHighLossAt < MOBILE_WEBRTC_SLOW_DECAY_MS)) return true;
+    if (this.slowRpcCount > 0 && now - this.lastSlowRpcAt < MOBILE_WEBRTC_SLOW_DECAY_MS) return true;
+    if (this.hasSlowInFlightRpc(now)) return true;
+    const effectiveRtt = this.rollingAppRttMs !== null && this.rttMs !== null ? Math.max(this.rollingAppRttMs, this.rttMs) : (this.rollingAppRttMs ?? this.rttMs);
+    return effectiveRtt !== null && effectiveRtt > computeMobileInteractiveRttThresholdMs(resolvedRelayRtt);
   }
 
   /**
    * Returns true when this link should carry the given stream kind.
-   * Non-portal interactive/terminal streams route through healthy Relay whenever WebRTC is degraded.
+   * Portal streams block proxy hairpins, `>=2%` loss, and slow-vs-Relay routes while keeping healthy domestic P2P off Relay.
    */
   canHostStream(stream: StreamKind, relayRttMs?: number | null): boolean {
     if (!this.open) return false;
     if (this.kind !== "webrtc-p2p") return true;
-    if (this.burstProbeFailed || this.consecutiveTimeouts > 0) return false;
-    if (this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
+    const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
+    const hairpin = this.getProxyHairpinVerdict(resolvedRelayRtt);
+    if (hairpin.isHairpin || this.burstProbeFailed || this.consecutiveTimeouts > 0) return false;
+    if (this.udpLossRate >= MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) return false;
     if (stream === "portal") {
-      return true;
+      const measuredRtt = this.rttMs ?? this.iceRttMs;
+      if (measuredRtt === null) return true;
+      return evaluatePortalWebRtcEligibility({ open: this.open, burstProbeTimedOut: this.burstProbeFailed, udpLossRate: this.udpLossRate, rttMs: measuredRtt, relayRttMs: resolvedRelayRtt, consecutiveTimeouts: this.consecutiveTimeouts, hairpin }).eligible;
     }
-    return !this.isDegradedForInteractive(relayRttMs);
+    return !this.isDegradedForInteractive(resolvedRelayRtt);
   }
 
   /** Actively measures direct RTT via one ping/pong round trip (resolves `null` on timeout or close). */
@@ -654,49 +657,41 @@ export class DirectLink {
     const samples: number[] = [];
     let failed = 0;
     for (let i = 0; i < count; i += 1) {
-      if (!this.open) {
-        failed += count - i;
-        break;
-      }
+      if (!this.open) { failed += count - i; break; }
       const rtt = await this.measureRtt(probeTimeoutMs);
-      if (rtt === null) {
-        failed += 1;
-        break;
-      }
+      if (rtt === null) { failed += 1; break; }
       samples.push(rtt);
     }
+    await this.sampleWebRtcStats();
     const sorted = [...samples].sort((a, b) => a - b);
-    const p95Ms =
-      sorted.length > 0
-        ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * MOBILE_WEBRTC_BURST_PROBE_PERCENTILE) - 1)]!
-        : null;
+    const p95Ms = sorted.length > 0 ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * MOBILE_WEBRTC_BURST_PROBE_PERCENTILE) - 1)]! : null;
     const pingLoss = count > 0 ? failed / count : 1;
     const lossRate = Math.max(this.udpLossRate, pingLoss);
+    const hairpin = this.getProxyHairpinVerdict(relayRttMs);
+    if (hairpin.isHairpin) {
+      const reason = hairpin.reason ?? "far_slower_than_relay";
+      this.proxyHairpinReason = reason;
+      this.burstProbeFailed = true;
+      this.notifyDegradedOnce(`proxy-hairpin:${reason}`);
+      return { ok: false, lossRate, p95Ms, transportFailed: true, proxyHairpin: true, hairpinReason: reason, samples };
+    }
     const thresholdMs = computeMobileInteractiveRttThresholdMs(relayRttMs);
-    const transportFailed =
-      !this.open ||
-      failed > 0 ||
-      p95Ms === null ||
-      lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD;
+    const transportFailed = !this.open || failed > 0 || p95Ms === null || lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD;
     const highRtt = p95Ms !== null && p95Ms > thresholdMs;
     const ok = !transportFailed && !highRtt && !this.isDegradedForInteractive(relayRttMs);
     if (!ok) {
       this.burstProbeFailed = true;
-      if (lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) {
-        this.udpLossRate = lossRate;
-        this.lastHighLossAt = Date.now();
-      }
-      this.notifyDegradedOnce(
-        `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`,
-      );
+      if (lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) { this.udpLossRate = lossRate; this.lastHighLossAt = Date.now(); }
+      this.notifyDegradedOnce(`burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`);
     }
     return { ok, lossRate, p95Ms, transportFailed: transportFailed || highRtt, samples };
   }
 
   /** Marks this direct link as stall-evicted and tears it down so SocketLink applies stall backoff. */
-  evictForStall(_reason = "stall"): void {
+  evictForStall(reason = "stall"): void {
     if (this.closed) return;
     this.evictedForStall = true;
+    this.evictedReason = reason;
     this.close();
   }
 
@@ -902,12 +897,14 @@ export class DirectLink {
         const waiters = this.pongWaiters.splice(0);
         for (const w of waiters) w(sampleMs);
       }
-      if (
-        this.kind === "webrtc-p2p" &&
-        sampleMs !== null &&
-        this.isDegradedForInteractive(this.handlers.getRelayRttMs?.())
-      ) {
-        this.notifyDegradedOnce(`high-rtt-${sampleMs}ms`);
+      if (this.kind === "webrtc-p2p" && sampleMs !== null) {
+        const hairpin = this.getProxyHairpinVerdict(this.handlers.getRelayRttMs?.());
+        if (hairpin.isHairpin) {
+          this.proxyHairpinReason = hairpin.reason ?? "far_slower_than_relay";
+          this.notifyDegradedOnce(`proxy-hairpin:${this.proxyHairpinReason}`);
+        } else if (this.isDegradedForInteractive(this.handlers.getRelayRttMs?.())) {
+          this.notifyDegradedOnce(`high-rtt-${sampleMs}ms`);
+        }
       }
     } else if (f.type === "stream_open" || f.type === "stream_event") {
       if (this.rtc) {

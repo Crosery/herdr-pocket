@@ -177,6 +177,15 @@ interface Channel {
   send(text: string): void;
   close(): void;
 }
+export interface MobileRtcIceStats {
+  localCandidateType: string | null;
+  remoteCandidateType: string | null;
+  localIp: string | null;
+  remoteIp: string | null;
+  iceRttMs: number | null;
+  udpLossRate: number | null;
+}
+
 interface Peer {
   connectionState: string;
   iceGatheringState: string;
@@ -188,6 +197,7 @@ interface Peer {
   createOffer(): Promise<{ type: "offer"; sdp: string }>;
   setLocalDescription(offer: { type: "offer"; sdp: string }): Promise<void>;
   setRemoteDescription(answer: { type: "answer"; sdp: string }): Promise<void>;
+  getStats?(): Promise<{ forEach: (cb: (stat: unknown) => void) => void }>;
   close(): void;
 }
 type CreatePeer = (config: { iceServers: { urls: string }[] }) => Peer;
@@ -356,6 +366,54 @@ export class MobileRtc {
 
   get open() {
     return !this.closed && this.rpc.readyState === "open";
+  }
+
+  /** Samples selected candidate-pair IP/type/RTT/loss stats when supported by the underlying Peer. */
+  async sampleIceStats(): Promise<MobileRtcIceStats | null> {
+    if (this.closed || typeof this.pc.getStats !== "function") return null;
+    try {
+      const report = await this.pc.getStats();
+      let selected: Record<string, unknown> | null = null;
+      const locals = new Map<string, Record<string, unknown>>();
+      const remotes = new Map<string, Record<string, unknown>>();
+      report.forEach((raw) => {
+        const s = raw as Record<string, unknown>;
+        if (s.type === "local-candidate" && typeof s.id === "string") locals.set(s.id, s);
+        else if (s.type === "remote-candidate" && typeof s.id === "string") remotes.set(s.id, s);
+        else if (s.type === "candidate-pair") {
+          if (s.nominated || s.selected) selected = s;
+          else if (!selected && s.state === "succeeded") selected = s;
+        }
+      });
+      if (!selected) return null;
+      const pair = selected as Record<string, unknown>;
+      const loc = typeof pair.localCandidateId === "string" ? locals.get(pair.localCandidateId) : undefined;
+      const rem = typeof pair.remoteCandidateId === "string" ? remotes.get(pair.remoteCandidateId) : undefined;
+      const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+      const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
+      const iceRttMs = rttSec !== null && Number.isFinite(rttSec) && rttSec >= 0 ? Math.round(rttSec * 1000) : null;
+      const reqSent = typeof pair.requestsSent === "number" ? pair.requestsSent : undefined;
+      const resRecv = typeof pair.responsesReceived === "number" ? pair.responsesReceived : undefined;
+      const pktsSent = typeof pair.packetsSent === "number" ? pair.packetsSent : undefined;
+      const pktsLost = typeof pair.packetsLost === "number" ? pair.packetsLost : undefined;
+      let udpLossRate: number | null = null;
+      if (reqSent !== undefined && resRecv !== undefined && reqSent >= 4) {
+        const lost = Math.max(0, reqSent - resRecv);
+        udpLossRate = lost >= 2 ? Math.min(1, lost / reqSent) : 0;
+      } else if (pktsSent !== undefined && pktsLost !== undefined && pktsSent >= 4) {
+        udpLossRate = pktsLost >= 2 ? Math.min(1, pktsLost / pktsSent) : 0;
+      }
+      return {
+        localCandidateType: str(loc?.candidateType),
+        remoteCandidateType: str(rem?.candidateType),
+        localIp: str(loc?.address ?? loc?.ip),
+        remoteIp: str(rem?.address ?? rem?.ip),
+        iceRttMs,
+        udpLossRate,
+      };
+    } catch {
+      return null;
+    }
   }
 
   send(json: string): "sent" | "not_open" | "send_error" | "partial" | "busy" {

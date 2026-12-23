@@ -31,6 +31,7 @@ import {
 } from "./egoSpace.ts";
 import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
 import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
+import { computePortalFrameFingerprint, normalizePortalWatcherTransport, resolvePortalTransportBudget, shouldSkipIdenticalPortalFrame, type PortalWatcherTransport } from "./lowBwProfile.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
 import {
   PortalHookServer,
@@ -192,32 +193,11 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function frameFingerprint(frame: PortalFramePayload): string {
-  const byteLen = frame.rawBytes?.byteLength ?? frame.data.length;
-  let head = "";
-  let mid = "";
-  let tail = "";
-  if (frame.data) {
-    const m = frame.data.length >> 1;
-    head = frame.data.slice(0, 32);
-    mid = frame.data.slice(m, m + 32);
-    tail = frame.data.slice(-32);
-  } else if (frame.rawBytes && frame.rawBytes.byteLength > 0) {
-    const rb = frame.rawBytes;
-    const m = rb.byteLength >> 1;
-    const toHex = (s: number, e: number) =>
-      Buffer.from(rb.buffer, rb.byteOffset + s, Math.max(0, e - s)).toString("hex");
-    head = toHex(0, Math.min(24, rb.byteLength));
-    mid = toHex(m, Math.min(m + 24, rb.byteLength));
-    tail = toHex(Math.max(0, rb.byteLength - 24), rb.byteLength);
-  }
-  return `${frame.width}x${frame.height}:${byteLen}:${head}:${mid}:${tail}:${frame.cursorX?.toFixed(3) ?? ""}:${frame.cursorY?.toFixed(3) ?? ""}:${frame.cursorVisible ? 1 : 0}:${frame.url ?? ""}`;
-}
-
 interface PortalWatcher {
   viewerId?: string;
   portalId?: string;
   agentKey?: string;
+  transport: PortalWatcherTransport;
   send: (ev: PortalStreamEvent) => void;
   timer?: NodeJS.Timeout;
   heartbeatTimer?: NodeJS.Timeout;
@@ -1735,6 +1715,7 @@ export class PortalManager {
       skipBase64?: boolean;
       preferredVideoCodec?: "h264" | "hevc";
       forceKeyframe?: boolean;
+      targetBitrateBps?: number;
     },
     isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
@@ -2006,8 +1987,9 @@ export class PortalManager {
     }
     const now = Date.now();
     if (allowDedup) {
-      const fp = frameFingerprint(frame);
-      if (w.lastHash === fp && now - (w.lastSentAt ?? 0) < 2800) return;
+      const fp = computePortalFrameFingerprint(frame);
+      const isVideoIdr = (frame.mime === "video/h264" || frame.mime === "video/hevc") && frame.keyframe === true;
+      if (shouldSkipIdenticalPortalFrame({ allowDedup, previousFingerprint: w.lastHash, currentFingerprint: fp, forceKeyframe: Boolean(w.pendingKeyframe), isExplicitKeyframe: isVideoIdr })) return;
       w.lastHash = fp;
     }
     w.lastSentAt = now;
@@ -2037,17 +2019,27 @@ export class PortalManager {
     const portalId = w.portalId;
     if (!portalId) return;
     let lastErrCapAt = 0;
-    const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, w.fps)));
     const pump = () => {
       if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
       const curItem = this.items.get(portalId);
+      const castTotal = w.browser ? w.browser.sent + w.browser.replaced : 0;
+      const budget = resolvePortalTransportBudget({
+        transport: w.transport,
+        rttEwmaMs: w.rttEwmaMs,
+        replacementRatio: castTotal > 0 ? w.browser!.replaced / castTotal : 0,
+        width: curItem?.width ?? w.effectiveMaxWidth,
+        height: curItem?.height ?? Math.round((curItem?.width ?? w.effectiveMaxWidth) * 0.625),
+        requestedFps: w.fps,
+      });
+      const captureFps = w.transport === "relay" ? budget.targetFps : w.fps;
+      const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, captureFps)));
       if (curItem?.streamError && Date.now() - lastErrCapAt < 2000) {
         w.timer = setTimeout(pump, 200);
         w.timer.unref?.();
         return;
       }
       // Per-watcher outstanding credit window (immune to global windowSeq advancement from other portals/viewers).
-      const maxInflight = w.fps >= 30 ? WINDOW_MAX_INFLIGHT_HIGH_FPS : WINDOW_MAX_INFLIGHT_DEFAULT;
+      const maxInflight = captureFps >= 30 ? WINDOW_MAX_INFLIGHT_HIGH_FPS : WINDOW_MAX_INFLIGHT_DEFAULT;
       if (w.hasAck && w.sentAtBySeq.size >= maxInflight) {
         const stalledFor = Date.now() - (w.lastSentAt ?? 0);
         if (stalledFor < 180) {
@@ -2066,13 +2058,13 @@ export class PortalManager {
       void this.captureFrame(
         portalId,
         {
-          maxWidth: w.effectiveMaxWidth,
-          quality: w.effectiveQuality,
+          maxWidth: w.transport === "relay" ? Math.min(w.effectiveMaxWidth, budget.maxWidthCap) : w.effectiveMaxWidth,
+          quality: w.transport === "relay" ? Math.min(w.effectiveQuality, budget.qualityCap) : w.effectiveQuality,
           showCursor: w.showCursor,
-          fps: w.fps,
+          fps: captureFps,
           sinceNativeSeq: w.lastNativeSeq,
           skipBase64: Boolean(w.binaryFrames),
-          ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey } : {}),
+          ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey, targetBitrateBps: budget.targetBitrateBps } : {}),
         },
         isCaptureStale,
       )
@@ -2566,6 +2558,7 @@ export class PortalManager {
       binaryFrames?: boolean;
       adaptiveWindow?: boolean;
       videoCodecs?: Array<"h264" | "hevc">;
+      transport?: PortalWatcherTransport;
     },
     send: (ev: PortalStreamEvent) => void,
     viewerId?: string,
@@ -2581,6 +2574,7 @@ export class PortalManager {
       viewerId,
       portalId: params.portalId,
       agentKey: params.agent,
+      transport: normalizePortalWatcherTransport(params.transport),
       send,
       fps,
       maxWidth,
