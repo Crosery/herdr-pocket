@@ -1402,12 +1402,13 @@ export class Relay {
         resolve(typeof addr === "object" && addr ? addr.port : port);
       });
     });
-    await this.stun.start(host);
+    await this.stun.start();
     return boundPort;
   }
 
-  /** Bound UDP port of the optional built-in STUN reflector, or null when disabled. */
+  /** Bound UDP port and host of the optional built-in STUN reflector, or null when disabled. */
   get stunPort(): number | null { return this.stun.boundPort; }
+  get stunHost(): string | null { return this.stun.boundHost; }
   relayStunUrls(): string[] { return this.stun.advertisedUrls(this.opts.publicUrl); }
 
   /** Updates the advertised public base URL at runtime (used by ephemeral-port tests). */

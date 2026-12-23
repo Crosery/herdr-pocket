@@ -12,6 +12,8 @@ import {
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
   WEBRTC_STUN_URLS_CN,
+  normalizeStunUrl,
+  normalizeStunUrlList,
   selectWebRtcStunUrls,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
@@ -1249,9 +1251,7 @@ export class WebRtcDirectServer {
     this.sweeper.unref?.();
   }
 
-  setRelayStunUrls(urls?: readonly string[]): void {
-    this.relayStunUrls = (urls ?? []).map((u) => u.trim()).filter((u) => /^stun:[^\s]+$/i.test(u));
-  }
+  setRelayStunUrls(urls?: readonly string[]): void { this.relayStunUrls = normalizeStunUrlList(urls); }
 
   resolveIceServers(reqPool?: "cn" | "global"): Array<{ urls: string }> {
     return this.opts.iceServers ?? selectWebRtcStunUrls({
@@ -1277,7 +1277,7 @@ export class WebRtcDirectServer {
     let hostAddrs = directAddrs(nets);
     const virtualBridgeIps = collectVirtualBridgeAddresses(nets);
     const enforcedVirtualBridgeIps = hostAddrs.length > 0 ? virtualBridgeIps : new Set<string>();
-    const stunUrlList = [...new Set(iceServers.map((s) => s.urls).filter((u) => u.startsWith("stun:")))].slice(0, MAX_STUN_PER_INTERFACE);
+    const stunUrlList = [...new Set(iceServers.map((s) => normalizeStunUrl(s.urls)).filter((u): u is string => u !== null))].slice(0, MAX_STUN_PER_INTERFACE);
     const antiTun = await resolveAntiTunIceInterfaceAddresses({
       ifaces: nets, stunPool: effectivePool, stunUrls: stunUrlList,
       hasTunOrVpn: hasTunOrVpnInterface(nets), singlePhysicalFallback: selectSinglePhysicalIceInterfaceAddresses(nets),
@@ -1295,7 +1295,7 @@ export class WebRtcDirectServer {
       return addr && Number.isInteger(addr[1]) ? [addr] : [];
     });
     const pc = new PeerConnection({
-      iceServers,
+      iceServers: iceServers.map((s) => ({ ...s, urls: normalizeStunUrl(s.urls) ?? s.urls })),
       iceInterfaceAddresses: antiTun.iceInterfaceAddresses,
       iceAdditionalHostAddresses: hostAddrs.length > 0 ? hostAddrs : undefined,
       iceFilterCandidatePair: (pair) => {
@@ -1495,7 +1495,7 @@ export class WebRtcDirectServer {
     }
 
     const hostOrder = new Map(hostAddrs.map((ip, idx) => [normalizeIceIp(ip), idx]));
-    const clearDefaultStun = !iceServers.some((s) => s.urls.includes("stun:"));
+    const clearDefaultStun = stunUrlList.length === 0;
     const patchIceConnections = (): void => {
       const pcInternal = pc as unknown as {
         iceTransports?: Array<{ connection?: WeriftIceConnectionInternals }>;

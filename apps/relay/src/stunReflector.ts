@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
 import { isIPv4, isIPv6 } from "node:net";
+import { normalizeStunUrl, normalizeStunUrlList } from "@herdr-pocket/protocol";
 
 /** RFC 5389 STUN wire framing and reflector safety constants. */
 export const STUN_MAGIC_COOKIE = 0x2112a442;
@@ -19,10 +20,10 @@ export const STUN_IPV4_RESPONSE_BYTES = STUN_HEADER_BYTES + STUN_ATTR_HEADER_BYT
 export const STUN_IPV6_RESPONSE_BYTES = STUN_HEADER_BYTES + STUN_ATTR_HEADER_BYTES + STUN_IPV6_XOR_VALUE_BYTES;
 export const STUN_MAX_REQUEST_BYTES = 1280;
 export const STUN_DEFAULT_PORT = 3478;
+export const STUN_DEFAULT_BIND_HOST = "0.0.0.0";
 export const STUN_REFLECTOR_MAX_PPS_PER_IP = 30;
 export const STUN_REFLECTOR_BURST_PER_IP = 30;
 export const STUN_REFLECTOR_MAX_TRACKED_IPS = 4096;
-export const STUN_REFLECTOR_IP_IDLE_EVICT_MS = 60_000;
 export function normalizeStunRemoteAddress(raw: string): string {
   const bare = raw.trim().toLowerCase().split("%")[0] ?? "";
   return bare.startsWith("::ffff:") && isIPv4(bare.slice(7)) ? bare.slice(7) : bare;
@@ -65,9 +66,7 @@ export function buildStunBindingRequest(txId?: Uint8Array): { packet: Buffer; tx
   const id = txId ? Buffer.from(txId) : randomBytes(STUN_TX_ID_BYTES);
   if (id.length !== STUN_TX_ID_BYTES) throw new RangeError("STUN transaction ID must be 12 bytes");
   const packet = Buffer.alloc(STUN_HEADER_BYTES);
-  packet.writeUInt16BE(STUN_BINDING_REQUEST, 0);
-  packet.writeUInt32BE(STUN_MAGIC_COOKIE, 4);
-  id.copy(packet, STUN_TX_ID_OFFSET);
+  packet.writeUInt16BE(STUN_BINDING_REQUEST, 0); packet.writeUInt32BE(STUN_MAGIC_COOKIE, 4); id.copy(packet, STUN_TX_ID_OFFSET);
   return { packet, txId: id };
 }
 /** Validates an inbound RFC 5389 Binding Request and returns its 12-byte Transaction ID or null. */
@@ -88,17 +87,13 @@ export function validateStunBindingRequest(packet: Buffer): Buffer | null {
 export function buildStunBindingSuccessResponse(request: Buffer, remoteAddress: string, remotePort: number): Buffer | null {
   const txId = validateStunBindingRequest(request);
   if (!txId || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) return null;
-  const addr = normalizeStunRemoteAddress(remoteAddress);
-  const v4 = parseIpv4Bytes(addr), v6 = v4 ? null : parseIpv6Bytes(addr);
+  const addr = normalizeStunRemoteAddress(remoteAddress), v4 = parseIpv4Bytes(addr), v6 = v4 ? null : parseIpv6Bytes(addr);
   if (!v4 && !v6) return null;
   const valBytes = v4 ? STUN_IPV4_XOR_VALUE_BYTES : STUN_IPV6_XOR_VALUE_BYTES;
   const res = Buffer.alloc(v4 ? STUN_IPV4_RESPONSE_BYTES : STUN_IPV6_RESPONSE_BYTES);
-  res.writeUInt16BE(STUN_BINDING_SUCCESS, 0);
-  res.writeUInt16BE(STUN_ATTR_HEADER_BYTES + valBytes, 2);
-  res.writeUInt32BE(STUN_MAGIC_COOKIE, 4);
-  txId.copy(res, STUN_TX_ID_OFFSET);
-  res.writeUInt16BE(STUN_ATTR_XOR_MAPPED_ADDRESS, STUN_HEADER_BYTES);
-  res.writeUInt16BE(valBytes, STUN_HEADER_BYTES + 2);
+  res.writeUInt16BE(STUN_BINDING_SUCCESS, 0); res.writeUInt16BE(STUN_ATTR_HEADER_BYTES + valBytes, 2);
+  res.writeUInt32BE(STUN_MAGIC_COOKIE, 4); txId.copy(res, STUN_TX_ID_OFFSET);
+  res.writeUInt16BE(STUN_ATTR_XOR_MAPPED_ADDRESS, STUN_HEADER_BYTES); res.writeUInt16BE(valBytes, STUN_HEADER_BYTES + 2);
   res[STUN_HEADER_BYTES + 5] = v4 ? STUN_FAMILY_IPV4 : STUN_FAMILY_IPV6;
   res.writeUInt16BE((remotePort ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff, STUN_HEADER_BYTES + 6);
   if (v4) res.writeUInt32BE((((v4[0]! << 24) | (v4[1]! << 16) | (v4[2]! << 8) | v4[3]!) ^ STUN_MAGIC_COOKIE) >>> 0, STUN_HEADER_BYTES + 8);
@@ -129,18 +124,17 @@ export function decodeStunXorMappedAddress(packet: Buffer, expectedTxId?: Uint8A
   }
   return null;
 }
+/** O(1) bounded LRU token-bucket limiter per source IP (eliminates O(N) scan spikes under spoofed floods). */
 export class StunIpRateLimiter {
   private readonly buckets = new Map<string, { tokens: number; lastMs: number }>();
   private readonly maxPps: number;
   private readonly burst: number;
   private readonly maxTrackedIps: number;
-  private readonly idleEvictMs: number;
   private readonly now: () => number;
-  constructor(opts?: { maxPpsPerIp?: number; burstPerIp?: number; maxTrackedIps?: number; idleEvictMs?: number; now?: () => number }) {
+  constructor(opts?: { maxPpsPerIp?: number; burstPerIp?: number; maxTrackedIps?: number; now?: () => number }) {
     this.maxPps = Math.max(1, opts?.maxPpsPerIp ?? STUN_REFLECTOR_MAX_PPS_PER_IP);
     this.burst = Math.max(1, opts?.burstPerIp ?? Math.max(this.maxPps, STUN_REFLECTOR_BURST_PER_IP));
     this.maxTrackedIps = Math.max(1, opts?.maxTrackedIps ?? STUN_REFLECTOR_MAX_TRACKED_IPS);
-    this.idleEvictMs = Math.max(1_000, opts?.idleEvictMs ?? STUN_REFLECTOR_IP_IDLE_EVICT_MS);
     this.now = opts?.now ?? Date.now;
   }
   allow(ip: string): boolean {
@@ -153,8 +147,8 @@ export class StunIpRateLimiter {
       return true;
     }
     if (this.buckets.size >= this.maxTrackedIps) {
-      for (const [k, b] of this.buckets) if (t - b.lastMs >= this.idleEvictMs) this.buckets.delete(k);
-      while (this.buckets.size >= this.maxTrackedIps) { const k = this.buckets.keys().next().value; if (k === undefined) break; this.buckets.delete(k); }
+      const oldest = this.buckets.keys().next().value;
+      if (oldest !== undefined) this.buckets.delete(oldest);
     }
     this.buckets.set(ip, { tokens: this.burst - 1, lastMs: t });
     return true;
@@ -170,13 +164,14 @@ export interface StunReflectorOptions {
 export class StunReflector {
   private socket: Socket | null = null;
   private boundPort: number | null = null;
+  private boundHost: string | null = null;
   private readonly opts: StunReflectorOptions;
   private readonly limiter: StunIpRateLimiter;
   private counters = { received: 0, replied: 0, droppedMalformed: 0, droppedRateLimited: 0 };
   constructor(opts: StunReflectorOptions) { this.opts = opts; this.limiter = new StunIpRateLimiter(opts); }
   async start(): Promise<number> {
     if (this.socket && this.boundPort !== null) return this.boundPort;
-    const host = this.opts.host ?? "0.0.0.0";
+    const host = this.opts.host?.trim() || STUN_DEFAULT_BIND_HOST;
     const sock = createSocket(this.opts.ipv6 || host.includes(":") ? { type: "udp6", ipv6Only: host === "::1" } : { type: "udp4" });
     this.socket = sock;
     sock.on("message", (msg: Buffer, rinfo: RemoteInfo) => {
@@ -194,52 +189,58 @@ export class StunReflector {
         sock.off("error", onErr);
         sock.on("error", (err) => this.opts.onError?.(err));
         const addr = sock.address();
+        this.boundHost = typeof addr === "object" ? addr.address : host;
         resolve((this.boundPort = typeof addr === "object" ? addr.port : this.opts.port));
       });
     });
   }
   get port(): number | null { return this.boundPort; }
+  get host(): string | null { return this.boundHost; }
   stats() { return { ...this.counters, trackedIps: this.limiter.size }; }
   async close(): Promise<void> {
-    const sock = this.socket; this.socket = null; this.boundPort = null; this.limiter.clear();
+    const sock = this.socket; this.socket = null; this.boundPort = null; this.boundHost = null; this.limiter.clear();
     if (!sock) return;
     sock.removeAllListeners("message");
     await new Promise<void>((resolve) => { try { sock.close(() => resolve()); } catch { resolve(); } });
   }
 }
 export function parseStunPortEnv(raw: string | undefined): number | undefined {
-  const s = raw?.trim(); if (!s) return undefined;
-  const n = Number(s); return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : undefined;
+  const s = raw?.trim();
+  if (!s || !/^\d+$/.test(s)) return undefined;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : undefined;
 }
-export function parseStunPublicUrlsEnv(raw: string | undefined): string[] {
-  return raw?.trim() ? [...new Set(raw.split(/[\s,]+/).map((p) => p.trim()).filter((t) => /^stun:[^\s]+$/i.test(t)))] : [];
-}
+export function parseStunPublicUrlsEnv(raw: string | undefined): string[] { return raw?.trim() ? normalizeStunUrlList(raw.split(/[\s,]+/)) : []; }
 export function resolveRelayAdvertisedStunUrls(opts: { explicitUrls?: readonly string[]; publicUrl?: string; boundPort?: number | null }): string[] {
-  const explicit = (opts.explicitUrls ?? []).map((u) => u.trim()).filter((u) => /^stun:[^\s]+$/i.test(u));
-  if (explicit.length > 0) return [...new Set(explicit)];
+  const explicit = normalizeStunUrlList(opts.explicitUrls);
+  if (explicit.length > 0) return explicit;
   if (opts.boundPort == null || opts.boundPort <= 0 || !opts.publicUrl?.trim()) return [];
   try {
     const host = new URL(opts.publicUrl.trim()).hostname;
-    return host ? [`stun:${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${opts.boundPort}`] : [];
+    const norm = host ? normalizeStunUrl(`stun:${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${opts.boundPort}`) : null;
+    return norm ? [norm] : [];
   } catch { return []; }
 }
 export interface RelayStunController {
-  start(defaultHost: string): Promise<number | null>;
+  start(): Promise<number | null>;
   advertisedUrls(publicUrl?: string): string[];
   close(): Promise<void>;
   readonly boundPort: number | null;
+  readonly boundHost: string | null;
 }
 export function createRelayStunController(opts: { stunPort?: number | null; stunHost?: string; stunPublicUrls?: readonly string[]; log?: (msg: string) => void; env?: NodeJS.ProcessEnv }): RelayStunController {
   const env = opts.env ?? process.env;
   const port = opts.stunPort === null ? undefined : (opts.stunPort ?? parseStunPortEnv(env.POCKET_STUN_PORT));
-  const explicitUrls = opts.stunPublicUrls ?? parseStunPublicUrlsEnv(env.POCKET_STUN_PUBLIC_URLS);
+  const explicitUrls = opts.stunPublicUrls !== undefined ? normalizeStunUrlList(opts.stunPublicUrls) : parseStunPublicUrlsEnv(env.POCKET_STUN_PUBLIC_URLS);
+  const bindHost = opts.stunHost?.trim() || env.POCKET_STUN_HOST?.trim() || STUN_DEFAULT_BIND_HOST;
   let reflector: StunReflector | null = null;
   return {
     get boundPort() { return reflector?.port ?? null; },
-    async start(defaultHost: string) {
+    get boundHost() { return reflector?.host ?? null; },
+    async start() {
       if (port === undefined) return null;
-      reflector = new StunReflector({ port, host: opts.stunHost ?? defaultHost, onError: (e) => opts.log?.(`stun error: ${e.message}`) });
-      try { const actual = await reflector.start(); opts.log?.(`stun reflector listening on udp://${opts.stunHost ?? defaultHost}:${actual}`); return actual; }
+      reflector = new StunReflector({ port, host: bindHost, onError: (e) => opts.log?.(`stun error: ${e.message}`) });
+      try { const actual = await reflector.start(); opts.log?.(`stun reflector listening on udp://${bindHost}:${actual}`); return actual; }
       catch (err) { opts.log?.(`stun reflector disabled: ${(err as Error).message}`); await reflector.close(); reflector = null; return null; }
     },
     advertisedUrls(publicUrl?: string) { return resolveRelayAdvertisedStunUrls({ explicitUrls, publicUrl, boundPort: reflector?.port ?? null }); },

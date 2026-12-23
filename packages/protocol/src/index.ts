@@ -7803,6 +7803,9 @@ export const WEBRTC_STUN_URLS = [...WEBRTC_STUN_URLS_CN, ...WEBRTC_STUN_URLS_GLO
 
 export type WebRtcStunPool = "cn" | "global";
 
+import { normalizeStunUrlList } from "./stunUrl.ts";
+export { STUN_URL_MAX_LENGTH, STUN_URL_MAX_LIST_SIZE, STUN_URL_MIN_PORT, STUN_URL_MAX_PORT, normalizeStunUrl, normalizeStunUrlList } from "./stunUrl.ts";
+
 /** Selects STUN URLs for an ICE gather without mixing CN-direct and overseas destinations; prepends optional relay STUN URLs. */
 export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGlobal?: boolean; timeZone?: string; relayStunUrls?: readonly string[] }): readonly string[] {
   let base: readonly string[];
@@ -7813,16 +7816,10 @@ export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGloba
     if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { tz = ""; } }
     base = tz && !CHINA_TIME_ZONES.has(tz) ? WEBRTC_STUN_URLS_GLOBAL : WEBRTC_STUN_URLS_CN;
   }
-  const extra = opts?.relayStunUrls;
-  if (!extra?.length) return base;
-  const out: string[] = [], seen = new Set<string>();
-  for (const u of extra) {
-    const t = typeof u === "string" ? u.trim() : "";
-    if (t && /^stun:[^\s]+$/i.test(t) && !seen.has(t)) { seen.add(t); out.push(t); }
-  }
-  if (!out.length) return base;
-  for (const u of base) if (!seen.has(u)) out.push(u);
-  return out;
+  const extra = normalizeStunUrlList(opts?.relayStunUrls);
+  if (!extra.length) return base;
+  const seen = new Set(extra);
+  return [...extra, ...base.filter((u) => !seen.has(u))];
 }
 
 /** Non-trickle SDP must cover the initial 500ms STUN RTO and its first

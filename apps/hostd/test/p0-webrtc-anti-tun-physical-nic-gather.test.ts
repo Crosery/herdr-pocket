@@ -27,13 +27,15 @@ import {
   ANTI_TUN_PROBE_CACHE_TTL_MS,
   classifyHostNetworkInterfaces,
   clearAntiTunProbeCache,
+  decodeStunBindingIpv4Response,
+  isPublicGlobalIpv4,
   probePhysicalNicStunReflexive,
   resolveAntiTunIceInterfaceAddresses,
   type HostInterfaceMap,
 } from "../src/webrtcAntiTun.ts";
 
 /** Local RFC 5389 UDP Binding responder (returns RFC 5737 TEST-NET address, never touches public network). */
-async function startLocalStunFixture(bindHost: string, opts: { respond: boolean; mappedIp?: string; mappedPort?: number }) {
+async function startLocalStunFixture(bindHost: string, opts: { respond: boolean; mappedIp?: string; mappedPort?: number; delayMs?: number }) {
   const socket = createSocket("udp4");
   const receivedFrom: Array<{ address: string; port: number }> = [];
   await new Promise<void>((resolve, reject) => {
@@ -42,6 +44,7 @@ async function startLocalStunFixture(bindHost: string, opts: { respond: boolean;
   });
   const mappedParts = (opts.mappedIp ?? "203.0.113.42").split(".").map(Number);
   const mappedInt = (((mappedParts[0]! << 24) | (mappedParts[1]! << 16) | (mappedParts[2]! << 8) | mappedParts[3]!) >>> 0);
+  const timers: NodeJS.Timeout[] = [];
   socket.on("message", (pkt, rinfo) => {
     receivedFrom.push({ address: rinfo.address, port: rinfo.port });
     if (!opts.respond || pkt.length < 20 || pkt.readUInt16BE(0) !== 0x0001 || pkt.readUInt32BE(4) !== 0x2112a442) return;
@@ -54,15 +57,36 @@ async function startLocalStunFixture(bindHost: string, opts: { respond: boolean;
     reply[25] = 1;
     reply.writeUInt16BE(((opts.mappedPort ?? rinfo.port) ^ 0x2112) & 0xffff, 26);
     reply.writeUInt32BE((mappedInt ^ 0x2112a442) >>> 0, 28);
-    socket.send(reply, rinfo.port, rinfo.address);
+    const sendNow = () => { try { socket.send(reply, rinfo.port, rinfo.address); } catch { /* ignore */ } };
+    if (opts.delayMs && opts.delayMs > 0) { const t = setTimeout(sendNow, opts.delayMs); t.unref?.(); timers.push(t); }
+    else sendNow();
   });
   const port = socket.address().port;
   return {
     port,
     url: `stun:${bindHost}:${port}`,
     receivedFrom,
-    close: () => new Promise<void>((resolve) => { try { socket.close(() => resolve()); } catch { resolve(); } }),
+    close: () => new Promise<void>((resolve) => {
+      for (const t of timers) clearTimeout(t);
+      try { socket.close(() => resolve()); } catch { resolve(); }
+    }),
   };
+}
+
+function buildMockBindingSuccessPacket(txId: Uint8Array, mappedIp: string, mappedPort: number): Buffer {
+  const parts = mappedIp.split(".").map(Number);
+  const ipInt = (((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0);
+  const pkt = Buffer.alloc(32);
+  pkt.writeUInt16BE(0x0101, 0);
+  pkt.writeUInt16BE(12, 2);
+  pkt.writeUInt32BE(0x2112a442, 4);
+  Buffer.from(txId).copy(pkt, 8);
+  pkt.writeUInt16BE(0x0020, 20);
+  pkt.writeUInt16BE(8, 22);
+  pkt[25] = 1;
+  pkt.writeUInt16BE((mappedPort ^ 0x2112) & 0xffff, 26);
+  pkt.writeUInt32BE((ipInt ^ 0x2112a442) >>> 0, 28);
+  return pkt;
 }
 
 function findRealPhysicalIpv4(): { name: string; address: string } | null {
@@ -274,7 +298,7 @@ describe("P0 Track 1: Anti-TUN Physical-NIC STUN/ICE Gathering", () => {
     const deadPrimary = await startLocalStunFixture(bindHost, { respond: false });
     const liveBackup = await startLocalStunFixture(bindHost, { respond: true, mappedIp: "198.51.100.77" });
 
-    // 1. Verify setRelayStunUrls prepends custom relay STUN ahead of the CN pool deterministically (0 network).
+    // 1. Verify setRelayStunUrls normalizes uppercase STUN: URIs and rejects invalid RFC 7064 inputs deterministically (0 network).
     const relayAwareServer = new WebRtcDirectServer({
       hostId: () => "host-relay-stun",
       onFrame: () => {},
@@ -282,16 +306,16 @@ describe("P0 Track 1: Anti-TUN Physical-NIC STUN/ICE Gathering", () => {
       chunkedPut: new ChunkedPutManager({ filesDir: () => tmpdir(), putThroughHc: async () => "" }),
       portalTickets: new PortalFileTicketStore(),
     });
-    relayAwareServer.setRelayStunUrls(["stun:relay.example.com:3478", "http://ignored.example.com"]);
+    relayAwareServer.setRelayStunUrls(["STUN:RELAY.EXAMPLE.COM:3478", "http://ignored.example.com", "stun:bad/path", "stun:user@bad:3478"]);
     const resolvedCn = relayAwareServer.resolveIceServers("cn").map((s) => s.urls);
     assert.equal(resolvedCn[0], "stun:relay.example.com:3478");
     assert.equal(resolvedCn[1], "stun:stun.douyucdn.cn:18000");
     relayAwareServer.stop();
 
-    // 2. End-to-end hermetic werift acceptOffer with dead primary + live local STUN reflector (0 public STUN traffic).
+    // 2. End-to-end hermetic werift acceptOffer with uppercase STUN: URLs + dead primary + live local backup (0 public STUN traffic).
     const server = new WebRtcDirectServer({
       hostId: () => "host-anti-tun",
-      iceServers: [{ urls: deadPrimary.url }, { urls: liveBackup.url }],
+      iceServers: [{ urls: deadPrimary.url.toUpperCase() }, { urls: liveBackup.url.toUpperCase() }],
       onFrame: () => {},
       onClose: () => {},
       chunkedPut: new ChunkedPutManager({ filesDir: () => tmpdir(), putThroughHc: async () => "" }),
@@ -315,6 +339,148 @@ describe("P0 Track 1: Anti-TUN Physical-NIC STUN/ICE Gathering", () => {
       await client.close().catch(() => {});
       await deadPrimary.close();
       await liveBackup.close();
+    }
+  });
+
+  test("pure mesh VPN host without proxy TUN skips physical-NIC pinning to preserve 100.64.0.0/10 WebRTC ICE candidates", async () => {
+    const pureMeshMatrix: HostInterfaceMap = {
+      lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+      eth0: [{ address: "198.51.100.10", family: "IPv4", internal: false }],
+      tailscale0: [{ address: "100.77.12.34", family: "IPv4", internal: false }],
+      utun5: [{ address: "100.64.0.9", family: "IPv4", internal: false }],
+    };
+    const cls = classifyHostNetworkInterfaces(pureMeshMatrix);
+    assert.equal(cls.hasMeshVpn, true);
+    assert.equal(cls.hasProxyTun, false);
+    assert.equal(hasTunOrVpnInterface(pureMeshMatrix), true);
+
+    let probeCalled = false;
+    const res = await resolveAntiTunIceInterfaceAddresses({
+      ifaces: pureMeshMatrix,
+      stunPool: "cn",
+      stunUrls: ["stun:203.0.113.1:3478"],
+      hasTunOrVpn: true,
+      singlePhysicalFallback: undefined,
+      probe: async () => { probeCalled = true; return null; },
+    });
+    assert.equal(probeCalled, false, "pure mesh VPN without proxy TUN must NOT trigger physical-NIC pinning probe");
+    assert.equal(res.source, "fallback_any");
+    assert.equal(res.iceInterfaceAddresses, undefined);
+  });
+
+  test("filters Fake-IP DNS/literals and rejects non-public reflexive IPs returned by public STUN servers", async () => {
+    const txId = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.equal(isPublicGlobalIpv4("198.51.100.42"), true);
+    assert.equal(isPublicGlobalIpv4("127.0.0.1"), false);
+    assert.equal(isPublicGlobalIpv4("198.18.0.1"), false);
+    assert.equal(isPublicGlobalIpv4("100.64.0.9"), false);
+
+    // Public STUN server (203.0.113.1) reflecting loopback/private/CGNAT/Fake-IP/link-local/multicast/0.0.0.0 MUST be rejected.
+    const badPublicMappings = [
+      "127.0.0.1",
+      "10.1.2.3",
+      "172.16.0.1",
+      "192.168.1.50",
+      "100.64.0.9",
+      "198.18.0.1",
+      "169.254.1.1",
+      "224.0.0.1",
+      "0.0.0.0",
+    ];
+    for (const badIp of badPublicMappings) {
+      const pkt = buildMockBindingSuccessPacket(txId, badIp, 41234);
+      assert.equal(
+        decodeStunBindingIpv4Response(pkt, txId, "203.0.113.1"),
+        null,
+        `public STUN must reject non-public mapped IP ${badIp}`,
+      );
+    }
+    assert.deepEqual(
+      decodeStunBindingIpv4Response(buildMockBindingSuccessPacket(txId, "198.51.100.42", 41234), txId, "203.0.113.1"),
+      { address: "198.51.100.42", port: 41234 },
+    );
+    // Local loopback self-hosted STUN retains loopback compatibility while still rejecting Fake-IP/link-local.
+    assert.deepEqual(
+      decodeStunBindingIpv4Response(buildMockBindingSuccessPacket(txId, "127.0.0.1", 41234), txId, "127.0.0.1"),
+      { address: "127.0.0.1", port: 41234 },
+    );
+    assert.equal(decodeStunBindingIpv4Response(buildMockBindingSuccessPacket(txId, "198.18.0.1", 41234), txId, "127.0.0.1"), null);
+
+    // Fake-IP literal or DNS returning Fake-IP (198.18.0.42) is filtered out immediately.
+    const fakeMatrix: HostInterfaceMap = {
+      en0: [{ address: "203.0.113.10", family: "IPv4", internal: false }],
+      utun9: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+    };
+    const fakeDnsRes = await probePhysicalNicStunReflexive({
+      stunUrls: ["stun:198.18.0.1:3478", "stun:fake-dns.example.test:3478"],
+      ifaces: fakeMatrix,
+      timeoutMs: 300,
+      bypassCache: true,
+      resolveHost: async () => "198.18.0.42",
+    });
+    assert.equal(fakeDnsRes, null);
+  });
+
+  test("single shared deadline streams fast IP STUN past a hung DNS query and coalesces 8 concurrent cold-cache probes", async () => {
+    clearAntiTunProbeCache();
+    const realNic = findRealPhysicalIpv4();
+    if (!realNic) return; // loopback-only container without physical NIC IPv4
+
+    const fakeTunMatrix: HostInterfaceMap = {
+      lo0: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+      [realNic.name]: [{ address: realNic.address, family: "IPv4", internal: false }],
+      utun9: [{ address: "198.18.0.1", family: "IPv4", internal: false }],
+    };
+
+    // 1. Hung DNS query (never resolves) + 1ms live local IP STUN finishes well under timeoutMs / 3.
+    const fastStun = await startLocalStunFixture(realNic.address, { respond: true, mappedIp: "203.0.113.66", mappedPort: 45100 });
+    try {
+      const timeoutMs = 900;
+      const t0 = performance.now();
+      const winner = await probePhysicalNicStunReflexive({
+        stunUrls: ["stun:hung-dns.example.test:3478", fastStun.url],
+        ifaces: fakeTunMatrix,
+        timeoutMs,
+        bypassCache: true,
+        resolveHost: () => new Promise<string | null>(() => {}), // intentionally never resolves
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.ok(winner, "live IP STUN must succeed despite hung DNS on peer endpoint");
+      assert.equal(winner.stunUrl, fastStun.url);
+      assert.equal(winner.reflexiveAddress, "203.0.113.66");
+      assert.ok(elapsedMs < timeoutMs / 3, `expected < ${timeoutMs / 3}ms with streaming deadline, took ${Math.round(elapsedMs)}ms`);
+    } finally {
+      await fastStun.close();
+    }
+
+    // 2. 8 concurrent cold-cache callers trigger strictly 1 real UDP probe round (single-flight dedup).
+    clearAntiTunProbeCache();
+    const delayedStun = await startLocalStunFixture(realNic.address, {
+      respond: true,
+      mappedIp: "203.0.113.88",
+      mappedPort: 46200,
+      delayMs: 35,
+    });
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          probePhysicalNicStunReflexive({
+            stunUrls: [delayedStun.url],
+            ifaces: fakeTunMatrix,
+            timeoutMs: 900,
+            retryMs: 300,
+          }),
+        ),
+      );
+      for (const r of results) {
+        assert.ok(r);
+        assert.equal(r.localAddress, realNic.address);
+        assert.equal(r.reflexiveAddress, "203.0.113.88");
+        assert.equal(r.reflexivePort, 46200);
+      }
+      assert.equal(delayedStun.receivedFrom.length, 1, `expected 1 coalesced UDP probe for 8 concurrent callers, got ${delayedStun.receivedFrom.length}`);
+    } finally {
+      await delayedStun.close();
     }
   });
 });

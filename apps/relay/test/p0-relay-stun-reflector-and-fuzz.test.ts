@@ -12,8 +12,12 @@ import { createSocket } from "node:dgram";
 import { describe, test } from "node:test";
 import { WebSocket } from "ws";
 import {
+  STUN_URL_MAX_LENGTH,
+  STUN_URL_MAX_LIST_SIZE,
   WEBRTC_STUN_URLS_CN,
   WEBRTC_STUN_URLS_GLOBAL,
+  normalizeStunUrl,
+  normalizeStunUrlList,
   selectWebRtcStunUrls,
 } from "@herdr-pocket/protocol";
 import { Relay } from "../src/server.ts";
@@ -113,10 +117,40 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
 
     const custom = selectWebRtcStunUrls({
       pool: "cn",
-      relayStunUrls: ["  stun:relay.example.com:3478 ", "stun:relay.example.com:3478", "https://ignored.example.com"],
+      relayStunUrls: ["  STUN:RELAY.EXAMPLE.COM:3478 ", "stun:relay.example.com:3478", "https://ignored.example.com"],
     });
     assert.equal(custom[0], "stun:relay.example.com:3478");
     assert.deepEqual(custom.slice(1), [...WEBRTC_STUN_URLS_CN]);
+
+    // Strict RFC 7064 URI normalization, negative rejections, and list capping (<= 8).
+    assert.equal(normalizeStunUrl("STUN:STUN.EXAMPLE.COM:3478"), "stun:stun.example.com:3478");
+    assert.equal(normalizeStunUrl("STUN:[2001:DB8::1]:3478"), "stun:[2001:db8::1]:3478");
+    assert.equal(normalizeStunUrl("STUN:STUN.EXAMPLE.COM"), "stun:stun.example.com");
+    const badStunUrls = [
+      "stun:host/path",
+      "stun:host?x=1",
+      "stun:host#frag",
+      "stun:user@host:3478",
+      "stun:host\\foo",
+      "stun:host:0",
+      "stun:host:65536",
+      "stun:host:0x10",
+      "stun:host:1e3",
+      "stun:host:03478",
+      "stun:999.1.1.1:3478",
+      `stun:${"a".repeat(STUN_URL_MAX_LENGTH)}.example.com`,
+      "stun:bad host:3478",
+      "stun:host\r\n:3478",
+      "turn:turn.example.com:3478",
+    ];
+    for (const bad of badStunUrls) {
+      assert.equal(normalizeStunUrl(bad), null, `expected strict RFC 7064 rejection for ${JSON.stringify(bad)}`);
+    }
+    const twelveUrls = Array.from({ length: 12 }, (_, i) => `STUN:s${i}.example.com:3478`);
+    const capped = normalizeStunUrlList(twelveUrls);
+    assert.equal(capped.length, STUN_URL_MAX_LIST_SIZE);
+    assert.equal(capped[0], "stun:s0.example.com:3478");
+    assert.equal(capped[STUN_URL_MAX_LIST_SIZE - 1], `stun:s${STUN_URL_MAX_LIST_SIZE - 1}.example.com:3478`);
   });
 
   test("RFC 5389 IPv4, IPv4-mapped IPv6, and IPv6 XOR-MAPPED-ADDRESS encode/decode preserve exact Transaction IDs", () => {
@@ -314,13 +348,12 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
     }
   });
 
-  test("per-IP token bucket enforces rate limits and bounds IP tracking table against OOM", async () => {
+  test("per-IP token bucket enforces rate limits and O(1) LRU bounds IP table under 50,000 spoofed source IPs", async () => {
     let clockMs = 1_000_000;
     const limiter = new StunIpRateLimiter({
       maxPpsPerIp: 5,
       burstPerIp: 5,
       maxTrackedIps: 32,
-      idleEvictMs: 10_000,
       now: () => clockMs,
     });
 
@@ -334,11 +367,16 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
     assert.equal(limiter.allow("198.51.100.10"), true);
     assert.equal(limiter.allow("198.51.100.10"), false);
 
-    // Flood 500 distinct spoofed source IPs (RFC 5737 / TEST-NET) -> map strictly bounded <= 32.
-    for (let i = 0; i < 500; i++) {
-      limiter.allow(`198.51.${100 + (i >> 8)}.${i & 0xff}`);
-      assert.ok(limiter.size <= 32, `tracked IP map exceeded cap 32: got ${limiter.size}`);
+    // 50,000 distinct spoofed source IPs flood against default 4096 cap -> strictly bounded O(1) LRU (no O(N) CPU spike).
+    const floodLimiter = new StunIpRateLimiter({ maxPpsPerIp: 30, burstPerIp: 30, maxTrackedIps: 4096, now: () => clockMs });
+    const t0 = performance.now();
+    for (let i = 0; i < 50_000; i++) {
+      floodLimiter.allow(`198.51.${(i >> 8) & 0xff}.${i & 0xff}`);
+      if ((i & 4095) === 0) assert.ok(floodLimiter.size <= 4096);
     }
+    const floodElapsedMs = performance.now() - t0;
+    assert.equal(floodLimiter.size, 4096);
+    assert.ok(floodElapsedMs < 1_000, `50k spoofed IP O(1) LRU flood must stay fast (<1000ms), took ${Math.round(floodElapsedMs)}ms`);
 
     // Live UDP rate limit test on StunReflector.
     const reflector = new StunReflector({ port: 0, host: "127.0.0.1", maxPpsPerIp: 3, burstPerIp: 3 });
@@ -365,12 +403,14 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
     }
   });
 
-  test("Relay starts/closes optional UDP STUN reflector and advertises relayStunUrls in welcome, notify hello, and /v1/health", async () => {
+  test("Relay starts/closes optional UDP STUN reflector, binds 0.0.0.0 by default behind 127.0.0.1 HTTP, and advertises relayStunUrls", async () => {
     assert.equal(parseStunPortEnv(undefined), undefined);
-    assert.equal(parseStunPortEnv("not-a-port"), undefined);
-    assert.equal(parseStunPortEnv("70000"), undefined);
+    for (const badPort of ["not-a-port", "70000", "-1", "0x10", "1e3", "3478abc", "3478.0", "+3478"]) {
+      assert.equal(parseStunPortEnv(badPort), undefined, `parseStunPortEnv must reject ${JSON.stringify(badPort)}`);
+    }
+    assert.equal(parseStunPortEnv("0"), 0);
     assert.equal(parseStunPortEnv("3478"), 3478);
-    assert.deepEqual(parseStunPublicUrlsEnv("stun:a.example.com:3478, http://bad, stun:b.example.com:3478"), [
+    assert.deepEqual(parseStunPublicUrlsEnv("STUN:A.EXAMPLE.COM:3478, http://bad, stun:bad/path, stun:b.example.com:3478"), [
       "stun:a.example.com:3478",
       "stun:b.example.com:3478",
     ]);
@@ -383,6 +423,7 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
     try {
       const httpPort = await defaultRelay.listen(0, "127.0.0.1");
       assert.equal(defaultRelay.stunPort, null);
+      assert.equal(defaultRelay.stunHost, null);
       assert.deepEqual(defaultRelay.relayStunUrls(), []);
       const viewer = defaultRelay.store.createDevice({ kind: "viewer", name: "v-default" });
       const welcome = await readFirstWsJson(`ws://127.0.0.1:${httpPort}/v1/ws`, viewer.token);
@@ -391,6 +432,23 @@ describe("P0 Track 1: Reliable CN STUN Pool + Built-in RFC 5389 UDP STUN Reflect
     } finally {
       await defaultRelay.close();
     }
+
+    // 1b. Behind reverse proxy (HTTP host=127.0.0.1) with stunPort set and stunHost omitted => STUN MUST default to 0.0.0.0!
+    const reverseProxyRelay = new Relay({
+      dbPath: ":memory:",
+      releasePollIntervalMs: 0,
+      publicUrl: "https://pocket.example.com",
+      stunPort: 0,
+      log: () => {},
+    });
+    try {
+      await reverseProxyRelay.listen(0, "127.0.0.1");
+      assert.ok(reverseProxyRelay.stunPort !== null && reverseProxyRelay.stunPort > 0);
+      assert.equal(reverseProxyRelay.stunHost, "0.0.0.0", "STUN reflector must default to 0.0.0.0 even when HTTP binds 127.0.0.1");
+    } finally {
+      await reverseProxyRelay.close();
+    }
+    assert.equal(reverseProxyRelay.stunHost, null);
 
     // 2. Enabled Relay binds ephemeral UDP STUN reflector, reflects UDP bindings, and advertises URLs.
     const stunRelay = new Relay({
