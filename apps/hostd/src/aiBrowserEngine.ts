@@ -1,10 +1,10 @@
 import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
 import {
   computeSnapshotDiff,
-  extractSnapshotRefIds,
-  findSnapshotLineForRef,
   isRefTarget,
-  repairBrowserToolInput,
+  liveTargetMatchesSignature,
+  recordSnapshotRefState,
+  repairActParamsWithLivePage,
   validateSnapshotReference,
 } from "./aiBrowserSnapshotDiff.ts";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -291,6 +291,8 @@ interface ManagedPage {
   lastSnapshotOptions?: string;
   lastSnapshotGeneration?: number;
   liveRefIds?: Set<string>;
+  liveRefSignatures?: Map<string, string>;
+  refSignaturesBySeq?: Map<number, Map<string, string>>;
   snapshotSeq: number;
   referenceFloorSeq: number;
   documentGeneration: number;
@@ -2048,10 +2050,8 @@ export class AiBrowserEngine {
       pg.url = nextUrl;
       pg.origin = extractOrigin(nextUrl);
       pg.documentGeneration += 1;
-      pg.referenceFloorSeq = pg.snapshotSeq + 1;
-      pg.snapshotId = undefined;
+      this.raiseReferenceFloor(pg);
       pg.lastSnapshotLines = undefined;
-      pg.liveRefIds = undefined;
       changed = true;
     } else if (nextUrl && !pg.origin) {
       pg.origin = extractOrigin(nextUrl);
@@ -2064,6 +2064,8 @@ export class AiBrowserEngine {
     pg.referenceFloorSeq = pg.snapshotSeq + 1;
     pg.snapshotId = undefined;
     pg.liveRefIds = undefined;
+    pg.liveRefSignatures = undefined;
+    pg.refSignaturesBySeq = undefined;
   }
 
   private bumpPageGeneration(pg: ManagedPage, nextUrl?: string, nextTitle?: string): void {
@@ -2693,10 +2695,10 @@ export class AiBrowserEngine {
     const check = validateSnapshotReference(pg, params.snapshotId, params.target);
     let staleNote = check.stale ? check.reason : undefined;
     if (!staleNote && check.needsLiveDomVerify && check.normalizedRef && typeof sess.evalJson === "function") {
-      const alive = await sess
-        .evalJson<boolean>(`Boolean((${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(check.normalizedRef)}))`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
-        .catch(() => false);
-      if (!alive) staleNote = `引用 ${check.normalizedRef} 已脱离当前存活 DOM，请先重新 snapshot 再操作`;
+      const desc = await sess
+        .evalJson<{ found?: boolean; role?: string; name?: string }>(`(${buildPageHelperBootstrap()}).describeTarget(${JSON.stringify(check.normalizedRef)})`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
+        .catch(() => null);
+      if (!liveTargetMatchesSignature(desc, check.expectedSignature)) staleNote = `引用 ${check.normalizedRef} 已脱离或偏离原目标元素，请先重新 snapshot 再操作`;
     }
     if (!staleNote) return null;
     return { ok: false, code: "STALE_REF", spaceId: sp.id, page: pg.label, portalId: sp.portalId, url: sess.url, title: sess.title, ownership: sp.ownership, revision: sp.revision, documentGeneration: pg.documentGeneration, note: staleNote };
@@ -3337,6 +3339,7 @@ export class AiBrowserEngine {
     });
     const seq = ++curPg.snapshotSeq;
     const generation = curPg.documentGeneration;
+    const prevSnapshotId = curPg.snapshotId;
     curPg.snapshotId = undefined;
     let res: SnapshotEvalResult;
     let degradedFallback = false;
@@ -3381,6 +3384,7 @@ export class AiBrowserEngine {
       prevLines: curPg.lastSnapshotLines,
       nextLines: res.lines,
       fullText: res.text,
+      baselineSnapshotId: prevSnapshotId,
       diffFlag: params.diff,
       autoDiff: opts?.autoDiff ?? true,
       optionsMatched: curPg.lastSnapshotOptions === snapOpts,
@@ -3390,7 +3394,7 @@ export class AiBrowserEngine {
     curPg.lastSnapshotLines = res.lines;
     curPg.lastSnapshotOptions = snapOpts;
     curPg.lastSnapshotGeneration = curPg.documentGeneration;
-    curPg.liveRefIds = extractSnapshotRefIds(res.lines);
+    recordSnapshotRefState(curPg, seq, res.lines);
     sp.updatedAt = Date.now();
     this.emitSpaceChanged(sp);
     return {
@@ -3492,17 +3496,9 @@ export class AiBrowserEngine {
   }
 
   async act(rawParams: BrowserActParams): Promise<RpcResult<"browser.act">> {
-    const preSpForRepair = rawParams.spaceId ? this.spaces.get(rawParams.spaceId.trim()) : this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined;
-    const prePgForRepair = preSpForRepair?.pages.find((p) => p.label === (rawParams.page || preSpForRepair.activePage)) ?? preSpForRepair?.pages[0];
-    const rawRec = rawParams as unknown as Record<string, unknown>;
-    const params = repairBrowserToolInput(rawRec, {
-      pageUrl: prePgForRepair?.url,
-      pageTitle: prePgForRepair?.title,
-      authBlackout: preSpForRepair?.authBlackout,
-      ownership: preSpForRepair?.ownership,
-      handoffReason: preSpForRepair?.handoffReason,
-      targetLabel: findSnapshotLineForRef(prePgForRepair?.lastSnapshotLines, rawRec.target ?? rawRec.ref ?? rawRec.selector),
-    }).input as unknown as BrowserActParams;
+    const sp0 = rawParams.spaceId ? this.spaces.get(rawParams.spaceId.trim()) : this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined;
+    const pg0 = sp0?.pages.find((p) => p.label === (rawParams.page || sp0.activePage)) ?? sp0?.pages[0];
+    const params = repairActParamsWithLivePage(rawParams, sp0, pg0, sp0 && pg0 ? sp0.pool.get(pg0.portalKey) : undefined);
     const op = params.op;
 
     if (op === "batch") {
@@ -3654,6 +3650,9 @@ export class AiBrowserEngine {
             actor: params.actor,
             ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
             ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+            ...(params.privateAuth === true ? { privateAuth: true } : {}),
+            ...(params.auth === "required" ? { auth: "required" as const } : {}),
+            ...(step.label === undefined && params.label ? { label: params.label } : {}),
             ...(params.traceId ? { traceId: params.traceId } : {}),
             ...(params.goalId ? { goalId: params.goalId } : {}),
             snapshotAfter: step.snapshotAfter === true,

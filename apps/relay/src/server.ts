@@ -127,7 +127,8 @@ import {
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
-import { MailboxError, normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
+import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assistant/queueHttp.ts";
+import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
 import {
   ASSISTANT_ATTACHMENT_ID_RE,
   ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
@@ -2829,84 +2830,22 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
-      const body = await readJson(req, ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes);
-      if (!body) {
-        sendError(res, 400, "bad_request", "请求体格式无效或超过附件大小上限");
-        return;
-      }
-      const rawText = typeof body.text === "string" ? body.text.slice(0, 4000).trim() : "";
-      if (body.images !== undefined && !Array.isArray(body.images)) {
-        sendError(res, 400, "bad_request", "images 需要是数组");
-        return;
-      }
-      if (body.attachments !== undefined && !Array.isArray(body.attachments)) {
-        sendError(res, 400, "bad_request", "attachments 需要是数组");
-        return;
-      }
-      const rawImages: unknown[] = [
-        ...(Array.isArray(body.images) ? body.images : []),
-        ...(Array.isArray(body.attachments) ? body.attachments : []),
-      ];
-      if (!rawText && rawImages.length === 0) {
-        sendError(res, 400, "bad_request", "消息是空的");
-        return;
-      }
-      let savedAttachments;
-      try {
-        savedAttachments = this.assistantAttachments.saveImageBatch(rawImages);
-      } catch (err) {
-        if (err instanceof AssistantAttachmentError) {
-          sendError(res, err.status, err.code, err.message);
-          return;
-        }
-        throw err;
-      }
-      const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
-      const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body.sourceDevice, this.devices());
-      const busyMode = normalizeBusyMessageMode(body.busyMode ?? body.busyMessageMode);
-      const saveHash = typeof body.saveHash === "string" && body.saveHash.trim() ? body.saveHash.trim() : undefined;
-      const channel = typeof body.channel === "string" && body.channel.trim() ? body.channel.trim() : undefined;
-      try {
-        sendJson(res, 200, {
-          item: this.assistant.say(
-            rawText,
-            asker,
-            sourceDevice,
-            savedAttachments.length > 0 ? savedAttachments : undefined,
-            busyMode || saveHash || channel ? { ...(busyMode ? { busyMode } : {}), ...(saveHash ? { saveHash } : {}), ...(channel ? { channel } : {}) } : undefined,
-          ),
-        });
-      } catch (err) {
-        if (err instanceof MailboxError) sendJson(res, err.status, { error: { code: err.code, message: err.message } });
-        else throw err;
-      }
+      await handleAssistantMessagesHttp({
+        req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
+        recheckViewer: () => {},
+        resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
+      });
       return;
     }
     if (path === "/v1/assistant/queue") {
-      try {
-        if (req.method === "GET") {
-          const q = new URL(req.url ?? "/", "http://relay").searchParams;
-          const limitRaw = q.get("limit");
-          sendJson(res, 200, this.assistant.listQueue({
-            ...(q.get("channel") ? { channel: q.get("channel")! } : {}),
-            includeDone: q.get("includeDone") === "1" || q.get("includeDone") === "true",
-            ...(limitRaw !== null && Number.isFinite(Number(limitRaw)) ? { limit: Number(limitRaw) } : {}),
-          }));
-          return;
-        }
-        if (req.method === "POST") {
-          const body = await readJson(req, ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes);
-          if (!body) { sendError(res, 400, "bad_request", "请求体格式无效"); return; }
-          const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
-          const sourceDevice = resolveVerifiedAssistantSourceDevice(auth, body.sourceDevice, this.devices());
-          sendJson(res, 200, this.assistant.handleQueueAction(body, { asker, sourceDevice }));
-          return;
-        }
-        sendError(res, 405, "bad_request", "method not allowed");
-      } catch (err) {
-        if (err instanceof MailboxError) sendJson(res, err.status, { error: { code: err.code, message: err.message } });
-        else throw err;
-      }
+      await handleAssistantQueueHttp({
+        req, res, auth, assistant: this.assistant, readJson, sendJson,
+        recheckViewer: () => {
+          const cur = this.authenticate(req, new URL(req.url ?? path, "http://relay"));
+          if (!cur || (cur !== "admin" && cur.kind !== "viewer")) throw new ConfigError(401, "unauthorized", "设备权限已失效");
+        },
+        resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
+      });
       return;
     }
     if (path === ASSISTANT_ATTACHMENTS_PREFIX || path.startsWith(`${ASSISTANT_ATTACHMENTS_PREFIX}/`)) {

@@ -4,41 +4,45 @@
  * Invariants:
  * - AES-256-GCM sealed payload persistence in `assistant_mailbox` + per-channel pause flags in
  *   `assistant_mailbox_channels` supporting `main`, `im:*`, `goal:*`, and `routine:*`.
- * - Atomic `saveHash` idempotency inside `BEGIN IMMEDIATE` transactions (strictly 1 row per unique
- *   `(channel, saveHash)` while preserving strict FIFO ordering).
+ * - Atomic `saveHash` idempotency inside `BEGIN IMMEDIATE` transactions (including `steer_now`).
  * - Crash-safe 10-minute `editId` locks auto-released on expiration across read, claim, edit,
  *   remove, and startup recovery (`recoverInFlight()`).
- * - Default `busyMessageMode` remains `"steer"` for low-level backward compatibility.
+ * - Bounded DoS caps: 8 KiB meta cap, global channel cap, global & per-channel queued caps,
+ *   history retention pruning, and `reorder.ids` cap.
  */
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  AssistantBusyMessageMode,
-  AssistantItem,
-  AssistantItemAttachment,
-  AssistantSourceDevice,
+import {
+  ASSISTANT_QUEUE_LIMITS,
+  type AssistantBusyMessageMode,
+  type AssistantItem,
+  type AssistantItemAttachment,
+  type AssistantMailboxChannel,
+  type AssistantMailboxItemStatus,
+  type AssistantMailboxQueueAction,
+  type AssistantSourceDevice,
 } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
-import type { TurnSlots, TurnSlotsSnapshot } from "./turnSlots.ts";
 
 export type { AssistantBusyMessageMode };
-export type MailboxChannel = "main" | `im:${string}` | `goal:${string}` | `routine:${string}`;
-export type MailboxItemStatus = "queued" | "in_flight" | "done" | "cancelled";
-export type MailboxQueueAction = "enqueue" | "edit" | "reorder" | "remove" | "pause" | "resume" | "steer_now";
+export type MailboxChannel = AssistantMailboxChannel;
+export type MailboxItemStatus = AssistantMailboxItemStatus;
+export type MailboxQueueAction = AssistantMailboxQueueAction;
 
-/** Setting key storing the user's preferred busy-turn handling mode (`"steer"` | `"queue"`). */
 export const SETTING_BUSY_MESSAGE_MODE = "assistant.busy_message_mode";
-/** Low-level default preserves immediate mid-turn steer unless `"queue"` is explicitly selected. */
 export const DEFAULT_BUSY_MESSAGE_MODE: AssistantBusyMessageMode = "steer";
-/** Crash-safe edit lock TTL: 10 minutes before an abandoned editor lock auto-releases. */
-export const MAILBOX_EDIT_LOCK_TTL_MS = 10 * 60 * 1000;
-/** Maximum characters per queued turn text body (matches assistant chat limit). */
-export const MAILBOX_MAX_TEXT_CHARS = 4_000;
-export const MAILBOX_MAX_CHANNEL_LEN = 128;
-export const MAILBOX_MAX_SAVE_HASH_LEN = 256;
-export const MAILBOX_MAX_QUEUED_PER_CHANNEL = 500;
-export const MAILBOX_DEFAULT_LIST_LIMIT = 100;
-export const MAILBOX_MAX_LIST_LIMIT = 200;
+export const MAILBOX_EDIT_LOCK_TTL_MS = ASSISTANT_QUEUE_LIMITS.editLockTtlMs;
+export const MAILBOX_MAX_TEXT_CHARS = ASSISTANT_QUEUE_LIMITS.maxTextChars;
+export const MAILBOX_MAX_META_BYTES = ASSISTANT_QUEUE_LIMITS.maxMetaBytes;
+export const MAILBOX_MAX_CHANNEL_LEN = ASSISTANT_QUEUE_LIMITS.maxChannelLen;
+export const MAILBOX_MAX_SAVE_HASH_LEN = ASSISTANT_QUEUE_LIMITS.maxSaveHashLen;
+export const MAILBOX_MAX_CHANNELS = ASSISTANT_QUEUE_LIMITS.maxChannels;
+export const MAILBOX_MAX_QUEUED_PER_CHANNEL = ASSISTANT_QUEUE_LIMITS.maxQueuedPerChannel;
+export const MAILBOX_MAX_TOTAL_QUEUED = ASSISTANT_QUEUE_LIMITS.maxTotalQueued;
+export const MAILBOX_MAX_HISTORY_PER_CHANNEL = ASSISTANT_QUEUE_LIMITS.maxHistoryPerChannel;
+export const MAILBOX_MAX_REORDER_IDS = ASSISTANT_QUEUE_LIMITS.maxReorderIds;
+export const MAILBOX_DEFAULT_LIST_LIMIT = ASSISTANT_QUEUE_LIMITS.defaultListLimit;
+export const MAILBOX_MAX_LIST_LIMIT = ASSISTANT_QUEUE_LIMITS.maxListLimit;
 
 const CHANNEL_PREFIX_RE = /^(?:im|goal|routine):[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,119}$/;
 const EDIT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
@@ -73,12 +77,7 @@ export interface MailboxEntry {
   updatedAt: number;
 }
 
-export interface MailboxListResult {
-  channel: MailboxChannel;
-  paused: boolean;
-  totalQueued: number;
-  items: MailboxEntry[];
-}
+export interface MailboxListResult { channel: MailboxChannel; paused: boolean; totalQueued: number; items: MailboxEntry[] }
 
 export interface MailboxEnqueueInput {
   channel?: string;
@@ -106,7 +105,14 @@ export interface MailboxEditInput {
 export interface MailboxEditResult { entry: MailboxEntry; editId?: string; lockExpiresAt?: number }
 export interface MailboxReorderInput { channel?: string; ids?: string[]; id?: string; toIndex?: number }
 export interface MailboxRecoveryResult { recoveredInFlight: number; expiredEditLocks: number }
-export interface TurnMailboxOptions { now?: () => number; editLockTtlMs?: number; maxQueuedPerChannel?: number }
+export interface TurnMailboxOptions {
+  now?: () => number;
+  editLockTtlMs?: number;
+  maxQueuedPerChannel?: number;
+  maxTotalQueued?: number;
+  maxChannels?: number;
+  maxHistoryPerChannel?: number;
+}
 
 interface SealedMailboxPayload {
   text: string;
@@ -136,37 +142,42 @@ export function normalizeBusyMessageMode(raw: unknown): AssistantBusyMessageMode
 
 export function normalizeMailboxChannel(raw?: unknown): MailboxChannel {
   if (raw === undefined || raw === null || raw === "") return "main";
-  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "channel 需要是字符串");
+  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "队列通道名必须是文字");
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "main") return "main";
   if (trimmed.length > MAILBOX_MAX_CHANNEL_LEN || !CHANNEL_PREFIX_RE.test(trimmed)) {
-    throw new MailboxError(400, "bad_request", "channel 仅支持 main、im:*、goal:* 或 routine:*");
+    throw new MailboxError(400, "bad_request", "队列通道格式不支持，请使用主对话或合法的渠道、目标、日程通道");
   }
   return trimmed as MailboxChannel;
 }
 
 function normalizeSaveHash(raw: unknown): string | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "saveHash 需要是字符串");
+  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "幂等标识必须是文字");
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (trimmed.length > MAILBOX_MAX_SAVE_HASH_LEN) throw new MailboxError(400, "bad_request", "saveHash 长度超出限制");
+  if (trimmed.length > MAILBOX_MAX_SAVE_HASH_LEN) throw new MailboxError(400, "bad_request", "幂等标识长度超出限制");
   return trimmed;
 }
 
 function normalizeEditId(raw: unknown): string | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "editId 需要是字符串");
+  if (typeof raw !== "string") throw new MailboxError(400, "bad_request", "编辑锁标识必须是文字");
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (!EDIT_ID_RE.test(trimmed)) throw new MailboxError(400, "bad_request", "editId 格式无效");
+  if (!EDIT_ID_RE.test(trimmed)) throw new MailboxError(400, "bad_request", "编辑锁标识格式无效");
   return trimmed;
 }
 
 function sanitizeMeta(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) throw new MailboxError(400, "bad_request", "meta 需要是对象");
-  return { ...(raw as Record<string, unknown>) };
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new MailboxError(400, "bad_request", "附加信息必须是键值对象");
+  const copy = { ...(raw as Record<string, unknown>) };
+  const serialized = JSON.stringify(copy);
+  if (Buffer.byteLength(serialized, "utf8") > MAILBOX_MAX_META_BYTES) {
+    throw new MailboxError(400, "bad_request", "附加信息体积超出上限（最多 8 KB）");
+  }
+  return copy;
 }
 
 /** Builds a user chat `AssistantItem` consistently for live sends and mailbox drains. */
@@ -190,7 +201,7 @@ export function buildUserChatItem(
   };
 }
 
-/** Builds a non-persisted preview `AssistantItem` returned when `say()` queues instead of steering. */
+/** Builds a non-persisted preview `AssistantItem` sharing the mailbox entry's `id` to prevent duplicate bubbles. */
 export function createQueuedUserItem(entry: MailboxEntry): AssistantItem {
   return buildUserChatItem(entry.id, entry.createdAt, entry.text, entry.asker, entry.sourceDevice, entry.attachments);
 }
@@ -201,15 +212,20 @@ export class TurnMailbox {
   private readonly now: () => number;
   private readonly editLockTtlMs: number;
   private readonly maxQueuedPerChannel: number;
+  private readonly maxTotalQueued: number;
+  private readonly maxChannels: number;
+  private readonly maxHistoryPerChannel: number;
 
   constructor(db: DatabaseSync, sealer: Sealer, opts: TurnMailboxOptions = {}) {
     this.db = db;
     this.sealer = sealer;
     this.now = opts.now ?? (() => Date.now());
-    const rawTtl = opts.editLockTtlMs ?? MAILBOX_EDIT_LOCK_TTL_MS;
-    this.editLockTtlMs = Math.max(1, Math.floor(Number.isFinite(rawTtl) ? rawTtl : MAILBOX_EDIT_LOCK_TTL_MS));
-    const rawCap = opts.maxQueuedPerChannel ?? MAILBOX_MAX_QUEUED_PER_CHANNEL;
-    this.maxQueuedPerChannel = Math.max(1, Math.floor(Number.isFinite(rawCap) ? rawCap : MAILBOX_MAX_QUEUED_PER_CHANNEL));
+    const bound = (v: number | undefined, fallback: number) => Math.max(1, Math.floor(Number.isFinite(v) ? v! : fallback));
+    this.editLockTtlMs = bound(opts.editLockTtlMs, MAILBOX_EDIT_LOCK_TTL_MS);
+    this.maxQueuedPerChannel = bound(opts.maxQueuedPerChannel, MAILBOX_MAX_QUEUED_PER_CHANNEL);
+    this.maxTotalQueued = bound(opts.maxTotalQueued, MAILBOX_MAX_TOTAL_QUEUED);
+    this.maxChannels = bound(opts.maxChannels, MAILBOX_MAX_CHANNELS);
+    this.maxHistoryPerChannel = bound(opts.maxHistoryPerChannel, MAILBOX_MAX_HISTORY_PER_CHANNEL);
     this.initSchema();
     this.recoverInFlight();
   }
@@ -299,11 +315,43 @@ export class TurnMailbox {
   }
 
   private releaseExpiredLocksUnlocked(nowMs: number): number {
-    const cutoff = nowMs - this.editLockTtlMs;
     const res = this.db
       .prepare("UPDATE assistant_mailbox SET edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE edit_id IS NOT NULL AND (edit_locked_at IS NULL OR edit_locked_at <= ?)")
-      .run(nowMs, cutoff);
+      .run(nowMs, nowMs - this.editLockTtlMs);
     return Number(res.changes);
+  }
+
+  private pruneChannelHistoryUnlocked(channel: MailboxChannel): void {
+    this.db
+      .prepare(
+        `DELETE FROM assistant_mailbox
+         WHERE channel = ? AND status IN ('done', 'cancelled')
+           AND id NOT IN (
+             SELECT id FROM assistant_mailbox
+             WHERE channel = ? AND status IN ('done', 'cancelled')
+             ORDER BY updated_at DESC, id DESC LIMIT ?
+           )`,
+      )
+      .run(channel, channel, this.maxHistoryPerChannel);
+  }
+
+  private enforceChannelCapUnlocked(channel: MailboxChannel): void {
+    const exists =
+      this.db.prepare("SELECT 1 FROM assistant_mailbox WHERE channel = ? LIMIT 1").get(channel) ||
+      this.db.prepare("SELECT 1 FROM assistant_mailbox_channels WHERE channel = ? LIMIT 1").get(channel);
+    if (exists) return;
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM (
+           SELECT channel FROM assistant_mailbox
+           UNION
+           SELECT channel FROM assistant_mailbox_channels
+         )`,
+      )
+      .get() as { n: number };
+    if (Number(countRow.n) >= this.maxChannels) {
+      throw new MailboxError(429, "queue_full", `排队通道数量已达上限（最多 ${this.maxChannels} 个）`);
+    }
   }
 
   releaseExpiredEditLocks(nowMs = this.now()): number {
@@ -327,9 +375,13 @@ export class TurnMailbox {
 
   private setChannelPaused(rawChannel: string | undefined, paused: boolean): MailboxChannel {
     const channel = normalizeMailboxChannel(rawChannel);
-    this.db
-      .prepare("INSERT INTO assistant_mailbox_channels (channel, paused, updated_at) VALUES (?, ?, ?) ON CONFLICT(channel) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at")
-      .run(channel, paused ? 1 : 0, this.now());
+    const now = this.now();
+    this.runImmediate(() => {
+      if (paused) this.enforceChannelCapUnlocked(channel);
+      this.db
+        .prepare("INSERT INTO assistant_mailbox_channels (channel, paused, updated_at) VALUES (?, ?, ?) ON CONFLICT(channel) DO UPDATE SET paused = excluded.paused, updated_at = excluded.updated_at")
+        .run(channel, paused ? 1 : 0, now);
+    });
     return channel;
   }
 
@@ -341,11 +393,27 @@ export class TurnMailbox {
     return { channel: this.setChannelPaused(rawChannel, false), paused: false };
   }
 
+  /** Cancels all queued & in-flight items in a channel (used on `/clear` to prevent resurrection). */
+  clearChannel(rawChannel?: string): number {
+    const channel = normalizeMailboxChannel(rawChannel);
+    const now = this.now();
+    return this.runImmediate(() => {
+      const res = this.db
+        .prepare("UPDATE assistant_mailbox SET status = 'cancelled', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE channel = ? AND status IN ('queued', 'in_flight')")
+        .run(now, channel);
+      this.pruneChannelHistoryUnlocked(channel);
+      return Number(res.changes);
+    });
+  }
+
   enqueue(input: MailboxEnqueueInput): MailboxEnqueueResult {
     const channel = normalizeMailboxChannel(input.channel);
+    if (input.text !== undefined && typeof input.text !== "string") {
+      throw new MailboxError(400, "bad_request", "排队消息内容必须是文字");
+    }
     const cleanText = typeof input.text === "string" ? input.text.trim().slice(0, MAILBOX_MAX_TEXT_CHARS) : "";
     const cleanAttachments = input.attachments?.length ? input.attachments.map((a) => ({ ...a })) : undefined;
-    if (!cleanText && !cleanAttachments?.length) throw new MailboxError(400, "bad_request", "队列消息内容不能为空");
+    if (!cleanText && !cleanAttachments?.length) throw new MailboxError(400, "bad_request", "排队消息内容不能为空");
     const saveHash = normalizeSaveHash(input.saveHash);
     const meta = sanitizeMeta(input.meta);
     const now = this.now();
@@ -360,9 +428,14 @@ export class TurnMailbox {
         if (existing) return { entry: this.toEntry(existing), deduplicated: true };
       }
 
+      this.enforceChannelCapUnlocked(channel);
+      const totalQueued = Number((this.db.prepare("SELECT COUNT(*) AS n FROM assistant_mailbox WHERE status = 'queued'").get() as { n: number }).n);
+      if (totalQueued >= this.maxTotalQueued) {
+        throw new MailboxError(429, "queue_full", `全局排队消息已达上限（最多 ${this.maxTotalQueued} 条），请先清理部分消息`);
+      }
       const queuedCount = Number((this.db.prepare("SELECT COUNT(*) AS n FROM assistant_mailbox WHERE channel = ? AND status = 'queued'").get(channel) as { n: number }).n);
       if (queuedCount >= this.maxQueuedPerChannel) {
-        throw new MailboxError(429, "queue_full", `通道 ${channel} 排队消息已达上限（${this.maxQueuedPerChannel}）`);
+        throw new MailboxError(429, "queue_full", `当前通道排队消息已达上限（最多 ${this.maxQueuedPerChannel} 条）`);
       }
 
       const maxPos = Number((this.db.prepare("SELECT COALESCE(MAX(position), 0) AS m FROM assistant_mailbox WHERE channel = ?").get(channel) as { m: number }).m);
@@ -402,7 +475,6 @@ export class TurnMailbox {
     return { channel, paused: this.isPaused(channel), totalQueued, items: rows.map((r) => this.toEntry(r)) };
   }
 
-  /** Claims the next unlocked FIFO queued entry in `channel` when not paused. */
   claimNext(rawChannel?: string): MailboxEntry | null {
     const channel = normalizeMailboxChannel(rawChannel);
     const now = this.now();
@@ -423,14 +495,30 @@ export class TurnMailbox {
   settleInFlight(id: string | null | undefined, stopReason?: string): void {
     if (!id) return;
     if (stopReason === "server_shutdown") this.requeue(id);
+    else if (stopReason === "thread_cleared") this.cancelInFlight(id);
     else this.markDone(id);
   }
 
+  private cancelInFlight(id: string): boolean {
+    const now = this.now();
+    return this.runImmediate(() => {
+      const row = this.rowById(id);
+      if (!row || row.status !== "in_flight") return false;
+      this.db.prepare("UPDATE assistant_mailbox SET status = 'cancelled', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ?").run(now, id);
+      this.pruneChannelHistoryUnlocked(row.channel as MailboxChannel);
+      return true;
+    });
+  }
+
   markDone(id: string): boolean {
-    const res = this.db
-      .prepare("UPDATE assistant_mailbox SET status = 'done', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ? AND status = 'in_flight'")
-      .run(this.now(), id);
-    return Number(res.changes) > 0;
+    const now = this.now();
+    return this.runImmediate(() => {
+      const row = this.rowById(id);
+      if (!row || row.status !== "in_flight") return false;
+      this.db.prepare("UPDATE assistant_mailbox SET status = 'done', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ?").run(now, id);
+      this.pruneChannelHistoryUnlocked(row.channel as MailboxChannel);
+      return true;
+    });
   }
 
   requeue(id: string): boolean {
@@ -442,11 +530,12 @@ export class TurnMailbox {
 
   /** Crash-safe edit with 10-minute `editId` lock acquisition, update, or release. */
   edit(input: MailboxEditInput): MailboxEditResult {
-    const id = typeof input.id === "string" ? input.id.trim() : "";
-    if (!id) throw new MailboxError(400, "bad_request", "缺少队列条目 id");
+    if (typeof input.id !== "string" || !input.id.trim()) throw new MailboxError(400, "bad_request", "请指定要编辑的排队消息");
+    const id = input.id.trim();
     const requestedEditId = normalizeEditId(input.editId);
     const hasText = input.text !== undefined;
-    const cleanText = hasText ? String(input.text).trim().slice(0, MAILBOX_MAX_TEXT_CHARS) : undefined;
+    if (hasText && typeof input.text !== "string") throw new MailboxError(400, "bad_request", "编辑后的消息内容必须是文字");
+    const cleanText = hasText ? input.text!.trim().slice(0, MAILBOX_MAX_TEXT_CHARS) : undefined;
     const hasAttachments = input.attachments !== undefined;
     const metaPatch = input.meta !== undefined ? sanitizeMeta(input.meta) : undefined;
     const hasContentPatch = hasText || hasAttachments || metaPatch !== undefined;
@@ -455,10 +544,10 @@ export class TurnMailbox {
     return this.runImmediate(() => {
       this.releaseExpiredLocksUnlocked(now);
       const row = this.rowById(id);
-      if (!row) throw new MailboxError(404, "not_found", `未找到队列条目 ${id}`);
-      if (row.status !== "queued") throw new MailboxError(409, "conflict", `队列条目当前状态为 ${row.status}，无法编辑`);
+      if (!row) throw new MailboxError(404, "not_found", "未找到这条排队消息");
+      if (row.status !== "queued") throw new MailboxError(409, "conflict", "这条消息已经开始处理或已结束，暂时无法编辑");
       if (row.edit_id && row.edit_id !== requestedEditId) {
-        throw new MailboxError(409, "edit_locked", "该队列条目正在被其他编辑会话锁定");
+        throw new MailboxError(409, "edit_locked", "这条消息正在其他窗口编辑，请稍后再试");
       }
 
       if (!hasContentPatch && input.release === true) {
@@ -475,7 +564,7 @@ export class TurnMailbox {
       const prev = this.openPayload(row.payload);
       const nextText = cleanText !== undefined ? cleanText : prev.text;
       const nextAttachments = hasAttachments ? input.attachments?.map((a) => ({ ...a })) : prev.attachments;
-      if (!nextText && !nextAttachments?.length) throw new MailboxError(400, "bad_request", "编辑后的队列消息内容不能为空");
+      if (!nextText && !nextAttachments?.length) throw new MailboxError(400, "bad_request", "编辑后的排队消息内容不能为空");
       const nextPayload: SealedMailboxPayload = {
         ...prev,
         text: nextText,
@@ -494,19 +583,19 @@ export class TurnMailbox {
     });
   }
 
-  /** Reorders queued entries atomically via either an explicit `ids` list or `{ id, toIndex }`. */
+  /** Reorders queued entries atomically via either a bounded `ids` list or `{ id, toIndex }`. */
   reorder(input: MailboxReorderInput): MailboxListResult {
     const now = this.now();
     const channel = this.runImmediate(() => {
       this.releaseExpiredLocksUnlocked(now);
       let resolved = input.channel !== undefined ? normalizeMailboxChannel(input.channel) : undefined;
-      if (!resolved && input.id) {
+      if (!resolved && typeof input.id === "string" && input.id.trim()) {
         const target = this.rowById(input.id.trim());
-        if (!target) throw new MailboxError(404, "not_found", `未找到队列条目 ${input.id}`);
+        if (!target) throw new MailboxError(404, "not_found", "未找到要调整顺序的排队消息");
         resolved = target.channel as MailboxChannel;
       }
-      if (!resolved && Array.isArray(input.ids) && input.ids.length > 0) {
-        const first = this.rowById(String(input.ids[0]).trim());
+      if (!resolved && Array.isArray(input.ids) && input.ids.length > 0 && typeof input.ids[0] === "string") {
+        const first = this.rowById(input.ids[0].trim());
         if (first) resolved = first.channel as MailboxChannel;
       }
       const ch = resolved ?? "main";
@@ -518,27 +607,31 @@ export class TurnMailbox {
       const currentSet = new Set(currentIds);
 
       let nextOrder: string[];
-      if (Array.isArray(input.ids) && input.ids.length > 0) {
+      if (Array.isArray(input.ids)) {
+        if (input.ids.length === 0 || input.ids.length > MAILBOX_MAX_REORDER_IDS) {
+          throw new MailboxError(400, "bad_request", `排序列表长度需在 1 到 ${MAILBOX_MAX_REORDER_IDS} 条之间`);
+        }
         const seen = new Set<string>();
         const head: string[] = [];
         for (const rawId of input.ids) {
-          const id = String(rawId ?? "").trim();
-          if (!id || seen.has(id)) continue;
-          if (!currentSet.has(id)) throw new MailboxError(404, "not_found", `队列条目 ${id} 不存在或不在排队状态`);
+          if (typeof rawId !== "string" || !rawId.trim()) throw new MailboxError(400, "bad_request", "排序列表中的消息编号必须是文字");
+          const id = rawId.trim();
+          if (seen.has(id)) continue;
+          if (!currentSet.has(id)) throw new MailboxError(404, "not_found", "排序列表中包含不存在或已不再排队的消息");
           seen.add(id);
           head.push(id);
         }
         nextOrder = [...head, ...currentIds.filter((id) => !seen.has(id))];
-      } else if (typeof input.id === "string" && input.id.trim() && typeof input.toIndex === "number") {
+      } else if (typeof input.id === "string" && input.id.trim() && typeof input.toIndex === "number" && Number.isFinite(input.toIndex)) {
         const targetId = input.id.trim();
         const fromIdx = currentIds.indexOf(targetId);
-        if (fromIdx < 0) throw new MailboxError(404, "not_found", `队列条目 ${targetId} 不存在或不在排队状态`);
+        if (fromIdx < 0) throw new MailboxError(404, "not_found", "该消息不存在或已不再排队状态");
         const boundedIdx = Math.max(0, Math.min(currentIds.length - 1, Math.floor(input.toIndex)));
         nextOrder = [...currentIds];
         nextOrder.splice(fromIdx, 1);
         nextOrder.splice(boundedIdx, 0, targetId);
       } else {
-        throw new MailboxError(400, "bad_request", "reorder 需要提供 ids 数组或 { id, toIndex }");
+        throw new MailboxError(400, "bad_request", "请提供新的消息顺序列表或目标位置");
       }
 
       const updatePos = this.db.prepare("UPDATE assistant_mailbox SET position = ?, updated_at = ? WHERE id = ?");
@@ -549,27 +642,33 @@ export class TurnMailbox {
   }
 
   remove(id: string, opts: { editId?: string } = {}): { removed: true; entry: MailboxEntry } {
+    if (typeof id !== "string" || !id.trim()) throw new MailboxError(400, "bad_request", "请指定要移除的排队消息");
     const cleanId = id.trim();
-    if (!cleanId) throw new MailboxError(400, "bad_request", "缺少队列条目 id");
     const requestedEditId = normalizeEditId(opts.editId);
     const now = this.now();
 
     return this.runImmediate(() => {
       this.releaseExpiredLocksUnlocked(now);
       const row = this.rowById(cleanId);
-      if (!row) throw new MailboxError(404, "not_found", `未找到队列条目 ${cleanId}`);
-      if (row.status === "in_flight") throw new MailboxError(409, "conflict", "执行中的条目无法直接删除，请先停止当前回合");
+      if (!row) throw new MailboxError(404, "not_found", "未找到这条排队消息");
+      if (row.status === "in_flight") throw new MailboxError(409, "conflict", "这条消息正在处理中，请先停止当前回复");
       if (row.status === "queued" && row.edit_id && row.edit_id !== requestedEditId) {
-        throw new MailboxError(409, "edit_locked", "该队列条目正在被其他编辑会话锁定");
+        throw new MailboxError(409, "edit_locked", "这条消息正在其他窗口编辑，请稍后再试");
       }
       this.db
         .prepare("UPDATE assistant_mailbox SET status = 'cancelled', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ?")
         .run(now, cleanId);
-      return { removed: true as const, entry: this.toEntry(this.rowById(cleanId)!) };
+      const updated = this.rowById(cleanId)!;
+      this.pruneChannelHistoryUnlocked(row.channel as MailboxChannel);
+      return { removed: true as const, entry: this.toEntry(updated) };
     });
   }
 
-  /** Promotes an existing queued entry (by `id`) or creates an urgent entry (by `text`) into `in_flight` at head. */
+  /**
+   * Promotes an existing queued entry (by `id`) or creates an urgent entry (by `text`) into `in_flight` at head.
+   * When `saveHash` matches an already `in_flight` or `done` entry, returns `{ entry, alreadyHandled: true }`
+   * so callers skip re-running the LLM idempotently.
+   */
   promoteForSteerNow(input: {
     id?: string;
     text?: string;
@@ -580,7 +679,7 @@ export class TurnMailbox {
     sourceDevice?: AssistantSourceDevice;
     attachments?: AssistantItemAttachment[];
     meta?: Record<string, unknown>;
-  }): MailboxEntry {
+  }): { entry: MailboxEntry; alreadyHandled: boolean } {
     const now = this.now();
     const targetId = typeof input.id === "string" ? input.id.trim() : "";
     const requestedEditId = normalizeEditId(input.editId);
@@ -589,20 +688,23 @@ export class TurnMailbox {
       return this.runImmediate(() => {
         this.releaseExpiredLocksUnlocked(now);
         const row = this.rowById(targetId);
-        if (!row) throw new MailboxError(404, "not_found", `未找到队列条目 ${targetId}`);
-        if (row.status !== "queued") throw new MailboxError(409, "conflict", `队列条目状态为 ${row.status}，无法立即插队`);
+        if (!row) throw new MailboxError(404, "not_found", "未找到要立即插队的排队消息");
+        if (row.status === "in_flight" || row.status === "done") {
+          return { entry: this.toEntry(row), alreadyHandled: true };
+        }
+        if (row.status !== "queued") throw new MailboxError(409, "conflict", "这条消息已取消，无法立即插队");
         if (row.edit_id && row.edit_id !== requestedEditId) {
-          throw new MailboxError(409, "edit_locked", "该队列条目正在被其他编辑会话锁定");
+          throw new MailboxError(409, "edit_locked", "这条消息正在其他窗口编辑，请稍后再试");
         }
         const minPos = Number((this.db.prepare("SELECT COALESCE(MIN(position), 1) AS m FROM assistant_mailbox WHERE channel = ?").get(row.channel) as { m: number }).m);
         this.db
           .prepare("UPDATE assistant_mailbox SET status = 'in_flight', position = ?, edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ?")
           .run(minPos - 1, now, targetId);
-        return this.toEntry(this.rowById(targetId)!);
+        return { entry: this.toEntry(this.rowById(targetId)!), alreadyHandled: false };
       });
     }
 
-    const { entry } = this.enqueue({
+    const { entry, deduplicated } = this.enqueue({
       channel: input.channel,
       text: input.text ?? "",
       saveHash: input.saveHash,
@@ -611,145 +713,9 @@ export class TurnMailbox {
       attachments: input.attachments,
       meta: input.meta,
     });
-    return entry.status === "queued" ? this.promoteForSteerNow({ id: entry.id }) : entry;
-  }
-}
-
-export interface AssistantQueueController {
-  readonly mailbox: TurnMailbox;
-  readonly slots: TurnSlots;
-  getBusyMessageMode: () => AssistantBusyMessageMode;
-  isBusy: () => boolean;
-  onDrainChannel: (channel: MailboxChannel) => void;
-  onSteerNowEntry: (entry: MailboxEntry) => AssistantItem;
-}
-
-export interface AssistantQueueHttpContext {
-  asker?: MailboxAsker;
-  sourceDevice?: AssistantSourceDevice;
-  attachments?: AssistantItemAttachment[];
-}
-
-export interface AssistantQueueActionResponse {
-  ok: true;
-  action?: MailboxQueueAction;
-  busyMessageMode: AssistantBusyMessageMode;
-  channel: MailboxChannel;
-  paused: boolean;
-  totalQueued: number;
-  items: MailboxEntry[];
-  slots: TurnSlotsSnapshot;
-  entry?: MailboxEntry;
-  item?: AssistantItem;
-  deduplicated?: boolean;
-  removed?: boolean;
-  steered?: boolean;
-  editId?: string;
-  lockExpiresAt?: number;
-}
-
-export function buildAssistantQueueListResponse(
-  ctrl: AssistantQueueController,
-  query: { channel?: string; includeDone?: boolean; limit?: number } = {},
-): AssistantQueueActionResponse {
-  return { ok: true, busyMessageMode: ctrl.getBusyMessageMode(), ...ctrl.mailbox.list(query), slots: ctrl.slots.snapshot() };
-}
-
-/** Shared POST /v1/assistant/queue dispatcher covering all 7 actions so server.ts stays concise. */
-export function dispatchAssistantQueueAction(
-  ctrl: AssistantQueueController,
-  body: Record<string, unknown>,
-  ctx: AssistantQueueHttpContext = {},
-): AssistantQueueActionResponse {
-  const action = typeof body.action === "string" ? body.action.trim() : "";
-  const busyMessageMode = ctrl.getBusyMessageMode();
-  const build = (
-    act: MailboxQueueAction,
-    list: MailboxListResult,
-    extra: Partial<AssistantQueueActionResponse> = {},
-  ): AssistantQueueActionResponse => ({
-    ok: true,
-    action: act,
-    busyMessageMode,
-    ...list,
-    slots: ctrl.slots.snapshot(),
-    ...extra,
-  });
-
-  switch (action) {
-    case "enqueue": {
-      const res = ctrl.mailbox.enqueue({
-        channel: typeof body.channel === "string" ? body.channel : undefined,
-        text: typeof body.text === "string" ? body.text : "",
-        saveHash: typeof body.saveHash === "string" ? body.saveHash : undefined,
-        asker: ctx.asker,
-        sourceDevice: ctx.sourceDevice,
-        attachments: ctx.attachments,
-        meta: body.meta as Record<string, unknown> | undefined,
-      });
-      if (res.entry.channel === "main" && !ctrl.mailbox.isPaused("main") && !ctrl.isBusy()) ctrl.onDrainChannel("main");
-      return build("enqueue", ctrl.mailbox.list({ channel: res.entry.channel }), { entry: res.entry, deduplicated: res.deduplicated });
+    if (deduplicated && entry.status !== "queued") {
+      return { entry, alreadyHandled: true };
     }
-    case "edit": {
-      const res = ctrl.mailbox.edit({
-        id: typeof body.id === "string" ? body.id : "",
-        ...(body.text !== undefined ? { text: String(body.text) } : {}),
-        ...(typeof body.editId === "string" ? { editId: body.editId } : {}),
-        ...(body.lock === true ? { lock: true } : {}),
-        ...(body.release === true ? { release: true } : {}),
-        ...(body.keepLock === true ? { keepLock: true } : {}),
-        ...(ctx.attachments ? { attachments: ctx.attachments } : {}),
-        ...(body.meta !== undefined ? { meta: body.meta as Record<string, unknown> } : {}),
-      });
-      if (res.entry.channel === "main" && !res.entry.editId && !ctrl.mailbox.isPaused("main") && !ctrl.isBusy()) {
-        ctrl.onDrainChannel("main");
-      }
-      return build("edit", ctrl.mailbox.list({ channel: res.entry.channel }), {
-        entry: res.entry,
-        ...(res.editId ? { editId: res.editId } : {}),
-        ...(res.lockExpiresAt !== undefined ? { lockExpiresAt: res.lockExpiresAt } : {}),
-      });
-    }
-    case "reorder": {
-      const list = ctrl.mailbox.reorder({
-        channel: typeof body.channel === "string" ? body.channel : undefined,
-        ids: Array.isArray(body.ids) ? body.ids.map(String) : undefined,
-        id: typeof body.id === "string" ? body.id : undefined,
-        toIndex: typeof body.toIndex === "number" ? body.toIndex : undefined,
-      });
-      return build("reorder", list);
-    }
-    case "remove": {
-      const res = ctrl.mailbox.remove(typeof body.id === "string" ? body.id : "", {
-        editId: typeof body.editId === "string" ? body.editId : undefined,
-      });
-      return build("remove", ctrl.mailbox.list({ channel: res.entry.channel }), { removed: true, entry: res.entry });
-    }
-    case "pause": {
-      const res = ctrl.mailbox.pause(typeof body.channel === "string" ? body.channel : undefined);
-      return build("pause", ctrl.mailbox.list({ channel: res.channel }));
-    }
-    case "resume": {
-      const res = ctrl.mailbox.resume(typeof body.channel === "string" ? body.channel : undefined);
-      if (res.channel === "main" && !ctrl.isBusy()) ctrl.onDrainChannel("main");
-      return build("resume", ctrl.mailbox.list({ channel: res.channel }));
-    }
-    case "steer_now": {
-      const entry = ctrl.mailbox.promoteForSteerNow({
-        id: typeof body.id === "string" ? body.id : undefined,
-        text: typeof body.text === "string" ? body.text : undefined,
-        channel: typeof body.channel === "string" ? body.channel : undefined,
-        editId: typeof body.editId === "string" ? body.editId : undefined,
-        saveHash: typeof body.saveHash === "string" ? body.saveHash : undefined,
-        asker: ctx.asker,
-        sourceDevice: ctx.sourceDevice,
-        attachments: ctx.attachments,
-        meta: body.meta as Record<string, unknown> | undefined,
-      });
-      const item = ctrl.onSteerNowEntry(entry);
-      return build("steer_now", ctrl.mailbox.list({ channel: entry.channel }), { entry, item, steered: true });
-    }
-    default:
-      throw new MailboxError(400, "bad_request", "action 必须是 enqueue、edit、reorder、remove、pause、resume 或 steer_now 之一");
+    return this.promoteForSteerNow({ id: entry.id });
   }
 }

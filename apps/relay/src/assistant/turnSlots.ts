@@ -4,15 +4,17 @@
  * Guarantees:
  * - Foreground user turns strictly preempt waiting background turns (`goal:*`, `routine:*`).
  * - Reserved foreground capacity prevents background workloads from starving interactive chat.
+ * - `pump()` synchronously transfers slot ownership into `this.active` BEFORE resolving promises,
+ *   making oversubscription mathematically impossible even under concurrent same-tick wakeups.
+ * - Aborted / released waiters are skipped without stalling `pump()`.
  * - Active turns awaiting human approval or external tool confirmation can explicitly `park()`
- *   to yield their slot so queued foreground/permitted turns make progress without deadlocking,
- *   then `resume()` to cleanly re-acquire a slot.
+ *   to yield their slot and re-acquire via `resume()` with re-entrant `"resuming"` deduplication.
  * - Deterministic shutdown (`close()`) settles all pending waiters with zero leaked timers.
  */
 
 export type TurnSlotPriority = "foreground" | "interactive" | "background";
 
-export type TurnSlotLeaseState = "active" | "parked" | "released";
+export type TurnSlotLeaseState = "active" | "parked" | "resuming" | "released";
 
 export const DEFAULT_MAX_TURN_SLOTS = 1;
 export const DEFAULT_RESERVED_FOREGROUND_SLOTS = 0;
@@ -95,12 +97,15 @@ interface InternalLeaseRecord {
   acquiredAt: number;
   parkedAt?: number;
   pendingWaiter?: SlotWaiter;
+  resumePromise?: Promise<void>;
 }
 
 interface SlotWaiter {
   id: number;
+  record: InternalLeaseRecord;
   priority: TurnSlotPriority;
   rank: number;
+  signal?: AbortSignal;
   settled: boolean;
   grant: () => void;
   fail: (err: Error) => void;
@@ -118,7 +123,7 @@ export interface TurnSlotLease {
    * confirmation so queued foreground/permitted turns can proceed without deadlocking.
    */
   park(reason?: string): boolean;
-  /** Re-acquires an active slot after parking, respecting priority order and abort signals. */
+  /** Re-acquires an active slot after parking, deduplicating re-entrant calls cleanly. */
   resume(opts?: ResumeTurnSlotOptions): Promise<void>;
   /** Idempotently releases this lease from active, parked, or resuming states. */
   release(): void;
@@ -170,16 +175,12 @@ export class TurnSlots {
       return this.wrapLease(record);
     }
 
-    await this.enqueueWaiter(priority, req.signal, (waiter) => {
-      record.pendingWaiter = waiter;
-    });
-    record.pendingWaiter = undefined;
-    if (this.closed) {
+    record.state = "resuming";
+    await this.enqueueWaiter(record, priority, req.signal);
+    if (this.closed || (record.state as TurnSlotLeaseState) === "released") {
+      this.active.delete(record.id);
       throw new TurnSlotError("closed", "turn slot coordinator is closed");
     }
-    record.state = "active";
-    record.acquiredAt = this.now();
-    this.active.set(id, record);
     return this.wrapLease(record);
   }
 
@@ -197,7 +198,7 @@ export class TurnSlots {
     try {
       return await waitFn();
     } finally {
-      if (!this.closed && lease.state === "parked") {
+      if (!this.closed && (lease.state === "parked" || lease.state === "resuming")) {
         await lease.resume(resumeOpts);
       }
     }
@@ -240,7 +241,9 @@ export class TurnSlots {
       background: 0,
     };
     for (const w of this.waiters) {
-      if (!w.settled) queuedByPriority[w.priority] += 1;
+      if (!w.settled && !w.signal?.aborted && w.record.state !== "released") {
+        queuedByPriority[w.priority] += 1;
+      }
     }
     return {
       maxSlots: this.maxSlots,
@@ -264,6 +267,9 @@ export class TurnSlots {
       if (waiter.settled) continue;
       waiter.settled = true;
       waiter.cleanupAbort?.();
+      waiter.record.pendingWaiter = undefined;
+      waiter.record.resumePromise = undefined;
+      waiter.record.state = "released";
       waiter.fail(err);
     }
     for (const rec of this.active.values()) rec.state = "released";
@@ -274,10 +280,11 @@ export class TurnSlots {
 
   private canGrantImmediately(priority: TurnSlotPriority): boolean {
     if (!this.hasCapacityFor(priority)) return false;
-    // Never let a lower-priority arrival jump ahead of an already-queued higher-or-equal waiter.
     const myRank = PRIORITY_RANK[priority];
     for (const waiter of this.waiters) {
-      if (!waiter.settled && waiter.rank <= myRank) return false;
+      if (!waiter.settled && !waiter.signal?.aborted && waiter.record.state !== "released" && waiter.rank <= myRank) {
+        return false;
+      }
     }
     return true;
   }
@@ -290,15 +297,17 @@ export class TurnSlots {
   }
 
   private enqueueWaiter(
+    record: InternalLeaseRecord,
     priority: TurnSlotPriority,
     signal: AbortSignal | undefined,
-    onCreated?: (waiter: SlotWaiter) => void,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const waiter: SlotWaiter = {
         id: ++this.nextWaiterSeq,
+        record,
         priority,
         rank: PRIORITY_RANK[priority],
+        signal,
         settled: false,
         grant: () => {
           if (waiter.settled) return;
@@ -316,7 +325,9 @@ export class TurnSlots {
       if (signal) {
         const onAbort = () => {
           this.removeWaiter(waiter);
+          if (record.pendingWaiter === waiter) record.pendingWaiter = undefined;
           waiter.fail(new TurnSlotError("aborted", "turn slot wait aborted"));
+          this.pump();
         };
         if (signal.aborted) {
           onAbort();
@@ -325,7 +336,7 @@ export class TurnSlots {
         signal.addEventListener("abort", onAbort, { once: true });
         waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
       }
-      onCreated?.(waiter);
+      record.pendingWaiter = waiter;
       this.insertWaiterByPriority(waiter);
     });
   }
@@ -347,39 +358,59 @@ export class TurnSlots {
     if (idx >= 0) this.waiters.splice(idx, 1);
   }
 
+  private activateRecordSync(record: InternalLeaseRecord, priority: TurnSlotPriority): void {
+    this.parked.delete(record.id);
+    record.pendingWaiter = undefined;
+    record.resumePromise = undefined;
+    record.priority = priority;
+    record.state = "active";
+    record.parkReason = undefined;
+    record.parkedAt = undefined;
+    record.acquiredAt = this.now();
+    this.active.set(record.id, record);
+  }
+
+  /**
+   * Synchronously assigns available capacity to eligible highest-priority waiters, skipping any
+   * already aborted/released/settled entries and inserting into `this.active` BEFORE resolving.
+   */
   private pump(): void {
     if (this.closed || this.waiters.length === 0) return;
-    while (this.active.size < this.maxSlots && this.waiters.length > 0) {
-      const nextIdx = this.waiters.findIndex((w) => !w.settled && this.hasCapacityFor(w.priority));
-      if (nextIdx < 0) break;
-      const [next] = this.waiters.splice(nextIdx, 1);
-      if (!next || next.settled) continue;
-      // Reserve capacity synchronously before resolving promise to prevent double-grant races.
-      next.grant();
-      // Caller synchronously inserts into `this.active` inside microtask; stop if only 1 free slot
-      // remains so concurrent grants never exceed `maxSlots`.
-      break;
+    let i = 0;
+    while (i < this.waiters.length && this.active.size < this.maxSlots) {
+      const waiter = this.waiters[i]!;
+      if (waiter.settled || waiter.signal?.aborted || waiter.record.state === "released") {
+        this.waiters.splice(i, 1);
+        if (!waiter.settled) {
+          if (waiter.record.pendingWaiter === waiter) waiter.record.pendingWaiter = undefined;
+          waiter.fail(
+            new TurnSlotError(
+              waiter.signal?.aborted ? "aborted" : "closed",
+              waiter.signal?.aborted ? "turn slot wait aborted" : "turn slot lease already released",
+            ),
+          );
+        }
+        continue;
+      }
+      if (!this.hasCapacityFor(waiter.priority)) {
+        i += 1;
+        continue;
+      }
+      this.waiters.splice(i, 1);
+      // Synchronous active registration BEFORE resolving eliminates same-tick oversubscription.
+      this.activateRecordSync(waiter.record, waiter.priority);
+      waiter.grant();
     }
   }
 
   private wrapLease(record: InternalLeaseRecord): TurnSlotLease {
     const self = this;
     return {
-      get id() {
-        return record.id;
-      },
-      get channel() {
-        return record.channel;
-      },
-      get priority() {
-        return record.priority;
-      },
-      get state() {
-        return record.state;
-      },
-      get parkReason() {
-        return record.parkReason;
-      },
+      get id() { return record.id; },
+      get channel() { return record.channel; },
+      get priority() { return record.priority; },
+      get state() { return record.state; },
+      get parkReason() { return record.parkReason; },
       park(reason?: string): boolean {
         if (record.state !== "active") return false;
         self.active.delete(record.id);
@@ -390,43 +421,37 @@ export class TurnSlots {
         self.pump();
         return true;
       },
-      async resume(opts?: ResumeTurnSlotOptions): Promise<void> {
+      resume(opts?: ResumeTurnSlotOptions): Promise<void> {
         if (self.closed) {
-          throw new TurnSlotError("closed", "turn slot coordinator is closed");
+          return Promise.reject(new TurnSlotError("closed", "turn slot coordinator is closed"));
         }
-        if (record.state === "active") return;
+        if (record.state === "active") return Promise.resolve();
+        // Re-entrant resume deduplication: join the in-flight waiter instead of creating a ghost waiter.
+        if (record.state === "resuming" && record.resumePromise) {
+          return record.resumePromise;
+        }
         if (record.state !== "parked") {
-          throw new TurnSlotError("invalid_state", `cannot resume slot lease in state ${record.state}`);
+          return Promise.reject(new TurnSlotError("invalid_state", `cannot resume slot lease in state ${record.state}`));
         }
         if (opts?.signal?.aborted) {
-          throw new TurnSlotError("aborted", "turn slot resume aborted");
+          return Promise.reject(new TurnSlotError("aborted", "turn slot resume aborted"));
         }
         const effectivePriority = opts?.priority ?? record.priority;
         if (self.canGrantImmediately(effectivePriority)) {
-          self.parked.delete(record.id);
-          record.priority = effectivePriority;
-          record.state = "active";
-          record.parkReason = undefined;
-          record.parkedAt = undefined;
-          record.acquiredAt = self.now();
-          self.active.set(record.id, record);
-          return;
+          self.activateRecordSync(record, effectivePriority);
+          return Promise.resolve();
         }
-        await self.enqueueWaiter(effectivePriority, opts?.signal, (waiter) => {
-          record.pendingWaiter = waiter;
+        record.state = "resuming";
+        const p = self.enqueueWaiter(record, effectivePriority, opts?.signal).catch((err) => {
+          if (!self.closed && (record.state as TurnSlotLeaseState) === "resuming") {
+            record.state = "parked";
+            record.pendingWaiter = undefined;
+          }
+          if (record.resumePromise === p) record.resumePromise = undefined;
+          throw err;
         });
-        record.pendingWaiter = undefined;
-        if (self.closed || (record.state as TurnSlotLeaseState) === "released") {
-          throw new TurnSlotError("closed", "turn slot lease was released while resuming");
-        }
-        self.parked.delete(record.id);
-        record.priority = effectivePriority;
-        record.state = "active";
-        record.parkReason = undefined;
-        record.parkedAt = undefined;
-        record.acquiredAt = self.now();
-        self.active.set(record.id, record);
-        self.pump();
+        record.resumePromise = p;
+        return p;
       },
       release(): void {
         if (record.state === "released") return;
@@ -434,6 +459,7 @@ export class TurnSlots {
         record.state = "released";
         record.parkReason = undefined;
         record.parkedAt = undefined;
+        record.resumePromise = undefined;
         self.active.delete(record.id);
         self.parked.delete(record.id);
         if (record.pendingWaiter) {

@@ -20,6 +20,7 @@ import {
   computeSnapshotDiff,
   myersWordDiff,
   repairBrowserToolInput,
+  tokenizeWords,
   validateSnapshotReference,
 } from "../src/aiBrowserSnapshotDiff.ts";
 import type { CdpBrowserPool } from "../src/portal/cdpBrowser.ts";
@@ -275,7 +276,7 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
     const snap2 = await fx.engine.act({ op: "snapshot", spaceId: spId, agentKey: "agent-diff" });
     assert.equal(snap2.ok, true);
     assert.equal(snap2.snapshotId, "s2:g1");
-    assert.ok(snap2.snapshot && snap2.snapshot.includes("--- diff ("));
+    assert.ok(snap2.snapshot && snap2.snapshot.includes("--- diff vs s1:g1 ("));
     assert.match(snap2.snapshot, /\[-Save-\]\{\+Saved\+\}/, "word-level Myers diff must isolate button word change");
     assert.match(snap2.snapshot, /\[-pending-\]\{\+approved\+\}/, "word-level Myers diff must isolate prose word change");
     const diffBytes = Buffer.byteLength(snap2.snapshot, "utf8");
@@ -299,7 +300,7 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
       agentKey: "agent-diff",
     });
     assert.equal(snapFullExplicit.ok, true);
-    assert.ok(snapFullExplicit.snapshot && !snapFullExplicit.snapshot.includes("--- diff ("));
+    assert.ok(snapFullExplicit.snapshot && !snapFullExplicit.snapshot.includes("--- diff vs "));
     assert.ok(snapFullExplicit.snapshot.includes("Dashboard Control Action Item #45"));
     assert.ok(snapFullExplicit.snapshot.includes("[Readable Content]"));
 
@@ -313,7 +314,7 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
     assert.equal(nav.documentGeneration, 2);
     const snapAfterNav = await fx.engine.act({ op: "snapshot", spaceId: spId, agentKey: "agent-diff" });
     assert.equal(snapAfterNav.documentGeneration, 2);
-    assert.ok(snapAfterNav.snapshot && !snapAfterNav.snapshot.includes("--- diff ("));
+    assert.ok(snapAfterNav.snapshot && !snapAfterNav.snapshot.includes("--- diff vs "));
     assert.ok(snapAfterNav.snapshot.includes("Dashboard Control Action Item #45"));
 
     // 6. Larger-than-full diff automatically falls back to full snapshot
@@ -586,5 +587,159 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
       "sensitive payment button bare ref e2 must NOT be repaired into @e2",
     );
     assert.equal(sess.calls.filter((c) => c.method === "clickPoint").length, 1, "zero clicks allowed on blocked sensitive repair");
+  });
+
+  test("P0-1..P0-4 regressions: lossless Unicode/currency diff, preserved @eN & baseline header, <50ms 2000-line DoS budget, same-gen element-shift STALE_REF, and hardened safety-gate bypasses", async (t) => {
+    // P0-1: Lossless tokenization & exact Myers reconstruction across currency & symbols
+    const pairs: Array<[string, string]> = [
+      ["¥100", "€100"],
+      ["价格 ¥100 [10] ? a=1 <b >c 。、「」", "价格 €100 [20] ? a=2 <b >d 。、「」"],
+      ["fn(x) => a[0] >= b[1] ? 'ok' : 'no'", "fn(y) => a[0] <= b[2] ? 'yes' : 'no'"],
+    ];
+    for (const [before, after] of pairs) {
+      assert.equal(tokenizeWords(before).join(""), before, "tokenizer must be 100% lossless on before");
+      assert.equal(tokenizeWords(after).join(""), after, "tokenizer must be 100% lossless on after");
+      const diff = myersWordDiff(before, after);
+      const reconBefore = diff.spans.filter((s) => s.op !== "ins").map((s) => s.text).join("");
+      const reconAfter = diff.spans.filter((s) => s.op !== "del").map((s) => s.text).join("");
+      assert.equal(reconBefore, before, "equal + del must reconstruct before losslessly");
+      assert.equal(reconAfter, after, "equal + ins must reconstruct after losslessly");
+    }
+    const currency = myersWordDiff("Total ¥100", "Total €100");
+    assert.ok(currency.formatted.includes("[-¥-]{+€+}"), `currency change must be detected, got: ${currency.formatted}`);
+
+    // P0-2: Never truncate leading @eN ref, include baseline snapshotId + diff:false note, and stay < 50ms on 2000-line DoS
+    const longBefore = '@e42 [button] "Very long descriptive control title exceeding forty eight characters prefix old" [120,40]';
+    const longAfter = '@e42 [button] "Very long descriptive control title exceeding forty eight characters prefix new" [120,40]';
+    const longDiff = myersWordDiff(longBefore, longAfter);
+    assert.ok(longDiff.formatted.startsWith("@e42 "), `leading @e42 must NEVER be truncated, got: ${longDiff.formatted}`);
+
+    const baseSnapLines = [
+      "Title: Demo",
+      "URL: https://example.com/demo",
+      ...Array.from({ length: 30 }, (_, i) => `@e${i + 1} [button] "Stable Control Item #${i + 1}" [10,${i * 20}]`),
+    ];
+    const unchangedDiff = computeSnapshotDiff({
+      prevLines: baseSnapLines,
+      nextLines: baseSnapLines,
+      fullText: baseSnapLines.join("\n"),
+      baselineSnapshotId: "s7:g1",
+      autoDiff: true,
+      optionsMatched: true,
+      generationMatched: true,
+    });
+    assert.equal(unchangedDiff.mode, "diff");
+    assert.ok(unchangedDiff.text.includes("diff vs s7:g1"));
+    assert.ok(unchangedDiff.text.includes("unlisted @e refs remain valid"));
+    assert.ok(unchangedDiff.text.includes("diff:false"));
+
+    const PATHOLOGICAL_LINES = 2_000;
+    const prev2k = [
+      "Title: Stress",
+      "URL: https://example.com/stress",
+      ...Array.from({ length: PATHOLOGICAL_LINES }, (_, i) => `- Old paragraph ${i} alpha beta gamma delta epsilon zeta`),
+    ];
+    const next2k = [
+      "Title: Stress",
+      "URL: https://example.com/stress",
+      ...Array.from({ length: PATHOLOGICAL_LINES }, (_, i) => `- Brand new text ${i} theta iota kappa lambda mu nu xi`),
+    ];
+    const t0 = performance.now();
+    const res2k = computeSnapshotDiff({
+      prevLines: prev2k,
+      nextLines: next2k,
+      fullText: next2k.join("\n"),
+      baselineSnapshotId: "s1:g1",
+      autoDiff: true,
+      optionsMatched: true,
+      generationMatched: true,
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `2000-line pathological diff must complete in < 50ms (got ${elapsedMs.toFixed(2)}ms)`);
+    assert.ok(res2k.totalChanges <= MAX_SNAPSHOT_DIFF_ENTRIES);
+
+    // P0-3: Same-generation element-shift mis-click prevention ("Cancel" -> "Delete Account" at @e1)
+    const fxShift = makeMockEngine();
+    t.after(() => fxShift.cleanup());
+    const openedShift = await fxShift.engine.act({
+      op: "open",
+      url: "https://example.com/settings",
+      agentKey: "agent-shift",
+      explicitCreate: true,
+    });
+    const sessShift = fxShift.engine.getActiveSession(openedShift.spaceId) as unknown as MockSession;
+    sessShift.setElements([
+      { tag: "button", text: "Cancel", rect: { left: 20, top: 20, width: 100, height: 30 } },
+      { tag: "button", text: "Save", rect: { left: 150, top: 20, width: 100, height: 30 } },
+    ]);
+    const s1 = await fxShift.engine.act({ op: "snapshot", spaceId: openedShift.spaceId, agentKey: "agent-shift" });
+    assert.equal(s1.snapshotId, "s1:g1");
+
+    // Prepend "Delete Account" into @e1 in the SAME documentGeneration (g1)
+    sessShift.setElements([
+      { tag: "button", text: "Delete Account", rect: { left: 20, top: 20, width: 120, height: 30 } },
+      { tag: "button", text: "Cancel", rect: { left: 150, top: 20, width: 100, height: 30 } },
+      { tag: "button", text: "Save", rect: { left: 280, top: 20, width: 100, height: 30 } },
+    ]);
+    const s2 = await fxShift.engine.act({ op: "snapshot", spaceId: openedShift.spaceId, agentKey: "agent-shift" });
+    assert.equal(s2.snapshotId, "s2:g1");
+
+    const shiftedClick = await fxShift.engine.act({
+      op: "click",
+      spaceId: openedShift.spaceId,
+      target: "@e1",
+      snapshotId: s1.snapshotId,
+      agentKey: "agent-shift",
+    });
+    assert.equal(shiftedClick.ok, false, "shifted @e1 ('Cancel' -> 'Delete Account') MUST NOT click");
+    assert.equal(shiftedClick.code, "STALE_REF");
+    assert.equal(sessShift.calls.filter((c) => c.method === "clickPoint").length, 0);
+
+    // P0-4: Hardened safety-gate bypass checks
+    const snapLines = ['@e1 [button] "Read Article" [10,10]', '@e2 [button] "提交订单" [10,50]'];
+    const bypassVectors: Array<{ name: string; input: Record<string, unknown>; ctx?: Parameters<typeof repairBrowserToolInput>[1] }> = [
+      { name: "empty target alias skip -> sensitive @e2", input: { op: "click", target: "", ref: "e2" }, ctx: { snapshotLines: snapLines } },
+      { name: "takeover op", input: { op: "takeover", target: "e1" } },
+      { name: "nested batch sensitive child", input: { op: "batch", actions: [{ op: "click", target: "e1" }, { op: "click", target: "e2", label: "提交订单" }] } },
+      { name: "batch parent privateAuth propagation", input: { op: "batch", privateAuth: true, actions: [{ op: "click", target: "e1" }] } },
+      { name: "batch parent auth=required propagation", input: { op: "batch", auth: "required", actions: [{ op: "click", target: "e1" }] } },
+      { name: "batch parent sensitive label propagation", input: { op: "batch", label: "收银台", actions: [{ op: "click", target: "e1" }] } },
+      { name: "no-boundary #userpassword", input: { op: "fill", selector: "#userpassword", text: "1234" } },
+      { name: "no-boundary #otpcode", input: { op: "fill", target: "#otpcode", text: "654321" } },
+      { name: "no-boundary /signin2", input: { op: "click", target: "e1" }, ctx: { pageUrl: "https://app.example.com/signin2" } },
+      { name: "no-boundary /paynow", input: { op: "click", target: "e1" }, ctx: { pageUrl: "https://shop.example.com/paynow" } },
+      { name: "expanded token in value", input: { op: "fill", target: "e1", value: "refresh_token_abc" } },
+      { name: "expanded pass in placeholder", input: { op: "fill", target: "e1", placeholder: "enter pass" } },
+      { name: "expanded confirm in ariaLabel", input: { op: "click", target: "e1", ariaLabel: "confirm action" } },
+      { name: "Chinese 授权", input: { op: "click", target: "e1", label: "同意授权" } },
+      { name: "Chinese 立即购买/确认购买/扣款", input: { op: "click", target: "e1", text: "立即购买" } },
+      { name: "Chinese 扣款", input: { op: "click", target: "e1", label: "余额扣款" } },
+    ];
+    for (const v of bypassVectors) {
+      const res = repairBrowserToolInput(v.input, v.ctx);
+      assert.equal(res.blockedForSafety, true, `${v.name}: must block repair`);
+      assert.equal(res.repaired, false, `${v.name}: must not repair`);
+      assert.equal(res.input, v.input, `${v.name}: must return original input untouched`);
+    }
+
+    // Pure benign batch DOES repair child slips cleanly
+    const benignBatch = repairBrowserToolInput({
+      op: "batch",
+      actions: [{ op: "click", target: "e1" }, { op: "fill", ref: "e2", text: "hello" }],
+    }, { pageUrl: "https://example.com/articles" });
+    assert.equal(benignBatch.blockedForSafety, false);
+    assert.equal(benignBatch.repaired, true);
+    const batchActs = benignBatch.input.actions as Array<Record<string, unknown>>;
+    assert.equal(batchActs[0]?.target, "@e1");
+    assert.equal(batchActs[1]?.target, "@e2");
+    assert.equal(batchActs[1]?.value, "hello");
+
+    // Live preSess.url takes precedence over stale pg.url
+    sessShift.url = "https://accounts.example.com/signin2";
+    await assert.rejects(
+      () => fxShift.engine.act({ op: "click", spaceId: openedShift.spaceId, target: "e1", agentKey: "agent-shift" }),
+      /未找到目标元素：e1/,
+      "live session URL /signin2 must block bare e1->@e1 repair even before pg.url refreshes",
+    );
   });
 });

@@ -1,16 +1,19 @@
 /**
  * Hostd AI Browser incremental word-level Myers snapshot diffing, same-generation
- * `referenceFloor` validation, and safety-gated tool-input repair.
+ * `referenceFloor` + element-identity validation, and safety-gated tool-input repair.
  *
  * Invariants:
- * - Word-level Myers O((N+M)D) diff emits bounded `{ added, changed, removed, textChanges }`
- *   capped at `MAX_SNAPSHOT_DIFF_ENTRIES = 600` and automatically falls back to full snapshot
- *   on first capture, option/generation change, explicit `diff: false`, or when diff >= full.
- * - `referenceFloor` allows same-generation refs when `suppliedSeq >= referenceFloorSeq` AND
- *   the target `@eN` exists in the live DOM ref table, strictly preserving `s<seq>:g<gen>`
- *   syntax and returning `STALE_REF` across `documentGeneration` bumps.
- * - `repairBrowserToolInput()` repairs benign model slips (`e12 -> @e12`, `ref`/`selector` -> `target`)
- *   while hard-disabling all repairs on login/auth/password/credential/payment/checkout/transfer/takeover.
+ * - Lossless word-level Myers O((N+M)D) diff emits bounded `{ added, changed, removed, textChanges }`
+ *   capped at `MAX_SNAPSHOT_DIFF_ENTRIES = 600`, never truncates leading `@eN` refs, includes
+ *   baseline `snapshotId` + `diff:false` guidance, enforces O(1) pair-budget guardrails against
+ *   quadratic DoS, and automatically falls back to full snapshot when diff >= full.
+ * - `referenceFloor` allows same-generation refs only when `suppliedSeq >= referenceFloorSeq`,
+ *   the `@eN` element identity signature matches across snapshots, and live DOM confirms it is
+ *   connected; strictly preserves `s<seq>:g<gen>` and returns `STALE_REF` on element shift or
+ *   cross-`documentGeneration` transitions.
+ * - `repairBrowserToolInput()` repairs benign model slips (`e12 -> @e12`, field aliases, and
+ *   benign `batch.actions[]`) while hard-disabling repair on all auth, credential, payment,
+ *   confirmation, and human-takeover contexts (including nested `batch.actions[]`).
  */
 
 export const MAX_SNAPSHOT_DIFF_ENTRIES = 600;
@@ -18,26 +21,30 @@ const MAX_MYERS_WORD_TOKENS = 512;
 const MAX_MYERS_WORD_DISTANCE = 192;
 const MAX_MYERS_LINE_COUNT = 800;
 const MAX_MYERS_LINE_DISTANCE = 320;
+const MAX_HUNK_PAIR_BUDGET = 12_000;
 const MIN_PROSE_PAIR_OVERLAP = 0.25;
 const MAX_UNCHANGED_CONTEXT_CHARS = 48;
+const MAX_RETAINED_SNAPSHOT_SEQ_MAPS = 16;
 
 const REF_TARGET_RE = /^(?:@e?\d+|ref=\d+)$/i;
 const REPAIRABLE_REF_RE = /^(?:@?e(\d+)|ref[:=]e?(\d+))$/i;
 const SNAPSHOT_ID_RE = /^s(\d+):g(\d+)$/;
 const SNAPSHOT_LINE_REF_RE = /^(@e\d+)\s/;
-const WORD_TOKEN_RE = /[A-Za-z0-9_@#.:/-]+|[\u3400-\u9fff]|[^\sA-Za-z0-9_@#.:/-\u3400-\u9fff]+|\s+/g;
+/** Lossless word/symbol/CJK tokenizer: `-` sits at end of classes so no character range is formed. */
+const WORD_TOKEN_RE = /[A-Za-z0-9_@#.:/-]+|[\u3400-\u9fff]|[^\sA-Za-z0-9_@#.:/\u3400-\u9fff-]|\s+/g;
 
 const SENSITIVE_AUTH_RE =
-  /\b(?:login|log[-_ ]?in|sign[-_ ]?in|signin|sign[-_ ]?on|auth|authenticate|oauth|sso|saml|mfa|2fa|totp|otp|passkey|webauthn|captcha|turnstile|recaptcha|hcaptcha|geetest)\b|登录|登陆|身份认证|授权登录|验证码|短信码|动态码|双因素|二次验证|人机验证/i;
+  /(?:login|log[-_ ]?in|sign[-_ ]?in|signin|sign[-_ ]?on|oauth|sso|saml|mfa|2fa|totp|otp|passkey|webauthn|captcha|turnstile|recaptcha|hcaptcha|geetest|(?<![a-z])auth(?!or\b))|登录|登陆|认证|授权|验证码|短信码|动态码|双因素|二次验证|人机验证/i;
 const SENSITIVE_CREDENTIAL_RE =
-  /\b(?:password|passwd|pwd|passcode|pin[-_ ]?code|secret|credential|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|bearer|private[-_ ]?key|seed[-_ ]?phrase|mnemonic|cvv|cvc|security[-_ ]?code)\b|密码|口令|凭据|凭证|私钥|助记词|安全码|卡密/i;
+  /(?:password|passwd|pwd|passcode|userpass|(?<![a-z])pass(?![a-z])|pin[-_ ]?code|secret|credential|api[-_ ]?key|token|bearer|private[-_ ]?key|seed[-_ ]?phrase|mnemonic|(?<![a-z])cv[vc](?![a-z])|security[-_ ]?code)|密码|口令|凭据|凭证|私钥|助记词|安全码|卡密/i;
 const SENSITIVE_PAYMENT_RE =
-  /\b(?:pay|payment|checkout|check[-_ ]?out|billing|purchase|buy[-_ ]?now|place[-_ ]?order|transfer|wire|withdraw|deposit|remit|wallet|credit[-_ ]?card|debit[-_ ]?card|bank[-_ ]?account|alipay|wechat[-_ ]?pay|stripe|paypal)\b|支付|付款|结账|结算|确认下单|转账|汇款|提现|充值|银行卡|信用卡|钱包扣款|余额支付/i;
+  /(?:paynow|payment|checkout|check[-_ ]?out|billing|purchase|buy[-_ ]?now|place[-_ ]?order|transfer|withdraw|deposit|remit|wallet|credit[-_ ]?card|debit[-_ ]?card|bank[-_ ]?account|alipay|wechat[-_ ]?pay|stripe|paypal|(?<![a-z])pay(?!load\b)[a-z0-9]*|(?<![a-z])wire(?![a-z])|confirm)|支付|付款|结账|结算|确认下单|提交订单|立即购买|确认购买|收银台|扣款|转账|汇款|提现|充值|银行卡|信用卡|钱包/i;
 const SENSITIVE_TAKEOVER_RE =
-  /\b(?:takeover|take[-_ ]?over|handoff|hand[-_ ]?off|manual[-_ ]?intervention|human[-_ ]?confirm|human[-_ ]?verify)\b|人工接管|手动接管|接管|人工介入|手动登录|人工确认/i;
-const SENSITIVE_BROWSER_OPS = new Set(["handoff", "resume", "cookies", "import_cookies"]);
+  /(?:takeover|take[-_ ]?over|handoff|hand[-_ ]?off|manual[-_ ]?intervention|human[-_ ]?confirm|human[-_ ]?verify)|人工接管|手动接管|接管|人工介入|手动登录|人工确认/i;
+const SENSITIVE_BROWSER_OPS = new Set(["handoff", "resume", "takeover", "cookies", "import_cookies"]);
+const TARGET_ALIAS_KEYS = ["target", "ref", "selector", "element", "elementRef", "targetRef"] as const;
 const SENSITIVE_PROBE_KEYS = [
-  "url", "target", "ref", "selector", "element", "elementRef", "targetRef", "label", "reason", "name", "field", "purpose",
+  "url", ...TARGET_ALIAS_KEYS, "label", "reason", "name", "field", "purpose", "text", "value", "placeholder", "ariaLabel",
 ] as const;
 
 export interface WordDiffSpan { op: "equal" | "del" | "ins"; text: string }
@@ -63,6 +70,7 @@ export interface SnapshotDiffResult {
   outputBytes: number;
   bytesSaved: number;
   reductionRatio: number;
+  baselineSnapshotId?: string;
   fallbackReason?: SnapshotFallbackReason;
 }
 
@@ -70,6 +78,7 @@ export interface ComputeSnapshotDiffInput {
   prevLines?: string[];
   nextLines: string[];
   fullText: string;
+  baselineSnapshotId?: string;
   diffFlag?: boolean;
   autoDiff?: boolean;
   optionsMatched: boolean;
@@ -85,6 +94,8 @@ export interface ReferenceFloorPageState {
   documentGeneration: number;
   referenceFloorSeq: number;
   liveRefIds?: ReadonlySet<string>;
+  liveRefSignatures?: ReadonlyMap<string, string>;
+  refSignaturesBySeq?: ReadonlyMap<number, ReadonlyMap<string, string>>;
 }
 
 export interface ReferenceFloorValidationResult {
@@ -92,6 +103,7 @@ export interface ReferenceFloorValidationResult {
   stale: boolean;
   needsLiveDomVerify: boolean;
   normalizedRef?: string;
+  expectedSignature?: string;
   reason?: string;
 }
 
@@ -102,10 +114,11 @@ export interface BrowserInputRepairContext {
   ownership?: string;
   handoffReason?: string;
   targetLabel?: string;
+  snapshotLines?: readonly string[];
 }
 
-export interface BrowserInputRepairResult<T extends Record<string, unknown> = Record<string, unknown>> {
-  input: T;
+export interface BrowserInputRepairResult {
+  input: Record<string, unknown>;
   repaired: boolean;
   repairs: string[];
   blockedForSafety: boolean;
@@ -134,13 +147,60 @@ export function parseSnapshotId(raw?: string): ParsedSnapshotId | null {
   return Number.isSafeInteger(seq) && Number.isSafeInteger(gen) && seq >= 0 && gen >= 1 ? { seq, gen } : null;
 }
 
-export function extractSnapshotRefIds(lines: readonly string[]): Set<string> {
-  const refs = new Set<string>();
+/** Canonicalizes a snapshot `@eN ...` line into a stable element identity signature (excluding coords/live value). */
+export function snapshotLineIdentitySignature(line: string): string | undefined {
+  const m = /^@e\d+\s+(.+)$/.exec(line.trim());
+  if (!m?.[1]) return undefined;
+  return m[1]
+    .replace(/\s+\[-?\d+,-?\d+\]$/, "")
+    .replace(/\s+value="(?:[^"\\]|\\.)*"/g, "")
+    .trim();
+}
+
+export function extractSnapshotRefSignatures(lines: readonly string[]): Map<string, string> {
+  const sigs = new Map<string, string>();
   for (const line of lines) {
     const m = SNAPSHOT_LINE_REF_RE.exec(line);
-    if (m?.[1]) refs.add(m[1].toLowerCase());
+    if (!m?.[1]) continue;
+    const sig = snapshotLineIdentitySignature(line);
+    if (sig) sigs.set(m[1].toLowerCase(), sig);
   }
-  return refs;
+  return sigs;
+}
+
+export function extractSnapshotRefIds(lines: readonly string[]): Set<string> {
+  return new Set(extractSnapshotRefSignatures(lines).keys());
+}
+
+/** Records a snapshot's `@eN -> identity signature` map in bounded per-generation history on the page. */
+export function recordSnapshotRefState(
+  pg: {
+    liveRefIds?: Set<string>;
+    liveRefSignatures?: Map<string, string>;
+    refSignaturesBySeq?: Map<number, Map<string, string>>;
+  },
+  seq: number,
+  lines: readonly string[],
+): void {
+  const sigs = extractSnapshotRefSignatures(lines);
+  pg.liveRefSignatures = sigs;
+  pg.liveRefIds = new Set(sigs.keys());
+  const bySeq = (pg.refSignaturesBySeq ??= new Map());
+  bySeq.set(seq, sigs);
+  while (bySeq.size > MAX_RETAINED_SNAPSHOT_SEQ_MAPS) {
+    const oldest = bySeq.keys().next().value;
+    if (oldest === undefined) break;
+    bySeq.delete(oldest);
+  }
+}
+
+/** Extracts the first non-empty target/alias string across all target alias keys (skipping `""`). */
+export function extractCandidateRefValue(input: Record<string, unknown>): string | undefined {
+  for (const key of TARGET_ALIAS_KEYS) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim().length > 0) return val.trim();
+  }
+  return undefined;
 }
 
 /** Looks up the last snapshot description line for a candidate `@eN` / `eN` ref to enrich safety gating. */
@@ -153,9 +213,26 @@ export function findSnapshotLineForRef(lines: readonly string[] | undefined, raw
   return lines.find((line) => line.startsWith(prefix));
 }
 
+/** Verifies whether a live `describeTarget` result still matches a snapshot identity signature `[role] "name"`. */
+export function liveTargetMatchesSignature(
+  desc: { found?: boolean; role?: string; name?: string } | null | undefined,
+  expectedSignature: string | undefined,
+): boolean {
+  if (!desc?.found) return false;
+  if (!expectedSignature) return true;
+  const m = /^\[([^\]]+)\]\s+"((?:[^"\\]|\\.)*)"/.exec(expectedSignature);
+  if (!m) return true;
+  const expRole = m[1]!.toLowerCase();
+  let expName = m[2]!;
+  try { expName = JSON.parse(`"${expName}"`) as string; } catch { /* keep raw */ }
+  const liveRole = String(desc.role ?? "").toLowerCase();
+  const liveName = String(desc.name ?? "");
+  return liveRole === expRole && liveName === expName;
+}
+
 /**
- * Validates a supplied `snapshotId` against `documentGeneration`, `referenceFloorSeq`, and `liveRefIds`.
- * Cross-`documentGeneration` and pre-floor refs strictly return `stale: true` (`STALE_REF`).
+ * Validates `snapshotId` against `documentGeneration`, `referenceFloorSeq`, live ref table,
+ * and per-snapshot element identity signatures to prevent same-generation element-shift mis-clicks.
  */
 export function validateSnapshotReference(
   pg: ReferenceFloorPageState,
@@ -169,11 +246,7 @@ export function validateSnapshotReference(
   const normRef = normalizeCanonicalRef(target);
   const parsed = parseSnapshotId(supplied);
   const stale = (reason: string): ReferenceFloorValidationResult => ({
-    ok: false,
-    stale: true,
-    needsLiveDomVerify: false,
-    normalizedRef: normRef,
-    reason,
+    ok: false, stale: true, needsLiveDomVerify: false, normalizedRef: normRef, reason,
   });
 
   if (!parsed) {
@@ -193,7 +266,16 @@ export function validateSnapshotReference(
   if (normRef && pg.liveRefIds && !pg.liveRefIds.has(normRef)) {
     return stale(`引用 ${normRef} 已不在当前存活 DOM 表中（传入 ${supplied}，当前 ${pg.snapshotId ?? `g${pg.documentGeneration}`}），请先重新 snapshot 再操作`);
   }
-  return { ok: true, stale: false, needsLiveDomVerify: pg.snapshotId !== supplied, normalizedRef: normRef };
+
+  const isExactCurrent = pg.snapshotId === supplied;
+  const curSig = normRef ? pg.liveRefSignatures?.get(normRef) : undefined;
+  if (!isExactCurrent && normRef && pg.refSignaturesBySeq) {
+    const prevSig = pg.refSignaturesBySeq.get(parsed.seq)?.get(normRef);
+    if (!prevSig || !curSig || prevSig !== curSig) {
+      return stale(`引用 ${normRef} 对应元素已在同代次页面中发生位移或变更（传入 ${supplied}，当前 ${pg.snapshotId ?? `g${pg.documentGeneration}`}），请先重新 snapshot 再操作`);
+    }
+  }
+  return { ok: true, stale: false, needsLiveDomVerify: !isExactCurrent, normalizedRef: normRef, expectedSignature: curSig };
 }
 
 // ---------------------------------------------------------------------------
@@ -247,11 +329,11 @@ function backtrackMyers<T>(a: readonly T[], b: readonly T[], trace: Int32Array[]
   return ops.reverse();
 }
 
-function tokenizeWords(line: string): string[] {
+export function tokenizeWords(line: string): string[] {
   return line.match(WORD_TOKEN_RE) ?? [];
 }
 
-/** Computes a true word-level Myers diff between two single-line strings. */
+/** Computes a lossless word-level Myers diff, preserving leading `@eN ` refs from abbreviation. */
 export function myersWordDiff(before: string, after: string): { spans: WordDiffSpan[]; formatted: string } {
   if (before === after) return { spans: [{ op: "equal", text: before }], formatted: before };
   const aTokens = tokenizeWords(before);
@@ -277,7 +359,14 @@ export function myersWordDiff(before: string, after: string): { spans: WordDiffS
       if (sp.op === "ins") return `{+${sp.text}+}`;
       if (sp.text.length > MAX_UNCHANGED_CONTEXT_CHARS) {
         const half = Math.floor(MAX_UNCHANGED_CONTEXT_CHARS / 2);
-        if (idx === 0) return `…${sp.text.slice(-half)}`;
+        if (idx === 0) {
+          const refPrefix = SNAPSHOT_LINE_REF_RE.exec(sp.text)?.[0] ?? "";
+          if (refPrefix) {
+            const tailBudget = Math.max(8, half - refPrefix.length);
+            return `${refPrefix}…${sp.text.slice(-tailBudget)}`;
+          }
+          return `…${sp.text.slice(-half)}`;
+        }
         if (idx === spans.length - 1) return `${sp.text.slice(0, half)}…`;
         const edge = Math.floor(MAX_UNCHANGED_CONTEXT_CHARS / 3);
         return `${sp.text.slice(0, edge)}…${sp.text.slice(-edge)}`;
@@ -305,18 +394,27 @@ function isReadableLine(line: string): boolean {
   return line.startsWith("- ") && !SNAPSHOT_LINE_REF_RE.test(line);
 }
 
-function wordOverlapScore(a: string, b: string): number {
-  const sa = new Set(tokenizeWords(a).map((t) => t.trim().toLowerCase()).filter(Boolean));
-  const sb = new Set(tokenizeWords(b).map((t) => t.trim().toLowerCase()).filter(Boolean));
+function buildTokenSet(line: string): Set<string> {
+  const set = new Set<string>();
+  for (const tok of tokenizeWords(line)) {
+    const clean = tok.trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  return set;
+}
+
+function tokenSetOverlap(sa: Set<string>, sb: Set<string>): number {
   if (sa.size === 0 || sb.size === 0) return 0;
   let shared = 0;
-  for (const w of sa) if (sb.has(w)) shared += 1;
+  const [small, large] = sa.size <= sb.size ? [sa, sb] : [sb, sa];
+  for (const w of small) if (large.has(w)) shared += 1;
   return shared / Math.max(sa.size, sb.size);
 }
 
 function makeFullResult(
   fullText: string,
   fallbackReason: SnapshotFallbackReason,
+  baselineSnapshotId?: string,
   counts?: { added: string[]; changed: SnapshotChangedLine[]; removed: string[]; textChanges: SnapshotChangedLine[]; capped: boolean },
 ): SnapshotDiffResult {
   const fullBytes = Buffer.byteLength(fullText, "utf8");
@@ -337,20 +435,21 @@ function makeFullResult(
     outputBytes: fullBytes,
     bytesSaved: 0,
     reductionRatio: 0,
+    ...(baselineSnapshotId ? { baselineSnapshotId } : {}),
     fallbackReason,
   };
 }
 
-/** Computes a bounded word-level Myers snapshot diff with automatic full-snapshot fallback. */
+/** Computes a bounded word-level Myers snapshot diff with O(1) pair-budget guardrails and automatic full fallback. */
 export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDiffResult {
-  const { prevLines, nextLines, fullText, diffFlag, autoDiff = true, optionsMatched, generationMatched } = input;
+  const { prevLines, nextLines, fullText, baselineSnapshotId, diffFlag, autoDiff = true, optionsMatched, generationMatched } = input;
   const maxEntries = Math.max(1, Math.min(MAX_SNAPSHOT_DIFF_ENTRIES, Math.floor(input.maxEntries ?? MAX_SNAPSHOT_DIFF_ENTRIES)));
   const shouldDiff = diffFlag === false ? false : diffFlag === true ? true : autoDiff;
-  if (!shouldDiff) return makeFullResult(fullText, "explicit_full");
-  if (!generationMatched) return makeFullResult(fullText, "generation_changed");
-  if (!optionsMatched) return makeFullResult(fullText, "options_changed");
-  if (!prevLines) return makeFullResult(fullText, "first_capture");
-  if (prevLines.length === 0) return makeFullResult(fullText, "empty_prev");
+  if (!shouldDiff) return makeFullResult(fullText, "explicit_full", baselineSnapshotId);
+  if (!generationMatched) return makeFullResult(fullText, "generation_changed", baselineSnapshotId);
+  if (!optionsMatched) return makeFullResult(fullText, "options_changed", baselineSnapshotId);
+  if (!prevLines) return makeFullResult(fullText, "first_capture", baselineSnapshotId);
+  if (prevLines.length === 0) return makeFullResult(fullText, "empty_prev", baselineSnapshotId);
 
   const prevSplit = splitHeaderAndBody(prevLines);
   const nextSplit = splitHeaderAndBody(nextLines);
@@ -370,7 +469,10 @@ export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDi
   }
 
   const processHunk = (dels: string[], ins: string[]) => {
-    if (!dels.length && !ins.length) return;
+    if ((!dels.length && !ins.length) || remaining <= 0) {
+      if (dels.length || ins.length) capped = true;
+      return;
+    }
     const usedDel = new Set<number>();
     const usedIns = new Set<number>();
     const delByRef = new Map<string, number>();
@@ -379,6 +481,7 @@ export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDi
       if (ref && !delByRef.has(ref)) delByRef.set(ref, i);
     }
     for (let j = 0; j < ins.length; j += 1) {
+      if (remaining <= 0) { capped = true; break; }
       const ref = SNAPSHOT_LINE_REF_RE.exec(ins[j]!)?.[1]?.toLowerCase();
       const di = ref ? delByRef.get(ref) : undefined;
       if (ref && di !== undefined && !usedDel.has(di)) {
@@ -390,30 +493,57 @@ export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDi
         }
       }
     }
-    for (let j = 0; j < ins.length; j += 1) {
-      if (usedIns.has(j)) continue;
-      const after = ins[j]!;
-      let bestIdx = -1;
-      let bestScore = MIN_PROSE_PAIR_OVERLAP;
-      for (let i = 0; i < dels.length; i += 1) {
-        if (usedDel.has(i) || isReadableLine(dels[i]!) !== isReadableLine(after)) continue;
-        const score = wordOverlapScore(dels[i]!, after);
-        if (score >= bestScore) { bestScore = score; bestIdx = i; }
-      }
-      if (bestIdx >= 0) {
-        usedDel.add(bestIdx);
-        usedIns.add(j);
-        if (take()) {
-          const wd = myersWordDiff(dels[bestIdx]!, after);
-          const ref = SNAPSHOT_LINE_REF_RE.exec(after)?.[1]?.toLowerCase();
-          const entry: SnapshotChangedLine = { before: dels[bestIdx]!, after, ...(ref ? { ref } : {}), wordDiff: wd.formatted, spans: wd.spans };
-          if (isReadableLine(after)) textChanges.push(entry);
-          else changed.push(entry);
+
+    // Pass 2: pre-cached token sets within strict O(MAX_HUNK_PAIR_BUDGET) pair guardrail (eliminates O(N^2*W) DoS).
+    if (remaining > 0) {
+      const remDels: number[] = [];
+      const remIns: number[] = [];
+      for (let i = 0; i < dels.length; i += 1) if (!usedDel.has(i)) remDels.push(i);
+      for (let j = 0; j < ins.length; j += 1) if (!usedIns.has(j)) remIns.push(j);
+      if (remDels.length > 0 && remIns.length > 0 && remDels.length * remIns.length <= MAX_HUNK_PAIR_BUDGET) {
+        const delSets = new Map<number, Set<string>>();
+        const delReadable = new Map<number, boolean>();
+        for (const i of remDels) {
+          delSets.set(i, buildTokenSet(dels[i]!));
+          delReadable.set(i, isReadableLine(dels[i]!));
+        }
+        for (const j of remIns) {
+          if (remaining <= 0) { capped = true; break; }
+          const after = ins[j]!;
+          const afterReadable = isReadableLine(after);
+          const insSet = buildTokenSet(after);
+          let bestIdx = -1;
+          let bestScore = MIN_PROSE_PAIR_OVERLAP;
+          for (const i of remDels) {
+            if (usedDel.has(i) || delReadable.get(i) !== afterReadable) continue;
+            const score = tokenSetOverlap(delSets.get(i)!, insSet);
+            if (score >= bestScore) { bestScore = score; bestIdx = i; }
+          }
+          if (bestIdx >= 0) {
+            usedDel.add(bestIdx);
+            usedIns.add(j);
+            if (take()) {
+              const wd = myersWordDiff(dels[bestIdx]!, after);
+              const ref = SNAPSHOT_LINE_REF_RE.exec(after)?.[1]?.toLowerCase();
+              const entry: SnapshotChangedLine = { before: dels[bestIdx]!, after, ...(ref ? { ref } : {}), wordDiff: wd.formatted, spans: wd.spans };
+              if (afterReadable) textChanges.push(entry);
+              else changed.push(entry);
+            }
+          }
         }
       }
     }
-    for (let i = 0; i < dels.length; i += 1) if (!usedDel.has(i) && take()) removed.push(dels[i]!);
-    for (let j = 0; j < ins.length; j += 1) if (!usedIns.has(j) && take()) added.push(ins[j]!);
+
+    for (let i = 0; i < dels.length; i += 1) {
+      if (usedDel.has(i)) continue;
+      if (!take()) break;
+      removed.push(dels[i]!);
+    }
+    for (let j = 0; j < ins.length; j += 1) {
+      if (usedIns.has(j)) continue;
+      if (!take()) break;
+      added.push(ins[j]!);
+    }
   };
 
   const lineOps =
@@ -447,23 +577,25 @@ export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDi
   }
 
   const totalChanges = added.length + changed.length + removed.length + textChanges.length;
+  const baseLabel = baselineSnapshotId ?? "prev";
   const diffLines: string[] = [...(nextSplit.header.length ? nextSplit.header : nextLines.slice(0, 2))];
   if (totalChanges === 0) {
-    diffLines.push("--- diff (unchanged, 0 changes) ---");
+    diffLines.push(`--- diff vs ${baseLabel} (unchanged, 0 changes; unlisted @e refs remain valid; pass diff:false for full snapshot) ---`);
   } else {
-    diffLines.push(`--- diff (+${added.length} / ~${changed.length} / -${removed.length} / ~text:${textChanges.length}) ---`);
+    const capNote = capped ? `, capped at ${maxEntries}` : "";
+    diffLines.push(`--- diff vs ${baseLabel} (+${added.length} / ~${changed.length} / -${removed.length} / ~text:${textChanges.length}${capNote}; unlisted @e refs remain valid; pass diff:false for full snapshot) ---`);
     for (const line of removed) diffLines.push(`- ${line}`);
     for (const entry of changed) diffLines.push(`~ ${entry.wordDiff}`);
     for (const entry of textChanges) diffLines.push(`~T ${entry.wordDiff}`);
     for (const line of added) diffLines.push(`+ ${line}`);
-    if (capped) diffLines.push(`[diff capped at ${maxEntries} entries]`);
+    if (capped) diffLines.push(`[diff capped at ${maxEntries} entries; pass diff:false for full snapshot]`);
   }
 
   const diffText = diffLines.join("\n");
   const fullBytes = Buffer.byteLength(fullText, "utf8");
   const diffBytes = Buffer.byteLength(diffText, "utf8");
   if (diffBytes >= fullBytes) {
-    return makeFullResult(fullText, "diff_not_smaller", { added, changed, removed, textChanges, capped });
+    return makeFullResult(fullText, "diff_not_smaller", baselineSnapshotId, { added, changed, removed, textChanges, capped });
   }
   const bytesSaved = fullBytes - diffBytes;
   return {
@@ -479,17 +611,13 @@ export function computeSnapshotDiff(input: ComputeSnapshotDiffInput): SnapshotDi
     outputBytes: diffBytes,
     bytesSaved,
     reductionRatio: fullBytes > 0 ? bytesSaved / fullBytes : 0,
+    ...(baselineSnapshotId ? { baselineSnapshotId } : {}),
   };
 }
 
 export function diffSnapshotLines(prev: string[] | undefined, next: string[]): string {
   return computeSnapshotDiff({
-    prevLines: prev,
-    nextLines: next,
-    fullText: next.join("\n"),
-    diffFlag: true,
-    optionsMatched: true,
-    generationMatched: true,
+    prevLines: prev, nextLines: next, fullText: next.join("\n"), diffFlag: true, optionsMatched: true, generationMatched: true,
   }).text;
 }
 
@@ -526,7 +654,15 @@ function detectSensitiveContext(input: Record<string, unknown>, ctx?: BrowserInp
   const probes: string[] = [];
   const pushStr = (v: unknown) => { if (typeof v === "string" && v.trim()) probes.push(splitCamelAndSeparators(v)); };
   for (const key of SENSITIVE_PROBE_KEYS) pushStr(input[key]);
-  if (ctx) { pushStr(ctx.pageUrl); pushStr(ctx.pageTitle); pushStr(ctx.handoffReason); pushStr(ctx.targetLabel); }
+  if (ctx) {
+    pushStr(ctx.pageUrl);
+    pushStr(ctx.pageTitle);
+    pushStr(ctx.handoffReason);
+    pushStr(ctx.targetLabel);
+    if (!ctx.targetLabel && ctx.snapshotLines?.length) {
+      pushStr(findSnapshotLineForRef(ctx.snapshotLines, extractCandidateRefValue(input)));
+    }
+  }
   for (const text of probes) {
     const reason = classifySensitiveText(text);
     if (reason) return reason;
@@ -543,9 +679,9 @@ function repairBareElementRef(raw: string): string | null {
 }
 
 /**
- * Repairs benign model slips (`e12 -> @e12`, `ref`/`selector` -> `target`, `text` -> `value`)
- * while hard-disabling all repairs on login, auth, password, credential, payment, checkout,
- * transfer, or human-takeover contexts.
+ * Repairs benign model slips (`e12 -> @e12`, target aliases, `text -> value`, benign `batch.actions[]`)
+ * while hard-disabling all repairs on login, auth, password, credential, payment, confirmation,
+ * checkout, transfer, or human-takeover contexts (recursively across `batch.actions[]`).
  */
 export function repairBrowserToolInput(
   rawInput: Record<string, unknown>,
@@ -563,6 +699,36 @@ export function repairBrowserToolInput(
   const repairs: string[] = [];
   let next: Record<string, unknown> | null = null;
   const copy = () => (next ??= { ...rawInput });
+
+  if (op === "batch" && Array.isArray(rawInput.actions)) {
+    const repairedChildren: unknown[] = [];
+    let anyChildRepaired = false;
+    for (let i = 0; i < rawInput.actions.length; i += 1) {
+      const child = rawInput.actions[i];
+      if (!child || typeof child !== "object" || Array.isArray(child)) { repairedChildren.push(child); continue; }
+      const childRec = child as Record<string, unknown>;
+      const mergedChild: Record<string, unknown> = {
+        ...(rawInput.privateAuth === true ? { privateAuth: true } : {}),
+        ...(rawInput.auth !== undefined ? { auth: rawInput.auth } : {}),
+        ...(rawInput.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+        ...(childRec.label === undefined && typeof rawInput.label === "string" ? { label: rawInput.label } : {}),
+        ...childRec,
+      };
+      const childRes = repairBrowserToolInput(mergedChild, { ...ctx, targetLabel: findSnapshotLineForRef(ctx?.snapshotLines, extractCandidateRefValue(childRec)) });
+      if (childRes.blockedForSafety) {
+        return { input: rawInput, repaired: false, repairs: [], blockedForSafety: true, safetyReason: `batch[${i}]:${childRes.safetyReason}` };
+      }
+      if (childRes.repaired) {
+        anyChildRepaired = true;
+        repairs.push(...childRes.repairs.map((r) => `batch[${i}]:${r}`));
+        const cleaned: Record<string, unknown> = { ...childRes.input };
+        for (const k of ["privateAuth", "auth", "ownerDelegatedResume", "label"] as const) if (childRec[k] === undefined) delete cleaned[k];
+        repairedChildren.push(cleaned);
+      } else repairedChildren.push(child);
+    }
+    if (anyChildRepaired) copy().actions = repairedChildren;
+    return { input: next ?? rawInput, repaired: repairs.length > 0, repairs, blockedForSafety: false };
+  }
 
   if (!(typeof rawInput.target === "string" && rawInput.target.trim().length > 0)) {
     for (const alias of ["ref", "selector", "element", "elementRef", "targetRef"] as const) {
@@ -604,4 +770,23 @@ export function repairBrowserToolInput(
   }
 
   return { input: next ?? rawInput, repaired: repairs.length > 0, repairs, blockedForSafety: false };
+}
+
+/** Helper binding live space/page/session state into `repairBrowserToolInput` for `AiBrowserEngine.act`. */
+export function repairActParamsWithLivePage<T>(
+  rawParams: T,
+  sp: { authBlackout?: boolean; ownership?: string; handoffReason?: string } | undefined,
+  pg: { url?: string; title?: string; lastSnapshotLines?: string[] } | undefined,
+  sess: { url?: string; title?: string } | undefined,
+): T {
+  const rawRec = rawParams as unknown as Record<string, unknown>;
+  return repairBrowserToolInput(rawRec, {
+    pageUrl: sess?.url || pg?.url,
+    pageTitle: sess?.title || pg?.title,
+    authBlackout: sp?.authBlackout,
+    ownership: sp?.ownership,
+    handoffReason: sp?.handoffReason,
+    snapshotLines: pg?.lastSnapshotLines,
+    targetLabel: findSnapshotLineForRef(pg?.lastSnapshotLines, extractCandidateRefValue(rawRec)),
+  }).input as unknown as T;
 }

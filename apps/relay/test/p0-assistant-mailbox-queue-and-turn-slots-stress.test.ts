@@ -544,4 +544,288 @@ describe("Track 3.1: Non-destructive multi-channel TurnMailbox & TurnSlots stres
     assert.equal(steerTurn1Aborted, true, "default say() must still preempt hung Turn 1");
     assert.ok(Date.now() - t0 < STEER_SLA_MS, "default steer must settle in < 1s");
   });
+
+  test("P0-5 TurnSlots fixes: strict maxSlots=1 under concurrent wakeups, aborted/released waiter skip, and re-entrant resume zero deadlock", async () => {
+    const slots = new TurnSlots({ maxSlots: 1 });
+    try {
+      // 1. Strict maxSlots=1 invariant under 12 concurrent acquisitions + synchronous handoffs
+      let maxObservedActive = 0;
+      const first = await slots.acquire({ channel: "main", label: "first" });
+      maxObservedActive = Math.max(maxObservedActive, slots.snapshot().activeCount);
+
+      const wave = Array.from({ length: 12 }, (_, idx) =>
+        slots.acquire({ channel: idx % 2 === 0 ? "main" : `goal:g${idx}`, label: `w-${idx}` }).then((lease) => {
+          maxObservedActive = Math.max(maxObservedActive, slots.snapshot().activeCount);
+          assert.equal(slots.snapshot().activeCount, 1, "activeCount must NEVER exceed maxSlots=1");
+          lease.release();
+        }),
+      );
+      first.release();
+      await Promise.all(wave);
+      assert.equal(maxObservedActive, 1);
+      assert.equal(slots.snapshot().activeCount, 0);
+
+      // 2. Aborted waiter at head of queue is skipped cleanly without stalling follower
+      const hold = await slots.acquire({ channel: "main", label: "hold" });
+      const ac = new AbortController();
+      const doomed = slots.acquire({ channel: "main", signal: ac.signal, label: "doomed" });
+      const follower = slots.acquire({ channel: "main", label: "follower" });
+      ac.abort();
+      await assert.rejects(() => doomed, (err: unknown) => err instanceof TurnSlotError && err.code === "aborted");
+      hold.release();
+      const followLease = await follower;
+      assert.equal(followLease.state, "active");
+      followLease.release();
+
+      // 3. Re-entrant resume() deduplicates cleanly with zero ghost waiters & zero deadlock; released waiter skipped
+      const leaseA = await slots.acquire({ channel: "main", label: "A" });
+      assert.equal(leaseA.park("waiting_approval"), true);
+      const leaseB = await slots.acquire({ channel: "main", label: "B" });
+
+      const r1 = leaseA.resume();
+      const r2 = leaseA.resume();
+      const r3 = leaseA.resume();
+      assert.equal(leaseA.state, "resuming");
+      assert.equal(slots.snapshot().queuedByPriority.foreground, 1, "re-entrant resume must NOT create ghost waiters");
+
+      // Also park a second lease on a 2-slot coordinator, call resume(), then release() while queued so pump skips it cleanly
+      const slots2 = new TurnSlots({ maxSlots: 1 });
+      const hold2 = await slots2.acquire({ channel: "main", label: "hold2" });
+      hold2.park("wait");
+      const holder2 = await slots2.acquire({ channel: "main", label: "holder2" });
+      const doomedResume = hold2.resume();
+      const follower2 = slots2.acquire({ channel: "goal:d", label: "D" });
+      hold2.release();
+      await assert.rejects(() => doomedResume, (err: unknown) => err instanceof TurnSlotError && err.code === "aborted");
+      holder2.release();
+      const leaseD2 = await follower2;
+      assert.equal(leaseD2.state, "active");
+      leaseD2.release();
+      slots2.close();
+
+      const dPending = slots.acquire({ channel: "goal:d", label: "D" });
+
+      leaseB.release();
+      await Promise.all([r1, r2, r3]);
+      assert.equal(leaseA.state, "active");
+      assert.equal(slots.snapshot().activeCount, 1);
+      leaseA.release();
+
+      const leaseD = await dPending;
+      assert.equal(leaseD.state, "active");
+      leaseD.release();
+    } finally {
+      slots.close();
+    }
+  });
+
+  test("P0-6 queue lockup, clear() zero resurrection, unified itemId, and paused assistant_busy(false)", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-mbx-p06-"));
+    const store = new Store(join(dir, "relay.db"));
+    t.after(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const hostDev: Device = { id: "host-p06", name: "Mac", kind: "host", online: true, createdAt: 1, lastSeenAt: Date.now() };
+    const viewerFrames: Array<Record<string, unknown>> = [];
+    const llmSeen: string[] = [];
+
+    // Start with NO llm configured to verify early-exit in answer() never permanently locks pendingMailboxEntryId!
+    const asst = new Assistant({
+      store,
+      busyMessageMode: "queue",
+      host: {
+        devices: () => [hostDev],
+        agents: () => [],
+        call: async () => ({}) as RpcResult<never>,
+        toViewers: (frame) => { viewerFrames.push(frame as unknown as Record<string, unknown>); },
+        log: () => {},
+      },
+    });
+    t.after(() => asst.close());
+
+    // 1. Paused-enqueue emits assistant_busy(false) so legacy clients never hang on spinner
+    asst.turnMailbox.pause("main");
+    viewerFrames.length = 0;
+    const pausedItem = asst.say("queued-while-paused");
+    assert.ok(
+      viewerFrames.some((f) => f.type === "assistant_busy" && f.busy === false),
+      "enqueuing into paused main channel must emit assistant_busy(false)",
+    );
+
+    // 2. Resume with NO LLM -> early exit must clear pendingMailboxEntryId & settle entry!
+    asst.handleQueueAction({ action: "resume", channel: "main" });
+    await waitUntil(() => asst.state().items.some((it) => it.role === "assistant" && it.error === true));
+    // Unified itemId: the committed user item shares the exact same id as pausedItem!
+    const userMatches = asst.state().items.filter((it) => it.role === "user" && it.text === "queued-while-paused");
+    assert.equal(userMatches.length, 1);
+    assert.equal(userMatches[0]?.id, pausedItem.id, "queued user item must reuse entry.id (zero duplicate bubbles)");
+
+    // Now attach real LLM -> queue must NOT be locked up; next queued item executes cleanly!
+    const slowGate = { release: () => {} };
+    let slowStarted = false;
+    asst.useModels({
+      name: "小羊",
+      voice: false,
+      llm: async (req) => {
+        const txt = lastUserText(req).split("\n").at(-1) ?? "";
+        llmSeen.push(txt);
+        if (txt === "hold-before-clear") {
+          slowStarted = true;
+          await new Promise<void>((resolve) => {
+            slowGate.release = resolve;
+            req.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return { content: [{ type: "text", text: `ok:${txt}` }], stopReason: "end_turn", model: "test" };
+      },
+    });
+
+    const afterUnlockItem = asst.say("runs-after-no-llm-exit", undefined, undefined, undefined, { saveHash: "unlock-1" });
+    await waitUntil(() => llmSeen.includes("runs-after-no-llm-exit") && !asst.state().busy);
+    assert.ok(
+      asst.state().items.some((it) => it.id === afterUnlockItem.id && it.role === "user"),
+      "unified itemId preserved on idle saveHash queue drain",
+    );
+
+    // 3. stopActiveTurn("user_stopped") clears pendingMailboxEntryId so subsequent queued messages still drain
+    asst.turnMailbox.pause("main");
+    asst.say("cancelled-before-start");
+    asst.handleQueueAction({ action: "resume", channel: "main" });
+    asst.stopActiveTurn("user_stopped");
+    await new Promise((r) => setTimeout(r, 40));
+    asst.say("after-stop-still-drains");
+    await waitUntil(() => llmSeen.includes("after-stop-still-drains") && !asst.state().busy);
+
+    // 4. clear() cancels residual main mailbox items AND never resurrects them when active turn aborts!
+    asst.say("hold-before-clear");
+    await waitUntil(() => slowStarted);
+    asst.say("must-not-resurrect-1");
+    asst.say("must-not-resurrect-2");
+    assert.equal(asst.listQueue().totalQueued, 2);
+
+    asst.clear();
+    slowGate.release();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(asst.listQueue().totalQueued, 0, "clear() must cancel all queued main mailbox entries");
+    assert.equal(llmSeen.includes("must-not-resurrect-1"), false, "clear() must never resurrect queued items");
+    assert.equal(llmSeen.includes("must-not-resurrect-2"), false, "clear() must never resurrect queued items");
+  });
+
+  test("P1 DoS hardening, recheckViewer, strict validation, steer_now idempotency, and history retention pruning", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-mbx-p1-"));
+    let steerLlmCalls = 0;
+    const relay = new Relay({
+      dbPath: join(dir, "relay.db"),
+      adminToken: ADMIN_TOKEN,
+      log: () => {},
+      llm: async (req) => {
+        if (lastUserText(req).includes("steer-once")) steerLlmCalls += 1;
+        return { content: [{ type: "text", text: "收到" }], stopReason: "end_turn", model: "test" };
+      },
+    });
+    const port = await relay.listen(0, "127.0.0.1");
+    const base = `http://127.0.0.1:${port}`;
+    t.after(async () => {
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const code = (await apiJson(base, "/v1/pair/codes", { token: ADMIN_TOKEN, body: { kind: "viewer" } })).json.code;
+    const viewer = (await apiJson(base, "/v1/pair", { body: { code, name: "Phone", kind: "viewer" } })).json as {
+      token: string;
+      device: { id: string };
+    };
+
+    // 1. Strict ?limit= validation (empty & invalid rejected with 400)
+    assert.equal((await apiJson(base, "/v1/assistant/queue?limit=", { token: viewer.token })).status, 400);
+    assert.equal((await apiJson(base, "/v1/assistant/queue?limit=abc", { token: viewer.token })).status, 400);
+    assert.equal((await apiJson(base, "/v1/assistant/queue?limit=0", { token: viewer.token })).status, 400);
+
+    // 2. Strict non-string field rejection (never coerce {} -> "[object Object]")
+    assert.equal(
+      (await apiJson(base, "/v1/assistant/queue", { token: viewer.token, body: { action: "enqueue", text: { bad: 1 } } })).status,
+      400,
+    );
+    assert.equal(
+      (await apiJson(base, "/v1/assistant/queue", { token: viewer.token, body: { action: "enqueue", text: "ok", channel: 123 } })).status,
+      400,
+    );
+    assert.equal(
+      (await apiJson(base, "/v1/assistant/queue", { token: viewer.token, body: { action: "enqueue", text: "ok", saveHash: [] } })).status,
+      400,
+    );
+
+    // 3. 8 KiB meta cap & 64 KiB body cap
+    const bigMeta = await apiJson(base, "/v1/assistant/queue", {
+      token: viewer.token,
+      body: { action: "enqueue", text: "hi", meta: { blob: "x".repeat(9 * 1024) } },
+    });
+    assert.equal(bigMeta.status, 400);
+
+    const bigBody = await apiJson(base, "/v1/assistant/queue", {
+      token: viewer.token,
+      body: { action: "enqueue", text: "hi", padding: "y".repeat(70 * 1024) },
+    });
+    assert.equal(bigBody.status, 400);
+
+    // 4. steer_now idempotency with saveHash: 2nd identical call does NOT re-run LLM!
+    const steer1 = await apiJson(base, "/v1/assistant/queue", {
+      token: viewer.token,
+      body: { action: "steer_now", text: "steer-once", saveHash: "steer-idem-key" },
+    });
+    assert.equal(steer1.status, 200);
+    assert.equal(steer1.json.steered, true);
+    await waitUntil(() => steerLlmCalls === 1 && !relay.assistant.state().busy);
+
+    const steer2 = await apiJson(base, "/v1/assistant/queue", {
+      token: viewer.token,
+      body: { action: "steer_now", text: "steer-once", saveHash: "steer-idem-key" },
+    });
+    assert.equal(steer2.status, 200);
+    assert.equal(steer2.json.deduplicated, true);
+    assert.equal(steer2.json.steered, false);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(steerLlmCalls, 1, "duplicate steer_now saveHash MUST NOT re-invoke LLM");
+
+    // 5. Mailbox global channel cap, global queued cap, reorder.ids cap, and history retention cap
+    const capStore = new Store(join(dir, "caps.db"));
+    t.after(() => capStore.close());
+    const capMbx = capStore.turnMailbox(new Sealer(null), {
+      maxChannels: 2,
+      maxTotalQueued: 3,
+      maxQueuedPerChannel: 3,
+      maxHistoryPerChannel: 2,
+    });
+    capMbx.enqueue({ channel: "main", text: "m1" });
+    capMbx.enqueue({ channel: "im:ch1", text: "i1" });
+    assert.throws(
+      () => capMbx.enqueue({ channel: "im:ch2", text: "overflow-channel" }),
+      (err: unknown) => err instanceof MailboxError && err.status === 429,
+    );
+    capMbx.enqueue({ channel: "main", text: "m2" });
+    assert.throws(
+      () => capMbx.enqueue({ channel: "main", text: "overflow-global-queued" }),
+      (err: unknown) => err instanceof MailboxError && err.status === 429,
+    );
+    assert.throws(
+      () => capMbx.reorder({ channel: "main", ids: Array.from({ length: 501 }, (_, i) => `id_${i}`) }),
+      (err: unknown) => err instanceof MailboxError && err.status === 400,
+    );
+    // Complete 4 items -> history retention prunes terminal rows to <= maxHistoryPerChannel (2)
+    for (let i = 0; i < 4; i += 1) {
+      const c = capMbx.claimNext("main");
+      if (c) capMbx.markDone(c.id);
+      if (i < 2) capMbx.enqueue({ channel: "main", text: `extra-${i}` });
+    }
+    const doneList = capMbx.list({ channel: "main", includeDone: true });
+    const doneRows = doneList.items.filter((x) => x.status === "done");
+    assert.ok(doneRows.length <= 2, `history retention cap must keep <= 2 done rows (got ${doneRows.length})`);
+
+    // 6. Revoked viewer fails recheckViewer with 401
+    relay.store.deleteDevice(viewer.device.id);
+    const revokedRes = await apiJson(base, "/v1/assistant/queue", { token: viewer.token });
+    assert.equal(revokedRes.status, 401);
+  });
 });
