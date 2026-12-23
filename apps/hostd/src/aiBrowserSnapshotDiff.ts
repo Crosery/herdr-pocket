@@ -42,6 +42,7 @@ const SENSITIVE_PAYMENT_RE =
 const SENSITIVE_TAKEOVER_RE =
   /(?:takeover|take[-_ ]?over|handoff|hand[-_ ]?off|manual[-_ ]?intervention|human[-_ ]?confirm|human[-_ ]?verify)|人工接管|手动接管|接管|人工介入|手动登录|人工确认/i;
 const SENSITIVE_BROWSER_OPS = new Set(["handoff", "resume", "takeover", "cookies", "import_cookies"]);
+const ELEMENT_INTERACTION_OPS = new Set(["click", "dblclick", "hover", "fill", "type", "press"]);
 const TARGET_ALIAS_KEYS = ["target", "ref", "selector", "element", "elementRef", "targetRef"] as const;
 const SENSITIVE_PROBE_KEYS = [
   "url", ...TARGET_ALIAS_KEYS, "label", "reason", "name", "field", "purpose", "text", "value", "placeholder", "ariaLabel",
@@ -748,31 +749,33 @@ export function repairBrowserToolInput(
   const curTarget = (next ?? rawInput).target;
   if (typeof curTarget === "string" && curTarget.trim()) {
     const fixed = repairBareElementRef(curTarget);
-    if (fixed) {
-      copy().target = fixed;
-      repairs.push(`ref:${curTarget}->${fixed}`);
-    }
+    if (fixed) { copy().target = fixed; repairs.push(`ref:${curTarget}->${fixed}`); }
   }
-
   if ((op === "fill" || op === "type") && rawInput.value === undefined && typeof rawInput.text === "string") {
-    const out = copy();
-    out.value = rawInput.text;
-    delete out.text;
-    repairs.push("alias:text->value");
+    const out = copy(); out.value = rawInput.text; delete out.text; repairs.push("alias:text->value");
   }
 
-  if ((op === "open" || op === "navigate") && typeof rawInput.url === "string") {
-    const trimmed = rawInput.url.trim().replace(/^<(.+)>$/, "$1").trim();
-    if (trimmed && trimmed !== rawInput.url) {
-      copy().url = trimmed;
-      repairs.push("trim:url");
+  if (op === "open" || op === "navigate") {
+    if (typeof rawInput.url === "string") {
+      const trimmed = rawInput.url.trim().replace(/^<(.+)>$/, "$1").trim();
+      if (trimmed && trimmed !== rawInput.url) { copy().url = trimmed; repairs.push("trim:url"); }
     }
   }
-
   return { input: next ?? rawInput, repaired: repairs.length > 0, repairs, blockedForSafety: false };
 }
 
-/** Helper binding live space/page/session state into `repairBrowserToolInput` for `AiBrowserEngine.act`. */
+function hasBlockedEmptyTargetAlias(rec: Record<string, unknown>): boolean {
+  const op = typeof rec.op === "string" ? rec.op.trim().toLowerCase() : "";
+  if (op === "batch" && Array.isArray(rec.actions)) {
+    return rec.actions.some((a) => Boolean(a && typeof a === "object" && !Array.isArray(a) && hasBlockedEmptyTargetAlias(a as Record<string, unknown>)));
+  }
+  if (!ELEMENT_INTERACTION_OPS.has(op)) return false;
+  if (typeof rec.target === "string" && rec.target.trim().length > 0) return false;
+  if (typeof rec.x === "number" && Number.isFinite(rec.x) && typeof rec.y === "number" && Number.isFinite(rec.y)) return false;
+  return Boolean(extractCandidateRefValue(rec));
+}
+
+/** Binds live page state into `repairBrowserToolInput` and fails closed if blocked repair leaves an empty target alias. */
 export function repairActParamsWithLivePage<T>(
   rawParams: T,
   sp: { authBlackout?: boolean; ownership?: string; handoffReason?: string } | undefined,
@@ -780,13 +783,15 @@ export function repairActParamsWithLivePage<T>(
   sess: { url?: string; title?: string } | undefined,
 ): T {
   const rawRec = rawParams as unknown as Record<string, unknown>;
-  return repairBrowserToolInput(rawRec, {
-    pageUrl: sess?.url || pg?.url,
-    pageTitle: sess?.title || pg?.title,
-    authBlackout: sp?.authBlackout,
-    ownership: sp?.ownership,
-    handoffReason: sp?.handoffReason,
-    snapshotLines: pg?.lastSnapshotLines,
-    targetLabel: findSnapshotLineForRef(pg?.lastSnapshotLines, extractCandidateRefValue(rawRec)),
-  }).input as unknown as T;
+  const res = repairBrowserToolInput(rawRec, {
+    pageUrl: sess?.url || pg?.url, pageTitle: sess?.title || pg?.title,
+    authBlackout: sp?.authBlackout, ownership: sp?.ownership, handoffReason: sp?.handoffReason,
+    snapshotLines: pg?.lastSnapshotLines, targetLabel: findSnapshotLineForRef(pg?.lastSnapshotLines, extractCandidateRefValue(rawRec)),
+  });
+  if (res.blockedForSafety && hasBlockedEmptyTargetAlias(rawRec)) {
+    const err = new Error(`敏感操作已禁止自动修复目标别名（${res.safetyReason ?? "safety"}），请显式提供合法的 target 后重试`) as Error & { code: string };
+    err.code = "bad_request";
+    throw err;
+  }
+  return res.input as unknown as T;
 }

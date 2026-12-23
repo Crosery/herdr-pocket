@@ -125,6 +125,7 @@ class MockSession {
   title: string;
   closed = false;
   elements: MockDomElement[] = [];
+  focusedElement: MockDomElement | null = null;
   calls: Array<{ method: string; args: unknown[] }> = [];
   private domWindow: Record<string, unknown> = { innerWidth: 1280, innerHeight: 820 };
 
@@ -173,7 +174,7 @@ class MockSession {
     const live = this.elements.filter((el) => el.isConnected);
     const fakeDocument = {
       title: this.title,
-      activeElement: live[0] ?? null,
+      activeElement: this.focusedElement ?? live[0] ?? null,
       body: { innerText: live.map((e) => e.innerText).join(" ") },
       querySelectorAll: (sel: string) => live.filter((el) => el.matches(sel)),
       querySelector: (sel: string) => live.find((el) => el.matches(sel)) ?? null,
@@ -740,6 +741,68 @@ describe("Track 3.2: Hostd AI Browser Auto Myers Diff, referenceFloor, and Safet
       () => fxShift.engine.act({ op: "click", spaceId: openedShift.spaceId, target: "e1", agentKey: "agent-shift" }),
       /未找到目标元素：e1/,
       "live session URL /signin2 must block bare e1->@e1 repair even before pg.url refreshes",
+    );
+
+    // P0-R2-1: Fail-closed when blockedForSafety leaves empty target (NEVER fall through to autofocused document.activeElement!)
+    const fxFocus = makeMockEngine();
+    t.after(() => fxFocus.cleanup());
+    const openedFocus = await fxFocus.engine.act({
+      op: "open",
+      url: "https://example.com/cart",
+      agentKey: "agent-focus",
+      explicitCreate: true,
+    });
+    const sessFocus = fxFocus.engine.getActiveSession(openedFocus.spaceId) as unknown as MockSession;
+    sessFocus.setElements([
+      { tag: "button", text: "View Details", rect: { left: 20, top: 20, width: 120, height: 30 } },
+      { tag: "button", text: "确认支付", rect: { left: 200, top: 20, width: 120, height: 30 } },
+    ]);
+    // Autofocus lands directly on the sensitive "确认支付" (@e2) button!
+    sessFocus.focusedElement = sessFocus.elements[1]!;
+    const focusSnap = await fxFocus.engine.act({ op: "snapshot", spaceId: openedFocus.spaceId, agentKey: "agent-focus" });
+    assert.equal(focusSnap.ok, true);
+
+    const isBadRequest = (err: unknown): boolean =>
+      err instanceof Error && (err as { code?: string }).code === "bad_request";
+
+    await assert.rejects(
+      () =>
+        fxFocus.engine.act({
+          op: "click",
+          spaceId: openedFocus.spaceId,
+          agentKey: "agent-focus",
+          elementRef: "e2",
+        } as unknown as Parameters<typeof fxFocus.engine.act>[0]),
+      isBadRequest,
+      "blocked elementRef alias on sensitive button must fail closed with bad_request (never click activeElement)",
+    );
+    await assert.rejects(
+      () =>
+        fxFocus.engine.act({
+          op: "click",
+          spaceId: openedFocus.spaceId,
+          agentKey: "agent-focus",
+          target: "",
+          ref: "e2",
+        } as unknown as Parameters<typeof fxFocus.engine.act>[0]),
+      isBadRequest,
+      "blocked empty target + ref alias on sensitive button must fail closed with bad_request",
+    );
+    await assert.rejects(
+      () =>
+        fxFocus.engine.act({
+          op: "batch",
+          spaceId: openedFocus.spaceId,
+          agentKey: "agent-focus",
+          actions: [{ op: "click", elementRef: "e2" }],
+        }),
+      isBadRequest,
+      "blocked batch child elementRef alias on sensitive button must fail closed with bad_request",
+    );
+    assert.equal(
+      sessFocus.calls.filter((c) => c.method === "clickPoint").length,
+      0,
+      "ZERO clicks allowed on autofocused 确认支付 button",
     );
   });
 });
