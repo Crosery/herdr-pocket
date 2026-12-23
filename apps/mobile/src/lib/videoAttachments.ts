@@ -1,3 +1,5 @@
+import { resolveRelaySubpathUrl } from "../../../../packages/protocol/src/relayUrl.ts";
+
 export const MOBILE_PORTAL_FS_PREFIX = "/v1/portal-fs";
 export const MOBILE_RELAY_MEDIA_STREAM_SESSION_PATH = "/v1/portal-fs/stream-session";
 export const MOBILE_DIRECT_PING_PATH = "/v1/direct-ping";
@@ -34,9 +36,7 @@ export interface MobileVideoAttachment {
   name: string;
   ext: string;
 }
-
 export type MobileAudioAttachment = MobileVideoAttachment;
-
 export interface MobileClassifiedAttachments {
   videos: MobileVideoAttachment[];
   audios: MobileAudioAttachment[];
@@ -669,9 +669,9 @@ export async function requestMobileRelayMediaStreamSession(options: {
       return { status: "error", message: "中继未返回有效的流式播放地址" };
     }
 
-    const absStreamUrl = new URL(body.streamUrl, `${base}/`).toString();
-    // Defense-in-depth: stream URL must NEVER contain the caller's Bearer token.
-    if (absStreamUrl.includes(cleanToken)) {
+    const absStreamUrl = resolveRelaySubpathUrl(base, body.streamUrl);
+    // Defense-in-depth: stream URL must stay same-origin and NEVER contain the caller's Bearer token.
+    if (!absStreamUrl || absStreamUrl.includes(cleanToken)) {
       return { status: "error", message: "中继流式地址安全校验失败" };
     }
 

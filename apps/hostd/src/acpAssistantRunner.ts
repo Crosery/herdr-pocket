@@ -6,11 +6,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "no
 import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { configDir, stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
-import {
-  evaluateAssistantToolPermission,
-  isDangerousToolForFullAuto,
-  pickAutoAllowOptionId,
-} from "./acpToolPolicy.ts";
+import { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId } from "./acpToolPolicy.ts";
 import { extractAcpToolStepMeta, mergeAcpToolStep } from "./acpToolStepMeta.ts";
 export { evaluateAssistantToolPermission, isDangerousToolForFullAuto, pickAutoAllowOptionId };
 import { buildOmpChildEnv, killProcessTree, resolveWindowsCmdJsTarget } from "./btw.ts";
@@ -922,6 +918,9 @@ interface PreparedHarnessLaunch {
   env: NodeJS.ProcessEnv;
 }
 
+import { CLAUDE_ACP_SILENT_ENV_DEFAULTS, applyClaudeAcpSilentEnvDefaults } from "./acpSilentEnv.ts";
+export { CLAUDE_ACP_SILENT_ENV_DEFAULTS, applyClaudeAcpSilentEnvDefaults };
+
 function finalizeHarnessLaunchEnv(
   config: AcpHarnessConfig,
   deps: AcpRunnerDeps,
@@ -929,7 +928,7 @@ function finalizeHarnessLaunchEnv(
   resolved: ResolvedHarnessExecutable,
   probe: boolean,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  const env: NodeJS.ProcessEnv = config.id === "claude" ? applyClaudeAcpSilentEnvDefaults(baseEnv) : { ...baseEnv };
   if (!deps.spawn) {
     // Ensure shebang scripts (`#!/usr/bin/env node` / `bun`) succeed under stripped launchd/systemd PATH.
     const existingDirs = (env.PATH ?? env.Path ?? "").split(delimiter).filter(isAbsolute);

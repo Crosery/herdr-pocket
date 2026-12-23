@@ -15,7 +15,26 @@ import { HERDR_COMMANDS, type PromptId, type PromptView } from "@herdr-pocket/pr
  */
 export const PROMPT_EPOCH = Date.parse("2026-11-19T19:48:00+08:00");
 
-export type Occasion = "text" | "call" | "woken";
+export type Occasion =
+  | "text"
+  | "side_question"
+  | "call"
+  | "woken"
+  | "scheduled_task"
+  | "goal_background"
+  | "external_im"
+  | "teammate_handoff"
+  | "background_review";
+
+/** Compact channel framing addenda for extended occasions beyond the core 3 prompt templates. */
+const EXTENDED_OCCASION_FRAMING: Partial<Record<Occasion, string>> = {
+  side_question: "# 现在：随口插问\n我在主任务旁随口问一个小问题，简洁直接回答，不要展开长篇大盘或改动主线。",
+  scheduled_task: "# 现在：定时任务自动执行\n这是日历定时任务触发的后台执行；按任务目标直接核查并产出结论，如无变化或无需打扰直接回复 `quiet_no_update`。",
+  goal_background: "# 现在：后台长程目标\n你在后台持续推进长程目标；完成验收项再收尾，遇登录/验证码/人工授权立即 handoff，绝不向主聊天刷过程流水。",
+  external_im: "# 现在：外部渠道消息\n消息来自飞书/微信/QQ/企微/钉钉等外部渠道；语气自然简练，遵守渠道发送边界，绝不泄露密钥或内部字段。",
+  teammate_handoff: "# 现在：协作者交接\n这是与其他终端或伙伴交接上下文的通道；保留事实、路径、报错和未完项，不加空话。",
+  background_review: "# 现在：后台复核\n你在后台静默复核状态；有明确发现再简报，无实质变化直接回复 `NO_REPLY`。",
+};
 
 /**
  * The texts live in ./prompts/<id>.md (the defaults the relay ships with);
@@ -35,7 +54,7 @@ const META: Record<PromptId, Omit<PromptView, "id" | "text" | "defaultText" | "e
   call: { title: "通话：后台查和办", about: "通话里后台去查、去办，带回“台词 / --- / 备查”。", group: "通话", slots: [] },
   persona: { title: "通话：语音的人设", about: "电话里出声的那个语音模型是谁、怎么说话。", group: "通话", slots: [NAME] },
   voice_rules: { title: "通话：语音怎么干活", about: "语音模型什么自己答、什么交给后台、结果回来怎么说。", group: "通话", slots: [] },
-  woken: { title: "被叫醒", about: "agent 停下时去看一眼，回来写成通知。", group: "被叫醒", slots: [] },
+  woken: { title: "被叫醒", about: "agent 停下时去看一眼，回来写成通知。", group: "被叫醒", slots: [NAME] },
 };
 
 const DEFAULTS = Object.fromEntries(ORDER.map((id) => [id, readFileSync(new URL(`./prompts/${id}.md`, import.meta.url), "utf8").replace(/\n$/, "")])) as Record<PromptId, string>;
@@ -101,9 +120,17 @@ function fill(text: string, slots: Record<string, string>): string {
  * wants to be asked before anything is done (typed chats only; calls never wait).
  */
 export function systemPrompt(name: string, occasion: Occasion, board: string, opts: { confirm?: boolean } = {}): string {
-  const ask = !!opts.confirm && occasion !== "call";
+  // Decoupled woken channel: standalone prompt without prepending the full base.md manual (keeps woken <= 2,600 B).
+  if (occasion === "woken") {
+    const woken = fill(promptText("woken"), { name });
+    return [woken, board].filter((x) => x.trim()).join("\n\n");
+  }
+  const ask = !!opts.confirm && occasion !== "call" && occasion !== "background_review";
   const base = fill(promptText("base"), { name, acting: promptText(ask ? "act_ask" : "act_direct") });
-  const occ = fill(promptText(occasion), { cards: promptText(ask ? "cards_ask" : "cards_direct") });
+  const occTemplateId: PromptId = occasion === "call" ? "call" : "text";
+  const occ =
+    EXTENDED_OCCASION_FRAMING[occasion] ??
+    fill(promptText(occTemplateId), { cards: promptText(ask ? "cards_ask" : "cards_direct") });
   return [base, occ, board].filter((x) => x.trim()).join("\n\n");
 }
 

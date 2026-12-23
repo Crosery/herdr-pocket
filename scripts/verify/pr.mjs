@@ -21,6 +21,9 @@ import { parseArgs } from "node:util";
 import {
   REPO_ROOT,
   VERIFY_DIR,
+  WORKSPACE_RESOLVE_HOOK_IMPORT,
+  buildBugTestNodeArgs,
+  buildWorkspaceTestEnv,
   collectBugLedger,
   commandExists,
   computeExitCode,
@@ -84,8 +87,9 @@ function rootTestStep({ id, name, relDir, requireRootTests }) {
     id,
     name: `${name} (${files.length} file${files.length === 1 ? "" : "s"})`,
     command: process.execPath,
-    args: ["--test", ...files],
+    args: ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...files],
     cwd: REPO_ROOT,
+    env: buildWorkspaceTestEnv(),
     minExecutedTests: 1,
   };
 }
@@ -108,19 +112,14 @@ export async function runBugRegressionSuite(options = {}) {
   }
 
   const runs = [];
+  const testEnv = buildWorkspaceTestEnv();
   for (const entry of ledger.entries) {
-    const nodeArgs = [];
-    if (entry.loader) {
-      nodeArgs.push("--import", entry.loader);
-    }
-    if (/(?:^|\/)mobile[^/]*\.test\.ts$/i.test(entry.file)) {
-      nodeArgs.push("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON");
-    }
-    nodeArgs.push("--test", entry.file);
+    const nodeArgs = buildBugTestNodeArgs(entry);
 
     const started = performance.now();
     const res = spawnSync(process.execPath, nodeArgs, {
       cwd: REPO_ROOT,
+      env: testEnv,
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
     });

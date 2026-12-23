@@ -1,4 +1,12 @@
 import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
+import {
+  computeSnapshotDiff,
+  isRefTarget,
+  liveTargetMatchesSignature,
+  recordSnapshotRefState,
+  repairActParamsWithLivePage,
+  validateSnapshotReference,
+} from "./aiBrowserSnapshotDiff.ts";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -281,7 +289,12 @@ interface ManagedPage {
   snapshotId?: string;
   lastSnapshotLines?: string[];
   lastSnapshotOptions?: string;
+  lastSnapshotGeneration?: number;
+  liveRefIds?: Set<string>;
+  liveRefSignatures?: Map<string, string>;
+  refSignaturesBySeq?: Map<number, Map<string, string>>;
   snapshotSeq: number;
+  referenceFloorSeq: number;
   documentGeneration: number;
   lastVisualEvidence?: VisualEvidence;
   visualEvidenceByDigest?: Map<string, VisualEvidence>;
@@ -459,10 +472,6 @@ function isReadOnlyBrowserAct(params: RpcMethods["browser.act"]["params"]): bool
   if (params.op === "wait" && params.waitKind === "human") return true;
   if (params.op === "eval" && params.readOnly === true) return true;
   return false;
-}
-
-function isRefTarget(target?: string): boolean {
-  return Boolean(target && /^(@e?\d+|ref=\d+)$/i.test(target.trim()));
 }
 
 function extractOrigin(url?: string): string | undefined {
@@ -1513,22 +1522,6 @@ export function buildPageHelperBootstrap(): string {
   })()`;
 }
 
-function diffSnapshotLines(prev: string[] | undefined, next: string[]): string {
-  if (!prev || prev.length === 0) return next.join("\n");
-  const prevSet = new Set(prev);
-  const nextSet = new Set(next);
-  const removed = prev.filter((l) => !nextSet.has(l)).slice(0, 60);
-  const added = next.filter((l) => !prevSet.has(l)).slice(0, 120);
-  const header = next.slice(0, 2);
-  const out = [
-    ...header,
-    `--- diff (+${added.length} / -${removed.length}) ---`,
-    ...removed.map((l) => `- ${l}`),
-    ...added.map((l) => `+ ${l}`),
-  ];
-  return out.join("\n");
-}
-
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -2057,29 +2050,30 @@ export class AiBrowserEngine {
       pg.url = nextUrl;
       pg.origin = extractOrigin(nextUrl);
       pg.documentGeneration += 1;
-      pg.snapshotId = undefined;
+      this.raiseReferenceFloor(pg);
       pg.lastSnapshotLines = undefined;
       changed = true;
     } else if (nextUrl && !pg.origin) {
       pg.origin = extractOrigin(nextUrl);
     }
-    if (nextTitle) {
-      pg.title = nextTitle;
-    }
+    if (nextTitle) pg.title = nextTitle;
     return changed;
+  }
+
+  private raiseReferenceFloor(pg: ManagedPage): void {
+    pg.referenceFloorSeq = pg.snapshotSeq + 1;
+    pg.snapshotId = undefined;
+    pg.liveRefIds = undefined;
+    pg.liveRefSignatures = undefined;
+    pg.refSignaturesBySeq = undefined;
   }
 
   private bumpPageGeneration(pg: ManagedPage, nextUrl?: string, nextTitle?: string): void {
     pg.documentGeneration += 1;
-    pg.snapshotId = undefined;
+    this.raiseReferenceFloor(pg);
     pg.lastSnapshotLines = undefined;
-    if (nextUrl) {
-      pg.url = nextUrl;
-      pg.origin = extractOrigin(nextUrl);
-    }
-    if (nextTitle) {
-      pg.title = nextTitle;
-    }
+    if (nextUrl) { pg.url = nextUrl; pg.origin = extractOrigin(nextUrl); }
+    if (nextTitle) pg.title = nextTitle;
   }
 
   // All viewers and navigation callbacks share the former per-status capture budget.
@@ -2691,37 +2685,23 @@ export class AiBrowserEngine {
     this.hooks.onSpaceClosed?.(sp.id);
   }
 
-  private checkStaleRef(
+  private async checkStaleRef(
     sp: ManagedSpace,
     pg: ManagedPage,
     sess: CdpSession,
     params: RpcMethods["browser.act"]["params"],
-  ): RpcResult<"browser.act"> | null {
-    if (sess.url && sess.url !== pg.url) {
-      this.observePageUrl(pg, sess.url, sess.title);
+  ): Promise<RpcResult<"browser.act"> | null> {
+    if (sess.url && sess.url !== pg.url) this.observePageUrl(pg, sess.url, sess.title);
+    const check = validateSnapshotReference(pg, params.snapshotId, params.target);
+    let staleNote = check.stale ? check.reason : undefined;
+    if (!staleNote && check.needsLiveDomVerify && check.normalizedRef && typeof sess.evalJson === "function") {
+      const desc = await sess
+        .evalJson<{ found?: boolean; role?: string; name?: string }>(`(${buildPageHelperBootstrap()}).describeTarget(${JSON.stringify(check.normalizedRef)})`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
+        .catch(() => null);
+      if (!liveTargetMatchesSignature(desc, check.expectedSignature)) staleNote = `引用 ${check.normalizedRef} 已脱离或偏离原目标元素，请先重新 snapshot 再操作`;
     }
-    if (!params.snapshotId || !isRefTarget(params.target)) return null;
-    const supplied = params.snapshotId.trim();
-    const genMatch = /:g(\d+)$/.exec(supplied);
-    const suppliedGen = genMatch ? Number(genMatch[1]) : null;
-    const genMismatch = suppliedGen !== null && suppliedGen !== pg.documentGeneration;
-    const idMismatch = pg.snapshotId !== supplied;
-    if (genMismatch || idMismatch) {
-      return {
-        ok: false,
-        code: "STALE_REF",
-        spaceId: sp.id,
-        page: pg.label,
-        portalId: sp.portalId,
-        url: sess.url,
-        title: sess.title,
-        ownership: sp.ownership,
-        revision: sp.revision,
-        documentGeneration: pg.documentGeneration,
-        note: `快照代次已过期（传入 ${supplied}，当前 ${pg.snapshotId ?? `g${pg.documentGeneration}`}），请先重新 snapshot 再操作`,
-      };
-    }
-    return null;
+    if (!staleNote) return null;
+    return { ok: false, code: "STALE_REF", spaceId: sp.id, page: pg.label, portalId: sp.portalId, url: sess.url, title: sess.title, ownership: sp.ownership, revision: sp.revision, documentGeneration: pg.documentGeneration, note: staleNote };
   }
 
   private async applySpaceViewportToSession(
@@ -2820,6 +2800,7 @@ export class AiBrowserEngine {
         origin: extractOrigin(pgUrl),
         openedBy: "popup",
         snapshotSeq: 0,
+        referenceFloorSeq: 0,
         documentGeneration: 1,
       };
       pg.unsubNet = sess.onNetworkChange(() => {
@@ -3189,6 +3170,7 @@ export class AiBrowserEngine {
       origin: extractOrigin(pgUrl),
       openedBy,
       snapshotSeq: 0,
+      referenceFloorSeq: 0,
       documentGeneration: 1,
     };
     pg.unsubNet = sess.onNetworkChange(() => {
@@ -3345,6 +3327,7 @@ export class AiBrowserEngine {
     curPg: ManagedPage,
     curSess: CdpSession,
     params: Pick<BrowserActParams, "scope" | "root" | "detail" | "diff" | "maxChars" | "extractText">,
+    opts?: { autoDiff?: boolean },
   ): Promise<RpcResult<"browser.act">> {
     const maxChars = Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, Math.floor(Number(params.maxChars)) || DEFAULT_SNAPSHOT_CHARS));
     const snapOpts = JSON.stringify({
@@ -3356,6 +3339,7 @@ export class AiBrowserEngine {
     });
     const seq = ++curPg.snapshotSeq;
     const generation = curPg.documentGeneration;
+    const prevSnapshotId = curPg.snapshotId;
     curPg.snapshotId = undefined;
     let res: SnapshotEvalResult;
     let degradedFallback = false;
@@ -3396,13 +3380,21 @@ export class AiBrowserEngine {
     const observedUrl = res.url || curSess.url;
     this.observePageUrl(curPg, observedUrl, res.title || curSess.title);
     const sid = `s${seq}:g${curPg.documentGeneration}`;
-    const diffText =
-      params.diff && curPg.lastSnapshotOptions === snapOpts
-        ? diffSnapshotLines(curPg.lastSnapshotLines, res.lines)
-        : res.text;
+    const diffRes = computeSnapshotDiff({
+      prevLines: curPg.lastSnapshotLines,
+      nextLines: res.lines,
+      fullText: res.text,
+      baselineSnapshotId: prevSnapshotId,
+      diffFlag: params.diff,
+      autoDiff: (opts?.autoDiff ?? true) && params.scope !== "full_page",
+      optionsMatched: curPg.lastSnapshotOptions === snapOpts,
+      generationMatched: curPg.lastSnapshotGeneration === curPg.documentGeneration,
+    });
     curPg.snapshotId = sid;
     curPg.lastSnapshotLines = res.lines;
     curPg.lastSnapshotOptions = snapOpts;
+    curPg.lastSnapshotGeneration = curPg.documentGeneration;
+    recordSnapshotRefState(curPg, seq, res.lines);
     sp.updatedAt = Date.now();
     this.emitSpaceChanged(sp);
     return {
@@ -3417,7 +3409,7 @@ export class AiBrowserEngine {
       revision: sp.revision,
       documentGeneration: curPg.documentGeneration,
       snapshotId: sid,
-      snapshot: diffText.length <= maxChars ? diffText : res.text,
+      snapshot: diffRes.text.length <= maxChars ? diffRes.text : res.text,
       ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
       ...(degradedFallback ? { note: "页面主线程繁忙，已降级为轻量无障碍/DOM 摘要；如需视觉确认请使用 screenshot" } : {}),
       ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
@@ -3454,7 +3446,7 @@ export class AiBrowserEngine {
     let out = base;
     if (params.snapshotAfter === true) {
       try {
-        const snap = await this.captureSnapshotForPage(sp, curPg, curSess, params);
+        const snap = await this.captureSnapshotForPage(sp, curPg, curSess, params, { autoDiff: false });
         out = {
           ...out,
           url: snap.url ?? out.url,
@@ -3503,7 +3495,10 @@ export class AiBrowserEngine {
       : await curSess.capturePng();
   }
 
-  async act(params: BrowserActParams): Promise<RpcResult<"browser.act">> {
+  async act(rawParams: BrowserActParams): Promise<RpcResult<"browser.act">> {
+    const sp0 = rawParams.spaceId ? this.spaces.get(rawParams.spaceId.trim()) : this.activeSpaceId ? this.spaces.get(this.activeSpaceId) : undefined;
+    const pg0 = sp0?.pages.find((p) => p.label === (rawParams.page || sp0.activePage)) ?? sp0?.pages[0];
+    const params = repairActParamsWithLivePage(rawParams, sp0, pg0, sp0 && pg0 ? sp0.pool.get(pg0.portalKey) : undefined);
     const op = params.op;
 
     if (op === "batch") {
@@ -3655,6 +3650,9 @@ export class AiBrowserEngine {
             actor: params.actor,
             ...(reqAgentKey ? { agentKey: reqAgentKey } : {}),
             ...(params.ownerDelegatedResume === true ? { ownerDelegatedResume: true } : {}),
+            ...(params.privateAuth === true ? { privateAuth: true } : {}),
+            ...(params.auth === "required" ? { auth: "required" as const } : {}),
+            ...(step.label === undefined && params.label ? { label: params.label } : {}),
             ...(params.traceId ? { traceId: params.traceId } : {}),
             ...(params.goalId ? { goalId: params.goalId } : {}),
             snapshotAfter: step.snapshotAfter === true,
@@ -5051,7 +5049,7 @@ export class AiBrowserEngine {
 
       if (op === "upload") {
         if (!params.target || !params.files?.length) throw new Error("upload 需要 target 和 files 绝对路径");
-        const staleErr = this.checkStaleRef(sp, curPg, curSess, params);
+        const staleErr = await this.checkStaleRef(sp, curPg, curSess, params);
         if (staleErr) return staleErr;
         const target = params.target.trim();
         const loc =
@@ -5506,7 +5504,7 @@ export class AiBrowserEngine {
       if (op === "cdp") {
         if (!params.cdpMethod?.trim()) throw new Error("cdp 需要提供 cdpMethod");
         const val = await curSess.rawCdp(params.cdpMethod.trim(), params.cdpParams ?? {}, params.timeoutMs ?? 15_000);
-        curPg.snapshotId = undefined;
+        this.raiseReferenceFloor(curPg);
         return {
           ok: true,
           spaceId: sp.id,
@@ -5521,9 +5519,9 @@ export class AiBrowserEngine {
         };
       }
 
-      const readSnapshot = (): Promise<RpcResult<"browser.act">> =>
-        this.captureSnapshotForPage(sp, curPg, curSess, params);
-      if (op === "snapshot") return readSnapshot();
+      const readSnapshot = (autoDiff = true): Promise<RpcResult<"browser.act">> =>
+        this.captureSnapshotForPage(sp, curPg, curSess, params, { autoDiff });
+      if (op === "snapshot") return readSnapshot(true);
 
       if (op === "describe") {
         const target = params.target?.trim();
@@ -5742,7 +5740,7 @@ export class AiBrowserEngine {
       }
 
       // Stale-ref & document-generation guard when caller supplies snapshotId on a ref target
-      const staleErr = this.checkStaleRef(sp, curPg, curSess, params);
+      const staleErr = await this.checkStaleRef(sp, curPg, curSess, params);
       if (staleErr) return staleErr;
 
       // Clear stale recent popups right before action so we only return popups spawned by THIS action
@@ -5819,7 +5817,7 @@ export class AiBrowserEngine {
         const motion = { cursor: sp.cursor, value: { beforeY: value.beforeY, afterY: value.afterY, moved: value.moved } };
         if (params.snapshotAfter === true) {
           try {
-            return { ...await readSnapshot(), ...motion };
+            return { ...await readSnapshot(false), ...motion };
           } catch {
             // The wheel already ran. A read failure must never suggest repeating the input.
           }

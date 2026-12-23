@@ -37,6 +37,7 @@ import {
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
+import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
@@ -5037,13 +5038,9 @@ export class Host {
               await this.steerHcTerminalActive(
                 () => {
                   const live = this.resolve(a.key);
-                  if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") {
-                    throw new Error("agent is not accepting steer input");
-                  }
-                  const terminal = this.hc.terminals.get(live.localId);
-                  if (terminal && HcAdapter.status(terminal) === "blocked") {
-                    throw new Error("foreground agent blocked");
-                  }
+                  assertHcTargetAcceptsInput(live, this.hc.terminals.get(live.localId), {
+                    requireForegroundPid: false,
+                  });
                   return live;
                 },
                 cap.steerKey,
@@ -5464,9 +5461,12 @@ export class Host {
       const reset = this.sessionClearedByAgent.get(agent.key);
       if ((reset && reset.at !== agent.sessionClearedAt) || ((hadArgv || currentId) && currentId !== expectedId) ||
           this.stopped || !term || !matchesPty(term, terminal, agent.harness) || term.state === "finished" ||
-          term.foreground?.pid !== agent.programPid || HcAdapter.status(term) === "blocked" || term.status?.state === "attention" ||
-          current.dormant || current.isShell || current.exitedToShell || current.interaction || current.subscreen ||
+          term.foreground?.pid !== agent.programPid ||
+          current.dormant || current.isShell || current.exitedToShell ||
           !sameRef(peerRef(agent), peerRef(current))) throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
+      assertHcTargetAcceptsInput(current, term, {
+        makeError: () => new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息"),
+      });
     };
     let pasted = false;
     const verifyForeground = async () => {
@@ -7543,15 +7543,13 @@ export class Host {
       const wake = a.dormant || this.waking.has(a.key) ? await this.wakeDormantAgent(a) : undefined;
       await this.enqueueSerializedTask(a, "operator message", async () => {
         const live = this.resolve(a.key);
-        if (!sameRef(wake ? peerRef(wake.agent) : p.target, peerRef(live)) || !(live.programPid || live.sessionKey) || live.isShell || live.exitedToShell ||
-            live.status === "blocked" || live.status === "unknown" || live.interaction || live.subscreen || !isKnownAgentHarness(live.harness)) {
+        if (!sameRef(wake ? peerRef(wake.agent) : p.target, peerRef(live)) || !(live.programPid || live.sessionKey) || live.isShell || live.exitedToShell || !isKnownAgentHarness(live.harness)) {
           throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
         }
+        assertHcTargetAcceptsInput(live, live.source === "hc" ? this.hc.terminals.get(live.localId) : undefined, {
+          makeError: (reason) => new RpcFailure("conflict", formatOperatorTargetGuardError(reason)),
+        });
         if (live.source === "hc") {
-          const term = this.hc.terminals.get(live.localId);
-          if (!term || !live.programPid || term.foreground?.pid !== live.programPid || HcAdapter.status(term) === "blocked") {
-            throw new RpcFailure("conflict", "目标进程已变化");
-          }
           if (wake) await this.sendAwoken(wake, p.text, true);
           else await this.hc.send(live.localId, p.text, true, {harness:live.harness});
         } else if (live.source === "herdr") await this.herdr.send(live.localId, p.text, true);
@@ -7582,15 +7580,7 @@ export class Host {
             await this.enqueueSerializedTask(a, "peer reply", async () => {
               const checkTarget = () => {
                 const live = validate();
-                if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") {
-                  throw new Error("sender is not accepting peer reply");
-                }
-                if (live.source === "hc") {
-                  const terminal = this.hc.terminals.get(live.localId);
-                  if (!terminal || !live.programPid || terminal.foreground?.pid !== live.programPid || HcAdapter.status(terminal) === "blocked") {
-                    throw new Error("sender foreground agent changed");
-                  }
-                }
+                assertHcTargetAcceptsInput(live, live.source === "hc" ? this.hc.terminals.get(live.localId) : undefined);
                 return live;
               };
               const target = checkTarget();
@@ -7668,11 +7658,7 @@ export class Host {
         await this.enqueueSerializedTask(a, "peer message", async () => {
           const checkTarget = () => {
             const live = validate();
-            if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") throw new Error("agent is not accepting peer input");
-            if (live.source === "hc") {
-              const terminal = this.hc.terminals.get(live.localId);
-              if (!terminal || !live.programPid || terminal.foreground?.pid !== live.programPid || HcAdapter.status(terminal) === "blocked") throw new Error("foreground agent changed");
-            }
+            assertHcTargetAcceptsInput(live, live.source === "hc" ? this.hc.terminals.get(live.localId) : undefined);
             return live;
           };
           const target = checkTarget();

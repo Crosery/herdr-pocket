@@ -1,5 +1,14 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
 import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
+import { TurnMailbox, type TurnMailboxOptions } from "./assistant/turnMailbox.ts";
+import {
+  claimAssistantActionSql,
+  deleteAssistantItemSql,
+  recoverInterruptedAssistantActionsSql,
+  type ClaimAssistantActionOpts,
+  type ClaimAssistantActionResult,
+  type StoredActionItemShape,
+} from "./assistant/actionStore.ts";
 import { Sealer } from "./assistant/configstore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -191,6 +200,11 @@ export class Store {
     return new MemoryMeshStore(this.db, activeSealer, opts);
   }
 
+  turnMailbox(sealer?: Sealer, opts?: TurnMailboxOptions): TurnMailbox {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new TurnMailbox(this.db, activeSealer, opts);
+  }
+
   tea(sealer?: Sealer): TeaStore {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new TeaStore(this.db, activeSealer);
@@ -298,6 +312,28 @@ export class Store {
 
   putAssistantItem(id: string, ts: number, value: unknown): void {
     this.db.prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
+  }
+
+  deleteAssistantItem(id: string): boolean {
+    return deleteAssistantItemSql(this.db, id);
+  }
+
+  claimAssistantAction<TItem extends StoredActionItemShape>(
+    itemId: string,
+    actionId: string,
+    opts: ClaimAssistantActionOpts,
+  ): ClaimAssistantActionResult<TItem> {
+    return claimAssistantActionSql<TItem>(this.db, itemId, actionId, opts);
+  }
+
+  recoverInterruptedAssistantActions<
+    TItem extends { id: string; ts: number; action?: { id: string; state: string; result?: string } },
+  >(opts?: { runningResult?: string; pendingResult?: string }): {
+    recoveredRunning: number;
+    expiredPending: number;
+    updatedItems: TItem[];
+  } {
+    return recoverInterruptedAssistantActionsSql<TItem>(this.db, opts);
   }
 
   /** Newest `limit` items, oldest first. */
@@ -647,6 +683,14 @@ export class Store {
   listDevices(): Device[] {
     const rows = this.db.prepare("SELECT * FROM devices ORDER BY kind, name").all() as unknown as DeviceRow[];
     return rows.map((r) => this.toDevice(r));
+  }
+
+  /** Returns the earliest-paired viewer device ID (owner/primary viewer), breaking timestamp ties by insertion order. */
+  getPrimaryViewerDeviceId(): string | null {
+    const row = this.db
+      .prepare("SELECT id FROM devices WHERE kind = 'viewer' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+      .get() as { id: string } | undefined;
+    return row?.id ?? null;
   }
 
   touch(id: string, platform?: string): void {

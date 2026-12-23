@@ -23,6 +23,8 @@ import {
   IS_WINDOWS,
   REPO_ROOT,
   VERIFY_DIR,
+  WORKSPACE_RESOLVE_HOOK_IMPORT,
+  buildWorkspaceTestEnv,
   commandExists,
   computeExitCode,
   isDirectRun,
@@ -32,8 +34,10 @@ import {
   runGit,
   runSteps,
   shuffleDeterministic,
+  toNodeImportSpecifier,
   toPosixPath,
 } from "./lib.mjs";
+import { runBugRegressionSuite } from "./pr.mjs";
 
 const USAGE = `Usage: node scripts/verify/nightly.mjs [options]
 
@@ -41,6 +45,7 @@ Nightly deep verification gate (flake detection, simulation, hygiene, mutation h
 
 Options:
   --repeat <N>          Number of consecutive fast-gate runs for flake checks (default: 3)
+  --bugs-only           Run ONLY the bug regression suite (tests/bugs/*-bugs.test.ts) with workspace resolution
   --stress-new <N>      Burn-in new/modified *.test.ts files N times in shuffled order (retry=0)
   --base <ref>          Optional git base ref used with --stress-new (<ref>...HEAD)
   --seed <N>            Deterministic integer seed for --stress-new shuffle order
@@ -357,26 +362,36 @@ function buildStressNewStep({ stressNew, base, seed }) {
       for (let round = 1; round <= stressNew; round++) {
         const roundSeed = (seed + round * 1009) >>> 0;
         const batches = [];
+        const testEnv = buildWorkspaceTestEnv();
         if (standardFiles.length > 0) {
           batches.push({
             cwd: REPO_ROOT,
-            args: ["--test", ...shuffleDeterministic(standardFiles, roundSeed)],
+            env: testEnv,
+            args: [
+              "--import",
+              WORKSPACE_RESOLVE_HOOK_IMPORT,
+              "--test",
+              ...shuffleDeterministic(standardFiles, roundSeed),
+            ],
           });
         }
         if (desktopFiles.length > 0) {
           const relDesktop = desktopFiles.map((f) => f.slice("apps/desktop/".length));
           const ordered = shuffleDeterministic(relDesktop, roundSeed ^ 0x9e3779b9);
+          const desktopLoaderImport = toNodeImportSpecifier(desktopLoaderAbs);
           batches.push({
             cwd: join(REPO_ROOT, "apps", "desktop"),
+            env: testEnv,
             args: hasDesktopLoader
-              ? ["--import", "./test/_loader.mjs", "--test", ...ordered]
-              : ["--test", ...ordered],
+              ? ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--import", desktopLoaderImport, "--test", ...ordered]
+              : ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...ordered],
           });
         }
 
         for (const batch of batches) {
           const res = spawnSync(process.execPath, batch.args, {
             cwd: batch.cwd,
+            env: batch.env,
             encoding: "utf8",
             maxBuffer: 16 * 1024 * 1024,
           });
@@ -405,6 +420,7 @@ function buildStressNewStep({ stressNew, base, seed }) {
 export function buildNightlySteps(options = {}) {
   const {
     repeat = 3,
+    bugsOnly = false,
     stressNew = 0,
     base = "",
     seed = 20260101,
@@ -414,6 +430,16 @@ export function buildNightlySteps(options = {}) {
     skipMobile = false,
     filters = [],
   } = options;
+
+  if (bugsOnly) {
+    return [
+      {
+        id: "tests:bugs",
+        name: "Nightly bug regression suite (tests/bugs/*-bugs.test.ts)",
+        fn: async ({ json }) => await runBugRegressionSuite({ json }),
+      },
+    ];
+  }
 
   const fastBaseArgs = [join(VERIFY_DIR, "fast.mjs")];
   if (skipDesktop) fastBaseArgs.push("--skip-desktop");
@@ -448,8 +474,9 @@ export function buildNightlySteps(options = {}) {
       id: "tests:simulation",
       name: `Root simulation tests (${simFiles.length} file${simFiles.length === 1 ? "" : "s"})`,
       command: process.execPath,
-      args: ["--import", join(VERIFY_DIR, "workspace-resolve-hook.mjs"), "--test", ...simFiles],
+      args: ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...simFiles],
       cwd: REPO_ROOT,
+      env: buildWorkspaceTestEnv(),
       minExecutedTests: 1,
     });
   } else {
@@ -520,6 +547,7 @@ async function main() {
       allowPositionals: false,
       options: {
         repeat: { type: "string", default: "3" },
+        "bugs-only": { type: "boolean", default: false },
         "stress-new": { type: "string" },
         base: { type: "string" },
         seed: { type: "string", default: "20260101" },
@@ -581,6 +609,7 @@ async function main() {
 
   const { exitCode } = await runNightly({
     repeat,
+    bugsOnly: values["bugs-only"],
     stressNew,
     base: values.base ?? "",
     seed,
