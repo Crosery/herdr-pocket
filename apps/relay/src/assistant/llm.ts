@@ -15,6 +15,10 @@ import {
 } from "@herdr-pocket/protocol";
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
 import { estimateTextTokens, isContextOverflowError } from "./contextHandoff.ts";
+import {
+  escapeTagPayload,
+  type CompiledSystemPrompt,
+} from "./promptCompiler.ts";
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -36,6 +40,15 @@ export interface ToolDef {
 
 export interface LlmRequest {
   system: string;
+  /** Optional compile-time separated static/dynamic prompt (preferred over regex splitting on wire). */
+  compiledSystem?: CompiledSystemPrompt;
+  /**
+   * Controls where `compiledSystem.dynamic` lands on the wire:
+   * - `"user_tail"` (default): appended after cached history on the last user message.
+   * - `"system_block"`: appended as a second uncached block after Anthropic `cache_control`
+   *   (or after byte-locked `0..N` `stable` on OpenAI/Gemini).
+   */
+  compiledDynamicPlacement?: "user_tail" | "system_block";
   messages: Msg[];
   tools: ToolDef[];
   /** Hint to disallow tool calls on the final synthesis turn while preserving tool declarations. */
@@ -96,6 +109,45 @@ export interface LlmResult {
 
 export type Llm = (req: LlmRequest) => Promise<LlmResult>;
 
+/** Structured chat request natively accepting branded `CompiledSystemPrompt` or legacy `string`. */
+export type LlmChatRequest = Omit<LlmRequest, "system"> & {
+  system: CompiledSystemPrompt | string;
+};
+
+/** High-level LLM client wrapper accepting `CompiledSystemPrompt | string` on `.chat()`. */
+export interface LlmClient {
+  chat(req: LlmChatRequest): Promise<LlmResult>;
+  readonly raw: Llm;
+}
+
+export function isCompiledSystemPrompt(value: unknown): value is CompiledSystemPrompt {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      typeof (value as { stable?: unknown }).stable === "string",
+  );
+}
+
+/** Creates an `LlmClient` whose `.chat()` accepts `CompiledSystemPrompt | string`. */
+export function makeLlmClient(cfg: LlmConfig): LlmClient {
+  const raw = makeLlm(cfg);
+  return {
+    raw,
+    chat(req: LlmChatRequest): Promise<LlmResult> {
+      if (isCompiledSystemPrompt(req.system)) {
+        const compiled = req.system;
+        return raw({
+          ...req,
+          system: compiled.dynamic ? `${compiled.stable}\n\n${compiled.dynamic}` : String(compiled.stable),
+          compiledSystem: compiled,
+          compiledDynamicPlacement: req.compiledDynamicPlacement ?? "system_block",
+        });
+      }
+      return raw({ ...req, system: req.system });
+    },
+  };
+}
+
 export type Protocol = ModelProtocol;
 export type AuthStyle = ModelAuth;
 
@@ -146,12 +198,12 @@ export const TRANSPORT_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_ANSWER_TOKENS = 1200;
 
 /**
- * Anthropic Messages prompt-caching minimum standalone system-block threshold (2,048 tokens,
- * aligned with Claude 4.5/4.6+ minimum cacheable prefix requirement). Standard assistant prompts
- * (~5,000+ tokens) always cross this floor and emit structured `cache_control` text blocks, while
- * minimal/test system prompts remain plain strings for legacy gateway compatibility.
+ * Anthropic Messages prompt-caching minimum standalone system-block threshold (1,024 tokens,
+ * aligned with Claude Sonnet/Opus prompt-caching floor). Standard slimmed assistant prompts
+ * (~1,700+ tokens) cross this floor and emit structured `cache_control` text blocks, while
+ * tiny 1-line custom/test system prompts remain plain strings for legacy gateway compatibility.
  */
-export const ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS = 2_048;
+export const ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS = 1_024;
 /** Anthropic ephemeral prompt-cache control marker (`5m` TTL). */
 export const ANTHROPIC_EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
 /** Prefix used for deterministic OpenAI Chat & Responses `prompt_cache_key` routing keys. */
@@ -161,7 +213,7 @@ export const OPENAI_PROMPT_CACHE_KEY_MAX_CHARS = 64;
 /** Section header attached to the tail of the last user message on the wire for stripped volatile context. */
 export const WIRE_VOLATILE_CONTEXT_HEADER = "[本轮实时上下文]";
 
-const WIRE_VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
+const WIRE_VOLATILE_STATUS_HEADING_RE = /^(?:# 现况[（(][^\n]*[）)]|# 本轮实时上下文)\s*$/;
 const WIRE_VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
 const WIRE_MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
 const WIRE_MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
@@ -415,14 +467,46 @@ interface WireCapabilityMemory {
 
 function prepareWirePayloadInputs(req: LlmRequest): {
   stableSystem: string;
+  dynamicSystemBlock: string;
   volatileContext: string;
   wireMessages: Msg[];
   sortedTools: ToolDef[];
+  explicitCompiledBlock: boolean;
 } {
+  const sortedTools = sortToolsDeterministically(req.tools);
+  if (req.compiledSystem) {
+    const stableSystem = String(req.compiledSystem.stable);
+    const dynamicRaw = req.compiledSystem.dynamic ? escapeTagPayload(String(req.compiledSystem.dynamic)) : "";
+    if (req.compiledDynamicPlacement === "system_block") {
+      return {
+        stableSystem,
+        dynamicSystemBlock: dynamicRaw,
+        volatileContext: "",
+        wireMessages: [...req.messages],
+        sortedTools,
+        explicitCompiledBlock: true,
+      };
+    }
+    const wireMessages = injectVolatileContextIntoWireMessages(req.messages, dynamicRaw);
+    return {
+      stableSystem,
+      dynamicSystemBlock: "",
+      volatileContext: dynamicRaw,
+      wireMessages,
+      sortedTools,
+      explicitCompiledBlock: false,
+    };
+  }
   const { stableSystem, volatileContext } = splitWireStableSystemAndVolatileContext(req.system);
   const wireMessages = injectVolatileContextIntoWireMessages(req.messages, volatileContext);
-  const sortedTools = sortToolsDeterministically(req.tools);
-  return { stableSystem, volatileContext, wireMessages, sortedTools };
+  return {
+    stableSystem,
+    dynamicSystemBlock: "",
+    volatileContext,
+    wireMessages,
+    sortedTools,
+    explicitCompiledBlock: false,
+  };
 }
 
 /** Canonical reasoning effort tokens recognized across HTTP LLM wire protocols. */
@@ -1133,7 +1217,8 @@ interface Stream {
 }
 
 function hasAnthropicCacheControlPayload(req: LlmRequest): boolean {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, wireMessages, sortedTools, explicitCompiledBlock } = prepareWirePayloadInputs(req);
+  if (explicitCompiledBlock && stableSystem) return true;
   if (stableSystem && estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS) {
     return true;
   }
@@ -1592,7 +1677,8 @@ function attachAnthropicMessageCacheBreakpoint(
 }
 
 function anthropicBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools, explicitCompiledBlock } =
+    prepareWirePayloadInputs(req);
   const useCacheControl = !wireOpts?.disableCacheControl;
   const requestedMaxTokens = req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS;
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
@@ -1643,11 +1729,18 @@ function anthropicBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOp
     }
   }
 
-  const systemField =
+  const shouldEmitAnthropicSystemBlocks =
     useCacheControl &&
-    stableSystem &&
-    estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS
-      ? [{ type: "text", text: stableSystem, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL }]
+    Boolean(stableSystem) &&
+    (explicitCompiledBlock || estimateTextTokens(stableSystem) >= ANTHROPIC_MIN_CACHEABLE_PROMPT_TOKENS);
+
+  const systemField = shouldEmitAnthropicSystemBlocks
+    ? [
+        { type: "text", text: stableSystem, cache_control: ANTHROPIC_EPHEMERAL_CACHE_CONTROL },
+        ...(dynamicSystemBlock ? [{ type: "text", text: dynamicSystemBlock }] : []),
+      ]
+    : dynamicSystemBlock
+      ? `${stableSystem}\n\n${dynamicSystemBlock}`
       : stableSystem;
 
   const anthropicMessages = wireMessages.map(({ role, content }) => ({
@@ -1842,7 +1935,8 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
 // ---------------------------------------------------------------------------
 
 function openaiBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const fullOpenAiSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -1855,7 +1949,7 @@ function openaiBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptio
     ...(!wireOpts?.disableStreamOptions ? { stream_options: { include_usage: true } } : {}),
     ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
     [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
-    messages: [{ role: "system", content: stableSystem }, ...toOpenaiMessages(wireMessages)],
+    messages: [{ role: "system", content: fullOpenAiSystem }, ...toOpenaiMessages(wireMessages)],
     ...(effort ? { reasoning_effort: effort } : {}),
     ...(sortedTools.length
       ? {
@@ -2039,7 +2133,8 @@ export function toResponsesInput(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function responsesBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOptions): Record<string, unknown> {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const fullInstructions = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -2050,7 +2145,7 @@ function responsesBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOp
     model: t.model,
     stream: true,
     ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
-    instructions: stableSystem,
+    instructions: fullInstructions,
     max_output_tokens: Math.max(16, req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS),
     input: toResponsesInput(wireMessages),
     ...(effort ? { reasoning: { effort } } : {}),
@@ -2205,7 +2300,8 @@ export function toGeminiContents(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const fullGeminiSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: req.maxTokens ?? DEFAULT_MAX_ANSWER_TOKENS,
   };
@@ -2230,7 +2326,7 @@ function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
     }
   }
   return {
-    systemInstruction: { parts: [{ text: stableSystem }] },
+    systemInstruction: { parts: [{ text: fullGeminiSystem }] },
     contents: toGeminiContents(wireMessages),
     ...(sortedTools.length
       ? {
@@ -2348,7 +2444,8 @@ function toOllamaMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 }
 
 function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
-  const { stableSystem, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const { stableSystem, dynamicSystemBlock, wireMessages, sortedTools } = prepareWirePayloadInputs(req);
+  const fullOllamaSystem = dynamicSystemBlock ? `${stableSystem}\n\n${dynamicSystemBlock}` : stableSystem;
   const { effectiveEffort: effort } = resolveEffectiveWireReasoningEffort(
     t,
     req.reasoningEffortOverride,
@@ -2367,7 +2464,7 @@ function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
   return {
     model: t.model,
     stream: true,
-    messages: [{ role: "system", content: stableSystem }, ...toOllamaMessages(wireMessages)],
+    messages: [{ role: "system", content: fullOllamaSystem }, ...toOllamaMessages(wireMessages)],
     ...(thinkField ?? {}),
     ...(sortedTools.length
       ? { tools: sortedTools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }

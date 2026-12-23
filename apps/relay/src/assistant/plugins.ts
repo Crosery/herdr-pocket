@@ -958,9 +958,7 @@ export function pluginPromptHints(
 ): string {
   const parts: string[] = [];
   if (plugins.browser) {
-    parts.push(
-      "browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包：连续多步操作/游戏控制务必合并为单次 op='batch' + screenshotAfter=true/visualDiffAfter=true，避免单步多轮往返；登录/验证码必 handoff，不绕过）",
-    );
+    parts.push("browser_act / browser_run / browser_net（内置 AI 浏览器与网络抓包；登录/验证码必 handoff，不绕过）");
   }
   if (plugins.workspace) parts.push("inspect_workspace（代码与 Git 只读巡检）");
   if (plugins.webfetch) parts.push("web_search / fetch_webpage（全网实时搜索与公开网页阅读）");

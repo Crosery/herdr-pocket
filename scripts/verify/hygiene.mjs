@@ -19,6 +19,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { scanBrandHygiene } from "./brand-hygiene-watchdog.mjs";
+import { checkPromptBudgets } from "./prompt-budget-gate.mjs";
 import {
   REPO_ROOT,
   collectBugLedger,
@@ -2741,6 +2742,7 @@ export function runHygiene(options = {}) {
   const metrics = collectModuleMetrics();
   const leakScan = scanTrackedFilesForLeaks();
   const brandScan = scanBrandHygiene();
+  const promptBudget = checkPromptBudgets();
   const testScripts = checkPackageTestScripts();
   const testQuality = scanTestQuality();
   const bugLedger = collectBugLedger();
@@ -2749,6 +2751,7 @@ export function runHygiene(options = {}) {
   const ok =
     leakScan.findings.length === 0 &&
     brandScan.findings.length === 0 &&
+    promptBudget.violations.length === 0 &&
     missingScripts.length === 0 &&
     testQuality.violations.length === 0;
   const exitCode = ok ? 0 : 1;
@@ -2790,6 +2793,12 @@ export function runHygiene(options = {}) {
       scannedFiles: brandScan.scannedFiles,
       findingCount: brandScan.findings.length,
       findings: brandScan.findings,
+    },
+    promptBudget: {
+      ok: promptBudget.ok,
+      violationCount: promptBudget.violations.length,
+      checks: promptBudget.checks,
+      violations: promptBudget.violations,
     },
     testScripts: {
       checkedPackages: testScripts.length,
@@ -2907,7 +2916,20 @@ export function runHygiene(options = {}) {
   }
 
   process.stdout.write(
-    `\nHygiene Result: ${ok ? "PASS" : "FAIL"} (${leakScan.findings.length} leak finding(s), ${brandScan.findings.length} brand violation(s), ${missingScripts.length} package(s) missing runnable test script, ${testQuality.violations.length} test-quality violation(s))\n`,
+    `\n=== Prompt Byte Budget Gate (${promptBudget.checks.length} prompt targets) ===\n`,
+  );
+  if (promptBudget.violations.length === 0) {
+    const summaryLine = promptBudget.checks.map((c) => `${c.id}=${c.bytes}/${c.maxBytes}B`).join(", ");
+    process.stdout.write(`PASS: All assistant prompt byte budgets & framing checks satisfied (${summaryLine}).\n`);
+  } else {
+    process.stderr.write(`FAIL: ${promptBudget.violations.length} prompt budget/framing violation(s) detected:\n`);
+    for (const v of promptBudget.violations) {
+      process.stderr.write(`  x [${v.rule}] ${v.file} -- ${v.message}\n`);
+    }
+  }
+
+  process.stdout.write(
+    `\nHygiene Result: ${ok ? "PASS" : "FAIL"} (${leakScan.findings.length} leak finding(s), ${brandScan.findings.length} brand violation(s), ${promptBudget.violations.length} prompt-budget violation(s), ${missingScripts.length} package(s) missing runnable test script, ${testQuality.violations.length} test-quality violation(s))\n`,
   );
   return report;
 }

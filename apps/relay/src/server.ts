@@ -1,3 +1,4 @@
+import { ActionConflictError } from "./assistant/actionGuard.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -3259,15 +3260,23 @@ export class Relay {
     }
     const am = /^\/v1\/assistant\/actions\/([A-Za-z0-9_-]{1,40})$/.exec(path);
     if (am && req.method === "POST") {
-      const decision = (await readJson(req))?.decision;
+      const body = (await readJson(req)) as { decision?: unknown; payloadHash?: unknown } | null;
+      const decision = body?.decision;
       if (decision !== "confirm" && decision !== "cancel") {
         sendError(res, 400, "bad_request", "decision 需要是 confirm 或 cancel");
         return;
       }
+      const payloadHash = typeof body?.payloadHash === "string" && body.payloadHash.trim() ? body.payloadHash.trim() : undefined;
       try {
-        sendJson(res, 200, { item: await this.assistant.decide(am[1]!, decision) });
+        sendJson(res, 200, {
+          item: await this.assistant.decide(am[1]!, decision, payloadHash ? { payloadHash } : undefined),
+        });
       } catch (e) {
-        sendError(res, 404, "not_found", (e as Error).message);
+        if (e instanceof ActionConflictError) {
+          sendError(res, 409, "conflict", e.message);
+        } else {
+          sendError(res, 404, "not_found", (e as Error).message);
+        }
       }
       return;
     }

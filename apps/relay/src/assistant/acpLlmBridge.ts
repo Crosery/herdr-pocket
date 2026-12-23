@@ -17,6 +17,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { HANDOFF_MAX_PACKET_CHARS, HANDOFF_MESSAGE_PREFIX } from "./contextHandoff.ts";
+import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
 export interface ParsedAcpToolCalls {
@@ -170,6 +171,9 @@ export function parseAcpStructuredToolCalls(
 export function computeSafeStreamedTextPrefix(rawStreamed: string): string {
   if (!rawStreamed) return "";
   const leadingTrimmed = rawStreamed.trimStart();
+  if (isPotentialQuietPrefix(leadingTrimmed)) {
+    return "";
+  }
   const compactLeading = leadingTrimmed.replace(/\s+/g, "");
   if ("{\"tool_calls\":".startsWith(compactLeading) || compactLeading.startsWith("{\"tool_calls\"")) {
     return "";
@@ -277,7 +281,7 @@ export interface SplitAcpSystemResult {
   volatileContext: string;
 }
 
-const VOLATILE_STATUS_HEADING_RE = /^# 现况[（(][^\n]*[）)]\s*$/;
+const VOLATILE_STATUS_HEADING_RE = /^(?:# 现况[（(][^\n]*[）)]|# 本轮实时上下文)\s*$/;
 const VOLATILE_RECALLED_MEMORY_HEADER_RE = /^当前话题联想到的记忆：\s*$/;
 const MEMORY_SECTION_HEADING_RE = /^# 关于你我记着的事\s*$/;
 const MEMORY_BOUNDARY_LINE_RE = /^使用边界：/;
@@ -957,7 +961,15 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
 
     const exposeRelayTools = req.tools.length > 0 && req.toolChoice !== "none";
     const disableNativeTools = shouldDisableAcpNativeTools(cfg.harness, req.tools.length > 0);
-    const { stableSystem, volatileContext } = splitAcpStableSystemAndVolatileContext(req.system);
+    const { stableSystem, volatileContext } = req.compiledSystem
+      ? {
+          stableSystem:
+            deps.senderDeviceContext && !String(req.compiledSystem.stable).includes(deps.senderDeviceContext)
+              ? `${req.compiledSystem.stable}\n\n${deps.senderDeviceContext}`
+              : String(req.compiledSystem.stable),
+          volatileContext: req.compiledSystem.dynamic ? String(req.compiledSystem.dynamic) : "",
+        }
+      : splitAcpStableSystemAndVolatileContext(req.system);
     const systemWithTools = exposeRelayTools
       ? buildAcpSystemWithRelayToolProtocol(stableSystem, req.tools, { disableNativeTools })
       : stableSystem;

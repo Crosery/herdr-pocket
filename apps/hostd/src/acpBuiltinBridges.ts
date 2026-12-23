@@ -13,6 +13,28 @@ import { dirname, resolve as resolvePath } from "node:path";
 
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
 
+/** Default Claude CLI bridge environment variables disabling noisy silent-turn/todo reminders. */
+export const CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS: Readonly<Record<string, string>> = {
+  CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
+  CLAUDE_CODE_TODO_REMINDER_MODE: "off",
+};
+
+/** Builds child process env for a built-in CLI bridge, respecting explicit user env overrides. */
+export function buildBuiltinBridgeChildEnv(
+  kind: BuiltinAcpBridgeKind,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (kind === "claude-cli") {
+    for (const [key, value] of Object.entries(CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS)) {
+      if (env[key] === undefined) {
+        env[key] = value;
+      }
+    }
+  }
+  return env;
+}
+
 /** Per-CLI timeout for live model enumeration inside built-in bridges. */
 export const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8_000;
 /** Page size for paginated `codex app-server` `model/list` queries. */
@@ -703,6 +725,19 @@ function parseClaudeControlModels(models) {
   return out;
 }
 
+function buildChildEnvForKind() {
+  const env = { ...process.env };
+  if (kind === "claude-cli") {
+    if (env.CLAUDE_CODE_SILENT_TURN_REMINDER === undefined) {
+      env.CLAUDE_CODE_SILENT_TURN_REMINDER = "0";
+    }
+    if (env.CLAUDE_CODE_TODO_REMINDER_MODE === undefined) {
+      env.CLAUDE_CODE_TODO_REMINDER_MODE = "off";
+    }
+  }
+  return env;
+}
+
 function probeClaudeLiveModels() {
   return new Promise((resolve) => {
     let child;
@@ -716,7 +751,7 @@ function probeClaudeLiveModels() {
         "--verbose",
       ]);
       child = spawn(spec.command, spec.args, {
-        env: process.env,
+        env: buildChildEnvForKind(),
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -1348,7 +1383,7 @@ function runPromptTurn(reqId, params) {
     const spec = resolveCliSpawnSpec(targetBin, cliArgs);
     child = spawn(spec.command, spec.args, {
       cwd: session.cwd,
-      env: process.env,
+      env: buildChildEnvForKind(),
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,

@@ -4985,9 +4985,13 @@ export interface AssistantAction {
   session?: string;
   /** One line for people, e.g. 给「迁移脚本」发送：继续. */
   summary: string;
-  state: "pending" | "running" | "done" | "cancelled" | "failed" | "expired";
+  state: "pending" | "running" | "done" | "cancelled" | "failed" | "expired" | "outcome_unknown";
   /** What happened, once it is no longer pending. */
   result?: string;
+  /** Canonical SHA-256 digest of the sanitized action payload for anti-tamper / confirm verification. */
+  payloadHash?: string;
+  /** Epoch ms after which an unconfirmed pending action expires automatically. */
+  expiresAt?: number;
   createdAt: number;
 }
 
@@ -6225,6 +6229,8 @@ export type ServerFrame =
   | { type: "error"; error: RpcError }
   /** Assistant thread: a new item, or a newer version of one with the same id. Sent to viewers. */
   | { type: "assistant_item"; item: AssistantItem }
+  /** Incremental streaming delta for an active assistant item (lightweight supplement to full snapshots). */
+  | { type: "assistant_delta"; itemId: string; textDelta?: string; thinkingDelta?: string; seq: number }
   /** The assistant started or stopped working; `label` says on what. */
   | { type: "assistant_busy"; busy: boolean; label?: string }
   /** The thread was cleared or reminders changed: refetch GET /v1/assistant. */

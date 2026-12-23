@@ -300,6 +300,174 @@ export class Store {
     this.db.prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
   }
 
+  /**
+   * Atomically claims or cancels a pending assistant action inside a `BEGIN IMMEDIATE`
+   * write transaction so concurrent confirm/cancel clicks execute strictly once.
+   */
+  claimAssistantAction<
+    TItem extends {
+      id: string;
+      ts: number;
+      action?: {
+        id: string;
+        state: string;
+        createdAt: number;
+        expiresAt?: number;
+        payloadHash?: string;
+        result?: string;
+      };
+    },
+  >(
+    itemId: string,
+    actionId: string,
+    opts: {
+      nowMs: number;
+      ttlMs: number;
+      expectedPayloadHash?: string;
+      targetState: "running" | "cancelled";
+      cancelResult?: string;
+      expiredResult?: string;
+    },
+  ): {
+    status: "claimed" | "already_decided" | "conflict" | "expired" | "not_found";
+    item?: TItem;
+  } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT ts, json FROM assistant_items WHERE id = ?").get(itemId) as
+        | { ts: number; json: string }
+        | undefined;
+      if (!row) {
+        this.db.exec("ROLLBACK");
+        return { status: "not_found" };
+      }
+      const parsed = JSON.parse(row.json) as TItem;
+      const act = parsed.action;
+      if (!act || act.id !== actionId) {
+        this.db.exec("ROLLBACK");
+        return { status: "not_found" };
+      }
+      if (
+        opts.expectedPayloadHash !== undefined &&
+        act.payloadHash !== undefined &&
+        opts.expectedPayloadHash !== act.payloadHash
+      ) {
+        this.db.exec("ROLLBACK");
+        return { status: "conflict", item: parsed };
+      }
+      if (act.state !== "pending") {
+        this.db.exec("ROLLBACK");
+        return { status: "already_decided", item: parsed };
+      }
+      const deadline =
+        typeof act.expiresAt === "number" && Number.isFinite(act.expiresAt)
+          ? act.expiresAt
+          : act.createdAt + opts.ttlMs;
+      if (opts.nowMs > deadline) {
+        const expiredItem: TItem = {
+          ...parsed,
+          action: {
+            ...act,
+            state: "expired",
+            result: opts.expiredResult ?? "等了 10 分钟没确认，作废了。",
+          },
+        };
+        this.db
+          .prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)")
+          .run(itemId, row.ts, JSON.stringify(expiredItem));
+        this.db.exec("COMMIT");
+        return { status: "expired", item: expiredItem };
+      }
+      const claimedItem: TItem = {
+        ...parsed,
+        action: {
+          ...act,
+          state: opts.targetState,
+          ...(opts.targetState === "cancelled" ? { result: opts.cancelResult ?? "不做了" } : {}),
+        },
+      };
+      this.db
+        .prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)")
+        .run(itemId, row.ts, JSON.stringify(claimedItem));
+      this.db.exec("COMMIT");
+      return { status: "claimed", item: claimedItem };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Startup crash recovery inside `BEGIN IMMEDIATE`:
+   * - Any action left in `running` transitions to `outcome_unknown` (never auto-retried).
+   * - Any action left in `pending` transitions to `expired`.
+   */
+  recoverInterruptedAssistantActions<
+    TItem extends {
+      id: string;
+      ts: number;
+      action?: { id: string; state: string; result?: string };
+    },
+  >(opts?: {
+    runningResult?: string;
+    pendingResult?: string;
+  }): { recoveredRunning: number; expiredPending: number; updatedItems: TItem[] } {
+    const runningResult =
+      opts?.runningResult ?? "服务重启时该操作已在执行中，结果未知；请核实目标状态后再决定是否重做，系统不会自动重试。";
+    const pendingResult = opts?.pendingResult ?? "服务重启过，这个没执行。";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare("SELECT id, ts, json FROM assistant_items").all() as Array<{
+        id: string;
+        ts: number;
+        json: string;
+      }>;
+      let recoveredRunning = 0;
+      let expiredPending = 0;
+      const updatedItems: TItem[] = [];
+      const upsert = this.db.prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)");
+      for (const row of rows) {
+        let parsed: TItem;
+        try {
+          parsed = JSON.parse(row.json) as TItem;
+        } catch {
+          continue;
+        }
+        if (!parsed.action) continue;
+        if (parsed.action.state === "running") {
+          const next: TItem = {
+            ...parsed,
+            action: { ...parsed.action, state: "outcome_unknown", result: runningResult },
+          };
+          upsert.run(row.id, row.ts, JSON.stringify(next));
+          updatedItems.push(next);
+          recoveredRunning += 1;
+        } else if (parsed.action.state === "pending") {
+          const next: TItem = {
+            ...parsed,
+            action: { ...parsed.action, state: "expired", result: pendingResult },
+          };
+          upsert.run(row.id, row.ts, JSON.stringify(next));
+          updatedItems.push(next);
+          expiredPending += 1;
+        }
+      }
+      this.db.exec("COMMIT");
+      return { recoveredRunning, expiredPending, updatedItems };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
   /** Newest `limit` items, oldest first. */
   listAssistantItems<T>(limit: number): T[] {
     const rows = this.db.prepare("SELECT json FROM assistant_items ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as Array<{ json: string }>;

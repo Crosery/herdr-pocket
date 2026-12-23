@@ -1,0 +1,666 @@
+/**
+ * History serialization & atomic cross-turn context compaction (Shift-Left Locks #2 & #3).
+ *
+ * Lock #2 (`ModelHistoryEntry` + `SanitizedAssistantSpeech`):
+ * - `asAssistantSpeech()` strips `[已查：...]`, `[操作 act_xxx：...]`, `(mem_xxx)`, and
+ *   `[1跳联想]` contamination so internal telemetry logs NEVER enter `role: "assistant"`
+ *   as few-shot examples, while preserving `legacyNoticeCompat` formatting for proactive notices.
+ *
+ * Lock #3 (`AtomicToolExchangeUnit` + `CrossTurnRollingCompactor`):
+ * - Folds `assistant(tool_use)` + all corresponding `user(tool_result)` messages into
+ *   indivisible `AtomicToolExchangeUnit`s so compaction can ONLY slice at unit boundaries,
+ *   structurally preventing orphan `tool_use` / `tool_result` HTTP 400 errors.
+ * - Triggers rolling summary at 80% context window (and 90% prompt-cache TTL pre-compaction),
+ *   guarded by a 3-failure non-shrinking circuit breaker and a 160-char `<pocket_reply_language>`
+ *   anchor quoting the owner's own recent phrasing.
+ */
+import {
+  ASSISTANT_ATTACHMENT_LIMITS,
+  channelDisplayLabel,
+  isOpaqueProtocolSender,
+  stripRedundantChannelPrefix,
+  type Agent,
+  type AssistantAction,
+  type AssistantItem,
+  type AssistantOrigin,
+} from "@herdr-pocket/protocol";
+import type { AssistantAttachmentStore } from "./attachments.ts";
+import {
+  APPEND_ONLY_CONTEXT_HARD_CAP_CHARS,
+  APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS,
+  HANDOFF_ACK_ASSISTANT_TEXT,
+  HANDOFF_MESSAGE_PREFIX,
+  estimateTextTokens,
+  formatHandoffHeaderLine,
+  scrubHandoffText,
+  type PersistedHandoffCheckpoint,
+} from "./contextHandoff.ts";
+import type { ContentBlock, Msg } from "./llm.ts";
+import {
+  buildReplyLanguageAnchor,
+  stripInternalMemoryMarkers,
+  type DynamicTurnContext,
+} from "./promptCompiler.ts";
+import { clip, oneLine } from "./speech.ts";
+
+declare const CLEAN_SPEECH_BRAND: unique symbol;
+export type SanitizedAssistantSpeech = string & { readonly [CLEAN_SPEECH_BRAND]: true };
+
+export type ModelHistoryEntry =
+  | { readonly kind: "user"; readonly content: string | ContentBlock[] }
+  | { readonly kind: "assistant_speech"; readonly content: SanitizedAssistantSpeech }
+  | {
+      readonly kind: "tool_exchange";
+      readonly call: Extract<ContentBlock, { type: "tool_use" }>;
+      readonly result: Extract<ContentBlock, { type: "tool_result" }>;
+    }
+  | { readonly kind: "system_context"; readonly content: DynamicTurnContext };
+
+export interface SingleMsgUnit {
+  readonly kind: "single";
+  readonly messages: readonly [Msg];
+}
+
+export interface AtomicToolExchangeUnit {
+  readonly kind: "tool_exchange";
+  readonly assistantMsg: Msg;
+  readonly resultMsgs: readonly Msg[];
+  readonly toolUseIds: readonly string[];
+}
+
+export type HistoryUnit = SingleMsgUnit | AtomicToolExchangeUnit;
+
+/** Default rolling-summary trigger ratio (80% of context window). */
+export const CROSS_TURN_COMPACTION_TRIGGER_RATIO = 0.8;
+/** Prompt-cache TTL pre-compaction ratio (90% of cache TTL, e.g. 4.5m of 5m Anthropic ephemeral TTL). */
+export const CACHE_TTL_PRECOMPACT_RATIO = 0.9;
+/** Default Anthropic ephemeral prompt-cache TTL (5 minutes). */
+export const DEFAULT_PROMPT_CACHE_TTL_MS = 5 * 60_000;
+/** Minimum context utilization ratio before TTL-expiry pre-compaction activates. */
+export const CACHE_TTL_PRECOMPACT_MIN_WINDOW_RATIO = 0.5;
+/** Consecutive non-shrinking compactions allowed before tripping the circuit breaker open. */
+export const COMPACTION_MAX_CONSECUTIVE_FAILURES = 3;
+/** Minimum recent atomic units retained verbatim after cross-turn rolling compaction. */
+export const COMPACTION_MIN_RETAINED_UNITS = 4;
+/** Target summary max characters for rolled-up historical turns. */
+export const ROLLING_SUMMARY_MAX_CHARS = 2_400;
+/** Default user prompt cue attached alongside pure-image turns (no typed text). */
+const DEFAULT_PURE_IMAGE_USER_PROMPT = "请查看我附带的图片并结合上下文回复。";
+
+const STEP_LOG_LINE_RE = /^\[已查[：:][^\n]*\]\s*$/gm;
+const ACTION_LOG_LINE_RE = /^\[操作\s+act_[^\]]+\]\s*$/gm;
+const INLINE_STEP_LOG_PREFIX_RE = /\[已查[：:][^\]\n]*\]\s*/g;
+const INLINE_ACTION_LOG_TAG_RE = /\[操作\s+act_[^\]\n]*\]\s*/g;
+
+/**
+ * Branded constructor for clean assistant speech entering `role: "assistant"`.
+ * Strips internal tool traces (`[已查：...]`), action audit brackets (`[操作 act_xxx：...]`),
+ * and internal memory markers (`(mem_xxx)`, `[1跳联想]`).
+ */
+export function asAssistantSpeech(
+  raw: string,
+  opts?: { legacyNoticeCompat?: boolean },
+): SanitizedAssistantSpeech {
+  if (!raw) return "" as SanitizedAssistantSpeech;
+  let clean = raw
+    .replace(STEP_LOG_LINE_RE, "")
+    .replace(ACTION_LOG_LINE_RE, "")
+    .replace(INLINE_STEP_LOG_PREFIX_RE, "")
+    .replace(INLINE_ACTION_LOG_TAG_RE, "");
+  clean = stripInternalMemoryMarkers(clean);
+  if (!opts?.legacyNoticeCompat) {
+    clean = clean.replace(/\n{3,}/g, "\n\n").trim();
+  } else {
+    clean = clean.replace(/\n{3,}/g, "\n\n").trim();
+  }
+  return clean as SanitizedAssistantSpeech;
+}
+
+/** Converts typed `ModelHistoryEntry[]` back into wire `Msg[]`, keeping system context out of assistant speech. */
+export function serializeModelHistoryEntries(entries: readonly ModelHistoryEntry[]): Msg[] {
+  const out: Msg[] = [];
+  for (const entry of entries) {
+    if (entry.kind === "user") {
+      if (typeof entry.content === "string") pushUser(out, entry.content);
+      else out.push({ role: "user", content: entry.content });
+    } else if (entry.kind === "assistant_speech") {
+      if (entry.content.trim()) pushAssistant(out, entry.content);
+    } else if (entry.kind === "tool_exchange") {
+      out.push({ role: "assistant", content: [entry.call] });
+      out.push({ role: "user", content: [entry.result] });
+    } else if (entry.kind === "system_context") {
+      if (entry.content.trim()) pushUser(out, `[上下文说明]\n${entry.content}`);
+    }
+  }
+  return out;
+}
+
+export function pushUser(out: Msg[], text: string): void {
+  const last = out[out.length - 1];
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      last.content += `\n\n${text}`;
+    } else {
+      last.content.push({ type: "text", text });
+    }
+  } else {
+    out.push({ role: "user", content: text });
+  }
+}
+
+export function pushUserMultimodal(
+  out: Msg[],
+  text: string,
+  images: ReadonlyArray<{ mimeType: string; data: string }>,
+): void {
+  const cleanText = text.trim();
+  if (images.length === 0) {
+    if (cleanText) pushUser(out, cleanText);
+    return;
+  }
+  const blocks: ContentBlock[] = [{ type: "text", text: cleanText || DEFAULT_PURE_IMAGE_USER_PROMPT }];
+  for (const img of images) {
+    blocks.push({ type: "image", mimeType: img.mimeType, data: img.data });
+  }
+  const last = out[out.length - 1];
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      last.content = [{ type: "text", text: last.content }, ...blocks];
+    } else {
+      last.content.push(...blocks);
+    }
+  } else {
+    out.push({ role: "user", content: blocks });
+  }
+}
+
+export function pushAssistant(out: Msg[], text: string): void {
+  const last = out[out.length - 1];
+  if (last && last.role === "assistant" && typeof last.content === "string") last.content += `\n\n${text}`;
+  else out.push({ role: "assistant", content: text });
+}
+
+export function formatActionStateLabel(s: AssistantAction["state"]): string {
+  return {
+    pending: "等确认",
+    running: "执行中",
+    done: "已完成",
+    cancelled: "已取消",
+    failed: "失败",
+    expired: "已作废",
+    outcome_unknown: "结果未知",
+  }[s];
+}
+
+export function textOf(content: ContentBlock[]): string {
+  return content
+    .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+    .map((b) => b.text)
+    .join("")
+    .trim();
+}
+
+export function latestUserMessageText(messages: readonly Msg[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") {
+      const cleaned = m.content.trim();
+      if (cleaned && cleaned !== "[以下是此前的聊天记录。]") return cleaned;
+    } else if (Array.isArray(m.content)) {
+      const text = m.content
+        .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+        .map((b) => b.text)
+        .join(" ")
+        .trim();
+      if (text) return text;
+    }
+  }
+  return "";
+}
+
+/** Formats a compact channel/sender attribution prefix strictly for LLM history serialization. */
+export function formatUserOriginTagForLlm(origin: AssistantOrigin | undefined): string {
+  if (!origin || origin.channel === "app") return "";
+  const rawLabel = origin.channelLabel?.trim();
+  const chLabel = rawLabel && !isOpaqueProtocolSender(rawLabel) ? rawLabel : channelDisplayLabel(origin.channel);
+  const groupSuffix = origin.chatType === "group" && !chLabel.includes("群") ? "群" : "";
+  const baseChannel = `${chLabel}${groupSuffix}`;
+  const rawSender = origin.sender?.trim();
+  const cleanSender =
+    rawSender &&
+    !isOpaqueProtocolSender(rawSender) &&
+    rawSender !== baseChannel &&
+    rawSender !== `${baseChannel}聊` &&
+    rawSender !== chLabel
+      ? rawSender
+      : "";
+  return cleanSender ? `[${baseChannel} · ${cleanSender}]` : `[${baseChannel}]`;
+}
+
+/** Formats a proactive notice item in legacy-compatible form so owner follow-up pronouns resolve cleanly. */
+export function formatNoticeLineForHistory(
+  it: AssistantItem,
+  agents: readonly Agent[],
+  handleOf: (a: Agent) => string,
+): SanitizedAssistantSpeech {
+  const n = it.notice;
+  if (!n) return asAssistantSpeech(`（我主动告诉过你）${it.text}`, { legacyNoticeCompat: true });
+  const a = n.agent ? agents.find((x) => x.key === n.agent) : undefined;
+  const handle = a ? handleOf(a) : n.title.split(" · ")[0];
+  const content = [n.body, n.details].filter(Boolean).join("\n") || it.text;
+  const raw = n.agent
+    ? `（我主动告诉过你，关于 ${handle}，key=${n.agent}）${content}`
+    : `（我主动告诉过你）${content}`;
+  return asAssistantSpeech(raw, { legacyNoticeCompat: true });
+}
+
+/**
+ * Converts persisted thread items into clean LLM history `Msg[]`:
+ * - Purges `[已查：...]` and `[操作 act_xxx：...]` contamination from `role: "assistant"`.
+ * - Preserves append-only KV-cache prefix from `handoffCheckpoint.anchorItemId`.
+ * - Preserves `legacyNoticeCompat` notice formatting for owner follow-up resolution.
+ */
+export function buildMessagesFromThread(opts: {
+  freshItems: readonly AssistantItem[];
+  explicitLimit?: number;
+  handoffCheckpoint?: PersistedHandoffCheckpoint;
+  attachments?: AssistantAttachmentStore;
+  agents: readonly Agent[];
+  handleOf: (a: Agent) => string;
+}): Msg[] {
+  const { freshItems, explicitLimit, handoffCheckpoint, attachments, agents, handleOf } = opts;
+  const out: Msg[] = [];
+  let sourceItems: readonly AssistantItem[];
+
+  if (typeof explicitLimit === "number" && Number.isFinite(explicitLimit) && explicitLimit > 0) {
+    sourceItems = freshItems.slice(-Math.floor(explicitLimit));
+  } else {
+    sourceItems = freshItems;
+    if (handoffCheckpoint && freshItems.length > 0) {
+      let sliceFrom = -1;
+      if (handoffCheckpoint.anchorItemId) {
+        const idx = freshItems.findIndex((i) => i.id === handoffCheckpoint.anchorItemId);
+        if (idx >= 0) sliceFrom = idx + 1;
+      }
+      if (sliceFrom < 0) {
+        const idx = freshItems.findIndex((i) => i.ts > handoffCheckpoint.anchorTs);
+        if (idx >= 0) sliceFrom = idx;
+        else if (freshItems.every((i) => i.ts <= handoffCheckpoint.anchorTs)) sliceFrom = freshItems.length;
+      }
+      if (sliceFrom >= 0) {
+        out.push({
+          role: "user",
+          content: `${formatHandoffHeaderLine(handoffCheckpoint.usagePct, handoffCheckpoint.emergency)}\n${handoffCheckpoint.summary}`,
+        });
+        out.push({
+          role: "assistant",
+          content: HANDOFF_ACK_ASSISTANT_TEXT,
+        });
+        sourceItems = freshItems.slice(sliceFrom);
+      }
+    }
+    if (sourceItems.length > APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS) {
+      sourceItems = sourceItems.slice(-APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS);
+    }
+    let totalChars = 0;
+    let startIdx = sourceItems.length;
+    while (startIdx > 0) {
+      const nextLen = (sourceItems[startIdx - 1]!.text ?? "").length;
+      if (totalChars + nextLen > APPEND_ONLY_CONTEXT_HARD_CAP_CHARS && startIdx < sourceItems.length) {
+        break;
+      }
+      totalChars += nextLen;
+      startIdx -= 1;
+    }
+    if (startIdx > 0) {
+      sourceItems = sourceItems.slice(startIdx);
+    }
+  }
+
+  let lastNonUserIdx = -1;
+  for (let idx = sourceItems.length - 1; idx >= 0; idx -= 1) {
+    const candidate = sourceItems[idx]!;
+    if (!candidate.error && candidate.role !== "user") {
+      lastNonUserIdx = idx;
+      break;
+    }
+  }
+
+  let loadedTurnImages = 0;
+  for (let idx = 0; idx < sourceItems.length; idx += 1) {
+    const it = sourceItems[idx]!;
+    if (it.error) continue;
+    if (it.role === "user") {
+      const originTag = formatUserOriginTagForLlm(it.origin);
+      const bodyForLlm = originTag ? stripRedundantChannelPrefix(it.text, it.origin) : it.text;
+      const withOrigin = originTag ? `${originTag} ${bodyForLlm}` : bodyForLlm;
+      const baseText = it.via === "voice" ? `[语音] ${withOrigin}` : withOrigin;
+      const imageAtts = (it.attachments ?? []).filter((a) => a.kind === "image");
+      const isCurrentUserTurn = idx > lastNonUserIdx;
+      if (isCurrentUserTurn && imageAtts.length > 0 && attachments) {
+        const loaded: Array<{ mimeType: string; data: string }> = [];
+        const unavailableNames: string[] = [];
+        for (const att of imageAtts) {
+          if (loadedTurnImages >= ASSISTANT_ATTACHMENT_LIMITS.maxImages) break;
+          const img = attachments.readImageBase64(att.id);
+          if (img) {
+            loaded.push(img);
+            loadedTurnImages += 1;
+          } else {
+            unavailableNames.push(att.name);
+          }
+        }
+        const suffix =
+          unavailableNames.length > 0 ? `[部分附带图片暂不可读取：${unavailableNames.join("、")}]` : "";
+        const combinedText = [baseText.trim(), suffix].filter(Boolean).join("\n");
+        pushUserMultimodal(out, combinedText, loaded);
+      } else if (imageAtts.length > 0) {
+        const names = imageAtts.map((a) => a.name).join("、");
+        const historicalNote = `[此前附带图片：${names}]`;
+        const combinedText = [baseText.trim(), historicalNote].filter(Boolean).join("\n");
+        pushUser(out, combinedText);
+      } else if (baseText.trim()) {
+        pushUser(out, baseText);
+      }
+    } else if (it.role === "notice") {
+      pushAssistant(out, formatNoticeLineForHistory(it, agents, handleOf));
+    } else if (it.action) {
+      // Never inject `[操作 act_xxx：...]` telemetry brackets into `role: "assistant"`.
+      const cleanSpeech = it.text ? asAssistantSpeech(it.text) : ("" as SanitizedAssistantSpeech);
+      if (cleanSpeech) pushAssistant(out, cleanSpeech);
+    } else if (it.text) {
+      // Never prepend `[已查：...]` step telemetry into `role: "assistant"`.
+      const cleanSpeech = asAssistantSpeech(it.text);
+      if (cleanSpeech) pushAssistant(out, cleanSpeech);
+    }
+  }
+
+  if (out[0]?.role === "assistant") out.unshift({ role: "user", content: "[以下是此前的聊天记录。]" });
+  if (!out.length) out.push({ role: "user", content: "你好" });
+  return out;
+}
+
+function extractToolUseIds(msg: Msg): string[] {
+  if (msg.role !== "assistant" || !Array.isArray(msg.content)) return [];
+  const ids: string[] = [];
+  for (const blk of msg.content) {
+    if (blk.type === "tool_use" && blk.id) ids.push(blk.id);
+  }
+  return ids;
+}
+
+function hasMatchingToolResult(msg: Msg, expectedIds: ReadonlySet<string>): boolean {
+  if (msg.role !== "user" || !Array.isArray(msg.content)) return false;
+  return msg.content.some((blk) => blk.type === "tool_result" && expectedIds.has(blk.tool_use_id));
+}
+
+/**
+ * Folds a raw `Msg[]` stream into indivisible `HistoryUnit[]`:
+ * every `assistant(tool_use)` message is fused with ALL immediately following matching
+ * `user(tool_result)` messages into a single `AtomicToolExchangeUnit`.
+ */
+export function foldHistoryIntoAtomicUnits(messages: readonly Msg[]): HistoryUnit[] {
+  const units: HistoryUnit[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const cur = messages[i]!;
+    const toolUseIds = extractToolUseIds(cur);
+    if (toolUseIds.length > 0) {
+      const idSet = new Set(toolUseIds);
+      const resultMsgs: Msg[] = [];
+      let j = i + 1;
+      while (j < messages.length && hasMatchingToolResult(messages[j]!, idSet)) {
+        resultMsgs.push(messages[j]!);
+        j += 1;
+      }
+      units.push({
+        kind: "tool_exchange",
+        assistantMsg: cur,
+        resultMsgs,
+        toolUseIds,
+      });
+      i = j;
+      continue;
+    }
+    units.push({ kind: "single", messages: [cur] });
+    i += 1;
+  }
+  return units;
+}
+
+/** Flattens atomic `HistoryUnit[]` back into a wire-safe `Msg[]` sequence. */
+export function flattenHistoryUnits(units: readonly HistoryUnit[]): Msg[] {
+  const out: Msg[] = [];
+  for (const u of units) {
+    if (u.kind === "single") {
+      out.push(u.messages[0]);
+    } else {
+      out.push(u.assistantMsg, ...u.resultMsgs);
+    }
+  }
+  return out;
+}
+
+function estimateUnitTokens(unit: HistoryUnit): number {
+  const msgs = unit.kind === "single" ? unit.messages : [unit.assistantMsg, ...unit.resultMsgs];
+  let total = 0;
+  for (const m of msgs) {
+    if (typeof m.content === "string") {
+      total += estimateTextTokens(m.content) + 4;
+    } else {
+      for (const blk of m.content) {
+        if (blk.type === "text") total += estimateTextTokens(blk.text);
+        else if (blk.type === "tool_result") total += estimateTextTokens(blk.content) + 8;
+        else if (blk.type === "tool_use") total += estimateTextTokens(JSON.stringify(blk.input ?? {})) + 12;
+        else if (blk.type === "image") total += 1_600;
+      }
+    }
+  }
+  return total;
+}
+
+function summarizeHistoryUnit(unit: HistoryUnit): string {
+  if (unit.kind === "tool_exchange") {
+    const names = Array.isArray(unit.assistantMsg.content)
+      ? unit.assistantMsg.content
+          .filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use")
+          .map((b) => b.name)
+      : [];
+    const results = unit.resultMsgs
+      .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .filter((b): b is Extract<ContentBlock, { type: "tool_result" }> => b.type === "tool_result")
+      .map((b) => clip(oneLine(scrubHandoffText(b.content)), 120));
+    return `- [工具核查 ${names.join(",") || "tool"}] ${results.slice(0, 2).join("；") || "已完成"}`;
+  }
+  const msg = unit.messages[0];
+  const roleLabel = msg.role === "user" ? "用户" : "回复";
+  const text =
+    typeof msg.content === "string"
+      ? msg.content
+      : msg.content
+          .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+          .map((b) => b.text)
+          .join(" ");
+  const clean = clip(oneLine(scrubHandoffText(text)), 160);
+  return clean ? `- ${roleLabel}：${clean}` : "";
+}
+
+export interface CrossTurnCompactionInput {
+  messages: readonly Msg[];
+  contextWindowTokens: number;
+  nowMs?: number;
+  lastCacheHitMs?: number;
+  cacheTtlMs?: number;
+  triggerRatio?: number;
+  minRetainedUnits?: number;
+  customSummarizer?: (archivedUnits: readonly HistoryUnit[]) => string;
+}
+
+export interface CrossTurnCompactionResult {
+  compacted: boolean;
+  reason: "below_threshold" | "circuit_open" | "non_shrinking" | "window_80pct" | "cache_ttl_90pct";
+  messages: Msg[];
+  tokensBefore: number;
+  tokensAfter: number;
+  archivedUnits: number;
+  retainedUnits: number;
+  circuitOpen: boolean;
+  consecutiveFailures: number;
+  replyLanguageAnchor: string;
+}
+
+/**
+ * Stateful cross-turn rolling compactor with:
+ * - Atomic `HistoryUnit` slicing (never splits `tool_use`/`tool_result` pairs)
+ * - 80% window rolling summary trigger + 90% cache-TTL pre-compaction trigger
+ * - 3 consecutive non-shrinking failures circuit breaker
+ * - 160-character `<pocket_reply_language>` owner-phrasing anchor
+ */
+export class CrossTurnRollingCompactor {
+  private consecutiveNonShrinking = 0;
+  private circuitOpen = false;
+
+  get state(): { circuitOpen: boolean; consecutiveFailures: number } {
+    return { circuitOpen: this.circuitOpen, consecutiveFailures: this.consecutiveNonShrinking };
+  }
+
+  resetCircuit(): void {
+    this.consecutiveNonShrinking = 0;
+    this.circuitOpen = false;
+  }
+
+  compact(input: CrossTurnCompactionInput): CrossTurnCompactionResult {
+    const units = foldHistoryIntoAtomicUnits(input.messages);
+    const tokensBefore = units.reduce((sum, u) => sum + estimateUnitTokens(u), 0);
+    const windowTokens = Math.max(1_024, Math.floor(input.contextWindowTokens));
+    const triggerRatio = input.triggerRatio ?? CROSS_TURN_COMPACTION_TRIGGER_RATIO;
+    const minRetained = Math.max(1, input.minRetainedUnits ?? COMPACTION_MIN_RETAINED_UNITS);
+    const windowRatio = tokensBefore / windowTokens;
+
+    const cacheTtlMs = input.cacheTtlMs ?? DEFAULT_PROMPT_CACHE_TTL_MS;
+    const elapsedSinceCache =
+      typeof input.nowMs === "number" && typeof input.lastCacheHitMs === "number"
+        ? Math.max(0, input.nowMs - input.lastCacheHitMs)
+        : 0;
+    const ttlPrecompactDue =
+      cacheTtlMs > 0 &&
+      elapsedSinceCache >= cacheTtlMs * CACHE_TTL_PRECOMPACT_RATIO &&
+      windowRatio >= CACHE_TTL_PRECOMPACT_MIN_WINDOW_RATIO;
+
+    if (this.circuitOpen) {
+      return {
+        compacted: false,
+        reason: "circuit_open",
+        messages: [...input.messages],
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        archivedUnits: 0,
+        retainedUnits: units.length,
+        circuitOpen: true,
+        consecutiveFailures: this.consecutiveNonShrinking,
+        replyLanguageAnchor: "",
+      };
+    }
+
+    const triggerReason: "window_80pct" | "cache_ttl_90pct" | null =
+      windowRatio >= triggerRatio ? "window_80pct" : ttlPrecompactDue ? "cache_ttl_90pct" : null;
+
+    if (!triggerReason || units.length <= minRetained) {
+      return {
+        compacted: false,
+        reason: "below_threshold",
+        messages: [...input.messages],
+        tokensBefore,
+        tokensAfter: tokensBefore,
+        archivedUnits: 0,
+        retainedUnits: units.length,
+        circuitOpen: false,
+        consecutiveFailures: this.consecutiveNonShrinking,
+        replyLanguageAnchor: "",
+      };
+    }
+
+    const cutUnitIdx = Math.max(1, units.length - minRetained);
+    const archivedUnits = units.slice(0, cutUnitIdx);
+    const retainedUnits = units.slice(cutUnitIdx);
+
+    const recentOwnerQuotes: string[] = [];
+    for (const u of [...archivedUnits, ...retainedUnits]) {
+      if (u.kind !== "single") continue;
+      const m = u.messages[0];
+      if (m.role !== "user") continue;
+      const txt =
+        typeof m.content === "string"
+          ? m.content
+          : m.content
+              .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
+              .map((b) => b.text)
+              .join(" ");
+      if (txt.trim() && !txt.trim().startsWith(HANDOFF_MESSAGE_PREFIX)) {
+        recentOwnerQuotes.push(txt.trim());
+      }
+    }
+    const languageAnchor = buildReplyLanguageAnchor(recentOwnerQuotes);
+
+    const summaryBody = input.customSummarizer
+      ? input.customSummarizer(archivedUnits)
+      : clip(
+          archivedUnits
+            .map(summarizeHistoryUnit)
+            .filter(Boolean)
+            .join("\n"),
+          ROLLING_SUMMARY_MAX_CHARS,
+        );
+
+    const usagePct = Math.min(100, Math.round(windowRatio * 100));
+    const summaryContent = [
+      formatHandoffHeaderLine(usagePct, false),
+      summaryBody || "- 已归档较早对话上下文。",
+      languageAnchor,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const nextUnits: HistoryUnit[] = [
+      { kind: "single", messages: [{ role: "user", content: summaryContent }] },
+      { kind: "single", messages: [{ role: "assistant", content: HANDOFF_ACK_ASSISTANT_TEXT }] },
+      ...retainedUnits,
+    ];
+    const nextMessages = flattenHistoryUnits(nextUnits);
+    const tokensAfter = nextUnits.reduce((sum, u) => sum + estimateUnitTokens(u), 0);
+
+    if (tokensAfter >= tokensBefore) {
+      this.consecutiveNonShrinking += 1;
+      if (this.consecutiveNonShrinking >= COMPACTION_MAX_CONSECUTIVE_FAILURES) {
+        this.circuitOpen = true;
+      }
+      return {
+        compacted: false,
+        reason: "non_shrinking",
+        messages: [...input.messages],
+        tokensBefore,
+        tokensAfter,
+        archivedUnits: 0,
+        retainedUnits: units.length,
+        circuitOpen: this.circuitOpen,
+        consecutiveFailures: this.consecutiveNonShrinking,
+        replyLanguageAnchor: languageAnchor,
+      };
+    }
+
+    this.consecutiveNonShrinking = 0;
+    return {
+      compacted: true,
+      reason: triggerReason,
+      messages: nextMessages,
+      tokensBefore,
+      tokensAfter,
+      archivedUnits: archivedUnits.length,
+      retainedUnits: retainedUnits.length,
+      circuitOpen: false,
+      consecutiveFailures: 0,
+      replyLanguageAnchor: languageAnchor,
+    };
+  }
+}
