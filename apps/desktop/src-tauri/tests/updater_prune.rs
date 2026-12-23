@@ -1,14 +1,15 @@
 use herdr_pocket_desktop_lib::updater_prune::{
-    compare_semver_str, extract_installer_version, is_installer_file_name, prune_after_verified_download,
-    prune_updates_dir, PruneUpdatesOptions, MAX_RETAINED_INSTALLERS, STALE_PART_AGE,
-    STALE_STAGE_AGE,
+    compare_semver_str, extract_installer_version, is_installer_file_name,
+    is_protected_entry_name, prune_after_verified_download, prune_updates_dir,
+    PruneUpdatesOptions, MAX_RETAINED_INSTALLERS, STALE_PART_AGE, STALE_STAGE_AGE,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 struct TempDirGuard(PathBuf);
@@ -118,6 +119,7 @@ fn startup_prune_clears_17_legacy_artifacts_while_preserving_helpers_locks_logs_
             download_in_flight: false,
             is_startup: true,
             now,
+            should_abort: None,
         },
     );
 
@@ -180,6 +182,7 @@ fn in_flight_download_preserves_active_and_recent_parts_but_prunes_stale_6h_orph
             download_in_flight: true,
             is_startup: false,
             now,
+            should_abort: None,
         },
     );
 
@@ -202,6 +205,7 @@ fn in_flight_download_preserves_active_and_recent_parts_but_prunes_stale_6h_orph
             download_in_flight: false,
             is_startup: false,
             now,
+            should_abort: None,
         },
     );
     assert_eq!(report_idle.removed_files, 2);
@@ -254,6 +258,7 @@ fn symlinks_inside_updates_and_stage_dirs_never_follow_or_delete_external_target
             download_in_flight: false,
             is_startup: true,
             now,
+            should_abort: None,
         },
     );
 
@@ -433,19 +438,32 @@ fn post_verify_prune_keeps_verified_final_path_and_stage_age_threshold_is_enforc
     write_file_with_mtime(&updates.join(leftover_part), b"stale-part", now);
     write_file_with_mtime(&updates.join("relaunch.sh"), b"#!/bin/sh", old);
     write_file_with_mtime(&updates.join("apply-update.log"), b"log", old);
+    write_file_with_mtime(
+        &updates.join("staged/Herdr Pocket.app/Contents/Info.plist"),
+        b"active-staged",
+        old,
+    );
 
-    let post_report =
-        prune_after_verified_download(&updates, verified, "0.3.46-beta.13", "0.3.46-beta.11");
+    let post_report = prune_after_verified_download(
+        &updates,
+        verified,
+        Some("staged"),
+        "0.3.46-beta.13",
+        "0.3.46-beta.11",
+        None,
+    );
     assert_eq!(post_report.removed_files, 3);
+    assert_eq!(post_report.removed_dirs, 0);
     assert_eq!(post_report.warnings, 0);
     assert!(updates.join(verified).is_file());
+    assert!(updates.join("staged/Herdr Pocket.app/Contents/Info.plist").is_file());
     assert!(updates.join("relaunch.sh").is_file());
     assert!(updates.join("apply-update.log").is_file());
     assert!(!updates.join(older_beta12).exists());
     assert!(!updates.join(older_beta11).exists());
     assert!(!updates.join(leftover_part).exists());
 
-    // Deterministic stage-* threshold test via injected clock (no sleeps).
+    // Deterministic stage-* and `staged` threshold test via injected clock (no sleeps).
     let stage_dir = updates.join("stage-live");
     fs::create_dir_all(&stage_dir).unwrap();
     fs::write(stage_dir.join("app.bin"), b"staging-bytes").unwrap();
@@ -453,6 +471,20 @@ fn post_verify_prune_keeps_verified_final_path_and_stage_age_threshold_is_enforc
         .unwrap()
         .modified()
         .unwrap();
+
+    // Remove the earlier old `staged` first via startup prune (when not preserved) and confirm cleanup.
+    let clean_staged = prune_updates_dir(
+        &updates,
+        PruneUpdatesOptions {
+            preserve_names: [verified.to_string(), "stage-live".to_string()].into_iter().collect(),
+            is_startup: true,
+            now: stage_mtime,
+            ..Default::default()
+        },
+    );
+    assert_eq!(clean_staged.removed_dirs, 1);
+    assert!(!updates.join("staged").exists());
+    assert!(stage_dir.is_dir());
 
     // Non-startup, 1s under STALE_STAGE_AGE (1h) -> retained.
     let before_threshold = prune_updates_dir(
@@ -514,8 +546,9 @@ fn numeric_prerelease_and_platform_suffix_and_unversioned_and_unexpected_files_b
     let b10 = "herdr-pocket-0.3.46-beta.10-macos-arm64.dmg";
     write_file_with_mtime(&tmp.path().join(b2), b"b2", now - Duration::from_secs(60));
     write_file_with_mtime(&tmp.path().join(b10), b"b10", now - Duration::from_secs(60));
-    // Non-installer unexpected file & unrelated subdir (`staged/`) must never be touched.
+    // Non-installer unexpected file & unrelated subdir must never be touched; unprotected `staged/` IS pruned.
     write_file_with_mtime(&tmp.path().join("notes.txt"), b"keep-notes", now - Duration::from_secs(60));
+    write_file_with_mtime(&tmp.path().join("custom-meta/info.json"), b"{}", now - Duration::from_secs(60));
     write_file_with_mtime(&tmp.path().join("staged/Herdr Pocket.app/Info.plist"), b"plist", now - Duration::from_secs(60));
 
     let rep1 = prune_updates_dir(
@@ -528,10 +561,12 @@ fn numeric_prerelease_and_platform_suffix_and_unversioned_and_unexpected_files_b
         },
     );
     assert_eq!(rep1.removed_files, 1);
+    assert_eq!(rep1.removed_dirs, 1);
     assert!(!tmp.path().join(b2).exists());
     assert!(tmp.path().join(b10).is_file());
     assert!(tmp.path().join("notes.txt").is_file());
-    assert!(tmp.path().join("staged/Herdr Pocket.app/Info.plist").is_file());
+    assert!(tmp.path().join("custom-meta/info.json").is_file());
+    assert!(!tmp.path().join("staged").exists());
 
     // Stable release with `-macos-arm64` suffix must NOT be misparsed as prerelease `0.3.46-macos-arm64` (< 0.3.46-rc.1).
     let tmp_rc = TempDirGuard::new("rc-vs-stable");
@@ -609,4 +644,234 @@ fn best_effort_records_warning_on_unreadable_stage_dir_without_blocking_other_pr
             "permission error on locked stage dir must be counted in warnings"
         );
     }
+}
+
+#[test]
+fn should_abort_callback_immediately_halts_remaining_deletions_without_toctou_race() {
+    let tmp = TempDirGuard::new("abort-callback");
+    let updates = tmp.path().join("updates");
+    fs::create_dir_all(&updates).unwrap();
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(7200);
+
+    for n in 1..=6 {
+        write_file_with_mtime(
+            &updates.join(format!("herdr-pocket-0.3.46-beta.{n}-macos-arm64.dmg")),
+            b"payload",
+            old,
+        );
+    }
+
+    // (1) Pre-armed abort stops before deleting a single file.
+    let pre_aborted = Arc::new(AtomicBool::new(true));
+    let pre_flag = Arc::clone(&pre_aborted);
+    let rep_pre = prune_updates_dir(
+        &updates,
+        PruneUpdatesOptions {
+            current_version: Some("0.3.46-beta.11".to_string()),
+            is_startup: true,
+            now,
+            should_abort: Some(Arc::new(move || pre_flag.load(AtomicOrdering::SeqCst))),
+            ..Default::default()
+        },
+    );
+    assert!(rep_pre.aborted);
+    assert_eq!(rep_pre.removed_files, 0);
+    assert_eq!(fs::read_dir(&updates).unwrap().count(), 6);
+
+    // (2) Mid-flight abort triggered right after the 1st file is deleted blocks the remaining 5.
+    let dir_watch = updates.clone();
+    let rep_mid = prune_updates_dir(
+        &updates,
+        PruneUpdatesOptions {
+            current_version: Some("0.3.46-beta.11".to_string()),
+            is_startup: true,
+            now,
+            should_abort: Some(Arc::new(move || {
+                fs::read_dir(&dir_watch).map(|rd| rd.count() < 6).unwrap_or(true)
+            })),
+            ..Default::default()
+        },
+    );
+    assert!(rep_mid.aborted);
+    assert_eq!(rep_mid.removed_files, 1);
+    assert_eq!(fs::read_dir(&updates).unwrap().count(), 5);
+}
+
+#[test]
+fn extract_installer_version_handles_app_tar_gz_dot_boundaries_and_hyphen_prereleases() {
+    // (1) .app.tar.gz must NOT leak `.app` into the prerelease tag.
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46-beta.11.app.tar.gz").as_deref(),
+        Some("0.3.46-beta.11")
+    );
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46.app.tar.gz").as_deref(),
+        Some("0.3.46")
+    );
+
+    // (2) Non-digit `.` boundaries around version while strictly rejecting 4-part numbers.
+    assert_eq!(
+        extract_installer_version("Herdr.Pocket.0.3.46-beta.11.dmg").as_deref(),
+        Some("0.3.46-beta.11")
+    );
+    assert_eq!(
+        extract_installer_version("Herdr.Pocket.v0.3.46.dmg").as_deref(),
+        Some("0.3.46")
+    );
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46.x64.msi").as_deref(),
+        Some("0.3.46")
+    );
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46-beta.11.x64.msi").as_deref(),
+        Some("0.3.46-beta.11")
+    );
+    assert_eq!(extract_installer_version("herdr-pocket-1.2.3.4-macos.dmg"), None);
+    assert_eq!(extract_installer_version("foo.1.2.3.4.dmg"), None);
+    assert_eq!(extract_installer_version("foo-0.1.2.3.dmg"), None);
+
+    // (3) Hyphenated numeric prerelease (`-beta-11-macos-arm64`) normalizes without swallowing platform.
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46-beta-11-macos-arm64.dmg").as_deref(),
+        Some("0.3.46-beta.11")
+    );
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46-beta-2-macos-arm64.dmg").as_deref(),
+        Some("0.3.46-beta.2")
+    );
+    assert_eq!(
+        extract_installer_version("herdr-pocket-0.3.46-beta-10-macos-arm64.dmg").as_deref(),
+        Some("0.3.46-beta.10")
+    );
+
+    // End-to-end prune verification across all 3 filename edge cases.
+    let tmp = TempDirGuard::new("filename-boundaries");
+    let now = SystemTime::now();
+    let old = now - Duration::from_secs(600);
+    let obsolete_files = [
+        "herdr-pocket-0.3.46-beta.11.app.tar.gz",
+        "Herdr.Pocket.0.3.46-beta.11.dmg",
+        "herdr-pocket-0.3.46-beta.10.x64.msi",
+        "herdr-pocket-0.3.46-beta-11-macos-arm64.dmg",
+        "herdr-pocket-0.3.46-beta-2-macos-arm64.dmg",
+    ];
+    for name in obsolete_files {
+        write_file_with_mtime(&tmp.path().join(name), b"obs", old);
+    }
+    let newer = "herdr-pocket-0.3.46-beta-12-macos-arm64.dmg";
+    write_file_with_mtime(&tmp.path().join(newer), b"newer", now - Duration::from_secs(30));
+
+    let rep = prune_updates_dir(
+        tmp.path(),
+        PruneUpdatesOptions {
+            current_version: Some("0.3.46-beta.11".to_string()),
+            is_startup: true,
+            now,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep.removed_files, obsolete_files.len());
+    for name in obsolete_files {
+        assert!(!tmp.path().join(name).exists(), "{name} must be pruned");
+    }
+    assert!(tmp.path().join(newer).is_file());
+}
+
+#[test]
+fn preserve_names_matches_platform_case_sensitivity_rules() {
+    let mut preserve = BTreeSet::new();
+    preserve.insert("HERDR-POCKET-0.3.46-BETA.11-MACOS-ARM64.DMG".to_string());
+    let lower_name = "herdr-pocket-0.3.46-beta.11-macos-arm64.dmg";
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        assert!(is_protected_entry_name(lower_name, &preserve));
+        let tmp = TempDirGuard::new("case-insensitive-preserve");
+        let now = SystemTime::now();
+        write_file_with_mtime(&tmp.path().join(lower_name), b"keep", now - Duration::from_secs(600));
+        let rep = prune_updates_dir(
+            tmp.path(),
+            PruneUpdatesOptions {
+                current_version: Some("0.3.46-beta.11".to_string()),
+                preserve_names: preserve,
+                is_startup: true,
+                now,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep.removed_files, 0);
+        assert!(tmp.path().join(lower_name).is_file());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assert!(!is_protected_entry_name(lower_name, &preserve));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_startup_prune_cleans_only_empty_dead_pid_mountpoints_and_never_recurses() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let spawn_reaped_pid = || -> u32 {
+        let mut child = Command::new("/usr/bin/true").spawn().expect("spawn /usr/bin/true");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    };
+
+    let tmp = TempDirGuard::new("macos-mnt-prune");
+    let updates = tmp.path().join("updates");
+    let external = tmp.path().join("external-dir");
+    fs::create_dir_all(&updates).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), b"external").unwrap();
+
+    let dead_empty_pid = spawn_reaped_pid();
+    let dead_nonempty_pid = spawn_reaped_pid();
+    let dead_symlink_pid = spawn_reaped_pid();
+    let live_pid = std::process::id();
+
+    let mnt_live = updates.join(format!("mnt-{live_pid}"));
+    let mnt_dead_empty = updates.join(format!("mnt-{dead_empty_pid}"));
+    let mnt_dead_nonempty = updates.join(format!("mnt-{dead_nonempty_pid}"));
+    let mnt_bad_suffix = updates.join("mnt-notapid");
+    let mnt_symlink = updates.join(format!("mnt-{dead_symlink_pid}"));
+
+    fs::create_dir_all(&mnt_live).unwrap();
+    fs::create_dir_all(&mnt_dead_empty).unwrap();
+    fs::create_dir_all(&mnt_dead_nonempty).unwrap();
+    fs::write(mnt_dead_nonempty.join("still-mounted.txt"), b"do-not-delete").unwrap();
+    fs::create_dir_all(&mnt_bad_suffix).unwrap();
+    symlink(&external, &mnt_symlink).unwrap();
+
+    let now = SystemTime::now();
+
+    // Non-startup mode must NOT touch mnt-* at all.
+    let rep_non_startup = prune_updates_dir(
+        &updates,
+        PruneUpdatesOptions { is_startup: false, now, ..Default::default() },
+    );
+    assert_eq!(rep_non_startup.removed_dirs, 0);
+    assert!(mnt_dead_empty.is_dir());
+
+    // Startup mode: removes ONLY empty dead-PID mnt-*, preserves live PID & bad suffix, skips symlink,
+    // and refuses to recursively delete non-empty dead-PID mnt-* (recording a warning).
+    let rep_startup = prune_updates_dir(
+        &updates,
+        PruneUpdatesOptions { is_startup: true, now, ..Default::default() },
+    );
+    assert_eq!(rep_startup.removed_dirs, 1);
+    assert!(!mnt_dead_empty.exists(), "empty dead-PID mnt-* should be removed");
+    assert!(mnt_live.is_dir(), "current-process mnt-<pid> must never be touched");
+    assert!(mnt_bad_suffix.is_dir(), "non-numeric mnt-* must be skipped");
+    assert!(
+        mnt_dead_nonempty.join("still-mounted.txt").is_file(),
+        "non-empty dead-PID mnt-* must NEVER be recursively deleted"
+    );
+    assert!(rep_startup.warnings >= 1);
+    assert!(rep_startup.skipped_symlinks >= 1);
+    assert!(external.join("keep.txt").is_file());
 }

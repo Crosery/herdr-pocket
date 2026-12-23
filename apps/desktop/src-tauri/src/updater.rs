@@ -3,7 +3,8 @@
 
 use crate::updater_prune::{
     compare_semver_str, insert_running_exe_if_inside, is_valid_semver_tag,
-    prune_after_verified_download, prune_updates_dir, PruneReport, PruneUpdatesOptions,
+    prune_after_verified_download, prune_updates_dir, top_entry_name_under, PruneReport,
+    PruneUpdatesOptions,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -923,62 +924,52 @@ struct ApiAsset {
     digest: Option<String>,
 }
 
+fn prune_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn log_prune_report(trigger: &str, report: &PruneReport) {
     if report.removed_files > 0 || report.removed_dirs > 0 || report.warnings > 0 {
         crate::logging::info(
             "updater",
             "pruned updates directory",
             serde_json::json!({
-                "trigger": trigger,
-                "removedFiles": report.removed_files,
-                "removedDirs": report.removed_dirs,
-                "freedBytes": report.freed_bytes,
-                "skippedSymlinks": report.skipped_symlinks,
-                "warnings": report.warnings,
+                "trigger": trigger, "removedFiles": report.removed_files, "removedDirs": report.removed_dirs,
+                "freedBytes": report.freed_bytes, "skippedSymlinks": report.skipped_symlinks, "warnings": report.warnings,
             }),
         );
     }
 }
 
 pub(crate) fn spawn_startup_prune(current_version: String) {
-    let _ = std::thread::Builder::new()
-        .name("pocket-update-prune".into())
-        .spawn(move || {
-            let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
-            if DOWNLOADING.load(Ordering::SeqCst) || is_applying_update() {
-                return;
-            }
-            let Ok(dir) = updates_dir() else {
-                return;
-            };
-            let mut preserve_names = std::collections::BTreeSet::new();
-            insert_running_exe_if_inside(&dir, &mut preserve_names);
-            if let Ok(guard) = staged_slot().lock() {
-                if let Some(s) = guard.as_ref() {
-                    for p in [Some(&s.staged_path), s.installer_path.as_ref()].into_iter().flatten() {
-                        if let Ok(rel) = p.strip_prefix(&dir) {
-                            if let Some(first) = rel.components().next() {
-                                preserve_names.insert(first.as_os_str().to_string_lossy().into_owned());
-                            }
-                        }
-                    }
+    let _ = std::thread::Builder::new().name("pocket-update-prune".into()).spawn(move || {
+        let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
+        let _lock = prune_lock();
+        if DOWNLOADING.load(Ordering::SeqCst) || is_applying_update() { return; }
+        let Ok(dir) = updates_dir() else { return; };
+        let mut preserve_names = std::collections::BTreeSet::new();
+        insert_running_exe_if_inside(&dir, &mut preserve_names);
+        if let Ok(guard) = staged_slot().lock() {
+            if let Some(s) = guard.as_ref() {
+                for p in [Some(&s.staged_path), s.installer_path.as_ref()].into_iter().flatten() {
+                    if let Some(name) = top_entry_name_under(&dir, p) { preserve_names.insert(name); }
                 }
             }
-            if DOWNLOADING.load(Ordering::SeqCst) || is_applying_update() {
-                return;
-            }
-            let report = prune_updates_dir(
-                &dir,
-                PruneUpdatesOptions {
-                    current_version: Some(current_version),
-                    preserve_names,
-                    download_in_flight: false,
-                    is_startup: true,
-                    now: std::time::SystemTime::now(),
-                },
-            );
-            log_prune_report("startup", &report);
-        });
+        }
+        let report = prune_updates_dir(
+            &dir,
+            PruneUpdatesOptions {
+                current_version: Some(current_version),
+                preserve_names,
+                download_in_flight: false,
+                is_startup: true,
+                now: std::time::SystemTime::now(),
+                should_abort: Some(Arc::new(|| DOWNLOADING.load(Ordering::SeqCst) || is_applying_update())),
+            },
+        );
+        log_prune_report("startup", &report);
+    });
 }
 
 fn api_release_to_github_latest(parsed: ApiRelease) -> Option<GithubLatestRelease> {
@@ -1519,6 +1510,7 @@ pub async fn update_download_and_stage(
     }
     let epoch = DOWNLOAD_EPOCH.load(Ordering::SeqCst);
     let _dl_guard = DownloadGuard;
+    drop(prune_lock());
 
     let dir = updates_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
@@ -1685,18 +1677,6 @@ pub async fn update_download_and_stage(
         return Err("SUPERSEDED_BY_NEWER_RELEASE".into());
     }
 
-    let (prune_dir, prune_asset, prune_ver, running_ver) = (
-        dir.clone(),
-        asset_name.clone(),
-        clean_ver.clone(),
-        app.package_info().version.to_string(),
-    );
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let report = prune_after_verified_download(&prune_dir, &prune_asset, &prune_ver, &running_ver);
-        log_prune_report("post-verify", &report);
-    })
-    .await;
-
     emit_progress(
         &app,
         UpdateProgressEvent {
@@ -1759,6 +1739,7 @@ pub async fn update_download_and_stage(
         }
     };
 
+    let staged_top = top_entry_name_under(&dir, &staged_path);
     if let Ok(mut guard) = staged_slot().lock() {
         *guard = Some(StagedUpdate {
             version: clean_ver.clone(),
@@ -1766,6 +1747,19 @@ pub async fn update_download_and_stage(
             installer_path,
         });
     }
+    let (prune_dir, prune_asset, prune_ver, running_ver) = (
+        dir, asset_name, clean_ver.clone(), app.package_info().version.to_string(),
+    );
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _lock = prune_lock();
+        if is_applying_update() { return; }
+        let report = prune_after_verified_download(
+            &prune_dir, &prune_asset, staged_top.as_deref(), &prune_ver, &running_ver,
+            Some(Arc::new(is_applying_update)),
+        );
+        log_prune_report("post-stage", &report);
+    })
+    .await;
 
     emit_progress(
         &app,
@@ -1790,6 +1784,7 @@ pub async fn update_download_and_stage(
 pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
     let mut apply_guard =
         ApplyGuard::acquire().ok_or_else(|| "正在重启并应用更新，请稍候".to_string())?;
+    drop(prune_lock());
 
     let staged = staged_slot()
         .lock()
