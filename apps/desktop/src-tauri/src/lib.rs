@@ -38,6 +38,7 @@ mod redact;
 mod relaylog;
 mod resources;
 pub mod updater;
+pub mod updater_prune;
 mod voice;
 mod voice_ai;
 pub mod warm_pool;
@@ -1060,6 +1061,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
     relaylog::start(handle.clone());
+    updater::spawn_startup_prune(pkg.version.to_string());
     // Offload disk/TCC startup probes from the AppKit main thread so `applicationDidFinishLaunching`
     // checks in with LaunchServices immediately even after an app bundle update.
     let boot_handle = handle.clone();
@@ -1158,11 +1160,7 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 }
 
 pub(crate) fn prepare_relaunch(handle: &tauri::AppHandle) {
-    logging::info(
-        "app",
-        "app relaunch requested",
-        json!({ "via": "permission" }),
-    );
+    logging::info("app", "app relaunch requested", json!({ "via": "permission" }));
     mainwin::flush_window_state(handle);
     perm_companion::close(handle);
     portal_bridge::shutdown();
