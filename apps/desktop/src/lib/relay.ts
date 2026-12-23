@@ -822,6 +822,39 @@ export function webrtcStallBackoffMs(evictions: number): number {
   return WEBRTC_STALL_BACKOFF_STEPS_MS[idx]!;
 }
 
+export interface WebRtcStallEvictionBackoffInput {
+  nextEvictions: number;
+  hasProvenHealthyTraffic: boolean;
+  lastEvictReason: string | null;
+  udpLossRate: number;
+  rttMs: number | null;
+  lastBurstProbeP95Ms?: number | null;
+}
+
+/**
+ * Computes the WebRTC stall backoff duration (ms) on eviction.
+ * Caps backoff at `DIRECT_STALL_BACKOFF_MAX_MS` (300s, never 1800s) when:
+ * - the link previously proved healthy zero-loss traffic and was not evicted by `burst-probe-failed`, OR
+ * - `burst-probe-failed` fired while UDP loss is 0% and a valid RTT sample was already observed
+ *   (transient cold-start jitter / timer stall rather than a permanently broken UDP path).
+ */
+export function computeWebRtcStallEvictionBackoffMs(input: WebRtcStallEvictionBackoffInput): number {
+  const rawBackoffMs = webrtcStallBackoffMs(input.nextEvictions);
+  const hasValidRttSample =
+    (input.rttMs !== null && Number.isFinite(input.rttMs) && input.rttMs > 0) ||
+    (input.lastBurstProbeP95Ms != null &&
+      Number.isFinite(input.lastBurstProbeP95Ms) &&
+      input.lastBurstProbeP95Ms > 0);
+  const isZeroLossSampledBurstProbe =
+    input.lastEvictReason === "burst-probe-failed" &&
+    input.udpLossRate === 0 &&
+    hasValidRttSample;
+  const shouldCap =
+    (input.hasProvenHealthyTraffic && input.lastEvictReason !== "burst-probe-failed") ||
+    isZeroLossSampledBurstProbe;
+  return shouldCap ? Math.min(rawBackoffMs, DIRECT_STALL_BACKOFF_MAX_MS) : rawBackoffMs;
+}
+
 /** Long-horizon backoff for persistently unreachable remote LAN/VPN hosts (5s..30m); resets on network online or host reconnect. */
 export const REMOTE_DIRECT_BACKOFF_STEPS_MS = [
   5_000,
@@ -2483,11 +2516,15 @@ class SocketClient {
           ? 0
           : state.stallEvictions;
       const nextEvictions = prevEvictions + 1;
-      const rawBackoffMs = webrtcStallBackoffMs(nextEvictions);
-      const backoffMs =
-        Boolean(link.hasProvenHealthyTraffic) && link.lastEvictReason !== "burst-probe-failed"
-          ? Math.min(rawBackoffMs, DIRECT_STALL_BACKOFF_MAX_MS)
-          : rawBackoffMs;
+      const backoffMs = computeWebRtcStallEvictionBackoffMs({
+        nextEvictions,
+        hasProvenHealthyTraffic: Boolean(link.hasProvenHealthyTraffic),
+        lastEvictReason: link.lastEvictReason ?? null,
+        udpLossRate: typeof link.getUdpLossRate === "function" ? link.getUdpLossRate() : 0,
+        rttMs: typeof link.getRttMs === "function" ? link.getRttMs() : null,
+        lastBurstProbeP95Ms:
+          typeof link.getLastBurstProbeP95Ms === "function" ? link.getLastBurstProbeP95Ms() : null,
+      });
       const evictedAt = Date.now();
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       state.stallEvictions = nextEvictions;

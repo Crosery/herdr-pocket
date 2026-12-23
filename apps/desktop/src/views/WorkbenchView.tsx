@@ -100,6 +100,7 @@ import {
 import {
   analyzeHtmlPreviewComplexity,
   DIRECT_PREVIEW_TIMEOUT_MS,
+  hasLocalRelativeHtmlAssets,
   hashHtmlPreviewSource,
   isWebHtmlPreview,
   resolveHtmlPreview,
@@ -174,11 +175,18 @@ import {
 } from "../lib/chunkedMediaFetch";
 import { buildPortalP2pUrl, fetchPortalFileP2p, requestDesktopRelayPortalStreamUrl } from "../lib/portalClient";
 import {
+  fetchRelayHttpStreamBytes,
   fetchRemoteHtmlBundleWithFallback,
   loadRemoteTextFileConcurrent,
+  RELAY_SAFE_CHUNK_BYTES,
+  REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES,
+  resolveActiveHtmlPreview,
+  resolveLockedRemotePreviewState,
   resolveRemoteP2pFilePreview,
   shouldRunRemotePreviewResolver,
   WEBRTC_FILE_TICKET_TIMEOUT_MS,
+  WEBRTC_LARGE_TEXT_P2P_MIN_BYTES,
+  type LockedRemotePreviewState,
 } from "../lib/remoteFileFetch";
 import { getActiveToken, getDirectEndpoint, getDirectLink, nudgeDirectForPortal, readCoalescer, rpcCall, RelayError } from "../lib/relay";
 import {
@@ -2844,7 +2852,12 @@ export function FileViewer({
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
   const [progressiveImageSrc, setProgressiveImageSrc] = useState<string | null>(null);
   const [htmlResult, setHtmlResult] = useState<
-    (HtmlPreview & { capHtmlResolvedFor: string; complexity?: HtmlPreviewComplexityAnalysis }) | null
+    (HtmlPreview & {
+      capHtmlResolvedFor: string;
+      scopeKey?: string | null;
+      complexity?: HtmlPreviewComplexityAnalysis;
+      hasStreamedRelativeAssets?: boolean;
+    }) | null
   >(null);
   const [forceInlineHtmlKey, setForceInlineHtmlKey] = useState<string | null>(null);
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
@@ -2996,17 +3009,33 @@ export function FileViewer({
     effectiveRemoteDeviceId &&
       (Boolean(directAddrForHost) || Boolean(getDirectEndpoint(effectiveRemoteDeviceId))),
   );
+  const hasDirectRouteRef = useRef(hasDirectRoute);
+  hasDirectRouteRef.current = hasDirectRoute;
   const hasRelayStreamAuth = Boolean(relayServerUrl && getActiveToken(relayServerUrl));
-  const htmlAttemptScopeKey = effectiveRemoteDeviceId
-    ? `${effectiveRemoteDeviceId}\u0000${agentKey ?? ""}\u0000${tab.absPath || tab.path}\u0000${retryRev}`
+  // File identity scope strictly excludes dynamic transport state (`hasDirectRoute` / `directAddrForHost`)
+  // so background P2P connect/disconnect never tears down or re-downloads an in-flight or rendered preview.
+  const fileIdentityScopeKey = effectiveRemoteDeviceId
+    ? `${effectiveRemoteDeviceId}\u0000${agentKey ?? ""}\u0000${tab.absPath || tab.path}\u0000${retryRev}\u0000${saveRev}`
     : null;
+  const htmlAttemptScopeKey = fileIdentityScopeKey;
   const p2pHtmlAttemptRef = useRef<{
     scopeKey: string;
     ticket: PortalFileTicket | null;
     hpGetFailed: boolean;
+    streamedRelativeAssets?: boolean;
   } | null>(null);
+  const loadedHtmlScopeRef = useRef<string | null>(null);
+  const p2pLockedScopeRef = useRef<LockedRemotePreviewState | null>(null);
 
-  const remoteP2pKey = shouldRunRemotePreviewResolver({
+  if (streamError || !fileIdentityScopeKey) {
+    if (streamError || loadedHtmlScopeRef.current !== fileIdentityScopeKey) {
+      loadedHtmlScopeRef.current = null;
+    }
+  } else if (loadedHtmlScopeRef.current && loadedHtmlScopeRef.current !== fileIdentityScopeKey) {
+    loadedHtmlScopeRef.current = null;
+  }
+
+  const wantsRemotePreviewResolverNow = shouldRunRemotePreviewResolver({
     checkingOwner,
     isLocalOwner,
     streamError,
@@ -3016,9 +3045,24 @@ export function FileViewer({
     isDirectStreamMedia,
     isDirectFetchBinary,
     isHtml,
-  })
-    ? `${effectiveRemoteDeviceId}\u0000${agentKey ?? ""}\u0000${tab.absPath || tab.path}\u0000${retryRev}\u0000${hasDirectRoute ? "d" : "r"}`
-    : null;
+  });
+
+  const lockedPreviewResolution = resolveLockedRemotePreviewState({
+    prev: p2pLockedScopeRef.current,
+    scopeKey: fileIdentityScopeKey,
+    checkingOwner,
+    isLocalOwner,
+    streamError,
+    hasDirectRoute,
+    hasRelayStreamAuth,
+    isDirectStreamMedia,
+    wantsResolverNow: wantsRemotePreviewResolverNow,
+  });
+  p2pLockedScopeRef.current = lockedPreviewResolution.next;
+
+  const remotePreviewResolverActive = lockedPreviewResolution.active;
+
+  const remoteP2pKey = remotePreviewResolverActive && fileIdentityScopeKey ? fileIdentityScopeKey : null;
 
   useEffect(() => {
     return () => {
@@ -3054,7 +3098,7 @@ export function FileViewer({
 
     // Pure Relay (no direct route) for remote audio/video/image: stream directly via Relay HTTP Range
     // (with 4-block parallel prefetch) instead of requiring a direct route or blocking >32 MiB media.
-    if (!hasDirectRoute && isDirectStreamMedia) {
+    if (!hasDirectRouteRef.current && isDirectStreamMedia) {
       void resolveRemoteP2pFilePreview({
         ticket: null,
         fallbackTitle: tab.title || tab.path,
@@ -3163,6 +3207,10 @@ export function FileViewer({
               scopeKey: htmlAttemptScopeKey,
               ticket,
               hpGetFailed: resolved.kind === "none" && Boolean(resolved.webrtcHtmlAttemptedFailed),
+              streamedRelativeAssets:
+                resolved.kind === "p2p-html" && resolved.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES
+                  ? hasLocalRelativeHtmlAssets(resolved.html)
+                  : false,
             };
           }
           setLoadProgress(null);
@@ -3213,7 +3261,7 @@ export function FileViewer({
       ticketCtrl.abort();
       ctrl.abort();
     };
-  }, [agentCwd, agentKey, effectiveRemoteDeviceId, hasDirectRoute, htmlAttemptScopeKey, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);
+  }, [agentCwd, agentKey, effectiveRemoteDeviceId, htmlAttemptScopeKey, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);
 
   const waitingForDirect = checkingOwner || (remoteP2pKey !== null && p2pResolvedFor !== remoteP2pKey);
   const directHtmlUrl = remoteP2pKey && !waitingForDirect ? p2pStreamUrl : null;
@@ -3223,7 +3271,9 @@ export function FileViewer({
   const directHtmlSize = directHtmlUrl ? fetchedSize ?? undefined : undefined;
   useEffect(() => {
     if (!htmlKey) {
-      setHtmlResult(null);
+      if (!fileIdentityScopeKey || loadedHtmlScopeRef.current !== fileIdentityScopeKey) {
+        setHtmlResult(null);
+      }
       return;
     }
     let alive = true;
@@ -3236,20 +3286,22 @@ export function FileViewer({
       htmlAttemptScopeKey && p2pHtmlAttemptRef.current?.scopeKey === htmlAttemptScopeKey
         ? p2pHtmlAttemptRef.current
         : null;
+    let streamedRelativeAssets = Boolean(directHtmlUrl && priorAttempt?.streamedRelativeAssets);
     void resolveHtmlPreview({
       local: isLocalOwner ? () => native.localHtmlPreview(localTargetPath, agentCwd) : undefined,
       direct: directHtmlUrl ? { url: directHtmlUrl, size: directHtmlSize } : undefined,
       bundle: effectiveRemoteDeviceId
-        ? () => {
+        ? async () => {
             const liveLink = getDirectLink(effectiveRemoteDeviceId);
             const hasHealthyWebRtc = Boolean(
               liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
             );
-            return fetchRemoteHtmlBundleWithFallback({
+            const fetched = await fetchRemoteHtmlBundleWithFallback({
               fallbackTitle: tab.title || tab.path,
               knownSize: fetchedSize ?? priorAttempt?.ticket?.size ?? null,
               prefetchedTicket: priorAttempt?.ticket ?? null,
               skipWebRtcHpGet: Boolean(priorAttempt?.hpGetFailed),
+              probeSizeFirst: true,
               signal: bundleCtrl.signal,
               hasHealthyWebRtc,
               onProgress: (loadedBytes, totalBytes) => {
@@ -3274,6 +3326,18 @@ export function FileViewer({
                     if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
                   },
                 }),
+              requestRelayStreamUrl: (sig) => {
+                const relayServer = settingsStore.get().server;
+                return requestDesktopRelayPortalStreamUrl({
+                  server: relayServer,
+                  token: getActiveToken(relayServer),
+                  deviceId: effectiveRemoteDeviceId,
+                  ...(agentKey ? { agent: agentKey } : {}),
+                  path: targetPath,
+                  ...(agentCwd ? { cwd: agentCwd } : {}),
+                  signal: sig,
+                });
+              },
               readChunk: (offset, length) =>
                 rpcCall(effectiveRemoteDeviceId, "files.readChunk", {
                   ...(agentKey ? { agent: agentKey } : {}),
@@ -3283,6 +3347,17 @@ export function FileViewer({
                   length,
                 }),
             });
+            if (
+              (fetched.via === "webrtc" ||
+                fetched.via === "relay-stream" ||
+                fetched.via === "relay-chunks") &&
+              fetched.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES
+            ) {
+              streamedRelativeAssets = hasLocalRelativeHtmlAssets(fetched.html);
+            } else {
+              streamedRelativeAssets = false;
+            }
+            return fetched;
           }
         : undefined,
       fallbackBundleOnLocalMiss: Boolean(effectiveRemoteDeviceId),
@@ -3307,11 +3382,16 @@ export function FileViewer({
         setLoadProgress(null);
         const inferredBytes =
           result.size ?? bundledBytes ?? (result.srcDoc ? utf8ByteLength(result.srcDoc) : undefined);
+        if (fileIdentityScopeKey && (result.url || result.srcDoc)) {
+          loadedHtmlScopeRef.current = fileIdentityScopeKey;
+        }
         setHtmlResult({
           ...result,
           ...(inferredBytes !== undefined ? { size: inferredBytes } : {}),
           ...(bundledComplexity ? { complexity: bundledComplexity } : {}),
+          ...(streamedRelativeAssets ? { hasStreamedRelativeAssets: true } : {}),
           capHtmlResolvedFor: htmlKey,
+          scopeKey: fileIdentityScopeKey,
         });
       }
     });
@@ -3320,10 +3400,16 @@ export function FileViewer({
       bundleCtrl.abort();
       if (blob) URL.revokeObjectURL(blob);
     };
-  }, [agentCwd, agentKey, directHtmlSize, directHtmlUrl, effectiveRemoteDeviceId, htmlAttemptScopeKey, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path, tab.title]);
+  }, [agentCwd, agentKey, directHtmlSize, directHtmlUrl, effectiveRemoteDeviceId, fileIdentityScopeKey, htmlAttemptScopeKey, htmlKey, isLocalOwner, localTargetPath, tab.absPath, tab.path, tab.title]);
 
   // Only mount the iframe once its own document capability has resolved.
-  const activeHtml = htmlResult?.capHtmlResolvedFor === htmlKey ? htmlResult : null;
+  const activeHtml = resolveActiveHtmlPreview({
+    htmlResult,
+    htmlKey,
+    streamError,
+    fileIdentityScopeKey,
+    loadedHtmlScopeKey: loadedHtmlScopeRef.current,
+  });
   const activeHtmlUrl = activeHtml?.url ?? null;
   const resolvedHtmlSrcDoc = isHtml && !activeHtmlUrl && activeHtml
     ? resolveHtmlSrcDoc({ bundledHtml: activeHtml.srcDoc ?? null, text, textComplete })
@@ -3771,9 +3857,17 @@ export function FileViewer({
       };
 
       if (!isLocalDevice && readDeviceId) {
-        // Remote files: 1st slice via `files.read` (1 RTT for <= 1 MiB); truncated remote text/code
-        // upgrades to P2P binary or 4-concurrent `files.readChunk` instead of serial `loadFileFull`.
-        const first = await readRemoteSlice(0, FILE_FULL_LOAD_CHUNK_BYTES);
+        // Remote files: small files (<=256 KiB on pure Relay, <=1 MiB on direct link) complete in
+        // 1 RTT via `files.read`. Larger text/code (>256 KiB) immediately upgrades to P2P binary or
+        // independent Relay HTTP `/v1/portal-fs/stream` (gzip), never saturating the Relay control WS.
+        const initialDirectLink = getDirectLink(readDeviceId);
+        const initialDirectHealthy = Boolean(
+          initialDirectLink?.open && !initialDirectLink.isDegradedForFileTransfer(),
+        );
+        const initialReadMaxBytes = initialDirectHealthy
+          ? FILE_FULL_LOAD_CHUNK_BYTES
+          : WEBRTC_LARGE_TEXT_P2P_MIN_BYTES;
+        const first = await readRemoteSlice(0, initialReadMaxBytes);
         if (signal?.aborted) return null;
         if (!first.binary && first.truncated && (first.size ?? 0) > 0) {
           const remoteTargetPath = first.resolvedPath || tab.absPath || tab.path;
@@ -3806,6 +3900,18 @@ export function FileViewer({
                     }
                   },
                 }),
+              requestRelayStreamUrl: (sig) => {
+                const relayServer = settingsStore.get().server;
+                return requestDesktopRelayPortalStreamUrl({
+                  server: relayServer,
+                  token: getActiveToken(relayServer),
+                  deviceId: readDeviceId,
+                  ...(curAgent ? { agent: curAgent.key } : {}),
+                  path: remoteTargetPath,
+                  ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}),
+                  signal: sig,
+                });
+              },
               readChunk: (offset, length) =>
                 rpcCall(readDeviceId, "files.readChunk", {
                   ...(curAgent ? { agent: curAgent.key } : {}),
@@ -3916,27 +4022,67 @@ export function FileViewer({
         (res.size ?? 0) > 0 &&
         res.size <= FILE_FULL_LOAD_MAX_BYTES
       ) {
-        // Download large remote PDF/Office/image/video/audio files concurrently with adaptive
-        // chunk-size downgrade, exponential retry backoff, and zero-hole integrity verification.
-        const chunked = await fetchFileChunksConcurrent({
-          totalSize: res.size,
-          maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
-          signal,
-          onProgress: (loadedBytes, totalBytes) => {
-            if (!signal?.aborted) setLoadProgress({ loadedBytes, totalBytes });
-          },
-          readChunk: (offset, length) =>
-            rpcCall(readDeviceId, "files.readChunk", {
-              ...(curAgent ? { agent: curAgent.key } : {}),
-              path: curAgent ? tab.path : tab.absPath || tab.path,
-              offset,
-              length,
-            }),
-        });
+        // Prefer independent Relay HTTP stream for >256 KiB remote PDF/Office binaries so multi-MB
+        // reads never saturate the Relay control WS; fall back to 4-lane 256 KiB concurrent chunks.
+        let streamedBinary: { bytes: Uint8Array; size: number } | null = null;
+        if (res.size > WEBRTC_LARGE_TEXT_P2P_MIN_BYTES) {
+          const relayServer = settingsStore.get().server;
+          const relayUrl = await requestDesktopRelayPortalStreamUrl({
+            server: relayServer,
+            token: getActiveToken(relayServer),
+            deviceId: readDeviceId,
+            ...(curAgent ? { agent: curAgent.key } : {}),
+            path: res.resolvedPath || (curAgent ? tab.path : tab.absPath || tab.path),
+            ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}),
+            signal,
+          }).catch(() => null);
+          if (signal?.aborted) return null;
+          if (relayUrl) {
+            const got = await fetchRelayHttpStreamBytes({
+              url: relayUrl,
+              expectedSize: res.size,
+              maxBytes: FILE_FULL_LOAD_MAX_BYTES,
+              signal,
+              onProgress: (loadedBytes, totalBytes) => {
+                if (!signal?.aborted && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
+              },
+            }).catch((err) => {
+              if (signal?.aborted || isAbortError(err)) throw err;
+              return null;
+            });
+            if (got && got.bytes.byteLength > 0) {
+              streamedBinary = { bytes: got.bytes, size: got.size || res.size };
+            }
+          }
+        }
         if (signal?.aborted) return null;
-        if (chunked.bytes.byteLength > 0) {
-          setFetchedSize(chunked.size);
-          setFetchedBytes(chunked.bytes);
+        if (streamedBinary) {
+          setFetchedSize(streamedBinary.size);
+          setFetchedBytes(streamedBinary.bytes);
+        } else {
+          // Download large remote PDF/Office/image/video/audio files concurrently with adaptive
+          // chunk-size downgrade, exponential retry backoff, and zero-hole integrity verification.
+          const chunked = await fetchFileChunksConcurrent({
+            totalSize: res.size,
+            maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
+            initialChunkBytes: RELAY_SAFE_CHUNK_BYTES,
+            signal,
+            onProgress: (loadedBytes, totalBytes) => {
+              if (!signal?.aborted) setLoadProgress({ loadedBytes, totalBytes });
+            },
+            readChunk: (offset, length) =>
+              rpcCall(readDeviceId, "files.readChunk", {
+                ...(curAgent ? { agent: curAgent.key } : {}),
+                path: curAgent ? tab.path : tab.absPath || tab.path,
+                offset,
+                length,
+              }),
+          });
+          if (signal?.aborted) return null;
+          if (chunked.bytes.byteLength > 0) {
+            setFetchedSize(chunked.size);
+            setFetchedBytes(chunked.bytes);
+          }
         }
       }
       if (signal?.aborted) return null;
@@ -5774,6 +5920,24 @@ export function FileViewer({
             if (!activeHtml) {
               return renderLoadingProgress("读取中…");
             }
+            const relativeAssetsHintBar = activeHtml.hasStreamedRelativeAssets ? (
+              <div className="viewer-html-web-hint" data-testid="html-relative-assets-hint">
+                <span className="viewer-html-web-hint-text">
+                  此大体积 HTML 引用了本地相对资源，跨机流式预览仅加载主文件；如需完整样式与图片请下载到本地或用局域网直连查看
+                </span>
+                {effectiveRemoteDeviceId ? (
+                  <button
+                    type="button"
+                    className="file-head-btn"
+                    data-testid="html-relative-assets-download-btn"
+                    onClick={handleDownloadRemote}
+                  >
+                    <Download size={12} aria-hidden="true" />
+                    <span>下载</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null;
             const useIsolatedNative = shouldUseIsolatedNativeHtmlPreview({
               browserSupported: native.browserSupported(),
               previewUrl: effectiveIsolatedHtmlUrl,
@@ -5782,7 +5946,7 @@ export function FileViewer({
               complexity: htmlComplexity,
             });
             if (useIsolatedNative && effectiveIsolatedHtmlUrl) {
-              return (
+              const isolatedStage = (
                 <IsolatedHtmlPreviewStage
                   surfaceId={formatIsolatedHtmlSurfaceId(
                     isolatedPreviewInstanceId,
@@ -5798,13 +5962,19 @@ export function FileViewer({
                   onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
                 />
               );
+              return relativeAssetsHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
+                  {isolatedStage}
+                </div>
+              ) : isolatedStage;
             }
             if (pendingMemHtmlUpgrade) {
               return <div className="faint" style={{ padding: 16 }}>正在准备独立进程预览…</div>;
             }
             if (htmlDecision.mode === "heavy-guard" && (activeHtmlUrl || resolvedHtmlSrcDoc)) {
               const canOpenIsolated = Boolean(canRevealLocal || (activeHtmlUrl && native.browserSupported()));
-              return (
+              const heavyGuardNode = (
                 <div className="viewer-html-safe-guard" data-testid="html-heavy-safe-preview-card">
                   <div className="viewer-html-safe-card">
                     <div className="viewer-html-safe-head">
@@ -5880,6 +6050,12 @@ export function FileViewer({
                   </div>
                 </div>
               );
+              return relativeAssetsHintBar ? (
+                <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
+                  {heavyGuardNode}
+                </div>
+              ) : heavyGuardNode;
             }
             const showWebHeavyHint = Boolean(!native.browserSupported() && htmlComplexity?.isHeavy);
             const webHeavyHintBar = showWebHeavyHint ? (
@@ -5909,8 +6085,9 @@ export function FileViewer({
                   onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
                 />
               );
-              return webHeavyHintBar ? (
+              return relativeAssetsHintBar || webHeavyHintBar ? (
                 <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
                   {webHeavyHintBar}
                   {frame}
                 </div>
@@ -5925,8 +6102,9 @@ export function FileViewer({
                   title={tab.title}
                 />
               );
-              return webHeavyHintBar ? (
+              return relativeAssetsHintBar || webHeavyHintBar ? (
                 <div className="viewer-html-web-wrap">
+                  {relativeAssetsHintBar}
                   {webHeavyHintBar}
                   {frame}
                 </div>
