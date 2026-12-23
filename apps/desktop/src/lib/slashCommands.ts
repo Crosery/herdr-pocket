@@ -93,6 +93,7 @@ const ICON_BY_NAME: Record<string, SlashIconKind> = {
   "vim-mode": "keyboard",
   multiline: "keyboard",
   status: "status",
+  session: "status",
   "session-info": "status",
   info: "status",
   doctor: "status",

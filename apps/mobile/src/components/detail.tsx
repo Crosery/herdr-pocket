@@ -139,7 +139,8 @@ import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-
+import { MobileTerminalModelButton } from "./MobileTerminalModelButton";
+import { shouldShowModelPicker, shouldShowTerminalModelButton } from "../lib/terminalModeUi";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import {
@@ -4027,16 +4028,10 @@ export function Composer({
       <View style={{ flexDirection: "row", alignItems: "center" }}>
       <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm, paddingLeft: padLeft, paddingRight: space.xs, paddingVertical: space.xs }} keyboardShouldPersistTaps="always">
         {mode === "terminal" ? (
-          <IconTile
-            icon={(boxOnly ? extra : direct.on || padOpen) ? "keyboardDown" : "keyboard"}
-            size={40}
-            disabled={!online}
-            active={boxOnly ? extra : direct.on || padOpen}
-            onPress={toggleKeyboard}
-            a11y={boxOnly ? (extra ? "收起输入框" : "打字输入到终端") : direct.on || padOpen ? "收起键盘" : "直接在终端里打字"}
-          />
+          <IconTile icon={(boxOnly ? extra : direct.on || padOpen) ? "keyboardDown" : "keyboard"} size={40} disabled={!online} active={boxOnly ? extra : direct.on || padOpen} onPress={toggleKeyboard} a11y={boxOnly ? (extra ? "收起输入框" : "打字输入到终端") : direct.on || padOpen ? "收起键盘" : "直接在终端里打字"} />
         ) : null}
         <IconTile icon="tune" size={40} tone="plain" onPress={() => setTuning(true)} a11y="调整按键" />
+        {shouldShowTerminalModelButton(mode, agent.isShell) ? <MobileTerminalModelButton active={modelOpen === "model"} online={online} model={effectiveCurrentModel} provider={agent.harness} keyStyle={keyStyle} onPress={() => (modelOpen === "model" ? setModelOpen(false) : openModelPicker("model"))} /> : null}
         {keys.map((k) => (
           <Pressable
             key={k.key}
@@ -4380,9 +4375,7 @@ export function Composer({
           </Text>
         </View>
       ) : null}
-      {padOpen ? (
-        <TermKeyboard onSend={direct.push} onSystem={switchToSystem} onClose={closePad} />
-      ) : null}
+      {padOpen ? <TermKeyboard onSend={direct.push} onNamedKey={(k) => void press(k)} onSystem={switchToSystem} onClose={closePad} /> : null}
       {mode === "chat" && pictures.length ? (
         <View style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 8, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
@@ -4724,7 +4717,7 @@ export function Composer({
           </ScrollView>
         </View>
       ) : null}
-      {mode === "chat" && modelOpen ? (() => {
+      {shouldShowModelPicker(agent.isShell, modelOpen) ? (() => {
         const activeModelData = modelData ?? fallbackModelData;
         const currentThinking = effectiveCurrentThinking;
         const thinkingLevels = effectiveThinkingLevels;

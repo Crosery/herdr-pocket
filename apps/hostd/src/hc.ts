@@ -17,6 +17,9 @@ import { defaultHcBin, programName } from "./platform.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
+import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
+
+export { encodeFastPtyKeys };
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
 export interface HcTerminal {
@@ -1427,48 +1430,6 @@ const KEY_ALIASES: Record<string, string> = {
   "alt+enter": "alt+enter",
 };
 
-/**
- * Direct VT/ANSI byte sequences for common control chords sent over the already-open
- * `HcScreens` PTY channel (~1-5ms) instead of spawning a cold `hc keys` subprocess (~1-2s).
- */
-const FAST_PTY_KEY_SEQUENCES: Readonly<Record<string, string>> = {
-  enter: "\r",
-  esc: "\x1b",
-  up: "\x1b[A",
-  down: "\x1b[B",
-  right: "\x1b[C",
-  left: "\x1b[D",
-  tab: "\t",
-  "shift+tab": "\x1b[Z",
-  backspace: "\x7f",
-  space: " ",
-  "ctrl+c": "\x03",
-  "ctrl+d": "\x04",
-  "ctrl+l": "\x0c",
-  "ctrl+o": "\x0f",
-  "ctrl+t": "\x14",
-  "alt+m": "\x1bm",
-  "alt+enter": "\x1b\r",
-};
-
-export function encodeFastPtyKeys(mappedKeys: readonly string[]): string | null {
-  if (mappedKeys.length === 0) return null;
-  let seq = "";
-  for (const k of mappedKeys) {
-    const direct = FAST_PTY_KEY_SEQUENCES[k];
-    if (direct !== undefined) {
-      seq += direct;
-      continue;
-    }
-    if (k.length === 1 && k.charCodeAt(0) >= 0x20 && k.charCodeAt(0) <= 0x7e) {
-      seq += k;
-      continue;
-    }
-    return null;
-  }
-  return seq;
-}
-
 const HC_RESYNC_DEBOUNCE_MS = 400;
 const HC_RESYNC_MAX_WAIT_MS = 1_200;
 const HC_IMMEDIATE_RESYNC_DELAY_MS = 25;
@@ -2626,12 +2587,18 @@ export class HcAdapter extends EventEmitter {
     const mapped = keys.map((k) => KEY_ALIASES[k.toLowerCase()] ?? (k.length === 1 ? k : null));
     if (mapped.some((k) => k === null)) throw new Error(`unknown key in ${JSON.stringify(keys)}`);
     const resolved = mapped as string[];
-    const fastSeq = encodeFastPtyKeys(resolved);
     const t = this.terminals.get(address);
-    if (fastSeq !== null && t) {
+    const hasArrow = resolved.some((k) => k === "up" || k === "down" || k === "left" || k === "right");
+    if (t) {
       try {
-        await this.screens.input(address, fastSeq, t.cols, t.rows, false);
-        return;
+        const applicationCursorKeys = hasArrow
+          ? await this.screens.ensureCursorMode(address, t.cols, t.rows)
+          : this.screens.isApplicationCursorKeys(address);
+        const fastSeq = encodeFastPtyKeys(resolved, { applicationCursorKeys });
+        if (fastSeq !== null) {
+          await this.screens.input(address, fastSeq, t.cols, t.rows, false);
+          return;
+        }
       } catch {
         // Fall through to `hc keys` CLI fallback for non-attachable or remote terminals.
       }

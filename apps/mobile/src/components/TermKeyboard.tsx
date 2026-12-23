@@ -4,7 +4,8 @@ import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSettings } from "../lib/store";
-import { clampPadRow, PAD_PAGES, PAD_SNIPPETS, padChar, padSpecial, type PadKey } from "../lib/termpad";
+import { clampPadRow, PAD_PAGES, PAD_SNIPPETS, type PadKey } from "../lib/termpad";
+import { dispatchTermKeyboardKey, dispatchTermKeyboardRepeat } from "../lib/termKeyboardRouting";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
@@ -14,10 +15,21 @@ const ROWS = 5;
 /**
  * The phone's own keyboard for the terminal: about two thirds of the system
  * keyboard's height (drag the handle to change it), so the terminal stays in
- * view. Keys go out as bytes through `onSend`; "中文键盘" hands over to the
- * system input method for Chinese. Back closes it.
+ * view. Keys go out as bytes through `onSend` (or unmodified arrow keys via
+ * optional `onNamedKey` so hostd encodes them for active DECCKM mode); "中文键盘"
+ * hands over to the system input method for Chinese. Back closes it.
  */
-export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: string) => void; onSystem: () => void; onClose: () => void }) {
+export function TermKeyboard({
+  onSend,
+  onNamedKey,
+  onSystem,
+  onClose,
+}: {
+  onSend: (data: string) => void;
+  onNamedKey?: (key: string) => void;
+  onSystem: () => void;
+  onClose: () => void;
+}) {
   const p = usePalette();
   const row = clampPadRow(useSettings((x) => x.termPadRow));
   const setRow = (v: number) => useSettings.getState().set({ termPadRow: clampPadRow(v) });
@@ -27,6 +39,8 @@ export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: str
   const [drag, setDrag] = useState<number | null>(null);
   const size = drag ?? row;
   const repeat = useRef<ReturnType<typeof setInterval> | null>(null);
+  const onNamedKeyRef = useRef(onNamedKey);
+  onNamedKeyRef.current = onNamedKey;
 
   useEffect(() => {
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -85,7 +99,7 @@ export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: str
     if (k.kind === "ctrl") return setCtrl((v) => !v);
     if (k.kind === "page") return setPage((x) => (x === "letters" ? "symbols" : "letters"));
     const mods = { ctrl, shift: shift !== "off" };
-    onSend(k.kind === "char" ? padChar(k.ch, mods) : padSpecial(k.key, mods));
+    dispatchTermKeyboardKey(k, mods, onSend, onNamedKey);
     setCtrl(false);
     if (shift === "once") setShift("off");
   }
@@ -137,7 +151,9 @@ export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: str
           held
             ? () => {
                 stopRepeat();
-                repeat.current = setInterval(() => onSend(padSpecial(held, {})), 70);
+                repeat.current = setInterval(() => {
+                  dispatchTermKeyboardRepeat(held, onSend, onNamedKeyRef.current);
+                }, 70);
               }
             : undefined
         }
