@@ -5,6 +5,7 @@
  * `perplexity`, `firecrawl`, `jina`, `searxng`, `duckduckgo`) and routes every
  * outbound HTTP request through `safeFetchPublic` (SSRF & private-IP guard).
  */
+import { resolveRelaySubpathUrl } from "@herdr-pocket/protocol";
 import { htmlToPlainText, safeFetchPublic, type LookupFn } from "./plugins.ts";
 
 export type WebSearchProviderId =
@@ -445,7 +446,11 @@ async function searchSearxng(
   baseUrl: string,
   io: { fetchImpl?: typeof fetch; lookup?: LookupFn },
 ): Promise<WebSearchHit[]> {
-  const target = new URL("/search", baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
+  const searchEndpoint = resolveRelaySubpathUrl(baseUrl, "/search");
+  if (!searchEndpoint) {
+    throw new Error("SearXNG 地址格式无效");
+  }
+  const target = new URL(searchEndpoint);
   target.searchParams.set("q", query);
   target.searchParams.set("format", "json");
   const res = await safeFetchPublic(target.toString(), {

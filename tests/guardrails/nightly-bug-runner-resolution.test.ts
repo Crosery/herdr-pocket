@@ -93,7 +93,7 @@ describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Is
     const fullLedger = collectBugLedger();
     const targetFiles = new Set([
       "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
-      "tests/bugs/desktop-bugs.test.ts",
+      "tests/bugs/desktop-v0313-dark-mode-and-zero-flash-switch-bugs.test.ts",
       "tests/bugs/relay-hostd-bugs.test.ts",
     ]);
     const subsetEntries = fullLedger.entries.filter((e) => targetFiles.has(e.file));

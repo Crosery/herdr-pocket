@@ -4,6 +4,7 @@ import {
   PortalFrameProgress,
   RELAY_PORTAL_STREAM_SESSION_PATH,
   resolvePortalInputBanner,
+  resolveRelaySubpathUrl,
   utf8Decode,
   type BrowserCursorOverlay,
   type HostPortalCapabilities,
@@ -176,9 +177,8 @@ export async function requestDesktopRelayPortalStreamUrl(opts: {
     if (!res.ok) return null;
     const body = (await res.json().catch(() => null)) as { streamUrl?: unknown } | null;
     if (typeof body?.streamUrl !== "string" || !body.streamUrl.trim()) return null;
-    const absUrl = new URL(body.streamUrl, `${base}/`).toString();
-    if (absUrl.includes(token)) return null;
-    return absUrl;
+    const absUrl = resolveRelaySubpathUrl(base, body.streamUrl);
+    return absUrl && !absUrl.includes(token) ? absUrl : null;
   } catch {
     return null;
   } finally {
