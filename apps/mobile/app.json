@@ -3,7 +3,7 @@
     "name": "Herdr Pocket",
     "slug": "herdr-pocket",
     "scheme": "herdrpocket",
-    "version": "0.3.46-beta.11",
+    "version": "0.3.46-beta.12",
     "orientation": "portrait",
     "icon": "./assets/brand/icon-1024.png",
     "userInterfaceStyle": "automatic",
@@ -19,7 +19,7 @@
           "audio"
         ]
       },
-      "buildNumber": "304611"
+      "buildNumber": "304612"
     },
     "android": {
       "package": "dev.crosery.herdrpocket",
