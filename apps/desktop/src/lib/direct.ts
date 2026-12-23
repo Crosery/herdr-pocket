@@ -15,7 +15,7 @@ import {
   formatDirectWsHost,
   isSafeIdempotentReadRpc,
   portalFrameAckBudgetMs,
-  selectWebRtcStunUrls,
+  resolveDefaultWebRtcStunPool, selectWebRtcStunUrls,
   WEBRTC_GATHER_BUDGET_MS,
   decodeBinaryPortalBatch,
   decodeBinaryPortalStreamFrame,
@@ -1094,17 +1094,14 @@ async function dialWebRtc(
   signalWebRtc: WebRtcSignaler,
   timeoutMs = DIAL_WEBRTC_MS,
   signal?: AbortSignal,
+  relayStunUrls?: readonly string[],
 ): Promise<WebRtcDialWinner> {
   if (typeof RTCPeerConnection === "undefined") {
     throw new DirectError("unsupported", "当前环境不支持 WebRTC P2P");
   }
-  // Never mix overseas STUN (e.g. Cloudflare) with CN STUN on the same RTCPeerConnection UDP socket:
-  // under Clash TUN full-cone NAT, hitting an overseas STUN server pins the entire local UDP socket
-  // to an overseas proxy node, hijacking all China-to-China WebRTC packets through that proxy.
-  const primaryStun = selectWebRtcStunUrls();
-  const primaryPool: "cn" | "global" = primaryStun.some((u) => u.includes("cloudflare") || u.includes("google"))
-    ? "global"
-    : "cn";
+  // Never mix CN and overseas STUN on one UDP socket: inject relayStunUrls on primary pool only, never on cross-pool fallback.
+  const primaryPool: "cn" | "global" = resolveDefaultWebRtcStunPool();
+  const primaryStun = selectWebRtcStunUrls({ ...(primaryPool === "cn" ? { pool: "cn" } : {}), ...(relayStunUrls?.length ? { relayStunUrls } : {}) });
   try {
     const res = await dialWebRtcOnce(to, signalWebRtc, primaryStun, primaryPool, timeoutMs, signal);
     return res.winner;
@@ -1116,7 +1113,7 @@ async function dialWebRtc(
     }
     const fallbackPool: "cn" | "global" = primaryPool === "cn" ? "global" : "cn";
     const fallbackStun = selectWebRtcStunUrls({ pool: fallbackPool });
-    if (fallbackStun.every((u, i) => u === primaryStun[i])) {
+    if (fallbackStun.length === primaryStun.length && fallbackStun.every((u, i) => u === primaryStun[i])) {
       throw err;
     }
     logger.info("link.webrtc", `ICE failed (${primaryPool}): ${(err as Error).message}; retrying on a separate ${fallbackPool} connection`);
@@ -2024,11 +2021,12 @@ export class DirectLink {
     to: string,
     offer: DirectOffer | null,
     handlers: DirectHandlers,
-    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; quietProbe?: boolean },
+    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; quietProbe?: boolean; relayStunUrls?: readonly string[] },
   ): Promise<DirectLink> {
     const preferLoopback = typeof opts === "boolean" ? opts : Boolean(opts?.preferLoopback);
     const signalWebRtc = typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
     const quietProbe = typeof opts === "object" && opts !== null ? Boolean(opts.quietProbe) : false;
+    const relayStunUrls = typeof opts === "object" && opts !== null ? opts.relayStunUrls : undefined;
     const httpsBrowser = !native.available() && isHttpsOrigin();
 
     if (preferLoopback) {
@@ -2058,7 +2056,7 @@ export class DirectLink {
         throw new DirectError("unsupported", "未提供 WebRTC 信令通道");
       }
       logger.info("link.direct", `probing WebRTC P2P for ${to}`);
-      const win = await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS);
+      const win = await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, undefined, relayStunUrls);
       return new DirectLink(to, win, handlers);
     }
 
@@ -2139,7 +2137,7 @@ export class DirectLink {
             await stagger(350);
             if (settled) throw new DirectError("offline", "cancelled");
           }
-          return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, rtcAttempt.signal);
+          return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, rtcAttempt.signal, relayStunUrls);
         },
       });
     }

@@ -5,10 +5,10 @@ import {
   WEBRTC_GATHER_BUDGET_MS,
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_RPC_CHANNEL,
-  WEBRTC_STUN_URLS_CN,
   decodeBinaryPortalStreamFrame,
   mergeWebRtcCandidates,
   payloadBytes,
+  resolveDefaultWebRtcStunPool,
   selectWebRtcStunUrls,
   splitWebRtcRpcPayload,
   type TransportTraffic,
@@ -205,6 +205,7 @@ type Signaler = (params: WebRtcOfferParams) => Promise<WebRtcAnswerResult>;
 type Options = {
   createPeer?: CreatePeer;
   iceServers?: readonly string[];
+  relayStunUrls?: readonly string[];
   signal?: AbortSignal;
   traffic?: TransportTraffic;
 };
@@ -475,9 +476,15 @@ async function dialOnce(
   options: Options,
   createPeer: CreatePeer,
   pool?: WebRtcStunPool,
+  includeRelayStun = true,
 ): Promise<MobileRtc> {
   const { signal } = options;
-  const urls = options.iceServers ?? selectWebRtcStunUrls({ pool });
+  const urls =
+    options.iceServers ??
+    selectWebRtcStunUrls({
+      ...(pool && (!includeRelayStun || pool === "cn") ? { pool } : {}),
+      ...(includeRelayStun && options.relayStunUrls?.length ? { relayStunUrls: options.relayStunUrls } : {}),
+    });
   const pc = createPeer({ iceServers: urls.map((url) => ({ urls: url })) });
   let rtc: MobileRtc;
   try {
@@ -560,7 +567,7 @@ export async function dialMobileRtc(to: string, signalWebRtc: Signaler, options:
   if (options.signal?.aborted) throw new Error("cancelled");
   const createPeer = options.createPeer ?? (await loadPeerFactory());
   if (options.signal?.aborted) throw new Error("cancelled");
-  const primary = selectWebRtcStunUrls() === WEBRTC_STUN_URLS_CN ? "cn" : "global";
+  const primary = resolveDefaultWebRtcStunPool();
   try {
     return await dialOnce(
       to,
@@ -568,10 +575,11 @@ export async function dialMobileRtc(to: string, signalWebRtc: Signaler, options:
       options,
       createPeer,
       options.iceServers === undefined ? primary : undefined,
+      true,
     );
   } catch (error) {
     if (options.signal?.aborted || options.iceServers !== undefined || !(error as { retryPool?: boolean })?.retryPool)
       throw error;
-    return dialOnce(to, signalWebRtc, options, createPeer, primary === "cn" ? "global" : "cn");
+    return dialOnce(to, signalWebRtc, options, createPeer, primary === "cn" ? "global" : "cn", false);
   }
 }

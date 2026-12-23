@@ -7806,20 +7806,19 @@ export type WebRtcStunPool = "cn" | "global";
 import { normalizeStunUrlList } from "./stunUrl.ts";
 export { STUN_URL_MAX_LENGTH, STUN_URL_MAX_LIST_SIZE, STUN_URL_MIN_PORT, STUN_URL_MAX_PORT, normalizeStunUrl, normalizeStunUrlList } from "./stunUrl.ts";
 
-/** Selects STUN URLs for an ICE gather without mixing CN-direct and overseas destinations; prepends optional relay STUN URLs. */
+/** Resolves default STUN pool ("cn" vs "global") without array reference equality. */
+export function resolveDefaultWebRtcStunPool(opts?: { preferGlobal?: boolean; timeZone?: string }): WebRtcStunPool {
+  if (opts?.preferGlobal) return "global";
+  let tz = opts?.timeZone ?? "";
+  if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { tz = ""; } }
+  return tz && !CHINA_TIME_ZONES.has(tz) ? "global" : "cn";
+}
+/** Selects STUN URLs without mixing CN and overseas STUN on one UDP socket; never injects relayStunUrls into explicit global fallback. */
 export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGlobal?: boolean; timeZone?: string; relayStunUrls?: readonly string[] }): readonly string[] {
-  let base: readonly string[];
-  if (opts?.pool === "cn") base = WEBRTC_STUN_URLS_CN;
-  else if (opts?.pool === "global" || opts?.preferGlobal) base = WEBRTC_STUN_URLS_GLOBAL;
-  else {
-    let tz = opts?.timeZone ?? "";
-    if (!tz) { try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { tz = ""; } }
-    base = tz && !CHINA_TIME_ZONES.has(tz) ? WEBRTC_STUN_URLS_GLOBAL : WEBRTC_STUN_URLS_CN;
-  }
-  const extra = normalizeStunUrlList(opts?.relayStunUrls);
-  if (!extra.length) return base;
-  const seen = new Set(extra);
-  return [...extra, ...base.filter((u) => !seen.has(u))];
+  const explicitGlobal = opts?.pool === "global" || Boolean(opts?.preferGlobal);
+  const base: readonly string[] = (opts?.pool ?? resolveDefaultWebRtcStunPool(opts)) === "global" ? WEBRTC_STUN_URLS_GLOBAL : WEBRTC_STUN_URLS_CN;
+  const extra = explicitGlobal ? [] : normalizeStunUrlList(opts?.relayStunUrls);
+  return extra.length ? [...extra, ...base.filter((u) => !extra.includes(u))] : base;
 }
 
 /** Non-trickle SDP must cover the initial 500ms STUN RTO and its first

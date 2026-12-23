@@ -164,6 +164,8 @@ class MockRtcPeer {
 
 const nativeListeners = new Set<(ev: { id: string; kind: string; data: string }) => void>();
 const nativeSessions = new Map<string, MockRtcPeer>();
+const nativeOpenIceUrls: string[][] = [];
+let nativeFailFirstOpen = false;
 function emitNative(id: string, kind: string, data = "") {
   for (const fn of nativeListeners) fn({ id, kind, data });
 }
@@ -174,7 +176,8 @@ const mockNative = {
     nativeListeners.add(fn);
     return { remove: () => nativeListeners.delete(fn) };
   },
-  rtcOpen(id: string) {
+  rtcOpen(id: string, iceUrls?: string[]) {
+    nativeOpenIceUrls.push(Array.isArray(iceUrls) ? [...iceUrls] : []);
     const pc = new MockRtcPeer();
     nativeSessions.set(id, pc);
     pc.rpc.onmessage = (ev) => emitNative(id, "text", String(ev.data));
@@ -183,6 +186,11 @@ const mockNative = {
     emitNative(id, "local", "v=0\r\n");
   },
   rtcAnswer(id: string, sdp: string) {
+    if (nativeFailFirstOpen) {
+      nativeFailFirstOpen = false;
+      emitNative(id, "closed");
+      return;
+    }
     void nativeSessions.get(id)!.setRemoteDescription({ sdp });
   },
   rtcSend(id: string, data: string) {
@@ -479,6 +487,90 @@ describe("P0 Mobile WebRTC Proxy-Hairpin Circuit Breaker, Backoff & <=3s Failove
       assert.equal(rtcPeers.length, 1, "280ms hairpin must enter 300s hairpin backoff (zero 60s redial)");
       stopPortal2();
     } finally {
+      relayMod.stopLink();
+      mock.timers.reset();
+    }
+  });
+
+  test("Mobile welcome.relayStunUrls injects into primary rtcOpen iceServers, isolates global fallback, clears on reconnect, and tryDirect(to, true) resets stallEvictions", async () => {
+    rtcPeers.length = 0;
+    nativeOpenIceUrls.length = 0;
+    nativeFailFirstOpen = true;
+    rtcMode = { kind: "domestic", rttMs: DOMESTIC_RTT_MS };
+    mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 3_000_000 });
+    try {
+      relayMod.startLink(SERVER_URL, "tok_mob_stun");
+      activeWs.onopen?.();
+      activeWs.receive({
+        type: "welcome",
+        device: { id: "mob-1", name: "Phone", kind: "viewer", online: true, createdAt: 1, lastSeenAt: 1 },
+        serverVersion: "0.3.46-beta.13",
+        relayStunUrls: ["STUN:RELAY.EXAMPLE.COM:3478"],
+      });
+      storeMod.useLive.setState({ rttMs: FAST_RELAY_RTT_MS });
+      const stopPortal = relayMod.subscribe(HOST_ID, "portal", { portalId: "ptl-stun", fps: 30 }, () => {});
+      activeWs.sendSnapshot();
+      await flush();
+      await flush();
+
+      assert.equal(nativeOpenIceUrls.length, 2, "primary pool fails once then retries fallback pool");
+      assert.equal(nativeOpenIceUrls[0]![0], "stun:relay.example.com:3478", "primary Mobile rtcOpen MUST prepend welcome.relayStunUrls");
+      assert.ok(
+        !nativeOpenIceUrls[1]!.includes("stun:relay.example.com:3478"),
+        `Mobile cross-pool fallback must NEVER mix relayStunUrls: ${JSON.stringify(nativeOpenIceUrls[1])}`,
+      );
+      stopPortal();
+      relayMod.stopLink();
+
+      // Reconnect with welcome omitting relayStunUrls -> stale relay STUN must be cleared
+      nativeOpenIceUrls.length = 0;
+      nativeFailFirstOpen = false;
+      relayMod.startLink(SERVER_URL, "tok_mob_stun_clear");
+      activeWs.onopen?.();
+      activeWs.receive({
+        type: "welcome",
+        device: { id: "mob-1", name: "Phone", kind: "viewer", online: true, createdAt: 1, lastSeenAt: 1 },
+        serverVersion: "0.3.46-beta.13",
+      });
+      storeMod.useLive.setState({ rttMs: FAST_RELAY_RTT_MS });
+      const stopPortal2 = relayMod.subscribe(HOST_ID, "portal", { portalId: "ptl-stun2", fps: 30 }, () => {});
+      activeWs.sendSnapshot();
+      await flush();
+      assert.equal(nativeOpenIceUrls.length, 1);
+      assert.ok(!nativeOpenIceUrls[0]!.includes("stun:relay.example.com:3478"), "reconnect without relayStunUrls must clear stale relay STUN");
+      stopPortal2();
+      relayMod.stopLink();
+
+      // P1 regression: after 2 hairpin evictions (stallEvictions=2), foreground/network resume tryDirect(to, true)
+      // MUST reset fails & stallEvictions to 0 so a single subsequent jitter backs off 300s (step 1), NEVER 1800s (step 3)!
+      rtcPeers.length = 0;
+      rtcMode = { kind: "hairpin", rttMs: HAIRPIN_RTT_MS, localIp: HAIRPIN_PUBLIC_IP, remoteIp: HAIRPIN_PUBLIC_IP };
+      relayMod.startLink(SERVER_URL, "tok_mob_reset_evict");
+      activeWs.onopen?.();
+      storeMod.useLive.setState({ rttMs: FAST_RELAY_RTT_MS });
+      const stopPortal3 = relayMod.subscribe(HOST_ID, "portal", { portalId: "ptl-reset", fps: 30 }, () => {});
+      activeWs.sendSnapshot();
+      await flush();
+      assert.equal(rtcPeers.length, 1); // eviction #1 -> 300s
+      mock.timers.tick(301_000);
+      await flush();
+      assert.equal(rtcPeers.length, 2); // eviction #2 -> 900s (stallEvictions === 2)
+
+      // Simulate user turning off TUN / switching network & returning to foreground -> triggers tryDirectAll(true)
+      appStateHarness.currentState = "background";
+      for (const cb of appStateHarness.listeners) cb("background");
+      appStateHarness.currentState = "active";
+      for (const cb of appStateHarness.listeners) cb("active");
+      mock.timers.tick(2_000);
+      await flush();
+      assert.equal(rtcPeers.length, 3, "foreground resume must trigger immediate tryDirect(to, true) redial");
+      // Because stallEvictions was reset to 0 before attempt #3, eviction on attempt #3 must back off 300s (NOT 1800s!)
+      mock.timers.tick(305_000);
+      await flush();
+      assert.equal(rtcPeers.length, 4, "reset stallEvictions must back off 300s (step 1), NOT jump straight to 1800s (step 3)");
+      stopPortal3();
+    } finally {
+      nativeFailFirstOpen = false;
       relayMod.stopLink();
       mock.timers.reset();
     }

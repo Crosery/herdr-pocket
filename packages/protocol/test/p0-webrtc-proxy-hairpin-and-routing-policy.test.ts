@@ -21,6 +21,8 @@ import {
   WEBRTC_PROXY_HAIRPIN_RELAY_RATIO,
   WEBRTC_READ_FAILOVER_WITH_RELAY_MS,
   WEBRTC_SAFE_READ_FAILOVER_RPCS,
+  WEBRTC_STUN_URLS_CN,
+  WEBRTC_STUN_URLS_GLOBAL,
   computeHairpinBackoffMs,
   computeInteractiveRttThresholdMs,
   createPortalSimRng,
@@ -28,6 +30,8 @@ import {
   evaluatePortalWebRtcEligibility,
   isPrivateOrNonPublicIp,
   isProxyHairpinEvictReason,
+  resolveDefaultWebRtcStunPool,
+  selectWebRtcStunUrls,
   normalizeIpLiteral,
   resolveReadRpcWebRtcTimeoutMs,
   type RpcMethod,
@@ -393,5 +397,35 @@ describe("P0 Protocol WebRTC Proxy-Hairpin & Routing Policy SSOT", () => {
       const b3 = computeHairpinBackoffMs(3 + (seed % 10));
       assert.ok(b1 >= WEBRTC_HAIRPIN_BACKOFF_BASE_MS && b1 < b2 && b2 < b3 && b3 === 1_800_000);
     }
+  });
+
+  test("selectWebRtcStunUrls injects relayStunUrls into CN/primary pool only and NEVER mixes them into explicit global fallback", () => {
+    assert.equal(resolveDefaultWebRtcStunPool({ timeZone: "Asia/Shanghai" }), "cn");
+    assert.equal(resolveDefaultWebRtcStunPool({ timeZone: "America/New_York" }), "global");
+    assert.equal(resolveDefaultWebRtcStunPool({ timeZone: "Asia/Shanghai", preferGlobal: true }), "global");
+
+    const relayStun = ["STUN:RELAY.EXAMPLE.COM:3478", "stun:relay.example.com:3478"];
+    const cnWithRelay = selectWebRtcStunUrls({ pool: "cn", relayStunUrls: relayStun });
+    assert.equal(cnWithRelay[0], "stun:relay.example.com:3478");
+    assert.equal(cnWithRelay.filter((u) => u === "stun:relay.example.com:3478").length, 1);
+    for (const g of WEBRTC_STUN_URLS_GLOBAL) {
+      assert.ok(!cnWithRelay.includes(g), `CN pool must never include overseas STUN ${g}`);
+    }
+
+    const defaultPrimary = selectWebRtcStunUrls({ timeZone: "Asia/Shanghai", relayStunUrls: relayStun });
+    assert.equal(defaultPrimary[0], "stun:relay.example.com:3478");
+
+    // Explicit global fallback MUST strictly exclude domestic relayStunUrls (single-UDP-socket isolation invariant)
+    const explicitGlobal = selectWebRtcStunUrls({ pool: "global", relayStunUrls: relayStun });
+    assert.deepEqual(explicitGlobal, WEBRTC_STUN_URLS_GLOBAL);
+    assert.ok(!explicitGlobal.includes("stun:relay.example.com:3478"));
+
+    const preferGlobal = selectWebRtcStunUrls({ preferGlobal: true, relayStunUrls: relayStun });
+    assert.deepEqual(preferGlobal, WEBRTC_STUN_URLS_GLOBAL);
+    assert.ok(!preferGlobal.includes("stun:relay.example.com:3478"));
+
+    // Without relayStunUrls, preserves exact constant pool references
+    assert.equal(selectWebRtcStunUrls({ pool: "cn" }), WEBRTC_STUN_URLS_CN);
+    assert.equal(selectWebRtcStunUrls({ pool: "global" }), WEBRTC_STUN_URLS_GLOBAL);
   });
 });

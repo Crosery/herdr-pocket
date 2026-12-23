@@ -17,6 +17,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import {
   WEBRTC_HAIRPIN_BACKOFF_BASE_MS,
   WEBRTC_READ_FAILOVER_WITH_RELAY_MS,
+  WEBRTC_STUN_URLS_GLOBAL,
   type RpcMethod,
 } from "@herdr-pocket/protocol";
 import { DirectLink } from "../src/lib/direct.ts";
@@ -98,6 +99,7 @@ interface MockPcConfig {
 let activePcConfig: MockPcConfig = { statsFactory: () => new Map() };
 
 class MockPc {
+  readonly rtcConfig?: RTCConfiguration;
   iceGatheringState: RTCIceGatheringState = "complete";
   iceConnectionState: RTCIceConnectionState = "connected";
   connectionState: RTCPeerConnectionState = "connected";
@@ -109,7 +111,8 @@ class MockPc {
   readonly channels = new Map<string, MockDc>();
   closed = false;
 
-  constructor() {
+  constructor(config?: RTCConfiguration) {
+    this.rtcConfig = config;
     activePcConfig.onCreated?.(this);
   }
 
@@ -655,6 +658,174 @@ describe("P0 Desktop WebRTC Proxy-Hairpin Circuit Breaker & <=3s Read Failover",
     } finally {
       stopRelayLink();
       clock.reset();
+      globalThis.WebSocket = savedWs;
+      if (savedPc === undefined) delete (globalThis as Record<string, unknown>).RTCPeerConnection;
+      else (globalThis as Record<string, unknown>).RTCPeerConnection = savedPc;
+      if (savedWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = savedWin;
+      if (savedDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = savedDoc;
+    }
+  });
+
+  test("Desktop welcome.relayStunUrls is injected into primary RTCPeerConnection iceServers, isolated from global fallback, and cleared on reconnect", async () => {
+    const savedWs = globalThis.WebSocket;
+    const savedPc = (globalThis as Record<string, unknown>).RTCPeerConnection;
+    const savedWin = (globalThis as Record<string, unknown>).window;
+    const savedDoc = (globalThis as Record<string, unknown>).document;
+
+    let welcomeStunUrls: string[] | undefined = ["STUN:RELAY.EXAMPLE.COM:3478"];
+    let failFirstIce = true;
+    const observedIceConfigs: string[][] = [];
+    const seenOfferPools: Array<string | undefined> = [];
+
+    class StunCapturePc extends MockPc {
+      constructor(config?: RTCConfiguration) {
+        super(config);
+        const urls = (config?.iceServers ?? []).flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+        observedIceConfigs.push(urls);
+      }
+
+      override async setRemoteDescription(): Promise<void> {
+        if (failFirstIce) {
+          failFirstIce = false;
+          queueMicrotask(() => {
+            this.connectionState = "failed";
+            this.onconnectionstatechange?.();
+          });
+          return;
+        }
+        await super.setRemoteDescription();
+      }
+    }
+
+    let wsInst: FakeStunWs | null = null;
+    class FakeStunWs {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = FakeStunWs.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onclose: ((ev: { code: number }) => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      constructor(url: string) {
+        if (url.includes("/v1/ws")) {
+          wsInst = this;
+          queueMicrotask(() => {
+            this.onopen?.();
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: "welcome",
+                serverVersion: "0.3.46-beta.13",
+                ...(welcomeStunUrls ? { relayStunUrls: welcomeStunUrls } : {}),
+              }),
+            });
+          });
+        }
+      }
+
+      send(raw: string): void {
+        const f = JSON.parse(raw) as WireFrame;
+        if (f.type === "ping") {
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ type: "pong", t: f.t }) }));
+        } else if (f.type === "rpc" && f.id && f.method === "direct.offer") {
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify({ type: "rpc_result", id: f.id, result: { port: 0, addrs: [], ticket: "", key: "", expiresAt: Date.now() + 60_000 } }) }),
+          );
+        } else if (f.type === "rpc" && f.id && f.method === "webrtc.offer") {
+          seenOfferPools.push(typeof f.params?.stunPool === "string" ? f.params.stunPool : undefined);
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify({ type: "rpc_result", id: f.id, result: { sdp: "v=0\r\n", peerId: "peer-stun" } }) }),
+          );
+        }
+      }
+
+      close(): void {
+        this.readyState = FakeStunWs.CLOSED;
+      }
+
+      push(frame: Record<string, unknown>): void {
+        this.onmessage?.({ data: JSON.stringify(frame) });
+      }
+    }
+
+    try {
+      globalThis.WebSocket = FakeStunWs as unknown as typeof WebSocket;
+      (globalThis as Record<string, unknown>).RTCPeerConnection = StunCapturePc;
+      (globalThis as Record<string, unknown>).window = { location: { protocol: "https:" }, addEventListener: () => {}, removeEventListener: () => {} };
+      (globalThis as Record<string, unknown>).document = { visibilityState: "visible", hasFocus: () => true, querySelectorAll: () => [], addEventListener: () => {}, removeEventListener: () => {} };
+      activePcConfig = {
+        statsFactory: () => makeSrflxStats({ localIp: HAIRPIN_PUBLIC_IP, remoteIp: REMOTE_DOMESTIC_IP, iceRttMs: DOMESTIC_P2P_RTT_MS }),
+        onCreated: (pc) => {
+          queueMicrotask(() => {
+            const rpc = pc.channels.get("hp-rpc");
+            if (rpc) {
+              rpc.onSend = (raw) => {
+                if (typeof raw !== "string") return;
+                const f = JSON.parse(raw) as WireFrame;
+                if (f.type === "ping") {
+                  queueMicrotask(() => {
+                    if (rpc.readyState === "open") {
+                      rpc.onmessage?.({ data: JSON.stringify({ type: "pong", t: (f.t ?? Date.now()) - DOMESTIC_P2P_RTT_MS, queueBytes: 0 }) });
+                    }
+                  });
+                }
+              };
+            }
+          });
+        },
+      };
+
+      startRelayLink("https://pocket.example.com", "tok_stun_test");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(wsInst);
+      liveStore.set({ rttMs: FAST_RELAY_RTT_MS });
+      const unsub1 = subscribeStream(HOST_ID, "portal", { portalId: "ptl-stun-1", fps: 30 }, () => {});
+      (wsInst as FakeStunWs).push({
+        type: "snapshot",
+        seq: 1,
+        devices: [{ id: HOST_ID, name: "Host", kind: "host", platform: "darwin", online: true, lastSeenAt: Date.now() }],
+        agents: [],
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      unsub1();
+
+      assert.equal(observedIceConfigs.length, 2, "primary pool fails once then falls back to cross-pool");
+      assert.equal(observedIceConfigs[0]![0], "stun:relay.example.com:3478", "primary RTCPeerConnection MUST prepend welcome.relayStunUrls");
+      assert.ok(
+        !observedIceConfigs[1]!.includes("stun:relay.example.com:3478"),
+        `cross-pool fallback must NEVER mix relayStunUrls: ${JSON.stringify(observedIceConfigs[1])}`,
+      );
+      if (seenOfferPools[1] === "global") {
+        assert.deepEqual(observedIceConfigs[1], [...WEBRTC_STUN_URLS_GLOBAL]);
+      }
+
+      // Reconnect with welcome omitting relayStunUrls -> stale relay STUN must be cleared!
+      stopRelayLink();
+      observedIceConfigs.length = 0;
+      welcomeStunUrls = undefined;
+      failFirstIce = false;
+      startRelayLink("https://pocket.example.com", "tok_stun_test_2");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(wsInst);
+      liveStore.set({ rttMs: FAST_RELAY_RTT_MS });
+      const unsub2 = subscribeStream(HOST_ID, "portal", { portalId: "ptl-stun-2", fps: 30 }, () => {});
+      (wsInst as FakeStunWs).push({
+        type: "snapshot",
+        seq: 2,
+        devices: [{ id: HOST_ID, name: "Host", kind: "host", platform: "darwin", online: true, lastSeenAt: Date.now() }],
+        agents: [],
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      unsub2();
+      assert.equal(observedIceConfigs.length, 1);
+      assert.ok(
+        !observedIceConfigs[0]!.includes("stun:relay.example.com:3478"),
+        "reconnect without welcome.relayStunUrls must clear stale relay STUN",
+      );
+    } finally {
+      stopRelayLink();
       globalThis.WebSocket = savedWs;
       if (savedPc === undefined) delete (globalThis as Record<string, unknown>).RTCPeerConnection;
       else (globalThis as Record<string, unknown>).RTCPeerConnection = savedPc;

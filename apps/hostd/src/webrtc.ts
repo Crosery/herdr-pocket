@@ -14,7 +14,7 @@ import {
   WEBRTC_STUN_URLS_CN,
   normalizeStunUrl,
   normalizeStunUrlList,
-  selectWebRtcStunUrls,
+  resolveDefaultWebRtcStunPool, selectWebRtcStunUrls,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
@@ -1270,7 +1270,7 @@ export class WebRtcDirectServer {
 
     const peerId = `rtc-${randomBytes(8).toString("hex")}`;
     const reqPool = params.stunPool === "cn" || params.stunPool === "global" ? params.stunPool : undefined;
-    const effectivePool: "cn" | "global" = reqPool ?? (selectWebRtcStunUrls() === WEBRTC_STUN_URLS_CN ? "cn" : "global");
+    const effectivePool: "cn" | "global" = reqPool ?? resolveDefaultWebRtcStunPool();
     const iceServers = this.resolveIceServers(reqPool);
 
     const nets = networkInterfaces();

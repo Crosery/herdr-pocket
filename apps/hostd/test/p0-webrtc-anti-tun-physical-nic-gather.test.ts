@@ -483,4 +483,25 @@ describe("P0 Track 1: Anti-TUN Physical-NIC STUN/ICE Gathering", () => {
       await delayedStun.close();
     }
   });
+
+  test("WebRtcDirectServer.resolveIceServers injects relayStunUrls into CN pool and keeps explicit global fallback isolated", () => {
+    const server = new WebRtcDirectServer({
+      relayStunUrls: ["stun:relay.example.com:3478"],
+      onRpc: async () => ({}),
+      onStreamSubscribe: () => {},
+      onStreamUnsubscribe: () => {},
+    });
+    try {
+      const cnUrls = server.resolveIceServers("cn").map((s) => s.urls);
+      assert.equal(cnUrls[0], "stun:relay.example.com:3478");
+      const globalUrls = server.resolveIceServers("global").map((s) => s.urls);
+      assert.ok(
+        !globalUrls.includes("stun:relay.example.com:3478"),
+        `explicit global fallback must never mix domestic relayStunUrls: ${JSON.stringify(globalUrls)}`,
+      );
+      assert.ok(globalUrls.some((u) => u.includes("cloudflare") || u.includes("google")));
+    } finally {
+      server.stop();
+    }
+  });
 });

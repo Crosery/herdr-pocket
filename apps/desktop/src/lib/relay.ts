@@ -6,7 +6,7 @@ import {
   decodePortalVideoFrame,
   isPortalBatchPacket,
   isPortalVideoPacket,
-  isProxyHairpinEvictReason,
+  isProxyHairpinEvictReason, normalizeStunUrlList,
   portalCodecToMime,
   portalFrameAckBudgetMs,
   resolveReadRpcWebRtcTimeoutMs,
@@ -860,7 +860,7 @@ const NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS = 60_000;
 class SocketClient {
   private dialPool = new DirectDialPool(REMOTE_DIRECT_CONCURRENCY, REMOTE_DIRECT_BACKLOG);
   private ws: WebSocket | null = null;
-  private wsGen = 0;
+  private wsGen = 0; private relayStunUrls: string[] = [];
   private notifyWs: WebSocket | null = null;
   private notifyRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pending = new Map<string, PendingRpc>();
@@ -992,7 +992,7 @@ class SocketClient {
     this.connectStartedAt = Date.now();
     this.stuckSince = 0;
     setLink("connecting", `attempt ${this.attempt}`);
-    this.welcomed = false;
+    this.welcomed = false; this.relayStunUrls = [];
     logger.info("relay", `connecting to ${this.server} (attempt ${this.attempt})`);
     let ws: WebSocket;
     try {
@@ -1436,7 +1436,7 @@ class SocketClient {
   private onFrame(f: ServerFrame): void {
     switch (f.type) {
       case "welcome": {
-        this.welcomed = true;
+        this.welcomed = true; this.relayStunUrls = normalizeStunUrlList(f.relayStunUrls);
         const connectMs = Math.max(1, Date.now() - this.connectStartedAt);
         setLink("online", `attempt ${this.attempt}, ${connectMs} ms`);
         // Fresh socket: background reads may hit every host again immediately.
@@ -2339,11 +2339,7 @@ class SocketClient {
             ? undefined
             : (webrtcOffer: WebRtcOfferParams) =>
                 this.relayCall(to, "webrtc.offer", webrtcOffer, WEBRTC_SIGNAL_TIMEOUT_MS) as Promise<WebRtcAnswerResult>;
-          link = await DirectLink.open(to, offer, handlers, {
-            preferLoopback,
-            signalWebRtc,
-            quietProbe: !preferLoopback && t.fails > 0,
-          });
+          link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc, quietProbe: !preferLoopback && t.fails > 0, relayStunUrls: this.relayStunUrls });
         }
         if (this.closed) {
           link.close();
@@ -2882,7 +2878,7 @@ class SocketClient {
       this.initPingTimer = null;
     }
     for (const w of this.pongWaiters.splice(0)) w(null);
-    this.relayOnlineByHost.clear();
+    this.relayOnlineByHost.clear(); this.relayStunUrls = [];
     this.unsupportedMethodsByHost.clear();
     this.localBootstrapInflight.clear();
     for (const d of [...this.direct.values()]) d.close();

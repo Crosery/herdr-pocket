@@ -4,7 +4,7 @@ import {
   TransportTraffic,
   type WebRtcAnswerResult,
   PROTOCOL_VERSION,
-  computeHairpinBackoffMs,
+  computeHairpinBackoffMs, normalizeStunUrlList,
   isProxyHairpinEvictReason,
   portalFrameAckBudgetMs,
   resolveReadRpcWebRtcTimeoutMs,
@@ -595,7 +595,7 @@ class SocketLink implements Link {
   private wasDirectDeferred = false;
   private closed = false;
   /** Set once the relay greets this socket; a close before that may mean a rejected token. */
-  private welcomed = false;
+  private welcomed = false; private relayStunUrls: string[] = [];
   /** True once any inbound frame has arrived on the current socket. */
   private hasReceivedFrame = false;
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
@@ -752,7 +752,7 @@ class SocketLink implements Link {
   private open() {
     if (this.closed) return;
     useLive.setState({ link: "connecting", hasSnapshot: false });
-    this.welcomed = false;
+    this.welcomed = false; this.relayStunUrls = [];
     this.hasReceivedFrame = false;
     mobileLinkPriority.onSocketConnecting();
     // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
@@ -887,7 +887,7 @@ class SocketLink implements Link {
     this.direct.clear();
     this.cancelDials();
     this.directTry.clear();
-    this.lastGoodDirectAddr.clear();
+    this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
@@ -936,7 +936,7 @@ class SocketLink implements Link {
     if (this.closed || !f || typeof f !== "object") return;
     switch (f.type) {
       case "welcome": {
-        this.welcomed = true;
+        this.welcomed = true; this.relayStunUrls = normalizeStunUrlList(f.relayStunUrls);
         mobileLinkPriority.onSocketWelcome();
         const mergedTutorial =
           f.tutorialStatus !== undefined
@@ -1449,8 +1449,8 @@ class SocketLink implements Link {
     this.directTry.set(to, t);
     if (t.dial || t.unsupported || t.next === Infinity) return;
     if (!now && Date.now() < t.next) return this.scheduleRetry(to, t);
-    clearTimeout(t.retry);
-    t.retry = undefined;
+    if (now) { t.fails = 0; t.stallEvictions = 0; t.next = 0; }
+    clearTimeout(t.retry); t.retry = undefined;
     const dial = new AbortController();
     t.dial = dial;
     const current = () => !dial.signal.aborted && t.dial === dial && this.directTry.get(to) === t && this.canDial(to);
@@ -1483,7 +1483,7 @@ class SocketLink implements Link {
           if (error instanceof DirectError && (error.code === "forbidden" || error.code === "unauthorized")) throw error;
           const rtc = await dialMobileRtc(to, offer =>
             this.relayCall(to, "webrtc.offer", offer, MOBILE_RTC_SIGNAL_MS, dial.signal) as Promise<WebRtcAnswerResult>,
-            {signal: dial.signal, traffic: this.traffic}).catch(rtcError => {
+            {signal: dial.signal, traffic: this.traffic, relayStunUrls: this.relayStunUrls}).catch(rtcError => {
               if (current() && error instanceof RelayError && error.code === "unsupported" && rtcError?.code === "unsupported") {
                 t.unsupported = true;
               }
@@ -1736,7 +1736,7 @@ class SocketLink implements Link {
     this.cancelDials();
     for (const attempt of this.directTry.values()) this.clearAttemptAuxTimers(attempt);
     this.directTry.clear();
-    this.lastGoodDirectAddr.clear();
+    this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
