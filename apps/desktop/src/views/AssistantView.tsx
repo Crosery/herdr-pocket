@@ -2842,13 +2842,7 @@ const AssistantBubble = memo(function AssistantBubble({
       );
     }
 
-    const settledStateLabelMap: Record<string, string> = {
-      done: "已完成",
-      running: "执行中",
-      cancelled: "已取消",
-      expired: "已作废",
-      failed: "失败",
-    };
+    const settledStateLabelMap: Record<string, string> = { done: "已完成", running: "执行中", cancelled: "已取消", expired: "已作废", failed: "失败", outcome_unknown: "结果待确认" };
     const who = (a.agentName || a.agentTitle || "").trim();
     const compactSummary =
       a.kind === "send" && who
@@ -2858,11 +2852,13 @@ const AssistantBubble = memo(function AssistantBubble({
             ? `已取消发给「${who}」`
             : a.state === "failed"
               ? `发给「${who}」失败`
-              : `发给「${who}」`
+              : a.state === "outcome_unknown"
+                ? `发给「${who}」结果待确认`
+                : `发给「${who}」`
         : a.summary.replace(/\s+/g, " ").trim();
     const compactResult = (a.result ?? "").trim() || settledStateLabelMap[a.state] || a.state;
     const stateIcon =
-      a.state === "failed" ? (
+      a.state === "failed" || a.state === "outcome_unknown" ? (
         <AlertTriangle size={13} />
       ) : a.state === "cancelled" || a.state === "expired" ? (
         <X size={13} />

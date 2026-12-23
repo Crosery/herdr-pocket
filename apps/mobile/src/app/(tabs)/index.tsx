@@ -3118,7 +3118,7 @@ function Meta({ item }: { item: AssistantItem }) {
   );
 }
 
-const ACTION_STATE: Record<string, string> = { pending: "等你确认", running: "正在执行", done: "已完成", cancelled: "已取消", failed: "失败了", expired: "已作废" };
+const ACTION_STATE: Record<string, string> = { pending: "等你确认", running: "正在执行", done: "已完成", cancelled: "已取消", failed: "失败了", expired: "已作废", outcome_unknown: "结果待确认" };
 
 /** One icon per kind of thing the assistant asks to do. */
 const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore" | "tune-variant"> = {
@@ -3148,8 +3148,8 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
       setWorking(null);
     }
   }
-  const icon = ACTION_ICONS[a.kind] ?? "send-outline";
-  const tone = a.state === "failed" ? p.error : a.state === "done" ? p.ink : pending ? p.accentText : p.faint;
+  const icon = a.state === "outcome_unknown" ? "alert-circle-outline" : (ACTION_ICONS[a.kind] ?? "send-outline");
+  const tone = a.state === "failed" || a.state === "outcome_unknown" ? p.error : a.state === "done" ? p.ink : pending ? p.accentText : p.faint;
   const send = a.kind === "send" && !!a.text;
   const who = a.agentName || a.agentTitle;
   const head = send && who ? `发给「${who}」` : a.summary;
@@ -3158,16 +3158,13 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
   if (!pending) {
     const settledHead =
       a.kind === "send" && who
-        ? a.state === "done"
-          ? `已发给「${who}」`
-          : a.state === "cancelled"
-            ? `已取消发给「${who}」`
-            : a.state === "failed"
-              ? `发给「${who}」失败`
-              : `发给「${who}」`
+        ? a.state === "done" ? `已发给「${who}」`
+          : a.state === "cancelled" ? `已取消发给「${who}」`
+            : a.state === "failed" ? `发给「${who}」失败`
+              : a.state === "outcome_unknown" ? `发给「${who}」结果待确认` : `发给「${who}」`
         : a.summary.replace(/\s+/g, " ").trim();
     const statusText = stateLine(a);
-    const statusColor = a.state === "failed" ? p.error : p.faint;
+    const statusColor = a.state === "failed" || a.state === "outcome_unknown" ? p.error : p.faint;
     return (
       <View style={{ gap: 4, paddingVertical: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 }}>

@@ -310,7 +310,6 @@
     "apps/hostd/src/spatialLayout.ts": 1,
     "apps/hostd/test/hrpIndexSkillLogs.test.ts": 1,
     "apps/mobile/test/mobile-portal-perf-and-ux-0328.test.ts": 1,
-    "apps/relay/src/assistant/assistant.ts": 2,
     "apps/relay/test/assistant-actions.test.ts": 1,
     "apps/relay/test/assistant.test.ts": 1,
     "apps/relay/test/memory-v2-admission-consolidation-reset.test.ts": 1,

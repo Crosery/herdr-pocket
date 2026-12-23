@@ -10,7 +10,8 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve as resolvePath } from "node:path";
-
+import { CLAUDE_BRIDGE_CHILD_ENV_FN_JS, CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv } from "./acpSilentEnv.ts";
+export { CLAUDE_BRIDGE_SILENT_ENV_DEFAULTS, buildBuiltinBridgeChildEnv };
 export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
 
 /** Per-CLI timeout for live model enumeration inside built-in bridges. */
@@ -22,13 +23,7 @@ export const CODEX_MODEL_LIST_MAX_PAGES = 20;
 /** Upper bound on models emitted by a single built-in bridge process. */
 export const BRIDGE_MAX_DISCOVERED_MODELS = 2048;
 
-export interface BridgeDiscoveredModel {
-  value: string;
-  name: string;
-  description?: string;
-  isDefault?: boolean;
-  thinkingLevels?: string[];
-}
+export interface BridgeDiscoveredModel { value: string; name: string; description?: string; isDefault?: boolean; thinkingLevels?: string[]; }
 
 const PI_ORDERED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -703,6 +698,8 @@ function parseClaudeControlModels(models) {
   return out;
 }
 
+${CLAUDE_BRIDGE_CHILD_ENV_FN_JS}
+
 function probeClaudeLiveModels() {
   return new Promise((resolve) => {
     let child;
@@ -716,7 +713,7 @@ function probeClaudeLiveModels() {
         "--verbose",
       ]);
       child = spawn(spec.command, spec.args, {
-        env: process.env,
+        env: buildChildEnvForKind(),
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -1348,7 +1345,7 @@ function runPromptTurn(reqId, params) {
     const spec = resolveCliSpawnSpec(targetBin, cliArgs);
     child = spawn(spec.command, spec.args, {
       cwd: session.cwd,
-      env: process.env,
+      env: buildChildEnvForKind(),
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
