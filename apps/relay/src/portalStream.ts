@@ -13,7 +13,9 @@
  */
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename } from "node:path";
+import { basename, extname } from "node:path";
+import type { Writable } from "node:stream";
+import { createGzip, type Gzip } from "node:zlib";
 import {
   RELAY_PORTAL_STREAM_PREFIX,
   RELAY_PORTAL_STREAM_SESSION_PATH,
@@ -78,6 +80,69 @@ const RAW_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 export const PORTAL_STREAM_SANDBOX_CSP = "default-src 'none'; sandbox";
 /** Referrer policy attached to every `/v1/portal-fs/stream/*` response. */
 export const PORTAL_STREAM_REFERRER_POLICY = "no-referrer";
+/** Minimum full-GET file size (bytes) eligible for on-the-fly streaming gzip compression. */
+export const PORTAL_STREAM_GZIP_MIN_BYTES = 4_096;
+/** Fast zlib compression level (`1`) balancing high HTML/text compression ratio with minimal CPU overhead. */
+export const PORTAL_STREAM_GZIP_LEVEL = 1;
+/** Custom header carrying exact uncompressed file byte size so clients render accurate progress under chunked gzip. */
+export const PORTAL_STREAM_RAW_SIZE_HEADER = "X-Pocket-Raw-Size";
+const PORTAL_STREAM_CORS_EXPOSE_HEADERS =
+  "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition, Content-Encoding, X-Pocket-Raw-Size";
+
+const COMPRESSIBLE_EXACT_MIMES = new Set<string>([
+  "application/json",
+  "application/javascript",
+  "application/x-javascript",
+  "text/javascript",
+  "image/svg+xml",
+  "application/xml",
+  "application/xhtml+xml",
+]);
+
+const COMPRESSIBLE_EXTENSIONS = new Set<string>([
+  ".html",
+  ".htm",
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".css",
+  ".json",
+  ".jsonl",
+  ".ndjson",
+  ".svg",
+  ".txt",
+  ".csv",
+  ".tsv",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".rs",
+  ".py",
+  ".go",
+]);
+
+/** True when a streamed file's MIME or extension represents compressible text/markup/code. */
+export function isCompressiblePortalStreamFile(rawMime: string, fileName: string): boolean {
+  const baseMime = (rawMime || "").split(";")[0]!.trim().toLowerCase();
+  if (baseMime.startsWith("text/") || COMPRESSIBLE_EXACT_MIMES.has(baseMime)) {
+    return true;
+  }
+  const ext = extname(fileName || "").toLowerCase();
+  return COMPRESSIBLE_EXTENSIONS.has(ext);
+}
+
+/** True when the client's `Accept-Encoding` header permits `gzip` with non-zero q-value. */
+export function acceptsGzipEncoding(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header.join(",") : (header ?? "");
+  if (!raw || !/\bgzip\b/i.test(raw)) return false;
+  return !/\bgzip\s*;\s*q\s*=\s*0(?:\.0+)?(?:\s*,|$)/i.test(raw);
+}
 
 const SAFE_INLINE_MEDIA_MIME_RE = /^(?:video|audio)\/[a-z0-9][a-z0-9.+-]*$/;
 const SAFE_INLINE_EXACT_MIMES = new Set<string>([
@@ -347,11 +412,16 @@ async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Prom
   }
 }
 
-function waitForDrainOrAbort(res: ServerResponse, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || res.destroyed) return Promise.reject(makeAbortError());
+function waitForWritableDrainOrAbort(
+  writable: Writable,
+  res: ServerResponse,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted || res.destroyed || writable.destroyed) return Promise.reject(makeAbortError());
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
-      res.removeListener("drain", onDrain);
+      writable.removeListener("drain", onDrain);
+      writable.removeListener("error", onError);
       res.removeListener("close", onClose);
       res.removeListener("error", onError);
       signal.removeEventListener("abort", onAbort);
@@ -372,10 +442,47 @@ function waitForDrainOrAbort(res: ServerResponse, signal: AbortSignal): Promise<
       cleanup();
       reject(makeAbortError());
     };
-    res.once("drain", onDrain);
+    writable.once("drain", onDrain);
+    writable.once("error", onError);
     res.once("close", onClose);
     res.once("error", onError);
     signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function finishGzipResponse(gzip: Gzip, res: ServerResponse, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || res.destroyed || gzip.destroyed) return Promise.reject(makeAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      gzip.removeListener("error", onError);
+      res.removeListener("finish", onFinish);
+      res.removeListener("close", onClose);
+      res.removeListener("error", onError);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onFinish = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      if (res.writableFinished) resolve();
+      else reject(makeAbortError());
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(makeAbortError());
+    };
+    gzip.once("error", onError);
+    res.once("finish", onFinish);
+    res.once("close", onClose);
+    res.once("error", onError);
+    signal.addEventListener("abort", onAbort, { once: true });
+    gzip.end();
   });
 }
 
@@ -737,7 +844,7 @@ export class PortalStreamManager {
 
   /** Handles `HEAD` / `GET /v1/portal-fs/stream/:streamToken/:fileName` with RFC 9110 Range support. */
   async handleStreamRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
-    res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");
+    res.setHeader("Access-Control-Expose-Headers", PORTAL_STREAM_CORS_EXPOSE_HEADERS);
 
     if (req.method !== "GET" && req.method !== "HEAD") {
       sendStreamError(res, 405, "bad_request", "仅支持 GET 与 HEAD 请求");
@@ -814,16 +921,30 @@ export class PortalStreamManager {
     const end = parsedRange ? parsedRange.end : Math.max(0, session.size - 1);
     const contentLength = session.size === 0 ? 0 : end - start + 1;
     const safeContent = resolveSafeStreamContentHeaders(session.mime, session.safeName);
+    const useGzip =
+      req.method === "GET" &&
+      !isPartial &&
+      contentLength >= PORTAL_STREAM_GZIP_MIN_BYTES &&
+      acceptsGzipEncoding(req.headers["accept-encoding"]) &&
+      isCompressiblePortalStreamFile(session.mime, session.safeName);
 
     const baseHeaders: Record<string, string> = {
       "Accept-Ranges": "bytes",
       "Content-Type": safeContent.contentType,
-      "Content-Length": String(contentLength),
+      ...(useGzip
+        ? {
+            "Content-Encoding": "gzip",
+            Vary: "Accept-Encoding",
+          }
+        : {
+            "Content-Length": String(contentLength),
+          }),
+      [PORTAL_STREAM_RAW_SIZE_HEADER]: String(session.size),
       "Cache-Control": "private, no-store",
       "Content-Security-Policy": PORTAL_STREAM_SANDBOX_CSP,
       "Referrer-Policy": PORTAL_STREAM_REFERRER_POLICY,
       "X-Content-Type-Options": "nosniff",
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition",
+      "Access-Control-Expose-Headers": PORTAL_STREAM_CORS_EXPOSE_HEADERS,
       ...(safeContent.contentDisposition ? { "Content-Disposition": safeContent.contentDisposition } : {}),
       ...(isPartial ? { "Content-Range": `bytes ${start}-${end}/${session.size}` } : {}),
     };
@@ -867,6 +988,7 @@ export class PortalStreamManager {
     res.once("error", onAborted);
 
     let headersSent = false;
+    let gzip: Gzip | null = null;
     try {
       let pos = start;
       let blocksSent = 0;
@@ -909,6 +1031,11 @@ export class PortalStreamManager {
         if (!headersSent) {
           headersSent = true;
           res.writeHead(isPartial ? 206 : 200, baseHeaders);
+          if (useGzip) {
+            gzip = createGzip({ level: PORTAL_STREAM_GZIP_LEVEL });
+            gzip.on("error", onAborted);
+            gzip.pipe(res);
+          }
         }
 
         const sliceStart = pos - blockOffset;
@@ -931,16 +1058,22 @@ export class PortalStreamManager {
           fillPrefetchWindow(blockIndex + 1, lookahead);
         }
 
-        const canContinue = res.write(slice);
+        const sink: Writable = gzip ?? res;
+        const canContinue = sink.write(slice);
         if (!canContinue && pos <= end) {
-          await waitForDrainOrAbort(res, streamCtrl.signal);
+          await waitForWritableDrainOrAbort(sink, res, streamCtrl.signal);
         }
       }
 
-      if (!res.writableEnded && !res.destroyed) {
+      if (gzip) {
+        await finishGzipResponse(gzip, res, streamCtrl.signal);
+      } else if (!res.writableEnded && !res.destroyed) {
         res.end();
       }
     } catch (err) {
+      if (gzip && !gzip.destroyed) {
+        gzip.destroy();
+      }
       if (isAbortError(err) || streamCtrl.signal.aborted) {
         if (!res.writableEnded && !res.destroyed) {
           res.destroy();
@@ -954,6 +1087,9 @@ export class PortalStreamManager {
         res.destroy();
       }
     } finally {
+      if (gzip && !gzip.destroyed && !res.writableFinished) {
+        gzip.destroy();
+      }
       req.removeListener("aborted", onAborted);
       res.removeListener("close", onDisconnect);
       res.removeListener("error", onAborted);

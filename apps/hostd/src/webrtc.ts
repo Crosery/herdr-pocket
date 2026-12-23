@@ -55,6 +55,15 @@ export const WEBRTC_PORTAL_RELIABLE_HIGH_WATER_BYTES = 96 * 1024;
 export const WEBRTC_PORTAL_LOW_WATER_BYTES = 32 * 1024;
 /** Poll cadence (ms, unref'd) to drain a single coalesced latest-frame-wins portal frame once SCTP drains. */
 const WEBRTC_PORTAL_DRAIN_POLL_MS = 16;
+/** Poll cadence (ms) for checking WebRTC DataChannel `bufferedAmount` drain progress. */
+export const WEBRTC_DC_DRAIN_POLL_MS = 15;
+/**
+ * Maximum consecutive silence (ms) with zero `bufferedAmount` decrease before declaring a DataChannel
+ * genuinely stalled (replaces the old 2s hard timer that falsely killed healthy 38ms WAN bulk transfers).
+ */
+export const WEBRTC_DC_PROGRESS_STALL_MS = 10_000;
+/** Hard upper wall-clock bound (ms) for a single `waitBufferedAmountBelow` drain wait even under slow drip. */
+export const WEBRTC_DC_MAX_WAIT_MS = 45_000;
 /** Control-plane RPC methods always prioritized on `hp-fast` so heavy media streams never starve health/quota/session/ACK control traffic. */
 export const WEBRTC_CONTROL_RPC_METHODS = new Set<string>([
   "host.info",
@@ -359,6 +368,7 @@ interface WeriftSctpChunk {
 interface WeriftSctpInternals {
   __hpPipelined?: boolean;
   __hpFastStreamIds?: Set<number>;
+  __hpOnBulkResume?: () => void;
   associationState?: number;
   timer3Handle?: ReturnType<typeof setTimeout>;
   timer3Expired?: () => void;
@@ -416,13 +426,20 @@ const HP_SCTP_RTO_MAX_S = 10;       // 10s cap
 const HP_SCTP_RTO_ALPHA = 1 / 8;
 const HP_SCTP_RTO_BETA = 1 / 4;
 const HP_SCTP_MIN_CWND = 4 * WERIFT_USERDATA_MAX_LENGTH; // 4.8KB floor on timeout
-const HP_SCTP_INIT_CWND = 16 * WERIFT_USERDATA_MAX_LENGTH; // 19.2KB initial cwnd (fits 16KB burst)
+/** Initial congestion window (38.4 KB) so 38ms WAN paths ramp bulk transfers smoothly without slow-start stalls. */
+export const HP_SCTP_INIT_CWND = 32 * WERIFT_USERDATA_MAX_LENGTH;
+/** Max normal-state burst chunks (38.4 KB) emitted per transmit turn; fast-recovery remains bounded at 4 chunks. */
+export const HP_SCTP_NORMAL_BURST_CHUNKS = 32;
+const HP_SCTP_FAST_RECOVERY_BURST_CHUNKS = 4;
 const HP_SCTP_SACK_PIGGYBACK_COUNT = 4; // RFC 9260 §6.10 SACK+DATA bundling redundancy on lossy links
 const HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS = 80; // minimum interval before re-triggering batched-SACK fast-retransmit on the same TSN
 const HP_SCTP_FAST_RTX_RTO_RATIO = 0.75;
 const HP_SCTP_DATA_LAST_FRAG = 0x01;
 const HP_SCTP_DATA_FIRST_FRAG = 0x02;
-const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 64;
+/** High-water chunk depth at which `safeFlush` pauses dequeuing bulk frames so interactive frames keep headroom. */
+export const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 96;
+/** Low-water resume chunk depth (half of pause threshold) that immediately wakes `safeFlush` to keep the SCTP pipe full. */
+export const HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS = 48;
 const WEBRTC_DCEP_PPID = 50;
 const SCTP_ESTABLISHED_STATE = 4; // werift SCTP_STATE.ESTABLISHED
 let loggedWeriftFieldMismatch = false;
@@ -793,6 +810,24 @@ export function patchWeriftSctpInternals(
   let transmitting = false;
   let transmitAgain = false;
   let stashedSendTimer: ReturnType<typeof setTimeout> | undefined;
+  let bulkResumeScheduled = false;
+
+  const maybeScheduleBulkResume = (): void => {
+    if (
+      bulkResumeScheduled ||
+      sctp.outboundQueue!.length > HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS ||
+      typeof sctp.__hpOnBulkResume !== "function"
+    ) {
+      return;
+    }
+    bulkResumeScheduled = true;
+    queueMicrotask(() => {
+      bulkResumeScheduled = false;
+      if ((sctp.outboundQueue?.length ?? 0) <= HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS) {
+        sctp.__hpOnBulkResume?.();
+      }
+    });
+  };
 
   const dequeueNextOutbound = (): WeriftSctpChunk | undefined => {
     const q = sctp.outboundQueue!;
@@ -810,7 +845,9 @@ export function patchWeriftSctpInternals(
 
   // Fix #2: serialized `transmit()` with strict RFC 9260 `cwnd` enforcement that preserves
   // remaining `outboundQueue` chunks when `flightSize >= cwnd` instead of clearing the queue,
-  // and preempts bulk chunks for registered interactive `hp-fast` stream chunks.
+  // preempts bulk chunks for registered interactive `hp-fast` stream chunks, and wakes
+  // `safeFlush` as soon as `outboundQueue` drains to `<= HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS`
+  // (eliminating sawtooth wait-until-zero pipeline stalls on WAN links).
   const runTransmit = async () => {
     if (sctp.forwardTsnChunk) {
       await sctp.sendChunk!(sctp.forwardTsnChunk).catch(() => {});
@@ -821,8 +858,8 @@ export function patchWeriftSctpInternals(
     }
     const burstSize = isRealWeriftSctp
       ? sctp.fastRecoveryExit !== undefined
-        ? 4 * WERIFT_USERDATA_MAX_LENGTH
-        : 16 * WERIFT_USERDATA_MAX_LENGTH
+        ? HP_SCTP_FAST_RECOVERY_BURST_CHUNKS * WERIFT_USERDATA_MAX_LENGTH
+        : HP_SCTP_NORMAL_BURST_CHUNKS * WERIFT_USERDATA_MAX_LENGTH
       : sctp.fastRecoveryExit !== undefined
         ? 2 * WERIFT_USERDATA_MAX_LENGTH
         : 4 * WERIFT_USERDATA_MAX_LENGTH;
@@ -835,6 +872,7 @@ export function patchWeriftSctpInternals(
           sctp.fastRecoveryTransmit = false;
         } else if ((sctp.flightSize ?? 0) >= cwnd) {
           if (!sctp.timer3Handle) sctp.timer3Start!();
+          maybeScheduleBulkResume();
           return;
         }
         sctp.flightSizeIncrease!(dataChunk);
@@ -857,10 +895,14 @@ export function patchWeriftSctpInternals(
       const inFlight = sctp.flightSize ?? 0;
       if (inFlight >= cwnd && inFlight > 0) {
         if (!sctp.timer3Handle && sctp.sentQueue!.length > 0) sctp.timer3Start!();
+        maybeScheduleBulkResume();
         return;
       }
       const chunk = dequeueNextOutbound();
-      if (!chunk) return;
+      if (!chunk) {
+        maybeScheduleBulkResume();
+        return;
+      }
       sctp.sentQueue!.push(chunk);
       sctp.flightSizeIncrease!(chunk);
       chunk.sentCount += 1;
@@ -877,6 +919,7 @@ export function patchWeriftSctpInternals(
     if (!sctp.timer3Handle && sctp.sentQueue!.length > 0) {
       sctp.timer3Start!();
     }
+    maybeScheduleBulkResume();
     sctp.flush!.execute();
     if (isRealWeriftSctp && typeof sctp.onSackReceived === "function") {
       queueMicrotask(() => {
@@ -1066,6 +1109,11 @@ export function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInter
   };
 
   sctpTransport.dataChannelFlush = safeFlush;
+  sctp.__hpOnBulkResume = () => {
+    if ((sctpTransport.dataChannelQueue?.length ?? 0) > 0) {
+      void safeFlush().catch(() => {});
+    }
+  };
   sctp.flush?.subscribe?.(() => {
     if ((sctpTransport.dataChannelQueue?.length ?? 0) > 0) {
       void safeFlush().catch(() => {});
@@ -1079,26 +1127,82 @@ function enableWeriftSctpPipelining(pc: RTCPeerConnection, log?: (msg: string) =
   patchWeriftSctpTransport(sctpTransport);
 }
 
-async function waitBufferedAmountBelow(dc: RTCDataChannel, threshold: number): Promise<void> {
-  if (dc.readyState !== "open" || dc.bufferedAmount <= threshold) return;
-  dc.bufferedAmountLowThreshold = threshold;
-  await new Promise<void>((resolve) => {
+export interface WaitBufferedAmountOptions {
+  pollMs?: number;
+  progressStallMs?: number;
+  maxWaitMs?: number;
+  now?: () => number;
+}
+
+/**
+ * Progress-aware stall watchdog waiting for `dc.bufferedAmount <= threshold`.
+ * Resets its stall clock whenever `bufferedAmount` drops below `minSeenBuffered`, so steady WAN
+ * transfers that take >2s to drain 512 KiB continue cleanly without falsely triggering stall eviction.
+ * Returns `true` when drained (`<= threshold`), or `false` if the channel closes, makes zero drain
+ * progress for `progressStallMs`, or exceeds `maxWaitMs`.
+ */
+export interface BufferedAmountWatchChannel {
+  readonly readyState: string;
+  readonly bufferedAmount: number;
+  bufferedAmountLowThreshold?: number;
+  readonly bufferedAmountLow?: {
+    subscribe: (cb: () => void) => { unSubscribe: () => void };
+  };
+}
+
+export async function waitBufferedAmountBelow(
+  dc: BufferedAmountWatchChannel,
+  threshold: number,
+  opts?: WaitBufferedAmountOptions,
+): Promise<boolean> {
+  if (dc.readyState !== "open") return false;
+  if (dc.bufferedAmount <= threshold) return true;
+  const pollMs = Math.max(1, opts?.pollMs ?? WEBRTC_DC_DRAIN_POLL_MS);
+  const progressStallMs = Math.max(pollMs, opts?.progressStallMs ?? WEBRTC_DC_PROGRESS_STALL_MS);
+  const maxWaitMs = Math.max(progressStallMs, opts?.maxWaitMs ?? WEBRTC_DC_MAX_WAIT_MS);
+  const nowFn = opts?.now ?? Date.now;
+  try {
+    dc.bufferedAmountLowThreshold = threshold;
+  } catch {
+    // ignore in minimal mock DataChannel shims
+  }
+  return await new Promise<boolean>((resolve) => {
     let done = false;
-    const finish = () => {
+    const startedAt = nowFn();
+    let lastProgressAt = startedAt;
+    let minSeenBuffered = dc.bufferedAmount;
+
+    const finish = (ok: boolean) => {
       if (done) return;
       done = true;
       clearInterval(poll);
-      clearTimeout(guard);
-      sub.unSubscribe();
-      resolve();
+      sub?.unSubscribe?.();
+      resolve(ok);
     };
-    const sub = dc.bufferedAmountLow.subscribe(() => {
-      if (dc.readyState !== "open" || dc.bufferedAmount <= threshold) finish();
-    });
-    const poll = setInterval(() => {
-      if (dc.readyState !== "open" || dc.bufferedAmount <= threshold) finish();
-    }, 15);
-    const guard = setTimeout(finish, 2000);
+
+    const check = () => {
+      if (dc.readyState !== "open") {
+        finish(false);
+        return;
+      }
+      const cur = dc.bufferedAmount;
+      if (cur <= threshold) {
+        finish(true);
+        return;
+      }
+      const now = nowFn();
+      if (cur < minSeenBuffered) {
+        minSeenBuffered = cur;
+        lastProgressAt = now;
+      }
+      if (now - lastProgressAt >= progressStallMs || now - startedAt >= maxWaitMs) {
+        finish(false);
+      }
+    };
+
+    const sub = dc.bufferedAmountLow?.subscribe?.(() => check());
+    const poll = setInterval(check, pollMs);
+    poll.unref?.();
   });
 }
 
@@ -1570,7 +1674,9 @@ export class WebRtcDirectServer {
     let sentPortalFrames = 0;
     let portalDrainTimer: NodeJS.Timeout | null = null;
     const portalLowSubs = new WeakSet<RTCDataChannel>();
-    const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () => active.cleanup("bulk send budget exceeded or stalled"));
+    const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () =>
+      active.cleanup("bulk send budget exceeded or stalled", true),
+    );
     active.bulkLane = bulkLane;
 
     const clearPortalBackpressure = () => {
@@ -1752,7 +1858,10 @@ export class WebRtcDirectServer {
             for (let idx = 0; idx < parts.length; idx++)yield JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
           }
           bulkLane.push(packets(), Buffer.byteLength(json), packet => dc.send(packet), async () => {
-            if (dc.bufferedAmount > DC_HIGH_WATER) await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+            while (dc.readyState === "open" && dc.bufferedAmount > DC_HIGH_WATER) {
+              const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+              if (!drained) return false;
+            }
             return dc.readyState === "open" && dc.bufferedAmount <= DC_HIGH_WATER;
           });
           return;
@@ -2109,7 +2218,12 @@ export class WebRtcDirectServer {
                 if (closed || dc.readyState !== "open") break;
                 const slice = buf.subarray(off, Math.min(buf.length, off + WEBRTC_BIN_CHUNK_BYTES));
                 if (dc.bufferedAmount > DC_HIGH_WATER) {
-                  await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+                  const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+                  if (!drained) {
+                    closed = true;
+                    stream?.destroy();
+                    break;
+                  }
                 }
                 if (closed || dc.readyState !== "open") break;
                 dc.send(slice);

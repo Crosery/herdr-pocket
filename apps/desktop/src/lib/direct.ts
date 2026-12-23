@@ -358,10 +358,17 @@ export const WEBRTC_BURST_PROBE_MAX_LOSS = 0.01;
 /** Default ping sample count for the pre-rehome WebRTC burst health probe. */
 export const WEBRTC_BURST_PROBE_DEFAULT_COUNT = 3;
 /** Default per-ping timeout (ms) for burst probe when Relay RTT is unavailable. */
-export const WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS = 600;
-/** Floor/ceiling & Relay RTT multiplier for per-ping burst probe deadline. */
-export const WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS = 250;
-export const WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS = 700;
+export const WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS = 900;
+/**
+ * Fast-fail initial UDP NAT blackhole liveness floor (ms) on burst-probe ping #0 when a brand-new
+ * WebRTC link has zero prior received pongs; accommodates ~320ms cold-start jitter while evicting
+ * total UDP blackholes promptly. Once any pong proves bidirectional UDP liveness, subsequent pings
+ * use the full `WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS..WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS` window.
+ */
+export const WEBRTC_BURST_PROBE_INITIAL_LIVENESS_MIN_MS = 350;
+/** Floor/ceiling & Relay RTT multiplier for per-ping burst probe deadline after initial UDP liveness. */
+export const WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS = 750;
+export const WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS = 1_200;
 export const WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULTIPLIER = 2;
 /** Realistic minimum RTT budget (ms) for zero-loss WebRTC P2P vs fast LAN Relay. */
 export const WEBRTC_BURST_PROBE_MIN_BUDGET_MS = 45;
@@ -1273,6 +1280,7 @@ export class DirectLink {
   private burstProbeTimedOut = false;
   private burstProbeInFlight = false;
   private initialBurstProbeCompleted = false;
+  private lastBurstProbeP95Ms: number | null = null;
   private healthyRecoverySamples = 0;
   private healthyPortalRecoverySamples = 0;
   private portalWebRtcEligibleNotified = false;
@@ -1429,6 +1437,16 @@ export class DirectLink {
 
   getRttMs(): number | null {
     return this.rttMs;
+  }
+
+  /** Latest measured ICE/UDP packet loss rate in `[0, 1]`. */
+  getUdpLossRate(): number {
+    return this.udpLossRate;
+  }
+
+  /** Most recent burst-probe p95 RTT sample (ms), or `null` when zero probe pings succeeded. */
+  getLastBurstProbeP95Ms(): number | null {
+    return this.lastBurstProbeP95Ms;
   }
 
   get connectedDurationMs(): number {
@@ -1725,37 +1743,68 @@ export class DirectLink {
     this.burstProbeInFlight = true;
     this.healthyRecoverySamples = 0;
     this.healthyPortalRecoverySamples = 0;
+    let hiddenDuringProbe = isPageHidden();
     try {
       const samples: number[] = [];
       let failed = 0;
-      const probeTimeout =
-        relayRttMs && relayRttMs > 0
-          ? Math.max(
-              WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS,
-              Math.min(
-                WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
-                Math.round(relayRttMs * WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULTIPLIER),
-              ),
-            )
-          : WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
-      for (let i = 0; i < count; i += 1) {
-        if (!this.open) {
-          failed += count - i;
-          break;
+      if (!hiddenDuringProbe) {
+        for (let i = 0; i < count; i += 1) {
+          if (isPageHidden()) {
+            hiddenDuringProbe = true;
+            break;
+          }
+          if (!this.open) {
+            failed += count - i;
+            break;
+          }
+          const isInitialUnprovenPing = i === 0 && this.rttMs === null && samples.length === 0;
+          const minTimeoutMs = isInitialUnprovenPing
+            ? WEBRTC_BURST_PROBE_INITIAL_LIVENESS_MIN_MS
+            : WEBRTC_BURST_PROBE_TIMEOUT_MIN_MS;
+          const probeTimeout =
+            relayRttMs && relayRttMs > 0
+              ? Math.max(
+                  minTimeoutMs,
+                  Math.min(
+                    WEBRTC_BURST_PROBE_TIMEOUT_MAX_MS,
+                    Math.round(relayRttMs * WEBRTC_BURST_PROBE_TIMEOUT_RELAY_MULTIPLIER),
+                  ),
+                )
+              : WEBRTC_BURST_PROBE_TIMEOUT_DEFAULT_MS;
+          const rtt = await this.measureRtt(probeTimeout);
+          if (isPageHidden()) {
+            hiddenDuringProbe = true;
+          }
+          if (rtt === null) {
+            if (hiddenDuringProbe) {
+              break;
+            }
+            failed += 1;
+            break;
+          }
+          samples.push(rtt);
         }
-        const rtt = await this.measureRtt(probeTimeout);
-        if (rtt === null) {
-          failed += 1;
-          break;
-        }
-        samples.push(rtt);
       }
       await this.sampleWebRtcStats();
+      if (isPageHidden()) {
+        hiddenDuringProbe = true;
+      }
       const sorted = [...samples].sort((a, b) => a - b);
       const p95Ms =
         sorted.length > 0
           ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * WEBRTC_BURST_PROBE_PERCENTILE) - 1)]!
           : null;
+      this.lastBurstProbeP95Ms = p95Ms;
+      // Background hidden guard: macOS WKWebView / browser tabs throttle timers and suppress sendPing()
+      // while hidden. Never evict a healthy link into long backoff due to background probe timeouts.
+      if (hiddenDuringProbe && (failed > 0 || samples.length < count)) {
+        this.streamProbePassed = false;
+        logger.info(
+          "link.webrtc",
+          `[burst-probe] ${this.to} deferred while page hidden (samples=${samples.length}/${count}, udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, p95=${p95Ms ?? "n/a"}ms); keeping link open`,
+        );
+        return { ok: false, lossRate: this.udpLossRate, p95Ms, transportFailed: false };
+      }
       const pingLoss = count > 0 ? failed / count : 1;
       const lossRate = Math.max(this.udpLossRate, pingLoss);
       const rttBudget = computeWebRtcStreamRttBudgetMs(relayRttMs);
