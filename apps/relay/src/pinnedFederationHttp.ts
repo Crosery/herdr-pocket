@@ -87,8 +87,15 @@ export function createPinnedLookup(
     }
 
     const reqFamily = opts.family === 4 || opts.family === 6 ? opts.family : 0;
-    const filtered = reqFamily ? frozen.filter((item) => item.family === reqFamily) : frozen;
-    const candidates = filtered.length > 0 ? filtered : frozen;
+    const candidates = reqFamily ? frozen.filter((item) => item.family === reqFamily) : frozen;
+    if (candidates.length === 0) {
+      const err = Object.assign(
+        new Error(`Pinned federation lookup has no IPv${reqFamily} address for ${hostname}`),
+        { code: "ENOTFOUND" },
+      ) as NodeJS.ErrnoException;
+      cb(err);
+      return;
+    }
 
     if (opts.all) {
       cb(
@@ -280,6 +287,9 @@ export async function resolvePinnedFederationAddresses(opts: {
 }): Promise<PinnedAddress[]> {
   const ipFamily = net.isIP(opts.host);
   if (ipFamily === 4 || ipFamily === 6) {
+    if (opts.isBlockedIp(opts.host) && !(opts.allowLoopback && opts.isLoopbackIp(opts.host))) {
+      throw new TeaHttpError(400, "private_relay_unreachable", opts.invalidMsg);
+    }
     return [{ address: opts.host, family: ipFamily }];
   }
   let records: Array<{ address: string; family: number }> | null = null;

@@ -20,8 +20,17 @@ import { describe, test } from "node:test";
 import { WebSocket } from "ws";
 import { Relay } from "../src/server.ts";
 import { authenticateAdminBearerOnly, authenticateRequest } from "../src/httpAuth.ts";
-import { createPinnedLookup, pinnedFederationRequest } from "../src/pinnedFederationHttp.ts";
-import { federationFetchJson, validateFederationRelayUrl } from "../src/teaFederation.ts";
+import {
+  createPinnedLookup,
+  pinnedFederationRequest,
+  resolvePinnedFederationAddresses,
+} from "../src/pinnedFederationHttp.ts";
+import { isBlockedIp } from "../src/assistant/plugins.ts";
+import {
+  federationFetchJson,
+  isLoopbackIpAddress,
+  validateFederationRelayUrl,
+} from "../src/teaFederation.ts";
 
 async function startRelay(dir: string, name: string, adminToken: string) {
   const dbPath = path.join(dir, `${name}.db`);
@@ -196,6 +205,52 @@ describe("P0 Issue #110: Federation SSRF Pinning, Bearer-Only Admin Auth, Config
           );
         }),
       /unexpected hostname/,
+    );
+
+    // Requested address family mismatch (IPv6 requested on IPv4-only pinned set) MUST fail with ENOTFOUND (never wrong-family fallback)
+    const ipv4OnlyLookup = createPinnedLookup("relay-peer.example.com", [{ address: "203.0.113.42", family: 4 }]);
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          ipv4OnlyLookup("relay-peer.example.com", { family: 6 }, (err, addr) => (err ? reject(err) : resolve(addr)));
+        }),
+      (err: NodeJS.ErrnoException) => {
+        assert.equal(err.code, "ENOTFOUND");
+        return true;
+      },
+    );
+    await assert.rejects(
+      () =>
+        new Promise((resolve, reject) => {
+          ipv4OnlyLookup("relay-peer.example.com", { family: 6, all: true }, (err, addrs) =>
+            err ? reject(err) : resolve(addrs),
+          );
+        }),
+      (err: NodeJS.ErrnoException) => {
+        assert.equal(err.code, "ENOTFOUND");
+        return true;
+      },
+    );
+
+    // Layer 1 defense-in-depth: resolvePinnedFederationAddresses itself rejects literal private/link-local IPs
+    await assert.rejects(
+      () =>
+        resolvePinnedFederationAddresses({
+          host: "169.254.169.254",
+          loopback: false,
+          allowLoopback: false,
+          lookup: async () => [],
+          hasCustomLookup: true,
+          isBlockedIp,
+          isLoopbackIp: isLoopbackIpAddress,
+          invalidMsg: "blocked private IP",
+          dnsFailedMsg: "dns failed",
+          emptyDnsMsg: "empty dns",
+        }),
+      (err: Error & { code?: string }) => {
+        assert.equal(err.code, "private_relay_unreachable");
+        return true;
+      },
     );
 
     // Production mode rejects private/NAT64/metadata DNS records before creating any socket

@@ -16,7 +16,7 @@
  *   node scripts/verify/file-size-ratchet.mjs [--json] [--update-down] [-h|--help]
  */
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { REPO_ROOT, VERIFY_DIR, isDirectRun, normalizeCliArgs, toPosixPath } from "./lib.mjs";
 
@@ -100,7 +100,7 @@ export function discoverProductionSourceFiles(rootDir = REPO_ROOT) {
         if (EXCLUDED_FILE_RE.test(entry.name)) continue;
 
         const abs = join(current, entry.name);
-        const rel = toPosixPath(abs.slice(resolvedRoot.length + 1));
+        const rel = toPosixPath(relative(resolvedRoot, abs));
         results.push({ rel, abs, lines: countFileLines(abs) });
       }
     }

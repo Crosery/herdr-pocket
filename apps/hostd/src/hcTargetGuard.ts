@@ -27,6 +27,17 @@ export const HC_TARGET_BLOCKED_MESSAGE = "agent is blocked awaiting user interac
 export const HC_TARGET_UNKNOWN_MESSAGE = "agent status is unknown";
 export const HC_TARGET_FOREGROUND_CHANGED_MESSAGE = "foreground agent changed";
 
+export const OPERATOR_TARGET_GUARD_MESSAGES: Readonly<Record<HcTargetGuardReason, string>> = {
+  blocked: "目标 Agent 正在等待人工确认，请先处理后再派发",
+  foreground_changed: "目标终端前台进程已变化，请刷新后重试",
+  unknown: "目标 Agent 状态未知，请稍后重试",
+};
+
+/** Maps a target-guard failure reason to clear Chinese copy for operator UI toasts. */
+export function formatOperatorTargetGuardError(reason: HcTargetGuardReason): string {
+  return OPERATOR_TARGET_GUARD_MESSAGES[reason];
+}
+
 function buildError(
   reason: HcTargetGuardReason,
   message: string,

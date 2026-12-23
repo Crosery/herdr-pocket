@@ -8,39 +8,58 @@ import assert from "node:assert/strict";
 import { delimiter } from "node:path";
 import { describe, test } from "node:test";
 import {
+  WORKSPACE_RESOLVE_HOOK_IMPORT,
   WORKSPACE_RESOLVE_HOOK_PATH,
   buildBugTestNodeArgs,
   buildWorkspaceNodePath,
   collectBugLedger,
+  toNodeImportSpecifier,
+  toPosixPath,
 } from "../../scripts/verify/lib.mjs";
 import { buildNightlySteps } from "../../scripts/verify/nightly.mjs";
 import { runBugRegressionSuite } from "../../scripts/verify/pr.mjs";
 
 describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Issue #110 #11)", () => {
-  test("buildBugTestNodeArgs wires workspace-resolve-hook + desktop/mobile loaders cleanly", () => {
+  test("buildBugTestNodeArgs wires file:// workspace-resolve-hook + desktop/mobile loaders cleanly across OSes", () => {
+    assert.ok(
+      WORKSPACE_RESOLVE_HOOK_IMPORT.startsWith("file://"),
+      `WORKSPACE_RESOLVE_HOOK_IMPORT must be a file:// URL for Windows ESM compatibility, got: ${WORKSPACE_RESOLVE_HOOK_IMPORT}`,
+    );
+    assert.ok(
+      toNodeImportSpecifier("D:\\work\\repo\\scripts\\verify\\workspace-resolve-hook.mjs").startsWith("file:///D:/"),
+      "Windows drive-letter paths must convert to file:// URLs",
+    );
+
     const hostdArgs = buildBugTestNodeArgs({
       file: "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
       loader: null,
     });
     assert.deepEqual(hostdArgs, [
       "--import",
-      WORKSPACE_RESOLVE_HOOK_PATH,
+      WORKSPACE_RESOLVE_HOOK_IMPORT,
       "--test",
       "tests/bugs/hostd-redteam-v0288-bugs.test.ts",
     ]);
+
+    const explicitAbsArgs = buildBugTestNodeArgs(
+      { file: "tests/bugs/hostd-redteam-v0288-bugs.test.ts", loader: null },
+      { hookPath: WORKSPACE_RESOLVE_HOOK_PATH },
+    );
+    assert.equal(explicitAbsArgs[0], "--import");
+    assert.ok(explicitAbsArgs[1]!.startsWith("file://"), "Absolute hookPath must serialize as file:// URL");
 
     const desktopArgs = buildBugTestNodeArgs({
       file: "tests/bugs/desktop-bugs.test.ts",
       loader: "./apps/desktop/test/_loader.mjs",
     });
-    assert.deepEqual(desktopArgs, [
-      "--import",
-      WORKSPACE_RESOLVE_HOOK_PATH,
-      "--import",
-      "./apps/desktop/test/_loader.mjs",
-      "--test",
-      "tests/bugs/desktop-bugs.test.ts",
-    ]);
+    assert.equal(desktopArgs[0], "--import");
+    assert.equal(desktopArgs[1], WORKSPACE_RESOLVE_HOOK_IMPORT);
+    assert.equal(desktopArgs[2], "--import");
+    assert.ok(
+      desktopArgs[3]!.startsWith("file://") && desktopArgs[3]!.endsWith("/apps/desktop/test/_loader.mjs"),
+      `Desktop loader must be a file:// URL, got: ${desktopArgs[3]}`,
+    );
+    assert.deepEqual(desktopArgs.slice(4), ["--test", "tests/bugs/desktop-bugs.test.ts"]);
 
     const mobileArgs = buildBugTestNodeArgs({
       file: "tests/bugs/mobile-bugs.test.ts",
@@ -48,14 +67,14 @@ describe("Guardrail: Nightly & PR Bug Regression Workspace Module Resolution (Is
     });
     assert.deepEqual(mobileArgs, [
       "--import",
-      WORKSPACE_RESOLVE_HOOK_PATH,
+      WORKSPACE_RESOLVE_HOOK_IMPORT,
       "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
       "--test",
       "tests/bugs/mobile-bugs.test.ts",
     ]);
 
     const nodePath = buildWorkspaceNodePath("");
-    const parts = nodePath.split(delimiter);
+    const parts = nodePath.split(delimiter).map((p) => toPosixPath(p));
     assert.ok(
       parts.some((p) => p.endsWith("/apps/hostd/node_modules")),
       `Expected apps/hostd/node_modules in NODE_PATH, got: ${nodePath}`,

@@ -37,7 +37,7 @@ import {
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
-import { assertHcTargetAcceptsInput } from "./hcTargetGuard.ts";
+import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
@@ -5461,9 +5461,12 @@ export class Host {
       const reset = this.sessionClearedByAgent.get(agent.key);
       if ((reset && reset.at !== agent.sessionClearedAt) || ((hadArgv || currentId) && currentId !== expectedId) ||
           this.stopped || !term || !matchesPty(term, terminal, agent.harness) || term.state === "finished" ||
-          term.foreground?.pid !== agent.programPid || HcAdapter.status(term) === "blocked" || term.status?.state === "attention" ||
-          current.dormant || current.isShell || current.exitedToShell || current.interaction || current.subscreen ||
+          term.foreground?.pid !== agent.programPid ||
+          current.dormant || current.isShell || current.exitedToShell ||
           !sameRef(peerRef(agent), peerRef(current))) throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
+      assertHcTargetAcceptsInput(current, term, {
+        makeError: () => new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息"),
+      });
     };
     let pasted = false;
     const verifyForeground = async () => {
@@ -7544,7 +7547,7 @@ export class Host {
           throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
         }
         assertHcTargetAcceptsInput(live, live.source === "hc" ? this.hc.terminals.get(live.localId) : undefined, {
-          makeError: (_reason, msg) => new RpcFailure("conflict", msg),
+          makeError: (reason) => new RpcFailure("conflict", formatOperatorTargetGuardError(reason)),
         });
         if (live.source === "hc") {
           if (wake) await this.sendAwoken(wake, p.text, true);

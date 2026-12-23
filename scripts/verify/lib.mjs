@@ -4,15 +4,36 @@
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
 export const VERIFY_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(VERIFY_DIR, "..", "..");
 export const IS_WINDOWS = process.platform === "win32";
 export const WORKSPACE_RESOLVE_HOOK_PATH = join(VERIFY_DIR, "workspace-resolve-hook.mjs");
+export const WORKSPACE_RESOLVE_HOOK_IMPORT = pathToFileURL(WORKSPACE_RESOLVE_HOOK_PATH).href;
+
+/**
+ * Converts a local filesystem hook/loader path into a cross-platform ESM `file://` URL
+ * so `node --import` never fails on Windows drive-letter paths (`D:\...`).
+ */
+export function toNodeImportSpecifier(specifierOrPath, baseDir = REPO_ROOT) {
+  if (typeof specifierOrPath !== "string" || !specifierOrPath) return specifierOrPath;
+  if (specifierOrPath.startsWith("file://")) return specifierOrPath;
+  if (/^[A-Za-z]:[\\/]/.test(specifierOrPath)) {
+    const posixWin = specifierOrPath.replaceAll("\\", "/");
+    return `file:///${encodeURI(posixWin)}`;
+  }
+  if (isAbsolute(specifierOrPath)) {
+    return pathToFileURL(specifierOrPath).href;
+  }
+  if (specifierOrPath.startsWith("./") || specifierOrPath.startsWith("../")) {
+    return pathToFileURL(resolve(baseDir, specifierOrPath)).href;
+  }
+  return specifierOrPath;
+}
 
 const WORKSPACE_NODE_MODULE_DIRS = [
   "apps/hostd/node_modules",
@@ -71,11 +92,11 @@ export function buildWorkspaceTestEnv(baseEnv = process.env, rootDir = REPO_ROOT
 export function buildBugTestNodeArgs(entry, options = {}) {
   const hookPath = options.hookPath ?? WORKSPACE_RESOLVE_HOOK_PATH;
   const nodeArgs = [];
-  if (hookPath && existsSync(hookPath)) {
-    nodeArgs.push("--import", hookPath);
+  if (hookPath && (hookPath.startsWith("file://") || existsSync(hookPath))) {
+    nodeArgs.push("--import", toNodeImportSpecifier(hookPath));
   }
   if (entry.loader) {
-    nodeArgs.push("--import", entry.loader);
+    nodeArgs.push("--import", toNodeImportSpecifier(entry.loader));
   }
   if (/(?:^|\/)mobile[^/]*\.test\.ts$/i.test(entry.file)) {
     nodeArgs.push("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON");

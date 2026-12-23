@@ -14,6 +14,7 @@ import { HcAdapter, type HcTerminal } from "../src/hc.ts";
 import {
   HC_TARGET_BLOCKED_MESSAGE,
   HC_TARGET_FOREGROUND_CHANGED_MESSAGE,
+  OPERATOR_TARGET_GUARD_MESSAGES,
   assertHcTargetAcceptsInput,
 } from "../src/hcTargetGuard.ts";
 import { Host } from "../src/host.ts";
@@ -294,7 +295,7 @@ describe("P0 Hostd: Antigravity ctx · reviewing idle calibration vs real approv
       );
       assert.equal(agyHost.writes.length, 0);
 
-      // 2. agent.operatorMessage MUST reject with conflict + blocked message
+      // 2. agent.operatorMessage MUST reject with conflict + clear Chinese operator toast copy
       await assert.rejects(
         () =>
           invokeRpc(agyHost.h, "viewer-1", "agent.operatorMessage", {
@@ -303,7 +304,7 @@ describe("P0 Hostd: Antigravity ctx · reviewing idle calibration vs real approv
           }),
         (err: Error & { code?: string }) => {
           assert.equal(err.code, "conflict");
-          assert.match(err.message, new RegExp(HC_TARGET_BLOCKED_MESSAGE));
+          assert.equal(err.message, OPERATOR_TARGET_GUARD_MESSAGES.blocked);
           return true;
         },
       );
@@ -384,7 +385,7 @@ describe("P0 Hostd: Antigravity ctx · reviewing idle calibration vs real approv
           }),
         (err: Error & { code?: string }) => {
           assert.equal(err.code, "conflict");
-          assert.match(err.message, new RegExp(HC_TARGET_FOREGROUND_CHANGED_MESSAGE));
+          assert.equal(err.message, OPERATOR_TARGET_GUARD_MESSAGES.foreground_changed);
           return true;
         },
       );
@@ -392,6 +393,60 @@ describe("P0 Hostd: Antigravity ctx · reviewing idle calibration vs real approv
     } finally {
       agyHost.h.stop();
       peerHost.h.stop();
+    }
+  });
+
+  test("sendAwoken trusts calibrated Antigravity ctx · reviewing (succeeds) and rejects genuine approval prompt", async () => {
+    const agyHost = makeHostFixture({
+      deviceId: "dev-agy-wake",
+      address: "pane-agy",
+      name: "agy-wake",
+      harness: "antigravity",
+      pid: 7101,
+      rawBlocked: true,
+      screenText: AGY_REVIEWING_IDLE_SCREEN,
+    });
+    agyHost.h.hc.list = async () => {};
+    agyHost.h.hc.send = async (_id, text, _enter, sendOpts) => {
+      sendOpts?.checkTarget?.();
+      await sendOpts?.verifyForeground?.();
+      agyHost.writes.push(text);
+    };
+
+    try {
+      // Case 1: Antigravity ctx · reviewing + idle '>' -> calibrated non-blocked while raw hc is blocked -> sendAwoken MUST succeed
+      const agyIdle = await agyHost.collectAndCalibrate();
+      assert.notEqual(agyIdle.status, "blocked");
+      assert.equal(HcAdapter.status(agyHost.terminal), "blocked");
+
+      await agyHost.h["sendAwoken"](
+        { agent: agyIdle, terminal: agyHost.terminal },
+        "Resume after wake.",
+        true,
+      );
+      assert.equal(agyHost.writes.length, 1);
+      assert.equal(agyHost.writes[0], "Resume after wake.");
+
+      // Case 2: Genuine approval prompt -> calibrated status stays blocked -> sendAwoken MUST reject with conflict
+      agyHost.setScreen(AGY_REAL_APPROVAL_SCREEN);
+      const agyBlocked = await agyHost.collectAndCalibrate();
+      assert.equal(agyBlocked.status, "blocked");
+
+      await assert.rejects(
+        () =>
+          agyHost.h["sendAwoken"](
+            { agent: agyBlocked, terminal: agyHost.terminal },
+            "Must not paste into approval dialog.",
+            true,
+          ),
+        (err: Error & { code?: string }) => {
+          assert.equal(err.code, "conflict");
+          return true;
+        },
+      );
+      assert.equal(agyHost.writes.length, 1, "sendAwoken must never inject keystrokes into a genuinely blocked terminal");
+    } finally {
+      agyHost.h.stop();
     }
   });
 });

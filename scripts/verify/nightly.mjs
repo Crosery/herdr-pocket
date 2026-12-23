@@ -23,7 +23,7 @@ import {
   IS_WINDOWS,
   REPO_ROOT,
   VERIFY_DIR,
-  WORKSPACE_RESOLVE_HOOK_PATH,
+  WORKSPACE_RESOLVE_HOOK_IMPORT,
   buildWorkspaceTestEnv,
   commandExists,
   computeExitCode,
@@ -34,6 +34,7 @@ import {
   runGit,
   runSteps,
   shuffleDeterministic,
+  toNodeImportSpecifier,
   toPosixPath,
 } from "./lib.mjs";
 import { runBugRegressionSuite } from "./pr.mjs";
@@ -368,7 +369,7 @@ function buildStressNewStep({ stressNew, base, seed }) {
             env: testEnv,
             args: [
               "--import",
-              WORKSPACE_RESOLVE_HOOK_PATH,
+              WORKSPACE_RESOLVE_HOOK_IMPORT,
               "--test",
               ...shuffleDeterministic(standardFiles, roundSeed),
             ],
@@ -377,12 +378,13 @@ function buildStressNewStep({ stressNew, base, seed }) {
         if (desktopFiles.length > 0) {
           const relDesktop = desktopFiles.map((f) => f.slice("apps/desktop/".length));
           const ordered = shuffleDeterministic(relDesktop, roundSeed ^ 0x9e3779b9);
+          const desktopLoaderImport = toNodeImportSpecifier(desktopLoaderAbs);
           batches.push({
             cwd: join(REPO_ROOT, "apps", "desktop"),
             env: testEnv,
             args: hasDesktopLoader
-              ? ["--import", WORKSPACE_RESOLVE_HOOK_PATH, "--import", "./test/_loader.mjs", "--test", ...ordered]
-              : ["--import", WORKSPACE_RESOLVE_HOOK_PATH, "--test", ...ordered],
+              ? ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--import", desktopLoaderImport, "--test", ...ordered]
+              : ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...ordered],
           });
         }
 
@@ -472,7 +474,7 @@ export function buildNightlySteps(options = {}) {
       id: "tests:simulation",
       name: `Root simulation tests (${simFiles.length} file${simFiles.length === 1 ? "" : "s"})`,
       command: process.execPath,
-      args: ["--import", WORKSPACE_RESOLVE_HOOK_PATH, "--test", ...simFiles],
+      args: ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...simFiles],
       cwd: REPO_ROOT,
       env: buildWorkspaceTestEnv(),
       minExecutedTests: 1,

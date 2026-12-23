@@ -21,7 +21,7 @@ import { parseArgs } from "node:util";
 import {
   REPO_ROOT,
   VERIFY_DIR,
-  WORKSPACE_RESOLVE_HOOK_PATH,
+  WORKSPACE_RESOLVE_HOOK_IMPORT,
   buildBugTestNodeArgs,
   buildWorkspaceTestEnv,
   collectBugLedger,
@@ -87,7 +87,7 @@ function rootTestStep({ id, name, relDir, requireRootTests }) {
     id,
     name: `${name} (${files.length} file${files.length === 1 ? "" : "s"})`,
     command: process.execPath,
-    args: ["--import", WORKSPACE_RESOLVE_HOOK_PATH, "--test", ...files],
+    args: ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", ...files],
     cwd: REPO_ROOT,
     env: buildWorkspaceTestEnv(),
     minExecutedTests: 1,
