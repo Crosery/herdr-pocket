@@ -194,12 +194,29 @@ describe("P0 Assistant Prose: stripLeadingDuplicateAnchorPrefix", () => {
     assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor：   已完成", "Monitor"), "Monitor：   已完成");
     assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor：查到异常", "Monitor"), "查到异常");
 
-    // Strict ASCII/Latin word boundary guard: never slice inside a Latin word or compound
+    // Strict ASCII/Latin word, compound, filename & path boundary guard
     assert.equal(stripLeadingDuplicateAnchorPrefix("AirPods 已连上电脑", "AI"), "AirPods 已连上电脑");
     assert.equal(stripLeadingDuplicateAnchorPrefix("AirPods 已连上电脑", "AI Real-time"), "AirPods 已连上电脑");
     assert.equal(stripLeadingDuplicateAnchorPrefix("AI Real-time 在等你确认", "AI Real-"), "AI Real-time 在等你确认");
     assert.equal(stripLeadingDuplicateAnchorPrefix("Colleague 继续只读监听", "Colleagu"), "Colleague 继续只读监听");
     assert.equal(stripLeadingDuplicateAnchorPrefix("Golang 编译通过了", "Go"), "Golang 编译通过了");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor-v2 刚上线运行正常", "Monitor"), "Monitor-v2 刚上线运行正常");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("AI-Agent 已开始自动排查", "AI"), "AI-Agent 已开始自动排查");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor_v2 心跳检查通过", "Monitor"), "Monitor_v2 心跳检查通过");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor.ts 类型检查通过", "Monitor"), "Monitor.ts 类型检查通过");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor/api 延迟恢复正常", "Monitor"), "Monitor/api 延迟恢复正常");
+    // Space + hyphen connector and hyphen-ending legacy handle + CJK still strip cleanly
+    assert.equal(stripLeadingDuplicateAnchorPrefix("Monitor - 后台任务仍在执行", "Monitor"), "后台任务仍在执行");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("AI Real-在等你确认", "AI Real-"), "在等你确认");
+
+    // Strictly paired wrappers (`**...**`, `` `...` ``, `「...」`, `【...】`) strip cleanly while preserving whole-sentence bold
+    assert.equal(stripLeadingDuplicateAnchorPrefix("**VOD开发** 已完成H5改造", "VOD开发"), "已完成H5改造");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("`Monitor` 查到两条新告警", "Monitor"), "查到两条新告警");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("「VOD开发」已完成H5改造", "VOD开发"), "已完成H5改造");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("【VOD开发】已完成H5改造", "VOD开发"), "已完成H5改造");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("**VOD开发**：已完成H5改造", "VOD开发 性能压测"), "已完成H5改造");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("**VOD开发已完成H5改造**", "VOD开发"), "**VOD开发已完成H5改造**");
+    assert.equal(stripLeadingDuplicateAnchorPrefix("**VOD开发** 好了", "VOD开发"), "**VOD开发** 好了");
 
     // Unrelated prose or empty inputs stay untouched
     assert.equal(stripLeadingDuplicateAnchorPrefix("刚顺手把 3 项日常巡检都跑通收尾了", "日常巡检汇总"), "刚顺手把 3 项日常巡检都跑通收尾了");
@@ -313,5 +330,21 @@ describe("P0 Assistant Prose: resolveNoticeVisualTone & groupQuietBackgroundNoti
     assert.equal(g1.kind, "quiet_group");
     assert.equal(g2.kind, "quiet_group");
     assert.equal(g1.key, g2.key, "appending to a contiguous quiet run must keep group key stable");
+
+    // Bare notice items without `item.notice` must NEVER enter a quiet_group (prevents silent drop on expand)
+    const bareNoticeItems: AssistantItem[] = [1, 2, 3].map((idx) => ({
+      id: `bare-${idx}`,
+      ts: 2000 + idx,
+      role: "notice",
+      text: `裸巡检消息 ${idx}`,
+      triageTier: 0,
+      notice: undefined,
+    }));
+    for (const bare of bareNoticeItems) {
+      assert.equal(isQuietBackgroundNoticeItem(bare), false, "notice item with notice: undefined must not be foldable");
+    }
+    const bareGrouped = groupQuietBackgroundNotices(bareNoticeItems);
+    assert.equal(bareGrouped.length, 3);
+    assert.ok(bareGrouped.every((e) => e.kind === "item"));
   });
 });

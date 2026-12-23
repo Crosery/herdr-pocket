@@ -1057,7 +1057,11 @@ export const NoticeBubble = memo(function NoticeBubble({
     const md = mdStyles(p, scale * 0.9);
     return { ...md, body: { ...md.body, color: p.muted }, paragraph: { marginTop: 0, marginBottom: 4 } };
   }, [p, scale]);
-  const n = item.notice!;
+  const rawNotice = item.notice!;
+  const n =
+    rawNotice.triageTier === undefined && item.triageTier !== undefined
+      ? { ...rawNotice, triageTier: item.triageTier }
+      : rawNotice;
 
   if (isMobileInlineProseNotice(n)) {
     return <InlineProseNoticeView item={item} notice={n} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />;

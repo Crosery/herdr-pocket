@@ -299,4 +299,40 @@ describe("P0 Track 4 Mobile UI: Stutter-Free Inline Prose, Visual Hierarchy & Re
       assert.equal(findNodes(collapsedViaFooter, (n) => n.props.testID === "mobile-quiet-group-list").length, 0);
     }
   });
+
+  test("NoticeBubble merges top-level item.triageTier onto legacy notice without notice.triageTier so it renders via inline prose instead of falling back to legacy card", () => {
+    const topLevelOnlyItem: AssistantItem = {
+      id: "mob-top-tier-1",
+      ts: BASE_TS + 60_000,
+      role: "notice",
+      text: "Monitor 后台例行巡检一切正常。",
+      triageTier: 0,
+      notice: {
+        id: "n-top-tier-1",
+        ts: BASE_TS + 60_000,
+        kind: "done",
+        title: "Monitor · 巡检正常",
+        body: "Monitor 后台例行巡检一切正常。",
+        verdict: "running",
+        agent: "host/hc:mon0",
+        // presentation, anchors, origin, and notice.triageTier intentionally omitted
+      },
+    };
+
+    for (const dark of [false, true]) {
+      host.reset();
+      host.setDark(dark);
+      const palette = makePalette(dark);
+      const tree = host.render(NoticeBubble, { item: topLevelOnlyItem });
+      const quietRoot = findNodes(tree, (n) => n.props.testID === "mobile-inline-prose-quiet")[0];
+      assert.ok(quietRoot, `dark=${dark}: top-level item.triageTier=0 must route NoticeBubble to InlineProseNoticeView (quiet tone)`);
+      const text = collectText(tree);
+      assert.equal(text.includes("主动告诉你"), false, `dark=${dark}: must NOT fall back to bulky legacy NoticeBubble card`);
+      assert.equal(countOccurrences(text, "Monitor"), 1, `dark=${dark}: synthesized Monitor anchor + prose must be stutter-free (got: ${text})`);
+      assert.match(text, /后台例行巡检一切正常/);
+      const bodyNode = findNodes(tree, (n) => n.tag === "Text" && collectText([n]).includes("后台例行巡检一切正常"))[0];
+      assert.ok(bodyNode);
+      assert.equal(flattenStyle(bodyNode.props.style).color, palette.muted);
+    }
+  });
 });

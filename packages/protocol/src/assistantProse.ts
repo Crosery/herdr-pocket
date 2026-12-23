@@ -25,6 +25,12 @@ const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
 const ASCII_WORD_JOIN_RE = /^[A-Za-z0-9_-]$/;
 const SEGMENT_SPLIT_RE = /[\s·•/|—–:：,，、]+/;
 const LEADING_CONNECTOR_RE = /^[\s:：—–\-，,、]+/;
+const PAIRED_HANDLE_WRAPPERS: ReadonlyArray<readonly [string, string]> = [
+  ["**", "**"],
+  ["`", "`"],
+  ["「", "」"],
+  ["【", "】"],
+];
 
 export type NoticeVisualTone = "urgent" | "waiting" | "quiet" | "normal";
 
@@ -67,14 +73,32 @@ function buildAnchorPrefixCandidates(cleanLabel: string): string[] {
   return candidates;
 }
 
+function breaksAsciiCompoundBoundary(candidate: string, afterRaw: string): boolean {
+  const lastCandChar = candidate[candidate.length - 1] ?? "";
+  const firstAfterChar = afterRaw[0] ?? "";
+  if (ASCII_WORD_JOIN_RE.test(lastCandChar) && ASCII_ALNUM_RE.test(firstAfterChar)) {
+    return true;
+  }
+  if (ASCII_ALNUM_RE.test(lastCandChar)) {
+    if (firstAfterChar === "_") return true;
+    if (
+      (firstAfterChar === "-" || firstAfterChar === "." || firstAfterChar === "/") &&
+      ASCII_ALNUM_RE.test(afterRaw[1] ?? "")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Strips a redundant leading agent/anchor label from natural prose when the UI already
  * prepends an unreferenced clickable lead anchor pill (`[• <handle> ↗]`).
  *
- * Only strips pure punctuation/whitespace connectors immediately following the handle;
- * never strips meaningful verbs/particles (`在`, `已`, `继续`, `没有`, `完成`, `的`, `查到`),
- * enforces ASCII word-boundary protection (`"AI"` never corrupts `"AirPods"`), and keeps
- * original prose intact whenever fewer than 4 visible characters would remain.
+ * Supports bare leading handles and strictly paired wrappers (`**<h>**`, `` `<h>` ``,
+ * `「<h>」`, `【<h>】`), strips only pure punctuation/whitespace connectors immediately
+ * following the handle (never meaningful verbs/particles), guards ASCII word/compound/
+ * filename/path boundaries, and preserves original prose when fewer than 4 visible chars remain.
  */
 export function stripLeadingDuplicateAnchorPrefix(prose: string, leadAnchorLabel: string): string {
   if (!prose || !leadAnchorLabel) return prose;
@@ -85,17 +109,29 @@ export function stripLeadingDuplicateAnchorPrefix(prose: string, leadAnchorLabel
   const lowerProse = trimmedProse.toLowerCase();
   const candidates = buildAnchorPrefixCandidates(cleanLabel);
 
+  const wrapper = PAIRED_HANDLE_WRAPPERS.find(([open]) => trimmedProse.startsWith(open));
+  if (wrapper) {
+    const [open, close] = wrapper;
+    for (const candidate of candidates) {
+      const wrappedPrefix = `${open}${candidate.toLowerCase()}${close}`;
+      if (!lowerProse.startsWith(wrappedPrefix)) continue;
+      const afterRaw = trimmedProse.slice(open.length + candidate.length + close.length);
+      const stripped = afterRaw.replace(LEADING_CONNECTOR_RE, "");
+      return countVisibleChars(stripped) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? stripped : prose;
+    }
+    return prose;
+  }
+
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i]!;
     const lowerCand = candidate.toLowerCase();
     if (!lowerProse.startsWith(lowerCand)) continue;
 
     const afterRaw = trimmedProse.slice(candidate.length);
-    const lastCandChar = candidate[candidate.length - 1] ?? "";
-    const firstAfterChar = afterRaw[0] ?? "";
-    if (ASCII_WORD_JOIN_RE.test(lastCandChar) && ASCII_ALNUM_RE.test(firstAfterChar)) {
-      // If the full anchor label itself matched mid-word (e.g. "AI Real-" vs "AI Real-time"
-      // or "AI" vs "AirPods"), stop rather than splitting the label into a shorter sub-token.
+    if (breaksAsciiCompoundBoundary(candidate, afterRaw)) {
+      // If the full anchor label itself matched inside a longer word/compound/path
+      // (e.g. "AI Real-" vs "AI Real-time", "AI" vs "AI-Agent", "Monitor" vs "Monitor.ts"),
+      // stop rather than splitting the label into a shorter sub-token.
       if (i === 0) return prose;
       continue;
     }
@@ -149,11 +185,12 @@ export function isQuietBackgroundNoticeItem(item: AssistantItem): boolean {
   if (item.role !== "notice") return false;
   if (item.action) return false;
   const notice = item.notice;
-  if (notice?.urgent === true) return false;
-  const tier = item.triageTier ?? notice?.triageTier;
+  if (!notice) return false;
+  if (notice.urgent === true) return false;
+  const tier = item.triageTier ?? notice.triageTier;
   if (tier !== 0) return false;
-  const kind = notice?.kind;
-  const verdict = notice?.verdict;
+  const kind = notice.kind;
+  const verdict = notice.verdict;
   if (kind === "reminder" || kind === "blocked") return false;
   if (verdict === "decide" || verdict === "failed") return false;
   return !isActionableUnreadNotice(item);
