@@ -67,6 +67,7 @@ import {
   type AgentStatus,
   type AssistantAcpConfig,
   type AssistantAction,
+  type AssistantBusyMessageMode,
   type AssistantConfirm,
   type AssistantConnectorConfig,
   type AssistantExecutionMode,
@@ -185,6 +186,8 @@ import { timeZone, utcOffset, zoneLabel, zoneName, zonedDateKey, zonedDateTimeTo
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import { DEFAULT_BUSY_MESSAGE_MODE, SETTING_BUSY_MESSAGE_MODE, buildAssistantQueueListResponse, buildUserChatItem, createQueuedUserItem, dispatchAssistantQueueAction, normalizeBusyMessageMode, type AssistantQueueActionResponse, type AssistantQueueHttpContext, type MailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
+import { TurnSlots } from "./turnSlots.ts";
 import {
   CORE_MEMORY_BLOCK_LABELS,
   classifyCoreMemoryBlock,
@@ -403,6 +406,9 @@ export interface AssistantOptions {
   workspace?: WorkspaceStore;
   /** Cloud SQLite associative memory mesh store (defaults to store.memoryMesh()). */
   memoryMesh?: MemoryMeshStore;
+  turnMailbox?: TurnMailbox;
+  turnSlots?: TurnSlots;
+  busyMessageMode?: AssistantBusyMessageMode;
   /** Controlled on-disk storage for multimodal assistant image attachments. */
   attachments?: AssistantAttachmentStore;
   /** Assistant Plugin SDK v1 runtime & bounded media store. */
@@ -1318,8 +1324,9 @@ export class Assistant {
     stopReason?: ForegroundStopReason;
   } | null = null;
   private queuedTurnCancelled = false;
-  private foregroundExclusiveBusy = false;
-  private foregroundIdleWaiters: Array<() => void> = [];
+  readonly turnMailbox: TurnMailbox;
+  readonly turnSlots: TurnSlots;
+  private pendingMailboxEntryId: string | null = null;
   private boardSig = "";
   private timers = new Set<NodeJS.Timeout>();
   private reminderTimer: NodeJS.Timeout;
@@ -1378,6 +1385,8 @@ export class Assistant {
     this.host = opts.host;
     this.workspace = opts.workspace;
     this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
+    this.turnMailbox = opts.turnMailbox ?? this.store.turnMailbox(undefined, { now: () => this.now() });
+    this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
     this.llm = opts.llm;
@@ -2317,9 +2326,7 @@ export class Assistant {
     }
     this.healInterruptedStreamingItems();
     this.closed = true;
-    for (const fn of this.foregroundIdleWaiters.splice(0)) {
-      fn();
-    }
+    this.turnSlots.close();
     for (const entry of this.activeGoals.values()) {
       entry.abort.abort();
     }
@@ -2419,11 +2426,8 @@ export class Assistant {
     };
   }
 
-  /** The app's choice wins over the relay's default. */
-  confirmMode(): AssistantConfirm {
-    const saved = this.store.getSetting<AssistantConfirm>(SETTING_CONFIRM);
-    return saved === "always" || saved === "never" ? saved : (this.opts.confirm ?? "never");
-  }
+  confirmMode(): AssistantConfirm { const saved = this.store.getSetting<AssistantConfirm>(SETTING_CONFIRM); return saved === "always" || saved === "never" ? saved : (this.opts.confirm ?? "never"); }
+  busyMessageMode(): AssistantBusyMessageMode { return normalizeBusyMessageMode(this.store.getSetting(SETTING_BUSY_MESSAGE_MODE)) ?? this.opts.busyMessageMode ?? DEFAULT_BUSY_MESSAGE_MODE; }
 
   pluginMap(): AssistantPluginMap {
     return normalizePlugins(this.store.getSetting(SETTING_PLUGINS));
@@ -3007,8 +3011,10 @@ export class Assistant {
     const actionChainBackend = sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND));
     const actionChainKey = this.opts.actionChainSecrets?.getKey();
     const pluginConfigs = this.opts.pluginConfigViews?.();
+    const busyMode = this.busyMessageMode();
     return {
       confirm: this.confirmMode(),
+      ...(busyMode === "queue" ? { busyMessageMode: busyMode } : {}),
       ...(Object.keys(plugins).length ? { plugins } : {}),
       ...(webhooks.length ? { webhooks } : {}),
       ...(avatarId !== undefined ? { avatarId } : {}),
@@ -3042,6 +3048,7 @@ export class Assistant {
   updateSettings(
     patch: {
       confirm?: AssistantConfirm;
+      busyMessageMode?: AssistantBusyMessageMode;
       plugins?: Partial<Record<AssistantPluginId, boolean>>;
       webhooks?: unknown;
       avatarId?: string;
@@ -3066,6 +3073,11 @@ export class Assistant {
         this.event({ kind: "settings", msg: `ask before acting: ${before} -> ${patch.confirm} (by ${by})` });
         behaviorChanged = true;
       }
+    }
+    if (patch.busyMessageMode === "steer" || patch.busyMessageMode === "queue") {
+      const before = this.busyMessageMode();
+      this.store.putSetting(SETTING_BUSY_MESSAGE_MODE, patch.busyMessageMode);
+      if (before !== patch.busyMessageMode) { this.event({ kind: "settings", msg: `busyMessageMode: ${before} -> ${patch.busyMessageMode} (by ${by})` }); appearanceChanged = true; }
     }
     if (patch.plugins && typeof patch.plugins === "object") {
       const cur = this.pluginMap();
@@ -3399,34 +3411,44 @@ export class Assistant {
 
   private setBusy(busy: boolean, label?: string): void {
     this.busy = busy;
-    if (busy && this.executionMode === "acp") {
-      this.foregroundExclusiveBusy = true;
-    } else if (!busy) {
-      this.foregroundExclusiveBusy = false;
-    }
+    if (busy && this.executionMode === "acp") this.turnSlots.setForegroundExclusive(true);
+    else if (!busy) this.turnSlots.setForegroundExclusive(false);
     const cleanLabel = label ? sanitizeAssistantBusyLabel(label) : undefined;
     this.host.toViewers({ type: "assistant_busy", busy, ...(cleanLabel ? { label: cleanLabel } : {}) });
-    if (!busy && this.foregroundIdleWaiters.length > 0) {
-      const waiters = this.foregroundIdleWaiters.splice(0);
-      for (const fn of waiters) fn();
-    }
   }
 
-  /** Waits until no foreground device/ACP turn is actively holding browser/computer/ACP state so background jobs never preempt it. */
-  private async waitForForegroundIdle(maxWaitMs = 45_000): Promise<void> {
-    if (!this.busy || !this.foregroundExclusiveBusy || this.closed) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(done, maxWaitMs);
-      timer.unref?.();
-      this.foregroundIdleWaiters.push(done);
-    });
+  private queueController() {
+    return {
+      mailbox: this.turnMailbox, slots: this.turnSlots, getBusyMessageMode: () => this.busyMessageMode(), isBusy: () => this.busy || this.activeForegroundTurn !== null,
+      onDrainChannel: (ch: MailboxChannel) => this.drainMailbox(ch),
+      onSteerNowEntry: (entry: MailboxEntry) => {
+        this.preemptBackgroundWakes();
+        if (this.activeForegroundTurn) this.stopActiveTurn("user_steered");
+        if (this.pendingMailboxEntryId && this.pendingMailboxEntryId !== entry.id) this.turnMailbox.requeue(this.pendingMailboxEntryId);
+        return this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id);
+      },
+    };
+  }
+  listQueue(query?: { channel?: string; includeDone?: boolean; limit?: number }): AssistantQueueActionResponse { return buildAssistantQueueListResponse(this.queueController(), query); }
+  handleQueueAction(body: Record<string, unknown>, ctx?: AssistantQueueHttpContext): AssistantQueueActionResponse { return dispatchAssistantQueueAction(this.queueController(), body, ctx); }
+
+  private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string): AssistantItem {
+    this.queuedTurnCancelled = false;
+    if (mailboxEntryId) this.pendingMailboxEntryId = mailboxEntryId;
+    this.ownerActivity.record({ surface: inferPocketSurfaceFromDevice(sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined), kind: "chat_send", label: "助理对话", deviceId: sourceDevice?.viewerDeviceId ?? from?.id, deviceName: sourceDevice?.viewerDeviceName ?? from?.name });
+    this.outboundGateway.acknowledgeFromOwnerActivity({ channel: "app", actor: from?.name, text: text || (attachments ? `[附带 ${attachments.length} 张图片]` : "") });
+    const item = this.put(buildUserChatItem(newId("u"), this.now(), text, from, sourceDevice, attachments));
+    if (from) this.askers.push(from.name);
+    this.schedule();
+    return item;
+  }
+
+  private drainMailbox(channel: MailboxChannel = "main"): boolean {
+    if (channel !== "main" || this.closed || this.queued || this.activeForegroundTurn || this.pendingMailboxEntryId) return false;
+    const entry = this.turnMailbox.claimNext("main");
+    if (!entry) return false;
+    this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id);
+    return true;
   }
 
   // -------------------------------------------------------------------------
@@ -3572,52 +3594,19 @@ export class Assistant {
     return stoppedText;
   }
 
-  /** A typed (or image-attached) message: stored at once, answered in the background (preempting any stuck foreground turn). */
-  say(
-    text: string,
-    from?: Asker,
-    sourceDevice?: AssistantSourceDevice,
-    attachments?: AssistantItemAttachment[],
-  ): AssistantItem {
-    this.preemptBackgroundWakes();
-    if (this.activeForegroundTurn) {
-      this.stopActiveTurn("user_steered");
-    }
-    this.queuedTurnCancelled = false;
+  /** A typed (or image-attached) message: steers by default, or queues non-destructively in `"queue"` mode. */
+  say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], opts?: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string }): AssistantItem {
     const cleanText = text.slice(0, 4000);
     const cleanAttachments = attachments?.length ? attachments.map((a) => ({ ...a })) : undefined;
-    this.ownerActivity.record({
-      surface: inferPocketSurfaceFromDevice(
-        sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined,
-      ),
-      kind: "chat_send",
-      label: "助理对话",
-      deviceId: sourceDevice?.viewerDeviceId ?? from?.id,
-      deviceName: sourceDevice?.viewerDeviceName ?? from?.name,
-    });
-    this.outboundGateway.acknowledgeFromOwnerActivity({
-      channel: "app",
-      actor: from?.name,
-      text: cleanText || (cleanAttachments ? `[附带 ${cleanAttachments.length} 张图片]` : ""),
-    });
-    const item = this.put({
-      id: newId("u"),
-      ts: this.now(),
-      role: "user",
-      text: cleanText,
-      via: "text",
-      ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
-      origin: {
-        channel: "app",
-        chatType: "dm",
-        ...(from?.name ? { sender: from.name } : {}),
-        direction: "inbound",
-      },
-      ...(sourceDevice ? { sourceDevice } : {}),
-    });
-    if (from) this.askers.push(from.name);
-    this.schedule();
-    return item;
+    const ch = opts?.channel;
+    if ((opts?.busyMode ?? this.busyMessageMode()) === "queue" && (this.activeForegroundTurn !== null || this.busy || this.queued || this.turnMailbox.isPaused(ch) || Boolean(opts?.saveHash) || (ch !== undefined && ch !== "main"))) {
+      const enq = this.turnMailbox.enqueue({ channel: ch, text: cleanText, saveHash: opts?.saveHash, asker: from, sourceDevice, attachments: cleanAttachments });
+      if (!enq.deduplicated && enq.entry.channel === "main" && !this.turnMailbox.isPaused("main") && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main");
+      return createQueuedUserItem(enq.entry);
+    }
+    this.preemptBackgroundWakes();
+    if (this.activeForegroundTurn) this.stopActiveTurn("user_steered");
+    return this.dispatchUserChat(cleanText, from, sourceDevice, cleanAttachments);
   }
 
   /**
@@ -4239,12 +4228,17 @@ export class Assistant {
     }
     void zeroStateAcp;
     const controller = new AbortController();
-    const turnHandle: NonNullable<typeof this.activeForegroundTurn> = {
-      controller,
-      kind: "chat",
-      draftId,
-    };
+    const turnHandle: NonNullable<typeof this.activeForegroundTurn> = { controller, kind: "chat", draftId };
+    const mailboxEntryId = this.pendingMailboxEntryId;
+    this.pendingMailboxEntryId = null;
     this.activeForegroundTurn = turnHandle;
+    const slotLease = await this.turnSlots.acquire({ channel: "main", priority: "foreground", label: "chat", signal: controller.signal }).catch(() => null);
+    if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) {
+      slotLease?.release();
+      this.turnMailbox.settleInFlight(mailboxEntryId, turnHandle.stopReason);
+      if (this.activeForegroundTurn === turnHandle) this.activeForegroundTurn = null;
+      return;
+    }
     this.setBusy(true, "在想");
     const t0 = Date.now();
     const turnMetrics: TurnMetrics = {
@@ -4372,13 +4366,13 @@ export class Assistant {
         error: true,
       });
     } finally {
+      slotLease?.release();
+      this.turnMailbox.settleInFlight(mailboxEntryId, turnHandle.stopReason);
       if (this.activeForegroundTurn === turnHandle) {
         this.activeForegroundTurn = null;
-        const steeredIntoQueuedNext = turnHandle.stopReason === "user_steered" && this.queued;
-        if (!steeredIntoQueuedNext && this.busy) {
-          this.setBusy(false);
-        }
+        if (!(turnHandle.stopReason === "user_steered" && this.queued) && this.busy) this.setBusy(false);
       }
+      if (!this.closed && !this.queued && !this.activeForegroundTurn && !this.turnMailbox.isPaused("main")) this.drainMailbox("main");
     }
   }
 
@@ -6398,7 +6392,7 @@ export class Assistant {
       this.busy &&
       (name.startsWith("browser_") || name.startsWith("computer_") || name.startsWith("opencu_"))
     ) {
-      this.foregroundExclusiveBusy = true;
+      this.turnSlots.setForegroundExclusive(true);
     }
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
@@ -9244,8 +9238,8 @@ export class Assistant {
       this.event({ kind: "wake", level: "warn", msg: "wake-up limit reached, using the fixed sentence" });
       return null;
     }
-    if (this.busy && this.foregroundExclusiveBusy) {
-      await this.waitForForegroundIdle();
+    if (this.busy && this.turnSlots.isForegroundExclusive()) {
+      await this.turnSlots.waitForForegroundIdle();
       if (this.closed) return null;
     }
     if (this.wakesRunning >= WAKE_CONCURRENCY) await new Promise<void>((r) => this.wakeQueue.push(r));
@@ -10995,8 +10989,8 @@ export class Assistant {
       { spaceId: string; createdByBackground: boolean; lastOwnership?: string }
     >();
     try {
-      if (this.busy && this.foregroundExclusiveBusy) {
-        await this.waitForForegroundIdle();
+      if (this.busy && this.turnSlots.isForegroundExclusive()) {
+        await this.turnSlots.waitForForegroundIdle();
         if (this.closed || !this.isCalendarOccurrenceCurrent(fence)) return;
       }
       // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).

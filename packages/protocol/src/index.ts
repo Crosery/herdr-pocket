@@ -4062,6 +4062,7 @@ export interface RpcError {
  * Voice calls never wait for a confirmation.
  */
 export type AssistantConfirm = "never" | "always";
+export type AssistantBusyMessageMode = "steer" | "queue";
 
 export type AssistantPluginId =
   | "herdr"
@@ -4155,6 +4156,8 @@ export function normalizeSyncedAssistantCustomName(raw: unknown): string | undef
 
 export interface AssistantSettings {
   confirm: AssistantConfirm;
+  /** How new chat messages behave while a foreground turn is busy (`"steer"` default or `"queue"` non-destructive FIFO). */
+  busyMessageMode?: AssistantBusyMessageMode;
   /** Xiaoyang tool-pack plugin states (`herdr`/`uniflo` default true; others default false). */
   plugins?: Partial<Record<AssistantPluginId, boolean>>;
   /** User-configured HTTP POST webhook tools active when `plugins.webhooks` is enabled. */
