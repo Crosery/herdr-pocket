@@ -9,19 +9,19 @@
  *      `去处理` / `直达会话` / `看任务` buttons whenever covered by clickable inline anchors or
  *      `notice.agent` / `notice.taskId`; ZERO visible `已同步 手机推送` delivery spam (moved to
  *      the timestamp `title` hover tooltip).
- *   2. `inline-prose-fold-toggle` (`3 条参考` <-> `收起`) and quiet `inline-action-ack` (`不再提醒`)
- *      live directly inside `.asst-inline-meta` on the SAME horizontal row as the timestamp, with
+ *   2. ZERO forced `N 条参考` fold toggle buttons; quiet `inline-action-ack` (`不再提醒`)
+ *      lives directly inside `.asst-inline-meta` on the SAME horizontal row as the timestamp, with
  *      `borderWidth === 0` and transparent background (`rgba(0, 0, 0, 0)`), zero blue/black slabs.
  *   3. Clicking an inline `agent` anchor automatically triggers silent `onAckIncident(incidentKey)`
  *      while clicking a `channel_thread` anchor opens the source peek WITHOUT triggering ack.
  *   4. Historical & live anchor label deduplication:
  *      `"终端 VOD开发 VOD开发 (Crosery 的 MacBook)"` renders cleanly as `"VOD开发"` with 0 redundant
  *      `"终端"` prefix, 0 duplicate tokens, and 0 parenthesized device tail.
- *   5. Collapsible light indented note (`inline-prose-detail-list`): 2px left divider border only
- *      (0 top/right/bottom card border, transparent background), bidirectional expand/collapse,
- *      top-line dot alignment on 3+ line summary, working jump callbacks preserving raw IDs.
- *   6. Ack-Stop failure rollback & retry success (`已收到，后续提醒已停止` at 100% opacity across
- *      entire ancestor chain), zero raw internal ID leakage (`feishu-group:oc_*`, `<host>/hc:*`),
+ *   5. Direct inline light indented note (`inline-prose-detail-list`): 2px left divider border only
+ *      (0 top/right/bottom card border, transparent background), immediately readable without clicking
+ *      expand, top-line dot alignment on 3+ line summary, working jump callbacks preserving raw IDs.
+ *   6. Ack-Stop failure rollback & retry success (silent timestamp once acknowledged, ZERO right-side
+ *      `已收到，后续提醒已停止` clutter), zero raw internal ID leakage (`feishu-group:oc_*`, `<host>/hc:*`),
  *      0 clipping, 0 `elementFromPoint` occlusion, 0 emojis, 0 console/page errors.
  */
 import assert from "node:assert/strict";
@@ -774,18 +774,15 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
 
           const tag = `${scheme}@${vp.label}(${vp.width}x${vp.height})`;
 
-          // 1) Zero controls bar, zero redundant open_agent buttons, borderless fold/ack links inline inside .asst-inline-meta,
+          // 1) Zero controls bar, zero forced fold toggle, zero redundant open_agent buttons, borderless ack link inline inside .asst-inline-meta,
           //    no visible "已同步 手机推送" spam (moved to timestamp title tooltip), anchor label dedup, 0 clip/occlusion.
           const layoutAudit = await browser.eval<{
             pageBg: string;
             controlsBarCount: number;
+            foldToggleCount: number;
             redundantOpenAgentCount: number;
-            foldInsideMeta: boolean;
             ackInsideMeta: boolean;
-            foldText: string;
             ackText: string;
-            foldBorderWidth: number;
-            foldBg: string;
             ackBorderWidth: number;
             ackBg: string;
             metaRowDeltaY: number;
@@ -803,17 +800,14 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             const vodNotice = notices[1];
             const meta = urgent.querySelector('.asst-inline-meta');
             const timeEl = meta?.querySelector('[data-testid="inline-prose-meta-time"]');
-            const fold = meta?.querySelector('[data-testid="inline-prose-fold-toggle"]');
             const ack = meta?.querySelector('[data-testid="inline-action-ack"]');
             const vodAnchor = vodNotice.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-vod"]');
             const monAnchor = urgent.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="anc-mon"]');
-            if (!(rootPane instanceof HTMLElement) || !(meta instanceof HTMLElement) || !(timeEl instanceof HTMLElement) || !(fold instanceof HTMLElement) || !(ack instanceof HTMLElement) || !(vodAnchor instanceof HTMLElement) || !(monAnchor instanceof HTMLElement)) {
+            if (!(rootPane instanceof HTMLElement) || !(meta instanceof HTMLElement) || !(timeEl instanceof HTMLElement) || !(ack instanceof HTMLElement) || !(vodAnchor instanceof HTMLElement) || !(monAnchor instanceof HTMLElement)) {
               throw new Error("Missing natural inline prose elements");
             }
             const tr = timeEl.getBoundingClientRect();
-            const fr = fold.getBoundingClientRect();
             const ar = ack.getBoundingClientRect();
-            const csFold = getComputedStyle(fold);
             const csAck = getComputedStyle(ack);
             const paneRect = rootPane.getBoundingClientRect();
 
@@ -843,16 +837,13 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             return {
               pageBg: getComputedStyle(rootPane).backgroundColor,
               controlsBarCount: document.querySelectorAll('.asst-inline-controls-bar, [data-testid="inline-prose-controls-bar"]').length,
+              foldToggleCount: document.querySelectorAll('[data-testid="inline-prose-fold-toggle"]').length,
               redundantOpenAgentCount: document.querySelectorAll('[data-testid="inline-action-open_agent"]').length,
-              foldInsideMeta: meta.contains(fold),
               ackInsideMeta: meta.contains(ack),
-              foldText: (fold.textContent || '').trim(),
               ackText: (ack.textContent || '').trim(),
-              foldBorderWidth: parseFloat(csFold.borderTopWidth) + parseFloat(csFold.borderBottomWidth) + parseFloat(csFold.borderLeftWidth) + parseFloat(csFold.borderRightWidth),
-              foldBg: csFold.backgroundColor,
               ackBorderWidth: parseFloat(csAck.borderTopWidth) + parseFloat(csAck.borderBottomWidth) + parseFloat(csAck.borderLeftWidth) + parseFloat(csAck.borderRightWidth),
               ackBg: csAck.backgroundColor,
-              metaRowDeltaY: Math.max(Math.abs(tr.top - fr.top), Math.abs(tr.top - ar.top)),
+              metaRowDeltaY: Math.abs(tr.top - ar.top),
               timeTitle: timeEl.getAttribute('title') || '',
               hasSyncSpamInDom: fullText.includes('已同步 手机推送') || fullText.includes('已同步 桌面通知'),
               vodAnchorText: (vodAnchor.textContent || '').trim(),
@@ -866,17 +857,16 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
           themePageBgs[scheme] = layoutAudit.pageBg;
 
           assert.equal(layoutAudit.controlsBarCount, 0, `[${tag}] standalone .asst-inline-controls-bar must NOT exist`);
+          assert.equal(layoutAudit.foldToggleCount, 0, `[${tag}] forced inline-prose-fold-toggle must NOT exist`);
           assert.equal(layoutAudit.redundantOpenAgentCount, 0, `[${tag}] redundant open_agent ('去处理') button covered by inline anchor must NOT render`);
-          assert.equal(layoutAudit.foldInsideMeta, true, `[${tag}] fold toggle must live inside .asst-inline-meta`);
           assert.equal(layoutAudit.ackInsideMeta, true, `[${tag}] ack link must live inside .asst-inline-meta`);
-          assert.equal(layoutAudit.foldText, "3 条参考", `[${tag}] collapsed fold link must read '3 条参考'`);
           assert.equal(layoutAudit.ackText, "不再提醒", `[${tag}] quiet ack link must read '不再提醒' (never '知道了')`);
-          assert.equal(layoutAudit.foldBorderWidth, 0, `[${tag}] fold link must have 0 border`);
-          assert.equal(layoutAudit.foldBg, "rgba(0, 0, 0, 0)", `[${tag}] fold link must have transparent background`);
           assert.equal(layoutAudit.ackBorderWidth, 0, `[${tag}] ack link must have 0 border`);
           assert.equal(layoutAudit.ackBg, "rgba(0, 0, 0, 0)", `[${tag}] ack link must have transparent background (no blue/black slab)`);
-          assert.ok(layoutAudit.metaRowDeltaY <= 5, `[${tag}] time, fold link & ack link must sit on the same row (deltaY=${layoutAudit.metaRowDeltaY})`);
+          assert.ok(layoutAudit.metaRowDeltaY <= 5, `[${tag}] time & ack link must sit on the same row (deltaY=${layoutAudit.metaRowDeltaY})`);
           assert.equal(layoutAudit.hasSyncSpamInDom, false, `[${tag}] visible DOM must NOT spam '已同步 手机推送'`);
+          assert.equal(layoutAudit.fullText.includes("条参考"), false, `[${tag}] visible DOM must NOT contain '条参考' fold text`);
+          assert.equal(layoutAudit.fullText.includes("已收到，后续提醒已停止"), false, `[${tag}] visible DOM must NOT contain '已收到，后续提醒已停止'`);
           assert.match(layoutAudit.timeTitle, /已同步 手机推送 · 桌面通知/, `[${tag}] timestamp title tooltip must carry delivery channels`);
           assert.equal(layoutAudit.vodAnchorText, "VOD开发", `[${tag}] duplicate terminal anchor must deduplicate cleanly to 'VOD开发' (got '${layoutAudit.vodAnchorText}')`);
           assert.equal(layoutAudit.monAnchorText, "封母盘原因分析", `[${tag}] terminal anchor must strip redundant '终端' prefix (got '${layoutAudit.monAnchorText}')`);
@@ -927,17 +917,10 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             `[${tag}] clicking agent anchor must auto-ack incident silently`,
           );
 
-          // 3) Expand light 2px left-border note list -> verify zero heavy box border/bg, top-line dot alignment
-          //    on 3+ line summary, working jump callbacks, and bidirectional collapse (`3 条参考` <-> `收起`).
-          await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-fold-toggle"]').click()`);
-          await browser.waitUntil(
-            `document.querySelectorAll('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 3`,
-            `${tag} light note detail list expanded`,
-          );
-
+          // 3) Direct inline 2px left-border note list (0 click-to-expand required) -> verify zero heavy box border/bg,
+          //    top-line dot alignment on 3+ line summary, and working jump callbacks.
           const noteAudit = await browser.eval<{
-            foldText: string;
-            ariaExpanded: string | null;
+            rowCount: number;
             leftBorderWidth: number;
             otherBordersWidth: number;
             listBg: string;
@@ -952,7 +935,6 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             const rootPane = document.querySelector('[data-testid="ta-pane-root"]');
             const paneRect = rootPane.getBoundingClientRect();
             const urgent = document.querySelector('[data-testid="assistant-inline-prose-item"]');
-            const fold = urgent.querySelector('[data-testid="inline-prose-fold-toggle"]');
             const list = urgent.querySelector('[data-testid="inline-prose-detail-list"]');
             const rows = list.querySelectorAll('.asst-inline-peek-row');
             const row1 = rows[0];
@@ -971,8 +953,7 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             const jumpHit = document.elementFromPoint(jumpRect.left + jumpRect.width / 2, jumpRect.top + jumpRect.height / 2);
 
             return {
-              foldText: (fold.textContent || '').trim(),
-              ariaExpanded: fold.getAttribute('aria-expanded'),
+              rowCount: rows.length,
               leftBorderWidth: parseFloat(csList.borderLeftWidth),
               otherBordersWidth:
                 parseFloat(csList.borderTopWidth) + parseFloat(csList.borderRightWidth) + parseFloat(csList.borderBottomWidth),
@@ -991,8 +972,7 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
             };
           })()`);
 
-          assert.equal(noteAudit.foldText, "收起", `[${tag}] expanded toggle must show '收起'`);
-          assert.equal(noteAudit.ariaExpanded, "true");
+          assert.equal(noteAudit.rowCount, 3, `[${tag}] all 3 useful detail rows must render directly inline`);
           assert.ok(noteAudit.leftBorderWidth >= 1.5, `[${tag}] detail note must have 2px left subtle line`);
           assert.equal(noteAudit.otherBordersWidth, 0, `[${tag}] detail note must have 0 top/right/bottom heavy card borders`);
           assert.equal(noteAudit.listBg, "rgba(0, 0, 0, 0)", `[${tag}] detail note must have transparent background`);
@@ -1011,14 +991,7 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
           );
           assert.ok(noteAudit.dotRatioInTextHeight < 0.35, `[${tag}] dot must stay near line 1`);
 
-          // Collapse detail note bidirectionally
-          await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-fold-toggle"]').click()`);
-          await browser.waitUntil(
-            `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-detail-list"]') === null`,
-            `${tag} detail note collapsed`,
-          );
-
-          // 4) Click quiet `不再提醒` ack link -> 1st failure retains link + shows error; retry succeeds -> full-opacity acked confirmation
+          // 4) Click quiet `不再提醒` ack link -> 1st failure retains link + shows error; retry succeeds -> silent timestamp (0 acked-tag clutter)
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
             `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-ack-error"]') !== null`,
@@ -1038,52 +1011,38 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
 
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
-            `document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-prose-acked-tag"]') !== null`,
-            `${tag} acked tag rendered after retry`,
+            `document.querySelector('[data-testid="assistant-inline-prose-item"]')?.getAttribute('data-acked') === '1'`,
+            `${tag} notice acknowledged after retry`,
           );
 
           const ackedAudit = await browser.eval<{
-            ackedText: string;
-            ancestorOpacities: Array<{ tag: string; cls: string; opacity: string }>;
+            metaText: string;
+            ackedTagCount: number;
             ackLinkGone: boolean;
             errGone: boolean;
+            hasGreenClutter: boolean;
           }>(`(() => {
             const urgent = document.querySelector('[data-testid="assistant-inline-prose-item"]');
-            const tagEl = urgent.querySelector('[data-testid="inline-prose-acked-tag"]');
-            const ancestorOpacities = [];
-            let cur = tagEl;
-            while (cur && cur instanceof HTMLElement) {
-              ancestorOpacities.push({
-                tag: cur.tagName,
-                cls: String(cur.className || ''),
-                opacity: getComputedStyle(cur).opacity,
-              });
-              cur = cur.parentElement;
-            }
+            const meta = urgent.querySelector('.asst-inline-meta');
             return {
-              ackedText: (tagEl.textContent || '').trim(),
-              ancestorOpacities,
+              metaText: (meta?.textContent || '').trim(),
+              ackedTagCount: document.querySelectorAll('[data-testid="inline-prose-acked-tag"]').length,
               ackLinkGone: urgent.querySelector('[data-testid="inline-action-ack"]') === null,
               errGone: urgent.querySelector('[data-testid="inline-prose-ack-error"]') === null,
+              hasGreenClutter: (document.body.innerText || '').includes('已收到，后续提醒已停止'),
             };
           })()`);
 
-          assert.equal(ackedAudit.ackedText, "已收到，后续提醒已停止");
+          assert.match(ackedAudit.metaText, /^\d{2}:\d{2}$/, `[${tag}] acknowledged meta row must stay quietly timestamp-only (got '${ackedAudit.metaText}')`);
+          assert.equal(ackedAudit.ackedTagCount, 0);
           assert.equal(ackedAudit.ackLinkGone, true);
           assert.equal(ackedAudit.errGone, true);
-          for (const node of ackedAudit.ancestorOpacities) {
-            assert.equal(
-              node.opacity,
-              "1",
-              `[${tag}] 已收到，后续提醒已停止 and every ancestor must have opacity === "1" (found ${node.opacity} on ${node.tag}.${node.cls})`,
-            );
-          }
+          assert.equal(ackedAudit.hasGreenClutter, false);
 
           // 5) Zero raw internal ID leakage across notice 3 details, origin peek, and AssistantInlineExtras
           await browser.eval(`(() => {
             const notices = Array.from(document.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
             const rawNotice = notices[2];
-            rawNotice.querySelector('[data-testid="inline-prose-fold-toggle"]').click();
             const rawOriginAnchor = rawNotice.querySelector('[data-testid="inline-prose-anchor"][data-anchor-id="origin"]');
             if (rawOriginAnchor) rawOriginAnchor.click();
             const extrasAnchor = document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-anchor"]');
@@ -1106,17 +1065,21 @@ describe("P0 Track A Desktop UI: Natural Assistant Zero Button Bar, Inline Meta 
           assert.match(rawIdAudit.visibleText, /飞书群聊/);
           assert.match(rawIdAudit.visibleText, /Agent 会话/);
 
-          // Trigger `回复飞书` explicit secondary action + AssistantInlineExtras fold + ack
+          // Trigger `回复飞书` explicit secondary action + verify AssistantInlineExtras details visible inline & ack quietly clears button
           await browser.eval(`document.querySelector('[data-testid="assistant-inline-prose-item"] [data-testid="inline-action-reply_channel"]').click()`);
-          await browser.eval(`document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-fold-toggle"]').click()`);
-          await browser.waitUntil(
-            `document.querySelectorAll('[data-testid="ta-extras-host"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length === 2`,
-            `${tag} AssistantInlineExtras detail note expanded`,
+          const extrasRowsCount = await browser.eval<number>(
+            `document.querySelectorAll('[data-testid="ta-extras-host"] [data-testid="inline-prose-detail-list"] .asst-inline-peek-row').length`,
           );
+          assert.equal(extrasRowsCount, 2, `[${tag}] AssistantInlineExtras must render 2 useful detail rows directly inline`);
           await browser.eval(`document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-action-ack"]').click()`);
           await browser.waitUntil(
-            `document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-prose-acked-tag"]') !== null`,
-            `${tag} AssistantInlineExtras acked tag rendered`,
+            `document.querySelector('[data-testid="ta-extras-host"] [data-testid="inline-action-ack"]') === null`,
+            `${tag} AssistantInlineExtras ack button cleared quietly`,
+          );
+          assert.equal(
+            await browser.eval<boolean>(`(document.body.innerText || '').includes('已收到，后续提醒已停止')`),
+            false,
+            `[${tag}] AssistantInlineExtras ack must render 0 green clutter`,
           );
 
           // Click detail row jump on raw notice -> preserves real raw agent key on callback

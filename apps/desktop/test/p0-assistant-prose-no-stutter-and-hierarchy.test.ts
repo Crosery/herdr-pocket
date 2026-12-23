@@ -1,15 +1,15 @@
 /**
- * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (v0.3.46-beta.12 Track 4):
- * - Mounts real `<AssistantInlineProseNotice />` and `<QuietBackgroundNoticeGroup />` driven by
- *   `groupQuietBackgroundNotices` alongside real Desktop stylesheets (`tokens.css`, `app.css`,
- *   `assistant-call.css`) in Headless Chrome across Light + Dark themes and Wide (1280px) + Narrow (360px).
+ * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (v0.3.46-beta.12/13):
+ * - Mounts real `<AssistantInlineProseNotice />` in direct chronological flow alongside real Desktop
+ *   stylesheets (`tokens.css`, `app.css`, `assistant-call.css`) in Headless Chrome across Light + Dark
+ *   themes and Wide (1280px) + Narrow (360px).
  * - Verifies:
  *   1. Zero double-prefix stuttering on unreferenced lead anchors (`AI Real-time`, `VOD开发`,
- *      `AI Real-`, `Colleagu`) with clean whitespace separation between anchor pill and prose.
+ *      `AI Real-`, `Colleagu`, `PartyOS`) with clean whitespace separation between anchor pill and prose.
  *   2. Clear visual hierarchy (`urgent` 2px blush left bar + ink, `waiting` 2px warn left bar + ink,
  *      `quiet` Tier-0 muted tone + 0.84 chip opacity, distinctly quieter than urgent/waiting).
- *   3. Consecutive >= 3 Tier-0 routine notices collapse to 1 calm line (`已收起 4 条后台巡检记录 · 展开查看`),
- *      bidirectionally expand to all 4 items on real click, and collapse back via header & footer controls.
+ *   3. Zero forced `已收起 N 条后台巡检记录 · 展开查看` group folding: all 7 notices render directly
+ *      in chronological order without forcing the user to click expand.
  *   4. Soft top fade mask on `.asst-chat-scroll:not(.is-welcome)` and calm anchor focus ring.
  *   5. 0 clipping, 0 `elementFromPoint` occlusion, 0 horizontal overflow, 0 emojis, 0 console/page
  *      errors, and 0 raw `#fff`/`#ffffff`/`#000`/`#000000` literals in `assistant-call.css`.
@@ -59,7 +59,6 @@ const HARNESS_TSX = `
 import React, { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  groupQuietBackgroundNotices,
   type AssistantItem,
   type Notice,
 } from "@herdr-pocket/protocol";
@@ -67,7 +66,6 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/assistant-call.css";
 import { AssistantInlineProseNotice } from "./components/AssistantInlineProseNotice";
-import { QuietBackgroundNoticeGroup } from "./components/QuietBackgroundNoticeGroup";
 
 const BASE_TS = Date.parse("2026-12-23T15:47:00+08:00");
 
@@ -245,7 +243,6 @@ function HarnessApp() {
   const [epoch, setEpoch] = useState(0);
   const [containerWidth, setContainerWidth] = useState(720);
   const items = useMemo(() => buildItems(), [epoch]);
-  const entries = useMemo(() => groupQuietBackgroundNotices(items), [items]);
   const openedAgentsRef = React.useRef<string[]>([]);
 
   (window as unknown as Record<string, unknown>).__PROSE_HARNESS__ = {
@@ -278,27 +275,16 @@ function HarnessApp() {
         style={{ flex: 1, overflowY: "auto" }}
       >
         <div className="asst-chat-column">
-          {entries.map((entry) => {
-            if (entry.kind === "quiet_group") {
-              return (
-                <QuietBackgroundNoticeGroup
-                  key={entry.key}
-                  items={entry.items}
-                  onOpenAgent={(k) => openedAgentsRef.current.push(k)}
-                  onOpenTask={() => {}}
-                />
-              );
-            }
-            const item = entry.item;
-            return item.notice ? (
+          {items.map((item) =>
+            item.notice ? (
               <AssistantInlineProseNotice
                 key={item.id}
                 notice={item.notice}
                 onOpenAgent={(k) => openedAgentsRef.current.push(k)}
                 onOpenTask={() => {}}
               />
-            ) : null;
-          })}
+            ) : null,
+          )}
         </div>
       </div>
     </div>
@@ -682,7 +668,7 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
     await browser.setViewport(WIDE_VP.width, WIDE_VP.height);
     await browser.navigate(`http://127.0.0.1:${vitePort}${HARNESS_HTML_PATH}`);
     await browser.waitUntil(
-      `document.querySelector('[data-testid="quiet-background-notice-group"]') !== null`,
+      `document.querySelectorAll('[data-testid="assistant-inline-prose-item"]').length === 7`,
       "harness mounted",
     );
 
@@ -695,7 +681,7 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
         await browser.setViewport(vp.width, vp.height);
         await browser.eval(`window.__PROSE_HARNESS__.reset(${vp.containerWidthPx})`);
         await browser.waitUntil(
-          `document.querySelector('[data-testid="quiet-background-notice-group"][data-expanded="0"]') !== null`,
+          `document.querySelectorAll('[data-testid="assistant-inline-prose-item"]').length === 7`,
           `${scheme}@${vp.label} reset`,
         );
 
@@ -704,19 +690,24 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
         const initialAudit = await browser.eval<{
           pageBg: string;
           visibleNoticeCount: number;
+          quietGroupCount: number;
           urgentText: string;
           waitingText: string;
           legacyTruncText: string;
+          q1Text: string;
+          q3Text: string;
           urgentTone: string | null;
           waitingTone: string | null;
+          quietTones: Array<string | null>;
           urgentBorderLeftWidth: string;
           urgentBorderLeftColor: string;
           waitingBorderLeftWidth: string;
           waitingBorderLeftColor: string;
+          quietBorderLeftWidth: string;
           urgentBodyColor: string;
           waitingBodyColor: string;
-          groupToggleText: string;
-          groupListPresent: boolean;
+          quietBodyColor: string;
+          quietAnchorOpacity: string;
           scrollMaskImage: string;
           paneOverflowX: boolean;
           fullText: string;
@@ -728,14 +719,19 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
           const urgent = notices[0];
           const waiting = notices[1];
           const legacyTrunc = notices[2];
-          const groupToggle = document.querySelector('[data-testid="quiet-background-notice-toggle"]');
-          if (!root || !scroll || !urgent || !waiting || !legacyTrunc || !groupToggle) {
+          const qItems = notices.slice(3);
+          const q1 = qItems[0];
+          const q3 = qItems[2];
+          if (!root || !scroll || !urgent || !waiting || !legacyTrunc || !q1 || !q3) {
             throw new Error("Missing expected prose/hierarchy elements");
           }
           const csUrgentWrap = getComputedStyle(urgent.querySelector('.asst-inline-prose-wrap'));
           const csWaitingWrap = getComputedStyle(waiting.querySelector('.asst-inline-prose-wrap'));
           const csUrgentBody = getComputedStyle(urgent.querySelector('.asst-inline-prose-body'));
           const csWaitingBody = getComputedStyle(waiting.querySelector('.asst-inline-prose-body'));
+          const csQ1Body = getComputedStyle(q1.querySelector('.asst-inline-prose-body'));
+          const csQ1Wrap = getComputedStyle(q1.querySelector('.asst-inline-prose-wrap'));
+          const csQ1Anchor = getComputedStyle(q1.querySelector('.asst-inline-anchor'));
           const csScroll = getComputedStyle(scroll);
           const paneRect = root.getBoundingClientRect();
 
@@ -763,19 +759,24 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
           return {
             pageBg: getComputedStyle(root).backgroundColor,
             visibleNoticeCount: notices.length,
+            quietGroupCount: document.querySelectorAll('[data-testid="quiet-background-notice-group"]').length,
             urgentText: urgent.querySelector('.asst-inline-prose-body').innerText.trim(),
             waitingText: waiting.querySelector('.asst-inline-prose-body').innerText.trim(),
             legacyTruncText: legacyTrunc.querySelector('.asst-inline-prose-body').innerText.trim(),
+            q1Text: q1.querySelector('.asst-inline-prose-body').innerText.trim(),
+            q3Text: q3.querySelector('.asst-inline-prose-body').innerText.trim(),
             urgentTone: urgent.getAttribute('data-notice-tone'),
             waitingTone: waiting.getAttribute('data-notice-tone'),
+            quietTones: qItems.map((el) => el.getAttribute('data-notice-tone')),
             urgentBorderLeftWidth: csUrgentWrap.borderLeftWidth,
             urgentBorderLeftColor: csUrgentWrap.borderLeftColor,
             waitingBorderLeftWidth: csWaitingWrap.borderLeftWidth,
             waitingBorderLeftColor: csWaitingWrap.borderLeftColor,
+            quietBorderLeftWidth: csQ1Wrap.borderLeftWidth,
             urgentBodyColor: csUrgentBody.color,
             waitingBodyColor: csWaitingBody.color,
-            groupToggleText: (groupToggle.textContent || '').trim(),
-            groupListPresent: document.querySelector('[data-testid="quiet-background-notice-list"]') !== null,
+            quietBodyColor: csQ1Body.color,
+            quietAnchorOpacity: csQ1Anchor.opacity,
             scrollMaskImage: csScroll.maskImage || csScroll.webkitMaskImage || '',
             paneOverflowX: root.scrollWidth > root.clientWidth + 1,
             fullText: document.body.innerText || '',
@@ -785,8 +786,10 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
 
         themeBgs[scheme] = initialAudit.pageBg;
 
-        // 1. Stutter elimination + natural whitespace separation between anchor pill and prose
-        assert.equal(initialAudit.visibleNoticeCount, 3, `[${tag}] 4 consecutive Tier-0 notices must start collapsed, leaving 3 visible items`);
+        // 1. Direct chronological flow (0 forced quiet-group folding) + stutter elimination
+        assert.equal(initialAudit.visibleNoticeCount, 7, `[${tag}] all 7 notices must render directly without forced folding`);
+        assert.equal(initialAudit.quietGroupCount, 0, `[${tag}] zero quiet-background-notice-group bars may render`);
+        assert.equal(initialAudit.fullText.includes("展开查看"), false, `[${tag}] must not show 展开查看`);
         assert.equal(countOccurrences(initialAudit.urgentText, "AI Real-time"), 1, `[${tag}] "AI Real-time" must appear strictly ONCE (got: ${initialAudit.urgentText})`);
         assert.equal(initialAudit.urgentText.includes("AI Real-time在等你"), false, `[${tag}] anchor and prose must be separated by space (got: ${initialAudit.urgentText})`);
         assert.match(initialAudit.urgentText, /AI Real-time\s+在等你确认/, `[${tag}] natural space after AI Real-time anchor`);
@@ -798,135 +801,38 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
         assert.equal(countOccurrences(initialAudit.legacyTruncText, "AI Real-"), 1, `[${tag}] legacy "AI Real-" must appear strictly ONCE (got: ${initialAudit.legacyTruncText})`);
         assert.equal(initialAudit.legacyTruncText.includes("AI Real-在等你"), false, `[${tag}] legacy "AI Real-" must not glue directly to prose`);
 
-        // 2. Urgent & waiting visual hierarchy (2px semantic left accent borders)
+        // 2. Urgent, waiting & quiet visual hierarchy
         assert.equal(initialAudit.urgentTone, "urgent");
         assert.equal(initialAudit.waitingTone, "waiting");
+        assert.deepEqual(initialAudit.quietTones, ["quiet", "quiet", "quiet", "quiet"]);
         assert.equal(initialAudit.urgentBorderLeftWidth, "2px", `[${tag}] urgent notice must have 2px left accent bar`);
         assert.equal(initialAudit.waitingBorderLeftWidth, "2px", `[${tag}] waiting notice must have 2px left accent bar`);
+        assert.equal(initialAudit.quietBorderLeftWidth, "0px", `[${tag}] quiet notice must not show urgent/waiting accent border`);
         assert.notEqual(
           initialAudit.urgentBorderLeftColor,
           initialAudit.waitingBorderLeftColor,
           `[${tag}] urgent blush border and waiting warn border must be visually distinct`,
         );
+        assert.notEqual(
+          initialAudit.quietBodyColor,
+          initialAudit.urgentBodyColor,
+          `[${tag}] quiet Tier-0 muted text (${initialAudit.quietBodyColor}) must be visually distinct from urgent ink (${initialAudit.urgentBodyColor})`,
+        );
+        assert.ok(
+          Math.abs(parseFloat(initialAudit.quietAnchorOpacity) - 0.84) < 0.02,
+          `[${tag}] quiet anchor chip opacity should be ~0.84 (got ${initialAudit.quietAnchorOpacity})`,
+        );
+        assert.equal(countOccurrences(initialAudit.q1Text, "Colleagu"), 1, `[${tag}] quiet item Colleagu must appear strictly ONCE (got: ${initialAudit.q1Text})`);
+        assert.equal(countOccurrences(initialAudit.q3Text, "PartyOS"), 1, `[${tag}] quiet item PartyOS must appear strictly ONCE (got: ${initialAudit.q3Text})`);
 
-        // 3. Top fade mask active on assistant thread scroller
+        // 3. Top fade mask active on assistant thread scroller + 0 overflow/emoji/clip/occlusion
         assert.match(initialAudit.scrollMaskImage, /linear-gradient\(/, `[${tag}] top fade mask-image must be active on .asst-chat-scroll`);
-
-        // 4. Collapsed quiet group bar
-        assert.equal(initialAudit.groupToggleText, "已收起 4 条后台巡检记录 · 展开查看");
-        assert.equal(initialAudit.groupListPresent, false);
         assert.equal(initialAudit.paneOverflowX, false, `[${tag}] zero horizontal overflow`);
         assert.equal(EMOJI_RE.test(initialAudit.fullText), false, `[${tag}] zero emojis`);
         for (const ctrl of initialAudit.controls) {
           assert.equal(ctrl.clipped, false, `[${tag}] control "${ctrl.label}" clipped`);
           assert.equal(ctrl.hitSelf, true, `[${tag}] control "${ctrl.label}" occluded by ${ctrl.hitTag}`);
         }
-
-        // 5. Real click -> expand 4 quiet notices -> verify quiet tone visual hierarchy + stutter-free + 0 clip/occlusion
-        await browser.eval(`document.querySelector('[data-testid="quiet-background-notice-toggle"]').click()`);
-        await browser.waitUntil(
-          `document.querySelectorAll('[data-testid="quiet-background-notice-list"] [data-testid="assistant-inline-prose-item"]').length === 4`,
-          `${tag} quiet group expanded to 4 items`,
-        );
-
-        const expandedAudit = await browser.eval<{
-          toggleText: string;
-          hasFooterCollapse: boolean;
-          quietTones: Array<string | null>;
-          quietBodyColor: string;
-          quietAnchorOpacity: string;
-          quietBorderLeftWidth: string;
-          q1Text: string;
-          q3Text: string;
-          paneOverflowX: boolean;
-          controls: Array<{ label: string; clipped: boolean; hitSelf: boolean; hitTag: string }>;
-        }>(`(() => {
-          const root = document.querySelector('[data-testid="prose-pane-root"]');
-          const list = document.querySelector('[data-testid="quiet-background-notice-list"]');
-          const toggle = document.querySelector('[data-testid="quiet-background-notice-toggle"]');
-          const footer = document.querySelector('[data-testid="quiet-background-notice-collapse-footer"]');
-          const qItems = Array.from(list.querySelectorAll('[data-testid="assistant-inline-prose-item"]'));
-          const q1 = qItems[0];
-          const q3 = qItems[2];
-          const csQ1Body = getComputedStyle(q1.querySelector('.asst-inline-prose-body'));
-          const csQ1Wrap = getComputedStyle(q1.querySelector('.asst-inline-prose-wrap'));
-          const csQ1Anchor = getComputedStyle(q1.querySelector('.asst-inline-anchor'));
-          const paneRect = root.getBoundingClientRect();
-
-          const controls = Array.from(list.querySelectorAll('button')).map((btn) => {
-            btn.scrollIntoView({ block: 'center', inline: 'nearest' });
-            const r = btn.getBoundingClientRect();
-            const clipped =
-              r.left < paneRect.left - 0.5 ||
-              r.right > paneRect.right + 0.5 ||
-              r.left < -0.5 ||
-              r.top < -0.5 ||
-              r.right > window.innerWidth + 0.5 ||
-              r.bottom > window.innerHeight + 0.5 ||
-              r.width <= 0 ||
-              r.height <= 0;
-            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-            return {
-              label: (btn.textContent || '').trim(),
-              clipped,
-              hitSelf: Boolean(hit && (hit === btn || btn.contains(hit))),
-              hitTag: hit ? hit.tagName + '.' + String(hit.className || '') : 'null',
-            };
-          });
-
-          return {
-            toggleText: (toggle.textContent || '').trim(),
-            hasFooterCollapse: footer !== null,
-            quietTones: qItems.map((el) => el.getAttribute('data-notice-tone')),
-            quietBodyColor: csQ1Body.color,
-            quietAnchorOpacity: csQ1Anchor.opacity,
-            quietBorderLeftWidth: csQ1Wrap.borderLeftWidth,
-            q1Text: q1.querySelector('.asst-inline-prose-body').innerText.trim(),
-            q3Text: q3.querySelector('.asst-inline-prose-body').innerText.trim(),
-            paneOverflowX: root.scrollWidth > root.clientWidth + 1,
-            controls,
-          };
-        })()`);
-
-        assert.equal(expandedAudit.toggleText, "收起 4 条后台巡检记录");
-        assert.equal(expandedAudit.hasFooterCollapse, true);
-        assert.deepEqual(expandedAudit.quietTones, ["quiet", "quiet", "quiet", "quiet"]);
-        assert.equal(expandedAudit.quietBorderLeftWidth, "0px", `[${tag}] quiet notice must not show urgent/waiting accent border`);
-        assert.notEqual(
-          expandedAudit.quietBodyColor,
-          initialAudit.urgentBodyColor,
-          `[${tag}] quiet Tier-0 muted text (${expandedAudit.quietBodyColor}) must be visually distinct from urgent ink (${initialAudit.urgentBodyColor})`,
-        );
-        assert.ok(
-          Math.abs(parseFloat(expandedAudit.quietAnchorOpacity) - 0.84) < 0.02,
-          `[${tag}] quiet anchor chip opacity should be ~0.84 (got ${expandedAudit.quietAnchorOpacity})`,
-        );
-        assert.equal(countOccurrences(expandedAudit.q1Text, "Colleagu"), 1, `[${tag}] quiet item Colleagu must appear strictly ONCE (got: ${expandedAudit.q1Text})`);
-        assert.equal(countOccurrences(expandedAudit.q3Text, "PartyOS"), 1, `[${tag}] quiet item PartyOS must appear strictly ONCE (got: ${expandedAudit.q3Text})`);
-        assert.equal(expandedAudit.paneOverflowX, false);
-        for (const ctrl of expandedAudit.controls) {
-          assert.equal(ctrl.clipped, false, `[${tag}] expanded quiet control "${ctrl.label}" clipped`);
-          assert.equal(ctrl.hitSelf, true, `[${tag}] expanded quiet control "${ctrl.label}" occluded by ${ctrl.hitTag}`);
-        }
-
-        // 6. Real click on header toggle -> collapses back cleanly to 1 calm bar (bidirectional!)
-        await browser.eval(`document.querySelector('[data-testid="quiet-background-notice-toggle"]').click()`);
-        await browser.waitUntil(
-          `document.querySelector('[data-testid="quiet-background-notice-list"]') === null && document.querySelector('[data-testid="quiet-background-notice-group"][data-expanded="0"]') !== null`,
-          `${tag} quiet group collapsed back`,
-        );
-
-        // 7. Re-expand and collapse via footer button as well
-        await browser.eval(`document.querySelector('[data-testid="quiet-background-notice-toggle"]').click()`);
-        await browser.waitUntil(
-          `document.querySelector('[data-testid="quiet-background-notice-collapse-footer"]') !== null`,
-          `${tag} quiet group re-expanded`,
-        );
-        await browser.eval(`document.querySelector('[data-testid="quiet-background-notice-collapse-footer"]').click()`);
-        await browser.waitUntil(
-          `document.querySelector('[data-testid="quiet-background-notice-list"]') === null`,
-          `${tag} quiet group collapsed via footer`,
-        );
       }
     }
 

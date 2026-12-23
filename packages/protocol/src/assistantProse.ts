@@ -7,7 +7,21 @@
  *    exact single-source predicate from `assistantUnread.ts`.
  */
 import { isActionableUnreadNotice } from "./assistantUnread.ts";
-import type { AssistantItem, AssistantTriageTier, Notice } from "./index.ts";
+import type {
+  AssistantCollapsibleDetail,
+  AssistantItem,
+  AssistantTriageTier,
+  Notice,
+} from "./index.ts";
+
+/** Maximum concise inline detail rows rendered directly beneath a notice without folding. */
+export const MAX_INLINE_DETAIL_ROWS = 3;
+
+const EMPTY_INLINE_DETAIL_FILLER_RE =
+  /^(?:无|暂无|无补充|无详情|无额外(?:信息|细节|说明)|正常|一切正常|仍在运行|还在跑|继续运行|运行正常|暂时不用管|不用管|无需(?:操作|介入|处理)|无异常|ok|none|n\/a)$/i;
+const INLINE_DETAIL_ANCHOR_TOKEN_RE = /\[\[anchor:[^\]]+\]\]/g;
+const INLINE_DETAIL_DEDUP_STRIP_RE = /[\s`*_~，。、；：！？,.;:!?·•—–\-（）()「」【】"'/\\]+/g;
+const INLINE_DETAIL_OVERLAP_THRESHOLD = 0.78;
 
 /** Minimum visible non-whitespace characters that must survive prefix stripping. */
 export const MIN_STRIPPED_PROSE_VISIBLE_CHARS = 4;
@@ -240,6 +254,84 @@ export function groupQuietBackgroundNotices<T extends AssistantItem>(
   }
 
   return result;
+}
+
+function normalizeInlineDetailDedupText(text: string): string {
+  return text
+    .replace(INLINE_DETAIL_ANCHOR_TOKEN_RE, " ")
+    .replace(INLINE_DETAIL_DEDUP_STRIP_RE, "")
+    .toLowerCase();
+}
+
+function bigramContainmentRatio(needle: string, haystack: string): number {
+  const needleChars = Array.from(needle);
+  const hayChars = Array.from(haystack);
+  if (needleChars.length < 2 || hayChars.length < 2) return 0;
+  const hayBigrams = new Set<string>();
+  for (let i = 0; i < hayChars.length - 1; i += 1) {
+    hayBigrams.add(`${hayChars[i]!}${hayChars[i + 1]!}`);
+  }
+  let hits = 0;
+  const total = needleChars.length - 1;
+  for (let i = 0; i < total; i += 1) {
+    if (hayBigrams.has(`${needleChars[i]!}${needleChars[i + 1]!}`)) hits += 1;
+  }
+  return hits / total;
+}
+
+function isRedundantInlineDetail(normSummary: string, normCombined: string, normMain: string): boolean {
+  if (!normMain || normMain.length < 4 || normSummary.length < 4) return false;
+  if (normMain.includes(normSummary) || normMain.includes(normCombined)) return true;
+  if (normSummary.includes(normMain) && normSummary.length <= normMain.length + 6) return true;
+  if (normSummary.length >= 8 && normMain.length >= 8) {
+    return bigramContainmentRatio(normSummary, normMain) >= INLINE_DETAIL_OVERLAP_THRESHOLD;
+  }
+  return false;
+}
+
+/**
+ * Selects genuinely useful, non-redundant detail rows for direct inline rendering (no
+ * forced click-to-expand): drops empty filler, drops lines that merely repeat the main
+ * prose summary, deduplicates repeated rows, and caps cleanly at `maxItems` (default 3).
+ */
+export function selectUsefulInlineDetails(
+  rows: readonly AssistantCollapsibleDetail[] | undefined,
+  mainProse?: string | null,
+  maxItems: number = MAX_INLINE_DETAIL_ROWS,
+): AssistantCollapsibleDetail[] {
+  if (!rows?.length || maxItems <= 0) return [];
+  const normMain = normalizeInlineDetailDedupText(mainProse ?? "");
+  const kept: AssistantCollapsibleDetail[] = [];
+  const seenSummaries: string[] = [];
+
+  for (const row of rows) {
+    const cleanSummary = row.summary.trim();
+    if (!cleanSummary) continue;
+    const fillerProbe = cleanSummary.replace(/[。！!.]+$/g, "").trim();
+    if (EMPTY_INLINE_DETAIL_FILLER_RE.test(fillerProbe)) continue;
+
+    const normSummary = normalizeInlineDetailDedupText(cleanSummary);
+    if (!normSummary) continue;
+    const normCombined = normalizeInlineDetailDedupText(`${row.label}${cleanSummary}`);
+
+    if (isRedundantInlineDetail(normSummary, normCombined, normMain)) continue;
+    if (
+      seenSummaries.some(
+        (prev) =>
+          prev === normSummary ||
+          (normSummary.length >= 8 && prev.includes(normSummary)) ||
+          (prev.length >= 8 && normSummary.includes(prev)),
+      )
+    ) {
+      continue;
+    }
+
+    seenSummaries.push(normSummary);
+    kept.push(row);
+    if (kept.length >= maxItems) break;
+  }
+
+  return kept;
 }
 
 export * from "./assistantProseHandles.ts";

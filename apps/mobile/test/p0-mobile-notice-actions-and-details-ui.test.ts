@@ -7,17 +7,17 @@
  *   1. ZERO standalone `mobile-inline-controls-bar` capsule row; ZERO redundant `open_agent`
  *      (`去处理`) / `open_task` buttons when already covered by clickable anchors or `notice.agent`;
  *      ZERO visible `已同步 手机推送`刷屏 text (preserved in timestamp `accessibilityLabel`).
- *   2. `mobile-inline-fold-toggle` (`3 条参考` <-> `收起`) and quiet `mobile-inline-action-ack`
- *      (`不再提醒`) live directly inside `mobile-inline-meta` alongside `mobile-inline-meta-time`
+ *   2. ZERO forced `mobile-inline-fold-toggle` (`3 条参考` / `收起`); quiet `mobile-inline-action-ack`
+ *      (`不再提醒`) lives directly inside `mobile-inline-meta` alongside `mobile-inline-meta-time`
  *      with `borderWidth === 0`, `backgroundColor === "transparent"`, and comfortable `hitSlop`.
  *   3. Tapping an `agent` inline anchor triggers silent `ackIncident(incidentKey, "app")`, while
  *      tapping a `channel_thread` anchor opens the source peek WITHOUT calling `ackIncident`.
  *   4. Anchor deduplication: `"终端 VOD开发 VOD开发 (Crosery 的 MacBook)"` renders as `"VOD开发"`
  *      with 0 redundant `"终端"` prefix and 0 parenthesized device tail.
- *   5. Collapsible light 2px left-border detail note (`mobile-inline-detail-list`) with 0 heavy
+ *   5. Direct inline light 2px left-border detail note (`mobile-inline-detail-list`) with 0 heavy
  *      card chrome, `alignItems === "flex-start"`, top-line dot (`marginTop === 6`), working jump
- *      callbacks, bidirectional expand/collapse, ack failure rollback + retry -> full-opacity
- *      `已收到，后续提醒已停止`, zero raw ID leakage, zero emojis, zero sticky/absolute positioning.
+ *      callbacks without clicking expand, ack failure rollback + retry -> silent timestamp (ZERO
+ *      `已收到，后续提醒已停止` clutter), zero raw ID leakage, zero emojis, zero sticky/absolute positioning.
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
@@ -311,30 +311,26 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       assert.ok(monAnchor && wxAnchor);
       assert.equal(collectText([monAnchor]).trim(), "VOD开发", `dark=${dark}: terminal anchor must render clean 'VOD开发'`);
 
-      // Fold toggle & quiet ack link live INSIDE mobile-inline-meta alongside timestamp with 0 border & transparent bg
+      // Zero forced fold toggle; quiet ack link lives INSIDE mobile-inline-meta alongside timestamp
       const metaRow = findNodes(tree, (n) => n.props.testID === "mobile-inline-meta")[0];
       assert.ok(metaRow, `dark=${dark}: missing mobile-inline-meta`);
       const timeNode = findNodes([metaRow], (n) => n.props.testID === "mobile-inline-meta-time")[0];
-      const foldBtn = findNodes([metaRow], (n) => n.props.testID === "mobile-inline-fold-toggle")[0];
       const ackBtn = findNodes([metaRow], (n) => n.props.testID === "mobile-inline-action-ack")[0];
-      assert.ok(timeNode && foldBtn && ackBtn, `dark=${dark}: time, fold link & ack link must all sit inside mobile-inline-meta`);
+      assert.ok(timeNode && ackBtn, `dark=${dark}: time & ack link must both sit inside mobile-inline-meta`);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-inline-fold-toggle").length, 0, `dark=${dark}: zero forced fold toggles`);
+      assert.equal(initialText.includes("条参考"), false, `dark=${dark}: must not render '条参考' toggle text`);
+      assert.equal(initialText.includes("已收到，后续提醒已停止"), false, `dark=${dark}: must not render green acked clutter`);
       assert.match(
         String(timeNode.props.accessibilityLabel ?? ""),
         /已同步 手机推送 · 桌面通知/,
         `dark=${dark}: delivered channels must stay preserved on timestamp accessibilityLabel`,
       );
-      assert.equal(collectText([foldBtn]).trim(), "3 条参考");
       assert.equal(collectText([ackBtn]).trim(), "不再提醒");
 
-      for (const [label, btn] of [
-        ["fold", foldBtn],
-        ["ack", ackBtn],
-      ] as const) {
-        const st = flattenStyle(btn.props.style);
-        assert.equal(st.borderWidth, 0, `dark=${dark}: ${label} link must have borderWidth === 0`);
-        assert.equal(st.backgroundColor, "transparent", `dark=${dark}: ${label} link must have transparent background`);
-        assertMetaHitSlop(btn, `dark=${dark} ${label}`);
-      }
+      const ackSt = flattenStyle(ackBtn.props.style);
+      assert.equal(ackSt.borderWidth, 0, `dark=${dark}: ack link must have borderWidth === 0`);
+      assert.equal(ackSt.backgroundColor, "transparent", `dark=${dark}: ack link must have transparent background`);
+      assertMetaHitSlop(ackBtn, `dark=${dark} ack`);
 
       // 1) Tapping channel_thread anchor opens peek ONLY (0 ackIncident calls!)
       (wxAnchor.props.onPress as () => void)();
@@ -352,17 +348,11 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       assert.equal(mockBus.ackCalls.length, 1, `dark=${dark}: agent anchor tap must silently trigger ackIncident`);
       assert.equal(mockBus.ackCalls[0]?.key, "incident:mob-ta-cutover");
 
-      // 3) Expand light 2px left-border detail note -> 0 heavy card box, alignItems: flex-start, top-line dot marginTop: 6
+      // 3) Direct inline 2px left-border detail note (0 tap-to-expand required) -> 0 heavy card box, alignItems: flex-start, top-line dot marginTop: 6
       mockBus.ackCalls = [];
       const freshTree = host.render(InlineProseNoticeView, props);
-      const foldFresh = findNodes(freshTree, (n) => n.props.testID === "mobile-inline-fold-toggle")[0]!;
-      (foldFresh.props.onPress as () => void)();
-      const expandedTree = host.render(InlineProseNoticeView, props);
-      const expandedFold = findNodes(expandedTree, (n) => n.props.testID === "mobile-inline-fold-toggle")[0]!;
-      assert.equal(collectText([expandedFold]).trim(), "收起");
-
-      const detailNote = findNodes(expandedTree, (n) => n.props.testID === "mobile-inline-detail-list")[0];
-      assert.ok(detailNote);
+      const detailNote = findNodes(freshTree, (n) => n.props.testID === "mobile-inline-detail-list")[0];
+      assert.ok(detailNote, `dark=${dark}: useful detail list must render directly inline without tapping expand`);
       const noteStyle = flattenStyle(detailNote.props.style);
       assert.equal(noteStyle.borderLeftWidth, 2, `dark=${dark}: detail note must have 2px left line`);
       assert.equal(noteStyle.borderTopWidth, 0);
@@ -384,14 +374,9 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       assert.equal(mockBus.pushedRoutes.at(-1)?.params?.key, RAW_AGENT_KEY);
       assert.deepEqual(openedTasks, ["task-mob-node-graph"]);
 
-      // Collapse bidirectionally
-      (expandedFold.props.onPress as () => void)();
-      const collapsedTree = host.render(InlineProseNoticeView, props);
-      assert.equal(findNodes(collapsedTree, (n) => n.props.testID === "mobile-inline-detail-list").length, 0);
-
-      // 4) Interactive ack failure -> retry -> full-opacity acked state inside mobile-inline-meta
+      // 4) Interactive ack failure -> retry -> quiet silent timestamp inside mobile-inline-meta (0 green clutter)
       mockBus.ackCalls = [];
-      const ackBtnFail = findNodes(collapsedTree, (n) => n.props.testID === "mobile-inline-action-ack")[0]!;
+      const ackBtnFail = findNodes(freshTree, (n) => n.props.testID === "mobile-inline-action-ack")[0]!;
       await (ackBtnFail.props.onPress as () => Promise<void>)();
       const errTree = host.render(InlineProseNoticeView, props);
       assert.match(collectText(findNodes(errTree, (n) => n.props.testID === "mobile-inline-ack-error")), /网络抖动/);
@@ -415,21 +400,12 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       });
       assert.equal(findNodes(ackedTree, (n) => n.props.testID === "mobile-inline-action-ack").length, 0);
       assert.equal(findNodes(ackedTree, (n) => n.props.testID === "mobile-inline-action-open_agent").length, 0);
-
-      const ackedPath = findPathToNode(ackedTree, (n) => n.props.testID === "mobile-inline-acked-tag");
-      assert.ok(ackedPath && ackedPath.length > 0, `dark=${dark}: missing mobile-inline-acked-tag`);
-      for (const ancestor of ackedPath) {
-        const op = flattenStyle(ancestor.props.style).opacity;
-        assert.ok(
-          op === undefined || Number(op) === 1,
-          `dark=${dark}: acked confirmation and every ancestor must have opacity 1 (found ${String(op)})`,
-        );
-      }
-      const ackedTag = ackedPath[ackedPath.length - 1]!;
-      assert.equal(flattenStyle(ackedTag.props.style).backgroundColor, "transparent");
-      assert.match(collectText([ackedTag]), /已收到，后续提醒已停止/);
-      const ackedTextNode = findNodes([ackedTag], (n) => n.tag === "Text")[0];
-      assert.equal(flattenStyle(ackedTextNode?.props.style).color, palette.mint);
+      assert.equal(findNodes(ackedTree, (n) => n.props.testID === "mobile-inline-acked-tag").length, 0);
+      const ackedMeta = findNodes(ackedTree, (n) => n.props.testID === "mobile-inline-meta")[0];
+      assert.ok(ackedMeta, `dark=${dark}: acknowledged notice still renders quiet timestamp meta row`);
+      assert.match(collectText([ackedMeta]).trim(), /^\d{2}:\d{2}$/, `dark=${dark}: acknowledged meta row must be timestamp-only`);
+      assert.equal(collectText(ackedTree).includes("已收到，后续提醒已停止"), false, `dark=${dark}: must not render 已收到，后续提醒已停止`);
+      assert.ok(palette.mint.length > 0);
     }
   });
 
@@ -477,13 +453,12 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       const nProps = { item: buildItem(rawNotice), notice: rawNotice };
       const tree = host.render(InlineProseNoticeView, nProps);
 
-      // Redundant open_agent covered by notice.agent is silenced; clicking synthesized agent anchor still routes raw key!
+      // Redundant open_agent covered by notice.agent is silenced; detail list renders directly inline (0 fold toggle)
       assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-inline-action-open_agent").length, 0);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-inline-fold-toggle").length, 0);
 
-      const fold = findNodes(tree, (n) => n.props.testID === "mobile-inline-fold-toggle")[0]!;
       const originAnchor = findNodes(tree, (n) => n.props.testID === "mobile-inline-anchor-origin")[0]!;
       const agentAnchor = findNodes(tree, (n) => n.props.testID === "mobile-inline-anchor-agent")[0]!;
-      (fold.props.onPress as () => void)();
       (originAnchor.props.onPress as () => void)();
 
       const openTree = host.render(InlineProseNoticeView, nProps);
@@ -499,7 +474,7 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       (agentAnchor.props.onPress as () => void)();
       assert.equal(mockBus.pushedRoutes.at(-1)?.params?.key, RAW_AGENT_KEY);
 
-      // MobileInlineExtras parity check: zero controls bar, borderless meta row, anchor dedup & raw routing
+      // MobileInlineExtras parity check: zero controls bar, zero fold toggle, direct inline details, anchor dedup & raw routing
       host.reset();
       host.setDark(dark);
       const exProps = {
@@ -544,17 +519,13 @@ describe("P0 Track A Mobile UI: Real <InlineProseNoticeView /> & <MobileInlineEx
       const exTree = host.render(MobileInlineExtras, exProps);
       assert.equal(findNodes(exTree, (n) => n.props.testID === "mobile-inline-controls-bar").length, 0);
       assert.equal(findNodes(exTree, (n) => n.props.testID === "mobile-inline-action-open_agent").length, 0);
+      assert.equal(findNodes(exTree, (n) => n.props.testID === "mobile-inline-fold-toggle").length, 0);
 
-      const exFold = findNodes(exTree, (n) => n.props.testID === "mobile-inline-fold-toggle")[0]!;
       const exAnchor = findNodes(exTree, (n) => n.props.testID === "mobile-inline-anchor-ex-raw")[0]!;
       const exVodAnchor = findNodes(exTree, (n) => n.props.testID === "mobile-inline-anchor-ex-vod")[0]!;
       const exTask = findNodes(exTree, (n) => n.props.testID === "mobile-inline-action-open_task")[0]!;
-      assert.equal(flattenStyle(exFold.props.style).borderWidth, 0);
-      assert.equal(flattenStyle(exFold.props.style).backgroundColor, "transparent");
       assert.equal(collectText([exVodAnchor]).trim(), "VOD开发");
-      assertMetaHitSlop(exFold, `dark=${dark} exFold`);
 
-      (exFold.props.onPress as () => void)();
       (exAnchor.props.onPress as () => void)();
       const exOpen = host.render(MobileInlineExtras, exProps);
       const exText = collectText(exOpen);
