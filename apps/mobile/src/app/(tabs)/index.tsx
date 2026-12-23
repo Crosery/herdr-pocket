@@ -29,6 +29,7 @@ import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
 import {
+  groupQuietBackgroundNotices,
   parseTeaInviteLink,
   stripRedundantChannelPrefix,
   type Agent,
@@ -37,6 +38,7 @@ import {
   type AssistantItemAttachment,
   type AssistantTraceStep,
   type Device,
+  type QuietNoticeGroupEntry,
 } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
@@ -50,6 +52,7 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -162,7 +165,7 @@ const ASSISTANT_FLATLIST_WINDOW_SIZE = 7;
  * past the top edge. Natural bottom-anchored follow, drag-yield, and 「到最新」 jump
  * live in `chatViewportAnchor.ts` (aligned with `chat.tsx`).
  */
-const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<AssistantItem>["maintainVisibleContentPosition"] = undefined;
+const ASSISTANT_MAINTAIN_VISIBLE_POS: FlatListProps<QuietNoticeGroupEntry<AssistantItem>>["maintainVisibleContentPosition"] = undefined;
 const ASSISTANT_JUMP_LATEST_PILL_HEIGHT = 32;
 const ASSISTANT_JUMP_LATEST_PILL_PAD_X = 12;
 const ASSISTANT_JUMP_LATEST_ICON_SIZE = 14;
@@ -308,7 +311,7 @@ export default function AssistantScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const focused = useIsFocused();
-  const list = useRef<FlatList<AssistantItem>>(null);
+  const list = useRef<FlatList<QuietNoticeGroupEntry<AssistantItem>>>(null);
   const atBottomRef = useRef(true);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
   const prevScreenKbOpen = useRef(screenKeyboardOpen);
@@ -862,7 +865,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply,
   onError,
 }: {
-  listRef: React.RefObject<FlatList<AssistantItem> | null>;
+  listRef: React.RefObject<FlatList<QuietNoticeGroupEntry<AssistantItem>> | null>;
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
@@ -919,7 +922,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
-  const data = useMemo(() => [...items].reverse(), [items]);
+  const data = useMemo(() => [...groupQuietBackgroundNotices(items)].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
       paddingLeft: padLeft,
@@ -959,30 +962,17 @@ const AssistantChatBody = memo(function AssistantChatBody({
   }, [scopeKey, syncScrollFlow]);
 
   useEffect(() => {
-    if (items.length === 0) {
-      syncScrollFlow(createChatScrollFlowState());
-    }
+    if (items.length === 0) syncScrollFlow(createChatScrollFlowState());
   }, [items.length, syncScrollFlow]);
 
   useEffect(() => {
-    if (!chatVisible) {
-      syncScrollFlow(reduceChatVisibilityHidden(scrollFlowRef.current));
-    }
+    if (!chatVisible) syncScrollFlow(reduceChatVisibilityHidden(scrollFlowRef.current));
   }, [chatVisible, syncScrollFlow]);
 
-  const handleListLayout = useCallback(
-    (e: LayoutChangeEvent) => {
-      const nextHeight = e.nativeEvent.layout.height;
-      if (!(nextHeight > 0)) return;
-      syncScrollFlow(
-        reduceChatScrollMetrics(scrollFlowRef.current, {
-          offsetY: scrollFlowRef.current.scrollOffsetY,
-          viewportHeight: nextHeight,
-        }),
-      );
-    },
-    [syncScrollFlow],
-  );
+  const handleListLayout = useCallback((e: LayoutChangeEvent) => {
+    const nextHeight = e.nativeEvent.layout.height;
+    if (nextHeight > 0) syncScrollFlow(reduceChatScrollMetrics(scrollFlowRef.current, { offsetY: scrollFlowRef.current.scrollOffsetY, viewportHeight: nextHeight }));
+  }, [syncScrollFlow]);
 
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -1051,27 +1041,28 @@ const AssistantChatBody = memo(function AssistantChatBody({
     listRef.current?.scrollToOffset({ offset: action.offset, animated: action.animated });
   }, [listRef, syncScrollFlow]);
 
-  const renderItem = useCallback(
-    ({ item }: { item: AssistantItem }) => {
-      const renderKey = getAssistantItemRenderKey(item);
-      const isLatestPending = Boolean(streamingTailId && item.id === streamingTailId);
-      const isTurnActive = resolveMobileAssistantTurnActive(item, { busy, isLatestPending });
+  const renderSingleItem = useCallback(
+    (it: AssistantItem) => {
+      const renderKey = getAssistantItemRenderKey(it);
+      const isTurnActive = resolveMobileAssistantTurnActive(it, { busy, isLatestPending: Boolean(streamingTailId && it.id === streamingTailId) });
       return (
-        <Bubble
-          item={item}
-          streaming={isTurnActive}
-          busyLabel={isTurnActive ? busyLabel : null}
-          freshLive={Boolean(freshLiveIds?.has(item.id))}
-          streamKey={`${scopeKey}:${renderKey}`}
-          onOpenTask={onOpenTask}
-          onPrefillReply={onPrefillReply}
-          onError={onError}
-        />
+        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} onError={onError} />
       );
     },
     [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
-  const keyExtractor = useCallback((it: AssistantItem) => getAssistantItemRenderKey(it), []);
+  const renderItem = useCallback(
+    ({ item: entry }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
+      entry.kind === "quiet_group"
+        ? <MobileQuietBackgroundNoticeGroup items={entry.items} palette={p} renderItem={renderSingleItem} />
+        : renderSingleItem(entry.item),
+    [p, renderSingleItem],
+  );
+  const keyExtractor = useCallback(
+    (entry: QuietNoticeGroupEntry<AssistantItem>) =>
+      entry.kind === "quiet_group" ? entry.key : getAssistantItemRenderKey(entry.item),
+    [],
+  );
   const headerNode = useMemo(
     () => (showStandaloneThinking ? <Thinking label={busyLabel} name={companionName} /> : undefined),
     [busyLabel, companionName, showStandaloneThinking],

@@ -9745,4 +9745,4 @@ export * from "./pluginSdk.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
-export * from "./assistantProseHandles.ts";
+export * from "./assistantProse.ts";
