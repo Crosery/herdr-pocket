@@ -3095,7 +3095,7 @@ function Meta({ item }: { item: AssistantItem }) {
 const ACTION_STATE: Record<string, string> = { pending: "等你确认", running: "正在执行", done: "已完成", cancelled: "已取消", failed: "失败了", expired: "已作废", outcome_unknown: "结果待确认" };
 
 /** One icon per kind of thing the assistant asks to do. */
-const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore" | "tune-variant"> = {
+const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore" | "tune-variant" | "shield-alert-outline"> = {
   send: "send-outline",
   keys: "keyboard-outline",
   create: "plus-circle-outline",
@@ -3104,6 +3104,7 @@ const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-o
   herdr: "view-dashboard-outline",
   resume: "restore",
   set_model: "tune-variant",
+  safety_boundary: "shield-alert-outline",
 };
 
 function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: string) => void }) {
