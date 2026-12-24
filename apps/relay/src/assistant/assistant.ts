@@ -19,6 +19,7 @@ import {
   ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEMORY_LIMITS,
   CHANNEL_COALESCE_WINDOW_MS,
+  CONNECTOR_SETUP_TOOL_NAME,
   HERDR_COMMANDS,
   INLINE_PROSE_DETAIL_MAX_ITEMS,
   STATUS_INDICATOR_SKINS,
@@ -332,6 +333,8 @@ import {
   selectToolsForTurn,
   WAKE_TOOLS,
 } from "./toolRegistry.ts";
+import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
+import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import {
   ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET,
   ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
@@ -944,6 +947,8 @@ export class Assistant {
   private sideHook?: SideAssistantEnqueueFn;
   private sideSourceJudge?: (input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>;
   private recurringAdvanceHook?: (taskId: string, dueAtMs: number) => void;
+  private connectorSetupFlow?: ConnectorSetupFlow;
+  private pendingResumeEntry: MailboxEntry | null = null;
   private readonly ownerActivity: OwnerActivityTracker;
   private readonly telemetryTree: AssistantTelemetryTree;
   private readonly activeGoals = new Map<
@@ -1174,43 +1179,20 @@ export class Assistant {
     entry.onEvent(event);
   }
 
-  /** Registers the background sub-assistant ("从助理") hook. */
-  setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void {
-    this.sideHook = hook;
+  setSideAssistantHook(hook: SideAssistantEnqueueFn | undefined): void { this.sideHook = hook; }
+  setSideSourceJudge(judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>) | undefined): void { this.sideSourceJudge = judge; }
+  setConnectorSetupFlow(flow: ConnectorSetupFlow | undefined): void { this.connectorSetupFlow = flow; }
+  findItemById(id: string): AssistantItem | undefined { return this.items.find((x) => x.id === id); }
+  upsertConnectorSetupCardItem(item: AssistantItem): AssistantItem { return this.put(item); }
+  broadcastConnectorReady(event: ConnectorReadyEvent, item?: AssistantItem): void {
+    this.host.toViewers({ type: "connector_ready", event });
+    this.host.toViewers({ type: "assistant_event", kind: "connector_ready", event, ...(item ? { item } : {}) });
   }
-
-  /** Registers Layer 1 SideAssistant autonomous inbound source judge (`ignore | absorb | fast_reply | wake_main`). */
-  setSideSourceJudge(
-    judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>) | undefined,
-  ): void {
-    this.sideSourceJudge = judge;
-  }
-
-  /** Returns the active live owner activity tracker instance. */
-  getOwnerActivityTracker(): OwnerActivityTracker {
-    return this.ownerActivity;
-  }
-
-  /** Returns a point-in-time live owner presence snapshot. */
-  getOwnerActivitySnapshot() {
-    return this.ownerActivity.snapshot(this.now());
-  }
-
-  /** Records a privacy-safe owner activity signal and triggers scoped Ack-Stop on active interactions. */
-  onOwnerActivityObserved(meta: {
-    channel: AssistantOriginChannel;
-    actor?: string;
-    threadId?: string;
-    agentKey?: string;
-    text?: string;
-  }): string[] {
-    return this.outboundGateway.acknowledgeFromOwnerActivity({
-      channel: meta.channel,
-      actor: meta.actor,
-      threadId: meta.threadId,
-      agentKey: meta.agentKey,
-      text: meta.text,
-    });
+  wakeFromConnectorReady(): boolean { return this.drainMailbox("main"); }
+  getOwnerActivityTracker(): OwnerActivityTracker { return this.ownerActivity; }
+  getOwnerActivitySnapshot() { return this.ownerActivity.snapshot(this.now()); }
+  onOwnerActivityObserved(meta: { channel: AssistantOriginChannel; actor?: string; threadId?: string; agentKey?: string; text?: string }): string[] {
+    return this.outboundGateway.acknowledgeFromOwnerActivity(meta);
   }
 
   private shouldUseStagedEscalation(): boolean {
@@ -2724,6 +2706,9 @@ export class Assistant {
   private drainMailbox(channel: MailboxChannel = "main"): boolean {
     if (channel !== "main" || this.closed || this.queued || this.activeForegroundTurn || this.pendingMailboxEntryId) return false;
     const entry = this.turnMailbox.claimNext("main"); if (!entry) return false;
+    if (entry.meta?.kind === "connector_ready_resume") {
+      this.queuedTurnCancelled = false; this.pendingMailboxEntryId = entry.id; this.pendingResumeEntry = entry; this.schedule(); return true;
+    }
     this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id); return true;
   }
 
@@ -3567,18 +3552,17 @@ export class Assistant {
       startedAtMs: t0,
       firstTextAtMs: null,
     };
-    const who = [...new Set(this.askers.splice(0))].join(",") || "app";
+    const resumeEntry = this.pendingResumeEntry;
+    this.pendingResumeEntry = null;
+    const who = [...new Set(this.askers.splice(0))].join(",") || (resumeEntry ? "connector_ready" : "app");
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
-    const asked =
-      latestUser?.text?.trim() ||
-      (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : "");
+    const asked = resumeEntry?.text?.trim() || latestUser?.text?.trim() || (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : "");
     const turnSourceDevice = latestUser?.sourceDevice;
     try {
-      const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
-      if (bgReply !== null) {
-        return;
-      }
-      const run = await this.run(this.messagesFromThread(), {
+      const bgReply = resumeEntry ? null : this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
+      if (bgReply !== null) return;
+      const threadMsgs = resumeEntry ? [...this.messagesFromThread(), { role: "user" as const, content: resumeEntry.text }] : this.messagesFromThread();
+      const run = await this.run(threadMsgs, {
         occasion: "text",
         reportBusy: true,
         draftItemId: draftId,
@@ -4335,18 +4319,17 @@ export class Assistant {
               boundChannels: boundChannelsForTurn,
               unlockedToolNames: turn.unlockedChannelTools,
             });
+      const unlockedConnectorTools = this.connectorSetupFlow?.getUnlockedConnectorToolNames();
       const combined = [
         ...filterBuiltinToolsByPlugins(TOOLS, plugins),
         ...pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
         ...lazyChannelTools,
+        ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : []),
       ];
       const tiered = selectToolsForTurn(combined, {
-        occasion: opts.occasion,
-        userQuery: currentUserQuery,
-        allow: opts.allow,
-        unlockedTools: turn.unlockedChannelTools,
-        stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined,
-        hasActiveContext,
+        occasion: opts.occasion, userQuery: currentUserQuery, allow: opts.allow,
+        unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
+        stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
       });
       return sortToolsDeterministically(tiered);
     };
@@ -5594,6 +5577,15 @@ export class Assistant {
     }
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
+    if (name === CONNECTOR_SETUP_TOOL_NAME) {
+      if (!this.connectorSetupFlow) return { out: "当前中继未启用内联接入卡片流。", step: "检查连接接入流" };
+      const latestUser = [...this.items].reverse().find((i) => i.role === "user");
+      const res = this.connectorSetupFlow.requestSetup(input, { fallbackResumeTask: latestUser?.text?.trim() });
+      return { out: res.out, step: res.step };
+    }
+    if (isDynamicConnectorToolName(name) && this.connectorSetupFlow) {
+      return await this.connectorSetupFlow.executeDynamicTool(name, input);
+    }
     switch (name) {
       case "list_agents": {
         const status = typeof input.status === "string" ? input.status : "all";

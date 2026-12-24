@@ -4369,19 +4369,7 @@ export interface AssistantSubAssistantConfig {
   debounceMs?: number;
 }
 
-export const ASSISTANT_CONNECTOR_KINDS = [
-  "feishu",
-  "wechat",
-  "wecom",
-  "dingtalk",
-  "slack",
-  "telegram",
-  "qq",
-  "discord",
-  "email",
-  "rss",
-  "webhook",
-] as const;
+export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "wecom", "dingtalk", "slack", "telegram", "qq", "discord", "email", "rss", "webhook", "github", "calendar", "custom_api"] as const;
 export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
 
 export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "qq", "wecom", "dingtalk"] as const;
@@ -5282,9 +5270,11 @@ export interface AssistantItem {
   /** True while this assistant turn is still actively streaming or executing tools. */
   streaming?: boolean;
   action?: AssistantAction;
+  connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
   notice?: Notice;
   error?: boolean;
 }
+export type AssistantMessage = AssistantItem;
 
 /** Something the person asked to be reminded of: at a time, or when an agent stops. */
 export interface Reminder {
@@ -6191,7 +6181,9 @@ export type ServerFrame =
   /** Tea House room membership / sender-key / peer-accept update push. */
   | { type: "tea_room_update"; roomId: string; reason: TeaRoomUpdateReason; room?: TeaRoomSummary }
   /** Tea House lightweight event push (vault sync, invite consumed, peer pin update). */
-  | { type: "tea_event"; event: TeaRelayEvent };
+  | { type: "tea_event"; event: TeaRelayEvent }
+  | { type: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent }
+  | { type: "assistant_event"; kind: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent; item?: AssistantItem };
 
 /** GET /v1/notify (WebSocket, viewers only): background push channel; server -> phone JSON text frames. */
 export type NotifyFrame = { type: "notice"; notice: Notice } | { type: "hello"; ts: number; relayStunUrls?: string[] };
@@ -9738,3 +9730,4 @@ export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
 export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts";
+export * from "./connectorSetup.ts";

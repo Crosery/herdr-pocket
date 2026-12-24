@@ -50,6 +50,7 @@ import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -2947,7 +2948,7 @@ const Bubble = memo(function Bubble({
   const hasSteps = Boolean(
     item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0,
   );
-  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || !hasSteps;
+  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard);
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
 
   return (
@@ -3004,18 +3005,9 @@ const Bubble = memo(function Bubble({
           onOpenMedia={openSignedMedia}
         />
       ) : null}
+      {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
-        <MobileInlineExtras
-          anchors={item.anchors}
-          collapsibleDetails={item.collapsibleDetails}
-          actions={item.actions}
-          summaryText={item.text}
-          incidentKey={item.incidentKey}
-          acknowledged={item.acknowledged}
-          onOpenAgent={openAgent}
-          onOpenTask={onOpenTask}
-          onPrefillReply={onPrefillReply}
-        />
+        <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}
       {isTurnActive ? (
         hasSteps ? null : (
