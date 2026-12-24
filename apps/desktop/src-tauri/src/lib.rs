@@ -37,6 +37,7 @@ pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
+mod tea_keys;
 pub mod updater;
 pub mod updater_prune;
 mod voice;
@@ -1457,11 +1458,10 @@ pub fn run() {
             workspace_state::workspace_state_load,
             workspace_state::workspace_state_save,
             portal_bridge::local_portal_capture_frame,
-            notifications::notification_sound_catalog,
-            notifications::notification_play_sound,
-            notifications::notification_permission_status,
-            notifications::notification_open_settings,
+            notifications::notification_sound_catalog, notifications::notification_play_sound,
+            notifications::notification_permission_status, notifications::notification_open_settings,
             notifications::notification_send_native,
+            tea_keys::tea_keys_read, tea_keys::tea_keys_write, tea_keys::tea_keys_remove,
         ])
         .build(context)
         .expect("error while building Herdr Pocket desktop application");

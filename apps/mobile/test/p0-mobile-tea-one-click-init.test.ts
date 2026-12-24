@@ -477,24 +477,24 @@ describe("P0 Track D Mobile: Vault Meta Awareness, Empty-Shell One-Click Init & 
     }
   });
 
-  test("3. MobileTeaHouseView exposes empty-shell one-click init + populated confirm dialog with zero jargon & zero emojis", () => {
+  test("3. MobileTeaHouseView exposes calm automatic sync waiting state + secondary safety settings with zero one-click init & zero emojis", () => {
     const viewSrc = readMobileFile("src/components/MobileTeaHouseView.tsx");
     for (const marker of [
       "tea-mobile-vault-guide",
+      "tea-mobile-sync-waiting-card",
       "tea-mobile-vault-meta-summary",
-      "tea-mobile-one-click-init-btn",
-      "tea-mobile-unlock-sync-key-btn",
-      "tea-mobile-reinit-local-btn",
-      "一键初始化伙伴",
-      "输入多端同步密钥",
-      "在本机重新初始化",
+      "tea-mobile-open-sync-settings-btn",
+      "正在自动同步加密钥匙…",
+      "同步与安全设置",
+      "清空旧记录并重置身份",
       "确认在本机重新初始化？",
       "确认清空并重新初始化",
       "复制同步密钥",
       "resetAndReinitialize",
     ]) {
-      assert.ok(viewSrc.includes(marker), `MobileTeaHouseView.tsx missing required Track D marker: ${marker}`);
+      assert.ok(viewSrc.includes(marker), `MobileTeaHouseView.tsx missing required zero-init marker: ${marker}`);
     }
+    assert.equal(viewSrc.includes("一键初始化伙伴"), false, "Removed 一键初始化伙伴 CTA must not exist");
     assert.equal(/\p{Extended_Pictographic}/u.test(viewSrc), false, "MobileTeaHouseView.tsx must have zero emojis");
     assert.equal(/window\.(?:confirm|alert|prompt)|<select\b/.test(viewSrc), false, "No raw native controls");
   });

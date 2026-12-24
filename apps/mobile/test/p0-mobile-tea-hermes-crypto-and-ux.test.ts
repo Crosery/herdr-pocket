@@ -662,11 +662,13 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
       });
       const emptyShellHtml = renderMobileTea("light");
       assert.ok(emptyShellHtml.includes('data-testid="tea-mobile-vault-guide"'));
-      assert.ok(emptyShellHtml.includes('data-testid="tea-mobile-one-click-init-btn"'));
-      assert.ok(emptyShellHtml.includes("一键初始化伙伴"));
+      assert.ok(emptyShellHtml.includes('data-testid="tea-mobile-sync-waiting-card"'));
+      assert.ok(emptyShellHtml.includes("正在自动同步加密钥匙…"));
+      assert.ok(emptyShellHtml.includes("同步与安全设置"));
+      assert.equal(emptyShellHtml.includes("一键初始化伙伴"), false, "Removed 一键初始化伙伴 must not render");
       assert.equal(emptyShellHtml.includes("重试连接"), false, "vaultLocked must not show generic transport error banner");
 
-      // (b) Populated locked vault -> auto-expands inline sync-key unlock input + dual choice
+      // (b) Populated locked vault -> calm waiting state naming origin device & counts, secondary settings link
       useTeaHouse.setState({
         vaultLocked: true,
         vaultMeta: {
@@ -680,10 +682,11 @@ describe("P0 Track 4: Mobile Tea House Hermes CSPRNG Polyfill & Conversation-Fir
       });
       const populatedDarkHtml = renderMobileTea("dark");
       assert.ok(populatedDarkHtml.includes('data-testid="tea-mobile-vault-guide"'));
-      assert.ok(populatedDarkHtml.includes('data-testid="tea-mobile-vault-inline-unlock"'));
-      assert.ok(populatedDarkHtml.includes("立即解锁多端同步"));
-      assert.ok(populatedDarkHtml.includes("输入多端同步密钥"));
-      assert.ok(populatedDarkHtml.includes("在本机重新初始化"));
+      assert.ok(populatedDarkHtml.includes('data-testid="tea-mobile-open-sync-settings-btn"'));
+      assert.ok(populatedDarkHtml.includes("正在自动同步加密钥匙…"));
+      assert.ok(populatedDarkHtml.includes("我的 Mac"));
+      assert.ok(populatedDarkHtml.includes("3 位好友"));
+      assert.equal(populatedDarkHtml.includes("一键初始化伙伴"), false);
     } finally {
       useAssistant.setState({ teaHouseEnabled: false });
       useTeaHouse.getState().reset();

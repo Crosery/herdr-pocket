@@ -1,4 +1,5 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
+import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -4338,40 +4339,33 @@ export class Relay {
         return;
       }
 
+      if (path.startsWith("/v1/tea/device-grants/")) {
+        const handled = await handleTeaDeviceGrantHttp({
+          req, res, path, auth, grants: this.tea.deviceGrants,
+          requireBoundIdentity: (id) => this.tea.requireBoundIdentity(id),
+          onlineViewerDeviceIds: () => new Set([...this.viewerConns.entries()].filter(([, s]) => s.size > 0).map(([id]) => id)),
+          sendToViewerDevices: (ids, frame) => this.sendToViewerDevices(ids, frame), readJson, sendJson,
+        });
+        if (handled) return;
+      }
       if (path === "/v1/tea/vault") {
-        if (req.method === "GET") {
-          const accountId = url.searchParams.get("accountId") ?? undefined;
-          sendJson(res, 200, this.tea.getVault(auth.id, accountId));
-          return;
-        }
+        if (req.method === "GET") { sendJson(res, 200, this.tea.getVault(auth.id, url.searchParams.get("accountId") ?? undefined)); return; }
         if (req.method === "PUT" || req.method === "POST") {
           const body = (await readJson(req, 96 * 1024)) ?? {};
           const { vault, notifyDevices, otherAccountBoundDevices } = this.tea.putVault(auth.id, {
             accountId: typeof body.accountId === "string" ? body.accountId : undefined,
-            identityId: String(body.identityId ?? ""),
-            version: Number(body.version ?? 1),
-            salt: String(body.salt ?? ""),
-            iv: String(body.iv ?? ""),
-            ciphertext: String(body.ciphertext ?? ""),
-            aad: String(body.aad ?? ""),
+            identityId: String(body.identityId ?? ""), version: Number(body.version ?? 1),
+            salt: String(body.salt ?? ""), iv: String(body.iv ?? ""), ciphertext: String(body.ciphertext ?? ""), aad: String(body.aad ?? ""),
             kdf: typeof body.kdf === "string" ? body.kdf : undefined,
             kdfIterations: typeof body.kdfIterations === "number" ? body.kdfIterations : undefined,
           });
           const targets = new Set<string>(notifyDevices);
           for (const onlineViewerId of this.viewerConns.keys()) {
-            if (onlineViewerId !== auth.id && !otherAccountBoundDevices.has(onlineViewerId)) {
-              targets.add(onlineViewerId);
-            }
+            if (onlineViewerId !== auth.id && !otherAccountBoundDevices.has(onlineViewerId)) targets.add(onlineViewerId);
           }
           this.sendToViewerDevices([...targets], {
             type: "tea_event",
-            event: {
-              kind: "vault_updated",
-              accountId: vault.accountId,
-              identityId: vault.identityId,
-              version: vault.version,
-              byDeviceId: auth.id,
-            },
+            event: { kind: "vault_updated", accountId: vault.accountId, identityId: vault.identityId, version: vault.version, byDeviceId: auth.id },
           });
           sendJson(res, 200, { vault });
           return;

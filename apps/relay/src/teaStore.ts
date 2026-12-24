@@ -61,6 +61,7 @@ import {
   type TeaVaultGetResponse,
 } from "@herdr-pocket/protocol";
 import { Sealer } from "./assistant/configstore.ts";
+import { TeaDeviceGrantStore } from "./teaDeviceGrants.ts";
 
 export class TeaHttpError extends Error {
   readonly status: number;
@@ -203,6 +204,7 @@ function isBase64UrlToken(s: unknown, minLen: number, maxLen: number): s is stri
 export class TeaStore {
   private readonly db: DatabaseSync;
   private readonly sealer: Sealer;
+  readonly deviceGrants: TeaDeviceGrantStore;
   private cachedFederationKeys: TeaFederationKeyPair | null = null;
 
   constructor(db: DatabaseSync, sealer?: Sealer) {
@@ -364,6 +366,7 @@ export class TeaStore {
     this.ensureColumn("tea_rooms", "origin_federation_pubkey", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("tea_rooms", "remote_pull_seq", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("tea_federation_hub_watches", "poll_until", "INTEGER NOT NULL DEFAULT 0");
+    this.deviceGrants = new TeaDeviceGrantStore(this.db, (fn) => this.runInTx(fn));
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -963,21 +966,10 @@ export class TeaStore {
             .prepare(`DELETE FROM tea_consults WHERE requester_identity_id IN (${ph}) OR target_identity_id IN (${ph})`)
             .run(...identityIds, ...identityIds).changes,
         );
-        cleared.bindings += Number(
-          this.db
-            .prepare(`DELETE FROM tea_device_bindings WHERE account_id = ? OR identity_id IN (${ph})`)
-            .run(accountId, ...identityIds).changes,
-        );
-        cleared.vaults += Number(
-          this.db
-            .prepare(`DELETE FROM tea_device_vault WHERE account_id = ? OR identity_id IN (${ph})`)
-            .run(accountId, ...identityIds).changes,
-        );
-        cleared.identities += Number(
-          this.db
-            .prepare(`DELETE FROM tea_identities WHERE account_id = ? OR identity_id IN (${ph})`)
-            .run(accountId, ...identityIds).changes,
-        );
+        this.deviceGrants.clearForAccount(accountId);
+        cleared.bindings += Number(this.db.prepare(`DELETE FROM tea_device_bindings WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
+        cleared.vaults += Number(this.db.prepare(`DELETE FROM tea_device_vault WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
+        cleared.identities += Number(this.db.prepare(`DELETE FROM tea_identities WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
       } else {
         cleared.bindings += Number(
           this.db.prepare("DELETE FROM tea_device_bindings WHERE account_id = ?").run(accountId).changes,

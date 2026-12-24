@@ -374,8 +374,9 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       await cdp.evalJson(`window.__SET_SURFACE__('tea-full'); window.__SET_TEA_MODAL_STATE__('locked');`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"tea-full-stage\"]'))");
       const lockedSnap = await auditDomClean(`${theme}/tea-full-locked`);
-      assert.ok(lockedSnap.text.includes("开启本机伙伴"), `${theme}/tea-full-locked: must show 开启本机伙伴`);
-      assert.ok(lockedSnap.text.includes("一键初始化伙伴"), `${theme}/tea-full-locked: must show 一键初始化伙伴`);
+      assert.ok(lockedSnap.text.includes("正在自动同步加密钥匙…"), `${theme}/tea-full-locked: must show calm auto-sync copy`);
+      assert.ok(lockedSnap.text.includes("同步与安全设置"), `${theme}/tea-full-locked: must show 同步与安全设置`);
+      assert.equal(lockedSnap.text.includes("一键初始化伙伴"), false, `${theme}/tea-full-locked: removed 一键初始化伙伴 must not render`);
 
       await cdp.evalJson(`window.__SET_TEA_MODAL_STATE__('enable')`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"tea-invite-enable-prompt-modal\"]'))");

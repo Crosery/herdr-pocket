@@ -616,7 +616,7 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     `;
 
     // =========================================================================
-    // SCENARIO 1: Empty-Shell vaultLocked -> Zero Contradiction -> One-Click Init -> Invite Works!
+    // SCENARIO 1: Empty-Shell Cloud Vault (Offline) -> Zero-Init Silent Self-Heal -> Invite Works!
     // =========================================================================
     await browser.setViewport(1440, 900);
     await browser.setColorScheme("light");
@@ -627,59 +627,10 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     await openFullTeaCircle(browser);
 
     await browser.waitUntil<boolean>(
-      `Boolean(document.querySelector('[data-testid="tea-init-guide-card"][data-init-mode="empty-shell"]'))`,
-      "empty-shell init guide card visible",
+      `Boolean(document.querySelector('[data-testid="tea-welcome-empty"]')) && !document.querySelector('[data-testid="tea-sync-waiting-card"]')`,
+      "empty-shell silently self-heals straight into ready welcome state without one-click init",
     );
     await dismissAnyFirstRunModal(browser);
-    await assertButtonUnoccluded(browser, '[data-testid="tea-one-click-init-btn"]', "one-click init button");
-    await assertButtonUnoccluded(browser, '[data-testid="tea-open-sync-key-btn"]', "open sync key link");
-
-    if (captureDir) {
-      await browser.screenshotTo(path.join(captureDir, "01-empty-shell-locked-light.png"));
-    }
-
-    const emptyLockedAudit = await browser.eval<{
-      hasOneClickBtn: boolean;
-      summaryText: string;
-      selfName: string;
-      selfBadge: string;
-      fakeInviteBtnCount: number;
-      legacyLockedBoxCount: number;
-      filterTabCount: number;
-      duplicateEmptyTextCount: number;
-    }>(`(() => {
-      const stage = document.querySelector('[data-testid="tea-full-stage"]');
-      const buttons = [...stage.querySelectorAll("button")];
-      const fakeInviteBtnCount = buttons.filter((b) => (b.textContent || "").includes("邀请好友")).length;
-      const bodyText = stage.innerText || "";
-      const dupMatches = bodyText.match(/点一下「邀请好友」发个链接/g) || [];
-      return {
-        hasOneClickBtn: Boolean(stage.querySelector('[data-testid="tea-one-click-init-btn"]')),
-        summaryText: stage.querySelector('[data-testid="tea-vault-meta-summary"]')?.textContent || "",
-        selfName: stage.querySelector('[data-testid="tea-self-name"]')?.textContent || "",
-        selfBadge: stage.querySelector('[data-testid="tea-self-status-badge"]')?.textContent || "",
-        fakeInviteBtnCount,
-        legacyLockedBoxCount: stage.querySelectorAll('[data-testid="tea-full-vault-locked"]').length,
-        filterTabCount: stage.querySelectorAll('[data-testid^="tea-filter-"]').length,
-        duplicateEmptyTextCount: dupMatches.length,
-      };
-    })()`);
-
-    assert.equal(emptyLockedAudit.hasOneClickBtn, true, "Must show 一键初始化茶话会 button for empty shell");
-    assert.ok(emptyLockedAudit.summaryText.includes("我的 Mac 2"), `Summary should mention origin device: ${emptyLockedAudit.summaryText}`);
-    assert.notEqual(emptyLockedAudit.selfName.trim(), "新成员", "Locked self card must NOT show 新成员");
-    assert.notEqual(emptyLockedAudit.selfBadge.trim(), "在线", "Locked self card must NOT show green 在线");
-    assert.equal(emptyLockedAudit.fakeInviteBtnCount, 0, "Locked state must render ZERO 邀请好友 buttons");
-    assert.equal(emptyLockedAudit.legacyLockedBoxCount, 0, "Left rail must NOT render narrow duplicate 多端同步待解锁 box");
-    assert.equal(emptyLockedAudit.filterTabCount, 0, "Locked state must NOT render useless 全部/好友/群聊 filter tabs");
-    assert.equal(emptyLockedAudit.duplicateEmptyTextCount, 0, "Locked state must NOT show welcome empty-invite copy");
-
-    // Click 一键初始化茶话会 -> 1s ready -> single welcome card -> clickable 邀请好友 works with zero error!
-    await browser.eval(`document.querySelector('[data-testid="tea-one-click-init-btn"]').click()`);
-    await browser.waitUntil<boolean>(
-      `Boolean(document.querySelector('[data-testid="tea-welcome-empty"]')) && !document.querySelector('[data-testid="tea-init-guide-card"]')`,
-      "one-click init completes and transitions to ready welcome state",
-    );
     await assertButtonUnoccluded(browser, '[data-testid="tea-welcome-invite-btn"]', "welcome invite button");
     await assertButtonUnoccluded(browser, '[data-testid="tea-full-invite-btn"]', "rail invite button");
 
@@ -692,6 +643,7 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       railHintText: string;
       hasWelcomeInviteBtn: boolean;
       hasRailInviteBtn: boolean;
+      hasRemovedOneClickText: boolean;
     }>(`(() => {
       const stage = document.querySelector('[data-testid="tea-full-stage"]');
       const text = stage.innerText || "";
@@ -700,9 +652,11 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
         railHintText: stage.querySelector('[data-testid="tea-rail-empty-hint"]')?.textContent || "",
         hasWelcomeInviteBtn: Boolean(stage.querySelector('[data-testid="tea-welcome-invite-btn"]')),
         hasRailInviteBtn: Boolean(stage.querySelector('[data-testid="tea-full-invite-btn"]:not(:disabled)')),
+        hasRemovedOneClickText: text.includes("一键初始化"),
       };
     })()`);
     assert.equal(emptyReadyAudit.welcomePhraseCount, 1, "Welcome guidance copy MUST appear strictly ONCE (never duplicated left+right)");
+    assert.equal(emptyReadyAudit.hasRemovedOneClickText, false, "Must NEVER render removed 一键初始化 CTA");
     assert.ok(emptyReadyAudit.railHintText.includes("暂无好友会话"), `Expected concise left rail hint, got: ${emptyReadyAudit.railHintText}`);
     assert.equal(emptyReadyAudit.hasWelcomeInviteBtn, true);
     assert.equal(emptyReadyAudit.hasRailInviteBtn, true);
@@ -855,44 +809,48 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     await openFullTeaCircle(browser);
 
     await browser.waitUntil<boolean>(
-      `Boolean(document.querySelector('[data-testid="tea-init-guide-card"][data-init-mode="has-data"]'))`,
-      "has-data dual-choice guide card visible",
+      `Boolean(document.querySelector('[data-testid="tea-sync-waiting-card"][data-sync-mode="has-data"]'))`,
+      "has-data calm sync waiting card visible",
     );
     await dismissAnyFirstRunModal(browser);
-    await assertButtonUnoccluded(browser, '[data-testid="tea-unlock-sync-key-btn"]', "unlock sync key button");
-    await assertButtonUnoccluded(browser, '[data-testid="tea-reinit-local-btn"]', "reinit local button");
+    await assertButtonUnoccluded(browser, '[data-testid="tea-open-sync-settings-btn"]', "sync & security settings button");
+    await assertButtonUnoccluded(browser, '[data-testid="tea-shrink-to-sidecard-btn"]', "shrink to sidecard button");
 
     if (captureDir) {
       await browser.screenshotTo(path.join(captureDir, "03-populated-locked-dark.png"));
     }
 
     const richAudit = await browser.eval<{
-      summary: string;
-      hasUnlockBtn: boolean;
-      hasReinitBtn: boolean;
+      cardText: string;
+      hasSettingsBtn: boolean;
       hasOneClickBtn: boolean;
       fakeInviteCount: number;
     }>(`(() => {
       const stage = document.querySelector('[data-testid="tea-full-stage"]');
+      const card = stage.querySelector('[data-testid="tea-sync-waiting-card"]');
       const buttons = [...stage.querySelectorAll("button")];
       return {
-        summary: stage.querySelector('[data-testid="tea-vault-meta-summary"]')?.textContent || "",
-        hasUnlockBtn: Boolean(stage.querySelector('[data-testid="tea-unlock-sync-key-btn"]')),
-        hasReinitBtn: Boolean(stage.querySelector('[data-testid="tea-reinit-local-btn"]')),
-        hasOneClickBtn: Boolean(stage.querySelector('[data-testid="tea-one-click-init-btn"]')),
+        cardText: card?.innerText || "",
+        hasSettingsBtn: Boolean(stage.querySelector('[data-testid="tea-open-sync-settings-btn"]')),
+        hasOneClickBtn: Boolean(stage.querySelector('[data-testid="tea-one-click-init-btn"]')) || (stage.innerText || "").includes("一键初始化"),
         fakeInviteCount: buttons.filter((b) => (b.textContent || "").includes("邀请好友")).length,
       };
     })()`);
-    assert.ok(richAudit.summary.includes("我的 Mac 2"), `Expected origin device in summary: ${richAudit.summary}`);
-    assert.ok(richAudit.summary.includes("1 位好友"), `Expected peer count in summary: ${richAudit.summary}`);
-    assert.ok(richAudit.summary.includes("1 个群聊"), `Expected group count in summary: ${richAudit.summary}`);
-    assert.equal(richAudit.hasUnlockBtn, true);
-    assert.equal(richAudit.hasReinitBtn, true);
-    assert.equal(richAudit.hasOneClickBtn, false, "Populated vault MUST NOT allow unconfirmed one-click wipe");
+    assert.ok(richAudit.cardText.includes("正在自动同步加密钥匙…"), `Expected calm waiting title: ${richAudit.cardText}`);
+    assert.ok(richAudit.cardText.includes("我的 Mac 2"), `Expected origin device in summary: ${richAudit.cardText}`);
+    assert.ok(richAudit.cardText.includes("1 位好友"), `Expected peer count in summary: ${richAudit.cardText}`);
+    assert.ok(richAudit.cardText.includes("1 个群聊"), `Expected group count in summary: ${richAudit.cardText}`);
+    assert.equal(richAudit.hasSettingsBtn, true);
+    assert.equal(richAudit.hasOneClickBtn, false, "Populated vault MUST NOT show removed 一键初始化");
     assert.equal(richAudit.fakeInviteCount, 0, "Populated locked state must render ZERO 邀请好友 buttons");
 
-    // Click 在本机重新初始化 -> MUST open confirmation modal without wiping Relay data!
-    await browser.eval(`document.querySelector('[data-testid="tea-reinit-local-btn"]').click()`);
+    // Open secondary 同步与安全设置 modal -> click tucked dangerous reset -> MUST open confirmation modal without wiping Relay data!
+    await browser.eval(`document.querySelector('[data-testid="tea-open-sync-settings-btn"]').click()`);
+    await browser.waitUntil<boolean>(
+      `Boolean(document.querySelector('[data-testid="tea-modal-reset-trigger-btn"]'))`,
+      "secondary sync & security settings modal visible",
+    );
+    await browser.eval(`document.querySelector('[data-testid="tea-modal-reset-trigger-btn"]').click()`);
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-reset-confirm-modal"]'))`,
       "destructive reset confirmation modal visible",
@@ -945,8 +903,8 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     await fourthEngine.init();
 
     await browser.waitUntil<boolean>(
-      `Boolean(document.querySelector('[data-testid="tea-side-init-card"]'))`,
-      "640px side card transitioned live into locked init card",
+      `Boolean(document.querySelector('[data-testid="tea-side-sync-waiting-card"]'))`,
+      "640px side card transitioned live into calm sync waiting card",
     );
     await new Promise((r) => setTimeout(r, 280));
 
@@ -963,7 +921,7 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     }>(`(() => {
       const card = document.getElementById("assistant-profile");
       const panel = document.querySelector('[data-testid="tea-side-panel"]');
-      const initCard = document.querySelector('[data-testid="tea-side-init-card"]');
+      const initCard = document.querySelector('[data-testid="tea-side-sync-waiting-card"]');
       const closeBtn = card?.querySelector('[data-testid="dot-teahouse-head"] button[aria-label="收起侧栏卡片"], [data-testid="dot-teahouse-head"] .pk-icon-btn');
       return {
         cardWidth: Math.round(card.getBoundingClientRect().width),

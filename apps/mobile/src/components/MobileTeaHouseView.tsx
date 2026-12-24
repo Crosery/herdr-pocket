@@ -1448,7 +1448,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           </Card>
         ) : null}
 
-        {/* Unified Init / Unlock Guide when cloud vault is locked */}
+        {/* Calm automatic key-sync waiting banner (only when existing devices are offline) */}
         {vaultLocked ? (
           <View testID="tea-mobile-vault-guide">
             <Card
@@ -1462,6 +1462,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               }}
             >
               <View
+                testID="tea-mobile-sync-waiting-card"
                 style={{
                   width: 48,
                   height: 48,
@@ -1473,14 +1474,10 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   justifyContent: "center",
                 }}
               >
-                <MaterialCommunityIcons
-                  name={vaultSummary.isEmptyShell ? "creation" : "key-outline"}
-                  size={22}
-                  color={m.ink}
-                />
+                <MaterialCommunityIcons name="sync" size={22} color={m.ink} />
               </View>
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16.5, color: m.ink, textAlign: "center" }}>
-                {vaultSummary.isEmptyShell ? "开启本机伙伴" : "多端同步待解锁"}
+                正在自动同步加密钥匙…
               </Text>
               <View
                 testID="tea-mobile-vault-meta-summary"
@@ -1503,98 +1500,35 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                     textAlign: "center",
                   }}
                 >
-                  {vaultSummary.summaryLine}
+                  {vaultSummary.deviceLabel
+                    ? `打开已登录的「${vaultSummary.deviceLabel}」即可自动完成同步，无需手动操作。`
+                    : "打开任意一台已登录 Herdr Pocket 的设备即可自动完成同步，无需手动操作。"}
                 </Text>
               </View>
-              <Text
-                style={{
-                  fontFamily: fonts.body,
-                  fontSize: 12.5,
-                  lineHeight: 19,
-                  color: m.muted,
-                  textAlign: "center",
-                }}
-              >
-                {vaultSummary.isEmptyShell
-                  ? "点一下即可在本机初始化伙伴，完成后就能直接邀请好友和对方的小羊加入。"
-                  : "在原设备的伙伴设置里复制同步密钥粘贴进来即可解锁；如果不再需要旧数据，也可以在本机重新初始化。"}
-              </Text>
-
-              {vaultSummary.isEmptyShell ? (
-                <View style={{ width: "100%", gap: space.sm }}>
-                  <View testID="tea-mobile-one-click-init-btn">
-                    <PocketButton
-                      block
-                      size="md"
-                      variant="primary"
-                      icon="check-circle-outline"
-                      loading={resetBusy}
-                      onPress={() => void handleMobileResetAndInit()}
-                    >
-                      一键初始化伙伴
-                    </PocketButton>
-                  </View>
-                  <View testID="tea-mobile-open-sync-key-btn">
-                    <PocketButton
-                      block
-                      size="sm"
-                      variant="ghost"
-                      icon="key-outline"
-                      disabled={resetBusy}
-                      onPress={() => setVerifySheetOpen(true)}
-                    >
-                      或从已有设备输入同步密钥
-                    </PocketButton>
-                  </View>
-                </View>
-              ) : (
-                <View style={{ width: "100%", gap: space.sm }}>
-                  <View testID="tea-mobile-vault-inline-unlock" style={{ width: "100%", gap: space.xs }}>
-                    <PocketInput
-                      testID="tea-mobile-vault-unlock-input"
-                      icon="lock-outline"
-                      secureTextEntry
-                      value={pairSecretInput}
-                      onChangeText={setPairSecretInput}
-                      placeholder="粘贴主设备的同步密钥或口令以解锁"
-                      autoCapitalize="none"
-                    />
-                    <PocketButton
-                      block
-                      size="md"
-                      variant="primary"
-                      icon="lock-open-outline"
-                      loading={pairSecretBusy}
-                      disabled={pairSecretInput.trim().length < TEA_MIN_VAULT_SECRET_LEN}
-                      onPress={() => void handleApplyCustomPairSecret()}
-                    >
-                      立即解锁多端同步
-                    </PocketButton>
-                  </View>
-                  <View testID="tea-mobile-unlock-sync-key-btn">
-                    <PocketButton
-                      block
-                      size="sm"
-                      variant="ghost"
-                      icon="key-outline"
-                      onPress={() => setVerifySheetOpen(true)}
-                    >
-                      输入多端同步密钥
-                    </PocketButton>
-                  </View>
-                  <View testID="tea-mobile-reinit-local-btn">
-                    <PocketButton
-                      block
-                      size="sm"
-                      variant="soft"
-                      icon="refresh"
-                      onPress={() => setResetConfirmOpen(true)}
-                    >
-                      在本机重新初始化
-                    </PocketButton>
-                  </View>
-                </View>
-              )}
+              {!vaultSummary.isEmptyShell ? (
+                <Text
+                  style={{
+                    fontFamily: fonts.body,
+                    fontSize: 12.5,
+                    lineHeight: 19,
+                    color: m.muted,
+                    textAlign: "center",
+                  }}
+                >
+                  {vaultSummary.summaryLine}
+                </Text>
+              ) : null}
+              <View testID="tea-mobile-open-sync-settings-btn" style={{ width: "100%" }}>
+                <PocketButton
+                  block
+                  size="sm"
+                  variant="ghost"
+                  icon="key-outline"
+                  onPress={() => setVerifySheetOpen(true)}
+                >
+                  同步与安全设置
+                </PocketButton>
+              </View>
             </Card>
           </View>
         ) : null}
@@ -3435,12 +3369,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         </View>
       </PocketSheet>
 
-      {/* Multi-Device Sync Sheet (opened on demand) */}
+      {/* Secondary Sync & Security Settings Sheet */}
       <PocketSheet
         visible={verifySheetOpen}
         onDismiss={() => setVerifySheetOpen(false)}
-        title="多端同步与安全核验"
-        sub="同账号电脑与手机自动同步名片与聊天记录"
+        title="同步与安全设置"
+        sub="设备间默认自动加密同步，此处可手动备份密钥或紧急重置"
         maxHeight="86%"
       >
         {identity ? (
@@ -3568,14 +3502,10 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 loading={resetBusy}
                 onPress={() => {
                   setVerifySheetOpen(false);
-                  if (vaultSummary.isEmptyShell) {
-                    void handleMobileResetAndInit();
-                  } else {
-                    setResetConfirmOpen(true);
-                  }
+                  setResetConfirmOpen(true);
                 }}
               >
-                {vaultSummary.isEmptyShell ? "一键初始化伙伴" : "在本机重新初始化"}
+                清空旧记录并重置身份
               </PocketButton>
             ) : null}
           </View>
