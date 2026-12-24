@@ -213,6 +213,9 @@ export function computeActionPayloadHash(
     command: action.command,
     args: action.args,
     session: action.session,
+    ...(action.safetyActionId !== undefined ? { safetyActionId: action.safetyActionId } : {}),
+    ...(action.toolName !== undefined ? { toolName: action.toolName } : {}),
+    ...(action.safetyPayloadHash !== undefined ? { safetyPayloadHash: action.safetyPayloadHash } : {}),
     summary: action.summary,
   };
   return createHash("sha256").update(JSON.stringify(canonicalizeJson(semantic))).digest("hex");
@@ -244,6 +247,7 @@ export interface ActionExecutionDeps {
   hasSeenAgent: (agentKey: string) => boolean;
   watchFirstResult: (agent?: Agent) => void;
   newReminderId: () => string;
+  approveSafetyAction?: (safetyActionId: string, expectedPayloadHash?: string) => string;
 }
 
 /**
@@ -320,6 +324,11 @@ export async function runAssistantActionExecution(
         result = r.note ? `已提交切换（${r.note}）` : "已提交模型切换";
       }
       if (act.agent) deps.markTouched(act.agent, deps.now());
+    } else if (act.kind === "safety_boundary") {
+      if (!act.safetyActionId || !deps.approveSafetyAction) {
+        throw new Error("缺少系统安全审批执行器，无法批准高风险操作");
+      }
+      result = deps.approveSafetyAction(act.safetyActionId, act.safetyPayloadHash);
     } else {
       const createParams = {
         launcher: act.launcher!,

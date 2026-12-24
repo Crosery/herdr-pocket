@@ -2726,6 +2726,11 @@ export interface RpcMethods {
       panelState?: "none" | "interactive_open";
     };
   };
+  "assistant.service.list": { params: AssistantServiceListParams; result: AssistantServiceListResult };
+  "assistant.service.register": { params: AssistantServiceRegisterParams; result: AssistantServiceRegisterResult };
+  "assistant.service.restart": { params: AssistantServiceIdParams; result: AssistantServiceActionResult };
+  "assistant.service.logs": { params: AssistantServiceLogsParams; result: AssistantServiceLogsResult };
+  "assistant.service.stop": { params: AssistantServiceIdParams; result: AssistantServiceActionResult };
 }
 
 export type BrowserSpaceOwnership = "user" | "agentWorking" | "agentHandoff";
@@ -4923,6 +4928,7 @@ export interface PromptView {
 }
 
 import type { AssistantAction, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
+import type { AssistantServiceActionResult, AssistantServiceIdParams, AssistantServiceListParams, AssistantServiceListResult, AssistantServiceLogsParams, AssistantServiceLogsResult, AssistantServiceRegisterParams, AssistantServiceRegisterResult } from "./assistantFiveLayer.ts";
 export type { AssistantAction, AssistantActionState, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
 
 export type NoticeKind = "blocked" | "done" | "reminder";
@@ -9681,24 +9687,11 @@ export function formatModelSwitchSummary(sw: { model?: string; thinking?: string
   return "已切换模型配置";
 }
 export {
-  EXTENSIONS_REPO_URL,
-  LEGACY_OFFICIAL_THEME_SOURCE_URL,
-  OFFICIAL_EXTENSIONS_SOURCE_URL,
-  compareSemver,
-  isNewerSemver,
-  normalizeOfficialExtensionSourceUrl,
-  validatePluginPack,
-  validatePluginRegistryEntry,
-  type ExtensionAuthor,
-  type ExtensionValidationResult,
-  type PluginCapabilityBinding,
-  type ExtensionPluginCategory,
-  type PluginIconName,
-  type PluginPackV1,
-  type PluginPlatform,
-  type PluginRegistryEntryV1,
-  type PluginSlashCommand,
-  type PluginWebhookPreset,
+  EXTENSIONS_REPO_URL, LEGACY_OFFICIAL_THEME_SOURCE_URL, OFFICIAL_EXTENSIONS_SOURCE_URL, compareSemver, isNewerSemver,
+  normalizeOfficialExtensionSourceUrl, validatePluginPack, validatePluginRegistryEntry,
+  type ExtensionAuthor, type ExtensionValidationResult, type PluginCapabilityBinding, type ExtensionPluginCategory,
+  type PluginIconName, type PluginPackV1, type PluginPlatform, type PluginRegistryEntryV1,
+  type PluginSlashCommand, type PluginWebhookPreset,
 } from "./extensions.ts";
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
@@ -9714,6 +9707,7 @@ export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";
 export * from "./relayUrl.ts";
 export * from "./assistantWorkspace.ts";
+export * from "./assistantFiveLayer.ts";
 export * from "./taskRecurrence.ts";
 export * from "./restoreSettings.ts";
 export * from "./toolUpdateClient.ts";

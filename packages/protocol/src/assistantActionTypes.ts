@@ -25,7 +25,7 @@ export interface AssistantAction {
    * close: end the terminal. herdr: a desktop herdr command. resume: reopen a session.
    * set_model: switch a running agent's model or reasoning effort.
    */
-  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume" | "set_model";
+  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume" | "set_model" | "safety_boundary";
   /** Target agent key (send / keys / interrupt / close). */
   agent?: string;
   agentTitle?: string;
@@ -58,6 +58,12 @@ export interface AssistantAction {
   args?: Record<string, unknown>;
   /** resume: the session key. */
   session?: string;
+  /** safety_boundary: server-issued Layer-5 safety approval ID (`sact_...`). */
+  safetyActionId?: string;
+  /** safety_boundary: intercepted high-risk tool name. */
+  toolName?: string;
+  /** safety_boundary: canonical SHA-256 digest of the intercepted tool invocation. */
+  safetyPayloadHash?: string;
   /** One line for people, e.g. 给「迁移脚本」发送：继续. */
   summary: string;
   state: AssistantActionState;

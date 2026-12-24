@@ -133,6 +133,7 @@ import {
   type TeaPeerCircleEntry,
   type TeaToolsRuntime,
 } from "./assistant/teaTools.ts";
+import { handleInboundWebhookHttp, handleWebhookAdminHttp } from "./assistant/eventHooks.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
@@ -357,8 +358,8 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled"]);
-const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setEnabled", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate"]);
+const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
+const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setEnabled", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
   "agent.create": 100_000,
@@ -764,7 +765,7 @@ export class Relay {
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
     this.ownerActivity = new OwnerActivityTracker({ getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online) });
     this.assistant = new Assistant({
-      store: this.store, workspace: this.workspace, memoryMesh: this.memoryMesh, turnMailbox: this.turnMailbox,
+      store: this.store, sealer, workspace: this.workspace, memoryMesh: this.memoryMesh, turnMailbox: this.turnMailbox,
       attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
       pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
@@ -2481,11 +2482,13 @@ export class Relay {
         this.serveAssistantMediaBytes(req, res, found, true);
         return;
       }
+      if (await handleInboundWebhookHttp(req, res, path, this.assistant.fiveLayer.eventHooks, readBody)) return;
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
         sendError(res, 401, "unauthorized", "需要手机的设备令牌");
         return;
       }
+      if (await handleWebhookAdminHttp(req, res, path, this.assistant.fiveLayer.eventHooks, readJson)) return;
       if (path === WORKSPACE_PATH) {
         try {
           if (req.method === "GET") {
@@ -7492,29 +7495,15 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
-function sendPage(res: ServerResponse, status: number, page: LandingPage, headOnly: boolean): void {
-  res.writeHead(status, page.headers);
-  res.end(headOnly ? undefined : page.html);
-}
-
-function sendError(res: ServerResponse, status: number, code: RpcError["code"], message: string): void {
-  sendJson(res, status, { error: { code, message } });
-}
-
-/** A plain journal line as an event: "live: call ended" is kind live, "http error" is an error. */
+function sendPage(res: ServerResponse, status: number, page: LandingPage, headOnly: boolean): void { res.writeHead(status, page.headers); res.end(headOnly ? undefined : page.html); }
+function sendError(res: ServerResponse, status: number, code: RpcError["code"], message: string): void { sendJson(res, status, { error: { code, message } }); }
 function plainEvent(m: string): EventInput {
   const prefix = /^([a-z][a-z.-]{1,20}):\s/i.exec(m);
   const kind = prefix && ["assistant", "live", "live.ai", "realtime", "assistant notice"].includes(prefix[1]!.toLowerCase()) ? prefix[1]!.toLowerCase() : "relay";
   const msg = kind === "relay" ? m : m.slice(prefix![0].length);
-  const level = /^http error/.test(m) ? "error" : /\b(fail(ed|ure)?|error|rejected|refused|timeout|dropped)\b/i.test(m) ? "warn" : "info";
-  return { kind, level, msg };
+  return { kind, level: /^http error/.test(m) ? "error" : /\b(fail(ed|ure)?|error|rejected|refused|timeout|dropped)\b/i.test(m) ? "warn" : "info", msg };
 }
-
-function safeFrameId(id: unknown): string {
-  return typeof id === "string" ? id : typeof id === "number" && Number.isFinite(id) ? String(id) : "";
-}
-
-/** What a mutating call was about, short; message text clipped. */
+function safeFrameId(id: unknown): string { return typeof id === "string" ? id : typeof id === "number" && Number.isFinite(id) ? String(id) : ""; }
 function rpcSummary(method: string, params: unknown): Record<string, unknown> | undefined {
   if (method === "agent.operatorMessage" || method === "agent.peerMessage" || !params || typeof params !== "object") return undefined;
   const p = params as Record<string, unknown>;
@@ -7522,32 +7511,14 @@ function rpcSummary(method: string, params: unknown): Record<string, unknown> | 
   for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
   if (typeof p.text === "string") out.text = p.text.length <= 200 ? p.text : Array.from(p.text).slice(0, 200).join("");
   if (typeof p.task === "string") out.task = p.task.length <= 200 ? p.task : Array.from(p.task).slice(0, 200).join("");
-  if (Array.isArray(p.keys)) {
-    const ks = p.keys.slice(0, 16).filter((k): k is string => typeof k === "string");
-    if (ks.length) out.keys = ks.join(" ");
-  }
-  if (method === "herdr.command" && p.args && typeof p.args === "object") {
-    try {
-      const encoded = JSON.stringify(p.args);
-      if (typeof encoded === "string") out.args = encoded.slice(0, 200);
-    } catch {
-      // ignore unserializable args in audit summary
-    }
-  }
+  if (Array.isArray(p.keys)) { const ks = p.keys.slice(0, 16).filter((k): k is string => typeof k === "string"); if (ks.length) out.keys = ks.join(" "); }
+  if (method === "herdr.command" && p.args && typeof p.args === "object") { try { const e = JSON.stringify(p.args); if (typeof e === "string") out.args = e.slice(0, 200); } catch { /* ignore */ } }
   return Object.keys(out).length ? out : undefined;
 }
-
 function normalizeRpcError(raw: unknown): RpcError | undefined {
   if (!raw) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    return { code: "internal", message: typeof raw === "string" ? raw : "" };
-  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return { code: "internal", message: typeof raw === "string" ? raw : "" };
   const obj = raw as { code?: unknown; message?: unknown };
-  const code = (typeof obj.code === "string" && obj.code ? obj.code : "internal") as RpcError["code"];
-  const message = typeof obj.message === "string" ? obj.message : "";
-  return { code, message };
+  return { code: (typeof obj.code === "string" && obj.code ? obj.code : "internal") as RpcError["code"], message: typeof obj.message === "string" ? obj.message : "" };
 }
-
-function str(v: unknown, max: number): string | undefined {
-  return typeof v === "string" && v.length > 0 ? v.slice(0, max) : undefined;
-}
+function str(v: unknown, max: number): string | undefined { return typeof v === "string" && v.length > 0 ? v.slice(0, max) : undefined; }
