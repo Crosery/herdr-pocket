@@ -2,7 +2,6 @@
  * Desktop client transport & live event store for inline external-service setup cards
  * and deterministic `connector_ready` synchronization across devices.
  */
-import QRCode from "qrcode";
 import {
   resolveRelaySubpathUrl,
   sanitizeConnectorQrUrl,
@@ -417,9 +416,41 @@ export function resetInlineQrAutoInitGuard(): void {
   autoInitStartedBySetupId.clear();
 }
 
+type QrCodeCreateFn = (
+  text: string,
+  opts?: { errorCorrectionLevel?: "L" | "M" | "Q" | "H" },
+) => { modules: { size: number; get(row: number, col: number): number } };
+
+let cachedQrCreate: QrCodeCreateFn | null = null;
+let qrCreateLoadPromise: Promise<QrCodeCreateFn | null> | null = null;
+
+function extractQrCreate(mod: unknown): QrCodeCreateFn | null {
+  const m = mod as { create?: QrCodeCreateFn; default?: { create?: QrCodeCreateFn } } | null;
+  return typeof m?.create === "function" ? m.create : typeof m?.default?.create === "function" ? m.default.create : null;
+}
+
+/** Lazily loads `qrcode` on demand so CJS-only `qrcode` never enters top-level Vite dev ESM boot graphs. */
+export async function loadQrCreate(): Promise<QrCodeCreateFn | null> {
+  if (cachedQrCreate) return cachedQrCreate;
+  if (!qrCreateLoadPromise) {
+    qrCreateLoadPromise = import("qrcode")
+      .then((mod) => {
+        cachedQrCreate = extractQrCreate(mod);
+        return cachedQrCreate;
+      })
+      .catch(() => null);
+  }
+  return qrCreateLoadPromise;
+}
+
+export function isQrCreateLoaded(): boolean {
+  return cachedQrCreate !== null;
+}
+
 export function buildQrSvgData(url: string): { size: number; path: string } | null {
+  if (!cachedQrCreate) return null;
   try {
-    const qr = QRCode.create(url, { errorCorrectionLevel: "M" });
+    const qr = cachedQrCreate(url, { errorCorrectionLevel: "M" });
     const size = qr.modules.size;
     let path = "";
     for (let r = 0; r < size; r += 1) {

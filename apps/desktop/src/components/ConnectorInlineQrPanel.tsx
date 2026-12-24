@@ -10,8 +10,9 @@ import { openExternalUrl } from "../lib/bridge";
 import {
   FRESH_CARD_AUTO_INIT_WINDOW_MS, IM_QR_COPY, QR_COUNTDOWN_TICK_MS, QR_POLL_INTERVAL_MS, QR_QUIET_ZONE_MODULES,
   buildQrSvgData, cancelInlineFeishuUserOAuth, cancelInlineSocialQrProvision, claimInlineQrAutoInit, formatQrCountdown,
-  isConnectorHttpNotFound, parseInlineQrAttempt, pollInlineFeishuUserOAuth, pollInlineSocialQrProvision,
-  resetInlineQrAutoInitGuard, startInlineFeishuUserOAuth, startInlineSocialQrProvision, type ConnectorClientOptions,
+  isConnectorHttpNotFound, isQrCreateLoaded, loadQrCreate, parseInlineQrAttempt, pollInlineFeishuUserOAuth,
+  pollInlineSocialQrProvision, resetInlineQrAutoInitGuard, startInlineFeishuUserOAuth, startInlineSocialQrProvision,
+  type ConnectorClientOptions,
 } from "../lib/connectorSetupClient";
 import { PocketButton } from "./PocketUI";
 
@@ -215,7 +216,14 @@ export const ConnectorInlineQrPanel = memo(function ConnectorInlineQrPanel({
     if (identityMode === "user_oauth" && hasBotReady) void startAuthorization("user_oauth", nextScope, false);
   }, [hasBotReady, identityMode, startAuthorization]);
 
-  const qrSvgData = useMemo(() => (qrUrl ? buildQrSvgData(qrUrl) : null), [qrUrl]);
+  const [qrLibReady, setQrLibReady] = useState<boolean>(() => isQrCreateLoaded());
+  useEffect(() => {
+    if (!qrUrl || qrLibReady) return;
+    let alive = true;
+    void loadQrCreate().then((fn) => { if (alive && fn) setQrLibReady(true); });
+    return () => { alive = false; };
+  }, [qrLibReady, qrUrl]);
+  const qrSvgData = useMemo(() => (qrUrl && qrLibReady ? buildQrSvgData(qrUrl) : null), [qrLibReady, qrUrl]);
   const remainingMs = expiresAt ? Math.max(0, expiresAt - nowMs) : null;
   const primaryLabel = phase === "expired" ? "刷新授权链接" : identityMode === "user_oauth" ? "前往飞书一键个人授权" : copy.primaryCta;
 
