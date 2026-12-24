@@ -172,6 +172,7 @@ export function wakeFinished(m: {
   subagents: number;
   key: string;
   reminder?: string;
+  followThrough?: string;
   linkedTasks?: string;
   asked?: string;
   /** The person's own words behind `asked`, when the assistant relayed it. */
@@ -188,6 +189,7 @@ export function wakeFinished(m: {
     [`[叫醒] ${m.handle} 停下来了。`, `程序：${m.harness} | 电脑：${m.device}${spacePart} | 这一轮跑了：${m.duration} | 还在跑的子 agent：${m.subagents} 个`, `key：${m.key}`],
     [
       ["我之前交代你的：", m.reminder],
+      ["用户委托跟进上下文：", m.followThrough],
       ["相关日历任务：", m.linkedTasks],
       ["我让它做的：", m.asked],
       ["我交代时的原话（你整理成上面那条发给它的）：", m.spoken],
@@ -200,15 +202,30 @@ export function wakeFinished(m: {
   );
 }
 
-export function wakeBlocked(m: { handle: string; harness: string; device: string; duration: string; key: string; reminder?: string; wants?: string; terminal?: string }): string {
+export function wakeBlocked(m: {
+  handle: string;
+  harness: string;
+  device: string;
+  duration: string;
+  key: string;
+  reminder?: string;
+  followThrough?: string;
+  wants?: string;
+  terminal?: string;
+  allowTools?: boolean;
+}): string {
+  const toolHint = m.allowTools
+    ? "若材料不足或需要核实交付物是否已生成，可自主调用只读工具（如 read_agent、list_files、read_file、read_session、quotas、read_logs 等）查清后再按格式回。"
+    : "不用工具，直接按格式回。";
   return sections(
     [
-      `[叫醒] ${m.handle} 标为在等我，已经等了 ${m.duration}。先对照终端最后几行核实它是不是真的停在审批、提问或报错等待：若是，结论写“要你定”；若终端只是空闲提示符、已经做完或仅后台任务正常在跑（误报），按实际写“不用说”“还在跑”或“成了”，不要编造它在等你审批。不用工具，直接按格式回。`,
+      `[叫醒] ${m.handle} 标为在等我，已经等了 ${m.duration}。先对照终端最后几行核实它是不是真的停在审批、提问或报错等待：若是，结论写“要你定”；若终端只是空闲提示符、已经做完或仅后台任务正常在跑（误报），按实际写“不用说”“还在跑”或“成了”，不要编造它在等你审批。${toolHint}`,
       `程序：${m.harness} | 电脑：${m.device}`,
       `key：${m.key}`,
     ],
     [
       ["我之前交代你的：", m.reminder],
+      ["用户委托跟进上下文：", m.followThrough],
       ["它想执行的：", m.wants],
       ["它的终端最后 40 行：", m.terminal],
     ],
