@@ -339,6 +339,7 @@ import {
   WakeBudgetGate,
   buildFollowThroughPromptSection,
   computeNormalizedNoticeBodyHash,
+  drainDelegatedFollowThroughMailbox,
   enqueueDelegatedFollowUp,
   type WakeBudgetPool,
 } from "./followThrough.ts";
@@ -1114,6 +1115,7 @@ export class Assistant {
     for (const updated of recovered.updatedItems) {
       syncActionItemInMemory(this.items, updated);
     }
+    this.drainFollowThroughMailbox();
     this.reminderTimer = setInterval(() => this.tickReminders(), opts.reminderTickMs ?? 15_000);
   }
 
@@ -2723,7 +2725,28 @@ export class Assistant {
     const item = this.put(buildUserChatItem(mailboxEntryId ?? newId("u"), this.now(), text, from, sourceDevice, attachments));
     if (from) this.askers.push(from.name); this.schedule(); return item;
   }
+  private drainFollowThroughMailbox(): void {
+    if (this.closed) return;
+    drainDelegatedFollowThroughMailbox({
+      turnMailbox: this.turnMailbox,
+      followThrough: this.followThrough,
+      onSettled: (rec) => this.event({ kind: "wake", msg: `settled delegated follow-through (${rec.commitmentId ?? rec.entryId})`, data: { agent: rec.agentKey, noticeId: rec.noticeId, verdict: rec.verdict } }),
+    });
+  }
+  private settleDelegatedFollowThrough(agentKey: string, emitted: Notice, opts: { verdict: NoticeVerdict; lastEventId?: string; hasSubstantiveOutcome: boolean; isQuotaPause: boolean; hasTold: boolean }): void {
+    try {
+      const { settled } = this.followThrough.recordStoppedOutcome(agentKey, opts);
+      if (settled.length > 0 && opts.hasTold) {
+        const summaryText = [emitted.body, emitted.details].filter(Boolean).join("\n");
+        for (const commitment of settled) enqueueDelegatedFollowUp({ turnMailbox: this.turnMailbox, commitment, notice: emitted, summaryText });
+        this.drainFollowThroughMailbox();
+      }
+    } catch (e) {
+      this.event({ kind: "wake", level: "warn", msg: `delegated follow-through settle failed: ${(e as Error).message.slice(0, 160)}`, data: { agent: agentKey } });
+    }
+  }
   private drainMailbox(channel: MailboxChannel = "main"): boolean {
+    this.drainFollowThroughMailbox();
     if (channel !== "main" || this.closed || this.queued || this.activeForegroundTurn || this.pendingMailboxEntryId) return false;
     const entry = this.turnMailbox.claimNext("main"); if (!entry) return false;
     this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id); return true;
@@ -7785,51 +7808,25 @@ export class Assistant {
     if (this.closed) return;
 
     // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) skips LLM and emit.
-    if (
-      !hasExplicitBlockedWatcher &&
-      blocked &&
-      prevFp &&
-      this.isExactWakeFingerprintMatch(prevFp, blocked.lastEventId, blocked.wants, blocked.terminalHash)
-    ) {
-      this.event({
-        kind: "wake",
-        msg: `suppressed unchanged blocked poll for ${handle}`,
-        data: { agent: key, lastEventId: blocked.lastEventId, verdict: prevFp.verdict },
-      });
+    if (!hasExplicitBlockedWatcher && blocked && prevFp && this.isExactWakeFingerprintMatch(prevFp, blocked.lastEventId, blocked.wants, blocked.terminalHash)) {
+      this.event({ kind: "wake", msg: `suppressed unchanged blocked poll for ${handle}`, data: { agent: key, lastEventId: blocked.lastEventId, verdict: prevFp.verdict } });
       return;
     }
-    const fallbackTerminalHash = !blocked
-      ? hashWakeContent(`no-material:blocked:${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`)
-      : "";
+    const fallbackTerminalHash = !blocked ? hashWakeContent(`no-material:blocked:${normalizeTerminalForWakeFingerprint(a.preview ?? "")}`) : "";
     const allowBlindFallbackRepeat = this.opts.noticeGapMs === 0;
     if (!watching.length && !blocked) {
       const priorHadObservedState = Boolean(prevFp && (prevFp.lastEventId || prevFp.wants));
-      if (
-        prevFp &&
-        NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) &&
-        (priorHadObservedState || (!allowBlindFallbackRepeat && prevFp.terminalHash === fallbackTerminalHash))
-      ) {
-        this.event({
-          kind: "wake",
-          msg: `suppressed unchanged blind blocked fallback for ${handle}`,
-          data: { agent: key, verdict: prevFp.verdict },
-        });
+      if (prevFp && NON_PROGRESS_WAKE_VERDICTS.has(prevFp.verdict) && (priorHadObservedState || (!allowBlindFallbackRepeat && prevFp.terminalHash === fallbackTerminalHash))) {
+        this.event({ kind: "wake", msg: `suppressed unchanged blind blocked fallback for ${handle}`, data: { agent: key, verdict: prevFp.verdict } });
         return;
       }
       if (!this.gapPassed(key, "blocked")) return;
     }
 
     const priorFp = prevFp;
-    // NEVER clear `lastEmittedWakeFingerprint` before `look()` completes: if `look()` throws or times out,
-    // keeping the prior fingerprint prevents the next poll from losing dedup and re-spamming.
-
     const inFlightSig = blocked ? `${blocked.lastEventId}\0${blocked.wants}\0${blocked.terminalHash}` : `no-material:${fallbackTerminalHash}`;
-    if (!hasExplicitBlockedWatcher && inFlightSig && !this.acquireInFlightWake(key, inFlightSig)) {
-      this.event({
-        kind: "wake",
-        msg: `suppressed concurrent duplicate blocked wake for ${handle}`,
-        data: { agent: key, lastEventId: blocked?.lastEventId },
-      });
+    if (inFlightSig && !this.acquireInFlightWake(key, inFlightSig)) {
+      this.event({ kind: "wake", msg: `suppressed concurrent duplicate blocked wake for ${handle}`, data: { agent: key, lastEventId: blocked?.lastEventId } });
       return;
     }
 
@@ -7844,83 +7841,30 @@ export class Assistant {
       if (inFlightSig) this.releaseInFlightWake(key, inFlightSig);
     }
 
-    // Approved at the desk while the assistant was looking: nothing left to tell.
     const latestAgent = this.agentByKey(key);
-    if (!watching.length && latestAgent?.status !== "blocked") return;
+    const delegatedCompleted = isUserDelegated && looked?.verdict === "ok";
+    if (!hasExplicitBlockedWatcher && latestAgent?.status !== "blocked" && !delegatedCompleted) return;
     const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
-    // If the model verified the live screen and found it is not actually blocked (false alarm:
-    // idle/done/background-running), suppress the noisy "等你" push unless a reminder is watching
-    // or the agent is explicitly errored / quota-exhausted.
-    if (
-      !watching.length &&
-      !isErroredAgent &&
-      looked &&
-      (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")
-    ) {
+    if (!hasExplicitBlockedWatcher && !isErroredAgent && !delegatedCompleted && looked && (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")) {
       if (blocked && priorFp && blocked.lastEventId === priorFp.lastEventId && blocked.wants === priorFp.wants) {
-        this.recordWakeFingerprint(key, {
-          ...priorFp,
-          terminalHash: blocked.terminalHash,
-          interactionToken,
-        });
+        this.recordWakeFingerprint(key, { ...priorFp, terminalHash: blocked.terminalHash, interactionToken });
       }
-      this.event({
-        kind: "wake",
-        msg: `suppressed false blocked alert for ${handle} (${looked.verdict})`,
-        data: { agent: key, verdict: looked.verdict },
-      });
+      this.event({ kind: "wake", msg: `suppressed false blocked alert for ${handle} (${looked.verdict})`, data: { agent: key, verdict: looked.verdict } });
       return;
     }
     const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
-    const verdict: NoticeVerdict =
-      told && (told.verdict === "failed" || told.verdict === "paused")
-        ? told.verdict
-        : isErroredAgent
-          ? "failed"
-          : "decide";
+    const verdict: NoticeVerdict = delegatedCompleted && told ? "ok" : told && (told.verdict === "failed" || told.verdict === "paused") ? told.verdict : isErroredAgent ? "failed" : "decide";
 
-    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
-    // when lastEventId & wants (or terminal-only hash) have not advanced.
     const latestPriorFp = this.activeWakeFingerprint(key, interactionToken).fp ?? priorFp;
-    if (
-      !watching.length &&
-      blocked &&
-      latestPriorFp &&
-      this.isUnchangedNonProgressRepeat(
-        latestPriorFp,
-        verdict,
-        blocked.lastEventId,
-        blocked.wants,
-        blocked.terminalHash,
-        told === null,
-      )
-    ) {
-      if (told !== null) {
-        this.recordWakeFingerprint(key, {
-          lastEventId: blocked.lastEventId,
-          wants: blocked.wants,
-          terminalHash: blocked.terminalHash,
-          verdict: latestPriorFp.verdict,
-          interactionToken,
-        });
-      }
-      this.event({
-        kind: "wake",
-        msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`,
-        data: { agent: key, verdict, lastEventId: blocked.lastEventId },
-      });
+    if (!hasExplicitBlockedWatcher && !delegatedCompleted && blocked && latestPriorFp && this.isUnchangedNonProgressRepeat(latestPriorFp, verdict, blocked.lastEventId, blocked.wants, blocked.terminalHash, told === null)) {
+      if (told !== null) this.recordWakeFingerprint(key, { lastEventId: blocked.lastEventId, wants: blocked.wants, terminalHash: blocked.terminalHash, verdict: latestPriorFp.verdict, interactionToken });
+      this.event({ kind: "wake", msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`, data: { agent: key, verdict, lastEventId: blocked.lastEventId } });
       return;
     }
 
     const title = verdict === "decide" ? `${handle} · 等你` : `${handle} · ${VERDICT_TITLE[verdict]}`;
     const errNote = (latestAgent?.statusNote ?? a.statusNote)?.trim();
-    const say =
-      told?.say ??
-      (isErroredAgent
-        ? errNote
-          ? `${handle}已暂停：${errNote}`
-          : `${handle}出错已暂停。`
-        : `${handle}在等你。`);
+    const say = told?.say ?? (isErroredAgent ? (errNote ? `${handle}已暂停：${errNote}` : `${handle}出错已暂停。`) : `${handle}在等你。`);
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
     this.lastNotice.set(`${key}:blocked`, this.now());
     const stateFingerprint = blocked
@@ -7928,29 +7872,20 @@ export class Assistant {
       : allowBlindFallbackRepeat
         ? `${interactionToken}:no-material:${fallbackTerminalHash}:${this.workingSince.get(key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackTerminalHash}`;
+    if (delegatedCompleted) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
     const emitted = await this.emit(
-      {
-        kind: watching.length ? "reminder" : "blocked",
-        targetIdentity: noticeIdentity(a),
-        title,
-        body: say,
-        verdict,
-        details: told?.details || undefined,
-        agent: key,
-      },
+      { kind: watching.length ? "reminder" : delegatedCompleted ? "done" : "blocked", targetIdentity: noticeIdentity(a), title, body: say, verdict, details: told?.details || undefined, agent: key },
       {
         scopeKey: `agent:${key}`,
         stateFingerprint,
-        bypassBackstop: watching.length > 0,
+        bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted,
         interactionToken,
-        lastEventId: blocked
-          ? blocked.lastEventId
-          : allowBlindFallbackRepeat && !isErroredAgent && !isUserDelegated
-            ? `blind:${this.workingSince.get(key) ?? 0}`
-            : (this.lastWakeEventId.get(key) ?? ""),
+        lastEventId: blocked ? blocked.lastEventId : allowBlindFallbackRepeat && !isErroredAgent && !isUserDelegated ? `blind:${this.workingSince.get(key) ?? 0}` : (this.lastWakeEventId.get(key) ?? ""),
       },
     );
-    if (activeCommitments.length > 0) {
+    if (delegatedCompleted) {
+      if (activeCommitments.length > 0) this.settleDelegatedFollowThrough(key, emitted, { verdict: "ok", lastEventId: blocked?.lastEventId || undefined, hasSubstantiveOutcome: true, isQuotaPause: false, hasTold: Boolean(told) });
+    } else if (activeCommitments.length > 0) {
       this.followThrough.markPausedBlocked(key, { noticeHash: computeNormalizedNoticeBodyHash(emitted.body, emitted.details), lastEventId: blocked?.lastEventId || undefined });
     }
     if (blocked) {
@@ -8068,7 +8003,7 @@ export class Assistant {
     // fingerprint remains intact so subsequent polls cannot bypass dedup.
 
     const inFlightSig = finished ? `${finished.lastEventId}\0${finished.wants}\0${finished.terminalHash}` : `no-material:${fallbackTerminalHash}`;
-    if (!watching.length && inFlightSig && !this.acquireInFlightWake(stop.key, inFlightSig)) {
+    if (inFlightSig && !this.acquireInFlightWake(stop.key, inFlightSig)) {
       this.event({
         kind: "wake",
         msg: `suppressed concurrent duplicate stop wake for ${handle}`,
@@ -8077,7 +8012,6 @@ export class Assistant {
       return;
     }
 
-    for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
     let looked: ParsedWakeWithMemories | null = null;
     try {
       looked = finished?.material
@@ -8155,7 +8089,7 @@ export class Assistant {
       told?.say ??
       (isErroredAgent
         ? errNote
-          ? `${handle}出错已暂停：${errNote}`
+          ? `${handle}已暂停：${errNote}`
           : `${handle}出错已暂停。`
         : `${handle}停了。`);
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
@@ -8165,6 +8099,8 @@ export class Assistant {
       : allowBlindFallbackRepeat
         ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.workingSince.get(stop.key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}`;
+    const hasQuotaNote = isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
+    if (!hasQuotaNote) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
     const emitted = await this.emit(
       {
         kind: watching.length ? "reminder" : "done",
@@ -8184,11 +8120,7 @@ export class Assistant {
       },
     );
     if (activeCommitments.length > 0) {
-      const isQuotaPause = isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote) || verdict === "paused";
-      const { settled } = this.followThrough.recordStoppedOutcome(stop.key, { verdict, lastEventId: finished?.lastEventId || undefined, hasSubstantiveOutcome: Boolean(told), isQuotaPause });
-      if (settled.length > 0 && told) {
-        for (const commitment of settled) enqueueDelegatedFollowUp({ turnMailbox: this.turnMailbox, commitment, notice: emitted, summaryText: [emitted.body, emitted.details].filter(Boolean).join("\n") });
-      }
+      this.settleDelegatedFollowThrough(stop.key, emitted, { verdict, lastEventId: finished?.lastEventId || undefined, hasSubstantiveOutcome: Boolean(told), isQuotaPause: hasQuotaNote || verdict === "paused", hasTold: Boolean(told) });
     }
     if (finished) {
       this.recordWakeFingerprint(stop.key, {
@@ -9568,10 +9500,15 @@ export class Assistant {
           : n.targetIdentity
             ? `target:${n.targetIdentity}`
             : `kind:${n.kind}:${clip(oneLine(n.title), 48)}`);
+    const runBodyDedup = Boolean(n.agent) || Boolean(dedupOpts?.stateFingerprint);
     const resolvedInteractionToken = dedupOpts?.interactionToken ?? (n.agent ? this.agentInteractionToken(n.agent) : "none");
-    const resolvedLastEventId = dedupOpts?.lastEventId ?? (n.agent ? (this.lastWakeEventId.get(n.agent) ?? "") : "");
-    const bodyDedup = this.followThrough.checkNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, body: n.body, details: n.details });
-    if (bodyDedup.suppress) {
+    const resolvedLastEventId = n.agent
+      ? (dedupOpts?.lastEventId ?? (this.lastWakeEventId.get(n.agent) ?? ""))
+      : (dedupOpts?.stateFingerprint ?? "");
+    const bodyDedup = runBodyDedup
+      ? this.followThrough.checkNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, body: n.body, details: n.details })
+      : null;
+    if (bodyDedup?.suppress) {
       this.event({ kind: "wake", msg: `suppressed repeated notice body in emit() (${scopeKey})`, data: { scopeKey, agent: n.agent, taskId: n.taskId, noticeId: bodyDedup.priorNoticeId } });
       return { ...n, title: redactOutboundSecrets(n.title), body: redactOutboundSecrets(n.body), ...(n.details !== undefined ? { details: redactOutboundSecrets(n.details) } : {}), id: bodyDedup.priorNoticeId ?? newId("n"), ts: this.now() };
     }
@@ -9729,12 +9666,8 @@ export class Assistant {
       failed,
       onBeforeLocalDeliver: (deliveredNotice) => {
         committedNotice = deliveredNotice;
-        this.followThrough.recordBackstopDedup(scopeKey, {
-          textHash: normalizedTextHash,
-          stateFingerprint: derivedStateFingerprint,
-          noticeId: deliveredNotice.id,
-        });
-        this.followThrough.recordNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, normalizedBodyHash: bodyDedup.normalizedBodyHash, noticeId: deliveredNotice.id });
+        this.followThrough.recordBackstopDedup(scopeKey, { textHash: normalizedTextHash, stateFingerprint: derivedStateFingerprint, noticeId: deliveredNotice.id });
+        if (bodyDedup) this.followThrough.recordNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, normalizedBodyHash: bodyDedup.normalizedBodyHash, noticeId: deliveredNotice.id });
         this.store.putNotice(deliveredNotice.id, deliveredNotice.ts, deliveredNotice);
         this.put({
           id: `item-${deliveredNotice.id}`,

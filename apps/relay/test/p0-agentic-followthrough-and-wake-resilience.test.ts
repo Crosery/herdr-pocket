@@ -32,6 +32,7 @@ import {
 } from "../src/assistant/followThrough.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
 import { READ_ONLY_TOOLS, WAKE_TOOLS } from "../src/assistant/toolRegistry.ts";
+import { Sealer } from "../src/assistant/configstore.ts";
 import { Store } from "../src/store.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -966,7 +967,14 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     assert.equal(asst2.turnMailbox.list({ channel: "main", includeDone: true }).items.length, 0);
     const ftMailboxItems = asst2.turnMailbox.list({ channel: FOLLOW_THROUGH_MAILBOX_CHANNEL, includeDone: true }).items;
     assert.equal(ftMailboxItems.length, 1, "must record durable internal follow-through entry on routine:followthrough");
+    assert.equal(ftMailboxItems[0]!.status, "done", "follow-through mailbox entry must be drained & settled to done");
     assert.equal(ftMailboxItems[0]!.meta?.internalSystemFollowThrough, true);
+    assert.equal(
+      asst2.turnMailbox.list({ channel: FOLLOW_THROUGH_MAILBOX_CHANNEL }).totalQueued,
+      0,
+      "routine:followthrough totalQueued must be 0 after drain",
+    );
+    assert.equal(ftStore2.settledAudits().length, 1);
 
     // Idempotent duplicate enqueue on same (commitment, notice)
     const dupRes = enqueueDelegatedFollowUp({
@@ -1128,29 +1136,30 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
       reminderId: "r-fin",
     });
 
-    // Fire 20 simultaneous onBlocked() calls on identical quota-paused state
+    // Fire 20 simultaneous onBlocked() calls on identical quota-paused state (with BOTH r-blk & r-fin present!)
     const onBlockedFn = (asst as unknown as { onBlocked: (k: string) => Promise<void> }).onBlocked.bind(asst);
     await Promise.all(Array.from({ length: 20 }, () => onBlockedFn(TARGET_KEY)));
 
+    assert.equal(wakeCalls, 1, "20-way concurrent onBlocked storm with active watcher must single-flight to strictly 1 LLM wake");
     assert.equal(notices.length, 1, "20-way concurrent onBlocked storm must emit strictly 1 notice");
     assert.equal(asst.state().reminders.length, 1, "until:'blocked' must be consumed while until:'finished' survives");
     assert.equal(asst.state().reminders[0]!.id, "r-fin");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 1);
 
-    // Next: agent stops STILL paused on quota -> reminder clears on onStopped, commitment stays alive, repeat poll stays quiet
+    // Next: agent stops STILL paused on quota (with quota statusNote!) -> BOTH until:'finished' reminder & commitment stay alive!
     nowMs += 60_000;
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
     asst.onAgents("mac-1", currentAgents);
     nowMs += 5_000;
     events = [...events, { id: "adv-2", session: "agy:adv", ts: nowMs, kind: "assistant_message", text: "仍在等待额度恢复" }];
-    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", sessionKey: "agy:adv", statusSince: nowMs })];
+    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", errored: true, statusNote: QUOTA_NOTE, sessionKey: "agy:adv", statusSince: nowMs })];
     asst.onAgents("mac-1", currentAgents);
     await sleep(45);
     assert.equal(notices.length, 2);
-    assert.equal(asst.state().reminders.length, 0);
+    assert.equal(asst.state().reminders.length, 1, "quota-errored onStopped must keep until:'finished' reminder alive");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 1, "paused onStopped must keep DelegatedCommitment alive");
 
-    // Unchanged repeat stop on adv-2 must stay silent (0 spam)
+    // Unchanged repeat stop on adv-2 (without quota note) -> clears reminder, keeps commitment alive on paused, stays silent on unchanged
     const wakesBeforeRepeat = wakeCalls;
     nowMs += 60_000;
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
@@ -1158,8 +1167,21 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", sessionKey: "agy:adv", statusSince: nowMs })];
     asst.onAgents("mac-1", currentAgents);
     await sleep(45);
-    assert.equal(wakeCalls, wakesBeforeRepeat, "unchanged paused commitment must not re-wake LLM");
-    assert.equal(notices.length, 2);
+    assert.equal(wakeCalls, wakesBeforeRepeat + 1);
+    assert.equal(asst.state().reminders.length, 0);
+    assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 1, "paused verdict still keeps DelegatedCommitment alive");
+
+    // Repeat unchanged unwatched stop on adv-2 must stay silent (0 spam)
+    const wakesAfterClear = wakeCalls;
+    const noticesAfterClear = notices.length;
+    nowMs += 60_000;
+    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", sessionKey: "agy:adv", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    await sleep(45);
+    assert.equal(wakeCalls, wakesAfterClear, "unchanged paused commitment must not re-wake LLM");
+    assert.equal(notices.length, noticesAfterClear);
 
     // Finally recovers and outputs HTML report -> surviving commitment wakes and completes!
     wakeVerdict = `成了\n最终 HTML 报告已在 ${REPORT_PATH} 生成完毕。`;
@@ -1172,8 +1194,399 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     asst.onAgents("mac-1", currentAgents);
     await sleep(50);
 
-    assert.equal(notices.length, 3, "surviving commitment must wake and deliver final report on recovery");
-    assert.equal(notices[2]!.verdict, "ok");
+    assert.equal(notices.length, noticesAfterClear + 1, "surviving commitment must wake and deliver final report on recovery");
+    assert.equal(notices.at(-1)!.verdict, "ok");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 0, "commitment must complete once final report delivered");
+  });
+
+  test("7. Round-2 P0-1: routine:followthrough mailbox drains cleanly under maxQueuedPerChannel=1 and mailbox faults never break fingerprint/memory", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-p0-ft-drain-"));
+    const store = new Store(join(dir, "relay.db"));
+    const sealer = new Sealer(null);
+    let nowMs = Date.parse("2026-12-24T10:00:00+08:00");
+    // Tiny capacity (1 queued slot) proves every completion drains back to totalQueued === 0!
+    const mailbox = store.turnMailbox(sealer, { now: () => nowMs, maxQueuedPerChannel: 1 });
+    let currentAgents: Agent[] = [];
+    const eventsByKey = new Map<string, ConvEvent[]>();
+    const notices: Notice[] = [];
+
+    const asst = new Assistant({
+      store,
+      turnMailbox: mailbox,
+      confirm: "never",
+      now: () => nowMs,
+      doneDelayMs: 5,
+      minTurnMs: 0,
+      reminderTickMs: 600_000,
+      promptEpoch: 0,
+      host: {
+        devices: () => [makeDevice()],
+        agents: () => currentAgents,
+        toViewers: () => {},
+        log: () => {},
+        call: (async (_dev: string, method: string, params: Record<string, unknown>) => {
+          if (method === "session.events") return { events: eventsByKey.get(String(params.agent ?? "")) ?? [] };
+          return { ok: true };
+        }) as AssistantHost["call"],
+      },
+      llm: async () => textResult("成了\n任务全部核对完成并输出交付物。\n---memory\n- 每次封母盘分析输出 HTML 报告 | 流程 | stable_preference | seal-report-fmt"),
+    });
+    t.after(() => {
+      asst.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    asst.onNotice((n) => notices.push(n));
+
+    const ftStore = (asst as unknown as { followThrough: DelegatedFollowThroughStore }).followThrough;
+
+    // Run 5 sequential delegated completions through a maxQueuedPerChannel=1 mailbox -> 0 errors, totalQueued=0!
+    for (let i = 1; i <= 5; i += 1) {
+      const localId = `drain-${i}`;
+      const key = `mac-1/hc:${localId}`;
+      ftStore.registerCommitment({
+        agentKey: key,
+        agentHandle: `交付任务${i}`,
+        userOriginalRequest: `跟进交付任务 ${i}`,
+        delegatedText: `完成任务 ${i}`,
+      });
+      eventsByKey.set(key, [{ id: `dr-${i}`, session: `agy:${localId}`, ts: nowMs, kind: "assistant_message", text: `完成 ${i}` }]);
+      currentAgents = [makeAgent({ localId, title: `交付任务${i}`, status: "working", sessionKey: `agy:${localId}` })];
+      asst.onAgents("mac-1", currentAgents);
+      nowMs += 2_000;
+      currentAgents = [makeAgent({ localId, title: `交付任务${i}`, status: "done", sessionKey: `agy:${localId}` })];
+      asst.onAgents("mac-1", currentAgents);
+      await sleep(35);
+      assert.equal(mailbox.list({ channel: FOLLOW_THROUGH_MAILBOX_CHANNEL }).totalQueued, 0, `turn ${i} must drain totalQueued back to 0`);
+    }
+    assert.equal(notices.length, 5);
+    assert.equal(ftStore.settledAudits().length, 5);
+    assert.equal(asst.state().items.filter((x) => x.role === "user").length, 0, "draining routine:followthrough must NEVER forge role:'user' bubbles");
+
+    // Fault injection: throwing TurnMailbox.enqueue MUST NOT abort recordWakeFingerprint or captureAgentTurnMemories!
+    const origEnqueue = mailbox.enqueue.bind(mailbox);
+    mailbox.enqueue = () => {
+      throw new Error("simulated SQLITE_FULL / 429 queue_full");
+    };
+    const faultKey = "mac-1/hc:fault-1";
+    ftStore.registerCommitment({
+      agentKey: faultKey,
+      agentHandle: "容错测试",
+      userOriginalRequest: "验证邮箱异常不中断收尾",
+      delegatedText: "执行容错测试",
+    });
+    eventsByKey.set(faultKey, [{ id: "ft-ev-1", session: "agy:fault-1", ts: nowMs, kind: "assistant_message", text: "完成容错测试" }]);
+    currentAgents = [makeAgent({ localId: "fault-1", title: "容错测试", status: "working", sessionKey: "agy:fault-1" })];
+    asst.onAgents("mac-1", currentAgents);
+    nowMs += 2_000;
+    currentAgents = [makeAgent({ localId: "fault-1", title: "容错测试", status: "done", sessionKey: "agy:fault-1" })];
+    asst.onAgents("mac-1", currentAgents);
+    await sleep(40);
+    mailbox.enqueue = origEnqueue;
+
+    const fpMap = (asst as unknown as { lastEmittedWakeFingerprint: Map<string, { lastEventId: string }> }).lastEmittedWakeFingerprint;
+    assert.equal(fpMap.get(faultKey)?.lastEventId, "ft-ev-1", "recordWakeFingerprint MUST still succeed when mailbox throws");
+  });
+
+  test("8. Round-2 Watchdog P0: emit() bodyDedup never swallows Day 2 daily recurring scheduledAction or new lookAtMany batches", async (t) => {
+    const store = new Store(":memory:");
+    let nowMs = Date.parse("2026-12-24T09:00:00+08:00");
+    const notices: Notice[] = [];
+    const asst = new Assistant({
+      store,
+      now: () => nowMs,
+      reminderTickMs: 600_000,
+      promptEpoch: 0,
+      host: {
+        devices: () => [makeDevice()],
+        agents: () => [],
+        toViewers: () => {},
+        log: () => {},
+        call: (async () => ({})) as AssistantHost["call"],
+      },
+      llm: async () => textResult("好"),
+    });
+    t.after(() => {
+      asst.close();
+      store.close();
+    });
+    asst.onNotice((n) => notices.push(n));
+
+    const emitFn = (asst as unknown as {
+      emit: (n: Omit<Notice, "id" | "ts">, dedupOpts?: { scopeKey?: string; stateFingerprint?: string; bypassBackstop?: boolean }) => Promise<Notice>;
+    }).emit.bind(asst);
+
+    // 8A. Day 1 and Day 2 daily recurring scheduledAction notices whose body differs ONLY in date/time
+    await emitFn(
+      {
+        kind: "reminder",
+        taskId: "daily-standup",
+        title: "定时指令已送达 · 每日晨报",
+        body: "已按时向「日报助手」投递指令：整理今日进度（2026-12-24 09:00）。",
+      },
+      { scopeKey: "task:daily-standup", stateFingerprint: "sent:1766538000000:mac-1/hc:daily" },
+    );
+    nowMs += 24 * 60 * 60_000;
+    await emitFn(
+      {
+        kind: "reminder",
+        taskId: "daily-standup",
+        title: "定时指令已送达 · 每日晨报",
+        body: "已按时向「日报助手」投递指令：整理今日进度（2026-12-25 09:00）。",
+      },
+      { scopeKey: "task:daily-standup", stateFingerprint: "sent:1766624400000:mac-1/hc:daily" },
+    );
+    assert.equal(notices.length, 2, "Day 2 recurring scheduledAction with new stateFingerprint MUST NOT be swallowed");
+
+    // 8B. lookAtMany batch 1 -> batch 2 with new batchStateHash & identical normalized prose
+    await emitFn(
+      {
+        kind: "done",
+        targetIdentity: "batch:abc123",
+        title: "4 个 · 等恢复",
+        body: "四个都停了，是额度用完了，稍后恢复。",
+        verdict: "paused",
+      },
+      { scopeKey: "batch:abc123", stateFingerprint: "batch-hash-day1" },
+    );
+    nowMs += 3600_000;
+    await emitFn(
+      {
+        kind: "done",
+        targetIdentity: "batch:abc123",
+        title: "4 个 · 等恢复",
+        body: "四个都停了，是额度用完了，稍后恢复。",
+        verdict: "paused",
+      },
+      { scopeKey: "batch:abc123", stateFingerprint: "batch-hash-day2" },
+    );
+    assert.equal(notices.length, 4, "lookAtMany with updated batchStateHash MUST NOT be swallowed");
+
+    // 8C. Non-agent notice with no stateFingerprint skips persisted bodyDedup cleanly
+    await emitFn({ kind: "reminder", taskId: "err-1", title: "日历任务出错 · 第1次", body: "定时检查网络超时。" }, { bypassBackstop: true });
+    await emitFn({ kind: "reminder", taskId: "err-1", title: "日历任务出错 · 第2次", body: "定时检查网络超时。" }, { bypassBackstop: true });
+    assert.equal(notices.length, 6, "non-agent notice without stateFingerprint must not be caught by agent bodyDedup");
+  });
+
+  test("9. Round-2 P1-1, P1-2, P1-3 & P2-1: until='finished' respects skip/Ack-Stop in onBlocked, unified onBlocked->onStopped quota dedup, lightweight onBlocked ok settlement, concurrent onStopped single-flight & WakeBudgetGate NTP rewind", async (t) => {
+    // 9A. Product P1-1: until='finished' (no until='blocked') respects model '不用说' AND owner Ack-Stop
+    {
+      const store = new Store(":memory:");
+      let nowMs = Date.parse("2026-12-24T11:00:00+08:00");
+      let terminalText = "idle prompt >";
+      let wakeReply = "不用说";
+      let events: ConvEvent[] = [{ id: "p1-e1", session: "agy:p1", ts: nowMs, kind: "assistant_message", text: "还在正常跑" }];
+      let currentAgents: Agent[] = [makeAgent({ localId: "p1", title: "常驻编译", status: "blocked", sessionKey: "agy:p1" })];
+      const notices: Notice[] = [];
+      const asst = new Assistant({
+        store,
+        now: () => nowMs,
+        blockedDelayMs: 5,
+        doneDelayMs: 5,
+        minTurnMs: 0,
+        reminderTickMs: 600_000,
+        promptEpoch: 0,
+        host: {
+          devices: () => [makeDevice()],
+          agents: () => currentAgents,
+          toViewers: () => {},
+          log: () => {},
+          call: (async (_dev: string, method: string) => {
+            if (method === "session.events") return { events };
+            if (method === "terminal.read") return { text: terminalText };
+            return {};
+          }) as AssistantHost["call"],
+        },
+        llm: async () => textResult(wakeReply),
+      });
+      t.after(() => {
+        asst.close();
+        store.close();
+      });
+      asst.onNotice((n) => notices.push(n));
+      asst.onAgents("mac-1", currentAgents);
+
+      const addRem = (asst as unknown as { addReminder: (r: { id: string; text: string; createdAt: number; agent: string; until: "finished" | "blocked" }) => void }).addReminder.bind(asst);
+      addRem({ id: "r-only-fin", text: "编译完叫我", createdAt: nowMs, agent: "mac-1/hc:p1", until: "finished" });
+      const onBlockedFn = (asst as unknown as { onBlocked: (k: string) => Promise<void> }).onBlocked.bind(asst);
+
+      // Model says "不用说" -> MUST NOT force-emit "常驻编译在等你。"
+      await onBlockedFn("mac-1/hc:p1");
+      assert.equal(notices.length, 0, "until='finished'-only onBlocked must suppress when model replies 不用说");
+
+      // Genuine blocker emits once; then owner acknowledges ("不再提醒") -> subsequent blocked alert MUST respect Ack-Stop!
+      wakeReply = "要你定\n编译脚本问要不要清理缓存。";
+      terminalText = "Clean build cache? [y/N]";
+      events = [...events, { id: "p1-e2", session: "agy:p1", ts: nowMs + 1000, kind: "tool_call", call_id: "c1", name: "Bash", input: { command: "rm -rf .cache" } }];
+      await onBlockedFn("mac-1/hc:p1");
+      assert.equal(notices.length, 1);
+
+      // Unnormalized terminal byte drift with unchanged lastEventId & wants -> repeat non-progress guard MUST suppress even with until='finished'!
+      nowMs += 5_000;
+      terminalText = "Clean build cache? [y/N]\nrender-nonce=beta";
+      wakeReply = "要你定\n还是在问要不要清理缓存。";
+      await onBlockedFn("mac-1/hc:p1");
+      assert.equal(notices.length, 1, "until='finished'-only onBlocked must honor isUnchangedNonProgressRepeat");
+
+      // Owner clicks "不再提醒" / acknowledges the incident -> Ack-Stop MUST NOT be bypassed by surviving until='finished' reminder!
+      const gateway = (asst as unknown as { outboundGateway: { acknowledge: (k: string, meta: { channel: "app"; actor?: string }) => unknown } }).outboundGateway;
+      gateway.acknowledge("agent:mac-1/hc:p1", { channel: "app", actor: "owner" });
+      // Clear local wake fingerprint & dedup caches so SingleOutboundGateway Ack-Stop gate is exercised directly!
+      terminalText = "Clean build cache? [y/N]";
+      wakeReply = "要你定\n编译脚本问要不要清理缓存。";
+      (asst as unknown as { lastEmittedWakeFingerprint: Map<string, unknown> }).lastEmittedWakeFingerprint.clear();
+      (asst as unknown as { followThrough: { bodyDedup: Map<string, unknown>; backstopDedup: Map<string, unknown> } }).followThrough.bodyDedup.clear();
+      (asst as unknown as { followThrough: { backstopDedup: Map<string, unknown> } }).followThrough.backstopDedup.clear();
+      await onBlockedFn("mac-1/hc:p1");
+      assert.equal(notices.length, 1, "acknowledged incident must NOT be re-bombarded by surviving until='finished' reminder");
+    }
+
+    // 9B. QA P1-2: unified fallback copy deduplicates consecutive onBlocked -> onStopped on same quota pause + preserves until='finished'
+    {
+      const store = new Store(":memory:");
+      let nowMs = Date.parse("2026-12-24T11:30:00+08:00");
+      const events: ConvEvent[] = [{ id: "q-ev-1", session: "agy:qpair", ts: nowMs, kind: "assistant_message", text: "额度耗尽" }];
+      let currentAgents: Agent[] = [
+        makeAgent({ localId: "qpair", title: TARGET_TITLE, status: "blocked", errored: true, statusNote: QUOTA_NOTE, sessionKey: "agy:qpair" }),
+      ];
+      const notices: Notice[] = [];
+      const asst = new Assistant({
+        store,
+        now: () => nowMs,
+        blockedDelayMs: 5,
+        doneDelayMs: 5,
+        minTurnMs: 0,
+        reminderTickMs: 600_000,
+        promptEpoch: 0,
+        host: {
+          devices: () => [makeDevice()],
+          agents: () => currentAgents,
+          toViewers: () => {},
+          log: () => {},
+          call: (async (_dev: string, method: string) => {
+            if (method === "session.events") return { events };
+            if (method === "terminal.read") return { text: "" };
+            return {};
+          }) as AssistantHost["call"],
+        },
+        llm: async () => {
+          throw new Error("wake llm down");
+        },
+      });
+      t.after(() => {
+        asst.close();
+        store.close();
+      });
+      asst.onNotice((n) => notices.push(n));
+      asst.onAgents("mac-1", currentAgents);
+      const addRem = (asst as unknown as { addReminder: (r: { id: string; text: string; createdAt: number; agent: string; until: "finished" | "blocked" }) => void }).addReminder.bind(asst);
+      addRem({ id: "r-qpair", text: "跑完叫我", createdAt: nowMs, agent: "mac-1/hc:qpair", until: "finished" });
+
+      const onBlockedFn = (asst as unknown as { onBlocked: (k: string) => Promise<void> }).onBlocked.bind(asst);
+      await onBlockedFn("mac-1/hc:qpair");
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0]!.body, `${TARGET_TITLE}已暂停：${QUOTA_NOTE}`);
+
+      // Immediately transitions to done with the same quota statusNote and same lastEventId
+      currentAgents = [
+        makeAgent({ localId: "qpair", title: TARGET_TITLE, status: "done", errored: true, statusNote: QUOTA_NOTE, sessionKey: "agy:qpair" }),
+      ];
+      const onStoppedFn = (asst as unknown as { onStopped: (s: { key: string; at: number; ranMs: number; desk: boolean }) => Promise<void>; stops: unknown[] }).onStopped.bind(asst);
+      const stop = { key: "mac-1/hc:qpair", at: nowMs, ranMs: 1000, desk: false };
+      (asst as unknown as { stops: unknown[] }).stops.push(stop);
+      await onStoppedFn(stop);
+
+      assert.equal(notices.length, 1, "unified onBlocked -> onStopped quota pause fallback must dedup to strictly 1 notice");
+      assert.equal(asst.state().reminders.length, 1, "until:'finished' reminder must survive quota-errored onStopped");
+    }
+
+    // 9C. QA P1-3 & QA P1-1: lightweight send_to_agent commitment settles on onBlocked verdict='ok', and concurrent onStopped single-flights
+    {
+      const store = new Store(":memory:");
+      const nowMs = Date.parse("2026-12-24T12:00:00+08:00");
+      const events: ConvEvent[] = [{ id: "ok-1", session: "agy:okblk", ts: nowMs, kind: "assistant_message", text: `报告已写完：${REPORT_PATH}` }];
+      let currentAgents: Agent[] = [makeAgent({ localId: "okblk", title: TARGET_TITLE, status: "blocked", sessionKey: "agy:okblk" })];
+      const notices: Notice[] = [];
+      let stopWakeCalls = 0;
+      const asst = new Assistant({
+        store,
+        now: () => nowMs,
+        blockedDelayMs: 5,
+        doneDelayMs: 5,
+        minTurnMs: 0,
+        reminderTickMs: 600_000,
+        promptEpoch: 0,
+        host: {
+          devices: () => [makeDevice()],
+          agents: () => currentAgents,
+          toViewers: () => {},
+          log: () => {},
+          call: (async (_dev: string, method: string) => {
+            if (method === "session.events") return { events };
+            if (method === "terminal.read") return { text: `Done! Report written to ${REPORT_PATH}` };
+            return {};
+          }) as AssistantHost["call"],
+        },
+        llm: async () => {
+          stopWakeCalls += 1;
+          await sleep(15);
+          return textResult(`成了\n核实过工作区，报告 ${REPORT_PATH} 其实已经写完了。`);
+        },
+      });
+      t.after(() => {
+        asst.close();
+        store.close();
+      });
+      asst.onNotice((n) => notices.push(n));
+      asst.onAgents("mac-1", currentAgents);
+
+      const ftStore = (asst as unknown as { followThrough: DelegatedFollowThroughStore }).followThrough;
+      ftStore.registerCommitment({
+        agentKey: "mac-1/hc:okblk",
+        agentHandle: TARGET_TITLE,
+        userOriginalRequest: "出封母盘 HTML 报告",
+        delegatedText: "分析完输出 HTML 报告",
+      });
+
+      const onBlockedFn = (asst as unknown as { onBlocked: (k: string) => Promise<void> }).onBlocked.bind(asst);
+      await onBlockedFn("mac-1/hc:okblk");
+
+      assert.equal(notices.length, 1, "lightweight commitment must NOT swallow verdict='ok' during onBlocked");
+      assert.equal(notices[0]!.verdict, "ok");
+      assert.equal(ftStore.activeForAgent("mac-1/hc:okblk").length, 0, "verdict='ok' during onBlocked must settle commitment to completed");
+      assert.equal(asst.turnMailbox.list({ channel: FOLLOW_THROUGH_MAILBOX_CHANNEL }).totalQueued, 0);
+
+      // QA P1-1 concurrent onStopped single-flight with explicit watcher present
+      const addRem = (asst as unknown as { addReminder: (r: { id: string; text: string; createdAt: number; agent: string; until: "finished" | "blocked" }) => void }).addReminder.bind(asst);
+      addRem({ id: "r-stop-race", text: "并发单飞验证", createdAt: nowMs, agent: "mac-1/hc:stoprace", until: "finished" });
+      currentAgents = [makeAgent({ localId: "stoprace", title: "并发单飞任务", status: "done", sessionKey: "agy:stoprace" })];
+      asst.onAgents("mac-1", currentAgents);
+      stopWakeCalls = 0;
+      const stopA = { key: "mac-1/hc:stoprace", at: nowMs, ranMs: 5000, desk: false };
+      const stopB = { key: "mac-1/hc:stoprace", at: nowMs + 1, ranMs: 5000, desk: false };
+      const stopC = { key: "mac-1/hc:stoprace", at: nowMs + 2, ranMs: 5000, desk: false };
+      (asst as unknown as { stops: unknown[] }).stops.push(stopA, stopB, stopC);
+      const onStoppedFn = (asst as unknown as { onStopped: (s: typeof stopA) => Promise<void> }).onStopped.bind(asst);
+      await Promise.all([onStoppedFn(stopA), onStoppedFn(stopB), onStoppedFn(stopC)]);
+      assert.equal(stopWakeCalls, 1, "concurrent onStopped with active watcher must single-flight to strictly 1 LLM wake");
+    }
+
+    // 9D. QA P2-1: WakeBudgetGate negative clock-skew defense (NTP 2h rewind discards future timestamps)
+    {
+      let clock = Date.parse("2026-12-24T12:00:00+08:00");
+      const gate = new WakeBudgetGate({ now: () => clock });
+      for (let i = 0; i < BACKGROUND_WAKES_PER_HOUR_DEFAULT; i += 1) assert.equal(gate.tryConsume("background"), true);
+      for (let i = 0; i < USER_DELEGATED_WAKES_PER_HOUR; i += 1) assert.equal(gate.tryConsume("user_delegated"), true);
+      assert.equal(gate.tryConsume("background"), false);
+      assert.equal(gate.tryConsume("user_delegated"), false);
+
+      // NTP rewinds system clock backward by 2 hours -> stale future timestamps MUST NOT lock out wake pools!
+      clock -= 2 * WAKE_WINDOW_HOUR_MS;
+      const snap = gate.snapshot();
+      assert.equal(snap.backgroundHour, 0, "future timestamps must be discarded on negative clock skew");
+      assert.equal(snap.userDelegatedHour, 0, "future timestamps must be discarded on negative clock skew");
+      assert.equal(gate.tryConsume("background"), true, "background pool must recover immediately after NTP rewind");
+      assert.equal(gate.tryConsume("user_delegated"), true, "user_delegated pool must recover immediately after NTP rewind");
+    }
   });
 });

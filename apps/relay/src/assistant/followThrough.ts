@@ -8,7 +8,7 @@ import type { Notice, NoticeVerdict } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { hashWakeContent, normalizeNoticeTextForDedup } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
-import type { TurnMailbox } from "./turnMailbox.ts";
+import type { MailboxEntry, TurnMailbox } from "./turnMailbox.ts";
 
 /** SQLite setting key storing persisted user-delegated follow-through commitments. */
 export const SETTING_DELEGATED_COMMITMENTS = "assistant.delegated_commitments_v1";
@@ -45,6 +45,10 @@ export const WAKE_TOOL_ROUNDS = 6;
 /** Dedicated internal routine channel in TurnMailbox (never writes synthetic user bubbles to `main`). */
 export const FOLLOW_THROUGH_MAILBOX_CHANNEL = "routine:followthrough";
 export const FOLLOW_THROUGH_SAVE_HASH_PREFIX = "followthrough:";
+/** Upper bound on follow-through mailbox entries drained in a single pass. */
+export const MAX_FOLLOW_THROUGH_DRAIN_PER_PASS = 64;
+/** Bounded in-memory audit log of settled internal follow-through mailbox deliveries. */
+export const MAX_FOLLOW_THROUGH_AUDITS = 128;
 
 const COMMITMENT_ID_HEX_LEN = 12;
 
@@ -121,6 +125,16 @@ export interface DelegatedFollowUpEnqueueResult {
   reason?: string;
 }
 
+export interface DelegatedFollowUpAuditRecord {
+  entryId: string;
+  commitmentId?: string;
+  agentKey?: string;
+  noticeId?: string;
+  verdict?: string;
+  summary: string;
+  settledAt: number;
+}
+
 /**
  * Isolated two-pool wake rate limiter.
  * Ambient `background` storms can exhaust the background ceiling without ever starving
@@ -147,18 +161,18 @@ export class WakeBudgetGate {
     if (this.backgroundPerHour === 0 || this.backgroundPerDay === 0) return false;
     const t = this.now();
     if (pool === "user_delegated") {
-      this.userDelegatedTimes = this.userDelegatedTimes.filter((x) => t - x < WAKE_WINDOW_DAY_MS);
+      this.userDelegatedTimes = this.userDelegatedTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
       if (this.userDelegatedTimes.length >= this.userDelegatedPerDay) return false;
-      const inHour = this.userDelegatedTimes.filter((x) => t - x < WAKE_WINDOW_HOUR_MS).length;
+      const inHour = this.userDelegatedTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length;
       if (inHour >= this.userDelegatedPerHour) return false;
       this.userDelegatedTimes.push(t);
       return true;
     }
     const hourCap = this.backgroundPerHour ?? BACKGROUND_WAKES_PER_HOUR_DEFAULT;
     const dayCap = this.backgroundPerDay ?? BACKGROUND_WAKES_PER_DAY_DEFAULT;
-    this.backgroundTimes = this.backgroundTimes.filter((x) => t - x < WAKE_WINDOW_DAY_MS);
+    this.backgroundTimes = this.backgroundTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
     if (this.backgroundTimes.length >= dayCap) return false;
-    const inHour = this.backgroundTimes.filter((x) => t - x < WAKE_WINDOW_HOUR_MS).length;
+    const inHour = this.backgroundTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length;
     if (inHour >= hourCap) return false;
     this.backgroundTimes.push(t);
     return true;
@@ -171,12 +185,12 @@ export class WakeBudgetGate {
     userDelegatedDay: number;
   } {
     const t = this.now();
-    const bgDay = this.backgroundTimes.filter((x) => t - x < WAKE_WINDOW_DAY_MS);
-    const udDay = this.userDelegatedTimes.filter((x) => t - x < WAKE_WINDOW_DAY_MS);
+    const bgDay = this.backgroundTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
+    const udDay = this.userDelegatedTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
     return {
-      backgroundHour: bgDay.filter((x) => t - x < WAKE_WINDOW_HOUR_MS).length,
+      backgroundHour: bgDay.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length,
       backgroundDay: bgDay.length,
-      userDelegatedHour: udDay.filter((x) => t - x < WAKE_WINDOW_HOUR_MS).length,
+      userDelegatedHour: udDay.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length,
       userDelegatedDay: udDay.length,
     };
   }
@@ -258,23 +272,61 @@ export function enqueueDelegatedFollowUp(
     return { enqueued: false, reason: "empty_summary" };
   }
   const saveHash = `${FOLLOW_THROUGH_SAVE_HASH_PREFIX}${input.commitment.commitmentId}:${input.notice.id}`;
-  const res = input.turnMailbox.enqueue({
-    channel: FOLLOW_THROUGH_MAILBOX_CHANNEL,
-    text: cleanSummary,
-    saveHash,
-    meta: {
-      internalSystemFollowThrough: true,
-      commitmentId: input.commitment.commitmentId,
-      agentKey: input.commitment.agentKey,
-      noticeId: input.notice.id,
-      verdict: input.notice.verdict ?? "ok",
-    },
-  });
-  return {
-    enqueued: !res.deduplicated,
-    entryId: res.entry.id,
-    deduplicated: res.deduplicated,
-  };
+  try {
+    const res = input.turnMailbox.enqueue({
+      channel: FOLLOW_THROUGH_MAILBOX_CHANNEL,
+      text: cleanSummary,
+      saveHash,
+      meta: {
+        internalSystemFollowThrough: true,
+        commitmentId: input.commitment.commitmentId,
+        agentKey: input.commitment.agentKey,
+        noticeId: input.notice.id,
+        verdict: input.notice.verdict ?? "ok",
+      },
+    });
+    return {
+      enqueued: !res.deduplicated,
+      entryId: res.entry.id,
+      deduplicated: res.deduplicated,
+    };
+  } catch (err) {
+    return {
+      enqueued: false,
+      reason: err instanceof Error ? err.message : "mailbox_error",
+    };
+  }
+}
+
+/**
+ * Drains queued internal `routine:followthrough` mailbox entries via `claimNext` -> audit settle
+ * -> `settleInFlight` (`markDone`), ensuring `totalQueued` drops back to 0 and history pruning runs
+ * while NEVER creating synthetic `role: "user"` bubbles or throwing into caller wake paths.
+ */
+export function drainDelegatedFollowThroughMailbox(opts: {
+  turnMailbox: TurnMailbox;
+  followThrough: DelegatedFollowThroughStore;
+  onSettled?: (record: DelegatedFollowUpAuditRecord, entry: MailboxEntry) => void;
+  maxItems?: number;
+}): number {
+  const limit = Math.max(1, Math.min(opts.maxItems ?? MAX_FOLLOW_THROUGH_DRAIN_PER_PASS, MAX_FOLLOW_THROUGH_DRAIN_PER_PASS));
+  let drained = 0;
+  try {
+    for (let i = 0; i < limit; i += 1) {
+      const entry = opts.turnMailbox.claimNext(FOLLOW_THROUGH_MAILBOX_CHANNEL);
+      if (!entry) break;
+      try {
+        const record = opts.followThrough.recordSettledAudit(entry);
+        opts.onSettled?.(record, entry);
+      } finally {
+        opts.turnMailbox.settleInFlight(entry.id);
+      }
+      drained += 1;
+    }
+  } catch {
+    // Non-fatal: mailbox drain errors must never disrupt assistant wake/shutdown paths.
+  }
+  return drained;
 }
 
 function isValidCommitmentStatus(raw: unknown): raw is DelegatedCommitmentStatus {
@@ -295,6 +347,7 @@ export class DelegatedFollowThroughStore {
   private commitments: DelegatedCommitment[] = [];
   private bodyDedup = new Map<string, NoticeBodyDedupEntry>();
   private backstopDedup = new Map<string, NoticeDedupEntry>();
+  private settledAuditLog: DelegatedFollowUpAuditRecord[] = [];
 
   constructor(store: Store, opts: { now?: () => number } = {}) {
     this.store = store;
@@ -606,5 +659,27 @@ export class DelegatedFollowThroughStore {
     if (!this.backstopDedup.delete(scopeKey)) return false;
     this.persistBackstopDedup();
     return true;
+  }
+
+  recordSettledAudit(entry: MailboxEntry): DelegatedFollowUpAuditRecord {
+    const meta = entry.meta ?? {};
+    const record: DelegatedFollowUpAuditRecord = {
+      entryId: entry.id,
+      ...(typeof meta.commitmentId === "string" ? { commitmentId: meta.commitmentId } : {}),
+      ...(typeof meta.agentKey === "string" ? { agentKey: meta.agentKey } : {}),
+      ...(typeof meta.noticeId === "string" ? { noticeId: meta.noticeId } : {}),
+      ...(typeof meta.verdict === "string" ? { verdict: meta.verdict } : {}),
+      summary: entry.text,
+      settledAt: this.now(),
+    };
+    this.settledAuditLog.push(record);
+    if (this.settledAuditLog.length > MAX_FOLLOW_THROUGH_AUDITS) {
+      this.settledAuditLog.splice(0, this.settledAuditLog.length - MAX_FOLLOW_THROUGH_AUDITS);
+    }
+    return record;
+  }
+
+  settledAudits(): DelegatedFollowUpAuditRecord[] {
+    return this.settledAuditLog.map((r) => ({ ...r }));
   }
 }
