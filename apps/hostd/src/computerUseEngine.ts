@@ -46,6 +46,7 @@ import {
   type OpenCuInstallation,
   type RuntimeExecFn,
 } from "./computerUseRuntime.ts";
+import { computeOpenCuUpdateStatusFields, notifySharedOpenCuSessionsIdle } from "./openCuUpdater.ts";
 import { detectActivePortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
@@ -76,29 +77,12 @@ const MUTATION_TOOLS = new Set([
   "key",
 ]);
 
-const OBSERVATION_TOOLS = new Set([
-  "get_app_state",
-  "list_apps",
-  "agent_desktop",
-  "get_screen_state",
-  "observe",
-]);
+const OBSERVATION_TOOLS = new Set(["get_app_state", "list_apps", "agent_desktop", "get_screen_state", "observe", "wait_for_change"]);
 
 export const OPENCU_DESKTOP_TOOLS = [
-  "list_apps",
-  "get_app_state",
-  "activate_app",
-  "click",
-  "drag",
-  "type_text",
-  "paste",
-  "press_key",
-  "scroll",
-  "set_value",
-  "select_text",
-  "perform_secondary_action",
-  "run_actions",
-  "agent_desktop",
+  "list_apps", "get_app_state", "wait_for_change", "activate_app",
+  "click", "drag", "type_text", "paste", "press_key", "scroll",
+  "set_value", "select_text", "perform_secondary_action", "run_actions", "agent_desktop",
 ] as const;
 
 export interface NormalizedOpenCuToolCall {
@@ -554,6 +538,7 @@ interface CuSession {
   child: ChildProcess | null;
   stdoutRl: ReadlineInterface | null;
   mcpInitialized: boolean;
+  installedVersion?: string;
   serverInstructions?: string;
   cachedTools?: Array<Record<string, unknown>>;
   nextRpcId: number;
@@ -1488,7 +1473,7 @@ export class ComputerUseEngine {
       ...(s.stopCode ? { stopCode: s.stopCode } : {}),
       ...(s.consentPending ? { consentPending: s.consentPending } : {}),
       ...(s.cursor ? { cursor: s.cursor } : {}),
-      upstreamVersion: OPENCU_UPSTREAM.version,
+      upstreamVersion: s.installedVersion || OPENCU_UPSTREAM.version,
       upstreamRepoUrl: OPENCU_UPSTREAM.repoUrl,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
@@ -1500,10 +1485,16 @@ export class ComputerUseEngine {
     this.hooks.onSessionChanged?.(this.toPortalSnapshot(s));
   }
 
+  activeSessionCount(): number {
+    let count = 0;
+    for (const s of this.sessionsById.values()) {
+      if (!s.closing && !s.stoppedPermanent) count += 1;
+    }
+    return count;
+  }
+
   listSessions(): ComputerUseSessionSummary[] {
-    return [...this.sessionsById.values()]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((s) => this.toSummary(s));
+    return [...this.sessionsById.values()].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => this.toSummary(s));
   }
 
   getSession(sessionId: string): ComputerUseSessionSummary | null {
@@ -1526,18 +1517,21 @@ export class ComputerUseEngine {
       const devRes = await listComputerUseDevices(this.opts.runtimeDeps);
       devices = [devRes.host, ...devRes.android];
     }
+    const updateFields = computeOpenCuUpdateStatusFields({
+      enabled: Boolean(opts?.enabled), installed: install.installed, version: install.version, source: install.source,
+    });
     return {
       enabled: Boolean(opts?.enabled),
       installed: install.installed,
       desktopReady: install.desktopReady,
       androidReady: install.androidReady,
-      platform: caps.platform,
-      arch: caps.arch,
-      supported: caps.supported,
+      ...(install.runtimeMode ? { runtimeMode: install.runtimeMode } : {}),
+      platform: caps.platform, arch: caps.arch, supported: caps.supported,
       backgroundControlSupported: caps.backgroundControlSupported,
       agentDesktopSupported: caps.agentDesktopSupported,
       androidAdbAvailable: Boolean(adbBin),
       ...(install.version ? { version: install.version } : {}),
+      ...updateFields,
       ...(install.installPath ? { installPath: install.installPath } : {}),
       source: install.source,
       upstream: { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
@@ -2129,14 +2123,18 @@ export class ComputerUseEngine {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "herdr-pocket-hostd", version: OPENCU_VERSION },
+        clientInfo: { name: "herdr-pocket-hostd", version: installation.version || OPENCU_VERSION },
       },
       Math.min(30_000, this.resolveCallTimeoutMs()),
-    )) as { instructions?: string } | undefined;
+    )) as { instructions?: string; serverInfo?: { version?: string } } | undefined;
 
     if (initRes && typeof initRes.instructions === "string") {
       s.serverInstructions = initRes.instructions;
     }
+    const serverVer = typeof initRes?.serverInfo?.version === "string" ? initRes.serverInfo.version.trim() : undefined;
+    s.installedVersion = this.opts.spawnOpenCu
+      ? serverVer || OPENCU_VERSION
+      : serverVer || installation.version || OPENCU_VERSION;
     this.sendMcpNotification(s, "notifications/initialized", {});
     s.mcpInitialized = true;
     if (s.platform === "android" || s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame) {
@@ -3696,6 +3694,7 @@ export class ComputerUseEngine {
     this.sessions.delete(s.sessionKey);
     this.sessionsById.delete(s.sessionId);
     this.hooks.onSessionClosed?.(s.sessionId);
+    if (this.activeSessionCount() === 0) notifySharedOpenCuSessionsIdle();
   }
 
   private async reapIdleSessions(): Promise<void> {

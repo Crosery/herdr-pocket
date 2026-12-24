@@ -410,21 +410,9 @@ function computerUseRecovery(r: RpcResult<"cu.act">): { out: string; step: strin
 }
 
 const OPENCU_READ_ONLY_TOOLS = new Set([
-  "get_app_state",
-  "list_apps",
-  "get_screen_state",
-  "list_installed_apps",
-  "list_devices",
-  "observe",
-  "screenshot",
-  "capture",
-  "list_windows",
-  "get_windows",
-  "ui_tree",
-  "get_ui_tree",
-  "inspect",
-  "status",
-  "devices",
+  "get_app_state", "list_apps", "wait_for_change", "get_screen_state",
+  "list_installed_apps", "list_devices", "observe", "screenshot", "capture",
+  "list_windows", "get_windows", "ui_tree", "get_ui_tree", "inspect", "status", "devices",
 ]);
 
 export { clip, noEmoji } from "./speech.ts";

@@ -33,6 +33,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MobilePluginCoverArt } from "../../components/MobilePluginCoverArt";
+import { MobileOpenCuRuntimePanel } from "../../components/MobileOpenCuRuntimePanel";
 import { MobileSdkPluginCenter, MobileSdkPluginDetailPage } from "../../components/MobileSdkPluginCenter";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
@@ -1036,15 +1037,16 @@ export default function PluginsScreen() {
             )}
 
             <View style={{ paddingHorizontal: 14, paddingBottom: 12, gap: 8 }}>
+              {item.isComputerUse ? (
+                <MobileOpenCuRuntimePanel palette={p} fallbackVersion={item.upstream?.version ?? OPENCU_UPSTREAM_ATTRIBUTION.version} onToast={setToast} />
+              ) : null}
               {item.upstream ? (
                 <Pressable
                   accessibilityRole="link"
                   accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
                   onPress={() => {
                     const repoUrl = item.upstream?.repoUrl;
-                    if (repoUrl && /^https:\/\//.test(repoUrl)) {
-                      void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
-                    }
+                    if (repoUrl && /^https:\/\//.test(repoUrl)) void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
                   }}
                   hitSlop={6}
                   style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start" }}
@@ -1056,33 +1058,11 @@ export default function PluginsScreen() {
                 </Pressable>
               ) : null}
 
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
-                  gap: 8,
-                  paddingTop: 2,
-                }}
-              >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: queryWords.length > 0 ? "space-between" : "flex-end", gap: 8, paddingTop: 2 }}>
                 {queryWords.length > 0 ? (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      height: 22,
-                      paddingHorizontal: 7,
-                      borderRadius: 4,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                      backgroundColor: p.surface2,
-                    }}
-                  >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4, height: 22, paddingHorizontal: 7, borderRadius: 4, borderWidth: 1, borderColor: p.divider, backgroundColor: p.surface2 }}>
                     <MaterialCommunityIcons name={catChip.icon as never} size={11} color={p.muted} />
-                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                      {catChip.label}
-                    </Text>
+                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>{catChip.label}</Text>
                   </View>
                 ) : null}
 

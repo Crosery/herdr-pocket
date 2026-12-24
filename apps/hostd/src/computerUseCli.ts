@@ -36,6 +36,7 @@ import {
   usedStandaloneComputerUseEngine,
 } from "./computerUsePlugin.ts";
 import { OPENCU_UPSTREAM, OPENCU_VERSION } from "./computerUseRuntime.ts";
+import { resolveTargetOpenCuInstallVersion } from "./openCuUpdater.ts";
 import { loadConfig } from "./config.ts";
 
 export interface ComputerUseCliContext {
@@ -45,30 +46,9 @@ export interface ComputerUseCliContext {
 }
 
 export const COMPUTER_USE_VERBS = [
-  "status",
-  "doctor",
-  "install",
-  "devices",
-  "sessions",
-  "desktop",
-  "apps",
-  "state",
-  "click",
-  "drag",
-  "type",
-  "paste",
-  "key",
-  "scroll",
-  "set-value",
-  "select-text",
-  "secondary",
-  "activate",
-  "batch",
-  "call",
-  "handoff",
-  "close",
-  "mcp",
-  "skill",
+  "status", "doctor", "install", "devices", "sessions",
+  "desktop", "apps", "state", "wait", "click", "drag", "type", "paste", "key", "scroll",
+  "set-value", "select-text", "secondary", "activate", "batch", "call", "handoff", "close", "mcp", "skill",
 ] as const;
 
 export const COMPUTER_USE_SKILL_GUIDE = [
@@ -115,8 +95,8 @@ const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
     id: "desktop",
     label: "虚拟桌面与观察",
     tone: "cyan",
-    purpose: "启停隔离虚拟桌面、列应用、读取控件树与截图",
-    verbs: ["desktop", "apps", "state", "activate"],
+    purpose: "启停隔离虚拟桌面、列应用、读取控件树/OCR 与等待画面变化",
+    verbs: ["desktop", "apps", "state", "wait", "activate"],
   },
   {
     id: "input",
@@ -137,13 +117,14 @@ const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
 const CU_SUBCOMMAND_HELP: Record<string, string> = {
   status: "cu status [--devices] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
   doctor: "cu doctor [--target host|android:<serial>] [--serial <serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
-  install: "cu install [--version 0.9.2] [--force] [--no-android]   Install pinned Daily-AC/opencu runtime (interactive human TTY only).",
+  install: "cu install [--version latest|X.Y.Z] [--force] [--no-android]   Install verified Daily-AC/opencu runtime (interactive human TTY only).",
   devices: "cu devices [--json]   List local host desktop and connected Android 14+ (API 34+) ADB devices.",
   sessions: "cu sessions [--json]   List persistent Computer Use sessions.",
   desktop: "cu desktop start|stop|status [--target ...]   Manage isolated Agent Desktop / virtual display.",
   apps: "cu apps [--target ...]   List visible/running applications (`list_apps`).",
-  state: "cu state <app> [--screenshot] [--scope <N>] [--wait <text>] [--wait-timeout <ms>] [--no-diff] [--save-as <path>]",
-  click: "cu click <app> [<index> | --x <N> --y <N>] [--button left|right|middle] [--count 1..3] [--key <mod>] [--duration <s>] [--scope <N>]",
+  state: "cu state <app> [--screenshot] [--ocr] [--ocr-since <sig>] [--scope <N>] [--wait <text>] [--wait-timeout <ms>] [--no-diff] [--save-as <path>]",
+  wait: "cu wait <app> [--until <json|text>] [--region <json>] [--region-changed] [--threshold <N>] [--timeout <ms>] [--ocr]   Wait for window/OCR/region change (`wait_for_change`).",
+  click: "cu click <app> [<index> | --x <N> --y <N> | --ocr-target <text>] [--button left|right|middle] [--count 1..3] [--key <mod>] [--duration <s>] [--scope <N>]",
   drag: "cu drag <app> <fromX> <fromY> <toX> <toY> [--scope <N>]",
   type: "cu type <app> <text...> [--scope <N>]   Type Unicode text (`type_text`).",
   paste: "cu paste <app> <text...> [--format text|md|html] [--scope <N>]   Paste text/Markdown/HTML (`paste`).",
@@ -173,22 +154,8 @@ const AGENT_INSTALL_DENY_ENV_KEYS = [
 ] as const;
 
 const STATEFUL_CU_SUBCOMMANDS = new Set([
-  "desktop",
-  "state",
-  "click",
-  "drag",
-  "type",
-  "paste",
-  "key",
-  "scroll",
-  "set-value",
-  "select-text",
-  "secondary",
-  "activate",
-  "batch",
-  "call",
-  "handoff",
-  "close",
+  "desktop", "state", "wait", "click", "drag", "type", "paste", "key", "scroll",
+  "set-value", "select-text", "secondary", "activate", "batch", "call", "handoff", "close",
 ]);
 
 /**
@@ -722,6 +689,13 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         "no-android": { type: "boolean" },
         devices: { type: "boolean" },
         screenshot: { type: "boolean" },
+        ocr: { type: "boolean" },
+        "ocr-since": { type: "string" },
+        "ocr-target": { type: "string" },
+        until: { type: "string" },
+        region: { type: "string" },
+        "region-changed": { type: "boolean" },
+        threshold: { type: "string" },
         scope: { type: "string" },
         wait: { type: "string" },
         "wait-timeout": { type: "string" },
@@ -781,13 +755,8 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
   const sessionId = values.session?.trim() || undefined;
   const timeoutMs = parseOptionalNumber(values.timeout, "--timeout", ctx, cmdName);
 
-  const emitJson = (data: unknown, opts?: { ok?: boolean; error?: { code: string; message: string }; next?: string[] }) => {
-    if (cctx.viaPluginNamespace) {
-      printJsonEnvelope(cmdName, data, opts);
-    } else {
-      printJsonEnvelope(cmdName, data, opts);
-    }
-  };
+  const emitJson = (data: unknown, opts?: { ok?: boolean; error?: { code: string; message: string }; next?: string[] }) =>
+    printJsonEnvelope(cmdName, data, opts);
 
   try {
     if (sub === "help") {
@@ -935,7 +904,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           ["在桌面/移动端「设置 › 插件中心」点击安装 OpenCU 运行时"],
         );
       }
-      const installVer = values.version?.trim() || OPENCU_VERSION;
+      const { version: installVer } = await resolveTargetOpenCuInstallVersion(values.version?.trim() || "latest");
       const confirmed = await promptInteractiveHumanConfirm(
         `确认安装/更新 ${OPENCU_UPSTREAM.name} v${installVer} (${OPENCU_UPSTREAM.license})? [y/N] `,
       );
@@ -1095,19 +1064,43 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       tool = "list_apps";
     } else if (sub === "state") {
       const app = positionals[1];
-      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} state <app> [--screenshot] [--scope <N>]`, EXIT_USAGE);
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} state <app> [--screenshot] [--ocr] [--ocr-since <sig>] [--scope <N>]`, EXIT_USAGE);
       tool = "get_app_state";
       args = {
         app,
         ...(values.screenshot ? { includeScreenshot: true } : {}),
+        ...(values.ocr ? { includeOCR: true } : {}),
+        ...(values["ocr-since"] ? { ocrSinceSignature: values["ocr-since"] } : {}),
         ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
         ...(values.wait ? { waitForText: values.wait } : {}),
         ...(values["wait-timeout"] ? { waitTimeoutMs: parseOptionalNumber(values["wait-timeout"], "--wait-timeout", ctx, cmdName) } : {}),
         ...(values["no-diff"] ? { disableDiff: true } : {}),
       };
+    } else if (sub === "wait") {
+      const app = positionals[1];
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} wait <app> [--until <json|text>] [--region <json>] [--region-changed] [--threshold <N>] [--timeout <ms>]`, EXIT_USAGE);
+      tool = "wait_for_change";
+      let untilVal: unknown;
+      if (values.until !== undefined) {
+        const t = values.until.trim();
+        untilVal = t.startsWith("{") || t.startsWith("[") ? parseJsonArg(t, "--until", ctx, cmdName) : t;
+      }
+      const regionVal = values.region !== undefined ? parseJsonArg(values.region, "--region", ctx, cmdName) : undefined;
+      args = {
+        app,
+        ...(untilVal !== undefined ? { until: untilVal } : {}),
+        ...(regionVal !== undefined ? { region: regionVal } : {}),
+        ...(values["region-changed"] ? { regionChanged: true } : {}),
+        ...(values.threshold !== undefined ? { threshold: parseOptionalNumber(values.threshold, "--threshold", ctx, cmdName) } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(values.ocr ? { includeOCR: true } : {}),
+        ...(values["ocr-since"] ? { ocrSinceSignature: values["ocr-since"] } : {}),
+        ...(values["ocr-target"] ? { ocrTarget: values["ocr-target"] } : {}),
+        ...(values.screenshot ? { includeScreenshot: true } : {}),
+      };
     } else if (sub === "click") {
       const app = positionals[1];
-      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} click <app> [<index> | --x <N> --y <N>]`, EXIT_USAGE);
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} click <app> [<index> | --x <N> --y <N> | --ocr-target <text>]`, EXIT_USAGE);
       tool = "click";
       const idxPos = positionals[2] !== undefined ? parseOptionalNumber(positionals[2], "index", ctx, cmdName) : undefined;
       const x = parseOptionalNumber(values.x, "--x", ctx, cmdName);
@@ -1116,6 +1109,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         app,
         ...(idxPos !== undefined ? { element_index: idxPos } : {}),
         ...(x !== undefined && y !== undefined ? { x, y } : {}),
+        ...(values["ocr-target"] ? { ocrTarget: values["ocr-target"] } : {}),
         ...(values.button ? { mouse_button: values.button } : {}),
         ...(values.count ? { click_count: parseOptionalNumber(values.count, "--count", ctx, cmdName) } : {}),
         ...(values.key ? { key: values.key } : {}),
