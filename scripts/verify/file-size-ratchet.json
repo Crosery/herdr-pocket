@@ -135,7 +135,7 @@
     "apps/desktop/src/views/settings/QuotasPane.tsx": 1194,
     "apps/desktop/src/views/settings/ToolVersions.tsx": 1176,
     "apps/desktop/src/views/TaskBoardView.tsx": 2123,
-    "apps/desktop/src/views/WorkbenchView.tsx": 7540,
+    "apps/desktop/src/views/WorkbenchView.tsx": 7537,
     "apps/hostd/src/accountRegistry.ts": 1654,
     "apps/hostd/src/acpAssistantRunner.ts": 3827,
     "apps/hostd/src/acpBuiltinBridges.ts": 1789,

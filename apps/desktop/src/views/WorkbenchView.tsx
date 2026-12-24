@@ -3175,23 +3175,20 @@ export function FileViewer({
             signal: ctrl.signal,
             onStage: reportStage,
             onTripDirectBreaker: (rt) => tripDirectPreviewBreaker(effectiveRemoteDeviceId, rt),
-            buildLanHttpUrl: () =>
-              isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "http-p2p")
-                ? null
-                : buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
-            probeLanHttpUrl: (url, sig) =>
-              fetch(url, { method: "HEAD", signal: sig ?? probeCtrl.signal }).then((r) => r.ok, () => false),
+            buildLanHttpUrl: () => isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "http-p2p") ? null : buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
+            probeLanHttpUrl: (url, sig) => {
+              const onSigAbort = () => probeCtrl.abort();
+              if (sig) { if (sig.aborted) probeCtrl.abort(); else sig.addEventListener("abort", onSigAbort, { once: true }); }
+              return fetch(url, { method: "HEAD", signal: probeCtrl.signal }).then((r) => r.ok, () => false).finally(() => sig?.removeEventListener("abort", onSigAbort));
+            },
+            requestRelayStreamUrl: () => {
+              const s = settingsStore.get().server;
+              return requestDesktopRelayPortalStreamUrl({ server: s, token: getActiveToken(s), deviceId: effectiveRemoteDeviceId, ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}), signal: ctrl.signal });
+            },
             fetchWebRtcFile: (tkt, sig, onFirstByte) => {
               let sawFirstByte = false;
-              return fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, {
-                signal: sig,
-                onProgress: (loadedBytes, totalBytes) => {
-                  if (!sawFirstByte && loadedBytes > 0) { sawFirstByte = true; onFirstByte?.(); }
-                  if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
-                },
-              });
+              return fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, { signal: sig, onProgress: (loadedBytes, totalBytes) => { if (!sawFirstByte && loadedBytes > 0) { sawFirstByte = true; onFirstByte?.(); } if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes }); } });
             },
-            requestRelayStreamUrl: () => requestRelayStream(ctrl.signal),
           });
           if (!alive) return;
           if (isHtml && htmlAttemptScopeKey) {

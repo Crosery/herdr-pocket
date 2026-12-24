@@ -10,10 +10,10 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type FileTransferRoute, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
-import { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } from "../lib/mobileFilePreviewTelemetry";
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
-import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
+import fileFullLoadBridge, { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
+const { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } = fileFullLoadBridge;
 import { fetchMobileFileChunksConcurrent } from "../lib/chunkedBinaryFetch";
 import type { ParsedFileTarget } from "../lib/fileLinks";
 import {

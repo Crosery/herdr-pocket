@@ -73,10 +73,9 @@ export function applog(level: LogLevel, kind: string, msg: string, data?: Record
   }
   ring.push({ ts: Date.now(), level, kind, msg: clip(redact(msg.replace(/\s+/g, " ").trim()), 500), data: packed });
   if (ring.length > MAX) ring.splice(0, ring.length - MAX);
-  if (level === "error" || IMMEDIATE_UPLOAD_KINDS.has(kind)) {
-    void uploadAppLog();
-  } else if (level === "warn") {
-    scheduleUrgentUpload();
+  if (IMMEDIATE_UPLOAD_KINDS.has(kind) || level === "warn" || level === "error") {
+    if (level === "error" || IMMEDIATE_UPLOAD_KINDS.has(kind)) void uploadAppLog();
+    else scheduleUrgentUpload();
   }
 }
 
