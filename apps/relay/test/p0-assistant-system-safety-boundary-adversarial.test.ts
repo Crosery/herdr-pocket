@@ -75,10 +75,29 @@ test("Layer 5 P0-3 adversarial bypass matrix: blocks spoofed flags, node -e / py
     { name: "assistant_service_register", args: { id: "s4", command: "/usr/bin/env", args: ["bash", "-lc", "id"] } },
     { name: "assistant_service_register", args: { id: "s5", command: "/usr/bin/env", args: ["python3.12", "-c", "print(1)"] } },
     { name: "assistant_service_register", args: { id: "s5b", command: "/usr/bin/env", args: ["-S", "bash -c id"] } },
+    // QA P0-R2-1: equals-attached long flags & attached short inline code args
+    { name: "assistant_service_register", args: { id: "s5c", command: "node", args: ["--eval=process.exit(0)"] } },
+    { name: "assistant_service_register", args: { id: "s5d", command: "node", args: ["--print=1+1"] } },
+    { name: "assistant_service_register", args: { id: "s5e", command: "node", args: ["--import=data:text/javascript,console.log(1)"] } },
+    { name: "assistant_service_register", args: { id: "s5f", command: "node", args: ["--require=./hook.js", "app.js"] } },
+    { name: "assistant_service_register", args: { id: "s5g", command: "node", args: ["--loader=data:text/javascript,export{}"] } },
+    { name: "assistant_service_register", args: { id: "s5h", command: "python3", args: ["-cprint(1)"] } },
+    { name: "assistant_service_register", args: { id: "s5i", command: "bash", args: ["-cecho hi"] } },
     // P0-3 cwd substring spoof (/tmp/.herdr-pocket/assistant/evil is NOT inside ~/.herdr-pocket/assistant!)
     { name: "assistant_service_register", args: { id: "s6", command: "node", args: ["app.js"], cwd: "/tmp/.herdr-pocket/assistant/evil" } },
     { name: "assistant_service_register", args: { id: "s7", command: "node", args: ["app.js"], cwd: "/etc" } },
   ];
+
+  // Control: normal workspace scripts & version flags must NOT false-trigger high_risk_write
+  for (const benign of [
+    { id: "ok1", command: "node", args: ["script.js"] },
+    { id: "ok2", command: "python3", args: ["app.py"] },
+    { id: "ok3", command: "node", args: ["--version"] },
+  ]) {
+    const okDecision = evaluateSafetyBoundary("assistant_service_register", benign, { askFirst: false, approvalStore });
+    assert.equal(okDecision.riskClass, "local_safe", `benign service ${JSON.stringify(benign)} must not be false-blocked`);
+    assert.equal(okDecision.allowed, true);
+  }
 
   for (const tc of adversarialCases) {
     const spoofedArgs = {

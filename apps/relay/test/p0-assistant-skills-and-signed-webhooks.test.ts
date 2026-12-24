@@ -213,6 +213,29 @@ test("Layer 3C P0-4: signed webhooks block replay across header swaps & /clear, 
     assert.equal(rAfterClear.status, 403);
     assert.equal(hooks.listWebhooks().find((w) => w.hookId === created.webhook.hookId)?.triggerCount, 1);
 
+    // QA P1-R2-1: Forward clock-skew (+4m50s) delivery must NOT become replayable at +5m01s!
+    const forwardSkewOffsetMs = 4 * 60_000 + 50_000;
+    const pastWindowStepMs = 5 * 60_000 + 1_000;
+    const forwardTs = String(fakeNow + forwardSkewOffsetMs);
+    const forwardBody = JSON.stringify({ event: "clock.skew.check" });
+    const forwardSigned = signWebhookPayload(created.secret, forwardBody, forwardTs);
+    const rForwardFirst = await fetch(endpointUrl, {
+      method: "POST",
+      headers: { "x-pocket-signature-256": forwardSigned.signature, "x-pocket-timestamp": forwardTs },
+      body: forwardBody,
+    });
+    assert.equal(rForwardFirst.status, 202);
+    assert.equal(hooks.listWebhooks().find((w) => w.hookId === created.webhook.hookId)?.triggerCount, 2);
+
+    fakeNow += pastWindowStepMs;
+    const rForwardReplay = await fetch(endpointUrl, {
+      method: "POST",
+      headers: { "x-pocket-signature-256": forwardSigned.signature, "x-pocket-timestamp": forwardTs },
+      body: forwardBody,
+    });
+    assert.equal(rForwardReplay.status, 403, "forward-skewed signed webhook replayed at +5m01s must be strictly rejected with 403");
+    assert.equal(hooks.listWebhooks().find((w) => w.hookId === created.webhook.hookId)?.triggerCount, 2);
+
     // Rotate secret via Viewer admin API -> old secret rejected, new secret accepted!
     const rotResp = await fetch(`${base}/v1/assistant/webhooks/${created.webhook.hookId}/rotate`, { method: "POST" });
     assert.equal(rotResp.status, 200);

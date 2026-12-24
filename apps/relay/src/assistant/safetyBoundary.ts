@@ -99,6 +99,8 @@ const RISKY_BROWSER_SCRIPT_RE =
 const WRAPPER_BINARIES = new Set(["env", "sudo", "doas", "nohup", "nice", "timeout", "stdbuf", "setsid", "time"]);
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"]);
 const SCRIPT_RUNTIME_RE = /^(?:node|nodejs|deno|bun|python|python\d+(?:\.\d+)*|perl|ruby|php|lua)(?:\.exe)?$/i;
+const SHELL_INLINE_EXEC_ARG_RE = /^-(?:[A-Za-z]*c|-(?:command|encodedcommand|enc)(?:=|$))|^\/c/i;
+const RUNTIME_INLINE_EXEC_ARG_RE = /^-(?:[A-Za-z]*[epcr]|-(?:eval|print|require|import|loader|experimental-loader)(?:=|$))/i;
 const VAULT_REF_INLINE_RE = /vault:([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
 
 function canonicalize(value: unknown): unknown {
@@ -192,16 +194,12 @@ function hasInlineShellOrRuntimeEval(rawCmd: string, rawArgs: readonly string[])
   if (splitStringExec) return true;
   if (SHELL_BINARIES.has(bin)) {
     for (const a of args) {
-      if (a === "-c" || a === "/c" || a === "/C" || /^-([A-Za-z]*c[A-Za-z]*)$/.test(a) || /^-(?:command|encodedcommand|enc)$/i.test(a)) {
-        return true;
-      }
+      if (SHELL_INLINE_EXEC_ARG_RE.test(a)) return true;
     }
   }
   if (SCRIPT_RUNTIME_RE.test(bin)) {
     for (const a of args) {
-      if (a === "-e" || a === "--eval" || a === "-p" || a === "--print" || a === "-c" || a === "-r" || a === "--require" || a === "--import" || /^-[a-z]*[epc][a-z]*$/i.test(a)) {
-        return true;
-      }
+      if (RUNTIME_INLINE_EXEC_ARG_RE.test(a)) return true;
     }
   }
   return false;

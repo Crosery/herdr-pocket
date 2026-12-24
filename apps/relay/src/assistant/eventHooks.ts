@@ -47,6 +47,7 @@ const WEBHOOK_ID_RANDOM_BYTES = 12;
 const COND_HOOK_ID_RANDOM_BYTES = 10;
 const WEBHOOK_SECRET_BYTES = 32;
 const SECRET_HINT_TAIL_CHARS = 4;
+const MAX_WEBHOOK_SAVE_HASH_CHARS = 120;
 const ADMIN_JSON_BODY_MAX_BYTES = 16 * 1024;
 const UNIFORM_WEBHOOK_REJECT_CODE = "webhook_rejected";
 const UNIFORM_WEBHOOK_REJECT_MSG = "Webhook 校验失败";
@@ -355,9 +356,9 @@ export class EventHooksStore {
       return uniformWebhookReject();
     }
 
-    // Independent SQLite replay ledger bound strictly to verified signature + timestamp (immune to /clear & unsigned header swaps).
+    // Independent SQLite replay ledger bound strictly to verified signature + timestamp (immune to /clear, unsigned header swaps & forward clock skew).
     const dedupKey = `webhook:${hookId}:sig:${expectedHex}:${rawTs}`;
-    const expiresAt = now + WEBHOOK_REPLAY_WINDOW_MS;
+    const expiresAt = Math.max(now, tsMs) + WEBHOOK_REPLAY_WINDOW_MS;
     const acceptedSeq = this.runImmediate(() => {
       this.db.prepare("DELETE FROM assistant_webhook_deliveries WHERE expires_at < ?").run(now);
       const ins = this.db
@@ -376,7 +377,7 @@ export class EventHooksStore {
       const enq = this.mailbox.enqueue({
         channel: row.channel,
         text,
-        saveHash: dedupKey.slice(0, 120),
+        saveHash: dedupKey.slice(0, MAX_WEBHOOK_SAVE_HASH_CHARS),
         meta: { kind: "inbound_webhook", internalSystemWake: true, hookId, hookName: row.name, triggerCount: acceptedSeq },
       });
       entryId = enq.entry.id;
