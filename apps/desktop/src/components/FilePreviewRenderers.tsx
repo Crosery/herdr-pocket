@@ -30,6 +30,7 @@ import type {
   TablePreviewData,
 } from "../lib/filePreview";
 import { copyToClipboard, openExternalUrl } from "../lib/bridge";
+import { releaseIframeElement, releaseImageElement } from "../lib/filePreviewTelemetry";
 import { PocketButton, PocketInput, useToast } from "./PocketUI";
 import "../styles/file-preview.css";
 
@@ -407,6 +408,8 @@ export function PocketDocViewer({
     () => (previewHtml ? wrapConvertedDocHtml(previewHtml) : null),
     [previewHtml],
   );
+  const docIframeRef = useRef<HTMLIFrameElement>(null);
+  useEffect(() => () => releaseIframeElement(docIframeRef.current), []);
 
   return (
     <div className="pk-pv-shell">
@@ -494,7 +497,7 @@ export function PocketDocViewer({
           </article>
         </div>
       ) : styledHtml ? (
-        <iframe sandbox="" srcDoc={styledHtml} className="viewer-html-frame pk-doc-iframe" title={fileName} />
+        <iframe ref={docIframeRef} sandbox="" srcDoc={styledHtml} className="viewer-html-frame pk-doc-iframe" title={fileName} />
       ) : (
         <div className="pk-pv-empty">这篇文档没有可提取的正文内容，可尝试用系统默认应用打开。</div>
       )}
@@ -633,19 +636,26 @@ export function PocketPdfViewer({
   pageCount,
   parseMs,
   title,
+  active = true,
   actions,
 }: {
   url: string;
   pageCount?: number | null;
   parseMs?: number | null;
   title: string;
+  active?: boolean;
   actions?: ReactNode;
 }) {
   const [view, setView] = useState<(typeof PDF_VIEWS)[number]["id"]>("FitH");
+  const pdfFrameRef = useRef<HTMLIFrameElement>(null);
   const framedUrl = useMemo(() => {
     const hash = view === "FitH" || view === "Fit" ? `view=${view}` : `zoom=${view}`;
     return `${url.split("#")[0]}#${hash}`;
   }, [url, view]);
+  useEffect(() => {
+    if (!active) releaseIframeElement(pdfFrameRef.current);
+  }, [active]);
+  useEffect(() => () => releaseIframeElement(pdfFrameRef.current), []);
 
   return (
     <div className="pk-pv-shell">
@@ -671,7 +681,11 @@ export function PocketPdfViewer({
         </div>
         <div className="pk-pv-bar-right">{actions}</div>
       </div>
-      <iframe key={framedUrl} src={framedUrl} className="viewer-pdf-frame pk-pdf-frame" title={title} />
+      {active ? (
+        <iframe ref={pdfFrameRef} key={framedUrl} src={framedUrl} className="viewer-pdf-frame pk-pdf-frame" title={title} />
+      ) : (
+        <div className="pk-pv-empty">后台标签已暂停 PDF 渲染以释放内存</div>
+      )}
     </div>
   );
 }
@@ -679,14 +693,19 @@ export function PocketPdfViewer({
 export function PocketImageViewer({
   src,
   alt,
+  active = true,
+  onLoadReady,
   onError,
   actions,
 }: {
   src: string;
   alt: string;
+  active?: boolean;
+  onLoadReady?: () => void;
   onError?: () => void;
   actions?: ReactNode;
 }) {
+  const imgRef = useRef<HTMLImageElement>(null);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const [zoom, setZoom] = useState<number | "fit">("fit");
   const [checker, setChecker] = useState(false);
@@ -695,6 +714,11 @@ export function PocketImageViewer({
     setDims(null);
     setZoom("fit");
   }, [src]);
+
+  useEffect(() => {
+    if (!active) releaseImageElement(imgRef.current);
+  }, [active]);
+  useEffect(() => () => releaseImageElement(imgRef.current), []);
 
   const pct = zoom === "fit" ? null : Math.round(zoom * 100);
   const stepZoom = (dir: -1 | 1) => {
@@ -708,37 +732,12 @@ export function PocketImageViewer({
       <div className="pk-pv-bar">
         <div className="pk-pv-bar-left">
           {dims ? <span className="pk-pv-badge num">{dims.w} × {dims.h}</span> : null}
-          <button type="button" className="pk-vc-btn" aria-label="缩小" onClick={() => stepZoom(-1)}>
-            <ZoomOut size={13} />
-          </button>
-          <button
-            type="button"
-            className={`pk-pv-tab${zoom === "fit" ? " on" : ""}`}
-            onClick={() => setZoom("fit")}
-          >
-            适应
-          </button>
-          <button
-            type="button"
-            className={`pk-pv-tab${zoom === 1 ? " on" : ""}`}
-            onClick={() => setZoom(1)}
-          >
-            100%
-          </button>
-          <button type="button" className="pk-vc-btn" aria-label="放大" onClick={() => stepZoom(1)}>
-            <ZoomIn size={13} />
-          </button>
+          <button type="button" className="pk-vc-btn" aria-label="缩小" onClick={() => stepZoom(-1)}><ZoomOut size={13} /></button>
+          <button type="button" className={`pk-pv-tab${zoom === "fit" ? " on" : ""}`} onClick={() => setZoom("fit")}>适应</button>
+          <button type="button" className={`pk-pv-tab${zoom === 1 ? " on" : ""}`} onClick={() => setZoom(1)}>100%</button>
+          <button type="button" className="pk-vc-btn" aria-label="放大" onClick={() => stepZoom(1)}><ZoomIn size={13} /></button>
           {pct ? <span className="pk-pv-badge accent num">{pct}%</span> : null}
-          <button
-            type="button"
-            className={`pk-vc-btn${checker ? " on" : ""}`}
-            aria-label="切换透明网格背景"
-            aria-pressed={checker}
-            title="透明底纹"
-            onClick={() => setChecker((c) => !c)}
-          >
-            <Grid size={13} />
-          </button>
+          <button type="button" className={`pk-vc-btn${checker ? " on" : ""}`} aria-label="切换透明网格背景" aria-pressed={checker} title="透明底纹" onClick={() => setChecker((c) => !c)}><Grid size={13} /></button>
         </div>
         <div className="pk-pv-bar-right">{actions}</div>
       </div>
@@ -751,24 +750,23 @@ export function PocketImageViewer({
           stepZoom(e.deltaY < 0 ? 1 : -1);
         }}
       >
-        <img
-          src={src}
-          alt={alt}
-          style={
-            zoom === "fit"
-              ? undefined
-              : dims
-                ? { width: Math.round(dims.w * zoom), height: Math.round(dims.h * zoom), maxWidth: "none", maxHeight: "none" }
-                : { transform: `scale(${zoom})` }
-          }
-          onLoad={(e) => {
-            const el = e.currentTarget;
-            if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-              setDims({ w: el.naturalWidth, h: el.naturalHeight });
-            }
-          }}
-          onError={onError}
-        />
+        {active ? (
+          <img
+            ref={imgRef}
+            src={src}
+            alt={alt}
+            decoding="async"
+            style={zoom === "fit" ? undefined : dims ? { width: Math.round(dims.w * zoom), height: Math.round(dims.h * zoom), maxWidth: "none", maxHeight: "none" } : { transform: `scale(${zoom})` }}
+            onLoad={(e) => {
+              const el = e.currentTarget;
+              if (el.naturalWidth > 0 && el.naturalHeight > 0) setDims({ w: el.naturalWidth, h: el.naturalHeight });
+              onLoadReady?.();
+            }}
+            onError={onError}
+          />
+        ) : (
+          <div className="pk-pv-empty">后台标签已释放图片解码缓存</div>
+        )}
       </div>
     </div>
   );

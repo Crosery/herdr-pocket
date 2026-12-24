@@ -20,6 +20,7 @@ mod drag_paths;
 pub mod energy;
 pub mod file_encoding;
 mod fonts;
+pub mod freeze_watchdog;
 pub mod linux_env;
 mod local_btw;
 pub mod local_media;
@@ -1074,6 +1075,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             perms::log_states("startup");
         });
     resources::start_telemetry(handle.clone());
+    freeze_watchdog::start(handle.clone());
     energy::start_os_monitors(&handle);
     config::start_watch(handle.clone());
     portal_bridge::start(&handle);
@@ -1193,10 +1195,9 @@ pub(crate) fn on_quit(handle: &tauri::AppHandle, via: &str) {
     voice::shutdown(handle);
     cef_host::on_exit(handle);
     browser::on_exit(handle);
+    freeze_watchdog::shutdown();
     local_media::cleanup_staged_files();
-    if via == "update" {
-        logging::flush(Duration::from_millis(300));
-    } else {
+    if via == "update" { logging::flush(Duration::from_millis(300)); } else {
         relaylog::upload_blocking(handle, Duration::from_millis(1500));
         logging::flush(Duration::from_secs(1));
     }
@@ -1298,11 +1299,9 @@ pub fn run() {
             commands::local_direct_bootstrap,
             commands::take_pending_open_urls,
             runtime_arch,
-            commands::log_write,
-            commands::log_info,
-            commands::log_open_folder,
-            commands::log_export_diagnostics,
-            commands::log_upload_now,
+            commands::log_write, commands::log_info, commands::log_open_folder,
+            commands::log_export_diagnostics, commands::log_upload_now,
+            freeze_watchdog::webview_heartbeat,
             commands::config_load,
             commands::config_set,
             commands::config_reveal,
