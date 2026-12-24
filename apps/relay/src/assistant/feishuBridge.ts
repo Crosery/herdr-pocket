@@ -21,6 +21,14 @@ import type {
   AssistantOrigin,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configstore.ts";
+import {
+  executeFeishuUserReadOnlyQuery,
+  executeFeishuUserSendWithGuard,
+  type FeishuUserReadOnlyQueryInput,
+  type FeishuUserReadOnlyQueryResult,
+  type FeishuUserSendResult,
+} from "./feishuUserIdentity.ts";
+import type { FeishuUserAccessTokenResolved } from "./feishuUserOAuth.ts";
 
 // ---------------------------------------------------------------------------
 // Documented Named Constants
@@ -984,10 +992,9 @@ export interface FeishuBridgeInboundRequest {
 export interface FeishuBridgeDeps {
   getSecret: (connectorId: string) => ConnectorSecretRecord | null;
   saveSecret: (connectorId: string, secret: FeishuConnectorSecret, actor: string) => void;
-  onMetadataUpdated?: (
-    connectorId: string,
-    patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion },
-  ) => void;
+  getUserAccessToken?: (connectorId: string) => Promise<FeishuUserAccessTokenResolved | null>;
+  resolveFallbackUserOAuthConnectorId?: () => string | null;
+  onMetadataUpdated?: (connectorId: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion }) => void;
   askAssistant: (req: FeishuBridgeInboundRequest) => Promise<string>;
   onStateChanged?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
@@ -1086,38 +1093,21 @@ export class FeishuBridgeManager {
     const region = secret?.region ?? conn.region ?? (conn.endpoint?.startsWith("feishu://lark/") ? "lark" : "feishu");
 
     if (!conn.enabled) {
-      return {
-        ...conn,
-        region,
-        ownerPaired: Boolean(secret?.ownerOpenId),
-        ...(secret?.botName ? { botName: secret.botName } : {}),
-        liveState: "paused",
-      };
+      return { ...conn, region, ownerPaired: Boolean(secret?.ownerOpenId), ...(secret?.botName ? { botName: secret.botName } : {}), liveState: "paused" };
     }
-
     if (!secret || !secret.appId || !secret.appSecret) {
       return {
-        ...conn,
-        region,
-        ownerPaired: false,
-        liveState: "needs_credentials",
+        ...conn, region, ownerPaired: false, liveState: "needs_credentials",
         liveError: "尚未保存飞书应用密钥（App Secret），请重新扫码或手动填入凭证后即可双向收发。",
       };
     }
-
     const ownerPaired = Boolean(secret.ownerOpenId);
     const botName = rt?.botName || secret.botName || conn.botName;
     let liveState: AssistantConnectorLiveState = rt?.wsState ?? "connecting";
-    if (liveState === "connected" && !ownerPaired) {
-      liveState = "needs_pairing";
-    }
+    if (liveState === "connected" && !ownerPaired) liveState = "needs_pairing";
     return {
-      ...conn,
-      region,
-      ...(botName ? { botName } : {}),
-      ownerPaired,
-      ...(!ownerPaired && rt?.pairingCode ? { pairingCode: rt.pairingCode } : {}),
-      liveState,
+      ...conn, region, ...(botName ? { botName } : {}), ownerPaired,
+      ...(!ownerPaired && rt?.pairingCode ? { pairingCode: rt.pairingCode } : {}), liveState,
       ...(rt?.wsError ? { liveError: rt.wsError } : {}),
       ...(rt?.lastInboundAt !== undefined ? { lastInboundAt: rt.lastInboundAt } : {}),
       ...(rt?.lastOutboundAt !== undefined ? { lastOutboundAt: rt.lastOutboundAt } : {}),
@@ -1228,6 +1218,29 @@ export class FeishuBridgeManager {
     return sent;
   }
 
+  /** Executes a strictly read-only personal user-identity query (chats/messages/contacts) via sealed OAuth token. */
+  async queryUserReadOnly(opts: FeishuUserReadOnlyQueryInput & { connectorId?: string }): Promise<FeishuUserReadOnlyQueryResult> {
+    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
+    const tokenInfo = cid && this.deps.getUserAccessToken ? await this.deps.getUserAccessToken(cid) : null;
+    return executeFeishuUserReadOnlyQuery({ tokenInfo, input: opts, fetchImpl: this.deps.fetchImpl });
+  }
+
+  /** Sends a personal user-identity DM/group message ONLY after explicit fail-closed human confirmation & read_write scope. */
+  async sendUserMessageWithGuard(opts: {
+    connectorId?: string;
+    receiveIdType: "open_id" | "chat_id";
+    receiveId: string;
+    text: string;
+    humanConfirmed: boolean;
+  }): Promise<FeishuUserSendResult> {
+    if (opts.humanConfirmed !== true) {
+      return executeFeishuUserSendWithGuard({ ...opts, tokenInfo: null, humanConfirmed: false });
+    }
+    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
+    const tokenInfo = cid && this.deps.getUserAccessToken ? await this.deps.getUserAccessToken(cid) : null;
+    return executeFeishuUserSendWithGuard({ ...opts, tokenInfo, fetchImpl: this.deps.fetchImpl });
+  }
+
   /** Sends an outbound message via an active Feishu runtime (used by SingleOutboundGateway). */
   async sendOutbound(opts: {
     text: string;
@@ -1235,14 +1248,27 @@ export class FeishuBridgeManager {
     replyToMessageId?: string;
     chatType?: "dm" | "group" | "thread" | "system";
     connectorId?: string;
-  }): Promise<{ ok: boolean; externalMessageId?: string; sentChunks: number; totalChunks: number; error?: string }> {
+    identity?: "bot" | "user";
+    humanConfirmed?: boolean;
+  }): Promise<{ ok: boolean; externalMessageId?: string; sentChunks: number; totalChunks: number; requiresConfirmation?: boolean; error?: string }> {
     const clean = opts.text.trim();
     if (!clean) return { ok: false, sentChunks: 0, totalChunks: 0, error: "empty_text" };
+    if (opts.identity === "user") {
+      if (opts.humanConfirmed !== true) return { ok: false, sentChunks: 0, totalChunks: 0, requiresConfirmation: true, error: "human_confirmation_required" };
+      const target = opts.threadId?.trim() ?? "";
+      const idType: "open_id" | "chat_id" = opts.chatType === "group" || target.startsWith("oc_") ? "chat_id" : "open_id";
+      const res = await this.sendUserMessageWithGuard({ connectorId: opts.connectorId, receiveIdType: idType, receiveId: target, text: clean, humanConfirmed: true });
+      return { ok: res.ok, sentChunks: res.ok ? 1 : 0, totalChunks: 1, ...(res.externalMessageId ? { externalMessageId: res.externalMessageId } : {}), ...(res.requiresConfirmation ? { requiresConfirmation: true } : {}), ...(res.errorCode ? { error: res.errorCode } : {}) };
+    }
     const candidates = opts.connectorId
       ? [this.runtimes.get(opts.connectorId)].filter((rt): rt is ManagedFeishuRuntime => Boolean(rt))
       : [...this.runtimes.values()].filter((rt) => rt.wsState !== "failed");
     const rt = candidates[0];
     if (!rt) return { ok: false, sentChunks: 0, totalChunks: 0, error: "feishu_not_connected" };
+    const isColleagueOrGroup = Boolean(opts.threadId && (opts.chatType === "group" || opts.threadId.startsWith("oc_") || (opts.threadId.startsWith("ou_") && opts.threadId !== rt.secret.ownerOpenId)));
+    if (isColleagueOrGroup && opts.humanConfirmed === false) {
+      return { ok: false, sentChunks: 0, totalChunks: 0, requiresConfirmation: true, error: "human_confirmation_required" };
+    }
     const chunks = splitFeishuReplyChunks(clean);
     let firstId = "";
     let sentChunks = 0;
@@ -1250,46 +1276,20 @@ export class FeishuBridgeManager {
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i]!;
         let id = "";
-        if (i === 0 && opts.replyToMessageId) {
-          id = await rt.api.replyTextMessage(opts.replyToMessageId, chunk);
-        } else if (opts.threadId && (opts.chatType === "group" || opts.threadId.startsWith("oc_"))) {
-          id = await rt.api.sendTextMessage("chat_id", opts.threadId, chunk);
-        } else if (opts.threadId && opts.threadId.startsWith("ou_")) {
-          id = await rt.api.sendTextMessage("open_id", opts.threadId, chunk);
-        } else if (rt.secret.ownerOpenId) {
-          id = await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, chunk);
-        } else {
-          return {
-            ok: false,
-            sentChunks,
-            totalChunks: chunks.length,
-            ...(firstId ? { externalMessageId: firstId } : {}),
-            error: "feishu_owner_not_paired",
-          };
-        }
+        if (i === 0 && opts.replyToMessageId) id = await rt.api.replyTextMessage(opts.replyToMessageId, chunk);
+        else if (opts.threadId && (opts.chatType === "group" || opts.threadId.startsWith("oc_"))) id = await rt.api.sendTextMessage("chat_id", opts.threadId, chunk);
+        else if (opts.threadId && opts.threadId.startsWith("ou_")) id = await rt.api.sendTextMessage("open_id", opts.threadId, chunk);
+        else if (rt.secret.ownerOpenId) id = await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, chunk);
+        else return { ok: false, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_owner_not_paired" };
         if (i === 0) firstId = id;
         sentChunks += 1;
       }
       rt.lastOutboundAt = this.now();
       this.deps.onStateChanged?.();
-      return {
-        ok: true,
-        sentChunks,
-        totalChunks: chunks.length,
-        ...(firstId ? { externalMessageId: firstId } : {}),
-      };
+      return { ok: true, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}) };
     } catch (err) {
-      if (sentChunks > 0) {
-        rt.lastOutboundAt = this.now();
-        this.deps.onStateChanged?.();
-      }
-      return {
-        ok: false,
-        sentChunks,
-        totalChunks: chunks.length,
-        ...(firstId ? { externalMessageId: firstId } : {}),
-        error: (err as Error).message || "feishu_send_failed",
-      };
+      if (sentChunks > 0) { rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.(); }
+      return { ok: false, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: (err as Error).message || "feishu_send_failed" };
     }
   }
 
@@ -1375,18 +1375,11 @@ export class FeishuBridgeManager {
     if (!rt.welcomedOwner && rt.secret.ownerOpenId) {
       rt.welcomedOwner = true;
       try {
-        await rt.api.sendTextMessage(
-          "open_id",
-          rt.secret.ownerOpenId,
-          "已连上！我是你的 Herdr Pocket 私人助理，以后直接在飞书给我发消息就能聊。",
-        );
+        await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, "已连上！我是你的 Herdr Pocket 私人助理，以后直接在飞书给我发消息就能聊。");
         rt.lastOutboundAt = this.now();
         this.deps.onStateChanged?.();
       } catch (err) {
-        this.deps.onEvent?.("warn", "feishu welcome message failed", {
-          connectorId: rt.connectorId,
-          error: (err as Error).message,
-        });
+        this.deps.onEvent?.("warn", "feishu welcome message failed", { connectorId: rt.connectorId, error: (err as Error).message });
       }
     }
   }
@@ -1457,29 +1450,15 @@ export class FeishuBridgeManager {
         return;
       }
       if (!isGroup) {
-        await this.sendRateLimitedNotice(
-          rt,
-          messageId,
-          `pair:${rt.connectorId}:${senderOpenId}`,
-          "还没有完成主人配对，请在 Herdr Pocket「连接 → 飞书」里复制配对码发给我即可绑定。",
-        );
+        await this.sendRateLimitedNotice(rt, messageId, `pair:${rt.connectorId}:${senderOpenId}`, "还没有完成主人配对，请在 Herdr Pocket「连接 → 飞书」里复制配对码发给我即可绑定。");
       }
       return;
     }
 
     // Authorization check: only owner (and explicit allowedOpenIds) may talk to the personal assistant.
-    const allowed =
-      senderOpenId === rt.secret.ownerOpenId ||
-      Boolean(rt.secret.allowedOpenIds?.includes(senderOpenId));
+    const allowed = senderOpenId === rt.secret.ownerOpenId || Boolean(rt.secret.allowedOpenIds?.includes(senderOpenId));
     if (!allowed) {
-      if (!isGroup) {
-        await this.sendRateLimitedNotice(
-          rt,
-          messageId,
-          `unauth:${rt.connectorId}:${senderOpenId}`,
-          "当前仅对已绑定的主人开放对话权限。",
-        );
-      }
+      if (!isGroup) await this.sendRateLimitedNotice(rt, messageId, `unauth:${rt.connectorId}:${senderOpenId}`, "当前仅对已绑定的主人开放对话权限。");
       return;
     }
 

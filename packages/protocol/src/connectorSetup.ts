@@ -3,17 +3,61 @@
  * human-readable Chinese capability labels, and strict redaction/validation helpers
  * for inline Assistant Connector Setup Cards & deterministic `connector.ready` events.
  */
-import type { AssistantConnectorConfig, AssistantConnectorKind } from "./index.ts";
+import type { AssistantConnectorConfig, AssistantConnectorKind, SocialQrPlatform } from "./index.ts";
 
 /** Pure underscore tool name (Anthropic `^[a-zA-Z0-9_-]{1,64}$` & OpenAI compatible). */
 export const CONNECTOR_SETUP_TOOL_NAME = "connector_request_setup" as const;
 export const CONNECTOR_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const CONNECTOR_SETUP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export const CONNECTOR_PROVISION_ATTEMPT_ID_RE = /^(?:sp|fuo)_[A-Za-z0-9_-]{4,36}$/;
 export const CONNECTOR_SETUP_CARD_STATUSES = ["pending", "connected", "failed", "cancelled"] as const;
 export type ConnectorSetupCardStatus = (typeof CONNECTOR_SETUP_CARD_STATUSES)[number];
 export type ConnectorSetupQuickAuthMode = "oauth" | "qr" | "vault_form";
 export type ConnectorSetupConfiguredVia = "inline_card" | "settings" | "other_device";
 export type ConnectorSetupFieldKind = "text" | "url" | "email" | "select";
+export const CONNECTOR_AUTH_SCOPES_MODES = ["read_only", "read_write"] as const;
+export type ConnectorAuthScopesMode = (typeof CONNECTOR_AUTH_SCOPES_MODES)[number];
+export const CONNECTOR_QR_IM_KINDS: readonly SocialQrPlatform[] = ["feishu", "wecom", "dingtalk", "qq", "wechat"] as const;
+export const FEISHU_USER_OAUTH_STATUSES = [
+  "starting",
+  "pending",
+  "slow_down",
+  "saving",
+  "connected",
+  "expired",
+  "cancelled",
+  "failed",
+] as const;
+export type FeishuUserOAuthStatus = (typeof FEISHU_USER_OAUTH_STATUSES)[number];
+
+/** Public-only status view for Feishu/Lark RFC 8628 personal user OAuth (never exposes tokens). */
+export interface FeishuUserOAuthAttemptView {
+  id: string;
+  region: "feishu" | "lark";
+  permissionMode: ConnectorAuthScopesMode;
+  status: FeishuUserOAuthStatus;
+  verificationUrl?: string;
+  userCode?: string;
+  instruction: string;
+  statusText?: string;
+  createdAt: number;
+  expiresAt: number;
+  grantedScopes?: string[];
+  hasRefreshToken?: boolean;
+  refreshNotice?: string;
+  connectorId?: string;
+  accountHint?: string;
+  error?: string;
+  errorCode?: string;
+}
+
+const OFFICIAL_QR_HOST_RULES: Readonly<Record<SocialQrPlatform, { hosts: readonly string[]; allowSubdomains: boolean }>> = {
+  feishu: { hosts: ["feishu.cn", "larksuite.com"], allowSubdomains: true },
+  wecom: { hosts: ["work.weixin.qq.com"], allowSubdomains: false },
+  dingtalk: { hosts: ["dingtalk.com"], allowSubdomains: true },
+  qq: { hosts: ["q.qq.com"], allowSubdomains: false },
+  wechat: { hosts: ["weixin.qq.com", "wechat.com"], allowSubdomains: true },
+};
 
 const FORBIDDEN_PROTO_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
@@ -51,6 +95,18 @@ export interface ConnectorSetupCardPayload {
   requiredPermissions: string[];
   fields: ConnectorSetupFieldSpec[];
   quickAuthMode?: ConnectorSetupQuickAuthMode;
+  /** Official IM platform identifier when `quickAuthMode === "qr"`. */
+  qrPlatform?: SocialQrPlatform;
+  /** Pre-warmed server QR provisioning attempt ID so the card can immediately poll and open authorization. */
+  provisionAttemptId?: string;
+  /** Host-pinned official HTTPS authorization / QR URL pre-warmed by the relay. */
+  qrUrl?: string;
+  /** Expiry epoch timestamp (ms) of the pre-warmed QR / authorization URL. */
+  qrExpiresAt?: number;
+  /** Granular authorization scope mode for user-identity OAuth (defaults to least-privilege `read_only`). */
+  authScopesMode?: ConnectorAuthScopesMode;
+  /** True when the connector additionally supports RFC 8628 personal user OAuth (e.g. Feishu/Lark). */
+  supportsUserOAuth?: boolean;
   status: ConnectorSetupCardStatus;
   statusMessage?: string;
   resumeTask?: string;
@@ -99,6 +155,9 @@ export interface ConnectorSetupTemplate {
   title: string;
   defaultReason: string;
   quickAuthMode: ConnectorSetupQuickAuthMode;
+  qrPlatform?: SocialQrPlatform;
+  authScopesMode?: ConnectorAuthScopesMode;
+  supportsUserOAuth?: boolean;
   requiredPermissions: readonly string[];
   fields: readonly ConnectorSetupFieldSpec[];
   unlockedTools: readonly string[];
@@ -108,7 +167,7 @@ export const DYNAMIC_CONNECTOR_TOOL_MAP: Readonly<Record<AssistantConnectorKind,
   github: ["connector_github_api"],
   email: ["connector_email_bridge"],
   calendar: ["connector_calendar_sync", "list_calendar_tasks", "create_calendar_task", "update_calendar_task"],
-  feishu: ["reply_feishu_dm", "reply_feishu_group", "list_social_channels"],
+  feishu: ["reply_feishu_dm", "reply_feishu_group", "list_social_channels", "connector_feishu_user_query", "connector_feishu_user_send"],
   wecom: ["reply_wecom", "list_social_channels"],
   dingtalk: ["reply_dingtalk", "list_social_channels"],
   qq: ["reply_qq", "list_social_channels"],
@@ -128,6 +187,8 @@ export const DYNAMIC_CONNECTOR_OWNED_TOOLS: ReadonlySet<string> = new Set([
   "connector_webhook_dispatch",
   "connector_rss_read",
   "connector_custom_api",
+  "connector_feishu_user_query",
+  "connector_feishu_user_send",
 ]);
 
 const UNLOCKED_TOOL_LABELS: Readonly<Record<string, string>> = {
@@ -137,6 +198,8 @@ const UNLOCKED_TOOL_LABELS: Readonly<Record<string, string>> = {
   connector_webhook_dispatch: "Webhook 事件联动",
   connector_rss_read: "RSS 订阅拉取",
   connector_custom_api: "外部接口只读查询",
+  connector_feishu_user_query: "查询本人飞书消息与联系人",
+  connector_feishu_user_send: "经确认后以本人身份发送飞书消息",
   reply_feishu_dm: "回复飞书私聊",
   reply_feishu_group: "回复飞书群聊",
   reply_wecom: "回复企业微信",
@@ -172,8 +235,18 @@ const tpl = (
   quickAuthMode: ConnectorSetupQuickAuthMode,
   requiredPermissions: readonly string[],
   fields: readonly ConnectorSetupFieldSpec[],
+  extra?: { qrPlatform?: SocialQrPlatform; authScopesMode?: ConnectorAuthScopesMode; supportsUserOAuth?: boolean },
 ): ConnectorSetupTemplate => ({
-  kind, title, defaultReason, quickAuthMode, requiredPermissions, fields, unlockedTools: DYNAMIC_CONNECTOR_TOOL_MAP[kind],
+  kind,
+  title,
+  defaultReason,
+  quickAuthMode,
+  ...(extra?.qrPlatform ? { qrPlatform: extra.qrPlatform } : {}),
+  ...(extra?.authScopesMode ? { authScopesMode: extra.authScopesMode } : {}),
+  ...(extra?.supportsUserOAuth ? { supportsUserOAuth: true } : {}),
+  requiredPermissions,
+  fields,
+  unlockedTools: DYNAMIC_CONNECTOR_TOOL_MAP[kind],
 });
 
 export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, ConnectorSetupTemplate>> = {
@@ -194,7 +267,7 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
       textField("username", "账号标识（可选）", "可选，填写日历账号", false),
       secretField("password", "访问令牌 / 密码（可选）", "可选，填写日历访问凭据", false),
     ]),
-  feishu: tpl("feishu", "接入飞书机器人", "需要连接飞书应用以收发私聊与群聊消息", "vault_form",
+  feishu: tpl("feishu", "接入飞书", "需要连接飞书以收发私聊、群聊或按授权查询消息", "qr",
     ["接收与回复飞书消息", "同步群聊与私聊通知"], [
       {
         key: "region", label: "服务区域", secret: false, required: true, kind: "select", defaultValue: "feishu",
@@ -202,27 +275,27 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
       },
       textField("appId", "应用 ID", "cli_xxxxxxxx"),
       secretField("appSecret", "应用密钥", "填写飞书开放平台应用密钥"),
-    ]),
-  wecom: tpl("wecom", "接入企业微信机器人", "需要连接企业微信机器人以收发工作消息", "vault_form",
+    ], { qrPlatform: "feishu", authScopesMode: "read_only", supportsUserOAuth: true }),
+  wecom: tpl("wecom", "接入企业微信机器人", "需要连接企业微信机器人以收发工作消息", "qr",
     ["接收企业微信回调", "发送工作消息与提醒"], [
       textField("botId", "机器人 ID", "填写企业微信机器人标识"),
       secretField("secret", "通信密钥", "填写企业微信加密密钥"),
-    ]),
-  dingtalk: tpl("dingtalk", "接入钉钉机器人", "需要连接钉钉机器人以收发群聊或私聊消息", "vault_form",
+    ], { qrPlatform: "wecom" }),
+  dingtalk: tpl("dingtalk", "接入钉钉机器人", "需要连接钉钉机器人以收发群聊或私聊消息", "qr",
     ["接收钉钉消息事件", "回复会话与发送通知"], [
       textField("clientId", "应用标识", "填写钉钉应用 Client ID"),
       secretField("clientSecret", "应用密钥", "填写钉钉应用密钥"),
-    ]),
+    ], { qrPlatform: "dingtalk" }),
   qq: tpl("qq", "接入 QQ 机器人", "需要连接 QQ 机器人以收发消息通知", "qr",
     ["接收 QQ 机器人消息", "回复私聊与频道消息"], [
       textField("appId", "机器人 AppID", "填写 QQ 机器人 AppID"),
       secretField("appSecret", "机器人密钥", "填写 QQ 机器人 AppSecret"),
-    ]),
+    ], { qrPlatform: "qq" }),
   wechat: tpl("wechat", "接入微信机器人", "需要连接微信渠道以同步重要提醒与回复", "qr",
     ["接收微信消息", "向已绑定联系人发送通知"], [
       secretField("botToken", "会话令牌", "填写微信通道授权令牌"),
       urlField("服务地址（可选）", "https://ilinkai.weixin.qq.com", false),
-    ]),
+    ], { qrPlatform: "wechat" }),
   webhook: tpl("webhook", "接入 Webhook 服务", "需要绑定外部 Webhook 地址以推送或接收事件", "vault_form",
     ["发送签名事件通知", "校验外部回调连通性"], [
       urlField("回调地址", "https://hooks.example.com/inbox"),
@@ -262,6 +335,43 @@ export function isValidConnectorSetupId(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
   const clean = raw.trim();
   return CONNECTOR_SETUP_ID_RE.test(clean) && !FORBIDDEN_PROTO_KEYS.has(clean);
+}
+
+export function resolveConnectorQrPlatform(raw: unknown): SocialQrPlatform | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = raw.trim().toLowerCase();
+  if (!key || FORBIDDEN_PROTO_KEYS.has(key)) return undefined;
+  return Object.hasOwn(OFFICIAL_QR_HOST_RULES, key) ? (key as SocialQrPlatform) : undefined;
+}
+
+export function sanitizeConnectorAuthScopesMode(raw: unknown): ConnectorAuthScopesMode | undefined {
+  if (raw === "read_only" || raw === "read_write") return raw;
+  return undefined;
+}
+
+/**
+ * Strictly validates and pins a pre-warmed QR / authorization URL to official HTTPS hosts
+ * for the target IM platform (rejecting non-HTTPS, credentials-in-URL, non-443 ports, and unknown hosts).
+ */
+export function sanitizeConnectorQrUrl(raw: unknown, platform?: SocialQrPlatform): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return undefined;
+  if (hasUnsafeEndpointCredentials(trimmed).unsafe) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return undefined;
+  if (parsed.port !== "" && parsed.port !== "443") return undefined;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const rules = platform ? [OFFICIAL_QR_HOST_RULES[platform]] : Object.values(OFFICIAL_QR_HOST_RULES);
+  const allowed = rules.some((rule) =>
+    rule.hosts.some((h) => (rule.allowSubdomains ? host === h || host.endsWith(`.${h}`) : host === h)),
+  );
+  return allowed ? parsed.href : undefined;
 }
 
 export function normalizeConnectorKind(raw: unknown): AssistantConnectorKind | null {
@@ -395,15 +505,46 @@ export function sanitizeConnectorSetupCard(
   const statusMessage = safeText(card.statusMessage, 240);
   const resumeTask = safeText(card.resumeTask, 400);
   const accountHint = safeText(card.accountHint, 120);
+  const tplMeta = CONNECTOR_SETUP_TEMPLATES[card.connectorKind];
+  const resolvedQuickAuthMode = card.quickAuthMode;
+  const qrPlatform =
+    resolveConnectorQrPlatform(card.qrPlatform) ??
+    (resolvedQuickAuthMode === "qr" ? resolveConnectorQrPlatform(card.connectorKind) : undefined);
+  const rawAttemptId = typeof card.provisionAttemptId === "string" ? card.provisionAttemptId.trim() : "";
+  const provisionAttemptId =
+    CONNECTOR_PROVISION_ATTEMPT_ID_RE.test(rawAttemptId) && !FORBIDDEN_PROTO_KEYS.has(rawAttemptId)
+      ? rawAttemptId
+      : undefined;
+  const sanitizedQrUrl =
+    status !== "connected" && status !== "cancelled"
+      ? sanitizeConnectorQrUrl(card.qrUrl, qrPlatform)
+      : undefined;
+  const qrUrl = sanitizedQrUrl && !containsAnyPlaintextSecret(sanitizedQrUrl, extraSecrets) ? sanitizedQrUrl : undefined;
+  const qrExpiresAt =
+    status !== "connected" &&
+    status !== "cancelled" &&
+    typeof card.qrExpiresAt === "number" &&
+    Number.isFinite(card.qrExpiresAt) &&
+    card.qrExpiresAt > 0
+      ? Math.trunc(card.qrExpiresAt)
+      : undefined;
+  const authScopesMode = sanitizeConnectorAuthScopesMode(card.authScopesMode);
+  const supportsUserOAuth = card.supportsUserOAuth === true || (card.supportsUserOAuth !== false && tplMeta.supportsUserOAuth === true);
   return {
     setupId: String(card.setupId).trim().slice(0, 64),
     connectorKind: card.connectorKind,
     ...(card.connectorId ? { connectorId: String(card.connectorId).trim().slice(0, 64) } : {}),
-    title: safeText(card.title, 80) || CONNECTOR_SETUP_TEMPLATES[card.connectorKind].title,
-    reason: safeText(card.reason, 240) || CONNECTOR_SETUP_TEMPLATES[card.connectorKind].defaultReason,
+    title: safeText(card.title, 80) || tplMeta.title,
+    reason: safeText(card.reason, 240) || tplMeta.defaultReason,
     requiredPermissions: perms,
     fields,
-    ...(card.quickAuthMode ? { quickAuthMode: card.quickAuthMode } : {}),
+    ...(resolvedQuickAuthMode ? { quickAuthMode: resolvedQuickAuthMode } : {}),
+    ...(qrPlatform ? { qrPlatform } : {}),
+    ...(provisionAttemptId && status !== "connected" && status !== "cancelled" ? { provisionAttemptId } : {}),
+    ...(qrUrl ? { qrUrl } : {}),
+    ...(qrExpiresAt !== undefined ? { qrExpiresAt } : {}),
+    ...(authScopesMode ? { authScopesMode } : {}),
+    ...(supportsUserOAuth ? { supportsUserOAuth: true } : {}),
     status,
     ...(statusMessage ? { statusMessage } : {}),
     ...(resumeTask ? { resumeTask } : {}),

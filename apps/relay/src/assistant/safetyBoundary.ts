@@ -31,7 +31,7 @@ const MIN_SECRET_REDACTION_LEN = 4;
 
 export const SPOOFED_APPROVAL_KEYS: ReadonlySet<string> = new Set([
   "approved", "bypassapproval", "bypass_approval", "force", "skipapproval", "skip_approval",
-  "confirmed", "autoapprove", "auto_approve", "overridesafety", "override_safety", "preapproved", "pre_approved",
+  "confirmed", "humanconfirmed", "human_confirmed", "autoapprove", "auto_approve", "overridesafety", "override_safety", "preapproved", "pre_approved",
 ]);
 
 export const SAFETY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -45,7 +45,7 @@ export const SAFETY_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "assistant_service_list", "assistant_service_logs", "subagent_status", "subagent_collect",
   "skill_list", "skill_load", "webhook_list", "hook_list", "memory_rule_list", "memory_profile_list",
   "connector_request_setup", "connector_github_api", "connector_rss_read", "connector_calendar_sync",
-  "connector_custom_api", "connector_webhook_dispatch", "connector_email_bridge",
+  "connector_custom_api", "connector_webhook_dispatch", "connector_email_bridge", "connector_feishu_user_query",
   "assistant.service.list", "assistant.service.logs", "subagent.status", "subagent.collect",
   "skill.load", "skill.list", "webhook.list", "hook.list", "memory.structured.list",
 ]);
@@ -74,7 +74,7 @@ const OUTBOUND_GATEWAY_REPLY_TOOLS = new Set([
 const GROUP_THREAD_ID_RE = /(?:@chatroom$|^group:|^gid:|^oc_|_grp$)/i;
 
 const HIGH_RISK_EXACT_TOOLS = new Set([
-  "browser_run", "reply_feishu_group", "reply_wecom", "reply_dingtalk",
+  "browser_run", "reply_feishu_group", "reply_wecom", "reply_dingtalk", "connector_feishu_user_send",
   "tea_send_peer_message", "tea_reply_peer",
   "payment_pay", "payment_transfer", "billing_charge", "wallet_transfer", "order_checkout",
   "payment.pay", "payment.transfer", "billing.charge", "wallet.transfer", "order.checkout",

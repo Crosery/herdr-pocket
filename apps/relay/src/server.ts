@@ -160,8 +160,10 @@ import { createImCredentialVerifier } from "./assistant/connectorDynamicExecutor
 import type { LookupFn } from "./assistant/plugins.ts";
 import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
+import { FeishuUserOAuthManager } from "./assistant/feishuUserOAuth.ts";
+import { handleSocialProvisionAndFeishuOAuthRoutes } from "./assistant/feishuUserOAuthRoutes.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
-import { SocialProvisioner, isSocialQrPlatform } from "./assistant/socialProvision.ts";
+import { SocialProvisioner } from "./assistant/socialProvision.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
 import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
@@ -265,8 +267,9 @@ export interface RelayOptions {
   federationRateLimitMax?: number;
   /** Optional built-in RFC 5389 UDP STUN reflector port (`POCKET_STUN_PORT`), host, and public URLs (`POCKET_STUN_PUBLIC_URLS`). */
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
-  /** Optional injectable connector probes & dynamic fetch/lookup for deterministic zero-network testing. */
+  /** Optional injectable connector probes & dynamic/QR/OAuth fetch overrides for deterministic zero-network testing. */
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn;
+  socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
 }
 
 interface Conn {
@@ -441,6 +444,7 @@ export class Relay {
   private wss: WebSocketServer;
   private readonly connectorTester: ConnectorTester;
   readonly connectorSetupFlow: ConnectorSetupFlow;
+  readonly feishuUserOAuth!: FeishuUserOAuthManager;
   private feishuBridge!: FeishuBridgeManager;
   private wechatBridge!: WechatBridgeManager;
   private qqBridge!: QqBridgeManager;
@@ -451,85 +455,59 @@ export class Relay {
   private acpHarnessesRouteInFlight = new Map<string, Promise<RelayAcpHarnessesResponse>>();
   private acpModelsRouteInFlight = new Map<string, Promise<RelayAcpModelsResponse>>();
   private acpHarnessEmptyProbeAt = new Map<string, number>();
-  private readonly socialProvisioner = new SocialProvisioner({
-    onConnected: async (payload, actor) => {
-      const existing = this.eff.view.connectors ?? [];
-      const payloadEpNorm = payload.endpoint ? payload.endpoint.replace(/\/+$/, "") : "";
-      const matchIdx = existing.findIndex(
-        (c) =>
-          (c.kind === payload.kind ||
-            (payload.kind === "wecom" && c.endpoint?.startsWith("wecom://")) ||
-            (payload.kind === "dingtalk" && c.endpoint?.startsWith("dingtalk://"))) &&
-          ((payloadEpNorm && (c.endpoint ?? "").replace(/\/+$/, "") === payloadEpNorm) ||
-            (payload.accountHint && c.accountHint === payload.accountHint)),
-      );
-      const base = matchIdx >= 0 ? existing[matchIdx]! : null;
-      const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
-      const ownerPaired =
-        payload.credentials?.kind === "feishu"
-          ? Boolean(payload.credentials.ownerOpenId)
-          : payload.credentials?.kind === "qq"
-            ? Boolean(payload.credentials.ownerOpenId)
-            : payload.credentials?.kind === "wechat"
-              ? Boolean(payload.credentials.ownerIlinkId)
-              : payload.credentials?.kind === "wecom"
-                ? Boolean(payload.credentials.ownerUserId)
-                : payload.credentials?.kind === "dingtalk"
-                  ? Boolean(payload.credentials.ownerStaffId)
-                  : undefined;
-      const statusMsg =
-        payload.kind === "feishu" && payload.credentials
-          ? "扫码快速接入成功 · 正在建立飞书长连接"
-          : payload.kind === "qq" && payload.credentials
-            ? "扫码快速接入成功 · 正在建立 QQ 长连接"
-            : payload.kind === "wechat" && payload.credentials
-              ? "扫码快速接入成功 · 正在建立微信长轮询"
-              : payload.kind === "wecom" && payload.credentials
-                ? "扫码快速接入成功 · 正在建立企业微信长连接"
-                : payload.kind === "dingtalk" && payload.credentials
-                  ? "扫码快速接入成功 · 正在建立钉钉 Stream 长连接"
-                  : "扫码快速接入成功";
-      const saved = {
-        id: savedId,
-        kind: payload.kind,
-        role: "im" as const,
-        label: payload.label,
-        enabled: true,
-        ...(payload.botName ? { botName: payload.botName } : {}),
-        ...(payload.endpoint ? { endpoint: payload.endpoint } : {}),
-        ...(payload.accountHint ? { accountHint: payload.accountHint } : {}),
-        ...(payload.region ? { region: payload.region } : {}),
-        ...(ownerPaired !== undefined ? { ownerPaired } : {}),
-        note: payload.note,
-        lastTestedAt: Date.now(),
-        lastTestOk: true,
-        lastTestMessage: statusMsg,
-      };
-      const nextConnectors =
-        matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
-      const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
-      this.reconfigure("config", actor, `social provision: ${said}`, {
-        welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials ? new Set([savedId]) : undefined,
-      });
-      return this.enrichConnector(saved);
-    },
-    onDiagnostic: (diag) => {
-      this.events.record({
-        kind: "assistant.social_provision",
-        level: "warn",
-        msg: "social qr provision failed",
-        data: {
-          attemptId: diag.attemptId,
-          platform: diag.platform,
-          stage: diag.stage,
-          errorCode: diag.errorCode,
-          referenceId: diag.referenceId,
-          ...(diag.httpStatus !== undefined ? { httpStatus: diag.httpStatus } : {}),
-          ...(diag.providerCode ? { providerCode: diag.providerCode } : {}),
-        },
-      });
-    },
-  });
+  private socialProvisioner!: SocialProvisioner;
+  private buildSocialProvisioner(opts: RelayOptions): SocialProvisioner {
+    return new SocialProvisioner({
+      ...(opts.socialProvisionFetch ? { fetchImpl: opts.socialProvisionFetch } : {}),
+      ...(opts.socialProvisionPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.socialProvisionPollIntervalMs } : {}),
+      onConnected: async (payload, actor, attemptId) => {
+        const existing = this.eff.view.connectors ?? [];
+        const payloadEpNorm = payload.endpoint ? payload.endpoint.replace(/\/+$/, "") : "";
+        const matchIdx = existing.findIndex(
+          (c) =>
+            (c.kind === payload.kind || (payload.kind === "wecom" && c.endpoint?.startsWith("wecom://")) || (payload.kind === "dingtalk" && c.endpoint?.startsWith("dingtalk://"))) &&
+            ((payloadEpNorm && (c.endpoint ?? "").replace(/\/+$/, "") === payloadEpNorm) || (payload.accountHint && c.accountHint === payload.accountHint)),
+        );
+        const base = matchIdx >= 0 ? existing[matchIdx]! : null;
+        const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
+        const ownerPaired = payload.credentials?.kind === "feishu" || payload.credentials?.kind === "qq" ? Boolean(payload.credentials.ownerOpenId)
+          : payload.credentials?.kind === "wechat" ? Boolean(payload.credentials.ownerIlinkId)
+          : payload.credentials?.kind === "wecom" ? Boolean(payload.credentials.ownerUserId)
+          : payload.credentials?.kind === "dingtalk" ? Boolean(payload.credentials.ownerStaffId) : undefined;
+        const statusMsg = payload.credentials
+          ? ({ feishu: "扫码快速接入成功 · 正在建立飞书长连接", qq: "扫码快速接入成功 · 正在建立 QQ 长连接", wechat: "扫码快速接入成功 · 正在建立微信长轮询", wecom: "扫码快速接入成功 · 正在建立企业微信长连接", dingtalk: "扫码快速接入成功 · 正在建立钉钉 Stream 长连接" } as Partial<Record<string, string>>)[payload.kind] ?? "扫码快速接入成功"
+          : "扫码快速接入成功";
+        const saved = {
+          id: savedId, kind: payload.kind, role: "im" as const, label: payload.label, enabled: true,
+          ...(payload.botName ? { botName: payload.botName } : {}), ...(payload.endpoint ? { endpoint: payload.endpoint } : {}),
+          ...(payload.accountHint ? { accountHint: payload.accountHint } : {}), ...(payload.region ? { region: payload.region } : {}),
+          ...(ownerPaired !== undefined ? { ownerPaired } : {}), note: payload.note, lastTestedAt: Date.now(), lastTestOk: true, lastTestMessage: statusMsg,
+        };
+        const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
+        this.connectorSetupFlow.beginExternalConnect(savedId);
+        try {
+          const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
+          this.reconfigure("config", actor, `social provision: ${said}`, {
+            welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials ? new Set([savedId]) : undefined,
+          });
+        } finally {
+          this.connectorSetupFlow.endExternalConnect(savedId);
+        }
+        this.connectorSetupFlow.notifyExternalConnectorReady(saved.kind, saved.id, saved.label, {
+          configuredVia: actor === "connector_setup_card" ? "inline_card" : "settings",
+          ...(saved.accountHint ? { accountHint: saved.accountHint } : {}),
+          ...(attemptId ? { sourceAttemptId: attemptId } : {}),
+        });
+        return this.enrichConnector(saved);
+      },
+      onDiagnostic: (diag) => {
+        this.events.record({
+          kind: "assistant.social_provision", level: "warn", msg: "social qr provision failed",
+          data: { attemptId: diag.attemptId, platform: diag.platform, stage: diag.stage, errorCode: diag.errorCode, referenceId: diag.referenceId, ...(diag.httpStatus !== undefined ? { httpStatus: diag.httpStatus } : {}), ...(diag.providerCode ? { providerCode: diag.providerCode } : {}) },
+        });
+      },
+    });
+  }
   private hostConns = new Map<string, Conn>();
   private viewerConns = new Map<string, Set<Conn>>();
   private agents = new Map<string, Agent[]>();
@@ -793,13 +771,37 @@ export class Relay {
         resolveAcpHarnesses: (deviceId) => this.resolveOrProbeAcpHarnesses(deviceId),
       },
     });
+    this.socialProvisioner = this.buildSocialProvisioner(opts);
     this.connectorSetupFlow = new ConnectorSetupFlow({
       store: this.store, config: this.config, connectorTester: this.connectorTester, turnMailbox: this.turnMailbox,
       getItemById: (id) => this.assistant.findItemById(id), upsertItem: (item) => this.assistant.upsertConnectorSetupCardItem(item),
       broadcastConnectorReady: (ev, item) => this.assistant.broadcastConnectorReady(ev, item),
       onConfigMutated: (by, reason) => this.reconfigure("config", by, reason), onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
+      prewarmQrProvision: (platform, actor, waitMs) => this.socialProvisioner.beginReady(platform, actor, waitMs),
+      cancelQrProvision: (id) => { this.socialProvisioner.cancel(id); },
+      getFeishuBridge: () => this.feishuBridge,
       verifyImCredentials: opts.connectorProbe ? undefined : createImCredentialVerifier(() => ({ feishu: this.feishuBridge, qq: this.qqBridge, wechat: this.wechatBridge, wecom: this.wecomBridge, dingtalk: this.dingtalkBridge }), () => this.config),
       ...(opts.connectorDynamicFetch ? { dynamicFetch: opts.connectorDynamicFetch } : {}), ...(opts.connectorDynamicLookup ? { dynamicLookup: opts.connectorDynamicLookup } : {}),
+    });
+    this.feishuUserOAuth = new FeishuUserOAuthManager({
+      store: this.store, sealer,
+      ...(opts.feishuUserOAuthFetch ? { fetchImpl: opts.feishuUserOAuthFetch } : {}),
+      ...(opts.feishuUserOAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.feishuUserOAuthPollIntervalMs } : {}),
+      resolveAppCredentials: ({ connectorId, region }) => {
+        const list = this.eff.connectors.filter((c) => c.kind === "feishu" && (!connectorId || c.id === connectorId));
+        for (const c of list) {
+          const sec = this.config.getConnectorSecret(c.id);
+          if (sec?.kind === "feishu" && sec.appId && sec.appSecret && (!region || sec.region === region)) {
+            return { connectorId: c.id, region: sec.region, appId: sec.appId, appSecret: sec.appSecret, label: c.label };
+          }
+        }
+        return null;
+      },
+      onAuthorized: (info) => {
+        this.connectorSetupFlow.notifyExternalConnectorReady("feishu", info.connectorId, info.region === "lark" ? "Lark" : "飞书", {
+          configuredVia: "inline_card", ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        });
+      },
     });
     this.assistant.setConnectorSetupFlow(this.connectorSetupFlow);
     this.assistant.onNotice((notice) => {
@@ -823,6 +825,9 @@ export class Relay {
         return rec?.kind === "feishu" ? rec : null;
       },
       saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
+      getUserAccessToken: (id) => this.feishuUserOAuth.getValidUserAccessToken(id),
+      resolveFallbackUserOAuthConnectorId: () => this.feishuUserOAuth.getFirstAuthorizedConnectorId(),
+      ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
       onMetadataUpdated: (connectorId, patch) => {
         const cur = this.eff.view.connectors ?? [];
         const target = cur.find((c) => c.id === connectorId);
@@ -1423,6 +1428,7 @@ export class Relay {
     this.teaFedHubPubKeyCache.clear();
     this.syncHeartbeat();
     this.socialProvisioner.close();
+    this.feishuUserOAuth.close();
     this.connectorSetupFlow.dispose();
     this.portalStreams.close();
     for (const s of this.streams.values()) s.binaryQueue?.dispose();
@@ -3838,31 +3844,10 @@ export class Relay {
       }
       return;
     }
-    if (req.method === "POST" && path === "/v1/assistant/social/provision/start") {
-      const body = (await readJson(req, 8 * 1024)) ?? {};
-      if (!isSocialQrPlatform(body.platform)) {
-        sendError(res, 400, "bad_request", "暂不支持该平台的扫码接入");
-        return;
-      }
-      const actorName = auth === "admin" ? "admin" : auth.name;
-      const view = await this.socialProvisioner.beginReady(body.platform, actorName);
-      sendJson(res, 200, view);
-      return;
-    }
-    const spPoll = /^\/v1\/assistant\/social\/provision\/(sp_[A-Za-z0-9_-]{4,32})$/.exec(path);
-    if (spPoll && req.method === "GET") {
-      const view = this.socialProvisioner.poll(spPoll[1]!);
-      if (!view) sendError(res, 404, "not_found", "扫码会话不存在或已过期");
-      else sendJson(res, 200, view);
-      return;
-    }
-    const spCancel = /^\/v1\/assistant\/social\/provision\/(sp_[A-Za-z0-9_-]{4,32})\/cancel$/.exec(path);
-    if (spCancel && req.method === "POST") {
-      const view = this.socialProvisioner.cancel(spCancel[1]!);
-      if (!view) sendError(res, 404, "not_found", "扫码会话不存在或已过期");
-      else sendJson(res, 200, view);
-      return;
-    }
+    if (await handleSocialProvisionAndFeishuOAuthRoutes({
+      req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
+      socialProvisioner: this.socialProvisioner, feishuUserOAuth: this.feishuUserOAuth, readJson, sendJson, sendError,
+    })) return;
     if (req.method === "POST" && path === "/v1/assistant/connectors/ingest") {
       const body = (await readJson(req, 64 * 1024)) ?? {};
       const connectorId = str(body.connectorId, 48) ?? "custom";

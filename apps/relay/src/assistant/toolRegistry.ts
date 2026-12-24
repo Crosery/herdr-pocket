@@ -53,7 +53,7 @@ export const READ_ONLY_TOOLS = new Set([
   "list_launchers", "list_agent_models", "list_spaces", "search_sessions",
   "list_sessions", "read_session", "usage", "quotas", "alerts", "costs",
   "read_logs", "list_reminders", "list_user_memory", "recall_memories",
-  "list_calendar_tasks", "computer_devices", "goal_status",
+  "list_calendar_tasks", "computer_devices", "goal_status", "connector_feishu_user_query",
   LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS, ...FIVE_LAYER_READ_ONLY_TOOLS,
 ]);
 
@@ -109,6 +109,8 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     NOTIFY_OWNER_TOOL_NAME,
     ACK_INCIDENT_TOOL_NAME,
     SEARCH_TOOLS_TOOL_NAME,
+    "connector_feishu_user_query",
+    "connector_feishu_user_send",
     ...Object.values(CHANNEL_REPLY_TOOL_MAP),
   ]),
   partner: new Set(["tea_list_peers", "tea_ask_peer", "tea_send_peer_message", "tea_reply_peer", "tea_poll_peer_reply"]),
@@ -669,6 +671,7 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     connector_github_api: "调用 GitHub 接口", connector_email_bridge: "检查邮箱通道",
     connector_calendar_sync: "读取外部日历", connector_webhook_dispatch: "检查 Webhook 通道",
     connector_rss_read: "读取 RSS 订阅", connector_custom_api: "调用外部接口",
+    connector_feishu_user_query: "查询本人飞书消息与联系人", connector_feishu_user_send: "以本人身份发送飞书消息",
     assistant_service_list: `查看托管服务${dev}`, assistant_service_register: `登记托管服务${dev}`,
     assistant_service_restart: `重启托管服务${dev}`, assistant_service_logs: `查看服务日志${dev}`,
     assistant_service_stop: `停止托管服务${dev}`, subagent_spawn: "派发并行子任务",

@@ -45,7 +45,7 @@ export interface ProvisionedConnectorPayload {
 }
 
 export interface SocialProvisionDeps {
-  onConnected: (payload: ProvisionedConnectorPayload, actor: string) => Promise<AssistantConnectorConfig>;
+  onConnected: (payload: ProvisionedConnectorPayload, actor: string, attemptId?: string) => Promise<AssistantConnectorConfig>;
   onDiagnostic?: (diag: SocialProvisionDiagnostic) => void;
   fetchImpl?: typeof fetch;
   ttlMs?: number;
@@ -455,24 +455,22 @@ export class SocialProvisioner {
   }
 
   /** Starts QR provisioning and awaits the initial QR code (typically ~150-300ms) so the UI renders immediately. */
-  async beginReady(
-    platform: SocialQrPlatform,
-    actor = "user",
-    waitMs = BEGIN_READY_WAIT_MS,
-  ): Promise<SocialProvisionAttemptView> {
+  async beginReady(platform: SocialQrPlatform, actor = "user", waitMs = BEGIN_READY_WAIT_MS): Promise<SocialProvisionAttemptView> {
     const attempt = this.createAttempt(platform, actor);
-    await Promise.race([
-      attempt.qrReady,
-      new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([attempt.qrReady, new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     return this.toView(attempt);
   }
 
   private createAttempt(platform: SocialQrPlatform, actor: string): InternalAttempt {
     this.evict();
-    // Supersede any existing open attempt for the same platform so rapid retries cannot race.
+    // Supersede any existing open non-saving attempt for the same platform so rapid retries cannot race.
     for (const prev of this.attempts.values()) {
-      if (prev.platform === platform && this.isOpen(prev)) {
+      if (prev.platform === platform && this.isOpen(prev) && prev.status !== "saving") {
         prev.status = "cancelled";
         prev.statusText = "已被新的扫码会话替代";
         prev.controller.abort();
@@ -481,21 +479,11 @@ export class SocialProvisioner {
     const createdAt = this.now();
     const id = `sp_${randomUUID().slice(0, 12)}`;
     let resolveQrReady!: () => void;
-    const qrReady = new Promise<void>((resolve) => {
-      resolveQrReady = resolve;
-    });
+    const qrReady = new Promise<void>((resolve) => { resolveQrReady = resolve; });
     const attempt: InternalAttempt = {
-      id,
-      platform,
-      status: "starting",
-      instruction: INSTRUCTIONS[platform],
-      statusText: "正在向平台申请二维码…",
-      createdAt,
-      expiresAt: createdAt + this.ttlMs,
-      actor,
-      controller: new AbortController(),
-      qrReady,
-      resolveQrReady,
+      id, platform, status: "starting", instruction: INSTRUCTIONS[platform],
+      statusText: "正在向平台申请二维码…", createdAt, expiresAt: createdAt + this.ttlMs,
+      actor, controller: new AbortController(), qrReady, resolveQrReady,
     };
     this.attempts.set(id, attempt);
     void this.run(attempt);
@@ -506,11 +494,8 @@ export class SocialProvisioner {
     const attempt = this.attempts.get(id);
     if (!attempt) return null;
     if (this.isOpen(attempt) && attempt.status !== "saving" && this.now() > attempt.expiresAt) {
-      attempt.status = "expired";
-      attempt.errorCode = "expired";
-      attempt.stage = "qr.poll";
-      attempt.statusText = "二维码已过期，请重新生成";
-      attempt.hint = "点击「刷新二维码」重新扫码即可。";
+      attempt.status = "expired"; attempt.errorCode = "expired"; attempt.stage = "qr.poll";
+      attempt.statusText = "二维码已过期，请重新生成"; attempt.hint = "点击「刷新二维码」重新扫码即可。";
       attempt.controller.abort();
     }
     return this.toView(attempt);
@@ -519,6 +504,7 @@ export class SocialProvisioner {
   cancel(id: string): SocialProvisionAttemptView | null {
     const attempt = this.attempts.get(id);
     if (!attempt) return null;
+    if (attempt.status === "saving" || attempt.status === "connected") return this.toView(attempt);
     if (this.isOpen(attempt)) {
       attempt.status = "cancelled";
       attempt.statusText = "已取消扫码接入";
@@ -608,7 +594,7 @@ export class SocialProvisioner {
       attempt.statusText = "扫码已确认，正在保存账号配置…";
       let saved: AssistantConnectorConfig;
       try {
-        saved = await this.deps.onConnected(payload, attempt.actor);
+        saved = await this.deps.onConnected(payload, attempt.actor, attempt.id);
       } catch {
         throw new ProvisionFailure(
           "credentials_save_failed",
@@ -915,6 +901,7 @@ export class SocialProvisioner {
         continue;
       }
       if (polled.client_id && polled.client_secret) {
+        attempt.status = "saving"; attempt.qrUrl = undefined; attempt.statusText = "扫码已确认，正在保存账号配置…";
         const isLark = polled.user_info?.tenant_brand === "lark" || baseUrl.includes("larksuite.com");
         const region = isLark ? "lark" : "feishu";
         const appId = polled.client_id.trim();
