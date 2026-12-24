@@ -4247,7 +4247,7 @@ export const mockApi = {
             author: "OpenCU contributors (Daily-AC)",
             repoUrl: "https://github.com/Daily-AC/opencu",
             license: "MIT",
-            version: "0.9.2",
+            version: "0.9.5",
           },
           checks: [
             { id: "macos_permissions", label: "macOS 辅助功能与录屏权限", status: "ok" as const, detail: "演示模式已就绪" },

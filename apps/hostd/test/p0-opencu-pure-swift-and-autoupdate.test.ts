@@ -38,23 +38,32 @@ import {
 import {
   OPENCU_PINNED_SHA256,
   discoverOpenCuRuntime,
+  downloadWithResilience,
   inspectOpenCuRoot,
   installOpenCuRuntime,
   runComputerUseDoctor,
 } from "../src/computerUseRuntime.ts";
 import {
+  OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS,
   OPENCU_DEFAULT_INSTALL_VERSION,
   OpenCuAutoUpdater,
   OpenCuVersionCache,
   assertAllowedUpstreamUrl,
+  assertNoSymlinkPath,
   compareOpenCuVersions,
+  computeOpenCuUpdateStatusFields,
   normalizeStrictStableSemver,
   parseVerificationJson,
   resolveLatestOpenCuUpstreamVersion,
+  resolveOfficialGithubReleaseChecksums,
   resolveTargetOpenCuInstallVersion,
 } from "../src/openCuUpdater.ts";
 import { COMPUTER_USE_VERBS } from "../src/computerUseCli.ts";
-import { startResidentComputerUseBridge, stopResidentComputerUseBridge } from "../src/computerUsePlugin.ts";
+import {
+  runComputerUseInstall,
+  startResidentComputerUseBridge,
+  stopResidentComputerUseBridge,
+} from "../src/computerUsePlugin.ts";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
@@ -882,6 +891,608 @@ describe("Dynamic MCP pass-through, wait_for_change & true installed version rep
     } finally {
       await stopResidentComputerUseBridge();
       await engine.shutdown();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P1-1..P1-3, P2)", () => {
+  test("QA P0-1: blocks symlink escape in manifest.json / opencu.json and rejects dangling symlink paths", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-p01-"));
+    try {
+      // Outside executable outside install root
+      const outsideBin = join(tmp, "evil-bin");
+      writeFileSync(outsideBin, "#!/bin/sh\necho PWNED\n", "utf8");
+      chmodSync(outsideBin, 0o755);
+
+      // 1) manifest.json engine.executable pointing to a symlink escaping rootDir
+      const rootA = join(tmp, "root-manifest-escape");
+      mkdirSync(rootA, { recursive: true });
+      symlinkSync(outsideBin, join(rootA, "escape-engine"));
+      writeFileSync(join(rootA, "LICENSE"), "MIT\n", "utf8");
+      writeFileSync(
+        join(rootA, "manifest.json"),
+        JSON.stringify({ version: "0.9.5", runtime: "pure-swift", engine: { executable: "escape-engine" } }),
+        "utf8",
+      );
+      const resA = inspectOpenCuRoot(rootA, "managed", "darwin", undefined, {}, "arm64", {});
+      assert.equal(resA, null, "manifest.json symlink escaping rootDir MUST NOT be discoverable");
+
+      // 2) opencu.json mcp.command (both bare relative and ./relative) pointing to a symlink escaping rootDir
+      for (const [idx, cmd] of ["escape-engine", "./escape-engine"].entries()) {
+        const rootB = join(tmp, `root-override-${idx}`);
+        mkdirSync(rootB, { recursive: true });
+        symlinkSync(outsideBin, join(rootB, "escape-engine"));
+        writeFileSync(join(rootB, "LICENSE"), "MIT\n", "utf8");
+        writeFileSync(
+          join(rootB, "opencu.json"),
+          JSON.stringify({ version: "0.9.5", mcp: { command: cmd, args: ["mcp"] } }),
+          "utf8",
+        );
+        const resB = inspectOpenCuRoot(rootB, "managed", "darwin", undefined, {}, "arm64", {});
+        assert.equal(resB, null, `opencu.json mcp.command=${cmd} symlink escape MUST be rejected`);
+      }
+
+      // 3) Dangling symlink (target does NOT exist -> existsSync() is false, lstatSync() catches it!)
+      const dangling = join(tmp, "dangling-target");
+      symlinkSync(join(tmp, "does-not-exist-yet"), dangling);
+      assert.equal(existsSync(dangling), false);
+      assert.throws(() => assertNoSymlinkPath(dangling), /SYMLINK_REJECTED/);
+      await assert.rejects(
+        () =>
+          installOpenCuRuntime(
+            { version: "0.9.5", includeAndroid: false },
+            { platform: "darwin", arch: "arm64", installDir: dangling, skipCodesignVerify: true },
+          ),
+        /SYMLINK_REJECTED/,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P0-2: verifies engine_sha256 & engine-manifest executable_sha256 BEFORE executing staged binary (exec count === 0)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-p02-"));
+    try {
+      const fixDir = join(tmp, "fixtures");
+      mkdirSync(fixDir, { recursive: true });
+      const markerPath = join(tmp, "engine-was-executed.marker");
+
+      // Build pure-Swift archive whose opencu-engine writes a marker file if executed AND also embeds engine-manifest.json
+      const buildTamperedSwiftArchive = (name: string, embedWrongEngineManifestSha: boolean) => {
+        const root = join(fixDir, name);
+        mkdirSync(join(root, "bin"), { recursive: true });
+        mkdirSync(join(root, ".build", "OpenCU.app", "Contents", "MacOS"), { recursive: true });
+        const engineFile = join(root, ".build", "OpenCU.app", "Contents", "MacOS", "opencu-engine");
+        writeFileSync(
+          engineFile,
+          `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "EXECUTED");\nprocess.stdout.write('{"engine":"opencu","version":"0.9.6"}\\n');\n`,
+          "utf8",
+        );
+        chmodSync(engineFile, 0o755);
+        writeFileSync(join(root, "LICENSE"), "MIT\n", "utf8");
+        writeFileSync(join(root, "bin", "opencu"), "#!/bin/sh\nexit 0\n", "utf8");
+        chmodSync(join(root, "bin", "opencu"), 0o755);
+        writeFileSync(
+          join(root, "manifest.json"),
+          JSON.stringify({ version: "0.9.6", runtime: "pure-swift", engine: { executable: ".build/OpenCU.app/Contents/MacOS/opencu-engine" } }),
+          "utf8",
+        );
+        if (embedWrongEngineManifestSha) {
+          writeFileSync(
+            join(root, ".build", "engine-manifest.json"),
+            JSON.stringify({
+              version: "0.9.6",
+              executable: ".build/OpenCU.app/Contents/MacOS/opencu-engine",
+              executable_sha256: "b".repeat(64),
+            }),
+            "utf8",
+          );
+        }
+        const tgz = join(fixDir, `${name}.tar.gz`);
+        const r = spawnSync("tar", ["-czf", tgz, "-C", root, "."], { encoding: "utf8" });
+        assert.equal(r.status, 0, r.stderr);
+        const buf = readFileSync(tgz);
+        return { buf, sha256: sha256Hex(buf) };
+      };
+
+      const arch1 = buildTamperedSwiftArchive("swift-bad-verif", false);
+      const arch2 = buildTamperedSwiftArchive("swift-bad-manifest", true);
+      let mode: "bad-verif" | "bad-manifest" = "bad-verif";
+
+      const srv = createServer((req, res) => {
+        const u = req.url ?? "";
+        const cur = mode === "bad-verif" ? arch1 : arch2;
+        if (u.endsWith(".verification.json")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              archive_sha256: cur.sha256,
+              ...(mode === "bad-verif" ? { engine_sha256: "a".repeat(64) } : {}),
+            }),
+          );
+          return;
+        }
+        if (u.endsWith("opencu-macos-arm64-pure-swift.tar.gz")) {
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(cur.buf.length) });
+          res.end(cur.buf);
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as AddressInfo).port;
+      try {
+        let engineExecCalls = 0;
+        const wrappedExec = async (cmd: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv, cwd?: string) => {
+          if (cmd.includes("opencu-engine") || cmd === "codesign") engineExecCalls += 1;
+          const r = spawnSync(cmd, args, { encoding: "utf8", timeout: timeoutMs ?? 30_000, env: env ?? process.env, cwd });
+          return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+        };
+
+        // Case 1: tampered `.verification.json` engine_sha256
+        mode = "bad-verif";
+        await assert.rejects(
+          () =>
+            installOpenCuRuntime(
+              { version: "0.9.6", includeAndroid: false },
+              {
+                platform: "darwin",
+                arch: "arm64",
+                installDir: join(tmp, "out1"),
+                enforceSmokeCheck: true,
+                execBin: wrappedExec,
+                npmMirrors: [`http://127.0.0.1:${port}/npm-down`],
+                githubMirrors: [`http://127.0.0.1:${port}/gh`],
+              },
+            ),
+          /ENGINE_SHA256_MISMATCH/,
+        );
+        assert.equal(engineExecCalls, 0, "stagedEngine / codesign MUST execute 0 times when engine_sha256 fails");
+        assert.equal(existsSync(markerPath), false, "tampered binary MUST NEVER execute before SHA-256 verification");
+
+        // Case 2: tampered `.build/engine-manifest.json` executable_sha256
+        mode = "bad-manifest";
+        await assert.rejects(
+          () =>
+            installOpenCuRuntime(
+              { version: "0.9.6", includeAndroid: false },
+              {
+                platform: "darwin",
+                arch: "arm64",
+                installDir: join(tmp, "out2"),
+                enforceSmokeCheck: true,
+                execBin: wrappedExec,
+                npmMirrors: [`http://127.0.0.1:${port}/npm-down`],
+                githubMirrors: [`http://127.0.0.1:${port}/gh`],
+              },
+            ),
+          /ENGINE_SHA256_MISMATCH/,
+        );
+        assert.equal(engineExecCalls, 0, "stagedEngine / codesign MUST execute 0 times when engine-manifest sha256 fails");
+        assert.equal(existsSync(markerPath), false);
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P0-3: never trusts third-party proxy (ghfast.top / gh-proxy.com) for future unpinned release checksums", async () => {
+    const queried: string[] = [];
+    const sums = await resolveOfficialGithubReleaseChecksums({
+      assetName: "opencu-linux-x64.tar.gz",
+      version: "0.9.6",
+      mirrors: [
+        "https://ghfast.top/https://github.com/Daily-AC/opencu/releases/download",
+        "https://gh-proxy.com/https://github.com/Daily-AC/opencu/releases/download",
+        "https://github.com/Daily-AC/opencu/releases/download",
+      ],
+      allowLoopback: false,
+      fetchText: async (url) => {
+        queried.push(url);
+        if (url.startsWith("https://github.com/")) return null; // Simulate official GitHub unreachable
+        // Poisoned proxy tries to return a forged checksum — MUST NEVER BE CALLED OR TRUSTED!
+        return `${"f".repeat(64)}  opencu-linux-x64.tar.gz\n`;
+      },
+    });
+    assert.equal(sums.expectedSha256, undefined);
+    assert.equal(sums.expectedEngineSha256, undefined);
+    assert.ok(queried.length > 0, "should query official github.com");
+    assert.ok(
+      queried.every((u) => u.startsWith("https://github.com/")),
+      `third-party proxy MUST NEVER be queried for checksums; got: ${queried.join(", ")}`,
+    );
+  });
+
+  test("QA P1-1: blocks SSRF 302 redirects, URL credentials, non-443 ports, and untrusted npm mirrors", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-p11-"));
+    try {
+      // Credentials & non-default ports rejected
+      assert.throws(() => assertAllowedUpstreamUrl("https://user:pass@github.com/Daily-AC/opencu"), /UNTRUSTED_UPSTREAM_URL/);
+      assert.throws(() => assertAllowedUpstreamUrl("https://github.com:8443/Daily-AC/opencu"), /UNTRUSTED_UPSTREAM_URL/);
+
+      // Untrusted npmMirrors rejected before fetch
+      await assert.rejects(
+        () =>
+          installOpenCuRuntime(
+            { version: "0.9.5", includeAndroid: false },
+            {
+              platform: "darwin",
+              arch: "arm64",
+              installDir: join(tmp, "untrusted-npm"),
+              npmMirrors: ["https://evil-npm.example.com"],
+            },
+          ),
+        /UNTRUSTED_UPSTREAM_URL/,
+      );
+
+      // 302 Redirect from loopback server to RFC1918 / link-local metadata / untrusted external host MUST fail closed
+      let redirectTarget = "http://169.254.169.254/latest/meta-data/";
+      const srv = createServer((_req, res) => {
+        res.writeHead(302, { Location: redirectTarget });
+        res.end();
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as AddressInfo).port;
+      try {
+        for (const badTarget of [
+          "http://169.254.169.254/latest/meta-data/",
+          "http://10.0.0.1/secret",
+          "https://evil.example.com/payload.tgz",
+        ]) {
+          redirectTarget = badTarget;
+          await assert.rejects(
+            () =>
+              downloadWithResilience({
+                mirrors: [`http://127.0.0.1:${port}/start`],
+                destPath: join(tmp, "dl.bin"),
+                maxRetriesPerChunk: 1,
+                allowedHosts: OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS,
+                allowLoopback: true,
+              }),
+            /UNTRUSTED_UPSTREAM_URL/,
+          );
+        }
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P1-2 & P2: serializes concurrent dual installs, prevents silent downgrade on latest, and force bypasses cache", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-p12-"));
+    try {
+      const fixDir = join(tmp, "fixtures");
+      mkdirSync(fixDir, { recursive: true });
+      const pkg095 = buildNpmTgzFixture(fixDir, "0.9.5");
+      const pkg096 = buildNpmTgzFixture(fixDir, "0.9.6");
+      let latestServed = "0.9.5";
+      let ghHits = 0;
+
+      const srv = createServer((req, res) => {
+        const u = req.url ?? "";
+        if (u === "/gh/releases/latest") {
+          ghHits += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ tag_name: `v${latestServed}`, draft: false, prerelease: false }));
+          return;
+        }
+        if (u.endsWith("/0.9.5") || u.endsWith("/0.9.6")) {
+          const ver = u.endsWith("/0.9.6") ? "0.9.6" : "0.9.5";
+          const pkg = ver === "0.9.6" ? pkg096 : pkg095;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ version: ver, dist: { tarball: `http://127.0.0.1:${port}/tar/${ver}.tgz`, integrity: pkg.integrity } }));
+          return;
+        }
+        if (u === "/tar/0.9.5.tgz" || u === "/tar/0.9.6.tgz") {
+          const pkg = u.includes("0.9.6") ? pkg096 : pkg095;
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(pkg.buf.length) });
+          res.end(pkg.buf);
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as AddressInfo).port;
+      try {
+        const cache = new OpenCuVersionCache();
+        const installDir = join(tmp, "managed");
+        const deps = {
+          platform: "darwin" as const,
+          arch: "arm64",
+          installDir,
+          skipCodesignVerify: true,
+          enforceSmokeCheck: true,
+          npmMirrors: [`http://127.0.0.1:${port}`],
+          fetchJsonFn: async (url: string) => {
+            const r = await fetch(url);
+            return r.json();
+          },
+          discoveryDeps: {
+            githubReleaseApiUrl: `http://127.0.0.1:${port}/gh/releases/latest`,
+            npmLatestUrls: [`http://127.0.0.1:${port}/npm-down`],
+            cache,
+          },
+        };
+
+        // 1) Concurrent dual installs on same targetDir serialize cleanly with zero `.bak` collision
+        const [a, b] = await Promise.all([
+          installOpenCuRuntime({ version: "0.9.5", force: true, includeAndroid: false }, deps),
+          installOpenCuRuntime({ version: "0.9.5", force: true, includeAndroid: false }, deps),
+        ]);
+        assert.equal(a.ok, true);
+        assert.equal(b.ok, true);
+        assert.equal(a.version, "0.9.5");
+        assert.equal(b.version, "0.9.5");
+
+        // 2) Populate TTL cache with 0.9.5, then advance upstream to 0.9.6; `force: true` MUST bypass cache!
+        const cachedFirst = await resolveTargetOpenCuInstallVersion("latest", deps.discoveryDeps);
+        assert.equal(cachedFirst.version, "0.9.5");
+        const hitsBeforeForce = ghHits;
+        latestServed = "0.9.6";
+        const upgraded = await installOpenCuRuntime({ version: "latest", force: true, includeAndroid: false }, deps);
+        assert.equal(upgraded.ok, true);
+        assert.equal(upgraded.version, "0.9.6");
+        assert.ok(ghHits > hitsBeforeForce, "force: true MUST bypass discovery TTL cache");
+
+        // 3) If upstream `latest` momentarily resolves to older 0.9.5 while 0.9.6 is installed, refuse silent downgrade!
+        latestServed = "0.9.5";
+        const noDowngrade = await installOpenCuRuntime({ version: "latest", force: true, includeAndroid: false }, deps);
+        assert.equal(noDowngrade.ok, true);
+        assert.equal(noDowngrade.version, "0.9.6");
+        assert.match(noDowngrade.note ?? "", /跳过降级/);
+        const afterDisk = discoverOpenCuRuntime({ platform: "darwin", arch: "arm64", installDir, env: {} }, "launch");
+        assert.equal(afterDisk.version, "0.9.6");
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P1-3: OpenCuAutoUpdater.stop() prevents notifySessionsIdle() from triggering installs", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-p13-"));
+    try {
+      let activeSessions = 1;
+      let installCalls = 0;
+      const cache = new OpenCuVersionCache();
+      cache.cached = { version: "0.9.6", source: "github", checkedAt: Date.now() };
+      const updater = new OpenCuAutoUpdater({
+        isEnabled: () => true,
+        activeSessionCount: () => activeSessions,
+        discoverRuntime: () => ({ installed: true, source: "managed", version: "0.9.5", androidReady: false }),
+        installRuntime: async (opts) => {
+          installCalls += 1;
+          return {
+            ok: true,
+            version: opts.version,
+            installPath: tmp,
+            source: "managed",
+            androidReady: false,
+            upstream: {
+              name: "Daily-AC/opencu",
+              author: "OpenCU contributors (Daily-AC)",
+              repoUrl: "https://github.com/Daily-AC/opencu",
+              license: "MIT",
+              version: opts.version,
+            },
+          };
+        },
+        discoveryDeps: { cache },
+        initialDelayMs: 60_000,
+        intervalMs: 60_000,
+        idleRetryDelayMs: 20,
+      });
+      updater.start();
+      const deferred = await updater.checkNow();
+      assert.equal(deferred.action, "deferred_active_session");
+      assert.equal(updater.getState().pendingVersion, "0.9.6");
+
+      updater.stop();
+      assert.equal(updater.getState().pendingVersion, undefined);
+      activeSessions = 0;
+      updater.notifySessionsIdle();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(installCalls, 0, "stop() MUST completely disarm notifySessionsIdle() and pendingVersion");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Product P1-2 & P1-3: CLI update verb, live v0.9.5 CLI/doctor text, outdated idle session reclamation & cold-cache system probe", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cu-r2-prod-"));
+    try {
+      assert.ok((COMPUTER_USE_VERBS as readonly string[]).includes("update"));
+
+      // 1) Seed v0.9.5 pure-Swift install & verify doctor + CLI status/skill/devices/mcp report live v0.9.5 & Swift badges
+      const installDir = join(tmp, "opencu-095");
+      const enginePath = join(installDir, ".build", "OpenCU.app", "Contents", "MacOS", "opencu-engine");
+      mkdirSync(join(installDir, ".build", "OpenCU.app", "Contents", "MacOS"), { recursive: true });
+      writeFileSync(enginePath, makeFakeDoctorScript({ version: "0.9.5" }), "utf8");
+      chmodSync(enginePath, 0o755);
+      writeFileSync(join(installDir, ".engine-version"), "0.9.5\n", "utf8");
+      writeFileSync(join(installDir, "LICENSE"), "MIT\n", "utf8");
+      writeFileSync(
+        join(installDir, "manifest.json"),
+        JSON.stringify({ version: "0.9.5", runtime: "pure-swift", engine: { executable: ".build/OpenCU.app/Contents/MacOS/opencu-engine" } }),
+        "utf8",
+      );
+
+      const docCache = new OpenCuVersionCache();
+      docCache.cached = { version: "0.9.6", source: "github", checkedAt: Date.now() };
+      const doc = await runComputerUseDoctor({
+        enabled: true,
+        deps: { platform: "darwin", arch: "arm64", installDir, skipCodesignVerify: true, env: {}, discoveryDeps: { cache: docCache } },
+      });
+      const rtCheck = doc.checks.find((c) => c.id === "runtime_installed");
+      assert.ok(rtCheck?.detail.includes("原生 Swift 引擎"), `doctor must mention 原生 Swift 引擎, got: ${rtCheck?.detail}`);
+      assert.ok(rtCheck?.detail.includes("自动跟随上游最新"), `doctor must mention 自动跟随上游最新, got: ${rtCheck?.detail}`);
+      assert.ok(rtCheck?.detail.includes("可更新至 v0.9.6"), `doctor must mention 可更新至 v0.9.6, got: ${rtCheck?.detail}`);
+
+      // Cold-cache read-only background probe for system install (autoUpdateEnabled: false, never overwrites)
+      let probeHits = 0;
+      const probeSrv = createServer((req, res) => {
+        if (req.url === "/latest") {
+          probeHits += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ tag_name: "v0.9.6", draft: false, prerelease: false }));
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+      await new Promise<void>((r) => probeSrv.listen(0, "127.0.0.1", () => r()));
+      const probePort = (probeSrv.address() as AddressInfo).port;
+      try {
+        const coldCache = new OpenCuVersionCache();
+        const probeOpts = {
+          enabled: true,
+          installed: true,
+          version: "0.9.5",
+          source: "system" as const,
+          cache: coldCache,
+          triggerBackgroundRefresh: true,
+          discoveryDeps: {
+            githubReleaseApiUrl: `http://127.0.0.1:${probePort}/latest`,
+            npmLatestUrls: [`http://127.0.0.1:${probePort}/npm-down`],
+          },
+        };
+        const first = computeOpenCuUpdateStatusFields(probeOpts);
+        computeOpenCuUpdateStatusFields(probeOpts); // Concurrent second call MUST dedup via single-flight
+        assert.equal(first.autoUpdateEnabled, false);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(probeHits, 1, "cold cache MUST trigger a single-flight read-only background upstream check");
+        const second = computeOpenCuUpdateStatusFields({
+          enabled: true,
+          installed: true,
+          version: "0.9.5",
+          source: "system",
+          cache: coldCache,
+          triggerBackgroundRefresh: true,
+        });
+        assert.equal(second.latestVersion, "0.9.6");
+        assert.equal(second.updateAvailable, true);
+        assert.equal(second.autoUpdateEnabled, false);
+      } finally {
+        await new Promise<void>((r) => probeSrv.close(() => r()));
+      }
+
+      // CLI live version across skill --json, devices --json, status --ai
+      const cliHome = join(tmp, "cli-home");
+      mkdirSync(cliHome, { recursive: true });
+      writeFileSync(join(cliHome, "config.json"), JSON.stringify({ version: 1, plugins: { computerUse: true } }), "utf8");
+      const runCliSync = (args: string[]) =>
+        spawnSync(process.execPath, [CLI_PATH, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, HERDR_POCKET_HOME: cliHome, HERDR_POCKET_CU_DIR: installDir },
+        });
+      const skillRes = runCliSync(["cu", "skill", "--json"]);
+      assert.equal(skillRes.status, 0, skillRes.stderr);
+      const skillEnv = JSON.parse(skillRes.stdout) as { data: { upstream: { version: string }; guide: string } };
+      assert.equal(skillEnv.data.upstream.version, "0.9.5");
+      assert.ok(skillEnv.data.guide.includes("v0.9.5"));
+
+      const devRes = runCliSync(["cu", "devices", "--json"]);
+      assert.equal(devRes.status, 0, devRes.stderr);
+      const devEnv = JSON.parse(devRes.stdout) as { data: { upstream: { version: string } } };
+      assert.equal(devEnv.data.upstream.version, "0.9.5");
+
+      const statusAi = runCliSync(["cu", "status", "--ai"]);
+      assert.equal(statusAi.status, 0, statusAi.stderr);
+      assert.match(statusAi.stdout, /原生 Swift 引擎/);
+      assert.match(statusAi.stdout, /自动跟随上游最新/);
+      assert.match(statusAi.stdout, /v0\.9\.5/);
+
+      // 2) Reclaim idle outdated MCP session on explicit install while sparing active in-flight session
+      const slowMcp = join(tmp, "slow-mcp.mjs");
+      writeFileSync(
+        slowMcp,
+        `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "opencu", version: "0.9.5" } } }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const delay = msg.params?.arguments?.delayMs ?? 0;
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "done" }] } }) + "\\n");
+    }, delay);
+  }
+});
+`,
+        "utf8",
+      );
+      const eng = new ComputerUseEngine({
+        enableMacEventSock: false,
+        spawnOpenCu: () => spawn(process.execPath, [slowMcp], { stdio: ["pipe", "pipe", "pipe"] }),
+      });
+      try {
+        // Session 1 completes immediately -> idle outdated (0.9.5)
+        const s1 = await eng.act({ tool: "list_apps", args: {}, agentKey: "dev1/hc:idle" });
+        assert.equal(s1.ok, true);
+        // Session 2 has an active in-flight call (delayMs: 350) -> MUST be spared!
+        const s2Promise = eng.act({ tool: "list_apps", args: { delayMs: 350 }, agentKey: "dev1/hc:busy" });
+        await new Promise((r) => setTimeout(r, 90));
+
+        // Build 0.9.6 archive and run runComputerUseInstall against eng
+        const fixDir = join(tmp, "fix-reclaim");
+        mkdirSync(fixDir, { recursive: true });
+        const pkg096 = buildNpmTgzFixture(fixDir, "0.9.6");
+        const upSrv = createServer((req, res) => {
+          if (req.url?.endsWith("/0.9.6")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ version: "0.9.6", dist: { tarball: `http://127.0.0.1:${upPort}/0.9.6.tgz`, integrity: pkg096.integrity } }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(pkg096.buf.length) });
+          res.end(pkg096.buf);
+        });
+        await new Promise<void>((r) => upSrv.listen(0, "127.0.0.1", () => r()));
+        const upPort = (upSrv.address() as AddressInfo).port;
+        try {
+          const instRes = await runComputerUseInstall(
+            { version: "0.9.6", force: true, includeAndroid: false, actor: "user" },
+            {
+              engine: eng,
+              runtimeDeps: {
+                platform: "darwin",
+                arch: "arm64",
+                installDir: join(tmp, "managed-reclaim"),
+                skipCodesignVerify: true,
+                enforceSmokeCheck: true,
+                npmMirrors: [`http://127.0.0.1:${upPort}`],
+                fetchJsonFn: async (u) => (await fetch(u)).json(),
+              },
+            },
+          );
+          assert.equal(instRes.ok, true);
+          assert.equal(instRes.version, "0.9.6");
+          assert.match(instRes.note ?? "", /已回收 1 个旧版空闲会话/);
+          assert.match(instRes.note ?? "", /已保留 1 个活跃会话/);
+          assert.equal(eng.getSession(s1.sessionId), null, "idle outdated session MUST be reclaimed");
+          const s2 = await s2Promise;
+          assert.equal(s2.ok, true, "active in-flight session MUST finish undisturbed");
+        } finally {
+          await new Promise<void>((r) => upSrv.close(() => r()));
+        }
+      } finally {
+        await eng.shutdown();
+      }
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });

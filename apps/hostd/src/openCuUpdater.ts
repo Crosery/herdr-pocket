@@ -16,6 +16,7 @@ import {
   OPENCU_ALLOWED_METADATA_HOSTS,
   assertAllowedUpstreamUrl,
   compareOpenCuVersions,
+  isLoopbackOriginUrl,
   normalizeStrictStableSemver,
 } from "./openCuLaunch.ts";
 
@@ -33,8 +34,11 @@ export {
   parseVerificationJson,
   readOpenCuManifestMetadata,
   resolveContainedRootPath,
+  resolveOfficialGithubReleaseChecksums,
   resolveOpenCuLaunchStrategy,
   runStagedOpenCuSmokeCheck,
+  verifyStagedOpenCuEngineIntegrity,
+  withTargetDirInstallLock,
   type OpenCuLaunchResolutionInput,
   type OpenCuLaunchResolutionResult,
   type OpenCuRootManifestMetadata,
@@ -141,7 +145,8 @@ function fetchTrustedJsonOnce(
         if ([301, 302, 303, 307, 308].includes(status) && loc && redirectsLeft > 0) {
           res.resume();
           try {
-            fetchTrustedJsonOnce(new URL(loc, urlStr).toString(), timeoutMs, allowLoopback, redirectsLeft - 1).then(
+            const nextAllowLoopback = allowLoopback && isLoopbackOriginUrl(urlStr);
+            fetchTrustedJsonOnce(new URL(loc, urlStr).toString(), timeoutMs, nextAllowLoopback, redirectsLeft - 1).then(
               (v) => finish(null, v),
               (e) => finish(e instanceof Error ? e : new Error(String(e))),
             );
@@ -377,6 +382,7 @@ export class OpenCuAutoUpdater {
 
   stop(): void {
     this.running = false;
+    this.pendingVersion = undefined;
     if (this.initialTimer) clearTimeout(this.initialTimer);
     if (this.intervalTimer) clearInterval(this.intervalTimer);
     if (this.idleRetryTimer) clearTimeout(this.idleRetryTimer);
@@ -385,8 +391,17 @@ export class OpenCuAutoUpdater {
     this.idleRetryTimer = null;
   }
 
+  recordInstalledVersion(version: string): void {
+    const clean = normalizeStrictStableSemver(version) ?? version;
+    this.lastUpdatedVersion = clean;
+    if (this.pendingVersion && compareOpenCuVersions(clean, this.pendingVersion) >= 0) {
+      this.pendingVersion = undefined;
+    }
+    this.lastError = undefined;
+  }
+
   notifySessionsIdle(): void {
-    if (!this.pendingVersion || this.opts.activeSessionCount() > 0) return;
+    if (!this.running || !this.pendingVersion || this.opts.activeSessionCount() > 0) return;
     if (this.idleRetryTimer) {
       clearTimeout(this.idleRetryTimer);
       this.idleRetryTimer = null;
@@ -522,14 +537,25 @@ export function getSharedOpenCuAutoUpdater(): OpenCuAutoUpdater | null {
   return sharedHostdUpdater;
 }
 
+export function recordInstalledOpenCuVersion(version: string): void {
+  sharedHostdUpdater?.recordInstalledVersion(version);
+}
+
 export function computeOpenCuUpdateStatusFields(opts: {
   enabled: boolean;
   installed: boolean;
   version?: string;
   source?: "managed" | "system" | "none";
   cache?: OpenCuVersionCache;
+  discoveryDeps?: OpenCuVersionDiscoveryDeps;
+  triggerBackgroundRefresh?: boolean;
 }): { latestVersion?: string; updateAvailable?: boolean; autoUpdateEnabled: boolean } {
-  const latestVersion = sharedHostdUpdater?.getState().latestVersion ?? getCachedOpenCuLatestVersion(opts.cache);
+  const cache = opts.cache ?? opts.discoveryDeps?.cache ?? SHARED_OPENCU_VERSION_CACHE;
+  const latestVersion = sharedHostdUpdater?.getState().latestVersion ?? getCachedOpenCuLatestVersion(cache);
+  const shouldTrigger = opts.triggerBackgroundRefresh ?? !process.env.NODE_TEST_CONTEXT;
+  if (opts.installed && !latestVersion && shouldTrigger && !cache.inflight && cache.nextAllowedAt <= Date.now()) {
+    void resolveLatestOpenCuUpstreamVersion({ ...opts.discoveryDeps, cache }).catch(() => undefined);
+  }
   const updateAvailable = Boolean(
     opts.installed && opts.version && latestVersion && compareOpenCuVersions(latestVersion, opts.version) > 0,
   );

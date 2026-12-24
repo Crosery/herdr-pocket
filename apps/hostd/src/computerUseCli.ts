@@ -1,7 +1,7 @@
 /**
  * Tri-mode (`--human` / `--ai` / `--json`) CLI and stdio MCP proxy for the
  * optional `computer-use` plugin (`hrp plugin computer-use` / alias `hrp cu`),
- * powered by Daily-AC/opencu (v0.9.2, MIT, https://github.com/Daily-AC/opencu).
+ * powered by Daily-AC/opencu (MIT, https://github.com/Daily-AC/opencu).
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -35,7 +35,7 @@ import {
   subscribeComputerUseNotifications,
   usedStandaloneComputerUseEngine,
 } from "./computerUsePlugin.ts";
-import { OPENCU_UPSTREAM, OPENCU_VERSION } from "./computerUseRuntime.ts";
+import { OPENCU_UPSTREAM, OPENCU_VERSION, discoverOpenCuRuntime } from "./computerUseRuntime.ts";
 import { resolveTargetOpenCuInstallVersion } from "./openCuUpdater.ts";
 import { loadConfig } from "./config.ts";
 
@@ -46,10 +46,23 @@ export interface ComputerUseCliContext {
 }
 
 export const COMPUTER_USE_VERBS = [
-  "status", "doctor", "install", "devices", "sessions",
+  "status", "doctor", "install", "update", "devices", "sessions",
   "desktop", "apps", "state", "wait", "click", "drag", "type", "paste", "key", "scroll",
   "set-value", "select-text", "secondary", "activate", "batch", "call", "handoff", "close", "mcp", "skill",
 ] as const;
+
+function resolveLiveCliUpstream(
+  status?: { installed?: boolean; enabled?: boolean; version?: string; upstream?: typeof OPENCU_UPSTREAM } | null,
+  opts?: { preserveIsolatedDefault?: boolean },
+): typeof OPENCU_UPSTREAM {
+  if (opts?.preserveIsolatedDefault && process.env.HERDR_POCKET_HOME && !process.env.HERDR_POCKET_CU_DIR && !status?.enabled && !hasLiveComputerUseBridge()) {
+    return OPENCU_UPSTREAM;
+  }
+  if (status?.upstream?.version) return status.upstream;
+  if (status?.version) return { ...OPENCU_UPSTREAM, version: status.version };
+  const found = discoverOpenCuRuntime(undefined, "inspect");
+  return found.installed && found.version ? { ...OPENCU_UPSTREAM, version: found.version } : OPENCU_UPSTREAM;
+}
 
 export const COMPUTER_USE_SKILL_GUIDE = [
   "# Herdr Pocket Computer Use (`hrp plugin computer-use` / `hrp cu`)",
@@ -88,8 +101,8 @@ const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
     id: "setup",
     label: "状态与环境",
     tone: "emerald",
-    purpose: "查看状态、诊断权限/OS、按需安装 OpenCU、列设备与会话",
-    verbs: ["status", "doctor", "install", "devices", "sessions", "skill"],
+    purpose: "查看状态、诊断权限/OS、按需安装/更新 OpenCU、列设备与会话",
+    verbs: ["status", "doctor", "install", "update", "devices", "sessions", "skill"],
   },
   {
     id: "desktop",
@@ -118,6 +131,7 @@ const CU_SUBCOMMAND_HELP: Record<string, string> = {
   status: "cu status [--devices] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
   doctor: "cu doctor [--target host|android:<serial>] [--serial <serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
   install: "cu install [--version latest|X.Y.Z] [--force] [--no-android]   Install verified Daily-AC/opencu runtime (interactive human TTY only).",
+  update: "cu update [--version latest|X.Y.Z] [--no-android]   Update Daily-AC/opencu runtime to latest verified upstream release.",
   devices: "cu devices [--json]   List local host desktop and connected Android 14+ (API 34+) ADB devices.",
   sessions: "cu sessions [--json]   List persistent Computer Use sessions.",
   desktop: "cu desktop start|stop|status [--target ...]   Manage isolated Agent Desktop / virtual display.",
@@ -276,6 +290,7 @@ export async function renderComputerUsePluginHome(
   const status = await getComputerUseStatus().catch(() => null);
   const enabled = Boolean(status?.enabled);
   const installed = Boolean(status?.installed);
+  const liveUpstream = resolveLiveCliUpstream(status, { preserveIsolatedDefault: true });
 
   const next = !enabled
     ? ["hrp config set plugins.computerUse true", `${prefix} doctor`, `${prefix} install`]
@@ -285,35 +300,12 @@ export async function renderComputerUsePluginHome(
 
   if (ctx.mode === "json") {
     const data = {
-      plugin: {
-        id: "computer-use",
-        cliName: "computer-use",
-        prefix,
-        aliases: ["hrp cu", "herdr-pocket cu"],
-        configKey: "plugins.computerUse",
-      },
-      upstream: OPENCU_UPSTREAM,
-      status: status ?? {
-        enabled: false,
-        installed: false,
-        upstream: OPENCU_UPSTREAM,
-        sessions: [],
-      },
+      plugin: { id: "computer-use", cliName: "computer-use", prefix, aliases: ["hrp cu", "herdr-pocket cu"], configKey: "plugins.computerUse" },
+      upstream: liveUpstream,
+      status: status ?? { enabled: false, installed: false, upstream: liveUpstream, sessions: [] },
       ...(sub && CU_SUBCOMMAND_HELP[sub] ? { subcommand: { name: sub, usage: CU_SUBCOMMAND_HELP[sub] } } : {}),
-      loop: [
-        `${prefix} doctor`,
-        `${prefix} devices`,
-        `${prefix} state <app> [--screenshot]`,
-        `${prefix} click|type|paste|key|scroll|batch ...`,
-        `${prefix} handoff --reason "<why>"`,
-        `${prefix} close`,
-      ],
-      groups: CU_HELP_GROUPS.map((g) => ({
-        id: g.id,
-        label: g.label,
-        purpose: g.purpose,
-        commands: g.verbs.map((v) => ({ verb: v, usage: CU_SUBCOMMAND_HELP[v] ?? v })),
-      })),
+      loop: [`${prefix} doctor`, `${prefix} devices`, `${prefix} state <app> [--screenshot]`, `${prefix} click|type|paste|key|scroll|batch ...`, `${prefix} handoff --reason "<why>"`, `${prefix} close`],
+      groups: CU_HELP_GROUPS.map((g) => ({ id: g.id, label: g.label, purpose: g.purpose, commands: g.verbs.map((v) => ({ verb: v, usage: CU_SUBCOMMAND_HELP[v] ?? v })) })),
     };
     printJsonEnvelope(opts?.isHelp ? "plugin computer-use help" : "plugin computer-use", data, { next });
     return;
@@ -321,15 +313,12 @@ export async function renderComputerUsePluginHome(
 
   if (ctx.mode === "ai") {
     const lines = [
-      `hrp plugin computer-use · ${enabled ? "enabled" : "disabled"} · ${installed ? `installed v${status?.version || OPENCU_VERSION}` : "not-installed"}`,
-      `upstream: ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}) · ${OPENCU_UPSTREAM.repoUrl}`,
+      `hrp plugin computer-use · ${enabled ? "enabled" : "disabled"} · ${installed ? `installed v${status?.version || liveUpstream.version}` : "not-installed"}`,
+      `upstream: ${liveUpstream.name} v${liveUpstream.version} (${liveUpstream.license}) · ${liveUpstream.repoUrl}`,
       `aliases: hrp cu | herdr-pocket cu`,
       ...(sub && CU_SUBCOMMAND_HELP[sub] ? [`usage: ${CU_SUBCOMMAND_HELP[sub]}`] : []),
       "",
-      formatMarkdownTable(
-        ["group", "verbs", "purpose"],
-        CU_HELP_GROUPS.map((g) => [g.id, g.verbs.join(" "), g.purpose]),
-      ),
+      formatMarkdownTable(["group", "verbs", "purpose"], CU_HELP_GROUPS.map((g) => [g.id, g.verbs.join(" "), g.purpose])),
       "",
       `loop: doctor -> devices -> state <app> -> click|type|paste|key|batch -> close`,
       `mcp_proxy: ${prefix} mcp [--target host|android:<serial>]`,
@@ -343,16 +332,13 @@ export async function renderComputerUsePluginHome(
   const stateLabel = !enabled
     ? `${st.dot("off")} 未启用 ${st.dim("(hrp config set plugins.computerUse true)")}`
     : installed
-      ? `${st.dot("ok")} 已启用 · OpenCU v${status?.version || OPENCU_VERSION} (${status?.source || "managed"})`
+      ? `${st.dot("ok")} 已启用 · OpenCU v${status?.version || liveUpstream.version} (${status?.source || "managed"})`
       : `${st.dot("warn")} 已启用 · 尚未安装 OpenCU 运行时 ${st.dim(`(${prefix} install)`)}`;
 
   const lines = [
     st.section("跨端桌面操控插件 (Computer Use)", "pink", `${prefix} · 别名 hrp cu`),
     st.kvRow("状态", stateLabel),
-    st.kvRow(
-      "上游引擎",
-      `${st.bold(OPENCU_UPSTREAM.name)} ${st.dim(`v${OPENCU_UPSTREAM.version} · ${OPENCU_UPSTREAM.license}`)}  ${st.cyan(OPENCU_UPSTREAM.repoUrl)}`,
-    ),
+    st.kvRow("上游引擎", `${st.bold(liveUpstream.name)} ${st.dim(`v${liveUpstream.version} · ${liveUpstream.license}`)}  ${st.cyan(liveUpstream.repoUrl)}`),
     ...(sub && CU_SUBCOMMAND_HELP[sub] ? ["", st.kvRow("子命令", CU_SUBCOMMAND_HELP[sub]!)] : []),
   ];
   for (const g of CU_HELP_GROUPS) {
@@ -365,7 +351,7 @@ export async function renderComputerUsePluginHome(
   }
   lines.push(
     "",
-    `${st.dim("许可声明")}  Powered by ${OPENCU_UPSTREAM.name} (${OPENCU_UPSTREAM.license}) · ${OPENCU_UPSTREAM.author} · ${OPENCU_UPSTREAM.repoUrl}`,
+    `${st.dim("许可声明")}  Powered by ${liveUpstream.name} (${liveUpstream.license}) · ${liveUpstream.author} · ${liveUpstream.repoUrl}`,
     `${st.dim("下一步")}    ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
   );
   process.stdout.write(`${lines.join("\n")}\n`);
@@ -465,7 +451,8 @@ async function runStdioMcpProxy(opts: {
   ): Promise<void> => {
     try {
       if (method === "initialize") {
-        let instructions = `Herdr Pocket Computer Use MCP proxy powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
+        const liveUpstream = resolveLiveCliUpstream();
+        let instructions = `Herdr Pocket Computer Use MCP proxy powered by ${liveUpstream.name} v${liveUpstream.version} (${liveUpstream.license}, ${liveUpstream.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
         try {
           const info = await listComputerUseTools({
             sessionId: activeSessionId,
@@ -475,7 +462,7 @@ async function runStdioMcpProxy(opts: {
           activeSessionId = info.sessionId;
           ensureNotificationHook(info.sessionId);
           if (info.instructions) {
-            instructions = `${info.instructions}\n[Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version}, ${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}]`;
+            instructions = `${info.instructions}\n[Powered by ${liveUpstream.name} v${liveUpstream.version}, ${liveUpstream.license}, ${liveUpstream.repoUrl}]`;
           }
         } catch {
           // Allow initialize to succeed cleanly even if runtime is not yet started; tools/call surfaces actionable errors.
@@ -488,7 +475,7 @@ async function runStdioMcpProxy(opts: {
             capabilities: { tools: {}, logging: {} },
             serverInfo: {
               name: "herdr-pocket-computer-use",
-              version: OPENCU_UPSTREAM.version,
+              version: liveUpstream.version,
             },
             instructions,
           },
@@ -770,27 +757,32 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     }
 
     if (sub === "skill" || sub === "guide") {
+      const liveUpstream = resolveLiveCliUpstream();
+      const guide = COMPUTER_USE_SKILL_GUIDE.replace(`v${OPENCU_UPSTREAM.version}`, `v${liveUpstream.version}`);
       const next = [`${cctx.prefix} doctor`, `${cctx.prefix} devices`, `${cctx.prefix} state <app>`];
       if (wantJson) {
-        emitJson({ plugin: "computer-use", prefix: cctx.prefix, upstream: OPENCU_UPSTREAM, guide: COMPUTER_USE_SKILL_GUIDE }, { next });
+        emitJson({ plugin: "computer-use", prefix: cctx.prefix, upstream: liveUpstream, guide }, { next });
         return;
       }
       if (ctx.mode === "human") {
         const st = createStyle(ctx);
-        process.stdout.write(`${st.section("跨端桌面操控指南 (OpenCU)", "pink", `${cctx.prefix} skill`)}\n${COMPUTER_USE_SKILL_GUIDE}\n`);
+        process.stdout.write(`${st.section("跨端桌面操控指南 (OpenCU)", "pink", `${cctx.prefix} skill`)}\n${guide}\n`);
         return;
       }
-      console.log(COMPUTER_USE_SKILL_GUIDE);
+      console.log(guide);
       return;
     }
 
     if (sub === "status" || sub === "sessions") {
       const status = await getComputerUseStatus({ includeDevices: Boolean(values.devices) });
+      const engineTag = status.runtimeMode === "pure-swift" ? " · 原生 Swift 引擎" : "";
+      const autoTag = status.autoUpdateEnabled !== false && status.source !== "system" ? " · 自动跟随上游最新" : "";
+      const updateTag = status.updateAvailable && status.latestVersion ? ` · 可更新至 v${status.latestVersion}` : "";
       const next = !status.enabled
         ? ["hrp config set plugins.computerUse true", `${cctx.prefix} doctor`]
         : !status.installed
           ? [`${cctx.prefix} install`, `${cctx.prefix} doctor`]
-          : [`${cctx.prefix} devices`, `${cctx.prefix} state <app>`, `${cctx.prefix} mcp`];
+          : [...(status.updateAvailable ? [`${cctx.prefix} update`] : []), `${cctx.prefix} devices`, `${cctx.prefix} state <app>`, `${cctx.prefix} mcp`];
 
       if (wantJson) {
         emitJson(sub === "sessions" ? { sessions: status.sessions, upstream: status.upstream } : status, { next });
@@ -805,21 +797,16 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           st.kvRow(
             "运行时",
             status.installed
-              ? `${st.dot("ok")} v${status.version || OPENCU_VERSION} (${status.source}) · ${st.dim(status.installPath || "")}`
+              ? `${st.dot("ok")} v${status.version || OPENCU_VERSION} (${status.source})${engineTag}${autoTag}${updateTag} · ${st.dim(status.installPath || "")}`
               : `${st.dot("warn")} 未安装 ${st.dim(`(${cctx.prefix} install)`)}`,
           ),
-          st.kvRow(
-            "能力",
-            `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}`,
-          ),
+          st.kvRow("能力", `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}`),
           st.kvRow("上游项目", `${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${st.cyan(status.upstream.repoUrl)}`),
         ];
         if (status.sessions.length > 0) {
           lines.push("", st.section("会话列表", "cyan", `${status.sessions.length}`));
           for (const s of status.sessions) {
-            lines.push(
-              `  ${st.dot(s.ownership === "stoppedByPerson" ? "err" : s.ownership === "user" ? "warn" : "ok")} ${st.cyan(s.sessionId)} ${st.bold(s.target)} ${st.dim(`${s.platform}/${s.mode} · ownership=${s.ownership}${s.targetApp ? ` · app=${s.targetApp}` : ""}`)}`,
-            );
+            lines.push(`  ${st.dot(s.ownership === "stoppedByPerson" ? "err" : s.ownership === "user" ? "warn" : "ok")} ${st.cyan(s.sessionId)} ${st.bold(s.target)} ${st.dim(`${s.platform}/${s.mode} · ownership=${s.ownership}${s.targetApp ? ` · app=${s.targetApp}` : ""}`)}`);
           }
         } else {
           lines.push(st.kvRow("会话", st.dim("暂无活跃会话")));
@@ -830,16 +817,11 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       }
 
       const lines = [
-        `hrp plugin computer-use ${sub} · ${status.enabled ? "enabled" : "disabled"} · installed=${status.installed ? "yes" : "no"} · ${status.platform}/${status.arch} · sessions=${status.sessions.length}`,
+        `hrp plugin computer-use ${sub} · ${status.enabled ? "enabled" : "disabled"} · installed=${status.installed ? "yes" : "no"} · ${status.platform}/${status.arch} · sessions=${status.sessions.length}${engineTag}${autoTag}${updateTag}`,
         `upstream: ${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${status.upstream.repoUrl}`,
       ];
       if (status.sessions.length > 0) {
-        lines.push(
-          formatMarkdownTable(
-            ["sessionId", "target", "platform", "mode", "ownership", "app"],
-            status.sessions.map((s) => [s.sessionId, s.target, s.platform, s.mode, s.ownership, s.targetApp || "-"]),
-          ),
-        );
+        lines.push(formatMarkdownTable(["sessionId", "target", "platform", "mode", "ownership", "app"], status.sessions.map((s) => [s.sessionId, s.target, s.platform, s.mode, s.ownership, s.targetApp || "-"])));
       } else {
         lines.push("sessions: none");
       }
@@ -890,30 +872,20 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       return;
     }
 
-    if (sub === "install") {
+    if (sub === "install" || sub === "update") {
       // [P1-7] Never hardcode `actor: "user"` in CLI: require interactive human TTY without agent env markers,
       // and obtain explicit interactive confirmation before installing/upgrading OpenCU runtime.
       const installGate = isInteractiveHumanInstallAllowed();
       if (!installGate.allowed) {
-        exitCliError(
-          ctx,
-          cmdName,
-          "forbidden",
-          installGate.reason || "安装 OpenCU 运行时仅限人类交互确认执行",
-          EXIT_FAIL,
-          ["在桌面/移动端「设置 › 插件中心」点击安装 OpenCU 运行时"],
-        );
+        exitCliError(ctx, cmdName, "forbidden", installGate.reason || "安装 OpenCU 运行时仅限人类交互确认执行", EXIT_FAIL, ["在桌面/移动端「设置 › 插件中心」点击安装 OpenCU 运行时"]);
       }
-      const { version: installVer } = await resolveTargetOpenCuInstallVersion(values.version?.trim() || "latest");
-      const confirmed = await promptInteractiveHumanConfirm(
-        `确认安装/更新 ${OPENCU_UPSTREAM.name} v${installVer} (${OPENCU_UPSTREAM.license})? [y/N] `,
-      );
-      if (!confirmed) {
-        exitCliError(ctx, cmdName, "cancelled", "已取消安装 OpenCU 运行时", EXIT_FAIL);
-      }
+      const forceInstall = sub === "update" || Boolean(values.force);
+      const { version: installVer } = await resolveTargetOpenCuInstallVersion(values.version?.trim() || "latest", { bypassCache: forceInstall });
+      const confirmed = await promptInteractiveHumanConfirm(`确认安装/更新 ${OPENCU_UPSTREAM.name} v${installVer} (${OPENCU_UPSTREAM.license})? [y/N] `);
+      if (!confirmed) exitCliError(ctx, cmdName, "cancelled", "已取消安装 OpenCU 运行时", EXIT_FAIL);
       const res = await runComputerUseInstall({
         version: installVer,
-        force: Boolean(values.force),
+        force: forceInstall,
         includeAndroid: !values["no-android"],
         actor: "user",
       });
@@ -1020,7 +992,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       const all = [res.host, ...res.android];
       const next = [`${cctx.prefix} status`, `${cctx.prefix} state <app>`];
       if (wantJson) {
-        emitJson({ ...res, upstream: OPENCU_UPSTREAM }, { next });
+        emitJson({ ...res, upstream: resolveLiveCliUpstream() }, { next });
         return;
       }
       if (ctx.mode === "human") {
@@ -1308,7 +1280,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         {
           ...res,
           ...(savedShotPath ? { savedScreenshotPath: savedShotPath } : {}),
-          upstream: OPENCU_UPSTREAM,
+          upstream: resolveLiveCliUpstream(),
         },
         {
           ok: res.ok,

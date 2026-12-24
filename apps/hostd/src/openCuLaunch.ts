@@ -4,8 +4,9 @@
  * and staged `--doctor` smoke checks for `Daily-AC/opencu` (MIT).
  */
 
-import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ComputerUseRuntimeMode } from "@herdr-pocket/protocol";
 
 /** First upstream Daily-AC/opencu release supporting native pure-Swift `opencu-engine mcp` on macOS arm64. */
@@ -80,12 +81,18 @@ export function assertAllowedUpstreamUrl(
   } catch {
     throw new Error(`UNTRUSTED_UPSTREAM_URL: invalid URL "${urlStr}"`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error(`UNTRUSTED_UPSTREAM_URL: credentials in URL rejected (${parsed.hostname})`);
+  }
   const host = parsed.hostname.toLowerCase();
   if (opts?.allowLoopback && (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackOriginUrl(urlStr)) {
     return parsed;
   }
   if (parsed.protocol !== "https:") {
     throw new Error(`UNTRUSTED_UPSTREAM_URL: non-HTTPS upstream URL rejected (${parsed.protocol}//${host})`);
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error(`UNTRUSTED_UPSTREAM_URL: non-default port rejected (${host}:${parsed.port})`);
   }
   const allow = opts?.allowedHosts ?? OPENCU_ALLOWED_METADATA_HOSTS;
   if (!allow.has(host)) {
@@ -95,9 +102,36 @@ export function assertAllowedUpstreamUrl(
 }
 
 export function assertNoSymlinkPath(pathToCheck: string): void {
-  if (!existsSync(pathToCheck)) return;
-  if (lstatSync(pathToCheck).isSymbolicLink()) {
-    throw new Error(`SYMLINK_REJECTED: refusing to operate on symbolic link path (${pathToCheck})`);
+  try {
+    const st = lstatSync(pathToCheck);
+    if (st.isSymbolicLink()) {
+      throw new Error(`SYMLINK_REJECTED: refusing to operate on symbolic link path (${pathToCheck})`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw err;
+  }
+}
+
+const TARGET_DIR_INSTALL_LOCKS = new Map<string, Promise<unknown>>();
+
+export async function withTargetDirInstallLock<T>(targetDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(targetDir);
+  const prev = TARGET_DIR_INSTALL_LOCKS.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const tail = prev.then(() => gate, () => gate);
+  TARGET_DIR_INSTALL_LOCKS.set(key, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (TARGET_DIR_INSTALL_LOCKS.get(key) === tail) {
+      TARGET_DIR_INSTALL_LOCKS.delete(key);
+    }
   }
 }
 
@@ -177,7 +211,21 @@ export function resolveContainedRootPath(rootDir: string, relPath: string): stri
   const candidate = resolve(rootAbs, trimmed);
   const rel = relative(rootAbs, candidate);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
-  return candidate;
+  try {
+    let cur = rootAbs;
+    for (const part of rel.split(sep)) {
+      if (!part || part === ".") continue;
+      cur = join(cur, part);
+      if (lstatSync(cur).isSymbolicLink()) return null;
+    }
+    const realRoot = realpathSync(rootAbs);
+    const realCand = realpathSync(candidate);
+    const realRel = relative(realRoot, realCand);
+    if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 export interface OpenCuLaunchResolutionInput {
@@ -211,14 +259,15 @@ export interface OpenCuLaunchResolutionResult {
 }
 
 export function resolveOpenCuLaunchStrategy(input: OpenCuLaunchResolutionInput): OpenCuLaunchResolutionResult {
-  const manifestEnginePath = input.manifestMeta.engineExecutableRel
-    ? resolveContainedRootPath(input.rootDir, input.manifestMeta.engineExecutableRel)
+  const hasDeclaredEngineRel = Boolean(input.manifestMeta.engineExecutableRel?.trim());
+  const manifestEnginePath = hasDeclaredEngineRel
+    ? resolveContainedRootPath(input.rootDir, input.manifestMeta.engineExecutableRel!)
     : null;
-  const enginePath =
-    manifestEnginePath && input.isRuntimeFile(manifestEnginePath, input.checkExec)
-      ? manifestEnginePath
-      : input.defaultEnginePath;
-  const hasEngine = input.isRuntimeFile(enginePath, input.checkExec);
+  const defaultRel = relative(resolve(input.rootDir), resolve(input.defaultEnginePath));
+  const safeDefaultEnginePath = hasDeclaredEngineRel ? null : resolveContainedRootPath(input.rootDir, defaultRel);
+  const enginePath = manifestEnginePath ?? safeDefaultEnginePath ?? input.defaultEnginePath;
+  const engineContained = Boolean(manifestEnginePath || safeDefaultEnginePath);
+  const hasEngine = engineContained && input.isRuntimeFile(enginePath, input.checkExec);
 
   const effectiveEnv = input.launchEnv ?? input.env;
   const forceNode = effectiveEnv?.OPENCU_USE_NODE === "1";
@@ -239,15 +288,29 @@ export function resolveOpenCuLaunchStrategy(input: OpenCuLaunchResolutionInput):
         hasManifestMcp = true;
       }
     } else if (/[\\/]/.test(cmdRaw)) {
-      const resolvedCmd = resolve(input.rootDir, cmdRaw);
-      if (existsSync(resolvedCmd)) {
+      const resolvedCmd = resolveContainedRootPath(input.rootDir, cmdRaw);
+      if (resolvedCmd && existsSync(resolvedCmd)) {
         mcpCommand = resolvedCmd;
         hasManifestMcp = true;
       }
     } else {
-      const localCmd = join(input.rootDir, cmdRaw);
-      mcpCommand = existsSync(localCmd) ? localCmd : cmdRaw;
-      hasManifestMcp = true;
+      let localExistsOrSymlink = false;
+      try {
+        lstatSync(join(input.rootDir, cmdRaw));
+        localExistsOrSymlink = true;
+      } catch {
+        localExistsOrSymlink = false;
+      }
+      if (localExistsOrSymlink) {
+        const localCmd = resolveContainedRootPath(input.rootDir, cmdRaw);
+        if (localCmd && existsSync(localCmd)) {
+          mcpCommand = localCmd;
+          hasManifestMcp = true;
+        }
+      } else {
+        mcpCommand = cmdRaw;
+        hasManifestMcp = true;
+      }
     }
     if (hasManifestMcp) {
       mcpArgs = Array.isArray(input.manifestOverride.mcp.args)
@@ -330,4 +393,97 @@ export async function runStagedOpenCuSmokeCheck(opts: {
   const reportedVersion =
     typeof parsed.version === "string" ? normalizeStrictStableSemver(parsed.version) ?? undefined : undefined;
   return { ok: true, ...(reportedVersion ? { reportedVersion } : {}) };
+}
+
+function sha256FileHex(filePath: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const h = createHash("sha256");
+    const s = createReadStream(filePath);
+    s.on("data", (c: string | Buffer) => h.update(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    s.on("end", () => resolvePromise(h.digest("hex")));
+    s.on("error", reject);
+  });
+}
+
+function parseSha256Line(text: string, fileName: string): string | undefined {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$/.exec(line);
+    if (!m) continue;
+    const target = m[2]?.trim();
+    if (!target || target === fileName || target.endsWith(`/${fileName}`)) return m[1]!.toLowerCase();
+  }
+  return undefined;
+}
+
+export function isOfficialGithubReleaseHost(urlStr: string): boolean {
+  try {
+    const h = new URL(urlStr).hostname.toLowerCase();
+    return h === "github.com" || h === "api.github.com";
+  } catch {
+    return false;
+  }
+}
+
+/** Fetches GitHub release checksums strictly from official GitHub origins (never third-party proxies). */
+export async function resolveOfficialGithubReleaseChecksums(opts: {
+  assetName: string;
+  version: string;
+  pinnedSha256?: string;
+  mirrors: readonly string[];
+  fetchText: (url: string, timeoutMs?: number) => Promise<string | null>;
+  allowLoopback: boolean;
+}): Promise<{ expectedSha256?: string; expectedEngineSha256?: string }> {
+  if (opts.pinnedSha256) return { expectedSha256: opts.pinnedSha256 };
+  const trusted = opts.mirrors.filter(
+    (u) => isOfficialGithubReleaseHost(u) || (opts.allowLoopback && isLoopbackOriginUrl(u)),
+  );
+  for (const base of trusted) {
+    const prefix = `${base.replace(/\/+$/, "")}/v${opts.version}`;
+    const verTxt =
+      (await opts.fetchText(`${prefix}/${opts.assetName}.verification.json`)) ??
+      (await opts.fetchText(`${prefix}/verification.json`));
+    if (verTxt) {
+      const parsed = parseVerificationJson(verTxt);
+      if (parsed?.archiveSha256) {
+        return { expectedSha256: parsed.archiveSha256, expectedEngineSha256: parsed.engineSha256 };
+      }
+    }
+    const sumTxt =
+      (await opts.fetchText(`${prefix}/${opts.assetName}.sha256`)) ??
+      (await opts.fetchText(`${prefix}/SHA256SUMS`));
+    if (sumTxt) {
+      const expectedSha256 = parseSha256Line(sumTxt, opts.assetName);
+      if (expectedSha256) return { expectedSha256 };
+    }
+  }
+  return {};
+}
+
+/** Verifies staged engine containment, non-symlink status, and SHA-256 BEFORE any execution or codesign. */
+export async function verifyStagedOpenCuEngineIntegrity(opts: {
+  stageDir: string;
+  engineRelPath: string;
+  expectedEngineSha256?: string;
+}): Promise<string | null> {
+  assertNoSymlinkPath(join(opts.stageDir, opts.engineRelPath));
+  const manifestMeta = readOpenCuManifestMetadata(opts.stageDir);
+  const contained = resolveContainedRootPath(opts.stageDir, opts.engineRelPath);
+  if (!contained) {
+    if (opts.expectedEngineSha256 || manifestMeta.engineSha256) {
+      throw new Error("SYMLINK_REJECTED: staged opencu-engine missing or escapes staging directory");
+    }
+    return null;
+  }
+  const required = [opts.expectedEngineSha256, manifestMeta.engineSha256].filter((v): v is string => Boolean(v));
+  if (required.length > 0) {
+    const actual = await sha256FileHex(contained);
+    for (const exp of required) {
+      if (actual.toLowerCase() !== exp.toLowerCase()) {
+        throw new Error(`ENGINE_SHA256_MISMATCH: expected ${exp}, got ${actual}`);
+      }
+    }
+  }
+  return contained;
 }

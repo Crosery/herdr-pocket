@@ -3,7 +3,7 @@
  * Uses lazy store/relay imports inside effects so isolated mobile gallery unit tests run
  * without extra native storage stubs while live Expo/RN builds query the connected host.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -12,6 +12,16 @@ import type { Palette } from "../theme/tokens";
 
 const MOBILE_CU_STATUS_RPC_TIMEOUT_MS = 12_000;
 const MOBILE_CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
+
+function findFirstOnlineHostId(devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined): string | null {
+  if (!devices || typeof devices !== "object") return null;
+  for (const d of Object.values(devices)) {
+    if (d && d.kind === "host" && d.online && typeof d.id === "string" && d.id.trim()) {
+      return d.id;
+    }
+  }
+  return null;
+}
 
 export function resolveMobileLiveOpenCuVersion(
   cuStatus: Pick<RpcResult<"cu.status">, "version" | "upstream"> | null | undefined,
@@ -48,25 +58,72 @@ export function MobileOpenCuRuntimePanel({
   const [hostId, setHostId] = useState<string | null>(null);
   const [fetchedStatus, setFetchedStatus] = useState<RpcResult<"cu.status"> | null>(null);
   const [updating, setUpdating] = useState(false);
+  const mountedRef = useRef(true);
+  const trackedHostRef = useRef<string | null>(null);
 
-  const loadHostStatus = useCallback(async () => {
-    if (cuStatusOverride !== undefined) return;
+  const fetchHostStatusRef = useRef(async (targetHostId: string) => {
     try {
-      const [storeMod, relayMod] = await Promise.all([import("../lib/store"), import("../lib/relay")]);
-      const devicesMap = storeMod.useLive?.getState?.().devices ?? {};
-      const onlineHost = Object.values(devicesMap).find((d) => d && d.kind === "host" && d.online);
-      if (!onlineHost) return;
-      setHostId(onlineHost.id);
-      const res = await relayMod.call(onlineHost.id, "cu.status", { includeDevices: false }, MOBILE_CU_STATUS_RPC_TIMEOUT_MS);
-      if (res && typeof res === "object") setFetchedStatus(res as RpcResult<"cu.status">);
+      const relayMod = await import("../lib/relay");
+      const res = await relayMod.call(targetHostId, "cu.status", { includeDevices: false }, MOBILE_CU_STATUS_RPC_TIMEOUT_MS);
+      if (mountedRef.current && res && typeof res === "object") {
+        setFetchedStatus(res as RpcResult<"cu.status">);
+      }
     } catch {
       // Offline host or hermetic test runner without relay/store modules.
     }
-  }, [cuStatusOverride]);
+  });
+  fetchHostStatusRef.current = async (targetHostId: string) => {
+    try {
+      const relayMod = await import("../lib/relay");
+      const res = await relayMod.call(targetHostId, "cu.status", { includeDevices: false }, MOBILE_CU_STATUS_RPC_TIMEOUT_MS);
+      if (mountedRef.current && res && typeof res === "object") {
+        setFetchedStatus(res as RpcResult<"cu.status">);
+      }
+    } catch {
+      // Offline host or hermetic test runner without relay/store modules.
+    }
+  };
 
   useEffect(() => {
-    void loadHostStatus();
-  }, [loadHostStatus]);
+    mountedRef.current = true;
+    if (cuStatusOverride !== undefined) {
+      return () => {
+        mountedRef.current = false;
+      };
+    }
+    let unsub: (() => void) | undefined;
+    let active = true;
+    void (async () => {
+      try {
+        const storeMod = await import("../lib/store");
+        if (!active) return;
+        const handleDevices = (devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined) => {
+          const nextHostId = findFirstOnlineHostId(devices);
+          if (nextHostId === trackedHostRef.current) return;
+          trackedHostRef.current = nextHostId;
+          if (!mountedRef.current) return;
+          setHostId(nextHostId);
+          if (nextHostId) void fetchHostStatusRef.current(nextHostId);
+        };
+        handleDevices(storeMod.useLive?.getState?.()?.devices as Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined);
+        const maybeUnsub = storeMod.useLive?.subscribe?.((state: { devices?: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> }) => {
+          handleDevices(state?.devices);
+        });
+        if (typeof maybeUnsub === "function") {
+          if (active) unsub = maybeUnsub;
+          else maybeUnsub();
+        }
+      } catch {
+        // Isolated mobile gallery unit test without live store stub.
+      }
+    })();
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      trackedHostRef.current = null;
+      unsub?.();
+    };
+  }, [cuStatusOverride]);
 
   const status = cuStatusOverride !== undefined ? cuStatusOverride : fetchedStatus;
   if (!status?.installed) return null;
@@ -88,11 +145,11 @@ export function MobileOpenCuRuntimePanel({
         MOBILE_CU_INSTALL_RPC_TIMEOUT_MS,
       );
       onToast?.(res?.ok ? `已更新 OpenCU 至 v${res.version}` : res?.note || "更新 OpenCU 失败");
-      await loadHostStatus();
+      await fetchHostStatusRef.current(hostId);
     } catch (e) {
       onToast?.(e instanceof Error ? e.message : "更新 OpenCU 失败");
     } finally {
-      setUpdating(false);
+      if (mountedRef.current) setUpdating(false);
     }
   };
 

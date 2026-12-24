@@ -41,6 +41,7 @@ import type {
   RpcResult,
 } from "@herdr-pocket/protocol";
 import {
+  OPENCU_ALLOWED_METADATA_HOSTS,
   OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS,
   OPENCU_PURE_SWIFT_MIN_VERSION,
   OPENCU_SWAP_DEFERRED_ERROR_CODE,
@@ -48,11 +49,14 @@ import {
   assertNoSymlinkPath,
   compareOpenCuVersions,
   computeOpenCuUpdateStatusFields,
-  parseVerificationJson,
+  isLoopbackOriginUrl,
   readOpenCuManifestMetadata,
+  resolveOfficialGithubReleaseChecksums,
   resolveOpenCuLaunchStrategy,
   resolveTargetOpenCuInstallVersion,
   runStagedOpenCuSmokeCheck,
+  verifyStagedOpenCuEngineIntegrity,
+  withTargetDirInstallLock,
   type OpenCuVersionDiscoveryDeps,
 } from "./openCuUpdater.ts";
 import { detectActivePortalSession, type OsCaptureDeps } from "./portal/osCapture.ts";
@@ -148,6 +152,8 @@ export interface ResilientDownloadOptions {
   maxRetriesPerChunk?: number;
   baseBackoffMs?: number;
   maxRedirects?: number;
+  allowedHosts?: ReadonlySet<string>;
+  allowLoopback?: boolean;
 }
 
 export interface ResilientDownloadResult {
@@ -679,13 +685,25 @@ function httpRequestOnce(
     timeoutMs: number;
     stallTimeoutMs: number;
     maxRedirects?: number;
+    allowedHosts?: ReadonlySet<string>;
+    allowLoopback?: boolean;
   },
 ): Promise<HttpRawResponse> {
   return new Promise((resolvePromise, reject) => {
     const redirectsLeft = opts.maxRedirects ?? 5;
-    const run = (currentUrl: string, remaining: number) => {
+    const initialIsLoopback = isLoopbackOriginUrl(urlStr);
+    const validateTargetUrl = (target: string, isRedirect: boolean): void => {
+      if (opts.allowedHosts) {
+        const allowLb = Boolean(opts.allowLoopback) && (!isRedirect || initialIsLoopback);
+        assertAllowedUpstreamUrl(target, { allowLoopback: allowLb, allowedHosts: opts.allowedHosts });
+      } else if (isRedirect) {
+        assertAllowedUpstreamUrl(target, { allowLoopback: initialIsLoopback, allowedHosts: OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS });
+      }
+    };
+    const run = (currentUrl: string, remaining: number, isRedirect: boolean) => {
       let parsed: URL;
       try {
+        validateTargetUrl(currentUrl, isRedirect);
         parsed = new URL(currentUrl);
       } catch (err) {
         reject(err);
@@ -731,7 +749,7 @@ function httpRequestOnce(
             cleanup();
             try {
               const nextUrl = new URL(loc, currentUrl).toString();
-              run(nextUrl, remaining - 1);
+              run(nextUrl, remaining - 1, true);
             } catch (e) {
               done(e instanceof Error ? e : new Error(String(e)));
             }
@@ -783,7 +801,7 @@ function httpRequestOnce(
       req.on("error", (err) => done(err));
       req.end();
     };
-    run(urlStr, redirectsLeft);
+    run(urlStr, redirectsLeft, false);
   });
 }
 
@@ -910,6 +928,8 @@ export async function downloadWithResilience(opts: ResilientDownloadOptions): Pr
         timeoutMs: Math.min(requestTimeoutMs, 15_000),
         stallTimeoutMs,
         maxRedirects: opts.maxRedirects,
+        allowedHosts: opts.allowedHosts,
+        allowLoopback: opts.allowLoopback,
       });
       if (head.status >= 200 && head.status < 300) {
         const len = Number(head.headers["content-length"]);
@@ -929,6 +949,8 @@ export async function downloadWithResilience(opts: ResilientDownloadOptions): Pr
         timeoutMs: Math.min(requestTimeoutMs, 15_000),
         stallTimeoutMs,
         maxRedirects: opts.maxRedirects,
+        allowedHosts: opts.allowedHosts,
+        allowLoopback: opts.allowLoopback,
       });
       if (rangeProbe.status === 206) {
         const parsedTotal = parseTotalFromContentRange(String(rangeProbe.headers["content-range"] ?? ""));
@@ -1009,6 +1031,8 @@ export async function downloadWithResilience(opts: ResilientDownloadOptions): Pr
                 timeoutMs: requestTimeoutMs,
                 stallTimeoutMs,
                 maxRedirects: opts.maxRedirects,
+                allowedHosts: opts.allowedHosts,
+                allowLoopback: opts.allowLoopback,
               });
 
               if (resp.status === 403 && expectedLen > minChunkBytes) {
@@ -1113,6 +1137,8 @@ export async function downloadWithResilience(opts: ResilientDownloadOptions): Pr
             timeoutMs: requestTimeoutMs,
             stallTimeoutMs,
             maxRedirects: opts.maxRedirects,
+            allowedHosts: opts.allowedHosts,
+            allowLoopback: opts.allowLoopback,
           });
           if (resp.status >= 200 && resp.status < 300) {
             writeFileSync(tmpPath, resp.body);
@@ -1293,6 +1319,10 @@ async function resolveNpmPackageDist(
   deps?: ComputerUseRuntimeDeps,
 ): Promise<NpmPackageDist> {
   const mirrors = deps?.npmMirrors ?? DEFAULT_NPM_MIRRORS;
+  const allowLoopback = Boolean(deps?.npmMirrors || deps?.fetchJsonFn);
+  for (const m of mirrors) {
+    assertAllowedUpstreamUrl(m, { allowLoopback, allowedHosts: OPENCU_ALLOWED_METADATA_HOSTS });
+  }
   const fetchJson = deps?.fetchJsonFn ?? fetchJsonWithTimeout;
   const encoded = encodeURIComponent(OPENCU_NPM_PACKAGE);
   const tarballUrls: string[] = [];
@@ -1489,71 +1519,57 @@ function ensureExecutableBit(filePath: string, platform: NodeJS.Platform): void 
   }
 }
 
-async function resolveGithubReleaseChecksums(
-  assetName: string,
-  version: string,
-  pinnedSha256: string | undefined,
-  ghChecksumMirrors: readonly string[],
-  fetchText: (url: string, timeoutMs?: number) => Promise<string | null>,
-): Promise<{ expectedSha256?: string; expectedEngineSha256?: string }> {
-  if (pinnedSha256) return { expectedSha256: pinnedSha256 };
-  for (const base of ghChecksumMirrors) {
-    const prefix = `${base.replace(/\/+$/, "")}/v${version}`;
-    const verTxt =
-      (await fetchText(`${prefix}/${assetName}.verification.json`)) ??
-      (await fetchText(`${prefix}/verification.json`));
-    if (verTxt) {
-      const parsed = parseVerificationJson(verTxt);
-      if (parsed?.archiveSha256) {
-        return { expectedSha256: parsed.archiveSha256, expectedEngineSha256: parsed.engineSha256 };
-      }
-    }
-    const sumTxt = (await fetchText(`${prefix}/${assetName}.sha256`)) ?? (await fetchText(`${prefix}/SHA256SUMS`));
-    if (sumTxt) {
-      const expectedSha256 = parseSha256FromChecksumText(sumTxt, assetName);
-      if (expectedSha256) return { expectedSha256 };
-    }
-  }
-  return {};
-}
-
 export async function installOpenCuRuntime(
-  opts?: {
-    version?: string;
-    force?: boolean;
-    includeAndroid?: boolean;
-    canCommitSwap?: () => boolean;
-  },
+  opts?: { version?: string; force?: boolean; includeAndroid?: boolean; canCommitSwap?: () => boolean },
   deps?: ComputerUseRuntimeDeps,
 ): Promise<RpcResult<"cu.install">> {
-  const resolvedTarget = await resolveTargetOpenCuInstallVersion(opts?.version, deps?.discoveryDeps);
-  const version = resolvedTarget.version;
   const platform = deps?.platform ?? process.platform;
   const arch = deps?.arch ?? process.arch;
   const env = deps?.env ?? process.env;
   const homeDir = deps?.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir();
+  const targetDir = resolveManagedOpenCuDir({ platform, env, homeDir, installDir: deps?.installDir });
+  return withTargetDirInstallLock(targetDir, () =>
+    installOpenCuRuntimeLocked(targetDir, platform, arch, env, homeDir, opts, deps),
+  );
+}
+
+async function installOpenCuRuntimeLocked(
+  targetDir: string, platform: NodeJS.Platform, arch: string, env: NodeJS.ProcessEnv, _homeDir: string,
+  opts?: { version?: string; force?: boolean; includeAndroid?: boolean; canCommitSwap?: () => boolean },
+  deps?: ComputerUseRuntimeDeps,
+): Promise<RpcResult<"cu.install">> {
+  const discoveryDeps = opts?.force ? { ...deps?.discoveryDeps, bypassCache: true } : deps?.discoveryDeps;
+  const resolvedTarget = await resolveTargetOpenCuInstallVersion(opts?.version, discoveryDeps);
+  const version = resolvedTarget.version;
   const execBin = deps?.execBin ?? defaultRuntimeExec;
   const downloadFn = deps?.downloadFn ?? downloadWithResilience;
   const fetchText = deps?.fetchTextFn ?? fetchTextSafe;
   const includeAndroid = opts?.includeAndroid !== false;
   const allowLoopback = Boolean(deps?.npmMirrors || deps?.githubMirrors || deps?.fetchJsonFn);
 
-  const targetDir = resolveManagedOpenCuDir({ platform, env, homeDir, installDir: deps?.installDir });
   assertNoSymlinkPath(dirname(targetDir));
   assertNoSymlinkPath(targetDir);
   mkdirSync(dirname(targetDir), { recursive: true });
 
   const desktopSupported = getHostPlatformCapabilities(platform, arch).supported;
   const existing = inspectOpenCuRoot(targetDir, "managed", platform, undefined, env, arch, env);
+  if (resolvedTarget.resolvedFromLatest && existing?.version && compareOpenCuVersions(existing.version, version) > 0
+      && (desktopSupported ? existing.desktopReady : includeAndroid && existing.androidReady)) {
+    const receipt = readJsonFileSafe<{ sha256?: string; mirror?: string }>(join(targetDir, ".install-receipt.json"));
+    return {
+      ok: true, version: existing.version, installPath: targetDir, source: "managed",
+      ...(receipt?.sha256 ? { sha256: receipt.sha256 } : {}), ...(receipt?.mirror ? { mirror: receipt.mirror } : {}),
+      androidReady: existing.androidReady, upstream: { ...OPENCU_UPSTREAM, version: existing.version },
+      note: `当前已安装更高版本 OpenCU v${existing.version}（不低于目标 v${version}），已跳过降级覆盖`,
+    };
+  }
   if (!opts?.force && existing && (desktopSupported ? existing.desktopReady : includeAndroid && existing.androidReady)
       && existing.version === version && (!includeAndroid || existing.androidReady)) {
     const receipt = readJsonFileSafe<{ sha256?: string; mirror?: string }>(join(targetDir, ".install-receipt.json"));
     return {
       ok: true, version, installPath: targetDir, source: "managed",
-      ...(receipt?.sha256 ? { sha256: receipt.sha256 } : {}),
-      ...(receipt?.mirror ? { mirror: receipt.mirror } : {}),
-      androidReady: existing.androidReady,
-      upstream: { ...OPENCU_UPSTREAM, version },
+      ...(receipt?.sha256 ? { sha256: receipt.sha256 } : {}), ...(receipt?.mirror ? { mirror: receipt.mirror } : {}),
+      androidReady: existing.androidReady, upstream: { ...OPENCU_UPSTREAM, version },
       note: `OpenCU v${version} 已就绪（已跳过重复下载）`,
     };
   }
@@ -1575,9 +1591,9 @@ export async function installOpenCuRuntime(
     const pinnedForVer = OPENCU_PINNED_SHA256[version] ?? {};
     const ghMirrors = deps?.githubMirrors ?? DEFAULT_GITHUB_RELEASE_MIRRORS;
     const ghChecksumMirrors = sortOfficialFirst(ghMirrors, isOfficialGithubOrigin);
-    const validateMirrors = (urls: readonly string[]) => {
-      for (const u of urls) assertAllowedUpstreamUrl(u, { allowLoopback, allowedHosts: OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS });
-    };
+    const dlHostOpts = { allowedHosts: OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS, allowLoopback };
+    const validateMirrors = (urls: readonly string[]) => { for (const u of urls) assertAllowedUpstreamUrl(u, dlHostOpts); };
+    const engineRelPath = engineBinaryRelativePath(platform);
 
     if (platform === "darwin" && arch === "arm64") {
       let downloadedViaNpm = false;
@@ -1593,7 +1609,7 @@ export async function installOpenCuRuntime(
         const tgzPath = join(dlDir, `opencu-${version}.tgz`);
         const dl = await downloadFn({
           mirrors: dist.tarballUrls, destPath: tgzPath, expectedSha256,
-          expectedSha512: dist.integrity, expectedSha1: dist.shasum, requireChecksum: true,
+          expectedSha512: dist.integrity, expectedSha1: dist.shasum, requireChecksum: true, ...dlHostOpts,
         });
         primarySha256 = dl.sha256;
         primaryMirror = dl.mirror;
@@ -1604,7 +1620,9 @@ export async function installOpenCuRuntime(
         npmErr = err instanceof Error ? err : new Error(String(err));
         const canTryPureSwiftRelease =
           compareOpenCuVersions(version, OPENCU_PURE_SWIFT_MIN_VERSION) >= 0 &&
-          !npmErr.message.includes("MISMATCH") && !npmErr.message.includes("CHECKSUM_UNAVAILABLE") && !npmErr.message.includes("SHA256_UNAVAILABLE");
+          !npmErr.message.includes("MISMATCH") && !npmErr.message.includes("CHECKSUM_UNAVAILABLE") &&
+          !npmErr.message.includes("SHA256_UNAVAILABLE") && !npmErr.message.includes("UNTRUSTED_UPSTREAM_URL") &&
+          !npmErr.message.includes("SYMLINK_REJECTED");
         if (!canTryPureSwiftRelease) throw npmErr;
       }
 
@@ -1612,11 +1630,13 @@ export async function installOpenCuRuntime(
         const assetName = "opencu-macos-arm64-pure-swift.tar.gz";
         const urls = ghMirrors.map((b) => `${b.replace(/\/+$/, "")}/v${version}/${assetName}`);
         validateMirrors(urls);
-        const sums = await resolveGithubReleaseChecksums(assetName, version, pinnedForVer["darwin-arm64-pure-swift"], ghChecksumMirrors, fetchText);
+        const sums = await resolveOfficialGithubReleaseChecksums({
+          assetName, version, pinnedSha256: pinnedForVer["darwin-arm64-pure-swift"], mirrors: ghChecksumMirrors, fetchText, allowLoopback,
+        });
         if (!sums.expectedSha256) throw npmErr ?? new Error(`SHA256_UNAVAILABLE: 无法获取 ${assetName} 校验值`);
         expectedEngineSha256 = sums.expectedEngineSha256;
         const tarPath = join(dlDir, assetName);
-        const dl = await downloadFn({ mirrors: urls, destPath: tarPath, expectedSha256: sums.expectedSha256, requireChecksum: true });
+        const dl = await downloadFn({ mirrors: urls, destPath: tarPath, expectedSha256: sums.expectedSha256, requireChecksum: true, ...dlHostOpts });
         primarySha256 = dl.sha256;
         primaryMirror = dl.mirror;
         await extractTarGz(tarPath, stageDir, execBin, 0);
@@ -1624,7 +1644,8 @@ export async function installOpenCuRuntime(
       }
 
       const stagePkg = readJsonFileSafe<{ name?: string; dependencies?: Record<string, string> }>(join(stageDir, "package.json"));
-      const stagedEngine = join(stageDir, engineBinaryRelativePath(platform));
+      const verifiedEngine = await verifyStagedOpenCuEngineIntegrity({ stageDir, engineRelPath, expectedEngineSha256 });
+      const stagedEngine = verifiedEngine ?? join(stageDir, engineRelPath);
       const needsNodeDeps =
         Boolean(stagePkg?.dependencies && Object.keys(stagePkg.dependencies).length > 0) &&
         (compareOpenCuVersions(version, OPENCU_PURE_SWIFT_MIN_VERSION) < 0 || env.OPENCU_USE_NODE === "1" || !isRuntimeFile(stagedEngine));
@@ -1637,102 +1658,75 @@ export async function installOpenCuRuntime(
         }
         notes.push("已安装 OpenCU 生产依赖 (node_modules/@modelcontextprotocol/sdk, zod)");
       }
-
       ensureExecutableBit(join(stageDir, "bin", "opencu"), platform);
       ensureExecutableBit(stagedEngine, platform);
 
       const appPath = join(stageDir, ".build", "OpenCU.app");
       if (existsSync(appPath) && !deps?.skipCodesignVerify) {
         const cs = await execBin("codesign", ["--verify", "--deep", "--strict", appPath], 30_000);
-        if (cs.code !== 0) {
-          throw new Error(`OpenCU.app codesign 校验失败：${cs.stderr.trim() || cs.stdout.trim()}`);
-        }
+        if (cs.code !== 0) throw new Error(`OpenCU.app codesign 校验失败：${cs.stderr.trim() || cs.stdout.trim()}`);
         notes.push("macOS OpenCU.app codesign --verify --deep --strict 通过（无 quarantine 标记）");
       }
-      if (isRuntimeFile(stagedEngine) && (!deps?.skipCodesignVerify || deps?.enforceSmokeCheck)) {
-        await runStagedOpenCuSmokeCheck({ enginePath: stagedEngine, execBin, env, parseDoctorJson: parseOpenCuDoctorJson });
+      if (verifiedEngine && isRuntimeFile(verifiedEngine) && (!deps?.skipCodesignVerify || deps?.enforceSmokeCheck)) {
+        await runStagedOpenCuSmokeCheck({ enginePath: verifiedEngine, execBin, env, parseDoctorJson: parseOpenCuDoctorJson });
         notes.push("staged opencu-engine --doctor 冒烟校验通过");
       }
     } else if (platform === "win32" && arch === "x64") {
       const assetName = "opencu-win-x64.zip";
       const urls = ghMirrors.map((b) => `${b.replace(/\/+$/, "")}/v${version}/${assetName}`);
       validateMirrors(urls);
-      const sums = await resolveGithubReleaseChecksums(assetName, version, pinnedForVer["win32-x64"], ghChecksumMirrors, fetchText);
-      if (!sums.expectedSha256) {
-        throw new Error(`SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`);
-      }
+      const sums = await resolveOfficialGithubReleaseChecksums({
+        assetName, version, pinnedSha256: pinnedForVer["win32-x64"], mirrors: ghChecksumMirrors, fetchText, allowLoopback,
+      });
+      if (!sums.expectedSha256) throw new Error(`SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`);
       expectedEngineSha256 = sums.expectedEngineSha256;
-      const zipPath = join(dlDir, assetName);
-      const dl = await downloadFn({ mirrors: urls, destPath: zipPath, expectedSha256: sums.expectedSha256, requireChecksum: true });
-      primarySha256 = dl.sha256;
-      primaryMirror = dl.mirror;
-      await extractZip(zipPath, stageDir, platform, execBin);
+      const dl = await downloadFn({ mirrors: urls, destPath: join(dlDir, assetName), expectedSha256: sums.expectedSha256, requireChecksum: true, ...dlHostOpts });
+      primarySha256 = dl.sha256; primaryMirror = dl.mirror;
+      await extractZip(dl.path, stageDir, platform, execBin);
       flattenSingleRootDirIfNeeded(stageDir);
+      await verifyStagedOpenCuEngineIntegrity({ stageDir, engineRelPath, expectedEngineSha256 });
     } else if (platform === "linux" && arch === "x64") {
       const assetName = "opencu-linux-x64.tar.gz";
       const urls = ghMirrors.map((b) => `${b.replace(/\/+$/, "")}/v${version}/${assetName}`);
       validateMirrors(urls);
-      const sums = await resolveGithubReleaseChecksums(assetName, version, pinnedForVer["linux-x64"], ghChecksumMirrors, fetchText);
-      if (!sums.expectedSha256) {
-        throw new Error(`SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`);
-      }
+      const sums = await resolveOfficialGithubReleaseChecksums({
+        assetName, version, pinnedSha256: pinnedForVer["linux-x64"], mirrors: ghChecksumMirrors, fetchText, allowLoopback,
+      });
+      if (!sums.expectedSha256) throw new Error(`SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`);
       expectedEngineSha256 = sums.expectedEngineSha256;
-      const tarPath = join(dlDir, assetName);
-      const dl = await downloadFn({ mirrors: urls, destPath: tarPath, expectedSha256: sums.expectedSha256, requireChecksum: true });
-      primarySha256 = dl.sha256;
-      primaryMirror = dl.mirror;
-      await extractTarGz(tarPath, stageDir, execBin, 0);
+      const dl = await downloadFn({ mirrors: urls, destPath: join(dlDir, assetName), expectedSha256: sums.expectedSha256, requireChecksum: true, ...dlHostOpts });
+      primarySha256 = dl.sha256; primaryMirror = dl.mirror;
+      await extractTarGz(dl.path, stageDir, execBin, 0);
       flattenSingleRootDirIfNeeded(stageDir);
+      await verifyStagedOpenCuEngineIntegrity({ stageDir, engineRelPath, expectedEngineSha256 });
       ensureExecutableBit(join(stageDir, "bin", "opencu"), platform);
       ensureExecutableBit(join(stageDir, ".build", "linux", "opencu-engine"), platform);
       ensureExecutableBit(join(stageDir, ".dependencies", "node", "bin", "node"), platform);
     } else {
-      if (!includeAndroid) {
-        throw new Error(`当前平台 ${platform}/${arch} 不支持 OpenCU 桌面引擎；如需 Android ADB 模式请启用 includeAndroid。`);
-      }
+      if (!includeAndroid) throw new Error(`当前平台 ${platform}/${arch} 不支持 OpenCU 桌面引擎；如需 Android ADB 模式请启用 includeAndroid。`);
       notes.push(`当前平台 ${platform}/${arch} 仅安装 Android ADB 引擎组件`);
     }
 
-    if (expectedEngineSha256) {
-      const stagedEngine = join(stageDir, engineBinaryRelativePath(platform));
-      if (!isRuntimeFile(stagedEngine)) {
-        throw new Error("ENGINE_SHA256_MISMATCH: extracted archive missing expected opencu-engine binary");
-      }
-      const engineDigests = await computeFileDigests(stagedEngine);
-      if (engineDigests.sha256.toLowerCase() !== expectedEngineSha256.toLowerCase()) {
-        throw new Error(`ENGINE_SHA256_MISMATCH: expected ${expectedEngineSha256}, got ${engineDigests.sha256}`);
-      }
-    }
-
-    // Cross-OS Android support: ensure `.build/android/opencu-android.jar` + `native-android/launcher.mjs`
-    // exist on macOS (arm64 & x64), Windows, and Linux hosts.
     const stageAndroidJar = join(stageDir, ".build", "android", "opencu-android.jar");
     const stageAndroidLauncher = join(stageDir, "native-android", "launcher.mjs");
     if (includeAndroid && (!existsSync(stageAndroidJar) || !existsSync(stageAndroidLauncher))) {
       const dist = await resolveNpmPackageDist(version, deps);
+      validateMirrors(dist.tarballUrls);
       const usePinned = shouldUsePinnedSha256(deps, dist.tarballUrls, Boolean(dist.integrity));
       const expectedTgzSha256 = usePinned ? pinnedForVer["darwin-arm64"] : undefined;
       if (!expectedTgzSha256 && !dist.integrity) {
-        throw new Error(
-          `SHA256_UNAVAILABLE: 无法获取 OpenCU Android 组件包 (${OPENCU_NPM_PACKAGE}@${version}) 的官方校验摘要，已 fail-closed 拒绝安装。`,
-        );
+        throw new Error(`SHA256_UNAVAILABLE: 无法获取 OpenCU Android 组件包 (${OPENCU_NPM_PACKAGE}@${version}) 的官方校验摘要，已 fail-closed 拒绝安装。`);
       }
       const tgzPath = join(dlDir, `opencu-android-src-${version}.tgz`);
       const dl = await downloadFn({
-        mirrors: dist.tarballUrls,
-        destPath: tgzPath,
-        expectedSha256: expectedTgzSha256,
-        expectedSha512: dist.integrity,
-        expectedSha1: dist.shasum,
-        requireChecksum: true,
+        mirrors: dist.tarballUrls, destPath: tgzPath, expectedSha256: expectedTgzSha256,
+        expectedSha512: dist.integrity, expectedSha1: dist.shasum, requireChecksum: true, ...dlHostOpts,
       });
       if (!primarySha256) primarySha256 = dl.sha256;
       if (!primaryMirror) primaryMirror = dl.mirror;
       const androidExtractDir = join(workRoot, "npm-android");
-      // Selectively extract ONLY Android members, skipping macOS `.build/OpenCU.app` symlinks!
       await extractTarGzAndroidMembers(tgzPath, androidExtractDir, execBin);
       flattenSingleRootDirIfNeeded(androidExtractDir);
-
       const extractedJar = join(androidExtractDir, ".build", "android", "opencu-android.jar");
       const extractedLauncher = join(androidExtractDir, "native-android", "launcher.mjs");
       if (existsSync(extractedJar)) {
@@ -1740,9 +1734,7 @@ export async function installOpenCuRuntime(
         if (expectedJarSha256) {
           const jarDigests = await computeFileDigests(extractedJar);
           if (jarDigests.sha256.toLowerCase() !== expectedJarSha256.toLowerCase()) {
-            throw new Error(
-              `SHA256_MISMATCH: opencu-android.jar expected ${expectedJarSha256}, got ${jarDigests.sha256}`,
-            );
+            throw new Error(`SHA256_MISMATCH: opencu-android.jar expected ${expectedJarSha256}, got ${jarDigests.sha256}`);
           }
         }
         mkdirSync(dirname(stageAndroidJar), { recursive: true });
@@ -1765,7 +1757,6 @@ export async function installOpenCuRuntime(
       }
     }
 
-    // Mandatory MIT compliance check: verbatim LICENSE must be preserved in install directory.
     if (!existsSync(join(stageDir, "LICENSE"))) {
       throw new Error("安装包缺少上游 Daily-AC/opencu 的 LICENSE 文件，已中止安装以遵守 MIT 许可要求。");
     }
@@ -1798,7 +1789,7 @@ export async function installOpenCuRuntime(
     }
     assertNoSymlinkPath(dirname(targetDir));
     assertNoSymlinkPath(targetDir);
-    const backupDir = `${targetDir}.bak-${process.pid}-${Date.now()}`;
+    const backupDir = `${targetDir}.bak-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
     const hadOld = existsSync(targetDir);
     if (hadOld) renameSync(targetDir, backupDir);
     try {
@@ -2155,11 +2146,15 @@ export async function runComputerUseDoctor(opts?: {
     }
   }
 
-  // 3. Installation & MIT LICENSE check
+  const updateFields = computeOpenCuUpdateStatusFields({
+    enabled, installed, version: install.version, source: install.source, discoveryDeps: deps?.discoveryDeps,
+  });
   if (installed) {
     const modeParts = [
-      install.desktopReady ? "桌面引擎就绪" : "桌面引擎未就绪",
+      install.runtimeMode === "pure-swift" ? "原生 Swift 引擎" : install.desktopReady ? "桌面引擎就绪" : "桌面引擎未就绪",
       install.androidReady ? "Android ADB 引擎就绪" : "Android JAR 未安装",
+      ...(updateFields.autoUpdateEnabled ? ["自动跟随上游最新"] : []),
+      ...(updateFields.updateAvailable && updateFields.latestVersion ? [`可更新至 v${updateFields.latestVersion}`] : []),
     ].join(" · ");
     checks.push({
       id: "runtime_installed",
@@ -2377,9 +2372,6 @@ export async function runComputerUseDoctor(opts?: {
   });
 
   const hasError = checks.some((c) => c.status === "error");
-  const updateFields = computeOpenCuUpdateStatusFields({
-    enabled, installed, version: install.version, source: install.source,
-  });
   return {
     ok: !hasError, enabled, installed,
     platform: target.startsWith("android:") ? "android" : hostCaps.platform,

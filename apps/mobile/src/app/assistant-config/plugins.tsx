@@ -979,8 +979,9 @@ export default function PluginsScreen() {
         const catChip = isNotify
           ? { label: "消息通知", icon: "bell-outline" }
           : { label: "通用能力", icon: "layers-outline" };
-        const metaLine =
-          item.isActionChain && actionChainBackend?.model
+        const metaLine = item.isComputerUse
+          ? item.upstream?.name ?? "Daily-AC/opencu"
+          : item.isActionChain && actionChainBackend?.model
             ? `官方 · v${item.version} · ${actionChainBackend.model}`
             : `官方 · v${item.version}`;
 

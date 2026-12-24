@@ -3627,21 +3627,9 @@ export class ComputerUseEngine {
       if (s.child && s.mcpInitialized) {
         try {
           const res = (await this.sendMcpRequest(
-            s,
-            "tools/call",
-            {
-              name: "paste",
-              arguments: {
-                app: s.targetApp || "current",
-                text: input.text,
-                format: "text",
-              },
-            },
-            10_000,
+            s, "tools/call", { name: "paste", arguments: { app: s.targetApp || "current", text: input.text, format: "text" } }, 10_000,
           )) as { isError?: boolean } | undefined;
-          if (!res?.isError) {
-            return { handled: true };
-          }
+          if (!res?.isError) return { handled: true };
         } catch {
           // Fall through to ADBKeyboard base64 broadcast check
         }
@@ -3650,14 +3638,9 @@ export class ComputerUseEngine {
       // Secondary safe fallback: ADBKeyboard base64 broadcast (never silently corrupt via `input text`)
       const b64 = Buffer.from(input.text, "utf8").toString("base64");
       const bc = await execBin(
-        adb,
-        ["-s", s.androidSerial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64],
-        5_000,
-        this.opts.runtimeDeps?.env,
+        adb, ["-s", s.androidSerial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], 5_000, this.opts.runtimeDeps?.env,
       ).catch(() => null);
-      if (bc && bc.code === 0 && /result=-1\b/i.test(bc.stdout)) {
-        return { handled: true };
-      }
+      if (bc && bc.code === 0 && /result=-1\b/i.test(bc.stdout)) return { handled: true };
       throw new Error(
         "ANDROID_NON_ASCII_INPUT_UNSUPPORTED: Android `adb shell input text` 仅支持 ASCII，无法直接输入中文/Unicode；请保持 OpenCU 引擎在线以通过剪贴板粘贴，或安装 ADBKeyboard。",
       );
@@ -3666,12 +3649,7 @@ export class ComputerUseEngine {
     if (input.type === "key" && input.key) {
       const keycode = mapKeyToAndroidKeyevent(input.key);
       if (keycode) {
-        await execBin(
-          adb,
-          ["-s", s.androidSerial, "shell", "input", ...displayArgs, "keyevent", keycode],
-          5_000,
-          this.opts.runtimeDeps?.env,
-        );
+        await execBin(adb, ["-s", s.androidSerial, "shell", "input", ...displayArgs, "keyevent", keycode], 5_000, this.opts.runtimeDeps?.env);
       }
       return { handled: true };
     }
@@ -3697,12 +3675,31 @@ export class ComputerUseEngine {
     if (this.activeSessionCount() === 0) notifySharedOpenCuSessionsIdle();
   }
 
+  /** Reclaims idle MCP subprocess sessions spawned from an older OpenCU version while sparing active in-flight sessions. */
+  async reclaimIdleOutdatedSessions(newVersion: string): Promise<{ closed: number; activeDeferred: number }> {
+    const targetVer = newVersion.trim().replace(/^v+/i, "");
+    let closed = 0;
+    let activeDeferred = 0;
+    for (const s of [...this.sessionsById.values()]) {
+      if (s.closing || s.stoppedPermanent || !s.child) continue;
+      const runningVer = (s.installedVersion ?? "").trim().replace(/^v+/i, "");
+      if (targetVer && runningVer === targetVer) continue;
+      if (s.pendingCalls.size > 0 || Boolean(s.consentPending)) {
+        activeDeferred += 1;
+        continue;
+      }
+      this.log("info", "cu.upgrade", `reclaiming idle outdated session ${s.sessionId} (v${runningVer || "unknown"} -> v${targetVer})`, { sessionId: s.sessionId });
+      await this.closeSession(s.sessionId);
+      closed += 1;
+    }
+    return { closed, activeDeferred };
+  }
+
   private async reapIdleSessions(): Promise<void> {
     const gcMs = Math.max(500, this.opts.idleGcMs ?? DEFAULT_CU_IDLE_GC_MS);
     const now = Date.now();
     for (const s of [...this.sessionsById.values()]) {
-      if (s.pendingCalls.size > 0) continue;
-      if (s.stoppedPermanent) continue; // Keep stopped latch visible until explicit close or shutdown
+      if (s.pendingCalls.size > 0 || s.stoppedPermanent) continue;
       if (now - s.lastActivityAt >= gcMs) {
         this.log("info", "cu.gc", `closing idle session ${s.sessionId}`, { sessionId: s.sessionId, target: s.target });
         await this.closeSession(s.sessionId);
@@ -3711,12 +3708,7 @@ export class ComputerUseEngine {
   }
 
   async shutdown(): Promise<void> {
-    if (this.idleTimer) {
-      clearInterval(this.idleTimer);
-      this.idleTimer = null;
-    }
-    for (const id of [...this.sessionsById.keys()]) {
-      await this.closeSession(id);
-    }
+    if (this.idleTimer) { clearInterval(this.idleTimer); this.idleTimer = null; }
+    for (const id of [...this.sessionsById.keys()]) await this.closeSession(id);
   }
 }
