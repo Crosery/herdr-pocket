@@ -5,10 +5,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   ASSISTANT_MEMORY_LIMITS,
+  MAX_INLINE_DETAIL_ROWS,
   TASK_SCHEDULED_TIME_RE,
   isValidCalendarDateKey,
   resolveTaskExecutor,
   type ConvEvent,
+  type Notice,
   type NoticeVerdict,
   type TaskExecutor,
   type TaskPriority,
@@ -122,6 +124,22 @@ export const WAKE_FINGERPRINT_HASH_HEX_LEN = 24;
 
 /** Max characters for a calendar task notice lead line before spilling details below. */
 export const CALENDAR_NOTICE_BODY_MAX_CHARS = 90;
+
+/** Max characters preserved in a full Markdown calendar briefing notice body (never shredded into 3-line details). */
+export const CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS = 4_000;
+
+/** Minimum fraction of char budget preserved when snapping full briefing truncation to a paragraph break. */
+const BRIEFING_PARAGRAPH_BREAK_MIN_RATIO = 0.5;
+
+/** Minimum fraction of char budget preserved when snapping full briefing truncation to a line break. */
+const BRIEFING_LINE_BREAK_MIN_RATIO = 0.4;
+
+/** Max plain-text paragraphs kept in legacy 1-line summary + concise details split mode. */
+const CALENDAR_LEGACY_PLAIN_MAX_PARAGRAPHS = 2;
+
+const CALENDAR_STRUCTURED_MARKDOWN_RE =
+  /(?:^|\n)\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|>\s+|```)|\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/;
+const CALENDAR_ERROR_TITLE_RE = /(?:出错|失败|未得出结果)/;
 
 /** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
 export const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
@@ -349,6 +367,146 @@ export function splitCalendarNoticeBodyAndDetails(rawReply: string): { body: str
     body: clip(oneLine(firstLine), CALENDAR_NOTICE_BODY_MAX_CHARS),
     details: normalized,
   };
+}
+
+/**
+ * Normalizes and preserves a full multi-paragraph Markdown calendar briefing inside `notice.body`
+ * up to `CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS`, truncating cleanly on paragraph/line boundaries
+ * and balancing any dangling Markdown delimiters (`**`, `` ` ``, ```` ``` ````) without shredding
+ * lines into 3-row `collapsibleDetails`.
+ */
+export function formatCalendarBriefingNoticeBody(
+  rawReply: string,
+  maxChars: number = CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS,
+): string {
+  const normalized = rawReply
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!normalized) return "";
+  const limit = Math.max(1, Math.floor(maxChars));
+  const chars = Array.from(normalized);
+  if (chars.length <= limit) return normalized;
+  if (limit === 1) return "…";
+
+  const maxBodyChars = limit - 1;
+  let cut = chars.slice(0, maxBodyChars).join("");
+
+  const minParaIdx = Math.floor(cut.length * BRIEFING_PARAGRAPH_BREAK_MIN_RATIO);
+  const lastPara = cut.lastIndexOf("\n\n");
+  if (lastPara >= minParaIdx) {
+    cut = cut.slice(0, lastPara).trimEnd();
+  } else {
+    const minLineIdx = Math.floor(cut.length * BRIEFING_LINE_BREAK_MIN_RATIO);
+    const lastLine = cut.lastIndexOf("\n");
+    if (lastLine >= minLineIdx) {
+      cut = cut.slice(0, lastLine).trimEnd();
+    } else {
+      cut = cut.trimEnd();
+    }
+  }
+
+  const fenceMatches = cut.match(/^```/gm);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    const closingFence = "\n```";
+    const allowed = Math.max(0, maxBodyChars - closingFence.length);
+    cut = Array.from(cut).slice(0, allowed).join("").trimEnd() + closingFence;
+  } else {
+    // Strip empty trailing opener tokens (`**` or `` ` ``) or an unpaired trailing `*` from a mid-`**` cut.
+    cut = cut.replace(/(?:^|[\s\n])\*\*$/, "").replace(/`$/, "").trimEnd();
+    const tailForStar = cut.slice(cut.lastIndexOf("\n") + 1);
+    const singleStars = (tailForStar.replace(/\*\*/g, "").match(/\*/g) ?? []).length;
+    if (singleStars % 2 === 1 && cut.endsWith("*") && !cut.endsWith("**")) {
+      cut = cut.slice(0, -1).trimEnd();
+    }
+    const tailLine = cut.slice(cut.lastIndexOf("\n") + 1);
+    const needCode = ((tailLine.match(/`/g) ?? []).length % 2) === 1;
+    const needBold = ((tailLine.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) === 1;
+    const closing = `${needCode ? "`" : ""}${needBold ? "**" : ""}`;
+    if (closing) {
+      const allowed = Math.max(0, maxBodyChars - closing.length);
+      if (Array.from(cut).length > allowed) {
+        cut = Array.from(cut).slice(0, allowed).join("").trimEnd();
+      }
+      const reTail = cut.slice(cut.lastIndexOf("\n") + 1);
+      const reNeedCode = ((reTail.match(/`/g) ?? []).length % 2) === 1;
+      const reNeedBold = ((reTail.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) === 1;
+      const finalClosing = `${reNeedCode ? "`" : ""}${reNeedBold ? "**" : ""}`;
+      if (finalClosing) cut += finalClosing;
+    }
+  }
+
+  const finalChars = Array.from(cut);
+  if (finalChars.length > maxBodyChars) {
+    cut = finalChars.slice(0, maxBodyChars).join("").trimEnd();
+  }
+  return `${cut}…`;
+}
+
+/**
+ * Returns true when a calendar reply must remain an unshredded full Markdown briefing in
+ * `notice.body` (`details: undefined`), preventing 3-row detail shredding and silent truncation.
+ */
+export function shouldKeepFullCalendarBriefingBody(
+  rawReply: string,
+  opts?: { hasRecurrence?: boolean },
+): boolean {
+  if (opts?.hasRecurrence) return true;
+  const normalized = rawReply.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return true;
+  const nonEmptyLines = normalized.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (nonEmptyLines.length <= 1) return true;
+  if (Array.from(nonEmptyLines[0]!).length > CALENDAR_NOTICE_BODY_MAX_CHARS) return true;
+  const paragraphs = normalized.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  if (paragraphs.length > CALENDAR_LEGACY_PLAIN_MAX_PARAGRAPHS) return true;
+  if (nonEmptyLines.length - 1 > MAX_INLINE_DETAIL_ROWS) return true;
+  return CALENDAR_STRUCTURED_MARKDOWN_RE.test(normalized);
+}
+
+/** Returns true when a calendar task reminder represents an execution or delivery failure. */
+export function isCalendarErrorNotice(
+  n: Pick<Notice, "kind" | "taskId" | "verdict" | "title">,
+): boolean {
+  return Boolean(n.taskId) && n.kind === "reminder" && (n.verdict === "failed" || CALENDAR_ERROR_TITLE_RE.test(n.title));
+}
+
+/** Returns true for non-urgent, non-error calendar briefings that should render with calm status. */
+export function isRoutineCalendarBriefingNotice(
+  n: Pick<Notice, "kind" | "taskId" | "urgent" | "verdict" | "title">,
+): boolean {
+  return (
+    Boolean(n.taskId) &&
+    n.kind === "reminder" &&
+    n.urgent !== true &&
+    n.verdict !== "decide" &&
+    !isCalendarErrorNotice(n)
+  );
+}
+
+/**
+ * Builds the `scheduled_task` prompt lines guiding a concise, human-colleague Markdown briefing
+ * focused strictly on the scheduled task's topic (zero meta-excuses, zero off-topic quota padding,
+ * and clean `NO_REPLY` exit when there are genuinely no fresh findings).
+ */
+export function buildScheduledTaskPromptLines(task: WorkspaceTask, schedLabel: string): string[] {
+  return [
+    `[日历定时任务触发] 现在到了你日历上排期的定时任务，请主动查看、调研、分析并直接回复用户。`,
+    `- 任务 ID：${task.id}`,
+    `- 标题：${task.title}`,
+    `- 排期：${schedLabel}（优先级 ${task.priority.toUpperCase()}，当前状态 ${task.status}）`,
+    ...(task.goal ? [`- 完成目标：${task.goal}`] : []),
+    ...(task.notes ? [`- 详细说明：${task.notes}`] : []),
+    ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
+    `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再像敏锐的同事发简报一样直接回复（不要复述提示词，不要用 emoji）：`,
+    `- 开篇直奔核心发现与干货结论，禁止机械自我播报或辩解式套话（例如不要写“先说结论，这轮没有刷出……不拿旧帖冒充”“以下是本次巡检/日报”这类开场）。`,
+    `- 严格聚焦本任务的主题本身，不要把无关的系统额度提醒、账号状态或后台杂项塞进资讯/行业/社区简报正文充当第 1 条；若确有必须顺带提醒的紧急系统异常，最多在文末另起一行用一句简短附注隔开。`,
+    `- 如果围绕本任务主题确实没有新鲜、值得看的新发现或实质变化，请直接输出 ${QUIET_NO_REPLY_TOKEN} 静默结束，不要硬写一篇“本轮没刷到内容”的解释长文。`,
+    `- 正文用干净克制的 Markdown 组织（**重点**、- 条目、真实链接），不要套用“进展：/详情：/补充：”等机械分段标签。`,
+    `不要把临时或一次性巡检快照、额度数字或每日状态日志写入长期记忆。只记录持久的用户偏好、长期项目规则或明确承诺，并关联本任务。已有相关记忆时优先用 update_memory 更新，不要用 remember_about_user 创建重复条目。`,
+  ];
 }
 
 /** Resolves the exact trigger epoch ms for a calendar task, or null if not scheduled to a specific time. */

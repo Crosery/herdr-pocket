@@ -9,7 +9,9 @@ import {
 } from "@herdr-pocket/protocol";
 
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
-const INLINE_MD_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
+const INLINE_MD_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(([^\s)]+)\))/g;
+const SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const TRAILING_UNCLOSED_BOLD_RE = /\*\*([^\s*][^*\n]*)$/;
 
 const INTERNAL_ID_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bfeishu-group:[^\s，。；、）】」"']+/gi, "飞书群聊"],
@@ -157,10 +159,21 @@ export interface InlineMarkdownRun {
   href?: string;
 }
 
+function pushPlainOrUnclosedBold(runs: InlineMarkdownRun[], segment: string): void {
+  if (!segment) return;
+  const unclosed = TRAILING_UNCLOSED_BOLD_RE.exec(segment);
+  if (unclosed && unclosed[1]) {
+    if (unclosed.index > 0) runs.push({ kind: "text", text: segment.slice(0, unclosed.index) });
+    runs.push({ kind: "bold", text: unclosed[1] });
+    return;
+  }
+  runs.push({ kind: "text", text: segment });
+}
+
 /**
  * Parses safe inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `[label](https://...)`)
- * without inserting block elements, so prose interleaved with clickable `[[anchor:...]]` capsules
- * stays on one natural flowing line while rendering Markdown formatting cleanly.
+ * without inserting block elements, rejecting unsafe link schemes (`javascript:`, `data:`),
+ * and cleanly styling legacy truncated unclosed `**` bold tails so zero raw `**` markers leak.
  */
 export function parseInlineMarkdownRuns(input: string): InlineMarkdownRun[] {
   if (!input) return [];
@@ -180,14 +193,18 @@ export function parseInlineMarkdownRuns(input: string): InlineMarkdownRun[] {
     } else if (raw.startsWith("*") && raw.endsWith("*")) {
       runs.push({ kind: "italic", text: raw.slice(1, -1) });
     } else if (m[2] && m[3]) {
-      runs.push({ kind: "link", text: m[2], href: m[3] });
+      if (SAFE_HTTP_URL_RE.test(m[3])) {
+        runs.push({ kind: "link", text: m[2], href: m[3] });
+      } else {
+        runs.push({ kind: "text", text: m[2] });
+      }
     } else {
       runs.push({ kind: "text", text: raw });
     }
     cursor = idx + raw.length;
   }
   if (cursor < input.length) {
-    runs.push({ kind: "text", text: input.slice(cursor) });
+    pushPlainOrUnclosedBold(runs, input.slice(cursor));
   }
   return runs;
 }

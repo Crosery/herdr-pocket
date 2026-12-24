@@ -5878,9 +5878,14 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
 }
 
 .asst-inline-prose-text .md-root,
-.asst-inline-prose-text .md-root > p {
+.asst-inline-prose-text .md-root > p:first-child {
   display: inline;
   margin: 0;
+}
+
+.asst-inline-prose-text .md-root > p:not(:first-child) {
+  display: block;
+  margin: 6px 0 0;
 }
 
 .asst-inline-dot {
@@ -6086,6 +6091,11 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   color: var(--muted);
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.asst-inline-peek-row-summary strong {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .asst-inline-row-jump {
