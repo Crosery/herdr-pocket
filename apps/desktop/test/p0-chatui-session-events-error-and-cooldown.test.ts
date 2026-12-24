@@ -25,6 +25,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type Plugin, type ViteDevServer } from "vite";
 import {
+  createSessionEventsRetryGuard,
   extractResponseCooldownFailure,
   isUnifloEventsCooldownError,
   parseSessionEventsError,
@@ -172,6 +173,102 @@ describe("chatEmptyNotice pure classification & error parsing", () => {
     );
   });
 
+  test("real uniflo :5xx suffix, Chinese timeout/offline messages, and secret/path/sessionKey redaction", () => {
+    // 1. Real uniflo.ts error format (`: 500` suffix + percent-encoded sessionKey + query string)
+    const rawUniflo500 = "uniflo /v1/sessions/antigravity%3A9de488b8-8ae4/events?limit=80&max_text=12000: 500";
+    const parsed500 = parseSessionEventsError(new Error(rawUniflo500));
+    assert.ok(parsed500);
+    assert.equal(parsed500.kind, "rpc_error");
+    assert.match(parsed500.summary, /HTTP 500/);
+    assert.doesNotMatch(parsed500.summary, /antigravity|9de488b8|\/v1\/|limit=80|max_text/);
+
+    // 2. Cooldown wrapping real uniflo.ts `: 502` error
+    const rawCooldown502 =
+      "uniflo events cooldown (3 failures): uniflo /v1/sessions/antigravity%3A9de488b8-8ae4/events?limit=80&max_text=12000: 502";
+    const parsedCd502 = parseSessionEventsError(new Error(rawCooldown502));
+    assert.ok(parsedCd502);
+    assert.equal(parsedCd502.kind, "uniflo_cooldown");
+    assert.equal(parsedCd502.failureCount, 3);
+    assert.match(parsedCd502.summary, /HTTP 502/);
+    assert.doesNotMatch(parsedCd502.summary, /antigravity|9de488b8|\/v1\/|limit=80/);
+
+    // 3. Bearer token, query secrets, /private/ /var/ /tmp/ paths, and raw sessionKey must NEVER leak!
+    const secretPayload =
+      "rpc failed Bearer tok_super_secret_99 ?token=abc123&key=myKey&secret=s1&password=p1&auth=a1 /private/var/folders/x/db.sqlite /tmp/hostd.sock antigravity:9de488b8-8ae4";
+    const parsedSecret = parseSessionEventsError(new Error(secretPayload));
+    assert.ok(parsedSecret);
+    assert.doesNotMatch(
+      parsedSecret.summary,
+      /Bearer|tok_super_secret|token=|key=|secret=|password=|auth=|\/private\/|\/var\/|\/tmp\/|9de488b8|antigravity:/i,
+    );
+
+    // 4. Real Chinese timeout & offline messages classify accurately.
+    for (const cnTimeout of ["请求超时", "电脑那边没有及时回应"]) {
+      const p = parseSessionEventsError(new Error(cnTimeout));
+      assert.ok(p);
+      assert.equal(p.kind, "timeout", `expected timeout for "${cnTimeout}"`);
+      assert.match(p.summary, /超时/);
+    }
+    for (const cnOffline of ["这台电脑不在线", "连接断开了", "还没连上服务器"]) {
+      const p = parseSessionEventsError(new Error(cnOffline));
+      assert.ok(p);
+      assert.equal(p.kind, "rpc_error");
+      assert.match(p.summary, /主机连接暂时不可用或网络中断/);
+    }
+  });
+
+  test("createSessionEventsRetryGuard prevents cross-subagent/cross-agent contamination and retry lockouts", () => {
+    const guard = createSessionEventsRetryGuard();
+    let retrying = false;
+    const deliveredSubEvents: Record<string, string[]> = { "sub-A": [], "sub-B": [] };
+    const subErrors: Record<string, string | null> = { "sub-A": null, "sub-B": null };
+
+    // 1. User is on sub-A and clicks retry.
+    let currentAgent = "dev/hc:1";
+    let currentSub: string | undefined = "sub-A";
+    const tokenA = guard.begin(currentAgent, currentSub);
+    retrying = true;
+
+    // 2. Before sub-A resolves, user switches to sub-B -> invalidate & clear retrying immediately.
+    currentSub = "sub-B";
+    guard.invalidate();
+    retrying = false;
+
+    // 3. sub-B is NOT locked out and initiates its own retry.
+    const tokenB = guard.begin(currentAgent, currentSub);
+    retrying = true;
+
+    // 4. Late sub-A response & finally arrive -> MUST be ignored and MUST NOT clear sub-B's retrying!
+    if (guard.isCurrent(tokenA, currentAgent, currentSub)) {
+      deliveredSubEvents["sub-B"].push("LEAKED_FROM_SUB_A");
+      subErrors["sub-B"] = "LEAKED_ERR";
+    }
+    if (guard.isCurrentSeq(tokenA.seq)) {
+      retrying = false;
+    }
+    assert.deepEqual(deliveredSubEvents["sub-B"], []);
+    assert.equal(subErrors["sub-B"], null);
+    assert.equal(retrying, true, "late sub-A finally must not reset sub-B retrying state");
+
+    // 5. sub-B resolves cleanly -> accepted and clears retrying.
+    if (guard.isCurrent(tokenB, currentAgent, currentSub)) {
+      deliveredSubEvents["sub-B"].push("OK_SUB_B");
+    }
+    if (guard.isCurrentSeq(tokenB.seq)) {
+      retrying = false;
+    }
+    assert.deepEqual(deliveredSubEvents["sub-B"], ["OK_SUB_B"]);
+    assert.equal(retrying, false);
+
+    // 6. Agent switch invalidates any in-flight main-chat retry cleanly.
+    currentSub = undefined;
+    const tokenMain = guard.begin(currentAgent, undefined);
+    currentAgent = "dev/hc:2";
+    guard.invalidate();
+    assert.equal(guard.isCurrent(tokenMain, currentAgent, undefined), false);
+    assert.equal(guard.isCurrentSeq(tokenMain.seq), false);
+  });
+
   test("adversarial error payloads and full retry transition chains stay bounded, sanitized, and emoji-free", () => {
     const longStack = `HTTP 500 at https://example.com/internal /v1/sessions/secret/events\n    at fetch (file.ts:1:1)\n${"x".repeat(300)}`;
     const parsedLong = parseSessionEventsError(new Error(longStack));
@@ -252,6 +349,8 @@ function HarnessApp() {
   const [retryCalls, setRetryCalls] = useState(0);
   const [terminalClicks, setTerminalClicks] = useState(0);
   const [nextRetryOutcome, setNextRetryOutcome] = useState<"messages" | "empty" | "cooldown">("messages");
+  const pendingResolveRef = React.useRef<(() => void) | null>(null);
+  const holdRetryRef = React.useRef(false);
 
   const descriptor = resolveChatEmptyNoticeState({
     hasAnyRenderedRows: messages.length > 0,
@@ -276,7 +375,7 @@ function HarnessApp() {
     setRetryCalls((c) => c + 1);
     setRetrying(true);
     const outcome = nextRetryOutcome;
-    window.setTimeout(() => {
+    const finish = () => {
       if (outcome === "messages") {
         setEventsError(null);
         setMessages([
@@ -293,10 +392,23 @@ function HarnessApp() {
         );
       }
       setRetrying(false);
-    }, 30);
+    };
+    if (holdRetryRef.current) {
+      pendingResolveRef.current = finish;
+    } else {
+      window.setTimeout(finish, 30);
+    }
   };
 
   (window as unknown as Record<string, unknown>).__CHAT_EMPTY_HARNESS__ = {
+    setHoldRetry: (hold: boolean) => {
+      holdRetryRef.current = hold;
+    },
+    releaseRetry: () => {
+      const fn = pendingResolveRef.current;
+      pendingResolveRef.current = null;
+      fn?.();
+    },
     setScenario: (mode: Mode) => {
       setMessages([]);
       setRetrying(false);
@@ -747,12 +859,29 @@ describe("ChatEmptyStateNotice real Headless Chrome Light & Dark acceptance", ()
       const afterTermClick = await cdp.evalJson<{ terminalClicks: number }>(`window.__CHAT_EMPTY_HARNESS__.getStats()`);
       assert.equal(afterTermClick.terminalClicks, 1);
 
-      // 4. Real click on 立即重试 -> refetches and recovers real conversation messages!
+      // 4. Real click on 立即重试 -> stays mounted in-place showing disabled「正在重试…」(0 white flash), then recovers messages!
       await cdp.evalJson(`
         window.__CHAT_EMPTY_HARNESS__.setScenario("cooldown");
         window.__CHAT_EMPTY_HARNESS__.setNextRetryOutcome("messages");
+        window.__CHAT_EMPTY_HARNESS__.setHoldRetry(true);
       `);
       await cdp.evalJson(`document.querySelector('[data-testid="chat-empty-retry-btn"]').click();`);
+      const midFlight = await cdp.evalJson<{ mounted: boolean; kind: string | null; btnDisabled: boolean; btnLabel: string }>(`(() => {
+        const card = document.querySelector('[data-testid="chat-empty-notice"]');
+        const btn = document.querySelector('[data-testid="chat-empty-retry-btn"]');
+        return {
+          mounted: Boolean(card),
+          kind: card?.getAttribute("data-empty-kind") || null,
+          btnDisabled: Boolean(btn?.disabled),
+          btnLabel: (btn?.textContent || "").trim(),
+        };
+      })()`);
+      assert.equal(midFlight.mounted, true, "recovery card must stay mounted in-place during retry (0 white flash)");
+      assert.equal(midFlight.kind, "uniflo_cooldown");
+      assert.equal(midFlight.btnDisabled, true, "retry button must be disabled while retrying");
+      assert.equal(midFlight.btnLabel, "正在重试…");
+
+      await cdp.evalJson(`window.__CHAT_EMPTY_HARNESS__.releaseRetry(); window.__CHAT_EMPTY_HARNESS__.setHoldRetry(false);`);
       const recovered = await cdp.evalJson<{ count: number; noticeGone: boolean; retryCalls: number }>(`new Promise((resolve, reject) => {
         const deadline = Date.now() + 5000;
         const tick = () => {

@@ -432,8 +432,9 @@ export async function ensureWorkspaceTrustForCommand(
         claudeConfigDir: env?.CLAUDE_CONFIG_DIR,
         geminiTrustedFoldersPath: env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
         geminiSandbox: env?.SANDBOX,
-        antigravityAppDataDir:
-          agyCli?.appDataDir ?? (agyCli?.geminiDir ? undefined : (env ? (env.AGY_APP_DATA_DIR ?? "") : undefined)),
+        antigravityAppDataDir: agyCli?.appDataDir,
+        antigravityEnvAppDataDir:
+          agyCli?.appDataDir || agyCli?.geminiDir ? undefined : (env ? (env.AGY_APP_DATA_DIR ?? "") : undefined),
         antigravityGeminiDir: agyCli?.geminiDir,
       }),
     );
@@ -459,11 +460,11 @@ export async function prepareShellCommandTrust(
       claudeConfigDir: target.env.CLAUDE_CONFIG_DIR ?? options.env?.CLAUDE_CONFIG_DIR,
       geminiTrustedFoldersPath: target.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH ?? options.env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
       geminiSandbox: target.env.SANDBOX ?? options.env?.SANDBOX,
-      antigravityAppDataDir:
-        target.antigravityAppDataDir ??
-        (target.antigravityGeminiDir
+      antigravityAppDataDir: target.antigravityAppDataDir,
+      antigravityEnvAppDataDir:
+        target.antigravityAppDataDir || target.antigravityGeminiDir
           ? undefined
-          : (target.env.AGY_APP_DATA_DIR ?? (options.env ? (options.env.AGY_APP_DATA_DIR ?? "") : undefined))),
+          : (target.env.AGY_APP_DATA_DIR ?? (options.env ? (options.env.AGY_APP_DATA_DIR ?? "") : undefined)),
       antigravityGeminiDir: target.antigravityGeminiDir,
     });
   }

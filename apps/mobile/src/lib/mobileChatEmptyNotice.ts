@@ -18,14 +18,7 @@ export interface MobileSessionEventsFailureInfo {
   failureCount?: number;
 }
 
-export type MobileChatEmptyNoticeKind =
-  | "none"
-  | "ended"
-  | "cleared"
-  | "loading"
-  | "events_error"
-  | "uniflo_cooldown"
-  | "empty";
+export type MobileChatEmptyNoticeKind = "none" | "ended" | "cleared" | "loading" | "events_error" | "uniflo_cooldown" | "empty";
 
 export interface MobileChatEmptyNoticeDescriptor {
   kind: MobileChatEmptyNoticeKind;
@@ -50,9 +43,15 @@ export interface MobileChatEmptyNoticeInput {
 
 const COOLDOWN_MESSAGE_RE = /\buniflo\s+events\s+cooldown\b|\bevents\s+cooldown\b/i;
 const COOLDOWN_COUNT_RE = /cooldown\s*\(\s*(\d+)\s+failures?\s*\)(?:\s*:\s*(.*))?$/i;
-const TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\baborted\b/i;
-const OFFLINE_RE = /\boffline\b|\bdisconnect(?:ed)?\b|\beconnrefused\b|\beconnreset\b|\bfetch failed\b|\bnetwork\b/i;
-const HTTP_STATUS_RE = /\bHTTP\s+([45]\d\d)\b/i;
+const TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\baborted\b|请求超时|超时|没有及时回应/i;
+const OFFLINE_RE =
+  /\boffline\b|\bdisconnect(?:ed)?\b|\beconnrefused\b|\beconnreset\b|\bfetch failed\b|\bnetwork\b|不在线|连接断开了|断开了|还没连上服务器|未连接|连接中断/i;
+const HTTP_STATUS_RE = /(?:\bHTTP\s+([45]\d\d)\b|:\s*([45]\d\d)(?:\s|$))/i;
+
+function extractHttpStatus(text: string): string | undefined {
+  const m = HTTP_STATUS_RE.exec(text);
+  return m?.[1] ?? m?.[2];
+}
 
 function clipSummary(text: string, max = MAX_MOBILE_EVENTS_ERROR_SUMMARY_CHARS): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -62,12 +61,18 @@ function clipSummary(text: string, max = MAX_MOBILE_EVENTS_ERROR_SUMMARY_CHARS):
 
 function sanitizeSnippet(raw: string): string {
   const firstLine = raw.split(/\r?\n/, 1)[0] ?? "";
-  return clipSummary(
-    firstLine
-      .replace(/https?:\/\/\S+/gi, "")
-      .replace(/\/v\d+\/[A-Za-z0-9/_:-]+/g, "")
-      .replace(/(?:\/Users\/|\/home\/|C:\\Users\\)\S+/gi, ""),
-  );
+  const cleaned = firstLine
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\/v\d+\/\S+/g, "")
+    .replace(/\bBearer\s+\S+/gi, "")
+    .replace(/[?&]?\b(?:token|key|secret|password|auth)=\S+/gi, "")
+    .replace(/(?:\/Users\/|\/home\/|C:\\Users\\|\/private\/|\/var\/|\/tmp\/)\S+/gi, "")
+    .replace(/\b(?:antigravity|claude|codex|gemini|omp|pi)(?::|%3A)[A-Za-z0-9_.-]+/gi, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:;,-]+|[\s:;,-]+$/g, "")
+    .trim();
+  if (!cleaned || /^uniflo$/i.test(cleaned)) return "";
+  return clipSummary(cleaned);
 }
 
 function extractErrorMeta(err: unknown): { message: string; code: string; cooldownFlag: boolean } {
@@ -80,11 +85,7 @@ function extractErrorMeta(err: unknown): { message: string; code: string; cooldo
   const status = pickStr(obj.status).toLowerCase();
   const kind = pickStr(obj.kind).toLowerCase();
   const cooldownFlag =
-    obj.cooldown === true ||
-    code === "uniflo_cooldown" ||
-    code === "cooldown" ||
-    status === "cooldown" ||
-    kind === "uniflo_cooldown";
+    obj.cooldown === true || code === "uniflo_cooldown" || code === "cooldown" || status === "cooldown" || kind === "uniflo_cooldown";
   return { message, code, cooldownFlag };
 }
 
@@ -124,7 +125,7 @@ export function parseMobileSessionEventsError(
     const parsedCount = match?.[1] ? Number.parseInt(match[1], 10) : undefined;
     const failureCount = typeof parsedCount === "number" && Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : undefined;
     const causeRaw = match?.[2]?.trim() || "";
-    const httpCode = HTTP_STATUS_RE.exec(causeRaw)?.[1];
+    const httpCode = extractHttpStatus(causeRaw);
     const causeNote = TIMEOUT_RE.test(causeRaw)
       ? "（之前请求超时）"
       : httpCode
@@ -147,7 +148,7 @@ export function parseMobileSessionEventsError(
   if (meta.code === "timeout" || TIMEOUT_RE.test(rawMessage)) {
     return { kind: "timeout", isCooldown: false, summary: "拉取对话记录超时，请检查主机连接或点击重试加载", rawMessage };
   }
-  const httpCode = HTTP_STATUS_RE.exec(rawMessage)?.[1];
+  const httpCode = extractHttpStatus(rawMessage);
   if (httpCode) {
     return { kind: "rpc_error", isCooldown: false, summary: `对话服务暂时返回异常（HTTP ${httpCode}），请点击重试加载`, rawMessage };
   }

@@ -16,6 +16,7 @@ export interface WorkspaceTrustOptions {
   geminiSandbox?: string;
   antigravitySettingsPath?: string;
   antigravityAppDataDir?: string;
+  antigravityEnvAppDataDir?: string;
   antigravityGeminiDir?: string;
   includeGitRoot?: boolean;
 }

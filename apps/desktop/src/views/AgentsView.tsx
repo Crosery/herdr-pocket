@@ -242,7 +242,7 @@ import {
   shouldPrewarmTermToChat,
   sliceTailAtPosBoundary,
 } from "../lib/sessionEventsCache";
-import { extractResponseCooldownFailure, isUnifloEventsCooldownError, parseSessionEventsError, resolveChatEmptyNoticeState, type SessionEventsFailureInfo } from "../lib/chatEmptyNotice";
+import { createSessionEventsRetryGuard, extractResponseCooldownFailure, isUnifloEventsCooldownError, parseSessionEventsError, resolveChatEmptyNoticeState, type SessionEventsFailureInfo } from "../lib/chatEmptyNotice";
 import { ChatEmptyStateNotice, ChatHistoryTopStatus, PlainShellChatTimeline } from "../components/ChatEmptyStateNotice";
 import {
   BUILTIN_SLASH,
@@ -953,6 +953,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [subEventsError, setSubEventsError] = useState<SessionEventsFailureInfo | null>(null);
   const [subInitialLoading, setSubInitialLoading] = useState(false);
   const [retryingEvents, setRetryingEvents] = useState(false);
+  const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
+  const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
   useEffect(() => {
     if (!chatInitialLoading && !chatBindingSession && !subInitialLoading) {
@@ -1465,6 +1467,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setHasLoadedOlder(false);
       setSessionEventsError(null);
       setSubEventsError(null);
+      eventsRetryGuardRef.current.invalidate();
+      setRetryingEvents(false);
       setChoiceLines([]);
       setSubs([]);
       setSubTrail([]);
@@ -1802,6 +1806,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     setBindFailed(false);
     setSessionEventsError(null);
+    eventsRetryGuardRef.current.invalidate();
+    setRetryingEvents(false);
     if (sessionStreamPaused) {
       setChatInitialLoading(false);
       setChatBindingSession(false);
@@ -2272,7 +2278,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.deviceId, agent.key, agent.subagents, agent.subagentsWorking, chatVisited, visible]);
 
   const activeSubKey = activeSub?.key;
+  activeSubKeyRef.current = activeSubKey;
   useEffect(() => {
+    eventsRetryGuardRef.current.invalidate();
+    setRetryingEvents(false);
     if (!activeSubKey) {
       setSubEvents([]);
       setActiveChildSubs([]);
@@ -2319,6 +2328,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       (ev) => {
         if (!alive || !ev) return;
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
+          setSubEventsError(null);
           merger.onStreamEvent(ev.event as ConvEvent);
         }
       },
@@ -5695,22 +5705,26 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const showEmptyState = emptyNoticeKind !== "none";
   const handleRetrySessionEvents = useCallback(() => {
     if (retryingEvents) return;
-    if (activeSub) {
-      const targetSub = activeSub.key;
-      setRetryingEvents(true); setSubEventsError(null); setSubInitialLoading(true);
-      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: targetSub, limit: INITIAL_EVENTS_FETCH_LIMIT })
-        .then((res) => { if (!mountedRef.current) return; setSubEventsError(extractResponseCooldownFailure(res)); setSubEvents((prev) => mergeConvEvents(prev, res.events)); })
-        .catch((err) => { if (mountedRef.current) setSubEventsError(parseSessionEventsError(err)); })
-        .finally(() => { if (mountedRef.current) { setRetryingEvents(false); setSubInitialLoading(false); } });
+    const targetAgentKey = agent.key;
+    const targetSubKey = activeSub?.key;
+    if (targetSubKey) {
+      const token = eventsRetryGuardRef.current.begin(targetAgentKey, targetSubKey);
+      setRetryingEvents(true);
+      void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, sub: targetSubKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
+        .then((res) => { if (!mountedRef.current || !eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) return; setSubEventsError(extractResponseCooldownFailure(res)); setSubEvents((prev) => mergeConvEvents(prev, res.events)); })
+        .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) setSubEventsError(parseSessionEventsError(err)); })
+        .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
       return;
     }
-    if (!agent.sessionKey) { setSessionEventsError(null); setBindFailed(false); setBindAttemptNonce((n) => n + 1); return; }
+    if (!agent.sessionKey) { setBindFailed(false); setBindAttemptNonce((n) => n + 1); return; }
+    const token = eventsRetryGuardRef.current.begin(targetAgentKey, undefined);
     const retryEpoch = sessionEpochRef.current;
-    setRetryingEvents(true); setSessionEventsError(null); setChatInitialLoading(true);
-    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: INITIAL_EVENTS_FETCH_LIMIT })
-      .then((res) => { if (mountedRef.current) applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, { forceReplace: eventsLenRef.current === 0, reqEpoch: retryEpoch }); })
-      .catch((err) => { if (mountedRef.current && retryEpoch === sessionEpochRef.current && eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err)); })
-      .finally(() => { if (mountedRef.current) { setRetryingEvents(false); setChatInitialLoading(false); } });
+    const targetSessionKey = agent.sessionKey;
+    setRetryingEvents(true);
+    void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
+      .then((res) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) applySessionEventsResponse("initial", targetAgentKey, targetSessionKey, res, { forceReplace: eventsLenRef.current === 0, reqEpoch: retryEpoch }); })
+      .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current) && retryEpoch === sessionEpochRef.current && eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err)); })
+      .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
   }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, retryingEvents]);
   const handleRetrySessionBind = useCallback(() => {
     const nextAttempt = bindAttemptNonce + 1;
@@ -6340,28 +6354,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : null}
 
           {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
-            <ChatEmptyStateNotice
-              descriptor={emptyNotice}
-              loadingRevealed={chatInitialLoadingRevealed}
-              loadingOlder={loadingOlder}
-              retryingEvents={retryingEvents}
-              retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined}
-              onRetryEvents={handleRetrySessionEvents}
-              onRetryBind={handleRetrySessionBind}
-              onSwitchToTerminal={() => selectMode("term")}
-            />
+            <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
           ) : (
             <>
               {isPlainShellChat && shellChat ? (
-                <PlainShellChatTimeline
-                  preambleLines={shellChat.preambleLines}
-                  turns={shellChat.turns}
-                  unmatched={reconciled.unmatched}
-                  formatClock={clockStr}
-                  clipText={clip}
-                  onRetrySend={(id) => void retryFailedSend(id, agent.key)}
-                  onDismissSend={(id) => dismissOutgoingSend(agent.key, id)}
-                />
+                <PlainShellChatTimeline preambleLines={shellChat.preambleLines} turns={shellChat.turns} unmatched={reconciled.unmatched} formatClock={clockStr} clipText={clip} onRetrySend={(id) => void retryFailedSend(id, agent.key)} onDismissSend={(id) => dismissOutgoingSend(agent.key, id)} />
               ) : (
                 timelineSegments.map((seg, segIdx) =>
                   seg.kind === "rows" ? (

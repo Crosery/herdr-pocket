@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -461,6 +461,54 @@ test("HcAdapter.spawnTerminal and HerdrApp.create pre-trust Antigravity (agy) fo
   } finally {
     if (prevAppData === undefined) delete process.env.AGY_APP_DATA_DIR;
     else process.env.AGY_APP_DATA_DIR = prevAppData;
+    await f.cleanup();
+  }
+});
+
+test("ensureWorkspaceTrustForCommand rejects relative AGY_APP_DATA_DIR with unavailable and 0 disk writes", async () => {
+  const f = await createAgyFixture();
+  try {
+    const res = await ensureWorkspaceTrustForCommand(
+      f.worktree,
+      ["agy", "start"],
+      { HOME: f.home, AGY_APP_DATA_DIR: "relative/bad-env" },
+    );
+    assert.deepEqual(res, [{ harness: "antigravity", status: "unavailable" }]);
+    assert.equal(existsSync(f.settingsPath), false, "default settings.json must not be created");
+    assert.equal(
+      existsSync(join(f.home, ".gemini", "relative", "bad-env", "settings.json")),
+      false,
+      "relative AGY_APP_DATA_DIR must never be joined under ~/.gemini",
+    );
+    assert.equal(
+      existsSync(join(f.worktree, "relative", "bad-env", "settings.json")),
+      false,
+      "relative AGY_APP_DATA_DIR must never write under cwd",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("prepareShellCommandTrust rejects relative AGY_APP_DATA_DIR (inline env & inherited env) with 0 disk writes", async () => {
+  const f = await createAgyFixture();
+  try {
+    // 1. Inline relative AGY_APP_DATA_DIR in shell command
+    await prepareShellCommandTrust(`cd "${f.worktree}" && AGY_APP_DATA_DIR=relative/inline-bad agy`, f.home, {
+      homeDir: f.home,
+      env: { HOME: f.home },
+    });
+    assert.equal(existsSync(f.settingsPath), false);
+    assert.equal(existsSync(join(f.home, ".gemini", "relative", "inline-bad", "settings.json")), false);
+
+    // 2. Inherited relative AGY_APP_DATA_DIR in options.env
+    await prepareShellCommandTrust(`cd "${f.worktree}" && agy`, f.home, {
+      homeDir: f.home,
+      env: { HOME: f.home, AGY_APP_DATA_DIR: "relative/inherited-bad" },
+    });
+    assert.equal(existsSync(f.settingsPath), false);
+    assert.equal(existsSync(join(f.home, ".gemini", "relative", "inherited-bad", "settings.json")), false);
+  } finally {
     await f.cleanup();
   }
 });

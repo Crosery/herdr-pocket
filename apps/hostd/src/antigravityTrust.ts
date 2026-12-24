@@ -78,7 +78,13 @@ export function resolveAntigravitySettingsPath(
     return join(geminiBaseDir, ANTIGRAVITY_DEFAULT_APP_DATA_NAME, ANTIGRAVITY_SETTINGS_FILENAME);
   }
 
-  if (options.antigravityAppDataDir === undefined) {
+  if (options.antigravityEnvAppDataDir !== undefined) {
+    const envAppData = options.antigravityEnvAppDataDir.trim();
+    if (envAppData) {
+      if (envAppData.includes("\0") || !isAbsolute(envAppData)) return null;
+      return join(resolve(envAppData), ANTIGRAVITY_SETTINGS_FILENAME);
+    }
+  } else if (options.antigravityAppDataDir === undefined) {
     const envAppData = env.AGY_APP_DATA_DIR?.trim();
     if (envAppData) {
       if (envAppData.includes("\0") || !isAbsolute(envAppData)) return null;

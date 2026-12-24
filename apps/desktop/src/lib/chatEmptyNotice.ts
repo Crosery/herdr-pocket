@@ -43,11 +43,42 @@ export interface ChatEmptyNoticeResolveInput extends ChatEmptyNoticeInput {
   eventsCooldown?: boolean;
 }
 
+export interface SessionEventsRetryToken {
+  seq: number;
+  agentKey: string;
+  subKey: string | undefined;
+}
+
+export interface SessionEventsRetryGuard {
+  begin: (agentKey: string, subKey: string | undefined) => SessionEventsRetryToken;
+  invalidate: () => number;
+  isCurrent: (token: SessionEventsRetryToken, currentAgentKey: string, currentSubKey: string | undefined) => boolean;
+  isCurrentSeq: (seq: number) => boolean;
+}
+
+/** Monotonic sequence + scope ownership guard preventing cross-session/subagent retry races. */
+export function createSessionEventsRetryGuard(): SessionEventsRetryGuard {
+  let seq = 0;
+  return {
+    begin: (agentKey, subKey) => ({ seq: ++seq, agentKey, subKey }),
+    invalidate: () => ++seq,
+    isCurrent: (token, currentAgentKey, currentSubKey) =>
+      token.seq === seq && token.agentKey === currentAgentKey && token.subKey === currentSubKey,
+    isCurrentSeq: (candidateSeq) => candidateSeq === seq,
+  };
+}
+
 const COOLDOWN_MESSAGE_RE = /\buniflo\s+events\s+cooldown\b|\bevents\s+cooldown\b/i;
 const COOLDOWN_COUNT_RE = /cooldown\s*\(\s*(\d+)\s+failures?\s*\)(?:\s*:\s*(.*))?$/i;
-const TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\baborted\b/i;
-const OFFLINE_RE = /\boffline\b|\bdisconnect(?:ed)?\b|\beconnrefused\b|\beconnreset\b|\bfetch failed\b|\bnetwork\b/i;
-const HTTP_STATUS_RE = /\bHTTP\s+([45]\d\d)\b/i;
+const TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\baborted\b|请求超时|超时|没有及时回应/i;
+const OFFLINE_RE =
+  /\boffline\b|\bdisconnect(?:ed)?\b|\beconnrefused\b|\beconnreset\b|\bfetch failed\b|\bnetwork\b|不在线|连接断开了|断开了|还没连上服务器|未连接|连接中断/i;
+const HTTP_STATUS_RE = /(?:\bHTTP\s+([45]\d\d)\b|:\s*([45]\d\d)(?:\s|$))/i;
+
+function extractHttpStatus(text: string): string | undefined {
+  const m = HTTP_STATUS_RE.exec(text);
+  return m?.[1] ?? m?.[2];
+}
 
 function clipSummary(text: string, max = MAX_EVENTS_ERROR_SUMMARY_CHARS): string {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -57,12 +88,18 @@ function clipSummary(text: string, max = MAX_EVENTS_ERROR_SUMMARY_CHARS): string
 
 function sanitizeDiagnosticSnippet(raw: string): string {
   const firstLine = raw.split(/\r?\n/, 1)[0] ?? "";
-  return clipSummary(
-    firstLine
-      .replace(/https?:\/\/\S+/gi, "")
-      .replace(/\/v\d+\/[A-Za-z0-9/_:-]+/g, "")
-      .replace(/(?:\/Users\/|\/home\/|C:\\Users\\)\S+/gi, ""),
-  );
+  const cleaned = firstLine
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\/v\d+\/\S+/g, "")
+    .replace(/\bBearer\s+\S+/gi, "")
+    .replace(/[?&]?\b(?:token|key|secret|password|auth)=\S+/gi, "")
+    .replace(/(?:\/Users\/|\/home\/|C:\\Users\\|\/private\/|\/var\/|\/tmp\/)\S+/gi, "")
+    .replace(/\b(?:antigravity|claude|codex|gemini|omp|pi)(?::|%3A)[A-Za-z0-9_.-]+/gi, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:;,-]+|[\s:;,-]+$/g, "")
+    .trim();
+  if (!cleaned || /^uniflo$/i.test(cleaned)) return "";
+  return clipSummary(cleaned);
 }
 
 function isParsedFailure(value: unknown): value is SessionEventsFailureInfo {
@@ -132,18 +169,16 @@ export function parseSessionEventsError(err: unknown, forceCooldown = false): Se
     const parsedCount = match?.[1] ? Number.parseInt(match[1], 10) : undefined;
     const failureCount = typeof parsedCount === "number" && Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : undefined;
     const causeRaw = match?.[2]?.trim() || "";
-    let causeNote = "";
-    if (TIMEOUT_RE.test(causeRaw)) {
-      causeNote = "（之前请求超时）";
-    } else if (HTTP_STATUS_RE.test(causeRaw)) {
-      const code = HTTP_STATUS_RE.exec(causeRaw)?.[1];
-      causeNote = code ? `（服务返回 HTTP ${code}）` : "（服务临时异常）";
-    } else if (OFFLINE_RE.test(causeRaw)) {
-      causeNote = "（本地服务连接中断）";
-    } else if (causeRaw) {
-      const snippet = sanitizeDiagnosticSnippet(causeRaw);
-      if (snippet) causeNote = `（${snippet}）`;
-    }
+    const causeHttp = extractHttpStatus(causeRaw);
+    const causeNote = TIMEOUT_RE.test(causeRaw)
+      ? "（之前请求超时）"
+      : causeHttp
+        ? `（服务返回 HTTP ${causeHttp}）`
+        : OFFLINE_RE.test(causeRaw)
+          ? "（本地服务连接中断）"
+          : causeRaw && sanitizeDiagnosticSnippet(causeRaw)
+            ? `（${sanitizeDiagnosticSnippet(causeRaw)}）`
+            : "";
     const countPart = failureCount ? `连续 ${failureCount} 次失败后已进入短暂冷却` : "对话同步正处于短暂冷却";
     return {
       kind: "uniflo_cooldown",
@@ -157,7 +192,7 @@ export function parseSessionEventsError(err: unknown, forceCooldown = false): Se
   if (meta.code === "timeout" || TIMEOUT_RE.test(rawMessage)) {
     return { kind: "timeout", isCooldown: false, summary: "拉取对话记录超时，请检查主机连接或点击重试加载", rawMessage };
   }
-  const httpCode = HTTP_STATUS_RE.exec(rawMessage)?.[1];
+  const httpCode = extractHttpStatus(rawMessage);
   if (httpCode) {
     return { kind: "rpc_error", isCooldown: false, summary: `对话服务暂时返回异常（HTTP ${httpCode}），请点击重试加载`, rawMessage };
   }
@@ -173,13 +208,7 @@ export function parseSessionEventsError(err: unknown, forceCooldown = false): Se
   };
 }
 
-/**
- * Classifies the empty-state descriptor for Desktop conversation timelines.
- *
- * - Never masks rendered messages (`hasAnyRenderedRows === true` always returns `"none"`).
- * - Never falls through to `"empty"` (`暂无消息`) when `session.events` timed out, errored,
- *   or hit `uniflo events cooldown` while 0 messages are rendered.
- */
+/** Classifies the empty-state descriptor for Desktop conversation timelines. */
 export function resolveChatEmptyNoticeState(input: ChatEmptyNoticeResolveInput): ChatEmptyNoticeDescriptor {
   if (input.hasAnyRenderedRows) return { kind: "none", title: "", showTerminalAction: false };
   const isShell = input.isShell ?? input.isPlainShellChat;
@@ -202,18 +231,12 @@ export function resolveChatEmptyNoticeState(input: ChatEmptyNoticeResolveInput):
 
   const baseKind = classifyChatEmptyNotice(input);
   switch (baseKind) {
-    case "none":
-      return { kind: "none", title: "", showTerminalAction: false };
+    case "none": return { kind: "none", title: "", showTerminalAction: false };
     case "binding_session":
-    case "loading_history":
-      return { kind: baseKind, title: "同步对话…", showTerminalAction: false };
-    case "empty":
-      return { kind: "empty", title: "暂无消息", showTerminalAction: false };
-    case "uniflo_offline":
-      return { kind: "uniflo_offline", title: "Uniflo 离线", showTerminalAction: true };
-    case "session_ended":
-      return { kind: "session_ended", title: "终端会话已退出", showTerminalAction: true };
-    case "session_unbound":
-      return { kind: "session_unbound", title: "对话未同步", retryLabel: "重试关联", showTerminalAction: true };
+    case "loading_history": return { kind: baseKind, title: "同步对话…", showTerminalAction: false };
+    case "empty": return { kind: "empty", title: "暂无消息", showTerminalAction: false };
+    case "uniflo_offline": return { kind: "uniflo_offline", title: "Uniflo 离线", showTerminalAction: true };
+    case "session_ended": return { kind: "session_ended", title: "终端会话已退出", showTerminalAction: true };
+    case "session_unbound": return { kind: "session_unbound", title: "对话未同步", retryLabel: "重试关联", showTerminalAction: true };
   }
 }
