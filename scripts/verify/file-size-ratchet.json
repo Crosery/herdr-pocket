@@ -199,7 +199,7 @@
     "apps/mobile/src/components/MobileTeaHouseView.tsx": 3651,
     "apps/mobile/src/components/notice.tsx": 1083,
     "apps/mobile/src/components/pocket.tsx": 952,
-    "apps/mobile/src/lib/assistant.ts": 2450,
+    "apps/mobile/src/lib/assistant.ts": 2449,
     "apps/mobile/src/lib/assistantConfig.ts": 829,
     "apps/mobile/src/lib/chatFold.ts": 2694,
     "apps/mobile/src/lib/chatQueue.ts": 808,

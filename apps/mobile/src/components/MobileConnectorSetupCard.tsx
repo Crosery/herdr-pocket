@@ -4,7 +4,7 @@
  * password masking (`secureTextEntry`) with reveal toggle, live `connector_ready` sync,
  * and immediate secret-state wiping upon connection (zero emojis, zero native selects).
  */
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { Pressable, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -22,18 +22,20 @@ import {
   submitMobileConnectorSetupCard,
   useMobileConnectorReady,
 } from "../lib/connectorSetupClient";
-import { usePalette } from "../theme/theme";
-import { fonts, radius, space } from "../theme/tokens";
-import { PocketButton, type PocketIcon } from "./pocket";
+import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
+
+type ConnectorIconName = ComponentProps<typeof MaterialCommunityIcons>["name"];
+const FALLBACK_PALETTE = makePalette(false);
 
 export interface MobileConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
+  palette?: Palette;
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
 }
 
-function connectorIconName(kind: AssistantConnectorKind): PocketIcon {
+function connectorIconName(kind: AssistantConnectorKind): ConnectorIconName {
   if (kind === "github") return "source-branch";
   if (kind === "email") return "email-outline";
   if (kind === "calendar") return "calendar-outline";
@@ -48,11 +50,12 @@ function connectorIconName(kind: AssistantConnectorKind): PocketIcon {
 
 export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   card,
+  palette,
   onSubmit,
   onCardUpdated,
   onOpenSettings,
 }: MobileConnectorSetupCardProps) {
-  const p = usePalette();
+  const p = palette ?? FALLBACK_PALETTE;
   const readyBySetup = useMobileConnectorReady((s) => s.bySetupId[card.setupId]);
   const readyByKind = useMobileConnectorReady((s) => s.byKind[card.connectorKind]);
 
@@ -381,18 +384,44 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: space.sm }}>
               {onOpenSettings ? (
-                <PocketButton variant="ghost" disabled={submitting} onPress={onOpenSettings}>
-                  前往设置
-                </PocketButton>
+                <Pressable
+                  testID="mobile-connector-setup-secondary"
+                  accessibilityRole="button"
+                  disabled={submitting}
+                  onPress={onOpenSettings}
+                  style={{
+                    minHeight: 38,
+                    paddingHorizontal: 14,
+                    borderRadius: radius.md,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: p.divider,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: submitting ? 0.5 : 1,
+                  }}
+                >
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>前往设置</Text>
+                </Pressable>
               ) : null}
-              <PocketButton
-                variant="primary"
-                loading={submitting}
+              <Pressable
+                testID="mobile-connector-setup-submit"
+                accessibilityRole="button"
                 disabled={submitting}
                 onPress={handleSubmit}
+                style={{
+                  minHeight: 38,
+                  paddingHorizontal: 16,
+                  borderRadius: radius.md,
+                  backgroundColor: p.primary,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: submitting ? 0.65 : 1,
+                }}
               >
-                {submitting ? "校验中…" : effectiveCard.status === "failed" ? "重新校验并连接" : "测试并连接"}
-              </PocketButton>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.onPrimary }}>
+                  {submitting ? "校验中…" : effectiveCard.status === "failed" ? "重新校验并连接" : "测试并连接"}
+                </Text>
+              </Pressable>
             </View>
           </View>
         </View>

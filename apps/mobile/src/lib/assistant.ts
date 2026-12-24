@@ -855,12 +855,11 @@ useSettings.subscribe(() => {
     resetAssistantThreadFences("server-switch");
   }
 });
-if (typeof useAssistantConfig.subscribe === "function") {
-  useAssistantConfig.subscribe((s, prev) => {
-    if (s.config === prev.config || !s.config) return;
-    pruneMobileConnectorReadyByActiveKinds(new Set((s.config.connectors ?? []).filter((c) => c.enabled && c.lastTestOk !== false).map((c) => c.kind)));
+queueMicrotask(() => {
+  useAssistantConfig?.subscribe?.((s, prev) => {
+    if (s.config !== prev.config && s.config) pruneMobileConnectorReadyByActiveKinds(new Set((s.config.connectors ?? []).filter((c) => c.enabled && c.lastTestOk !== false).map((c) => c.kind)));
   });
-}
+});
 
 /** The assistant screen is in view (or not): what arrives while it is counts as read. */
 export function setAssistantWatching(on: boolean): void {

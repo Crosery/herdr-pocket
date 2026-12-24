@@ -83,6 +83,7 @@ installMobileTsxHooks({
   },
 });
 
+const { makePalette } = await import("../src/theme/tokens.ts");
 const { CONNECTOR_SETUP_TEMPLATES, sanitizeConnectorSetupCard } = await import("@herdr-pocket/protocol");
 const { MobileConnectorSetupCard } = await import("../src/components/MobileConnectorSetupCard.tsx");
 const {
@@ -147,7 +148,7 @@ describe("P0 Mobile: <MobileConnectorSetupCard /> Masking, Hints, Settings Nav, 
         };
       };
 
-      const props = { card, onSubmit, onOpenSettings: () => { openedSettingsCount += 1; } };
+      const props = { card, palette: makePalette(dark), onSubmit, onOpenSettings: () => { openedSettingsCount += 1; } };
       let tree = host.render(MobileConnectorSetupCard, props);
 
       // P1-4: field.hint rendered + onOpenSettings button works
