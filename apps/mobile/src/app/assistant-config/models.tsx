@@ -41,10 +41,13 @@ import {
   changeConfig,
   fetchAcpHarnesses,
   fetchAcpModels,
+  getCachedAcpHarnesses,
+  getCachedAcpModelsMap,
   loadConfig,
   modelKey,
   PROTOCOL_LABEL,
   providerName,
+  subscribeAcpCatalogCache,
   testModel,
   useAssistantConfig,
   useConfigWatch,
@@ -75,69 +78,60 @@ export default function ModelsScreen() {
   const [askReset, setAskReset] = useState(false);
   const [round, setRound] = useState<{ at: number; total: number } | null>(null);
   const running = useRef<{ stop: boolean } | null>(null);
-  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>([]);
-  const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>([]);
+  const activeAcpHarness = config?.acp?.harness || "claude";
+  const activeAcpDeviceId = config?.acp?.deviceId;
+  const activeAcpModel = config?.acp?.model || "";
+  const activeAcpEffort = config?.acp?.effort || "";
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(activeAcpDeviceId));
+  const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>(() => getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness] ?? []);
+  const lastAcpHarnessRef = useRef(activeAcpHarness);
   const [acpModelSearch, setAcpModelSearch] = useState("");
   const [acpModelVisibleLimit, setAcpModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
   const [scanningAcp, setScanningAcp] = useState(false);
   const [loadingAcpModels, setLoadingAcpModels] = useState(false);
   const [showAllHarnesses, setShowAllHarnesses] = useState(false);
 
-  const activeAcpHarness = config?.acp?.harness || "claude";
-  const activeAcpDeviceId = config?.acp?.deviceId;
-  const activeAcpModel = config?.acp?.model || "";
-  const activeAcpEffort = config?.acp?.effort || "";
-
-  const scanAcpHarnesses = useCallback(
-    async (refresh = false) => {
-      setScanningAcp(true);
-      try {
-        const res = await fetchAcpHarnesses(activeAcpDeviceId, refresh);
-        setAcpHarnesses(res.harnesses);
-        if (refresh) {
-          const count = res.harnesses.filter((h) => h.available).length;
-          setToast({ text: count > 0 ? `已检测到 ${count} 款就绪智能体` : "暂未检测到已安装的本地智能体" });
-        }
-      } finally {
-        setScanningAcp(false);
+  const scanAcpHarnesses = useCallback(async (refresh = false) => {
+    setScanningAcp(true);
+    try {
+      const res = await fetchAcpHarnesses(activeAcpDeviceId, refresh);
+      if (res.harnesses.length > 0) setAcpHarnesses(res.harnesses);
+      if (refresh) {
+        const count = res.harnesses.filter((h) => h.available).length;
+        setToast({ text: count > 0 ? `已检测到 ${count} 款就绪智能体` : "暂未检测到已安装的本地智能体" });
       }
-    },
-    [activeAcpDeviceId],
-  );
+    } finally { setScanningAcp(false); }
+  }, [activeAcpDeviceId]);
 
   useEffect(() => {
-    if (config?.executionMode !== "acp") return;
-    void scanAcpHarnesses(false);
-  }, [config?.executionMode, scanAcpHarnesses]);
+    const sync = () => {
+      const h = getCachedAcpHarnesses(activeAcpDeviceId);
+      if (h.length > 0) setAcpHarnesses(h);
+      const m = getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness];
+      if (m?.length) setAcpLiveModels(m);
+    };
+    sync();
+    return subscribeAcpCatalogCache(sync);
+  }, [activeAcpDeviceId, activeAcpHarness]);
 
-  useEffect(() => {
-    setAcpModelSearch("");
-    setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS);
-  }, [activeAcpHarness]);
+  useEffect(() => { if (config?.executionMode === "acp") void scanAcpHarnesses(false); }, [config?.executionMode, scanAcpHarnesses]);
+  useEffect(() => { setAcpModelSearch(""); setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS); }, [activeAcpHarness]);
 
   useEffect(() => {
     if (config?.executionMode !== "acp" || !activeAcpHarness) return;
     let cancelled = false;
+    const switched = lastAcpHarnessRef.current !== activeAcpHarness;
+    lastAcpHarnessRef.current = activeAcpHarness;
     const fromScan = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models;
-    if (fromScan && fromScan.length > 0) {
-      setAcpLiveModels(fromScan);
-      setLoadingAcpModels(false);
-      return;
-    }
+    const immediate = fromScan?.length ? fromScan : getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness];
+    if (immediate?.length) { setAcpLiveModels(immediate); setLoadingAcpModels(false); return; }
+    if (switched) setAcpLiveModels([]);
     setLoadingAcpModels(true);
     void fetchAcpModels(activeAcpHarness, activeAcpDeviceId, false)
-      .then((res) => {
-        if (!cancelled) setAcpLiveModels(res.models ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setAcpLiveModels([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingAcpModels(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      .then((res) => { if (!cancelled && res.models.length > 0) setAcpLiveModels(res.models); })
+      .catch(() => {})
+      .finally(() => { if (!cancelled) setLoadingAcpModels(false); });
+    return () => { cancelled = true; };
   }, [acpHarnesses, activeAcpDeviceId, activeAcpHarness, config?.executionMode]);
 
   const mergedAcpHarnesses = useMemo(() => mergeMobileAcpHarnesses(acpHarnesses), [acpHarnesses]);

@@ -144,6 +144,7 @@ import {
   saveAssistantConfigWithRevRetry,
   sendToAssistant,
   stopAssistantTurn,
+  subscribeAcpCatalogCache,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
@@ -384,37 +385,34 @@ export function AssistantView({
     assistantCfg?.executionMode === "acp" ||
     Boolean(assistantCfg && !primaryModel);
 
-  const refreshAcpHarnesses = useCallback(
-    async (force = false) => {
-      if (!(link === "online" || isMockServer(server))) return;
-      setScanningHarnesses(true);
-      try {
-        const res = await fetchAcpHarnesses(assistantCfg?.acp?.deviceId, force);
-        setAcpHarnesses(res.harnesses);
-      } catch {
-        // ignore transient offline host probe
-      } finally {
-        setScanningHarnesses(false);
-      }
-    },
-    [assistantCfg?.acp?.deviceId, link, server],
-  );
+  const refreshAcpHarnesses = useCallback(async (force = false) => {
+    if (!(link === "online" || isMockServer(server))) return;
+    setScanningHarnesses(true);
+    try {
+      const res = await fetchAcpHarnesses(assistantCfg?.acp?.deviceId, force);
+      if (res.harnesses.length > 0) setAcpHarnesses(res.harnesses);
+    } catch { /* ignore transient offline host probe */ } finally { setScanningHarnesses(false); }
+  }, [assistantCfg?.acp?.deviceId, link, server]);
+
+  useEffect(() => {
+    const deviceId = assistantCfg?.acp?.deviceId;
+    const syncCached = () => {
+      const latest = getCachedAcpHarnesses(deviceId);
+      if (latest.length > 0) setAcpHarnesses(latest);
+    };
+    syncCached();
+    return subscribeAcpCatalogCache(syncCached);
+  }, [assistantCfg?.acp?.deviceId]);
 
   useEffect(() => {
     if (!shouldProbeHarnesses || !(link === "online" || isMockServer(server))) return;
     let cancelled = false;
     setScanningHarnesses(true);
     void fetchAcpHarnesses(assistantCfg?.acp?.deviceId, false)
-      .then((res) => {
-        if (!cancelled) setAcpHarnesses(res.harnesses);
-      })
+      .then((res) => { if (!cancelled && res.harnesses.length > 0) setAcpHarnesses(res.harnesses); })
       .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setScanningHarnesses(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      .finally(() => { if (!cancelled) setScanningHarnesses(false); });
+    return () => { cancelled = true; };
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
   useEffect(() => {

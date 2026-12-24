@@ -1,4 +1,11 @@
 import {
+  ACP_CLIENT_EMPTY_RETRY_MS,
+  ACP_CLIENT_FASTSCAN_SWR_FRESH_MS,
+  ACP_CLIENT_SWR_FRESH_MS,
+  createAcpCatalogClient,
+  type AcpHarnessesResult,
+} from "./acpCatalogClient";
+import {
   applyConnectorReadyToItems,
   pruneConnectorReadyByActiveKinds,
   publishConnectorReadyEvent,
@@ -1579,246 +1586,46 @@ export async function saveAssistantConfigWithRevRetry(
   }
 }
 
-type AcpHarnessesResult = {
-  deviceId: string | null;
-  deviceName?: string;
-  harnesses: AcpHarnessInfoView[];
-  error?: string;
-};
-type AcpModelsResult = {
-  deviceId: string | null;
-  harness: string;
-  models: AcpModelOptionView[];
-  error?: string;
-};
+export { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS };
 
-/** Client SWR freshness window for warmed ACP harness/model discovery (reopening picker is 0ms instant). */
-export const ACP_CLIENT_SWR_FRESH_MS = 60_000;
-/** Short SWR freshness window when cold fastScan returned available harnesses before model lists finished warming. */
-export const ACP_CLIENT_FASTSCAN_SWR_FRESH_MS = 5_000;
-let acpCacheEpoch = -1;
-const acpHarnessesCache = new Map<string, { at: number; freshMs: number; data: AcpHarnessesResult }>();
-const acpHarnessesInFlight = new Map<string, Promise<AcpHarnessesResult>>();
-const acpModelsCache = new Map<string, { at: number; data: AcpModelsResult }>();
-const acpModelsInFlight = new Map<string, Promise<AcpModelsResult>>();
-const acpModelsCacheStore = createStore({ version: 0 });
-
-function bumpAcpModelsCacheVersion(): void {
-  acpModelsCacheStore.set((s) => ({ version: s.version + 1 }));
-}
-
-export function subscribeAcpModelsCache(listener: () => void): () => void {
-  return acpModelsCacheStore.subscribe(listener);
-}
-
-export function useAcpModelsCacheVersion(): number {
-  return acpModelsCacheStore.use((s) => s.version);
-}
-
-function isModelLessFastScanHarnesses(harnesses: readonly AcpHarnessInfoView[]): boolean {
-  return harnesses.some(
-    (h) =>
-      h.available &&
-      (h.probeStatus === "installed" ||
-        (h.supportsModelSelect !== false && (!Array.isArray(h.models) || h.models.length === 0))),
-  );
-}
-
-function ensureAcpCacheEpoch(): void {
-  if (acpCacheEpoch !== pairingEpoch) {
-    acpCacheEpoch = pairingEpoch;
-    acpHarnessesCache.clear();
-    acpHarnessesInFlight.clear();
-    acpModelsCache.clear();
-    acpModelsInFlight.clear();
-  }
-}
-
-function acpHarnessCacheKey(deviceId?: string): string {
-  return `${settingsStore.get().server ?? ""}::${deviceId?.trim() || "__auto__"}`;
-}
-
-function acpModelCacheKey(harness: string, deviceId?: string): string {
-  return `${acpHarnessCacheKey(deviceId)}::${harness.trim()}`;
-}
-
-export function getCachedAcpHarnesses(deviceId?: string): AcpHarnessInfoView[] {
-  ensureAcpCacheEpoch();
-  return acpHarnessesCache.get(acpHarnessCacheKey(deviceId))?.data.harnesses ?? [];
-}
-
-export function getCachedAcpModelsMap(deviceId?: string): Record<string, AcpModelOptionView[]> {
-  ensureAcpCacheEpoch();
-  const prefix = `${acpHarnessCacheKey(deviceId)}::`;
-  const out: Record<string, AcpModelOptionView[]> = {};
-  for (const [key, entry] of acpModelsCache) {
-    if (key.startsWith(prefix)) {
-      const harnessId = key.slice(prefix.length);
-      out[harnessId] = entry.data.models;
-    }
-  }
-  return out;
-}
-
-export function clearAcpDiscoveryCache(): void {
-  acpHarnessesCache.clear();
-  acpModelsCache.clear();
-  bumpAcpModelsCacheVersion();
-}
-
-export async function fetchAcpHarnesses(
-  deviceId?: string,
-  refresh = false,
-): Promise<AcpHarnessesResult> {
-  ensureAcpCacheEpoch();
-  const key = acpHarnessCacheKey(deviceId);
-  const empty: AcpHarnessesResult = { deviceId: deviceId ?? null, harnesses: [] };
-  if (isMockServer(settingsStore.get().server)) {
-    const readyIds = new Set(["claude", "codex", "omp", "opencode", "gemini", "cursor", "prime", "kimi"]);
-    const mockRes: AcpHarnessesResult = {
-      deviceId: deviceId ?? "mock-mac",
-      deviceName: "MacBook Pro",
-      harnesses: [
-        {
-          id: "claude",
-          label: "Claude Code",
-          command: "claude",
-          args: [],
-          available: true,
-          recommended: true,
-          version: "builtin-cli-acp-1",
-          supportsModelSelect: true,
-          supportsSessionResume: true,
-          models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
-        },
-        {
-          id: "codex",
-          label: "Codex",
-          command: "codex",
-          args: ["exec"],
-          available: true,
-          version: "builtin-cli-acp-1",
-          supportsModelSelect: true,
-          supportsSessionResume: true,
-          models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
-        },
-        {
-          id: "omp",
-          label: "OMP",
-          command: "omp",
-          args: ["acp"],
-          available: true,
-          version: "19.7.0",
-          supportsModelSelect: true,
-          supportsSessionResume: true,
-        },
-        { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"], available: true, version: "1.9.0", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "prime", label: "Prime", command: "prime", args: ["--mode", "acp"], available: true, version: "0.14.0", supportsModelSelect: true, supportsSessionResume: true },
-        { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"], available: readyIds.has("kimi"), version: "1.4.0", supportsModelSelect: true, supportsSessionResume: true },
-      ],
-    };
-    acpHarnessesCache.set(key, { at: Date.now(), freshMs: ACP_CLIENT_SWR_FRESH_MS, data: mockRes });
-    return mockRes;
-  }
-
-  const cached = acpHarnessesCache.get(key);
-  const fetchNetwork = (): Promise<AcpHarnessesResult> => {
-    const existing = acpHarnessesInFlight.get(key);
-    if (existing) return existing;
-    const reqEpoch = pairingEpoch;
-    const qs = new URLSearchParams();
-    if (deviceId) qs.set("deviceId", deviceId);
-    if (refresh) qs.set("refresh", "1");
-    const promise = assistantApi<AcpHarnessesResult>(
-      `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`,
-      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-    )
-      .then((result) => {
-        const valid = Array.isArray(result?.harnesses) && result ? result : empty;
-        if (reqEpoch === pairingEpoch && valid.harnesses.length > 0) {
-          const freshMs = isModelLessFastScanHarnesses(valid.harnesses)
-            ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS
-            : ACP_CLIENT_SWR_FRESH_MS;
-          acpHarnessesCache.set(key, { at: Date.now(), freshMs, data: valid });
-          let updatedModels = false;
-          for (const h of valid.harnesses) {
-            if (Array.isArray(h.models) && h.models.length > 0) {
-              acpModelsCache.set(acpModelCacheKey(h.id, deviceId), {
-                at: Date.now(),
-                data: { deviceId: valid.deviceId, harness: h.id, models: h.models },
-              });
-              updatedModels = true;
-            }
-          }
-          if (updatedModels) bumpAcpModelsCacheVersion();
-        }
-        return valid;
-      })
-      .catch(() => cached?.data ?? empty)
-      .finally(() => {
-        if (acpHarnessesInFlight.get(key) === promise) acpHarnessesInFlight.delete(key);
-      });
-    acpHarnessesInFlight.set(key, promise);
-    return promise;
+function buildDesktopMockAcpHarnesses(deviceId?: string): AcpHarnessesResult {
+  const readyIds = new Set(["claude", "codex", "omp", "opencode", "gemini", "cursor", "prime", "kimi"]);
+  return {
+    deviceId: deviceId ?? "mock-mac",
+    deviceName: "MacBook Pro",
+    harnesses: [
+      { id: "claude", label: "Claude Code", command: "claude", args: [], available: true, recommended: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true, models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }] },
+      { id: "codex", label: "Codex", command: "codex", args: ["exec"], available: true, version: "builtin-cli-acp-1", supportsModelSelect: true, supportsSessionResume: true, models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }] },
+      { id: "omp", label: "OMP", command: "omp", args: ["acp"], available: true, version: "19.7.0", supportsModelSelect: true, supportsSessionResume: true },
+      { id: "opencode", label: "OpenCode", command: "opencode", args: ["acp"], available: true, version: "1.3.2", supportsModelSelect: true, supportsSessionResume: true },
+      { id: "gemini", label: "Gemini CLI", command: "gemini", args: ["--acp"], available: true, version: "0.28.0", supportsModelSelect: true, supportsSessionResume: true },
+      { id: "cursor", label: "Cursor", command: "cursor-agent", args: ["acp"], available: true, version: "1.9.0", supportsModelSelect: true, supportsSessionResume: true },
+      { id: "prime", label: "Prime", command: "prime", args: ["--mode", "acp"], available: true, version: "0.14.0", supportsModelSelect: true, supportsSessionResume: true },
+      { id: "kimi", label: "Kimi CLI", command: "kimi", args: ["acp"], available: readyIds.has("kimi"), version: "1.4.0", supportsModelSelect: true, supportsSessionResume: true },
+    ],
   };
-
-  if (!refresh && cached) {
-    if (Date.now() - cached.at >= cached.freshMs) {
-      void fetchNetwork();
-    }
-    return cached.data;
-  }
-  return fetchNetwork();
 }
 
-export async function fetchAcpModels(
-  harness: string,
-  deviceId?: string,
-  refresh = false,
-): Promise<AcpModelsResult> {
-  ensureAcpCacheEpoch();
-  const key = acpModelCacheKey(harness, deviceId);
-  const empty: AcpModelsResult = { deviceId: deviceId ?? null, harness, models: [] };
-  if (isMockServer(settingsStore.get().server)) return empty;
+const desktopAcpCatalog = createAcpCatalogClient({
+  getServer: () => settingsStore.get().server,
+  getEpoch: () => pairingEpoch,
+  isMock: (server) => isMockServer(server),
+  mockHarnesses: buildDesktopMockAcpHarnesses,
+  requestApi: (path, opts) => assistantApi(path, opts),
+});
 
-  const cached = acpModelsCache.get(key);
-  const fetchNetwork = (): Promise<AcpModelsResult> => {
-    const existing = acpModelsInFlight.get(key);
-    if (existing) return existing;
-    const reqEpoch = pairingEpoch;
-    const qs = new URLSearchParams({ harness });
-    if (deviceId) qs.set("deviceId", deviceId);
-    if (refresh) qs.set("refresh", "1");
-    const promise = assistantApi<AcpModelsResult>(
-      `/v1/assistant/acp/models?${qs}`,
-      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-    )
-      .then((result) => {
-        const valid = Array.isArray(result?.models) && result ? result : empty;
-        if (reqEpoch === pairingEpoch && (valid.models.length > 0 || !cached?.data.models.length)) {
-          acpModelsCache.set(key, { at: Date.now(), data: valid });
-          bumpAcpModelsCacheVersion();
-        }
-        return valid;
-      })
-      .catch(() => cached?.data ?? empty)
-      .finally(() => {
-        if (acpModelsInFlight.get(key) === promise) acpModelsInFlight.delete(key);
-      });
-    acpModelsInFlight.set(key, promise);
-    return promise;
-  };
-
-  if (!refresh && cached) {
-    if (Date.now() - cached.at >= ACP_CLIENT_SWR_FRESH_MS) {
-      void fetchNetwork();
-    }
-    return cached.data;
-  }
-  return fetchNetwork();
-}
+export const {
+  subscribeAcpCatalogCache,
+  subscribeAcpModelsCache,
+  useAcpCatalogCacheVersion,
+  useAcpModelsCacheVersion,
+  getCachedAcpHarnesses,
+  getCachedAcpModelsMap,
+  getAcpModelsRetryAfterMs,
+  clearAcpDiscoveryCache,
+  fetchAcpHarnesses,
+  fetchAcpModels,
+} = desktopAcpCatalog;
 
 export async function fetchSideAssistantAudit(limit = 30): Promise<SideAssistantAuditEntry[]> {
   if (isMockServer(settingsStore.get().server)) return [];

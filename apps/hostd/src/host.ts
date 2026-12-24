@@ -8854,15 +8854,15 @@ export class Host {
     },
     "acp.models": async (p) => {
       const harness = typeof p?.harness === "string" ? p.harness.trim() : "";
-      if (!harness) {
-        throw new RpcFailure("bad_request", "harness is required");
-      }
+      if (!harness) throw new RpcFailure("bad_request", "harness is required");
       try {
         const refresh = p?.refresh === true;
         const probed = await this.acpRunner.probeHarness(harness, {
           cwd: this.ensureAssistantHome(),
           refresh,
           staleWhileRevalidate: !refresh,
+          fastScan: !refresh,
+          fastScanDiskModelsOnly: !refresh,
         });
         return {
           harness,
