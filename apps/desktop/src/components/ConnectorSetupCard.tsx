@@ -8,6 +8,8 @@ import {
   AlertCircle,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   GitBranch,
@@ -24,6 +26,7 @@ import {
 } from "lucide-react";
 import {
   formatUnlockedConnectorToolLabel,
+  resolveConnectorQrPlatform,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
   type ConnectorSetupCardPayload,
@@ -34,15 +37,22 @@ import {
   applyConnectorReadyToCard,
   connectorReadyStore,
   matchesExternalKindReadyEvent,
+  publishConnectorReadyEvent,
   submitConnectorSetupCard,
+  type ConnectorClientOptions,
 } from "../lib/connectorSetupClient";
+import { ConnectorInlineQrPanel } from "./ConnectorInlineQrPanel";
 import { PocketButton, PocketSelect } from "./PocketUI";
+import { SocialBrandIcon } from "./SocialBrandIcons";
 
 export interface ConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
+  qrApiOptions?: ConnectorClientOptions;
+  qrPollIntervalMs?: number;
+  onOpenExternalUrl?: (url: string) => void | Promise<void>;
 }
 
 function renderConnectorIcon(kind: AssistantConnectorKind) {
@@ -62,6 +72,7 @@ function renderConnectorIcon(kind: AssistantConnectorKind) {
     case "wecom":
     case "dingtalk":
     case "qq":
+      return <SocialBrandIcon brand={kind} size={22} />;
     case "slack":
     case "telegram":
     case "discord":
@@ -92,11 +103,15 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   onSubmit,
   onCardUpdated,
   onOpenSettings,
+  qrApiOptions,
+  qrPollIntervalMs,
+  onOpenExternalUrl,
 }: ConnectorSetupCardProps) {
   const readyBySetup = connectorReadyStore.use((s) => s.bySetupId[card.setupId]);
   const readyByKind = connectorReadyStore.use((s) => s.byKind[card.connectorKind]);
 
   const [localCard, setLocalCard] = useState<ConnectorSetupCardPayload | null>(null);
+  const [manualExpanded, setManualExpanded] = useState(false);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -245,6 +260,38 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   const errorText = localError ?? (effectiveCard.status === "failed" ? effectiveCard.statusMessage ?? "校验未通过，请修改后重试" : null);
   const isConnected = effectiveCard.status === "connected";
   const isCancelled = effectiveCard.status === "cancelled";
+  const qrPlatform = effectiveCard.qrPlatform ?? (effectiveCard.quickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
+  const isQrFirst = effectiveCard.quickAuthMode === "qr" && Boolean(qrPlatform);
+
+  const handleQrConnected = useCallback(
+    (info: { connectorId?: string; label?: string; accountHint?: string }) => {
+      const readyAt = Date.now();
+      const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qr`;
+      const nextCard = sanitizeConnectorSetupCard({
+        ...effectiveCard,
+        connectorId,
+        status: "connected",
+        statusMessage: "已连接 · 已自动恢复任务",
+        connectedAt: readyAt,
+        configuredVia: "inline_card",
+        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+      });
+      setLocalCard(nextCard);
+      setManualExpanded(false);
+      onCardUpdated?.(nextCard);
+      publishConnectorReadyEvent({
+        connectorId,
+        connectorKind: effectiveCard.connectorKind,
+        setupIds: [effectiveCard.setupId],
+        unlockedTools: effectiveCard.unlockedTools ?? [],
+        configuredVia: "inline_card",
+        readyAt,
+        ...(info.label ? { label: info.label } : {}),
+        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+      });
+    },
+    [effectiveCard, onCardUpdated],
+  );
 
   return (
     <section
@@ -311,7 +358,40 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
       ) : isCancelled ? (
         <div className="csc-field-hint">此接入卡片已取消。</div>
       ) : (
-        <form className="csc-form" onSubmit={handleSubmit} noValidate>
+        <>
+          {isQrFirst && qrPlatform ? (
+            <ConnectorInlineQrPanel
+              card={effectiveCard}
+              platform={qrPlatform}
+              apiOptions={qrApiOptions}
+              pollIntervalMs={qrPollIntervalMs}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onConnected={handleQrConnected}
+            />
+          ) : null}
+
+          {isQrFirst ? (
+            <div className="csc-manual-toggle-row">
+              <button
+                type="button"
+                className="csc-manual-toggle-btn"
+                data-testid="connector-setup-toggle-manual"
+                aria-expanded={manualExpanded}
+                onClick={() => setManualExpanded((prev) => !prev)}
+              >
+                {manualExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                <span>{manualExpanded ? "收起手动填凭证" : "手动填凭证"}</span>
+              </button>
+              {onOpenSettings && !manualExpanded ? (
+                <button type="button" className="csc-manual-toggle-btn" onClick={onOpenSettings}>
+                  前往设置
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {!isQrFirst || manualExpanded ? (
+            <form className="csc-form" onSubmit={handleSubmit} noValidate data-testid="connector-setup-manual-form">
           {effectiveCard.fields.map((field) => {
             const inputId = `csc-${effectiveCard.setupId}-${field.key}`;
             const currentVal = field.secret ? (secrets[field.key] ?? "") : (values[field.key] ?? field.defaultValue ?? "");
@@ -426,6 +506,8 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
             </div>
           </div>
         </form>
+          ) : null}
+        </>
       )}
     </section>
   );

@@ -2,14 +2,19 @@
  * Desktop client transport & live event store for inline external-service setup cards
  * and deterministic `connector_ready` synchronization across devices.
  */
+import QRCode from "qrcode";
 import {
   resolveRelaySubpathUrl,
   sanitizeConnectorSetupCard,
   type AssistantItem,
+  type ConnectorAuthScopesMode,
   type ConnectorReadyEvent,
   type ConnectorSetupCardPayload,
   type ConnectorSetupSubmitPayload,
   type ConnectorSetupSubmitResult,
+  type FeishuUserOAuthAttemptView,
+  type SocialProvisionAttemptView,
+  type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { getActiveToken } from "./relay";
 import { isMockServer } from "./mock";
@@ -17,7 +22,19 @@ import { createStore, settingsStore } from "./store";
 
 const SETUP_CARD_SUBMIT_TIMEOUT_MS = 25_000;
 const SETUP_CARD_ENDPOINT = "/v1/assistant/connectors/setup-card";
+const SOCIAL_PROVISION_START_PATH = "/v1/assistant/social/provision/start";
+const SOCIAL_PROVISION_BASE_PATH = "/v1/assistant/social/provision";
+const FEISHU_USER_OAUTH_START_PATH = "/v1/assistant/feishu/user-oauth/start";
+const FEISHU_USER_OAUTH_BASE_PATH = "/v1/assistant/feishu/user-oauth";
+const QR_ACTION_TIMEOUT_MS = 15_000;
+const DEMO_QR_TTL_MS = 5 * 60_000;
 const MAX_SEEN_READY_KEYS = 256;
+
+export interface ConnectorClientOptions {
+  fetchImpl?: typeof fetch;
+  serverOverride?: string;
+  tokenOverride?: string;
+}
 
 export interface ConnectorReadyClientState {
   bySetupId: Record<string, ConnectorReadyEvent>;
@@ -149,7 +166,7 @@ export function resolveConnectorSetupCardUrl(server: string): string | null {
 
 export async function submitConnectorSetupCard(
   payload: ConnectorSetupSubmitPayload,
-  opts: { fetchImpl?: typeof fetch; serverOverride?: string; tokenOverride?: string } = {},
+  opts: ConnectorClientOptions = {},
 ): Promise<ConnectorSetupSubmitResult> {
   const server = opts.serverOverride ?? settingsStore.get().server;
   if (server && isMockServer(server)) {
@@ -217,4 +234,168 @@ export async function submitConnectorSetupCard(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function requestInlineConnectorJson<T>(
+  path: string,
+  method: "GET" | "POST",
+  body: unknown,
+  opts: ConnectorClientOptions = {},
+): Promise<T> {
+  const server = opts.serverOverride ?? settingsStore.get().server;
+  const url = server ? resolveRelaySubpathUrl(server, path) : null;
+  if (!url) throw new Error("尚未连接到中继服务，请稍后重试");
+  const token = opts.tokenOverride ?? getActiveToken() ?? undefined;
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), QR_ACTION_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(url, {
+      method,
+      signal: controller.signal,
+      headers: {
+        accept: "application/json",
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}),
+    });
+    const data = (await res.json().catch(() => null)) as
+      | (T & { error?: { message?: string } | string; message?: string })
+      | null;
+    if (!res.ok || !data) {
+      const msg =
+        (typeof data?.error === "object" && data.error?.message) ||
+        (typeof data?.message === "string" && data.message.trim()) ||
+        `请求失败（HTTP ${res.status}）`;
+      throw new Error(msg);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function startInlineSocialQrProvision(
+  platform: SocialQrPlatform,
+  opts: ConnectorClientOptions = {},
+): Promise<SocialProvisionAttemptView> {
+  const server = opts.serverOverride ?? settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const now = Date.now();
+    return {
+      id: `sp_demo_${platform}`,
+      platform,
+      status: "pending",
+      qrUrl: `https://open.feishu.cn/page/demo?platform=${platform}`,
+      instruction: "演示模式：可直接扫码或点击确认体验接入",
+      statusText: "等待扫码确认…",
+      createdAt: now,
+      expiresAt: now + DEMO_QR_TTL_MS,
+    };
+  }
+  return requestInlineConnectorJson<SocialProvisionAttemptView>(SOCIAL_PROVISION_START_PATH, "POST", { platform }, opts);
+}
+
+export async function pollInlineSocialQrProvision(
+  attemptId: string,
+  opts: ConnectorClientOptions = {},
+): Promise<SocialProvisionAttemptView> {
+  return requestInlineConnectorJson<SocialProvisionAttemptView>(
+    `${SOCIAL_PROVISION_BASE_PATH}/${encodeURIComponent(attemptId)}`,
+    "GET",
+    undefined,
+    opts,
+  );
+}
+
+export async function cancelInlineSocialQrProvision(
+  attemptId: string,
+  opts: ConnectorClientOptions = {},
+): Promise<void> {
+  await requestInlineConnectorJson(
+    `${SOCIAL_PROVISION_BASE_PATH}/${encodeURIComponent(attemptId)}/cancel`,
+    "POST",
+    {},
+    opts,
+  ).catch(() => {});
+}
+
+export async function startInlineFeishuUserOAuth(
+  params: { connectorId?: string; region?: "feishu" | "lark"; permissionMode: ConnectorAuthScopesMode },
+  opts: ConnectorClientOptions = {},
+): Promise<FeishuUserOAuthAttemptView> {
+  return requestInlineConnectorJson<FeishuUserOAuthAttemptView>(FEISHU_USER_OAUTH_START_PATH, "POST", params, opts);
+}
+
+export async function pollInlineFeishuUserOAuth(
+  attemptId: string,
+  opts: ConnectorClientOptions = {},
+): Promise<FeishuUserOAuthAttemptView> {
+  return requestInlineConnectorJson<FeishuUserOAuthAttemptView>(
+    `${FEISHU_USER_OAUTH_BASE_PATH}/${encodeURIComponent(attemptId)}`,
+    "GET",
+    undefined,
+    opts,
+  );
+}
+
+export async function cancelInlineFeishuUserOAuth(
+  attemptId: string,
+  opts: ConnectorClientOptions = {},
+): Promise<void> {
+  await requestInlineConnectorJson(
+    `${FEISHU_USER_OAUTH_BASE_PATH}/${encodeURIComponent(attemptId)}/cancel`,
+    "POST",
+    {},
+    opts,
+  ).catch(() => {});
+}
+
+export const FRESH_CARD_AUTO_INIT_WINDOW_MS = 5 * 60_000;
+export const QR_POLL_INTERVAL_MS = 1_800;
+export const QR_COUNTDOWN_TICK_MS = 1_000;
+export const QR_QUIET_ZONE_MODULES = 2;
+
+export const IM_QR_COPY: Readonly<Record<SocialQrPlatform, { name: string; primaryCta: string; scanHint: string }>> = {
+  feishu: { name: "飞书", primaryCta: "前往飞书一键授权", scanHint: "点击上方按钮或用手机飞书扫一扫确认，完成后自动接入" },
+  wecom: { name: "企业微信", primaryCta: "前往企业微信一键授权", scanHint: "点击上方按钮或用企业微信扫一扫确认，完成后自动接入" },
+  dingtalk: { name: "钉钉", primaryCta: "前往钉钉一键授权", scanHint: "点击上方按钮或用手机钉钉扫一扫确认，完成后自动接入" },
+  qq: { name: "QQ", primaryCta: "前往 QQ 一键授权", scanHint: "点击上方按钮或用手机 QQ 扫一扫确认，完成后自动接入" },
+  wechat: { name: "微信", primaryCta: "微信扫码一键授权", scanHint: "用手机微信扫一扫确认授权，完成后自动接入" },
+};
+
+const autoInitStartedBySetupId = new Set<string>();
+
+export function claimInlineQrAutoInit(setupId: string): boolean {
+  if (autoInitStartedBySetupId.has(setupId)) return false;
+  autoInitStartedBySetupId.add(setupId);
+  return true;
+}
+
+export function resetInlineQrAutoInitGuard(): void {
+  autoInitStartedBySetupId.clear();
+}
+
+export function buildQrSvgData(url: string): { size: number; path: string } | null {
+  try {
+    const qr = QRCode.create(url, { errorCorrectionLevel: "M" });
+    const size = qr.modules.size;
+    let path = "";
+    for (let r = 0; r < size; r += 1) {
+      for (let c = 0; c < size; c += 1) {
+        if (qr.modules.get(r, c)) path += `M${c},${r}h1v1h-1z`;
+      }
+    }
+    return { size, path };
+  } catch {
+    return null;
+  }
+}
+
+export function formatQrCountdown(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1_000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 }

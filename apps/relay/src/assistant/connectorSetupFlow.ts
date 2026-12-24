@@ -16,6 +16,9 @@ import {
   maskSecretPreview,
   normalizeConnectorKind,
   redactSecretPatterns,
+  resolveConnectorQrPlatform,
+  sanitizeConnectorAuthScopesMode,
+  sanitizeConnectorQrUrl,
   sanitizeConnectorSetupCard,
   sanitizeConnectorSetupFieldSpec,
   type AssistantConnectorConfig,
@@ -28,6 +31,8 @@ import {
   type ConnectorSetupQuickAuthMode,
   type ConnectorSetupSubmitPayload,
   type ConnectorSetupSubmitResult,
+  type SocialProvisionAttemptView,
+  type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { ConfigError, type ConfigStore } from "./configstore.ts";
@@ -45,6 +50,7 @@ export type { ImCredentialVerifyResult };
 const SETUP_LEDGER_SETTING_KEY = "assistant.connector_setup_cards";
 const MAX_PERSISTED_SETUP_RECORDS = 120;
 const RESUME_HASH_PREFIX = "connector_resume:";
+const QR_PREWARM_WAIT_MS = 3_500;
 const IM_CONNECTOR_KINDS = new Set<AssistantConnectorKind>(["feishu", "wechat", "wecom", "dingtalk", "qq"]);
 
 export interface PersistedConnectorSetupRecord {
@@ -79,6 +85,8 @@ export interface ConnectorSetupFlowDeps {
     secrets: Record<string, string>,
     existingConnectorId?: string,
   ) => Promise<ImCredentialVerifyResult | null>;
+  prewarmQrProvision?: (platform: SocialQrPlatform, actor: string, waitMs: number) => Promise<SocialProvisionAttemptView | null>;
+  cancelQrProvision?: (attemptId: string) => void;
   dynamicFetch?: typeof fetch;
   dynamicLookup?: LookupFn;
 }
@@ -188,6 +196,10 @@ export class ConnectorSetupFlow {
   private readonly inFlightSetupSubmits = new Set<string>();
   private readonly inFlightResumes = new Set<string>();
   private readonly emittedEventsBySetup = new Map<string, ConnectorReadyEvent>();
+  private readonly activeExternalConnects = new Set<string>();
+  private readonly prewarmedAttempts = new Map<string, string>();
+  private readonly prewarmTimers = new Set<ReturnType<typeof setTimeout>>();
+  private disposed = false;
   private unsubscribeConfig?: () => void;
 
   constructor(deps: ConnectorSetupFlowDeps) {
@@ -195,6 +207,7 @@ export class ConnectorSetupFlow {
     this.now = deps.now ?? (() => Date.now());
     this.unsubscribeConfig = this.deps.config.onConnectorConnected((transitions) => {
       for (const t of transitions) {
+        if (this.activeExternalConnects.has(t.connector.id)) continue;
         const inlineCtx = this.inFlightInlineContext.get(t.connector.id);
         this.emitConnectorReady({
           connector: t.connector,
@@ -207,9 +220,22 @@ export class ConnectorSetupFlow {
     });
   }
 
+  beginExternalConnect(connectorId: string): void {
+    this.activeExternalConnects.add(connectorId);
+  }
+
+  endExternalConnect(connectorId: string): void {
+    this.activeExternalConnects.delete(connectorId);
+  }
+
   dispose(): void {
+    this.disposed = true;
     this.unsubscribeConfig?.();
     this.unsubscribeConfig = undefined;
+    for (const timer of this.prewarmTimers) clearTimeout(timer);
+    this.prewarmTimers.clear();
+    for (const attemptId of this.prewarmedAttempts.values()) this.deps.cancelQrProvision?.(attemptId);
+    this.prewarmedAttempts.clear();
   }
 
   private loadLedger(): Record<string, PersistedConnectorSetupRecord> {
@@ -245,12 +271,13 @@ export class ConnectorSetupFlow {
     return out;
   }
 
-  /** Executes `connector_request_setup`: persists & broadcasts an inline setup card (zero secrets) and arms auto-resume. */
+  /** Executes `connector_request_setup`: persists & broadcasts an inline setup card (zero secrets), pre-warms IM QR URLs, and arms auto-resume. */
   requestSetup(rawInput: Record<string, unknown>, ctx: { fallbackResumeTask?: string } = {}): {
     alreadyConnected?: boolean;
     setupId?: string;
     item?: AssistantItem;
     card?: ConnectorSetupCardPayload;
+    prewarmPromise?: Promise<ConnectorSetupCardPayload | undefined>;
     out: string;
     step: string;
   } {
@@ -291,6 +318,8 @@ export class ConnectorSetupFlow {
     const quickAuthRaw = rawInput.quickAuthMode ?? rawInput.quick_auth_mode;
     const quickAuthMode: ConnectorSetupQuickAuthMode =
       quickAuthRaw === "oauth" || quickAuthRaw === "qr" || quickAuthRaw === "vault_form" ? quickAuthRaw : template.quickAuthMode;
+    const qrPlatform = resolveConnectorQrPlatform(rawInput.qrPlatform ?? rawInput.qr_platform ?? template.qrPlatform ?? (quickAuthMode === "qr" ? kind : undefined));
+    const authScopesMode = sanitizeConnectorAuthScopesMode(rawInput.authScopesMode ?? rawInput.auth_scopes_mode) ?? template.authScopesMode;
     const resumeTaskRaw =
       (typeof rawInput.resumeTask === "string" && rawInput.resumeTask.trim()) ||
       (typeof rawInput.resume_task === "string" && rawInput.resume_task.trim()) ||
@@ -305,6 +334,12 @@ export class ConnectorSetupFlow {
       requiredPermissions: requiredPermissions.length ? requiredPermissions : [...template.requiredPermissions],
       fields: fields.length ? fields : template.fields.map((f) => ({ ...f })),
       quickAuthMode,
+      ...(qrPlatform ? { qrPlatform } : {}),
+      ...(typeof rawInput.provisionAttemptId === "string" ? { provisionAttemptId: rawInput.provisionAttemptId } : {}),
+      ...(typeof rawInput.qrUrl === "string" ? { qrUrl: rawInput.qrUrl } : {}),
+      ...(typeof rawInput.qrExpiresAt === "number" ? { qrExpiresAt: rawInput.qrExpiresAt } : {}),
+      ...(authScopesMode ? { authScopesMode } : {}),
+      ...(template.supportsUserOAuth ? { supportsUserOAuth: true } : {}),
       status: "pending",
       createdAt: now,
       ...(resumeTaskRaw ? { resumeTask: resumeTaskRaw } : {}),
@@ -323,13 +358,80 @@ export class ConnectorSetupFlow {
       updatedAt: now,
     };
     this.saveLedger(ledger);
+    const prewarmPromise =
+      quickAuthMode === "qr" && qrPlatform && !card.qrUrl && this.deps.prewarmQrProvision
+        ? this.prewarmCardQr(setupId, item.id, qrPlatform)
+        : undefined;
     return {
       setupId,
       item,
       card,
-      out: `已在对话中向用户展示「${card.title}」内联接入卡片（setupId=${setupId}，status=pending）。用户填好并校验通过后，系统会自动解锁能力并续跑原任务，请简短告知用户直接在卡片中完成接入即可。`,
+      ...(prewarmPromise ? { prewarmPromise } : {}),
+      out:
+        quickAuthMode === "qr"
+          ? `已在对话中向用户展示「${card.title}」一键授权与扫码接入卡片（setupId=${setupId}，status=pending）。用户点击授权或扫码确认后，系统会自动解锁能力并续跑原任务，请简短告知用户直接点卡片按钮或扫码完成即可。`
+          : `已在对话中向用户展示「${card.title}」内联接入卡片（setupId=${setupId}，status=pending）。用户填好并校验通过后，系统会自动解锁能力并续跑原任务，请简短告知用户直接在卡片中完成接入即可。`,
       step: `已发接入卡 · ${card.title}`,
     };
+  }
+
+  /** Async convenience wrapper that awaits bounded QR pre-warming so callers observe `qrUrl` & `provisionAttemptId` immediately. */
+  async requestSetupReady(rawInput: Record<string, unknown>, ctx: { fallbackResumeTask?: string } = {}) {
+    const res = this.requestSetup(rawInput, ctx);
+    if (res.prewarmPromise) {
+      const updatedCard = await res.prewarmPromise;
+      if (updatedCard && res.item) {
+        const latest = this.deps.getItemById(res.item.id) ?? { ...res.item, connectorSetupCard: updatedCard };
+        return { ...res, item: latest, card: latest.connectorSetupCard ?? updatedCard };
+      }
+    }
+    return res;
+  }
+
+  private async prewarmCardQr(setupId: string, itemId: string, platform: SocialQrPlatform): Promise<ConnectorSetupCardPayload | undefined> {
+    if (this.disposed || !this.deps.prewarmQrProvision) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const view = await Promise.race([
+        this.deps.prewarmQrProvision(platform, "connector_setup_card", QR_PREWARM_WAIT_MS).catch(() => null),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), QR_PREWARM_WAIT_MS);
+          timer.unref?.();
+          this.prewarmTimers.add(timer);
+        }),
+      ]);
+      if (this.disposed || !view?.id) return undefined;
+      const safeQrUrl = sanitizeConnectorQrUrl(view.qrUrl, platform);
+      const curItem = this.deps.getItemById(itemId);
+      const curCard = curItem?.connectorSetupCard;
+      if (!curItem || !curCard || curCard.status !== "pending") { this.deps.cancelQrProvision?.(view.id); return undefined; }
+      if (!safeQrUrl) return undefined;
+      const nextCard = sanitizeConnectorSetupCard({
+        ...curCard, provisionAttemptId: view.id, qrUrl: safeQrUrl,
+        ...(typeof view.expiresAt === "number" ? { qrExpiresAt: view.expiresAt } : {}),
+      });
+      this.prewarmedAttempts.set(setupId, view.id);
+      this.deps.upsertItem({ ...curItem, connectorSetupCard: nextCard });
+      return nextCard;
+    } finally {
+      if (timer) { clearTimeout(timer); this.prewarmTimers.delete(timer); }
+    }
+  }
+
+  /** Deterministically marks matching pending setup cards ready after external QR / OAuth completion (strictly idempotent). */
+  notifyExternalConnectorReady(
+    kind: AssistantConnectorKind,
+    connectorId: string,
+    label?: string,
+    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string } = {},
+  ): ConnectorReadyEvent {
+    const existing = this.deps.config.effective().connectors.find((c) => c.id === connectorId);
+    const connector: AssistantConnectorConfig = existing ?? {
+      id: connectorId, kind, role: IM_CONNECTOR_KINDS.has(kind) ? "im" : "subscription",
+      label: label?.trim() || getConnectorSetupTemplate(kind).title.replace(/^接入\s*/, "") || kind,
+      enabled: true, lastTestOk: true, ...(opts.accountHint ? { accountHint: opts.accountHint } : {}),
+    };
+    return this.emitConnectorReady({ connector, configuredVia: opts.configuredVia ?? "inline_card", ...(opts.targetSetupId ? { targetSetupId: opts.targetSetupId } : {}) });
   }
 
   /** Handles `POST /v1/assistant/connectors/setup-card`: validates, verifies, atomically seals/saves, syncs, and resumes. */
@@ -576,7 +678,12 @@ export class ConnectorSetupFlow {
       const matchesTarget = Boolean(targetSetupId && rec.setupId === targetSetupId);
       const matchesKind = rec.connectorKind === connector.kind && (!rec.connectorId || rec.connectorId === connector.id);
       if (!matchesTarget && !matchesKind) continue;
-      if (rec.status === "connected" && rec.resumedAt) continue;
+      if (rec.status === "connected" && (!rec.resumeTask || rec.resumedAt)) continue;
+      const prewarmId = this.prewarmedAttempts.get(rec.setupId);
+      if (prewarmId) {
+        this.prewarmedAttempts.delete(rec.setupId);
+        this.deps.cancelQrProvision?.(prewarmId);
+      }
 
       matchedSetupIds.push(rec.setupId);
       const statusMessage =
