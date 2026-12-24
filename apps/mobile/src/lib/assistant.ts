@@ -37,26 +37,9 @@ import {
   type AssistantConnectorTestResult,
   type AssistantImageUploadInput,
   type AssistantItem,
-  type AssistantItemAttachment,
-  type AssistantOriginChannel,
-  type AssistantPluginConfigPatch,
-  type AssistantPluginConfigView,
-  type AssistantPluginHealth,
-  type AssistantPluginId,
-  type CoreAssistantPluginId,
-  type SdkAssistantPluginId,
-  type AssistantSettings,
-  type AssistantSourceDeviceHint,
-  type AssistantState,
-  type AssistantWebhookTool,
-  type DecisionBackendConfig,
-  type LiveAvatarRigConfigV1,
-  type Reminder,
-  type ServerFrame,
-  type SocialProvisionAttemptView,
-  type SocialQrPlatform,
-  type StatusIndicatorSkin,
+  type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
+import { applyMobileConnectorReadyToItems, publishMobileConnectorReadyEvent } from "./connectorSetupClient";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
 import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
 import type { Attachment } from "./attach";
@@ -441,7 +424,8 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     equalOptionalJson(a.action, b.action) &&
     equalOptionalJson(a.notice, b.notice) &&
     equalOptionalJson(a.sourceDevice, b.sourceDevice) &&
-    equalOptionalJson(a.attachments, b.attachments)
+    equalOptionalJson(a.attachments, b.attachments) &&
+    equalOptionalJson(a.connectorSetupCard, b.connectorSetupCard)
   );
 }
 
@@ -1382,13 +1366,18 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "tea_room_update":
     case "tea_event": {
       if (useAssistant.getState().teaHouseEnabled !== true) return false;
-      for (const listener of teaFrameListeners) {
-        listener(f);
-      }
+      for (const listener of teaFrameListeners) listener(f);
       return true;
     }
-    default:
-      return false;
+    case "connector_ready":
+    case "assistant_event": {
+      if (f.type === "assistant_event" && f.item) upsertItem(f.item);
+      useAssistant.setState((prev) => ({ items: applyMobileConnectorReadyToItems(prev.items, f.event) }));
+      publishMobileConnectorReadyEvent(f.event);
+      onAssistantConfigFrame({ type: "assistant_config", rev: 0, what: "config" });
+      return true;
+    }
+    default: return false;
   }
 }
 

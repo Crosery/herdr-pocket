@@ -61,12 +61,8 @@ import {
   useTeaHouseEnabled,
   type AssistantWebSearchView,
 } from "../lib/assistant";
-import {
-  getTotalTeaUnread,
-  setTeaSideTab,
-  stopTeaHouse,
-  teaHouseStore,
-} from "../lib/teaHouse";
+import { getTotalTeaUnread, setTeaSideTab, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { subscribeConnectorReady } from "../lib/connectorSetupClient";
 import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import {
   ASSISTANT_CU_AGENT_KEY,
@@ -1149,11 +1145,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     });
   }, [activeSpace, profileOpen, subTab]);
   useEffect(() => {
-    if (!teaHouseEnabled) {
-      setTeaStageOpen(false);
-      stopTeaHouse();
-    }
+    if (!teaHouseEnabled) { setTeaStageOpen(false); stopTeaHouse(); }
   }, [teaHouseEnabled]);
+  useEffect(() => subscribeConnectorReady((ev) => {
+    const label = ev.label || ev.connectorKind;
+    toast(`已连接「${label}」，正在继续任务`);
+  }), [toast]);
   const selectSpace = useCallback((target: AssistantSpaceId) => {
     setTeaStageOpen(false);
     if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();

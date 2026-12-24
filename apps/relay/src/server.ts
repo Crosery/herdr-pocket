@@ -138,20 +138,12 @@ import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./l
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
 import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assistant/queueHttp.ts";
 import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
-import {
-  ASSISTANT_ATTACHMENT_ID_RE,
-  ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
-  AssistantAttachmentError,
-  AssistantAttachmentStore,
-} from "./assistant/attachments.ts";
-import {
-  ASSISTANT_MEDIA_SECURITY_HEADERS,
-  AssistantMediaStore,
-  AssistantPluginRuntime,
-} from "./assistant/pluginRuntime.ts";
+import { ASSISTANT_ATTACHMENT_ID_RE, ASSISTANT_ATTACHMENT_SECURITY_HEADERS, AssistantAttachmentError, AssistantAttachmentStore } from "./assistant/attachments.ts";
+import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
-import { ConnectorTester } from "./assistant/connectorTest.ts";
+import { ConnectorTester, type ConnectorProbeFn } from "./assistant/connectorTest.ts";
+import { ConnectorSetupFlow } from "./assistant/connectorSetupFlow.ts";
 import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
@@ -259,6 +251,8 @@ export interface RelayOptions {
   federationRateLimitMax?: number;
   /** Optional built-in RFC 5389 UDP STUN reflector port (`POCKET_STUN_PORT`), host, and public URLs (`POCKET_STUN_PUBLIC_URLS`). */
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
+  /** Optional injectable connector connectivity probe for deterministic zero-network testing. */
+  connectorProbe?: ConnectorProbeFn;
 }
 
 interface Conn {
@@ -431,7 +425,8 @@ export class Relay {
   readonly http: Server;
   readonly portalStreams: PortalStreamManager;
   private wss: WebSocketServer;
-  private readonly connectorTester = new ConnectorTester();
+  private readonly connectorTester: ConnectorTester;
+  readonly connectorSetupFlow: ConnectorSetupFlow;
   private feishuBridge!: FeishuBridgeManager;
   private wechatBridge!: WechatBridgeManager;
   private qqBridge!: QqBridgeManager;
@@ -733,6 +728,7 @@ export class Relay {
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
     this.turnMailbox = this.store.turnMailbox(sealer);
+    this.connectorTester = new ConnectorTester(opts.connectorProbe ? { probe: opts.connectorProbe } : {});
     this.assistantAttachments = new AssistantAttachmentStore({
       store: this.store,
       dbPath: opts.dbPath,
@@ -743,87 +739,67 @@ export class Relay {
       dbPath: opts.dbPath,
     });
     this.tea = this.store.tea(sealer);
-    this.teaFedRateLimiter = new TeaFederationRateLimiter(
-      opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined,
-    );
+    this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
-      targets: opts.assistant?.targets ?? [],
-      name: opts.assistant?.name,
-      firstByteMs: opts.assistant?.firstByteMs,
-      live: opts.live,
-      webSearch: opts.webSearch,
+      targets: opts.assistant?.targets ?? [], name: opts.assistant?.name,
+      firstByteMs: opts.assistant?.firstByteMs, live: opts.live, webSearch: opts.webSearch,
     });
     this.assistantPluginRuntime = new AssistantPluginRuntime({
-      mediaStore: this.assistantMediaStore,
-      getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+      mediaStore: this.assistantMediaStore, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
     });
     setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
-    this.ownerActivity = new OwnerActivityTracker({
-      getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online),
-    });
+    this.ownerActivity = new OwnerActivityTracker({ getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online) });
     this.assistant = new Assistant({
-      store: this.store,
-      workspace: this.workspace,
-      memoryMesh: this.memoryMesh,
-      turnMailbox: this.turnMailbox,
-      attachments: this.assistantAttachments,
-      ownerActivity: this.ownerActivity,
-      getTeaSourceSummary: () => this.getTeaSourceSummary(),
-      pluginRuntime: this.assistantPluginRuntime,
-      pluginConfigViews: () => this.config.getPluginConfigViews(),
-      webSearch: () => this.config.webSearch().effective,
+      store: this.store, workspace: this.workspace, memoryMesh: this.memoryMesh, turnMailbox: this.turnMailbox,
+      attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
+      getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
+      pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
       actionChainSecrets: {
-        getKey: () => this.config.getActionChainApiKey(),
-        setKey: (plain) => this.config.sealActionChainApiKey(plain),
+        getKey: () => this.config.getActionChainApiKey(), setKey: (plain) => this.config.sealActionChainApiKey(plain),
         listAssistantModels: () => this.config.listAssistantDecisionCandidates(),
         getProviderKey: (providerId) => this.config.getAssistantProviderApiKey(providerId),
       },
-      llm: this.buildLlm(),
-      subLlm: this.buildSubLlm(),
-      executionMode: this.eff.executionMode,
-      autoFailover: this.eff.autoFailover,
-      acp: this.eff.acp,
-      subAssistant: this.eff.subAssistant,
-      connectors: this.eff.connectors,
-      getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
+      llm: this.buildLlm(), subLlm: this.buildSubLlm(), executionMode: this.eff.executionMode,
+      autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
+      connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
-      configuredEffort: this.primaryConfiguredEffort(),
-      name: this.eff.name,
-      voice: !!this.eff.live?.apiKey,
-      confirm: opts.assistantConfirm,
-      ...opts.assistantTiming,
+      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey,
+      confirm: opts.assistantConfirm, ...opts.assistantTiming,
       host: {
-        devices: () => this.devices(),
-        agents: () => this.allAgents(),
+        devices: () => this.devices(), agents: () => this.allAgents(),
         call: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs),
-        toViewers: (frame) => this.toViewers(frame),
-        log: this.log,
-        event: (e) => this.events.record(e),
-        logs: (q) => this.events.query(q),
+        toViewers: (frame) => this.toViewers(frame), log: this.log,
+        event: (e) => this.events.record(e), logs: (q) => this.events.query(q),
         acpHarnesses: (deviceId) => this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses,
         resolveAcpHarnesses: (deviceId) => this.resolveOrProbeAcpHarnesses(deviceId),
       },
     });
+    this.connectorSetupFlow = new ConnectorSetupFlow({
+      store: this.store, config: this.config, connectorTester: this.connectorTester, turnMailbox: this.turnMailbox,
+      getItemById: (id) => this.assistant.findItemById(id),
+      upsertItem: (item) => this.assistant.upsertConnectorSetupCardItem(item),
+      broadcastConnectorReady: (ev, item) => this.assistant.broadcastConnectorReady(ev, item),
+      onConfigMutated: (by, reason) => this.reconfigure("config", by, reason),
+      onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
+    });
+    this.assistant.setConnectorSetupFlow(this.connectorSetupFlow);
     this.assistant.onNotice((notice) => {
       let data: string | undefined;
       for (const s of this.notifySubs) {
         if (s.ws.readyState !== WebSocket.OPEN) continue;
-        data ??= JSON.stringify({ type: "notice", notice } satisfies NotifyFrame);
-        s.ws.send(data);
+        data ??= JSON.stringify({ type: "notice", notice } satisfies NotifyFrame); s.ws.send(data);
       }
     });
-    this.sideAssistant = this.buildSideAssistant();
-    this.wireSideAssistant();
+    this.sideAssistant = this.buildSideAssistant(); this.wireSideAssistant();
     this.portalStreams = new PortalStreamManager({
       callHost: (to, method, params, timeoutMs, signal) => this.callHost(to, method, params, timeoutMs, signal),
       isHostDevice: (deviceId) => this.store.getDevice(deviceId)?.kind === "host",
       isHostOnline: (deviceId) => this.hostConns.has(deviceId),
       isViewerValid: (viewerId) => viewerId === "admin" || Boolean(this.store.getDevice(viewerId)),
-      onEvent: (ev) => this.events.record(ev),
-      ...opts.portalStream,
+      onEvent: (ev) => this.events.record(ev), ...opts.portalStream,
     });
     this.feishuBridge = new FeishuBridgeManager({
       getSecret: (id) => {
@@ -1430,6 +1406,7 @@ export class Relay {
     this.teaFedHubPubKeyCache.clear();
     this.syncHeartbeat();
     this.socialProvisioner.close();
+    this.connectorSetupFlow.dispose();
     this.portalStreams.close();
     for (const s of this.streams.values()) s.binaryQueue?.dispose();
     this.feishuBridge?.close();
@@ -3553,6 +3530,13 @@ export class Relay {
       }
       const result = await this.connectorTester.check(target);
       sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/connectors/setup-card") {
+      const body = (await readJson(req, 16 * 1024)) ?? {};
+      const actor = auth === "admin" ? "admin" : auth.name;
+      const result = await this.connectorSetupFlow.submitSetupCard(body, actor);
+      sendJson(res, result.ok ? 200 : 400, result);
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/social/connect") {

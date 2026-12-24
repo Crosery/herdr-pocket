@@ -5,7 +5,12 @@
  * Note: `computer_act` schema literal stays defined in `assistant.ts` to preserve
  * source-level contract checks and is passed into `buildBuiltinTools()`.
  */
-import { HERDR_COMMANDS } from "@herdr-pocket/protocol";
+import {
+  ASSISTANT_CONNECTOR_KINDS,
+  CONNECTOR_SETUP_TOOL_NAME,
+  DYNAMIC_CONNECTOR_OWNED_TOOLS,
+  HERDR_COMMANDS,
+} from "@herdr-pocket/protocol";
 import {
   ACK_INCIDENT_TOOL_NAME,
   CHANNEL_REPLY_TOOL_MAP,
@@ -41,11 +46,12 @@ export const CALENDAR_TRIGGER_TOOLS = new Set([
   "link_memories", "browser_act", "browser_net",
 ]);
 
-/** Tier-0 core tool set (14 tools <= 16 cap) exposed on casual chat, side questions, and background reviews. */
+/** Tier-0 core tool set (15 tools <= 16 cap) exposed on casual chat, side questions, and background reviews. */
 export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "alerts", "cancel_action", "confirm_action", "list_agents", "list_devices",
   "list_reminders", "quotas", "read_agent", "read_logs", "recall_memories",
   "remember_about_user", "send_to_agent", "set_reminder", SEARCH_TOOLS_TOOL_NAME,
+  CONNECTOR_SETUP_TOOL_NAME,
 ]);
 
 export type ToolDomainPackId =
@@ -120,22 +126,29 @@ export function selectToolsForTurn(
     userQuery?: string;
     allow?: ReadonlySet<string>;
     unlockedTools?: ReadonlySet<string>;
+    unlockedConnectorTools?: ReadonlySet<string>;
     stickyTools?: ReadonlySet<string>;
     hasActiveContext?: boolean;
     strictTiered?: boolean;
   },
 ): ToolDef[] {
-  if (opts.allow) return allTools.filter((t) => opts.allow!.has(t.name));
+  const gatedTools = allTools.filter(
+    (t) => !DYNAMIC_CONNECTOR_OWNED_TOOLS.has(t.name) || Boolean(opts.unlockedConnectorTools?.has(t.name)),
+  );
+  if (opts.allow) return gatedTools.filter((t) => opts.allow!.has(t.name));
   const query = opts.userQuery?.trim() ?? "";
   const hasSticky = Boolean(opts.stickyTools && opts.stickyTools.size > 0);
   const isContinuation = (hasSticky || opts.hasActiveContext === true) && isShortContinuationQuery(query);
   const casual = opts.occasion === "text" && isCasualChatQuery(query) && !isContinuation;
   const lightweightOccasion = opts.occasion === "side_question" || opts.occasion === "background_review";
-  if (!opts.strictTiered && !casual && !lightweightOccasion) return [...allTools];
+  if (!opts.strictTiered && !casual && !lightweightOccasion) return [...gatedTools];
 
   const allowedNames = new Set<string>(CORE_TOOL_NAMES);
   if (opts.unlockedTools) {
     for (const name of opts.unlockedTools) allowedNames.add(name);
+  }
+  if (opts.unlockedConnectorTools) {
+    for (const name of opts.unlockedConnectorTools) allowedNames.add(name);
   }
   if (hasSticky && (isContinuation || opts.strictTiered || lightweightOccasion)) {
     for (const name of opts.stickyTools!) allowedNames.add(name);
@@ -144,9 +157,10 @@ export function selectToolsForTurn(
   for (const pack of matchedPacks) {
     for (const name of TOOL_DOMAIN_PACKS[pack]) allowedNames.add(name);
   }
-  const selected = allTools.filter((t) => allowedNames.has(t.name));
+  const selected = gatedTools.filter((t) => allowedNames.has(t.name));
   const hasExpansion =
     Boolean(opts.unlockedTools?.size) ||
+    Boolean(opts.unlockedConnectorTools?.size) ||
     (hasSticky && (isContinuation || opts.strictTiered || lightweightOccasion)) ||
     matchedPacks.length > 0;
   if ((casual || lightweightOccasion) && !hasExpansion && selected.length > CORE_TOOL_BUDGET_CAP) {
@@ -553,6 +567,21 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
       input_schema: OBJ({ instruction: S(), goalId: S() }, ["instruction"]),
     },
     { name: "goal_stop", description: "停止运行中的后台长程任务。", input_schema: OBJ({ goalId: S() }) },
+    {
+      name: CONNECTOR_SETUP_TOOL_NAME,
+      description:
+        "当用户请求需要尚未接入的外部服务（github、email、calendar、feishu、wecom、dingtalk、qq、wechat、webhook、rss、custom_api）时，直接在对话流下发交互式内联接入卡片（绝不把明文凭据写入对话或提示词），并登记 resumeTask 以便用户接入后自动续跑。",
+      input_schema: OBJ({
+        connectorKind: E(ASSISTANT_CONNECTOR_KINDS, "需要接入的外部连接类型"),
+        title: S("可选卡片标题"),
+        reason: S("说明为何需要此连接以及将用来做什么"),
+        requiredPermissions: SA(),
+        quickAuthMode: E(["oauth", "qr", "vault_form"]),
+        resumeTask: S("用户接入完成后要自动续跑的原始任务描述"),
+        connectorId: S("可选已有连接 ID"),
+        force: B("即使已有同类型连接也强制下发新卡片"),
+      }, ["connectorKind"]),
+    },
   ];
 }
 
@@ -599,6 +628,10 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息", [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
     [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊", [CHANNEL_REPLY_TOOL_MAP.qq]: "回复 QQ 消息",
     [CHANNEL_REPLY_TOOL_MAP.wecom]: "回复企业微信消息", [CHANNEL_REPLY_TOOL_MAP.dingtalk]: "回复钉钉消息",
+    [CONNECTOR_SETUP_TOOL_NAME]: "生成外部连接接入卡",
+    "connector.github_api": "调用 GitHub 接口", "connector.email_bridge": "检查邮箱通道",
+    "connector.calendar_sync": "读取外部日历", "connector.webhook_dispatch": "检查 Webhook 通道",
+    "connector.rss_read": "读取 RSS 订阅", "connector.custom_api": "调用外部接口",
   };
   return map[name] ?? `执行 ${name}`;
 }

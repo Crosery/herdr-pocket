@@ -32,6 +32,7 @@ import type {
   AssistantConfigChange,
   AssistantConfigView,
   AssistantConnectorConfig,
+  AssistantConnectorKind,
   AssistantExecutionMode,
   AssistantOnboardingPatch,
   AssistantOnboardingStatus,
@@ -310,7 +311,10 @@ const CONFIG_KEY = "assistant.config";
 const PROMPTS_KEY = "assistant.prompts";
 const WEB_SEARCH_KEY = "assistant.webSearch";
 const CONNECTOR_SECRETS_KEY = "assistant.connectorSecrets";
+const GENERIC_CONNECTOR_SECRETS_KEY = "assistant.connectorVaultSecrets";
 const PLUGIN_CONFIGS_KEY = "assistant.pluginConfigs";
+export interface GenericConnectorVaultSecret { kind: AssistantConnectorKind; secrets: Record<string, string>; updatedAt: number }
+export type ConnectorConnectedListener = (transitions: Array<{ connector: AssistantConnectorConfig; by: string }>) => void;
 const LIFECYCLE_KEY = "assistant.lifecycle";
 const VALID_ONBOARDING_STATUSES = new Set<string>(ASSISTANT_ONBOARDING_STATUSES);
 const VALID_ONBOARDING_STEPS = new Set<string>(ASSISTANT_ONBOARDING_STEPS);
@@ -492,11 +496,17 @@ export class ConfigStore {
   private readonly store: Store;
   private readonly sealer: Sealer;
   private readonly base: ServerSetup;
+  private readonly connectorConnectedListeners = new Set<ConnectorConnectedListener>();
 
   constructor(store: Store, sealer: Sealer, base: ServerSetup) {
     this.store = store;
     this.sealer = sealer;
     this.base = base;
+  }
+
+  onConnectorConnected(listener: ConnectorConnectedListener): () => void {
+    this.connectorConnectedListeners.add(listener);
+    return () => { this.connectorConnectedListeners.delete(listener); };
   }
 
   private saved(): Saved {
@@ -941,12 +951,22 @@ export class ConfigStore {
     for (const m of next.models ?? defaults.filter(m => !next.providers[m.provider]?.deleted)) {
       if (!known.has(m.provider)) throw new ConfigError(400, "bad_request", `模型 ${m.model} 用的服务商 ${m.provider} 不存在。`);
     }
-    next.rev = s.rev + 1;
-    next.updatedAt = now;
-    next.updatedBy = by;
+    const prevConnectors = change.connectors !== undefined ? sanitizeConnectors(s.connectors) : null;
+    next.rev = s.rev + 1; next.updatedAt = now; next.updatedBy = by;
     this.store.putSetting(CONFIG_KEY, next);
     if (change.connectors !== undefined) {
-      this.pruneConnectorSecrets(new Set((next.connectors ?? []).map((c) => c.id)));
+      const nextList = next.connectors ?? [];
+      this.pruneConnectorSecrets(new Set(nextList.map((c) => c.id)));
+      if (this.connectorConnectedListeners.size > 0 && prevConnectors) {
+        const isReady = (c: AssistantConnectorConfig) =>
+          c.enabled && !(c.lastTestOk === false && c.liveState !== "connected") &&
+          (c.lastTestOk === true || c.liveState === "connected" || this.hasConnectorVaultSecret(c.id) || Boolean(c.endpoint?.trim()));
+        const prevById = new Map(prevConnectors.map((c) => [c.id, c] as const));
+        const transitions = nextList
+          .filter((c) => isReady(c) && (!prevById.has(c.id) || !isReady(prevById.get(c.id)!)))
+          .map((connector) => ({ connector, by }));
+        if (transitions.length > 0) for (const fn of this.connectorConnectedListeners) fn(transitions);
+      }
     }
     return said.join("; ") || "nothing changed";
   }
@@ -1118,43 +1138,17 @@ export class ConfigStore {
     const serverCfg = this.base.webSearch ?? loadWebSearchConfigFromEnv({});
     const saved = this.store.getSetting<SavedWebSearch>(WEB_SEARCH_KEY) ?? {};
     const overrideKeys: WebSearchKeys = {};
-    const keyFields: Array<keyof WebSearchKeys> = [
-      "brave",
-      "exa",
-      "tavily",
-      "perplexity",
-      "firecrawl",
-      "jina",
-      "searxngUrl",
-    ];
-    for (const field of keyFields) {
+    for (const field of ["brave", "exa", "tavily", "perplexity", "firecrawl", "jina", "searxngUrl"] as Array<keyof WebSearchKeys>) {
       const opened = this.sealer.open(saved.keys?.[field]);
       if (opened) overrideKeys[field] = opened;
     }
     const effectiveOrder = saved.order?.length ? parseWebSearchOrder(saved.order) : serverCfg.order;
     const effectiveFetchMode: WebFetchMode = saved.fetchMode ?? serverCfg.fetchMode;
-    const effective: WebSearchConfig = {
-      order: effectiveOrder,
-      fetchMode: effectiveFetchMode,
-      keys: {
-        ...serverCfg.keys,
-        ...overrideKeys,
-      },
-    };
-    return {
-      effective,
-      view: buildWebSearchView(serverCfg, overrideKeys, effectiveOrder, effectiveFetchMode),
-    };
+    const effective: WebSearchConfig = { order: effectiveOrder, fetchMode: effectiveFetchMode, keys: { ...serverCfg.keys, ...overrideKeys } };
+    return { effective, view: buildWebSearchView(serverCfg, overrideKeys, effectiveOrder, effectiveFetchMode) };
   }
 
-  saveWebSearch(
-    patch: {
-      order?: string[] | string;
-      fetchMode?: string;
-      keys?: Record<string, string | null | undefined>;
-    },
-    by: string,
-  ): WebSearchSettingsView {
+  saveWebSearch(patch: { order?: string[] | string; fetchMode?: string; keys?: Record<string, string | null | undefined> }, by: string): WebSearchSettingsView {
     const prev = this.store.getSetting<SavedWebSearch>(WEB_SEARCH_KEY) ?? {};
     const next: SavedWebSearch = {
       ...(prev.order ? { order: [...prev.order] } : {}),
@@ -1163,13 +1157,9 @@ export class ConfigStore {
       updatedAt: Date.now(),
       updatedBy: by,
     };
-    if (patch.order !== undefined) {
-      next.order = parseWebSearchOrder(patch.order);
-    }
+    if (patch.order !== undefined) next.order = parseWebSearchOrder(patch.order);
     if (patch.fetchMode !== undefined) {
-      if (patch.fetchMode !== "auto" && patch.fetchMode !== "direct") {
-        throw new ConfigError(400, "bad_request", "fetchMode 只能是 auto 或 direct");
-      }
+      if (patch.fetchMode !== "auto" && patch.fetchMode !== "direct") throw new ConfigError(400, "bad_request", "fetchMode 只能是 auto 或 direct");
       next.fetchMode = patch.fetchMode;
     }
     if (patch.keys && typeof patch.keys === "object") {
@@ -1177,22 +1167,12 @@ export class ConfigStore {
       for (const [rawKey, rawVal] of Object.entries(patch.keys)) {
         if (!allowed.has(rawKey)) continue;
         const field = (rawKey === "searxng" ? "searxngUrl" : rawKey) as keyof WebSearchKeys;
-        if (rawVal === null || rawVal === "") {
-          delete next.keys![field];
-          continue;
-        }
+        if (rawVal === null || rawVal === "") { delete next.keys![field]; continue; }
         if (typeof rawVal !== "string") continue;
         const trimmed = rawVal.trim();
-        if (!trimmed) {
-          delete next.keys![field];
-          continue;
-        }
-        if (field === "searxngUrl" && !urlOk(trimmed, ["http:", "https:"])) {
-          throw new ConfigError(400, "bad_request", "SearXNG 地址必须以 http:// 或 https:// 开头");
-        }
-        if (field !== "searxngUrl" && (trimmed.length > 500 || /\s/.test(trimmed))) {
-          throw new ConfigError(400, "bad_request", `${field} 密钥格式无效`);
-        }
+        if (!trimmed) { delete next.keys![field]; continue; }
+        if (field === "searxngUrl" && !urlOk(trimmed, ["http:", "https:"])) throw new ConfigError(400, "bad_request", "SearXNG 地址必须以 http:// 或 https:// 开头");
+        if (field !== "searxngUrl" && (trimmed.length > 500 || /\s/.test(trimmed))) throw new ConfigError(400, "bad_request", `${field} 密钥格式无效`);
         next.keys![field] = this.sealer.seal(trimmed);
       }
     }
@@ -1200,44 +1180,23 @@ export class ConfigStore {
     return this.webSearch().view;
   }
 
-  // ---------------------------------------------------------------------------
-  // Sealed IM Connector Credentials (app secrets never leave the relay)
-  // ---------------------------------------------------------------------------
-
+  // Sealed Connector Credentials (AES-256-GCM vault; secrets never leave the relay)
   getConnectorSecret(connectorId: string): ConnectorSecretRecord | null {
     const id = text(connectorId, 48);
     if (!id) return null;
-    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {};
-    const entry = saved[id];
-    if (!entry?.sealed) return null;
-    const opened = this.sealer.open(entry.sealed);
+    const entry = (this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {})[id];
+    const opened = entry?.sealed ? this.sealer.open(entry.sealed) : undefined;
     if (!opened) return null;
-    try {
-      const parsed = JSON.parse(opened) as unknown;
-      if (isValidConnectorSecretRecord(parsed)) {
-        return parsed;
-      }
-    } catch {
-      return null;
-    }
-    return null;
+    try { const parsed = JSON.parse(opened) as unknown; return isValidConnectorSecretRecord(parsed) ? parsed : null; } catch { return null; }
   }
 
   listConnectorSecrets(): Record<string, ConnectorSecretRecord> {
     const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {};
     const out: Record<string, ConnectorSecretRecord> = {};
     for (const [id, entry] of Object.entries(saved)) {
-      if (!entry?.sealed) continue;
-      const opened = this.sealer.open(entry.sealed);
+      const opened = entry?.sealed ? this.sealer.open(entry.sealed) : undefined;
       if (!opened) continue;
-      try {
-        const parsed = JSON.parse(opened) as unknown;
-        if (isValidConnectorSecretRecord(parsed)) {
-          out[id] = parsed;
-        }
-      } catch {
-        // Ignore unreadable legacy entry.
-      }
+      try { const parsed = JSON.parse(opened) as unknown; if (isValidConnectorSecretRecord(parsed)) out[id] = parsed; } catch { /* ignore */ }
     }
     return out;
   }
@@ -1247,34 +1206,67 @@ export class ConfigStore {
     if (!id) throw new ConfigError(400, "bad_request", "无效的连接 ID");
     const saved = { ...(this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY) ?? {}) };
     const now = Date.now();
-    saved[id] = {
-      sealed: this.sealer.seal(JSON.stringify({ ...secret, updatedAt: now })),
-      updatedAt: now,
-      updatedBy: by,
-    };
+    saved[id] = { sealed: this.sealer.seal(JSON.stringify({ ...secret, updatedAt: now })), updatedAt: now, updatedBy: by };
     this.store.putSetting(CONNECTOR_SECRETS_KEY, saved);
   }
 
   deleteConnectorSecret(connectorId: string): void {
     const id = text(connectorId, 48);
     if (!id) return;
-    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY);
-    if (!saved || !(id in saved)) return;
-    const next = { ...saved };
-    delete next[id];
-    this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
+    for (const key of [CONNECTOR_SECRETS_KEY, GENERIC_CONNECTOR_SECRETS_KEY] as const) {
+      const saved = this.store.getSetting<SavedConnectorSecrets>(key);
+      if (!saved || !(id in saved)) continue;
+      const next = { ...saved }; delete next[id]; this.store.putSetting(key, next);
+    }
+  }
+
+  sealGenericConnectorSecret(connectorId: string, kind: AssistantConnectorKind, secrets: Record<string, string>, by: string): { keys: string[]; hint: string | null } {
+    const id = text(connectorId, 48);
+    if (!id) throw new ConfigError(400, "bad_request", "无效的连接 ID");
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(secrets).slice(0, 16)) {
+      const ck = text(k, 48); const cv = typeof v === "string" ? v.trim() : "";
+      if (!ck || !cv) continue;
+      if (cv.length > 1024 || /[\r\n\x00-\x1f]/.test(cv)) throw new ConfigError(400, "bad_request", `${ck} 凭据格式无效`);
+      clean[ck] = cv;
+    }
+    const keys = Object.keys(clean);
+    if (!keys.length) throw new ConfigError(400, "bad_request", "请至少填写一项有效凭据");
+    const saved = { ...(this.store.getSetting<SavedConnectorSecrets>(GENERIC_CONNECTOR_SECRETS_KEY) ?? {}) };
+    const now = Date.now();
+    saved[id] = { sealed: this.sealer.seal(JSON.stringify({ kind, secrets: clean, updatedAt: now } satisfies GenericConnectorVaultSecret)), updatedAt: now, updatedBy: by };
+    this.store.putSetting(GENERIC_CONNECTOR_SECRETS_KEY, saved);
+    const first = clean[keys[0]!]!;
+    return { keys, hint: first.length > 8 ? `••••${first.slice(-4)}` : null };
+  }
+
+  openGenericConnectorSecret(connectorId: string): GenericConnectorVaultSecret | null {
+    const id = text(connectorId, 48);
+    if (!id) return null;
+    const entry = (this.store.getSetting<SavedConnectorSecrets>(GENERIC_CONNECTOR_SECRETS_KEY) ?? {})[id];
+    const opened = entry?.sealed ? this.sealer.open(entry.sealed) : undefined;
+    if (!opened) return null;
+    try {
+      const p = JSON.parse(opened) as Partial<GenericConnectorVaultSecret>;
+      if (typeof p.kind === "string" && CONNECTOR_KINDS.has(p.kind) && p.secrets && typeof p.secrets === "object" && !Array.isArray(p.secrets)) {
+        return { kind: p.kind as AssistantConnectorKind, secrets: { ...p.secrets }, updatedAt: Number(p.updatedAt ?? 0) };
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  hasConnectorVaultSecret(connectorId: string): boolean {
+    return Boolean(this.getConnectorSecret(connectorId) || this.openGenericConnectorSecret(connectorId));
   }
 
   private pruneConnectorSecrets(keepIds: ReadonlySet<string>): void {
-    const saved = this.store.getSetting<SavedConnectorSecrets>(CONNECTOR_SECRETS_KEY);
-    if (!saved) return;
-    let changed = false;
-    const next: SavedConnectorSecrets = {};
-    for (const [id, entry] of Object.entries(saved)) {
-      if (keepIds.has(id)) next[id] = entry;
-      else changed = true;
+    for (const key of [CONNECTOR_SECRETS_KEY, GENERIC_CONNECTOR_SECRETS_KEY] as const) {
+      const saved = this.store.getSetting<SavedConnectorSecrets>(key);
+      if (!saved) continue;
+      let changed = false; const next: SavedConnectorSecrets = {};
+      for (const [id, entry] of Object.entries(saved)) { if (keepIds.has(id)) next[id] = entry; else changed = true; }
+      if (changed) this.store.putSetting(key, next);
     }
-    if (changed) this.store.putSetting(CONNECTOR_SECRETS_KEY, next);
   }
 
   // ---------------------------------------------------------------------------

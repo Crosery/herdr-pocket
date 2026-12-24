@@ -63,13 +63,8 @@ import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, f
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
-import {
-  AssistantInlineExtras,
-  AssistantInlineProseNotice,
-  AssistantOriginChip,
-  formatOriginMicroIndicator,
-  isInlineProseNotice,
-} from "../components/AssistantInlineProseNotice";
+import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
+import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
 import {
   assistantAvatarStore,
   deriveCompanionExpression,
@@ -2018,6 +2013,7 @@ export function AssistantView({
                 busy={busy}
                 busyLabel={busyLabel}
                 onOpenAgent={onOpenAgent}
+                onOpenConfig={onOpenConfig}
                 onPrefillPrompt={(prompt) => {
                   setText(prompt);
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
@@ -2677,17 +2673,9 @@ function openAssistantNoticeFile(rawTarget: string, linkedAgentKey?: string): vo
 }
 
 const AssistantMessages = memo(function AssistantMessages({
-  items,
-  busy = false,
-  busyLabel = null,
-  onOpenAgent,
-  onPrefillPrompt,
+  items, busy = false, busyLabel = null, onOpenAgent, onOpenConfig, onPrefillPrompt,
 }: {
-  items: readonly AssistantItem[];
-  busy?: boolean;
-  busyLabel?: string | null;
-  onOpenAgent: (key: string) => void;
-  onPrefillPrompt?: (prompt: string) => void;
+  items: readonly AssistantItem[]; busy?: boolean; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
   const saveTask = useCallback((title: string, notes?: string) => { createTaskFromAssistant(title, { notes }); toast(`已添加任务：${title}`); }, [toast]);
@@ -2696,7 +2684,7 @@ const AssistantMessages = memo(function AssistantMessages({
   return items.map((item) => {
     const isTurnActive = resolveIsAssistantTurnActive(item, { busy, isLatestPendingAssistantItem: Boolean(latestPendingId && item.id === latestPendingId) });
     return (
-      <AssistantBubble key={item.id} item={item} isTurnActive={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />
+      <AssistantBubble key={item.id} item={item} isTurnActive={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onOpenConfig={onOpenConfig} onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />
     );
   });
 });
@@ -2728,21 +2716,9 @@ const AssistantProseBody = memo(function AssistantProseBody({
 });
 
 const AssistantBubble = memo(function AssistantBubble({
-  item,
-  isTurnActive = false,
-  busyLabel = null,
-  onOpenAgent,
-  onSaveTask,
-  onError,
-  onPrefillPrompt,
+  item, isTurnActive = false, busyLabel = null, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
-  item: AssistantItem;
-  isTurnActive?: boolean;
-  busyLabel?: string | null;
-  onOpenAgent: (key: string) => void;
-  onSaveTask?: (title: string, notes?: string) => void;
-  onError: (error: unknown) => void;
-  onPrefillPrompt?: (prompt: string) => void;
+  item: AssistantItem; isTurnActive?: boolean; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
@@ -2965,7 +2941,7 @@ const AssistantBubble = memo(function AssistantBubble({
     [isUser, item.origin],
   );
   const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
-  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || !hasProgress;
+  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || (!hasProgress && !item.connectorSetupCard);
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
       {!isUser ? (
@@ -3002,6 +2978,7 @@ const AssistantBubble = memo(function AssistantBubble({
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
+      {!isUser && item.connectorSetupCard ? <ConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={onOpenConfig} /> : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <AssistantInlineExtras
           anchors={item.anchors}
