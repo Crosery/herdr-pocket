@@ -67,6 +67,65 @@ import {
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
+/**
+ * Cross-platform `execBin` for tests simulating macOS pure-Swift installs on Linux/Windows:
+ * on Windows, POSIX `#!` shebang fixtures cannot be launched directly by CreateProcess, so
+ * `#!` fake `opencu-engine` scripts are executed via `process.execPath` while all other tools
+ * (e.g., `tar`, `codesign`) run directly.
+ */
+function runCrossPlatformTestBin(
+  cmd: string,
+  args: string[],
+  timeoutMs = 30_000,
+  env?: NodeJS.ProcessEnv,
+  cwd?: string,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  let runCmd = cmd;
+  let runArgs = args;
+  if (process.platform === "win32" && cmd.includes("opencu-engine") && existsSync(cmd)) {
+    try {
+      if (readFileSync(cmd, "utf8").startsWith("#!")) {
+        runCmd = process.execPath;
+        runArgs = [cmd, ...args];
+      }
+    } catch {
+      // fall through to direct spawn
+    }
+  }
+  return new Promise((resolvePromise) => {
+    const child = spawn(runCmd, runArgs, {
+      env: env ?? process.env,
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({ code, stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      finish(-1);
+    }, timeoutMs);
+    child.stdout?.on("data", (d) => { stdout += String(d); });
+    child.stderr?.on("data", (d) => { stderr += String(d); });
+    child.on("error", (err) => { stderr += String(err); finish(-1); });
+    child.on("close", (code) => finish(code));
+  });
+}
+
+async function waitUntil(pred: () => boolean, maxMs = 4_000): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  while (!pred() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
 function sha256Hex(buf: Buffer | string): string {
   return createHash("sha256").update(buf).digest("hex");
 }
@@ -510,6 +569,7 @@ describe("Upstream version discovery hardening & OpenCuAutoUpdater end-to-end", 
           installDir: managedDir,
           skipCodesignVerify: true,
           enforceSmokeCheck: true,
+          execBin: runCrossPlatformTestBin,
           npmMirrors: [`http://127.0.0.1:${port}/npm`],
           fetchJsonFn: async (u: string) => {
             const r = await fetch(u);
@@ -595,7 +655,7 @@ describe("Upstream version discovery hardening & OpenCuAutoUpdater end-to-end", 
         const realDir = join(tmp, "real-dir");
         const symTarget = join(tmp, "symlink-target");
         mkdirSync(realDir, { recursive: true });
-        symlinkSync(realDir, symTarget);
+        symlinkSync(realDir, symTarget, process.platform === "win32" ? "junction" : undefined);
         await assert.rejects(
           () => installOpenCuRuntime({ version: "0.9.5", includeAndroid: false }, { ...runtimeDeps, installDir: symTarget }),
           /SYMLINK_REJECTED/,
@@ -614,6 +674,7 @@ describe("Upstream version discovery hardening & OpenCuAutoUpdater end-to-end", 
                 installDir: swiftDir,
                 skipCodesignVerify: true,
                 enforceSmokeCheck: true,
+                execBin: runCrossPlatformTestBin,
                 npmMirrors: [`http://127.0.0.1:${port}/npm-down`],
                 githubMirrors: [`http://127.0.0.1:${port}/gh-dl`],
               },
@@ -631,6 +692,7 @@ describe("Upstream version discovery hardening & OpenCuAutoUpdater end-to-end", 
             installDir: swiftDir,
             skipCodesignVerify: true,
             enforceSmokeCheck: true,
+            execBin: runCrossPlatformTestBin,
             npmMirrors: [`http://127.0.0.1:${port}/npm-down`],
             githubMirrors: [`http://127.0.0.1:${port}/gh-dl`],
           },
@@ -669,7 +731,7 @@ describe("Dynamic MCP pass-through, wait_for_change & true installed version rep
 
       const { scriptPath, logPath } = writeRecordingMockMcpV095(tmp);
       const portalSnapshots: Array<{ upstreamVersion: string }> = [];
-      const runtimeDeps = { platform: "darwin" as const, arch: "arm64", installDir, skipCodesignVerify: true, env: {} };
+      const runtimeDeps = { platform: "darwin" as const, arch: "arm64", installDir, skipCodesignVerify: true, execBin: runCrossPlatformTestBin, env: {} };
       const engine = new ComputerUseEngine({
         enableMacEventSock: false,
         runtimeDeps,
@@ -1209,6 +1271,7 @@ describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P
           installDir,
           skipCodesignVerify: true,
           enforceSmokeCheck: true,
+          execBin: runCrossPlatformTestBin,
           npmMirrors: [`http://127.0.0.1:${port}`],
           fetchJsonFn: async (url: string) => {
             const r = await fetch(url);
@@ -1329,7 +1392,7 @@ describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P
       docCache.cached = { version: "0.9.6", source: "github", checkedAt: Date.now() };
       const doc = await runComputerUseDoctor({
         enabled: true,
-        deps: { platform: "darwin", arch: "arm64", installDir, skipCodesignVerify: true, env: {}, discoveryDeps: { cache: docCache } },
+        deps: { platform: "darwin", arch: "arm64", installDir, skipCodesignVerify: true, execBin: runCrossPlatformTestBin, env: {}, discoveryDeps: { cache: docCache } },
       });
       const rtCheck = doc.checks.find((c) => c.id === "runtime_installed");
       assert.ok(rtCheck?.detail.includes("原生 Swift 引擎"), `doctor must mention 原生 Swift 引擎, got: ${rtCheck?.detail}`);
@@ -1367,7 +1430,7 @@ describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P
         const first = computeOpenCuUpdateStatusFields(probeOpts);
         computeOpenCuUpdateStatusFields(probeOpts); // Concurrent second call MUST dedup via single-flight
         assert.equal(first.autoUpdateEnabled, false);
-        await new Promise((r) => setTimeout(r, 80));
+        await waitUntil(() => Boolean(coldCache.cached));
         assert.equal(probeHits, 1, "cold cache MUST trigger a single-flight read-only background upstream check");
         const second = computeOpenCuUpdateStatusFields({
           enabled: true,
@@ -1385,13 +1448,39 @@ describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P
       }
 
       // CLI live version across skill --json, devices --json, status --ai
+      // Subprocess CLI runs on the real host platform/arch; seed a matching host-native v0.9.5 layout on Linux/Windows/Intel.
+      const isHostMacArm64 = process.platform === "darwin" && process.arch === "arm64";
+      let cliInstallDir = installDir;
+      if (!isHostMacArm64) {
+        cliInstallDir = join(tmp, "opencu-095-host-native");
+        const hostEnginePath =
+          process.platform === "win32"
+            ? join(cliInstallDir, ".build", "win", "opencu-engine.exe")
+            : process.platform === "linux"
+              ? join(cliInstallDir, ".build", "linux", "opencu-engine")
+              : join(cliInstallDir, ".build", "OpenCU.app", "Contents", "MacOS", "opencu-engine");
+        mkdirSync(join(hostEnginePath, ".."), { recursive: true });
+        mkdirSync(join(cliInstallDir, "src"), { recursive: true });
+        mkdirSync(join(cliInstallDir, "node_modules", "@modelcontextprotocol", "sdk"), { recursive: true });
+        mkdirSync(join(cliInstallDir, "node_modules", "zod"), { recursive: true });
+        writeFileSync(hostEnginePath, makeFakeDoctorScript({ version: "0.9.5" }), "utf8");
+        if (process.platform !== "win32") chmodSync(hostEnginePath, 0o755);
+        writeFileSync(join(cliInstallDir, "src", "server.mjs"), "// mock server\n", "utf8");
+        writeFileSync(join(cliInstallDir, ".engine-version"), "0.9.5\n", "utf8");
+        writeFileSync(join(cliInstallDir, "LICENSE"), "MIT\n", "utf8");
+        writeFileSync(
+          join(cliInstallDir, "package.json"),
+          JSON.stringify({ name: "@z10/opencu", version: "0.9.5", dependencies: { "@modelcontextprotocol/sdk": "1.32.1", zod: "4.6.5" } }),
+          "utf8",
+        );
+      }
       const cliHome = join(tmp, "cli-home");
       mkdirSync(cliHome, { recursive: true });
       writeFileSync(join(cliHome, "config.json"), JSON.stringify({ version: 1, plugins: { computerUse: true } }), "utf8");
       const runCliSync = (args: string[]) =>
         spawnSync(process.execPath, [CLI_PATH, ...args], {
           encoding: "utf8",
-          env: { ...process.env, HERDR_POCKET_HOME: cliHome, HERDR_POCKET_CU_DIR: installDir },
+          env: { ...process.env, HERDR_POCKET_HOME: cliHome, HERDR_POCKET_CU_DIR: cliInstallDir },
         });
       const skillRes = runCliSync(["cu", "skill", "--json"]);
       assert.equal(skillRes.status, 0, skillRes.stderr);
@@ -1406,15 +1495,17 @@ describe("Round-2 Security Hardening & Product Parity Regressions (P0-1..P0-3, P
 
       const statusAi = runCliSync(["cu", "status", "--ai"]);
       assert.equal(statusAi.status, 0, statusAi.stderr);
-      assert.match(statusAi.stdout, /原生 Swift 引擎/);
+      if (isHostMacArm64) assert.match(statusAi.stdout, /原生 Swift 引擎/);
       assert.match(statusAi.stdout, /自动跟随上游最新/);
       assert.match(statusAi.stdout, /v0\.9\.5/);
 
       // 2) Reclaim idle outdated MCP session on explicit install while sparing active in-flight session
       const slowMcp = join(tmp, "slow-mcp.mjs");
+      const busyStartedPath = join(tmp, "busy-call-started.marker");
       writeFileSync(
         slowMcp,
         `
+import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -1428,6 +1519,7 @@ rl.on("line", (line) => {
   }
   if (msg.method === "tools/call") {
     const delay = msg.params?.arguments?.delayMs ?? 0;
+    if (delay > 0) writeFileSync(${JSON.stringify(busyStartedPath)}, "started", "utf8");
     setTimeout(() => {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "done" }] } }) + "\\n");
     }, delay);
@@ -1444,9 +1536,9 @@ rl.on("line", (line) => {
         // Session 1 completes immediately -> idle outdated (0.9.5)
         const s1 = await eng.act({ tool: "list_apps", args: {}, agentKey: "dev1/hc:idle" });
         assert.equal(s1.ok, true);
-        // Session 2 has an active in-flight call (delayMs: 350) -> MUST be spared!
-        const s2Promise = eng.act({ tool: "list_apps", args: { delayMs: 350 }, agentKey: "dev1/hc:busy" });
-        await new Promise((r) => setTimeout(r, 90));
+        // Session 2 has an active in-flight call -> MUST be spared!
+        const s2Promise = eng.act({ tool: "list_apps", args: { delayMs: 900 }, agentKey: "dev1/hc:busy" });
+        await waitUntil(() => existsSync(busyStartedPath));
 
         // Build 0.9.6 archive and run runComputerUseInstall against eng
         const fixDir = join(tmp, "fix-reclaim");
@@ -1474,6 +1566,7 @@ rl.on("line", (line) => {
                 installDir: join(tmp, "managed-reclaim"),
                 skipCodesignVerify: true,
                 enforceSmokeCheck: true,
+                execBin: runCrossPlatformTestBin,
                 npmMirrors: [`http://127.0.0.1:${upPort}`],
                 fetchJsonFn: async (u) => (await fetch(u)).json(),
               },
