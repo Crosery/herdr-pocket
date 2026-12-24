@@ -303,27 +303,13 @@ import {
   type TurnMemoryContext,
 } from "./promptCompiler.ts";
 import {
-  argSummary,
-  buildCalendarTaskFromInput,
-  buildQuietGoalProgressEvent,
-  CALENDAR_NOTICE_BODY_MAX_CHARS,
-  findPendingBlockedToolCall,
-  hasRecentAssistantBrowserHandoff,
-  hashTerminalForWakeFingerprint,
-  hashWakeContent,
-  headTail,
-  INTERACTIVE_EXPLORATION_TOOLS,
-  NON_PROGRESS_WAKE_VERDICTS,
-  normalizeNoticeTextForDedup,
-  normalizeTerminalForWakeFingerprint,
-  promisesLookWithoutTools,
-  renderEvents,
-  resolveQuietTurnDisposition,
-  resolveScheduledTaskDueAt,
-  resolveTurnRoundBudget,
-  splitCalendarNoticeBodyAndDetails,
-  tail,
-  toolInput,
+  argSummary, buildCalendarTaskFromInput, buildQuietGoalProgressEvent, buildScheduledTaskPromptLines,
+  CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS, CALENDAR_NOTICE_BODY_MAX_CHARS, findPendingBlockedToolCall,
+  formatCalendarBriefingNoticeBody, hasRecentAssistantBrowserHandoff, hashTerminalForWakeFingerprint,
+  hashWakeContent, headTail, INTERACTIVE_EXPLORATION_TOOLS, isCalendarErrorNotice, isRoutineCalendarBriefingNotice,
+  NON_PROGRESS_WAKE_VERDICTS, normalizeNoticeTextForDedup, normalizeTerminalForWakeFingerprint,
+  promisesLookWithoutTools, renderEvents, resolveQuietTurnDisposition, resolveScheduledTaskDueAt,
+  resolveTurnRoundBudget, shouldKeepFullCalendarBriefingBody, splitCalendarNoticeBodyAndDetails, tail, toolInput,
 } from "./quietRuns.ts";
 import {
   BACKGROUND_WAKE_TOOLS,
@@ -384,16 +370,10 @@ function inferReplyChatType(
 }
 
 export {
-  findPendingBlockedToolCall,
-  formatUserFacingAssistantError,
-  handlesFor,
-  hasRecentAssistantBrowserHandoff,
-  normalizeTerminalForWakeFingerprint,
-  promisesLookWithoutTools,
-  resolveScheduledTaskDueAt,
-  resolveTurnRoundBudget,
-  splitCalendarNoticeBodyAndDetails,
-  titleOf,
+  buildScheduledTaskPromptLines, CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS, findPendingBlockedToolCall,
+  formatCalendarBriefingNoticeBody, formatUserFacingAssistantError, handlesFor, hasRecentAssistantBrowserHandoff,
+  normalizeTerminalForWakeFingerprint, promisesLookWithoutTools, resolveScheduledTaskDueAt,
+  resolveTurnRoundBudget, shouldKeepFullCalendarBriefingBody, splitCalendarNoticeBodyAndDetails, titleOf,
 };
 
 export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
@@ -9504,8 +9484,10 @@ export class Assistant {
         ts: this.now(),
       };
     }
+    const calendarErr = isCalendarErrorNotice(n);
+    const routineCalendar = isRoutineCalendarBriefingNotice(n);
     const assessment =
-      n.triageTier !== undefined
+      n.triageTier !== undefined || routineCalendar
         ? null
         : classifyTriageEvent({
             text: [n.title, n.body, n.details].filter(Boolean).join("\n"),
@@ -9514,7 +9496,8 @@ export class Assistant {
             explicitUrgent: n.urgent,
             boundChannels: this.outboundGateway.availableChannels(),
           });
-    const baseTier: AssistantTriageTier = n.triageTier ?? assessment?.tier ?? (n.urgent ? 2 : 1);
+    const baseTier: AssistantTriageTier =
+      n.triageTier ?? (routineCalendar ? 1 : assessment?.tier ?? (n.urgent ? 2 : 1));
     const floorInAppActionable =
       n.triageTier === undefined &&
       baseTier === 0 &&
@@ -9522,8 +9505,8 @@ export class Assistant {
       n.verdict !== "running" &&
       n.verdict !== "paused";
     const resolvedTier: AssistantTriageTier = floorInAppActionable ? 1 : baseTier;
-    const resolvedUrgent = n.urgent ?? resolvedTier === 2;
-    const anchorStatus = verdictToAnchorStatus(n.verdict, {
+    const resolvedUrgent = n.urgent ?? (calendarErr || resolvedTier === 2);
+    const anchorStatus = verdictToAnchorStatus(calendarErr ? "failed" : n.verdict, {
       urgent: resolvedUrgent,
       triageTier: resolvedTier,
       kind: n.kind,
@@ -9985,7 +9968,7 @@ export class Assistant {
         }
         const okMsg = `已按时向「${titleOf(targetAgent)}」投递指令：${clip(task.scheduledAction.text, 80)}（${schedLabel}）。`;
         await this.emit(
-          { kind: "reminder", taskId: task.id, title: `定时指令已送达 · ${titleShort}`, body: okMsg },
+          { kind: "reminder", taskId: task.id, verdict: "ok", triageTier: 1, title: `定时指令已送达 · ${titleShort}`, body: okMsg },
           { scopeKey: `task:${task.id}`, stateFingerprint: `sent:${fence.dueAt}:${targetAgent.key}` },
         );
         this.appendCalendarTaskResult(fence, okMsg, { persistExecutionResult: true });
@@ -10005,7 +9988,7 @@ export class Assistant {
         const errMsg = `定时任务「${task.title}」投递失败：${(err as Error).message}`;
         const snapHash = this.computeCalendarObservedSnapshotHash(task);
         await this.emit(
-          { kind: "reminder", taskId: task.id, title: `定时投递失败 · ${titleShort}`, body: errMsg },
+          { kind: "reminder", taskId: task.id, verdict: "failed", title: `定时投递失败 · ${titleShort}`, body: errMsg },
           { scopeKey: `task:${task.id}`, stateFingerprint: `err:${snapHash}` },
         ).catch(() => {});
         this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false });
@@ -10037,6 +10020,7 @@ export class Assistant {
         {
           kind: "reminder",
           taskId: task.id,
+          triageTier: 1,
           title: `日历任务 · ${titleShort}`,
           body: splitFallback.body,
           details: splitFallback.details,
@@ -10057,16 +10041,7 @@ export class Assistant {
       this.advanceStructuredRecurrence(fence);
       return;
     }
-    const promptLines = [
-      `[日历定时任务触发] 现在到了你日历上排期的定时任务，请主动查看、调研、分析并直接回复用户。`,
-      `- 任务 ID：${task.id}`,
-      `- 标题：${task.title}`,
-      `- 排期：${schedLabel}（优先级 ${task.priority.toUpperCase()}，当前状态 ${task.status}）`,
-      ...(task.goal ? [`- 完成目标：${task.goal}`] : []),
-      ...(task.notes ? [`- 详细说明：${task.notes}`] : []),
-      ...(task.sourceUrl ? [`- 参考链接：${task.sourceUrl}`] : []),
-      `请先调用合适的工具（如 list_agents / read_agent / recall_memories / web_search / fetch_webpage / inspect_workspace / computer_devices / list_calendar_tasks）核查真实情况，再给出一份清晰、贴心、可直接看的分析与回复（不要复述提示词，不要用 emoji）。不要把临时或一次性巡检快照、额度数字或每日状态日志写入长期记忆。只记录持久的用户偏好、长期项目规则或明确承诺，并关联本任务。已有相关记忆时优先用 update_memory 更新，不要用 remember_about_user 创建重复条目。`,
-    ];
+    const promptLines = buildScheduledTaskPromptLines(task, schedLabel);
     const calBrowserSpaces = new Map<
       string,
       { spaceId: string; createdByBackground: boolean; lastOwnership?: string }
@@ -10134,6 +10109,7 @@ export class Assistant {
           {
             kind: "reminder",
             taskId: currentCheck.latest.id,
+            verdict: "failed",
             title: `日历任务未得出结果 · ${latestTitleShort}`,
             body: clip(honestEmpty, CALENDAR_NOTICE_BODY_MAX_CHARS),
           },
@@ -10168,14 +10144,21 @@ export class Assistant {
         return;
       }
 
-      const splitNotice = splitCalendarNoticeBodyAndDetails(rawReply);
+      const keepFullBriefing = shouldKeepFullCalendarBriefingBody(rawReply, {
+        hasRecurrence: Boolean(currentCheck.latest.recurrence),
+      });
+      const calendarPayload = keepFullBriefing
+        ? { body: formatCalendarBriefingNoticeBody(rawReply), details: undefined }
+        : splitCalendarNoticeBodyAndDetails(rawReply);
       const emitted = await this.emit(
         {
           kind: "reminder",
           taskId: currentCheck.latest.id,
+          verdict: "ok",
+          triageTier: 1,
           title: `日历任务 · ${latestTitleShort}`,
-          body: splitNotice.body,
-          details: splitNotice.details,
+          body: calendarPayload.body,
+          details: calendarPayload.details,
         },
         {
           scopeKey: `task:${currentCheck.latest.id}`,
@@ -10262,6 +10245,7 @@ export class Assistant {
       await this.emit({
         kind: "reminder",
         taskId: task.id,
+        verdict: "failed",
         title: `日历任务出错 · ${titleShort}`,
         body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
       });

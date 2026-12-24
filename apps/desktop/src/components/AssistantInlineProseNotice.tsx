@@ -60,7 +60,7 @@ const InlineMarkdownText = memo(function InlineMarkdownText({ text }: { text: st
             </code>
           );
         }
-        if (run.kind === "link" && run.href) {
+        if (run.kind === "link" && run.href && /^https?:\/\//i.test(run.href)) {
           return (
             <a
               key={idx}
@@ -325,7 +325,7 @@ const InlineDetailCard = memo(function InlineDetailCard({
             <span className={`asst-inline-dot is-${row.status ?? fallbackStatus}`} aria-hidden="true" />
             <div className="asst-inline-peek-row-text">
               <span className="asst-inline-peek-row-label">{sanitizeInlineDisplayText(row.label)}</span>
-              <span className="asst-inline-peek-row-summary">{sanitizeInlineDisplayText(row.summary)}</span>
+              <span className="asst-inline-peek-row-summary"><InlineMarkdownText text={sanitizeInlineDisplayText(row.summary)} /></span>
             </div>
             {clickable ? (
               <button
