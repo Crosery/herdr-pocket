@@ -30,7 +30,6 @@ import {
   formatMobileDeliveredChannels,
   formatMobileFriendlyTarget,
   isMobileInlineProseNotice,
-  parseMobileInlineMarkdownRuns,
   resolveMobileDotColorKey,
   resolveMobileNoticeAnchorStatus,
   sanitizeMobileInlineText,
@@ -43,6 +42,7 @@ import { fonts, radius, space, statusColors, type Palette } from "../theme/token
 import { mdStyles } from "./chat";
 import { Md } from "./md";
 import { CuteIcon, type CuteIconName } from "./icons";
+import { MobileInlineMarkdownSpans } from "./MobileInlineMarkdownText";
 
 /** Icon and colours for what the assistant found; older notices only carry their kind. Same icon family as the agent status chips. */
 export function noticeLook(n: Pick<Notice, "kind" | "verdict">, p: Palette): { icon: CuteIconName; fg: string; bg: string } {
@@ -433,7 +433,7 @@ const MobileInlineDetailCard = memo(function MobileInlineDetailCard({
               <Text style={{ color: p.ink, fontFamily: fonts.bodySemi }}>
                 {sanitizeMobileInlineText(row.label)}{" "}
               </Text>
-              {sanitizeMobileInlineText(row.summary)}
+              <MobileInlineMarkdownSpans text={sanitizeMobileInlineText(row.summary)} palette={p} boldColor={p.ink} codeColor={p.ink} />
             </Text>
             {canJump ? (
               <View
@@ -798,7 +798,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
         ? { borderLeftWidth: 2, borderLeftColor: p.warn, paddingLeft: 10 }
         : undefined;
 
-  const proseRuns = useMemo(() => {
+  const proseText = useMemo(() => {
     const raw = notice.body || notice.title;
     const { segments, unreferencedAnchors } = splitMobileProseWithAnchors(raw, anchors);
     const hasEmbeddedAnchors = segments.some((s) => s.kind === "anchor");
@@ -811,14 +811,13 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       .join("")
       .trim();
     const lead = !hasEmbeddedAnchors ? unreferencedAnchors[0] : undefined;
-    const merged = lead
+    return lead
       ? stripLeadingDuplicateAnchorPrefixFromCandidates(rawMerged, [
           resolveMobileLiveAgentTitle(lead, agentTitles),
           resolveMobileAnchorDisplayLabel(lead, agentTitles),
           formatMobileAnchorLabel(lead.label, lead.channel, lead.targetKind),
         ])
       : rawMerged;
-    return parseMobileInlineMarkdownRuns(merged);
   }, [agentTitles, anchors, liveTitleSig, notice.body, notice.title]);
 
   const detailRows = useMemo<AssistantCollapsibleDetail[]>(() => {
@@ -944,12 +943,7 @@ export const InlineProseNoticeView = memo(function InlineProseNoticeView({
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, opacity: notice.acknowledged ? 0.86 : 1 }}>
         <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: leadDotColor, opacity: notice.acknowledged ? 0.45 : 1, marginTop: isQuiet ? 7 : 8 }} />
         <Text style={{ flex: 1, color: bodyColor, fontSize: (isQuiet ? 13.5 : 15) * scale, lineHeight: (isQuiet ? 20 : 22.5) * scale, fontFamily: fonts.body }}>
-          {proseRuns.map((run, idx) => {
-            if (run.kind === "bold") return <Text key={idx} style={{ fontFamily: fonts.bodyBold, color: bodyColor }}>{run.text}</Text>;
-            if (run.kind === "code") return <Text key={idx} style={{ fontFamily: fonts.mono, backgroundColor: p.surface2, color: bodyColor }}>{` ${run.text} `}</Text>;
-            if (run.kind === "italic") return <Text key={idx} style={{ fontStyle: "italic" }}>{run.text}</Text>;
-            return <Text key={idx}>{run.text}</Text>;
-          })}
+          <MobileInlineMarkdownSpans text={proseText} palette={p} boldColor={bodyColor} boldFont={fonts.bodyBold} />
         </Text>
       </View>
 

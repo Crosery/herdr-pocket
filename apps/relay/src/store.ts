@@ -1,6 +1,9 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
 import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
 import { TurnMailbox, type TurnMailboxOptions } from "./assistant/turnMailbox.ts";
+import { EventHooksStore, type EventHooksStoreOptions } from "./assistant/eventHooks.ts";
+import { StructuredMemoryStore, type StructuredMemoryStoreOptions } from "./assistant/structuredMemory.ts";
+import { RuntimeVaultInjector, SafetyApprovalStore, type SafetyApprovalStoreOptions } from "./assistant/safetyBoundary.ts";
 import {
   claimAssistantActionSql,
   deleteAssistantItemSql,
@@ -195,6 +198,11 @@ export class Store {
     return new WorkspaceStore(this.db, sealer);
   }
 
+  /** Returns the Store's shared fallback Sealer when no external Sealer file was provided. */
+  defaultSealer(): Sealer {
+    return (this.fallbackSealer ??= new Sealer(null));
+  }
+
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new MemoryMeshStore(this.db, activeSealer, opts);
@@ -203,6 +211,25 @@ export class Store {
   turnMailbox(sealer?: Sealer, opts?: TurnMailboxOptions): TurnMailbox {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new TurnMailbox(this.db, activeSealer, opts);
+  }
+
+  eventHooks(sealer?: Sealer, opts?: EventHooksStoreOptions): EventHooksStore {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new EventHooksStore(this.db, activeSealer, opts);
+  }
+
+  structuredMemory(sealer?: Sealer, opts?: StructuredMemoryStoreOptions): StructuredMemoryStore {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new StructuredMemoryStore(this.db, activeSealer, opts);
+  }
+
+  safetyApprovals(opts?: SafetyApprovalStoreOptions): SafetyApprovalStore {
+    return new SafetyApprovalStore({ db: this.db, ...opts });
+  }
+
+  runtimeVault(sealer?: Sealer): RuntimeVaultInjector {
+    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
+    return new RuntimeVaultInjector({ sealer: activeSealer, db: this.db });
   }
 
   tea(sealer?: Sealer): TeaStore {

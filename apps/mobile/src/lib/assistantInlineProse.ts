@@ -14,7 +14,11 @@ import {
 } from "@herdr-pocket/protocol";
 
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
-const MOBILE_INLINE_MD_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
+const MOBILE_INLINE_MD_RE =
+  /(`[^`\n]+`|\*\*(?:[^*\n]|\*(?!\*))+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(((?:[^\s()]|\([^\s()]*\))+)\))/g;
+const MOBILE_SAFE_HTTP_URL_RE = /^https?:\/\//i;
+const MOBILE_TRAILING_UNCLOSED_BOLD_RE = /\*\*([^\s*][^*\n]*)$/;
+const MOBILE_HEADING_LINE_RE = /^#{1,6}\s+(.+)$/;
 
 const MOBILE_INTERNAL_ID_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bfeishu-group:[^\s，。；、）】」"']+/gi, "飞书群聊"],
@@ -157,17 +161,27 @@ export interface MobileInlineMarkdownRun {
   href?: string;
 }
 
-/** Parses safe inline Markdown spans for React Native nested `<Text>` rendering without raw markers. */
-export function parseMobileInlineMarkdownRuns(input: string): MobileInlineMarkdownRun[] {
-  if (!input) return [];
+function pushMobilePlainOrUnclosedBold(runs: MobileInlineMarkdownRun[], segment: string): void {
+  if (!segment) return;
+  const unclosed = MOBILE_TRAILING_UNCLOSED_BOLD_RE.exec(segment);
+  if (unclosed && unclosed[1]) {
+    if (unclosed.index > 0) runs.push({ kind: "text", text: segment.slice(0, unclosed.index) });
+    runs.push({ kind: "bold", text: unclosed[1] });
+    return;
+  }
+  runs.push({ kind: "text", text: segment });
+}
+
+function parseMobileInlineLineRuns(line: string): MobileInlineMarkdownRun[] {
+  if (!line) return [];
   const runs: MobileInlineMarkdownRun[] = [];
   let cursor = 0;
   MOBILE_INLINE_MD_RE.lastIndex = 0;
-  for (const m of input.matchAll(MOBILE_INLINE_MD_RE)) {
+  for (const m of line.matchAll(MOBILE_INLINE_MD_RE)) {
     const idx = m.index ?? 0;
     const raw = m[0]!;
     if (idx > cursor) {
-      runs.push({ kind: "text", text: input.slice(cursor, idx) });
+      pushMobilePlainOrUnclosedBold(runs, line.slice(cursor, idx));
     }
     if (raw.startsWith("`") && raw.endsWith("`")) {
       runs.push({ kind: "code", text: raw.slice(1, -1) });
@@ -176,14 +190,43 @@ export function parseMobileInlineMarkdownRuns(input: string): MobileInlineMarkdo
     } else if (raw.startsWith("*") && raw.endsWith("*")) {
       runs.push({ kind: "italic", text: raw.slice(1, -1) });
     } else if (m[2] && m[3]) {
-      runs.push({ kind: "link", text: m[2], href: m[3] });
+      if (MOBILE_SAFE_HTTP_URL_RE.test(m[3])) {
+        runs.push({ kind: "link", text: m[2], href: m[3] });
+      } else {
+        runs.push({ kind: "text", text: m[2] });
+      }
     } else {
       runs.push({ kind: "text", text: raw });
     }
     cursor = idx + raw.length;
   }
-  if (cursor < input.length) {
-    runs.push({ kind: "text", text: input.slice(cursor) });
+  if (cursor < line.length) {
+    pushMobilePlainOrUnclosedBold(runs, line.slice(cursor));
+  }
+  return runs;
+}
+
+/**
+ * Parses safe inline Markdown spans and ATX heading lines (`## ` / `### `) for React Native
+ * nested `<Text>` rendering without raw markers, matching Desktop inline parsing parity.
+ */
+export function parseMobileInlineMarkdownRuns(input: string): MobileInlineMarkdownRun[] {
+  if (!input) return [];
+  const runs: MobileInlineMarkdownRun[] = [];
+  const lines = input.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const suffix = i < lines.length - 1 ? "\n" : "";
+    const heading = MOBILE_HEADING_LINE_RE.exec(rawLine.trimStart());
+    if (heading && heading[1]) {
+      const headingRuns = parseMobileInlineLineRuns(heading[1].trimEnd());
+      for (const r of headingRuns) {
+        runs.push(r.kind === "text" ? { kind: "bold", text: r.text } : r);
+      }
+    } else {
+      runs.push(...parseMobileInlineLineRuns(rawLine));
+    }
+    if (suffix) runs.push({ kind: "text", text: suffix });
   }
   return runs;
 }

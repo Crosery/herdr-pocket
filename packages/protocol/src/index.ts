@@ -2726,6 +2726,11 @@ export interface RpcMethods {
       panelState?: "none" | "interactive_open";
     };
   };
+  "assistant.service.list": { params: AssistantServiceListParams; result: AssistantServiceListResult };
+  "assistant.service.register": { params: AssistantServiceRegisterParams; result: AssistantServiceRegisterResult };
+  "assistant.service.restart": { params: AssistantServiceIdParams; result: AssistantServiceActionResult };
+  "assistant.service.logs": { params: AssistantServiceLogsParams; result: AssistantServiceLogsResult };
+  "assistant.service.stop": { params: AssistantServiceIdParams; result: AssistantServiceActionResult };
 }
 
 export type BrowserSpaceOwnership = "user" | "agentWorking" | "agentHandoff";
@@ -4369,19 +4374,7 @@ export interface AssistantSubAssistantConfig {
   debounceMs?: number;
 }
 
-export const ASSISTANT_CONNECTOR_KINDS = [
-  "feishu",
-  "wechat",
-  "wecom",
-  "dingtalk",
-  "slack",
-  "telegram",
-  "qq",
-  "discord",
-  "email",
-  "rss",
-  "webhook",
-] as const;
+export const ASSISTANT_CONNECTOR_KINDS = ["feishu", "wechat", "wecom", "dingtalk", "slack", "telegram", "qq", "discord", "email", "rss", "webhook", "github", "calendar", "custom_api"] as const;
 export type AssistantConnectorKind = (typeof ASSISTANT_CONNECTOR_KINDS)[number];
 
 export const SOCIAL_QR_PLATFORMS = ["wechat", "feishu", "qq", "wecom", "dingtalk"] as const;
@@ -4935,6 +4928,7 @@ export interface PromptView {
 }
 
 import type { AssistantAction, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
+import type { AssistantServiceActionResult, AssistantServiceIdParams, AssistantServiceListParams, AssistantServiceListResult, AssistantServiceLogsParams, AssistantServiceLogsResult, AssistantServiceRegisterParams, AssistantServiceRegisterResult } from "./assistantFiveLayer.ts";
 export type { AssistantAction, AssistantActionState, AssistantDeltaServerFrame } from "./assistantActionTypes.ts";
 
 export type NoticeKind = "blocked" | "done" | "reminder";
@@ -5282,9 +5276,11 @@ export interface AssistantItem {
   /** True while this assistant turn is still actively streaming or executing tools. */
   streaming?: boolean;
   action?: AssistantAction;
+  connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
   notice?: Notice;
   error?: boolean;
 }
+export type AssistantMessage = AssistantItem;
 
 /** Something the person asked to be reminded of: at a time, or when an agent stops. */
 export interface Reminder {
@@ -6191,7 +6187,9 @@ export type ServerFrame =
   /** Tea House room membership / sender-key / peer-accept update push. */
   | { type: "tea_room_update"; roomId: string; reason: TeaRoomUpdateReason; room?: TeaRoomSummary }
   /** Tea House lightweight event push (vault sync, invite consumed, peer pin update). */
-  | { type: "tea_event"; event: TeaRelayEvent };
+  | { type: "tea_event"; event: TeaRelayEvent }
+  | { type: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent }
+  | { type: "assistant_event"; kind: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent; item?: AssistantItem };
 
 /** GET /v1/notify (WebSocket, viewers only): background push channel; server -> phone JSON text frames. */
 export type NotifyFrame = { type: "notice"; notice: Notice } | { type: "hello"; ts: number; relayStunUrls?: string[] };
@@ -9689,24 +9687,11 @@ export function formatModelSwitchSummary(sw: { model?: string; thinking?: string
   return "已切换模型配置";
 }
 export {
-  EXTENSIONS_REPO_URL,
-  LEGACY_OFFICIAL_THEME_SOURCE_URL,
-  OFFICIAL_EXTENSIONS_SOURCE_URL,
-  compareSemver,
-  isNewerSemver,
-  normalizeOfficialExtensionSourceUrl,
-  validatePluginPack,
-  validatePluginRegistryEntry,
-  type ExtensionAuthor,
-  type ExtensionValidationResult,
-  type PluginCapabilityBinding,
-  type ExtensionPluginCategory,
-  type PluginIconName,
-  type PluginPackV1,
-  type PluginPlatform,
-  type PluginRegistryEntryV1,
-  type PluginSlashCommand,
-  type PluginWebhookPreset,
+  EXTENSIONS_REPO_URL, LEGACY_OFFICIAL_THEME_SOURCE_URL, OFFICIAL_EXTENSIONS_SOURCE_URL, compareSemver, isNewerSemver,
+  normalizeOfficialExtensionSourceUrl, validatePluginPack, validatePluginRegistryEntry,
+  type ExtensionAuthor, type ExtensionValidationResult, type PluginCapabilityBinding, type ExtensionPluginCategory,
+  type PluginIconName, type PluginPackV1, type PluginPlatform, type PluginRegistryEntryV1,
+  type PluginSlashCommand, type PluginWebhookPreset,
 } from "./extensions.ts";
 export { clipCodePoints } from "./textPreview.ts";
 export * from "./fileFullLoad.ts";
@@ -9722,6 +9707,7 @@ export * from "./harnesses/index.ts";
 export * from "./turnTelemetry.ts";
 export * from "./relayUrl.ts";
 export * from "./assistantWorkspace.ts";
+export * from "./assistantFiveLayer.ts";
 export * from "./taskRecurrence.ts";
 export * from "./restoreSettings.ts";
 export * from "./toolUpdateClient.ts";
@@ -9738,3 +9724,4 @@ export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
 export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts";
+export * from "./connectorSetup.ts";

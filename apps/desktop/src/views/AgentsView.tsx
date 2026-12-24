@@ -15,7 +15,6 @@ import {
   Brain,
   ChevronDown,
   ChevronRight,
-  Eraser,
   Folder,
   FolderGit2,
   FolderOpen,
@@ -230,8 +229,8 @@ import {
 import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
+  INITIAL_EVENTS_FETCH_LIMIT,
   INITIAL_LOADING_REVEAL_DELAY_MS,
-  classifyChatEmptyNotice,
   createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
@@ -243,6 +242,8 @@ import {
   shouldPrewarmTermToChat,
   sliceTailAtPosBoundary,
 } from "../lib/sessionEventsCache";
+import { createSessionEventsRetryGuard, extractResponseCooldownFailure, isUnifloEventsCooldownError, parseSessionEventsError, resolveChatEmptyNoticeState, type SessionEventsFailureInfo } from "../lib/chatEmptyNotice";
+import { ChatEmptyStateNotice, ChatHistoryTopStatus, PlainShellChatTimeline } from "../components/ChatEmptyStateNotice";
 import {
   BUILTIN_SLASH,
   builtinSlashCommands,
@@ -948,15 +949,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   });
   const [chatBindingSession, setChatBindingSession] = useState(false);
   const [bindFailed, setBindFailed] = useState(false);
+  const [sessionEventsError, setSessionEventsError] = useState<SessionEventsFailureInfo | null>(null);
+  const [subEventsError, setSubEventsError] = useState<SessionEventsFailureInfo | null>(null);
+  const [subInitialLoading, setSubInitialLoading] = useState(false);
+  const [retryingEvents, setRetryingEvents] = useState(false);
+  const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
+  const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
   useEffect(() => {
-    if (!chatInitialLoading && !chatBindingSession) {
+    if (!chatInitialLoading && !chatBindingSession && !subInitialLoading) {
       setChatInitialLoadingRevealed(false);
       return;
     }
     const timer = window.setTimeout(() => setChatInitialLoadingRevealed(true), INITIAL_LOADING_REVEAL_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [chatInitialLoading, chatBindingSession]);
+  }, [chatInitialLoading, chatBindingSession, subInitialLoading]);
   const [tab, setTab] = useState<"chat" | "term">(mode ?? initialTab);
   useEffect(() => {
     if (mode === undefined) setTab(initialTab);
@@ -1458,6 +1465,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setLoadingOlder(false);
       setLoadOlderError(false);
       setHasLoadedOlder(false);
+      setSessionEventsError(null);
+      setSubEventsError(null);
+      eventsRetryGuardRef.current.invalidate();
+      setRetryingEvents(false);
       setChoiceLines([]);
       setSubs([]);
       setSubTrail([]);
@@ -1657,6 +1668,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         });
       }
       const filteredEvents = verdict.sessionChanged ? res.events : filterByClearBoundary(res.events);
+      const responseCooldown = filteredEvents.length === 0 ? extractResponseCooldownFailure(res) : null;
+      setSessionEventsError(responseCooldown && eventsLenRef.current === 0 ? responseCooldown : null);
       if (kind === "initial") {
         hydratedFromSwrRef.current = false;
         if (filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
@@ -1792,6 +1805,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSessionEnded(true);
     }
     setBindFailed(false);
+    setSessionEventsError(null);
+    eventsRetryGuardRef.current.invalidate();
+    setRetryingEvents(false);
     if (sessionStreamPaused) {
       setChatInitialLoading(false);
       setChatBindingSession(false);
@@ -1837,8 +1853,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const probeBind = async () => {
         if (!alive) return;
         const bindEpoch = sessionEpochRef.current;
+        let lastBindErr: unknown = null;
         const res = await rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 }, ON_DEMAND_BIND_RPC_TIMEOUT_MS)
-          .catch(() => null);
+          .catch((err) => { lastBindErr = err; return null; });
         if (!alive) return;
         if (bindEpoch !== sessionEpochRef.current) {
           scheduleSlowBackgroundBind();
@@ -1856,6 +1873,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           setSessionEnded(false);
           return;
         }
+        const cooldownFailure = lastBindErr && isUnifloEventsCooldownError(lastBindErr)
+          ? parseSessionEventsError(lastBindErr)
+          : extractResponseCooldownFailure(res);
+        if (cooldownFailure) {
+          setChatBindingSession(false);
+          setSessionEventsError(cooldownFailure);
+          scheduleSlowBackgroundBind();
+          return;
+        }
         const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx];
         if (waitMs !== undefined) {
           retryIdx++;
@@ -1863,6 +1889,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         } else {
           setChatBindingSession(false);
           setBindFailed(res === null);
+          setSessionEventsError(lastBindErr ? parseSessionEventsError(lastBindErr) : null);
           scheduleSlowBackgroundBind();
         }
       };
@@ -1931,8 +1958,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           reqEpoch: initialEpoch,
         });
       })
-      .catch(() => {
-        if (alive) merger.onInitialReady();
+      .catch((err) => {
+        if (!alive) return;
+        merger.onInitialReady();
+        if (initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) {
+          setSessionEventsError(parseSessionEventsError(err));
+        }
       })
       .finally(() => {
         if (alive) setChatInitialLoading(false);
@@ -1976,6 +2007,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
           const ce = ev.event as ConvEvent;
           if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
+          setSessionEventsError(null);
           merger.onStreamEvent(ce);
         }
       },
@@ -2099,7 +2131,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             });
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (alive && pollEpoch === sessionEpochRef.current && eventsLenRef.current === 0) {
+            setSessionEventsError(parseSessionEventsError(err));
+          }
+        });
     }, 3_000);
     return () => {
       alive = false;
@@ -2242,26 +2278,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.deviceId, agent.key, agent.subagents, agent.subagentsWorking, chatVisited, visible]);
 
   const activeSubKey = activeSub?.key;
+  activeSubKeyRef.current = activeSubKey;
   useEffect(() => {
+    eventsRetryGuardRef.current.invalidate();
+    setRetryingEvents(false);
     if (!activeSubKey) {
       setSubEvents([]);
       setActiveChildSubs([]);
+      setSubEventsError(null);
+      setSubInitialLoading(false);
       return;
     }
     let alive = true;
     subLiveRef.current = false;
     setSubEvents([]);
     setActiveChildSubs([]);
+    setSubEventsError(null);
+    setSubInitialLoading(true);
     const merger = createBufferedEventMerger((batch) => {
       if (alive) setSubEvents((prev) => mergeConvEvents(prev, batch));
     });
 
     void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 200 })
       .then((res) => {
-        if (alive) merger.onInitialPage(res.events);
+        if (!alive) return;
+        const cd = extractResponseCooldownFailure(res);
+        setSubEventsError(cd);
+        merger.onInitialPage(res.events);
       })
-      .catch(() => {
-        if (alive) merger.onInitialReady();
+      .catch((err) => {
+        if (!alive) return;
+        merger.onInitialReady();
+        setSubEventsError(parseSessionEventsError(err));
+      })
+      .finally(() => {
+        if (alive) setSubInitialLoading(false);
       });
 
     void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
@@ -2277,6 +2328,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       (ev) => {
         if (!alive || !ev) return;
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
+          setSubEventsError(null);
           merger.onStreamEvent(ev.event as ConvEvent);
         }
       },
@@ -5640,29 +5692,45 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, []);
 
   const hasSending = sending || reconciled.unmatched.some((s) => s.state === "sending");
-  const liveBusyAgent = isLiveBusyAgent({
-    exitedToShell,
-    isShell: Boolean(agent.isShell),
-    agentStatus: agent.status,
+  const liveBusyAgent = isLiveBusyAgent({ exitedToShell, isShell: Boolean(agent.isShell), agentStatus: agent.status });
+  const emptyNotice = resolveChatEmptyNoticeState({
+    hasAnyRenderedRows, isPlainShellChat, activeSub: Boolean(activeSub), sessionEnded, exitedToShell,
+    isShell: Boolean(agent.isShell), sessionKey: agent.sessionKey ?? (exitedToShell ? null : eventsState.sessionKey),
+    hostSources, hasHistory: !sessionClearedNotice && Boolean((agent.turn ?? 0) > 0 || agent.preview?.trim()),
+    bindFailed, isInitialLoading: activeSub ? subInitialLoading : (chatInitialLoading || loadingOlder),
+    isBindingSession: chatBindingSession, agentStatus: agent.status, awaitingReply: reconciled.awaitingReply,
+    hasSending, eventsError: activeSub ? subEventsError : sessionEventsError,
   });
-  const emptyNoticeKind = classifyChatEmptyNotice({
-    hasAnyRenderedRows,
-    isPlainShellChat,
-    activeSub: Boolean(activeSub),
-    sessionEnded,
-    exitedToShell,
-    isShell: Boolean(agent.isShell),
-    sessionKey: agent.sessionKey ?? (exitedToShell ? null : eventsState.sessionKey),
-    hostSources,
-    hasHistory: !sessionClearedNotice && Boolean((agent.turn ?? 0) > 0 || agent.preview?.trim()),
-    bindFailed,
-    isInitialLoading: chatInitialLoading || loadingOlder,
-    isBindingSession: chatBindingSession,
-    agentStatus: agent.status,
-    awaitingReply: reconciled.awaitingReply,
-    hasSending,
-  });
+  const emptyNoticeKind = emptyNotice.kind;
   const showEmptyState = emptyNoticeKind !== "none";
+  const handleRetrySessionEvents = useCallback(() => {
+    if (retryingEvents) return;
+    const targetAgentKey = agent.key;
+    const targetSubKey = activeSub?.key;
+    if (targetSubKey) {
+      const token = eventsRetryGuardRef.current.begin(targetAgentKey, targetSubKey);
+      setRetryingEvents(true);
+      void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, sub: targetSubKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
+        .then((res) => { if (!mountedRef.current || !eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) return; setSubEventsError(extractResponseCooldownFailure(res)); setSubEvents((prev) => mergeConvEvents(prev, res.events)); })
+        .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) setSubEventsError(parseSessionEventsError(err)); })
+        .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
+      return;
+    }
+    if (!agent.sessionKey) { setBindFailed(false); setBindAttemptNonce((n) => n + 1); return; }
+    const token = eventsRetryGuardRef.current.begin(targetAgentKey, undefined);
+    const retryEpoch = sessionEpochRef.current;
+    const targetSessionKey = agent.sessionKey;
+    setRetryingEvents(true);
+    void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
+      .then((res) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) applySessionEventsResponse("initial", targetAgentKey, targetSessionKey, res, { forceReplace: eventsLenRef.current === 0, reqEpoch: retryEpoch }); })
+      .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current) && retryEpoch === sessionEpochRef.current && eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err)); })
+      .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
+  }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, retryingEvents]);
+  const handleRetrySessionBind = useCallback(() => {
+    const nextAttempt = bindAttemptNonce + 1;
+    trackSessionBindRetry({ harness: agent.harness, status: agent.status, source: agent.source, attempt: nextAttempt });
+    setSessionEventsError(null); setBindAttemptNonce(nextAttempt);
+  }, [agent.harness, agent.source, agent.status, bindAttemptNonce]);
   useEffect(() => {
     if (!visible || activeMode !== "chat" || emptyNoticeKind !== "session_unbound") return;
     trackSessionUnbound({
@@ -6263,19 +6331,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }}
         >
           <div ref={chatColumnRef} className="t3-chat-column">
-          {!activeSub && !isPlainShellChat && loadingOlder ? (
-            <div className="chat-top-status" role="status" aria-live="polite">
-              <span className="act-spin" aria-hidden />
-              <span>正在加载更早对话…</span>
-            </div>
-          ) : !activeSub && !isPlainShellChat && loadOlderError && olderCursor ? (
-            <button type="button" className="chat-top-retry" onClick={() => void loadOlderEvents()}>
-              加载更早记录失败 · 点击重试
-            </button>
-          ) : !activeSub && !isPlainShellChat && !olderCursor && hasLoadedOlder && foldedRows.length > 0 ? (
-            <div className="chat-start-sep">
-              <span>对话开头</span>
-            </div>
+          {!activeSub ? (
+            <ChatHistoryTopStatus loadingOlder={!isPlainShellChat && loadingOlder} loadOlderError={!isPlainShellChat && loadOlderError} olderCursor={!isPlainShellChat ? olderCursor : null} hasLoadedOlder={!isPlainShellChat && hasLoadedOlder} hasRows={!isPlainShellChat && foldedRows.length > 0} clearedNoticeText={sessionClearedNotice && !sessionEnded ? sessionClearedNotice.text : undefined} onRetryOlder={() => void loadOlderEvents()} />
           ) : null}
 
           {!activeSub && isDormantAgent && wakingDormant ? (
@@ -6287,16 +6344,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
-          {!activeSub && sessionClearedNotice && !sessionEnded ? (
-            <div className="chat-compact-sep" role="status" aria-live="polite">
-              <span className="chat-compact-pill">
-                <Eraser size={12} />
-                <span>{sessionClearedNotice.text}</span>
-              </span>
-            </div>
-          ) : null}
-
-
           {!activeSub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) && !showEmptyState ? (
             <div className="t3-blocked-bar" role="status" aria-live="polite" style={{ marginBottom: 10 }}>
               <span className="truncate">终端会话已退出或崩溃，旧对话记录已清空</span>
@@ -6307,71 +6354,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : null}
 
           {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
-            emptyNoticeKind === "binding_session" || emptyNoticeKind === "loading_history" ? (
-              chatInitialLoadingRevealed && !loadingOlder ? (
-                <div className="chat-top-status" role="status"><span className="act-spin" aria-hidden />同步对话…</div>
-              ) : null
-            ) : emptyNoticeKind === "empty" ? (
-              <div className="chat-top-status" role="status">暂无消息</div>
-            ) : (
-              <div className="chat-top-status chat-recovery" role="status">
-                <span>{emptyNoticeKind === "uniflo_offline" ? "Uniflo 离线" :
-                  emptyNoticeKind === "session_ended" ? "终端会话已退出" : "对话未同步"}</span>
-                {emptyNoticeKind === "session_unbound" ? (
-                  <PocketButton size="sm" variant="soft" onClick={() => {
-                    const nextAttempt = bindAttemptNonce + 1;
-                    trackSessionBindRetry({
-                      harness: agent.harness,
-                      status: agent.status,
-                      source: agent.source,
-                      attempt: nextAttempt,
-                    });
-                    setBindAttemptNonce(nextAttempt);
-                  }}>
-                    重试关联
-                  </PocketButton>
-                ) : null}
-                <PocketButton size="sm" variant="ghost" onClick={() => selectMode("term")}>查看终端</PocketButton>
-              </div>
-            )
+            <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
           ) : (
             <>
               {isPlainShellChat && shellChat ? (
-                <>
-                  {shellChat.preambleLines.length > 0 ? (
-                    <pre className="chat-shell-out mono">{shellChat.preambleLines.join("\n")}</pre>
-                  ) : null}
-                  {shellChat.turns.map((turn) => (
-                    <div key={turn.id} className="chat-shell-turn">
-                      <div className="bubble-row user">
-                        <div className="bubble user mono">
-                          <span className="chat-shell-prompt">{turn.prompt}</span> {turn.command}
-                        </div>
-                      </div>
-                      {turn.outputLines.length > 0 ? (
-                        <pre className="chat-shell-out mono">{turn.outputLines.join("\n")}</pre>
-                      ) : turn.completedEmpty ? (
-                        <div className="chat-shell-empty">✓ 已执行（无输出）</div>
-                      ) : null}
-                    </div>
-                  ))}
-                  {reconciled.unmatched.map((item) => (
-                    <div key={item.id} className="bubble-row user">
-                      {item.text ? <div className="bubble user">{item.text}</div> : null}
-                      <div className={`bubble-send-meta${item.state === "failed" ? " error" : ""}`}>
-                        <span>
-                          {clockStr(item.ts)} · {item.state === "sending" ? "发送中…" : item.state === "failed" ? `发送失败${item.error ? `：${clip(item.error, 40)}` : ""}` : "等待终端显示…"}
-                        </span>
-                        {item.state === "failed" ? (
-                          <>
-                            <button type="button" className="bubble-meta-btn primary" onClick={() => void retryFailedSend(item.id, agent.key)}>重发</button>
-                            <button type="button" className="bubble-meta-btn" onClick={() => dismissOutgoingSend(agent.key, item.id)}>删掉</button>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </>
+                <PlainShellChatTimeline preambleLines={shellChat.preambleLines} turns={shellChat.turns} unmatched={reconciled.unmatched} formatClock={clockStr} clipText={clip} onRetrySend={(id) => void retryFailedSend(id, agent.key)} onDismissSend={(id) => dismissOutgoingSend(agent.key, id)} />
               ) : (
                 timelineSegments.map((seg, segIdx) =>
                   seg.kind === "rows" ? (

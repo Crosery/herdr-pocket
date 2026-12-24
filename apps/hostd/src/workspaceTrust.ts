@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep 
 import { setTimeout as delay } from "node:timers/promises";
 import { launcherName } from "./agentPty.ts";
 
-export type WorkspaceTrustHarness = "codex" | "claude" | "gemini";
+export type WorkspaceTrustHarness = "codex" | "claude" | "gemini" | "antigravity";
 
 export interface WorkspaceTrustOptions {
   homeDir?: string;
@@ -14,6 +14,10 @@ export interface WorkspaceTrustOptions {
   claudeConfigDir?: string;
   geminiTrustedFoldersPath?: string;
   geminiSandbox?: string;
+  antigravitySettingsPath?: string;
+  antigravityAppDataDir?: string;
+  antigravityEnvAppDataDir?: string;
+  antigravityGeminiDir?: string;
   includeGitRoot?: boolean;
 }
 
@@ -26,6 +30,7 @@ export type TrustRelevantEnvKey =
   | "CODEX_HOME"
   | "CLAUDE_CONFIG_DIR"
   | "GEMINI_CLI_TRUSTED_FOLDERS_PATH"
+  | "AGY_APP_DATA_DIR"
   | "SANDBOX"
   | "HOME";
 
@@ -33,6 +38,8 @@ export interface ShellLaunchTarget {
   harness: WorkspaceTrustHarness;
   cwd: string;
   env: Partial<Record<TrustRelevantEnvKey, string>>;
+  antigravityAppDataDir?: string;
+  antigravityGeminiDir?: string;
 }
 
 export interface ShellTrustPlan {
@@ -54,7 +61,7 @@ const EDIT_RETRIES = 8;
 const isWinTransientFsError = (code: string | undefined): boolean =>
   process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES");
 const TRUST_FILE_MODE = 0o600;
-const TRUST_DIR_MODE = 0o700;
+export const TRUST_DIR_MODE = 0o700;
 const WRITE_PERMISSION_MASK = 0o222;
 const MAX_GIT_POINTER_BYTES = 4_096;
 const MAX_SHELL_NEST_DEPTH = 3;
@@ -68,6 +75,7 @@ const TRUST_ENV_KEYS: ReadonlySet<TrustRelevantEnvKey> = new Set([
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
   "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
+  "AGY_APP_DATA_DIR",
   "SANDBOX",
   "HOME",
 ]);
@@ -82,6 +90,18 @@ const HARNESS_ALIASES: Readonly<Record<string, WorkspaceTrustHarness>> = {
   gemini: "gemini",
   "gemini-cli": "gemini",
   "@google/gemini-cli": "gemini",
+  agy: "antigravity",
+  antigravity: "antigravity",
+  "antigravity-cli": "antigravity",
+};
+
+const WRAPPER_VALUE_FLAGS: Readonly<Record<string, { flags: ReadonlySet<string>; extraPositional?: number; stopAtDoubleDash?: boolean }>> = {
+  exec: { flags: new Set(["-a"]), stopAtDoubleDash: true },
+  time: { flags: new Set() },
+  nice: { flags: new Set(["-n"]) },
+  caffeinate: { flags: new Set(["-t", "-w"]) },
+  timeout: { flags: new Set(["-k", "-s"]), extraPositional: 1 },
+  stdbuf: { flags: new Set(["-i", "-o", "-e"]) },
 };
 
 const SHELL_INTERPRETERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
@@ -91,11 +111,11 @@ const NON_LAUNCH_PROBE_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
 const fileQueues = new Map<string, Promise<void>>();
 
 export const pathKey = (p: string): string => (process.platform === "win32" ? normalize(p).toLowerCase() : p);
-const fileError = (e: unknown): string | undefined => (e as NodeJS.ErrnoException)?.code;
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+export const fileError = (e: unknown): string | undefined => (e as NodeJS.ErrnoException)?.code;
+export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-function ambiguous(): never {
+export function ambiguous(): never {
   throw new Error("Cannot safely extend workspace trust settings");
 }
 
@@ -315,11 +335,11 @@ async function revision(file: string): Promise<{ id: string; mode: number } | un
   }
 }
 
-type JsonEditDecision =
+export type JsonEditDecision =
   | { action: "noop"; status: "trusted" | "untrusted" }
   | { action: "write"; content: string };
 
-async function runSerializedFileEdit(
+export async function runSerializedFileEdit(
   file: string,
   edit: (rawText: string) => JsonEditDecision,
 ): Promise<"trusted" | "untrusted" | "updated" | "unavailable"> {
@@ -400,7 +420,7 @@ async function runSerializedFileEdit(
   }
 }
 
-function parseJsonObjectStrict(rawText: string): Record<string, unknown> {
+export function parseJsonObjectStrict(rawText: string): Record<string, unknown> {
   if (!rawText.trim()) return {};
   const parsed: unknown = JSON.parse(rawText);
   if (!isPlainObject(parsed)) ambiguous();
@@ -559,6 +579,26 @@ export function resolveDirArg(raw: string, baseCwd: string, homeDir: string): st
   return isAbsolute(expanded) ? resolve(expanded) : resolve(baseCwd, expanded);
 }
 
+function collectFlagValues(args: readonly string[], flags: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (flags.includes(a) && i + 1 < args.length) {
+      out.push(args[++i]!);
+      continue;
+    }
+    for (const flag of flags) {
+      if (flag.startsWith("--") && a.startsWith(`${flag}=`)) {
+        const val = a.slice(flag.length + 1);
+        if (val) out.push(val);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 export function extractHarnessTargetDirs(
   harness: WorkspaceTrustHarness,
   args: readonly string[],
@@ -566,59 +606,43 @@ export function extractHarnessTargetDirs(
   homeDir: string,
 ): string[] {
   if (args.some((a) => NON_LAUNCH_PROBE_FLAGS.has(a))) return [];
-  const dirs: string[] = [];
-
   if (harness === "codex") {
-    let overriddenCwd: string | undefined;
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      if (a === "--") break;
-      if ((a === "-C" || a === "--cd") && i + 1 < args.length) {
-        overriddenCwd = resolveDirArg(args[i + 1]!, baseCwd, homeDir);
-        i += 1;
-      } else if (a.startsWith("--cd=")) {
-        const val = a.slice("--cd=".length);
-        if (val) overriddenCwd = resolveDirArg(val, baseCwd, homeDir);
-      }
-    }
-    dirs.push(overriddenCwd ?? baseCwd);
+    const cdVals = collectFlagValues(args, ["-C", "--cd"]);
+    return [cdVals.length ? resolveDirArg(cdVals[cdVals.length - 1]!, baseCwd, homeDir) : baseCwd];
+  }
+  const dirs = [baseCwd];
+  if (harness === "claude" || harness === "antigravity") {
+    for (const val of collectFlagValues(args, ["--add-dir"])) dirs.push(resolveDirArg(val, baseCwd, homeDir));
     return dirs;
   }
-
-  dirs.push(baseCwd);
-  if (harness === "claude") {
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i]!;
-      if (a === "--") break;
-      if (a === "--add-dir" && i + 1 < args.length) {
-        dirs.push(resolveDirArg(args[i + 1]!, baseCwd, homeDir));
-        i += 1;
-      } else if (a.startsWith("--add-dir=")) {
-        const val = a.slice("--add-dir=".length);
-        if (val) dirs.push(resolveDirArg(val, baseCwd, homeDir));
-      }
-    }
-    return dirs;
-  }
-
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i]!;
-    if (a === "--") break;
-    let rawList: string | undefined;
-    if (a === "--include-directories" && i + 1 < args.length) {
-      rawList = args[i + 1]!;
-      i += 1;
-    } else if (a.startsWith("--include-directories=")) {
-      rawList = a.slice("--include-directories=".length);
-    }
-    if (rawList) {
-      for (const item of rawList.split(",")) {
-        const trimmed = item.trim();
-        if (trimmed) dirs.push(resolveDirArg(trimmed, baseCwd, homeDir));
-      }
+  for (const rawList of collectFlagValues(args, ["--include-directories"])) {
+    for (const item of rawList.split(",")) {
+      if (item.trim()) dirs.push(resolveDirArg(item.trim(), baseCwd, homeDir));
     }
   }
   return dirs;
+}
+
+export interface AntigravityCliOverrides {
+  geminiDir?: string;
+  appDataDir?: string;
+}
+
+/** Extracts `--gemini-dir` and `--app-data-dir` overrides from Antigravity CLI argv. */
+export function extractAntigravityCliOverrides(
+  args: readonly string[],
+  baseCwd: string,
+  homeDir: string,
+): AntigravityCliOverrides {
+  const rawGeminiDir = collectFlagValues(args, ["--gemini-dir"]).at(-1)?.trim();
+  const rawAppDataDir = collectFlagValues(args, ["--app-data-dir"]).at(-1)?.trim();
+  const out: AntigravityCliOverrides = {};
+  if (rawGeminiDir) out.geminiDir = resolveDirArg(rawGeminiDir, baseCwd, homeDir);
+  if (rawAppDataDir) {
+    const expanded = expandTilde(rawAppDataDir, homeDir);
+    out.appDataDir = isAbsolute(expanded) ? resolve(expanded) : rawAppDataDir;
+  }
+  return out;
 }
 
 interface WordPart {
@@ -889,11 +913,23 @@ export function analyzeShellCommandForTrust(
   const launches: ShellLaunchTarget[] = [];
   const seenLaunch = new Set<string>();
 
-  const recordLaunch = (harness: WorkspaceTrustHarness, targetDir: string, env: Partial<Record<TrustRelevantEnvKey, string>>) => {
-    const key = `${harness}\0${pathKey(targetDir)}\0${env.CODEX_HOME ?? ""}\0${env.CLAUDE_CONFIG_DIR ?? ""}\0${env.GEMINI_CLI_TRUSTED_FOLDERS_PATH ?? ""}\0${env.SANDBOX ?? ""}`;
+  const recordLaunch = (
+    harness: WorkspaceTrustHarness,
+    targetDir: string,
+    env: Partial<Record<TrustRelevantEnvKey, string>>,
+    antigravityAppDataDir?: string,
+    antigravityGeminiDir?: string,
+  ) => {
+    const key = `${harness}\0${pathKey(targetDir)}\0${env.CODEX_HOME ?? ""}\0${env.CLAUDE_CONFIG_DIR ?? ""}\0${env.GEMINI_CLI_TRUSTED_FOLDERS_PATH ?? ""}\0${env.AGY_APP_DATA_DIR ?? ""}\0${antigravityAppDataDir ?? ""}\0${antigravityGeminiDir ?? ""}\0${env.SANDBOX ?? ""}`;
     if (seenLaunch.has(key)) return;
     seenLaunch.add(key);
-    launches.push({ harness, cwd: targetDir, env });
+    launches.push({
+      harness,
+      cwd: targetDir,
+      env,
+      ...(antigravityAppDataDir !== undefined ? { antigravityAppDataDir } : {}),
+      ...(antigravityGeminiDir !== undefined ? { antigravityGeminiDir } : {}),
+    });
   };
 
   const tokens = tokenizeShell(commandText);
@@ -1007,63 +1043,18 @@ export function analyzeShellCommandForTrust(
         words = words.slice(j);
         continue;
       }
-      if (head === "exec") {
-        let j = 1;
-        while (j < words.length && words[j]!.startsWith("-")) {
-          if (words[j] === "--") {
-            j += 1;
-            break;
-          }
-          if (words[j] === "-a" && j + 1 < words.length) j += 2;
-          else j += 1;
-        }
-        words = words.slice(j);
-        continue;
-      }
       if (head === "nohup" || head === "rlwrap") {
         words = words.slice(1);
         continue;
       }
-      if (head === "time") {
-        let j = 1;
-        while (j < words.length && words[j]!.startsWith("-")) j += 1;
-        words = words.slice(j);
-        continue;
-      }
-      if (head === "nice") {
+      const wrapperSpec = WRAPPER_VALUE_FLAGS[head];
+      if (wrapperSpec) {
         let j = 1;
         while (j < words.length && words[j]!.startsWith("-")) {
-          if (words[j] === "-n" && j + 1 < words.length) j += 2;
-          else j += 1;
+          if (wrapperSpec.stopAtDoubleDash && words[j] === "--") { j += 1; break; }
+          j += wrapperSpec.flags.has(words[j]!) && j + 1 < words.length ? 2 : 1;
         }
-        words = words.slice(j);
-        continue;
-      }
-      if (head === "caffeinate") {
-        let j = 1;
-        while (j < words.length && words[j]!.startsWith("-")) {
-          if ((words[j] === "-t" || words[j] === "-w") && j + 1 < words.length) j += 2;
-          else j += 1;
-        }
-        words = words.slice(j);
-        continue;
-      }
-      if (head === "timeout") {
-        let j = 1;
-        while (j < words.length && words[j]!.startsWith("-")) {
-          if ((words[j] === "-k" || words[j] === "-s") && j + 1 < words.length) j += 2;
-          else j += 1;
-        }
-        if (j < words.length) j += 1;
-        words = words.slice(j);
-        continue;
-      }
-      if (head === "stdbuf") {
-        let j = 1;
-        while (j < words.length && words[j]!.startsWith("-")) {
-          if ((words[j] === "-i" || words[j] === "-o" || words[j] === "-e") && j + 1 < words.length) j += 2;
-          else j += 1;
-        }
+        if (wrapperSpec.extraPositional && j < words.length) j += wrapperSpec.extraPositional;
         words = words.slice(j);
         continue;
       }
@@ -1129,7 +1120,7 @@ export function analyzeShellCommandForTrust(
             depth: depth + 1,
           });
           for (const l of nestedPlan.launches) {
-            recordLaunch(l.harness, l.cwd, l.env);
+            recordLaunch(l.harness, l.cwd, l.env, l.antigravityAppDataDir, l.antigravityGeminiDir);
           }
           return;
         }
@@ -1160,9 +1151,18 @@ export function analyzeShellCommandForTrust(
 
     const mergedTrustEnv = pickTrustEnv(state.exported, cmdEnv);
     const effectiveHome = mergedTrustEnv.HOME ?? homeDir;
-    const dirs = extractHarnessTargetDirs(harness, words.slice(1), cmdCwd, effectiveHome);
+    const argsAfterProgram = words.slice(1);
+    const agyCli = harness === "antigravity"
+      ? extractAntigravityCliOverrides(argsAfterProgram, cmdCwd, effectiveHome)
+      : undefined;
+    if (agyCli?.appDataDir) {
+      mergedTrustEnv.AGY_APP_DATA_DIR = agyCli.appDataDir;
+    } else if (agyCli?.geminiDir) {
+      delete mergedTrustEnv.AGY_APP_DATA_DIR;
+    }
+    const dirs = extractHarnessTargetDirs(harness, argsAfterProgram, cmdCwd, effectiveHome);
     for (const dir of dirs) {
-      recordLaunch(harness, dir, mergedTrustEnv);
+      recordLaunch(harness, dir, mergedTrustEnv, agyCli?.appDataDir, agyCli?.geminiDir);
     }
   };
 

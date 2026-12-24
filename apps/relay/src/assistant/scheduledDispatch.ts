@@ -1,9 +1,10 @@
-import { diffCalendarDaysUtc, isValidCalendarDateKey } from "@herdr-pocket/protocol";
+import { ASSISTANT_FIVE_LAYER_LIMITS, diffCalendarDaysUtc, isValidCalendarDateKey, type MemoryConsolidationResult } from "@herdr-pocket/protocol";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES,
   SCHEDULE_MINUTE_MS,
   nextCronOccurrence,
 } from "./scheduleNlp.ts";
+import { zonedDateKey, zonedParts } from "./timezone.ts";
 
 export type TaskRecurrenceKind = "daily" | "weekdays" | "weekly" | "interval" | "cron";
 
@@ -265,5 +266,66 @@ export function evaluateAssistantSelfVsDelegate(userText: string): RoutingEvalua
     decision: "self",
     category: "status_telemetry",
     reason: "默认先由助理自身能力直接解答或处理，仅在需要操作本地仓库代码/长时间本地执行时派发给电脑 Agent。",
+  };
+}
+
+export interface NightlyConsolidationScheduleDecision {
+  shouldRun: boolean;
+  dateKey: string;
+  localHour: number;
+}
+
+/**
+ * Determines whether the daily silent memory consolidation job should run now:
+ * fires once per calendar day at or after `targetHourLocal` (default 03:00 local time).
+ */
+export function shouldRunNightlyMemoryConsolidation(opts: {
+  nowMs: number;
+  lastRunDateKey: string | null;
+  targetHourLocal?: number;
+  tzOffsetMinutes?: number;
+}): NightlyConsolidationScheduleDecision {
+  const targetHour =
+    typeof opts.targetHourLocal === "number" && Number.isInteger(opts.targetHourLocal)
+      ? Math.max(0, Math.min(23, opts.targetHourLocal))
+      : ASSISTANT_FIVE_LAYER_LIMITS.nightlyConsolidationHourLocal;
+  let dateKey: string;
+  let localHour: number;
+  if (typeof opts.tzOffsetMinutes === "number" && Number.isInteger(opts.tzOffsetMinutes)) {
+    const local = formatLocalDateTime(opts.nowMs, opts.tzOffsetMinutes);
+    dateKey = local.dateKey;
+    localHour = Number(local.scheduledTime.slice(0, 2));
+  } else {
+    dateKey = zonedDateKey(opts.nowMs);
+    localHour = zonedParts(opts.nowMs).hour;
+  }
+  const shouldRun = localHour >= targetHour && opts.lastRunDateKey !== dateKey;
+  return { shouldRun, dateKey, localHour };
+}
+
+/** Lightweight scheduler hook invoking nightly silent memory consolidation at most once per day. */
+export function createNightlyConsolidationScheduler(
+  runConsolidation: (opts: { nowMs: number; dateKey: string }) => MemoryConsolidationResult,
+  opts: {
+    getLastRunDateKey: () => string | null;
+    targetHourLocal?: number;
+    tzOffsetMinutes?: number;
+  },
+): { tick: (nowMs: number) => MemoryConsolidationResult | null } {
+  let cachedLastDateKey: string | null = null;
+  return {
+    tick(nowMs: number): MemoryConsolidationResult | null {
+      const lastDateKey = cachedLastDateKey ?? opts.getLastRunDateKey();
+      const decision = shouldRunNightlyMemoryConsolidation({
+        nowMs,
+        lastRunDateKey: lastDateKey,
+        targetHourLocal: opts.targetHourLocal,
+        tzOffsetMinutes: opts.tzOffsetMinutes,
+      });
+      if (!decision.shouldRun) return null;
+      const result = runConsolidation({ nowMs, dateKey: decision.dateKey });
+      cachedLastDateKey = result.dateKey;
+      return result;
+    },
   };
 }
