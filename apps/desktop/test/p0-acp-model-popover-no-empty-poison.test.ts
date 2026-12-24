@@ -43,6 +43,8 @@ import {
 } from "./_headlessBrowserHelper.mjs";
 
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, "..");
+/** Max wait (ms) for Chrome's graceful CDP `Browser.close` before forcing teardown. */
+const BROWSER_GRACEFUL_CLOSE_TIMEOUT_MS = 1_500;
 
 const ANTIGRAVITY_LIVE_MODELS: AcpModelOptionView[] = [
   { id: "gemini-4-neon", label: "Gemini 4 Neon", isDefault: true, thinkingLevels: ["low", "medium", "high", "xhigh"] },
@@ -418,7 +420,7 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
             "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts"),
           },
         },
-        server: { host: "127.0.0.1", port, strictPort: true },
+        server: { host: "127.0.0.1", port, strictPort: true, watch: null, hmr: false },
         logLevel: "silent",
       });
       await vite.listen();
@@ -516,9 +518,53 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       assert.deepEqual(browser.consoleErrors, [], "zero console errors allowed");
       assert.deepEqual(browser.pageErrors, [], "zero uncaught page errors allowed");
     } finally {
-      await browser?.close();
-      await vite?.close();
-      fs.rmSync(viteCacheDir, { recursive: true, force: true });
+      if (browser) {
+        const bAny = browser as unknown as {
+          proc?: {
+            stdout?: { destroy?: () => void };
+            stderr?: { destroy?: () => void };
+            kill?: (sig?: string) => void;
+            unref?: () => void;
+          };
+          ws?: { close?: () => void };
+          pending?: Map<number, { reject: (err: Error) => void }>;
+        };
+        try {
+          let closeTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            browser.send("Browser.close").catch(() => {}),
+            new Promise<void>((resolve) => {
+              closeTimer = setTimeout(resolve, BROWSER_GRACEFUL_CLOSE_TIMEOUT_MS);
+              closeTimer.unref?.();
+            }),
+          ]);
+          if (closeTimer) clearTimeout(closeTimer);
+        } catch {
+          // ignore best-effort graceful browser close
+        }
+        try {
+          await browser.close();
+        } catch {
+          try { bAny.proc?.kill?.("SIGKILL"); } catch { /* ignore */ }
+        }
+        try { bAny.ws?.close?.(); } catch { /* ignore */ }
+        try {
+          if (bAny.pending) {
+            for (const slot of bAny.pending.values()) slot.reject(new Error("CDP session closed"));
+            bAny.pending.clear();
+          }
+        } catch { /* ignore */ }
+        try { bAny.proc?.stdout?.destroy?.(); } catch { /* ignore */ }
+        try { bAny.proc?.stderr?.destroy?.(); } catch { /* ignore */ }
+        try { bAny.proc?.unref?.(); } catch { /* ignore */ }
+      }
+      if (vite) {
+        try { vite.httpServer?.closeIdleConnections?.(); } catch { /* ignore */ }
+        try { vite.httpServer?.closeAllConnections?.(); } catch { /* ignore */ }
+        try { await vite.close(); } catch { /* ignore */ }
+        try { vite.httpServer?.unref?.(); } catch { /* ignore */ }
+      }
+      try { fs.rmSync(viteCacheDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   });
 });
