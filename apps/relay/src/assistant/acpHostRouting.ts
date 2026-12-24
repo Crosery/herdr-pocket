@@ -14,6 +14,22 @@ export interface RelayCachedDeviceHarnesses {
   updatedAt?: number;
 }
 
+export interface RelayAcpHarnessesResponse {
+  deviceId: string | null;
+  deviceName?: string;
+  harnesses: AcpHarnessInfoView[];
+  stale?: boolean;
+  error?: string;
+}
+
+export interface RelayAcpModelsResponse {
+  deviceId: string | null;
+  harness: string;
+  models: AcpModelOptionView[];
+  stale?: boolean;
+  error?: string;
+}
+
 export interface SelectDefaultAcpHostOptions<T extends AcpHostDeviceLike = AcpHostDeviceLike> {
   requestedDeviceId?: string;
   configuredDeviceId?: string;
@@ -22,8 +38,27 @@ export interface SelectDefaultAcpHostOptions<T extends AcpHostDeviceLike = AcpHo
   cachedByDevice: ReadonlyMap<string, RelayCachedDeviceHarnesses>;
 }
 
-/** Max extra online hosts probed when implicit default host (no requested/configured deviceId) has no models. */
-const MAX_IMPLICIT_FALLBACK_HOSTS = 2;
+/** Bounded LRU device cap for Relay's in-memory per-device ACP harness cache. */
+export const RELAY_ACP_HARNESS_CACHE_MAX_DEVICES = 128;
+/** Max extra online hosts probed when implicit default host (no explicit/online-configured deviceId) is unusable. */
+export const MAX_IMPLICIT_FALLBACK_HOSTS = 2;
+
+/** Inserts/updates a device entry in Relay's ACP harness cache with bounded LRU eviction. */
+export function setBoundedRelayAcpCache(
+  cache: Map<string, RelayCachedDeviceHarnesses>,
+  deviceId: string,
+  entry: RelayCachedDeviceHarnesses,
+  maxDevices = RELAY_ACP_HARNESS_CACHE_MAX_DEVICES,
+): void {
+  if (maxDevices <= 0) return;
+  if (cache.has(deviceId)) cache.delete(deviceId);
+  cache.set(deviceId, entry);
+  while (cache.size > maxDevices) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
 
 function scoreHost(cached: RelayCachedDeviceHarnesses | undefined, preferredHarness?: string) {
   if (!cached || cached.harnesses.length === 0) return { tier: 0, targetModels: 0, withModels: 0, totalModels: 0, updatedAt: 0 };
@@ -43,13 +78,20 @@ function scoreHost(cached: RelayCachedDeviceHarnesses | undefined, preferredHarn
   return { tier, targetModels, withModels, totalModels, updatedAt: cached.updatedAt ?? 0 };
 }
 
-/** Ranks online hosts by ACP readiness: explicit deviceId > configured deviceId > cached target harness/models. */
+/**
+ * Ranks online hosts by ACP readiness:
+ * - Explicit `requestedDeviceId`: strictly returns `[exact]` when online, or `[]` when offline (never switches hosts).
+ * - Online `configuredDeviceId`: returns `[configured]`.
+ * - Offline/absent `configuredDeviceId`: ranks all online hosts by cached target harness & model readiness.
+ */
 export function rankAcpCandidateHosts<T extends AcpHostDeviceLike>(opts: SelectDefaultAcpHostOptions<T>): T[] {
   const { onlineHosts, cachedByDevice, preferredHarness } = opts;
-  if (onlineHosts.length === 0) return [];
   const reqId = opts.requestedDeviceId?.trim();
-  const exact = reqId ? onlineHosts.find((d) => d.id === reqId) : undefined;
-  if (exact) return [exact];
+  if (reqId) {
+    const exact = onlineHosts.find((d) => d.id === reqId);
+    return exact ? [exact] : [];
+  }
+  if (onlineHosts.length === 0) return [];
   const cfgId = opts.configuredDeviceId?.trim();
   const configured = cfgId ? onlineHosts.find((d) => d.id === cfgId) : undefined;
   if (configured) return [configured];
@@ -83,13 +125,14 @@ export function mergeRelayCachedHarnesses(
   });
 }
 
-/** Upserts non-empty models discovered via `/v1/assistant/acp/models` into Relay's per-device harness cache. */
+/** Upserts non-empty models discovered via `/v1/assistant/acp/models` into Relay's bounded per-device harness cache. */
 export function upsertRelayCachedHarnessModels(
   cache: Map<string, RelayCachedDeviceHarnesses>,
   host: AcpHostDeviceLike,
   harness: string,
   models: readonly AcpModelOptionView[],
   now = Date.now(),
+  maxDevices = RELAY_ACP_HARNESS_CACHE_MAX_DEVICES,
 ): void {
   if (models.length === 0) return;
   const entry: AcpHarnessInfoView = {
@@ -97,45 +140,162 @@ export function upsertRelayCachedHarnessModels(
     supportsModelSelect: true, supportsSessionResume: true, models: [...models],
   };
   const existing = cache.get(host.id);
-  if (!existing) { cache.set(host.id, { deviceId: host.id, deviceName: host.name, updatedAt: now, harnesses: [entry] }); return; }
+  if (!existing) {
+    setBoundedRelayAcpCache(cache, host.id, { deviceId: host.id, deviceName: host.name, updatedAt: now, harnesses: [entry] }, maxDevices);
+    return;
+  }
   const hit = existing.harnesses.find((h) => h.id === harness);
   if (hit) { hit.models = [...models]; hit.available = true; } else existing.harnesses.push(entry);
   existing.updatedAt = now;
+  setBoundedRelayAcpCache(cache, host.id, existing, maxDevices);
 }
 
-/** Resolves `/v1/assistant/acp/models` with smart multi-host selection and stale-cache preservation. */
-export async function resolveRelayAcpModels<T extends AcpHostDeviceLike>(opts: {
+function runSingleFlight<T>(inFlight: Map<string, Promise<T>> | undefined, key: string, work: () => Promise<T>): Promise<T> {
+  if (!inFlight) return work();
+  const active = inFlight.get(key);
+  if (active) return active;
+  const promise = work().finally(() => {
+    if (inFlight.get(key) === promise) inFlight.delete(key);
+  });
+  inFlight.set(key, promise);
+  return promise;
+}
+
+/** Resolves `/v1/assistant/acp/harnesses` with explicit-offline safety, bounded multi-host fallback, single-flight & LRU cache. */
+export function resolveRelayAcpHarnesses<T extends AcpHostDeviceLike>(opts: {
+  requestedDeviceId?: string;
+  configuredDeviceId?: string;
+  preferredHarness?: string;
+  refresh: boolean;
+  onlineHosts: readonly T[];
+  cache: Map<string, RelayCachedDeviceHarnesses>;
+  emptyProbeAt?: Map<string, number>;
+  inFlight?: Map<string, Promise<RelayAcpHarnessesResponse>>;
+  fetchFromHost: (deviceId: string) => Promise<{ harnesses: AcpHarnessInfoView[] }>;
+}): Promise<RelayAcpHarnessesResponse> {
+  const reqId = opts.requestedDeviceId?.trim() || "";
+  const cfgId = opts.configuredDeviceId?.trim() || "";
+  const pref = opts.preferredHarness?.trim() || "";
+  const flightKey = `${reqId || "__auto__"}::${pref}::${opts.refresh ? "1" : "0"}`;
+  return runSingleFlight(opts.inFlight, flightKey, async () => {
+    const { refresh, cache, onlineHosts, fetchFromHost } = opts;
+    if (reqId && !onlineHosts.some((d) => d.id === reqId)) {
+      const cached = cache.get(reqId);
+      return {
+        deviceId: reqId,
+        ...(cached?.deviceName ? { deviceName: cached.deviceName } : {}),
+        harnesses: cached?.harnesses ?? [],
+        ...(cached?.harnesses.length ? { stale: true } : {}),
+        error: "host_offline",
+      };
+    }
+    const ranked = rankAcpCandidateHosts({ requestedDeviceId: reqId || undefined, configuredDeviceId: cfgId || undefined, preferredHarness: pref || undefined, onlineHosts, cachedByDevice: cache });
+    const pinned = Boolean(reqId) || Boolean(cfgId && onlineHosts.some((d) => d.id === cfgId));
+    const candidates = pinned ? ranked.slice(0, 1) : ranked.slice(0, 1 + MAX_IMPLICIT_FALLBACK_HOSTS);
+    const primary = candidates[0];
+    if (!primary) return { deviceId: null, harnesses: [] };
+
+    let bestFallback: RelayAcpHarnessesResponse | undefined;
+    let bestFallbackScore = -1;
+    let lastError: string | undefined;
+    let staleFallback: RelayAcpHarnessesResponse | undefined;
+
+    for (const target of candidates) {
+      const cached = cache.get(target.id);
+      try {
+        const result = await fetchFromHost(target.id);
+        const merged = mergeRelayCachedHarnesses(cached?.harnesses, result.harnesses, refresh);
+        const payload: RelayAcpHarnessesResponse = { deviceId: target.id, deviceName: target.name, harnesses: merged };
+        if (merged.length > 0) {
+          opts.emptyProbeAt?.delete(target.id);
+          setBoundedRelayAcpCache(cache, target.id, { deviceId: target.id, deviceName: target.name, harnesses: merged, updatedAt: Date.now() });
+        }
+        const prefHit = pref ? merged.some((h) => h.id.toLowerCase() === pref.toLowerCase() && h.available) : false;
+        const anyAvailable = merged.some((h) => h.available);
+        const anyWithModels = merged.some((h) => h.available && (h.models?.length ?? 0) > 0);
+        const sufficient = pinned || (anyAvailable && (!pref || prefHit || anyWithModels));
+        if (sufficient) return payload;
+        const availCount = merged.filter((h) => h.available).length;
+        const score = merged.length > 0 ? (anyAvailable ? 10 + availCount : 1) : 0;
+        if (score > bestFallbackScore) {
+          bestFallbackScore = score;
+          bestFallback = payload;
+        }
+      } catch (e) {
+        lastError = (e as Error).message;
+        if (cached?.harnesses.length) {
+          const stale: RelayAcpHarnessesResponse = { deviceId: target.id, deviceName: target.name, harnesses: cached.harnesses, stale: true, error: lastError };
+          if (pinned) return stale;
+          if (!staleFallback) staleFallback = stale;
+        }
+      }
+    }
+    if (bestFallback && (bestFallback.harnesses.length > 0 || !staleFallback)) return bestFallback;
+    if (staleFallback) return staleFallback;
+    return { deviceId: primary.id, deviceName: primary.name, harnesses: [], ...(lastError ? { error: lastError } : {}) };
+  });
+}
+
+/** Resolves `/v1/assistant/acp/models` with explicit-offline safety, smart multi-host fallback, single-flight & LRU cache. */
+export function resolveRelayAcpModels<T extends AcpHostDeviceLike>(opts: {
   requestedDeviceId?: string;
   configuredDeviceId?: string;
   harness: string;
   refresh: boolean;
   onlineHosts: readonly T[];
   cache: Map<string, RelayCachedDeviceHarnesses>;
+  inFlight?: Map<string, Promise<RelayAcpModelsResponse>>;
   fetchFromHost: (deviceId: string) => Promise<{ harness: string; models: AcpModelOptionView[]; error?: string }>;
-}): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; stale?: boolean; error?: string }> {
-  const { harness, refresh, cache, fetchFromHost } = opts;
-  const ranked = rankAcpCandidateHosts({ ...opts, preferredHarness: harness, cachedByDevice: cache });
-  const pinned = Boolean(opts.requestedDeviceId?.trim() || opts.configuredDeviceId?.trim());
-  const candidates = pinned ? ranked.slice(0, 1) : ranked.slice(0, 1 + MAX_IMPLICIT_FALLBACK_HOSTS);
-  const primary = candidates[0];
-  if (!primary) return { deviceId: null, harness, models: [] };
-  let lastError: string | undefined;
-  let lastEmpty: { deviceId: string; harness: string; models: AcpModelOptionView[]; error?: string } | undefined;
-  for (const target of candidates) {
-    try {
-      const result = await fetchFromHost(target.id);
-      if (result.models.length > 0) {
-        upsertRelayCachedHarnessModels(cache, target, harness, result.models);
-        return { deviceId: target.id, ...result };
-      }
-      lastEmpty = { deviceId: target.id, ...result };
-      const cached = !refresh ? cache.get(target.id)?.harnesses.find((h) => h.id === harness)?.models : undefined;
-      if (cached?.length) return { deviceId: target.id, harness, models: cached, stale: true, ...(result.error ? { error: result.error } : {}) };
-    } catch (e) {
-      lastError = (e as Error).message;
-      const cached = cache.get(target.id)?.harnesses.find((h) => h.id === harness)?.models;
-      if (cached?.length) return { deviceId: target.id, harness, models: cached, stale: true, error: lastError };
+}): Promise<RelayAcpModelsResponse> {
+  const reqId = opts.requestedDeviceId?.trim() || "";
+  const cfgId = opts.configuredDeviceId?.trim() || "";
+  const { harness, refresh, cache, onlineHosts, fetchFromHost } = opts;
+  const flightKey = `${reqId || "__auto__"}::${harness}::${refresh ? "1" : "0"}`;
+  return runSingleFlight(opts.inFlight, flightKey, async () => {
+    if (reqId && !onlineHosts.some((d) => d.id === reqId)) {
+      const cachedModels = cache.get(reqId)?.harnesses.find((h) => h.id === harness)?.models;
+      return {
+        deviceId: reqId,
+        harness,
+        models: cachedModels ?? [],
+        ...(cachedModels?.length ? { stale: true } : {}),
+        error: "host_offline",
+      };
     }
-  }
-  return lastEmpty ?? { deviceId: primary.id, harness, models: [], ...(lastError ? { error: lastError } : {}) };
+    const ranked = rankAcpCandidateHosts({ requestedDeviceId: reqId || undefined, configuredDeviceId: cfgId || undefined, preferredHarness: harness, onlineHosts, cachedByDevice: cache });
+    const pinned = Boolean(reqId) || Boolean(cfgId && onlineHosts.some((d) => d.id === cfgId));
+    const candidates = pinned ? ranked.slice(0, 1) : ranked.slice(0, 1 + MAX_IMPLICIT_FALLBACK_HOSTS);
+    const primary = candidates[0];
+    if (!primary) return { deviceId: null, harness, models: [] };
+
+    let lastError: string | undefined;
+    let lastEmpty: RelayAcpModelsResponse | undefined;
+    let staleFallback: RelayAcpModelsResponse | undefined;
+    for (const target of candidates) {
+      try {
+        const result = await fetchFromHost(target.id);
+        if (result.models.length > 0) {
+          upsertRelayCachedHarnessModels(cache, target, harness, result.models);
+          return { deviceId: target.id, ...result };
+        }
+        lastEmpty = { deviceId: target.id, ...result };
+        const cached = !refresh ? cache.get(target.id)?.harnesses.find((h) => h.id === harness)?.models : undefined;
+        if (cached?.length) {
+          const stale: RelayAcpModelsResponse = { deviceId: target.id, harness, models: cached, stale: true, ...(result.error ? { error: result.error } : {}) };
+          if (pinned) return stale;
+          if (!staleFallback) staleFallback = stale;
+        }
+      } catch (e) {
+        lastError = (e as Error).message;
+        const cached = cache.get(target.id)?.harnesses.find((h) => h.id === harness)?.models;
+        if (cached?.length) {
+          const stale: RelayAcpModelsResponse = { deviceId: target.id, harness, models: cached, stale: true, error: lastError };
+          if (pinned) return stale;
+          if (!staleFallback) staleFallback = stale;
+        }
+      }
+    }
+    if (staleFallback) return staleFallback;
+    return lastEmpty ?? { deviceId: primary.id, harness, models: [], ...(lastError ? { error: lastError } : {}) };
+  });
 }

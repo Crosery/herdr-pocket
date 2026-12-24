@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { configDir, stateDir } from "@herdr-pocket/update";
 
 /** Shared ACP model option shape persisted in the capability catalog cache. */
@@ -94,9 +105,11 @@ export function shouldSkipBackgroundAcpReprobe(opts: {
   autoReprobeIntervalMs: number;
 }): boolean {
   const { now, isHeavy, throttle, diskUpdatedAt, hasDiskModels, autoReprobeIntervalMs } = opts;
-  if (throttle && throttle.nextRetryAt > now) return true;
+  if (throttle && throttle.consecutiveFailures > 0) {
+    return throttle.nextRetryAt > now;
+  }
   if (autoReprobeIntervalMs <= 0) return false;
-  if (throttle && throttle.lastAttemptAt > 0 && now - throttle.lastAttemptAt < autoReprobeIntervalMs) {
+  if (throttle && throttle.lastSuccessAt > 0 && now - throttle.lastSuccessAt < autoReprobeIntervalMs) {
     return isHeavy || hasDiskModels;
   }
   if (isHeavy && hasDiskModels && typeof diskUpdatedAt === "number" && diskUpdatedAt > 0) {
@@ -209,6 +222,134 @@ export function acpCatalogSnapshotSignature(
   return `${version ?? ""}#${supportsEffort === undefined ? "" : supportsEffort ? "1" : "0"}#${parts.join(";")}`;
 }
 
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as NodeJS.ErrnoException).code === "ENOENT");
+}
+
+function directoryChainFromRoot(dirPath: string, rootDir?: string): string[] {
+  const absDir = resolve(dirPath);
+  if (!rootDir) return [absDir];
+  const absRoot = resolve(rootDir);
+  const rel = relative(absRoot, absDir);
+  if (rel === "") return [absRoot];
+  if (rel.startsWith("..") || isAbsolute(rel)) return [absDir];
+  const segments = rel.split(sep).filter(Boolean);
+  const chain = [absRoot];
+  let cur = absRoot;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    chain.push(cur);
+  }
+  return chain;
+}
+
+/** Verifies every directory in the chain (from `rootDir` down to `dirPath`) is a real non-symlink directory. */
+function verifyNoSymlinkDirChain(dirPath: string, rootDir?: string): boolean {
+  for (const cur of directoryChainFromRoot(dirPath, rootDir)) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Ensures every directory in the chain exists without creating or traversing through any symbolic link. */
+function ensureSafeDirChain(dirPath: string, rootDir?: string): boolean {
+  for (const cur of directoryChainFromRoot(dirPath, rootDir)) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch (err) {
+      if (!isEnoent(err)) return false;
+      try {
+        mkdirSync(cur, { recursive: cur === resolve(rootDir ?? dirPath), mode: CACHE_PRIVATE_DIR_MODE });
+        const created = lstatSync(cur);
+        if (created.isSymbolicLink() || !created.isDirectory()) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isTargetAbsentOrRegularFile(filePath: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (err) {
+    return isEnoent(err);
+  }
+}
+
+/** Reads UTF-8 file content refusing symlinked parent directories and symlinked targets (`O_NOFOLLOW` + `lstatSync`). */
+function safeReadFileNoFollow(filePath: string, rootDir?: string): string | null {
+  const dir = dirname(filePath);
+  if (!verifyNoSymlinkDirChain(dir, rootDir)) return null;
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  let fd: number | undefined;
+  try {
+    const flags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    fd = openSync(filePath, flags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return null;
+    return readFileSync(fd, "utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Atomically writes UTF-8 content via exclusive `O_NOFOLLOW` temp file + `renameSync`.
+ * Refuses symlinked directories or targets (including dangling symlinks) and NEVER falls back to direct overwrite.
+ */
+function safeAtomicWriteNoFollow(filePath: string, serialized: string, rootDir?: string): boolean {
+  const dir = dirname(filePath);
+  if (!ensureSafeDirChain(dir, rootDir)) return false;
+  if (!isTargetAbsentOrRegularFile(filePath)) return false;
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  let fd: number | undefined;
+  try {
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    fd = openSync(tmpPath, flags, CACHE_PRIVATE_FILE_MODE);
+    writeFileSync(fd, serialized, "utf8");
+    closeSync(fd);
+    fd = undefined;
+    if (!verifyNoSymlinkDirChain(dir, rootDir) || !isTargetAbsentOrRegularFile(filePath)) {
+      try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      return false;
+    }
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return false;
+  }
+}
+
+function resolveAcpCatalogBaseDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.HERDR_POCKET_HOME?.trim() ? configDir(env) : stateDir(env);
+}
+
 /**
  * Resolves the per-harness atomic capability cache path under `HERDR_POCKET_HOME`
  * (when explicitly configured) or the host state directory (`stateDir(env)`).
@@ -218,20 +359,21 @@ export function resolveAcpCatalogCachePath(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const safeId = harnessId.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_") || "unknown";
-  const baseDir = env.HERDR_POCKET_HOME?.trim() ? configDir(env) : stateDir(env);
-  return join(baseDir, ACP_CATALOG_DISK_CACHE_DIR_NAME, `${safeId}.json`);
+  return join(resolveAcpCatalogBaseDir(env), ACP_CATALOG_DISK_CACHE_DIR_NAME, `${safeId}.json`);
 }
 
-/** Reads a validated per-harness ACP capability snapshot from disk, or returns `null` when absent/invalid. */
+/** Reads a validated per-harness ACP capability snapshot from disk, or returns `null` when absent/invalid/symlinked. */
 export function readAcpCatalogDiskCache(
   harnessId: string,
   env: NodeJS.ProcessEnv = process.env,
   limit = ACP_CATALOG_DEFAULT_MAX_MODELS,
 ): AcpCatalogDiskCacheEntry | null {
   try {
+    const baseDir = resolveAcpCatalogBaseDir(env);
     const cachePath = resolveAcpCatalogCachePath(harnessId, env);
-    if (!existsSync(cachePath)) return null;
-    const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+    const raw = safeReadFileNoFollow(cachePath, baseDir);
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
     if (obj.schemaVersion !== ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION) return null;
@@ -265,7 +407,7 @@ export function readAcpCatalogDiskCache(
   }
 }
 
-/** Atomically persists a probed ACP harness capability catalog (`tmp` + `renameSync`) with owner-only permissions. */
+/** Atomically persists a probed ACP harness capability catalog (`O_NOFOLLOW` tmp + `renameSync`) with owner-only permissions. */
 export function writeAcpCatalogDiskCache(
   harnessId: string,
   entry: { models: readonly AcpCachedModelOption[]; supportsEffort?: boolean; version?: string; updatedAt?: number },
@@ -273,9 +415,8 @@ export function writeAcpCatalogDiskCache(
 ): void {
   if (!Array.isArray(entry.models) || entry.models.length === 0) return;
   try {
+    const baseDir = resolveAcpCatalogBaseDir(env);
     const cachePath = resolveAcpCatalogCachePath(harnessId, env);
-    const dir = dirname(cachePath);
-    mkdirSync(dir, { recursive: true, mode: CACHE_PRIVATE_DIR_MODE });
     const sanitized: AcpCachedModelOption[] = [];
     const seen = new Set<string>();
     for (const item of entry.models) {
@@ -294,19 +435,7 @@ export function writeAcpCatalogDiskCache(
       ...(entry.supportsEffort !== undefined ? { supportsEffort: entry.supportsEffort } : {}),
       models: sanitized,
     };
-    const serialized = JSON.stringify(payload, null, 2);
-    const tmpPath = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-    writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: CACHE_PRIVATE_FILE_MODE });
-    try {
-      renameSync(tmpPath, cachePath);
-    } catch {
-      writeFileSync(cachePath, serialized, { encoding: "utf8", mode: CACHE_PRIVATE_FILE_MODE });
-      try {
-        rmSync(tmpPath, { force: true });
-      } catch {
-        // ignore best-effort temp cleanup
-      }
-    }
+    safeAtomicWriteNoFollow(cachePath, JSON.stringify(payload, null, 2), baseDir);
   } catch {
     // Disk cache persistence is best-effort and must never fail live discovery.
   }
@@ -323,11 +452,12 @@ export interface AcpSavedSessionRecord {
   updatedAt?: number;
 }
 
-/** Loads persisted ACP session mappings from disk, dropping invalid entries safely. */
+/** Loads persisted ACP session mappings from disk, refusing symlinks and dropping invalid entries safely. */
 export function loadAcpSavedSessions<T extends AcpSavedSessionRecord = AcpSavedSessionRecord>(filePath: string): T[] {
   try {
-    if (!existsSync(filePath)) return [];
-    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    const rawText = safeReadFileNoFollow(filePath);
+    if (rawText === null) return [];
+    const parsed: unknown = JSON.parse(rawText);
     if (!Array.isArray(parsed)) return [];
     const out: T[] = [];
     for (const raw of parsed) {
@@ -444,12 +574,10 @@ export function mergeAbsorbedSessionCatalog<T extends {
   return { nextInfo, changed: !prevInfo || prevSig !== nextSig };
 }
 
-/** Atomically persists ACP session mappings to disk with owner-only permissions. */
+/** Atomically persists ACP session mappings to disk without following symlinks. */
 export function persistAcpSavedSessions(filePath: string, sessions: readonly AcpSavedSessionRecord[]): void {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: CACHE_PRIVATE_DIR_MODE });
-  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(sessions, null, 2), { encoding: "utf8", mode: CACHE_PRIVATE_FILE_MODE });
-  renameSync(tmpPath, filePath);
+  if (!safeAtomicWriteNoFollow(filePath, JSON.stringify(sessions, null, 2))) {
+    throw new Error("Refusing to persist ACP sessions through symlink or invalid directory");
+  }
 }
 

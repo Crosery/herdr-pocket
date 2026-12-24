@@ -30,12 +30,16 @@ import {
   clearAcpDiscoveryCache,
   fetchAcpHarnesses,
   fetchAcpModels,
+  getAcpCatalogClearGen,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   subscribeAcpCatalogCache,
 } from "../src/lib/assistant.ts";
 import { settingsStore } from "../src/lib/store.ts";
-import { createMobileAcpCatalogClient } from "../../mobile/src/lib/acpCatalogClient.ts";
+import {
+  createMobileAcpCatalogClient,
+  MOBILE_ACP_MAX_EMPTY_AUTO_RETRIES,
+} from "../../mobile/src/lib/acpCatalogClient.ts";
 import {
   findHeadlessChromeBinary,
   HeadlessCdpSession,
@@ -173,6 +177,48 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       const hEmpty = await fetchAcpHarnesses("host-1", true);
       assert.equal(hEmpty.harnesses.length, 1);
       assert.equal(hEmpty.harnesses[0]?.models?.length, 28, "empty harnesses response must NEVER clobber existing cached harnesses");
+
+      // 6. QA P0-4: refresh=true MUST NOT reuse an in-flight refresh=false promise; stale request settled after clearAcpDiscoveryCache() MUST NOT poison cache!
+      clearAcpDiscoveryCache();
+      let releaseSlowNormal!: () => void;
+      let releaseSlowRefresh!: () => void;
+      const seenUrls: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        seenUrls.push(url);
+        if (url.includes("refresh=1")) {
+          await new Promise<void>((r) => { releaseSlowRefresh = r; });
+          return jsonResponse({ deviceId: "host-1", harness: "antigravity", models: ANTIGRAVITY_LIVE_MODELS });
+        }
+        await new Promise<void>((r) => { releaseSlowNormal = r; });
+        return jsonResponse({ deviceId: "host-1", harness: "antigravity", models: [{ id: "stale-normal-model", label: "Stale Normal" }] });
+      }) as typeof fetch;
+
+      const pNormal = fetchAcpModels("antigravity", "host-1", false);
+      const pForce = fetchAcpModels("antigravity", "host-1", true);
+      assert.equal(seenUrls.length, 2, "refresh=true MUST launch a distinct network call instead of reusing in-flight refresh=false");
+      assert.ok(seenUrls.some((u) => u.includes("refresh=1")));
+      releaseSlowRefresh();
+      await pForce;
+      assert.equal(getCachedAcpModelsMap("host-1").antigravity?.length, 28);
+
+      // Clear cache BEFORE pNormal settles -> pNormal MUST NOT write stale model back into cache!
+      const genBeforeClear = getAcpCatalogClearGen();
+      clearAcpDiscoveryCache();
+      assert.ok(getAcpCatalogClearGen() > genBeforeClear);
+      releaseSlowNormal();
+      await pNormal;
+      assert.equal(getCachedAcpModelsMap("host-1").antigravity, undefined, "stale request settled after clearAcpDiscoveryCache must NEVER repopulate cache");
+
+      // 7. QA P0-5: switching server/deviceId in settingsStore immediately clears ACP cache & broadcasts!
+      let switchNotified = 0;
+      const unsubSwitch = subscribeAcpCatalogCache(() => { switchNotified += 1; });
+      try {
+        settingsStore.set({ server: "https://other.example.com" });
+        assert.ok(switchNotified >= 1, "server switch must synchronously clear ACP cache and notify subscribers");
+      } finally {
+        unsubSwitch();
+      }
     } finally {
       unsub();
       Date.now = origDateNow;
@@ -182,7 +228,8 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
     }
   });
 
-  test("Mobile SWR catalog client maintains full parity: zero empty-poison, 2s retry guard, non-empty preservation & live push", async () => {
+  test("Mobile SWR catalog client maintains full parity: zero empty-poison, 2s retry guard, refresh isolation, clearGen fence, scope-key reset & mirrored modelsCache keys", async () => {
+    assert.equal(MOBILE_ACP_MAX_EMPTY_AUTO_RETRIES, 3);
     const origDateNow = Date.now;
     let fakeNow = 1_750_000_000_000;
     Date.now = () => fakeNow;
@@ -190,19 +237,45 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
     let failModels = true;
     let calls = 0;
     let pushes = 0;
+    let pairingScope = "https://pocket.example.com::phone-1::gen1";
+    let releaseSlowMobile: (() => void) | null = null;
+    const mobileUrls: string[] = [];
 
     const mobileClient = createMobileAcpCatalogClient({
       getServer: () => "https://pocket.example.com",
+      getScopeKey: () => pairingScope,
       isDemo: () => false,
       mockHarnesses: async () => ({ deviceId: "mock", harnesses: [] }),
       mockModels: async () => ({ deviceId: "mock", harness: "antigravity", models: [] }),
       requestApi: async <T>(reqPath: string): Promise<T> => {
         calls += 1;
+        mobileUrls.push(reqPath);
+        if (releaseSlowMobile && !reqPath.includes("refresh=1")) {
+          const wait = new Promise<void>((r) => {
+            const orig = releaseSlowMobile!;
+            releaseSlowMobile = () => { orig(); r(); };
+          });
+          await wait;
+          return { deviceId: "host-1", harness: "antigravity", models: [{ id: "stale-mobile", label: "Stale" }] } as T;
+        }
         if (reqPath.includes("/models")) {
           if (failModels) return { deviceId: "host-1", harness: "antigravity", models: [] } as T;
           return { deviceId: "host-1", harness: "antigravity", models: ANTIGRAVITY_LIVE_MODELS } as T;
         }
-        return { deviceId: "host-1", harnesses: [] } as T;
+        return {
+          deviceId: "mac-resolved",
+          harnesses: [{
+            id: "antigravity",
+            label: "Antigravity",
+            command: "agy",
+            args: ["acp"],
+            available: true,
+            probeStatus: "installed",
+            supportsModelSelect: true,
+            supportsSessionResume: true,
+            models: ANTIGRAVITY_LIVE_MODELS,
+          }],
+        } as T;
       },
     });
     const unsub = mobileClient.subscribeAcpCatalogCache(() => { pushes += 1; });
@@ -211,6 +284,7 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       const r1 = await mobileClient.fetchAcpModels("antigravity", "host-1", false);
       assert.equal(r1.models.length, 0);
       assert.equal(mobileClient.getCachedAcpModelsMap("host-1").antigravity, undefined);
+      assert.ok(mobileClient.getAcpModelsRetryAfterMs("antigravity", "host-1") > 0);
 
       // Guarded within 2s
       fakeNow += 1_000;
@@ -229,6 +303,35 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       failModels = true;
       const r3 = await mobileClient.fetchAcpModels("antigravity", "host-1", true);
       assert.equal(r3.models.length, 28);
+
+      // Product P1-3: fetchAcpHarnesses(undefined) returning deviceId="mac-resolved" mirrors models under BOTH __auto__ AND mac-resolved!
+      mobileClient.clearAcpDiscoveryCache();
+      await mobileClient.fetchAcpHarnesses(undefined, false);
+      assert.equal(mobileClient.getCachedAcpModelsMap(undefined).antigravity?.length, 28);
+      assert.equal(mobileClient.getCachedAcpModelsMap("mac-resolved").antigravity?.length, 28, "Mobile must mirror modelsCache under mergedRes.deviceId");
+
+      // QA P0-4: refresh=true bypasses in-flight refresh=false AND clearGen blocks stale write-back!
+      mobileClient.clearAcpDiscoveryCache();
+      failModels = false;
+      releaseSlowMobile = () => {};
+      const slowNormal = mobileClient.fetchAcpModels("antigravity", "host-1", false);
+      const fastForce = mobileClient.fetchAcpModels("antigravity", "host-1", true);
+      await fastForce;
+      assert.equal(mobileClient.getCachedAcpModelsMap("host-1").antigravity?.length, 28);
+      mobileClient.clearAcpDiscoveryCache();
+      const releaseFn = releaseSlowMobile;
+      releaseSlowMobile = null;
+      releaseFn?.();
+      await slowNormal;
+      assert.equal(mobileClient.getCachedAcpModelsMap("host-1").antigravity, undefined, "stale mobile response after clear must not repopulate cache");
+
+      // QA P0-5: pairing/token scope change clears cache & notifies subscribers!
+      await mobileClient.fetchAcpHarnesses("host-1", false);
+      assert.equal(mobileClient.getCachedAcpHarnesses("host-1").length, 1);
+      const pushesBefore = pushes;
+      pairingScope = "https://pocket.example.com::phone-2::gen2";
+      assert.deepEqual(mobileClient.getCachedAcpHarnesses("host-1"), []);
+      assert.ok(pushes > pushesBefore, "pairing scope change must clear cache and notify subscribers");
     } finally {
       unsub();
       Date.now = origDateNow;
@@ -251,6 +354,7 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       import {
         clearAcpDiscoveryCache,
         fetchAcpHarnesses,
+        getAcpCatalogClearGen,
         getCachedAcpHarnesses,
         subscribeAcpCatalogCache,
       } from "./src/lib/assistant";
@@ -258,9 +362,13 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       import { AssistantUnifiedModelPopover } from "./src/components/AssistantUnifiedModelPopover";
 
       const MODELS_28 = ${JSON.stringify(ANTIGRAVITY_LIVE_MODELS)};
+      const HOST_B_MODELS = [{ id: "host-b-alpha", label: "Host B Alpha", isDefault: true, thinkingLevels: ["low", "high"] }];
       const w = window;
       let modelFetchCount = 0;
+      let refreshModelFetchCount = 0;
+      let hostBModelFetchCount = 0;
       let serverReturnFull = false;
+      let holdRefreshResolve = null;
 
       settingsStore.set({ server: "https://pocket.example.com" });
       clearAcpDiscoveryCache();
@@ -268,8 +376,25 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       window.fetch = async (input) => {
         const url = String(input);
         if (url.includes("/v1/assistant/acp/models")) {
+          if (url.includes("deviceId=host-b")) {
+            hostBModelFetchCount += 1;
+            w.__HOST_B_MODEL_FETCHES__ = hostBModelFetchCount;
+            return new Response(JSON.stringify({ deviceId: "host-b", harness: "antigravity", models: HOST_B_MODELS }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
           modelFetchCount += 1;
           w.__MODEL_FETCH_COUNT__ = modelFetchCount;
+          if (url.includes("refresh=1")) {
+            refreshModelFetchCount += 1;
+            w.__REFRESH_MODEL_FETCH_COUNT__ = refreshModelFetchCount;
+            await new Promise((resolve) => { holdRefreshResolve = resolve; });
+            return new Response(JSON.stringify({ deviceId: "host-mac", harness: "antigravity", models: MODELS_28 }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
           if (!serverReturnFull) {
             return new Response(JSON.stringify({ deviceId: "host-mac", harness: "antigravity", models: [] }), {
               status: 200,
@@ -305,29 +430,41 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       };
 
       w.__MODEL_FETCH_COUNT__ = 0;
+      w.__REFRESH_MODEL_FETCH_COUNT__ = 0;
+      w.__HOST_B_MODEL_FETCHES__ = 0;
       w.__SELECTED__ = null;
 
       function TestHarness() {
+        const [deviceId, setDeviceId] = useState("host-mac");
         const [harnesses, setHarnesses] = useState([]);
         const [scanning, setScanning] = useState(true);
         const [selected, setSelected] = useState({ harness: "antigravity", model: "" });
+        const scopeRef = React.useRef({ deviceId: "host-mac", clearGen: getAcpCatalogClearGen() });
 
         useEffect(() => {
           const sync = () => {
-            const latest = getCachedAcpHarnesses("host-mac");
+            const cg = getAcpCatalogClearGen();
+            const latest = getCachedAcpHarnesses(deviceId);
+            if (scopeRef.current.deviceId !== deviceId || scopeRef.current.clearGen !== cg) {
+              scopeRef.current = { deviceId, clearGen: cg };
+              setHarnesses(latest);
+              return;
+            }
             if (latest.length > 0) setHarnesses(latest);
           };
+          sync();
           return subscribeAcpCatalogCache(sync);
-        }, []);
+        }, [deviceId]);
 
-        w.__ALLOW_FULL_MODELS__ = () => {
-          serverReturnFull = true;
-        };
+        w.__ALLOW_FULL_MODELS__ = () => { serverReturnFull = true; };
         w.__TRIGGER_LIVE_SWR_PUSH__ = async () => {
           serverReturnFull = true;
           await fetchAcpHarnesses("host-mac", true);
         };
         w.__SET_SCANNING__ = (flag) => setScanning(Boolean(flag));
+        w.__RELEASE_MANUAL_REFRESH__ = () => { holdRefreshResolve?.(); holdRefreshResolve = null; };
+        w.__SWITCH_DEVICE__ = (nextDev) => setDeviceId(nextDev);
+        w.__CLEAR_CACHE__ = () => clearAcpDiscoveryCache();
         w.__TRIGGER_EMPTY_HARNESS_FETCH__ = async () => {
           serverReturnFull = false;
           const res = await fetchAcpHarnesses("host-mac", true);
@@ -342,7 +479,7 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
             cfg: {
               rev: 1,
               executionMode: "acp",
-              acp: { harness: selected.harness, model: selected.model, deviceId: "host-mac", effort: "high", fallbacks: [], fallbackToModel: true, permissionMode: "auto" },
+              acp: { harness: selected.harness, model: selected.model, deviceId, effort: "high", fallbacks: [], fallbackToModel: true, permissionMode: "auto" },
               providers: [],
               models: [],
               voice: { enabled: false, provider: null, voice: null, speed: 1 },
@@ -477,6 +614,13 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
       const selected = await browser.evalJson("window.__SELECTED__");
       assert.deepEqual(selected, { harness: "antigravity", model: "gemini-4-neon" });
 
+      // Product P1-1: clicking manual refresh button MUST keep all 28 models visible (0 flash-to-empty) while refresh=1 is in-flight!
+      await browser.evalJson(`document.querySelector('button[aria-label="重新检测智能体"]').click()`);
+      await browser.waitFor("window.__REFRESH_MODEL_FETCH_COUNT__ >= 1");
+      const visibleDuringRefresh = await browser.evalJson(`Boolean(document.querySelector('[data-testid="ump-model-antigravity-gemini-4-neon"]'))`);
+      assert.equal(visibleDuringRefresh, true, "manual refresh MUST preserve visible 28 models with zero flash-to-empty");
+      await browser.evalJson("window.__RELEASE_MANUAL_REFRESH__()");
+
       // Light + Dark theme geometry, zero-clipping & elementFromPoint zero-occlusion gate
       for (const theme of ["light", "dark"] as const) {
         await browser.evalJson(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
@@ -514,6 +658,17 @@ describe("TICK-B15 Track 3: Client SWR empty-poison protection, live subscriptio
         assert.deepEqual(audit.occluded, [], `[${theme}] zero buttons may be occluded on elementFromPoint hit-test`);
         assert.ok(audit.checkedButtons >= 5);
       }
+
+      // QA P0-5: switching activeDeviceId from host-mac -> host-b MUST clear host-mac's 28 models (0 cross-host bleed) and load host-b!
+      await browser.evalJson(`window.__SWITCH_DEVICE__("host-b")`);
+      await browser.waitFor("window.__HOST_B_MODEL_FETCHES__ >= 1");
+      await browser.waitFor(`Boolean(document.querySelector('[data-testid="ump-model-antigravity-host-b-alpha"]'))`);
+      const bledFromHostA = await browser.evalJson(`Boolean(
+        document.querySelector('[data-testid="ump-model-antigravity-gemini-4-carbon"]') ||
+        document.querySelector('[data-testid="ump-model-antigravity-gemini-4-hydrogen"]') ||
+        document.querySelector('[data-testid="ump-model-antigravity-agy-model-5"]')
+      )`);
+      assert.equal(bledFromHostA, false, "switching activeDeviceId must NOT leak previous host's cached models");
 
       assert.deepEqual(browser.consoleErrors, [], "zero console errors allowed");
       assert.deepEqual(browser.pageErrors, [], "zero uncaught page errors allowed");

@@ -39,20 +39,16 @@ import { AddModelSheet } from "../../components/AddModelSheet";
 import { ModelBrandIcon } from "../../components/ModelBrandIcon";
 import {
   changeConfig,
-  fetchAcpHarnesses,
-  fetchAcpModels,
-  getCachedAcpHarnesses,
-  getCachedAcpModelsMap,
   loadConfig,
   modelKey,
   PROTOCOL_LABEL,
   providerName,
-  subscribeAcpCatalogCache,
   testModel,
   useAssistantConfig,
   useConfigWatch,
   type ModelTest,
 } from "../../lib/assistantConfig";
+import { useMobileAcpCatalog } from "../../lib/useMobileAcpCatalog";
 import { mergeMobileAcpHarnesses } from "../../lib/mobileAssistantOnboarding";
 import { modelErrorText } from "../../lib/modelErrors";
 import { relTime } from "../../lib/format";
@@ -82,57 +78,17 @@ export default function ModelsScreen() {
   const activeAcpDeviceId = config?.acp?.deviceId;
   const activeAcpModel = config?.acp?.model || "";
   const activeAcpEffort = config?.acp?.effort || "";
-  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(activeAcpDeviceId));
-  const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>(() => getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness] ?? []);
-  const lastAcpHarnessRef = useRef(activeAcpHarness);
   const [acpModelSearch, setAcpModelSearch] = useState("");
   const [acpModelVisibleLimit, setAcpModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
-  const [scanningAcp, setScanningAcp] = useState(false);
-  const [loadingAcpModels, setLoadingAcpModels] = useState(false);
   const [showAllHarnesses, setShowAllHarnesses] = useState(false);
-
-  const scanAcpHarnesses = useCallback(async (refresh = false) => {
-    setScanningAcp(true);
-    try {
-      const res = await fetchAcpHarnesses(activeAcpDeviceId, refresh);
-      if (res.harnesses.length > 0) setAcpHarnesses(res.harnesses);
-      if (refresh) {
-        const count = res.harnesses.filter((h) => h.available).length;
-        setToast({ text: count > 0 ? `已检测到 ${count} 款就绪智能体` : "暂未检测到已安装的本地智能体" });
-      }
-    } finally { setScanningAcp(false); }
-  }, [activeAcpDeviceId]);
-
-  useEffect(() => {
-    const sync = () => {
-      const h = getCachedAcpHarnesses(activeAcpDeviceId);
-      if (h.length > 0) setAcpHarnesses(h);
-      const m = getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness];
-      if (m?.length) setAcpLiveModels(m);
-    };
-    sync();
-    return subscribeAcpCatalogCache(sync);
-  }, [activeAcpDeviceId, activeAcpHarness]);
-
-  useEffect(() => { if (config?.executionMode === "acp") void scanAcpHarnesses(false); }, [config?.executionMode, scanAcpHarnesses]);
+  const onScanToast = useCallback((text: string) => setToast({ text }), []);
+  const { acpHarnesses, acpLiveModels, scanningAcp, loadingAcpModels, scanAcpHarnesses } = useMobileAcpCatalog({
+    enabled: config?.executionMode === "acp",
+    activeDeviceId: activeAcpDeviceId,
+    activeHarness: activeAcpHarness,
+    onScanToast,
+  });
   useEffect(() => { setAcpModelSearch(""); setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS); }, [activeAcpHarness]);
-
-  useEffect(() => {
-    if (config?.executionMode !== "acp" || !activeAcpHarness) return;
-    let cancelled = false;
-    const switched = lastAcpHarnessRef.current !== activeAcpHarness;
-    lastAcpHarnessRef.current = activeAcpHarness;
-    const fromScan = acpHarnesses.find((h) => h.id === activeAcpHarness)?.models;
-    const immediate = fromScan?.length ? fromScan : getCachedAcpModelsMap(activeAcpDeviceId)[activeAcpHarness];
-    if (immediate?.length) { setAcpLiveModels(immediate); setLoadingAcpModels(false); return; }
-    if (switched) setAcpLiveModels([]);
-    setLoadingAcpModels(true);
-    void fetchAcpModels(activeAcpHarness, activeAcpDeviceId, false)
-      .then((res) => { if (!cancelled && res.models.length > 0) setAcpLiveModels(res.models); })
-      .catch(() => {})
-      .finally(() => { if (!cancelled) setLoadingAcpModels(false); });
-    return () => { cancelled = true; };
-  }, [acpHarnesses, activeAcpDeviceId, activeAcpHarness, config?.executionMode]);
 
   const mergedAcpHarnesses = useMemo(() => mergeMobileAcpHarnesses(acpHarnesses), [acpHarnesses]);
   const readyAcpHarnesses = useMemo(() => mergedAcpHarnesses.filter((h) => h.available), [mergedAcpHarnesses]);
@@ -308,17 +264,17 @@ export default function ModelsScreen() {
             <View style={{ gap: space.sm }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 18, flex: 1 }}>
-                  {scanningAcp
-                    ? "正在检测电脑上的智能体…"
-                    : readyAcpHarnesses.length > 0
-                      ? `已检测到 ${readyAcpHarnesses.length} 款本机智能体 · 当前：${formatAcpHarnessLabel(activeAcpHarness)}`
+                  {readyAcpHarnesses.length > 0
+                    ? `已检测到 ${readyAcpHarnesses.length} 款本机智能体 · 当前：${formatAcpHarnessLabel(activeAcpHarness)}`
+                    : scanningAcp
+                      ? "正在检测电脑上的智能体…"
                       : `当前：${formatAcpHarnessLabel(activeAcpHarness)}`}
                   {activeAcpModel
                     ? ` · ${formatUserModelDisplayName(activeAcpModel, { harnessId: activeAcpHarness })}`
                     : ""}
                 </Text>
-                <Pressable onPress={() => void scanAcpHarnesses(true)} hitSlop={8}>
-                  <Text style={{ color: p.accentText, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+                <Pressable disabled={scanningAcp} onPress={() => void scanAcpHarnesses(true)} hitSlop={8}>
+                  <Text style={{ color: scanningAcp ? p.muted : p.accentText, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
                     {scanningAcp ? "检测中…" : "重新检测"}
                   </Text>
                 </Pressable>

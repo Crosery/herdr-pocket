@@ -7,6 +7,7 @@ import {
 import {
   ACP_CLIENT_EMPTY_RETRY_MS,
   fetchAcpModels,
+  getAcpCatalogClearGen,
   getAcpModelsRetryAfterMs,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
@@ -18,6 +19,17 @@ import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnes
 const MAX_EMPTY_AUTO_RETRIES_PER_HARNESS = 3;
 /** Small timer slack preventing OS/V8 setTimeout quantization from firing 1ms before the retry guard expires. */
 const RETRY_TIMER_QUANTIZATION_SLACK_MS = 25;
+
+function retryScopeKey(deviceId: string | undefined, harnessId: string): string {
+  return `${deviceId?.trim() || "__auto__"}::${harnessId}`;
+}
+
+function isNonRetryableUnavailable(target: MergedAcpHarnessOption | null | undefined): boolean {
+  if (!target) return false;
+  if (target.authRequired || target.probeStatus === "auth_required") return true;
+  if (target.probed && !target.available && formatAcpProbeStatus(target).isMissing) return true;
+  return false;
+}
 
 export function useAcpPopoverCatalog(opts: {
   harnesses: readonly AcpHarnessInfoView[];
@@ -34,24 +46,43 @@ export function useAcpPopoverCatalog(opts: {
   const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
   const [emptyRetryNonce, setEmptyRetryNonce] = useState(0);
   const reqSeq = useRef(0);
+  const lastScopeRef = useRef({ deviceId: activeDeviceId, clearGen: getAcpCatalogClearGen() });
   const lastEmptyAtRef = useRef<Record<string, number>>({});
   const emptyRetryCountRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     const syncFromCache = () => {
+      const curClearGen = getAcpCatalogClearGen();
+      const clearGenChanged = lastScopeRef.current.clearGen !== curClearGen;
+      const scopeChanged = lastScopeRef.current.deviceId !== activeDeviceId || clearGenChanged;
       const latestHarnesses = getCachedAcpHarnesses(activeDeviceId);
+      const cachedModels = getCachedAcpModelsMap(activeDeviceId);
+
+      if (scopeChanged) {
+        lastScopeRef.current = { deviceId: activeDeviceId, clearGen: curClearGen };
+        reqSeq.current += 1;
+        setLoadingModelsFor(null);
+        setCachedHarnesses(latestHarnesses);
+        setProbedModelsByHarness(cachedModels);
+        if (clearGenChanged) {
+          lastEmptyAtRef.current = {};
+          emptyRetryCountRef.current = {};
+        }
+        return;
+      }
+
       if (latestHarnesses.length > 0) {
         setCachedHarnesses(latestHarnesses);
       }
-      const cachedModels = getCachedAcpModelsMap(activeDeviceId);
       setProbedModelsByHarness((prev) => {
         let changed = false;
         const next = { ...prev };
         for (const [id, models] of Object.entries(cachedModels)) {
           if (models.length > 0 && prev[id] !== models) {
             next[id] = models;
-            delete lastEmptyAtRef.current[id];
-            delete emptyRetryCountRef.current[id];
+            const sKey = retryScopeKey(activeDeviceId, id);
+            delete lastEmptyAtRef.current[sKey];
+            delete emptyRetryCountRef.current[sKey];
             changed = true;
           }
         }
@@ -94,23 +125,28 @@ export function useAcpPopoverCatalog(opts: {
   const loadHarnessModels = useCallback(
     async (harnessId: string, force = false) => {
       const target = mergedHarnesses.find((h) => h.id === harnessId);
-      const targetStatus = target ? formatAcpProbeStatus(target) : null;
-      if (target && target.probed && !target.available && targetStatus?.isMissing && !force) return;
+      if (!force && isNonRetryableUnavailable(target)) return;
+      const sKey = retryScopeKey(activeDeviceId, harnessId);
+      if (force) {
+        delete lastEmptyAtRef.current[sKey];
+        delete emptyRetryCountRef.current[sKey];
+      }
       const seq = ++reqSeq.current;
       setLoadingModelsFor(harnessId);
       try {
         const res = await fetchAcpModels(harnessId, activeDeviceId, force);
         if (seq !== reqSeq.current) return;
         if (res.models.length > 0) {
-          delete lastEmptyAtRef.current[harnessId];
-          delete emptyRetryCountRef.current[harnessId];
+          delete lastEmptyAtRef.current[sKey];
+          delete emptyRetryCountRef.current[sKey];
           setProbedModelsByHarness((prev) => ({ ...prev, [harnessId]: res.models }));
         } else {
-          lastEmptyAtRef.current[harnessId] = Date.now();
+          lastEmptyAtRef.current[sKey] = Date.now();
           setEmptyRetryNonce((n) => n + 1);
         }
       } catch {
-        lastEmptyAtRef.current[harnessId] = Date.now();
+        if (seq !== reqSeq.current) return;
+        lastEmptyAtRef.current[sKey] = Date.now();
         setEmptyRetryNonce((n) => n + 1);
       } finally {
         if (seq === reqSeq.current) setLoadingModelsFor(null);
@@ -123,22 +159,21 @@ export function useAcpPopoverCatalog(opts: {
     if (!activePaneHarnessId) return;
     if (loadingModelsFor === activePaneHarnessId) return;
     if ((effectiveLiveModelsByHarness[activePaneHarnessId]?.length ?? 0) > 0) return;
-    if (activePaneHarness?.probed && !activePaneHarness.available && formatAcpProbeStatus(activePaneHarness).isMissing) {
-      return;
-    }
-    const lastEmpty = lastEmptyAtRef.current[activePaneHarnessId];
+    if (isNonRetryableUnavailable(activePaneHarness)) return;
+    const sKey = retryScopeKey(activeDeviceId, activePaneHarnessId);
+    const lastEmpty = lastEmptyAtRef.current[sKey];
     const retryAfterMs = getAcpModelsRetryAfterMs(activePaneHarnessId, activeDeviceId);
     const now = Date.now();
     if (lastEmpty === undefined && retryAfterMs === 0) {
       void loadHarnessModels(activePaneHarnessId, false);
       return;
     }
-    const attempts = emptyRetryCountRef.current[activePaneHarnessId] ?? 0;
+    const attempts = emptyRetryCountRef.current[sKey] ?? 0;
     if (attempts >= MAX_EMPTY_AUTO_RETRIES_PER_HARNESS) return;
     const localRemaining = lastEmpty !== undefined ? Math.max(0, ACP_CLIENT_EMPTY_RETRY_MS - (now - lastEmpty)) : 0;
     const delayMs = Math.max(retryAfterMs, localRemaining) + RETRY_TIMER_QUANTIZATION_SLACK_MS;
     const timer = setTimeout(() => {
-      emptyRetryCountRef.current[activePaneHarnessId] = attempts + 1;
+      emptyRetryCountRef.current[sKey] = attempts + 1;
       void loadHarnessModels(activePaneHarnessId, false);
     }, delayMs);
     return () => clearTimeout(timer);

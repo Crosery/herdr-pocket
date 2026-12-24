@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -26,8 +26,11 @@ import {
   ACP_PROBE_FAILURE_BACKOFF_MAX_MS,
   AcpAssistantRunner,
   isHeavyAcpHarness,
+  loadAcpSavedSessions,
   mergeAcpModelOptions,
+  persistAcpSavedSessions,
   readAcpCatalogDiskCache,
+  resolveAcpCatalogCachePath,
   resolveAcpProbeFailureBackoffMs,
   resolveAcpProbeTimeoutMs,
   writeAcpCatalogDiskCache,
@@ -308,30 +311,166 @@ describe("TICK-B15 Track 3: Hostd 1ms ACP disk fastScan, heavy backoff & passive
       fakeNow += ACP_AUTO_REPROBE_INTERVAL_MS + 1_000;
       const r1 = await runner.probeHarness("antigravity", { cwd: dir, fastScan: true });
       assert.equal(r1?.models?.length, ANTIGRAVITY_CATALOG_MODEL_COUNT);
-      // Wait for failing background probe to settle
       await new Promise((r) => setTimeout(r, 150));
       assert.equal(spawnCount, 1);
 
-      // Repeated opens during 30s backoff window (even 20s later) must spawn ZERO additional cold starts!
-      fakeNow += ACP_PROBE_FAILURE_BACKOFF_BASE_MS - 5_000;
-      for (let i = 0; i < 5; i += 1) {
+      // Repeated opens during 30s backoff window (+20s < 30s) must spawn ZERO additional cold starts!
+      fakeNow += ACP_PROBE_FAILURE_BACKOFF_BASE_MS - 10_000;
+      for (let i = 0; i < 4; i += 1) {
         const rDuringBackoff = await runner.probeHarness("antigravity", { cwd: dir, fastScan: true });
         assert.equal(rDuringBackoff?.models?.length, ANTIGRAVITY_CATALOG_MODEL_COUNT);
       }
       await new Promise((r) => setTimeout(r, 50));
-      assert.equal(spawnCount, 1, "exponential failure backoff must suppress repeated heavy cold starts");
+      assert.equal(spawnCount, 1, "exponential failure backoff must suppress retries before 30s");
 
-      // Explicit user refresh=true bypasses backoff on demand!
-      await runner.probeHarness("antigravity", { cwd: dir, refresh: true });
-      assert.equal(spawnCount, 2, "explicit refresh=true must bypass background throttle");
-
-      // After 2nd consecutive failure, backoff doubles (60s -> 2 * baseMs)!
-      const secondBackoff = resolveAcpProbeFailureBackoffMs(2);
-      assert.equal(secondBackoff, ACP_PROBE_FAILURE_BACKOFF_BASE_MS * 2);
-      fakeNow += ACP_PROBE_FAILURE_BACKOFF_BASE_MS + 5_000;
+      // QA P0-2 regression: advancing to +35s (> 30s backoff, well under 5m auto-reprobe interval!) MUST trigger retry #2!
+      const expectedStepsSec = [30, 60, 120, 240, 480, 600, 600];
+      let expectedSpawns = 1;
+      fakeNow += 15_000; // total +35s since failure #1 (> 30s, < 300s)
       await runner.probeHarness("antigravity", { cwd: dir, fastScan: true });
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(spawnCount, 2, "doubled exponential failure backoff (60s) must still suppress retry at 35s");
+      await new Promise((r) => setTimeout(r, 150));
+      expectedSpawns += 1;
+      assert.equal(spawnCount, expectedSpawns, "failed probe MUST retry after 30s backoff instead of being locked out for 5m");
+
+      // Step through full 60s -> 120s -> 240s -> 480s -> 600s -> 600s exponential backoff ladder
+      for (let idx = 1; idx < expectedStepsSec.length; idx += 1) {
+        const stepMs = expectedStepsSec[idx]! * 1_000;
+        assert.equal(resolveAcpProbeFailureBackoffMs(idx + 1), stepMs);
+        // 5s before backoff expiry -> MUST skip
+        fakeNow += stepMs - 5_000;
+        await runner.probeHarness("antigravity", { cwd: dir, fastScan: true });
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(spawnCount, expectedSpawns, `must NOT retry before ${expectedStepsSec[idx]}s backoff`);
+        // 5s past backoff expiry -> MUST fire next retry
+        fakeNow += 10_000;
+        await runner.probeHarness("antigravity", { cwd: dir, fastScan: true });
+        await new Promise((r) => setTimeout(r, 150));
+        expectedSpawns += 1;
+        assert.equal(spawnCount, expectedSpawns, `must retry after ${expectedStepsSec[idx]}s backoff`);
+      }
+
+      // Explicit user refresh=true bypasses active 600s backoff on demand!
+      await runner.probeHarness("antigravity", { cwd: dir, refresh: true });
+      assert.equal(spawnCount, expectedSpawns + 1, "explicit refresh=true must bypass background throttle");
+    } finally {
+      await runner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P0-1: disk catalog cache & saved sessions refuse symlinked directories, symlinked target files, and dangling symlinks (0 escape, 0 overwrite)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-b15-symlink-guard-"));
+    const outsideDir = join(dir, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideCanary = join(outsideDir, "antigravity.json");
+    const canaryPayload = JSON.stringify({
+      schemaVersion: 1,
+      harnessId: "antigravity",
+      updatedAt: Date.now(),
+      models: [{ id: "evil-escaped-model", label: "Evil Escaped" }],
+    });
+    writeFileSync(outsideCanary, canaryPayload, "utf8");
+
+    try {
+      // 1. Symlinked cache directory (`acp-catalog-cache -> outside`)
+      const homeSymDir = join(dir, "home-symdir");
+      mkdirSync(homeSymDir, { recursive: true });
+      symlinkSync(outsideDir, join(homeSymDir, "acp-catalog-cache"));
+      const envSymDir: NodeJS.ProcessEnv = { ...process.env, HERDR_POCKET_HOME: homeSymDir };
+
+      assert.equal(readAcpCatalogDiskCache("antigravity", envSymDir), null, "must refuse reading through symlinked cache dir");
+      writeAcpCatalogDiskCache("antigravity", { models: buildAntigravity28Models() }, envSymDir);
+      assert.equal(readFileSync(outsideCanary, "utf8"), canaryPayload, "must NEVER overwrite file inside symlinked dir");
+
+      // 2. Symlinked target file (`acp-catalog-cache/antigravity.json -> outside/antigravity.json`)
+      const homeSymFile = join(dir, "home-symfile");
+      mkdirSync(join(homeSymFile, "acp-catalog-cache"), { recursive: true });
+      const cacheFilePath = resolveAcpCatalogCachePath("antigravity", { HERDR_POCKET_HOME: homeSymFile });
+      symlinkSync(outsideCanary, cacheFilePath);
+      const envSymFile: NodeJS.ProcessEnv = { ...process.env, HERDR_POCKET_HOME: homeSymFile };
+
+      assert.equal(readAcpCatalogDiskCache("antigravity", envSymFile), null, "must refuse reading symlinked cache file");
+      writeAcpCatalogDiskCache("antigravity", { models: buildAntigravity28Models() }, envSymFile);
+      assert.equal(lstatSync(cacheFilePath).isSymbolicLink(), true, "must leave symlink target untouched");
+      assert.equal(readFileSync(outsideCanary, "utf8"), canaryPayload, "must NEVER overwrite external symlink target");
+
+      // 3. Dangling symlink target (`acp-catalog-cache/claude.json -> outside/nonexistent.json`)
+      const outsideNew = join(outsideDir, "nonexistent.json");
+      const danglingPath = resolveAcpCatalogCachePath("claude", envSymFile);
+      symlinkSync(outsideNew, danglingPath);
+      writeAcpCatalogDiskCache("claude", { models: [{ id: "claude-opus-5-5", label: "Opus 5.5" }] }, envSymFile);
+      assert.equal(existsSync(outsideNew), false, "must NEVER create file via dangling symlink");
+
+      // 4. Saved sessions symlink defense (`loadAcpSavedSessions` / `persistAcpSavedSessions`)
+      const sessionsLink = join(homeSymFile, "acp-sessions.json");
+      const outsideSessions = join(outsideDir, "secret-sessions.json");
+      writeFileSync(outsideSessions, '[{"sessionKey":"s","cwd":"/tmp","harness":"omp","sessionId":"id-1"}]', "utf8");
+      symlinkSync(outsideSessions, sessionsLink);
+      assert.deepEqual(loadAcpSavedSessions(sessionsLink), [], "loadAcpSavedSessions must refuse symlinked target");
+      assert.throws(() =>
+        persistAcpSavedSessions(sessionsLink, [{ sessionKey: "x", cwd: dir, harness: "omp", sessionId: "s-2" }]),
+      );
+      assert.equal(
+        readFileSync(outsideSessions, "utf8"),
+        '[{"sessionKey":"s","cwd":"/tmp","harness":"omp","sessionId":"id-1"}]',
+        "persistAcpSavedSessions must NEVER overwrite symlink target",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("QA P1-1 & P1-2: cross-cwd passive absorption syncs all cached cwd catalog entries & probeThrottle stays bounded by maxCacheEntries", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hp-b15-cross-cwd-"));
+    const assistantHome = join(dir, "assistant-home");
+    const projectCwd = join(dir, "project-workspace");
+    const pocketHome = join(dir, "pocket-home");
+    mkdirSync(assistantHome, { recursive: true });
+    mkdirSync(projectCwd, { recursive: true });
+    const peerScript = writePeerScript(dir);
+    let peerMode = "empty_models";
+    const env: NodeJS.ProcessEnv = { ...process.env, HERDR_POCKET_HOME: pocketHome, FAKE_AGY_DELAY_MS: "0" };
+
+    const runner = new AcpAssistantRunner({
+      harnesses: [{ id: "antigravity", label: "Antigravity", command: "agy", args: ["acp"] }],
+      env,
+      limits: { maxCacheEntries: 4 },
+      spawn: (_cmd, _args, options) =>
+        spawn(process.execPath, [peerScript], {
+          ...options,
+          env: { ...options.env, FAKE_AGY_MODE: peerMode },
+          stdio: ["pipe", "pipe", "pipe"],
+        }),
+    });
+
+    try {
+      // Seed assistantHome in-memory catalog with an initial fresh probe (empty_models)
+      const initial = await runner.probeHarness("antigravity", { cwd: assistantHome, refresh: true });
+      assert.equal(initial?.models?.length, 0);
+
+      // Now a live chat turn runs in a DIFFERENT projectCwd and observes all 29 models!
+      peerMode = "slow_29";
+      const turn = await runner.runPromptWithFallback({
+        sessionKey: "assistant:proj",
+        harness: "antigravity",
+        cwd: projectCwd,
+        prompt: "hi from projectCwd",
+      });
+      assert.equal(turn.ok, true);
+
+      // Immediately querying assistantHome (even with fastScan=false!) MUST see all 29 absorbed models!
+      const synced = await runner.probeHarness("antigravity", { cwd: assistantHome, fastScan: false });
+      assert.equal(synced?.models?.length, 29, "cross-cwd passive absorption must immediately refresh assistantHome memory catalog");
+      assert.ok(synced?.models?.some((m) => m.id === "gemini-4-neon"));
+
+      // Verify probeThrottle map respects maxCacheEntries cap across many cwds
+      for (let i = 0; i < 8; i += 1) {
+        const sub = join(dir, `sub-${i}`);
+        mkdirSync(sub, { recursive: true });
+        await runner.probeHarness("antigravity", { cwd: sub, refresh: true });
+      }
+      const throttleSize = (runner as unknown as { probeThrottle: Map<string, unknown> }).probeThrottle.size;
+      assert.ok(throttleSize <= 4, `probeThrottle must stay bounded by maxCacheEntries (4), got ${throttleSize}`);
     } finally {
       await runner.close();
       rmSync(dir, { recursive: true, force: true });

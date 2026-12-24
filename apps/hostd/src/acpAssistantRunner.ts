@@ -2848,6 +2848,7 @@ export class AcpAssistantRunner {
   private readonly probes = new Map<string, Promise<AcpHarnessInfo>>();
   private readonly catalog = new Map<string, { info: AcpHarnessInfo; expires: number }>();
   private readonly absorbedCatalog = new Map<string, { info: AcpHarnessInfo; updatedAt: number }>();
+  private readonly absorbedByHarness = new Map<string, { info: AcpHarnessInfo; updatedAt: number }>();
   private readonly probeThrottle = new Map<string, AcpProbeThrottleState>();
   private readonly catalogListeners = new Set<(info: AcpHarnessInfo) => void>();
   private closing?: Promise<void>;
@@ -3103,6 +3104,7 @@ export class AcpAssistantRunner {
       this.slots.clear();
       this.catalog.clear();
       this.absorbedCatalog.clear();
+      this.absorbedByHarness.clear();
       this.probeThrottle.clear();
       this.cooling.clear();
     });
@@ -3150,7 +3152,7 @@ export class AcpAssistantRunner {
     const diskCached = useDisk ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels) : null;
     const merged = mergeAbsorbedSessionCatalog<AcpHarnessInfo>({
       config,
-      prevInfo: prevCatalog?.info ?? this.absorbedCatalog.get(key)?.info,
+      prevInfo: prevCatalog?.info ?? this.absorbedCatalog.get(key)?.info ?? this.absorbedByHarness.get(config.id)?.info,
       diskCached,
       observed,
       hasThoughtOption: session.hasThoughtOption,
@@ -3164,8 +3166,27 @@ export class AcpAssistantRunner {
     const now = this.now();
     if (!this.closing) {
       remember(this.absorbedCatalog, key, { info: merged.nextInfo, updatedAt: now }, this.limits.maxCacheEntries);
+      remember(this.absorbedByHarness, config.id, { info: merged.nextInfo, updatedAt: now }, this.limits.maxCacheEntries);
       if (prevCatalog) remember(this.catalog, key, { info: merged.nextInfo, expires: now + this.limits.catalogTtlMs }, this.limits.maxCacheEntries);
-      this.probeThrottle.set(key, { lastAttemptAt: now, lastSuccessAt: now, consecutiveFailures: 0, nextRetryAt: 0 });
+      const suffix = `,${JSON.stringify(config.id)}]`;
+      for (const [entryKey, entry] of [...this.catalog.entries()]) {
+        if (entryKey === key || !entryKey.endsWith(suffix)) continue;
+        const syncedModels = mergeAcpModelOptions(entry.info.models, merged.nextInfo.models, this.limits.maxModels);
+        const syncedInfo: AcpHarnessInfo = {
+          ...entry.info, available: true, probeStatus: "installed",
+          supportsModelSelect: merged.nextInfo.supportsModelSelect || syncedModels.length > 0,
+          ...(merged.nextInfo.version && !entry.info.version ? { version: merged.nextInfo.version } : {}),
+          ...(merged.nextInfo.supportsEffort !== undefined ? { supportsEffort: merged.nextInfo.supportsEffort } : {}),
+          models: syncedModels,
+        };
+        remember(this.catalog, entryKey, { info: syncedInfo, expires: now + this.limits.catalogTtlMs }, this.limits.maxCacheEntries);
+      }
+      for (const [entryKey, entry] of [...this.absorbedCatalog.entries()]) {
+        if (entryKey === key || !entryKey.endsWith(suffix)) continue;
+        const syncedModels = mergeAcpModelOptions(entry.info.models, merged.nextInfo.models, this.limits.maxModels);
+        remember(this.absorbedCatalog, entryKey, { info: { ...entry.info, models: syncedModels }, updatedAt: now }, this.limits.maxCacheEntries);
+      }
+      remember(this.probeThrottle, key, { lastAttemptAt: now, lastSuccessAt: now, consecutiveFailures: 0, nextRetryAt: 0 }, this.limits.maxCacheEntries);
     }
     if (merged.changed) {
       if (useDisk && merged.nextInfo.models?.length) {
@@ -3204,7 +3225,9 @@ export class AcpAssistantRunner {
         return structuredClone(cached.info);
       }
     }
-    const absorbed = !options.refresh && (options.fastScan || options.staleWhileRevalidate) ? this.absorbedCatalog.get(key) : undefined;
+    const absorbed = !options.refresh && (options.fastScan || options.staleWhileRevalidate)
+      ? (this.absorbedCatalog.get(key) ?? this.absorbedByHarness.get(config.id))
+      : undefined;
     if (absorbed?.info.models?.length) {
       if (!this.probes.has(key) && !this.closing && !shouldSkipBackgroundAcpReprobe({
         now: this.now(), isHeavy: isHeavyAcpHarness(config.id), throttle: this.probeThrottle.get(key),
@@ -3265,12 +3288,12 @@ export class AcpAssistantRunner {
     );
     const attemptAt = this.now();
     const prevThrottle = this.probeThrottle.get(key);
-    this.probeThrottle.set(key, {
+    remember(this.probeThrottle, key, {
       lastAttemptAt: attemptAt,
       lastSuccessAt: prevThrottle?.lastSuccessAt ?? 0,
       consecutiveFailures: prevThrottle?.consecutiveFailures ?? 0,
       nextRetryAt: prevThrottle?.nextRetryAt ?? 0,
-    });
+    }, this.limits.maxCacheEntries);
     let sessionOpenTransientFailure = false;
     const probe = this.scheduleProbe(probeBudgetMs, async (signal, deadline) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true, undefined, preResolved);
@@ -3450,9 +3473,9 @@ export class AcpAssistantRunner {
       if (failed) {
         const failures = (curThrottle?.consecutiveFailures ?? 0) + 1;
         const backoffMs = resolveAcpProbeFailureBackoffMs(failures, this.limits.probeFailureBackoffBaseMs, this.limits.probeFailureBackoffMaxMs);
-        this.probeThrottle.set(key, { lastAttemptAt: settledAt, lastSuccessAt: curThrottle?.lastSuccessAt ?? 0, consecutiveFailures: failures, nextRetryAt: settledAt + backoffMs });
+        remember(this.probeThrottle, key, { lastAttemptAt: settledAt, lastSuccessAt: curThrottle?.lastSuccessAt ?? 0, consecutiveFailures: failures, nextRetryAt: settledAt + backoffMs }, this.limits.maxCacheEntries);
       } else {
-        this.probeThrottle.set(key, { lastAttemptAt: settledAt, lastSuccessAt: settledAt, consecutiveFailures: 0, nextRetryAt: 0 });
+        remember(this.probeThrottle, key, { lastAttemptAt: settledAt, lastSuccessAt: settledAt, consecutiveFailures: 0, nextRetryAt: 0 }, this.limits.maxCacheEntries);
       }
       // Never poison the 5-minute catalog cache with an empty model list after a transient session/new failure.
       const ttl = result.available

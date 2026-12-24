@@ -196,10 +196,11 @@ let configLoadSeq = 0;
 let lastAppliedConfigSeq = 0;
 
 useSettings.subscribe((s, prev) => {
-  if (s.server === prev.server) return;
+  if (s.server === prev.server && s.deviceId === prev.deviceId) return;
   generation++;
   lastAppliedConfigSeq = 0;
   useAssistantConfig.setState({ ...EMPTY });
+  clearAcpDiscoveryCache();
   if (isMockServer(s.server)) mockConfig.restart();
 });
 
@@ -313,6 +314,7 @@ export { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT
 
 const mobileAcpCatalog = createMobileAcpCatalogClient({
   getServer: () => useSettings.getState().server,
+  getScopeKey: () => `${useSettings.getState().server ?? ""}::${useSettings.getState().deviceId ?? ""}::${generation}`,
   isDemo: () => demo(),
   mockHarnesses: (deviceId) => mockConfig.acpHarnesses(deviceId),
   mockModels: (harness, deviceId) => mockConfig.acpModels(harness, deviceId),
@@ -321,8 +323,10 @@ const mobileAcpCatalog = createMobileAcpCatalogClient({
 
 export const {
   subscribeAcpCatalogCache,
+  getAcpCatalogClearGen,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
+  getAcpModelsRetryAfterMs,
   clearAcpDiscoveryCache,
   fetchAcpHarnesses,
   fetchAcpModels,

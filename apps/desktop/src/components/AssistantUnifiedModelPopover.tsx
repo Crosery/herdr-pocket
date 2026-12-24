@@ -30,7 +30,6 @@ import {
   type Device,
   type ModelRef,
 } from "@herdr-pocket/protocol";
-import { clearAcpDiscoveryCache } from "../lib/assistant";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { EffortSliderControl } from "./ModelSwitchDropdown";
@@ -368,7 +367,6 @@ export function AssistantUnifiedModelPopover({
             title="重新检测这台电脑已安装的智能体"
             aria-label="重新检测智能体"
             onClick={() => {
-              clearAcpDiscoveryCache();
               onRefreshHarnesses();
               if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
             }}

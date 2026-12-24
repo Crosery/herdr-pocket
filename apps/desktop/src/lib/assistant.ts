@@ -956,6 +956,7 @@ settingsStore.subscribe(() => {
     configDevice = settingsStore.get().deviceId;
     pairingEpoch++;
     assistantConfigStore.set({ config: null, prompts: [], loaded: false, loading: false });
+    clearAcpDiscoveryCache();
   }
   if (nextServer !== lastObservedAssistantServer) {
     lastObservedAssistantServer = nextServer;
@@ -1619,6 +1620,7 @@ export const {
   subscribeAcpModelsCache,
   useAcpCatalogCacheVersion,
   useAcpModelsCacheVersion,
+  getAcpCatalogClearGen,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   getAcpModelsRetryAfterMs,

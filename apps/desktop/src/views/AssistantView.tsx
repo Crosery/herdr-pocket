@@ -137,6 +137,7 @@ import {
   deleteAssistantReminder,
   fetchAcpHarnesses,
   fetchAcpModels,
+  getAcpCatalogClearGen,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   loadAssistant,
@@ -367,23 +368,14 @@ export function AssistantView({
   const [driverMenuMode, setDriverMenuMode] = useState<"model" | "thinking" | null>(null);
   const driverMenuOpen = driverMenuMode === "model";
   const effortMenuOpen = driverMenuMode === "thinking";
-  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() =>
-    getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId),
-  );
+  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId));
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!assistantCfg && (link === "online" || isMockServer(server))) {
-      void loadAssistantConfig();
-    }
-  }, [assistantCfg, link, server]);
+  useEffect(() => { if (!assistantCfg && (link === "online" || isMockServer(server))) void loadAssistantConfig(); }, [assistantCfg, link, server]);
 
   const primaryModel = assistantCfg?.models?.[0] ?? null;
-  const shouldProbeHarnesses =
-    driverMenuOpen ||
-    assistantCfg?.executionMode === "acp" ||
-    Boolean(assistantCfg && !primaryModel);
+  const shouldProbeHarnesses = driverMenuOpen || assistantCfg?.executionMode === "acp" || Boolean(assistantCfg && !primaryModel);
 
   const refreshAcpHarnesses = useCallback(async (force = false) => {
     if (!(link === "online" || isMockServer(server))) return;
@@ -394,10 +386,14 @@ export function AssistantView({
     } catch { /* ignore transient offline host probe */ } finally { setScanningHarnesses(false); }
   }, [assistantCfg?.acp?.deviceId, link, server]);
 
+  const acpScopeRef = useRef({ deviceId: rawAssistantCfg?.acp?.deviceId, clearGen: getAcpCatalogClearGen() });
   useEffect(() => {
     const deviceId = assistantCfg?.acp?.deviceId;
     const syncCached = () => {
+      const clearGen = getAcpCatalogClearGen();
       const latest = getCachedAcpHarnesses(deviceId);
+      const resetScope = acpScopeRef.current.deviceId !== deviceId || acpScopeRef.current.clearGen !== clearGen;
+      if (resetScope) { acpScopeRef.current = { deviceId, clearGen }; setAcpHarnesses(latest); return; }
       if (latest.length > 0) setAcpHarnesses(latest);
     };
     syncCached();
