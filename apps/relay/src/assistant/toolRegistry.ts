@@ -22,8 +22,25 @@ import { clip, oneLine } from "./speech.ts";
 /** Maximum core tool count exposed on casual / lightweight turns. */
 export const CORE_TOOL_BUDGET_CAP = 16;
 
-/** A wake-up reads; it never proposes mutations. */
-export const WAKE_TOOLS = new Set(["read_agent"]);
+/** Lightweight read-only tool set for ambient unwatched background wake-ups. */
+export const BACKGROUND_WAKE_TOOLS = new Set(["read_agent"]);
+
+/** Full read-only multi-source research tool set for user-delegated/watched wake-ups (zero mutations). */
+export const WAKE_TOOLS = new Set([
+  "read_agent",
+  "list_agents",
+  "list_devices",
+  "list_files",
+  "read_file",
+  "search_sessions",
+  "read_session",
+  "read_logs",
+  "recall_memories",
+  "quotas",
+  "alerts",
+  "list_calendar_tasks",
+  "list_reminders",
+]);
 
 export const READ_ONLY_TOOLS = new Set([
   "list_agents", "list_devices", "read_agent", "list_files", "read_file",
