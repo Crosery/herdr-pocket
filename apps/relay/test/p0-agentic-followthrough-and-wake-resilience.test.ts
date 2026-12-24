@@ -1159,7 +1159,7 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     assert.equal(asst.state().reminders.length, 1, "quota-errored onStopped must keep until:'finished' reminder alive");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 1, "paused onStopped must keep DelegatedCommitment alive");
 
-    // Unchanged repeat stop on adv-2 (without quota note) -> clears reminder, keeps commitment alive on paused, stays silent on unchanged
+    // Unchanged repeat stop on adv-2 (even without quota note) must stay suppressed pre-LLM while r-fin survives!
     const wakesBeforeRepeat = wakeCalls;
     nowMs += 60_000;
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
@@ -1167,23 +1167,12 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", sessionKey: "agy:adv", statusSince: nowMs })];
     asst.onAgents("mac-1", currentAgents);
     await sleep(45);
-    assert.equal(wakeCalls, wakesBeforeRepeat + 1);
-    assert.equal(asst.state().reminders.length, 0);
+    assert.equal(wakeCalls, wakesBeforeRepeat, "unchanged paused state with surviving until:'finished' reminder must suppress pre-LLM");
+    assert.equal(notices.length, 2);
+    assert.equal(asst.state().reminders.length, 1, "until:'finished' reminder stays alive across unchanged paused poll");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 1, "paused verdict still keeps DelegatedCommitment alive");
 
-    // Repeat unchanged unwatched stop on adv-2 must stay silent (0 spam)
-    const wakesAfterClear = wakeCalls;
-    const noticesAfterClear = notices.length;
-    nowMs += 60_000;
-    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
-    asst.onAgents("mac-1", currentAgents);
-    currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "done", sessionKey: "agy:adv", statusSince: nowMs })];
-    asst.onAgents("mac-1", currentAgents);
-    await sleep(45);
-    assert.equal(wakeCalls, wakesAfterClear, "unchanged paused commitment must not re-wake LLM");
-    assert.equal(notices.length, noticesAfterClear);
-
-    // Finally recovers and outputs HTML report -> surviving commitment wakes and completes!
+    // Finally recovers and outputs HTML report -> surviving reminder & commitment wake, deliver, and both settle!
     wakeVerdict = `成了\n最终 HTML 报告已在 ${REPORT_PATH} 生成完毕。`;
     nowMs += 120_000;
     currentAgents = [makeAgent({ localId: "master-seal", title: TARGET_TITLE, status: "working", sessionKey: "agy:adv", statusSince: nowMs })];
@@ -1194,8 +1183,9 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
     asst.onAgents("mac-1", currentAgents);
     await sleep(50);
 
-    assert.equal(notices.length, noticesAfterClear + 1, "surviving commitment must wake and deliver final report on recovery");
+    assert.equal(notices.length, 3, "surviving commitment must wake and deliver final report on recovery");
     assert.equal(notices.at(-1)!.verdict, "ok");
+    assert.equal(asst.state().reminders.length, 0, "until:'finished' reminder must clear once final report delivered");
     assert.equal(ftStore.activeForAgent(TARGET_KEY).length, 0, "commitment must complete once final report delivered");
   });
 
@@ -1588,5 +1578,134 @@ describe("P0 TICK-B14-AGENTIC-FOLLOWTHROUGH: isolated wake pools, persistent com
       assert.equal(gate.tryConsume("background"), true, "background pool must recover immediately after NTP rewind");
       assert.equal(gate.tryConsume("user_delegated"), true, "user_delegated pool must recover immediately after NTP rewind");
     }
+  });
+
+  test("10. Round-3 QA Probe E: agent without statusNote returning '等恢复' (verdict='paused') preserves until='finished' reminder, suppresses unchanged repeat LLM wake, and clears on real completion", async (t) => {
+    const store = new Store(":memory:");
+    let nowMs = Date.parse("2026-12-24T13:00:00+08:00");
+    let events: ConvEvent[] = [
+      { id: "pe-0", session: "agy:probe-e", ts: nowMs - 10_000, kind: "assistant_message", text: "准备分析封母盘。" },
+    ];
+    let currentAgents: Agent[] = [
+      makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "idle", sessionKey: "agy:probe-e" }),
+    ];
+    const probeKey = "mac-1/hc:probe-e";
+    const notices: Notice[] = [];
+    let wakeLlmCalls = 0;
+    let wakeResponse = "等恢复\n封母盘原因分析遇到上游限流暂歇，等恢复后会自动续跑。";
+
+    let chatRound = 0;
+    const asst = new Assistant({
+      store,
+      confirm: "never",
+      now: () => nowMs,
+      doneDelayMs: 5,
+      blockedDelayMs: 5,
+      minTurnMs: 0,
+      reminderTickMs: 600_000,
+      promptEpoch: 0,
+      host: {
+        devices: () => [makeDevice()],
+        agents: () => currentAgents,
+        toViewers: () => {},
+        log: () => {},
+        call: (async (_dev: string, method: string) => {
+          if (method === "session.events") return { events };
+          if (method === "terminal.read") return { text: "Rate limited, waiting to resume..." };
+          if (method === "terminal.send") return { ok: true, position: 0 };
+          return {};
+        }) as AssistantHost["call"],
+      },
+      llm: async (req) => {
+        if (isWokenRequest(req)) {
+          wakeLlmCalls += 1;
+          return textResult(wakeResponse);
+        }
+        chatRound += 1;
+        const results = toolResultStrings(req);
+        if (chatRound === 1 || results[0]?.includes("还没发")) {
+          return {
+            model: "test",
+            stopReason: "tool_use",
+            content: [
+              {
+                type: "tool_use",
+                id: `pe-send-${chatRound}`,
+                name: "send_to_agent",
+                input: { agent: TARGET_TITLE, text: "跑完把 HTML 报告发给我", watch: true },
+              },
+            ],
+          };
+        }
+        return textResult("已交代并盯上。");
+      },
+    });
+    t.after(() => {
+      asst.close();
+      store.close();
+    });
+    asst.onNotice((n) => notices.push(n));
+    asst.onAgents("mac-1", currentAgents);
+
+    asst.say("让封母盘原因分析跑完发 HTML 报告", { id: "v1", name: "手机" });
+    await (asst as unknown as { chain: Promise<void> }).chain;
+    assert.equal(asst.state().reminders.length, 1);
+    assert.equal(asst.state().reminders[0]!.until, "finished");
+    const ftStore = (asst as unknown as { followThrough: DelegatedFollowThroughStore }).followThrough;
+    assert.equal(ftStore.activeForAgent(probeKey).length, 1);
+
+    // 1. Agent stops WITHOUT statusNote or errored flag, LLM reads terminal/events and replies '等恢复' (paused)
+    nowMs += 5_000;
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "working", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    nowMs += 10_000;
+    events = [
+      ...events,
+      { id: "pe-1", session: "agy:probe-e", ts: nowMs - 8_000, kind: "user_message", text: "跑完把 HTML 报告发给我" },
+      { id: "pe-2", session: "agy:probe-e", ts: nowMs, kind: "assistant_message", text: "上游限流暂停，等待恢复。" },
+    ];
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "done", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    await sleep(45);
+
+    assert.equal(wakeLlmCalls, 1);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0]!.verdict, "paused");
+    assert.equal(asst.state().reminders.length, 1, "Probe E: until='finished' reminder MUST survive onStopped verdict='paused' even without statusNote");
+    assert.equal(ftStore.activeForAgent(probeKey).length, 1, "Probe E: DelegatedCommitment MUST stay active");
+
+    // 2. Identical unchanged second onStopped on pe-2 MUST suppress pre-LLM (no extra LLM call, no spam!)
+    nowMs += 60_000;
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "working", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "done", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    await sleep(45);
+
+    assert.equal(wakeLlmCalls, 1, "Probe E: unchanged repeat stop with surviving until='finished' reminder must NOT re-invoke LLM");
+    assert.equal(notices.length, 1, "Probe E: unchanged repeat stop must emit 0 duplicate notices");
+    assert.equal(asst.state().reminders.length, 1);
+
+    // 3. Agent actually finishes with new event pe-3 and verdict='ok' -> delivers final report, clears reminder & settles commitment!
+    wakeResponse = `成了\n封母盘原因分析已全部完成，HTML 报告已生成在 ${REPORT_PATH}。`;
+    nowMs += 120_000;
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "working", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    nowMs += 10_000;
+    events = [
+      ...events,
+      { id: "pe-3", session: "agy:probe-e", ts: nowMs, kind: "assistant_message", text: `分析完成，报告输出在 ${REPORT_PATH}` },
+    ];
+    currentAgents = [makeAgent({ localId: "probe-e", title: TARGET_TITLE, status: "done", sessionKey: "agy:probe-e", statusSince: nowMs })];
+    asst.onAgents("mac-1", currentAgents);
+    await sleep(50);
+
+    assert.equal(wakeLlmCalls, 2);
+    assert.equal(notices.length, 2);
+    assert.equal(notices[1]!.kind, "reminder");
+    assert.equal(notices[1]!.verdict, "ok");
+    assert.match(`${notices[1]!.body}\n${notices[1]!.details ?? ""}`, /master-seal-root-cause\.html/);
+    assert.equal(asst.state().reminders.length, 0, "Probe E: until='finished' reminder must clear once real verdict='ok' completes");
+    assert.equal(ftStore.activeForAgent(probeKey).length, 0, "Probe E: DelegatedCommitment must settle to completed");
   });
 });

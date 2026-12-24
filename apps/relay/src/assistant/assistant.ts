@@ -7949,9 +7949,15 @@ export class Assistant {
     const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching, userInteracted, buildFollowThroughPromptSection(activeCommitments, "finished"));
     if (this.closed) return;
 
-    // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) or zero new events skips LLM.
+    // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) skips LLM.
+    // Also suppresses unchanged non-progress repeats when a surviving `until="finished"` watcher keeps the same interactionToken.
+    const unchangedWatchingRepeat =
+      watching.length > 0 &&
+      Boolean(prevFp) &&
+      prevFp!.interactionToken === interactionToken &&
+      NON_PROGRESS_WAKE_VERDICTS.has(prevFp!.verdict);
     if (
-      !watching.length &&
+      (!watching.length || unchangedWatchingRepeat) &&
       finished &&
       prevFp &&
       this.isExactWakeFingerprintMatch(prevFp, finished.lastEventId, finished.wants, finished.terminalHash)
@@ -8100,7 +8106,11 @@ export class Assistant {
         ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.workingSince.get(stop.key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}`;
     const hasQuotaNote = isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
-    if (!hasQuotaNote) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
+    const keepWatching =
+      hasQuotaNote ||
+      ((finished?.hasNewEvents ?? true) &&
+        (verdict === "paused" || verdict === "running" || verdict === "progress" || (verdict === "stopped" && !told)));
+    if (!keepWatching) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
     const emitted = await this.emit(
       {
         kind: watching.length ? "reminder" : "done",
