@@ -3,6 +3,7 @@
  * Herdr Pocket Tea House (Experimental Multi-Device E2EE Social Network).
  */
 import type { TeaSealedVaultEnvelope, TeaSenderKeyWrapEnvelope } from "./teaCrypto.ts";
+import type { TeaDeviceGrantRequestRecord, TeaDeviceKeyGrantEnvelope } from "./teaDeviceGrant.ts";
 
 /** Ephemeral single-use invite TTL: strictly 15 minutes. */
 export const TEA_INVITE_TTL_MS = 15 * 60 * 1000;
@@ -230,8 +231,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
     isEmptyShell: false,
     deviceLabel,
     summaryLine: deviceLabel
-      ? `已在 ${deviceLabel} 初始化过伙伴${countsSuffix}`
-      : `已在其他设备初始化过伙伴${countsSuffix}`,
+      ? `已在 ${deviceLabel} 使用过伙伴${countsSuffix}`
+      : `已在其他设备使用过伙伴${countsSuffix}`,
   };
 }
 
@@ -380,30 +381,14 @@ export type TeaRoomUpdateReason =
 export type TeaRelayEvent =
   | { kind: "vault_updated"; accountId: string; identityId: string; version: number; byDeviceId: string }
   | { kind: "identity_reset"; accountId: string; byDeviceId: string; resetAt: number }
+  | { kind: "device_key_grant_requested"; grant: TeaDeviceGrantRequestRecord }
+  | { kind: "device_key_grant_fulfilled"; requestId: string; envelope: TeaDeviceKeyGrantEnvelope }
   | { kind: "invite_consumed"; roomId: string; inviteKind: TeaInviteKind; peerIdentityId: string }
   | { kind: "peer_updated"; peerIdentityId: string; pinned: boolean }
   | { kind: "peer_removed"; peerIdentityId: string; roomId?: string }
   | { kind: "profile_updated"; identityId: string }
-  | {
-      kind: "peer_consult_request";
-      consultId: string;
-      roomId: string;
-      requesterIdentityId: string;
-      requesterDisplayName: string;
-      targetIdentityId: string;
-      question: string;
-      createdAt: number;
-    }
-  | {
-      kind: "peer_consult_reply";
-      consultId: string;
-      roomId: string;
-      requesterIdentityId: string;
-      responderIdentityId: string;
-      responderDisplayName: string;
-      reply: string;
-      repliedAt: number;
-    };
+  | { kind: "peer_consult_request"; consultId: string; roomId: string; requesterIdentityId: string; requesterDisplayName: string; targetIdentityId: string; question: string; createdAt: number }
+  | { kind: "peer_consult_reply"; consultId: string; roomId: string; requesterIdentityId: string; responderIdentityId: string; responderDisplayName: string; reply: string; repliedAt: number };
 
 /**
  * Partial user profile update accepted by `PATCH /v1/tea/identity`. Omitted fields are kept;

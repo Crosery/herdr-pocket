@@ -46,6 +46,12 @@ import { assetUrl } from "./bridge";
 import { isMockServer } from "./mock";
 import { getActiveToken, restRequest } from "./relay";
 import { createStore, liveStore, settingsStore } from "./store";
+import {
+  createDesktopTeaKeyStorage,
+  desktopVaultSyncStorageKey,
+  hydrateDesktopTeaVaultSyncKey,
+  persistDesktopTeaVaultSyncKey,
+} from "./teaNativeKeys";
 
 export type TeaRosterFilter = "all" | "dm" | "group";
 export type TeaSideCardTab = "assistant" | "teahouse";
@@ -122,6 +128,7 @@ const INITIAL_TEA_STATE: TeaHouseStoreState = {
   initializing: false,
   vaultLocked: false,
   vaultMeta: null,
+  pendingDeviceGrant: null,
   error: null,
   identity: null,
   peers: [],
@@ -161,7 +168,6 @@ const activeTeaSurfaceTokens = new Set<string>();
 let nextTeaSurfaceTokenSeq = 1;
 const LEGACY_SURFACE_TOKEN = "__legacy__";
 
-const VAULT_SYNC_KEY_STORAGE_PREFIX = "herdr.tea.vaultSyncKey.v1.";
 const DEMO_DEFAULT_USER_NAME = "我的伙伴";
 const DEFAULT_TEA_AVATAR_ID: TeaProfileAvatarId = DEFAULT_ASSISTANT_AVATAR_ID;
 const LIVE_ANIMATED_XIAOYANG_ASSET = "companions/color-xiaoyang/working.webp";
@@ -302,37 +308,21 @@ export function resolveTeaSelfAnimatedAvatarSrc(snapshot = assistantAvatarStore.
   return resolveTeaSelfAvatar(snapshot, { animated: true }).src;
 }
 
-function vaultSyncKeyStorageKey(serverUrl: string): string {
-  const normalized = serverUrl.trim().replace(/\/+$/, "").toLowerCase() || "default";
-  return `${VAULT_SYNC_KEY_STORAGE_PREFIX}${normalized}`;
-}
-
-/**
- * Returns a client-only high-entropy 256-bit vault sync key (stored strictly locally,
- * NEVER derived from `serverUrl` and NEVER sent to the Relay).
- * Only local `demo://` / `mock://` mode uses an ephemeral in-memory random secret.
- */
 export function getOrCreateLocalTeaVaultSyncKey(serverUrl: string, demoMode: boolean): string {
   if (demoMode) {
-    if (!ephemeralDemoVaultSecret) {
-      ephemeralDemoVaultSecret = generateTeaVaultSyncKey();
-    }
+    if (!ephemeralDemoVaultSecret) ephemeralDemoVaultSecret = generateTeaVaultSyncKey();
     return ephemeralDemoVaultSecret;
   }
-  const keyName = vaultSyncKeyStorageKey(serverUrl);
+  const keyName = desktopVaultSyncStorageKey(serverUrl);
   try {
     if (typeof localStorage !== "undefined") {
       const existing = localStorage.getItem(keyName)?.trim();
-      if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) {
-        return existing;
-      }
+      if (existing && existing.length >= 8 && !/^herdr-tea-vault-default::/i.test(existing)) return existing;
       const generated = generateTeaVaultSyncKey();
       localStorage.setItem(keyName, generated);
       return generated;
     }
-  } catch {
-    // Fall back to in-memory random key if storage is unavailable.
-  }
+  } catch { /* fallback to in-memory key */ }
   return generateTeaVaultSyncKey();
 }
 
@@ -342,30 +332,6 @@ export function maskTeaVaultSyncKey(secret: string | null | undefined): string {
   if (s.length <= 10) return "••••••••";
   return `${s.slice(0, 6)} · •••••• · ${s.slice(-6)}`;
 }
-
-const webKeyStorage: TeaKeyStorage = {
-  getItem(key) {
-    try {
-      return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
-    } catch {
-      return null;
-    }
-  },
-  setItem(key, value) {
-    try {
-      if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
-    } catch {
-      // ignore quota errors
-    }
-  },
-  removeItem(key) {
-    try {
-      if (typeof localStorage !== "undefined") localStorage.removeItem(key);
-    } catch {
-      // ignore
-    }
-  },
-};
 
 function createRelayTeaTransport(server: string): TeaTransport {
   return {
@@ -384,11 +350,13 @@ let activeEngine: TeaHouseEngine | null = null;
 let activeServerKey: string | null = null;
 let activeDemoHandle: DemoTeaTransportHandle | null = null;
 let activeInitPromise: Promise<unknown> | null = null;
+let ensureStartInFlight: { key: string; promise: Promise<TeaHouseEngine | null> } | null = null;
 let inFlightPreviewInviteUrl: string | null = null;
 let enablingInviteUrlInFlight: string | null = null;
 let unsubWsFrames: (() => void) | null = null;
 let unsubDemoFrames: (() => void) | null = null;
 let unsubLiveLink: (() => void) | null = null;
+let unsubFocusPoll: (() => void) | null = null;
 let unsubAssistantAvatar: (() => void) | null = null;
 let explicitAvatarOverride: string | null = null;
 let avatarSyncInFlightKey: string | null = null;
@@ -506,16 +474,20 @@ export function stopTeaHouse(opts?: { clearIncomingInvites?: boolean }): void {
   unsubDemoFrames = null;
   unsubLiveLink?.();
   unsubLiveLink = null;
+  unsubFocusPoll?.();
+  unsubFocusPoll = null;
   unsubAssistantAvatar?.();
   unsubAssistantAvatar = null;
   explicitAvatarOverride = null;
   avatarSyncInFlightKey = null;
   lastFailedAvatarSyncKey = null;
   lastObservedAssistantProtocolId = resolveSyncedTeaProtocolAvatarId();
+  activeEngine?.dispose();
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
   activeInitPromise = null;
+  ensureStartInFlight = null;
   activeTeaSurfaceTokens.clear();
   const prev = teaHouseStore.get();
   const clearIncoming = opts?.clearIncomingInvites === true;
@@ -528,7 +500,7 @@ export function stopTeaHouse(opts?: { clearIncomingInvites?: boolean }): void {
   });
 }
 
-function attachTeaHouseEngine(): TeaHouseEngine | null {
+function attachTeaHouseEngine(hydratedPairSecret?: string): TeaHouseEngine | null {
   if (assistantStore.get().settings.teaHouseEnabled !== true) {
     if (activeEngine) stopTeaHouse();
     return null;
@@ -561,16 +533,8 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
     !demoMode && typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)
       ? window.location.origin
       : undefined;
-  const universalInviteBaseUrl =
-    !demoMode && /^https?:\/\//i.test(server)
-      ? server
-      : webOrigin;
-
-  const pairSecret = getOrCreateLocalTeaVaultSyncKey(server, demoMode);
-
-  // Never overwrite the user's Tea House `displayName` with the assistant's name:
-  // on a real Relay, omit `displayName` & `avatarId` so Relay preserves any stored user profile.
-  // In local demo mode, seed `avatarId` from the user's live synced assistant companion instead of hardcoding.
+  const universalInviteBaseUrl = !demoMode && /^https?:\/\//i.test(server) ? server : webOrigin;
+  const pairSecret = hydratedPairSecret || getOrCreateLocalTeaVaultSyncKey(server, demoMode);
   const syncedProtocolAvatarId = resolveSyncedTeaProtocolAvatarId();
   lastObservedAssistantProtocolId = syncedProtocolAvatarId;
   const engine = new TeaHouseEngine({
@@ -578,46 +542,39 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
     deviceId,
     accountId: TEA_DEFAULT_ACCOUNT_ID,
     pairSecret,
+    autoHealEmptyShell: !demoMode,
     ...(demoMode ? { displayName: DEMO_DEFAULT_USER_NAME, avatarId: syncedProtocolAvatarId } : {}),
     webOrigin,
     ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
-    storage: demoMode ? undefined : webKeyStorage,
+    storage: demoMode ? undefined : createDesktopTeaKeyStorage(server),
+    onVaultSyncKeyReceived: async (grantedSecret) => {
+      if (demoMode) ephemeralDemoVaultSecret = grantedSecret;
+      else await persistDesktopTeaVaultSyncKey(server, grantedSecret);
+      if (activeEngine === engine) teaHouseStore.set((prev) => ({ ...prev, vaultSyncKey: grantedSecret }));
+    },
     onChange: (snap) => applyEngineSnapshot(snap, engine),
     onIncomingMessage: (msg, room) => {
       const cur = teaHouseStore.get();
-      const viewingThisRoom = cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId);
-      if (viewingThisRoom) return;
+      if (cur.teaSurfaceActive && (cur.activeRoomId === msg.roomId || cur.sideThreadRoomId === msg.roomId)) return;
       const roomTitle = room?.title || msg.senderDisplayName || "好友";
       const preview = msg.verified ? msg.text.replace(/\s+/g, " ").trim() : "收到一条新消息";
       teaHouseStore.set((prev) => ({
         ...prev,
-        unreadByRoom: {
-          ...prev.unreadByRoom,
-          [msg.roomId]: Math.max(prev.unreadByRoom[msg.roomId] ?? 0, 1),
-        },
+        unreadByRoom: { ...prev.unreadByRoom, [msg.roomId]: Math.max(prev.unreadByRoom[msg.roomId] ?? 0, 1) },
         latestIncomingAlert: {
-          id: msg.msgId,
-          roomId: msg.roomId,
-          roomTitle,
-          senderName: msg.senderDisplayName || roomTitle,
+          id: msg.msgId, roomId: msg.roomId, roomTitle, senderName: msg.senderDisplayName || roomTitle,
           ...(msg.senderAvatarId ? { senderAvatarId: msg.senderAvatarId } : {}),
-          preview: preview || "发来一条新消息",
-          createdAt: msg.createdAt,
+          preview: preview || "发来一条新消息", createdAt: msg.createdAt,
         },
       }));
     },
   });
   activeEngine = engine;
   teaHouseStore.set((prev) => ({
-    ...prev,
-    sideTab: prevSideTab,
-    sideSubView: prevSideSubView,
-    sideExpanded: prevSideExpanded,
-    isDemoMode: demoMode,
-    vaultSyncKey: pairSecret,
+    ...prev, sideTab: prevSideTab, sideSubView: prevSideSubView, sideExpanded: prevSideExpanded,
+    isDemoMode: demoMode, vaultSyncKey: pairSecret,
   }));
 
-  // Keep built-in Tea House avatar synced with assistant avatar switches (never touches `displayName`).
   unsubAssistantAvatar = assistantAvatarStore.subscribe(() => {
     if (assistantStore.get().settings.teaHouseEnabled !== true) return;
     const nextProtocolId = resolveSyncedTeaProtocolAvatarId();
@@ -636,27 +593,33 @@ function attachTeaHouseEngine(): TeaHouseEngine | null {
     });
   } else {
     unsubWsFrames = registerTeaFrameListener((frame: ServerFrame) => {
-      if (
-        frame.type === "tea_message" ||
-        frame.type === "tea_room_update" ||
-        frame.type === "tea_event"
-      ) {
+      if (frame.type === "tea_message" || frame.type === "tea_room_update" || frame.type === "tea_event") {
         void engine.handleServerFrame(frame as TeaIncomingServerFrame).catch(() => {});
       }
     });
     lastLiveStatus = liveStore.get().link;
     unsubLiveLink = liveStore.subscribe(() => {
       const nextLink = liveStore.get().link;
-      if (
-        nextLink === "online" &&
-        lastLiveStatus !== "online" &&
-        assistantStore.get().settings.teaHouseEnabled === true
-      ) {
+      if (nextLink === "online" && lastLiveStatus !== "online" && assistantStore.get().settings.teaHouseEnabled === true) {
         lastFailedAvatarSyncKey = null;
-        void engine.syncAll().catch(() => {});
+        if (engine.getSnapshot().vaultLocked) void engine.pollPendingDeviceGrant().catch(() => {});
+        else void engine.syncAll().catch(() => {});
       }
       lastLiveStatus = nextLink;
     });
+    if (typeof window !== "undefined") {
+      const onWake = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        if (assistantStore.get().settings.teaHouseEnabled !== true || activeEngine !== engine) return;
+        if (engine.getSnapshot().vaultLocked) void engine.pollPendingDeviceGrant().catch(() => {});
+      };
+      window.addEventListener("focus", onWake);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onWake);
+      unsubFocusPoll = () => {
+        window.removeEventListener("focus", onWake);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
+      };
+    }
   }
 
   return engine;
@@ -674,37 +637,59 @@ async function hydrateFederationLocalInfo(
 }
 
 export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
-  const engine = attachTeaHouseEngine();
-  if (!engine) return null;
+  if (assistantStore.get().settings.teaHouseEnabled !== true) {
+    if (activeEngine) stopTeaHouse();
+    return null;
+  }
+  const st = settingsStore.get();
+  const server = st.server || "demo://local";
+  const deviceId = st.deviceId || "desktop-local";
+  const demoMode = isMockServer(server);
+  const scopeKey = `${server}::${deviceId}`;
 
-  const snap = engine.getSnapshot();
-  if (!snap.ready) {
-    if (!activeInitPromise) {
-      const targetEngine = engine;
-      const p = targetEngine.init().finally(() => {
-        if (activeInitPromise === p) {
-          activeInitPromise = null;
-        }
-      });
-      activeInitPromise = p;
+  if (ensureStartInFlight && ensureStartInFlight.key === scopeKey) {
+    return ensureStartInFlight.promise;
+  }
+
+  const run = (async (): Promise<TeaHouseEngine | null> => {
+    const hydratedSecret = !demoMode ? await hydrateDesktopTeaVaultSyncKey(server).catch(() => undefined) : undefined;
+    const latest = settingsStore.get();
+    if (
+      assistantStore.get().settings.teaHouseEnabled !== true ||
+      `${latest.server || "demo://local"}::${latest.deviceId || "desktop-local"}` !== scopeKey
+    ) {
+      return null;
     }
-    await activeInitPromise;
-    if (activeEngine !== engine) return null;
+    const engine = attachTeaHouseEngine(hydratedSecret);
+    if (!engine) return null;
+
+    const snap = engine.getSnapshot();
+    if (!snap.ready) {
+      if (!activeInitPromise) {
+        const targetEngine = engine;
+        const p = targetEngine.init().finally(() => {
+          if (activeInitPromise === p) activeInitPromise = null;
+        });
+        activeInitPromise = p;
+      }
+      await activeInitPromise;
+      if (activeEngine !== engine) return null;
+    }
+
+    reconcileSyncedProtocolAvatar(engine);
+    if (!teaHouseStore.get().isDemoMode) void hydrateFederationLocalInfo(engine, false);
+    const pendingUrl = capturePendingLocationInvite();
+    if (pendingUrl) void handleIncomingTeaInviteUrl(pendingUrl).catch(() => {});
+    return engine;
+  })();
+
+  const flight = { key: scopeKey, promise: run };
+  ensureStartInFlight = flight;
+  try {
+    return await run;
+  } finally {
+    if (ensureStartInFlight === flight) ensureStartInFlight = null;
   }
-
-  reconcileSyncedProtocolAvatar(engine);
-
-  if (!teaHouseStore.get().isDemoMode) {
-    void hydrateFederationLocalInfo(engine, false);
-  }
-
-  // Check if the page was opened via a ?teaInvite=...#k=... link
-  const pendingUrl = capturePendingLocationInvite();
-  if (pendingUrl) {
-    void handleIncomingTeaInviteUrl(pendingUrl).catch(() => {});
-  }
-
-  return engine;
 }
 
 export function resolveTeaAvatarSrc(avatarId?: string | null): string {
@@ -752,7 +737,7 @@ export function resolveTeaSelfName(
   const realName = identity?.displayName?.trim();
   if (realName && realName !== TEA_FALLBACK_DISPLAY_NAME) return realName;
   if (opts?.vaultLocked) {
-    return opts.hasSocialData === false ? "伙伴待初始化" : "多端同步待解锁";
+    return "同步加密钥匙中";
   }
   const customAsst = opts?.assistantCustomName?.trim();
   if (customAsst) return customAsst;
@@ -1040,7 +1025,7 @@ export async function previewTeaInviteLink(rawLink: string): Promise<TeaPendingC
   const eng = await ensureTeaHouseStarted();
   if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   if (eng.getSnapshot().vaultLocked) {
-    throw new Error("伙伴多端同步待解锁，请先前往伙伴解锁或一键初始化后再添加好友");
+    throw new Error("正在等待已登录设备自动同步加密钥匙，同步完成后即可添加好友");
   }
   inFlightPreviewInviteUrl = clean;
   try {
@@ -1337,7 +1322,36 @@ function syncDesktopHydrationAndReplayIncomingInvite(): void {
   }
 }
 
-assistantStore.subscribe(syncDesktopHydrationAndReplayIncomingInvite);
+function maybeStartBackgroundTeaGranter(): void {
+  if (assistantStore.get().settings.teaHouseEnabled !== true) return;
+  if (liveStore.get().link !== "online") return;
+  const server = settingsStore.get().server || "";
+  if (!server || isMockServer(server)) return;
+  if (activeEngine || activeInitPromise || ensureStartInFlight) return;
+  void ensureTeaHouseStarted().catch(() => {});
+}
+
+let lastObservedServer = settingsStore.get().server || "";
+let lastObservedDeviceId = settingsStore.get().deviceId || "";
+settingsStore.subscribe(() => {
+  const st = settingsStore.get();
+  const nextServer = st.server || "";
+  const nextDeviceId = st.deviceId || "";
+  if (nextServer !== lastObservedServer || nextDeviceId !== lastObservedDeviceId) {
+    lastObservedServer = nextServer;
+    lastObservedDeviceId = nextDeviceId;
+    if (activeEngine || activeServerKey || ensureStartInFlight) {
+      stopTeaHouse();
+      maybeStartBackgroundTeaGranter();
+    }
+  }
+});
+
+assistantStore.subscribe(() => {
+  syncDesktopHydrationAndReplayIncomingInvite();
+  maybeStartBackgroundTeaGranter();
+});
+liveStore.subscribe(maybeStartBackgroundTeaGranter);
 
 export function setTeaCreateGroupOpen(open: boolean): void {
   teaHouseStore.set((prev) => ({ ...prev, createGroupOpen: open }));
@@ -1367,26 +1381,14 @@ export async function resetAndInitTeaHouse(): Promise<TeaPublicIdentity> {
   const identity = await engine.resetAndReinitialize({
     newPairSecret: freshSecret,
     avatarId: resolveSyncedTeaProtocolAvatarId(),
-    onResetConfirmed: () => {
+    onResetConfirmed: async () => {
       explicitAvatarOverride = null;
       avatarSyncInFlightKey = null;
       lastFailedAvatarSyncKey = null;
-      if (demoMode) {
-        ephemeralDemoVaultSecret = freshSecret;
-      } else {
-        try {
-          if (typeof localStorage !== "undefined") {
-            localStorage.setItem(vaultSyncKeyStorageKey(server), freshSecret);
-          }
-        } catch {
-          // ignore storage errors
-        }
-      }
+      if (demoMode) ephemeralDemoVaultSecret = freshSecret;
+      else await persistDesktopTeaVaultSyncKey(server, freshSecret);
       teaHouseStore.set((prev) => ({
-        ...prev,
-        vaultSyncKey: freshSecret,
-        activeInvite: null,
-        confirmInvite: null,
+        ...prev, vaultSyncKey: freshSecret, activeInvite: null, confirmInvite: null,
       }));
     },
   });
@@ -1413,17 +1415,8 @@ export async function applyTeaVaultSyncKey(secret: string): Promise<boolean> {
   const st = settingsStore.get();
   const server = st.server || "demo://local";
   const demoMode = isMockServer(server);
-  if (demoMode) {
-    ephemeralDemoVaultSecret = clean;
-  } else {
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(vaultSyncKeyStorageKey(server), clean);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }
+  if (demoMode) ephemeralDemoVaultSecret = clean;
+  else await persistDesktopTeaVaultSyncKey(server, clean);
   teaHouseStore.set((prev) => ({ ...prev, vaultSyncKey: clean }));
   if (activeEngine) {
     await activeEngine.rekeyVault(clean);

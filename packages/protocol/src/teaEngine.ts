@@ -10,67 +10,34 @@
  * - Ephemeral 15-minute single-use invite links with `#k=` fragment isolation
  */
 import {
-  buildTeaUniversalInviteUrl,
-  computePairwiseSasFingerprint,
-  computeTeaFingerprint,
-  computeTeaInviteHandshakeMac,
-  decryptTeaDmMessage,
-  decryptTeaGroupMessage,
-  deriveTeaIdentityId,
-  encryptTeaDmMessage,
-  encryptTeaGroupMessage,
-  generateGroupSenderKey,
-  generateTeaFederationNonce,
-  generateTeaIdentityKeys,
-  generateTeaInviteHandshakeKey,
-  generateTeaMessageId,
-  openTeaDeviceVault,
-  sealTeaDeviceVault,
-  signTeaDeviceBindProof,
-  signTeaFederationAcceptProof,
-  signTeaFederationDelegation,
-  signTeaFederationHubInviteProof,
-  unwrapGroupSenderKey,
-  verifyTeaInviteHandshakeMac,
-  wrapGroupSenderKey,
-  type TeaIdentityKeys,
-  type TeaSenderKeyWrapEnvelope,
+  buildTeaUniversalInviteUrl, computePairwiseSasFingerprint, computeTeaFingerprint,
+  computeTeaInviteHandshakeMac, decryptTeaDmMessage, decryptTeaGroupMessage, deriveTeaIdentityId,
+  encryptTeaDmMessage, encryptTeaGroupMessage, generateGroupSenderKey, generateTeaFederationNonce,
+  generateTeaIdentityKeys, generateTeaInviteHandshakeKey, generateTeaMessageId,
+  openTeaDeviceVault, sealTeaDeviceVault, signTeaDeviceBindProof, signTeaFederationAcceptProof,
+  signTeaFederationDelegation, signTeaFederationHubInviteProof, unwrapGroupSenderKey,
+  verifyTeaInviteHandshakeMac, wrapGroupSenderKey, type TeaIdentityKeys, type TeaSenderKeyWrapEnvelope,
 } from "./teaCrypto.ts";
 import {
-  TEA_DEFAULT_ACCOUNT_ID,
-  TEA_DEFAULT_CATCHUP_LIMIT,
-  TEA_INVITE_TTL_MS,
-  buildTeaInviteUrl,
-  deterministicTeaDmRoomId,
-  TEA_FALLBACK_DISPLAY_NAME,
-  isSameTeaRelayBaseUrl,
-  normalizeTeaAccountId,
-  normalizeTeaBio,
-  normalizeTeaProfilePatch,
-  normalizeTeaRelayBaseUrl,
-  normalizeTeaSpecialties,
-  normalizeTeaStatusText,
-  normalizeTeaTitle,
-  parseTeaInviteLinkWithRelay,
-  type TeaBootstrapResponse,
-  type TeaCatchupResponse,
-  type TeaDecryptedMessage,
-  type TeaDeviceVaultRecord,
-  type TeaEncryptedMessageEnvelope,
-  type TeaFederationConfigResponse,
-  type TeaFederationLocalInfo,
-  type TeaIdentityResetResponse,
-  type TeaInviteCreated,
-  type TeaInviteKind,
-  type TeaInvitePreview,
-  type TeaPeerView,
-  type TeaProfilePatch,
-  type TeaPublicIdentity,
-  type TeaRelayEvent,
-  type TeaRoomMemberView,
-  type TeaRoomSummary,
-  type TeaRoomUpdateReason,
-  type TeaVaultGetResponse,
+  TEA_DEVICE_GRANT_FAST_WAIT_MS, TEA_DEVICE_GRANT_MIN_TTL_MS, validateTeaIdentityKeys,
+  type TeaDeviceKeyGrantEnvelope, type TeaPendingDeviceGrantState,
+} from "./teaDeviceGrant.ts";
+import {
+  awaitTeaDeviceGrantFulfillment, finalizeDeviceGrantBind, fulfillSingleDeviceGrant,
+  openAndConsumeDeviceGrant, pollSingleDeviceGrantStatus, processAllPendingDeviceGrants,
+  resealCloudVaultIfDrifted, reuseOrRequestTeaDeviceGrantSession, runSilentEmptyShellReset,
+  toPendingGrantSnapshot, type ActivePendingGrantSession,
+} from "./teaDeviceGrantFlow.ts";
+import {
+  TEA_DEFAULT_ACCOUNT_ID, TEA_DEFAULT_CATCHUP_LIMIT, TEA_FALLBACK_DISPLAY_NAME, TEA_INVITE_TTL_MS,
+  buildTeaInviteUrl, deterministicTeaDmRoomId, isSameTeaRelayBaseUrl, normalizeTeaAccountId,
+  normalizeTeaBio, normalizeTeaProfilePatch, normalizeTeaRelayBaseUrl, normalizeTeaSpecialties,
+  normalizeTeaStatusText, normalizeTeaTitle, parseTeaInviteLinkWithRelay, type TeaBootstrapResponse,
+  type TeaCatchupResponse, type TeaDecryptedMessage, type TeaDeviceVaultRecord,
+  type TeaEncryptedMessageEnvelope, type TeaFederationConfigResponse, type TeaFederationLocalInfo,
+  type TeaIdentityResetResponse, type TeaInviteCreated, type TeaInviteKind, type TeaInvitePreview,
+  type TeaPeerView, type TeaProfilePatch, type TeaPublicIdentity, type TeaRelayEvent,
+  type TeaRoomMemberView, type TeaRoomSummary, type TeaRoomUpdateReason, type TeaVaultGetResponse,
   type TeaVaultMeta,
 } from "./teaProtocol.ts";
 
@@ -95,6 +62,7 @@ export interface TeaEngineSnapshot {
   initializing: boolean;
   vaultLocked: boolean;
   vaultMeta: TeaVaultMeta | null;
+  pendingDeviceGrant?: TeaPendingDeviceGrantState | null;
   error: string | null;
   identity: TeaPublicIdentity | null;
   peers: TeaPeerView[];
@@ -109,22 +77,20 @@ export interface TeaEngineOptions {
   deviceId: string;
   accountId?: string;
   pairSecret: string;
-  /**
-   * Initial display name for a brand-new identity only. Omit it to let the Relay keep the
-   * user's own profile (or fall back to the paired device name). An identity already stored
-   * on the Relay is never renamed by `init()`; use `updateProfile()` for explicit edits.
-   */
   displayName?: string;
   avatarId?: string;
   webOrigin?: string;
-  /** Optional HTTP(S) Relay base URL used to generate clickable `https://<relay>/tea/invite/<token>#k=<key>` invite links. */
   universalInviteBaseUrl?: string;
-  /** True when backed by local offline demo transport (cannot reach remote Relays). */
   isDemoMode?: boolean;
   storage?: TeaKeyStorage;
   onChange?: (snapshot: TeaEngineSnapshot) => void;
-  /** Fires whenever a newly decrypted live message arrives from another user/assistant. */
   onIncomingMessage?: (message: TeaDecryptedMessage, room: TeaRoomSummary | null) => void;
+  /** Invoked when a verified `vaultSyncKey` arrives via X25519 grant or empty-shell silent heal. */
+  onVaultSyncKeyReceived?: (vaultSyncKey: string) => Promise<void> | void;
+  /** Opt-in zero-init silent rebuild when `hasSocialData === false` and no sibling granter responds. */
+  autoHealEmptyShell?: boolean;
+  /** Fast-wait window (ms) for online sibling grant fulfillment; defaults to `TEA_DEVICE_GRANT_FAST_WAIT_MS`. */
+  deviceGrantFastWaitMs?: number;
 }
 
 export interface TeaIncomingServerFrame {
@@ -153,6 +119,17 @@ export class TeaHouseEngine {
   private readonly storage?: TeaKeyStorage;
   private readonly onChange?: (snapshot: TeaEngineSnapshot) => void;
   private readonly onIncomingMessage?: (message: TeaDecryptedMessage, room: TeaRoomSummary | null) => void;
+  private readonly onVaultSyncKeyReceived?: (vaultSyncKey: string) => Promise<void> | void;
+  private readonly autoHealEmptyShell: boolean;
+  private readonly deviceGrantFastWaitMs: number;
+  private activePendingGrant: ActivePendingGrantSession | null = null;
+  private pendingGrantRenewTimer: ReturnType<typeof setTimeout> | null = null;
+  private fulfillingGrantIds = new Set<string>();
+  private deferredGrantInFlight = false;
+  private bootstrapConfirmedIdentity = false;
+  private stateEpoch = 0;
+  private storageQueue: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   private displayName: string | null;
   private avatarId?: string;
@@ -193,6 +170,9 @@ export class TeaHouseEngine {
     this.storage = opts.storage;
     this.onChange = opts.onChange;
     this.onIncomingMessage = opts.onIncomingMessage;
+    this.onVaultSyncKeyReceived = opts.onVaultSyncKeyReceived;
+    this.autoHealEmptyShell = opts.autoHealEmptyShell === true;
+    this.deviceGrantFastWaitMs = opts.deviceGrantFastWaitMs ?? TEA_DEVICE_GRANT_FAST_WAIT_MS;
   }
 
   private storageKey(): string {
@@ -210,17 +190,10 @@ export class TeaHouseEngine {
       if (count > 0) unreadByRoom[rid] = count;
     }
     return {
-      ready: this.ready,
-      initializing: this.initializing,
-      vaultLocked: this.vaultLocked,
-      vaultMeta: this.vaultMeta,
-      error: this.error,
-      identity: this.identity,
-      peers: this.peers,
-      rooms,
-      messagesByRoom,
-      unreadByRoom,
-      activeRoomId: this.activeRoomId,
+      ready: this.ready, initializing: this.initializing, vaultLocked: this.vaultLocked,
+      vaultMeta: this.vaultMeta, pendingDeviceGrant: toPendingGrantSnapshot(this.activePendingGrant),
+      error: this.error, identity: this.identity, peers: this.peers, rooms,
+      messagesByRoom, unreadByRoom, activeRoomId: this.activeRoomId,
     };
   }
 
@@ -244,7 +217,65 @@ export class TeaHouseEngine {
     this.onChange?.(this.getSnapshot());
   }
 
-  async init(): Promise<TeaPublicIdentity> {
+  private enqueueStorageSet(expectedEpoch: number, keys: TeaIdentityKeys): Promise<void> {
+    if (!this.storage) return Promise.resolve();
+    const st = this.storage;
+    const key = this.storageKey();
+    const payload = JSON.stringify(keys);
+    const next = this.storageQueue.then(async () => {
+      if (this.stateEpoch !== expectedEpoch) return;
+      await st.setItem(key, payload);
+    });
+    this.storageQueue = next.catch(() => {});
+    return next;
+  }
+
+  private enqueueStorageRemove(expectedEpoch: number): Promise<void> {
+    if (!this.storage) return Promise.resolve();
+    const st = this.storage;
+    const key = this.storageKey();
+    const next = this.storageQueue.then(async () => {
+      if (this.stateEpoch !== expectedEpoch) return;
+      await st.removeItem(key);
+    });
+    this.storageQueue = next.catch(() => {});
+    return next;
+  }
+
+  private clearPendingGrantTimer(): void {
+    if (this.pendingGrantRenewTimer) { clearTimeout(this.pendingGrantRenewTimer); this.pendingGrantRenewTimer = null; }
+  }
+
+  private schedulePendingGrantRenewal(): void {
+    this.clearPendingGrantTimer();
+    if (this.disposed || this.isDemo || !this.vaultLocked || !this.activePendingGrant) return;
+    const delayMs = Math.max(TEA_DEVICE_GRANT_MIN_TTL_MS, this.activePendingGrant.expiresAt - Date.now());
+    const t = setTimeout(() => {
+      this.pendingGrantRenewTimer = null;
+      if (this.disposed || this.ready || this.initializing || !this.vaultLocked) return;
+      this.activePendingGrant = null;
+      void this.init({ allowSilentEmptyShellHeal: false }).catch(() => {});
+    }, delayMs);
+    (t as { unref?: () => void }).unref?.();
+    this.pendingGrantRenewTimer = t;
+  }
+
+  /** Tears down background renewal timers & waiters cleanly on logout / server switch. */
+  dispose(): void {
+    this.disposed = true;
+    this.clearPendingGrantTimer();
+    this.activePendingGrant = null;
+  }
+
+  private async readValidatedLocalKeys(): Promise<TeaIdentityKeys | null> {
+    if (!this.storage) return null;
+    await this.storageQueue;
+    const cached = await this.storage.getItem(this.storageKey());
+    if (!cached) return null;
+    try { return validateTeaIdentityKeys(JSON.parse(cached)); } catch { return null; }
+  }
+
+  async init(initOpts?: { allowSilentEmptyShellHeal?: boolean }): Promise<TeaPublicIdentity> {
     if (this.ready && this.identity && this.keys) return this.identity;
     if (this.initPromise) return this.initPromise;
 
@@ -255,9 +286,9 @@ export class TeaHouseEngine {
 
     const run = (async (): Promise<TeaPublicIdentity> => {
       try {
-        // 1. Check Relay encrypted vault first so PC and Mobile share the exact same identity.
         let keys: TeaIdentityKeys | null = null;
         let vaultExistsOnRelay = false;
+        let localSelfHealedCloudVault: TeaDeviceVaultRecord | null = null;
         const vaultResp = await this.transport.request<Partial<TeaVaultGetResponse> & {
           vault: TeaDeviceVaultRecord | null;
           identity: TeaPublicIdentity | null;
@@ -268,11 +299,8 @@ export class TeaHouseEngine {
             hasSocialData: vaultResp.hasSocialData,
             peerCount: typeof vaultResp.peerCount === "number" && Number.isFinite(vaultResp.peerCount) ? vaultResp.peerCount : 0,
             roomCount: typeof vaultResp.roomCount === "number" && Number.isFinite(vaultResp.roomCount) ? vaultResp.roomCount : 0,
-            ...(typeof vaultResp.groupCount === "number" && Number.isFinite(vaultResp.groupCount)
-              ? { groupCount: vaultResp.groupCount }
-              : {}),
-            messageCount:
-              typeof vaultResp.messageCount === "number" && Number.isFinite(vaultResp.messageCount) ? vaultResp.messageCount : 0,
+            ...(typeof vaultResp.groupCount === "number" && Number.isFinite(vaultResp.groupCount) ? { groupCount: vaultResp.groupCount } : {}),
+            messageCount: typeof vaultResp.messageCount === "number" && Number.isFinite(vaultResp.messageCount) ? vaultResp.messageCount : 0,
             boundDeviceNames: Array.isArray(vaultResp.boundDeviceNames)
               ? vaultResp.boundDeviceNames.filter((n): n is string => typeof n === "string" && n.trim().length > 0)
               : [],
@@ -281,82 +309,119 @@ export class TeaHouseEngine {
           this.vaultMeta = null;
         }
 
+        const localKeys = await this.readValidatedLocalKeys();
+
         if (vaultResp.vault) {
           vaultExistsOnRelay = true;
           this.vaultVersion = vaultResp.vault.version;
-          keys = await openTeaDeviceVault(this.pairSecret, this.accountId, vaultResp.vault);
+          const expectedId = vaultResp.identity?.identityId ?? vaultResp.vault.identityId;
+          // 1. Local private key priority self-heal (+ drifted cloud vault reseal below).
+          if (localKeys && localKeys.identityId === expectedId) {
+            keys = localKeys;
+            localSelfHealedCloudVault = vaultResp.vault;
+          } else {
+            keys = await openTeaDeviceVault(this.pairSecret, this.accountId, vaultResp.vault);
+          }
+          // 2. Automatic X25519 asymmetric device key grant (reusing unexpired pending session).
+          if (!keys && !this.isDemo && vaultResp.identity?.signPublicKey) {
+            const acquired = await reuseOrRequestTeaDeviceGrantSession({
+              transport: this.transport, accountId: this.accountId,
+              expectedIdentityId: vaultResp.identity.identityId,
+              expectedSignPublicKey: vaultResp.identity.signPublicKey,
+              existing: this.activePendingGrant,
+            });
+            if (acquired) {
+              const grantSession = acquired.session;
+              this.activePendingGrant = grantSession;
+              this.emit();
+              const fulfilled = acquired.immediateEnvelope
+                ? { envelope: acquired.immediateEnvelope, fromWs: false }
+                : await awaitTeaDeviceGrantFulfillment({
+                    transport: this.transport, session: grantSession, fastWaitMs: this.deviceGrantFastWaitMs,
+                  });
+              if (fulfilled) {
+                const opened = await openAndConsumeDeviceGrant({
+                  transport: this.transport, accountId: this.accountId, deviceId: this.deviceId,
+                  session: grantSession, envelope: fulfilled.envelope, consumeOnRelay: fulfilled.fromWs,
+                });
+                if (opened) {
+                  keys = opened.identityKeys;
+                  this.pairSecret = opened.vaultSyncKey;
+                  await this.onVaultSyncKeyReceived?.(opened.vaultSyncKey);
+                  this.activePendingGrant = null;
+                  this.clearPendingGrantTimer();
+                }
+              }
+              if (
+                !keys && this.autoHealEmptyShell && initOpts?.allowSilentEmptyShellHeal !== false &&
+                this.vaultMeta !== null && this.vaultMeta.hasSocialData === false
+              ) {
+                const healEpoch = ++this.stateEpoch;
+                const healed = await runSilentEmptyShellReset({
+                  transport: this.transport, accountId: this.accountId,
+                  removeStoredKeys: () => this.enqueueStorageRemove(healEpoch),
+                  onVaultSyncKeyReceived: this.onVaultSyncKeyReceived,
+                });
+                this.pairSecret = healed.freshSecret;
+                this.activePendingGrant = null;
+                this.clearPendingGrantTimer();
+                vaultExistsOnRelay = false;
+                this.vaultMeta = null;
+                this.vaultVersion = 0;
+                keys = healed.keys;
+              }
+            }
+          }
           if (!keys) {
             this.vaultLocked = true;
-            throw new Error("检测到云端零知识加密密钥库，请在安全核验中输入主设备同步密钥或口令解锁");
+            this.schedulePendingGrantRenewal();
+            throw new Error(
+              this.autoHealEmptyShell
+                ? "正在等待已登录设备自动同步加密钥匙"
+                : "检测到云端密钥库，正在等待已登录设备自动同步加密钥匙",
+            );
           }
           this.vaultLocked = false;
         }
 
-        // 2. Fallback to local persisted keys if Relay had no vault yet.
-        if (!keys && this.storage) {
-          const cached = await this.storage.getItem(this.storageKey());
-          if (cached) {
-            try {
-              const parsed = JSON.parse(cached) as Partial<TeaIdentityKeys>;
-              if (
-                parsed.identityId &&
-                parsed.signPublicKey &&
-                parsed.signPrivateKey &&
-                parsed.dhPublicKey &&
-                parsed.dhPrivateKey &&
-                parsed.fingerprint
-              ) {
-                keys = parsed as TeaIdentityKeys;
-              }
-            } catch {
-              // ignore corrupt local cache
-            }
-          }
-        }
-
-        // 3. First device for this account: generate fresh Ed25519 + X25519 identity.
-        if (!keys) {
-          keys = generateTeaIdentityKeys();
-        }
+        if (!keys && localKeys) keys = localKeys;
+        if (!keys) keys = generateTeaIdentityKeys();
+        const commitEpoch = ++this.stateEpoch;
         this.keys = keys;
+        this.activePendingGrant = null;
+        this.clearPendingGrantTimer();
+        await this.enqueueStorageSet(commitEpoch, keys);
 
-        if (this.storage) {
-          await this.storage.setItem(this.storageKey(), JSON.stringify(keys));
-        }
-
-        // 4. Bind this device to the identity with Ed25519 proof-of-possession. An identity the
-        // Relay already knows keeps the user's own profile: never overwrite it on re-init.
         const proofSignature = signTeaDeviceBindProof(keys, this.deviceId);
-        const keepRelayProfile = vaultResp.identity?.identityId === keys.identityId;
-        const regResp = await this.transport.request<{
-          identity: TeaPublicIdentity;
-          vault: TeaDeviceVaultRecord | null;
-        }>("/v1/tea/identity", {
-          method: "POST",
-          body: {
-            accountId: this.accountId,
-            ...(!keepRelayProfile && this.displayName ? { displayName: this.displayName } : {}),
-            ...(!keepRelayProfile && this.avatarId ? { avatarId: this.avatarId } : {}),
-            signPublicKey: keys.signPublicKey,
-            dhPublicKey: keys.dhPublicKey,
-            proofSignature,
+        const keepRelayProfile = vaultExistsOnRelay && vaultResp.identity?.identityId === keys.identityId;
+        const regResp = await this.transport.request<{ identity: TeaPublicIdentity; vault: TeaDeviceVaultRecord | null }>(
+          "/v1/tea/identity",
+          {
+            method: "POST",
+            body: {
+              accountId: this.accountId,
+              ...(!keepRelayProfile && this.displayName ? { displayName: this.displayName } : {}),
+              ...(!keepRelayProfile && this.avatarId ? { avatarId: this.avatarId } : {}),
+              signPublicKey: keys.signPublicKey, dhPublicKey: keys.dhPublicKey, proofSignature,
+            },
           },
-        });
+        );
         this.identity = regResp.identity;
         this.displayName = regResp.identity.displayName;
         this.avatarId = regResp.identity.avatarId;
 
-        // 5. Upload client-encrypted vault if Relay does not yet store it.
         if (!vaultExistsOnRelay && !regResp.vault) {
           const sealed = await sealTeaDeviceVault(this.pairSecret, this.accountId, keys, 1);
           const putResp = await this.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
-            method: "PUT",
-            body: {
-              accountId: this.accountId,
-              ...sealed,
-            },
+            method: "PUT", body: { accountId: this.accountId, ...sealed },
           });
           this.vaultVersion = putResp.vault?.version ?? 1;
+        } else if (localSelfHealedCloudVault && !this.isDemo) {
+          const resealedVer = await resealCloudVaultIfDrifted({
+            transport: this.transport, accountId: this.accountId, pairSecret: this.pairSecret,
+            keys, cloudVault: regResp.vault ?? localSelfHealedCloudVault,
+          });
+          this.vaultVersion = resealedVer ?? regResp.vault?.version ?? this.vaultVersion;
         } else if (regResp.vault) {
           this.vaultVersion = regResp.vault.version;
         }
@@ -364,7 +429,7 @@ export class TeaHouseEngine {
         this.ready = true;
         this.initializing = false;
         this.vaultLocked = false;
-        await this.syncAll();
+        await this.syncAll({ fromInit: true });
         return this.identity;
       } catch (err) {
         this.initializing = false;
@@ -378,6 +443,69 @@ export class TeaHouseEngine {
 
     this.initPromise = run;
     return run;
+  }
+
+  private async completeDeferredDeviceGrant(envelope: TeaDeviceKeyGrantEnvelope, consumeOnRelay: boolean): Promise<boolean> {
+    if (this.deferredGrantInFlight || this.ready || !this.activePendingGrant) return false;
+    const session = this.activePendingGrant;
+    this.deferredGrantInFlight = true;
+    try {
+      const commitEpoch = ++this.stateEpoch;
+      const bound = await finalizeDeviceGrantBind({
+        transport: this.transport, accountId: this.accountId, deviceId: this.deviceId,
+        persistKeys: (k) => this.enqueueStorageSet(commitEpoch, k),
+        session, envelope, consumeOnRelay, onVaultSyncKeyReceived: this.onVaultSyncKeyReceived,
+      });
+      if (!bound) return false;
+      this.pairSecret = bound.vaultSyncKey;
+      this.keys = bound.keys;
+      this.activePendingGrant = null;
+      this.clearPendingGrantTimer();
+      this.identity = bound.identity;
+      this.displayName = bound.identity.displayName;
+      this.avatarId = bound.identity.avatarId;
+      if (bound.vaultVersion !== undefined) this.vaultVersion = bound.vaultVersion;
+      await this.syncAll({ fromInit: true });
+      this.ready = true;
+      this.initializing = false;
+      this.vaultLocked = false;
+      this.error = null;
+      this.emit();
+      if (!this.isDemo) void this.processPendingDeviceGrants().catch(() => {});
+      return true;
+    } catch { return false; } finally { this.deferredGrantInFlight = false; }
+  }
+
+  /** Fulfills any queued X25519 device key grant requests waiting for this unlocked device. */
+  async processPendingDeviceGrants(): Promise<number> {
+    if (!this.ready || !this.keys || this.isDemo) return 0;
+    return processAllPendingDeviceGrants({
+      transport: this.transport, accountId: this.accountId, deviceId: this.deviceId,
+      granterKeys: this.keys, vaultSyncKey: this.pairSecret, inFlight: this.fulfillingGrantIds,
+    });
+  }
+
+  /** Polls an active pending grant after WS reconnect/focus, renewing cleanly on missing/404/410/expiry. */
+  async pollPendingDeviceGrant(): Promise<boolean> {
+    if (this.ready || this.isDemo || this.disposed) return false;
+    const session = this.activePendingGrant;
+    if (!session || session.expiresAt <= Date.now()) {
+      this.activePendingGrant = null;
+      this.clearPendingGrantTimer();
+      if (this.vaultLocked && !this.initializing) {
+        await this.init({ allowSilentEmptyShellHeal: false }).catch(() => {});
+      }
+      return this.ready;
+    }
+    const polled = await pollSingleDeviceGrantStatus(this.transport, session.requestId);
+    if (polled.kind === "fulfilled") return await this.completeDeferredDeviceGrant(polled.envelope, false);
+    if (polled.kind === "gone") {
+      this.activePendingGrant = null;
+      this.clearPendingGrantTimer();
+      if (!this.initializing) await this.init({ allowSilentEmptyShellHeal: false }).catch(() => {});
+      return this.ready;
+    }
+    return false;
   }
 
   /**
@@ -411,23 +539,14 @@ export class TeaHouseEngine {
   }
 
   private clearLocalIdentityState(): void {
-    this.keys = null;
-    this.identity = null;
-    this.peers = [];
-    this.rooms.clear();
-    this.messagesByRoom.clear();
-    this.msgIdsByRoom.clear();
-    this.lastSeqByRoom.clear();
-    this.unreadByRoom.clear();
-    this.senderKeys.clear();
-    this.ownGroupKeys.clear();
-    this.activeRoomId = null;
-    this.ready = false;
-    this.vaultLocked = false;
-    this.vaultMeta = null;
-    this.vaultVersion = 0;
-    this.localFedInfo = null;
-    this.error = null;
+    this.stateEpoch += 1; this.clearPendingGrantTimer(); this.bootstrapConfirmedIdentity = false;
+    this.keys = null; this.identity = null; this.peers = [];
+    this.rooms.clear(); this.messagesByRoom.clear(); this.msgIdsByRoom.clear();
+    this.lastSeqByRoom.clear(); this.unreadByRoom.clear();
+    this.senderKeys.clear(); this.ownGroupKeys.clear();
+    this.activeRoomId = null; this.ready = false; this.vaultLocked = false;
+    this.vaultMeta = null; this.vaultVersion = 0; this.activePendingGrant = null;
+    this.localFedInfo = null; this.error = null;
   }
 
   /**
@@ -477,9 +596,7 @@ export class TeaHouseEngine {
       await opts?.onResetConfirmed?.();
 
       this.clearLocalIdentityState();
-      if (this.storage) {
-        await this.storage.removeItem(this.storageKey());
-      }
+      await this.enqueueStorageRemove(this.stateEpoch);
       this.initializing = false;
       this.initPromise = null;
       return await this.init();
@@ -533,36 +650,43 @@ export class TeaHouseEngine {
     return resp.identity;
   }
 
-  async syncAll(): Promise<void> {
+  async syncAll(opts?: { fromInit?: boolean }): Promise<void> {
     if (!this.keys) return;
     if (this.syncInFlight) return this.syncInFlight;
+    let shouldRecoverZombie = false;
     const run = (async () => {
       const boot = await this.transport.request<TeaBootstrapResponse>("/v1/tea/bootstrap");
-      if (boot.identity) this.identity = boot.identity;
+      const idMismatch = Boolean(boot.identity && this.keys && boot.identity.identityId !== this.keys.identityId);
+      const bindingGone = Boolean(!boot.identity);
+      if (!this.isDemo && !opts?.fromInit && this.bootstrapConfirmedIdentity && (idMismatch || bindingGone)) {
+        this.clearLocalIdentityState();
+        const resetEpoch = this.stateEpoch;
+        this.vaultLocked = true;
+        this.emit();
+        await this.enqueueStorageRemove(resetEpoch);
+        shouldRecoverZombie = true;
+        return;
+      }
+      if (boot.identity) {
+        this.identity = boot.identity;
+        if (this.keys && boot.identity.identityId === this.keys.identityId) this.bootstrapConfirmedIdentity = true;
+      }
       this.peers = boot.peers;
       const validIds = new Set<string>();
       for (const room of boot.rooms) {
-        validIds.add(room.id);
-        this.rooms.set(room.id, room);
-        await this.ingestRoomSenderKeyWraps(room);
+        validIds.add(room.id); this.rooms.set(room.id, room); await this.ingestRoomSenderKeyWraps(room);
       }
       for (const existingId of [...this.rooms.keys()]) {
-        if (!validIds.has(existingId)) {
-          this.rooms.delete(existingId);
-          this.ownGroupKeys.delete(existingId);
-        }
+        if (!validIds.has(existingId)) { this.rooms.delete(existingId); this.ownGroupKeys.delete(existingId); }
       }
       this.emit();
-      // Deterministic monotonic sinceSeq catch-up for every room.
       await Promise.all(boot.rooms.map((room) => this.catchUpRoom(room.id)));
       this.emit();
+      if (this.ready && this.keys && !this.isDemo) void this.processPendingDeviceGrants().catch(() => {});
     })();
     this.syncInFlight = run;
-    try {
-      await run;
-    } finally {
-      this.syncInFlight = null;
-    }
+    try { await run; } finally { this.syncInFlight = null; }
+    if (shouldRecoverZombie) await this.init({ allowSilentEmptyShellHeal: false }).catch(() => {});
   }
 
   private async ingestRoomSenderKeyWraps(room: TeaRoomSummary): Promise<void> {
@@ -1399,25 +1523,37 @@ export class TeaHouseEngine {
 
   async handleServerFrame(frame: TeaIncomingServerFrame): Promise<boolean> {
     if (frame.type === "tea_event" && frame.event?.kind === "identity_reset") {
-      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) {
-        return true;
-      }
-      // Clear local state without racing the initiating device (`byDeviceId`) to create a competing vault.
-      // Once the initiating device uploads its new vault, `vault_updated` refreshes this device cleanly.
+      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) return true;
       this.clearLocalIdentityState();
+      const resetEpoch = this.stateEpoch;
       this.vaultLocked = true;
-      if (this.storage) {
-        await this.storage.removeItem(this.storageKey());
-      }
       this.emit();
+      await this.enqueueStorageRemove(resetEpoch);
       return true;
     }
     if (frame.type === "tea_event" && frame.event?.kind === "vault_updated") {
-      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) {
-        return true;
+      if (frame.event.accountId !== this.accountId || frame.event.byDeviceId === this.deviceId) return true;
+      if (!this.ready && !this.initializing) void this.init({ allowSilentEmptyShellHeal: false }).catch(() => {});
+      return true;
+    }
+    if (frame.type === "tea_event" && frame.event?.kind === "device_key_grant_fulfilled") {
+      const session = this.activePendingGrant;
+      if (session && session.requestId === frame.event.requestId) {
+        if (session.resolveWsWaiter) {
+          session.resolveWsWaiter(frame.event.envelope);
+        } else {
+          void this.completeDeferredDeviceGrant(frame.event.envelope, true).catch(() => {});
+        }
       }
-      if (!this.ready && !this.initializing) {
-        void this.init().catch(() => {});
+      return true;
+    }
+    if (frame.type === "tea_event" && frame.event?.kind === "device_key_grant_requested") {
+      if (this.ready && this.keys && !this.isDemo) {
+        void fulfillSingleDeviceGrant({
+          transport: this.transport, accountId: this.accountId, deviceId: this.deviceId,
+          granterKeys: this.keys, vaultSyncKey: this.pairSecret, grant: frame.event.grant,
+          inFlight: this.fulfillingGrantIds,
+        }).catch(() => {});
       }
       return true;
     }
@@ -1443,28 +1579,18 @@ export class TeaHouseEngine {
     if (frame.type === "tea_event") {
       if (frame.event?.kind === "peer_removed") {
         const removedPeerId = frame.event.peerIdentityId;
-        const dmRoomId =
-          frame.event.roomId ||
-          (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, removedPeerId) : null);
+        const dmRoomId = frame.event.roomId || (this.identity ? deterministicTeaDmRoomId(this.identity.identityId, removedPeerId) : null);
         this.peers = this.peers.filter((p) => p.peerIdentityId !== removedPeerId);
-        // Defense-in-depth: `peer_removed` must ONLY prune DM rooms, never wipe a surviving group room.
         const targetRoom = dmRoomId ? this.rooms.get(dmRoomId) : undefined;
         if (dmRoomId && (!targetRoom || targetRoom.kind === "dm")) {
-          this.rooms.delete(dmRoomId);
-          this.messagesByRoom.delete(dmRoomId);
-          this.msgIdsByRoom.delete(dmRoomId);
-          this.lastSeqByRoom.delete(dmRoomId);
-          this.unreadByRoom.delete(dmRoomId);
+          this.rooms.delete(dmRoomId); this.messagesByRoom.delete(dmRoomId); this.msgIdsByRoom.delete(dmRoomId);
+          this.lastSeqByRoom.delete(dmRoomId); this.unreadByRoom.delete(dmRoomId);
           if (this.activeRoomId === dmRoomId) this.activeRoomId = null;
         }
         await this.syncAll();
         return true;
       }
-      if (
-        frame.event?.kind === "peer_updated" ||
-        frame.event?.kind === "invite_consumed" ||
-        frame.event?.kind === "profile_updated"
-      ) {
+      if (frame.event?.kind === "peer_updated" || frame.event?.kind === "invite_consumed" || frame.event?.kind === "profile_updated") {
         await this.syncAll();
       }
       return true;
@@ -1473,8 +1599,7 @@ export class TeaHouseEngine {
   }
 
   computePeerFingerprint(peer: { signPublicKey: string; dhPublicKey: string }): string {
-    if (!this.keys) return "";
-    return computePairwiseSasFingerprint(this.keys, peer);
+    return this.keys ? computePairwiseSasFingerprint(this.keys, peer) : "";
   }
 }
 
@@ -1529,83 +1654,42 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       ],
     },
     {
-      keys: generateTeaIdentityKeys(),
-      displayName: "知夏 · 柴柴",
-      avatarId: "shiba-dev",
-      status: "在线",
-      statusText: "空闲可聊",
-      specialties: ["前端与交互", "多端体验"],
-      bio: "擅长前端界面、交互细节与多端适配",
-      pinned: true,
-      replies: [
-        "收到！桌面端和手机端这边都已经同步看到了。",
-        "我把新的页面方案放进群聊里大家一起看。",
-      ],
+      keys: generateTeaIdentityKeys(), displayName: "知夏 · 柴柴", avatarId: "shiba-dev",
+      status: "在线", statusText: "空闲可聊", specialties: ["前端与交互", "多端体验"],
+      bio: "擅长前端界面、交互细节与多端适配", pinned: true,
+      replies: ["收到！桌面端和手机端这边都已经同步看到了。", "我把新的页面方案放进群聊里大家一起看。"],
     },
     {
-      keys: generateTeaIdentityKeys(),
-      displayName: "南山 · 咕咕",
-      avatarId: "panda-ops",
-      status: "待机",
-      statusText: "忙碌 · 稍后回复",
-      specialties: ["测试压测", "发版巡检"],
-      bio: "擅长回归测试、发布巡检与性能排查",
-      pinned: true,
-      replies: [
-        "收到，晚点回来接着对一下多端压测结果。",
-      ],
+      keys: generateTeaIdentityKeys(), displayName: "南山 · 咕咕", avatarId: "panda-ops",
+      status: "待机", statusText: "忙碌 · 稍后回复", specialties: ["测试压测", "发版巡检"],
+      bio: "擅长回归测试、发布巡检与性能排查", pinned: true,
+      replies: ["收到，晚点回来接着对一下多端压测结果。"],
     },
   ];
 
   const incomingDemoPeer: DemoPeerActor = {
-    keys: generateTeaIdentityKeys(),
-    displayName: "星野 · 团子",
-    avatarId: "kuro-cat",
-    status: "刚刚加入伙伴",
-    statusText: "刚刚加入伙伴",
-    specialties: ["设计评审", "日常效率"],
-    bio: "喜欢整理灵感、梳理节奏和一起聊产品体验",
-    pinned: false,
-    replies: [
-      "你好！我刚通过你的邀请链接加上你啦，以后可以直接在这里找我和我的小羊。",
-    ],
+    keys: generateTeaIdentityKeys(), displayName: "星野 · 团子", avatarId: "kuro-cat",
+    status: "刚刚加入伙伴", statusText: "刚刚加入伙伴", specialties: ["设计评审", "日常效率"],
+    bio: "喜欢整理灵感、梳理节奏和一起聊产品体验", pinned: false,
+    replies: ["你好！我刚通过你的邀请链接加上你啦，以后可以直接在这里找我和我的小羊。"],
   };
 
   const peersById = new Map<string, TeaPeerView>();
   const actorsById = new Map<string, DemoPeerActor>();
   const rooms = new Map<string, TeaRoomSummary>();
   const messagesByRoom = new Map<string, TeaEncryptedMessageEnvelope[]>();
-  const invites = new Map<
-    string,
-    {
-      token: string;
-      kind: TeaInviteKind;
-      roomId?: string;
-      roomTitle?: string;
-      handshakeMac: string;
-      creator: TeaPublicIdentity;
-      creatorActor?: DemoPeerActor;
-      createdAt: number;
-      expiresAt: number;
-      consumedAt: number | null;
-    }
-  >();
+  const invites = new Map<string, {
+    token: string; kind: TeaInviteKind; roomId?: string; roomTitle?: string; handshakeMac: string;
+    creator: TeaPublicIdentity; creatorActor?: DemoPeerActor; createdAt: number; expiresAt: number; consumedAt: number | null;
+  }>();
   let seeded = false;
   let replyCounter = 0;
 
   const toPublicIdentity = (actor: DemoPeerActor, ts: number): TeaPublicIdentity => ({
-    identityId: actor.keys.identityId,
-    accountId: "demo-peer",
-    displayName: actor.displayName,
-    avatarId: actor.avatarId,
-    statusText: actor.statusText,
-    specialties: [...actor.specialties],
-    bio: actor.bio,
-    signPublicKey: actor.keys.signPublicKey,
-    dhPublicKey: actor.keys.dhPublicKey,
-    fingerprint: actor.keys.fingerprint,
-    createdAt: ts,
-    updatedAt: ts,
+    identityId: actor.keys.identityId, accountId: "demo-peer", displayName: actor.displayName,
+    avatarId: actor.avatarId, statusText: actor.statusText, specialties: [...actor.specialties],
+    bio: actor.bio, signPublicKey: actor.keys.signPublicKey, dhPublicKey: actor.keys.dhPublicKey,
+    fingerprint: actor.keys.fingerprint, createdAt: ts, updatedAt: ts,
   });
 
   const seedDemoRooms = async (owner: TeaPublicIdentity) => {
@@ -1615,88 +1699,48 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
     for (const actor of demoPeers) {
       actorsById.set(actor.keys.identityId, actor);
       peersById.set(actor.keys.identityId, {
-        peerIdentityId: actor.keys.identityId,
-        displayName: actor.displayName,
-        avatarId: actor.avatarId,
-        statusText: actor.statusText,
-        specialties: [...actor.specialties],
-        bio: actor.bio,
-        signPublicKey: actor.keys.signPublicKey,
-        dhPublicKey: actor.keys.dhPublicKey,
-        fingerprint: actor.keys.fingerprint,
-        pinned: actor.pinned,
-        status: actor.status,
-        createdAt: now - 3_600_000,
-        updatedAt: now - 120_000,
+        peerIdentityId: actor.keys.identityId, displayName: actor.displayName, avatarId: actor.avatarId,
+        statusText: actor.statusText, specialties: [...actor.specialties], bio: actor.bio,
+        signPublicKey: actor.keys.signPublicKey, dhPublicKey: actor.keys.dhPublicKey,
+        fingerprint: actor.keys.fingerprint, pinned: actor.pinned, status: actor.status,
+        createdAt: now - 3_600_000, updatedAt: now - 120_000,
       });
 
       const dmId = deterministicTeaDmRoomId(owner.identityId, actor.keys.identityId);
       const dmRoom: TeaRoomSummary = {
-        id: dmId,
-        kind: "dm",
-        title: actor.displayName,
-        createdBy: owner.identityId,
-        lastSeq: 1,
-        createdAt: now - 3_600_000,
-        updatedAt: now - 60_000,
+        id: dmId, kind: "dm", title: actor.displayName, createdBy: owner.identityId,
+        lastSeq: 1, createdAt: now - 3_600_000, updatedAt: now - 60_000,
         members: [
           {
-            identityId: owner.identityId,
-            displayName: owner.displayName,
-            avatarId: owner.avatarId,
-            signPublicKey: owner.signPublicKey,
-            dhPublicKey: owner.dhPublicKey,
-            fingerprint: owner.fingerprint,
-            role: "owner",
-            joinedAt: now - 3_600_000,
-            leftAt: null,
-            keyEpoch: 0,
+            identityId: owner.identityId, displayName: owner.displayName, avatarId: owner.avatarId,
+            signPublicKey: owner.signPublicKey, dhPublicKey: owner.dhPublicKey, fingerprint: owner.fingerprint,
+            role: "owner", joinedAt: now - 3_600_000, leftAt: null, keyEpoch: 0,
           },
           {
-            identityId: actor.keys.identityId,
-            displayName: actor.displayName,
-            avatarId: actor.avatarId,
-            signPublicKey: actor.keys.signPublicKey,
-            dhPublicKey: actor.keys.dhPublicKey,
-            fingerprint: actor.keys.fingerprint,
-            role: "member",
-            joinedAt: now - 3_600_000,
-            leftAt: null,
-            keyEpoch: 0,
+            identityId: actor.keys.identityId, displayName: actor.displayName, avatarId: actor.avatarId,
+            signPublicKey: actor.keys.signPublicKey, dhPublicKey: actor.keys.dhPublicKey, fingerprint: actor.keys.fingerprint,
+            role: "member", joinedAt: now - 3_600_000, leftAt: null, keyEpoch: 0,
           },
         ],
       };
       rooms.set(dmId, dmRoom);
 
-      const greeting =
-        actor.displayName.startsWith("林溪")
-          ? "伙伴已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
-          : actor.displayName.startsWith("知夏")
-            ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
-            : "晚点在周末研发群聊里一起过一下发版清单。";
+      const greeting = actor.displayName.startsWith("林溪")
+        ? "伙伴已经连好了，遇到部署或架构问题随时在这里找我或我的小羊聊聊。"
+        : actor.displayName.startsWith("知夏")
+          ? "手机端和桌面端这边都已同步，有新页面想法随时丢过来。"
+          : "晚点在周末研发群聊里一起过一下发版清单。";
       const msgId = generateTeaMessageId();
       const enc = await encryptTeaDmMessage({
-        roomId: dmId,
-        msgId,
-        senderKeys: actor.keys,
+        roomId: dmId, msgId, senderKeys: actor.keys,
         senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
-        peerDhPublicKey: owner.dhPublicKey,
-        plaintext: greeting,
+        peerDhPublicKey: owner.dhPublicKey, plaintext: greeting,
       });
-      messagesByRoom.set(dmId, [
-        {
-          roomId: dmId,
-          roomSeq: 1,
-          msgId,
-          senderIdentityId: actor.keys.identityId,
-          senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
-          kind: "dm",
-          keyEpoch: 0,
-          ...enc,
-          createdAt: now - 60_000,
-          expiresAt: now + 7 * 86_400_000,
-        },
-      ]);
+      messagesByRoom.set(dmId, [{
+        roomId: dmId, roomSeq: 1, msgId, senderIdentityId: actor.keys.identityId,
+        senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+        kind: "dm", keyEpoch: 0, ...enc, createdAt: now - 60_000, expiresAt: now + 7 * 86_400_000,
+      }]);
     }
 
     // Seed one E2EE Group room ("周末研发伙伴群") with real Sender Keys!
@@ -2225,82 +2269,42 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         actorsById.set(actor.keys.identityId, actor);
         const peerPub = toPublicIdentity(actor, now);
         peersById.set(actor.keys.identityId, {
-          peerIdentityId: actor.keys.identityId,
-          displayName: actor.displayName,
-          avatarId: actor.avatarId,
-          statusText: actor.statusText,
-          specialties: [...actor.specialties],
-          bio: actor.bio,
-          signPublicKey: actor.keys.signPublicKey,
-          dhPublicKey: actor.keys.dhPublicKey,
-          fingerprint: actor.keys.fingerprint,
-          pinned: false,
-          status: "刚刚加入伙伴",
-          createdAt: now,
-          updatedAt: now,
+          peerIdentityId: actor.keys.identityId, displayName: actor.displayName, avatarId: actor.avatarId,
+          statusText: actor.statusText, specialties: [...actor.specialties], bio: actor.bio,
+          signPublicKey: actor.keys.signPublicKey, dhPublicKey: actor.keys.dhPublicKey,
+          fingerprint: actor.keys.fingerprint, pinned: false, status: "刚刚加入伙伴", createdAt: now, updatedAt: now,
         });
         const dmId = deterministicTeaDmRoomId(selfIdentity.identityId, actor.keys.identityId);
         let dmRoom = rooms.get(dmId);
         if (!dmRoom) {
           dmRoom = {
-            id: dmId,
-            kind: "dm",
-            title: actor.displayName,
-            createdBy: selfIdentity.identityId,
-            lastSeq: 1,
-            createdAt: now,
-            updatedAt: now,
+            id: dmId, kind: "dm", title: actor.displayName, createdBy: selfIdentity.identityId,
+            lastSeq: 1, createdAt: now, updatedAt: now,
             members: [
               {
-                identityId: selfIdentity.identityId,
-                displayName: selfIdentity.displayName,
-                avatarId: selfIdentity.avatarId,
-                signPublicKey: selfIdentity.signPublicKey,
-                dhPublicKey: selfIdentity.dhPublicKey,
-                fingerprint: selfIdentity.fingerprint,
-                role: "owner",
-                joinedAt: now,
-                leftAt: null,
-                keyEpoch: 0,
+                identityId: selfIdentity.identityId, displayName: selfIdentity.displayName, avatarId: selfIdentity.avatarId,
+                signPublicKey: selfIdentity.signPublicKey, dhPublicKey: selfIdentity.dhPublicKey,
+                fingerprint: selfIdentity.fingerprint, role: "owner", joinedAt: now, leftAt: null, keyEpoch: 0,
               },
               {
-                identityId: actor.keys.identityId,
-                displayName: actor.displayName,
-                avatarId: actor.avatarId,
-                signPublicKey: actor.keys.signPublicKey,
-                dhPublicKey: actor.keys.dhPublicKey,
-                fingerprint: actor.keys.fingerprint,
-                role: "member",
-                joinedAt: now,
-                leftAt: null,
-                keyEpoch: 0,
+                identityId: actor.keys.identityId, displayName: actor.displayName, avatarId: actor.avatarId,
+                signPublicKey: actor.keys.signPublicKey, dhPublicKey: actor.keys.dhPublicKey,
+                fingerprint: actor.keys.fingerprint, role: "member", joinedAt: now, leftAt: null, keyEpoch: 0,
               },
             ],
           };
           rooms.set(dmId, dmRoom);
           const msgId = generateTeaMessageId();
           const enc = await encryptTeaDmMessage({
-            roomId: dmId,
-            msgId,
-            senderKeys: actor.keys,
+            roomId: dmId, msgId, senderKeys: actor.keys,
             senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
-            peerDhPublicKey: selfIdentity.dhPublicKey,
-            plaintext: actor.replies[0]!,
+            peerDhPublicKey: selfIdentity.dhPublicKey, plaintext: actor.replies[0]!,
           });
-          messagesByRoom.set(dmId, [
-            {
-              roomId: dmId,
-              roomSeq: 1,
-              msgId,
-              senderIdentityId: actor.keys.identityId,
-              senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
-              kind: "dm",
-              keyEpoch: 0,
-              ...enc,
-              createdAt: now,
-              expiresAt: now + 7 * 86_400_000,
-            },
-          ]);
+          messagesByRoom.set(dmId, [{
+            roomId: dmId, roomSeq: 1, msgId, senderIdentityId: actor.keys.identityId,
+            senderDeviceId: `demo-dev-${actor.keys.identityId.slice(4, 10)}`,
+            kind: "dm", keyEpoch: 0, ...enc, createdAt: now, expiresAt: now + 7 * 86_400_000,
+          }]);
         }
         return { room: dmRoom, peer: peerPub } as T;
       }
@@ -2316,14 +2320,10 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
         if (rec.consumedAt !== null) throw new Error("该临时邀请链接已使用并作废");
         if (rec.expiresAt <= now) throw new Error("该临时邀请链接已过期");
         return {
-          token: rec.token,
-          kind: rec.kind,
+          token: rec.token, kind: rec.kind,
           ...(rec.roomId ? { roomId: rec.roomId } : {}),
           ...(rec.roomTitle ? { roomTitle: rec.roomTitle } : {}),
-          handshakeMac: rec.handshakeMac,
-          createdAt: rec.createdAt,
-          expiresAt: rec.expiresAt,
-          creator: rec.creator,
+          handshakeMac: rec.handshakeMac, createdAt: rec.createdAt, expiresAt: rec.expiresAt, creator: rec.creator,
         } as T;
       }
       const peerMatch = /^\/v1\/tea\/peers\/([^/]+)$/.exec(path);
@@ -2357,26 +2357,14 @@ export function createDemoTeaTransport(ownerDeviceId = "demo-local"): DemoTeaTra
       const creator = toPublicIdentity(incomingDemoPeer, now);
       const k = generateTeaInviteHandshakeKey();
       const handshakeMac = computeTeaInviteHandshakeMac(k, {
-        identityId: creator.identityId,
-        signPublicKey: creator.signPublicKey,
-        dhPublicKey: creator.dhPublicKey,
-        kind: "dm",
+        identityId: creator.identityId, signPublicKey: creator.signPublicKey,
+        dhPublicKey: creator.dhPublicKey, kind: "dm",
       });
       invites.set(token, {
-        token,
-        kind: "dm",
-        handshakeMac,
-        creator,
-        creatorActor: incomingDemoPeer,
-        createdAt: now,
-        expiresAt: now + TEA_INVITE_TTL_MS,
-        consumedAt: null,
+        token, kind: "dm", handshakeMac, creator, creatorActor: incomingDemoPeer,
+        createdAt: now, expiresAt: now + TEA_INVITE_TTL_MS, consumedAt: null,
       });
-      return {
-        token,
-        url: buildTeaInviteUrl(token, k),
-        peerName: incomingDemoPeer.displayName,
-      };
+      return { token, url: buildTeaInviteUrl(token, k), peerName: incomingDemoPeer.displayName };
     },
     onFrame(listener) {
       listeners.add(listener);

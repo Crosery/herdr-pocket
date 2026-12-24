@@ -1,5 +1,6 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { Code2, ExternalLink, ShieldCheck } from "lucide-react";
+import { buildFilePreviewErrorData, buildFilePreviewStageData, createFileTraceId } from "@herdr-pocket/protocol";
 import { logger } from "../lib/log";
 import { native } from "../lib/native";
 import { ModalOverlayDepthContext, overlayStore } from "./PocketUI";
@@ -91,6 +92,8 @@ export interface IsolatedHtmlPreviewStageProps {
   hidden: boolean;
   onViewSource: () => void;
   onOpenExternal?: () => void;
+  onReady?: () => void;
+  onError?: (err: unknown) => void;
   /** Optional adapter override for deterministic browser/unit tests. */
   nativeAdapter?: IsolatedHtmlNativeAdapter;
 }
@@ -110,8 +113,16 @@ export function IsolatedHtmlPreviewStage({
   hidden,
   onViewSource,
   onOpenExternal,
+  onReady,
+  onError,
   nativeAdapter = DEFAULT_NATIVE_ADAPTER,
 }: IsolatedHtmlPreviewStageProps) {
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const byteSizeRef = useRef(byteSize);
+  byteSizeRef.current = byteSize;
   const effectiveSurfaceId = normalizeBrowserSurfaceId(surfaceId);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<"idle" | "opening" | "open" | "closed">("idle");
@@ -194,6 +205,8 @@ export function IsolatedHtmlPreviewStage({
           phaseRef.current = "opening";
           lastSentBoundsRef.current = null;
           const openUrl = latestUrlRef.current;
+          const openStartedAt = Date.now();
+          const openTraceId = createFileTraceId("pv");
           void nativeAdapter
             .browserOpen(effectiveSurfaceId, openUrl, bounds)
             .then(() => {
@@ -203,6 +216,19 @@ export function IsolatedHtmlPreviewStage({
               }
               phaseRef.current = "open";
               openedUrlRef.current = openUrl;
+              logger.info(
+                "files.preview.stage",
+                "isolated html native surface ready",
+                buildFilePreviewStageData({
+                  traceId: openTraceId,
+                  ext: "html",
+                  stage: "render",
+                  route: "local-ipc",
+                  ms: Date.now() - openStartedAt,
+                  bytes: byteSizeRef.current,
+                }),
+              );
+              onReadyRef.current?.();
               if (!shouldShowRef.current) {
                 lastSentBoundsRef.current = null;
                 void nativeAdapter.browserSetVisible(effectiveSurfaceId, false);
@@ -222,10 +248,21 @@ export function IsolatedHtmlPreviewStage({
               phaseRef.current = "idle";
               lastSentBoundsRef.current = null;
               const msg = err instanceof Error ? err.message : String(err);
-              logger.warn("files", "htmlPreview.isolated.open.failed", {
-                surfaceId: effectiveSurfaceId,
-                error: msg,
-              });
+              logger.error(
+                "files.preview.error",
+                "isolated html native surface failed",
+                buildFilePreviewErrorData({
+                  traceId: openTraceId,
+                  ext: "html",
+                  route: "local-ipc",
+                  stage: "render",
+                  ms: Date.now() - openStartedAt,
+                  error: err,
+                  fallbackExhausted: false,
+                  bytes: byteSizeRef.current,
+                }),
+              );
+              onErrorRef.current?.(err);
               setMountError(msg || "独立进程预览初始化失败");
             });
           return;

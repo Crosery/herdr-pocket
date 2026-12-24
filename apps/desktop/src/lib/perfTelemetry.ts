@@ -1,6 +1,8 @@
 import { activeTabIdForSpace, shellStore, tabLeaves } from "../shell/shellStore";
+import { recordLastClickLabel, startDesktopFreezeWatchdogClient } from "./freezeWatchdogClient";
 import { logger } from "./log";
 import { allAgents, liveStore, lookupAgentByKey } from "./store";
+export { makeLagTracker, setActivePreviewContext, setActiveUploadContext, adjustInFlightRpcCount } from "./freezeWatchdogClient";
 
 export interface FrameStats {
   frames: number;
@@ -156,16 +158,10 @@ export function registerMountedTabsCounter(reader: (() => number) | null): void 
 export function recordClickPaintSample(paintMs: number, label: string): void {
   if (!Number.isFinite(paintMs) || paintMs < 0) return;
   lastUserInputAt = Date.now();
+  recordLastClickLabel(label);
   clickPaintSamples.push(paintMs);
-  if (clickPaintSamples.length > CLICK_SAMPLE_CAP) {
-    clickPaintSamples.splice(0, clickPaintSamples.length - CLICK_SAMPLE_CAP);
-  }
-  if (paintMs > SLOW_CLICK_PAINT_MS) {
-    logger.warn("perf.click", `slow click paint (${Math.round(paintMs)}ms)`, {
-      ms: Math.round(paintMs),
-      label: label.slice(0, 64),
-    });
-  }
+  if (clickPaintSamples.length > CLICK_SAMPLE_CAP) clickPaintSamples.splice(0, clickPaintSamples.length - CLICK_SAMPLE_CAP);
+  if (paintMs > SLOW_CLICK_PAINT_MS) logger.warn("perf.click", `slow click paint (${Math.round(paintMs)}ms)`, { ms: Math.round(paintMs), label: label.slice(0, 64) });
 }
 
 /** Records a keydown-to-next-animation-frame latency sample and warns when paint exceeds 50ms. */
@@ -537,26 +533,35 @@ export function startDesktopPerfTelemetry(): () => void {
     });
   };
 
+  const stopFreezeWatchdog = startDesktopFreezeWatchdogClient({
+    readShellInfo: () => {
+      const shell = shellStore.get(), live = liveStore.get();
+      const byKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
+      const activeId = activeTabIdForSpace(shell, (k) => byKey.get(k), live.spaces);
+      const tab = shell.tabs.find((t) => t.id === activeId);
+      const leaves = tab ? tabLeaves(tab) : [];
+      const leaf = (tab?.split?.focusedPaneId ? leaves.find((l) => l.id === tab.split!.focusedPaneId) : undefined) ?? leaves[0];
+      return {
+        pagePath: typeof window !== "undefined" ? window.location?.pathname || "/" : "/",
+        activeTabKind: leaf?.content.kind ?? "idle",
+        totalTabs: shell.tabs.length,
+        activeFileExt: leaf?.content.kind === "file" ? leaf.content.path : undefined,
+      };
+    },
+  });
   const startupTimer = window.setTimeout(runSample, STARTUP_SAMPLE_DELAY_MS);
   const intervalTimer = window.setInterval(runSample, PERIODIC_INTERVAL_MS);
 
   return () => {
     started = false;
-    window.removeEventListener("pointerdown", markActivity, true);
-    window.removeEventListener("keydown", markActivity, true);
-    window.removeEventListener("wheel", markActivity, true);
+    stopFreezeWatchdog();
+    window.removeEventListener("pointerdown", markActivity, true); window.removeEventListener("keydown", markActivity, true); window.removeEventListener("wheel", markActivity, true);
     window.removeEventListener("blur", stopActiveSampleOnBackground);
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", stopActiveSampleOnBackground);
-    }
-    window.clearTimeout(startupTimer);
-    window.clearInterval(intervalTimer);
-    activeWindowCancel?.();
-    activeWindowCancel = null;
-    splitSamplerCancel?.();
-    splitSamplerCancel = null;
-    longTaskObserver?.disconnect();
-    longTaskObserver = null;
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", stopActiveSampleOnBackground);
+    window.clearTimeout(startupTimer); window.clearInterval(intervalTimer);
+    activeWindowCancel?.(); activeWindowCancel = null;
+    splitSamplerCancel?.(); splitSamplerCancel = null;
+    longTaskObserver?.disconnect(); longTaskObserver = null;
   };
 }
 
@@ -842,14 +847,6 @@ export function transitionPortOpenState(
   prev: PortOpenUiState,
   event: { type: "start"; port: number; remote: boolean } | { type: "finish"; port: number },
 ): PortOpenUiState {
-  if (event.type === "start") {
-    return {
-      openingPort: event.port,
-      statusText: event.remote ? `正在连接端口 :${event.port}…` : `正在打开 :${event.port}…`,
-    };
-  }
-  if (prev.openingPort === event.port) {
-    return { openingPort: null, statusText: null };
-  }
-  return prev;
+  if (event.type === "start") return { openingPort: event.port, statusText: event.remote ? `正在连接端口 :${event.port}…` : `正在打开 :${event.port}…` };
+  return prev.openingPort === event.port ? { openingPort: null, statusText: null } : prev;
 }

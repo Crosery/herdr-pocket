@@ -156,6 +156,7 @@ import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
 import { matchesPty, waitingForAgent } from "./agentPty.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
+import { emitHostFileReadDiagnostic, emitHostFileTicketDiagnostic } from "./fileTransferDiagnostics.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
 import {
@@ -1353,7 +1354,7 @@ export class Host {
     this.chunkedPut = new ChunkedPutManager({
       filesDir: () => this.filesDir,
       putThroughHc: (localId, file) => this.hc.put(localId, file),
-      onLog: (level, msg, data) => this.note(level, "files", msg, data),
+      onLog: (level, msg, data, kind) => this.note(level, kind ?? "files", msg, data),
     });
     this.direct = new DirectServer({
       port: opts.config.directPort,
@@ -7196,30 +7197,26 @@ export class Host {
     },
     "files.read": async (p) => {
       const hasAgent = typeof p.agent === "string" && p.agent.trim().length > 0;
-      const t0 = Date.now();
-      const extraRoots = [this.filesDir, homedir(), tmpdir(), "/tmp"];
-      const privateDirs = [
-        ...this.privateDirs,
-        join(homedir(), ".agents", "credentials"),
-        join(homedir(), "Library", "Keychains"),
-      ];
-      if (!hasAgent) {
-        const cwdRaw = typeof p.cwd === "string" ? p.cwd.trim() : "";
-        const pathRaw = typeof p.path === "string" ? p.path.trim() : "";
-        if (!pathRaw) {
-          throw new RpcFailure("bad_request", "需要提供 path");
+      const t0 = Date.now(), extraRoots = [this.filesDir, homedir(), tmpdir(), "/tmp"];
+      const privateDirs = [...this.privateDirs, join(homedir(), ".agents", "credentials"), join(homedir(), "Library", "Keychains")];
+      try {
+        if (!hasAgent) {
+          const cwdRaw = typeof p.cwd === "string" ? p.cwd.trim() : "", pathRaw = typeof p.path === "string" ? p.path.trim() : "";
+          if (!pathRaw) throw new RpcFailure("bad_request", "需要提供 path");
+          const safeRoot = cwdRaw ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real : homedir();
+          const r = await this.files(() => readFileSlice(safeRoot, p, { privateDirs, extraRoots })), ms = Date.now() - t0;
+          this.note("debug", "files", `files.read host "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${ms}ms`);
+          emitHostFileReadDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: r.path, ms, bytes: r.bytes, ok: true });
+          return r;
         }
-        const safeRoot = cwdRaw
-          ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real
-          : homedir();
-        const r = await this.files(() => readFileSlice(safeRoot, p, { privateDirs, extraRoots }));
-        this.note("debug", "files", `files.read host "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`);
+        const a = this.resolve(p.agent), r = await this.files(() => readFileSlice(a.cwd, p, { privateDirs, extraRoots })), ms = Date.now() - t0;
+        this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${ms}ms`, { agent: a.key });
+        emitHostFileReadDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: r.path, ms, bytes: r.bytes, ok: true });
         return r;
+      } catch (err) {
+        emitHostFileReadDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: typeof p.path === "string" ? p.path : undefined, ms: Date.now() - t0, ok: false, error: err });
+        throw err;
       }
-      const a = this.resolve(p.agent);
-      const r = await this.files(() => readFileSlice(a.cwd, p, { privateDirs, extraRoots }));
-      this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`, { agent: a.key });
-      return r;
     },
     "files.search": async (p) => {
       const t0 = Date.now();
@@ -8550,14 +8547,15 @@ export class Host {
       }
     },
     "portal.fileTicket": async (p) => {
-      const a = p.agent ? this.resolve(p.agent) : undefined;
-      return this.files(() =>
-        this.portal.issueFileTicket({
-          agentCwd: a?.cwd,
-          path: p.path,
-          cwd: p.cwd,
-        }),
-      );
+      const t0 = Date.now(), a = p.agent ? this.resolve(p.agent) : undefined;
+      try {
+        const ticket = await this.files(() => this.portal.issueFileTicket({ agentCwd: a?.cwd, path: p.path, cwd: p.cwd }));
+        emitHostFileTicketDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: p.path, ms: Date.now() - t0, bytes: ticket.size, ok: true });
+        return ticket;
+      } catch (err) {
+        emitHostFileTicketDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: p.path, ms: Date.now() - t0, ok: false, error: err });
+        throw err;
+      }
     },
     "portal.dirList": async (p) => {
       const a = p.agent ? this.resolve(p.agent) : undefined;
@@ -8854,15 +8852,15 @@ export class Host {
     },
     "acp.models": async (p) => {
       const harness = typeof p?.harness === "string" ? p.harness.trim() : "";
-      if (!harness) {
-        throw new RpcFailure("bad_request", "harness is required");
-      }
+      if (!harness) throw new RpcFailure("bad_request", "harness is required");
       try {
         const refresh = p?.refresh === true;
         const probed = await this.acpRunner.probeHarness(harness, {
           cwd: this.ensureAssistantHome(),
           refresh,
           staleWhileRevalidate: !refresh,
+          fastScan: !refresh,
+          fastScanDiskModelsOnly: !refresh,
         });
         return {
           harness,

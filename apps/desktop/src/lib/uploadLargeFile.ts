@@ -1,6 +1,17 @@
-import { DIRECT_PUT_PREFIX } from "@herdr-pocket/protocol";
+import {
+  DIRECT_PUT_PREFIX,
+  FILE_UPLOAD_STALL_WARN_MS,
+  buildFileUploadDoneData,
+  buildFileUploadErrorData,
+  buildFileUploadFallbackData,
+  buildFileUploadStallData,
+  buildFileUploadStartData,
+  createFileTraceId,
+  type FileTransferRoute,
+} from "@herdr-pocket/protocol";
 import { isHttpsOrigin, isLoopbackAddr, type DirectLink } from "./direct";
 import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
+import { setActiveUploadContext } from "./freezeWatchdogClient";
 import { logger } from "./log";
 import { ensureDirectLinkNow, getDirectEndpoint, getDirectLink, isDirectConnected, rpcCall } from "./relay";
 
@@ -306,6 +317,14 @@ async function waitDirectLink(deviceId: string, waitMs: number): Promise<DirectL
  * 2. Direct P2P HTTP (`POST /v1/direct-put/<token>` via native tunnel or LAN);
  * 3. Bounded concurrent `terminal.putChunk` RPC fallback (4-lane window with retry & abort).
  */
+function mapUploadTransportToRoute(t: UploadTransportKind): FileTransferRoute {
+  if (t === "local-http") return "local-http";
+  if (t === "http-p2p") return "http-p2p";
+  if (t === "webrtc") return "webrtc";
+  if (t === "direct-rpc") return "http-p2p";
+  return "relay-rpc";
+}
+
 export async function uploadRemoteFile(
   deviceId: string,
   agentKey: string,
@@ -314,24 +333,87 @@ export async function uploadRemoteFile(
   signal?: AbortSignal,
 ): Promise<string> {
   const startedAt = Date.now();
+  const traceId = createFileTraceId("up");
   const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId().catch(() => null));
   const isLocalHost = localHostId !== null && localHostId === deviceId;
-  logger.info("files", "files.upload.start", {
-    bytes: file.size,
-    mime: file.type || "application/octet-stream",
-    local: isLocalHost,
-  });
-  const begin = await rpcCall(
-    deviceId,
-    "terminal.putBegin",
-    {
-      agent: agentKey,
-      name: file.name || "file",
-      mime: file.type || "application/octet-stream",
-      totalBytes: file.size,
-    },
-    30_000,
+  const hasDirectStart = isDirectConnected(deviceId);
+  let activeRoute: FileTransferRoute = isLocalHost ? "local-http" : hasDirectStart ? "http-p2p" : "relay-rpc";
+  let uploadedBytes = 0;
+  let retries = 0;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearUploadStall = () => {
+    if (stallTimer !== null) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
+  const armUploadStall = () => {
+    clearUploadStall();
+    stallTimer = setTimeout(() => {
+      logger.warn(
+        "files.upload.stall",
+        `file upload stalled (${activeRoute})`,
+        buildFileUploadStallData({
+          traceId,
+          ext: file.name,
+          route: activeRoute,
+          ms: Date.now() - startedAt,
+          bytes: uploadedBytes,
+          totalBytes: file.size,
+        }),
+      );
+    }, FILE_UPLOAD_STALL_WARN_MS);
+    (stallTimer as { unref?: () => void }).unref?.();
+  };
+  const reportProgress = (pct: number, viaDirect: boolean, nextMode: UploadProgressMode) => {
+    uploadedBytes = Math.round((Math.max(0, Math.min(100, pct)) / 100) * file.size);
+    armUploadStall();
+    onProgress?.(pct, viaDirect, nextMode);
+  };
+  setActiveUploadContext(traceId);
+  logger.info(
+    "files.upload.start",
+    "files.upload.start",
+    buildFileUploadStartData({
+      traceId,
+      ext: file.name,
+      bytes: file.size,
+      isLocal: isLocalHost,
+      hasDirect: hasDirectStart,
+    }),
   );
+  armUploadStall();
+  let begin: { uploadId: string; chunkBytes: number; directToken?: string };
+  try {
+    begin = await rpcCall(
+      deviceId,
+      "terminal.putBegin",
+      {
+        agent: agentKey,
+        name: file.name || "file",
+        mime: file.type || "application/octet-stream",
+        totalBytes: file.size,
+      },
+      30_000,
+    );
+  } catch (err) {
+    clearUploadStall();
+    setActiveUploadContext(null, traceId);
+    logger.error(
+      "files.upload.error",
+      "files.upload.error",
+      buildFileUploadErrorData({
+        traceId,
+        ext: file.name,
+        route: activeRoute,
+        ms: Date.now() - startedAt,
+        error: err,
+        bytes: 0,
+        retries: 0,
+      }),
+    );
+    throw err;
+  }
 
   let uploadedDirect = false;
   let transport: UploadTransportKind = "relay";
@@ -342,9 +424,25 @@ export async function uploadRemoteFile(
       if (link?.open) {
         if (link.transportKind === "webrtc" && !isLocalHost && !link.isDegradedForFileTransfer()) {
           mode = "p2p";
-          onProgress?.(0, true, mode);
-          uploadedDirect = await link.putFile(begin.directToken, file, (pct) => onProgress?.(pct, true, "p2p"));
+          activeRoute = "webrtc";
+          reportProgress(0, true, mode);
+          uploadedDirect = await link.putFile(begin.directToken, file, (pct) => reportProgress(pct, true, "p2p"));
           if (uploadedDirect) transport = "webrtc";
+          else {
+            logger.warn(
+              "files.upload.fallback",
+              "upload fallback webrtc -> http/relay",
+              buildFileUploadFallbackData({
+                traceId,
+                ext: file.name,
+                fromRoute: "webrtc",
+                toRoute: "relay-rpc",
+                ms: Date.now() - startedAt,
+                reason: "webrtc_put_failed",
+                bytes: file.size,
+              }),
+            );
+          }
         }
         if (!uploadedDirect) {
           const ep = getDirectEndpoint(deviceId);
@@ -358,9 +456,25 @@ export async function uploadRemoteFile(
               viaDirect: true,
             });
             mode = httpMode;
-            onProgress?.(0, true, httpMode);
-            uploadedDirect = await postRawDirectPut(url, file, (pct) => onProgress?.(pct, true, httpMode));
+            activeRoute = httpMode === "local" ? "local-http" : "http-p2p";
+            reportProgress(0, true, httpMode);
+            uploadedDirect = await postRawDirectPut(url, file, (pct) => reportProgress(pct, true, httpMode));
             if (uploadedDirect) transport = httpMode === "local" ? "local-http" : "http-p2p";
+            else {
+              logger.warn(
+                "files.upload.fallback",
+                "upload fallback direct-http -> relay-rpc",
+                buildFileUploadFallbackData({
+                  traceId,
+                  ext: file.name,
+                  fromRoute: activeRoute,
+                  toRoute: "relay-rpc",
+                  ms: Date.now() - startedAt,
+                  reason: "direct_http_put_failed",
+                  bytes: file.size,
+                }),
+              );
+            }
           }
         }
       }
@@ -369,9 +483,10 @@ export async function uploadRemoteFile(
     if (!uploadedDirect) {
       const directNow = isDirectConnected(deviceId);
       if (directNow) transport = "direct-rpc";
+      activeRoute = mapUploadTransportToRoute(transport);
       mode = classifyUploadMode({ isLocalHost, viaDirect: directNow });
       const chunkBytes = Math.max(UPLOAD_MIN_CHUNK_BYTES, begin.chunkBytes || UPLOAD_DEFAULT_CHUNK_BYTES);
-      await uploadChunksConcurrent({
+      const stats = await uploadChunksConcurrent({
         file,
         chunkBytes,
         concurrency: UPLOAD_RELAY_CONCURRENCY,
@@ -393,9 +508,10 @@ export async function uploadRemoteFile(
           const directChunk = isDirectConnected(deviceId);
           const chunkMode = classifyUploadMode({ isLocalHost, viaDirect: directChunk });
           mode = chunkMode;
-          onProgress?.(pct, directChunk, chunkMode);
+          reportProgress(pct, directChunk, chunkMode);
         },
       });
+      retries = stats.retries;
     }
 
     const fin = await rpcCall(deviceId, "terminal.putFinish", { uploadId: begin.uploadId }, 60_000);
@@ -405,24 +521,39 @@ export async function uploadRemoteFile(
       isLoopbackEndpoint: transport === "local-http",
       viaDirect,
     });
+    const finalRoute = mapUploadTransportToRoute(transport);
     onProgress?.(100, viaDirect, finalMode);
-    logger.info("files", "files.upload.done", {
-      viaDirect,
-      local: finalMode === "local",
-      transport,
-      bytes: file.size,
-      ms: Date.now() - startedAt,
-    });
+    logger.info(
+      "files.upload.done",
+      "files.upload.done",
+      buildFileUploadDoneData({
+        traceId,
+        ext: file.name,
+        route: finalRoute,
+        bytes: file.size,
+        totalMs: Date.now() - startedAt,
+        retries,
+      }),
+    );
     return fin.path;
   } catch (err) {
-    logger.error("files", `files.upload.error: ${(err as Error)?.message ?? String(err)}`, {
-      viaDirect: uploadedDirect || isDirectConnected(deviceId),
-      local: isLocalHost || transport === "local-http",
-      transport,
-      bytes: file.size,
-      ms: Date.now() - startedAt,
-    });
+    logger.error(
+      "files.upload.error",
+      "files.upload.error",
+      buildFileUploadErrorData({
+        traceId,
+        ext: file.name,
+        route: mapUploadTransportToRoute(transport),
+        ms: Date.now() - startedAt,
+        error: err,
+        bytes: uploadedBytes || file.size,
+        retries,
+      }),
+    );
     void rpcCall(deviceId, "terminal.putAbort", { uploadId: begin.uploadId }).catch(() => {});
     throw err;
+  } finally {
+    clearUploadStall();
+    setActiveUploadContext(null, traceId);
   }
 }

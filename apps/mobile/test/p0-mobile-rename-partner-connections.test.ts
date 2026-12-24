@@ -110,8 +110,9 @@ describe("P0 TICK-B8: Mobile Partner & Connections Rename + Marketplace Trim (Re
         onToast: () => {},
         onOpenScan: () => {},
       });
-      assert.ok(lockedHtml.includes("开启本机伙伴"), `${mode}: missing 开启本机伙伴`);
-      assert.ok(lockedHtml.includes("一键初始化伙伴"), `${mode}: missing 一键初始化伙伴`);
+      assert.ok(lockedHtml.includes("正在自动同步加密钥匙…"), `${mode}: missing calm auto-sync copy`);
+      assert.ok(lockedHtml.includes("同步与安全设置"), `${mode}: missing 同步与安全设置`);
+      assert.equal(lockedHtml.includes("一键初始化伙伴"), false, `${mode}: removed 一键初始化伙伴 must not render`);
       assert.doesNotMatch(lockedHtml, RETIRED_RE, `${mode}: MobileTeaHouseView locked leaked retired words`);
 
       // Disabled-state invite enable gate

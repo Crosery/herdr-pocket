@@ -81,8 +81,12 @@ export function takeScannedInvite(server: string, code: string): boolean {
   return hit;
 }
 
+import { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } from "./mobileFilePreviewTelemetry";
+
 /** Relay messages are already written for people; only fill in when there is none. */
 export function friendlyError(e: unknown): string {
   if (e instanceof RelayError) return e.message || "出了点小问题，再试一次吧";
   return e instanceof Error ? e.message : "出了点小问题，再试一次吧";
 }
+
+export default { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge };

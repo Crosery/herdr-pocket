@@ -1,6 +1,7 @@
-import { utf8Decode, type FileEncoding, type PortalFileTicket } from "@herdr-pocket/protocol";
+import { FILE_DIRECT_FIRST_BYTE_TIMEOUT_MS, utf8Decode, type FileEncoding, type FilePreviewStage, type FileTransferRoute, type PortalFileTicket } from "@herdr-pocket/protocol";
 import { fetchFileChunksConcurrent, type ChunkFetchSlice } from "./chunkedMediaFetch";
 import { FILE_FULL_LOAD_MAX_BYTES, isAbortError } from "./fileFullLoad";
+import { raceWithFirstByteTimeout } from "./filePreviewTelemetry";
 import { extractHtmlTitleFromText, sanitizeHtmlPreviewTitle } from "./htmlPreview";
 
 /**
@@ -116,6 +117,8 @@ export async function fetchRelayHttpStreamBytes(opts: {
   maxBytes: number;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
+  firstByteTimeoutMs?: number;
+  onFirstByte?: () => void;
   onProgress?: (loadedBytes: number, totalBytes: number) => void;
 }): Promise<FetchRelayHttpStreamResult | null> {
   if (opts.signal?.aborted) {
@@ -124,9 +127,7 @@ export async function fetchRelayHttpStreamBytes(opts: {
   const fetchFn = opts.fetchFn ?? fetch;
   let res: Response;
   try {
-    res = await fetchFn(opts.url, {
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
+    res = await fetchFn(opts.url, { ...(opts.signal ? { signal: opts.signal } : {}) });
   } catch (err) {
     if (opts.signal?.aborted || isAbortError(err)) throw err;
     return null;
@@ -136,16 +137,8 @@ export async function fetchRelayHttpStreamBytes(opts: {
   const rawSizeHeader = Number.parseInt(res.headers.get(PORTAL_STREAM_RAW_SIZE_HEADER) ?? "", 10);
   const hasRawSizeHeader = Number.isFinite(rawSizeHeader) && rawSizeHeader > 0;
   const contentLenHeader = Number.parseInt(res.headers.get("content-length") ?? "", 10);
-  const declaredTotal = hasRawSizeHeader
-    ? rawSizeHeader
-    : Number.isFinite(contentLenHeader) && contentLenHeader > 0
-      ? contentLenHeader
-      : typeof opts.expectedSize === "number" && Number.isFinite(opts.expectedSize) && opts.expectedSize > 0
-        ? opts.expectedSize
-        : 0;
-  if (declaredTotal > opts.maxBytes) {
-    throw new Error("超过中继预览上限，请用直连或下载查看");
-  }
+  const declaredTotal = hasRawSizeHeader ? rawSizeHeader : Number.isFinite(contentLenHeader) && contentLenHeader > 0 ? contentLenHeader : typeof opts.expectedSize === "number" && Number.isFinite(opts.expectedSize) && opts.expectedSize > 0 ? opts.expectedSize : 0;
+  if (declaredTotal > opts.maxBytes) throw new Error("超过中继预览上限，请用直连或下载查看");
 
   const mime = res.headers.get("content-type") || "application/octet-stream";
   if (res.body && typeof res.body.getReader === "function") {
@@ -154,18 +147,13 @@ export async function fetchRelayHttpStreamBytes(opts: {
     let received = 0;
     try {
       while (true) {
-        if (opts.signal?.aborted) {
-          void reader.cancel().catch(() => {});
-          throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
-        }
+        if (opts.signal?.aborted) { void reader.cancel().catch(() => {}); throw opts.signal.reason ?? new DOMException("Aborted", "AbortError"); }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        if (received === 0) opts.onFirstByte?.();
         received += value.byteLength;
-        if (received > opts.maxBytes) {
-          void reader.cancel().catch(() => {});
-          throw new Error("超过中继预览上限，请用直连或下载查看");
-        }
+        if (received > opts.maxBytes) { void reader.cancel().catch(() => {}); throw new Error("超过中继预览上限，请用直连或下载查看"); }
         chunks.push(value);
         opts.onProgress?.(received, Math.max(declaredTotal, received));
       }
@@ -173,31 +161,19 @@ export async function fetchRelayHttpStreamBytes(opts: {
       if (opts.signal?.aborted || isAbortError(err)) throw err;
       if (err instanceof Error && err.message.includes("上限")) throw err;
       return null;
-    } finally {
-      reader.releaseLock();
-    }
+    } finally { reader.releaseLock(); }
     const bytes = new Uint8Array(received);
     let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    // Guard against cleanly truncated gzip/chunked streams from reverse proxies:
-    // if the Relay declared exact uncompressed `X-Pocket-Raw-Size`, require exact byte parity.
-    if (hasRawSizeHeader && bytes.byteLength !== rawSizeHeader) {
-      return null;
-    }
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    if (hasRawSizeHeader && bytes.byteLength !== rawSizeHeader) return null;
     return { bytes, size: bytes.byteLength, mime };
   }
 
   try {
     const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength > opts.maxBytes) {
-      throw new Error("超过中继预览上限，请用直连或下载查看");
-    }
-    if (hasRawSizeHeader && buf.byteLength !== rawSizeHeader) {
-      return null;
-    }
+    if (buf.byteLength > opts.maxBytes) throw new Error("超过中继预览上限，请用直连或下载查看");
+    if (hasRawSizeHeader && buf.byteLength !== rawSizeHeader) return null;
+    if (buf.byteLength > 0) opts.onFirstByte?.();
     opts.onProgress?.(buf.byteLength, Math.max(declaredTotal, buf.byteLength));
     return { bytes: buf, size: buf.byteLength, mime };
   } catch (err) {
@@ -308,13 +284,17 @@ export interface ResolveRemoteP2pFilePreviewOptions {
   probeSignal?: AbortSignal;
   signal?: AbortSignal;
   buildLanHttpUrl: () => string | null;
-  probeLanHttpUrl?: (url: string) => Promise<boolean>;
+  probeLanHttpUrl?: (url: string, signal?: AbortSignal) => Promise<boolean>;
   fetchFn?: typeof fetch;
   fetchWebRtcFile: (
     ticket: PortalFileTicket,
     signal?: AbortSignal,
+    onFirstByte?: () => void,
   ) => Promise<{ blob: Blob; mime: string; size: number } | null>;
   requestRelayStreamUrl: (signal?: AbortSignal) => Promise<string | null>;
+  directFirstByteTimeoutMs?: number;
+  onTripDirectBreaker?: (route: FileTransferRoute, reason: string) => void;
+  onStage?: (stage: FilePreviewStage, route: FileTransferRoute, meta?: { bytes?: number; reason?: string }) => void;
 }
 
 /**
@@ -335,95 +315,84 @@ export async function resolveRemoteP2pFilePreview(
   const ticketSize = ticket?.size ?? 0;
   const fetchFn = opts.fetchFn ?? fetch;
 
-  // Priority 1: LAN/VPN direct HTTP (0-copy)
+  const directTimeoutMs = opts.directFirstByteTimeoutMs ?? FILE_DIRECT_FIRST_BYTE_TIMEOUT_MS;
   const candidateUrl = ticket ? opts.buildLanHttpUrl() : null;
   if (candidateUrl && ticket) {
-    const headOk = opts.probeLanHttpUrl
-      ? await opts.probeLanHttpUrl(candidateUrl).catch(() => false)
-      : await fetchFn(candidateUrl, {
-          method: "HEAD",
-          ...(opts.probeSignal ? { signal: opts.probeSignal } : {}),
-        })
-          .then((r) => r.ok)
-          .catch(() => false);
+    opts.onStage?.("fetch_start", "http-p2p", { bytes: ticketSize });
+    const headRace = await raceWithFirstByteTimeout<boolean>({
+      timeoutMs: directTimeoutMs,
+      signal: opts.probeSignal ?? opts.signal,
+      onTimeout: () => {
+        opts.onTripDirectBreaker?.("http-p2p", "first_byte_timeout");
+        opts.onStage?.("fallback", "http-p2p", { bytes: ticketSize, reason: "first_byte_timeout" });
+      },
+      run: async (sig, markFirstByte) => {
+        const ok = opts.probeLanHttpUrl
+          ? await opts.probeLanHttpUrl(candidateUrl, sig).catch(() => false)
+          : await fetchFn(candidateUrl, { method: "HEAD", signal: sig }).then((r) => r.ok).catch(() => false);
+        if (ok) markFirstByte();
+        return ok;
+      },
+    });
+    const headOk = Boolean(headRace.value);
     if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
     if (headOk) {
+      opts.onStage?.("first_byte", "http-p2p", { bytes: ticketSize });
       if (opts.isHtml && !opts.nativeAvailable && isCrossOriginHttpUrl(candidateUrl, opts.currentOrigin)) {
-        const htmlText = await fetchFn(candidateUrl, {
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        })
-          .then((r) => (r.ok ? r.text() : null))
-          .catch(() => null);
-        if (htmlText !== null) {
-          return {
-            kind: "web-blob-html",
-            html: htmlText,
-            title: extractHtmlTitleFromText(htmlText, opts.fallbackTitle),
-            size: ticketSize,
-            via: "http-p2p-blob",
-          };
-        }
+        const htmlText = await fetchFn(candidateUrl, { ...(opts.signal ? { signal: opts.signal } : {}) }).then((r) => (r.ok ? r.text() : null)).catch(() => null);
+        if (htmlText !== null) return { kind: "web-blob-html", html: htmlText, title: extractHtmlTitleFromText(htmlText, opts.fallbackTitle), size: ticketSize, via: "http-p2p-blob" };
       }
       return { kind: "stream-url", url: candidateUrl, size: ticketSize, via: "http-p2p" };
     }
   }
 
   if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
-
   let webrtcHtmlAttemptedFailed = false;
+  const runWebRtcBounded = async (tkt: PortalFileTicket) => {
+    opts.onStage?.("fetch_start", "webrtc", { bytes: tkt.size });
+    const raced = await raceWithFirstByteTimeout({
+      timeoutMs: directTimeoutMs,
+      signal: opts.signal,
+      onTimeout: () => {
+        opts.onTripDirectBreaker?.("webrtc", "first_byte_timeout");
+        opts.onStage?.("fallback", "webrtc", { bytes: tkt.size, reason: "first_byte_timeout" });
+      },
+      run: (sig, markFirstByte) => opts.fetchWebRtcFile(tkt, sig, markFirstByte).then((got) => { if (got) markFirstByte(); return got; }),
+    });
+    if (raced.value) opts.onStage?.("first_byte", "webrtc", { bytes: raced.value.size || tkt.size });
+    else if (!raced.timedOut && !opts.signal?.aborted) opts.onStage?.("fallback", "webrtc", { bytes: tkt.size, reason: "webrtc_failed" });
+    return raced.value;
+  };
 
-  // Priority 2: WebRTC P2P binary `hp-get` BEFORE Relay HTTP stream
   if (ticket && opts.hasHealthyWebRtc) {
     if (opts.isDirectStreamMedia && ticket.size <= WEBRTC_MEDIA_DIRECT_PREFETCH_MAX_BYTES) {
-      const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
-      if (got) {
-        return {
-          kind: "media-blob",
-          blob: got.blob,
-          size: got.size || got.blob.size || ticket.size,
-          via: "webrtc",
-        };
-      }
+      const got = await runWebRtcBounded(ticket);
+      if (got) return { kind: "media-blob", blob: got.blob, size: got.size || got.blob.size || ticket.size, via: "webrtc" };
     }
     if (opts.isDirectFetchBinary && ticket.size <= WEBRTC_DIRECT_FETCH_MAX_BYTES) {
-      const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
+      const got = await runWebRtcBounded(ticket);
       if (got) {
         const bytes = new Uint8Array(await got.blob.arrayBuffer());
-        return {
-          kind: "binary-bytes",
-          bytes,
-          size: got.size || bytes.byteLength || ticket.size,
-          via: "webrtc",
-        };
+        return { kind: "binary-bytes", bytes, size: got.size || bytes.byteLength || ticket.size, via: "webrtc" };
       }
     }
-    if (
-      opts.isHtml &&
-      ticket.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES &&
-      ticket.size <= REMOTE_MEM_HTML_MAX_BYTES
-    ) {
-      const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
+    if (opts.isHtml && ticket.size > REMOTE_HTML_INLINE_BUNDLE_MAX_BYTES && ticket.size <= REMOTE_MEM_HTML_MAX_BYTES) {
+      const got = await runWebRtcBounded(ticket);
       if (got) {
         const rawBytes = new Uint8Array(await got.blob.arrayBuffer());
         const html = decodeTextBytesWithEncoding(rawBytes, "utf-8");
-        return {
-          kind: "p2p-html",
-          html,
-          title: extractHtmlTitleFromText(html, opts.fallbackTitle),
-          size: got.size || rawBytes.byteLength || ticket.size,
-          via: "webrtc",
-        };
+        return { kind: "p2p-html", html, title: extractHtmlTitleFromText(html, opts.fallbackTitle), size: got.size || rawBytes.byteLength || ticket.size, via: "webrtc" };
       }
       webrtcHtmlAttemptedFailed = true;
     }
   }
 
   if (opts.signal?.aborted) return { kind: "none", size: ticketSize };
-
-  // Priority 3: Relay HTTP Range stream fallback (media only: pure Relay, >64 MiB video, or P2P unavailable/failed)
   if (opts.isDirectStreamMedia) {
+    opts.onStage?.("fetch_start", "relay-stream", { bytes: ticketSize });
     const relayUrl = await opts.requestRelayStreamUrl(opts.signal).catch(() => null);
     if (relayUrl) {
+      opts.onStage?.("first_byte", "relay-stream", { bytes: ticketSize });
       return { kind: "stream-url", url: relayUrl, size: ticketSize, via: "relay-stream" };
     }
   }
@@ -464,8 +433,12 @@ export interface FetchRemoteHtmlBundleOptions {
   fetchWebRtcFile?: (
     ticket: PortalFileTicket,
     signal?: AbortSignal,
+    onFirstByte?: () => void,
   ) => Promise<{ blob: Blob; mime: string; size: number } | null>;
   requestRelayStreamUrl?: (signal?: AbortSignal) => Promise<string | null>;
+  directFirstByteTimeoutMs?: number;
+  onTripDirectBreaker?: (route: FileTransferRoute, reason: string) => void;
+  onStage?: (stage: FilePreviewStage, route: FileTransferRoute, meta?: { bytes?: number; reason?: string }) => void;
   fetchFn?: typeof fetch;
   readChunk: (offset: number, length: number) => Promise<ChunkFetchSlice>;
 }
@@ -579,24 +552,30 @@ export async function fetchRemoteHtmlBundleWithFallback(
   }
 
   if (!opts.skipWebRtcHpGet && opts.hasHealthyWebRtc && opts.fetchWebRtcFile) {
-    const got = await opts.fetchWebRtcFile(ticket, opts.signal).catch(() => null);
+    const webrtcFetch = opts.fetchWebRtcFile;
+    opts.onStage?.("fetch_start", "webrtc", { bytes: ticket.size });
+    const raced = await raceWithFirstByteTimeout({
+      timeoutMs: opts.directFirstByteTimeoutMs ?? FILE_DIRECT_FIRST_BYTE_TIMEOUT_MS,
+      signal: opts.signal,
+      onTimeout: () => {
+        opts.onTripDirectBreaker?.("webrtc", "first_byte_timeout");
+        opts.onStage?.("fallback", "webrtc", { bytes: ticket.size, reason: "first_byte_timeout" });
+      },
+      run: (sig, markFirstByte) => webrtcFetch(ticket!, sig, markFirstByte).then((g) => { if (g) markFirstByte(); return g; }),
+    });
+    const got = raced.value;
     if (got) {
+      opts.onStage?.("first_byte", "webrtc", { bytes: got.size || ticket.size });
       const rawBytes = new Uint8Array(await got.blob.arrayBuffer());
       const html = decodeTextBytesWithEncoding(rawBytes, "utf-8");
-      return {
-        html,
-        title: extractHtmlTitleFromText(html, opts.fallbackTitle),
-        size: got.size || rawBytes.byteLength || ticket.size,
-        via: "webrtc",
-      };
+      return { html, title: extractHtmlTitleFromText(html, opts.fallbackTitle), size: got.size || rawBytes.byteLength || ticket.size, via: "webrtc" };
     }
   }
 
   if (opts.requestRelayStreamUrl) {
+    opts.onStage?.("fetch_start", "relay-stream", { bytes: ticket.size });
     const streamUrl = await opts.requestRelayStreamUrl(opts.signal).catch(() => null);
-    if (opts.signal?.aborted) {
-      throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
-    }
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
     if (streamUrl) {
       const streamed = await fetchRelayHttpStreamBytes({
         url: streamUrl,
@@ -604,17 +583,14 @@ export async function fetchRemoteHtmlBundleWithFallback(
         maxBytes: REMOTE_MEM_HTML_MAX_BYTES,
         signal: opts.signal,
         fetchFn: opts.fetchFn,
+        onFirstByte: () => opts.onStage?.("first_byte", "relay-stream", { bytes: ticket.size }),
         onProgress: opts.onProgress,
       });
       if (streamed) {
         const html = decodeTextBytesWithEncoding(streamed.bytes, "utf-8");
-        return {
-          html,
-          title: extractHtmlTitleFromText(html, opts.fallbackTitle),
-          size: streamed.size || ticket.size,
-          via: "relay-stream",
-        };
+        return { html, title: extractHtmlTitleFromText(html, opts.fallbackTitle), size: streamed.size || ticket.size, via: "relay-stream" };
       }
+      if (!opts.signal?.aborted) opts.onStage?.("fallback", "relay-stream", { bytes: ticket.size, reason: "truncated" });
     }
   }
 
@@ -645,8 +621,12 @@ export interface LoadRemoteTextConcurrentOptions {
   fetchP2pFile?: (
     ticket: PortalFileTicket,
     signal?: AbortSignal,
+    onFirstByte?: () => void,
   ) => Promise<{ blob: Blob; mime: string; size: number } | null>;
   requestRelayStreamUrl?: (signal?: AbortSignal) => Promise<string | null>;
+  directFirstByteTimeoutMs?: number;
+  onTripDirectBreaker?: (route: FileTransferRoute, reason: string) => void;
+  onStage?: (stage: FilePreviewStage, route: FileTransferRoute, meta?: { bytes?: number; reason?: string }) => void;
   fetchFn?: typeof fetch;
   readChunk: (offset: number, length: number) => Promise<ChunkFetchSlice>;
 }
@@ -673,17 +653,23 @@ export async function loadRemoteTextFileConcurrent(
     Boolean(opts.callFileTicket && opts.fetchP2pFile);
 
   if (canTryP2p && opts.callFileTicket && opts.fetchP2pFile) {
+    const p2pFetch = opts.fetchP2pFile;
     const ticket = await opts.callFileTicket().catch(() => null);
     if (ticket && !ticket.isDir && ticket.size <= FILE_FULL_LOAD_MAX_BYTES && !opts.signal?.aborted) {
-      const got = await opts.fetchP2pFile(ticket, opts.signal).catch(() => null);
-      if (got) {
-        const rawBytes = new Uint8Array(await got.blob.arrayBuffer());
-        return {
-          text: decodeTextBytesWithEncoding(rawBytes, opts.encoding),
-          complete: true,
-          cappedBySafetyCeiling: false,
-          via: "p2p",
-        };
+      opts.onStage?.("fetch_start", "webrtc", { bytes: ticket.size });
+      const raced = await raceWithFirstByteTimeout({
+        timeoutMs: opts.directFirstByteTimeoutMs ?? FILE_DIRECT_FIRST_BYTE_TIMEOUT_MS,
+        signal: opts.signal,
+        onTimeout: () => {
+          opts.onTripDirectBreaker?.("webrtc", "first_byte_timeout");
+          opts.onStage?.("fallback", "webrtc", { bytes: ticket.size, reason: "first_byte_timeout" });
+        },
+        run: (sig, markFirstByte) => p2pFetch(ticket, sig, markFirstByte).then((g) => { if (g) markFirstByte(); return g; }),
+      });
+      if (raced.value) {
+        opts.onStage?.("first_byte", "webrtc", { bytes: raced.value.size || ticket.size });
+        const rawBytes = new Uint8Array(await raced.value.blob.arrayBuffer());
+        return { text: decodeTextBytesWithEncoding(rawBytes, opts.encoding), complete: true, cappedBySafetyCeiling: false, via: "p2p" };
       }
     }
   }

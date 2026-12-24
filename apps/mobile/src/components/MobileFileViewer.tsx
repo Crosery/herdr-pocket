@@ -3,22 +3,13 @@
  * Full-Screen Syntax-Highlighted File Viewer (`MobileFileViewerModal`).
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Image,
-  Linking,
-  Modal,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  TextInput,
-  View,
-} from "react-native";
+import { Image, Linking, Modal, Pressable, RefreshControl, ScrollView, TextInput, View } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
+import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type FileTransferRoute, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
@@ -83,7 +74,8 @@ import {
   type MobileMediaStreamSource,
 } from "../lib/videoAttachments";
 import { loadToken } from "../lib/auth";
-import { friendlyError } from "../lib/session";
+import sessionTelemetryBridge, { friendlyError } from "../lib/session";
+const { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } = sessionTelemetryBridge;
 import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
@@ -1449,6 +1441,8 @@ export function MobileFileViewerModal({
   const [progress, setProgress] = useState<FileFullLoadProgress | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryRev, setRetryRev] = useState(0);
+  const [previewRoute, setPreviewRoute] = useState<FileTransferRoute | null>(null);
 
   const [softWrap, setSoftWrap] = useState(true);
   const [previewMode, setPreviewMode] = useState<"preview" | "source">("preview");
@@ -1664,9 +1658,12 @@ export function MobileFileViewerModal({
       const targetName = activeTarget.displayName || targetPath.split(/[\\/]/).filter(Boolean).pop() || "media";
       const targetIsAudio = isMobileAudioPath(targetPath);
       const targetIsVideo = isMobileVideoPath(targetPath);
+      const trace = createMobileFilePreviewTrace({ pathOrName: targetPath, hasDirect: Boolean(getDirectEndpoint(agent.deviceId)) });
+      setPreviewRoute(getDirectEndpoint(agent.deviceId) ? "http-p2p" : "relay-stream");
 
       void (async () => {
         try {
+          trace.stage("ticket", getDirectEndpoint(agent.deviceId) ? "http-p2p" : "relay-stream");
           const ticket = await call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath });
           if (ctrl.signal.aborted) return;
 
@@ -1676,17 +1673,9 @@ export function MobileFileViewerModal({
           if (ctrl.signal.aborted) return;
 
           const resolvedStream = await resolveMobileMediaStreamSource({
-            endpoint: ep,
-            ticket,
-            server: relayServer,
-            token: relayToken,
-            deviceId: agent.deviceId,
-            agent: agent.key,
-            path: targetPath,
-            prefix: DIRECT_PORTAL_FS_PREFIX,
-            directTimeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
-            signal: ctrl.signal,
-            onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
+            endpoint: ep, ticket, server: relayServer, token: relayToken, deviceId: agent.deviceId, agent: agent.key,
+            path: targetPath, prefix: DIRECT_PORTAL_FS_PREFIX, directTimeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
+            signal: ctrl.signal, onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
           });
           if (ctrl.signal.aborted) return;
 
@@ -1694,46 +1683,28 @@ export function MobileFileViewerModal({
           const resolvedSize = resolvedStream.size ?? ticket.size;
           const resolvedMime = inferMobileMediaMime(targetPath, resolvedStream.mime || ticket.mime);
           const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, resolvedSize);
-          const hasNativeCache = Boolean(
-            PocketNative?.writeMediaCacheChunk &&
-              PocketNative?.commitMediaCacheFile &&
-              PocketNative?.openCachedMediaFile,
-          );
-          const alreadyCached = Boolean(
-            hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, resolvedSize),
-          );
-
-          const meta = {
-            streamUrl,
-            streamSource: resolvedStream.source,
-            size: resolvedSize,
-            mime: resolvedMime,
-            cacheKey,
-            fileName: targetName,
-            cachedReady: alreadyCached,
-          };
+          const hasNativeCache = Boolean(PocketNative?.writeMediaCacheChunk && PocketNative?.commitMediaCacheFile && PocketNative?.openCachedMediaFile);
+          const alreadyCached = Boolean(hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, resolvedSize));
+          const route: FileTransferRoute = resolvedStream.source === "direct" ? "http-p2p" : "relay-stream";
+          setPreviewRoute(route);
+          trace.stage("first_byte", route, { bytes: resolvedSize });
+          const meta = { streamUrl, streamSource: resolvedStream.source, size: resolvedSize, mime: resolvedMime, cacheKey, fileName: targetName, cachedReady: alreadyCached };
           setMediaMeta(meta);
           setLoading(false);
+          trace.ready(route, { bytes: resolvedSize });
 
-          if (
-            !alreadyCached &&
-            shouldAutoLoadMobileMediaViaRelay({
-              streamUrl,
-              isAudio: targetIsAudio,
-              isVideo: targetIsVideo,
-              size: resolvedSize,
-              hasNativeCache,
-            })
-          ) {
+          if (!alreadyCached && shouldAutoLoadMobileMediaViaRelay({ streamUrl, isAudio: targetIsAudio, isVideo: targetIsVideo, size: resolvedSize, hasNativeCache })) {
             void startRelayMediaDownload(meta, { openWhenDone: false });
           }
         } catch (e) {
           if (ctrl.signal.aborted || isAbortError(e)) return;
+          trace.error(getDirectEndpoint(agent.deviceId) ? "http-p2p" : "relay-stream", "fetch_start", e, true);
           setError(friendlyError(e));
           setLoading(false);
         }
       })();
       return () => {
+        trace.cancel();
         ctrl.abort();
         relayAbortRef.current?.abort();
       };
@@ -1741,117 +1712,71 @@ export function MobileFileViewerModal({
 
     const targetPath = activeTarget.path;
     const targetName = activeTarget.displayName || targetPath.split(/[\\/]/).filter(Boolean).pop() || "file";
+    const trace = createMobileFilePreviewTrace({ pathOrName: targetPath, hasDirect: Boolean(getDirectEndpoint(agent.deviceId)) });
+    setPreviewRoute("relay-rpc");
 
     void (async () => {
       try {
+        trace.stage("fetch_start", "relay-rpc");
         const res = await loadFileFull(
-          ({ offset, maxBytes }) =>
-            call(agent.deviceId, "files.read", {
-              agent: agent.key,
-              path: targetPath,
-              offset,
-              maxBytes,
-            }),
-          {
-            signal: ctrl.signal,
-            onProgress: (prog) => setProgress(prog),
-          },
+          ({ offset, maxBytes }) => call(agent.deviceId, "files.read", { agent: agent.key, path: targetPath, offset, maxBytes }),
+          { signal: ctrl.signal, onProgress: (prog) => setProgress(prog) },
         );
         if (ctrl.signal.aborted) return;
+        trace.stage("first_byte", "relay-rpc", { bytes: res.slice.size });
         setLoadedKey(imageReadKey(agent.deviceId, agent.key, targetPath));
         setSlice(res.slice);
         setFullText(res.text);
-        if (res.cappedBySafetyCeiling) {
-          setLoadNotice(`文件较大，已安全载入前 ${humanBytes(res.loadedBytes)}`);
-        } else if (res.partialError) {
-          setLoadNotice(`部分读取中断：${res.partialError.message}`);
-        } else if (res.stalled) {
-          setLoadNotice(`已加载 ${humanBytes(res.loadedBytes)}，后续分片未返回更多字节`);
-        }
+        if (res.cappedBySafetyCeiling) setLoadNotice(`文件较大，已安全载入前 ${humanBytes(res.loadedBytes)}`);
+        else if (res.partialError) setLoadNotice(`部分读取中断：${res.partialError.message}`);
+        else if (res.stalled) setLoadNotice(`已加载 ${humanBytes(res.loadedBytes)}，后续分片未返回更多字节`);
 
-        const kindGuess = detectMobilePreviewKind(targetPath, {
-          mime: res.slice.mime,
-          language: res.slice.language,
-          binary: res.slice.binary,
-          kind: res.slice.kind,
-        });
+        const kindGuess = detectMobilePreviewKind(targetPath, { mime: res.slice.mime, language: res.slice.language, binary: res.slice.binary, kind: res.slice.kind });
 
-        // Probe direct LAN stream URL in background for PDF, HTML, large images, or binary external open.
         if (res.slice.binary || kindGuess === "html" || kindGuess === "pdf" || kindGuess === "image") {
           const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, res.slice.size);
-          if (PocketNative?.mediaCacheHas?.(cacheKey, targetName, res.slice.size)) {
-            setBinaryCachedReady(true);
-          }
+          if (PocketNative?.mediaCacheHas?.(cacheKey, targetName, res.slice.size)) setBinaryCachedReady(true);
           void call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath })
-            .then((ticket) => {
-              if (ctrl.signal.aborted) return null;
-              return resolveMobileDirectMediaStreamUrl({
-                endpoint: getDirectEndpoint(agent.deviceId),
-                ticket,
-                prefix: DIRECT_PORTAL_FS_PREFIX,
-                timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
-                signal: ctrl.signal,
-                onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
-              });
-            })
-            .then((url) => {
-              if (!ctrl.signal.aborted && url) setDirectFileUrl(url);
-            })
+            .then((ticket) =>
+              ctrl.signal.aborted ? null : resolveMobileDirectMediaStreamUrl({
+                endpoint: getDirectEndpoint(agent.deviceId), ticket, prefix: DIRECT_PORTAL_FS_PREFIX,
+                timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS, signal: ctrl.signal, onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
+              }),
+            )
+            .then((url) => { if (!ctrl.signal.aborted && url) setDirectFileUrl(url); })
             .catch(() => {});
         }
 
-        // Hydrate complete binary bytes via concurrent `files.readChunk` when `files.read` truncated Office/PDF/large images.
-        if (
-          shouldChunkFetchBinaryPreview(res.slice, targetPath, {
-            mime: res.slice.mime,
-            kind: res.slice.kind,
-          })
-        ) {
+        if (shouldChunkFetchBinaryPreview(res.slice, targetPath, { mime: res.slice.mime, kind: res.slice.kind })) {
           const totalSize = Math.max(0, res.slice.size);
           setProgress({ loadedBytes: 0, totalBytes: totalSize, chunksLoaded: 0 });
           const downloaded = await fetchMobileFileChunksConcurrent({
-            totalSize,
-            maxTotalBytes: MOBILE_BINARY_PREVIEW_MAX_BYTES,
-            initialChunkBytes: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
-            signal: ctrl.signal,
-            decodeBase64: decodeBase64ToBytes,
-            onProgress: (prog) => setProgress(prog),
-            readChunk: (offset, length) =>
-              call(agent.deviceId, "files.readChunk", {
-                agent: agent.key,
-                path: targetPath,
-                offset,
-                length,
-              }),
+            totalSize, maxTotalBytes: MOBILE_BINARY_PREVIEW_MAX_BYTES, initialChunkBytes: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
+            signal: ctrl.signal, decodeBase64: decodeBase64ToBytes, onProgress: (prog) => setProgress(prog),
+            readChunk: (offset, length) => call(agent.deviceId, "files.readChunk", { agent: agent.key, path: targetPath, offset, length }),
           });
           if (ctrl.signal.aborted) return;
           if (downloaded.loadedBytes !== totalSize) throw new Error("文件未完整加载，请重试");
-          if (downloaded.bytes.byteLength > 0) {
-            setBinaryBytes(downloaded.bytes);
-          }
+          if (downloaded.bytes.byteLength > 0) setBinaryBytes(downloaded.bytes);
         } else if (res.slice.base64 && !res.slice.truncated) {
-          try {
-            setBinaryBytes(decodeBase64ToBytes(res.slice.base64));
-          } catch {
-            // Leave binaryBytes null if base64 decoding fails.
-          }
+          try { setBinaryBytes(decodeBase64ToBytes(res.slice.base64)); } catch { /* ignore */ }
         }
+        trace.ready("relay-rpc", { bytes: res.slice.size });
       } catch (e) {
         if (ctrl.signal.aborted || isAbortError(e)) return;
+        trace.error("relay-rpc", "fetch_start", e, true);
         setError(friendlyError(e));
       } finally {
-        if (!ctrl.signal.aborted) {
-          setLoading(false);
-          setProgress(null);
-        }
+        if (!ctrl.signal.aborted) { setLoading(false); setProgress(null); }
       }
     })();
 
     return () => {
+      trace.cancel();
       ctrl.abort();
       relayAbortRef.current?.abort();
     };
-  }, [activeTarget, agent.deviceId, agent.key, startRelayMediaDownload, visible]);
+  }, [activeTarget, agent.deviceId, agent.key, retryRev, startRelayMediaDownload, visible]);
 
   const previewKind = useMemo(
     () =>
@@ -3042,19 +2967,27 @@ export function MobileFileViewerModal({
                   ? `正在加载 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}…`
                   : "正在读取文件…"}
               </Text>
+              {formatMobilePreviewRouteBadge(previewRoute) ? (
+                <Text style={{ color: p.muted, fontSize: 11 }}>{formatMobilePreviewRouteBadge(previewRoute)}</Text>
+              ) : null}
             </View>
           ) : error ? (
             <View style={{ flex: 1, justifyContent: "center" }}>
               <EmptyState
                 mood="waiting"
                 title="文件读取失败"
-                body={error}
+                body={formatMobilePreviewRouteBadge(previewRoute) ? `${error}（${formatMobilePreviewRouteBadge(previewRoute)}）` : error}
                 action={
-                  onOpenFolder && activeTarget ? (
-                    <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
-                      查看所在目录
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+                    <PocketButton variant="soft" size="sm" icon="refresh" onPress={() => { setError(null); setRetryRev((v) => v + 1); }}>
+                      重试
                     </PocketButton>
-                  ) : undefined
+                    {onOpenFolder && activeTarget ? (
+                      <PocketButton variant="ghost" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
+                        查看所在目录
+                      </PocketButton>
+                    ) : null}
+                  </View>
                 }
               />
             </View>

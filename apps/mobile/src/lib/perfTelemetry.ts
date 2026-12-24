@@ -1,9 +1,84 @@
 import { AppState, Dimensions, PixelRatio, Platform } from "react-native";
+import { JS_LAG_FREEZE_THRESHOLD_MS, JS_LAG_SAMPLE_INTERVAL_MS } from "@herdr-pocket/protocol";
 import { applog } from "./applog";
 
 const STARTUP_DELAY_MS = 3500;
 const INTERVAL_MS = 30_000;
 const WINDOW_MS = 4000;
+const SLEEP_JUMP_GUARD_MS = 3_000;
+
+export function makeMobileLagTracker(opts: {
+  intervalMs?: number;
+  thresholdMs?: number;
+  monotonicNowMs?: () => number;
+  wallNowMs?: () => number;
+  isActive?: () => boolean;
+  onFreeze: (blockMs: number) => void;
+}): { stop: () => void; tickNow: () => number } {
+  const intervalMs = opts.intervalMs ?? JS_LAG_SAMPLE_INTERVAL_MS;
+  const thresholdMs = opts.thresholdMs ?? JS_LAG_FREEZE_THRESHOLD_MS;
+  const monoNow = opts.monotonicNowMs ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+  const wallNow = opts.wallNowMs ?? (() => Date.now());
+  const isActive = opts.isActive ?? (() => AppState.currentState === "active");
+  let prevMono = monoNow();
+  let prevWall = wallNow();
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const tickNow = (): number => {
+    if (stopped || !isActive()) {
+      prevMono = monoNow();
+      prevWall = wallNow();
+      return 0;
+    }
+    const curMono = monoNow();
+    const curWall = wallNow();
+    const monoDelta = Math.max(0, curMono - prevMono);
+    const wallDelta = curWall - prevWall;
+    prevMono = curMono;
+    prevWall = curWall;
+    if (Math.abs(wallDelta - monoDelta) >= SLEEP_JUMP_GUARD_MS || wallDelta < -SLEEP_JUMP_GUARD_MS) return 0;
+    const blockMs = Math.max(0, Math.round(monoDelta - intervalMs));
+    if (blockMs >= thresholdMs) opts.onFreeze(blockMs);
+    return blockMs;
+  };
+
+  const pause = (): void => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const resume = (): void => {
+    if (stopped || !isActive() || timer !== null) return;
+    prevMono = monoNow();
+    prevWall = wallNow();
+    timer = setInterval(() => {
+      tickNow();
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+  };
+
+  const appStateSub =
+    typeof AppState?.addEventListener === "function"
+      ? AppState.addEventListener("change", (next) => {
+          if (next === "active" && isActive()) resume();
+          else pause();
+        })
+      : null;
+
+  if (isActive()) resume();
+
+  return {
+    stop: () => {
+      stopped = true;
+      pause();
+      appStateSub?.remove();
+    },
+    tickNow,
+  };
+}
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -104,11 +179,23 @@ export function startMobilePerfTelemetry(): () => void {
     if (next !== "active") cancelSample();
   });
 
+  const lagTracker = makeMobileLagTracker({
+    isActive: () => appState === "active",
+    onFreeze: (blockMs) => {
+      applog("error", "perf.freeze", `mobile js thread blocked ${blockMs}ms`, {
+        source: "mobile_lag_tracker",
+        blockMs,
+        os: Platform.OS,
+      });
+    },
+  });
+
   const startupTimer = setTimeout(runSample, STARTUP_DELAY_MS);
   const intervalTimer = setInterval(runSample, INTERVAL_MS);
 
   return () => {
     started = false;
+    lagTracker.stop();
     clearTimeout(startupTimer);
     clearInterval(intervalTimer);
     cancelSample();

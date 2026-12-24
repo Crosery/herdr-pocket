@@ -13,6 +13,7 @@ import "./cryptoPolyfill";
  *   monotonic `sinceSeq` catch-up (`syncAll()`) on WS reconnect.
  */
 import * as SecureStore from "expo-secure-store";
+import { AppState } from "react-native";
 import { create } from "zustand";
 import {
   TEA_INVITE_TTL_MS,
@@ -32,6 +33,7 @@ import {
   type TeaInvitePreview,
   type TeaKeyStorage,
   type TeaPeerView,
+  type TeaPendingDeviceGrantState,
   type TeaProfilePatch,
   type TeaPublicIdentity,
   type TeaRoomSummary,
@@ -93,6 +95,7 @@ export interface TeaHouseStoreState {
   initializing: boolean;
   vaultLocked: boolean;
   vaultMeta: TeaVaultMeta | null;
+  pendingDeviceGrant: TeaPendingDeviceGrantState | null;
   error: string | null;
   isDemo: boolean;
   federationLocalInfo: TeaFederationLocalInfo | null;
@@ -160,6 +163,7 @@ function emptyStoreData() {
     initializing: false,
     vaultLocked: false,
     vaultMeta: null as TeaVaultMeta | null,
+    pendingDeviceGrant: null as TeaPendingDeviceGrantState | null,
     error: null as string | null,
     isDemo: false,
     federationLocalInfo: null as TeaFederationLocalInfo | null,
@@ -233,56 +237,25 @@ async function getOrCreateLocalVaultSyncKey(server: string, isDemo: boolean): Pr
 
 async function readSecretWithFallback(key: string): Promise<string | null> {
   const safeKey = toSafeSecureStoreKey(key);
-  try {
-    const val = await SecureStore.getItemAsync(safeKey);
-    if (typeof val === "string" && val.length > 0) return val;
-  } catch {
-    // Fallback to AsyncStorage when SecureStore is unavailable.
-  }
-  try {
-    const fallback = await safeAsyncStorage.getItem(safeKey);
-    return typeof fallback === "string" && fallback.length > 0 ? fallback : null;
-  } catch {
-    return null;
-  }
+  try { const val = await SecureStore.getItemAsync(safeKey); if (typeof val === "string" && val.length > 0) return val; } catch { /* fallback */ }
+  try { const fb = await safeAsyncStorage.getItem(safeKey); return typeof fb === "string" && fb.length > 0 ? fb : null; } catch { return null; }
 }
 
 async function writeSecretWithFallback(key: string, value: string): Promise<void> {
   const safeKey = toSafeSecureStoreKey(key);
   let storedInSecure = false;
-  try {
-    await SecureStore.setItemAsync(safeKey, value);
-    storedInSecure = true;
-  } catch {
-    // Fallback to AsyncStorage below.
-  }
+  try { await SecureStore.setItemAsync(safeKey, value); storedInSecure = true; } catch { /* fallback */ }
   if (!storedInSecure) {
-    try {
-      await safeAsyncStorage.setItem(safeKey, value);
-    } catch {
-      // Ignore storage errors in restricted environments.
-    }
+    try { await safeAsyncStorage.setItem(safeKey, value); } catch { /* ignore */ }
   } else {
-    try {
-      await safeAsyncStorage.removeItem(safeKey);
-    } catch {
-      // Ignore cleanup errors.
-    }
+    try { await safeAsyncStorage.removeItem(safeKey); } catch { /* ignore */ }
   }
 }
 
 async function removeSecretWithFallback(key: string): Promise<void> {
   const safeKey = toSafeSecureStoreKey(key);
-  try {
-    await SecureStore.deleteItemAsync(safeKey);
-  } catch {
-    // Ignore.
-  }
-  try {
-    await safeAsyncStorage.removeItem(safeKey);
-  } catch {
-    // Ignore.
-  }
+  try { await SecureStore.deleteItemAsync(safeKey); } catch { /* ignore */ }
+  try { await safeAsyncStorage.removeItem(safeKey); } catch { /* ignore */ }
 }
 
 function createServerScopedKeyStorage(server: string): TeaKeyStorage {
@@ -359,6 +332,7 @@ function applyEngineSnapshot(gen: number, snap: TeaEngineSnapshot): void {
     initializing: snap.initializing,
     vaultLocked: snap.vaultLocked,
     vaultMeta: snap.vaultMeta,
+    pendingDeviceGrant: snap.pendingDeviceGrant ?? null,
     error: snap.error,
     identity: snap.identity,
     peers: snap.peers,
@@ -385,6 +359,7 @@ function teardownEngine(
     activeDemoUnsub = null;
   }
   activeDemoHandle = null;
+  activeEngine?.dispose();
   activeEngine = null;
   activeScopeKey = null;
   const cur = useTeaHouse.getState();
@@ -458,8 +433,14 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           transport,
           deviceId: effectiveDeviceId,
           pairSecret,
+          autoHealEmptyShell: !isDemo,
           ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
           storage: isDemo ? undefined : createServerScopedKeyStorage(server),
+          onVaultSyncKeyReceived: async (grantedSecret) => {
+            if (isDemo) ephemeralDemoVaultSecret = grantedSecret;
+            else await writeSecretWithFallback(vaultSyncKeyStorageKey(server), grantedSecret);
+            if (gen === engineGeneration) set({ vaultSyncKey: grantedSecret, hasCustomPairSecret: !isDemo });
+          },
           onChange: (snap) => applyEngineSnapshot(gen, snap),
           onIncomingMessage: (msg, room) => {
             if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
@@ -467,10 +448,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
             const roomTitle = room?.title || msg.senderDisplayName || "伙伴好友";
             set({
               latestIncomingAlert: {
-                id: msg.msgId,
-                roomId: msg.roomId,
-                roomTitle,
-                senderName: msg.senderDisplayName || roomTitle,
+                id: msg.msgId, roomId: msg.roomId, roomTitle, senderName: msg.senderDisplayName || roomTitle,
                 preview: msg.verified ? msg.text.replace(/\s+/g, " ").trim() || "新消息" : "收到一条新消息",
                 createdAt: msg.createdAt,
               },
@@ -522,6 +500,10 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async syncAll(): Promise<void> {
     if (useAssistant.getState().teaHouseEnabled !== true) return;
+    if (activeEngine && get().vaultLocked) {
+      await activeEngine.pollPendingDeviceGrant().catch(() => {});
+      return;
+    }
     if (!activeEngine || !get().ready) {
       await get().ensureInitialized();
       return;
@@ -938,11 +920,14 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
       }
       const universalInviteBaseUrl = !isDemo && /^https?:\/\//i.test(server) ? server : undefined;
       engine = new TeaHouseEngine({
-        transport,
-        deviceId: effectiveDeviceId,
-        pairSecret: existingSecret,
+        transport, deviceId: effectiveDeviceId, pairSecret: existingSecret, autoHealEmptyShell: !isDemo,
         ...(universalInviteBaseUrl ? { universalInviteBaseUrl } : {}),
         storage: isDemo ? undefined : createServerScopedKeyStorage(server),
+        onVaultSyncKeyReceived: async (grantedSecret) => {
+          if (isDemo) ephemeralDemoVaultSecret = grantedSecret;
+          else await writeSecretWithFallback(vaultSyncKeyStorageKey(server), grantedSecret);
+          if (gen === engineGeneration) set({ vaultSyncKey: grantedSecret, hasCustomPairSecret: !isDemo });
+        },
         onChange: (snap) => applyEngineSnapshot(gen, snap),
         onIncomingMessage: (msg, room) => {
           if (gen !== engineGeneration || useAssistant.getState().teaHouseEnabled !== true) return;
@@ -950,10 +935,7 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
           const roomTitle = room?.title || msg.senderDisplayName || "伙伴好友";
           set({
             latestIncomingAlert: {
-              id: msg.msgId,
-              roomId: msg.roomId,
-              roomTitle,
-              senderName: msg.senderDisplayName || roomTitle,
+              id: msg.msgId, roomId: msg.roomId, roomTitle, senderName: msg.senderDisplayName || roomTitle,
               preview: msg.verified ? msg.text.replace(/\s+/g, " ").trim() || "新消息" : "收到一条新消息",
               createdAt: msg.createdAt,
             },
@@ -1033,10 +1015,11 @@ registerTeaFrameListener((frame) => {
   if (!isTeaIncomingFrame(frame)) return;
   const isIdentityReset = frame.type === "tea_event" && frame.event?.kind === "identity_reset";
   const isVaultUpdated = frame.type === "tea_event" && frame.event?.kind === "vault_updated";
+  const isGrantEvent =
+    frame.type === "tea_event" &&
+    (frame.event?.kind === "device_key_grant_requested" || frame.event?.kind === "device_key_grant_fulfilled");
 
-  // Delegate directly to any existing engine regardless of `ready` so `identity_reset` /
-  // `vault_updated` NEVER trigger `ensureInitialized()` in the middle of another device's reset.
-  if (activeEngine && (useTeaHouse.getState().ready || isIdentityReset || isVaultUpdated)) {
+  if (activeEngine && (useTeaHouse.getState().ready || isIdentityReset || isVaultUpdated || isGrantEvent)) {
     void activeEngine.handleServerFrame(frame).catch(() => {});
     return;
   }
@@ -1049,19 +1032,9 @@ registerTeaFrameListener((frame) => {
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
     if (frame.event?.kind === "identity_reset" && frame.event.byDeviceId !== effectiveDeviceId) {
       useTeaHouse.setState({
-        ready: false,
-        initializing: false,
-        vaultLocked: true,
-        vaultMeta: null,
-        identity: null,
-        peers: [],
-        rooms: [],
-        messagesByRoom: {},
-        unreadByRoom: {},
-        totalUnread: 0,
-        activeRoomId: null,
-        activeInvite: null,
-        pendingInvitePreview: null,
+        ready: false, initializing: false, vaultLocked: true, vaultMeta: null, identity: null,
+        peers: [], rooms: [], messagesByRoom: {}, unreadByRoom: {}, totalUnread: 0,
+        activeRoomId: null, activeInvite: null, pendingInvitePreview: null,
       });
     }
     return;
@@ -1081,8 +1054,19 @@ registerTeaFrameListener((frame) => {
 
 registerTeaReconnectListener(() => {
   if (useAssistant.getState().teaHouseEnabled !== true) return;
+  if (activeEngine && useTeaHouse.getState().vaultLocked) {
+    void activeEngine.pollPendingDeviceGrant().catch(() => {});
+    return;
+  }
   void useTeaHouse.getState().syncAll().catch(() => {});
 });
+try {
+  AppState?.addEventListener?.("change", (next) => {
+    if (next === "active" && useAssistant.getState().teaHouseEnabled === true && activeEngine && useTeaHouse.getState().vaultLocked) {
+      void activeEngine.pollPendingDeviceGrant().catch(() => {});
+    }
+  });
+} catch { /* non-RN test env */ }
 
 let lastTeaEnabled = useAssistant.getState().teaHouseEnabled;
 let lastTeaHydrated = isMobileAssistantSettingsHydrated();
@@ -1152,12 +1136,24 @@ useSettings.subscribe((state) => {
 });
 
 let lastLiveLink = useLive.getState().link;
+function maybeStartMobileBackgroundTeaGranter(): void {
+  if (useAssistant.getState().teaHouseEnabled !== true) return;
+  if (useLive.getState().link !== "online") return;
+  const srv = useSettings.getState().server;
+  if (!srv || isMockServer(srv)) return;
+  if (!activeEngine && !initInFlight) void useTeaHouse.getState().ensureInitialized().catch(() => {});
+}
 useLive.subscribe((state) => {
   const prev = lastLiveLink;
   lastLiveLink = state.link;
   if (prev !== "online" && state.link === "online" && useAssistant.getState().teaHouseEnabled === true) {
     if (activeEngine && useTeaHouse.getState().ready) {
       void useTeaHouse.getState().syncAll().catch(() => {});
+    } else if (activeEngine && useTeaHouse.getState().vaultLocked) {
+      void activeEngine.pollPendingDeviceGrant().catch(() => {});
+    } else {
+      maybeStartMobileBackgroundTeaGranter();
     }
   }
 });
+useAssistant.subscribe(maybeStartMobileBackgroundTeaGranter);

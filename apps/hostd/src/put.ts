@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DIRECT_PUT_PREFIX, LARGE_PUT_LIMITS, PUT_LIMITS } from "@herdr-pocket/protocol";
+import { emitHostDirectPutDiagnostic } from "./fileTransferDiagnostics.ts";
 import { stateDir } from "./platform.ts";
 
 /** A file or picture from a client, checked: safe name, real bytes for raster images. */
@@ -265,13 +266,13 @@ export class ChunkedPutManager {
   private opts: {
     filesDir: () => string;
     putThroughHc: (localId: string, file: string) => Promise<string>;
-    onLog?: (level: "info" | "warn", msg: string, data?: Record<string, unknown>) => void;
+    onLog?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>, kind?: string) => void;
   };
 
   constructor(opts: {
     filesDir: () => string;
     putThroughHc: (localId: string, file: string) => Promise<string>;
-    onLog?: (level: "info" | "warn", msg: string, data?: Record<string, unknown>) => void;
+    onLog?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>, kind?: string) => void;
   }) {
     this.opts = opts;
     this.sweeper = setInterval(() => {
@@ -512,6 +513,16 @@ export class ChunkedPutManager {
           total: session.totalBytes,
           ms: Date.now() - httpStartedAt,
         });
+        if (this.opts.onLog) {
+          emitHostDirectPutDiagnostic(this.opts.onLog, {
+            name: session.name,
+            transport: httpTransport,
+            bytes: written,
+            totalMs: Date.now() - httpStartedAt,
+            ok: false,
+            error: { status, message: msg },
+          });
+        }
         if (!res.headersSent) {
           res.writeHead(status, { ...cors, "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: msg }));
@@ -549,6 +560,15 @@ export class ChunkedPutManager {
           total: session.totalBytes,
           ms: Date.now() - httpStartedAt,
         });
+        if (this.opts.onLog) {
+          emitHostDirectPutDiagnostic(this.opts.onLog, {
+            name: session.name,
+            transport: httpTransport,
+            bytes: written,
+            totalMs: Date.now() - httpStartedAt,
+            ok: true,
+          });
+        }
         res.writeHead(200, { ...cors, "Content-Type": "application/json" });
         res.end(JSON.stringify({ receivedBytes: written }));
         resolve();
@@ -658,6 +678,16 @@ export class ChunkedPutManager {
         ms: Date.now() - session.startedAt,
         error: err instanceof Error ? err.message : String(err),
       });
+      if (this.opts.onLog) {
+        emitHostDirectPutDiagnostic(this.opts.onLog, {
+          name: session.name,
+          transport: session.transport,
+          bytes: session.receivedBytes,
+          totalMs: Date.now() - session.startedAt,
+          ok: false,
+          error: err,
+        });
+      }
       throw err;
     } finally {
       await rm(session.dir, { recursive: true, force: true }).catch(() => {});
