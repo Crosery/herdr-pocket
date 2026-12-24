@@ -231,8 +231,8 @@ export function formatTeaVaultSummary(meta: TeaVaultMeta | null | undefined): Te
     isEmptyShell: false,
     deviceLabel,
     summaryLine: deviceLabel
-      ? `已在 ${deviceLabel} 初始化过伙伴${countsSuffix}`
-      : `已在其他设备初始化过伙伴${countsSuffix}`,
+      ? `已在 ${deviceLabel} 使用过伙伴${countsSuffix}`
+      : `已在其他设备使用过伙伴${countsSuffix}`,
   };
 }
 

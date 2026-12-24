@@ -46,17 +46,67 @@ interface GrantRow {
 
 const REQUEST_ID_RE = /^tdg_[A-Za-z0-9_-]{12,64}$/;
 const FORBIDDEN_SET = new Set<string>(TEA_DEVICE_GRANT_FORBIDDEN_FIELDS);
+const MAX_SECRET_SCAN_DEPTH = 16;
+const MAX_SECRET_SCAN_NODES = 1_024;
 
-function assertNoForbiddenSecrets(obj: unknown): void {
-  if (!obj || typeof obj !== "object") return;
-  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    if (FORBIDDEN_SET.has(k)) {
-      throw new TeaHttpError(400, "forbidden_plaintext_field", `零知识授钥接口禁止明文字段 ${k}`);
+function assertNoForbiddenSecrets(root: unknown): void {
+  if (!root || typeof root !== "object") return;
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: root, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.depth > MAX_SECRET_SCAN_DEPTH || ++visited > MAX_SECRET_SCAN_NODES) {
+      throw new TeaHttpError(400, "payload_too_complex", "授钥请求结构过于复杂，已拒绝");
     }
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      assertNoForbiddenSecrets(v);
+    const { node, depth } = cur;
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        const item = node[i];
+        if (item && typeof item === "object") stack.push({ node: item, depth: depth + 1 });
+      }
+      continue;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (FORBIDDEN_SET.has(k)) {
+        throw new TeaHttpError(400, "forbidden_plaintext_field", `授钥接口禁止明文字段 ${k}`);
+      }
+      if (v && typeof v === "object") stack.push({ node: v, depth: depth + 1 });
     }
   }
+}
+
+function sanitizeGrantEnvelopeWhitelist(raw: unknown): TeaDeviceKeyGrantEnvelope | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  if (
+    src.version !== 1 ||
+    typeof src.requestId !== "string" ||
+    typeof src.accountId !== "string" ||
+    typeof src.requesterDeviceId !== "string" ||
+    typeof src.requesterDhPublicKey !== "string" ||
+    typeof src.granterIdentityId !== "string" ||
+    typeof src.ephemeralDhPublicKey !== "string" ||
+    typeof src.nonce !== "string" ||
+    typeof src.ciphertext !== "string" ||
+    typeof src.aad !== "string" ||
+    typeof src.signature !== "string"
+  ) {
+    return null;
+  }
+  return {
+    version: 1,
+    requestId: src.requestId,
+    accountId: src.accountId,
+    requesterDeviceId: src.requesterDeviceId,
+    requesterDhPublicKey: src.requesterDhPublicKey,
+    granterIdentityId: src.granterIdentityId,
+    ephemeralDhPublicKey: src.ephemeralDhPublicKey,
+    nonce: src.nonce,
+    ciphertext: src.ciphertext,
+    aad: src.aad,
+    signature: src.signature,
+  };
 }
 
 export class TeaDeviceGrantStore {
@@ -271,8 +321,9 @@ export class TeaDeviceGrantStore {
       throw new TeaHttpError(400, "invalid_request_id", "无效的授钥请求 ID");
     }
     assertNoForbiddenSecrets(params.envelope);
-    const serialized = JSON.stringify(params.envelope ?? null);
-    if (!params.envelope || typeof params.envelope !== "object" || Buffer.byteLength(serialized, "utf8") > TEA_DEVICE_GRANT_MAX_ENVELOPE_BYTES) {
+    const cleanEnvelope = sanitizeGrantEnvelopeWhitelist(params.envelope);
+    const serialized = cleanEnvelope ? JSON.stringify(cleanEnvelope) : "";
+    if (!cleanEnvelope || Buffer.byteLength(serialized, "utf8") > TEA_DEVICE_GRANT_MAX_ENVELOPE_BYTES) {
       throw new TeaHttpError(400, "invalid_grant_envelope", "授钥密文包格式无效或超出大小限制");
     }
     const now = params.now ?? Date.now();
@@ -294,7 +345,6 @@ export class TeaDeviceGrantStore {
       if (row.status !== "pending") {
         throw new TeaHttpError(409, "grant_already_fulfilled", "该授钥请求已被处理");
       }
-      const env = params.envelope as TeaDeviceKeyGrantEnvelope;
       const sigOk = verifyTeaDeviceKeyGrantSignature({
         requestId: row.request_id,
         accountId: row.account_id,
@@ -302,7 +352,7 @@ export class TeaDeviceGrantStore {
         requesterDhPublicKey: row.requester_dh_public_key,
         expectedGranterIdentityId: row.identity_id,
         expectedGranterSignPublicKey: params.granterSignPublicKey,
-        envelope: env,
+        envelope: cleanEnvelope,
       });
       if (!sigOk) {
         throw new TeaHttpError(400, "invalid_grant_signature", "授钥密文包 Ed25519 签名或绑定字段校验失败");
@@ -317,7 +367,7 @@ export class TeaDeviceGrantStore {
       if (Number(updated.changes) === 0) {
         throw new TeaHttpError(409, "grant_already_fulfilled", "该授钥请求已被处理");
       }
-      return { requestId: row.request_id, requesterDeviceId: row.requester_device_id, envelope: env };
+      return { requestId: row.request_id, requesterDeviceId: row.requester_device_id, envelope: cleanEnvelope };
     });
   }
 

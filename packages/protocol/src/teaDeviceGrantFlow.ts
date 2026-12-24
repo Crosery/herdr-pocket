@@ -5,6 +5,8 @@
 import {
   generateTeaIdentityKeys,
   generateTeaVaultSyncKey,
+  openTeaDeviceVault,
+  sealTeaDeviceVault,
   signTeaDeviceBindProof,
   type TeaIdentityKeys,
 } from "./teaCrypto.ts";
@@ -15,6 +17,7 @@ import type {
 } from "./teaProtocol.ts";
 import {
   TEA_DEVICE_GRANT_FAST_WAIT_MS,
+  TEA_DEVICE_GRANT_MIN_TTL_MS,
   TEA_DEVICE_GRANT_POLL_INTERVAL_MS,
   generateTeaDeviceGrantKeypair,
   openTeaDeviceKeyGrant,
@@ -27,7 +30,7 @@ import {
   type TeaDeviceKeyGrantEnvelope,
   type TeaPendingDeviceGrantState,
 } from "./teaDeviceGrant.ts";
-import type { TeaKeyStorage, TeaTransport } from "./teaEngine.ts";
+import type { TeaTransport } from "./teaEngine.ts";
 
 export interface ActivePendingGrantSession {
   requestId: string;
@@ -238,11 +241,91 @@ export async function fulfillSingleDeviceGrant(params: {
   }
 }
 
+export type PolledGrantStatus =
+  | { kind: "fulfilled"; envelope: TeaDeviceKeyGrantEnvelope }
+  | { kind: "pending" }
+  | { kind: "gone" }
+  | { kind: "error" };
+
+/** Polls a single pending grant's status, distinguishing terminal 404/410/expired/consumed from transient errors. */
+export async function pollSingleDeviceGrantStatus(
+  transport: TeaTransport,
+  requestId: string,
+): Promise<PolledGrantStatus> {
+  try {
+    const st = await transport.request<Partial<TeaDeviceGrantStatusResponse>>(
+      `/v1/tea/device-grants/${encodeURIComponent(requestId)}`,
+    );
+    if (st?.status === "fulfilled" && st.envelope) return { kind: "fulfilled", envelope: st.envelope };
+    if (st?.status === "pending") return { kind: "pending" };
+    if (st?.status === "consumed" || st?.status === "expired") return { kind: "gone" };
+    return { kind: "error" };
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    if (status === 404 || status === 410) return { kind: "gone" };
+    return { kind: "error" };
+  }
+}
+
+/**
+ * Reuses an existing unexpired pending grant session for the same `(identityId, signPublicKey)`
+ * (preventing duplicate requests or X25519 private key loss on repeated `init()`), falling back
+ * to requesting a fresh session only when absent, expired, or gone (404/410) on Relay.
+ */
+export async function reuseOrRequestTeaDeviceGrantSession(params: {
+  transport: TeaTransport;
+  accountId: string;
+  expectedIdentityId: string;
+  expectedSignPublicKey: string;
+  existing: ActivePendingGrantSession | null;
+}): Promise<{ session: ActivePendingGrantSession; immediateEnvelope?: TeaDeviceKeyGrantEnvelope } | null> {
+  const { existing } = params;
+  if (
+    existing &&
+    existing.expectedIdentityId === params.expectedIdentityId &&
+    existing.expectedSignPublicKey === params.expectedSignPublicKey &&
+    existing.expiresAt > Date.now() + TEA_DEVICE_GRANT_MIN_TTL_MS
+  ) {
+    const polled = await pollSingleDeviceGrantStatus(params.transport, existing.requestId);
+    if (polled.kind === "fulfilled") return { session: existing, immediateEnvelope: polled.envelope };
+    if (polled.kind === "pending" || polled.kind === "error") return { session: existing };
+  }
+  const created = await requestTeaDeviceGrantSession({
+    transport: params.transport,
+    accountId: params.accountId,
+    expectedIdentityId: params.expectedIdentityId,
+    expectedSignPublicKey: params.expectedSignPublicKey,
+  });
+  return created ? { session: created } : null;
+}
+
+/** Checks if local keys unlocked a drifted cloud vault and silently reseals `PUT /v1/tea/vault` if needed. */
+export async function resealCloudVaultIfDrifted(params: {
+  transport: TeaTransport;
+  accountId: string;
+  pairSecret: string;
+  keys: TeaIdentityKeys;
+  cloudVault: TeaDeviceVaultRecord;
+}): Promise<number | null> {
+  const canOpen = await openTeaDeviceVault(params.pairSecret, params.accountId, params.cloudVault);
+  if (canOpen) return null;
+  const nextVer = Math.max(1, params.cloudVault.version + 1);
+  const sealed = await sealTeaDeviceVault(params.pairSecret, params.accountId, params.keys, nextVer);
+  try {
+    const putResp = await params.transport.request<{ vault: TeaDeviceVaultRecord }>("/v1/tea/vault", {
+      method: "PUT",
+      body: { accountId: params.accountId, ...sealed },
+    });
+    return putResp?.vault?.version ?? nextVer;
+  } catch {
+    return null;
+  }
+}
+
 export async function runSilentEmptyShellReset(params: {
   transport: TeaTransport;
   accountId: string;
-  storage?: TeaKeyStorage;
-  storageKey: string;
+  removeStoredKeys?: () => Promise<void>;
   onVaultSyncKeyReceived?: (key: string) => Promise<void> | void;
 }): Promise<{ keys: TeaIdentityKeys; freshSecret: string }> {
   const freshSecret = generateTeaVaultSyncKey();
@@ -251,7 +334,7 @@ export async function runSilentEmptyShellReset(params: {
     body: { accountId: params.accountId, confirmReset: true },
   });
   await params.onVaultSyncKeyReceived?.(freshSecret);
-  if (params.storage) await params.storage.removeItem(params.storageKey);
+  await params.removeStoredKeys?.();
   return { keys: generateTeaIdentityKeys(), freshSecret };
 }
 
@@ -259,8 +342,7 @@ export async function finalizeDeviceGrantBind(params: {
   transport: TeaTransport;
   accountId: string;
   deviceId: string;
-  storage?: TeaKeyStorage;
-  storageKey: string;
+  persistKeys?: (keys: TeaIdentityKeys) => Promise<void>;
   session: ActivePendingGrantSession;
   envelope: TeaDeviceKeyGrantEnvelope;
   consumeOnRelay: boolean;
@@ -281,7 +363,7 @@ export async function finalizeDeviceGrantBind(params: {
   });
   if (!opened) return null;
   await params.onVaultSyncKeyReceived?.(opened.vaultSyncKey);
-  if (params.storage) await params.storage.setItem(params.storageKey, JSON.stringify(opened.identityKeys));
+  await params.persistKeys?.(opened.identityKeys);
   const proofSignature = signTeaDeviceBindProof(opened.identityKeys, params.deviceId);
   const regResp = await params.transport.request<{
     identity: TeaPublicIdentity;

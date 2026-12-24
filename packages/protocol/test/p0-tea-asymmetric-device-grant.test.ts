@@ -9,6 +9,7 @@ import {
   TEA_DEVICE_GRANT_MAX_PENDING_PER_ACCOUNT,
   TEA_DEVICE_GRANT_TTL_MS,
   TEA_DEVICE_GRANT_VERSION,
+  TeaHouseEngine,
   bytesToBase64Url,
   generateTeaDeviceGrantKeypair,
   generateTeaIdentityKeys,
@@ -16,7 +17,10 @@ import {
   isValidTeaX25519PublicKey,
   openTeaDeviceKeyGrant,
   sealTeaDeviceKeyGrant,
+  sealTeaDeviceVault,
   verifyTeaDeviceKeyGrantSignature,
+  type TeaKeyStorage,
+  type TeaTransport,
 } from "../src/index.ts";
 
 describe("P0 Asymmetric Device Key Grant (X25519 + HKDF-SHA256 + AES-256-GCM + Ed25519)", () => {
@@ -257,6 +261,204 @@ describe("P0 Asymmetric Device Key Grant (X25519 + HKDF-SHA256 + AES-256-GCM + E
         );
       }
       prevEnv = env;
+    }
+  });
+
+  test("[QA P1-2] rejects ALL RFC 7748 Curve25519 low-order points and non-canonical encodings", async () => {
+    const hexVectors = [
+      "0000000000000000000000000000000000000000000000000000000000000000", // 0
+      "0100000000000000000000000000000000000000000000000000000000000000", // 1
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", // order-8 point A
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", // order-8 point B
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p - 1
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p (non-canonical)
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p + 1 (non-canonical)
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // 2^255 - 1 (non-canonical)
+      "0000000000000000000000000000000000000000000000000000000000000080", // bit 255 set on 0
+      "0900000000000000000000000000000000000000000000000000000000000080", // bit 255 set on basepoint
+    ];
+    const granter = generateTeaIdentityKeys();
+    const syncKey = generateTeaVaultSyncKey();
+    for (const hex of hexVectors) {
+      const b64 = bytesToBase64Url(Uint8Array.from(Buffer.from(hex, "hex")));
+      assert.equal(isValidTeaX25519PublicKey(b64), false, `Must reject RFC 7748 bad key ${hex.slice(0, 12)}`);
+      await assert.rejects(() =>
+        sealTeaDeviceKeyGrant({
+          requestId: "tdg_rfc7748_0001",
+          accountId: "default",
+          requesterDeviceId: "dev_bad",
+          requesterDhPublicKey: b64,
+          granterKeys: granter,
+          vaultSyncKey: syncKey,
+        }),
+      );
+      assert.equal(
+        verifyTeaDeviceKeyGrantSignature({
+          requestId: "tdg_rfc7748_0001",
+          accountId: "default",
+          requesterDeviceId: "dev_bad",
+          requesterDhPublicKey: b64,
+          expectedGranterIdentityId: granter.identityId,
+          expectedGranterSignPublicKey: granter.signPublicKey,
+          envelope: {
+            version: 1,
+            requestId: "tdg_rfc7748_0001",
+            accountId: "default",
+            requesterDeviceId: "dev_bad",
+            requesterDhPublicKey: b64,
+            granterIdentityId: granter.identityId,
+            ephemeralDhPublicKey: b64,
+            nonce: bytesToBase64Url(new Uint8Array(12)),
+            ciphertext: bytesToBase64Url(new Uint8Array(32)),
+            aad: `devgrant:v1:tdg_rfc7748_0001:default:dev_bad:${granter.identityId}:${b64}:${b64}`,
+            signature: bytesToBase64Url(new Uint8Array(64)),
+          },
+        }),
+        false,
+      );
+    }
+  });
+
+  test("[QA P1-1] TeaHouseEngine reuses unexpired grant on repeat init(), renews on 404/410 & TTL expiry, and serializes slow identity_reset storage delete", async () => {
+    const granter = generateTeaIdentityKeys();
+    const syncKey = generateTeaVaultSyncKey();
+    const sealed = await sealTeaDeviceVault(syncKey, "default", granter, 1);
+
+    let grantSeq = 0;
+    let grantTtlMs = 60_000;
+    let return410OnPoll = false;
+    const requestedIds: string[] = [];
+
+    const transport: TeaTransport = {
+      async request<T>(reqPath: string, opts?: { method?: string }): Promise<T> {
+        const method = opts?.method ?? "GET";
+        if (reqPath.startsWith("/v1/tea/vault") && method === "GET") {
+          return {
+            vault: { accountId: "default", ...sealed, updatedAt: Date.now() },
+            identity: {
+              identityId: granter.identityId,
+              accountId: "default",
+              displayName: "Granter",
+              signPublicKey: granter.signPublicKey,
+              dhPublicKey: granter.dhPublicKey,
+              fingerprint: granter.fingerprint,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            hasSocialData: true,
+            peerCount: 1,
+            roomCount: 1,
+            groupCount: 0,
+            messageCount: 1,
+            boundDeviceNames: ["Granter Mac"],
+          } as T;
+        }
+        if (reqPath === "/v1/tea/device-grants/request" && method === "POST") {
+          const id = `tdg_reuse_test_${++grantSeq}_abcdef`;
+          requestedIds.push(id);
+          return {
+            requestId: id,
+            expiresAt: Date.now() + grantTtlMs,
+            onlineBoundDeviceCount: 0,
+            onlineBoundDeviceNames: [],
+          } as T;
+        }
+        if (reqPath.startsWith("/v1/tea/device-grants/") && method === "GET") {
+          if (return410OnPoll) {
+            const err = new Error("expired") as Error & { status?: number };
+            err.status = 410;
+            throw err;
+          }
+          return {
+            requestId: requestedIds[requestedIds.length - 1]!,
+            status: "pending",
+            expiresAt: Date.now() + grantTtlMs,
+          } as T;
+        }
+        if (reqPath === "/v1/tea/identity" && method === "POST") {
+          return {
+            identity: {
+              identityId: granter.identityId,
+              accountId: "default",
+              displayName: "Granter",
+              signPublicKey: granter.signPublicKey,
+              dhPublicKey: granter.dhPublicKey,
+              fingerprint: granter.fingerprint,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            vault: { accountId: "default", ...sealed, updatedAt: Date.now() },
+          } as T;
+        }
+        if (reqPath === "/v1/tea/bootstrap") {
+          return { identity: null, peers: [], rooms: [] } as T;
+        }
+        return {} as T;
+      },
+    };
+
+    const backing = new Map<string, string>();
+    let releaseSlowRemove: (() => void) | null = null;
+    const storage: TeaKeyStorage = {
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => { backing.set(k, v); },
+      removeItem: async (k) => {
+        if (releaseSlowRemove) {
+          await new Promise<void>((res) => {
+            const orig = releaseSlowRemove!;
+            releaseSlowRemove = () => { orig(); res(); };
+          });
+        }
+        backing.delete(k);
+      },
+    };
+
+    const engine = new TeaHouseEngine({
+      transport,
+      deviceId: "dev_waiter",
+      accountId: "default",
+      pairSecret: generateTeaVaultSyncKey(),
+      storage,
+      autoHealEmptyShell: true,
+    });
+    try {
+      // 1. First init creates grant #1; repeat init while unexpired MUST reuse grant #1!
+      await assert.rejects(() => engine.init());
+      assert.equal(requestedIds.length, 1);
+      await assert.rejects(() => engine.init());
+      assert.equal(requestedIds.length, 1, "Repeat init() must reuse unexpired activePendingGrant");
+
+      // 2. Relay returns 410 on pollPendingDeviceGrant() -> clears dead session and requests grant #2
+      return410OnPoll = true;
+      grantTtlMs = 1_050;
+      await engine.pollPendingDeviceGrant();
+      assert.equal(requestedIds.length, 2, "410 gone on poll must trigger fresh grant request");
+
+      // 3. Automatic TTL renewal timer fires after ~1.05s -> requests grant #3 automatically!
+      return410OnPoll = false;
+      grantTtlMs = 60_000;
+      const deadline = Date.now() + 2_500;
+      while (requestedIds.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(requestedIds.length >= 3, "TTL renewal timer must auto-renew expired pending grant");
+
+      // 4. Slow async identity_reset storage.removeItem() MUST NOT wipe keys written by newer epoch!
+      releaseSlowRemove = () => {};
+      const slowResetP = engine.handleServerFrame({
+        type: "tea_event",
+        event: { kind: "identity_reset", accountId: "default", byDeviceId: "other_dev", resetAt: Date.now() },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      // Unlock with correct syncKey (advances stateEpoch and queues setItem after/past stale remove)
+      const unlockP = engine.rekeyVault(syncKey);
+      releaseSlowRemove?.();
+      releaseSlowRemove = null;
+      await Promise.all([slowResetP, unlockP]);
+      const savedRaw = backing.get("herdr.tea.keys.v1.default");
+      assert.ok(savedRaw && savedRaw.includes(granter.identityId), "New keys must survive slow identity_reset delete");
+    } finally {
+      engine.dispose();
     }
   });
 });

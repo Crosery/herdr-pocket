@@ -350,11 +350,13 @@ let activeEngine: TeaHouseEngine | null = null;
 let activeServerKey: string | null = null;
 let activeDemoHandle: DemoTeaTransportHandle | null = null;
 let activeInitPromise: Promise<unknown> | null = null;
+let ensureStartInFlight: { key: string; promise: Promise<TeaHouseEngine | null> } | null = null;
 let inFlightPreviewInviteUrl: string | null = null;
 let enablingInviteUrlInFlight: string | null = null;
 let unsubWsFrames: (() => void) | null = null;
 let unsubDemoFrames: (() => void) | null = null;
 let unsubLiveLink: (() => void) | null = null;
+let unsubFocusPoll: (() => void) | null = null;
 let unsubAssistantAvatar: (() => void) | null = null;
 let explicitAvatarOverride: string | null = null;
 let avatarSyncInFlightKey: string | null = null;
@@ -472,16 +474,20 @@ export function stopTeaHouse(opts?: { clearIncomingInvites?: boolean }): void {
   unsubDemoFrames = null;
   unsubLiveLink?.();
   unsubLiveLink = null;
+  unsubFocusPoll?.();
+  unsubFocusPoll = null;
   unsubAssistantAvatar?.();
   unsubAssistantAvatar = null;
   explicitAvatarOverride = null;
   avatarSyncInFlightKey = null;
   lastFailedAvatarSyncKey = null;
   lastObservedAssistantProtocolId = resolveSyncedTeaProtocolAvatarId();
+  activeEngine?.dispose();
   activeEngine = null;
   activeServerKey = null;
   activeDemoHandle = null;
   activeInitPromise = null;
+  ensureStartInFlight = null;
   activeTeaSurfaceTokens.clear();
   const prev = teaHouseStore.get();
   const clearIncoming = opts?.clearIncomingInvites === true;
@@ -601,6 +607,19 @@ function attachTeaHouseEngine(hydratedPairSecret?: string): TeaHouseEngine | nul
       }
       lastLiveStatus = nextLink;
     });
+    if (typeof window !== "undefined") {
+      const onWake = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        if (assistantStore.get().settings.teaHouseEnabled !== true || activeEngine !== engine) return;
+        if (engine.getSnapshot().vaultLocked) void engine.pollPendingDeviceGrant().catch(() => {});
+      };
+      window.addEventListener("focus", onWake);
+      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onWake);
+      unsubFocusPoll = () => {
+        window.removeEventListener("focus", onWake);
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onWake);
+      };
+    }
   }
 
   return engine;
@@ -618,44 +637,59 @@ async function hydrateFederationLocalInfo(
 }
 
 export async function ensureTeaHouseStarted(): Promise<TeaHouseEngine | null> {
+  if (assistantStore.get().settings.teaHouseEnabled !== true) {
+    if (activeEngine) stopTeaHouse();
+    return null;
+  }
   const st = settingsStore.get();
   const server = st.server || "demo://local";
+  const deviceId = st.deviceId || "desktop-local";
   const demoMode = isMockServer(server);
-  const hydratedSecret =
-    !demoMode && assistantStore.get().settings.teaHouseEnabled === true
-      ? await hydrateDesktopTeaVaultSyncKey(server).catch(() => undefined)
-      : undefined;
-  const engine = attachTeaHouseEngine(hydratedSecret);
-  if (!engine) return null;
+  const scopeKey = `${server}::${deviceId}`;
 
-  const snap = engine.getSnapshot();
-  if (!snap.ready) {
-    if (!activeInitPromise) {
-      const targetEngine = engine;
-      const p = targetEngine.init().finally(() => {
-        if (activeInitPromise === p) {
-          activeInitPromise = null;
-        }
-      });
-      activeInitPromise = p;
+  if (ensureStartInFlight && ensureStartInFlight.key === scopeKey) {
+    return ensureStartInFlight.promise;
+  }
+
+  const run = (async (): Promise<TeaHouseEngine | null> => {
+    const hydratedSecret = !demoMode ? await hydrateDesktopTeaVaultSyncKey(server).catch(() => undefined) : undefined;
+    const latest = settingsStore.get();
+    if (
+      assistantStore.get().settings.teaHouseEnabled !== true ||
+      `${latest.server || "demo://local"}::${latest.deviceId || "desktop-local"}` !== scopeKey
+    ) {
+      return null;
     }
-    await activeInitPromise;
-    if (activeEngine !== engine) return null;
+    const engine = attachTeaHouseEngine(hydratedSecret);
+    if (!engine) return null;
+
+    const snap = engine.getSnapshot();
+    if (!snap.ready) {
+      if (!activeInitPromise) {
+        const targetEngine = engine;
+        const p = targetEngine.init().finally(() => {
+          if (activeInitPromise === p) activeInitPromise = null;
+        });
+        activeInitPromise = p;
+      }
+      await activeInitPromise;
+      if (activeEngine !== engine) return null;
+    }
+
+    reconcileSyncedProtocolAvatar(engine);
+    if (!teaHouseStore.get().isDemoMode) void hydrateFederationLocalInfo(engine, false);
+    const pendingUrl = capturePendingLocationInvite();
+    if (pendingUrl) void handleIncomingTeaInviteUrl(pendingUrl).catch(() => {});
+    return engine;
+  })();
+
+  const flight = { key: scopeKey, promise: run };
+  ensureStartInFlight = flight;
+  try {
+    return await run;
+  } finally {
+    if (ensureStartInFlight === flight) ensureStartInFlight = null;
   }
-
-  reconcileSyncedProtocolAvatar(engine);
-
-  if (!teaHouseStore.get().isDemoMode) {
-    void hydrateFederationLocalInfo(engine, false);
-  }
-
-  // Check if the page was opened via a ?teaInvite=...#k=... link
-  const pendingUrl = capturePendingLocationInvite();
-  if (pendingUrl) {
-    void handleIncomingTeaInviteUrl(pendingUrl).catch(() => {});
-  }
-
-  return engine;
 }
 
 export function resolveTeaAvatarSrc(avatarId?: string | null): string {
@@ -1293,9 +1327,25 @@ function maybeStartBackgroundTeaGranter(): void {
   if (liveStore.get().link !== "online") return;
   const server = settingsStore.get().server || "";
   if (!server || isMockServer(server)) return;
-  if (activeEngine || activeInitPromise) return;
+  if (activeEngine || activeInitPromise || ensureStartInFlight) return;
   void ensureTeaHouseStarted().catch(() => {});
 }
+
+let lastObservedServer = settingsStore.get().server || "";
+let lastObservedDeviceId = settingsStore.get().deviceId || "";
+settingsStore.subscribe(() => {
+  const st = settingsStore.get();
+  const nextServer = st.server || "";
+  const nextDeviceId = st.deviceId || "";
+  if (nextServer !== lastObservedServer || nextDeviceId !== lastObservedDeviceId) {
+    lastObservedServer = nextServer;
+    lastObservedDeviceId = nextDeviceId;
+    if (activeEngine || activeServerKey || ensureStartInFlight) {
+      stopTeaHouse();
+      maybeStartBackgroundTeaGranter();
+    }
+  }
+});
 
 assistantStore.subscribe(() => {
   syncDesktopHydrationAndReplayIncomingInvite();

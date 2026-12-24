@@ -966,7 +966,6 @@ export class TeaStore {
             .prepare(`DELETE FROM tea_consults WHERE requester_identity_id IN (${ph}) OR target_identity_id IN (${ph})`)
             .run(...identityIds, ...identityIds).changes,
         );
-        this.deviceGrants.clearForAccount(accountId);
         cleared.bindings += Number(this.db.prepare(`DELETE FROM tea_device_bindings WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
         cleared.vaults += Number(this.db.prepare(`DELETE FROM tea_device_vault WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
         cleared.identities += Number(this.db.prepare(`DELETE FROM tea_identities WHERE account_id = ? OR identity_id IN (${ph})`).run(accountId, ...identityIds).changes);
@@ -981,6 +980,7 @@ export class TeaStore {
           this.db.prepare("DELETE FROM tea_identities WHERE account_id = ?").run(accountId).changes,
         );
       }
+      this.deviceGrants.clearForAccount(accountId);
 
       return {
         accountId,

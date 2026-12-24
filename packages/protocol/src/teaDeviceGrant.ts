@@ -81,18 +81,31 @@ export interface TeaPendingDeviceGrantState {
 }
 
 const PUBLIC_RELAY_DEFAULT_SECRET_RE = /^herdr-tea-vault-default::/i;
+const CURVE25519_P = (1n << 255n) - 19n;
+const CURVE25519_LOW_ORDER_U = new Set<bigint>([
+  0n,
+  1n,
+  325606250916557431795983626356110631294008115727848805560023387167927233504n,
+  39382357235489614581723060781553021112529911719440698176882885853963445705823n,
+  CURVE25519_P - 1n,
+]);
 
-function isNonZero32(bytes: Uint8Array): boolean {
+function isCanonicalValidX25519PubBytes(bytes: Uint8Array): boolean {
   if (bytes.length !== TEA_X25519_KEY_BYTES) return false;
-  let acc = 0;
-  for (let i = 0; i < bytes.length; i += 1) acc |= bytes[i]!;
-  return acc !== 0;
+  if ((bytes[31]! & 0x80) !== 0) return false;
+  let u = 0n;
+  for (let i = 31; i >= 0; i -= 1) u = (u << 8n) | BigInt(bytes[i]!);
+  if (u >= CURVE25519_P) return false;
+  return !CURVE25519_LOW_ORDER_U.has(u);
 }
 
-/** Checks that a base64url string encodes a valid 32-byte non-zero X25519 public key. */
+/** Checks that a base64url string encodes a canonical, non-low-order 32-byte X25519 public key (RFC 7748). */
 export function isValidTeaX25519PublicKey(key: unknown): key is string {
-  if (typeof key !== "string" || key.length < 40 || key.length > 64) return false;
-  try { return isNonZero32(base64UrlToBytes(key)); } catch { return false; }
+  if (typeof key !== "string" || key.length !== 43 || !/^[A-Za-z0-9_-]{43}$/.test(key)) return false;
+  try {
+    const bytes = base64UrlToBytes(key);
+    return bytesToBase64Url(bytes) === key && isCanonicalValidX25519PubBytes(bytes);
+  } catch { return false; }
 }
 
 /** Validates a candidate `TeaIdentityKeys` object cryptographically (pub/priv & identityId match). */
@@ -171,13 +184,15 @@ export function verifyTeaDeviceKeyGrantSignature(params: {
   });
   if (env.aad !== expectedAad) return false;
   try {
-    const ephPub = base64UrlToBytes(env.ephemeralDhPublicKey);
+    if (!isValidTeaX25519PublicKey(env.ephemeralDhPublicKey) || !isValidTeaX25519PublicKey(params.requesterDhPublicKey)) {
+      return false;
+    }
     const nonce = base64UrlToBytes(env.nonce);
     const ct = base64UrlToBytes(env.ciphertext);
     const sig = base64UrlToBytes(env.signature);
     const signPub = base64UrlToBytes(params.expectedGranterSignPublicKey);
     if (
-      !isNonZero32(ephPub) || nonce.length !== TEA_AES_IV_BYTES || ct.length < TEA_AES_TAG_BYTES ||
+      nonce.length !== TEA_AES_IV_BYTES || ct.length < TEA_AES_TAG_BYTES ||
       sig.length !== TEA_ED25519_SIG_BYTES || signPub.length !== TEA_ED25519_PUBLIC_BYTES
     ) return false;
     return ed25519Verify(sig, buildGrantSigInput(env.aad, env.nonce, env.ciphertext), signPub);

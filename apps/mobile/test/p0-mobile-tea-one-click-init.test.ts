@@ -487,8 +487,8 @@ describe("P0 Track D Mobile: Vault Meta Awareness, Empty-Shell One-Click Init & 
       "正在自动同步加密钥匙…",
       "同步与安全设置",
       "清空旧记录并重置身份",
-      "确认在本机重新初始化？",
-      "确认清空并重新初始化",
+      "确认清空旧记录并重置身份？",
+      "确认清空并重置身份",
       "复制同步密钥",
       "resetAndReinitialize",
     ]) {

@@ -17,6 +17,7 @@ import { WebSocket } from "ws";
 import {
   TEA_DEVICE_GRANT_MAX_PENDING_PER_ACCOUNT,
   TeaHouseEngine,
+  bytesToBase64Url,
   generateTeaDeviceGrantKeypair,
   generateTeaIdentityKeys,
   generateTeaVaultSyncKey,
@@ -354,4 +355,94 @@ test("Relay device grants enforce zero-knowledge SQLite, WS push, cross-account 
     TEA_DEVICE_GRANT_MAX_PENDING_PER_ACCOUNT,
     "Pending grants in SQLite must stay strictly bounded at 16",
   );
+
+  // 8. [QA P1-2] Relay rejects all RFC 7748 low-order points & non-canonical encodings (400)
+  for (const hex of [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0900000000000000000000000000000000000000000000000000000000000080",
+  ]) {
+    const badPub = bytesToBase64Url(Uint8Array.from(Buffer.from(hex, "hex")));
+    const badRes = await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/request`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${alicePhone.token}` },
+      body: JSON.stringify({ accountId: "default", requesterDhPublicKey: badPub }),
+    });
+    assert.equal(badRes.status, 400, `Relay must reject RFC 7748 bad pubkey ${hex.slice(0, 10)}`);
+  }
+
+  // 9. [QA P2-2] Unconditional clearForAccount on resetAccountIdentity wipes all 16 pending grants
+  relay.tea.resetAccountIdentity(aliceMac.device.id, { accountId: "default", confirmReset: true });
+  const afterResetCnt = auditDb
+    .prepare("SELECT COUNT(*) AS cnt FROM tea_device_grants WHERE account_id = 'default'")
+    .get() as { cnt: number };
+  assert.equal(Number(afterResetCnt.cnt), 0, "resetAccountIdentity must unconditionally clear tea_device_grants");
+
+  // Re-init Alice on "default" to verify [QA P1-3] array-nested secret rejection + 11-field whitelist stripping
+  const aliceReborn = new TeaHouseEngine({
+    transport: makeHttpTransport(port, aliceMac.token),
+    deviceId: aliceMac.device.id,
+    accountId: "default",
+    pairSecret: aliceSyncKey,
+    displayName: "Alice",
+  });
+  await aliceReborn.init();
+  const cleanKp = generateTeaDeviceGrantKeypair();
+  const arrLeak = await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/request`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${alicePhone.token}` },
+    body: JSON.stringify({
+      accountId: "default",
+      requesterDhPublicKey: cleanKp.dhPublicKey,
+      nested: [{ deep: [{ signPrivateKey: "leaked_inside_array" }] }],
+    }),
+  });
+  assert.equal(arrLeak.status, 400, "Array-nested forbidden secret field must be rejected");
+
+  const wlReq = (await (
+    await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/request`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${alicePhone.token}` },
+      body: JSON.stringify({ accountId: "default", requesterDhPublicKey: cleanKp.dhPublicKey }),
+    })
+  ).json()) as TeaDeviceGrantRequestResponse;
+  const wlEnv = await sealTeaDeviceKeyGrant({
+    requestId: wlReq.requestId,
+    accountId: "default",
+    requesterDeviceId: alicePhone.device.id,
+    requesterDhPublicKey: cleanKp.dhPublicKey,
+    granterKeys: aliceReborn.getIdentityKeys()!,
+    vaultSyncKey: aliceSyncKey,
+  });
+  const arrFulfillLeak = await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/${wlReq.requestId}/fulfill`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${aliceMac.token}` },
+    body: JSON.stringify({ envelope: { ...wlEnv, extraArr: [{ vaultSyncKey: aliceSyncKey }] } }),
+  });
+  assert.equal(arrFulfillLeak.status, 400, "Array-nested secret in fulfill envelope must be rejected");
+
+  // Extra unknown non-secret field MUST be stripped before SQLite persistence and GET/WS forwarding
+  const extraFulfill = await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/${wlReq.requestId}/fulfill`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${aliceMac.token}` },
+    body: JSON.stringify({ envelope: { ...wlEnv, injectedExtraField: "SHOULD_BE_STRIPPED_999" } }),
+  });
+  assert.equal(extraFulfill.status, 200);
+  const storedJson = (
+    auditDb.prepare("SELECT envelope_json FROM tea_device_grants WHERE request_id = ?").get(wlReq.requestId) as {
+      envelope_json: string;
+    }
+  ).envelope_json;
+  assert.equal(storedJson.includes("SHOULD_BE_STRIPPED_999"), false, "Unknown extra fields must NEVER be stored in SQLite");
+  const wlGot = (await (
+    await fetch(`http://127.0.0.1:${port}/v1/tea/device-grants/${wlReq.requestId}`, {
+      headers: { authorization: `Bearer ${alicePhone.token}` },
+    })
+  ).json()) as TeaDeviceGrantStatusResponse;
+  assert.equal(JSON.stringify(wlGot).includes("SHOULD_BE_STRIPPED_999"), false, "Unknown extra fields must NEVER be forwarded");
+  assert.equal(Object.keys(wlGot.envelope!).length, 11);
 });

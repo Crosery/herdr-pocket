@@ -937,12 +937,12 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         setResetConfirmOpen(false);
         setVerifySheetOpen(false);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        onToast("伙伴已初始化，现在可以邀请好友了");
+        onToast("已重置本机伙伴身份，现在可以邀请好友了");
       } else {
-        onToast(useTeaHouse.getState().error || "初始化伙伴失败");
+        onToast(useTeaHouse.getState().error || "重置伙伴身份失败");
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "初始化伙伴失败");
+      onToast(err instanceof Error ? err.message : "重置伙伴身份失败");
     } finally {
       setResetBusy(false);
     }
@@ -3518,7 +3518,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
         onDismiss={() => {
           if (!resetBusy) setResetConfirmOpen(false);
         }}
-        title="确认在本机重新初始化？"
+        title="确认清空旧记录并重置身份？"
         body={`${vaultSummary.summaryLine}。确认后将清空旧的好友列表、群聊和聊天记录，并在本机新建全新的伙伴名片，此操作不可撤销。`}
         actions={[
           {
@@ -3527,7 +3527,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
             onPress: () => setResetConfirmOpen(false),
           },
           {
-            label: "确认清空并重新初始化",
+            label: "确认清空并重置身份",
             tone: "danger",
             loading: resetBusy,
             onPress: () => void handleMobileResetAndInit(),

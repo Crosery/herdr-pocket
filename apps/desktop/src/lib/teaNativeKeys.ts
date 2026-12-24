@@ -102,28 +102,41 @@ export function createDesktopTeaKeyStorage(serverUrl: string): TeaKeyStorage {
   };
 }
 
-/** Loads persisted `vaultSyncKey` from Tauri `tea-keys.json` first, migrating `localStorage` if needed. */
+const hydrateVaultKeyInFlight = new Map<string, Promise<string>>();
+
+/** Loads persisted `vaultSyncKey` from Tauri `tea-keys.json` first (single-flight per server). */
 export async function hydrateDesktopTeaVaultSyncKey(serverUrl: string): Promise<string> {
-  const lsKey = desktopVaultSyncStorageKey(serverUrl);
-  const nativeKey = `vault::${normalizeServerTag(serverUrl)}`;
-  const valid = (raw: string | null): string | null => {
-    const s = raw?.trim() ?? "";
-    return s.length >= 8 && !PUBLIC_RELAY_DEFAULT_SECRET_RE.test(s) ? s : null;
-  };
-  const fromNative = valid(await readNativeTeaKey(nativeKey));
-  if (fromNative) {
-    writeLocalStorageItem(lsKey, fromNative);
-    return fromNative;
+  const tag = normalizeServerTag(serverUrl);
+  const existingFlight = hydrateVaultKeyInFlight.get(tag);
+  if (existingFlight) return existingFlight;
+  const run = (async (): Promise<string> => {
+    const lsKey = desktopVaultSyncStorageKey(serverUrl);
+    const nativeKey = `vault::${tag}`;
+    const valid = (raw: string | null): string | null => {
+      const s = raw?.trim() ?? "";
+      return s.length >= 8 && !PUBLIC_RELAY_DEFAULT_SECRET_RE.test(s) ? s : null;
+    };
+    const fromNative = valid(await readNativeTeaKey(nativeKey));
+    if (fromNative) {
+      writeLocalStorageItem(lsKey, fromNative);
+      return fromNative;
+    }
+    const fromWeb = valid(readLocalStorageItem(lsKey));
+    if (fromWeb) {
+      await writeNativeTeaKey(nativeKey, fromWeb);
+      return fromWeb;
+    }
+    const generated = generateTeaVaultSyncKey();
+    writeLocalStorageItem(lsKey, generated);
+    await writeNativeTeaKey(nativeKey, generated);
+    return generated;
+  })();
+  hydrateVaultKeyInFlight.set(tag, run);
+  try {
+    return await run;
+  } finally {
+    if (hydrateVaultKeyInFlight.get(tag) === run) hydrateVaultKeyInFlight.delete(tag);
   }
-  const fromWeb = valid(readLocalStorageItem(lsKey));
-  if (fromWeb) {
-    await writeNativeTeaKey(nativeKey, fromWeb);
-    return fromWeb;
-  }
-  const generated = generateTeaVaultSyncKey();
-  writeLocalStorageItem(lsKey, generated);
-  await writeNativeTeaKey(nativeKey, generated);
-  return generated;
 }
 
 /** Persists a newly granted, generated, or manually imported `vaultSyncKey` to BOTH native file & `localStorage`. */

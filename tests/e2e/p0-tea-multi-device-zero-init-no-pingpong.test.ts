@@ -19,6 +19,7 @@ import { WebSocket } from "../../apps/relay/node_modules/ws/wrapper.mjs";
 import {
   TeaHouseEngine,
   generateTeaVaultSyncKey,
+  openTeaDeviceVault,
   type ServerFrame,
   type TeaIncomingServerFrame,
   type TeaKeyStorage,
@@ -260,7 +261,7 @@ test("E2E: Mac App + iPhone + H5 10-round switching, E2EE chat, offline wake aut
     autoHealEmptyShell: true,
     onVaultSyncKeyReceived: (k) => { h5LateSyncKey = k; },
   });
-  await assert.rejects(() => h5LateEng!.init(), /密钥库/);
+  await assert.rejects(() => h5LateEng!.init(), /自动同步加密钥匙/);
   assert.equal(h5LateEng.getSnapshot().vaultLocked, true);
   assert.equal(h5LateEng.getSnapshot().vaultMeta?.hasSocialData, true);
   assert.ok(h5LateEng.getSnapshot().pendingDeviceGrant?.requestId, "Must keep pending X25519 grant live");
@@ -310,34 +311,54 @@ test("E2E: Mac App + iPhone + H5 10-round switching, E2EE chat, offline wake aut
   assert.equal(newEng.getSnapshot().vaultLocked, false);
   assert.notEqual(newId.identityId, oldId1.identityId);
 
-  // Old Mac wakes up later -> pulls New iPhone's identity via X25519 grant -> ZERO ping-pong!
-  let oldEng2: TeaHouseEngine | null = null;
-  const oldWs = await connectDeviceWs(port, oldDev.token, () => oldEng2);
-  t.after(() => oldWs.close());
-  oldEng2 = new TeaHouseEngine({
-    transport: makeHttpTransport(port, oldDev.token),
-    deviceId: oldDev.device.id,
-    accountId: "empty_shell_acct",
-    pairSecret: generateTeaVaultSyncKey(),
-    storage: oldStorage,
-    autoHealEmptyShell: true,
-  });
-  const alignedOldId = await oldEng2.init();
-  assert.equal(alignedOldId.identityId, newId.identityId, "Waking old device must align to new device via X25519 grant (0 ping-pong)");
-  assert.equal(oldEng2.getSnapshot().vaultLocked, false);
+  // Phase 7b [QA P0-1]: Sleeping device `oldEng1` wakes up and calls `syncAll()` directly (WITHOUT recreating engine!)
+  // Must detect deleted binding, clear stale identity, pull `newId` via X25519 grant, and create invites / chat with 0 `tea_identity_required`!
+  const oldWakeWs = await connectDeviceWs(port, oldDev.token, () => oldEng1);
+  t.after(() => oldWakeWs.close());
+  await oldEng1.syncAll();
+  assert.equal(
+    oldEng1.getSnapshot().identity?.identityId,
+    newId.identityId,
+    "Sleeping device calling syncAll() must self-heal from zombie state to newId via X25519 grant",
+  );
+  assert.equal(oldEng1.getSnapshot().ready, true);
+  assert.equal(oldEng1.getSnapshot().vaultLocked, false);
+  const zombieFixedInv = await oldEng1.createInvite("dm");
+  const bobJoinedHealed = await bobEng.acceptInvite(zombieFixedInv.url);
+  await oldEng1.syncAll();
+  await oldEng1.sendMessage(bobJoinedHealed.room.id, "ZOMBIE_RECOVERED_E2EE_OK");
+  await bobEng.syncAll();
+  const bobSawHealed = (bobEng.getSnapshot().messagesByRoom[bobJoinedHealed.room.id] ?? []).some(
+    (m) => m.verified && m.text === "ZOMBIE_RECOVERED_E2EE_OK",
+  );
+  assert.equal(bobSawHealed, true, "Recovered device must send verifiable E2EE messages after zombie recovery");
+  await oldWakeWs.close();
 
-  // Phase 8: Local private key priority self-heal (0ms unlock even with completely wrong pairSecret and offline peers!)
-  await oldWs.close();
+  // Phase 8 [Product P1-3]: Local private key priority self-heal unlocks with drifted pairSecret AND silently reseals cloud vault!
   await newWs.close();
+  const vaultBeforeDrift = relay.tea.getVault(oldDev.device.id, "empty_shell_acct").vault!;
+  const driftedPairSecret = generateTeaVaultSyncKey();
   const localSelfHeal = new TeaHouseEngine({
     transport: makeHttpTransport(port, oldDev.token),
     deviceId: oldDev.device.id,
     accountId: "empty_shell_acct",
-    pairSecret: generateTeaVaultSyncKey(), // totally wrong vaultSyncKey!
+    pairSecret: driftedPairSecret,
     storage: oldStorage, // holds matching local private keys!
     autoHealEmptyShell: false,
   });
   const selfHealedId = await localSelfHeal.init();
   assert.equal(selfHealedId.identityId, newId.identityId, "Local matching private key must unlock immediately without pairSecret");
   assert.equal(localSelfHeal.getSnapshot().vaultLocked, false);
+  const vaultAfterDrift = relay.tea.getVault(oldDev.device.id, "empty_shell_acct").vault!;
+  assert.ok(vaultAfterDrift.version > vaultBeforeDrift.version, "Local-key self-heal must reseal drifted cloud vault");
+  const openedWithDrifted = await openTeaDeviceVault(driftedPairSecret, "empty_shell_acct", vaultAfterDrift);
+  assert.equal(openedWithDrifted?.identityId, newId.identityId, "Resealed cloud vault must open with new local pairSecret");
+  localSelfHeal.dispose();
+  oldEng1.dispose();
+  newEng.dispose();
+  h5LateEng.dispose();
+  macEng!.dispose();
+  iphoneEng!.dispose();
+  h5Eng!.dispose();
+  bobEng.dispose();
 });

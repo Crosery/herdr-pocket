@@ -24,6 +24,10 @@ import {
   type TeaTransport,
   type TeaTransportRequestOptions,
 } from "@herdr-pocket/protocol";
+import { assistantStore } from "../src/lib/assistant.ts";
+import { settingsStore } from "../src/lib/store.ts";
+import { ensureTeaHouseStarted, stopTeaHouse, teaHouseStore } from "../src/lib/teaHouse.ts";
+import { hydrateDesktopTeaVaultSyncKey } from "../src/lib/teaNativeKeys.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
@@ -368,6 +372,49 @@ async function assertUnoccludedInViewport(browser: HeadlessCdpSession, selector:
 }
 
 describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () => {
+  test("[QA P1-5 & Product P1-2] Desktop single-flight hydration prevents vaultSyncKey split and server switch tears down old engine", async () => {
+    const mem = new Map<string, string>();
+    const origLs = (globalThis as Record<string, unknown>).localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => { mem.set(k, v); },
+        removeItem: (k: string) => { mem.delete(k); },
+        clear: () => { mem.clear(); },
+      },
+    });
+    try {
+      const serverA = "https://sf-hydration-a.example.com";
+      const [k1, k2, k3] = await Promise.all([
+        hydrateDesktopTeaVaultSyncKey(serverA),
+        hydrateDesktopTeaVaultSyncKey(serverA),
+        hydrateDesktopTeaVaultSyncKey(serverA),
+      ]);
+      assert.equal(k1, k2, "Concurrent hydration must return identical single-flight vaultSyncKey");
+      assert.equal(k2, k3);
+
+      // Concurrent ensureTeaHouseStarted() on demo://local returns identical engine instance;
+      // switching server immediately tears down the old engine & clears stale identity.
+      stopTeaHouse();
+      settingsStore.set({ server: "demo://local", deviceId: "desk-switch-a" });
+      assistantStore.set((p) => ({ ...p, settings: { ...p.settings, teaHouseEnabled: true } }));
+      const [e1, e2] = await Promise.all([ensureTeaHouseStarted(), ensureTeaHouseStarted()]);
+      assert.ok(e1 && e1 === e2, "Concurrent ensureTeaHouseStarted must coalesce into one engine");
+      assert.ok(teaHouseStore.get().ready && teaHouseStore.get().identity);
+
+      settingsStore.set({ server: "https://switched-server-b.example.com", deviceId: "desk-switch-b" });
+      assert.equal(teaHouseStore.get().ready, false, "Switching server must tear down old TeaHouseEngine immediately");
+      assert.equal(teaHouseStore.get().identity, null, "Switching server must clear previous server identity");
+    } finally {
+      stopTeaHouse();
+      assistantStore.set((p) => ({ ...p, settings: { ...p.settings, teaHouseEnabled: false } }));
+      if (origLs === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: origLs });
+    }
+  });
+
   test("Auto-grant reaches chat seamlessly with 0 一键初始化 button; offline populated state calmly waits -> auto-enters on primary wake", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     if (!chromeBin) { t.skip("No Chrome/Chromium binary found"); return; }

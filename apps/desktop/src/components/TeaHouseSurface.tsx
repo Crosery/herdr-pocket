@@ -1889,7 +1889,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
             <KeyRound size={18} />
             <div className="tea-rail-pending-title">等待加密钥匙自动同步</div>
             <div className="tea-rail-pending-sub">
-              已登录设备上线后会自动完成端到端同步，好友与群聊列表将立即恢复。
+              已登录设备上线后会自动完成加密同步，好友与群聊列表将立即恢复。
             </div>
           </div>
         ) : editingSelfActive ? null : (
@@ -2368,9 +2368,9 @@ export const TeaHouseModals = memo(function TeaHouseModals({
     setResetBusy(true);
     try {
       await resetAndInitTeaHouse();
-      toast("已重新初始化本机伙伴，现在可以邀请好友了");
+      toast("已重置本机伙伴身份，现在可以邀请好友了");
     } catch {
-      toast("重新初始化失败，请稍后重试", true);
+      toast("重置身份失败，请稍后重试", true);
     } finally {
       setResetBusy(false);
     }
@@ -2648,7 +2648,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         open={state.e2eeModalOpen}
         onOpenChange={setTeaE2eeModalOpen}
         title="同步与安全设置"
-        subtitle="设备间默认通过端到端非对称加密自动同步，此处可手动备份或紧急重置"
+        subtitle="设备间默认自动加密同步，此处可手动备份密钥或紧急重置"
         width={436}
       >
         <div className="stack" data-testid="tea-e2ee-modal">
@@ -2775,7 +2775,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         onOpenChange={(open) => {
           if (!resetBusy) setTeaResetConfirmOpen(open);
         }}
-        title="确认在本机重新初始化？"
+        title="确认清空旧记录并重置身份？"
         subtitle="将清空云端旧的伙伴记录并在本机重建全新名片"
         width={420}
       >
@@ -2802,7 +2802,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
               onClick={() => void handleConfirmResetInit()}
             >
               <RefreshCw size={12} />
-              <span>{resetBusy ? "正在重建…" : "确认清空并重新初始化"}</span>
+              <span>{resetBusy ? "正在重置…" : "确认清空并重置身份"}</span>
             </PocketButton>
           </div>
         </div>
@@ -2975,7 +2975,7 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
           </div>
           <div className="tea-friend-card-name">尚未开启伙伴</div>
           <div className="tea-friend-card-sub">
-            当前账号尚未开启伙伴。开启后将自动初始化你的名片并加载对方好友邀请，随时可在设置中关闭。
+            当前账号尚未开启伙伴。开启后将自动准备你的名片并加载对方好友邀请，随时可在设置中关闭。
           </div>
           <div className="tea-friend-card-actions">
             <PocketButton

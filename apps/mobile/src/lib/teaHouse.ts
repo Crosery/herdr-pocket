@@ -13,6 +13,7 @@ import "./cryptoPolyfill";
  *   monotonic `sinceSeq` catch-up (`syncAll()`) on WS reconnect.
  */
 import * as SecureStore from "expo-secure-store";
+import { AppState } from "react-native";
 import { create } from "zustand";
 import {
   TEA_INVITE_TTL_MS,
@@ -358,6 +359,7 @@ function teardownEngine(
     activeDemoUnsub = null;
   }
   activeDemoHandle = null;
+  activeEngine?.dispose();
   activeEngine = null;
   activeScopeKey = null;
   const cur = useTeaHouse.getState();
@@ -498,6 +500,10 @@ export const useTeaHouse = create<TeaHouseStoreState>()((set, get) => ({
 
   async syncAll(): Promise<void> {
     if (useAssistant.getState().teaHouseEnabled !== true) return;
+    if (activeEngine && get().vaultLocked) {
+      await activeEngine.pollPendingDeviceGrant().catch(() => {});
+      return;
+    }
     if (!activeEngine || !get().ready) {
       await get().ensureInitialized();
       return;
@@ -1026,19 +1032,9 @@ registerTeaFrameListener((frame) => {
     const effectiveDeviceId = deviceId || (isDemo ? "demo-mobile" : "mobile-viewer");
     if (frame.event?.kind === "identity_reset" && frame.event.byDeviceId !== effectiveDeviceId) {
       useTeaHouse.setState({
-        ready: false,
-        initializing: false,
-        vaultLocked: true,
-        vaultMeta: null,
-        identity: null,
-        peers: [],
-        rooms: [],
-        messagesByRoom: {},
-        unreadByRoom: {},
-        totalUnread: 0,
-        activeRoomId: null,
-        activeInvite: null,
-        pendingInvitePreview: null,
+        ready: false, initializing: false, vaultLocked: true, vaultMeta: null, identity: null,
+        peers: [], rooms: [], messagesByRoom: {}, unreadByRoom: {}, totalUnread: 0,
+        activeRoomId: null, activeInvite: null, pendingInvitePreview: null,
       });
     }
     return;
@@ -1058,8 +1054,19 @@ registerTeaFrameListener((frame) => {
 
 registerTeaReconnectListener(() => {
   if (useAssistant.getState().teaHouseEnabled !== true) return;
+  if (activeEngine && useTeaHouse.getState().vaultLocked) {
+    void activeEngine.pollPendingDeviceGrant().catch(() => {});
+    return;
+  }
   void useTeaHouse.getState().syncAll().catch(() => {});
 });
+try {
+  AppState?.addEventListener?.("change", (next) => {
+    if (next === "active" && useAssistant.getState().teaHouseEnabled === true && activeEngine && useTeaHouse.getState().vaultLocked) {
+      void activeEngine.pollPendingDeviceGrant().catch(() => {});
+    }
+  });
+} catch { /* non-RN test env */ }
 
 let lastTeaEnabled = useAssistant.getState().teaHouseEnabled;
 let lastTeaHydrated = isMobileAssistantSettingsHydrated();
