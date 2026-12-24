@@ -17,7 +17,7 @@ pub const FREEZE_WARN_MS: u64 = 2_500;
 pub const SLEEP_JUMP_GUARD_MS: i64 = 3_000;
 pub const BREADCRUMB_FILE: &str = "freeze-breadcrumb.json";
 const MAX_FIELD_LEN: usize = 48;
-const FREEZE_FLUSH_TIMEOUT_MS: u64 = 500;
+const FREEZE_FLUSH_TIMEOUT_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -212,4 +212,5 @@ pub fn shutdown() {
 
 pub fn init_log_for_test(dir: PathBuf) { logging::init(dir, 1); }
 pub fn log_dir_for_test() -> Option<PathBuf> { logging::log_dir() }
+pub fn flush_log_for_test(timeout_ms: u64) { logging::flush(Duration::from_millis(timeout_ms)); }
 pub fn drain_relay_for_test(max: usize) -> Vec<Value> { logging::take_relay_batch(max).into_iter().filter_map(|e| serde_json::to_value(e).ok()).collect() }

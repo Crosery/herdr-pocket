@@ -1,8 +1,8 @@
 use herdr_pocket_desktop_lib::freeze_watchdog::{
     clear_breadcrumb, consume_unrecovered_breadcrumb, drain_relay_for_test, emit_watchdog_event,
-    init_log_for_test, log_dir_for_test, report_unrecovered_on_boot, write_breadcrumb,
-    FreezeBreadcrumb, FreezeWatchdogState, WatchdogEvent, WebViewHeartbeat, BREADCRUMB_FILE,
-    FREEZE_WARN_MS, HEARTBEAT_INTERVAL_MS, SLEEP_JUMP_GUARD_MS, WATCHDOG_POLL_MS,
+    flush_log_for_test, init_log_for_test, log_dir_for_test, report_unrecovered_on_boot,
+    write_breadcrumb, FreezeBreadcrumb, FreezeWatchdogState, WatchdogEvent, WebViewHeartbeat,
+    BREADCRUMB_FILE, FREEZE_WARN_MS, HEARTBEAT_INTERVAL_MS, SLEEP_JUMP_GUARD_MS, WATCHDOG_POLL_MS,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -120,6 +120,7 @@ fn freeze_detected_after_2500ms_writes_disk_log_relay_queue_and_recovers_cleanly
     );
 
     // Verify local disk log deterministically contains both perf.freeze and perf.freeze.recovered.
+    flush_log_for_test(5_000);
     let log_file = log_dir.join("herdr-pocket-desktop.log");
     let text = fs::read_to_string(&log_file).expect("shared disk log must exist after flush");
     assert!(text.contains("\"kind\":\"perf.freeze\""), "disk log missing perf.freeze");
@@ -165,6 +166,7 @@ fn cold_boot_reports_perf_freeze_unrecovered_and_consumes_breadcrumb_once() {
             .any(|e| e["kind"] == "perf.freeze.unrecovered" && e["level"] == "error"),
         "relay queue must contain perf.freeze.unrecovered: {relayed:?}"
     );
+    flush_log_for_test(5_000);
     let log_text = fs::read_to_string(log_dir.join("herdr-pocket-desktop.log"))
         .expect("disk log must exist after unrecovered boot flush");
     assert!(
