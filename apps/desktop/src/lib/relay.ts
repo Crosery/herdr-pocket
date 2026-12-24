@@ -1,16 +1,9 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
+import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
-  PROTOCOL_VERSION,
-  decodeBinaryPortalBatch,
-  decodeBinaryPortalStreamFrame,
-  decodePortalVideoFrame,
-  isPortalBatchPacket,
-  isPortalVideoPacket,
-  isProxyHairpinEvictReason, normalizeStunUrlList,
-  portalCodecToMime,
-  portalFrameAckBudgetMs,
-  resolveReadRpcWebRtcTimeoutMs,
-  sanitizeUserLifecycleState,
+  PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
+  isPortalBatchPacket, isPortalVideoPacket, isProxyHairpinEvictReason, normalizeStunUrlList,
+  portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState,
   type Agent,
   type ClientFrame,
   type Device,
@@ -3033,9 +3026,12 @@ export async function rpcCall<M extends RpcMethod>(
   }
   if (!activeClient) throw new RelayError("offline", "还没连上服务器");
   const client = activeClient;
-  return readCoalescer.run(to, method, params, () => client.call(to, method, params, timeoutMs)) as Promise<
-    RpcResult<M>
-  >;
+  adjustInFlightRpcCount(1);
+  try {
+    return (await readCoalescer.run(to, method, params, () => client.call(to, method, params, timeoutMs))) as RpcResult<M>;
+  } finally {
+    adjustInFlightRpcCount(-1);
+  }
 }
 
 /** Background read RPCs share in-flight requests and back off from a stalled host (see rpcCoalesce.ts). */

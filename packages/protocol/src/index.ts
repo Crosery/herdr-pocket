@@ -9724,4 +9724,4 @@ export * from "./portalSim.ts";
 export * from "./assistantUnread.ts";
 export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts";
-export * from "./connectorSetup.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts";

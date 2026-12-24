@@ -15,6 +15,13 @@ const MAX = 1000;
 const BATCH = 200;
 const EVERY_MS = 15_000;
 const URGENT_DEBOUNCE_MS = 250;
+const IMMEDIATE_UPLOAD_KINDS = new Set([
+  "perf.freeze",
+  "files.preview.error",
+  "files.preview.stall",
+  "files.upload.error",
+  "files.upload.stall",
+]);
 
 const ring: ClientLogEntry[] = [];
 let started = false;
@@ -43,9 +50,15 @@ function scheduleUrgentUpload(): void {
 
 function redact(s: string): string {
   return s
+    .replace(/\/Users\/[^/\s"'`]+/g, "~")
+    .replace(/\/home\/[^/\s"'`]+/g, "~")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 ***")
     .replace(/\bhp_[A-Za-z0-9_-]{8,}/g, "hp_***")
-    .replace(/([?&](?:token|key|secret|password)=)[^&\s"']+/gi, "$1***");
+    .replace(/\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "AIza***")
+    .replace(/\b(?:ghp|gho|github_pat|xox[baprs])_[0-9A-Za-z_-]{8,}/g, "***")
+    .replace(/([?&](?:token|key|api_key|apikey|secret|password|auth)=)[^&\s"']+/gi, "$1***");
 }
 
 /** One line for the relay's log. `kind`: link, rpc, stream, js, voice, update, pair, assistant… */
@@ -60,9 +73,26 @@ export function applog(level: LogLevel, kind: string, msg: string, data?: Record
   }
   ring.push({ ts: Date.now(), level, kind, msg: clip(redact(msg.replace(/\s+/g, " ").trim()), 500), data: packed });
   if (ring.length > MAX) ring.splice(0, ring.length - MAX);
-  if (level === "warn" || level === "error") {
+  if (level === "error" || IMMEDIATE_UPLOAD_KINDS.has(kind)) {
+    void uploadAppLog();
+  } else if (level === "warn") {
     scheduleUrgentUpload();
   }
+}
+
+export function resetAppLogForTest(): void {
+  ring.length = 0;
+  if (urgentTimer !== null) {
+    clearTimeout(urgentTimer);
+    urgentTimer = null;
+  }
+  uploading = false;
+  drainAgain = false;
+  unsupported = false;
+}
+
+export function getAppLogRingForTest(): readonly ClientLogEntry[] {
+  return ring;
 }
 
 /** Sends what the ring holds now; lines that could not go out wait for the next try. */

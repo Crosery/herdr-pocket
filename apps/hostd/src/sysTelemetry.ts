@@ -1,6 +1,7 @@
 import { arch, cpus, freemem, loadavg, release, totalmem } from "node:os";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { LogLevel } from "@herdr-pocket/protocol";
+import { startHostEventLoopMonitor } from "./eventLoopMonitor.ts";
 
 export interface HostSystemProfile {
   os: string;
@@ -104,6 +105,14 @@ export function startHostTelemetry(
   emit("info", "sys.host_boot", `hostd ${boot.os} (${boot.arch}, ${boot.displayServer})`, { ...boot });
 
   const monotonicNowMs = opts.monotonicNowMs ?? (() => performance.now());
+  const eventLoopMonitor = startHostEventLoopMonitor({
+    emit,
+    readActiveOps: () => {
+      const s = readStats();
+      return s.activeStreams + s.directPeers;
+    },
+    monotonicNowMs,
+  });
   const histogram = monitorEventLoopDelay({ resolution: EVENT_LOOP_HISTOGRAM_RESOLUTION_MS });
   let stopped = false;
   let histogramEnabled = shouldEnableEventLoopHistogram(readStats());
@@ -188,6 +197,7 @@ export function startHostTelemetry(
   const stop = (() => {
     stopped = true;
     clearInterval(timer);
+    eventLoopMonitor.stop();
     if (histogramEnabled) {
       histogram.disable();
       histogramEnabled = false;

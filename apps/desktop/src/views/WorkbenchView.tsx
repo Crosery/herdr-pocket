@@ -1,33 +1,9 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { startTransition, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
-  AlertTriangle,
-  ArrowLeft,
-  Blocks,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Columns2,
-  Copy,
-  Download,
-  ExternalLink,
-  File,
-  FileSearch,
-  FileText,
-  Folder,
-  FolderOpen,
-  Globe,
-  Hand,
-  Lock,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Palette,
-  Pencil,
-  Pin,
-  Plus,
-  RotateCw,
-  Rows2,
-  Save,
+  AlertTriangle, ArrowLeft, Blocks, Check, ChevronDown, ChevronRight, Columns2, Copy, Download,
+  ExternalLink, File, FileSearch, FileText, Folder, FolderOpen, Globe, Hand, Lock, PanelLeftClose,
+  PanelLeftOpen, Palette, Pencil, Pin, Plus, RotateCw, Rows2, Save,
   Search,
   Sparkles,
   Trash2,
@@ -173,6 +149,12 @@ import {
   fetchFileChunksConcurrent,
   resolveMediaBlobUrlFromBytes,
 } from "../lib/chunkedMediaFetch";
+import {
+  createBlobUrlPool, createFilePreviewTrace, DOWNLOAD_BLOB_REVOKE_DELAY_MS,
+  formatPreviewRouteBadge, isDirectPreviewBreakerOpen, tripDirectPreviewBreaker,
+  WORKBENCH_MAX_MOUNTED_WEB_PANES, type FilePreviewTraceHandle,
+} from "../lib/filePreviewTelemetry";
+import type { FileTransferRoute } from "@herdr-pocket/protocol";
 import { buildPortalP2pUrl, fetchPortalFileP2p, requestDesktopRelayPortalStreamUrl } from "../lib/portalClient";
 import {
   fetchRelayHttpStreamBytes,
@@ -2863,6 +2845,18 @@ export function FileViewer({
   const [editRequestedFor, setEditRequestedFor] = useState<string | null>(null);
   const [p2pStreamUrl, setP2pStreamUrl] = useState<string | null>(null);
   const [p2pResolvedFor, setP2pResolvedFor] = useState<string | null>(null);
+  const p2pBlobSourceRef = useRef<{ scopeKey: string; blob: Blob } | null>(null);
+  const [previewRoute, setPreviewRoute] = useState<FileTransferRoute | null>(null);
+  const previewRouteRef = useRef<FileTransferRoute | null>(previewRoute);
+  previewRouteRef.current = previewRoute;
+  const previewTraceRef = useRef<FilePreviewTraceHandle | null>(null);
+  const downloadBlobPoolRef = useRef(createBlobUrlPool());
+  const downloadBlobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  useEffect(() => () => {
+    for (const tid of downloadBlobTimersRef.current) clearTimeout(tid);
+    downloadBlobTimersRef.current.clear();
+    downloadBlobPoolRef.current.revokeAll();
+  }, []);
   const localId = useLocalHostDeviceId();
   const agentRef = useRef(agent);
   agentRef.current = agent;
@@ -2924,29 +2918,9 @@ export function FileViewer({
     absPath: tab.absPath,
     agentCwd: agent?.cwd,
   });
-  const handleRevealLocal = () => {
-    void revealLocalFile({
-      path: tab.path,
-      absPath: tab.absPath,
-      agentCwd: agent?.cwd,
-    }).catch((e: Error) => toast(e.message || "打开所在目录失败", true));
-  };
-  const handleOpenDefaultLocal = () => {
-    void openLocalFileDefault({
-      path: tab.path,
-      absPath: tab.absPath,
-      agentCwd: agent?.cwd,
-    }).catch((e: Error) => toast(e.message || "无法用系统默认应用打开", true));
-  };
-  const handleOpenBuiltinBrowserLocal = () => {
-    void openLocalFileInBuiltinBrowser({
-      path: tab.path,
-      absPath: tab.absPath,
-      agentCwd: agent?.cwd,
-      title: tab.title,
-      spaceKey: shellStore.get().selectedSpace,
-    }).catch((e: Error) => toast(e.message || "无法用内置浏览器打开", true));
-  };
+  const handleRevealLocal = () => { void revealLocalFile({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd }).catch((e: Error) => toast(e.message || "打开所在目录失败", true)); };
+  const handleOpenDefaultLocal = () => { void openLocalFileDefault({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd }).catch((e: Error) => toast(e.message || "无法用系统默认应用打开", true)); };
+  const handleOpenBuiltinBrowserLocal = () => { void openLocalFileInBuiltinBrowser({ path: tab.path, absPath: tab.absPath, agentCwd: agent?.cwd, title: tab.title, spaceKey: shellStore.get().selectedSpace }).catch((e: Error) => toast(e.message || "无法用内置浏览器打开", true)); };
   const isRelWorkspaceTarget = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
   const localTargetPath = agentCwd && isRelWorkspaceTarget ? tab.path : tab.absPath || tab.path;
   const resolveMarkdownAssetUrl = useCallback(
@@ -3065,34 +3039,60 @@ export function FileViewer({
   const remoteP2pKey = remotePreviewResolverActive && fileIdentityScopeKey ? fileIdentityScopeKey : null;
 
   useEffect(() => {
+    const initialRoute: FileTransferRoute = isLocalOwner ? "local-http" : hasDirectRouteRef.current ? "http-p2p" : "relay-rpc";
+    setPreviewRoute(initialRoute);
+    const trace = createFilePreviewTrace({
+      pathOrName: tab.path,
+      isLocal: isLocalOwner,
+      hasDirect: hasDirectRouteRef.current,
+      initialRoute,
+    });
+    previewTraceRef.current = trace;
     return () => {
-      if (p2pStreamUrl?.startsWith("blob:")) URL.revokeObjectURL(p2pStreamUrl);
+      trace.cancel();
+      if (previewTraceRef.current === trace) previewTraceRef.current = null;
     };
+  }, [isLocalOwner, retryRev, saveRev, tab.absPath, tab.path]);
+
+  useEffect(() => {
+    if (!p2pStreamUrl?.startsWith("blob:")) return;
+    const urlToRevoke = p2pStreamUrl;
+    return () => URL.revokeObjectURL(urlToRevoke);
   }, [p2pStreamUrl]);
 
   useEffect(() => {
-    if (p2pHtmlAttemptRef.current?.scopeKey !== htmlAttemptScopeKey) {
-      p2pHtmlAttemptRef.current = null;
+    if (!active && p2pStreamUrl?.startsWith("blob:")) {
+      setP2pStreamUrl(null);
+      setP2pResolvedFor(null);
     }
+  }, [active, p2pStreamUrl]);
+
+  useEffect(() => {
+    if (p2pHtmlAttemptRef.current?.scopeKey !== htmlAttemptScopeKey) p2pHtmlAttemptRef.current = null;
+    if (p2pBlobSourceRef.current?.scopeKey !== remoteP2pKey) p2pBlobSourceRef.current = null;
     if (!remoteP2pKey || !effectiveRemoteDeviceId) {
       setP2pStreamUrl(null);
       setP2pResolvedFor(null);
       return;
     }
+    if (!active) return;
+    if (p2pBlobSourceRef.current?.scopeKey === remoteP2pKey) {
+      setP2pStreamUrl(URL.createObjectURL(p2pBlobSourceRef.current.blob));
+      setP2pResolvedFor(remoteP2pKey);
+      return;
+    }
     let alive = true;
     const ctrl = new AbortController();
     const targetPath = tab.absPath || tab.path;
+    const reportStage = (st: Parameters<FilePreviewTraceHandle["stage"]>[0], rt: FileTransferRoute, m?: { bytes?: number; reason?: string }) => {
+      previewTraceRef.current?.stage(st, rt, m);
+      setPreviewRoute(rt);
+    };
     const requestRelayStream = (sig?: AbortSignal) => {
       const relayServer = settingsStore.get().server;
-      const relayToken = getActiveToken(relayServer);
       return requestDesktopRelayPortalStreamUrl({
-        server: relayServer,
-        token: relayToken,
-        deviceId: effectiveRemoteDeviceId,
-        ...(agentKey ? { agent: agentKey } : {}),
-        path: targetPath,
-        ...(agentCwd ? { cwd: agentCwd } : {}),
-        signal: sig,
+        server: relayServer, token: getActiveToken(relayServer), deviceId: effectiveRemoteDeviceId,
+        ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}), signal: sig,
       });
     };
 
@@ -3109,6 +3109,7 @@ export function FileViewer({
         currentOrigin: typeof window !== "undefined" ? window.location?.origin : null,
         hasHealthyWebRtc: false,
         signal: ctrl.signal,
+        onStage: reportStage,
         buildLanHttpUrl: () => null,
         fetchWebRtcFile: async () => null,
         requestRelayStreamUrl: requestRelayStream,
@@ -3136,25 +3137,21 @@ export function FileViewer({
     ctrl.signal.addEventListener("abort", onParentAbort, { once: true });
     const link = getDirectLink(effectiveRemoteDeviceId);
     const hasHealthyWebRtc = Boolean(
-      link?.open && link.transportKind === "webrtc" && !link.isDegradedForFileTransfer(),
+      link?.open && link.transportKind === "webrtc" && !link.isDegradedForFileTransfer() &&
+      !isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "webrtc"),
     );
     const ticketTimeoutMs = hasHealthyWebRtc ? WEBRTC_FILE_TICKET_TIMEOUT_MS : DIRECT_PREVIEW_TIMEOUT_MS;
     const timeout = window.setTimeout(() => ticketCtrl.abort(), ticketTimeoutMs);
     const ticketRequest = rpcCall(
       effectiveRemoteDeviceId,
       "portal.fileTicket",
-      {
-        ...(agentKey ? { agent: agentKey } : {}),
-        path: targetPath,
-        ...(agentCwd ? { cwd: agentCwd } : {}),
-      },
+      { ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}) },
       ticketTimeoutMs,
     );
     void waitForDirectTicket(ticketRequest, ticketCtrl.signal)
       .then(async (ticket) => {
         if (!alive) return;
         if (!ticket.isDir) setFetchedSize(ticket.size);
-        // Reset LAN HTTP HEAD probe timeout strictly to DIRECT_PREVIEW_TIMEOUT_MS while keeping ctrl alive for WebRTC hp-get & Relay stream.
         window.clearTimeout(timeout);
         const probeCtrl = new AbortController();
         const onLanParentAbort = () => probeCtrl.abort();
@@ -3171,35 +3168,30 @@ export function FileViewer({
             nativeAvailable: native.available(),
             currentOrigin: typeof window !== "undefined" ? window.location?.origin : null,
             hasHealthyWebRtc: Boolean(
-              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
+              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer() &&
+              !isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "webrtc"),
             ),
             probeSignal: probeCtrl.signal,
             signal: ctrl.signal,
-            buildLanHttpUrl: () => buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
-            probeLanHttpUrl: (url) =>
-              fetch(url, { method: "HEAD", signal: probeCtrl.signal }).then(
-                (r) => r.ok,
-                () => false,
-              ),
-            fetchWebRtcFile: (tkt, sig) =>
-              fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, {
+            onStage: reportStage,
+            onTripDirectBreaker: (rt) => tripDirectPreviewBreaker(effectiveRemoteDeviceId, rt),
+            buildLanHttpUrl: () =>
+              isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "http-p2p")
+                ? null
+                : buildPortalP2pUrl(effectiveRemoteDeviceId, ticket),
+            probeLanHttpUrl: (url, sig) =>
+              fetch(url, { method: "HEAD", signal: sig ?? probeCtrl.signal }).then((r) => r.ok, () => false),
+            fetchWebRtcFile: (tkt, sig, onFirstByte) => {
+              let sawFirstByte = false;
+              return fetchPortalFileP2p(effectiveRemoteDeviceId, tkt, {
                 signal: sig,
                 onProgress: (loadedBytes, totalBytes) => {
+                  if (!sawFirstByte && loadedBytes > 0) { sawFirstByte = true; onFirstByte?.(); }
                   if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
                 },
-              }),
-            requestRelayStreamUrl: () => {
-              const relayServer = settingsStore.get().server;
-              return requestDesktopRelayPortalStreamUrl({
-                server: relayServer,
-                token: getActiveToken(relayServer),
-                deviceId: effectiveRemoteDeviceId,
-                ...(agentKey ? { agent: agentKey } : {}),
-                path: targetPath,
-                ...(agentCwd ? { cwd: agentCwd } : {}),
-                signal: ctrl.signal,
               });
             },
+            requestRelayStreamUrl: () => requestRelayStream(ctrl.signal),
           });
           if (!alive) return;
           if (isHtml && htmlAttemptScopeKey) {
@@ -3217,8 +3209,11 @@ export function FileViewer({
           if (resolved.kind === "stream-url") {
             setP2pStreamUrl(resolved.url);
           } else if (resolved.kind === "web-blob-html") {
-            setP2pStreamUrl(URL.createObjectURL(new Blob([resolved.html], { type: "text/html;charset=utf-8" })));
+            const htmlBlob = new Blob([resolved.html], { type: "text/html;charset=utf-8" });
+            p2pBlobSourceRef.current = { scopeKey: remoteP2pKey, blob: htmlBlob };
+            setP2pStreamUrl(URL.createObjectURL(htmlBlob));
           } else if (resolved.kind === "media-blob") {
+            p2pBlobSourceRef.current = { scopeKey: remoteP2pKey, blob: resolved.blob };
             setP2pStreamUrl(URL.createObjectURL(resolved.blob));
           } else if (resolved.kind === "binary-bytes") {
             setFetchedSize(resolved.size);
@@ -3230,7 +3225,9 @@ export function FileViewer({
             if (native.available()) {
               htmlUrl = await native.registerMemHtmlPreview(safeTitle, resolved.html).catch(() => null);
             } else {
-              htmlUrl = URL.createObjectURL(new Blob([resolved.html], { type: "text/html;charset=utf-8" }));
+              const htmlBlob = new Blob([resolved.html], { type: "text/html;charset=utf-8" });
+              p2pBlobSourceRef.current = { scopeKey: remoteP2pKey, blob: htmlBlob };
+              htmlUrl = URL.createObjectURL(htmlBlob);
             }
             if (!alive) return;
             setFetchedSize(resolved.size);
@@ -3261,7 +3258,7 @@ export function FileViewer({
       ticketCtrl.abort();
       ctrl.abort();
     };
-  }, [agentCwd, agentKey, effectiveRemoteDeviceId, htmlAttemptScopeKey, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);
+  }, [active, agentCwd, agentKey, effectiveRemoteDeviceId, htmlAttemptScopeKey, isDirectFetchBinary, isDirectStreamMedia, isHtml, remoteP2pKey, tab.absPath, tab.path, tab.title]);
 
   const waitingForDirect = checkingOwner || (remoteP2pKey !== null && p2pResolvedFor !== remoteP2pKey);
   const directHtmlUrl = remoteP2pKey && !waitingForDirect ? p2pStreamUrl : null;
@@ -3294,7 +3291,8 @@ export function FileViewer({
         ? async () => {
             const liveLink = getDirectLink(effectiveRemoteDeviceId);
             const hasHealthyWebRtc = Boolean(
-              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer(),
+              liveLink?.open && liveLink.transportKind === "webrtc" && !liveLink.isDegradedForFileTransfer() &&
+              !isDirectPreviewBreakerOpen(effectiveRemoteDeviceId, "webrtc"),
             );
             const fetched = await fetchRemoteHtmlBundleWithFallback({
               fallbackTitle: tab.title || tab.path,
@@ -3304,28 +3302,28 @@ export function FileViewer({
               probeSizeFirst: true,
               signal: bundleCtrl.signal,
               hasHealthyWebRtc,
+              onTripDirectBreaker: (rt) => tripDirectPreviewBreaker(effectiveRemoteDeviceId, rt),
+              onStage: (st, rt, m) => {
+                previewTraceRef.current?.stage(st, rt, m);
+                setPreviewRoute(rt);
+              },
               onProgress: (loadedBytes, totalBytes) => {
                 if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
               },
               callBundleHtml: () =>
-                rpcCall(effectiveRemoteDeviceId, "portal.bundleHtml", {
-                  ...(agentKey ? { agent: agentKey } : {}),
-                  path: targetPath,
-                  ...(agentCwd ? { cwd: agentCwd } : {}),
-                }),
+                rpcCall(effectiveRemoteDeviceId, "portal.bundleHtml", { ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}) }),
               callFileTicket: () =>
-                rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", {
-                  ...(agentKey ? { agent: agentKey } : {}),
-                  path: targetPath,
-                  ...(agentCwd ? { cwd: agentCwd } : {}),
-                }),
-              fetchWebRtcFile: (ticket, sig) =>
-                fetchPortalFileP2p(effectiveRemoteDeviceId, ticket, {
+                rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", { ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}) }),
+              fetchWebRtcFile: (ticket, sig, onFirstByte) => {
+                let sawFirstByte = false;
+                return fetchPortalFileP2p(effectiveRemoteDeviceId, ticket, {
                   signal: sig,
                   onProgress: (loadedBytes, totalBytes) => {
+                    if (!sawFirstByte && loadedBytes > 0) { sawFirstByte = true; onFirstByte?.(); }
                     if (alive && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
                   },
-                }),
+                });
+              },
               requestRelayStreamUrl: (sig) => {
                 const relayServer = settingsStore.get().server;
                 return requestDesktopRelayPortalStreamUrl({
@@ -3393,6 +3391,11 @@ export function FileViewer({
           capHtmlResolvedFor: htmlKey,
           scopeKey: fileIdentityScopeKey,
         });
+        if (result.url || result.srcDoc) {
+          previewTraceRef.current?.ready(isLocalOwner ? "local-http" : (previewRouteRef.current ?? "relay-stream"), { bytes: inferredBytes ?? null });
+        } else if (result.message) {
+          previewTraceRef.current?.error(isLocalOwner ? "local-http" : (previewRouteRef.current ?? "relay-stream"), "render", new Error(result.message), true, inferredBytes ?? null);
+        }
       }
     });
     return () => {
@@ -3712,18 +3715,20 @@ export function FileViewer({
 
   const blobUrl = useMemo(
     () =>
-      resolveMediaBlobUrlFromBytes({
-        rawBinaryBytes,
-        path: tab.path,
-        mime: data?.mime,
-        isPdfExt,
-        isImageExt,
-        isAudioExt,
-        isVideoExt,
-        skipDirectStream: Boolean(localStreamUrl && isDirectStreamMedia),
-        fallbackBase64: data?.base64,
-      }),
-    [data?.base64, data?.mime, isAudioExt, isDirectStreamMedia, isImageExt, isPdfExt, isVideoExt, localStreamUrl, rawBinaryBytes, tab.path],
+      active
+        ? resolveMediaBlobUrlFromBytes({
+            rawBinaryBytes,
+            path: tab.path,
+            mime: data?.mime,
+            isPdfExt,
+            isImageExt,
+            isAudioExt,
+            isVideoExt,
+            skipDirectStream: Boolean(localStreamUrl && isDirectStreamMedia),
+            fallbackBase64: data?.base64,
+          })
+        : null,
+    [active, data?.base64, data?.mime, isAudioExt, isDirectStreamMedia, isImageExt, isPdfExt, isVideoExt, localStreamUrl, rawBinaryBytes, tab.path],
   );
 
   useEffect(() => {
@@ -3878,28 +3883,31 @@ export function FileViewer({
             const concurrentText = await loadRemoteTextFileConcurrent({
               totalSize: first.size,
               encoding: resolvedFirstEncoding,
-              hasDirectLink: Boolean(directTextLink?.open && !directTextLink.isDegradedForFileTransfer()),
+              hasDirectLink: Boolean(
+                directTextLink?.open && !directTextLink.isDegradedForFileTransfer() &&
+                !isDirectPreviewBreakerOpen(readDeviceId, "webrtc"),
+              ),
               signal,
+              onTripDirectBreaker: (rt) => tripDirectPreviewBreaker(readDeviceId, rt),
+              onStage: (st, rt, m) => {
+                previewTraceRef.current?.stage(st, rt, m);
+                setPreviewRoute(rt);
+              },
               onProgress: (loadedBytes, totalBytes) => {
-                if (!signal?.aborted && totalBytes > 0) {
-                  setLoadProgress({ loadedBytes, totalBytes });
-                }
+                if (!signal?.aborted && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
               },
               callFileTicket: () =>
-                rpcCall(readDeviceId, "portal.fileTicket", {
-                  ...(curAgent ? { agent: curAgent.key } : {}),
-                  path: remoteTargetPath,
-                  ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}),
-                }),
-              fetchP2pFile: (ticket, sig) =>
-                fetchPortalFileP2p(readDeviceId, ticket, {
+                rpcCall(readDeviceId, "portal.fileTicket", { ...(curAgent ? { agent: curAgent.key } : {}), path: remoteTargetPath, ...(curAgent?.cwd ? { cwd: curAgent.cwd } : {}) }),
+              fetchP2pFile: (ticket, sig, onFirstByte) => {
+                let sawFirstByte = false;
+                return fetchPortalFileP2p(readDeviceId, ticket, {
                   signal: sig,
                   onProgress: (loadedBytes, totalBytes) => {
-                    if (!signal?.aborted && totalBytes > 0) {
-                      setLoadProgress({ loadedBytes, totalBytes });
-                    }
+                    if (!sawFirstByte && loadedBytes > 0) { sawFirstByte = true; onFirstByte?.(); }
+                    if (!signal?.aborted && totalBytes > 0) setLoadProgress({ loadedBytes, totalBytes });
                   },
-                }),
+                });
+              },
               requestRelayStreamUrl: (sig) => {
                 const relayServer = settingsStore.get().server;
                 return requestDesktopRelayPortalStreamUrl({
@@ -4111,6 +4119,9 @@ export function FileViewer({
       setText(full.text);
       setTextComplete(!res.binary && full.complete);
       setLoadProgress(null);
+      const readyRoute: FileTransferRoute = usedLocalRead ? "local-ipc" : (previewRouteRef.current ?? "relay-rpc");
+      setPreviewRoute(readyRoute);
+      previewTraceRef.current?.ready(readyRoute, { bytes: res.size ?? res.bytes });
       setLoadWarning(
         !res.binary && (full.cappedBySafetyCeiling || full.stalled || Boolean(full.partialError))
           ? {
@@ -4182,6 +4193,7 @@ export function FileViewer({
           read(ctrl.signal).catch((e) => {
             if (!ctrl.signal.aborted && !isAbortError(e)) {
               const msg = fileError(e);
+              previewTraceRef.current?.error(previewRouteRef.current ?? "relay-rpc", "fetch_start", e, true);
               logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: agentDeviceId, error: msg });
               setError(msg);
             }
@@ -4200,6 +4212,7 @@ export function FileViewer({
     read(ctrl.signal).catch((e) => {
       if (!ctrl.signal.aborted && !isAbortError(e)) {
         const msg = fileError(e);
+        previewTraceRef.current?.error(previewRouteRef.current ?? (isLocalOwner ? "local-ipc" : "relay-rpc"), "fetch_start", e, true);
         logger.warn("files", "files.read.failed", { path: tab.path, absPath: tab.absPath, deviceId: effectiveRemoteDeviceId, error: msg });
         setError(msg);
       }
@@ -4762,54 +4775,34 @@ export function FileViewer({
       a.click();
       a.remove();
     };
-    if (blobUrl) {
-      triggerUrl(blobUrl);
-      return;
-    }
+    const triggerBlobDownload = (blobObj: Blob) => {
+      const obj = downloadBlobPoolRef.current.create(blobObj);
+      triggerUrl(obj);
+      const tid = setTimeout(() => {
+        downloadBlobTimersRef.current.delete(tid);
+        downloadBlobPoolRef.current.revoke(obj);
+      }, DOWNLOAD_BLOB_REVOKE_DELAY_MS);
+      downloadBlobTimersRef.current.add(tid);
+    };
+    if (blobUrl) { triggerUrl(blobUrl); return; }
     if (p2pStreamUrl) {
-      void fetch(p2pStreamUrl)
-        .then((r) => r.blob())
-        .then((b) => {
-          const obj = URL.createObjectURL(b);
-          triggerUrl(obj);
-          setTimeout(() => URL.revokeObjectURL(obj), 10_000);
-        })
-        .catch(() => triggerUrl(p2pStreamUrl));
+      void fetch(p2pStreamUrl).then((r) => r.blob()).then(triggerBlobDownload).catch(() => triggerUrl(p2pStreamUrl));
       return;
     }
     if (textComplete && !data?.truncated && (text || data?.text !== undefined)) {
-      const obj = URL.createObjectURL(new Blob([text || data?.text || ""], { type: "text/plain;charset=utf-8" }));
-      triggerUrl(obj);
-      setTimeout(() => URL.revokeObjectURL(obj), 10_000);
+      triggerBlobDownload(new Blob([text || data?.text || ""], { type: "text/plain;charset=utf-8" }));
       return;
     }
     if (effectiveRemoteDeviceId) {
       const targetPath = tab.absPath || tab.path;
-      void rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", {
-        ...(agentKey ? { agent: agentKey } : {}),
-        path: targetPath,
-        ...(agentCwd ? { cwd: agentCwd } : {}),
-      })
+      void rpcCall(effectiveRemoteDeviceId, "portal.fileTicket", { ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}) })
         .then(async (ticket) => {
           const p2p = await fetchPortalFileP2p(effectiveRemoteDeviceId, ticket);
-          if (p2p) {
-            const obj = URL.createObjectURL(p2p.blob);
-            triggerUrl(obj);
-            setTimeout(() => URL.revokeObjectURL(obj), 10_000);
-            return;
-          }
+          if (p2p) { triggerBlobDownload(p2p.blob); return; }
           const file = await receiveRelayFile(ticket, (offset, length) =>
-            rpcCall(effectiveRemoteDeviceId, "files.readChunk", {
-              ...(agentKey ? { agent: agentKey } : {}),
-              path: targetPath,
-              ...(agentCwd ? { cwd: agentCwd } : {}),
-              offset,
-              length,
-            }),
+            rpcCall(effectiveRemoteDeviceId, "files.readChunk", { ...(agentKey ? { agent: agentKey } : {}), path: targetPath, ...(agentCwd ? { cwd: agentCwd } : {}), offset, length }),
           );
-          const obj = URL.createObjectURL(file);
-          triggerUrl(obj);
-          setTimeout(() => URL.revokeObjectURL(obj), 10_000);
+          triggerBlobDownload(file);
         })
         .catch((e: Error) => toast(e.message || "下载失败", true));
     }
@@ -5134,39 +5127,25 @@ export function FileViewer({
     });
 
   const renderLoadingProgress = (fallbackLabel = "读取中…") => {
+    const routeBadge = formatPreviewRouteBadge(previewRoute);
     if (!loadProgress || loadProgress.totalBytes <= 0) {
       return (
-        <div className="faint" data-testid="file-loading-progress" style={{ padding: 16 }}>
-          {fallbackLabel}
+        <div className="faint" data-testid="file-loading-progress" style={{ padding: 16, display: "flex", alignItems: "center", gap: 8 }}>
+          <span>{fallbackLabel}</span>
+          {routeBadge ? <span className="pk-pv-badge" data-testid="file-loading-route-badge">{routeBadge}</span> : null}
         </div>
       );
     }
     const loaded = Math.min(loadProgress.loadedBytes, loadProgress.totalBytes);
     const pct = Math.max(0, Math.min(100, Math.round((loaded / loadProgress.totalBytes) * 100)));
     return (
-      <div
-        data-testid="file-loading-progress"
-        style={{
-          padding: 16,
-          display: "flex",
-          flexDirection: "column",
-          gap: 8,
-          maxWidth: 360,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "baseline",
-            justifyContent: "space-between",
-            gap: 12,
-            fontSize: 12,
-          }}
-        >
-          <span className="faint">读取中… {pct}%</span>
-          <span className="faint mono num">
-            {formatFileBytes(loaded)} / {formatFileBytes(loadProgress.totalBytes)}
+      <div data-testid="file-loading-progress" style={{ padding: 16, display: "flex", flexDirection: "column", gap: 8, maxWidth: 360 }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12, fontSize: 12 }}>
+          <span className="faint" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span>读取中… {pct}%</span>
+            {routeBadge ? <span className="pk-pv-badge" data-testid="file-loading-route-badge">{routeBadge}</span> : null}
           </span>
+          <span className="faint mono num">{formatFileBytes(loaded)} / {formatFileBytes(loadProgress.totalBytes)}</span>
         </div>
         <div
           role="progressbar"
@@ -5381,18 +5360,13 @@ export function FileViewer({
       ) : null}
       <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody || isVirtualizedCodeBody ? " is-frame" : ""}`}>
         {error ? (
-          <div
-            className="inline-alert"
-            data-testid="file-viewer-error-banner"
-            style={{
-              margin: 16,
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-              alignItems: "flex-start",
-            }}
-          >
-            <div>{error}</div>
+          <div className="inline-alert" data-testid="file-viewer-error-banner" style={{ margin: 16, display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-start" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span>{error}</span>
+              {formatPreviewRouteBadge(previewRoute) ? (
+                <span className="pk-pv-badge" data-testid="file-viewer-route-badge">{formatPreviewRouteBadge(previewRoute)}</span>
+              ) : null}
+            </div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               <PocketButton
                 size="sm"
@@ -5729,51 +5703,20 @@ export function FileViewer({
             </div>
           </div>
         ) : effectiveMediaSrc && (isVideo || isVideoExt) ? (
-          <PocketVideoPlayer
-            src={effectiveMediaSrc}
-            title={tab.title}
-            onError={
-              (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
-                ? (code) => {
-                    if (shouldFallbackFromLocalMediaError(code)) {
-                      setStreamError(true);
-                      return;
-                    }
-                    if (code === 4 && effectiveMediaSrc) {
-                      void probeLocalMediaHttpStatus(effectiveMediaSrc).then((httpStatus) => {
-                        if (shouldFallbackFromLocalMediaError(code, { httpStatus })) {
-                          logger.warn("files", "media.local.404.fallback", {
-                            path: tab.path,
-                            httpStatus,
-                          });
-                          setStreamError(true);
-                        }
-                      });
-                    }
-                  }
-                : undefined
-            }
-            extraActions={compactExternalAction}
-          />
-        ) : effectiveMediaSrc && (isAudio || isAudioExt) ? (
-          <div className="viewer-media">
-            <PocketAudioPlayer
+          !active ? (
+            <div className="faint" style={{ padding: 16 }}>后台标签已暂停视频解码以释放内存</div>
+          ) : (
+            <PocketVideoPlayer
               src={effectiveMediaSrc}
               title={tab.title}
               onError={
                 (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
                   ? (code) => {
-                      if (shouldFallbackFromLocalMediaError(code)) {
-                        setStreamError(true);
-                        return;
-                      }
+                      if (shouldFallbackFromLocalMediaError(code)) { setStreamError(true); return; }
                       if (code === 4 && effectiveMediaSrc) {
                         void probeLocalMediaHttpStatus(effectiveMediaSrc).then((httpStatus) => {
                           if (shouldFallbackFromLocalMediaError(code, { httpStatus })) {
-                            logger.warn("files", "media.local.404.fallback", {
-                              path: tab.path,
-                              httpStatus,
-                            });
+                            logger.warn("files", "media.local.404.fallback", { path: tab.path, httpStatus });
                             setStreamError(true);
                           }
                         });
@@ -5783,23 +5726,55 @@ export function FileViewer({
               }
               extraActions={compactExternalAction}
             />
-          </div>
+          )
+        ) : effectiveMediaSrc && (isAudio || isAudioExt) ? (
+          !active ? (
+            <div className="faint" style={{ padding: 16 }}>后台标签已暂停音频解码以释放内存</div>
+          ) : (
+            <div className="viewer-media">
+              <PocketAudioPlayer
+                src={effectiveMediaSrc}
+                title={tab.title}
+                onError={
+                  (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
+                    ? (code) => {
+                        if (shouldFallbackFromLocalMediaError(code)) { setStreamError(true); return; }
+                        if (code === 4 && effectiveMediaSrc) {
+                          void probeLocalMediaHttpStatus(effectiveMediaSrc).then((httpStatus) => {
+                            if (shouldFallbackFromLocalMediaError(code, { httpStatus })) {
+                              logger.warn("files", "media.local.404.fallback", { path: tab.path, httpStatus });
+                              setStreamError(true);
+                            }
+                          });
+                        }
+                      }
+                    : undefined
+                }
+                extraActions={compactExternalAction}
+              />
+            </div>
+          )
         ) : effectiveMediaSrc && (isImage || isImageExt) ? (
           <PocketImageViewer
             src={effectiveMediaSrc}
             alt={tab.title}
-            onError={(localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? () => setStreamError(true) : undefined}
+            active={active}
+            onLoadReady={() => previewTraceRef.current?.ready(previewRouteRef.current ?? (isLocalOwner ? "local-http" : "relay-stream"), { bytes: fileSize ?? null })}
+            onError={() => {
+              const rt = previewRouteRef.current ?? (isLocalOwner ? "local-http" : "relay-stream");
+              if ((localStreamUrl || remoteDirectMedia) && isDirectStreamMedia) {
+                previewTraceRef.current?.stage("fallback", rt, { reason: "decode_failed" });
+                setStreamError(true);
+              } else {
+                previewTraceRef.current?.error(rt, "decode", new Error("image decode failed"), true, fileSize ?? null);
+              }
+            }}
             actions={compactExternalAction}
           />
         ) : !data && !fetchedBytes && !(preview && isHtml) ? (
           renderLoadingProgress("读取中…")
         ) : blobUrl && isPdf ? (
-          <PocketPdfViewer
-            url={blobUrl}
-            pageCount={pdfPageCount}
-            title={tab.title}
-            actions={compactExternalAction}
-          />
+          <PocketPdfViewer url={blobUrl} pageCount={pdfPageCount} title={tab.title} active={active} actions={compactExternalAction} />
         ) : parsedSheet ? (
           <PocketDataGrid data={parsedSheet} actions={compactExternalAction} />
         ) : isRichDoc && (preview || !data?.text) && (parsedDoc || (isRtfExt && rtfDocData) || data?.previewHtml) ? (
@@ -5960,6 +5935,8 @@ export function FileViewer({
                   hidden={windowHidden}
                   onViewSource={() => requestPreviewMode(false)}
                   onOpenExternal={canRevealLocal ? handleOpenDefaultLocal : undefined}
+                  onReady={() => previewTraceRef.current?.ready("local-ipc", { bytes: htmlDecision.byteSize ?? null })}
+                  onError={(err) => previewTraceRef.current?.error("local-ipc", "render", err, false, htmlDecision.byteSize ?? null)}
                 />
               );
               return relativeAssetsHintBar ? (
@@ -7446,6 +7423,21 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
 
   const findAgent = (key: string) => allAgents(agentsMap).find((a) => a.key === key);
   const showTree = state.treeOpen && (!mobileLayout || !active);
+  const mountedWebTabs = useMemo(() => {
+    const webTabs = state.tabs.filter((t): t is WebTab => t.kind === "web");
+    if (webTabs.length <= WORKBENCH_MAX_MOUNTED_WEB_PANES) return webTabs;
+    const keepIds = new Set<string>(active?.kind === "web" ? [active.id] : []);
+    for (let i = state.history.length - 1; i >= 0 && keepIds.size < WORKBENCH_MAX_MOUNTED_WEB_PANES; i -= 1) {
+      const id = state.history[i]!;
+      if (webTabs.some((t) => t.id === id)) keepIds.add(id);
+    }
+    for (const t of webTabs) { if (keepIds.size >= WORKBENCH_MAX_MOUNTED_WEB_PANES) break; keepIds.add(t.id); }
+    return webTabs.filter((t) => keepIds.has(t.id));
+  }, [active, state.history, state.tabs]);
+  const selectTabTransition = useCallback((id: string) => {
+    startTransition(() => wb.set((s) => ({ ...s, active: id, history: pushWbHistory(s.history, s.active, id) })));
+  }, []);
+  const closeTabTransition = useCallback((id: string) => startTransition(() => closeTabs([id])), []);
 
   return (
     <div className={`wb-shell${showTree && !mobileLayout ? " with-tree" : ""}${mobileLayout ? " mobile" : ""}`}>
@@ -7503,26 +7495,15 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
                 role="tab"
                 aria-selected={t.id === state.active}
                 className={`wb-tab${t.id === state.active ? " active" : ""}${t.pinned ? " pinned" : ""}`}
-                onClick={() => wb.set((s) => ({ ...s, active: t.id, history: pushWbHistory(s.history, s.active, t.id) }))}
-                onAuxClick={(e) => e.button === 1 && !t.pinned && closeTabs([t.id])}
+                onClick={() => selectTabTransition(t.id)}
+                onAuxClick={(e) => e.button === 1 && !t.pinned && closeTabTransition(t.id)}
                 onContextMenu={(e) => onTabMenu(e, t)}
                 title={t.kind === "file" ? t.path : t.url}
               >
                 {t.kind === "web" ? <Globe size={13} /> : <FileTypeIcon name={t.title || t.path} size={14} />}
                 <span className="truncate">{t.title}</span>
-                {t.pinned ? (
-                  <Pin size={11} />
-                ) : (
-                  <button
-                    className="wb-tab-x"
-                    aria-label={`关闭 ${t.title}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      closeTabs([t.id]);
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
+                {t.pinned ? <Pin size={11} /> : (
+                  <button className="wb-tab-x" aria-label={`关闭 ${t.title}`} onClick={(e) => { e.stopPropagation(); closeTabTransition(t.id); }}><X size={12} /></button>
                 )}
               </div>
             ))}
@@ -7547,8 +7528,8 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
             />
           ) : null}
           {active?.kind === "file" ? <FileViewer key={active.id} tab={active} agent={findAgent(active.agent)} /> : null}
-          {/* Web panes stay mounted so their native views keep their pages. */}
-          {state.tabs.filter((t): t is WebTab => t.kind === "web").map((t) => (
+          {/* Bounded LRU of mounted web panes keeps active pages warm without unbounded DOM growth. */}
+          {mountedWebTabs.map((t) => (
             <WebPane key={t.id} tab={t} active={t.id === state.active} />
           ))}
         </div>
