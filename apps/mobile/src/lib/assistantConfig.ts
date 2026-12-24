@@ -12,11 +12,8 @@ import { useCallback } from "react";
 import { useFocusEffect } from "expo-router";
 import { create } from "zustand";
 import {
-  ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   sanitizeUserLifecycleState,
   voiceCatalogFor,
-  type AcpHarnessInfoView,
-  type AcpModelOptionView,
   type AssistantConfigChange,
   type AssistantConfigView,
   type AssistantMemoryCreateInput,
@@ -44,6 +41,12 @@ import {
   type VoiceCatalogResponse,
   type VoiceProviderId,
 } from "@herdr-pocket/protocol";
+import {
+  ACP_CLIENT_EMPTY_RETRY_MS,
+  ACP_CLIENT_FASTSCAN_SWR_FRESH_MS,
+  ACP_CLIENT_SWR_FRESH_MS,
+  createMobileAcpCatalogClient,
+} from "./acpCatalogClient";
 import { MEMORY_DEFAULT_FETCH_LIMIT, MEMORY_SEARCH_DEFAULT_LIMIT } from "./memoryMeshHelpers";
 import { useLive, useSettings } from "./store";
 import { loadToken } from "./auth";
@@ -193,10 +196,11 @@ let configLoadSeq = 0;
 let lastAppliedConfigSeq = 0;
 
 useSettings.subscribe((s, prev) => {
-  if (s.server === prev.server) return;
+  if (s.server === prev.server && s.deviceId === prev.deviceId) return;
   generation++;
   lastAppliedConfigSeq = 0;
   useAssistantConfig.setState({ ...EMPTY });
+  clearAcpDiscoveryCache();
   if (isMockServer(s.server)) mockConfig.restart();
 });
 
@@ -306,48 +310,27 @@ export async function loadVoices(provider: VoiceProviderId): Promise<VoiceCatalo
   }
 }
 
-export async function fetchAcpHarnesses(
-  deviceId?: string,
-  refresh = false,
-): Promise<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }> {
-  const empty = { deviceId: deviceId ?? null, harnesses: [] as AcpHarnessInfoView[] };
-  if (!useSettings.getState().server) return empty;
-  if (demo()) return mockConfig.acpHarnesses(deviceId);
-  try {
-    const qs = new URLSearchParams();
-    if (deviceId) qs.set("deviceId", deviceId);
-    if (refresh) qs.set("refresh", "1");
-    const r = await request<{ deviceId: string | null; deviceName?: string; harnesses: AcpHarnessInfoView[]; error?: string }>(
-      `/v1/assistant/acp/harnesses${qs.size ? `?${qs}` : ""}`,
-      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-    );
-    return Array.isArray(r?.harnesses) ? r : empty;
-  } catch {
-    return empty;
-  }
-}
+export { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS };
 
-export async function fetchAcpModels(
-  harness: string,
-  deviceId?: string,
-  refresh = false,
-): Promise<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }> {
-  const empty = { deviceId: deviceId ?? null, harness, models: [] as AcpModelOptionView[] };
-  if (!useSettings.getState().server) return empty;
-  if (demo()) return mockConfig.acpModels(harness, deviceId);
-  try {
-    const qs = new URLSearchParams({ harness });
-    if (deviceId) qs.set("deviceId", deviceId);
-    if (refresh) qs.set("refresh", "1");
-    const r = await request<{ deviceId: string | null; harness: string; models: AcpModelOptionView[]; error?: string }>(
-      `/v1/assistant/acp/models?${qs}`,
-      { timeoutMs: ACP_DISCOVERY_CLIENT_TIMEOUT_MS },
-    );
-    return Array.isArray(r?.models) ? r : empty;
-  } catch {
-    return empty;
-  }
-}
+const mobileAcpCatalog = createMobileAcpCatalogClient({
+  getServer: () => useSettings.getState().server,
+  getScopeKey: () => `${useSettings.getState().server ?? ""}::${useSettings.getState().deviceId ?? ""}::${generation}`,
+  isDemo: () => demo(),
+  mockHarnesses: (deviceId) => mockConfig.acpHarnesses(deviceId),
+  mockModels: (harness, deviceId) => mockConfig.acpModels(harness, deviceId),
+  requestApi: (path, opts) => request(path, opts),
+});
+
+export const {
+  subscribeAcpCatalogCache,
+  getAcpCatalogClearGen,
+  getCachedAcpHarnesses,
+  getCachedAcpModelsMap,
+  getAcpModelsRetryAfterMs,
+  clearAcpDiscoveryCache,
+  fetchAcpHarnesses,
+  fetchAcpModels,
+} = mobileAcpCatalog;
 
 export async function patchOnboardingLifecycle(
   patch: AssistantOnboardingPatch,

@@ -40,9 +40,11 @@ import {
   assistantActionError,
   assistantConfigStore,
   fetchAcpHarnesses,
+  getAcpCatalogClearGen,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   saveAssistantConfigWithRevRetry,
+  subscribeAcpCatalogCache,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
@@ -280,9 +282,7 @@ export function AssistantReplyEnginePanel({
     autoCalendar: true,
     autoWake: true,
   });
-  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>(() =>
-    getCachedAcpHarnesses(cfg?.acp?.deviceId),
-  );
+  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(cfg?.acp?.deviceId));
   const [loadingHarnesses, setLoadingHarnesses] = useState(false);
   const [savingEngine, setSavingEngine] = useState(false);
   const [fallbacksOpen, setFallbacksOpen] = useState(false);
@@ -299,16 +299,8 @@ export function AssistantReplyEnginePanel({
       model: nextCfg.acp?.model,
       effort: nextCfg.acp?.effort,
       fallbacks: [...(nextCfg.acp?.fallbacks ?? [])],
-      fallbackToModel:
-        typeof nextCfg.autoFailover === "boolean"
-          ? nextCfg.autoFailover
-          : nextCfg.acp?.fallbackToModel !== false,
-      permissionMode:
-        nextCfg.acp?.permissionMode === "ask"
-          ? "ask"
-          : nextCfg.acp?.permissionMode === "full"
-            ? "full"
-            : "auto",
+      fallbackToModel: typeof nextCfg.autoFailover === "boolean" ? nextCfg.autoFailover : nextCfg.acp?.fallbackToModel !== false,
+      permissionMode: nextCfg.acp?.permissionMode === "ask" ? "ask" : nextCfg.acp?.permissionMode === "full" ? "full" : "auto",
     });
     setSubCfg({
       enabled: nextCfg.subAssistant?.enabled !== false,
@@ -333,31 +325,34 @@ export function AssistantReplyEnginePanel({
   );
 
   const harnessRequest = useRef(0);
-  const loadHarnesses = useCallback(
-    async (refresh = false) => {
-      const request = ++harnessRequest.current;
-      setLoadingHarnesses(true);
-      try {
-        const res = await fetchAcpHarnesses(acp.deviceId, refresh);
-        if (request !== harnessRequest.current) return;
-        setHarnesses(res.harnesses);
-        if (refresh) {
-          const readyCount = res.harnesses.filter((h) => h.available).length;
-          toast(readyCount > 0 ? `已检测到 ${readyCount} 款可用智能体` : "暂未检测到已安装的本地智能体");
-        }
-      } finally {
-        if (request === harnessRequest.current) setLoadingHarnesses(false);
+  const harnessScopeRef = useRef({ deviceId: cfg?.acp?.deviceId, clearGen: getAcpCatalogClearGen() });
+  const loadHarnesses = useCallback(async (refresh = false) => {
+    const request = ++harnessRequest.current;
+    setLoadingHarnesses(true);
+    try {
+      const res = await fetchAcpHarnesses(acp.deviceId, refresh);
+      if (request !== harnessRequest.current) return;
+      if (res.harnesses.length > 0) setHarnesses(res.harnesses);
+      if (refresh) {
+        const readyCount = res.harnesses.filter((h) => h.available).length;
+        toast(readyCount > 0 ? `已检测到 ${readyCount} 款可用智能体` : "暂未检测到已安装的本地智能体");
       }
-    },
-    [acp.deviceId, toast],
-  );
+    } finally { if (request === harnessRequest.current) setLoadingHarnesses(false); }
+  }, [acp.deviceId, toast]);
 
   useEffect(() => {
-    void loadHarnesses(false);
-    return () => {
-      harnessRequest.current++;
+    const sync = () => {
+      const clearGen = getAcpCatalogClearGen();
+      const latest = getCachedAcpHarnesses(acp.deviceId);
+      const reset = harnessScopeRef.current.deviceId !== acp.deviceId || harnessScopeRef.current.clearGen !== clearGen;
+      if (reset) { harnessScopeRef.current = { deviceId: acp.deviceId, clearGen }; setHarnesses(latest); return; }
+      if (latest.length > 0) setHarnesses(latest);
     };
-  }, [loadHarnesses]);
+    sync();
+    return subscribeAcpCatalogCache(sync);
+  }, [acp.deviceId]);
+
+  useEffect(() => { void loadHarnesses(false); return () => { harnessRequest.current++; }; }, [loadHarnesses]);
 
   const harnessSelectOptions = useMemo(() => {
     const merged = mergeAcpHarnessCatalog(harnesses);

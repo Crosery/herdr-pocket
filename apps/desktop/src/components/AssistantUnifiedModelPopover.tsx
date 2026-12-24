@@ -30,11 +30,11 @@ import {
   type Device,
   type ModelRef,
 } from "@herdr-pocket/protocol";
-import { clearAcpDiscoveryCache, fetchAcpModels, getCachedAcpModelsMap } from "../lib/assistant";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { EffortSliderControl } from "./ModelSwitchDropdown";
 import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
+import { useAcpPopoverCatalog } from "./useAcpPopoverCatalog";
 
 type PaneKey = `acp:${string}` | "api-models" | "live-sessions";
 
@@ -89,13 +89,13 @@ export function AssistantUnifiedModelPopover({
   selectedAcp,
   testId,
 }: AssistantUnifiedModelPopoverProps) {
-  const mergedHarnesses = useMemo(() => mergeAcpHarnessCatalog(harnesses), [harnesses]);
-  const readyHarnesses = useMemo(
-    () => mergedHarnesses.filter((h) => h.available),
-    [mergedHarnesses],
+  const baseMergedHarnesses = useMemo(() => mergeAcpHarnessCatalog(harnesses), [harnesses]);
+  const initialReadyHarnesses = useMemo(
+    () => baseMergedHarnesses.filter((h) => h.available),
+    [baseMergedHarnesses],
   );
   const isAcpActive = selectedAcp ? true : driverMode === "model" && cfg?.executionMode === "acp";
-  const currentAcpHarness = selectedAcp?.harness || cfg?.acp?.harness || readyHarnesses[0]?.id || "claude";
+  const currentAcpHarness = selectedAcp?.harness || cfg?.acp?.harness || initialReadyHarnesses[0]?.id || "claude";
   const currentAcpModel = selectedAcp ? (selectedAcp.model || "") : (cfg?.acp?.model || "");
   const currentEffort = selectedAcp ? (selectedAcp.effort || "") : (cfg?.acp?.effort || "");
   const activeDeviceId = selectedAcp?.deviceId ?? cfg?.acp?.deviceId;
@@ -103,26 +103,21 @@ export function AssistantUnifiedModelPopover({
   const initialPane = useMemo<PaneKey>(() => {
     if (acpOnly) return `acp:${currentAcpHarness}`;
     if (driverMode === "agent" && onlineAgents.length > 0) return "live-sessions";
-    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && readyHarnesses.length === 0) {
+    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && initialReadyHarnesses.length === 0) {
       return "api-models";
     }
     if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && !isAcpActive) {
       return "api-models";
     }
     return `acp:${currentAcpHarness}`;
-  }, [acpOnly, cfg?.executionMode, cfg?.models?.length, currentAcpHarness, driverMode, isAcpActive, onlineAgents.length, readyHarnesses.length]);
+  }, [acpOnly, cfg?.executionMode, cfg?.models?.length, currentAcpHarness, driverMode, initialReadyHarnesses.length, isAcpActive, onlineAgents.length]);
 
   const [pane, setPane] = useState<PaneKey>(initialPane);
   const [query, setQuery] = useState("");
   const [showUninstalledRail, setShowUninstalledRail] = useState(false);
-  const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>(() =>
-    getCachedAcpModelsMap(activeDeviceId),
-  );
-  const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState<number>(ACP_PICKER_INITIAL_VISIBLE_MODELS);
   const [showAllSearchHits, setShowAllSearchHits] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const reqSeq = useRef(0);
 
   useEffect(() => {
     setVisibleLimit(ACP_PICKER_INITIAL_VISIBLE_MODELS);
@@ -131,23 +126,6 @@ export function AssistantUnifiedModelPopover({
   useEffect(() => {
     setShowAllSearchHits(false);
   }, [query]);
-
-  // Combine models already returned by `fetchAcpHarnesses` with on-demand `fetchAcpModels` overrides
-  // so every harness's live models are immediately browsable and searchable without extra round-trips.
-  const effectiveLiveModelsByHarness = useMemo(() => {
-    const map: Record<string, readonly AcpModelOptionView[]> = {};
-    for (const h of harnesses) {
-      if (h.models && h.models.length > 0) {
-        map[h.id] = h.models;
-      }
-    }
-    for (const [id, models] of Object.entries(probedModelsByHarness)) {
-      if (models.length > 0 || !(map[id] && map[id]!.length > 0)) {
-        map[id] = models;
-      }
-    }
-    return map;
-  }, [harnesses, probedModelsByHarness]);
 
   useEffect(() => {
     if (!embedded) {
@@ -161,37 +139,14 @@ export function AssistantUnifiedModelPopover({
   }, [acpOnly, selectedAcp?.harness]);
 
   const activePaneHarnessId = pane.startsWith("acp:") ? pane.slice(4) : null;
-  const activePaneHarness = useMemo<MergedAcpHarnessOption | null>(
-    () => (activePaneHarnessId ? mergedHarnesses.find((h) => h.id === activePaneHarnessId) ?? null : null),
-    [activePaneHarnessId, mergedHarnesses],
-  );
-
-  const loadHarnessModels = useCallback(
-    async (harnessId: string, force = false) => {
-      const target = mergedHarnesses.find((h) => h.id === harnessId);
-      const targetStatus = target ? formatAcpProbeStatus(target) : null;
-      if (target && target.probed && !target.available && targetStatus?.isMissing && !force) return;
-      const seq = ++reqSeq.current;
-      setLoadingModelsFor(harnessId);
-      try {
-        const res = await fetchAcpModels(harnessId, activeDeviceId, force);
-        if (seq !== reqSeq.current) return;
-        setProbedModelsByHarness((prev) => ({ ...prev, [harnessId]: res.models }));
-      } catch {
-        // Seed catalog remains immediately selectable even when probe fails.
-      } finally {
-        if (seq === reqSeq.current) setLoadingModelsFor(null);
-      }
-    },
-    [activeDeviceId, mergedHarnesses],
-  );
-
-  useEffect(() => {
-    if (!activePaneHarnessId) return;
-    if (probedModelsByHarness[activePaneHarnessId] !== undefined) return;
-    if (activePaneHarness?.models && activePaneHarness.models.length > 0) return;
-    void loadHarnessModels(activePaneHarnessId, false);
-  }, [activePaneHarness?.models, activePaneHarnessId, loadHarnessModels, probedModelsByHarness]);
+  const {
+    mergedHarnesses,
+    activePaneHarness,
+    effectiveLiveModelsByHarness,
+    loadingModelsFor,
+    loadHarnessModels,
+  } = useAcpPopoverCatalog({ harnesses, activeDeviceId, activePaneHarnessId });
+  const readyHarnesses = useMemo(() => mergedHarnesses.filter((h) => h.available), [mergedHarnesses]);
 
   const railHarnesses = useMemo(() => {
     if (showUninstalledRail) return mergedHarnesses;
@@ -412,8 +367,6 @@ export function AssistantUnifiedModelPopover({
             title="重新检测这台电脑已安装的智能体"
             aria-label="重新检测智能体"
             onClick={() => {
-              clearAcpDiscoveryCache();
-              setProbedModelsByHarness({});
               onRefreshHarnesses();
               if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
             }}
@@ -633,29 +586,35 @@ export function AssistantUnifiedModelPopover({
             </>
           ) : activePaneHarness ? (() => {
             const paneStatus = formatAcpProbeStatus(activePaneHarness);
+            const hasLiveModels = (effectiveLiveModelsByHarness[activePaneHarness.id]?.length ?? 0) > 0;
+            const isRefreshingPane = scanningHarnesses || loadingModelsFor === activePaneHarness.id;
+            const showReadyStatus = (activePaneHarness.available || hasLiveModels) && !activePaneHarness.authRequired && !(activePaneHarness.probed && !activePaneHarness.available);
+            const statusText = activePaneHarness.authRequired
+              ? paneStatus.detailLabel
+              : activePaneHarness.probed && !activePaneHarness.available
+                ? paneStatus.detailLabel
+                : showReadyStatus
+                  ? [
+                      activePaneHarness.version && !/^builtin-/i.test(activePaneHarness.version)
+                        ? `已就绪 · ${activePaneHarness.version}`
+                        : activePaneHarness.available ? paneStatus.detailLabel : "已缓存",
+                      hasLiveModels ? `${activeModelChoices.length} 个模型` : "",
+                    ].filter(Boolean).join(" · ")
+                  : isRefreshingPane
+                    ? "正在检测…"
+                    : paneStatus.detailLabel;
             return (
             <>
               <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
                 <span className="v3-ump-pane-title">{activePaneHarness.label}</span>
-                <span className={`v3-ump-pane-status${activePaneHarness.available && !activePaneHarness.authRequired ? " is-ready" : ""}`}>
-                  {activePaneHarness.authRequired
-                    ? paneStatus.detailLabel
-                    : activePaneHarness.available
-                      ? [
-                          activePaneHarness.version && !/^builtin-/i.test(activePaneHarness.version)
-                            ? `已就绪 · ${activePaneHarness.version}`
-                            : paneStatus.detailLabel,
-                          (effectiveLiveModelsByHarness[activePaneHarness.id]?.length ?? 0) > 0
-                            ? `${activeModelChoices.length} 个模型`
-                            : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")
-                      : activePaneHarness.probed
-                        ? paneStatus.detailLabel
-                        : scanningHarnesses
-                          ? "正在检测…"
-                          : paneStatus.detailLabel}
+                <span
+                  className={`v3-ump-pane-status${showReadyStatus ? " is-ready" : ""}`}
+                  style={showReadyStatus && isRefreshingPane ? { display: "inline-flex", alignItems: "center", gap: 4 } : undefined}
+                >
+                  <span>{statusText}</span>
+                  {showReadyStatus && isRefreshingPane ? (
+                    <RefreshCw size={11} className="pk-spin" data-testid="ump-pane-refreshing-icon" aria-label="刷新中" />
+                  ) : null}
                 </span>
               </div>
 

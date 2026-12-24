@@ -1,5 +1,6 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
 import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
+import { resolveRelayAcpHarnesses, resolveRelayAcpModels, setBoundedRelayAcpCache, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -445,8 +446,10 @@ export class Relay {
   private qqBridge!: QqBridgeManager;
   private dingtalkBridge!: DingtalkBridgeManager;
   private wecomBridge!: WecomBridgeManager;
-  private lastAcpHarnessesByDevice = new Map<string, { deviceId: string; deviceName: string; harnesses: AcpHarnessInfoView[] }>();
+  private lastAcpHarnessesByDevice = new Map<string, RelayCachedDeviceHarnesses>();
   private acpHarnessProbeInFlight = new Map<string, Promise<readonly AcpHarnessInfoView[]>>();
+  private acpHarnessesRouteInFlight = new Map<string, Promise<RelayAcpHarnessesResponse>>();
+  private acpModelsRouteInFlight = new Map<string, Promise<RelayAcpModelsResponse>>();
   private acpHarnessEmptyProbeAt = new Map<string, number>();
   private readonly socialProvisioner = new SocialProvisioner({
     onConnected: async (payload, actor) => {
@@ -1296,10 +1299,11 @@ export class Relay {
       .then((result) => {
         if (Array.isArray(result?.harnesses) && result.harnesses.length > 0) {
           this.acpHarnessEmptyProbeAt.delete(deviceId);
-          this.lastAcpHarnessesByDevice.set(deviceId, {
+          setBoundedRelayAcpCache(this.lastAcpHarnessesByDevice, deviceId, {
             deviceId: dev.id,
             deviceName: dev.name,
             harnesses: result.harnesses,
+            updatedAt: Date.now(),
           });
           return result.harnesses;
         }
@@ -3322,65 +3326,36 @@ export class Relay {
     }
     if (req.method === "GET" && path === "/v1/assistant/acp/harnesses") {
       const parsedUrl = new URL(req.url ?? "/", "http://relay");
-      const reqDevice = parsedUrl.searchParams.get("deviceId")?.trim() || this.eff.acp.deviceId;
       const refresh = parsedUrl.searchParams.get("refresh") === "1";
-      const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online);
-      const target = (reqDevice ? onlineHosts.find((d) => d.id === reqDevice) : undefined) ?? onlineHosts[0];
-      if (!target) {
-        sendJson(res, 200, { deviceId: null, harnesses: [] });
-        return;
-      }
-      try {
-        const result = await this.callHost(target.id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
-        const payload = { deviceId: target.id, deviceName: target.name, harnesses: result.harnesses };
-        if (result.harnesses.length > 0) {
-          this.acpHarnessEmptyProbeAt.delete(target.id);
-          this.lastAcpHarnessesByDevice.set(target.id, payload);
-        }
-        sendJson(res, 200, payload);
-      } catch (e) {
-        const cached = this.lastAcpHarnessesByDevice.get(target.id);
-        sendJson(res, 200, {
-          deviceId: target.id,
-          deviceName: target.name,
-          harnesses: cached?.harnesses ?? [],
-          ...(cached ? { stale: true } : {}),
-          error: (e as Error).message,
-        });
-      }
+      const payload = await resolveRelayAcpHarnesses({
+        requestedDeviceId: parsedUrl.searchParams.get("deviceId")?.trim(),
+        configuredDeviceId: this.eff.acp.deviceId,
+        preferredHarness: this.eff.acp.harness,
+        refresh,
+        onlineHosts: this.devices().filter((d) => d.kind === "host" && d.online),
+        cache: this.lastAcpHarnessesByDevice,
+        emptyProbeAt: this.acpHarnessEmptyProbeAt,
+        inFlight: this.acpHarnessesRouteInFlight,
+        fetchFromHost: (id) => this.callHost(id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS),
+      });
+      sendJson(res, 200, payload);
       return;
     }
     if (req.method === "GET" && path === "/v1/assistant/acp/models") {
       const parsedUrl = new URL(req.url ?? "/", "http://relay");
-      const reqDevice = parsedUrl.searchParams.get("deviceId")?.trim() || this.eff.acp.deviceId;
       const harness = parsedUrl.searchParams.get("harness")?.trim() || this.eff.acp.harness || "omp";
       const refresh = parsedUrl.searchParams.get("refresh") === "1";
-      const onlineHosts = this.devices().filter((d) => d.kind === "host" && d.online);
-      const target = (reqDevice ? onlineHosts.find((d) => d.id === reqDevice) : undefined) ?? onlineHosts[0];
-      if (!target) {
-        sendJson(res, 200, { deviceId: null, harness, models: [] });
-        return;
-      }
-      try {
-        const result = await this.callHost(target.id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS);
-        const cached = this.lastAcpHarnessesByDevice.get(target.id);
-        if (result.models.length > 0 && cached) {
-          const hit = cached.harnesses.find((h) => h.id === harness);
-          if (hit) hit.models = result.models;
-        }
-        sendJson(res, 200, { deviceId: target.id, ...result });
-      } catch (e) {
-        const cachedModels = this.lastAcpHarnessesByDevice
-          .get(target.id)
-          ?.harnesses.find((h) => h.id === harness)?.models;
-        sendJson(res, 200, {
-          deviceId: target.id,
-          harness,
-          models: cachedModels ?? [],
-          ...(cachedModels?.length ? { stale: true } : {}),
-          error: (e as Error).message,
-        });
-      }
+      const payload = await resolveRelayAcpModels({
+        requestedDeviceId: parsedUrl.searchParams.get("deviceId")?.trim(),
+        configuredDeviceId: this.eff.acp.deviceId,
+        harness,
+        refresh,
+        onlineHosts: this.devices().filter((d) => d.kind === "host" && d.online),
+        cache: this.lastAcpHarnessesByDevice,
+        inFlight: this.acpModelsRouteInFlight,
+        fetchFromHost: (id) => this.callHost(id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS),
+      });
+      sendJson(res, 200, payload);
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/onboarding/apply") {
@@ -5895,6 +5870,8 @@ export class Relay {
     }
     this.syncHeartbeat();
     this.agents.delete(id);
+    this.lastAcpHarnessesByDevice.delete(id);
+    this.acpHarnessEmptyProbeAt.delete(id);
     this.broadcast({ type: "device_removed", seq: ++this.seq, id });
     return true;
   }
