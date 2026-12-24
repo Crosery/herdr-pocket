@@ -5,41 +5,20 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  CONNECTOR_SETUP_TOOL_NAME,
-  DYNAMIC_CONNECTOR_OWNED_TOOLS,
-  connectorTemplateAllowsEndpoint,
-  containsAnyPlaintextSecret,
-  getConnectorSetupTemplate,
-  getUnlockedToolsForConnectorKind,
-  hasUnsafeEndpointCredentials,
-  isValidConnectorSetupId,
-  maskSecretPreview,
-  normalizeConnectorKind,
-  redactSecretPatterns,
-  resolveConnectorQrPlatform,
-  sanitizeConnectorAuthScopesMode,
-  sanitizeConnectorQrUrl,
-  sanitizeConnectorSetupCard,
-  sanitizeConnectorSetupFieldSpec,
-  type AssistantConnectorConfig,
-  type AssistantConnectorKind,
-  type AssistantItem,
-  type ConnectorReadyEvent,
-  type ConnectorSetupCardPayload,
-  type ConnectorSetupConfiguredVia,
-  type ConnectorSetupFieldSpec,
-  type ConnectorSetupQuickAuthMode,
-  type ConnectorSetupSubmitPayload,
-  type ConnectorSetupSubmitResult,
-  type SocialProvisionAttemptView,
-  type SocialQrPlatform,
+  CONNECTOR_SETUP_TOOL_NAME, DYNAMIC_CONNECTOR_OWNED_TOOLS, connectorTemplateAllowsEndpoint,
+  containsAnyPlaintextSecret, getConnectorSetupTemplate, getUnlockedToolsForConnectorKind,
+  hasUnsafeEndpointCredentials, isValidConnectorSetupId, maskSecretPreview, normalizeConnectorKind,
+  redactSecretPatterns, resolveConnectorQrPlatform, sanitizeConnectorAuthScopesMode, sanitizeConnectorQrUrl,
+  sanitizeConnectorSetupCard, sanitizeConnectorSetupFieldSpec,
+  type AssistantConnectorConfig, type AssistantConnectorKind, type AssistantItem, type ConnectorReadyEvent,
+  type ConnectorSetupCardPayload, type ConnectorSetupConfiguredVia, type ConnectorSetupFieldSpec,
+  type ConnectorSetupQuickAuthMode, type ConnectorSetupSubmitPayload, type ConnectorSetupSubmitResult,
+  type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { ConfigError, type ConfigStore } from "./configstore.ts";
-import {
-  executeDynamicConnectorTool,
-  type ImCredentialVerifyResult,
-} from "./connectorDynamicExecutor.ts";
+import { executeDynamicConnectorTool, type ImCredentialVerifyResult } from "./connectorDynamicExecutor.ts";
+import { FEISHU_USER_DYNAMIC_TOOL_CATALOG, executeFeishuUserDynamicTool, type FeishuUserBridgeAdapter } from "./feishuUserIdentity.ts";
 import type { ConnectorTester } from "./connectorTest.ts";
 import type { ToolDef } from "./llm.ts";
 import type { LookupFn } from "./plugins.ts";
@@ -87,6 +66,7 @@ export interface ConnectorSetupFlowDeps {
   ) => Promise<ImCredentialVerifyResult | null>;
   prewarmQrProvision?: (platform: SocialQrPlatform, actor: string, waitMs: number) => Promise<SocialProvisionAttemptView | null>;
   cancelQrProvision?: (attemptId: string) => void;
+  getFeishuBridge?: () => FeishuUserBridgeAdapter | null;
   dynamicFetch?: typeof fetch;
   dynamicLookup?: LookupFn;
 }
@@ -132,6 +112,7 @@ const DYNAMIC_TOOL_CATALOG: Readonly<Record<string, ToolDef>> = {
     ["status", "describe", "get"],
     { path: { type: "string", description: "可选安全相对子路径，如 /summary" } },
   ),
+  ...FEISHU_USER_DYNAMIC_TOOL_CATALOG,
 };
 
 export function isDynamicConnectorToolName(name: string): boolean {
@@ -375,10 +356,28 @@ export class ConnectorSetupFlow {
     };
   }
 
-  /** Async convenience wrapper that awaits bounded QR pre-warming so callers observe `qrUrl` & `provisionAttemptId` immediately. */
+  /** Awaits bounded QR pre-warming BEFORE broadcasting frame-0 so viewers immediately receive `qrUrl` & `provisionAttemptId`. */
   async requestSetupReady(rawInput: Record<string, unknown>, ctx: { fallbackResumeTask?: string } = {}) {
-    const res = this.requestSetup(rawInput, ctx);
-    if (res.prewarmPromise) {
+    const kind = normalizeConnectorKind(rawInput.connectorKind ?? rawInput.kind ?? rawInput.connector_kind);
+    const tpl = kind ? getConnectorSetupTemplate(kind) : undefined;
+    const quickAuthRaw = rawInput.quickAuthMode ?? rawInput.quick_auth_mode;
+    const quickAuthMode: ConnectorSetupQuickAuthMode | undefined =
+      quickAuthRaw === "oauth" || quickAuthRaw === "qr" || quickAuthRaw === "vault_form" ? quickAuthRaw : tpl?.quickAuthMode;
+    const qrPlatform = resolveConnectorQrPlatform(rawInput.qrPlatform ?? rawInput.qr_platform ?? tpl?.qrPlatform ?? (quickAuthMode === "qr" ? kind : undefined));
+    const alreadyConnected = Boolean(kind && rawInput.force !== true && this.deps.config.effective().connectors.some((c) => c.kind === kind && isConnectorConfiguredAndConnected(c, this.deps.config.hasConnectorVaultSecret(c.id))));
+    let prewarmedView: SocialProvisionAttemptView | null = null;
+    if (!this.disposed && !alreadyConnected && quickAuthMode === "qr" && qrPlatform && typeof rawInput.qrUrl !== "string" && this.deps.prewarmQrProvision) {
+      prewarmedView = await this.racePrewarmQr(qrPlatform);
+    }
+    const safeQrUrl = prewarmedView?.id && qrPlatform ? sanitizeConnectorQrUrl(prewarmedView.qrUrl, qrPlatform) : undefined;
+    const enrichedInput = prewarmedView?.id && safeQrUrl
+      ? { ...rawInput, provisionAttemptId: prewarmedView.id, qrUrl: safeQrUrl, ...(typeof prewarmedView.expiresAt === "number" ? { qrExpiresAt: prewarmedView.expiresAt } : {}) }
+      : rawInput;
+    const res = this.requestSetup(enrichedInput, ctx);
+    if (prewarmedView?.id && safeQrUrl) {
+      if (res.setupId && !res.alreadyConnected && !this.disposed) this.prewarmedAttempts.set(res.setupId, prewarmedView.id);
+      else this.deps.cancelQrProvision?.(prewarmedView.id);
+    } else if (res.prewarmPromise) {
       const updatedCard = await res.prewarmPromise;
       if (updatedCard && res.item) {
         const latest = this.deps.getItemById(res.item.id) ?? { ...res.item, connectorSetupCard: updatedCard };
@@ -388,11 +387,11 @@ export class ConnectorSetupFlow {
     return res;
   }
 
-  private async prewarmCardQr(setupId: string, itemId: string, platform: SocialQrPlatform): Promise<ConnectorSetupCardPayload | undefined> {
-    if (this.disposed || !this.deps.prewarmQrProvision) return undefined;
+  private async racePrewarmQr(platform: SocialQrPlatform): Promise<SocialProvisionAttemptView | null> {
+    if (this.disposed || !this.deps.prewarmQrProvision) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const view = await Promise.race([
+      return await Promise.race([
         this.deps.prewarmQrProvision(platform, "connector_setup_card", QR_PREWARM_WAIT_MS).catch(() => null),
         new Promise<null>((resolve) => {
           timer = setTimeout(() => resolve(null), QR_PREWARM_WAIT_MS);
@@ -400,22 +399,26 @@ export class ConnectorSetupFlow {
           this.prewarmTimers.add(timer);
         }),
       ]);
-      if (this.disposed || !view?.id) return undefined;
-      const safeQrUrl = sanitizeConnectorQrUrl(view.qrUrl, platform);
-      const curItem = this.deps.getItemById(itemId);
-      const curCard = curItem?.connectorSetupCard;
-      if (!curItem || !curCard || curCard.status !== "pending") { this.deps.cancelQrProvision?.(view.id); return undefined; }
-      if (!safeQrUrl) return undefined;
-      const nextCard = sanitizeConnectorSetupCard({
-        ...curCard, provisionAttemptId: view.id, qrUrl: safeQrUrl,
-        ...(typeof view.expiresAt === "number" ? { qrExpiresAt: view.expiresAt } : {}),
-      });
-      this.prewarmedAttempts.set(setupId, view.id);
-      this.deps.upsertItem({ ...curItem, connectorSetupCard: nextCard });
-      return nextCard;
     } finally {
       if (timer) { clearTimeout(timer); this.prewarmTimers.delete(timer); }
     }
+  }
+
+  private async prewarmCardQr(setupId: string, itemId: string, platform: SocialQrPlatform): Promise<ConnectorSetupCardPayload | undefined> {
+    const view = await this.racePrewarmQr(platform);
+    if (this.disposed || !view?.id) return undefined;
+    const safeQrUrl = sanitizeConnectorQrUrl(view.qrUrl, platform);
+    const curItem = this.deps.getItemById(itemId);
+    const curCard = curItem?.connectorSetupCard;
+    if (!curItem || !curCard || curCard.status !== "pending") { this.deps.cancelQrProvision?.(view.id); return undefined; }
+    if (!safeQrUrl) return undefined;
+    const nextCard = sanitizeConnectorSetupCard({
+      ...curCard, provisionAttemptId: view.id, qrUrl: safeQrUrl,
+      ...(typeof view.expiresAt === "number" ? { qrExpiresAt: view.expiresAt } : {}),
+    });
+    this.prewarmedAttempts.set(setupId, view.id);
+    this.deps.upsertItem({ ...curItem, connectorSetupCard: nextCard });
+    return nextCard;
   }
 
   /** Deterministically marks matching pending setup cards ready after external QR / OAuth completion (strictly idempotent). */
@@ -423,7 +426,7 @@ export class ConnectorSetupFlow {
     kind: AssistantConnectorKind,
     connectorId: string,
     label?: string,
-    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string } = {},
+    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string; sourceAttemptId?: string } = {},
   ): ConnectorReadyEvent {
     const existing = this.deps.config.effective().connectors.find((c) => c.id === connectorId);
     const connector: AssistantConnectorConfig = existing ?? {
@@ -431,7 +434,12 @@ export class ConnectorSetupFlow {
       label: label?.trim() || getConnectorSetupTemplate(kind).title.replace(/^接入\s*/, "") || kind,
       enabled: true, lastTestOk: true, ...(opts.accountHint ? { accountHint: opts.accountHint } : {}),
     };
-    return this.emitConnectorReady({ connector, configuredVia: opts.configuredVia ?? "inline_card", ...(opts.targetSetupId ? { targetSetupId: opts.targetSetupId } : {}) });
+    return this.emitConnectorReady({
+      connector,
+      configuredVia: opts.configuredVia ?? "inline_card",
+      ...(opts.targetSetupId ? { targetSetupId: opts.targetSetupId } : {}),
+      ...(opts.sourceAttemptId ? { sourceAttemptId: opts.sourceAttemptId } : {}),
+    });
   }
 
   /** Handles `POST /v1/assistant/connectors/setup-card`: validates, verifies, atomically seals/saves, syncs, and resumes. */
@@ -662,6 +670,7 @@ export class ConnectorSetupFlow {
     connector: AssistantConnectorConfig;
     configuredVia: ConnectorSetupConfiguredVia;
     targetSetupId?: string;
+    sourceAttemptId?: string;
     deferWake?: boolean;
     scheduleMicrotaskWake?: boolean;
   }): ConnectorReadyEvent {
@@ -682,7 +691,7 @@ export class ConnectorSetupFlow {
       const prewarmId = this.prewarmedAttempts.get(rec.setupId);
       if (prewarmId) {
         this.prewarmedAttempts.delete(rec.setupId);
-        this.deps.cancelQrProvision?.(prewarmId);
+        if (prewarmId !== opts.sourceAttemptId) this.deps.cancelQrProvision?.(prewarmId);
       }
 
       matchedSetupIds.push(rec.setupId);
@@ -765,6 +774,8 @@ export class ConnectorSetupFlow {
 
   /** Real async execution for dynamically unlocked connector tools (unseals vault internally, zero plaintext echo). */
   async executeDynamicTool(name: string, input: Record<string, unknown>): Promise<{ out: string; step: string }> {
+    const feishuUserRes = await executeFeishuUserDynamicTool(name, input, this.deps.getFeishuBridge?.());
+    if (feishuUserRes) return feishuUserRes;
     return executeDynamicConnectorTool({
       name,
       input,

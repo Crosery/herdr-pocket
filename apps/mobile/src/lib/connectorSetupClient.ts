@@ -5,6 +5,7 @@
 import { create } from "zustand";
 import {
   resolveRelaySubpathUrl,
+  sanitizeConnectorQrUrl,
   sanitizeConnectorSetupCard,
   type AssistantItem,
   type ConnectorAuthScopesMode,
@@ -28,11 +29,26 @@ const SETUP_CARD_SUBMIT_TIMEOUT_MS = 25_000;
 const QR_ACTION_TIMEOUT_MS = 15_000;
 const DEMO_QR_TTL_MS = 5 * 60_000;
 const MAX_SEEN_READY_KEYS = 256;
+const MAX_TRACKED_AUTO_INIT_SETUPS = 128;
+
+export class MobileConnectorHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "MobileConnectorHttpError";
+    this.status = status;
+  }
+}
+
+export function isMobileConnectorHttpNotFound(err: unknown): boolean {
+  return err instanceof MobileConnectorHttpError && err.status === 404;
+}
 
 export interface MobileConnectorClientOptions {
   fetchImpl?: typeof fetch;
   serverOverride?: string;
   tokenOverride?: string;
+  signal?: AbortSignal;
 }
 
 export interface MobileConnectorReadyState {
@@ -60,6 +76,13 @@ function readyEventKey(event: ConnectorReadyEvent): string {
 export function publishMobileConnectorReadyEvent(event: ConnectorReadyEvent): boolean {
   const key = readyEventKey(event);
   if (seenReadyKeys.has(key)) return false;
+  const curState = useMobileConnectorReady.getState();
+  if (
+    event.setupIds.length > 0 &&
+    event.setupIds.every((sid) => curState.bySetupId[sid]?.connectorId === event.connectorId)
+  ) {
+    return false;
+  }
   if (seenReadyKeys.size >= MAX_SEEN_READY_KEYS) {
     const oldest = seenReadyKeys.values().next().value;
     if (oldest !== undefined) seenReadyKeys.delete(oldest);
@@ -94,6 +117,7 @@ export function pruneMobileConnectorReadyByActiveKinds(activeKinds: ReadonlySet<
 
 export function resetMobileConnectorReadyState(): void {
   seenReadyKeys.clear();
+  mobileAutoInitStarted.clear();
   useMobileConnectorReady.setState({ bySetupId: {}, byKind: {}, lastEvent: null });
 }
 
@@ -122,6 +146,7 @@ export function applyMobileConnectorReadyToCard(
       : event.configuredVia === "settings"
         ? "已在设置中连接，正在继续之前的任务"
         : "已连接，正在继续之前的任务";
+  const unlockedTools = event.unlockedTools.length > 0 ? event.unlockedTools : card.unlockedTools;
   return sanitizeConnectorSetupCard({
     ...card,
     connectorId: event.connectorId,
@@ -129,7 +154,7 @@ export function applyMobileConnectorReadyToCard(
     statusMessage,
     connectedAt: event.readyAt,
     configuredVia: event.configuredVia,
-    unlockedTools: event.unlockedTools,
+    ...(unlockedTools?.length ? { unlockedTools } : {}),
     ...(event.accountHint ? { accountHint: event.accountHint } : {}),
   });
 }
@@ -242,6 +267,11 @@ async function requestMobileInlineConnectorJson<T>(
       : await import("./auth").then((m) => m.loadToken());
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
   const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), QR_ACTION_TIMEOUT_MS);
   try {
     const res = await fetchFn(url, {
@@ -262,11 +292,12 @@ async function requestMobileInlineConnectorJson<T>(
         (typeof data?.error === "object" && data.error?.message) ||
         (typeof data?.message === "string" && data.message.trim()) ||
         `请求失败（HTTP ${res.status}）`;
-      throw new Error(msg);
+      throw new MobileConnectorHttpError(res.status, msg);
     }
     return data;
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onOuterAbort);
   }
 }
 
@@ -288,7 +319,12 @@ export async function startMobileInlineSocialQrProvision(
       expiresAt: now + DEMO_QR_TTL_MS,
     };
   }
-  return requestMobileInlineConnectorJson<SocialProvisionAttemptView>(SOCIAL_PROVISION_START_PATH, "POST", { platform }, opts);
+  return requestMobileInlineConnectorJson<SocialProvisionAttemptView>(
+    SOCIAL_PROVISION_START_PATH,
+    "POST",
+    { platform, source: "inline_card" },
+    opts,
+  );
 }
 
 export async function pollMobileInlineSocialQrProvision(
@@ -362,6 +398,10 @@ const mobileAutoInitStarted = new Set<string>();
 
 export function claimMobileInlineQrAutoInit(setupId: string): boolean {
   if (mobileAutoInitStarted.has(setupId)) return false;
+  if (mobileAutoInitStarted.size >= MAX_TRACKED_AUTO_INIT_SETUPS) {
+    const oldest = mobileAutoInitStarted.values().next().value;
+    if (oldest !== undefined) mobileAutoInitStarted.delete(oldest);
+  }
   mobileAutoInitStarted.add(setupId);
   return true;
 }
@@ -373,4 +413,39 @@ export function resetMobileInlineQrAutoInitGuard(): void {
 export function formatMobileQrCountdown(remainingMs: number): string {
   const totalSec = Math.max(0, Math.ceil(remainingMs / 1_000));
   return `${String(Math.floor(totalSec / 60)).padStart(2, "0")}:${String(totalSec % 60).padStart(2, "0")}`;
+}
+
+export interface ParsedMobileInlineQrAttempt {
+  id: string;
+  status: string;
+  safeUrl?: string;
+  untrustedUrlBlocked: boolean;
+  expiresAt: number;
+  statusText?: string;
+  error?: string;
+  connectorId?: string;
+  label?: string;
+  accountHint?: string;
+}
+
+/** Validates any Mobile `/start` or `/poll` response and strictly re-pins `qrUrl`/`verificationUrl` to official HTTPS hosts. */
+export function parseMobileInlineQrAttempt(
+  raw: SocialProvisionAttemptView | FeishuUserOAuthAttemptView,
+  platform: SocialQrPlatform,
+  fallbackName: string,
+): ParsedMobileInlineQrAttempt {
+  const rawUrl = "platform" in raw ? raw.qrUrl : raw.verificationUrl;
+  const safeUrl = rawUrl ? sanitizeConnectorQrUrl(rawUrl, platform) : undefined;
+  return {
+    id: raw.id,
+    status: raw.status,
+    ...(safeUrl ? { safeUrl } : {}),
+    untrustedUrlBlocked: Boolean(rawUrl && !safeUrl),
+    expiresAt: raw.expiresAt,
+    ...(raw.statusText ? { statusText: raw.statusText } : {}),
+    ...(raw.error ? { error: raw.error } : {}),
+    ...(raw.connectorId ? { connectorId: raw.connectorId } : {}),
+    label: "region" in raw ? (raw.region === "lark" ? "Lark" : "飞书") : (raw.connectorLabel || fallbackName),
+    ...("accountHint" in raw && raw.accountHint ? { accountHint: raw.accountHint } : {}),
+  };
 }

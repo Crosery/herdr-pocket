@@ -993,6 +993,7 @@ export interface FeishuBridgeDeps {
   getSecret: (connectorId: string) => ConnectorSecretRecord | null;
   saveSecret: (connectorId: string, secret: FeishuConnectorSecret, actor: string) => void;
   getUserAccessToken?: (connectorId: string) => Promise<FeishuUserAccessTokenResolved | null>;
+  resolveFallbackUserOAuthConnectorId?: () => string | null;
   onMetadataUpdated?: (connectorId: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion }) => void;
   askAssistant: (req: FeishuBridgeInboundRequest) => Promise<string>;
   onStateChanged?: () => void;
@@ -1219,7 +1220,7 @@ export class FeishuBridgeManager {
 
   /** Executes a strictly read-only personal user-identity query (chats/messages/contacts) via sealed OAuth token. */
   async queryUserReadOnly(opts: FeishuUserReadOnlyQueryInput & { connectorId?: string }): Promise<FeishuUserReadOnlyQueryResult> {
-    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || "";
+    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
     const tokenInfo = cid && this.deps.getUserAccessToken ? await this.deps.getUserAccessToken(cid) : null;
     return executeFeishuUserReadOnlyQuery({ tokenInfo, input: opts, fetchImpl: this.deps.fetchImpl });
   }
@@ -1235,7 +1236,7 @@ export class FeishuBridgeManager {
     if (opts.humanConfirmed !== true) {
       return executeFeishuUserSendWithGuard({ ...opts, tokenInfo: null, humanConfirmed: false });
     }
-    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || "";
+    const cid = opts.connectorId?.trim() || [...this.runtimes.keys()][0] || this.deps.resolveFallbackUserOAuthConnectorId?.() || "";
     const tokenInfo = cid && this.deps.getUserAccessToken ? await this.deps.getUserAccessToken(cid) : null;
     return executeFeishuUserSendWithGuard({ ...opts, tokenInfo, fetchImpl: this.deps.fetchImpl });
   }

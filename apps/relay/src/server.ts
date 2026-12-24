@@ -269,7 +269,7 @@ export interface RelayOptions {
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
   /** Optional injectable connector probes & dynamic/QR/OAuth fetch overrides for deterministic zero-network testing. */
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn;
-  socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number;
+  socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
 }
 
 interface Conn {
@@ -460,7 +460,7 @@ export class Relay {
     return new SocialProvisioner({
       ...(opts.socialProvisionFetch ? { fetchImpl: opts.socialProvisionFetch } : {}),
       ...(opts.socialProvisionPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.socialProvisionPollIntervalMs } : {}),
-      onConnected: async (payload, actor) => {
+      onConnected: async (payload, actor, attemptId) => {
         const existing = this.eff.view.connectors ?? [];
         const payloadEpNorm = payload.endpoint ? payload.endpoint.replace(/\/+$/, "") : "";
         const matchIdx = existing.findIndex(
@@ -494,8 +494,9 @@ export class Relay {
           this.connectorSetupFlow.endExternalConnect(savedId);
         }
         this.connectorSetupFlow.notifyExternalConnectorReady(saved.kind, saved.id, saved.label, {
-          configuredVia: "inline_card",
+          configuredVia: actor === "connector_setup_card" ? "inline_card" : "settings",
           ...(saved.accountHint ? { accountHint: saved.accountHint } : {}),
+          ...(attemptId ? { sourceAttemptId: attemptId } : {}),
         });
         return this.enrichConnector(saved);
       },
@@ -778,6 +779,7 @@ export class Relay {
       onConfigMutated: (by, reason) => this.reconfigure("config", by, reason), onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
       prewarmQrProvision: (platform, actor, waitMs) => this.socialProvisioner.beginReady(platform, actor, waitMs),
       cancelQrProvision: (id) => { this.socialProvisioner.cancel(id); },
+      getFeishuBridge: () => this.feishuBridge,
       verifyImCredentials: opts.connectorProbe ? undefined : createImCredentialVerifier(() => ({ feishu: this.feishuBridge, qq: this.qqBridge, wechat: this.wechatBridge, wecom: this.wecomBridge, dingtalk: this.dingtalkBridge }), () => this.config),
       ...(opts.connectorDynamicFetch ? { dynamicFetch: opts.connectorDynamicFetch } : {}), ...(opts.connectorDynamicLookup ? { dynamicLookup: opts.connectorDynamicLookup } : {}),
     });
@@ -824,6 +826,8 @@ export class Relay {
       },
       saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
       getUserAccessToken: (id) => this.feishuUserOAuth.getValidUserAccessToken(id),
+      resolveFallbackUserOAuthConnectorId: () => this.feishuUserOAuth.getFirstAuthorizedConnectorId(),
+      ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
       onMetadataUpdated: (connectorId, patch) => {
         const cur = this.eff.view.connectors ?? [];
         const target = cur.find((c) => c.id === connectorId);

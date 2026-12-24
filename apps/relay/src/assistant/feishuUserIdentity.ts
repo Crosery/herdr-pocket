@@ -6,6 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { redactSecretPatterns } from "@herdr-pocket/protocol";
+import type { ToolDef } from "./llm.ts";
 import {
   FEISHU_OAUTH_ALLOWED_API_HOSTS,
   FEISHU_OAUTH_API_BASE,
@@ -13,6 +14,38 @@ import {
   pinFeishuHttpsHost,
   type FeishuUserAccessTokenResolved,
 } from "./feishuUserOAuth.ts";
+
+export const FEISHU_USER_DYNAMIC_TOOL_CATALOG: Readonly<Record<string, ToolDef>> = {
+  connector_feishu_user_query: {
+    name: "connector_feishu_user_query",
+    description: "使用保险库加密的飞书个人只读授权令牌，查询用户本人的飞书会话列表、指定会话消息或联系人（凭据仅在中继运行时注入，永不回显明文）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        resource: { type: "string", enum: ["chats", "messages", "contacts"], description: "查询资源类型：chats（会话列表）、messages（会话消息）、contacts（联系人）" },
+        chatId: { type: "string", description: "查询 messages 时必填的目标会话标识" },
+        query: { type: "string", description: "可选联系人检索关键词" },
+        pageSize: { type: "number", description: "返回条数上限（1~50）" },
+        connectorId: { type: "string", description: "可选指定飞书连接 ID" },
+      },
+      required: ["resource"],
+    },
+  },
+  connector_feishu_user_send: {
+    name: "connector_feishu_user_send",
+    description: "以用户个人身份向飞书同事或群聊发送消息（高风险外发写操作：系统层强制本人明确确认，且需个人授权具备读写权限）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        receiveIdType: { type: "string", enum: ["open_id", "chat_id"], description: "接收方标识类型" },
+        receiveId: { type: "string", description: "目标同事 open_id 或群聊 chat_id" },
+        text: { type: "string", description: "待发送的纯文本消息内容" },
+        connectorId: { type: "string", description: "可选指定飞书连接 ID" },
+      },
+      required: ["receiveIdType", "receiveId", "text"],
+    },
+  },
+};
 
 const FEISHU_USER_QUERY_DEFAULT_PAGE_SIZE = 20;
 const FEISHU_USER_QUERY_MAX_PAGE_SIZE = 50;
@@ -63,7 +96,7 @@ export async function executeFeishuUserReadOnlyQuery(opts: {
     path = `/open-apis/im/v1/chats?page_size=${pageSize}`;
   } else if (opts.input.resource === "messages") {
     const cid = (opts.input.chatId ?? "").trim();
-    if (!cid) return { ok: false, errorCode: "missing_chat_id", message: "查询消息列表需要提供会话 ID（chatId）。" };
+    if (!cid) return { ok: false, errorCode: "missing_chat_id", message: "查询消息列表前请先指定目标会话。" };
     path = `/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(cid)}&page_size=${pageSize}`;
   } else {
     const q = (opts.input.query ?? "").trim();
@@ -116,11 +149,14 @@ export async function executeFeishuUserSendWithGuard(opts: {
   if (!opts.tokenInfo) {
     return { ok: false, errorCode: "user_oauth_required", message: "尚未完成飞书个人身份授权。" };
   }
-  if (opts.tokenInfo.permissionMode !== "read_write") {
+  if (
+    opts.tokenInfo.permissionMode !== "read_write" ||
+    !opts.tokenInfo.grantedScopes.includes("im:message:send_as_user")
+  ) {
     return {
       ok: false,
       errorCode: "read_only_scope",
-      message: "当前飞书个人授权为只读模式，无法代发消息；如需代发请切换为「读写（发送前确认）」后重新授权。",
+      message: "当前飞书个人授权仅具备只读权限，无法代发消息；如需代发请切换为「读写（发送前确认）」后重新授权。",
     };
   }
   const cleanText = opts.text.trim();
@@ -156,4 +192,42 @@ export async function executeFeishuUserSendWithGuard(opts: {
   } catch (err) {
     return { ok: false, errorCode: "network_error", message: safeApiError(err, opts.tokenInfo.token, "飞书个人代发消息网络异常") };
   }
+}
+
+export interface FeishuUserBridgeAdapter {
+  queryUserReadOnly: (opts: FeishuUserReadOnlyQueryInput & { connectorId?: string }) => Promise<FeishuUserReadOnlyQueryResult>;
+  sendUserMessageWithGuard: (opts: {
+    connectorId?: string;
+    receiveIdType: "open_id" | "chat_id";
+    receiveId: string;
+    text: string;
+    humanConfirmed: boolean;
+  }) => Promise<FeishuUserSendResult>;
+}
+
+/** Executes dynamic personal-identity Feishu tools (`connector_feishu_user_query` & `connector_feishu_user_send`). */
+export async function executeFeishuUserDynamicTool(
+  name: string,
+  input: Record<string, unknown>,
+  bridge: FeishuUserBridgeAdapter | null | undefined,
+): Promise<{ out: string; step: string } | null> {
+  if (name !== "connector_feishu_user_query" && name !== "connector_feishu_user_send") return null;
+  if (!bridge) {
+    return { out: JSON.stringify({ ok: false, errorCode: "bridge_unavailable", message: "当前中继未启用飞书通道。" }), step: "检查飞书通道" };
+  }
+  const connectorId = typeof input.connectorId === "string" && input.connectorId.trim() ? input.connectorId.trim() : undefined;
+  if (name === "connector_feishu_user_query") {
+    const resource = input.resource === "messages" || input.resource === "contacts" ? input.resource : "chats";
+    const chatId = typeof input.chatId === "string" ? input.chatId.trim() : undefined;
+    const query = typeof input.query === "string" ? input.query.trim() : undefined;
+    const pageSize = typeof input.pageSize === "number" ? input.pageSize : undefined;
+    const res = await bridge.queryUserReadOnly({ ...(connectorId ? { connectorId } : {}), resource, ...(chatId ? { chatId } : {}), ...(query ? { query } : {}), ...(pageSize ? { pageSize } : {}) });
+    return { out: JSON.stringify(res), step: res.ok ? `已查询本人飞书${resource === "contacts" ? "联系人" : resource === "messages" ? "消息" : "会话"}` : "查询本人飞书受阻" };
+  }
+  const receiveIdType: "open_id" | "chat_id" = input.receiveIdType === "chat_id" ? "chat_id" : "open_id";
+  const receiveId = typeof input.receiveId === "string" ? input.receiveId.trim() : "";
+  const text = typeof input.text === "string" ? input.text : "";
+  const humanConfirmed = input.humanConfirmed === true;
+  const res = await bridge.sendUserMessageWithGuard({ ...(connectorId ? { connectorId } : {}), receiveIdType, receiveId, text, humanConfirmed });
+  return { out: JSON.stringify(res), step: res.ok ? "已以本人身份发送飞书消息" : "等待本人确认飞书发送" };
 }

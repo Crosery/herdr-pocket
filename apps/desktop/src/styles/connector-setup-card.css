@@ -439,6 +439,46 @@
   overflow-wrap: anywhere;
 }
 
+.csc-guide-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--line-pink);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.csc-wechat-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.csc-connected-oauth-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--csc-ok-border);
+}
+
+.csc-connected-oauth-panel {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--csc-ok-border);
+}
+
 .csc-qr-stage {
   display: flex;
   align-items: center;

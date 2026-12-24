@@ -45,6 +45,7 @@ const DONE_RETENTION_MS = 60_000;
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_TOKEN_TTL_S = 7_200;
 const MAX_ERROR_CHARS = 160;
+const OAUTH_ERROR_CODE_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
 const DEVICE_AUTH_PATH = "/oauth/v1/device_authorization";
 const TOKEN_PATH = "/open-apis/authen/v2/oauth/token";
 
@@ -71,7 +72,7 @@ export const FEISHU_USER_READ_ONLY_SCOPES = [
 export const FEISHU_USER_WRITE_EXTRA_SCOPES = ["im:message:send_as_user", "calendar:calendar"] as const;
 export const FEISHU_USER_READ_WRITE_SCOPES = [...FEISHU_USER_READ_ONLY_SCOPES, ...FEISHU_USER_WRITE_EXTRA_SCOPES] as const;
 export const FEISHU_NO_REFRESH_TOKEN_NOTICE =
-  "企业管理员未开启 offline_access 离线刷新权限，当前个人授权令牌到期后需重新一键扫码授权。";
+  "企业管理员未开启自动续期权限，当前个人授权到期后需重新一键扫码授权。";
 
 export function resolveFeishuUserOAuthScopes(mode: ConnectorAuthScopesMode): readonly string[] {
   return mode === "read_write" ? FEISHU_USER_READ_WRITE_SCOPES : FEISHU_USER_READ_ONLY_SCOPES;
@@ -141,6 +142,12 @@ function sanitizeSafeError(err: unknown, secrets: readonly string[], fallback: s
   return scrubbed.slice(0, MAX_ERROR_CHARS);
 }
 
+function sanitizeOAuthErrorCode(raw: unknown, fallback: string): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (clean && OAUTH_ERROR_CODE_RE.test(clean) && !/secret|password|bearer|sk-|cli_|^u-|^ur-/i.test(clean)) return clean;
+  return fallback;
+}
+
 function parseScopes(scopeStr: unknown, fallback: readonly string[]): string[] {
   if (typeof scopeStr !== "string" || !scopeStr.trim()) return [...fallback];
   return [...new Set(scopeStr.trim().split(/\s+/).filter(Boolean))];
@@ -161,6 +168,7 @@ export class FeishuUserOAuthManager {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly attempts = new Map<string, InternalOAuthAttempt>();
+  private readonly refreshInFlight = new Map<string, Promise<{ ok: boolean; status?: FeishuUserOAuthTokenStatus; errorCode?: string; message: string }>>();
 
   constructor(deps: FeishuUserOAuthDeps) {
     this.deps = deps;
@@ -169,109 +177,80 @@ export class FeishuUserOAuthManager {
   }
 
   private intervalMs(rawMs: number): number {
-    if (this.deps.pollIntervalOverrideMs !== undefined) return Math.max(1, this.deps.pollIntervalOverrideMs);
-    return Math.min(Math.max(rawMs, MIN_POLL_MS), MAX_POLL_MS);
+    return this.deps.pollIntervalOverrideMs !== undefined ? Math.max(1, this.deps.pollIntervalOverrideMs) : Math.min(Math.max(rawMs, MIN_POLL_MS), MAX_POLL_MS);
   }
-
   private isOpen(a: InternalOAuthAttempt): boolean {
     return a.status === "starting" || a.status === "pending" || a.status === "slow_down" || a.status === "saving";
   }
-
   private evict(): void {
     const now = this.now();
     for (const [id, a] of this.attempts) {
-      if ((!this.isOpen(a) && now - a.createdAt > DONE_RETENTION_MS) || now > a.expiresAt + DONE_RETENTION_MS) {
-        a.controller.abort();
-        this.attempts.delete(id);
-      }
+      if ((!this.isOpen(a) && now - a.createdAt > DONE_RETENTION_MS) || now > a.expiresAt + DONE_RETENTION_MS) { a.controller.abort(); this.attempts.delete(id); }
     }
     while (this.attempts.size >= MAX_ATTEMPTS) {
       const oldest = [...this.attempts.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
       if (!oldest) break;
-      oldest.controller.abort();
-      this.attempts.delete(oldest.id);
+      oldest.controller.abort(); this.attempts.delete(oldest.id);
     }
   }
-
   private toPublicView(a: InternalOAuthAttempt): FeishuUserOAuthAttemptView {
     return {
-      id: a.id,
-      region: a.region,
-      permissionMode: a.permissionMode,
-      status: a.status,
+      id: a.id, region: a.region, permissionMode: a.permissionMode, status: a.status, instruction: a.instruction,
+      createdAt: a.createdAt, expiresAt: a.expiresAt,
       ...(a.verificationUrl && a.status !== "saving" && a.status !== "connected" ? { verificationUrl: a.verificationUrl } : {}),
       ...(a.userCode && a.status !== "connected" ? { userCode: a.userCode } : {}),
-      instruction: a.instruction,
       ...(a.statusText ? { statusText: a.statusText } : {}),
-      createdAt: a.createdAt,
-      expiresAt: a.expiresAt,
       ...(a.grantedScopes?.length ? { grantedScopes: [...a.grantedScopes] } : {}),
       ...(a.hasRefreshToken !== undefined ? { hasRefreshToken: a.hasRefreshToken } : {}),
       ...(a.refreshNotice ? { refreshNotice: a.refreshNotice } : {}),
-      ...(a.connectorId ? { connectorId: a.connectorId } : {}),
-      ...(a.accountHint ? { accountHint: a.accountHint } : {}),
-      ...(a.error ? { error: a.error } : {}),
-      ...(a.errorCode ? { errorCode: a.errorCode } : {}),
+      ...(a.connectorId ? { connectorId: a.connectorId } : {}), ...(a.accountHint ? { accountHint: a.accountHint } : {}),
+      ...(a.error ? { error: a.error } : {}), ...(a.errorCode ? { errorCode: a.errorCode } : {}),
     };
   }
-
   private saveSealedRecord(rec: SealedUserTokenRecord): void {
     const map = { ...(this.deps.store.getSetting<StoredSealedMap>(STORAGE_KEY) ?? {}) };
     map[rec.connectorId] = { sealed: this.deps.sealer.seal(JSON.stringify(rec)), updatedAt: rec.updatedAt, updatedBy: rec.updatedBy };
     this.deps.store.putSetting(STORAGE_KEY, map);
   }
-
   private openSealedRecord(connectorId: string): SealedUserTokenRecord | null {
     const map = this.deps.store.getSetting<StoredSealedMap>(STORAGE_KEY) ?? {};
     const entry = Object.hasOwn(map, connectorId) ? map[connectorId] : undefined;
     const raw = entry?.sealed ? this.deps.sealer.open(entry.sealed) : undefined;
     if (!raw) return null;
     try {
-      const parsed = JSON.parse(raw) as Partial<SealedUserTokenRecord>;
-      return typeof parsed.connectorId === "string" && typeof parsed.userAccessToken === "string" && parsed.userAccessToken
-        ? (parsed as SealedUserTokenRecord)
-        : null;
-    } catch {
-      return null;
-    }
+      const p = JSON.parse(raw) as Partial<SealedUserTokenRecord>;
+      return typeof p.connectorId === "string" && typeof p.userAccessToken === "string" && p.userAccessToken.trim() ? (p as SealedUserTokenRecord) : null;
+    } catch { return null; }
   }
-
+  getFirstAuthorizedConnectorId(): string | null {
+    const map = this.deps.store.getSetting<StoredSealedMap>(STORAGE_KEY) ?? {};
+    for (const id of Object.keys(map)) if (this.openSealedRecord(id)) return id;
+    return null;
+  }
   getTokenStatus(connectorId: string): FeishuUserOAuthTokenStatus | null {
     const rec = this.openSealedRecord(connectorId);
     if (!rec) return null;
     return {
       connectorId: rec.connectorId, region: rec.region, permissionMode: rec.permissionMode,
       grantedScopes: [...rec.grantedScopes], expiresAt: rec.expiresAt, hasRefreshToken: rec.hasRefreshToken,
-      ...(rec.refreshNotice ? { refreshNotice: rec.refreshNotice } : {}),
-      ...(rec.accountHint ? { accountHint: rec.accountHint } : {}),
-      updatedAt: rec.updatedAt,
+      ...(rec.refreshNotice ? { refreshNotice: rec.refreshNotice } : {}), ...(rec.accountHint ? { accountHint: rec.accountHint } : {}), updatedAt: rec.updatedAt,
     };
   }
-
   revoke(connectorId: string): boolean {
     const map = this.deps.store.getSetting<StoredSealedMap>(STORAGE_KEY);
     if (!map || !Object.hasOwn(map, connectorId)) return false;
-    const next = { ...map };
-    delete next[connectorId];
+    const next = { ...map }; delete next[connectorId];
     this.deps.store.putSetting(STORAGE_KEY, next);
     return true;
   }
-
   start(opts: { connectorId?: string; region?: FeishuOAuthRegion; permissionMode?: ConnectorAuthScopesMode; actor?: string } = {}): FeishuUserOAuthAttemptView {
     return this.toPublicView(this.createAttempt(opts));
   }
-
-  async startReady(
-    opts: { connectorId?: string; region?: FeishuOAuthRegion; permissionMode?: ConnectorAuthScopesMode; actor?: string } = {},
-    waitMs = BEGIN_READY_WAIT_MS,
-  ): Promise<FeishuUserOAuthAttemptView> {
+  async startReady(opts: { connectorId?: string; region?: FeishuOAuthRegion; permissionMode?: ConnectorAuthScopesMode; actor?: string } = {}, waitMs = BEGIN_READY_WAIT_MS): Promise<FeishuUserOAuthAttemptView> {
     const attempt = this.createAttempt(opts);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([attempt.ready, new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    try { await Promise.race([attempt.ready, new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]); }
+    finally { if (timer) clearTimeout(timer); }
     return this.toPublicView(attempt);
   }
 
@@ -314,28 +293,21 @@ export class FeishuUserOAuthManager {
   poll(id: string): FeishuUserOAuthAttemptView | null {
     const a = this.attempts.get(id);
     if (!a) return null;
-    if (this.isOpen(a) && a.status !== "saving" && this.now() > a.expiresAt) {
-      a.status = "expired"; a.errorCode = "expired_token"; a.statusText = "授权链接已过期，请刷新后重试";
-      a.controller.abort();
-    }
+    if (this.isOpen(a) && a.status !== "saving" && this.now() > a.expiresAt) { a.status = "expired"; a.errorCode = "expired_token"; a.statusText = "授权链接已过期，请刷新后重试"; a.controller.abort(); }
     return this.toPublicView(a);
   }
-
   cancel(id: string): FeishuUserOAuthAttemptView | null {
     const a = this.attempts.get(id);
     if (!a) return null;
+    if (a.status === "saving" || a.status === "connected") return this.toPublicView(a);
     if (this.isOpen(a)) { a.status = "cancelled"; a.statusText = "已取消飞书个人授权"; }
     a.controller.abort();
     return this.toPublicView(a);
   }
-
-  close(): void {
-    for (const a of this.attempts.values()) a.controller.abort();
-    this.attempts.clear();
-  }
+  close(): void { for (const a of this.attempts.values()) a.controller.abort(); this.attempts.clear(); this.refreshInFlight.clear(); }
 
   private setFailed(a: InternalOAuthAttempt, code: string, msg: string): void {
-    a.status = "failed"; a.errorCode = code; a.error = msg; a.statusText = msg;
+    a.status = "failed"; a.errorCode = sanitizeOAuthErrorCode(code, "oauth_failed"); a.error = msg; a.statusText = msg;
   }
 
   private async postJson<T>(url: string, headers: Record<string, string>, body: string, signal?: AbortSignal): Promise<{ ok: boolean; status: number; data: T | null }> {
@@ -384,8 +356,9 @@ export class FeishuUserOAuthManager {
           JSON.stringify({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: begin.data.device_code, client_id: attempt.appId, client_secret: attempt.appSecret }),
           attempt.controller.signal);
         if (!poll.data) { this.setFailed(attempt, "invalid_response", "飞书授权轮询返回了无法解析的数据"); return; }
-        if (poll.data.access_token) {
-          secretsToScrub.push(poll.data.access_token);
+        const cleanAccess = typeof poll.data.access_token === "string" ? poll.data.access_token.trim() : "";
+        if (cleanAccess.length > 0) {
+          secretsToScrub.push(cleanAccess);
           if (poll.data.refresh_token) secretsToScrub.push(poll.data.refresh_token);
           attempt.status = "saving"; attempt.verificationUrl = undefined; attempt.statusText = "授权已确认，正在加密保存令牌…";
           const refreshDiag = detectNoRefreshToken(poll.data);
@@ -394,7 +367,7 @@ export class FeishuUserOAuthManager {
           const connectorId = attempt.connectorId ?? `feishu_user_${attempt.appId}`;
           const rec: SealedUserTokenRecord = {
             connectorId, region: attempt.region, appId: attempt.appId, permissionMode: attempt.permissionMode,
-            userAccessToken: poll.data.access_token.trim(),
+            userAccessToken: cleanAccess,
             ...(poll.data.refresh_token?.trim() ? { refreshToken: poll.data.refresh_token.trim() } : {}),
             expiresAt: now + Math.max(MIN_TTL_S, Number(poll.data.expires_in ?? DEFAULT_TOKEN_TTL_S)) * 1000,
             ...(typeof poll.data.refresh_token_expires_in === "number" && poll.data.refresh_token_expires_in > 0 ? { refreshExpiresAt: now + poll.data.refresh_token_expires_in * 1000 } : {}),
@@ -412,7 +385,11 @@ export class FeishuUserOAuthManager {
           attempt.connectorId = connectorId; attempt.grantedScopes = grantedScopes; attempt.hasRefreshToken = refreshDiag.hasRefreshToken;
           if (refreshDiag.notice) attempt.refreshNotice = refreshDiag.notice;
           attempt.accountHint = rec.accountHint; attempt.status = "connected";
-          attempt.statusText = refreshDiag.hasRefreshToken ? "飞书个人身份已授权" : "飞书个人身份已授权（未获离线刷新）";
+          attempt.statusText = refreshDiag.hasRefreshToken ? "飞书个人身份已授权" : "飞书个人身份已授权（未开启自动续期）";
+          return;
+        }
+        if (poll.data.access_token !== undefined && cleanAccess.length === 0) {
+          this.setFailed(attempt, "empty_access_token", "飞书返回了无效的空白授权令牌，请重新授权");
           return;
         }
         if (poll.data.error === "authorization_pending") { attempt.status = "pending"; continue; }
@@ -432,6 +409,16 @@ export class FeishuUserOAuthManager {
   }
 
   async refreshUserToken(connectorId: string, opts: { force?: boolean } = {}): Promise<{ ok: boolean; status?: FeishuUserOAuthTokenStatus; errorCode?: string; message: string }> {
+    const existing = this.refreshInFlight.get(connectorId);
+    if (existing) return existing;
+    const task = this.doRefreshUserToken(connectorId, opts).finally(() => {
+      if (this.refreshInFlight.get(connectorId) === task) this.refreshInFlight.delete(connectorId);
+    });
+    this.refreshInFlight.set(connectorId, task);
+    return task;
+  }
+
+  private async doRefreshUserToken(connectorId: string, opts: { force?: boolean }): Promise<{ ok: boolean; status?: FeishuUserOAuthTokenStatus; errorCode?: string; message: string }> {
     const rec = this.openSealedRecord(connectorId);
     if (!rec) return { ok: false, errorCode: "not_authorized", message: "尚未完成飞书个人身份授权。" };
     if (!opts.force && this.now() < rec.expiresAt - TOKEN_REFRESH_MARGIN_MS) return { ok: true, status: this.getTokenStatus(connectorId)!, message: "个人授权令牌仍在有效期内" };
@@ -442,24 +429,30 @@ export class FeishuUserOAuthManager {
     if (!tokenUrl) return { ok: false, errorCode: "untrusted_host", message: "飞书刷新地址未通过域名安全校验。" };
 
     const secretsToScrub = [app.appSecret, rec.refreshToken, rec.userAccessToken];
-    const res = await this.postJson<TokenApiResponse>(tokenUrl, { "content-type": "application/json" },
-      JSON.stringify({ grant_type: "refresh_token", refresh_token: rec.refreshToken, client_id: app.appId, client_secret: app.appSecret }));
-    if (!res.ok || !res.data?.access_token) {
-      return { ok: false, errorCode: res.data?.error || `http_${res.status}`, message: sanitizeSafeError(res.data?.error_description, secretsToScrub, "刷新飞书个人授权令牌失败，请重新一键授权") };
+    let res: { ok: boolean; status: number; data: TokenApiResponse | null };
+    try {
+      res = await this.postJson<TokenApiResponse>(tokenUrl, { "content-type": "application/json" },
+        JSON.stringify({ grant_type: "refresh_token", refresh_token: rec.refreshToken, client_id: app.appId, client_secret: app.appSecret }));
+    } catch (err) {
+      return { ok: false, errorCode: "network_error", message: sanitizeSafeError(err, secretsToScrub, "刷新飞书个人授权令牌网络异常，请稍后重试") };
+    }
+    const cleanAccess = typeof res.data?.access_token === "string" ? res.data.access_token.trim() : "";
+    if (!res.ok || !cleanAccess) {
+      return {
+        ok: false,
+        errorCode: sanitizeOAuthErrorCode(res.data?.error, res.ok ? "empty_access_token" : `http_${res.status}`),
+        message: sanitizeSafeError(res.data?.error_description, secretsToScrub, "刷新飞书个人授权令牌失败，请重新一键授权"),
+      };
     }
     const now = this.now();
-    const nextRefresh = res.data.refresh_token?.trim() || rec.refreshToken;
+    const nextRefresh = res.data?.refresh_token?.trim() || rec.refreshToken;
     const refreshDiag = detectNoRefreshToken({ ...res.data, refresh_token: nextRefresh });
     this.saveSealedRecord({
-      ...rec,
-      userAccessToken: res.data.access_token.trim(),
-      ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
-      expiresAt: now + Math.max(MIN_TTL_S, Number(res.data.expires_in ?? DEFAULT_TOKEN_TTL_S)) * 1000,
-      ...(typeof res.data.refresh_token_expires_in === "number" && res.data.refresh_token_expires_in > 0 ? { refreshExpiresAt: now + res.data.refresh_token_expires_in * 1000 } : rec.refreshExpiresAt ? { refreshExpiresAt: rec.refreshExpiresAt } : {}),
-      grantedScopes: parseScopes(res.data.scope, rec.grantedScopes),
-      hasRefreshToken: refreshDiag.hasRefreshToken,
-      ...(refreshDiag.notice ? { refreshNotice: refreshDiag.notice } : {}),
-      updatedAt: now,
+      ...rec, userAccessToken: cleanAccess, ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
+      expiresAt: now + Math.max(MIN_TTL_S, Number(res.data?.expires_in ?? DEFAULT_TOKEN_TTL_S)) * 1000,
+      ...(typeof res.data?.refresh_token_expires_in === "number" && res.data.refresh_token_expires_in > 0 ? { refreshExpiresAt: now + res.data.refresh_token_expires_in * 1000 } : rec.refreshExpiresAt ? { refreshExpiresAt: rec.refreshExpiresAt } : {}),
+      grantedScopes: parseScopes(res.data?.scope, rec.grantedScopes), hasRefreshToken: refreshDiag.hasRefreshToken,
+      ...(refreshDiag.notice ? { refreshNotice: refreshDiag.notice } : {}), updatedAt: now,
     });
     return { ok: true, status: this.getTokenStatus(connectorId)!, message: "个人授权令牌已自动刷新" };
   }

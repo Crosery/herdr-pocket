@@ -167,7 +167,7 @@ export const DYNAMIC_CONNECTOR_TOOL_MAP: Readonly<Record<AssistantConnectorKind,
   github: ["connector_github_api"],
   email: ["connector_email_bridge"],
   calendar: ["connector_calendar_sync", "list_calendar_tasks", "create_calendar_task", "update_calendar_task"],
-  feishu: ["reply_feishu_dm", "reply_feishu_group", "list_social_channels"],
+  feishu: ["reply_feishu_dm", "reply_feishu_group", "list_social_channels", "connector_feishu_user_query", "connector_feishu_user_send"],
   wecom: ["reply_wecom", "list_social_channels"],
   dingtalk: ["reply_dingtalk", "list_social_channels"],
   qq: ["reply_qq", "list_social_channels"],
@@ -187,6 +187,8 @@ export const DYNAMIC_CONNECTOR_OWNED_TOOLS: ReadonlySet<string> = new Set([
   "connector_webhook_dispatch",
   "connector_rss_read",
   "connector_custom_api",
+  "connector_feishu_user_query",
+  "connector_feishu_user_send",
 ]);
 
 const UNLOCKED_TOOL_LABELS: Readonly<Record<string, string>> = {
@@ -196,6 +198,8 @@ const UNLOCKED_TOOL_LABELS: Readonly<Record<string, string>> = {
   connector_webhook_dispatch: "Webhook 事件联动",
   connector_rss_read: "RSS 订阅拉取",
   connector_custom_api: "外部接口只读查询",
+  connector_feishu_user_query: "查询本人飞书消息与联系人",
+  connector_feishu_user_send: "经确认后以本人身份发送飞书消息",
   reply_feishu_dm: "回复飞书私聊",
   reply_feishu_group: "回复飞书群聊",
   reply_wecom: "回复企业微信",
@@ -263,7 +267,7 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
       textField("username", "账号标识（可选）", "可选，填写日历账号", false),
       secretField("password", "访问令牌 / 密码（可选）", "可选，填写日历访问凭据", false),
     ]),
-  feishu: tpl("feishu", "接入飞书机器人", "需要连接飞书应用以收发私聊与群聊消息", "qr",
+  feishu: tpl("feishu", "接入飞书", "需要连接飞书以收发私聊、群聊或按授权查询消息", "qr",
     ["接收与回复飞书消息", "同步群聊与私聊通知"], [
       {
         key: "region", label: "服务区域", secret: false, required: true, kind: "select", defaultValue: "feishu",

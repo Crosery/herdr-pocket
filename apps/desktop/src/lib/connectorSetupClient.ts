@@ -5,6 +5,7 @@
 import QRCode from "qrcode";
 import {
   resolveRelaySubpathUrl,
+  sanitizeConnectorQrUrl,
   sanitizeConnectorSetupCard,
   type AssistantItem,
   type ConnectorAuthScopesMode,
@@ -29,11 +30,26 @@ const FEISHU_USER_OAUTH_BASE_PATH = "/v1/assistant/feishu/user-oauth";
 const QR_ACTION_TIMEOUT_MS = 15_000;
 const DEMO_QR_TTL_MS = 5 * 60_000;
 const MAX_SEEN_READY_KEYS = 256;
+const MAX_TRACKED_AUTO_INIT_SETUPS = 128;
+
+export class ConnectorHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ConnectorHttpError";
+    this.status = status;
+  }
+}
+
+export function isConnectorHttpNotFound(err: unknown): boolean {
+  return err instanceof ConnectorHttpError && err.status === 404;
+}
 
 export interface ConnectorClientOptions {
   fetchImpl?: typeof fetch;
   serverOverride?: string;
   tokenOverride?: string;
+  signal?: AbortSignal;
 }
 
 export interface ConnectorReadyClientState {
@@ -69,6 +85,13 @@ export function subscribeConnectorReady(listener: (event: ConnectorReadyEvent) =
 export function publishConnectorReadyEvent(event: ConnectorReadyEvent): boolean {
   const key = readyEventKey(event);
   if (seenReadyKeys.has(key)) return false;
+  const curState = connectorReadyStore.get();
+  if (
+    event.setupIds.length > 0 &&
+    event.setupIds.every((sid) => curState.bySetupId[sid]?.connectorId === event.connectorId)
+  ) {
+    return false;
+  }
   if (seenReadyKeys.size >= MAX_SEEN_READY_KEYS) {
     const oldest = seenReadyKeys.values().next().value;
     if (oldest !== undefined) seenReadyKeys.delete(oldest);
@@ -105,6 +128,7 @@ export function pruneConnectorReadyByActiveKinds(activeKinds: ReadonlySet<string
 
 export function resetConnectorReadyClientState(): void {
   seenReadyKeys.clear();
+  autoInitStartedBySetupId.clear();
   connectorReadyStore.set({ bySetupId: {}, byKind: {}, lastEvent: null });
 }
 
@@ -133,6 +157,7 @@ export function applyConnectorReadyToCard(
       : event.configuredVia === "settings"
         ? "已在设置中连接，正在继续之前的任务"
         : "已连接，正在继续之前的任务";
+  const unlockedTools = event.unlockedTools.length > 0 ? event.unlockedTools : card.unlockedTools;
   return sanitizeConnectorSetupCard({
     ...card,
     connectorId: event.connectorId,
@@ -140,7 +165,7 @@ export function applyConnectorReadyToCard(
     statusMessage,
     connectedAt: event.readyAt,
     configuredVia: event.configuredVia,
-    unlockedTools: event.unlockedTools,
+    ...(unlockedTools?.length ? { unlockedTools } : {}),
     ...(event.accountHint ? { accountHint: event.accountHint } : {}),
   });
 }
@@ -248,6 +273,11 @@ async function requestInlineConnectorJson<T>(
   const token = opts.tokenOverride ?? getActiveToken() ?? undefined;
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
   const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener("abort", onOuterAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), QR_ACTION_TIMEOUT_MS);
   try {
     const res = await fetchFn(url, {
@@ -268,11 +298,12 @@ async function requestInlineConnectorJson<T>(
         (typeof data?.error === "object" && data.error?.message) ||
         (typeof data?.message === "string" && data.message.trim()) ||
         `请求失败（HTTP ${res.status}）`;
-      throw new Error(msg);
+      throw new ConnectorHttpError(res.status, msg);
     }
     return data;
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onOuterAbort);
   }
 }
 
@@ -294,7 +325,12 @@ export async function startInlineSocialQrProvision(
       expiresAt: now + DEMO_QR_TTL_MS,
     };
   }
-  return requestInlineConnectorJson<SocialProvisionAttemptView>(SOCIAL_PROVISION_START_PATH, "POST", { platform }, opts);
+  return requestInlineConnectorJson<SocialProvisionAttemptView>(
+    SOCIAL_PROVISION_START_PATH,
+    "POST",
+    { platform, source: "inline_card" },
+    opts,
+  );
 }
 
 export async function pollInlineSocialQrProvision(
@@ -369,6 +405,10 @@ const autoInitStartedBySetupId = new Set<string>();
 
 export function claimInlineQrAutoInit(setupId: string): boolean {
   if (autoInitStartedBySetupId.has(setupId)) return false;
+  if (autoInitStartedBySetupId.size >= MAX_TRACKED_AUTO_INIT_SETUPS) {
+    const oldest = autoInitStartedBySetupId.values().next().value;
+    if (oldest !== undefined) autoInitStartedBySetupId.delete(oldest);
+  }
   autoInitStartedBySetupId.add(setupId);
   return true;
 }
@@ -398,4 +438,39 @@ export function formatQrCountdown(remainingMs: number): string {
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+export interface ParsedInlineQrAttempt {
+  id: string;
+  status: string;
+  safeUrl?: string;
+  untrustedUrlBlocked: boolean;
+  expiresAt: number;
+  statusText?: string;
+  error?: string;
+  connectorId?: string;
+  label?: string;
+  accountHint?: string;
+}
+
+/** Validates any `/start` or `/poll` response and strictly re-pins `qrUrl`/`verificationUrl` to official HTTPS hosts. */
+export function parseInlineQrAttempt(
+  raw: SocialProvisionAttemptView | FeishuUserOAuthAttemptView,
+  platform: SocialQrPlatform,
+  fallbackName: string,
+): ParsedInlineQrAttempt {
+  const rawUrl = "platform" in raw ? raw.qrUrl : raw.verificationUrl;
+  const safeUrl = rawUrl ? sanitizeConnectorQrUrl(rawUrl, platform) : undefined;
+  return {
+    id: raw.id,
+    status: raw.status,
+    ...(safeUrl ? { safeUrl } : {}),
+    untrustedUrlBlocked: Boolean(rawUrl && !safeUrl),
+    expiresAt: raw.expiresAt,
+    ...(raw.statusText ? { statusText: raw.statusText } : {}),
+    ...(raw.error ? { error: raw.error } : {}),
+    ...(raw.connectorId ? { connectorId: raw.connectorId } : {}),
+    label: "region" in raw ? (raw.region === "lark" ? "Lark" : "飞书") : (raw.connectorLabel || fallbackName),
+    ...("accountHint" in raw && raw.accountHint ? { accountHint: raw.accountHint } : {}),
+  };
 }

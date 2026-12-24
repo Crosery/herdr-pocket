@@ -35,7 +35,8 @@ export async function handleSocialProvisionAndFeishuOAuthRoutes(deps: SocialAndO
       sendError(res, 400, "bad_request", "暂不支持该平台的扫码接入");
       return true;
     }
-    const view = await socialProvisioner.beginReady(body.platform, actorName);
+    const startActor = body.source === "inline_card" ? "connector_setup_card" : actorName;
+    const view = await socialProvisioner.beginReady(body.platform, startActor);
     sendJson(res, 200, view);
     return true;
   }

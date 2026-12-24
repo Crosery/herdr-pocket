@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import {
   formatUnlockedConnectorToolLabel,
+  getUnlockedToolsForConnectorKind,
   resolveConnectorQrPlatform,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
@@ -112,6 +113,8 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
 
   const [localCard, setLocalCard] = useState<ConnectorSetupCardPayload | null>(null);
   const [manualExpanded, setManualExpanded] = useState(false);
+  const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
+  const [userOAuthDone, setUserOAuthDone] = useState(false);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -264,31 +267,41 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   const isQrFirst = effectiveCard.quickAuthMode === "qr" && Boolean(qrPlatform);
 
   const handleQrConnected = useCallback(
-    (info: { connectorId?: string; label?: string; accountHint?: string }) => {
+    (info: { connectorId?: string; label?: string; accountHint?: string; flowKind: "bot" | "user_oauth" }) => {
+      if (info.flowKind === "user_oauth") {
+        setUserOAuthDone(true);
+        setUserOAuthExpanded(false);
+      }
       const readyAt = Date.now();
       const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qr`;
+      const unlockedTools = effectiveCard.unlockedTools?.length
+        ? effectiveCard.unlockedTools
+        : getUnlockedToolsForConnectorKind(effectiveCard.connectorKind);
       const nextCard = sanitizeConnectorSetupCard({
         ...effectiveCard,
         connectorId,
         status: "connected",
-        statusMessage: "已连接 · 已自动恢复任务",
+        statusMessage: info.flowKind === "user_oauth" ? "飞书个人身份已授权 · 可查本人消息" : "已连接 · 已自动恢复任务",
         connectedAt: readyAt,
         configuredVia: "inline_card",
+        unlockedTools,
         ...(info.accountHint ? { accountHint: info.accountHint } : {}),
       });
       setLocalCard(nextCard);
       setManualExpanded(false);
       onCardUpdated?.(nextCard);
-      publishConnectorReadyEvent({
-        connectorId,
-        connectorKind: effectiveCard.connectorKind,
-        setupIds: [effectiveCard.setupId],
-        unlockedTools: effectiveCard.unlockedTools ?? [],
-        configuredVia: "inline_card",
-        readyAt,
-        ...(info.label ? { label: info.label } : {}),
-        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
-      });
+      if (effectiveCard.status !== "connected") {
+        publishConnectorReadyEvent({
+          connectorId,
+          connectorKind: effectiveCard.connectorKind,
+          setupIds: [effectiveCard.setupId],
+          unlockedTools,
+          configuredVia: "inline_card",
+          readyAt,
+          ...(info.label ? { label: info.label } : {}),
+          ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        });
+      }
     },
     [effectiveCard, onCardUpdated],
   );
@@ -352,6 +365,40 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
                   {label}
                 </span>
               ))}
+            </div>
+          ) : null}
+          {effectiveCard.connectorKind === "feishu" && effectiveCard.supportsUserOAuth ? (
+            <div className="csc-connected-oauth-row">
+              {userOAuthDone ? (
+                <span className="csc-unlocked-chip" data-testid="connector-feishu-user-oauth-done">
+                  个人身份已授权 · 可查本人飞书消息
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="csc-manual-toggle-btn"
+                  data-testid="connector-feishu-open-user-oauth"
+                  aria-expanded={userOAuthExpanded}
+                  onClick={() => setUserOAuthExpanded((prev) => !prev)}
+                >
+                  {userOAuthExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                  <span>{userOAuthExpanded ? "收起个人身份授权" : "开启个人身份授权（查我的飞书消息）"}</span>
+                </button>
+              )}
+            </div>
+          ) : null}
+          {userOAuthExpanded && effectiveCard.connectorKind === "feishu" && !userOAuthDone ? (
+            <div className="csc-connected-oauth-panel">
+              <ConnectorInlineQrPanel
+                card={{ ...effectiveCard, status: "pending", qrUrl: undefined, provisionAttemptId: undefined, qrExpiresAt: undefined }}
+                platform="feishu"
+                botConnected
+                defaultIdentityMode="user_oauth"
+                apiOptions={qrApiOptions}
+                pollIntervalMs={qrPollIntervalMs}
+                onOpenExternalUrl={onOpenExternalUrl}
+                onConnected={handleQrConnected}
+              />
             </div>
           ) : null}
         </div>
