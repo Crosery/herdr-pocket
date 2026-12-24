@@ -15,6 +15,7 @@ import {
 } from "./channelTools.ts";
 import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
+import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
 import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";
 import { herdrCommandList, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
@@ -31,7 +32,7 @@ export const READ_ONLY_TOOLS = new Set([
   "list_sessions", "read_session", "usage", "quotas", "alerts", "costs",
   "read_logs", "list_reminders", "list_user_memory", "recall_memories",
   "list_calendar_tasks", "computer_devices", "goal_status",
-  LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS,
+  LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS, ...FIVE_LAYER_READ_ONLY_TOOLS,
 ]);
 
 export const CALENDAR_TRIGGER_TOOLS = new Set([
@@ -56,7 +57,10 @@ export type ToolDomainPackId =
   | "finance_quota"
   | "agent_ops"
   | "channel"
-  | "partner";
+  | "partner"
+  | "workspace_ops"
+  | "subagent_ops"
+  | "hooks_skills";
 
 export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<string>>> = {
   browser: new Set(["browser_act", "browser_run", "browser_net", "web_search", "fetch_webpage"]),
@@ -65,7 +69,10 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     "list_calendar_tasks", "create_calendar_task", "batch_create_calendar_tasks",
     "update_calendar_task", "batch_update_calendar_tasks", "delete_calendar_task",
   ]),
-  memory_extra: new Set(["update_memory", "link_memories", "list_user_memory", "forget_about_user"]),
+  memory_extra: new Set([
+    "update_memory", "link_memories", "list_user_memory", "forget_about_user",
+    "memory.structured.upsert", "memory.structured.list", "memory.structured.consolidate",
+  ]),
   finance_quota: new Set(["usage", "costs", "quotas", "alerts"]),
   agent_ops: new Set([
     "create_agent", "create_space", "close_agent", "interrupt_agent", "press_keys",
@@ -81,17 +88,29 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     ...Object.values(CHANNEL_REPLY_TOOL_MAP),
   ]),
   partner: new Set(["tea_list_peers", "tea_ask_peer", "tea_send_peer_message", "tea_reply_peer", "tea_poll_peer_reply"]),
+  workspace_ops: new Set([
+    "assistant.service.list", "assistant.service.register", "assistant.service.restart",
+    "assistant.service.logs", "assistant.service.stop",
+  ]),
+  subagent_ops: new Set(["subagent.spawn", "subagent.status", "subagent.cancel", "subagent.collect"]),
+  hooks_skills: new Set([
+    "skill.list", "skill.load", "webhook.create", "webhook.list", "webhook.delete",
+    "hook.create_condition", "hook.list", "hook.delete", "hook.evaluate",
+  ]),
 };
 
 const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }> = [
   { pack: "browser", re: /(?:浏览器|网页|页面|网址|打开.+网|搜一下|搜索|查资料|推特|微博|知乎|github|https?:\/\/|browser|web|继续点|点下去|点击.+按钮|点第.+个|点一下|按钮|价格|盯一下|盯着)/i },
   { pack: "opencu", re: /(?:操控桌面|点一下|点击窗口|打开应用|本地应用|微信窗口|安卓|手机屏幕|opencu|action.?chain|桌面操控)/i },
   { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog|还有什么事|有什么事|盯一下|盯着)/i },
-  { pack: "memory_extra", re: /(?:记忆|忘掉|忘记|删除记忆|修改记忆|关联记忆|记住我|偏好列表)/i },
+  { pack: "memory_extra", re: /(?:记忆|忘掉|忘记|删除记忆|修改记忆|关联记忆|记住我|偏好列表|结构化记忆|夜间整理)/i },
   { pack: "finance_quota", re: /(?:花费|费用|多少钱|账单|预算|用量|token|额度|配额|剩余|重置时间|告警|巡检|quota|usage|cost|alert)/i },
   { pack: "agent_ops", re: /(?:新开|启动|创建|关闭|打断|按键|模型|思考等级|空间|标签|herdr|文件|目录|历史会话|日志|后台任务|\/goal)/i },
   { pack: "channel", re: /(?:飞书|微信|企微|企业微信|钉钉|qq|频道|渠道|私聊|群聊|发消息|通知我|触达)/i },
   { pack: "partner", re: /(?:伙伴|好友|同事|跨节点|协作圈|问问.+那边|peer)/i },
+  { pack: "workspace_ops", re: /(?:托管服务|后台常驻服务|守护进程|assistant\.service|launchd|systemd|注册.*服务|重启.*服务|停止.*服务|服务日志)/i },
+  { pack: "subagent_ops", re: /(?:并行子任务|子任务|派发.*子任务|subagent|并行调研|后台并行)/i },
+  { pack: "hooks_skills", re: /(?:webhook|入站回调|条件\s*hook|边沿触发|作业手册|playbook|skill\.load|pr\s*评审|代码评审|深度调研|故障排查|告警分诊)/i },
 ];
 
 export function detectToolIntentPacks(query: string): ToolDomainPackId[] {

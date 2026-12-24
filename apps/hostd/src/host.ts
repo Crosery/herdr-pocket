@@ -37,6 +37,7 @@ import {
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
+import { AssistantServiceManager, AssistantWorkspaceError, handleAssistantServiceRpc } from "./assistantWorkspace.ts";
 import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { mkdirSync, statSync } from "node:fs";
@@ -285,61 +286,17 @@ export const HOSTD_VERSION = VERSION;
 
 /** Calls that change something here: logged when they work too. */
 const MUTATING = new Set([
-  "agent.peerMessage",
-  "agent.operatorMessage",
-  "terminal.send",
-  "session.wake",
-  "terminal.keys",
-  "terminal.put",
-  "terminal.putBegin",
-  "terminal.putFinish",
-  "terminal.putAbort",
-  "agent.create",
-  "agent.setModel",
-  "agent.ports",
-  "spaces.sync",
-  "space.delete",
-  "terminal.interrupt",
-  "terminal.kill",
-  "herdr.command",
-  "herdr.doc.set",
-  "sessions.resume",
-  "restore.resume",
-  "restore.dismiss",
-  "restore.settings.set",
-  "subagent.send",
-  "session.rewind",
-  "git.stage",
-  "git.unstage",
-  "git.discard",
-  "git.commit",
-  "git.checkout",
-  "git.pull",
-  "git.push",
-  "tools.update",
-  "tools.setAutoUpdate",
-  "files.write",
-  "files.delete",
-  "portal.open",
-  "portal.input",
-  "portal.close",
-  "browser.act",
-  "browser.run",
-  "cu.act",
-  "cu.takeover",
-  "cu.resume",
-  "cu.stop",
-  "cu.install",
-  "cu.setup",
-  "cu.setEnabled",
-  "skill.install",
-  "acp.prompt",
-  "acp.cancel",
-  "actionChain.run",
-  "actionChain.cancel",
-  "accounts.capture",
-  "accounts.switch",
-  "accounts.remove",
+  "agent.peerMessage", "agent.operatorMessage", "terminal.send", "session.wake", "terminal.keys",
+  "terminal.put", "terminal.putBegin", "terminal.putFinish", "terminal.putAbort", "agent.create",
+  "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill",
+  "herdr.command", "herdr.doc.set", "sessions.resume", "restore.resume", "restore.dismiss",
+  "restore.settings.set", "subagent.send", "session.rewind", "git.stage", "git.unstage", "git.discard",
+  "git.commit", "git.checkout", "git.pull", "git.push", "tools.update", "tools.setAutoUpdate",
+  "files.write", "files.delete", "portal.open", "portal.input", "portal.close", "browser.act",
+  "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup",
+  "cu.setEnabled", "skill.install", "acp.prompt", "acp.cancel", "actionChain.run", "actionChain.cancel",
+  "accounts.capture", "accounts.switch", "accounts.remove",
+  "assistant.service.register", "assistant.service.restart", "assistant.service.stop",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -518,6 +475,7 @@ const GONE_TARGET_RE = /\bagent target \S+ not found\b|回传窗口不存在或�
 
 export function classifyRpcHandlerError(e: unknown): RpcError {
   if (e instanceof RpcFailure) return { code: e.code, message: e.message };
+  if (e instanceof AssistantWorkspaceError) return { code: e.code, message: e.message };
   const message = e instanceof Error ? e.message : String(e);
   if (GONE_TARGET_RE.test(message)) return { code: "not_found", message };
   return { code: "internal", message };
@@ -1296,6 +1254,7 @@ export class Host {
   private filesListHcRefreshInFlight: Promise<void> | null = null;
   /** Single-flight coalescing map for concurrent identical `files.list` directory scans. */
   private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
+  private readonly assistantServices = new AssistantServiceManager();
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -1918,6 +1877,7 @@ export class Host {
     void shutdownBrowserPluginCdp();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
+    this.assistantServices.close();
     this.direct.stop();
     this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
@@ -9428,5 +9388,10 @@ export class Host {
         };
       });
     },
+    "assistant.service.list": (p) => handleAssistantServiceRpc("assistant.service.list", p, this.assistantServices),
+    "assistant.service.register": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.register", p, this.assistantServices); },
+    "assistant.service.restart": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.restart", p, this.assistantServices); },
+    "assistant.service.logs": (p) => handleAssistantServiceRpc("assistant.service.logs", p, this.assistantServices),
+    "assistant.service.stop": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.stop", p, this.assistantServices); },
   };
 }

@@ -302,36 +302,15 @@ import {
   type TurnMemoryContext,
 } from "./promptCompiler.ts";
 import {
-  argSummary,
-  buildCalendarTaskFromInput,
-  buildQuietGoalProgressEvent,
-  CALENDAR_NOTICE_BODY_MAX_CHARS,
-  findPendingBlockedToolCall,
-  hasRecentAssistantBrowserHandoff,
-  hashTerminalForWakeFingerprint,
-  hashWakeContent,
-  headTail,
-  INTERACTIVE_EXPLORATION_TOOLS,
-  NON_PROGRESS_WAKE_VERDICTS,
-  normalizeNoticeTextForDedup,
-  normalizeTerminalForWakeFingerprint,
-  promisesLookWithoutTools,
-  renderEvents,
-  resolveQuietTurnDisposition,
-  resolveScheduledTaskDueAt,
-  resolveTurnRoundBudget,
-  splitCalendarNoticeBodyAndDetails,
-  tail,
-  toolInput,
+  argSummary, buildCalendarTaskFromInput, buildQuietGoalProgressEvent, CALENDAR_NOTICE_BODY_MAX_CHARS,
+  findPendingBlockedToolCall, hasRecentAssistantBrowserHandoff, hashTerminalForWakeFingerprint, hashWakeContent,
+  headTail, INTERACTIVE_EXPLORATION_TOOLS, NON_PROGRESS_WAKE_VERDICTS, normalizeNoticeTextForDedup,
+  normalizeTerminalForWakeFingerprint, promisesLookWithoutTools, renderEvents, resolveQuietTurnDisposition,
+  resolveScheduledTaskDueAt, resolveTurnRoundBudget, splitCalendarNoticeBodyAndDetails, tail, toolInput,
 } from "./quietRuns.ts";
-import {
-  buildBuiltinTools,
-  CALENDAR_TRIGGER_TOOLS,
-  describeRelayToolRunningTitle,
-  READ_ONLY_TOOLS,
-  selectToolsForTurn,
-  WAKE_TOOLS,
-} from "./toolRegistry.ts";
+import { buildBuiltinTools, CALENDAR_TRIGGER_TOOLS, describeRelayToolRunningTitle, READ_ONLY_TOOLS, selectToolsForTurn, WAKE_TOOLS } from "./toolRegistry.ts";
+import type { Sealer } from "./configstore.ts";
+import { checkToolSafetyBoundary, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import {
   ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET,
   ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
@@ -451,6 +430,7 @@ export interface AssistantHost {
 
 export interface AssistantOptions {
   store: Store;
+  sealer?: Sealer;
   host: AssistantHost;
   /** Shared sealed calendar & sources workspace store. */
   workspace?: WorkspaceStore;
@@ -904,6 +884,7 @@ export class Assistant {
   private queuedTurnCancelled = false;
   readonly turnMailbox: TurnMailbox;
   readonly turnSlots: TurnSlots;
+  readonly fiveLayer: FiveLayerRuntime;
   private pendingMailboxEntryId: string | null = null;
   private boardSig = "";
   private timers = new Set<NodeJS.Timeout>();
@@ -970,6 +951,10 @@ export class Assistant {
     this.workspace = opts.workspace;
     this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
     this.turnMailbox = opts.turnMailbox ?? this.store.turnMailbox(undefined, { now: () => this.now() });
+    this.fiveLayer = createFiveLayerRuntime({
+      store: this.store, sealer: opts.sealer, mailbox: this.turnMailbox, now: () => this.now(),
+      onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
+    });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -1793,6 +1778,7 @@ export class Assistant {
     this.activeGoals.clear();
     this.channelCoalescer.close();
     this.outboundGateway.close();
+    this.fiveLayer.close();
     this.telemetryTree.flushAll("assistant_close");
     clearInterval(this.reminderTimer);
     for (const t of this.timers) clearTimeout(t);
@@ -4303,6 +4289,8 @@ export class Assistant {
     const hasActiveContext =
       this.recentTurnTools.length > 0 ||
       Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim());
+    const skillPlaybookDyn = opts.occasion === "text" ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
+    const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn].filter(Boolean).join("\n\n") || undefined;
     const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
       {
         assistantName: this.name,
@@ -4322,7 +4310,7 @@ export class Assistant {
         senderDeviceContext: senderDeviceContext || undefined,
         recalledMemory: dynamicRecalledBlock || undefined,
         triageVolatile: splitTriage.volatile || undefined,
-        goalDynamicContext: goalPromptBlock.trim() || undefined,
+        goalDynamicContext: combinedGoalAndSkillDyn,
       },
     );
     const system = renderCompiledSystemPrompt(compiledSystem);
@@ -4337,6 +4325,7 @@ export class Assistant {
             });
       const combined = [
         ...filterBuiltinToolsByPlugins(TOOLS, plugins),
+        ...FIVE_LAYER_TOOL_DEFS,
         ...pluginToolDefs(plugins, webhooks, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
         ...lazyChannelTools,
       ];
@@ -5594,6 +5583,8 @@ export class Assistant {
     }
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
+    const safetyBlocked = checkToolSafetyBoundary(name, input, this.fiveLayer, !this.direct(turn));
+    if (safetyBlocked) return safetyBlocked;
     switch (name) {
       case "list_agents": {
         const status = typeof input.status === "string" ? input.status : "all";
@@ -7120,6 +7111,12 @@ export class Assistant {
         };
       }
       default: {
+        const fiveLayerRes = await executeFiveLayerTool(name, input, {
+          runtime: this.fiveLayer, askFirst: !this.direct(turn),
+          resolveHostDeviceId: (ref) => (typeof ref === "string" && ref.trim() ? this.resolveDevice(ref) : this.host.devices().find((d) => d.kind === "host" && d.online)?.id ?? this.resolveDevice(ref)),
+          callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
+        });
+        if (fiveLayerRes) return fiveLayerRes;
         const ownerDelegatedBrowserResume = this.isOwnerDelegatedResumeTurn(turn);
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
@@ -9840,6 +9837,7 @@ export class Assistant {
     }
     void this.tickCalendarTasks();
     this.tickPeriodicCalendarReconcile();
+    if (!this.closed && !this.busy) this.fiveLayer.maybeRunNightlyConsolidation(t);
     // Deterministic idle Sleep-Time Consolidation (zero LLM tokens, at most once per 6 hours).
     const SLEEP_CONSOLIDATION_INTERVAL_MS = 6 * 3_600_000;
     if (!this.closed && !this.busy && t - this.lastSleepConsolidationAt >= SLEEP_CONSOLIDATION_INTERVAL_MS) {

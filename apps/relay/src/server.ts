@@ -104,35 +104,18 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import {
-  authenticateRequest,
-  canMutateTeaFederationConfig,
-  readHttpBody as readBody,
-  readHttpJson as readJson,
-  safeEqual,
-  toLegacyAuth,
-} from "./httpAuth.ts";
+import { authenticateRequest, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
-  TeaFederationRateLimiter,
-  assertNoForbiddenPlaintextFields,
-  federationFetchJson,
-  runBoundedConcurrency,
-  validateFederationHubConfigUrl,
-  validateFederationRelayUrl,
-  verifyInboundFederationHttpRequest,
+  TeaFederationRateLimiter, assertNoForbiddenPlaintextFields, federationFetchJson, runBoundedConcurrency,
+  validateFederationHubConfigUrl, validateFederationRelayUrl, verifyInboundFederationHttpRequest,
 } from "./teaFederation.ts";
 import {
-  TEA_CONSULT_DEFAULT_WAIT_MS,
-  TEA_CONSULT_MAX_WAIT_MS,
-  TEA_CONSULT_POLL_INTERVAL_MS,
-  redactTeaConsultSecrets,
-  registerTeaToolsRuntime,
-  type TeaConsultResult,
-  type TeaPeerCircleEntry,
-  type TeaToolsRuntime,
+  TEA_CONSULT_DEFAULT_WAIT_MS, TEA_CONSULT_MAX_WAIT_MS, TEA_CONSULT_POLL_INTERVAL_MS,
+  redactTeaConsultSecrets, registerTeaToolsRuntime, type TeaConsultResult, type TeaPeerCircleEntry, type TeaToolsRuntime,
 } from "./assistant/teaTools.ts";
+import { handleInboundWebhookHttp } from "./assistant/eventHooks.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
@@ -352,7 +335,7 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled"]);
+const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
 const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setEnabled", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
@@ -766,6 +749,7 @@ export class Relay {
     });
     this.assistant = new Assistant({
       store: this.store,
+      sealer,
       workspace: this.workspace,
       memoryMesh: this.memoryMesh,
       turnMailbox: this.turnMailbox,
@@ -2493,6 +2477,7 @@ export class Relay {
         this.serveAssistantMediaBytes(req, res, found, true);
         return;
       }
+      if (await handleInboundWebhookHttp(req, res, path, this.assistant.fiveLayer.eventHooks, readBody)) return;
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
         sendError(res, 401, "unauthorized", "需要手机的设备令牌");
