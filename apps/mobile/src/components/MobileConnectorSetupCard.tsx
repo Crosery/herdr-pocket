@@ -10,6 +10,8 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   formatUnlockedConnectorToolLabel,
+  getUnlockedToolsForConnectorKind,
+  resolveConnectorQrPlatform,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
   type ConnectorSetupCardPayload,
@@ -19,10 +21,13 @@ import {
 import {
   applyMobileConnectorReadyToCard,
   matchesMobileExternalKindReadyEvent,
+  publishMobileConnectorReadyEvent,
   submitMobileConnectorSetupCard,
   useMobileConnectorReady,
+  type MobileConnectorClientOptions,
 } from "../lib/connectorSetupClient";
 import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
+import { MobileConnectorInlineQrPanel, type MobileQrRendererComponent } from "./MobileConnectorInlineQrPanel";
 
 type ConnectorIconName = ComponentProps<typeof MaterialCommunityIcons>["name"];
 const FALLBACK_PALETTE = makePalette(false);
@@ -33,6 +38,10 @@ export interface MobileConnectorSetupCardProps {
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
+  qrApiOptions?: MobileConnectorClientOptions;
+  qrPollIntervalMs?: number;
+  QrComponent?: MobileQrRendererComponent;
+  onOpenExternalUrl?: (url: string) => void | Promise<void>;
 }
 
 function connectorIconName(kind: AssistantConnectorKind): ConnectorIconName {
@@ -54,12 +63,19 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   onSubmit,
   onCardUpdated,
   onOpenSettings,
+  qrApiOptions,
+  qrPollIntervalMs,
+  QrComponent,
+  onOpenExternalUrl,
 }: MobileConnectorSetupCardProps) {
   const p = palette ?? FALLBACK_PALETTE;
   const readyBySetup = useMobileConnectorReady((s) => s.bySetupId[card.setupId]);
   const readyByKind = useMobileConnectorReady((s) => s.byKind[card.connectorKind]);
 
   const [localCard, setLocalCard] = useState<ConnectorSetupCardPayload | null>(null);
+  const [manualExpanded, setManualExpanded] = useState(false);
+  const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
+  const [userOAuthDone, setUserOAuthDone] = useState(false);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -205,6 +221,48 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   const isConnected = effectiveCard.status === "connected";
   const isCancelled = effectiveCard.status === "cancelled";
   const errorText = localError ?? (effectiveCard.status === "failed" ? effectiveCard.statusMessage ?? "校验未通过，请修改后重试" : null);
+  const qrPlatform = effectiveCard.qrPlatform ?? (effectiveCard.quickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
+  const isQrFirst = effectiveCard.quickAuthMode === "qr" && Boolean(qrPlatform);
+
+  const handleQrConnected = useCallback(
+    (info: { connectorId?: string; label?: string; accountHint?: string; flowKind: "bot" | "user_oauth" }) => {
+      if (info.flowKind === "user_oauth") {
+        setUserOAuthDone(true);
+        setUserOAuthExpanded(false);
+      }
+      const readyAt = Date.now();
+      const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qr`;
+      const unlockedTools = effectiveCard.unlockedTools?.length
+        ? effectiveCard.unlockedTools
+        : getUnlockedToolsForConnectorKind(effectiveCard.connectorKind);
+      const nextCard = sanitizeConnectorSetupCard({
+        ...effectiveCard,
+        connectorId,
+        status: "connected",
+        statusMessage: info.flowKind === "user_oauth" ? "飞书个人身份已授权 · 可查本人消息" : "已连接 · 已自动恢复任务",
+        connectedAt: readyAt,
+        configuredVia: "inline_card",
+        unlockedTools,
+        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+      });
+      setLocalCard(nextCard);
+      setManualExpanded(false);
+      onCardUpdated?.(nextCard);
+      if (effectiveCard.status !== "connected") {
+        publishMobileConnectorReadyEvent({
+          connectorId,
+          connectorKind: effectiveCard.connectorKind,
+          setupIds: [effectiveCard.setupId],
+          unlockedTools,
+          configuredVia: "inline_card",
+          readyAt,
+          ...(info.label ? { label: info.label } : {}),
+          ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        });
+      }
+    },
+    [effectiveCard, onCardUpdated],
+  );
 
   return (
     <View
@@ -261,11 +319,84 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               ))}
             </View>
           ) : null}
+          {effectiveCard.connectorKind === "feishu" && effectiveCard.supportsUserOAuth ? (
+            <View style={{ paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: okBorder, gap: space.xs }}>
+              {userOAuthDone ? (
+                <Text testID="mobile-connector-feishu-user-oauth-done" style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: okFg }}>
+                  个人身份已授权 · 可查本人飞书消息
+                </Text>
+              ) : (
+                <Pressable
+                  testID="mobile-connector-feishu-open-user-oauth"
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: userOAuthExpanded }}
+                  onPress={() => setUserOAuthExpanded((prev) => !prev)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 }}
+                >
+                  <MaterialCommunityIcons name={userOAuthExpanded ? "chevron-up" : "chevron-down"} size={15} color={okFg} />
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: okFg }}>
+                    {userOAuthExpanded ? "收起个人身份授权" : "开启个人身份授权（查我的飞书消息）"}
+                  </Text>
+                </Pressable>
+              )}
+              {userOAuthExpanded && !userOAuthDone ? (
+                <MobileConnectorInlineQrPanel
+                  card={{ ...effectiveCard, status: "pending", qrUrl: undefined, provisionAttemptId: undefined, qrExpiresAt: undefined }}
+                  platform="feishu"
+                  palette={p}
+                  botConnected
+                  defaultIdentityMode="user_oauth"
+                  apiOptions={qrApiOptions}
+                  pollIntervalMs={qrPollIntervalMs}
+                  QrComponent={QrComponent}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                  onConnected={handleQrConnected}
+                />
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : isCancelled ? (
         <Text style={{ fontFamily: fonts.body, fontSize: 12.5, color: p.faint }}>此接入卡片已取消。</Text>
       ) : (
         <View style={{ gap: space.sm + 2 }}>
+          {isQrFirst && qrPlatform ? (
+            <MobileConnectorInlineQrPanel
+              card={effectiveCard}
+              platform={qrPlatform}
+              palette={p}
+              apiOptions={qrApiOptions}
+              pollIntervalMs={qrPollIntervalMs}
+              QrComponent={QrComponent}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onConnected={handleQrConnected}
+            />
+          ) : null}
+
+          {isQrFirst ? (
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+              <Pressable
+                testID="mobile-connector-setup-toggle-manual"
+                accessibilityRole="button"
+                accessibilityState={{ expanded: manualExpanded }}
+                onPress={() => setManualExpanded((prev) => !prev)}
+                style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4 }}
+              >
+                <MaterialCommunityIcons name={manualExpanded ? "chevron-up" : "chevron-down"} size={15} color={p.faint} />
+                <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.faint }}>
+                  {manualExpanded ? "收起手动填凭证" : "手动填凭证"}
+                </Text>
+              </Pressable>
+              {onOpenSettings && !manualExpanded ? (
+                <Pressable testID="mobile-connector-setup-secondary" accessibilityRole="button" onPress={onOpenSettings} style={{ paddingVertical: 4 }}>
+                  <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.faint }}>前往设置</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
+          {!isQrFirst || manualExpanded ? (
+            <View testID="mobile-connector-setup-manual-form" style={{ gap: space.sm + 2 }}>
           {effectiveCard.fields.map((field) => {
             const currentVal = field.secret ? (secrets[field.key] ?? "") : (values[field.key] ?? field.defaultValue ?? "");
             const isRevealed = Boolean(revealed[field.key]);
@@ -424,6 +555,8 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               </Pressable>
             </View>
           </View>
+            </View>
+          ) : null}
         </View>
       )}
     </View>

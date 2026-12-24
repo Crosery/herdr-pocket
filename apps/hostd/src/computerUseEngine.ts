@@ -46,6 +46,7 @@ import {
   type OpenCuInstallation,
   type RuntimeExecFn,
 } from "./computerUseRuntime.ts";
+import { computeOpenCuUpdateStatusFields, notifySharedOpenCuSessionsIdle } from "./openCuUpdater.ts";
 import { detectActivePortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
@@ -76,29 +77,12 @@ const MUTATION_TOOLS = new Set([
   "key",
 ]);
 
-const OBSERVATION_TOOLS = new Set([
-  "get_app_state",
-  "list_apps",
-  "agent_desktop",
-  "get_screen_state",
-  "observe",
-]);
+const OBSERVATION_TOOLS = new Set(["get_app_state", "list_apps", "agent_desktop", "get_screen_state", "observe", "wait_for_change"]);
 
 export const OPENCU_DESKTOP_TOOLS = [
-  "list_apps",
-  "get_app_state",
-  "activate_app",
-  "click",
-  "drag",
-  "type_text",
-  "paste",
-  "press_key",
-  "scroll",
-  "set_value",
-  "select_text",
-  "perform_secondary_action",
-  "run_actions",
-  "agent_desktop",
+  "list_apps", "get_app_state", "wait_for_change", "activate_app",
+  "click", "drag", "type_text", "paste", "press_key", "scroll",
+  "set_value", "select_text", "perform_secondary_action", "run_actions", "agent_desktop",
 ] as const;
 
 export interface NormalizedOpenCuToolCall {
@@ -554,6 +538,7 @@ interface CuSession {
   child: ChildProcess | null;
   stdoutRl: ReadlineInterface | null;
   mcpInitialized: boolean;
+  installedVersion?: string;
   serverInstructions?: string;
   cachedTools?: Array<Record<string, unknown>>;
   nextRpcId: number;
@@ -1488,7 +1473,7 @@ export class ComputerUseEngine {
       ...(s.stopCode ? { stopCode: s.stopCode } : {}),
       ...(s.consentPending ? { consentPending: s.consentPending } : {}),
       ...(s.cursor ? { cursor: s.cursor } : {}),
-      upstreamVersion: OPENCU_UPSTREAM.version,
+      upstreamVersion: s.installedVersion || OPENCU_UPSTREAM.version,
       upstreamRepoUrl: OPENCU_UPSTREAM.repoUrl,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
@@ -1500,10 +1485,16 @@ export class ComputerUseEngine {
     this.hooks.onSessionChanged?.(this.toPortalSnapshot(s));
   }
 
+  activeSessionCount(): number {
+    let count = 0;
+    for (const s of this.sessionsById.values()) {
+      if (!s.closing && !s.stoppedPermanent) count += 1;
+    }
+    return count;
+  }
+
   listSessions(): ComputerUseSessionSummary[] {
-    return [...this.sessionsById.values()]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((s) => this.toSummary(s));
+    return [...this.sessionsById.values()].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => this.toSummary(s));
   }
 
   getSession(sessionId: string): ComputerUseSessionSummary | null {
@@ -1526,21 +1517,24 @@ export class ComputerUseEngine {
       const devRes = await listComputerUseDevices(this.opts.runtimeDeps);
       devices = [devRes.host, ...devRes.android];
     }
+    const updateFields = computeOpenCuUpdateStatusFields({
+      enabled: Boolean(opts?.enabled), installed: install.installed, version: install.version, source: install.source,
+    });
     return {
       enabled: Boolean(opts?.enabled),
       installed: install.installed,
       desktopReady: install.desktopReady,
       androidReady: install.androidReady,
-      platform: caps.platform,
-      arch: caps.arch,
-      supported: caps.supported,
+      ...(install.runtimeMode ? { runtimeMode: install.runtimeMode } : {}),
+      platform: caps.platform, arch: caps.arch, supported: caps.supported,
       backgroundControlSupported: caps.backgroundControlSupported,
       agentDesktopSupported: caps.agentDesktopSupported,
       androidAdbAvailable: Boolean(adbBin),
       ...(install.version ? { version: install.version } : {}),
+      ...updateFields,
       ...(install.installPath ? { installPath: install.installPath } : {}),
       source: install.source,
-      upstream: { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
+      upstream: this.opts.spawnOpenCu && !this.opts.runtimeDeps ? OPENCU_UPSTREAM : { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
       sessions: this.listSessions(),
       ...(devices ? { devices } : {}),
       ...(caps.note ? { note: caps.note } : {}),
@@ -2129,14 +2123,18 @@ export class ComputerUseEngine {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "herdr-pocket-hostd", version: OPENCU_VERSION },
+        clientInfo: { name: "herdr-pocket-hostd", version: installation.version || OPENCU_VERSION },
       },
       Math.min(30_000, this.resolveCallTimeoutMs()),
-    )) as { instructions?: string } | undefined;
+    )) as { instructions?: string; serverInfo?: { version?: string } } | undefined;
 
     if (initRes && typeof initRes.instructions === "string") {
       s.serverInstructions = initRes.instructions;
     }
+    const serverVer = typeof initRes?.serverInfo?.version === "string" ? initRes.serverInfo.version.trim() : undefined;
+    s.installedVersion = this.opts.spawnOpenCu
+      ? serverVer || OPENCU_VERSION
+      : serverVer || installation.version || OPENCU_VERSION;
     this.sendMcpNotification(s, "notifications/initialized", {});
     s.mcpInitialized = true;
     if (s.platform === "android" || s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame) {
@@ -3629,21 +3627,9 @@ export class ComputerUseEngine {
       if (s.child && s.mcpInitialized) {
         try {
           const res = (await this.sendMcpRequest(
-            s,
-            "tools/call",
-            {
-              name: "paste",
-              arguments: {
-                app: s.targetApp || "current",
-                text: input.text,
-                format: "text",
-              },
-            },
-            10_000,
+            s, "tools/call", { name: "paste", arguments: { app: s.targetApp || "current", text: input.text, format: "text" } }, 10_000,
           )) as { isError?: boolean } | undefined;
-          if (!res?.isError) {
-            return { handled: true };
-          }
+          if (!res?.isError) return { handled: true };
         } catch {
           // Fall through to ADBKeyboard base64 broadcast check
         }
@@ -3652,14 +3638,9 @@ export class ComputerUseEngine {
       // Secondary safe fallback: ADBKeyboard base64 broadcast (never silently corrupt via `input text`)
       const b64 = Buffer.from(input.text, "utf8").toString("base64");
       const bc = await execBin(
-        adb,
-        ["-s", s.androidSerial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64],
-        5_000,
-        this.opts.runtimeDeps?.env,
+        adb, ["-s", s.androidSerial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64], 5_000, this.opts.runtimeDeps?.env,
       ).catch(() => null);
-      if (bc && bc.code === 0 && /result=-1\b/i.test(bc.stdout)) {
-        return { handled: true };
-      }
+      if (bc && bc.code === 0 && /result=-1\b/i.test(bc.stdout)) return { handled: true };
       throw new Error(
         "ANDROID_NON_ASCII_INPUT_UNSUPPORTED: Android `adb shell input text` 仅支持 ASCII，无法直接输入中文/Unicode；请保持 OpenCU 引擎在线以通过剪贴板粘贴，或安装 ADBKeyboard。",
       );
@@ -3668,12 +3649,7 @@ export class ComputerUseEngine {
     if (input.type === "key" && input.key) {
       const keycode = mapKeyToAndroidKeyevent(input.key);
       if (keycode) {
-        await execBin(
-          adb,
-          ["-s", s.androidSerial, "shell", "input", ...displayArgs, "keyevent", keycode],
-          5_000,
-          this.opts.runtimeDeps?.env,
-        );
+        await execBin(adb, ["-s", s.androidSerial, "shell", "input", ...displayArgs, "keyevent", keycode], 5_000, this.opts.runtimeDeps?.env);
       }
       return { handled: true };
     }
@@ -3696,14 +3672,34 @@ export class ComputerUseEngine {
     this.sessions.delete(s.sessionKey);
     this.sessionsById.delete(s.sessionId);
     this.hooks.onSessionClosed?.(s.sessionId);
+    if (this.activeSessionCount() === 0) notifySharedOpenCuSessionsIdle();
+  }
+
+  /** Reclaims idle MCP subprocess sessions spawned from an older OpenCU version while sparing active in-flight sessions. */
+  async reclaimIdleOutdatedSessions(newVersion: string): Promise<{ closed: number; activeDeferred: number }> {
+    const targetVer = newVersion.trim().replace(/^v+/i, "");
+    let closed = 0;
+    let activeDeferred = 0;
+    for (const s of [...this.sessionsById.values()]) {
+      if (s.closing || s.stoppedPermanent || !s.child) continue;
+      const runningVer = (s.installedVersion ?? "").trim().replace(/^v+/i, "");
+      if (targetVer && runningVer === targetVer) continue;
+      if (s.pendingCalls.size > 0 || Boolean(s.consentPending)) {
+        activeDeferred += 1;
+        continue;
+      }
+      this.log("info", "cu.upgrade", `reclaiming idle outdated session ${s.sessionId} (v${runningVer || "unknown"} -> v${targetVer})`, { sessionId: s.sessionId });
+      await this.closeSession(s.sessionId);
+      closed += 1;
+    }
+    return { closed, activeDeferred };
   }
 
   private async reapIdleSessions(): Promise<void> {
     const gcMs = Math.max(500, this.opts.idleGcMs ?? DEFAULT_CU_IDLE_GC_MS);
     const now = Date.now();
     for (const s of [...this.sessionsById.values()]) {
-      if (s.pendingCalls.size > 0) continue;
-      if (s.stoppedPermanent) continue; // Keep stopped latch visible until explicit close or shutdown
+      if (s.pendingCalls.size > 0 || s.stoppedPermanent) continue;
       if (now - s.lastActivityAt >= gcMs) {
         this.log("info", "cu.gc", `closing idle session ${s.sessionId}`, { sessionId: s.sessionId, target: s.target });
         await this.closeSession(s.sessionId);
@@ -3712,12 +3708,7 @@ export class ComputerUseEngine {
   }
 
   async shutdown(): Promise<void> {
-    if (this.idleTimer) {
-      clearInterval(this.idleTimer);
-      this.idleTimer = null;
-    }
-    for (const id of [...this.sessionsById.keys()]) {
-      await this.closeSession(id);
-    }
+    if (this.idleTimer) { clearInterval(this.idleTimer); this.idleTimer = null; }
+    for (const id of [...this.sessionsById.keys()]) await this.closeSession(id);
   }
 }

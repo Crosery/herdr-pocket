@@ -4194,45 +4194,27 @@ export const mockApi = {
     }
     if (method === "cu.status") {
       const platform = to === "dev-linux" ? ("linux" as const) : ("macos" as const);
+      const isMac = platform === "macos";
       return {
-        enabled: true,
-        installed: true,
-        platform,
-        arch: platform === "macos" ? "arm64" : "x64",
-        supported: true,
-        backgroundControlSupported: platform === "macos",
-        agentDesktopSupported: platform === "macos",
-        androidAdbAvailable: true,
-        version: "0.9.2",
+        enabled: true, installed: true, desktopReady: true, androidReady: true,
+        runtimeMode: isMac ? ("pure-swift" as const) : ("node" as const),
+        platform, arch: isMac ? "arm64" : "x64", supported: true,
+        backgroundControlSupported: isMac, agentDesktopSupported: isMac, androidAdbAvailable: true,
+        version: "0.9.5", latestVersion: "0.9.5", updateAvailable: false, autoUpdateEnabled: true,
         installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
         source: "managed" as const,
-        upstream: {
-          name: "Daily-AC/opencu",
-          author: "OpenCU contributors (Daily-AC)",
-          repoUrl: "https://github.com/Daily-AC/opencu",
-          license: "MIT",
-          version: "0.9.2",
-        },
+        upstream: { name: "Daily-AC/opencu", author: "OpenCU contributors (Daily-AC)", repoUrl: "https://github.com/Daily-AC/opencu", license: "MIT", version: "0.9.5" },
         sessions: [],
-        note: "演示模式模拟 OpenCU v0.9.2 运行时状态",
+        note: "演示模式模拟 OpenCU v0.9.5 原生 Swift 运行时状态",
       };
     }
     if (method === "cu.doctor") {
       return {
-        ok: true,
-        enabled: true,
-        installed: true,
-        platform: "macos" as const,
-        arch: "arm64",
-        upstream: {
-          name: "Daily-AC/opencu",
-          author: "OpenCU contributors (Daily-AC)",
-          repoUrl: "https://github.com/Daily-AC/opencu",
-          license: "MIT",
-          version: "0.9.2",
-        },
+        ok: true, enabled: true, installed: true, platform: "macos" as const, arch: "arm64",
+        runtimeMode: "pure-swift" as const, latestVersion: "0.9.5", updateAvailable: false, autoUpdateEnabled: true,
+        upstream: { name: "Daily-AC/opencu", author: "OpenCU contributors (Daily-AC)", repoUrl: "https://github.com/Daily-AC/opencu", license: "MIT", version: "0.9.5" },
         checks: [
-          { id: "runtime", label: "OpenCU v0.9.2 运行时", status: "ok" as const, detail: "演示模式就绪（Daily-AC/opencu · MIT）" },
+          { id: "runtime", label: "OpenCU v0.9.5 运行时", status: "ok" as const, detail: "演示模式就绪（Daily-AC/opencu · MIT · 原生 Swift 引擎）" },
           { id: "bg", label: "后台不抢焦点控制", status: "ok" as const, detail: "macOS arm64 PID 定向事件与辅助功能就绪" },
           { id: "adb", label: "Android 14+ ADB", status: "ok" as const, detail: "支持外接 Android 虚拟屏操控" },
         ],
@@ -4240,19 +4222,9 @@ export const mockApi = {
     }
     if (method === "cu.install") {
       return {
-        ok: true,
-        version: "0.9.2",
-        installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
-        source: "managed" as const,
-        androidReady: true,
-        needsSetup: false,
-        upstream: {
-          name: "Daily-AC/opencu",
-          author: "OpenCU contributors (Daily-AC)",
-          repoUrl: "https://github.com/Daily-AC/opencu",
-          license: "MIT",
-          version: "0.9.2",
-        },
+        ok: true, version: "0.9.5", installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
+        source: "managed" as const, androidReady: true, needsSetup: false,
+        upstream: { name: "Daily-AC/opencu", author: "OpenCU contributors (Daily-AC)", repoUrl: "https://github.com/Daily-AC/opencu", license: "MIT", version: "0.9.5" },
       };
     }
     if (method === "cu.setup") {
@@ -4275,7 +4247,7 @@ export const mockApi = {
             author: "OpenCU contributors (Daily-AC)",
             repoUrl: "https://github.com/Daily-AC/opencu",
             license: "MIT",
-            version: "0.9.2",
+            version: "0.9.5",
           },
           checks: [
             { id: "macos_permissions", label: "macOS 辅助功能与录屏权限", status: "ok" as const, detail: "演示模式已就绪" },

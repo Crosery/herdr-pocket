@@ -2411,10 +2411,9 @@ export interface RpcMethods {
     result: {
       enabled: boolean;
       installed: boolean;
-      /** True only when the native desktop OpenCU engine executable is actually present and runnable. */
       desktopReady?: boolean;
-      /** True when the Android OpenCU bridge jar/launcher is present. */
       androidReady?: boolean;
+      runtimeMode?: ComputerUseRuntimeMode;
       platform: ComputerUsePlatform;
       arch: string;
       supported: boolean;
@@ -2422,6 +2421,7 @@ export interface RpcMethods {
       agentDesktopSupported: boolean;
       androidAdbAvailable: boolean;
       version?: string;
+      latestVersion?: string; updateAvailable?: boolean; autoUpdateEnabled?: boolean;
       installPath?: string;
       source?: "managed" | "system" | "none";
       upstream: ComputerUseUpstreamInfo;
@@ -2434,19 +2434,11 @@ export interface RpcMethods {
   "cu.doctor": {
     params: { target?: string };
     result: {
-      ok: boolean;
-      enabled: boolean;
-      installed: boolean;
-      platform: ComputerUsePlatform;
-      arch: string;
+      ok: boolean; enabled: boolean; installed: boolean;
+      platform: ComputerUsePlatform; arch: string;
+      runtimeMode?: ComputerUseRuntimeMode; latestVersion?: string; updateAvailable?: boolean; autoUpdateEnabled?: boolean;
       upstream: ComputerUseUpstreamInfo;
-      checks: Array<{
-        id: string;
-        label: string;
-        status: "ok" | "warn" | "error";
-        detail: string;
-        fix?: string;
-      }>;
+      checks: Array<{ id: string; label: string; status: "ok" | "warn" | "error"; detail: string; fix?: string }>;
     };
   };
   /** Install or upgrade the pinned Daily-AC/opencu runtime on demand (actor="user" only). */
@@ -2887,6 +2879,7 @@ export interface BrowserNetworkBodyResult {
 }
 
 export type ComputerUsePlatform = "macos" | "windows" | "linux" | "android";
+export type ComputerUseRuntimeMode = "pure-swift" | "node" | "native";
 export type ComputerUseMode = "background" | "foreground" | "agent-desktop";
 export type ComputerUseOwnership = "agentWorking" | "agentHandoff" | "user" | "stoppedByPerson";
 

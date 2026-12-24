@@ -30,6 +30,7 @@ import {
   runOpenCuSetup,
   type ComputerUseRuntimeDeps,
 } from "./computerUseRuntime.ts";
+import { recordInstalledOpenCuVersion } from "./openCuUpdater.ts";
 import { CONFIG_DIR, loadConfig } from "./config.ts";
 import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 
@@ -809,18 +810,22 @@ export async function runComputerUseInstall(
   params: RpcMethods["cu.install"]["params"],
   opts?: ComputerUsePluginOptions,
 ): Promise<RpcResult<"cu.install">> {
-  if (params.actor !== "user") {
-    throw new ComputerUsePluginError("forbidden", "安装或更新 OpenCU 运行时仅限人工操作执行 (actor=user)");
-  }
+  if (params.actor !== "user") throw new ComputerUsePluginError("forbidden", "安装或更新 OpenCU 运行时仅限人工操作执行 (actor=user)");
   try {
-    return await installOpenCuRuntime(
-      {
-        version: params.version,
-        force: params.force,
-        includeAndroid: params.includeAndroid,
-      },
-      opts?.runtimeDeps,
-    );
+    const res = await installOpenCuRuntime({ version: params.version, force: params.force, includeAndroid: params.includeAndroid }, opts?.runtimeDeps);
+    if (res.ok) {
+      recordInstalledOpenCuVersion(res.version);
+      const eng = opts?.engine ?? sharedEngine;
+      if (eng) {
+        const rec = await eng.reclaimIdleOutdatedSessions(res.version);
+        const hints = [
+          ...(rec.closed > 0 ? [`已回收 ${rec.closed} 个旧版空闲会话`] : []),
+          ...(rec.activeDeferred > 0 ? [`已保留 ${rec.activeDeferred} 个活跃会话，空闲后将切换至 v${res.version}`] : []),
+        ];
+        if (hints.length > 0) res.note = [res.note, ...hints].filter(Boolean).join("；");
+      }
+    }
+    return res;
   } catch (err) {
     if (err instanceof ComputerUsePluginError) throw err;
     throw new ComputerUsePluginError("internal", err instanceof Error ? err.message : String(err));
@@ -831,18 +836,9 @@ export async function runComputerUseSetup(
   params: RpcMethods["cu.setup"]["params"],
   opts?: ComputerUsePluginOptions,
 ): Promise<RpcResult<"cu.setup">> {
-  if (params.actor !== "user") {
-    throw new ComputerUsePluginError("forbidden", "运行 OpenCU 权限授权与初始化仅限人工操作执行 (actor=user)");
-  }
-  const enabled = isComputerUseEnabled(opts);
+  if (params.actor !== "user") throw new ComputerUsePluginError("forbidden", "运行 OpenCU 权限授权与初始化仅限人工操作执行 (actor=user)");
   try {
-    return await runOpenCuSetup({
-      target: params.target,
-      action: params.action,
-      openSettings: params.openSettings,
-      enabled,
-      deps: opts?.runtimeDeps,
-    });
+    return await runOpenCuSetup({ target: params.target, action: params.action, openSettings: params.openSettings, enabled: isComputerUseEnabled(opts), deps: opts?.runtimeDeps });
   } catch (err) {
     if (err instanceof ComputerUsePluginError) throw err;
     throw new ComputerUsePluginError("internal", err instanceof Error ? err.message : String(err));
@@ -1051,44 +1047,17 @@ export async function sendComputerUseMcpNotification(
   }
 }
 
-export async function runComputerUseTakeover(
-  params: RpcMethods["cu.takeover"]["params"],
-  opts?: ComputerUsePluginOptions,
-): Promise<RpcResult<"cu.takeover">> {
-  if (params.actor !== "user") {
-    throw new ComputerUsePluginError("forbidden", "仅人工操作者允许接管会话");
-  }
-  try {
-    return await getEngineForLocal(opts).takeover(params);
-  } catch (err) {
-    throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err));
-  }
+export async function runComputerUseTakeover(params: RpcMethods["cu.takeover"]["params"], opts?: ComputerUsePluginOptions): Promise<RpcResult<"cu.takeover">> {
+  if (params.actor !== "user") throw new ComputerUsePluginError("forbidden", "仅人工操作者允许接管会话");
+  try { return await getEngineForLocal(opts).takeover(params); } catch (err) { throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err)); }
 }
 
-export async function runComputerUseResume(
-  params: RpcMethods["cu.resume"]["params"],
-  opts?: ComputerUsePluginOptions,
-): Promise<RpcResult<"cu.resume">> {
-  if (params.actor !== "user") {
-    throw new ComputerUsePluginError("forbidden", "仅人工操作者允许交还 AI 控制权");
-  }
-  try {
-    return await getEngineForLocal(opts).resume(params);
-  } catch (err) {
-    throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err));
-  }
+export async function runComputerUseResume(params: RpcMethods["cu.resume"]["params"], opts?: ComputerUsePluginOptions): Promise<RpcResult<"cu.resume">> {
+  if (params.actor !== "user") throw new ComputerUsePluginError("forbidden", "仅人工操作者允许交还 AI 控制权");
+  try { return await getEngineForLocal(opts).resume(params); } catch (err) { throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err)); }
 }
 
-export async function runComputerUseStop(
-  params: RpcMethods["cu.stop"]["params"],
-  opts?: ComputerUsePluginOptions,
-): Promise<RpcResult<"cu.stop">> {
-  if (params.actor !== "user") {
-    throw new ComputerUsePluginError("forbidden", "仅人工操作者允许执行急停");
-  }
-  try {
-    return await getEngineForLocal(opts).stop(params);
-  } catch (err) {
-    throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err));
-  }
+export async function runComputerUseStop(params: RpcMethods["cu.stop"]["params"], opts?: ComputerUsePluginOptions): Promise<RpcResult<"cu.stop">> {
+  if (params.actor !== "user") throw new ComputerUsePluginError("forbidden", "仅人工操作者允许执行急停");
+  try { return await getEngineForLocal(opts).stop(params); } catch (err) { throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err)); }
 }

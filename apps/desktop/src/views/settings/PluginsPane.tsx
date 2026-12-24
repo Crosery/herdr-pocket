@@ -114,6 +114,7 @@ import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconT
 import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
+import { formatOpenCuCardMeta, resolveLiveOpenCuVersion } from "./openCuUiHelper";
 import {
   SdkPluginCenterSection,
   SdkPluginDetailView,
@@ -1652,7 +1653,9 @@ export function PluginsPane({
       const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
       const ChipIcon = categoryChip.Icon;
       const FallbackIcon = isActionChain ? Zap : isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
-      const metaPrefix = upstream ? upstream.name : item.source === "local" ? "本地导入" : "官方";
+      const metaPrefix = isComputerUse && upstream
+        ? formatOpenCuCardMeta(upstream.name, cuStatus)
+        : upstream ? upstream.name : item.source === "local" ? "本地导入" : "官方";
       const coverBadge = item.installed
         ? statusBadge?.tone === "warn"
           ? statusBadge.label
@@ -1702,7 +1705,7 @@ export function PluginsPane({
                 <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
               ) : null}
             </div>
-            <div className="mkt-card-meta" style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
+            <div className="mkt-card-meta truncate" title={metaPrefix} style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
               {metaPrefix}
             </div>
             <p className="mkt-card-desc" title={item.descriptionZh}>
@@ -2328,16 +2331,11 @@ export function PluginsPane({
             </span>
             <div className="ext-detail-head-copy" style={{ flex: 1 }}>
               <h3>跨端桌面操控 (OpenCU)</h3>
-              <p>
-                Powered by {OPENCU_UPSTREAM.name} · {OPENCU_UPSTREAM.license}
-                {OPENCU_UPSTREAM.version ? ` · v${OPENCU_UPSTREAM.version}` : ""}
+              <p data-testid="opencu-detail-upstream">
+                Powered by {OPENCU_UPSTREAM.name} · {OPENCU_UPSTREAM.license} · v{resolveLiveOpenCuVersion(cuStatus, OPENCU_UPSTREAM.version)}
               </p>
             </div>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              onClick={() => void openExternalUrl(OPENCU_UPSTREAM.repoUrl)}
-            >
+            <PocketButton size="sm" variant="soft" onClick={() => void openExternalUrl(OPENCU_UPSTREAM.repoUrl)}>
               <ExternalLink size={12} />
               上游仓库
             </PocketButton>
@@ -2346,9 +2344,7 @@ export function PluginsPane({
           <PocketCard>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                  主机运行时状态
-                </span>
+                <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>主机运行时状态</span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   {hostDevices.length > 1 ? (
                     <PocketSelect
@@ -2367,8 +2363,7 @@ export function PluginsPane({
                     />
                   ) : targetCuHost ? (
                     <PocketBadge tone={targetCuHostOnline ? "mint" : "neutral"}>
-                      {targetCuHost.name || targetCuHost.id}
-                      {targetCuHostOnline ? " · 在线" : " · 离线"}
+                      {targetCuHost.name || targetCuHost.id}{targetCuHostOnline ? " · 在线" : " · 离线"}
                     </PocketBadge>
                   ) : (
                     <PocketBadge tone="neutral">未连接主机</PocketBadge>
@@ -2383,28 +2378,21 @@ export function PluginsPane({
               </div>
 
               {cuStatus ? (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                    fontSize: "calc(12px * var(--ts, 1))",
-                    color: "var(--muted)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)" }}>
+                  <div data-testid="opencu-runtime-badges" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <PocketBadge tone={cuStatus.installed ? "mint" : "neutral"}>
-                      {cuStatus.installed ? `已安装 ${cuStatus.version ? `v${cuStatus.version}` : ""}` : "运行时未安装"}
+                      {cuStatus.installed ? `已安装 v${resolveLiveOpenCuVersion(cuStatus, OPENCU_UPSTREAM.version)}` : "运行时未安装"}
                     </PocketBadge>
-                    <PocketBadge tone="neutral">
-                      {cuStatus.platform}/{cuStatus.arch}
-                    </PocketBadge>
+                    {cuStatus.runtimeMode === "pure-swift" ? <PocketBadge tone="mint">原生 Swift 引擎</PocketBadge> : null}
+                    {cuStatus.autoUpdateEnabled !== false && cuStatus.source !== "system" ? <PocketBadge tone="sky">自动跟随上游最新</PocketBadge> : null}
+                    {cuStatus.updateAvailable && cuStatus.latestVersion ? (
+                      <PocketBadge tone="warn">可更新至 v{cuStatus.latestVersion.replace(/^v+/i, "")}</PocketBadge>
+                    ) : null}
+                    <PocketBadge tone="neutral">{cuStatus.platform}/{cuStatus.arch}</PocketBadge>
                     {cuStatus.backgroundControlSupported ? <PocketBadge tone="sky">后台控制</PocketBadge> : null}
                     {cuStatus.agentDesktopSupported ? <PocketBadge tone="sky">虚拟桌面</PocketBadge> : null}
                     {cuStatus.androidAdbAvailable ? <PocketBadge tone="sky">Android ADB</PocketBadge> : null}
-                    {Array.isArray(cuStatus.sessions) && cuStatus.sessions.length > 0 ? (
-                      <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge>
-                    ) : null}
+                    {Array.isArray(cuStatus.sessions) && cuStatus.sessions.length > 0 ? <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge> : null}
                   </div>
                   {cuStatus.installPath ? (
                     <div className="mono truncate" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }} title={cuStatus.installPath}>
@@ -2415,11 +2403,7 @@ export function PluginsPane({
                 </div>
               ) : (
                 <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--faint)" }}>
-                  {!targetCuHostOnline
-                    ? "请先连接在线主机，再查看或安装 OpenCU 外部运行时。"
-                    : cuStatusError
-                      ? `状态查询提示：${cuStatusError}`
-                      : "正在检查主机 OpenCU 运行时状态…"}
+                  {!targetCuHostOnline ? "请先连接在线主机，再查看或安装 OpenCU 外部运行时。" : cuStatusError ? `状态查询提示：${cuStatusError}` : "正在检查主机 OpenCU 运行时状态…"}
                 </div>
               )}
 
@@ -2432,9 +2416,11 @@ export function PluginsPane({
                   <Download size={13} />
                   {cuBusy === "install"
                     ? "安装中…"
-                    : cuStatus?.installed
-                      ? "更新 OpenCU 运行时"
-                      : "安装 OpenCU 运行时"}
+                    : cuStatus?.updateAvailable && cuStatus?.latestVersion
+                      ? `一键更新至 v${cuStatus.latestVersion.replace(/^v+/i, "")}`
+                      : cuStatus?.installed
+                        ? "更新 OpenCU 运行时"
+                        : "安装 OpenCU 运行时"}
                 </PocketButton>
                 {cuStatus?.installed ? (
                   <PocketButton

@@ -410,21 +410,9 @@ function computerUseRecovery(r: RpcResult<"cu.act">): { out: string; step: strin
 }
 
 const OPENCU_READ_ONLY_TOOLS = new Set([
-  "get_app_state",
-  "list_apps",
-  "get_screen_state",
-  "list_installed_apps",
-  "list_devices",
-  "observe",
-  "screenshot",
-  "capture",
-  "list_windows",
-  "get_windows",
-  "ui_tree",
-  "get_ui_tree",
-  "inspect",
-  "status",
-  "devices",
+  "get_app_state", "list_apps", "wait_for_change", "get_screen_state",
+  "list_installed_apps", "list_devices", "observe", "screenshot", "capture",
+  "list_windows", "get_windows", "ui_tree", "get_ui_tree", "inspect", "status", "devices",
 ]);
 
 export { clip, noEmoji } from "./speech.ts";
@@ -5593,11 +5581,11 @@ export class Assistant {
     if (name === CONNECTOR_SETUP_TOOL_NAME) {
       if (!this.connectorSetupFlow) return { out: "当前中继未启用内联接入卡片流。", step: "检查连接接入流" };
       const latestUser = [...this.items].reverse().find((i) => i.role === "user");
-      const res = this.connectorSetupFlow.requestSetup(input, { fallbackResumeTask: latestUser?.text?.trim() });
+      const res = await this.connectorSetupFlow.requestSetupReady(input, { fallbackResumeTask: latestUser?.text?.trim() });
       return { out: res.out, step: res.step };
     }
     if (isDynamicConnectorToolName(name) && this.connectorSetupFlow) {
-      return await this.connectorSetupFlow.executeDynamicTool(name, input);
+      return await this.connectorSetupFlow.executeDynamicTool(name, name === "connector_feishu_user_send" && safetyCheck.decision.allowed && safetyCheck.decision.riskClass === "high_risk_write" ? { ...input, humanConfirmed: true } : input);
     }
     switch (name) {
       case "list_agents": {

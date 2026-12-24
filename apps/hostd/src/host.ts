@@ -249,22 +249,13 @@ import {
   startResidentBrowserBridge,
 } from "./browserPlugin.ts";
 import {
-  ComputerUsePluginError,
-  getComputerUseDevices,
-  getComputerUseStatus,
-  getResidentComputerUseEngine,
-  isComputerUseEnabled,
-  isResidentComputerUseBridgeRunning,
-  runComputerUseAct,
-  runComputerUseDoctorPlugin,
-  runComputerUseInstall,
-  runComputerUseResume,
-  runComputerUseSetup,
-  runComputerUseStop,
-  runComputerUseTakeover,
-  shutdownComputerUsePlugin,
-  startResidentComputerUseBridge,
+  ComputerUsePluginError, getComputerUseDevices, getComputerUseStatus, getResidentComputerUseEngine,
+  isComputerUseEnabled, isResidentComputerUseBridgeRunning, runComputerUseAct, runComputerUseDoctorPlugin,
+  runComputerUseInstall, runComputerUseResume, runComputerUseSetup, runComputerUseStop,
+  runComputerUseTakeover, shutdownComputerUsePlugin, startResidentComputerUseBridge,
 } from "./computerUsePlugin.ts";
+import { discoverOpenCuRuntime, installOpenCuRuntime } from "./computerUseRuntime.ts";
+import { startSharedOpenCuAutoUpdater, stopSharedOpenCuAutoUpdater } from "./openCuUpdater.ts";
 import { run } from "./util.ts";
 import { changedKeys, maybeSyncInstalledSkillForPluginKeys, skillSyncKeys } from "./configcmd.ts";
 import { APP_ROOT, stateDir, VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
@@ -1710,10 +1701,17 @@ export class Host {
   }
 
   private ensureResidentComputerUseBridge(): void {
-    // Unconditionally keep the lightweight loopback bridge running (matching aiBrowser's bridge);
-    // routes check `isComputerUseEnabled()` dynamically and return 403 when disabled without spawning OpenCU.
-    if (isResidentComputerUseBridgeRunning()) return;
     const cuEngine = getResidentComputerUseEngine();
+    if (!this.opts.readOnly && !process.env.NODE_TEST_CONTEXT) {
+      startSharedOpenCuAutoUpdater({
+        isEnabled: () => isComputerUseEnabled(),
+        activeSessionCount: () => cuEngine.activeSessionCount(),
+        discoverRuntime: () => discoverOpenCuRuntime(undefined, "launch"),
+        installRuntime: (opts) => installOpenCuRuntime(opts),
+        onLog: (level, kind, msg, data) => this.note(level, kind, msg, data),
+      });
+    }
+    if (isResidentComputerUseBridgeRunning()) return;
     void startResidentComputerUseBridge(cuEngine, {
       onLog: (level, kind, msg, data) => this.note(level, kind, msg, data),
     }).catch((err) => {
@@ -1876,6 +1874,7 @@ export class Host {
     this.uniflo.stop();
     this.portal.stop();
     void shutdownBrowserPluginCdp();
+    stopSharedOpenCuAutoUpdater();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
     this.assistantServices.close();
