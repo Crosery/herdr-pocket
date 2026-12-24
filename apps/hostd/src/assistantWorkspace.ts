@@ -132,8 +132,11 @@ export function resolveWorkspacePathSafe(
   return candidateReal;
 }
 
-/** Opens an existing file with `O_NOFOLLOW`, rejecting symlinks & non-regular files and reading up to `maxBytes` from tail. */
+/** Opens an existing file with `O_NOFOLLOW` (plus `lstatSync` pre-check for Windows where `O_NOFOLLOW` is 0), rejecting symlinks & non-regular files and reading up to `maxBytes` from tail. */
 export function readRegularFileNoFollow(filePath: string, maxBytes: number): { bytes: Buffer; totalBytes: number; truncated: boolean } {
+  if (lstatSync(filePath).isSymbolicLink()) {
+    throw new AssistantWorkspaceError("forbidden", "拒绝读取符号链接文件");
+  }
   let fd: number;
   try {
     fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
