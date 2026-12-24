@@ -465,6 +465,31 @@ describe("P0 Track 5 Desktop: InlineDetailCard Markdown Rendering & Unshredded M
     // Math expression with space after ** stays plain text
     const mathRuns = parseInlineMarkdownRuns("2 ** 3 = 8");
     assert.equal(mathRuns.map((r) => r.text).join(""), "2 ** 3 = 8");
+
+    // QA P1-2(a): bold span containing internal single asterisk (`**2 * 3 = 6**`)
+    const starInsideBold = parseInlineMarkdownRuns("结果是 **2 * 3 = 6** 且无误");
+    assert.ok(starInsideBold.some((r) => r.kind === "bold" && r.text === "2 * 3 = 6"));
+    assert.equal(starInsideBold.map((r) => r.text).join("").includes("**"), false);
+
+    // QA P1-2(b): balanced parens inside https URL & zero orphan `)` after rejected javascript:alert(1)
+    const wikiRuns = parseInlineMarkdownRuns("参考 [词条](https://en.wikipedia.org/wiki/Foo_(bar)) 与 [拦截](javascript:alert(1)) 结束");
+    assert.ok(
+      wikiRuns.some((r) => r.kind === "link" && r.text === "词条" && r.href === "https://en.wikipedia.org/wiki/Foo_(bar)"),
+      "balanced parens in https URL must stay intact",
+    );
+    assert.equal(wikiRuns.some((r) => r.href?.startsWith("javascript:")), false);
+    assert.equal(wikiRuns.map((r) => r.text).join(""), "参考 词条 与 拦截 结束", "no orphan ')' left after javascript:alert(1)");
+
+    // QA P1-2(c): unclosed `**` in non-tail segment before link and across multiline prose
+    const preLinkUnclosed = parseInlineMarkdownRuns("1. **OpenAI Pro [查看](https://pocket.example.com/status)");
+    assert.ok(preLinkUnclosed.some((r) => r.kind === "bold" && r.text.includes("OpenAI Pro")));
+    assert.ok(preLinkUnclosed.some((r) => r.kind === "link" && r.text === "查看" && r.href === "https://pocket.example.com/status"));
+    assert.equal(preLinkUnclosed.map((r) => r.text).join("").includes("**"), false);
+
+    const multiLineUnclosed = parseInlineMarkdownRuns("1. **截断首行\n2. **闭合次行**");
+    assert.ok(multiLineUnclosed.some((r) => r.kind === "bold" && r.text === "截断首行"));
+    assert.ok(multiLineUnclosed.some((r) => r.kind === "bold" && r.text === "闭合次行"));
+    assert.equal(multiLineUnclosed.map((r) => r.text).join("").includes("**"), false);
   });
 
   test("Real Vite + Headless Chrome (Light & Dark x Wide & Narrow): 0 raw **, real strong/code/safe links, calm full briefing, 0 clipping/occlusion/errors", async (t) => {

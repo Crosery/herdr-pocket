@@ -138,8 +138,35 @@ const BRIEFING_LINE_BREAK_MIN_RATIO = 0.4;
 const CALENDAR_LEGACY_PLAIN_MAX_PARAGRAPHS = 2;
 
 const CALENDAR_STRUCTURED_MARKDOWN_RE =
-  /(?:^|\n)\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|>\s+|```)|\*\*[^*\n]+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/;
-const CALENDAR_ERROR_TITLE_RE = /(?:出错|失败|未得出结果)/;
+  /(?:^|\n)\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|>\s+|```)|\*\*(?:[^*\n]|\*(?!\*))+\*\*|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/(?:[^\s()]|\([^\s()]*\))+\)/;
+const CALENDAR_ERROR_TITLE_RE = /^(?:日历任务出错|定时投递失败|日历任务未得出结果)(?:\s*·|$)/;
+
+function stripTrailingMarkdownBurrs(text: string): string {
+  let out = text.trimEnd();
+  while (out.length > 0) {
+    const prev = out;
+    out = out.replace(/(?:^|[\s\n])\*\*$/, "").replace(/`$/, "").trimEnd();
+    const tailLine = out.slice(out.lastIndexOf("\n") + 1);
+    const hasOpenCode = ((tailLine.match(/`/g) ?? []).length % 2) === 1;
+    if (!hasOpenCode) {
+      const lineWithoutCode = tailLine.replace(/`[^`]*`/g, "");
+      const singleStars = (lineWithoutCode.replace(/\*\*/g, "").match(/\*/g) ?? []).length;
+      if (singleStars % 2 === 1 && out.endsWith("*") && !out.endsWith("**")) {
+        out = out.slice(0, -1).trimEnd();
+      }
+    }
+    if (out === prev) break;
+  }
+  return out;
+}
+
+function computeTailClosingDelimiters(text: string): string {
+  const tailLine = text.slice(text.lastIndexOf("\n") + 1);
+  const needCode = ((tailLine.match(/`/g) ?? []).length % 2) === 1;
+  const boldScope = needCode ? tailLine.slice(0, tailLine.lastIndexOf("`")) : tailLine;
+  const needBold = ((boldScope.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) === 1;
+  return `${needCode ? "`" : ""}${needBold ? "**" : ""}`;
+}
 
 /** Non-progress verdicts suppressed from re-emitting when structured agent state has not advanced. */
 export const NON_PROGRESS_WAKE_VERDICTS: ReadonlySet<NoticeVerdict> = new Set(["paused", "decide", "stopped"]);
@@ -415,26 +442,14 @@ export function formatCalendarBriefingNoticeBody(
     const allowed = Math.max(0, maxBodyChars - closingFence.length);
     cut = Array.from(cut).slice(0, allowed).join("").trimEnd() + closingFence;
   } else {
-    // Strip empty trailing opener tokens (`**` or `` ` ``) or an unpaired trailing `*` from a mid-`**` cut.
-    cut = cut.replace(/(?:^|[\s\n])\*\*$/, "").replace(/`$/, "").trimEnd();
-    const tailForStar = cut.slice(cut.lastIndexOf("\n") + 1);
-    const singleStars = (tailForStar.replace(/\*\*/g, "").match(/\*/g) ?? []).length;
-    if (singleStars % 2 === 1 && cut.endsWith("*") && !cut.endsWith("**")) {
-      cut = cut.slice(0, -1).trimEnd();
-    }
-    const tailLine = cut.slice(cut.lastIndexOf("\n") + 1);
-    const needCode = ((tailLine.match(/`/g) ?? []).length % 2) === 1;
-    const needBold = ((tailLine.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) === 1;
-    const closing = `${needCode ? "`" : ""}${needBold ? "**" : ""}`;
+    cut = stripTrailingMarkdownBurrs(cut);
+    const closing = computeTailClosingDelimiters(cut);
     if (closing) {
       const allowed = Math.max(0, maxBodyChars - closing.length);
       if (Array.from(cut).length > allowed) {
-        cut = Array.from(cut).slice(0, allowed).join("").trimEnd();
+        cut = stripTrailingMarkdownBurrs(Array.from(cut).slice(0, allowed).join(""));
       }
-      const reTail = cut.slice(cut.lastIndexOf("\n") + 1);
-      const reNeedCode = ((reTail.match(/`/g) ?? []).length % 2) === 1;
-      const reNeedBold = ((reTail.replace(/`[^`]*`/g, "").match(/\*\*/g) ?? []).length % 2) === 1;
-      const finalClosing = `${reNeedCode ? "`" : ""}${reNeedBold ? "**" : ""}`;
+      const finalClosing = computeTailClosingDelimiters(cut);
       if (finalClosing) cut += finalClosing;
     }
   }
@@ -470,7 +485,10 @@ export function shouldKeepFullCalendarBriefingBody(
 export function isCalendarErrorNotice(
   n: Pick<Notice, "kind" | "taskId" | "verdict" | "title">,
 ): boolean {
-  return Boolean(n.taskId) && n.kind === "reminder" && (n.verdict === "failed" || CALENDAR_ERROR_TITLE_RE.test(n.title));
+  if (!n.taskId || n.kind !== "reminder") return false;
+  if (n.verdict === "failed") return true;
+  if (n.verdict === "ok") return false;
+  return CALENDAR_ERROR_TITLE_RE.test(n.title.trim());
 }
 
 /** Returns true for non-urgent, non-error calendar briefings that should render with calm status. */

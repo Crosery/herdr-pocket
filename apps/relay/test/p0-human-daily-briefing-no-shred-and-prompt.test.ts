@@ -248,6 +248,42 @@ describe("P0 Track 5 Relay: Full Unshredded Markdown Calendar Briefings, Calm St
     assert.equal(directRoutine.anchors?.find((a) => a.targetKind === "task")?.status, "info");
     assert.equal(resolveNoticeVisualTone(directRoutine), "normal");
 
+    // QA P1-1: healthy calendar task whose user title mentions "失败"/"出错" stays calm (never false red alert)
+    const healthyFailureTopic = await emitFn({
+      kind: "reminder",
+      taskId: "task-build-failure-audit",
+      verdict: "ok",
+      triageTier: 1,
+      title: "日历任务 · 每日排查构建失败日志",
+      body: "今天全量构建零失败，所有流水线绿灯。",
+      dedupKey: "b14:healthy-failure-title",
+    });
+    assert.notEqual(healthyFailureTopic.urgent, true, "healthy verdict='ok' task mentioning '失败' in title must stay calm");
+    assert.equal(healthyFailureTopic.anchors?.find((a) => a.targetKind === "task")?.status, "done");
+    assert.equal(resolveNoticeVisualTone(healthyFailureTopic), "normal");
+
+    const healthyNoVerdict = await emitFn({
+      kind: "reminder",
+      taskId: "task-build-failure-audit-2",
+      title: "日历任务 · 每日排查构建失败日志",
+      body: "今天全量构建零失败，无需人工介入。",
+      dedupKey: "b14:healthy-failure-title-no-verdict",
+    });
+    assert.notEqual(healthyNoVerdict.urgent, true, "non-error prefix '日历任务 · ...失败...' must stay calm");
+    assert.equal(healthyNoVerdict.anchors?.find((a) => a.targetKind === "task")?.status, "info");
+    assert.equal(resolveNoticeVisualTone(healthyNoVerdict), "normal");
+
+    // Prefix-anchored error titles ('定时投递失败 · ...' & '日历任务未得出结果 · ...') still classify as urgent error
+    const deliveryFailedNotice = await emitFn({
+      kind: "reminder",
+      taskId: "task-delivery-err",
+      title: "定时投递失败 · 每日排查",
+      body: "定时任务投递失败：目标会话离线。",
+      dedupKey: "b14:delivery-err",
+    });
+    assert.equal(deliveryFailedNotice.urgent, true);
+    assert.equal(deliveryFailedNotice.anchors?.find((a) => a.targetKind === "task")?.status, "urgent");
+
     // Blocked alert keeps waiting status
     const blockedNotice = await emitFn({
       kind: "blocked",
@@ -329,6 +365,24 @@ describe("P0 Track 5 Relay: Full Unshredded Markdown Calendar Briefings, Calm St
     const trimmedSingleCode = formatCalendarBriefingNoticeBody(singleCodeOverLimit);
     assert.ok(Array.from(trimmedSingleCode).length <= CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS);
     assert.equal((trimmedSingleCode.match(/`/g) ?? []).length % 2, 0);
+
+    // QA P2-1: ultra-long single line with `code **x` inside unclosed backtick closes ONLY backtick (zero bogus trailing **)
+    const codeWithStarsOverLimit = `1. 摘要前缀 \`code **x ${"payload_".repeat(600)}\``;
+    const trimmedCodeWithStars = formatCalendarBriefingNoticeBody(codeWithStarsOverLimit);
+    assert.ok(Array.from(trimmedCodeWithStars).length <= CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS);
+    assert.ok(
+      trimmedCodeWithStars.endsWith("`…") && !trimmedCodeWithStars.endsWith("`**…"),
+      `unclosed code containing ** must close only backtick, got tail: ${trimmedCodeWithStars.slice(-16)}`,
+    );
+    assert.equal((trimmedCodeWithStars.match(/`/g) ?? []).length % 2, 0);
+
+    // QA P2-1: fallback trim landing right on a lone trailing `*` inside an open `**bold` cleans the burr cleanly
+    const burrBoundaryInput = `**${"a".repeat(3996)}*${"b".repeat(20)}**`;
+    const trimmedBurr = formatCalendarBriefingNoticeBody(burrBoundaryInput);
+    assert.ok(Array.from(trimmedBurr).length <= CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS);
+    assert.ok(!trimmedBurr.endsWith("***…"), `fallback trim must never leave trailing *** burr: ${trimmedBurr.slice(-16)}`);
+    assert.ok(trimmedBurr.endsWith("**…"), `trimmed bold must close cleanly with **…: ${trimmedBurr.slice(-16)}`);
+    assert.equal((trimmedBurr.match(/\*\*/g) ?? []).length % 2, 0);
 
     // Legacy splitCalendarNoticeBodyAndDetails contract remains 100% untouched
     assert.deepEqual(splitCalendarNoticeBodyAndDetails("第一行摘要\n第二行详情"), {

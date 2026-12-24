@@ -9,7 +9,8 @@ import {
 } from "@herdr-pocket/protocol";
 
 const ANCHOR_TOKEN_RE = /\[\[anchor:([^\]]+)\]\]/g;
-const INLINE_MD_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(([^\s)]+)\))/g;
+const INLINE_MD_TOKEN_RE =
+  /(`[^`\n]+`|\*\*(?:[^*\n]|\*(?!\*))+\*\*|\*[^*\n]+\*|\[([^\]\n]+)\]\(((?:[^\s()]|\([^\s()]*\))+)\))/g;
 const SAFE_HTTP_URL_RE = /^https?:\/\//i;
 const TRAILING_UNCLOSED_BOLD_RE = /\*\*([^\s*][^*\n]*)$/;
 
@@ -161,19 +162,26 @@ export interface InlineMarkdownRun {
 
 function pushPlainOrUnclosedBold(runs: InlineMarkdownRun[], segment: string): void {
   if (!segment) return;
-  const unclosed = TRAILING_UNCLOSED_BOLD_RE.exec(segment);
-  if (unclosed && unclosed[1]) {
-    if (unclosed.index > 0) runs.push({ kind: "text", text: segment.slice(0, unclosed.index) });
-    runs.push({ kind: "bold", text: unclosed[1] });
-    return;
+  const lines = segment.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const suffix = i < lines.length - 1 ? "\n" : "";
+    const unclosed = TRAILING_UNCLOSED_BOLD_RE.exec(line);
+    if (unclosed && unclosed[1]) {
+      if (unclosed.index > 0) runs.push({ kind: "text", text: line.slice(0, unclosed.index) });
+      runs.push({ kind: "bold", text: unclosed[1] });
+      if (suffix) runs.push({ kind: "text", text: suffix });
+    } else if (line || suffix) {
+      runs.push({ kind: "text", text: `${line}${suffix}` });
+    }
   }
-  runs.push({ kind: "text", text: segment });
 }
 
 /**
  * Parses safe inline Markdown spans (`**bold**`, `*italic*`, `` `code` ``, `[label](https://...)`)
  * without inserting block elements, rejecting unsafe link schemes (`javascript:`, `data:`),
- * and cleanly styling legacy truncated unclosed `**` bold tails so zero raw `**` markers leak.
+ * supporting one level of balanced parentheses in link URLs and single `*` inside bold, and
+ * cleanly styling unclosed `**` tails across segments/lines so zero raw `**` markers leak.
  */
 export function parseInlineMarkdownRuns(input: string): InlineMarkdownRun[] {
   if (!input) return [];
@@ -184,7 +192,7 @@ export function parseInlineMarkdownRuns(input: string): InlineMarkdownRun[] {
     const idx = m.index ?? 0;
     const raw = m[0]!;
     if (idx > cursor) {
-      runs.push({ kind: "text", text: input.slice(cursor, idx) });
+      pushPlainOrUnclosedBold(runs, input.slice(cursor, idx));
     }
     if (raw.startsWith("`") && raw.endsWith("`")) {
       runs.push({ kind: "code", text: raw.slice(1, -1) });

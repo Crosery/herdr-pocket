@@ -30,8 +30,11 @@ import {
 } from "./_tsxRenderHelper.mjs";
 
 const HOST_KEY = "__HP_MOBILE_B14_BRIEFING_MD_HOST__";
+const LINK_BUS_KEY = "__HP_MOBILE_B14_LINKING_BUS__";
 const host = createInteractiveReactHost();
+const openedUrls: string[] = [];
 (globalThis as Record<string, unknown>)[HOST_KEY] = host;
+(globalThis as Record<string, unknown>)[LINK_BUS_KEY] = openedUrls;
 
 installMobileTsxHooks({
   namespace: "hp-b14-briefing-md-mobile",
@@ -47,6 +50,12 @@ installMobileTsxHooks({
       export const Pressable = makeHost("Pressable");
       export const StyleSheet = { hairlineWidth: 1, create: (s) => s };
       export const Platform = { OS: "ios", select: (m) => m.ios ?? m.default };
+      export const Linking = {
+        openURL: async (url) => {
+          globalThis.${LINK_BUS_KEY}.push(url);
+          return true;
+        },
+      };
     `,
     "react-native-paper": `
       import { createElement } from "react";
@@ -114,6 +123,30 @@ describe("P0 Track 5 Mobile: InlineDetailCard Markdown Rendering & Calm Full Cal
     assert.ok(runs.some((r) => r.kind === "text" && r.text === "数据"));
     assert.equal(runs.map((r) => r.text).join("").includes("javascript:"), false);
     assert.equal(runs.map((r) => r.text).join("").includes("data:text/html"), false);
+
+    // QA P1-2(a): single asterisk inside bold (`**2 * 3 = 6**`)
+    const starBold = parseMobileInlineMarkdownRuns("公式 **2 * 3 = 6** 成立");
+    assert.ok(starBold.some((r) => r.kind === "bold" && r.text === "2 * 3 = 6"));
+    assert.equal(starBold.map((r) => r.text).join("").includes("**"), false);
+
+    // QA P1-2(b): balanced parens inside https URL & zero orphan `)` after rejected javascript:alert(1)
+    const parenRuns = parseMobileInlineMarkdownRuns("见 [词条](https://en.wikipedia.org/wiki/Foo_(bar)) 与 [拦截](javascript:alert(1)) 完");
+    assert.ok(
+      parenRuns.some((r) => r.kind === "link" && r.text === "词条" && r.href === "https://en.wikipedia.org/wiki/Foo_(bar)"),
+    );
+    assert.equal(parenRuns.some((r) => r.href?.startsWith("javascript:")), false);
+    assert.equal(parenRuns.map((r) => r.text).join(""), "见 词条 与 拦截 完", "no orphan ')' left after javascript:alert(1)");
+
+    // QA P1-2(c): unclosed `**` before link and across multiline prose
+    const preLink = parseMobileInlineMarkdownRuns("1. **OpenAI Pro [查看](https://pocket.example.com/status)");
+    assert.ok(preLink.some((r) => r.kind === "bold" && r.text.includes("OpenAI Pro")));
+    assert.ok(preLink.some((r) => r.kind === "link" && r.text === "查看" && r.href === "https://pocket.example.com/status"));
+    assert.equal(preLink.map((r) => r.text).join("").includes("**"), false);
+
+    const multiUnclosed = parseMobileInlineMarkdownRuns("1. **首行未闭合\n2. **次行闭合**");
+    assert.ok(multiUnclosed.some((r) => r.kind === "bold" && r.text === "首行未闭合"));
+    assert.ok(multiUnclosed.some((r) => r.kind === "bold" && r.text === "次行闭合"));
+    assert.equal(multiUnclosed.map((r) => r.text).join("").includes("**"), false);
   });
 
   test("NoticeBubble renders detail Markdown without raw ** and keeps full multi-paragraph calendar briefings calm in Light & Dark", () => {
@@ -188,12 +221,19 @@ describe("P0 Track 5 Mobile: InlineDetailCard Markdown Rendering & Calm Full Cal
         `dark=${dark}: inline code detail span must use fonts.mono + p.surface2`,
       );
       const linkNodes = textNodes.filter((n) => flattenStyle(n.props.style).color === palette.accentText);
-      assert.ok(
-        linkNodes.some((n) => collectText([n]).includes("配额说明")),
-        `dark=${dark}: safe https link label must render cleanly`,
-      );
+      const safeLinkNode = linkNodes.find((n) => collectText([n]).includes("配额说明"));
+      assert.ok(safeLinkNode, `dark=${dark}: safe https link label must render cleanly`);
+      assert.equal(typeof safeLinkNode.props.onPress, "function", `dark=${dark}: safe https link must have onPress`);
+      openedUrls.length = 0;
+      (safeLinkNode.props.onPress as () => void)();
+      assert.deepEqual(openedUrls, ["https://pocket.example.com/quota"], `dark=${dark}: tapping safe link must invoke Linking.openURL`);
 
-      // 2) New full multi-paragraph Markdown calendar briefing -> calm dot, all 5 items intact, 0 detail shredding
+      const rejectedLinkNode = textNodes.find((n) => collectText([n]) === "拦截项");
+      assert.ok(rejectedLinkNode, `dark=${dark}: rejected javascript: link must still display plain label`);
+      assert.equal(rejectedLinkNode.props.onPress, undefined, `dark=${dark}: rejected javascript: link must have NO onPress`);
+      assert.equal(legacyText.includes("拦截项)"), false, `dark=${dark}: zero orphan ')' after rejected javascript:alert(1)`);
+
+      // 2) New full multi-paragraph Markdown calendar briefing with `## ` / `### ` headings -> calm dot, 0 raw `#`, all 5 items intact
       host.reset();
       host.setDark(dark);
       const fullBriefing: Notice = {
@@ -206,8 +246,9 @@ describe("P0 Track 5 Mobile: InlineDetailCard Markdown Rendering & Calm Full Cal
         presentation: "inline_prose",
         title: "日历任务 · 早报：行业动态与社区热帖",
         body: [
-          "今天技术社区值得直接看的 5 条新动态：",
+          "## 今日要点",
           "",
+          "### 行业动态",
           "1. **边缘推理引擎发布低显存量化更新**，详见 [发布说明](https://pocket.example.com/news/edge-quant)。",
           "",
           "2. **云服务昨晚 500 故障复盘公开**，根因为灰度回滚顺序反转。",
@@ -226,6 +267,12 @@ describe("P0 Track 5 Mobile: InlineDetailCard Markdown Rendering & Calm Full Cal
       const fullTree = host.render(NoticeBubble, { item: makeItem("it-full", fullBriefing), onOpenTask: () => {} });
       const fullText = collectText(fullTree);
       assert.equal(fullText.includes("**"), false, `dark=${dark}: 0 literal ** in full briefing`);
+      assert.equal(/(?:^|\n)\s*#{1,6}\s+/.test(fullText), false, `dark=${dark}: 0 raw markdown heading '#' markers in full briefing`);
+      assert.equal(fullText.includes("## "), false, `dark=${dark}: 0 literal '## ' in full briefing`);
+      assert.equal(fullText.includes("### "), false, `dark=${dark}: 0 literal '### ' in full briefing`);
+      const fullBoldNodes = findNodes(fullTree, (n) => n.tag === "Text" && flattenStyle(n.props.style).fontFamily === fonts.bodyBold);
+      assert.ok(fullBoldNodes.some((n) => collectText([n]) === "今日要点"), `dark=${dark}: '## 今日要点' must render bold`);
+      assert.ok(fullBoldNodes.some((n) => collectText([n]) === "行业动态"), `dark=${dark}: '### 行业动态' must render bold`);
       assert.equal(EMOJI_RE.test(fullText), false, `dark=${dark}: 0 emojis in full briefing`);
       assert.equal(
         findNodes(fullTree, (n) => n.props.testID === "mobile-inline-prose-normal").length,
