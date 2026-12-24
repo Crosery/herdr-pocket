@@ -3,8 +3,9 @@
  *
  * Manages `~/.herdr-pocket/assistant/` (`workspace/`, `services/`, `skills/`, `notes/`)
  * with canonical path containment + `O_NOFOLLOW` symlink-escape protection, atomic `0600`
- * registry persistence, bounded per-service logs, and pluggable OS supervision
- * (`launchd` plist / `systemd --user` unit / bounded child-process watchdog / mock).
+ * registry persistence, bounded per-service logs, live PID liveness checks, process-group
+ * teardown (`SIGTERM` -> `SIGKILL`), and pluggable OS supervision (`launchd` / `systemd` /
+ * bounded watchdog / mock).
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -30,15 +31,25 @@ const DIR_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MAX_COMMAND_CHARS = 512;
 const MAX_ARG_CHARS = 4096;
+const MAX_LABEL_CHARS = 80;
+const MAX_DESCRIPTION_CHARS = 240;
 const MAX_ENV_KEY_CHARS = 64;
 const MAX_ENV_VAL_CHARS = 4096;
 const MAX_REGISTRY_FILE_BYTES = 4 * 1024 * 1024;
 const MIN_LOG_READ_BYTES = 256;
+const LOG_TRIM_KEEP_DIVISOR = 2;
+const TEMP_FILE_NONCE_BYTES = 8;
+const SYSTEMD_RESTART_SEC = 2;
+const STOP_SIGKILL_GRACE_MS = 2_000;
+const DEFAULT_MOCK_BASE_PID = 41_000;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const COMMAND_SHELL_META_RE = /[\s;|&$`<>()\r\n\0"']/;
+/** Rejects NUL, CR, LF, and XML 1.0 illegal control chars (`0x01..0x1F` except `\t`, plus `0x7F`). */
+const UNSAFE_UNIT_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 const BLOCKED_ENV_KEYS = new Set([
-  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-  "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "PYTHONSTARTUP", "BASH_ENV", "ENV",
+  "PATH", "PYTHONPATH", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS", "LD_AUDIT",
+  "ELECTRON_RUN_AS_NODE", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "PYTHONSTARTUP", "BASH_ENV", "ENV",
 ]);
 const WATCHDOG_RESTART_BASE_MS = 500;
 const WATCHDOG_RESTART_MAX_MS = 30_000;
@@ -53,7 +64,17 @@ export class AssistantWorkspaceError extends Error {
   }
 }
 
-/** Resolves deepest existing ancestor via `realpathSync` to catch symlink escapes even on missing leaves. */
+/** Checks OS process liveness via `kill(pid, 0)` (treating `EPERM` as alive, `ESRCH` as dead). */
+export function isPidAlive(pid: number | undefined): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 function canonicalizeWithExistingAncestor(targetPath: string): string {
   const abs = resolve(targetPath);
   const tail: string[] = [];
@@ -86,7 +107,9 @@ export function resolveWorkspacePathSafe(
   opts: { allowedExtraRoots?: readonly string[]; allowAbsoluteInside?: boolean } = {},
 ): string {
   if (typeof inputPath !== "string" || !inputPath.trim()) throw new AssistantWorkspaceError("bad_request", "路径不能为空");
-  if (inputPath.includes("\0")) throw new AssistantWorkspaceError("forbidden", "路径包含非法空字节");
+  if (inputPath.includes("\0") || UNSAFE_UNIT_CTRL_RE.test(inputPath)) {
+    throw new AssistantWorkspaceError("forbidden", "路径包含非法控制字符");
+  }
   const trimmed = inputPath.trim();
   const rootReal = canonicalizeWithExistingAncestor(baseDir);
   const allowedRoots = [rootReal, ...(opts.allowedExtraRoots ?? []).map((r) => canonicalizeWithExistingAncestor(r))];
@@ -148,7 +171,7 @@ export function writeFileAtomicNoFollow(targetPath: string, content: string, mod
     if (err instanceof AssistantWorkspaceError) throw err;
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
-  const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(8).toString("hex")}`);
+  const tmpPath = join(dir, `.tmp-${process.pid}-${randomBytes(TEMP_FILE_NONCE_BYTES).toString("hex")}`);
   let fd = -1;
   try {
     fd = openSync(tmpPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | O_NOFOLLOW_FLAG, mode);
@@ -171,7 +194,7 @@ function appendBoundedLogNoFollow(logPath: string, chunk: Buffer, maxFileBytes: 
     if (existsSync(logPath) && lstatSync(logPath).isSymbolicLink()) return;
     const currentSize = existsSync(logPath) ? lstatSync(logPath).size : 0;
     if (currentSize + chunk.length > maxFileBytes) {
-      const keepBytes = Math.floor(maxFileBytes / 2);
+      const keepBytes = Math.floor(maxFileBytes / LOG_TRIM_KEEP_DIVISOR);
       const tail = existsSync(logPath) ? readRegularFileNoFollow(logPath, keepBytes).bytes : Buffer.alloc(0);
       writeFileAtomicNoFollow(logPath, Buffer.concat([tail, chunk]).subarray(-maxFileBytes).toString("utf8"), PRIVATE_FILE_MODE);
       return;
@@ -209,8 +232,17 @@ export function ensureAssistantWorkspaceLayout(baseDir?: string): AssistantWorks
   return { rootDir: rootReal, ...dirs, registryPath: join(dirs.servicesDir, "registry.json") };
 }
 
+function assertSafeUnitText(raw: string, fieldName: string): void {
+  if (UNSAFE_UNIT_CTRL_RE.test(raw)) {
+    throw new AssistantWorkspaceError("bad_request", `${fieldName} 禁止包含换行符或非法控制字符`);
+  }
+}
+
 const escapeXml = (raw: string): string =>
-  raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+  raw.replace(UNSAFE_UNIT_CTRL_RE, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+const escapeSystemdValue = (raw: string): string =>
+  raw.replace(UNSAFE_UNIT_CTRL_RE, " ").replace(/%/g, "%%");
 
 /** Renders a safe macOS `launchd` plist for a managed assistant background service. */
 export function renderLaunchdPlist(
@@ -240,33 +272,33 @@ export function renderLaunchdPlist(
   ].join("\n");
 }
 
-const quoteSystemdArg = (arg: string): string =>
-  /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg) ? arg : `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "$$")}"`;
+function quoteSystemdArg(arg: string): string {
+  const escaped = escapeSystemdValue(arg);
+  if (/^[A-Za-z0-9_./:@+=,-]+$/.test(escaped)) return escaped;
+  return `"${escaped.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "$$")}"`;
+}
 
-/** Renders a safe Linux `systemd --user` unit file for a managed assistant background service. */
+/** Renders a safe Linux `systemd --user` unit file with `%` specifier & newline injection neutralized. */
 export function renderSystemdUserUnit(
   spec: Required<Pick<AssistantManagedServiceSpec, "id" | "command" | "args" | "cwd" | "autoRestart">> & { label?: string; env?: Record<string, string> },
   logPath: string,
 ): string {
   const execStart = [spec.command, ...spec.args].map(quoteSystemdArg).join(" ");
   const envLines = Object.entries(spec.env ?? {}).map(([k, v]) => `Environment=${quoteSystemdArg(`${k}=${v}`)}`);
+  const safeLabel = escapeSystemdValue(spec.label || spec.id);
+  const safeLog = escapeSystemdValue(logPath);
   return [
-    "[Unit]", `Description=Herdr Pocket Assistant Service (${spec.label || spec.id})`, "After=network.target", "",
+    "[Unit]", `Description=Herdr Pocket Assistant Service (${safeLabel})`, "After=network.target", "",
     "[Service]", "Type=simple", `WorkingDirectory=${quoteSystemdArg(spec.cwd)}`, `ExecStart=${execStart}`,
-    `Restart=${spec.autoRestart ? "on-failure" : "no"}`, "RestartSec=2",
-    `StandardOutput=append:${logPath}`, `StandardError=append:${logPath}`, ...envLines, "",
+    `Restart=${spec.autoRestart ? "on-failure" : "no"}`, `RestartSec=${SYSTEMD_RESTART_SEC}`,
+    `StandardOutput=append:${safeLog}`, `StandardError=append:${safeLog}`, ...envLines, "",
     "[Install]", "WantedBy=default.target", "",
   ].join("\n");
 }
 
 export interface SupervisedServiceRuntimeSpec {
-  id: string;
-  label: string;
-  command: string;
-  args: string[];
-  cwd: string;
-  env: Record<string, string>;
-  autoRestart: boolean;
+  id: string; label: string; command: string; args: string[]; cwd: string;
+  env: Record<string, string>; autoRestart: boolean;
 }
 
 export interface AssistantServiceSupervisor {
@@ -275,13 +307,21 @@ export interface AssistantServiceSupervisor {
   start(spec: SupervisedServiceRuntimeSpec, layout: AssistantWorkspaceLayout, logPath: string): Promise<{ pid?: number }>;
   stop(id: string): Promise<void>;
   restart(spec: SupervisedServiceRuntimeSpec, layout: AssistantWorkspaceLayout, logPath: string): Promise<{ pid?: number }>;
+  isAlive?(id: string, pid?: number): boolean;
   close?(): void;
 }
 
-/** Bounded child-process watchdog supervisor (`shell: false`, bounded log file, clean teardown). */
+function signalProcessGroup(child: ChildProcess, sig: NodeJS.Signals): void {
+  if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+    try { process.kill(-child.pid, sig); return; } catch { /* fall back to direct child kill */ }
+  }
+  try { child.kill(sig); } catch { /* already exited */ }
+}
+
+/** Bounded child-process watchdog supervisor (`shell: false`, process-group teardown, `'error'` safe). */
 export class WatchdogServiceSupervisor implements AssistantServiceSupervisor {
   readonly kind: AssistantServiceSupervisorKind;
-  private readonly procs = new Map<string, { child: ChildProcess; stopping: boolean; restartAttempts: number; timer?: NodeJS.Timeout }>();
+  private readonly procs = new Map<string, { child: ChildProcess; stopping: boolean; restartAttempts: number; timer?: NodeJS.Timeout; killTimer?: NodeJS.Timeout }>();
   private readonly platform: NodeJS.Platform;
 
   constructor(platform: NodeJS.Platform = process.platform) {
@@ -310,37 +350,50 @@ export class WatchdogServiceSupervisor implements AssistantServiceSupervisor {
     return this.spawnOne(spec, layout, logPath, 0);
   }
 
-  private spawnOne(spec: SupervisedServiceRuntimeSpec, layout: AssistantWorkspaceLayout, logPath: string, restartAttempts: number): { pid?: number } {
-    const child = spawn(spec.command, spec.args, {
-      cwd: spec.cwd,
-      env: { ...process.env, ...spec.env },
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+  private spawnOne(spec: SupervisedServiceRuntimeSpec, layout: AssistantWorkspaceLayout, logPath: string, restartAttempts: number): Promise<{ pid?: number }> {
+    return new Promise((resolveStart, rejectStart) => {
+      const maxBytes = ASSISTANT_FIVE_LAYER_LIMITS.serviceLogFileMaxBytes;
+      let settled = false;
+      const child = spawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        env: { ...process.env, ...spec.env },
+        shell: false,
+        detached: process.platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      const entry: { child: ChildProcess; stopping: boolean; restartAttempts: number; timer?: NodeJS.Timeout; killTimer?: NodeJS.Timeout } = {
+        child, stopping: false, restartAttempts,
+      };
+      this.procs.set(spec.id, entry);
+
+      child.on("error", (err) => {
+        if (this.procs.get(spec.id) === entry) this.procs.delete(spec.id);
+        appendBoundedLogNoFollow(logPath, Buffer.from(`[watchdog] spawn error: ${err.message}\n`, "utf8"), maxBytes);
+        if (!settled) { settled = true; rejectStart(err); }
+      });
+      child.on("spawn", () => {
+        if (!settled) { settled = true; resolveStart({ pid: child.pid }); }
+      });
+      child.stdout?.on("data", (buf: Buffer) => appendBoundedLogNoFollow(logPath, buf, maxBytes));
+      child.stderr?.on("data", (buf: Buffer) => appendBoundedLogNoFollow(logPath, buf, maxBytes));
+      child.on("exit", (code, signal) => {
+        if (entry.killTimer) clearTimeout(entry.killTimer);
+        if (this.procs.get(spec.id) !== entry) return;
+        if (entry.stopping) { this.procs.delete(spec.id); return; }
+        appendBoundedLogNoFollow(logPath, Buffer.from(`[watchdog] exited code=${code ?? "null"} signal=${signal ?? "null"}\n`, "utf8"), maxBytes);
+        if (spec.autoRestart && entry.restartAttempts < WATCHDOG_MAX_CONSECUTIVE_RESTARTS) {
+          const delay = Math.min(WATCHDOG_RESTART_MAX_MS, WATCHDOG_RESTART_BASE_MS * 2 ** entry.restartAttempts);
+          entry.timer = setTimeout(() => {
+            if (entry.stopping || this.procs.get(spec.id) !== entry) return;
+            void this.spawnOne(spec, layout, logPath, entry.restartAttempts + 1).catch(() => undefined);
+          }, delay);
+          entry.timer.unref?.();
+        } else {
+          this.procs.delete(spec.id);
+        }
+      });
     });
-    const entry: { child: ChildProcess; stopping: boolean; restartAttempts: number; timer?: NodeJS.Timeout } = {
-      child, stopping: false, restartAttempts,
-    };
-    this.procs.set(spec.id, entry);
-    const maxBytes = ASSISTANT_FIVE_LAYER_LIMITS.serviceLogFileMaxBytes;
-    child.stdout?.on("data", (buf: Buffer) => appendBoundedLogNoFollow(logPath, buf, maxBytes));
-    child.stderr?.on("data", (buf: Buffer) => appendBoundedLogNoFollow(logPath, buf, maxBytes));
-    child.on("exit", (code, signal) => {
-      if (this.procs.get(spec.id) !== entry) return;
-      if (entry.stopping) { this.procs.delete(spec.id); return; }
-      appendBoundedLogNoFollow(logPath, Buffer.from(`[watchdog] exited code=${code ?? "null"} signal=${signal ?? "null"}\n`, "utf8"), maxBytes);
-      if (spec.autoRestart && entry.restartAttempts < WATCHDOG_MAX_CONSECUTIVE_RESTARTS) {
-        const delay = Math.min(WATCHDOG_RESTART_MAX_MS, WATCHDOG_RESTART_BASE_MS * 2 ** entry.restartAttempts);
-        entry.timer = setTimeout(() => {
-          if (entry.stopping || this.procs.get(spec.id) !== entry) return;
-          this.spawnOne(spec, layout, logPath, entry.restartAttempts + 1);
-        }, delay);
-        entry.timer.unref?.();
-      } else {
-        this.procs.delete(spec.id);
-      }
-    });
-    return { pid: child.pid };
   }
 
   async stop(id: string): Promise<void> {
@@ -349,12 +402,24 @@ export class WatchdogServiceSupervisor implements AssistantServiceSupervisor {
     entry.stopping = true;
     if (entry.timer) clearTimeout(entry.timer);
     this.procs.delete(id);
-    if (!entry.child.killed && entry.child.exitCode === null) entry.child.kill("SIGTERM");
+    if (!entry.child.killed && entry.child.exitCode === null) {
+      signalProcessGroup(entry.child, "SIGTERM");
+      entry.killTimer = setTimeout(() => {
+        if (entry.child.exitCode === null) signalProcessGroup(entry.child, "SIGKILL");
+      }, STOP_SIGKILL_GRACE_MS);
+      entry.killTimer.unref?.();
+    }
   }
 
   async restart(spec: SupervisedServiceRuntimeSpec, layout: AssistantWorkspaceLayout, logPath: string): Promise<{ pid?: number }> {
     await this.stop(spec.id);
     return this.start(spec, layout, logPath);
+  }
+
+  isAlive(id: string, pid?: number): boolean {
+    const entry = this.procs.get(id);
+    if (entry) return entry.child.exitCode === null && isPidAlive(entry.child.pid);
+    return isPidAlive(pid);
   }
 
   close(): void {
@@ -366,8 +431,9 @@ export class WatchdogServiceSupervisor implements AssistantServiceSupervisor {
 export function createMockServiceSupervisor(opts: { platform?: NodeJS.Platform; basePid?: number } = {}): AssistantServiceSupervisor & {
   readonly calls: Array<{ op: "install" | "start" | "stop" | "restart"; id: string }>;
   readonly running: Map<string, number>;
+  simulateCrash(id: string): void;
 } {
-  let nextPid = opts.basePid ?? 41_000;
+  let nextPid = opts.basePid ?? DEFAULT_MOCK_BASE_PID;
   const calls: Array<{ op: "install" | "start" | "stop" | "restart"; id: string }> = [];
   const running = new Map<string, number>();
   const platform = opts.platform ?? process.platform;
@@ -375,6 +441,8 @@ export function createMockServiceSupervisor(opts: { platform?: NodeJS.Platform; 
     kind: "mock",
     calls,
     running,
+    simulateCrash(id: string) { running.delete(id); },
+    isAlive(id: string) { return running.has(id); },
     async install(spec, layout, logPath) {
       calls.push({ op: "install", id: spec.id });
       const isDarwin = platform === "darwin";
@@ -390,10 +458,7 @@ export function createMockServiceSupervisor(opts: { platform?: NodeJS.Platform; 
       appendBoundedLogNoFollow(logPath, Buffer.from(`[mock-supervisor] started ${spec.id} pid=${pid}\n`, "utf8"), ASSISTANT_FIVE_LAYER_LIMITS.serviceLogFileMaxBytes);
       return { pid };
     },
-    async stop(id) {
-      calls.push({ op: "stop", id });
-      running.delete(id);
-    },
+    async stop(id) { calls.push({ op: "stop", id }); running.delete(id); },
     async restart(spec, _layout, logPath) {
       calls.push({ op: "restart", id: spec.id });
       const pid = ++nextPid;
@@ -406,12 +471,8 @@ export function createMockServiceSupervisor(opts: { platform?: NodeJS.Platform; 
 
 interface PersistedServiceEntry { record: AssistantManagedServiceRecord; env: Record<string, string> }
 interface PersistedRegistryFile { version: 1; services: PersistedServiceEntry[] }
-
 export interface AssistantServiceManagerOptions {
-  baseDir?: string;
-  allowedRoots?: readonly string[];
-  supervisor?: AssistantServiceSupervisor;
-  now?: () => number;
+  baseDir?: string; allowedRoots?: readonly string[]; supervisor?: AssistantServiceSupervisor; now?: () => number;
 }
 
 export class AssistantServiceManager {
@@ -437,6 +498,24 @@ export class AssistantServiceManager {
     return prev.catch(() => undefined).then(fn).finally(() => release());
   }
 
+  private checkRecordAlive(record: AssistantManagedServiceRecord): boolean {
+    if (this.supervisor.isAlive) return this.supervisor.isAlive(record.id, record.pid);
+    return isPidAlive(record.pid);
+  }
+
+  private reconcileLiveness(): boolean {
+    let changed = false;
+    const now = this.now();
+    for (const entry of this.entries.values()) {
+      if (entry.record.status === "running" && !this.checkRecordAlive(entry.record)) {
+        entry.record = { ...entry.record, status: "stopped", pid: undefined, lastStoppedAt: now, updatedAt: now };
+        changed = true;
+      }
+    }
+    if (changed) this.saveRegistry();
+    return changed;
+  }
+
   private loadRegistry(): void {
     this.entries.clear();
     if (!existsSync(this.layout.registryPath)) return;
@@ -452,6 +531,7 @@ export class AssistantServiceManager {
         env: item.env && typeof item.env === "object" ? { ...item.env } : {},
       });
     }
+    this.reconcileLiveness();
   }
 
   private saveRegistry(): void {
@@ -464,8 +544,8 @@ export class AssistantServiceManager {
     const id = typeof raw.id === "string" ? raw.id.trim() : "";
     if (!ASSISTANT_SERVICE_ID_RE.test(id)) throw new AssistantWorkspaceError("bad_request", "服务 ID 仅允许小写字母、数字及 ._-（1~64 位）");
     const command = typeof raw.command === "string" ? raw.command.trim() : "";
-    if (!command || command.length > MAX_COMMAND_CHARS || COMMAND_SHELL_META_RE.test(command)) {
-      throw new AssistantWorkspaceError("bad_request", "启动命令必须是单个可执行程序路径或名称，禁止包含空格或 Shell 元字符");
+    if (!command || command.length > MAX_COMMAND_CHARS || COMMAND_SHELL_META_RE.test(command) || UNSAFE_UNIT_CTRL_RE.test(command)) {
+      throw new AssistantWorkspaceError("bad_request", "启动命令必须是单个可执行程序路径或名称，禁止包含空格、控制字符或 Shell 元字符");
     }
     const rawArgs = raw.args ?? [];
     if (!Array.isArray(rawArgs) || rawArgs.length > ASSISTANT_FIVE_LAYER_LIMITS.maxServiceArgs) {
@@ -473,9 +553,8 @@ export class AssistantServiceManager {
     }
     const args: string[] = [];
     for (const a of rawArgs) {
-      if (typeof a !== "string" || a.includes("\0") || a.length > MAX_ARG_CHARS) {
-        throw new AssistantWorkspaceError("bad_request", "命令参数包含无效字符或超长内容");
-      }
+      if (typeof a !== "string" || a.length > MAX_ARG_CHARS) throw new AssistantWorkspaceError("bad_request", "命令参数类型无效或超长");
+      assertSafeUnitText(a, "命令参数");
       args.push(a);
     }
     const cwd = raw.cwd
@@ -493,15 +572,16 @@ export class AssistantServiceManager {
         if (!ENV_KEY_RE.test(k) || k.length > MAX_ENV_KEY_CHARS || BLOCKED_ENV_KEYS.has(k.toUpperCase())) {
           throw new AssistantWorkspaceError("forbidden", `不允许设置环境变量 ${k}`);
         }
-        if (typeof v !== "string" || v.includes("\0") || v.length > MAX_ENV_VAL_CHARS) {
-          throw new AssistantWorkspaceError("bad_request", `环境变量 ${k} 的值无效`);
-        }
+        if (typeof v !== "string" || v.length > MAX_ENV_VAL_CHARS) throw new AssistantWorkspaceError("bad_request", `环境变量 ${k} 的值无效`);
+        assertSafeUnitText(v, `环境变量 ${k}`);
         env[k] = v;
       }
     }
-    const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim().slice(0, 80) : id;
-    const description = typeof raw.description === "string" && raw.description.trim() ? raw.description.trim().slice(0, 240) : undefined;
-    return { id, label, command, args, cwd, env, autoRestart: raw.autoRestart !== false, ...(description ? { description } : {}) };
+    const rawLabel = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim().slice(0, MAX_LABEL_CHARS) : id;
+    assertSafeUnitText(rawLabel, "服务标签");
+    const description = typeof raw.description === "string" && raw.description.trim() ? raw.description.trim().slice(0, MAX_DESCRIPTION_CHARS) : undefined;
+    if (description !== undefined) assertSafeUnitText(description, "服务描述");
+    return { id, label: rawLabel, command, args, cwd, env, autoRestart: raw.autoRestart !== false, ...(description ? { description } : {}) };
   }
 
   resolvePath(relativeOrAbsPath: string): string {
@@ -509,6 +589,7 @@ export class AssistantServiceManager {
   }
 
   list(params: AssistantServiceListParams = {}): AssistantServiceListResult {
+    this.reconcileLiveness();
     const statusFilter = params.status ?? "all";
     const services = [...this.entries.values()]
       .map((e) => ({ ...e.record }))
@@ -530,6 +611,7 @@ export class AssistantServiceManager {
       let status: AssistantManagedServiceRecord["status"] = "registered";
       let pid: number | undefined;
       let lastStartedAt = prev?.lastStartedAt;
+      let lastStoppedAt = prev?.lastStoppedAt;
       let lastError: string | undefined;
 
       if (params.start !== false) {
@@ -542,7 +624,13 @@ export class AssistantServiceManager {
           status = "failed";
           lastError = err instanceof Error ? err.message : String(err);
         }
+      } else if (prev) {
+        // Re-registering with start=false stops any existing running process to prevent orphans.
+        await this.supervisor.stop(spec.id);
+        status = "stopped";
+        lastStoppedAt = now;
       }
+
       const record: AssistantManagedServiceRecord = {
         id: spec.id, label: spec.label, command: spec.command, args: spec.args, cwd: spec.cwd,
         envKeys: Object.keys(spec.env).sort(), autoRestart: spec.autoRestart,
@@ -553,7 +641,7 @@ export class AssistantServiceManager {
         restartCount: prev?.restartCount ?? 0, ...(lastError ? { lastError } : {}),
         createdAt: prev?.createdAt ?? now, updatedAt: now,
         ...(lastStartedAt !== undefined ? { lastStartedAt } : {}),
-        ...(prev?.lastStoppedAt !== undefined ? { lastStoppedAt: prev.lastStoppedAt } : {}),
+        ...(lastStoppedAt !== undefined ? { lastStoppedAt } : {}),
       };
       this.entries.set(spec.id, { record, env: spec.env });
       this.saveRegistry();
@@ -567,16 +655,27 @@ export class AssistantServiceManager {
       if (!ASSISTANT_SERVICE_ID_RE.test(id)) throw new AssistantWorkspaceError("bad_request", "无效的服务 ID");
       const entry = this.entries.get(id);
       if (!entry) throw new AssistantWorkspaceError("not_found", `未找到托管服务「${id}」`);
+      // Re-validate persisted spec, cwd, and logPath against disk tampering before restarting.
+      const revalidated = this.validateSpec({
+        id: entry.record.id, label: entry.record.label, command: entry.record.command,
+        args: entry.record.args, cwd: entry.record.cwd, env: entry.env,
+        autoRestart: entry.record.autoRestart, description: entry.record.description,
+      });
+      const safeLogPath = resolveWorkspacePathSafe(this.layout.logsDir, `${id}.log`, { allowAbsoluteInside: false });
       const now = this.now();
-      const started = await this.supervisor.restart(
-        { id: entry.record.id, label: entry.record.label, command: entry.record.command, args: entry.record.args, cwd: entry.record.cwd, env: entry.env, autoRestart: entry.record.autoRestart },
-        this.layout,
-        entry.record.logPath,
-      );
-      entry.record = {
-        ...entry.record, status: "running", ...(started.pid !== undefined ? { pid: started.pid } : {}),
-        restartCount: entry.record.restartCount + 1, lastError: undefined, lastStartedAt: now, updatedAt: now,
-      };
+      try {
+        const started = await this.supervisor.restart(revalidated, this.layout, safeLogPath);
+        entry.record = {
+          ...entry.record, cwd: revalidated.cwd, logPath: safeLogPath, status: "running",
+          ...(started.pid !== undefined ? { pid: started.pid } : {}),
+          restartCount: entry.record.restartCount + 1, lastError: undefined, lastStartedAt: now, updatedAt: now,
+        };
+      } catch (err) {
+        entry.record = {
+          ...entry.record, cwd: revalidated.cwd, logPath: safeLogPath, status: "failed",
+          pid: undefined, lastError: err instanceof Error ? err.message : String(err), updatedAt: now,
+        };
+      }
       this.saveRegistry();
       return { service: { ...entry.record } };
     });

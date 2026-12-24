@@ -198,6 +198,11 @@ export class Store {
     return new WorkspaceStore(this.db, sealer);
   }
 
+  /** Returns the Store's shared fallback Sealer when no external Sealer file was provided. */
+  defaultSealer(): Sealer {
+    return (this.fallbackSealer ??= new Sealer(null));
+  }
+
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
     const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
     return new MemoryMeshStore(this.db, activeSealer, opts);

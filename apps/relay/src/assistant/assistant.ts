@@ -302,15 +302,38 @@ import {
   type TurnMemoryContext,
 } from "./promptCompiler.ts";
 import {
-  argSummary, buildCalendarTaskFromInput, buildQuietGoalProgressEvent, CALENDAR_NOTICE_BODY_MAX_CHARS,
-  findPendingBlockedToolCall, hasRecentAssistantBrowserHandoff, hashTerminalForWakeFingerprint, hashWakeContent,
-  headTail, INTERACTIVE_EXPLORATION_TOOLS, NON_PROGRESS_WAKE_VERDICTS, normalizeNoticeTextForDedup,
-  normalizeTerminalForWakeFingerprint, promisesLookWithoutTools, renderEvents, resolveQuietTurnDisposition,
-  resolveScheduledTaskDueAt, resolveTurnRoundBudget, splitCalendarNoticeBodyAndDetails, tail, toolInput,
+  argSummary,
+  buildCalendarTaskFromInput,
+  buildQuietGoalProgressEvent,
+  CALENDAR_NOTICE_BODY_MAX_CHARS,
+  findPendingBlockedToolCall,
+  hasRecentAssistantBrowserHandoff,
+  hashTerminalForWakeFingerprint,
+  hashWakeContent,
+  headTail,
+  INTERACTIVE_EXPLORATION_TOOLS,
+  NON_PROGRESS_WAKE_VERDICTS,
+  normalizeNoticeTextForDedup,
+  normalizeTerminalForWakeFingerprint,
+  promisesLookWithoutTools,
+  renderEvents,
+  resolveQuietTurnDisposition,
+  resolveScheduledTaskDueAt,
+  resolveTurnRoundBudget,
+  splitCalendarNoticeBodyAndDetails,
+  tail,
+  toolInput,
 } from "./quietRuns.ts";
-import { buildBuiltinTools, CALENDAR_TRIGGER_TOOLS, describeRelayToolRunningTitle, READ_ONLY_TOOLS, selectToolsForTurn, WAKE_TOOLS } from "./toolRegistry.ts";
+import {
+  buildBuiltinTools,
+  CALENDAR_TRIGGER_TOOLS,
+  describeRelayToolRunningTitle,
+  READ_ONLY_TOOLS,
+  selectToolsForTurn,
+  WAKE_TOOLS,
+} from "./toolRegistry.ts";
 import type { Sealer } from "./configstore.ts";
-import { checkToolSafetyBoundary, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
+import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import {
   ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET,
   ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
@@ -886,6 +909,7 @@ export class Assistant {
   readonly turnSlots: TurnSlots;
   readonly fiveLayer: FiveLayerRuntime;
   private pendingMailboxEntryId: string | null = null;
+  private pendingInternalWakePrompt: string | null = null;
   private boardSig = "";
   private timers = new Set<NodeJS.Timeout>();
   private reminderTimer: NodeJS.Timeout;
@@ -953,6 +977,7 @@ export class Assistant {
     this.turnMailbox = opts.turnMailbox ?? this.store.turnMailbox(undefined, { now: () => this.now() });
     this.fiveLayer = createFiveLayerRuntime({
       store: this.store, sealer: opts.sealer, mailbox: this.turnMailbox, now: () => this.now(),
+      getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
@@ -2214,29 +2239,15 @@ export class Assistant {
     return built.block;
   }
 
-  private buildUserMemoryPrompt(
-    currentQuery: string,
-    recordRecall: boolean,
-    occasion?: string,
-  ): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
+  private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
     const built = buildSplitUserMemoryPrompt({
-      memoryMesh: this.memoryMesh,
-      nowMs: this.now(),
-      currentQuery,
-      recordRecall,
-      occasion,
-      cachedCore: this.coreMemoryPromptCache,
-      onTelemetry: (data) => {
-        this.event({ kind: "assistant.memory", level: "info", msg: "memory prompt injection", data });
-      },
+      memoryMesh: this.memoryMesh, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache,
+      onTelemetry: (data) => { this.event({ kind: "assistant.memory", level: "info", msg: "memory prompt injection", data }); },
     });
     this.coreMemoryPromptCache = built.nextCache;
-    return {
-      block: built.block,
-      stableCoreBlock: built.stableCoreBlock,
-      dynamicRecalledBlock: built.dynamicRecalledBlock,
-      memoryContext: built.memoryContext,
-    };
+    const structuredBlock = this.fiveLayer.structuredMemory.buildStablePromptBlock();
+    const stableCoreBlock = [built.stableCoreBlock, structuredBlock].filter(Boolean).join("\n\n");
+    return { block: built.block, stableCoreBlock, dynamicRecalledBlock: built.dynamicRecalledBlock, memoryContext: built.memoryContext };
   }
 
   settings(): AssistantSettings {
@@ -2710,6 +2721,7 @@ export class Assistant {
   private drainMailbox(channel: MailboxChannel = "main"): boolean {
     if (channel !== "main" || this.closed || this.queued || this.activeForegroundTurn || this.pendingMailboxEntryId) return false;
     const entry = this.turnMailbox.claimNext("main"); if (!entry) return false;
+    if (entry.meta?.internalSystemWake === true) { this.queuedTurnCancelled = false; this.pendingMailboxEntryId = entry.id; this.pendingInternalWakePrompt = entry.text; this.schedule(); return true; }
     this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id); return true;
   }
 
@@ -3495,29 +3507,19 @@ export class Assistant {
       try {
         const report = evaluateHumanLikeness(sample, { casualShortReply: sample.length < 40 });
         this.event({
-          kind: "assistant.turn",
-          level: report.passed ? "info" : "warn",
+          kind: "assistant.turn", level: report.passed ? "info" : "warn",
           msg: `human-likeness(${occasion}) score=${report.score} passed=${report.passed} violations=${report.violations.length}`,
-          data: {
-            occasion,
-            metric: "human_likeness",
-            humanLikenessScore: report.score,
-            humanLikenessPassed: report.passed,
-            charCount: report.charCount,
-            sentenceCount: report.sentenceCount,
-            violationCount: report.violations.length,
-            violationKinds: report.violations.map((v) => v.kind).join(",") || undefined,
-          },
+          data: { occasion, metric: "human_likeness", humanLikenessScore: report.score, humanLikenessPassed: report.passed, charCount: report.charCount, sentenceCount: report.sentenceCount, violationCount: report.violations.length, violationKinds: report.violations.map((v) => v.kind).join(",") || undefined },
         });
-      } catch {
-        // Telemetry must never disrupt main replies.
-      }
+      } catch { /* telemetry must never disrupt main replies */ }
     });
   }
 
   private async answer(): Promise<void> {
     const mailboxEntryId = this.pendingMailboxEntryId;
+    const internalWakePrompt = this.pendingInternalWakePrompt;
     this.pendingMailboxEntryId = null;
+    this.pendingInternalWakePrompt = null;
     if (this.closed) { this.turnMailbox.settleInFlight(mailboxEntryId, "server_shutdown"); return; }
     const turnClearSeq = this.clearSeq;
     const draftId = newId("a");
@@ -3553,18 +3555,17 @@ export class Assistant {
       startedAtMs: t0,
       firstTextAtMs: null,
     };
-    const who = [...new Set(this.askers.splice(0))].join(",") || "app";
+    const who = internalWakePrompt ? "system_wake" : ([...new Set(this.askers.splice(0))].join(",") || "app");
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
-    const asked =
-      latestUser?.text?.trim() ||
-      (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : "");
-    const turnSourceDevice = latestUser?.sourceDevice;
+    const asked = internalWakePrompt ?? (latestUser?.text?.trim() || (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : ""));
+    const turnSourceDevice = internalWakePrompt ? undefined : latestUser?.sourceDevice;
     try {
-      const bgReply = this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
+      const bgReply = internalWakePrompt ? null : this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
       if (bgReply !== null) {
         return;
       }
-      const run = await this.run(this.messagesFromThread(), {
+      const runMessages = internalWakePrompt ? [...this.messagesFromThread(), { role: "user" as const, content: `[系统事件唤醒]\n${internalWakePrompt}` }] : this.messagesFromThread();
+      const run = await this.run(runMessages, {
         occasion: "text",
         reportBusy: true,
         draftItemId: draftId,
@@ -5583,8 +5584,18 @@ export class Assistant {
     }
     const blocked = disabledBuiltinToolMessage(name, this.pluginMap());
     if (blocked) return { out: blocked };
-    const safetyBlocked = checkToolSafetyBoundary(name, input, this.fiveLayer, !this.direct(turn));
-    if (safetyBlocked) return safetyBlocked;
+    const isManagedChannelReply = Object.values(CHANNEL_REPLY_TOOL_MAP).includes(name);
+    const rawChannelReplyConfirmed = isManagedChannelReply && input.confirmed === true;
+    const safetyCheck = evaluateToolSafetyBoundaryForTurn(name, input, this.fiveLayer, {
+      askFirst: !this.direct(turn),
+      ownerDelegatedBrowserResume: this.isOwnerDelegatedResumeTurn(turn),
+      singleOutboundGatewayManaged: isManagedChannelReply,
+    });
+    if (safetyCheck.blocked) {
+      this.propose({ kind: "safety_boundary", summary: safetyCheck.approvalCard.summary, toolName: safetyCheck.approvalCard.toolName, safetyActionId: safetyCheck.approvalCard.actionId, safetyPayloadHash: safetyCheck.approvalCard.payloadHash, args: safetyCheck.approvalCard.redactedArgs }, "pending");
+      return safetyCheck.result;
+    }
+    input = rawChannelReplyConfirmed ? { ...safetyCheck.sanitizedArgs, confirmed: true } : safetyCheck.sanitizedArgs;
     switch (name) {
       case "list_agents": {
         const status = typeof input.status === "string" ? input.status : "all";
@@ -6095,6 +6106,7 @@ export class Assistant {
           this.host.toViewers({ type: "assistant_item", item: claim.item });
         }
         if (claim.status === "claimed") {
+          if (act.kind === "safety_boundary" && act.safetyActionId) this.fiveLayer.safetyApprovals.reject(act.safetyActionId);
           this.event({ kind: "action", msg: `${act.kind} cancelled: ${act.summary}` });
           return { out: "取消了", step: "取消了一个操作" };
         }
@@ -7112,7 +7124,7 @@ export class Assistant {
       }
       default: {
         const fiveLayerRes = await executeFiveLayerTool(name, input, {
-          runtime: this.fiveLayer, askFirst: !this.direct(turn),
+          runtime: this.fiveLayer, askFirst: !this.direct(turn), preVerifiedDecision: safetyCheck.decision,
           resolveHostDeviceId: (ref) => (typeof ref === "string" && ref.trim() ? this.resolveDevice(ref) : this.host.devices().find((d) => d.kind === "host" && d.online)?.id ?? this.resolveDevice(ref)),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
         });
@@ -7289,7 +7301,7 @@ export class Assistant {
   }
 
   private findAction(id: unknown): AssistantItem {
-    const it = this.items.find((x) => x.action && x.action.id === id);
+    const it = this.items.find((x) => x.action && (x.action.id === id || x.action.safetyActionId === id));
     if (!it) throw new Error("没有这个操作");
     if (it.action!.state === "pending" && this.now() - it.action!.createdAt > ACTION_TTL_MS) {
       return this.put({ ...it, action: { ...it.action!, state: "expired", result: "等了 10 分钟没确认，作废了。" } });
@@ -7297,39 +7309,19 @@ export class Assistant {
     return it;
   }
 
-  /**
-   * The person pressed a button on the action card.
-   * Uses SQLite `BEGIN IMMEDIATE` atomic compare-and-swap so 50 concurrent confirm clicks execute
-   * strictly once; validates optional `payloadHash` (409 Conflict on mismatch) while staying 100%
-   * compatible with legacy clients omitting `payloadHash`.
-   */
-  async decide(
-    actionId: string,
-    decision: "confirm" | "cancel",
-    opts?: { payloadHash?: string },
-  ): Promise<AssistantItem> {
-    const existing = this.items.find((x) => x.action && x.action.id === actionId);
+  /** Atomic CAS action decision (`BEGIN IMMEDIATE` single-winner, optional `payloadHash` 409 check). */
+  async decide(actionId: string, decision: "confirm" | "cancel", opts?: { payloadHash?: string }): Promise<AssistantItem> {
+    const existing = this.items.find((x) => x.action && (x.action.id === actionId || x.action.safetyActionId === actionId));
     if (!existing) throw new Error("没有这个操作");
     const targetState = decision === "cancel" ? "cancelled" : "running";
-    const claim = this.store.claimAssistantAction<AssistantItem>(existing.id, actionId, {
-      nowMs: this.now(),
-      ttlMs: ACTION_TTL_MS,
-      expectedPayloadHash: opts?.payloadHash,
-      targetState,
-    });
+    const claim = this.store.claimAssistantAction<AssistantItem>(existing.id, existing.action!.id, { nowMs: this.now(), ttlMs: ACTION_TTL_MS, expectedPayloadHash: opts?.payloadHash, targetState });
     if (claim.status === "not_found") throw new Error("没有这个操作");
-    if (claim.status === "conflict") {
-      throw new ActionConflictError(actionId, opts?.payloadHash, claim.item?.action?.payloadHash);
-    }
+    if (claim.status === "conflict") throw new ActionConflictError(actionId, opts?.payloadHash, claim.item?.action?.payloadHash);
     const synced = claim.item ? syncActionItemInMemory(this.items, claim.item) : existing;
-    if (claim.status === "expired") {
-      this.host.toViewers({ type: "assistant_item", item: synced });
-      return synced;
-    }
-    if (claim.status === "already_decided") {
-      return synced;
-    }
+    if (claim.status === "expired") { this.host.toViewers({ type: "assistant_item", item: synced }); return synced; }
+    if (claim.status === "already_decided") return synced;
     if (decision === "cancel") {
+      if (synced.action!.kind === "safety_boundary" && synced.action!.safetyActionId) this.fiveLayer.safetyApprovals.reject(synced.action!.safetyActionId);
       this.event({ kind: "action", msg: `${synced.action!.kind} cancelled in the app: ${synced.action!.summary}`, device: synced.action!.device });
       this.host.toViewers({ type: "assistant_item", item: synced });
       return synced;
@@ -7339,71 +7331,36 @@ export class Assistant {
     return this.items.find((x) => x.id === synced.id) ?? synced;
   }
 
-  /**
-   * Atomically invalidates an existing pending action matching `expectedPayloadHash` and
-   * proposes a revised action with a fresh `payloadHash`.
-   */
-  editAction(
-    actionId: string,
-    expectedPayloadHash: string,
-    nextDraft: Omit<AssistantAction, "id" | "state" | "createdAt">,
-  ): AssistantItem {
+  /** Atomically invalidates an existing pending action matching `expectedPayloadHash` and proposes a revised action. */
+  editAction(actionId: string, expectedPayloadHash: string, nextDraft: Omit<AssistantAction, "id" | "state" | "createdAt">): AssistantItem {
     const existing = this.items.find((x) => x.action && x.action.id === actionId);
     if (!existing) throw new Error("没有这个操作");
-    const claim = this.store.claimAssistantAction<AssistantItem>(existing.id, actionId, {
-      nowMs: this.now(),
-      ttlMs: ACTION_TTL_MS,
-      expectedPayloadHash,
-      targetState: "cancelled",
-      cancelResult: "已修改并重新生成",
-    });
+    const claim = this.store.claimAssistantAction<AssistantItem>(existing.id, actionId, { nowMs: this.now(), ttlMs: ACTION_TTL_MS, expectedPayloadHash, targetState: "cancelled", cancelResult: "已修改并重新生成" });
     if (claim.status === "not_found") throw new Error("没有这个操作");
-    if (claim.status === "conflict") {
-      throw new ActionConflictError(actionId, expectedPayloadHash, claim.item?.action?.payloadHash);
-    }
-    if (claim.item) {
-      syncActionItemInMemory(this.items, claim.item);
-      this.host.toViewers({ type: "assistant_item", item: claim.item });
-    }
-    if (claim.status !== "claimed") {
-      throw new ActionConflictError(actionId, expectedPayloadHash, claim.item?.action?.payloadHash);
-    }
+    if (claim.status === "conflict") throw new ActionConflictError(actionId, expectedPayloadHash, claim.item?.action?.payloadHash);
+    if (claim.item) { syncActionItemInMemory(this.items, claim.item); this.host.toViewers({ type: "assistant_item", item: claim.item }); }
+    if (claim.status !== "claimed") throw new ActionConflictError(actionId, expectedPayloadHash, claim.item?.action?.payloadHash);
     return this.propose(nextDraft, "pending");
   }
 
   private async execute(it: AssistantItem, alreadyClaimed = false): Promise<AssistantAction> {
     const act = it.action!;
-    if (!alreadyClaimed) {
-      this.put({ ...it, action: { ...act, state: "running" } });
-    }
+    if (!alreadyClaimed) this.put({ ...it, action: { ...act, state: "running" } });
     const t0 = Date.now();
     const { state, result } = await runAssistantActionExecution(act, {
-      now: () => this.now(),
-      agentByKey: (key) => this.agentByKey(key),
+      now: () => this.now(), agentByKey: (key) => this.agentByKey(key),
       callHostDirect: (dev, method, params, timeoutMs) => this.host.call(dev, method, params, timeoutMs),
       askHost: (dev, method, params, timeoutMs) => this.ask(dev, method, params, timeoutMs),
-      markTouched: (key, ts) => {
-        this.touched.set(key, ts);
-      },
-      addReminder: (r) => this.addReminder(r),
-      hasSeenAgent: (key) => this.seen.has(key),
-      watchFirstResult: (a) => this.watchFirstResult(a),
-      newReminderId: () => newId("r"),
+      markTouched: (key, ts) => { this.touched.set(key, ts); }, addReminder: (r) => this.addReminder(r),
+      hasSeenAgent: (key) => this.seen.has(key), watchFirstResult: (a) => this.watchFirstResult(a), newReminderId: () => newId("r"),
+      approveSafetyAction: (sid, hash) => { this.fiveLayer.safetyApprovals.approve(sid, hash); return `已批准系统安全审批单（${sid}），可按原参数执行一次`; },
     });
     const done: AssistantAction = { ...act, state, result };
     this.put({ ...it, action: done });
     this.event({
-      kind: "action",
-      level: state === "done" ? "info" : "warn",
-      msg: `${act.kind} ${state} ${Date.now() - t0}ms: ${act.summary} -> ${clip(oneLine(result), 200)}`,
-      device: act.device,
-      data: {
-        agent: act.agent,
-        launcher: act.launcher,
-        space: act.space ?? act.spaceName,
-        command: act.command,
-        said: act.said ? clip(oneLine(act.said), 200) : undefined,
-      },
+      kind: "action", level: state === "done" ? "info" : "warn",
+      msg: `${act.kind} ${state} ${Date.now() - t0}ms: ${act.summary} -> ${clip(oneLine(result), 200)}`, device: act.device,
+      data: { agent: act.agent, launcher: act.launcher, space: act.space ?? act.spaceName, command: act.command, said: act.said ? clip(oneLine(act.said), 200) : undefined },
     });
     return done;
   }

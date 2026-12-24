@@ -33,6 +33,8 @@ export const ASSISTANT_FIVE_LAYER_LIMITS = {
 
   /** Maximum concurrently executing parallel sub-agents in Relay. */
   maxConcurrentSubagents: 6,
+  /** Maximum queued sub-agents waiting behind active concurrency slots. */
+  maxQueuedSubagents: 32,
   /** Maximum retained terminal sub-agent job records in memory. */
   maxSubagentHistory: 100,
   /** Default timeout per sub-agent job (5 minutes). */
@@ -77,11 +79,15 @@ export const ASSISTANT_FIVE_LAYER_LIMITS = {
 } as const;
 
 export const MAX_CONCURRENT_SUBAGENTS = ASSISTANT_FIVE_LAYER_LIMITS.maxConcurrentSubagents;
+export const MAX_QUEUED_SUBAGENTS = ASSISTANT_FIVE_LAYER_LIMITS.maxQueuedSubagents;
 export const MAX_SUBAGENT_HISTORY = ASSISTANT_FIVE_LAYER_LIMITS.maxSubagentHistory;
 export const WEBHOOK_REPLAY_WINDOW_MS = ASSISTANT_FIVE_LAYER_LIMITS.webhookReplayWindowMs;
 export const DAILY_NOTE_RETENTION_DAYS = ASSISTANT_FIVE_LAYER_LIMITS.dailyNoteRetentionDays;
 export const VAULT_REF_PREFIX = ASSISTANT_FIVE_LAYER_LIMITS.vaultRefPrefix;
 export const REDACTED_SECRET_MARKER = ASSISTANT_FIVE_LAYER_LIMITS.redactedSecretMarker;
+
+/** Strict LLM tool identifier pattern required by Anthropic & OpenAI APIs (no dots). */
+export const ASSISTANT_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 /** Strict identifier pattern for managed host services (prevents path traversal & shell meta). */
 export const ASSISTANT_SERVICE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;

@@ -71,7 +71,8 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
   ]),
   memory_extra: new Set([
     "update_memory", "link_memories", "list_user_memory", "forget_about_user",
-    "memory.structured.upsert", "memory.structured.list", "memory.structured.consolidate",
+    "memory_rule_upsert", "memory_rule_list", "memory_profile_upsert",
+    "memory_profile_list", "memory_daily_append", "memory_daily_consolidate",
   ]),
   finance_quota: new Set(["usage", "costs", "quotas", "alerts"]),
   agent_ops: new Set([
@@ -89,13 +90,13 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
   ]),
   partner: new Set(["tea_list_peers", "tea_ask_peer", "tea_send_peer_message", "tea_reply_peer", "tea_poll_peer_reply"]),
   workspace_ops: new Set([
-    "assistant.service.list", "assistant.service.register", "assistant.service.restart",
-    "assistant.service.logs", "assistant.service.stop",
+    "assistant_service_list", "assistant_service_register", "assistant_service_restart",
+    "assistant_service_logs", "assistant_service_stop",
   ]),
-  subagent_ops: new Set(["subagent.spawn", "subagent.status", "subagent.cancel", "subagent.collect"]),
+  subagent_ops: new Set(["subagent_spawn", "subagent_status", "subagent_cancel", "subagent_collect"]),
   hooks_skills: new Set([
-    "skill.list", "skill.load", "webhook.create", "webhook.list", "webhook.delete",
-    "hook.create_condition", "hook.list", "hook.delete", "hook.evaluate",
+    "skill_list", "skill_load", "webhook_create", "webhook_list", "webhook_delete",
+    "hook_create", "hook_list", "hook_delete", "hook_evaluate",
   ]),
 };
 
@@ -108,9 +109,9 @@ const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }
   { pack: "agent_ops", re: /(?:新开|启动|创建|关闭|打断|按键|模型|思考等级|空间|标签|herdr|文件|目录|历史会话|日志|后台任务|\/goal)/i },
   { pack: "channel", re: /(?:飞书|微信|企微|企业微信|钉钉|qq|频道|渠道|私聊|群聊|发消息|通知我|触达)/i },
   { pack: "partner", re: /(?:伙伴|好友|同事|跨节点|协作圈|问问.+那边|peer)/i },
-  { pack: "workspace_ops", re: /(?:托管服务|后台常驻服务|守护进程|assistant\.service|launchd|systemd|注册.*服务|重启.*服务|停止.*服务|服务日志)/i },
+  { pack: "workspace_ops", re: /(?:托管服务|后台常驻服务|守护进程|assistant[_.]service|launchd|systemd|注册.*服务|重启.*服务|停止.*服务|服务日志)/i },
   { pack: "subagent_ops", re: /(?:并行子任务|子任务|派发.*子任务|subagent|并行调研|后台并行)/i },
-  { pack: "hooks_skills", re: /(?:webhook|入站回调|条件\s*hook|边沿触发|作业手册|playbook|skill\.load|pr\s*评审|代码评审|深度调研|故障排查|告警分诊)/i },
+  { pack: "hooks_skills", re: /(?:webhook|入站回调|条件\s*hook|边沿触发|作业手册|playbook|skill[_.]load|pr\s*评审|代码评审|深度调研|故障排查|告警分诊)/i },
 ];
 
 export function detectToolIntentPacks(query: string): ToolDomainPackId[] {
@@ -618,6 +619,17 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息", [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
     [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊", [CHANNEL_REPLY_TOOL_MAP.qq]: "回复 QQ 消息",
     [CHANNEL_REPLY_TOOL_MAP.wecom]: "回复企业微信消息", [CHANNEL_REPLY_TOOL_MAP.dingtalk]: "回复钉钉消息",
+    assistant_service_list: `查看托管服务${dev}`, assistant_service_register: `登记托管服务${dev}`,
+    assistant_service_restart: `重启托管服务${dev}`, assistant_service_logs: `查看服务日志${dev}`,
+    assistant_service_stop: `停止托管服务${dev}`, subagent_spawn: "派发并行子任务",
+    subagent_status: "查看子任务状态", subagent_cancel: "取消并行子任务", subagent_collect: "汇总子任务结果",
+    skill_list: "查看作业手册目录", skill_load: "按需加载作业手册",
+    webhook_create: "创建签名入站回调", webhook_list: "查看入站回调列表", webhook_delete: "删除入站回调",
+    hook_create: "创建条件触发规则", hook_list: "查看条件触发规则", hook_delete: "删除条件触发规则",
+    hook_evaluate: "评估条件触发状态", memory_rule_upsert: "记录主人长期规则",
+    memory_rule_list: "查看主人规则列表", memory_profile_upsert: "更新人物与项目档案",
+    memory_profile_list: "查看人物与项目档案", memory_daily_append: "记录今日交互要点",
+    memory_daily_consolidate: "静默整理结构化记忆",
   };
   return map[name] ?? `执行 ${name}`;
 }

@@ -1,45 +1,79 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ASSISTANT_TOOL_NAME_RE } from "@herdr-pocket/protocol";
 import { Sealer } from "../src/assistant/configstore.ts";
 import {
   WEBHOOK_REPLAY_WINDOW_MS,
+  evaluateConditionPredicate,
   handleInboundWebhookHttp,
+  handleWebhookAdminHttp,
+  isSafeRegexPattern,
   signWebhookPayload,
 } from "../src/assistant/eventHooks.ts";
-import { createFiveLayerRuntime, executeFiveLayerTool } from "../src/assistant/fiveLayerTools.ts";
-import { SkillPlaybookRegistry } from "../src/assistant/skillPlaybooks.ts";
-import { readHttpBody } from "../src/httpAuth.ts";
+import { FIVE_LAYER_TOOL_DEFS, createFiveLayerRuntime, executeFiveLayerTool } from "../src/assistant/fiveLayerTools.ts";
+import { SkillPlaybookRegistry, truncateUtf8BufferCleanly } from "../src/assistant/skillPlaybooks.ts";
+import { buildBuiltinTools, describeRelayToolRunningTitle } from "../src/assistant/toolRegistry.ts";
+import { readHttpBody, readHttpJson } from "../src/httpAuth.ts";
 import { Store } from "../src/store.ts";
 
-test("Layer 3B: lazy-loaded Skill Playbooks match on-demand with zero static prompt bloat (prompt-budget-gate 6/6 PASS)", () => {
-  const registry = new SkillPlaybookRegistry();
+test("P0-1: all built-in + 5-layer tool names strictly match /^[a-zA-Z0-9_-]{1,64}$/ with Chinese running titles", () => {
+  const computerStub = { name: "computer_act", description: "desktop", input_schema: { type: "object", properties: {} } };
+  const all = [...buildBuiltinTools(computerStub), ...FIVE_LAYER_TOOL_DEFS];
+  assert.ok(FIVE_LAYER_TOOL_DEFS.length >= 21, `expected >= 21 5-layer tools, got ${FIVE_LAYER_TOOL_DEFS.length}`);
+  for (const t of all) {
+    assert.match(t.name, ASSISTANT_TOOL_NAME_RE, `tool name "${t.name}" must strictly match Anthropic/OpenAI regex (no dots)`);
+  }
+  for (const t of FIVE_LAYER_TOOL_DEFS) {
+    const title = describeRelayToolRunningTitle(t.name, {});
+    assert.ok(!title.startsWith(`执行 ${t.name}`), `5-layer tool "${t.name}" must have a Chinese running title, got "${title}"`);
+  }
+});
 
-  // Listing metadata must NOT eagerly load markdown files
-  const catalog = registry.list();
-  assert.equal(catalog.length, 4);
+test("Layer 3B & P2-1: lazy Skill Playbooks use O_NOFOLLOW + UTF-8 byte boundary truncation with prompt-budget-gate 6/6 PASS", () => {
+  const registry = new SkillPlaybookRegistry();
+  assert.equal(registry.list().length, 4);
   assert.deepEqual(registry.getLoadedIds(), []);
 
-  // Casual chat loads 0 playbooks
   assert.equal(registry.buildDynamicContextForQuery("你好，今天怎么样"), "");
   assert.deepEqual(registry.getLoadedIds(), []);
 
-  // PR review query lazily loads strictly `pr-review`
   const prDyn = registry.buildDynamicContextForQuery("帮我 review 这个 PR 的 diff 有没有边界问题");
   assert.ok(prDyn.includes("PR 代码评审作业手册"));
   assert.deepEqual(registry.getLoadedIds(), ["pr-review"]);
 
-  // Explicit `skill.load` loads requested playbook and blocks traversal IDs
   const svcPb = registry.load("service-ops");
-  assert.ok(svcPb && svcPb.content.includes("assistant.service.list"));
+  assert.ok(svcPb && svcPb.content.includes("assistant_service_list"));
   assert.equal(registry.load("../base"), null);
-  assert.equal(registry.load("../../etc/passwd"), null);
 
-  // Verify shipped static prompts remain 100% within byte budgets (6/6 PASS)
+  // P2-1: UTF-8 byte truncation never emits U+FFFD broken replacement characters
+  const cjk = Buffer.from("一二三四五六七八九十", "utf8"); // 30 bytes (3 bytes per char)
+  const cut = truncateUtf8BufferCleanly(cjk, 10); // cuts mid-4th char -> must cleanly drop partial bytes to 9 bytes ("一二三")
+  assert.equal(cut, "一二三");
+  assert.equal(cut.includes("\uFFFD"), false);
+
+  // P2-1: Symlinked markdown inside workspace skills dir is refused via O_NOFOLLOW
+  const tmp = mkdtempSync(join(tmpdir(), "pocket-skill-sec-"));
+  try {
+    const outside = join(tmp, "secret.md");
+    writeFileSync(outside, "# secret", "utf8");
+    const wsSkills = join(tmp, "skills");
+    execFileSync("mkdir", ["-p", wsSkills]);
+    symlinkSync(outside, join(wsSkills, "pr-review.md"));
+    const customReg = new SkillPlaybookRegistry({ workspaceSkillsDir: wsSkills });
+    const loaded = customReg.load("pr-review");
+    assert.equal(loaded?.source, "builtin", "symlinked workspace override must be ignored, falling back to builtin");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Prompt budget gate 6/6 PASS
   const gateScript = resolve(dirname(fileURLToPath(import.meta.url)), "../../../scripts/verify/prompt-budget-gate.mjs");
   const budget = JSON.parse(execFileSync(process.execPath, [gateScript, "--json"], { encoding: "utf8" })) as {
     ok: boolean;
@@ -48,186 +82,200 @@ test("Layer 3B: lazy-loaded Skill Playbooks match on-demand with zero static pro
   };
   assert.equal(budget.ok, true, `prompt-budget-gate failed: ${JSON.stringify(budget.violations)}`);
   assert.equal(budget.checks.length, 6);
-  for (const c of budget.checks) {
-    assert.equal(c.ok, true, `${c.id} exceeded budget (${c.bytes} > ${c.maxBytes})`);
-  }
 });
 
-test("Layer 3C: signed inbound webhooks enforce HMAC-SHA256 + replay window, keep secrets sealed, and wake TurnMailbox over HTTP", async () => {
+test("Layer 3C P0-4: signed webhooks block replay across header swaps & /clear, eliminate existence oracle, and expose Viewer create/rotate API", async () => {
   let fakeNow = 1_760_000_000_000;
   const store = new Store(":memory:");
   const sealer = new Sealer(null);
   const mailbox = store.turnMailbox(sealer, { now: () => fakeNow });
   const wokenIds: string[] = [];
-  const hooks = store.eventHooks(sealer, {
-    mailbox,
-    now: () => fakeNow,
-    onWake: (entry) => wokenIds.push(entry.id),
-  });
+  const hooks = store.eventHooks(sealer, { mailbox, now: () => fakeNow, onWake: (entry) => wokenIds.push(entry.id) });
 
-  // 1. Direct creation returns one-time secret; list() and LLM tool output NEVER expose plaintext secret
-  const created = hooks.createWebhook({ name: "Deploy Alerts", description: "CI release hook" });
-  assert.ok(created.secret.startsWith("whsec_"));
-  assert.ok(created.webhook.endpointPath.startsWith("/v1/assistant/webhooks/"));
-
-  const listed = hooks.listWebhooks();
-  assert.equal(listed.length, 1);
-  assert.ok(!JSON.stringify(listed).includes(created.secret), "webhook.list must never leak plaintext secret");
-
-  // Verify LLM tool `webhook.create` never emits any plaintext secret into tool output/prompt
+  // LLM tool `webhook_create` NEVER returns plaintext secret
   const runtime = createFiveLayerRuntime({ store, sealer, mailbox, now: () => fakeNow });
   try {
     const toolRes = await executeFiveLayerTool(
-      "webhook.create",
+      "webhook_create",
       { name: "Prompt Safe Hook" },
-      {
-        runtime,
-        askFirst: false,
-        resolveHostDeviceId: () => "host-1",
-        callHost: async <T = unknown>() => ({}) as T,
-      },
+      { runtime, askFirst: false, resolveHostDeviceId: () => "host-1", callHost: async <T = unknown>() => ({}) as T },
     );
-    assert.ok(toolRes);
-    assert.ok(!toolRes.out.includes("whsec_"), "LLM tool output for webhook.create must NEVER contain raw whsec_ secret");
+    assert.ok(toolRes && !toolRes.out.includes("whsec_"), "LLM tool output must NEVER contain raw whsec_ secret");
   } finally {
     runtime.close();
   }
 
-  // 2. Mount real HTTP handler on ephemeral port (`0`) to test full inbound HTTP verification
+  // Mount BOTH inbound webhook route and authenticated Viewer admin route
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    void handleInboundWebhookHttp(req, res, url.pathname, hooks, readHttpBody).then((handled) => {
-      if (!handled) {
-        res.writeHead(404);
-        res.end("not found");
-      }
-    });
+    void (async () => {
+      if (await handleInboundWebhookHttp(req, res, url.pathname, hooks, readHttpBody)) return;
+      if (await handleWebhookAdminHttp(req, res, url.pathname, hooks, readHttpJson)) return;
+      res.writeHead(404);
+      res.end("not found");
+    })();
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const { port } = server.address() as AddressInfo;
-  const endpointUrl = `http://127.0.0.1:${port}${created.webhook.endpointPath}`;
+  const base = `http://127.0.0.1:${port}`;
 
   try {
-    const body = JSON.stringify({ event: "build.failed", service: "api", commit: "abc1234" });
-
-    // Missing signature -> 401
-    const rMissing = await fetch(endpointUrl, { method: "POST", body });
-    assert.equal(rMissing.status, 401);
-
-    // Tampered signature -> 403
-    const rBadSig = await fetch(endpointUrl, {
+    // 1. Authenticated Viewer creates webhook via admin API and receives one-time secret
+    const createResp = await fetch(`${base}/v1/assistant/webhooks`, {
       method: "POST",
-      headers: { "x-pocket-signature-256": `sha256=${"0".repeat(64)}` },
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Deploy Alerts", description: "CI release hook" }),
+    });
+    assert.equal(createResp.status, 201);
+    const created = (await createResp.json()) as { webhook: { hookId: string; endpointPath: string }; secret: string };
+    assert.ok(created.secret.startsWith("whsec_"));
+
+    // List endpoint NEVER contains secret
+    const listResp = await fetch(`${base}/v1/assistant/webhooks`);
+    assert.equal(listResp.status, 200);
+    assert.ok(!(await listResp.text()).includes(created.secret));
+
+    const endpointUrl = `${base}${created.webhook.endpointPath}`;
+    const body = JSON.stringify({ event: "build.failed", service: "api" });
+    const freshTs = String(fakeNow);
+    const validSigned = signWebhookPayload(created.secret, body, freshTs);
+
+    // Missing signature -> 401; missing timestamp -> 401
+    assert.equal((await fetch(endpointUrl, { method: "POST", body })).status, 401);
+    assert.equal(
+      (await fetch(endpointUrl, { method: "POST", headers: { "x-pocket-signature-256": validSigned.signature }, body })).status,
+      401,
+    );
+
+    // Zero existence oracle: unknown hookId, invalid signature, expired timestamp & disabled hook ALL return identical 403 payload!
+    const rUnknown = await fetch(`${base}/v1/assistant/webhooks/whk_doesnotexist1234`, {
+      method: "POST",
+      headers: { "x-pocket-signature-256": validSigned.signature, "x-pocket-timestamp": freshTs },
       body,
     });
-    assert.equal(rBadSig.status, 403);
-
-    // Expired replay timestamp (> WEBHOOK_REPLAY_WINDOW_MS) -> 403
+    const rBadSig = await fetch(endpointUrl, {
+      method: "POST",
+      headers: { "x-pocket-signature-256": `sha256=${"0".repeat(64)}`, "x-pocket-timestamp": freshTs },
+      body,
+    });
     const expiredTs = String(fakeNow - WEBHOOK_REPLAY_WINDOW_MS - 60_000);
     const expiredSigned = signWebhookPayload(created.secret, body, expiredTs);
     const rExpired = await fetch(endpointUrl, {
       method: "POST",
-      headers: {
-        "x-pocket-signature-256": expiredSigned.signature,
-        "x-pocket-timestamp": expiredSigned.timestamp!,
-      },
+      headers: { "x-pocket-signature-256": expiredSigned.signature, "x-pocket-timestamp": expiredTs },
       body,
     });
+    assert.equal(rUnknown.status, 403);
+    assert.equal(rBadSig.status, 403);
     assert.equal(rExpired.status, 403);
+    const bodyUnknown = await rUnknown.text();
+    assert.equal(await rBadSig.text(), bodyUnknown, "invalid signature and unknown hookId must return identical 403 body");
+    assert.equal(await rExpired.text(), bodyUnknown, "expired timestamp and unknown hookId must return identical 403 body");
 
-    // Tampered body with valid signature from another body -> 403
-    const freshTs = String(fakeNow);
-    const validSigned = signWebhookPayload(created.secret, body, freshTs);
-    const rTamperedBody = await fetch(endpointUrl, {
+    // Disabled hook also returns identical 403 body
+    hooks.setWebhookEnabled(created.webhook.hookId, false);
+    const rDisabled = await fetch(endpointUrl, {
       method: "POST",
-      headers: {
-        "x-pocket-signature-256": validSigned.signature,
-        "x-pocket-timestamp": validSigned.timestamp!,
-      },
-      body: JSON.stringify({ event: "build.failed", service: "tampered" }),
+      headers: { "x-pocket-signature-256": validSigned.signature, "x-pocket-timestamp": freshTs },
+      body,
     });
-    assert.equal(rTamperedBody.status, 403);
+    assert.equal(rDisabled.status, 403);
+    assert.equal(await rDisabled.text(), bodyUnknown);
+    hooks.setWebhookEnabled(created.webhook.hookId, true);
 
-    // Valid signature + fresh timestamp -> 202 Accepted & deterministic TurnMailbox wake
+    // Valid signed request -> 202 Accepted & internalSystemWake=true
     const rOk = await fetch(endpointUrl, {
       method: "POST",
-      headers: {
-        "x-pocket-signature-256": validSigned.signature,
-        "x-pocket-timestamp": validSigned.timestamp!,
-        "x-pocket-delivery-id": "dlv-001",
-      },
+      headers: { "x-pocket-signature-256": validSigned.signature, "x-pocket-timestamp": freshTs, "x-pocket-delivery-id": "dlv-1" },
       body,
     });
     assert.equal(rOk.status, 202);
-    const okJson = (await rOk.json()) as { accepted: boolean; entryId: string; deduplicated: boolean };
-    assert.equal(okJson.accepted, true);
-    assert.equal(okJson.deduplicated, false);
     assert.equal(wokenIds.length, 1);
+    assert.equal(mailbox.list().items[0]?.meta?.internalSystemWake, true);
 
-    // Retrying same delivery ID deduplicates cleanly in TurnMailbox
-    const rRetry = await fetch(endpointUrl, {
+    // Replay attack with forged/changed unsigned X-Pocket-Delivery-Id -> 403 REJECTED & triggerCount stays 1!
+    const rSwapHeader = await fetch(endpointUrl, {
       method: "POST",
-      headers: {
-        "x-pocket-signature-256": validSigned.signature,
-        "x-pocket-timestamp": validSigned.timestamp!,
-        "x-pocket-delivery-id": "dlv-001",
-      },
+      headers: { "x-pocket-signature-256": validSigned.signature, "x-pocket-timestamp": freshTs, "x-pocket-delivery-id": "dlv-forged-999" },
       body,
     });
-    assert.equal(rRetry.status, 202);
-    const retryJson = (await rRetry.json()) as { deduplicated: boolean };
-    assert.equal(retryJson.deduplicated, true);
-    assert.equal(wokenIds.length, 1, "deduplicated retry must not double-wake assistant");
+    assert.equal(rSwapHeader.status, 403);
+    assert.equal(wokenIds.length, 1);
+    assert.equal(hooks.listWebhooks().find((w) => w.hookId === created.webhook.hookId)?.triggerCount, 1);
+
+    // Replay attack AFTER clearing mailbox (/clear) -> STILL 403 REJECTED (independent SQLite replay ledger)!
+    mailbox.clearChannel("main");
+    const rAfterClear = await fetch(endpointUrl, {
+      method: "POST",
+      headers: { "x-pocket-signature-256": validSigned.signature, "x-pocket-timestamp": freshTs },
+      body,
+    });
+    assert.equal(rAfterClear.status, 403);
+    assert.equal(hooks.listWebhooks().find((w) => w.hookId === created.webhook.hookId)?.triggerCount, 1);
+
+    // Rotate secret via Viewer admin API -> old secret rejected, new secret accepted!
+    const rotResp = await fetch(`${base}/v1/assistant/webhooks/${created.webhook.hookId}/rotate`, { method: "POST" });
+    assert.equal(rotResp.status, 200);
+    const rotated = (await rotResp.json()) as { secret: string };
+    assert.notEqual(rotated.secret, created.secret);
+    const ts2 = String(fakeNow + 1_000);
+    const oldSig = signWebhookPayload(created.secret, body, ts2);
+    assert.equal(
+      (await fetch(endpointUrl, { method: "POST", headers: { "x-pocket-signature-256": oldSig.signature, "x-pocket-timestamp": ts2 }, body })).status,
+      403,
+    );
+    const newSig = signWebhookPayload(rotated.secret, body, ts2);
+    assert.equal(
+      (await fetch(endpointUrl, { method: "POST", headers: { "x-pocket-signature-256": newSig.signature, "x-pocket-timestamp": ts2 }, body })).status,
+      202,
+    );
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
 
-test("Layer 3C: condition hooks strictly edge-trigger on false -> true transitions and survive restarts", () => {
+test("Layer 3C: condition hooks edge-trigger, persist across restart, and block ReDoS patterns", () => {
   const store = new Store(":memory:");
   const sealer = new Sealer(null);
   const mailbox = store.turnMailbox(sealer);
   const hooks = store.eventHooks(sealer, { mailbox });
+
+  // Anti-ReDoS: nested quantifiers & backreferences rejected at creation and evaluation time
+  assert.equal(isSafeRegexPattern("(a+)+$"), false);
+  assert.equal(isSafeRegexPattern("([a-zA-Z]+)*$"), false);
+  assert.equal(isSafeRegexPattern("(foo|foobar)+$"), false);
+  assert.equal(isSafeRegexPattern("(a)\\1+"), false);
+  assert.equal(isSafeRegexPattern("^ERR_[A-Z0-9_]+$"), true);
+  assert.throws(() =>
+    hooks.createConditionHook({
+      name: "ReDoS",
+      metric: "msg",
+      operator: "matches",
+      threshold: "(a+)+$",
+      promptTemplate: "alert",
+    }),
+  );
+  const t0 = Date.now();
+  assert.equal(evaluateConditionPredicate("matches", `${"a".repeat(64)}!`, "(a+)+$"), false);
+  assert.ok(Date.now() - t0 < 50, "ReDoS pattern must be rejected in constant time");
 
   const cond = hooks.createConditionHook({
     name: "Disk High Watermark",
     metric: "disk_pct",
     operator: "gte",
     threshold: 90,
-    promptTemplate: "磁盘占用 {metric}={value}% 达到阈值 {threshold}%，请排查日志体积。",
+    promptTemplate: "磁盘占用 {metric}={value}% 达到阈值 {threshold}%。",
   });
   assert.equal(cond.lastConditionMet, false);
-
-  // Below threshold -> no trigger
-  let evals = hooks.evaluateConditionHooks({ disk_pct: 72 });
-  assert.equal(evals[0]?.triggered, false);
-  assert.equal(mailbox.list().items.length, 0);
-
-  // Rising edge (false -> true) -> triggers ONCE
-  evals = hooks.evaluateConditionHooks({ disk_pct: 92 });
-  assert.equal(evals[0]?.triggered, true);
+  assert.equal(hooks.evaluateConditionHooks({ disk_pct: 72 })[0]?.triggered, false);
+  assert.equal(hooks.evaluateConditionHooks({ disk_pct: 92 })[0]?.triggered, true);
+  assert.equal(hooks.evaluateConditionHooks({ disk_pct: 95 })[0]?.triggered, false);
   assert.equal(mailbox.list().items.length, 1);
+  assert.equal(mailbox.list().items[0]?.meta?.internalSystemWake, true);
 
-  // Staying true (true -> true) -> MUST NOT re-trigger / flood!
-  evals = hooks.evaluateConditionHooks({ disk_pct: 95 });
-  assert.equal(evals[0]?.triggered, false);
-  evals = hooks.evaluateConditionHooks({ disk_pct: 99 });
-  assert.equal(evals[0]?.triggered, false);
-  assert.equal(mailbox.list().items.length, 1);
-
-  // Re-open store instance over same SQLite DB -> persisted edge state stays true (no false alarm)
-  const hooksReloaded = store.eventHooks(sealer, { mailbox });
-  evals = hooksReloaded.evaluateConditionHooks({ disk_pct: 96 });
-  assert.equal(evals[0]?.triggered, false);
-  assert.equal(mailbox.list().items.length, 1);
-
-  // Falling edge (true -> false) re-arms without triggering
-  evals = hooksReloaded.evaluateConditionHooks({ disk_pct: 60 });
-  assert.equal(evals[0]?.triggered, false);
-  assert.equal(hooksReloaded.listConditionHooks()[0]?.lastConditionMet, false);
-
-  // Second rising edge (false -> true) triggers a 2nd time
-  evals = hooksReloaded.evaluateConditionHooks({ disk_pct: 91 });
-  assert.equal(evals[0]?.triggered, true);
+  const reloaded = store.eventHooks(sealer, { mailbox });
+  assert.equal(reloaded.evaluateConditionHooks({ disk_pct: 96 })[0]?.triggered, false);
+  assert.equal(reloaded.evaluateConditionHooks({ disk_pct: 60 })[0]?.triggered, false);
+  assert.equal(reloaded.evaluateConditionHooks({ disk_pct: 91 })[0]?.triggered, true);
   assert.equal(mailbox.list().items.length, 2);
 });

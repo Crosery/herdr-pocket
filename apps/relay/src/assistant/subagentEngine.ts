@@ -1,31 +1,40 @@
 /**
  * Layer 2 — Main Assistant Non-Blocking Parallel Sub-Agent Engine.
  *
- * Supports `subagent.spawn`, `subagent.status`, `subagent.cancel`, and `subagent.collect`:
- * - `spawn()` returns immediately with `jobId` + `"running" | "queued"` (never blocks main chat).
- * - Bounded concurrency semaphore (`MAX_CONCURRENT_SUBAGENTS = 6`) + FIFO pending queue.
+ * Supports `subagent_spawn`, `subagent_status`, `subagent_cancel`, and `subagent_collect`:
+ * - `spawn()` validates channel upfront, enforces bounded concurrency (`MAX_CONCURRENT_SUBAGENTS = 6`)
+ *   and bounded queue capacity (`MAX_QUEUED_SUBAGENTS = 32`), and returns immediately.
  * - Independent `AbortController`, timeout guard, and strict error isolation per sub-agent.
- * - Idempotent result delivery back into the main assistant's `TurnMailbox` keyed by `jobId`.
+ * - Idempotent internal system wake delivery into `TurnMailbox` (`internalSystemWake: true`,
+ *   never forged as a human `role: "user"` chat bubble).
  */
 import { randomUUID } from "node:crypto";
 import {
   ASSISTANT_FIVE_LAYER_LIMITS,
   MAX_CONCURRENT_SUBAGENTS,
+  MAX_QUEUED_SUBAGENTS,
   MAX_SUBAGENT_HISTORY,
   type AssistantSubagentJob,
   type AssistantSubagentStatus,
   type SubagentSpawnParams,
 } from "@herdr-pocket/protocol";
-import type { TurnMailbox } from "./turnMailbox.ts";
+import { normalizeMailboxChannel, type TurnMailbox } from "./turnMailbox.ts";
 
-export { MAX_CONCURRENT_SUBAGENTS, MAX_SUBAGENT_HISTORY };
+export { MAX_CONCURRENT_SUBAGENTS, MAX_QUEUED_SUBAGENTS, MAX_SUBAGENT_HISTORY };
 
 const MIN_SUBAGENT_TIMEOUT_MS = 100;
 const MAX_TITLE_CHARS = 80;
+const MAX_KIND_CHARS = 48;
+const MAX_PHASE_CHARS = 64;
 const MAX_TASK_CHARS = 8_000;
 const MAX_SUMMARY_CHARS = 2_000;
 const MAX_OUTPUT_CHARS = 16_000;
 const MAX_ERROR_CHARS = 600;
+const JOB_ID_HEX_CHARS = 12;
+const PROGRESS_MIN_PCT = 0;
+const PROGRESS_MAX_PCT = 100;
+const WAIT_IDLE_DEFAULT_MS = 10_000;
+const WAIT_IDLE_POLL_MS = 10;
 const DEFAULT_SUBAGENT_KIND = "general";
 
 export interface SubagentRunOutput {
@@ -53,6 +62,7 @@ export interface SubagentEngineOptions {
   mailbox?: TurnMailbox;
   onDeliver?: (delivery: SubagentMailboxDelivery) => void;
   maxConcurrent?: number;
+  maxQueued?: number;
   maxHistory?: number;
   defaultTimeoutMs?: number;
   now?: () => number;
@@ -62,6 +72,7 @@ export interface SubagentStatusOverview {
   running: number;
   queued: number;
   maxConcurrent: number;
+  maxQueued: number;
   total: number;
   jobs: AssistantSubagentJob[];
 }
@@ -106,12 +117,13 @@ function formatMailboxSummary(job: AssistantSubagentJob): string {
   return `[${label}] ${job.title}（${job.jobId}）：${clipText(detail, MAX_SUMMARY_CHARS)}`;
 }
 
-const DEFAULT_FALLBACK_RUNNER: SubagentRunnerFn = async (job, signal, reportProgress) => {
+/** Fail-closed default runner when no LLM/executor is wired (never fabricates fake completion text). */
+const UNCONFIGURED_RUNNER: SubagentRunnerFn = async (_job, signal) => {
   if (signal.aborted) throw new Error("cancelled");
-  reportProgress("processing", 50);
   return {
-    status: "completed",
-    summary: `已整理子任务「${job.title}」的执行要点，等待主助理汇总。`,
+    status: "blocked",
+    summary: "尚未配置子任务执行模型，已暂停等待模型接入。",
+    blockerReason: "未配置可用模型（subagentRunner 未绑定 LLM）",
   };
 };
 
@@ -126,6 +138,7 @@ export class AssistantSubagentEngine {
   private readonly mailbox?: TurnMailbox;
   private readonly onDeliver?: (delivery: SubagentMailboxDelivery) => void;
   private readonly maxConcurrent: number;
+  private readonly maxQueued: number;
   private readonly maxHistory: number;
   private readonly defaultTimeoutMs: number;
   private readonly now: () => number;
@@ -137,10 +150,11 @@ export class AssistantSubagentEngine {
   private closed = false;
 
   constructor(opts: SubagentEngineOptions = {}) {
-    this.runner = opts.runner ?? DEFAULT_FALLBACK_RUNNER;
+    this.runner = opts.runner ?? UNCONFIGURED_RUNNER;
     this.mailbox = opts.mailbox;
     this.onDeliver = opts.onDeliver;
     this.maxConcurrent = Math.max(1, Math.floor(opts.maxConcurrent ?? MAX_CONCURRENT_SUBAGENTS));
+    this.maxQueued = Math.max(0, Math.floor(opts.maxQueued ?? MAX_QUEUED_SUBAGENTS));
     this.maxHistory = Math.max(1, Math.floor(opts.maxHistory ?? MAX_SUBAGENT_HISTORY));
     this.defaultTimeoutMs = Math.min(
       ASSISTANT_FIVE_LAYER_LIMITS.maxSubagentTimeoutMs,
@@ -149,11 +163,18 @@ export class AssistantSubagentEngine {
     this.now = opts.now ?? (() => Date.now());
   }
 
-  /** Spawns a non-blocking isolated sub-agent job; returns immediately with `jobId` and `"running" | "queued"`. */
+  /** Spawns a non-blocking isolated sub-agent job; validates channel & queue cap upfront. */
   spawn(params: SubagentSpawnParams): AssistantSubagentJob {
     if (this.closed) throw new Error("子任务引擎已关闭");
     const task = typeof params?.task === "string" ? params.task.trim() : "";
     if (!task) throw new Error("子任务内容不能为空");
+    const channel = normalizeMailboxChannel(params.channel);
+
+    const canStartNow = this.active.size < this.maxConcurrent;
+    if (!canStartNow && this.pendingQueue.length >= this.maxQueued) {
+      throw new Error(`并行子任务排队数已达上限（最多排队 ${this.maxQueued} 个），请等待部分任务完成或取消后再派发`);
+    }
+
     const clampedTask = task.slice(0, MAX_TASK_CHARS);
     const title =
       typeof params.title === "string" && params.title.trim()
@@ -161,23 +182,18 @@ export class AssistantSubagentEngine {
         : defaultTitleFromTask(clampedTask);
     const kind =
       typeof params.kind === "string" && params.kind.trim()
-        ? params.kind.trim().slice(0, 48)
+        ? params.kind.trim().slice(0, MAX_KIND_CHARS)
         : DEFAULT_SUBAGENT_KIND;
     const rawTimeout = typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) ? params.timeoutMs : this.defaultTimeoutMs;
     const timeoutMs = Math.min(ASSISTANT_FIVE_LAYER_LIMITS.maxSubagentTimeoutMs, Math.max(MIN_SUBAGENT_TIMEOUT_MS, Math.floor(rawTimeout)));
-    const channel = typeof params.channel === "string" && params.channel.trim() ? params.channel.trim() : "main";
 
-    const jobId = `sub_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const jobId = `sub_${randomUUID().replace(/-/g, "").slice(0, JOB_ID_HEX_CHARS)}`;
     const now = this.now();
-    const canStartNow = this.active.size < this.maxConcurrent;
     const job: AssistantSubagentJob = {
-      jobId,
-      title,
-      task: clampedTask,
-      kind,
+      jobId, title, task: clampedTask, kind,
       status: canStartNow ? "running" : "queued",
       phase: canStartNow ? "starting" : "queued",
-      progressPct: 0,
+      progressPct: PROGRESS_MIN_PCT,
       createdAt: now,
       ...(canStartNow ? { startedAt: now } : {}),
       timeoutMs,
@@ -187,11 +203,8 @@ export class AssistantSubagentEngine {
     };
     this.jobs.set(jobId, job);
 
-    if (canStartNow) {
-      this.launchJob(jobId);
-    } else {
-      this.pendingQueue.push(jobId);
-    }
+    if (canStartNow) this.launchJob(jobId);
+    else this.pendingQueue.push(jobId);
     return { ...job };
   }
 
@@ -217,13 +230,12 @@ export class AssistantSubagentEngine {
 
     const reportProgress = (phase: string, progressPct?: number): void => {
       if (isTerminalStatus(job.status) || controller.signal.aborted) return;
-      if (typeof phase === "string" && phase.trim()) job.phase = phase.trim().slice(0, 64);
+      if (typeof phase === "string" && phase.trim()) job.phase = phase.trim().slice(0, MAX_PHASE_CHARS);
       if (typeof progressPct === "number" && Number.isFinite(progressPct)) {
-        job.progressPct = Math.max(0, Math.min(100, Math.round(progressPct)));
+        job.progressPct = Math.max(PROGRESS_MIN_PCT, Math.min(PROGRESS_MAX_PCT, Math.round(progressPct)));
       }
     };
 
-    // Execute strictly asynchronously on a microtask so `spawn()` never blocks or throws synchronously.
     queueMicrotask(() => {
       if (this.closed || controller.signal.aborted || isTerminalStatus(job.status)) return;
       Promise.resolve()
@@ -241,23 +253,12 @@ export class AssistantSubagentEngine {
     outcome: { ok: true; res: SubagentRunOutput } | { ok: false; err: unknown },
   ): void {
     clearTimeout(exec.timer);
-    if (this.active.get(jobId) === exec) {
-      this.active.delete(jobId);
-    }
+    if (this.active.get(jobId) === exec) this.active.delete(jobId);
     const job = this.jobs.get(jobId);
-    if (!job) {
-      this.drainQueue();
-      return;
-    }
-    if (job.status === "cancelled") {
-      this.pruneHistory();
-      this.drainQueue();
-      return;
-    }
+    if (!job) { this.drainQueue(); return; }
+    if (job.status === "cancelled") { this.pruneHistory(); this.drainQueue(); return; }
 
-    const finishedAt = this.now();
-    job.finishedAt = finishedAt;
-
+    job.finishedAt = this.now();
     if (exec.timedOut) {
       job.status = "failed";
       job.phase = "timeout";
@@ -269,16 +270,10 @@ export class AssistantSubagentEngine {
       const resultStatus = outcome.res?.status === "blocked" ? "blocked" : "completed";
       job.status = resultStatus;
       job.phase = resultStatus;
-      job.progressPct = resultStatus === "completed" ? 100 : job.progressPct;
-      if (typeof outcome.res?.summary === "string") {
-        job.summary = clipText(outcome.res.summary, MAX_SUMMARY_CHARS);
-      }
-      if (typeof outcome.res?.output === "string") {
-        job.output = clipText(outcome.res.output, MAX_OUTPUT_CHARS);
-      }
-      if (typeof outcome.res?.blockerReason === "string") {
-        job.blockerReason = clipText(outcome.res.blockerReason, MAX_SUMMARY_CHARS);
-      }
+      job.progressPct = resultStatus === "completed" ? PROGRESS_MAX_PCT : job.progressPct;
+      if (typeof outcome.res?.summary === "string") job.summary = clipText(outcome.res.summary, MAX_SUMMARY_CHARS);
+      if (typeof outcome.res?.output === "string") job.output = clipText(outcome.res.output, MAX_OUTPUT_CHARS);
+      if (typeof outcome.res?.blockerReason === "string") job.blockerReason = clipText(outcome.res.blockerReason, MAX_SUMMARY_CHARS);
     } else {
       job.status = "failed";
       job.phase = "failed";
@@ -307,6 +302,7 @@ export class AssistantSubagentEngine {
           saveHash: `subagent:${job.jobId}`,
           meta: {
             kind: "subagent_result",
+            internalSystemWake: true,
             jobId: job.jobId,
             status: job.status,
             title: job.title,
@@ -315,17 +311,11 @@ export class AssistantSubagentEngine {
         mailboxEntryId = res.entry.id;
         deduplicated = res.deduplicated;
         job.mailboxDelivered = true;
-      } catch {
-        // Delivery errors are isolated and never crash sibling jobs.
-      }
+      } catch { /* delivery errors remain isolated */ }
     } else {
       job.mailboxDelivered = true;
     }
-    try {
-      this.onDeliver?.({ job: { ...job }, summaryText, mailboxEntryId, deduplicated });
-    } catch {
-      // Callback exceptions are isolated.
-    }
+    try { this.onDeliver?.({ job: { ...job }, summaryText, mailboxEntryId, deduplicated }); } catch { /* isolated */ }
   }
 
   private drainQueue(): void {
@@ -340,9 +330,7 @@ export class AssistantSubagentEngine {
 
   private pruneHistory(): void {
     const terminal: AssistantSubagentJob[] = [];
-    for (const j of this.jobs.values()) {
-      if (isTerminalStatus(j.status)) terminal.push(j);
-    }
+    for (const j of this.jobs.values()) if (isTerminalStatus(j.status)) terminal.push(j);
     if (terminal.length <= this.maxHistory) return;
     terminal.sort((a, b) => (a.finishedAt ?? a.createdAt) - (b.finishedAt ?? b.createdAt));
     const excess = terminal.length - this.maxHistory;
@@ -360,15 +348,11 @@ export class AssistantSubagentEngine {
       const found = this.jobs.get(jobId.trim());
       return found ? { ...found } : null;
     }
-    const list = [...this.jobs.values()]
-      .map((j) => ({ ...j }))
-      .sort((a, b) => b.createdAt - a.createdAt);
+    const list = [...this.jobs.values()].map((j) => ({ ...j })).sort((a, b) => b.createdAt - a.createdAt);
     return {
-      running: this.active.size,
-      queued: this.pendingQueue.length,
-      maxConcurrent: this.maxConcurrent,
-      total: list.length,
-      jobs: list,
+      running: this.active.size, queued: this.pendingQueue.length,
+      maxConcurrent: this.maxConcurrent, maxQueued: this.maxQueued,
+      total: list.length, jobs: list,
     };
   }
 
@@ -399,20 +383,12 @@ export class AssistantSubagentEngine {
   collect(opts: { jobIds?: readonly string[]; includeActive?: boolean } = {}): SubagentCollectResult {
     const filterIds = opts.jobIds?.length ? new Set(opts.jobIds.map((s) => s.trim()).filter(Boolean)) : null;
     const jobs: AssistantSubagentJob[] = [];
-    let completed = 0;
-    let blocked = 0;
-    let failed = 0;
-    let cancelled = 0;
-    let active = 0;
+    let completed = 0, blocked = 0, failed = 0, cancelled = 0, active = 0;
 
     for (const j of this.jobs.values()) {
       if (filterIds && !filterIds.has(j.jobId)) continue;
-      if (!opts.includeActive && !isTerminalStatus(j.status)) {
-        active += 1;
-        continue;
-      }
-      const copy = { ...j };
-      jobs.push(copy);
+      if (!opts.includeActive && !isTerminalStatus(j.status)) { active += 1; continue; }
+      jobs.push({ ...j });
       if (j.status === "completed") completed += 1;
       else if (j.status === "blocked") blocked += 1;
       else if (j.status === "failed") failed += 1;
@@ -421,23 +397,18 @@ export class AssistantSubagentEngine {
     }
 
     jobs.sort((a, b) => a.createdAt - b.createdAt);
-    const lines = jobs.map((j) => {
-      const body = j.summary || j.blockerReason || j.error || j.phase;
-      return `- [${j.status}] ${j.title}（${j.jobId}）：${body}`;
-    });
-    const digest =
-      lines.length > 0
-        ? `汇总 ${jobs.length} 个子任务（完成 ${completed}、阻断 ${blocked}、失败 ${failed}、取消 ${cancelled}${active ? `、进行中 ${active}` : ""}）：\n${lines.join("\n")}`
-        : "暂无可汇总的子任务结果。";
+    const lines = jobs.map((j) => `- [${j.status}] ${j.title}（${j.jobId}）：${j.summary || j.blockerReason || j.error || j.phase}`);
+    const digest = lines.length > 0
+      ? `汇总 ${jobs.length} 个子任务（完成 ${completed}、阻断 ${blocked}、失败 ${failed}、取消 ${cancelled}${active ? `、进行中 ${active}` : ""}）：\n${lines.join("\n")}`
+      : "暂无可汇总的子任务结果。";
     return { completed, blocked, failed, cancelled, active, jobs, digest };
   }
 
-  /** Waits until all currently queued and running jobs settle (helpful for graceful shutdown & deterministic tests). */
-  async waitForIdle(timeoutMs = 10_000): Promise<void> {
+  async waitForIdle(timeoutMs = WAIT_IDLE_DEFAULT_MS): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (this.active.size > 0 || this.pendingQueue.length > 0) {
       if (Date.now() > deadline) throw new Error("waitForIdle timed out");
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, WAIT_IDLE_POLL_MS));
     }
   }
 

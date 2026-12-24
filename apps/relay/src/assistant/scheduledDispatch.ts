@@ -4,6 +4,7 @@ import {
   SCHEDULE_MINUTE_MS,
   nextCronOccurrence,
 } from "./scheduleNlp.ts";
+import { zonedDateKey, zonedParts } from "./timezone.ts";
 
 export type TaskRecurrenceKind = "daily" | "weekdays" | "weekly" | "interval" | "cron";
 
@@ -284,15 +285,22 @@ export function shouldRunNightlyMemoryConsolidation(opts: {
   targetHourLocal?: number;
   tzOffsetMinutes?: number;
 }): NightlyConsolidationScheduleDecision {
-  const tz = Number.isInteger(opts.tzOffsetMinutes) ? opts.tzOffsetMinutes! : DEFAULT_SCHEDULE_OFFSET_MINUTES;
   const targetHour =
     typeof opts.targetHourLocal === "number" && Number.isInteger(opts.targetHourLocal)
       ? Math.max(0, Math.min(23, opts.targetHourLocal))
       : ASSISTANT_FIVE_LAYER_LIMITS.nightlyConsolidationHourLocal;
-  const local = formatLocalDateTime(opts.nowMs, tz);
-  const localHour = Number(local.scheduledTime.slice(0, 2));
-  const shouldRun = localHour >= targetHour && opts.lastRunDateKey !== local.dateKey;
-  return { shouldRun, dateKey: local.dateKey, localHour };
+  let dateKey: string;
+  let localHour: number;
+  if (typeof opts.tzOffsetMinutes === "number" && Number.isInteger(opts.tzOffsetMinutes)) {
+    const local = formatLocalDateTime(opts.nowMs, opts.tzOffsetMinutes);
+    dateKey = local.dateKey;
+    localHour = Number(local.scheduledTime.slice(0, 2));
+  } else {
+    dateKey = zonedDateKey(opts.nowMs);
+    localHour = zonedParts(opts.nowMs).hour;
+  }
+  const shouldRun = localHour >= targetHour && opts.lastRunDateKey !== dateKey;
+  return { shouldRun, dateKey, localHour };
 }
 
 /** Lightweight scheduler hook invoking nightly silent memory consolidation at most once per day. */

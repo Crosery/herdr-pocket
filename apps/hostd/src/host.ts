@@ -9388,10 +9388,16 @@ export class Host {
         };
       });
     },
-    "assistant.service.list": (p) => handleAssistantServiceRpc("assistant.service.list", p, this.assistantServices),
-    "assistant.service.register": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.register", p, this.assistantServices); },
-    "assistant.service.restart": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.restart", p, this.assistantServices); },
-    "assistant.service.logs": (p) => handleAssistantServiceRpc("assistant.service.logs", p, this.assistantServices),
-    "assistant.service.stop": (p) => { this.writable(); return handleAssistantServiceRpc("assistant.service.stop", p, this.assistantServices); },
+    "assistant.service.list": (p, from) => { this.requireAssistantServiceCaller(from); return handleAssistantServiceRpc("assistant.service.list", p, this.assistantServices); },
+    "assistant.service.register": (p, from) => { this.requireAssistantServiceCaller(from); this.writable(); return handleAssistantServiceRpc("assistant.service.register", p, this.assistantServices); },
+    "assistant.service.restart": (p, from) => { this.requireAssistantServiceCaller(from); this.writable(); return handleAssistantServiceRpc("assistant.service.restart", p, this.assistantServices); },
+    "assistant.service.logs": (p, from) => { this.requireAssistantServiceCaller(from); return handleAssistantServiceRpc("assistant.service.logs", p, this.assistantServices); },
+    "assistant.service.stop": (p, from) => { this.requireAssistantServiceCaller(from); this.writable(); return handleAssistantServiceRpc("assistant.service.stop", p, this.assistantServices); },
   };
+
+  private requireAssistantServiceCaller(from: string): void {
+    if (from !== "relay" && this.devices.get(from)?.kind !== "viewer") {
+      throw new RpcFailure("forbidden", "仅授权客户端或助理可管理宿主机托管服务");
+    }
+  }
 }

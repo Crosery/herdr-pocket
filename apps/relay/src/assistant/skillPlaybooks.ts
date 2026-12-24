@@ -3,26 +3,30 @@
  *
  * Playbook markdown files are NEVER injected into static base prompts (`base.md`,
  * `text.md`, `woken.md`), preserving prompt byte budgets and prefix cache hit rates.
- * Playbooks load lazily on first intent match or explicit `skill.load` invocation.
+ * Reads strictly via `O_NOFOLLOW` FD + UTF-8 byte boundary truncation.
  */
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  ASSISTANT_FIVE_LAYER_LIMITS,
-  type AssistantSkillPlaybook,
-} from "@herdr-pocket/protocol";
+import { ASSISTANT_FIVE_LAYER_LIMITS, type AssistantSkillPlaybook } from "@herdr-pocket/protocol";
 
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 const SKILL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const DEFAULT_MAX_AUTO_MATCHES = 2;
+const UTF8_CONT_BYTE_MASK = 0xc0;
+const UTF8_CONT_BYTE_VAL = 0x80;
+const UTF8_MAX_BYTES_PER_CHAR = 4;
+const UTF8_ASCII_MASK = 0x80;
+const UTF8_2BYTE_MASK = 0xe0;
+const UTF8_2BYTE_LEAD = 0xc0;
+const UTF8_3BYTE_MASK = 0xf0;
+const UTF8_3BYTE_LEAD = 0xe0;
+const UTF8_4BYTE_MASK = 0xf8;
+const UTF8_4BYTE_LEAD = 0xf0;
 const BUILTIN_SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), "skills");
 
 interface BuiltinSkillDescriptor {
-  id: string;
-  title: string;
-  summary: string;
-  triggers: string[];
-  intentRe: RegExp;
+  id: string; title: string; summary: string; triggers: string[]; intentRe: RegExp;
 }
 
 const BUILTIN_SKILL_CATALOG: readonly BuiltinSkillDescriptor[] = [
@@ -44,8 +48,8 @@ const BUILTIN_SKILL_CATALOG: readonly BuiltinSkillDescriptor[] = [
     id: "service-ops",
     title: "宿主机托管服务运维",
     summary: "登记、启停、重启与排查宿主机后台托管守护服务及日志。",
-    triggers: ["托管服务", "后台服务", "守护进程", "assistant.service", "launchd", "systemd"],
-    intentRe: /(?:托管服务|后台常驻服务|守护进程|注册.*服务|重启.*服务|停止.*服务|服务日志|assistant\.service|launchd|systemd)/i,
+    triggers: ["托管服务", "后台服务", "守护进程", "assistant_service", "launchd", "systemd"],
+    intentRe: /(?:托管服务|后台常驻服务|守护进程|注册.*服务|重启.*服务|停止.*服务|服务日志|assistant[_.]service|launchd|systemd)/i,
   },
   {
     id: "incident-triage",
@@ -55,6 +59,24 @@ const BUILTIN_SKILL_CATALOG: readonly BuiltinSkillDescriptor[] = [
     intentRe: /(?:故障排查|告警排查|告警分诊|线上报错|事故分诊|根因分析|incident\s+triage|triage\s+alert)/i,
   },
 ];
+
+/** Truncates a UTF-8 buffer strictly <= `maxBytes` without splitting any multi-byte UTF-8 sequence. */
+export function truncateUtf8BufferCleanly(buf: Buffer, maxBytes: number): string {
+  let end = Math.min(buf.length, Math.max(0, maxBytes));
+  if (end === 0) return "";
+  let lead = end - 1;
+  while (lead > 0 && (buf[lead]! & UTF8_CONT_BYTE_MASK) === UTF8_CONT_BYTE_VAL && end - lead < UTF8_MAX_BYTES_PER_CHAR) {
+    lead -= 1;
+  }
+  const b = buf[lead]!;
+  const expectedLen =
+    (b & UTF8_ASCII_MASK) === 0 ? 1
+      : (b & UTF8_2BYTE_MASK) === UTF8_2BYTE_LEAD ? 2
+        : (b & UTF8_3BYTE_MASK) === UTF8_3BYTE_LEAD ? 3
+          : (b & UTF8_4BYTE_MASK) === UTF8_4BYTE_LEAD ? 4 : 1;
+  if (end - lead < expectedLen) end = lead;
+  return buf.subarray(0, end).toString("utf8");
+}
 
 export interface SkillPlaybookRegistryOptions {
   builtinDir?: string;
@@ -72,44 +94,46 @@ export class SkillPlaybookRegistry {
     this.workspaceSkillsDir = opts.workspaceSkillsDir ? resolve(opts.workspaceSkillsDir) : undefined;
   }
 
-  /** Lists lightweight metadata for all built-in playbooks without reading markdown bodies into memory. */
   list(): Array<Omit<AssistantSkillPlaybook, "content" | "byteLength">> {
     return BUILTIN_SKILL_CATALOG.map((d) => ({
-      id: d.id,
-      title: d.title,
-      summary: d.summary,
-      triggers: [...d.triggers],
-      source: "builtin" as const,
+      id: d.id, title: d.title, summary: d.summary, triggers: [...d.triggers], source: "builtin" as const,
     }));
   }
 
-  /** Returns IDs that have actually been lazily loaded from disk so far (useful for tests & telemetry). */
-  getLoadedIds(): string[] {
-    return [...this.loadedIds];
-  }
+  getLoadedIds(): string[] { return [...this.loadedIds]; }
 
+  /** Reads up to `maxSkillPlaybookBytes` strictly via `O_NOFOLLOW` FD and canonical directory containment. */
   private readBoundedMarkdown(dir: string, id: string): string | null {
     const filePath = join(dir, `${id}.md`);
     if (!existsSync(filePath)) return null;
+    let fd = -1;
     try {
       const rootReal = realpathSync(dir);
-      const st = lstatSync(filePath);
-      if (st.isSymbolicLink() || !st.isFile()) return null;
       const fileReal = realpathSync(filePath);
       const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
       if (!fileReal.startsWith(prefix)) return null;
-      const raw = readFileSync(fileReal, "utf8").replace(/\r\n/g, "\n").trim();
-      if (!raw) return null;
-      if (Buffer.byteLength(raw, "utf8") > ASSISTANT_FIVE_LAYER_LIMITS.maxSkillPlaybookBytes) {
-        return raw.slice(0, ASSISTANT_FIVE_LAYER_LIMITS.maxSkillPlaybookBytes);
+
+      fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size === 0) return null;
+      const cap = ASSISTANT_FIVE_LAYER_LIMITS.maxSkillPlaybookBytes;
+      const toRead = Math.min(st.size, cap);
+      const buf = Buffer.alloc(toRead);
+      let offset = 0;
+      while (offset < toRead) {
+        const n = readSync(fd, buf, offset, toRead - offset, offset);
+        if (n <= 0) break;
+        offset += n;
       }
-      return raw;
+      const raw = truncateUtf8BufferCleanly(buf.subarray(0, offset), cap).replace(/\r\n/g, "\n").trim();
+      return raw || null;
     } catch {
       return null;
+    } finally {
+      if (fd >= 0) try { closeSync(fd); } catch { /* ignore */ }
     }
   }
 
-  /** Lazily loads a single playbook by strict ID (prefers workspace override when present). */
   load(rawId: string): AssistantSkillPlaybook | null {
     const id = typeof rawId === "string" ? rawId.trim().toLowerCase() : "";
     if (!SKILL_ID_RE.test(id)) return null;
@@ -121,13 +145,10 @@ export class SkillPlaybookRegistry {
       const wsContent = this.readBoundedMarkdown(this.workspaceSkillsDir, id);
       if (wsContent) {
         const playbook: AssistantSkillPlaybook = {
-          id,
-          title: descriptor?.title ?? id,
+          id, title: descriptor?.title ?? id,
           summary: descriptor?.summary ?? `工作区自定义作业手册 ${id}`,
           triggers: descriptor ? [...descriptor.triggers] : [id],
-          content: wsContent,
-          source: "workspace",
-          byteLength: Buffer.byteLength(wsContent, "utf8"),
+          content: wsContent, source: "workspace", byteLength: Buffer.byteLength(wsContent, "utf8"),
         };
         this.cache.set(id, playbook);
         this.loadedIds.add(id);
@@ -139,12 +160,8 @@ export class SkillPlaybookRegistry {
     const content = this.readBoundedMarkdown(this.builtinDir, id);
     if (!content) return null;
     const playbook: AssistantSkillPlaybook = {
-      id: descriptor.id,
-      title: descriptor.title,
-      summary: descriptor.summary,
-      triggers: [...descriptor.triggers],
-      content,
-      source: "builtin",
+      id: descriptor.id, title: descriptor.title, summary: descriptor.summary,
+      triggers: [...descriptor.triggers], content, source: "builtin",
       byteLength: Buffer.byteLength(content, "utf8"),
     };
     this.cache.set(id, playbook);
@@ -152,7 +169,6 @@ export class SkillPlaybookRegistry {
     return { ...playbook, triggers: [...playbook.triggers] };
   }
 
-  /** Matches a user query against playbook intents and lazily loads ONLY matched playbooks. */
   matchForQuery(query: string, maxMatches = DEFAULT_MAX_AUTO_MATCHES): AssistantSkillPlaybook[] {
     const clean = typeof query === "string" ? query.trim() : "";
     if (!clean) return [];
@@ -167,13 +183,9 @@ export class SkillPlaybookRegistry {
     return matched;
   }
 
-  /** Builds a concise per-turn dynamic context block when (and ONLY when) intent matches. */
   buildDynamicContextForQuery(query: string): string {
     const matched = this.matchForQuery(query);
     if (matched.length === 0) return "";
-    return [
-      "## 本轮按需加载的作业手册",
-      ...matched.map((p) => p.content),
-    ].join("\n\n");
+    return ["## 本轮按需加载的作业手册", ...matched.map((p) => p.content)].join("\n\n");
   }
 }
