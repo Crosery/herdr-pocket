@@ -23,6 +23,7 @@ export function makeMobileLagTracker(opts: {
   let prevMono = monoNow();
   let prevWall = wallNow();
   let stopped = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
 
   const tickNow = (): number => {
     if (stopped || !isActive()) {
@@ -42,15 +43,38 @@ export function makeMobileLagTracker(opts: {
     return blockMs;
   };
 
-  const timer = setInterval(() => {
-    tickNow();
-  }, intervalMs);
-  (timer as { unref?: () => void }).unref?.();
+  const pause = (): void => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const resume = (): void => {
+    if (stopped || !isActive() || timer !== null) return;
+    prevMono = monoNow();
+    prevWall = wallNow();
+    timer = setInterval(() => {
+      tickNow();
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+  };
+
+  const appStateSub =
+    typeof AppState?.addEventListener === "function"
+      ? AppState.addEventListener("change", (next) => {
+          if (next === "active" && isActive()) resume();
+          else pause();
+        })
+      : null;
+
+  if (isActive()) resume();
 
   return {
     stop: () => {
       stopped = true;
-      clearInterval(timer);
+      pause();
+      appStateSub?.remove();
     },
     tickNow,
   };

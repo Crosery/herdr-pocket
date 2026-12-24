@@ -7,6 +7,8 @@
  *    (0 leaked blob URLs!), real `files.preview.*` lifecycle telemetry, zero clipping, zero `elementFromPoint` occlusion, zero console errors.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { createServer as createViteServer, type Plugin, type ViteDevServer } from "vite";
@@ -18,11 +20,21 @@ import {
   type PortalFileTicket,
 } from "@herdr-pocket/protocol";
 import {
+  DIRECT_PREVIEW_BREAKER_COOLDOWN_MS,
   createBlobUrlPool,
   createFilePreviewTrace,
+  isDirectPreviewBreakerOpen,
   raceWithFirstByteTimeout,
+  resetDirectPreviewBreakersForTest,
+  tripDirectPreviewBreaker,
 } from "../src/lib/filePreviewTelemetry.ts";
-import { makeLagTracker, resetWatchdogClientForTest } from "../src/lib/freezeWatchdogClient.ts";
+import {
+  getWatchdogRuntimeContext,
+  makeLagTracker,
+  resetWatchdogClientForTest,
+  setActivePreviewContext,
+  setActiveUploadContext,
+} from "../src/lib/freezeWatchdogClient.ts";
 import { logStore } from "../src/lib/log.ts";
 import {
   PORTAL_STREAM_RAW_SIZE_HEADER,
@@ -113,6 +125,111 @@ describe("p0-file-preview-no-hang-and-telemetry", () => {
       stages.some((s) => s.stage === "first_byte" && s.route === "relay-stream"),
       "relay-stream first_byte stage must be emitted",
     );
+
+    // Verify probeLanHttpUrl receives AbortSignal and aborts hung LAN HEAD immediately on 3.5s timeout,
+    // plus user abort suppresses false `webrtc_failed` / `fallback` telemetry, plus direct breaker cooldown!
+    let customProbeAborted = false;
+    await resolveRemoteP2pFilePreview({
+      ticket: makeTicket({ name: "lan.png", entryPath: "lan.png", mime: "image/png" }),
+      fallbackTitle: "lan.png",
+      isDirectStreamMedia: true,
+      isDirectFetchBinary: false,
+      isHtml: false,
+      nativeAvailable: true,
+      hasHealthyWebRtc: false,
+      directFirstByteTimeoutMs: 60,
+      buildLanHttpUrl: () => "http://198.51.100.10:19222/v1/portal-fs/tkt_dummy/lan.png",
+      probeLanHttpUrl: (_url, sig) =>
+        new Promise<boolean>((_resolve, reject) => {
+          sig?.addEventListener("abort", () => {
+            customProbeAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+      fetchWebRtcFile: async () => null,
+      requestRelayStreamUrl: async () => "https://pocket.example.com/v1/portal-fs/stream/tok_lan/lan.png",
+    });
+    assert.equal(customProbeAborted, true, "probeLanHttpUrl MUST receive child AbortSignal and abort on first-byte timeout");
+
+    // P0-2: healthy >3.5s large P2P transfer whose first byte arrives promptly MUST NOT be killed!
+    const healthyTripped: string[] = [];
+    const healthyLarge = await resolveRemoteP2pFilePreview({
+      ticket: makeTicket({ name: "large.png", entryPath: "large.png", mime: "image/png", size: 20 * 1024 * 1024 }),
+      fallbackTitle: "large.png",
+      isDirectStreamMedia: true,
+      isDirectFetchBinary: false,
+      isHtml: false,
+      nativeAvailable: true,
+      hasHealthyWebRtc: true,
+      directFirstByteTimeoutMs: 80,
+      buildLanHttpUrl: () => null,
+      fetchWebRtcFile: async (_ticket, _sig, onFirstByte) => {
+        await new Promise((r) => setTimeout(r, 20));
+        onFirstByte?.();
+        await new Promise((r) => setTimeout(r, 150));
+        return { blob: new Blob([new Uint8Array(64)], { type: "image/png" }), mime: "image/png", size: 20 * 1024 * 1024 };
+      },
+      requestRelayStreamUrl: async () => {
+        throw new Error("healthy P2P must never fall back to Relay");
+      },
+      onTripDirectBreaker: (rt) => healthyTripped.push(rt),
+    });
+    assert.equal(healthyLarge.kind, "media-blob");
+    assert.equal(healthyLarge.via, "webrtc");
+    assert.equal(healthyTripped.length, 0);
+
+    // P0-3: user abort/cancel MUST NOT emit false `webrtc_failed` / `fallback` stage.
+    const cancelCtrl = new AbortController();
+    const cancelStages: Array<{ stage: string; reason?: string }> = [];
+    const cancelPromise = resolveRemoteP2pFilePreview({
+      ticket: makeTicket(),
+      fallbackTitle: "photo.png",
+      isDirectStreamMedia: true,
+      isDirectFetchBinary: false,
+      isHtml: false,
+      nativeAvailable: true,
+      hasHealthyWebRtc: true,
+      directFirstByteTimeoutMs: 1_000,
+      signal: cancelCtrl.signal,
+      buildLanHttpUrl: () => null,
+      fetchWebRtcFile: (_tkt, sig) =>
+        new Promise((resolve) => {
+          sig?.addEventListener("abort", () => resolve(null), { once: true });
+        }),
+      requestRelayStreamUrl: async () => null,
+      onStage: (stage, _rt, meta) => cancelStages.push({ stage, reason: meta?.reason }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    cancelCtrl.abort();
+    await cancelPromise;
+    assert.equal(
+      cancelStages.some((s) => s.stage === "fallback" || s.reason === "webrtc_failed"),
+      false,
+      "user-aborted fetch must never emit false fallback/webrtc_failed telemetry",
+    );
+
+    // P0-3: per-device+route direct circuit breaker cooldown works deterministically.
+    resetDirectPreviewBreakersForTest();
+    assert.equal(isDirectPreviewBreakerOpen("dev-a", "webrtc", 1_000), false);
+    tripDirectPreviewBreaker("dev-a", "webrtc", 1_000);
+    assert.equal(isDirectPreviewBreakerOpen("dev-a", "webrtc", 1_000 + DIRECT_PREVIEW_BREAKER_COOLDOWN_MS - 1), true);
+    assert.equal(isDirectPreviewBreakerOpen("dev-a", "http-p2p", 2_000), false);
+    assert.equal(isDirectPreviewBreakerOpen("dev-a", "webrtc", 1_000 + DIRECT_PREVIEW_BREAKER_COOLDOWN_MS), false);
+
+    // P1-5: concurrent split-pane activePreview/activeUpload Map/Set never clobber sibling traces.
+    resetWatchdogClientForTest();
+    setActivePreviewContext({ traceId: "pv_pane_1", ext: "png" });
+    setActivePreviewContext({ traceId: "pv_pane_2", ext: "html" });
+    setActivePreviewContext(null, "pv_pane_1");
+    assert.equal(getWatchdogRuntimeContext().activePreview?.traceId, "pv_pane_2");
+    setActivePreviewContext(null, "pv_pane_2");
+    assert.equal(getWatchdogRuntimeContext().activePreview, null);
+    setActiveUploadContext("up_1");
+    setActiveUploadContext("up_2");
+    setActiveUploadContext(null, "up_1");
+    assert.equal(getWatchdogRuntimeContext().activeUploadId, "up_2");
+    setActiveUploadContext(null, "up_2");
+    assert.equal(getWatchdogRuntimeContext().activeUploadId, null);
 
     // Also verify markFirstByte cancels timeout so active streams survive beyond timeoutMs.
     const survived = await raceWithFirstByteTimeout<string>({
@@ -298,6 +415,7 @@ const origRevoke = URL.revokeObjectURL.bind(URL);
 const activeBlobs = new Set<string>();
 let createdCount = 0;
 let revokedCount = 0;
+let doubleRevokeCount = 0;
 URL.createObjectURL = (obj: Blob | MediaSource) => {
   const u = origCreate(obj);
   createdCount += 1;
@@ -306,6 +424,7 @@ URL.createObjectURL = (obj: Blob | MediaSource) => {
 };
 URL.revokeObjectURL = (u: string) => {
   if (activeBlobs.delete(u)) revokedCount += 1;
+  else if (u.startsWith("blob:")) doubleRevokeCount += 1;
   origRevoke(u);
 };
 
@@ -314,6 +433,8 @@ const PNG_1X1 = new Uint8Array([
   137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
   0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130,
 ]);
+
+let capturedUnmountedImg: HTMLImageElement | null = null;
 
 function Harness() {
   const [tabIdx, setTabIdx] = useState<number | null>(0);
@@ -350,10 +471,20 @@ function Harness() {
       openTab: (i: number) => { setShowError(false); setActive(true); setTabIdx(i); },
       closeTab: () => setTabIdx(null),
       setInactive: (a: boolean) => setActive(a),
+      captureLiveImg: () => {
+        capturedUnmountedImg = document.querySelector(".pk-img-stage img");
+        return Boolean(capturedUnmountedImg);
+      },
+      unmountedImgReleased: () => ({
+        hasNode: Boolean(capturedUnmountedImg),
+        srcAttr: capturedUnmountedImg ? capturedUnmountedImg.getAttribute("src") : "missing",
+        srcset: capturedUnmountedImg ? capturedUnmountedImg.srcset : "missing",
+      }),
       triggerError: () => setShowError(true),
       stats: () => ({
         createdCount,
         revokedCount,
+        doubleRevokeCount,
         activeBlobCount: activeBlobs.size,
         loadedSeq,
         events: logStore.get().entries.map((e) => ({ scope: e.scope, level: e.level, data: e.data })),
@@ -419,16 +550,19 @@ createRoot(document.getElementById("root")!).render(<Harness />);
     };
 
     const port = await reserveLoopbackPort();
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-file-preview-"));
     const vite: ViteDevServer = await createViteServer({
       root: DESKTOP_ROOT,
+      cacheDir,
       configFile: false,
       plugins: [react(), virtualPlugin],
       resolve: {
+        dedupe: ["react", "react-dom"],
         alias: {
           "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts"),
         },
       },
-      server: { host: "127.0.0.1", port, strictPort: true },
+      server: { host: "127.0.0.1", port, strictPort: true, watch: { ignored: ["**/*"] } },
       logLevel: "error",
     });
 
@@ -444,19 +578,46 @@ createRoot(document.getElementById("root")!).render(<Harness />);
       for (let i = 1; i < 30; i += 1) {
         await cdp.evalJson(`window.__HARNESS__.openTab(${i})`);
         await cdp.waitFor(`window.__HARNESS__.stats().loadedSeq >= ${i + 1}`, 5_000);
+        if (i === 1) {
+          // P1-2: snapshot live <img> DOM element BEFORE closing/unmounting and verify unmount actually clears its src!
+          const captured = await cdp.evalJson("window.__HARNESS__.captureLiveImg()");
+          assert.equal(captured, true, "must capture mounted <img> node");
+        }
         await cdp.evalJson("window.__HARNESS__.closeTab()");
         await cdp.waitFor("window.__HARNESS__.stats().activeBlobCount === 0", 5_000);
+        if (i === 1) {
+          const released = (await cdp.evalJson("window.__HARNESS__.unmountedImgReleased()")) as {
+            hasNode: boolean;
+            srcAttr: string | null;
+            srcset: string;
+          };
+          assert.equal(released.hasNode, true);
+          assert.equal(released.srcAttr, null, "unmounted <img> MUST have its src attribute cleared (not a null-ref no-op)");
+          assert.equal(released.srcset, "");
+        }
       }
+
+      // P0-1: active true -> false -> true round-trip restores image cleanly with 0 double revoke and 0 leaks.
+      await cdp.evalJson("window.__HARNESS__.openTab(99)");
+      await cdp.waitFor("window.__HARNESS__.stats().loadedSeq >= 31", 5_000);
+      await cdp.evalJson("window.__HARNESS__.setInactive(false)");
+      await cdp.waitFor("window.__HARNESS__.stats().activeBlobCount === 0", 5_000);
+      await cdp.evalJson("window.__HARNESS__.setInactive(true)");
+      await cdp.waitFor("window.__HARNESS__.stats().loadedSeq >= 32", 5_000);
+      await cdp.evalJson("window.__HARNESS__.closeTab()");
+      await cdp.waitFor("window.__HARNESS__.stats().activeBlobCount === 0", 5_000);
 
       const finalStats = (await cdp.evalJson("window.__HARNESS__.stats()")) as {
         createdCount: number;
         revokedCount: number;
+        doubleRevokeCount: number;
         activeBlobCount: number;
         loadedSeq: number;
         events: Array<{ scope: string; level: string; data?: Record<string, unknown> }>;
       };
-      assert.equal(finalStats.createdCount, 30, "expected exactly 30 blob URLs created");
-      assert.equal(finalStats.revokedCount, 30, "expected 100% matched URL.revokeObjectURL (0 leaks)");
+      assert.equal(finalStats.createdCount, 32, "expected 30 cycles + 2 active round-trip blob URLs created");
+      assert.equal(finalStats.revokedCount, 32, "expected 100% matched URL.revokeObjectURL (0 leaks)");
+      assert.equal(finalStats.doubleRevokeCount, 0, "expected 0 duplicate revokeObjectURL calls");
       assert.equal(finalStats.activeBlobCount, 0, "0 blob URLs may remain live after closing all tabs");
 
       const scopes = new Set(finalStats.events.map((e) => e.scope));
@@ -491,6 +652,240 @@ createRoot(document.getElementById("root")!).render(<Harness />);
     } finally {
       await cdp.close().catch(() => {});
       await vite.close().catch(() => {});
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  test("real <FileViewer> P2P media-blob active true -> false -> true round-trip never deadlocks on loading and has 0 double-revoke", async () => {
+    const chromeBin = findHeadlessChromeBinary();
+    assert.ok(chromeBin, "Headless Chrome binary is required for real <FileViewer> test");
+
+    const fvHtml = `<!doctype html><html><head><meta charset="utf-8" /><title>Real FileViewer P2P Roundtrip</title></head><body><div id="root"></div><script type="module" src="/__fv_harness__.tsx"></script></body></html>`;
+    const fvTsx = `
+import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { ToastProvider } from "/src/components/PocketUI.tsx";
+import { FileViewer } from "/src/views/WorkbenchView.tsx";
+import { liveStore, settingsStore } from "/src/lib/store.ts";
+
+const origCreate = URL.createObjectURL.bind(URL);
+const origRevoke = URL.revokeObjectURL.bind(URL);
+const activeBlobs = new Set<string>();
+let createdCount = 0;
+let revokedCount = 0;
+let doubleRevokeCount = 0;
+URL.createObjectURL = (obj: Blob | MediaSource) => {
+  const u = origCreate(obj);
+  createdCount += 1;
+  activeBlobs.add(u);
+  return u;
+};
+URL.revokeObjectURL = (u: string) => {
+  if (activeBlobs.delete(u)) revokedCount += 1;
+  else if (u.startsWith("blob:")) doubleRevokeCount += 1;
+  origRevoke(u);
+};
+
+const fakeAgent = {
+  key: "dev-remote/ag-1",
+  deviceId: "dev-remote",
+  id: "ag-1",
+  title: "Demo",
+  cwd: "/workspace/demo",
+  status: "idle",
+  isShell: false,
+} as unknown as Parameters<typeof FileViewer>[0]["agent"];
+
+settingsStore.set({ server: "https://pocket.example.com" });
+liveStore.set({
+  devices: { "dev-remote": { id: "dev-remote", name: "RemoteMac", kind: "host", online: true } as never },
+  direct: { "dev-remote": "webrtc:dev-remote" },
+  agents: { "dev-remote": [fakeAgent!] },
+});
+
+function App() {
+  const [mounted, setMounted] = useState(true);
+  const [active, setActive] = useState(true);
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__FV__ = {
+      setActive: (v: boolean) => setActive(v),
+      unmount: () => setMounted(false),
+      stats: () => ({
+        createdCount,
+        revokedCount,
+        doubleRevokeCount,
+        activeBlobCount: activeBlobs.size,
+        hasImg: Boolean(document.querySelector(".pk-img-stage img")),
+        imgLoaded: Boolean(
+          document.querySelector(".pk-img-stage img") &&
+            (document.querySelector(".pk-img-stage img") as HTMLImageElement).naturalWidth > 0,
+        ),
+        loadingText: document.querySelector("[data-testid=file-loading-progress]")?.textContent || "",
+        loadingRouteBadge: document.querySelector("[data-testid=file-loading-route-badge]")?.textContent || "",
+      }),
+    };
+  }, []);
+  return (
+    <ToastProvider>
+      <div style={{ width: 960, height: 640 }}>
+        {mounted ? (
+          <FileViewer
+            tab={{ id: "fv-1", kind: "file", agent: "dev-remote/ag-1", deviceId: "dev-remote", path: "photo.png", title: "photo.png" }}
+            agent={fakeAgent}
+            active={active}
+          />
+        ) : null}
+      </div>
+    </ToastProvider>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);
+`;
+
+    const mockPortalClient = `
+const PNG_1X1 = new Uint8Array([
+  137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
+  0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130,
+]);
+export function buildPortalP2pUrl() { return null; }
+export async function requestDesktopRelayPortalStreamUrl() { return null; }
+export async function fetchPortalFileP2p(_hostId, _ticket, opts) {
+  await new Promise((r) => {
+    (window as any).__FV_RELEASE_P2P__ = r;
+  });
+  opts?.onProgress?.(PNG_1X1.byteLength, PNG_1X1.byteLength);
+  return { blob: new Blob([PNG_1X1], { type: "image/png" }), mime: "image/png", size: PNG_1X1.byteLength, via: "webrtc" };
+}
+`;
+
+    const mockRelay = `
+export class RelayError extends Error { code; constructor(code, msg) { super(msg); this.code = code; } }
+export const readCoalescer = { run: (_t, _m, _p, fn) => fn() };
+export function getActiveToken() { return "hp_placeholder_token_fv"; }
+export function getDirectEndpoint() { return { addr: "webrtc:dev-remote", port: 0 }; }
+export function getDirectLink() {
+  return { open: true, transportKind: "webrtc", isDegradedForFileTransfer: () => false };
+}
+export function nudgeDirectForPortal() { return true; }
+export function isDirectConnected() { return true; }
+export function ensureDirectLinkNow() {}
+export async function rpcCall(_dev, method) {
+  if (method === "portal.fileTicket") {
+    await new Promise((r) => setTimeout(r, 60));
+    return { token: "tkt_fv", entryPath: "photo.png", name: "photo.png", mime: "image/png", size: 68, isDir: false, port: 0, addrs: [], expiresAt: Date.now() + 60_000 };
+  }
+  return { path: "photo.png", size: 68, mtime: Date.now(), binary: true, kind: "image", truncated: false, offset: 0, bytes: 68, mime: "image/png" };
+}
+`;
+
+    const fvHarnessId = path.join(DESKTOP_ROOT, "src", "__fv_roundtrip_harness__.tsx");
+    const portalAbs = path.join(DESKTOP_ROOT, "src", "lib", "portalClient.ts");
+    const relayAbs = path.join(DESKTOP_ROOT, "src", "lib", "relay.ts");
+    const fvPlugin: Plugin = {
+      name: "p0-real-fileviewer-harness",
+      enforce: "pre",
+      resolveId(id, importer) {
+        if (id === "/__fv_harness__.tsx" || id === fvHarnessId) return fvHarnessId;
+        if (importer && (id.endsWith("/portalClient") || id.endsWith("/portalClient.ts") || id === "./portalClient" || id === "../lib/portalClient")) {
+          return portalAbs;
+        }
+        if (importer && (id.endsWith("/relay") || id.endsWith("/relay.ts") || id === "./relay" || id === "../lib/relay")) {
+          return relayAbs;
+        }
+        return null;
+      },
+      load(id) {
+        if (id === fvHarnessId) return fvTsx;
+        if (id === portalAbs) return mockPortalClient;
+        if (id === relayAbs) return mockRelay;
+        return null;
+      },
+      configureServer(srv) {
+        srv.middlewares.use((req, res, next) => {
+          if (req.url === "/__fv_harness__.html") {
+            void srv.transformIndexHtml(req.url, fvHtml).then((html) => {
+              res.setHeader("content-type", "text/html; charset=utf-8");
+              res.end(html);
+            }).catch(next);
+            return;
+          }
+          next();
+        });
+      },
+    };
+
+    const port = await reserveLoopbackPort();
+    const fvCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-fv-roundtrip-"));
+    const vite: ViteDevServer = await createViteServer({
+      root: DESKTOP_ROOT,
+      cacheDir: fvCacheDir,
+      configFile: false,
+      plugins: [fvPlugin, react()],
+      resolve: {
+        dedupe: ["react", "react-dom"],
+        alias: { "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts") },
+      },
+      server: { host: "127.0.0.1", port, strictPort: true, watch: { ignored: ["**/*"] } },
+      logLevel: "error",
+    });
+
+    const cdp = await HeadlessCdpSession.launch(chromeBin);
+    try {
+      await vite.listen();
+      await cdp.setViewport(1024, 720);
+      await cdp.goto(`http://127.0.0.1:${port}/__fv_harness__.html`);
+      await cdp.waitFor("Boolean(window.__FV__)", 15_000);
+
+      // P1-1: Loading indicator shows live route badge ("P2P 直连") BEFORE P2P download finishes!
+      await cdp.waitFor('Boolean(window.__FV_RELEASE_P2P__) && window.__FV__.stats().loadingRouteBadge.length > 0', 10_000);
+      const whileLoading = (await cdp.evalJson("window.__FV__.stats()")) as { loadingRouteBadge: string };
+      assert.equal(whileLoading.loadingRouteBadge, "P2P 直连", "Desktop loading progress MUST show live route badge");
+      await cdp.evalJson("window.__FV_RELEASE_P2P__()");
+
+      // Real P2P image renders cleanly after release.
+      await cdp.waitFor("window.__FV__.stats().imgLoaded === true", 15_000);
+      const afterLoad = (await cdp.evalJson("window.__FV__.stats()")) as {
+        createdCount: number; revokedCount: number; doubleRevokeCount: number; activeBlobCount: number; imgLoaded: boolean;
+      };
+      assert.equal(afterLoad.imgLoaded, true);
+      assert.equal(afterLoad.activeBlobCount, 1);
+      assert.equal(afterLoad.doubleRevokeCount, 0);
+
+      // P0-1: Toggle active=false -> revokes blob URL ONCE (0 double revoke, 0 live blobs).
+      await cdp.evalJson("window.__FV__.setActive(false)");
+      await cdp.waitFor("window.__FV__.stats().activeBlobCount === 0", 5_000);
+      const whileBg = (await cdp.evalJson("window.__FV__.stats()")) as {
+        revokedCount: number; doubleRevokeCount: number; activeBlobCount: number;
+      };
+      assert.equal(whileBg.revokedCount, 1, "backgrounding FileViewer must revoke blob URL once");
+      assert.equal(whileBg.doubleRevokeCount, 0, "backgrounding FileViewer must NEVER double-revoke");
+
+      // P0-1: Toggle active=true -> MUST restore image immediately without deadlocking on "读取中…"
+      await cdp.evalJson("window.__FV__.setActive(true)");
+      await cdp.waitFor("window.__FV__.stats().imgLoaded === true", 5_000);
+      const afterReturn = (await cdp.evalJson("window.__FV__.stats()")) as {
+        createdCount: number; activeBlobCount: number; loadingText: string; doubleRevokeCount: number;
+      };
+      assert.equal(afterReturn.loadingText, "", "returning to active tab must NOT stall on loading spinner");
+      assert.equal(afterReturn.activeBlobCount, 1);
+      assert.equal(afterReturn.doubleRevokeCount, 0);
+
+      // Close/unmount -> 0 leaked blobs, 0 double revokes!
+      await cdp.evalJson("window.__FV__.unmount()");
+      await cdp.waitFor("window.__FV__.stats().activeBlobCount === 0", 5_000);
+      const afterClose = (await cdp.evalJson("window.__FV__.stats()")) as {
+        createdCount: number; revokedCount: number; doubleRevokeCount: number; activeBlobCount: number;
+      };
+      assert.equal(afterClose.createdCount, afterClose.revokedCount, "100% matched createObjectURL/revokeObjectURL");
+      assert.equal(afterClose.doubleRevokeCount, 0);
+      assert.equal(afterClose.activeBlobCount, 0);
+      assert.equal(cdp.consoleErrors.length, 0, `unexpected console errors: ${JSON.stringify(cdp.consoleErrors)}`);
+      assert.equal(cdp.pageErrors.length, 0, `unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
+    } finally {
+      await cdp.close().catch(() => {});
+      await vite.close().catch(() => {});
+      fs.rmSync(fvCacheDir, { recursive: true, force: true });
     }
   });
 });

@@ -16,6 +16,39 @@ import { logger } from "./log";
 
 export const DOWNLOAD_BLOB_REVOKE_DELAY_MS = 10_000;
 export const WORKBENCH_MAX_MOUNTED_WEB_PANES = 6;
+export const DIRECT_PREVIEW_BREAKER_COOLDOWN_MS = 30_000;
+
+const directBreakerUntil = new Map<string, number>();
+
+export function tripDirectPreviewBreaker(
+  deviceId: string,
+  route: FileTransferRoute,
+  nowMs = Date.now(),
+  cooldownMs = DIRECT_PREVIEW_BREAKER_COOLDOWN_MS,
+): void {
+  if (!deviceId) return;
+  directBreakerUntil.set(`${deviceId}\u0000${route}`, nowMs + cooldownMs);
+}
+
+export function isDirectPreviewBreakerOpen(
+  deviceId: string | null | undefined,
+  route: FileTransferRoute,
+  nowMs = Date.now(),
+): boolean {
+  if (!deviceId) return false;
+  const key = `${deviceId}\u0000${route}`;
+  const until = directBreakerUntil.get(key);
+  if (until === undefined) return false;
+  if (nowMs >= until) {
+    directBreakerUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function resetDirectPreviewBreakersForTest(): void {
+  directBreakerUntil.clear();
+}
 
 export interface FirstByteRaceResult<T> {
   timedOut: boolean;
@@ -147,7 +180,7 @@ export function createFilePreviewTrace(opts: {
   const finishCleanup = () => {
     finished = true;
     clearStall();
-    setActivePreviewContext(null);
+    setActivePreviewContext(null, traceId);
   };
 
   return {

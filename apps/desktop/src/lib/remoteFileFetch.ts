@@ -284,7 +284,7 @@ export interface ResolveRemoteP2pFilePreviewOptions {
   probeSignal?: AbortSignal;
   signal?: AbortSignal;
   buildLanHttpUrl: () => string | null;
-  probeLanHttpUrl?: (url: string) => Promise<boolean>;
+  probeLanHttpUrl?: (url: string, signal?: AbortSignal) => Promise<boolean>;
   fetchFn?: typeof fetch;
   fetchWebRtcFile: (
     ticket: PortalFileTicket,
@@ -328,7 +328,7 @@ export async function resolveRemoteP2pFilePreview(
       },
       run: async (sig, markFirstByte) => {
         const ok = opts.probeLanHttpUrl
-          ? await opts.probeLanHttpUrl(candidateUrl).catch(() => false)
+          ? await opts.probeLanHttpUrl(candidateUrl, sig).catch(() => false)
           : await fetchFn(candidateUrl, { method: "HEAD", signal: sig }).then((r) => r.ok).catch(() => false);
         if (ok) markFirstByte();
         return ok;
@@ -360,7 +360,7 @@ export async function resolveRemoteP2pFilePreview(
       run: (sig, markFirstByte) => opts.fetchWebRtcFile(tkt, sig, markFirstByte).then((got) => { if (got) markFirstByte(); return got; }),
     });
     if (raced.value) opts.onStage?.("first_byte", "webrtc", { bytes: raced.value.size || tkt.size });
-    else if (!raced.timedOut) opts.onStage?.("fallback", "webrtc", { bytes: tkt.size, reason: "webrtc_failed" });
+    else if (!raced.timedOut && !opts.signal?.aborted) opts.onStage?.("fallback", "webrtc", { bytes: tkt.size, reason: "webrtc_failed" });
     return raced.value;
   };
 
@@ -590,7 +590,7 @@ export async function fetchRemoteHtmlBundleWithFallback(
         const html = decodeTextBytesWithEncoding(streamed.bytes, "utf-8");
         return { html, title: extractHtmlTitleFromText(html, opts.fallbackTitle), size: streamed.size || ticket.size, via: "relay-stream" };
       }
-      opts.onStage?.("fallback", "relay-stream", { bytes: ticket.size, reason: "truncated" });
+      if (!opts.signal?.aborted) opts.onStage?.("fallback", "relay-stream", { bytes: ticket.size, reason: "truncated" });
     }
   }
 

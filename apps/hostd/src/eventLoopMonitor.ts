@@ -30,8 +30,11 @@ function redactHostText(raw: string): string {
     .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 ***")
     .replace(/\bhp_[A-Za-z0-9_-]{8,}/g, "hp_***")
-    .replace(/\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, "sk-***")
-    .replace(/([?&](?:token|key|secret|password|auth)=)[^&\s"']+/gi, "$1***")
+    .replace(/\bsk[-_](?:ant-)?[A-Za-z0-9_-]{8,}/gi, "sk-***")
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "AIza***")
+    .replace(/\b(?:gh[pousr]|github_pat|xox[baprs])_[0-9A-Za-z_-]{8,}/gi, "***")
+    .replace(/\bxox[baprs]-[0-9A-Za-z_-]{8,}/gi, "***")
+    .replace(/([?&](?:token|key|api_key|apikey|secret|password|auth|sig|signature)=)[^&\s"']+/gi, "$1***")
     .replace(/\s+/g, " ")
     .trim();
 }

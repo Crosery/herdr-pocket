@@ -92,7 +92,12 @@ export function emitHostFileTicketDiagnostic(
 }
 
 export function emitHostDirectPutDiagnostic(
-  emit: (level: "info" | "warn", msg: string, data?: Record<string, unknown>) => void,
+  emit: (
+    level: "info" | "warn" | "error",
+    msg: string,
+    data?: Record<string, unknown>,
+    kind?: string,
+  ) => void,
   opts: {
     name?: string;
     transport?: string;
@@ -113,7 +118,7 @@ export function emitHostDirectPutDiagnostic(
       error: opts.error,
       bytes: opts.bytes,
     });
-    emit("warn", "files.upload.error", data);
+    emit("error", `hostd direct-put failed (${data.errorCode})`, data, "files.upload.error");
     return;
   }
   const data = buildFileUploadDoneData({
@@ -123,5 +128,10 @@ export function emitHostDirectPutDiagnostic(
     bytes: opts.bytes,
     totalMs: opts.totalMs,
   });
-  emit(opts.totalMs >= HOSTD_DIRECT_PUT_SLOW_MS ? "warn" : "info", "files.upload.done", data);
+  emit(
+    opts.totalMs >= HOSTD_DIRECT_PUT_SLOW_MS ? "warn" : "info",
+    `hostd direct-put done (${route}, ${opts.totalMs}ms)`,
+    data,
+    "files.upload.done",
+  );
 }

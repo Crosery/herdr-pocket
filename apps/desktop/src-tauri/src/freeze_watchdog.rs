@@ -171,10 +171,10 @@ pub fn report_unrecovered_on_boot(dir: &Path) -> Option<FreezeBreadcrumb> {
     Some(bc)
 }
 
-struct GlobalWatchdog { epoch: Instant, state: Arc<Mutex<FreezeWatchdogState>>, stop: Arc<AtomicBool>, dir: Mutex<Option<PathBuf>> }
+struct GlobalWatchdog { epoch: Instant, state: Arc<Mutex<FreezeWatchdogState>>, started: AtomicBool, stop: Arc<AtomicBool>, dir: Mutex<Option<PathBuf>> }
 fn global() -> &'static GlobalWatchdog {
     static G: OnceLock<GlobalWatchdog> = OnceLock::new();
-    G.get_or_init(|| GlobalWatchdog { epoch: Instant::now(), state: Arc::new(Mutex::new(FreezeWatchdogState::new())), stop: Arc::new(AtomicBool::new(false)), dir: Mutex::new(None) })
+    G.get_or_init(|| GlobalWatchdog { epoch: Instant::now(), state: Arc::new(Mutex::new(FreezeWatchdogState::new())), started: AtomicBool::new(false), stop: Arc::new(AtomicBool::new(false)), dir: Mutex::new(None) })
 }
 
 #[tauri::command]
@@ -185,8 +185,9 @@ pub fn webview_heartbeat(ctx: WebViewHeartbeat) {
 }
 
 pub fn start(app: tauri::AppHandle) {
-    let dir = logging::log_dir().or_else(|| app.path().app_log_dir().ok());
     let g = global();
+    if g.started.swap(true, Ordering::SeqCst) { return; }
+    let dir = logging::log_dir().or_else(|| app.path().app_log_dir().ok());
     if let Ok(mut d) = g.dir.lock() { *d = dir.clone(); }
     if let Some(ref d) = dir { let _ = report_unrecovered_on_boot(d); }
     let (state, stop, epoch) = (Arc::clone(&g.state), Arc::clone(&g.stop), g.epoch);

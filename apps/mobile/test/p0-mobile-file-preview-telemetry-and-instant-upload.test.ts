@@ -26,7 +26,12 @@ installMobileTsxHooks({
       export async function setItemAsync(k, v) { globalThis.__hpMftSecureStore.set(k, String(v)); }
       export async function deleteItemAsync(k) { globalThis.__hpMftSecureStore.delete(k); }`,
     "react-native": `export const Platform = { OS: "ios", Version: "18.0" };
-      export const AppState = { currentState: "active", addEventListener() { return { remove() {} }; } };
+      const listeners = new Set();
+      export const AppState = {
+        currentState: "active",
+        addEventListener(_type, fn) { listeners.add(fn); return { remove() { listeners.delete(fn); } }; },
+        __emit(next) { AppState.currentState = next; for (const fn of listeners) fn(next); },
+      };
       export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
       export const PixelRatio = { get: () => 3 };`,
     "../../modules/pocket-native": "export const PocketNative = null;",
@@ -168,6 +173,55 @@ describe("p0-mobile-file-preview-telemetry-and-instant-upload", () => {
     } finally {
       globalThis.fetch = origFetch;
       resetAppLogForTest();
+    }
+  });
+
+  test("makeMobileLagTracker clears interval in background (zero idle wakeups) and formats route badges cleanly", async () => {
+    const { AppState } = (await import("react-native")) as unknown as {
+      AppState: { currentState: string; __emit: (s: string) => void };
+    };
+    const { makeMobileLagTracker } = await import("../src/lib/perfTelemetry.ts");
+    const { formatMobilePreviewRouteBadge } = await import("../src/lib/mobileFilePreviewTelemetry.ts");
+
+    assert.equal(formatMobilePreviewRouteBadge("http-p2p"), "局域网直连");
+    assert.equal(formatMobilePreviewRouteBadge("webrtc"), "P2P 直连");
+    assert.equal(formatMobilePreviewRouteBadge("relay-stream"), "中继流式");
+    assert.equal(formatMobilePreviewRouteBadge("relay-rpc"), "中继读取");
+    assert.equal(formatMobilePreviewRouteBadge(null), null);
+
+    let ticks = 0;
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let activeIntervals = 0;
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      activeIntervals += 1;
+      return origSetInterval(() => {
+        ticks += 1;
+        fn();
+      }, ms);
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+      activeIntervals = Math.max(0, activeIntervals - 1);
+      origClearInterval(id);
+    }) as typeof clearInterval;
+
+    try {
+      AppState.currentState = "active";
+      const tracker = makeMobileLagTracker({ intervalMs: 25, thresholdMs: 400, onFreeze: () => {} });
+      assert.equal(activeIntervals, 1, "active foreground should run lag tracker interval");
+      AppState.__emit("background");
+      assert.equal(activeIntervals, 0, "background transition MUST clearInterval (0 background wakeups)");
+      const ticksInBg = ticks;
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(ticks, ticksInBg, "no timer callbacks may fire while backgrounded");
+      AppState.__emit("active");
+      assert.equal(activeIntervals, 1, "returning to foreground MUST resume lag tracker");
+      tracker.stop();
+      assert.equal(activeIntervals, 0);
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      AppState.currentState = "active";
     }
   });
 });

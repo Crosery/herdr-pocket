@@ -398,7 +398,7 @@ export async function uploadRemoteFile(
     );
   } catch (err) {
     clearUploadStall();
-    setActiveUploadContext(null);
+    setActiveUploadContext(null, traceId);
     logger.error(
       "files.upload.error",
       "files.upload.error",
@@ -554,6 +554,6 @@ export async function uploadRemoteFile(
     throw err;
   } finally {
     clearUploadStall();
-    setActiveUploadContext(null);
+    setActiveUploadContext(null, traceId);
   }
 }

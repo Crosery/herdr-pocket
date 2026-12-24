@@ -9,8 +9,8 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
-import { createMobileFilePreviewTrace } from "../lib/mobileFilePreviewTelemetry";
+import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type FileTransferRoute, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
+import { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } from "../lib/mobileFilePreviewTelemetry";
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
@@ -1441,6 +1441,8 @@ export function MobileFileViewerModal({
   const [progress, setProgress] = useState<FileFullLoadProgress | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryRev, setRetryRev] = useState(0);
+  const [previewRoute, setPreviewRoute] = useState<FileTransferRoute | null>(null);
 
   const [softWrap, setSoftWrap] = useState(true);
   const [previewMode, setPreviewMode] = useState<"preview" | "source">("preview");
@@ -1657,6 +1659,7 @@ export function MobileFileViewerModal({
       const targetIsAudio = isMobileAudioPath(targetPath);
       const targetIsVideo = isMobileVideoPath(targetPath);
       const trace = createMobileFilePreviewTrace({ pathOrName: targetPath, hasDirect: Boolean(getDirectEndpoint(agent.deviceId)) });
+      setPreviewRoute(getDirectEndpoint(agent.deviceId) ? "http-p2p" : "relay-stream");
 
       void (async () => {
         try {
@@ -1682,7 +1685,8 @@ export function MobileFileViewerModal({
           const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, resolvedSize);
           const hasNativeCache = Boolean(PocketNative?.writeMediaCacheChunk && PocketNative?.commitMediaCacheFile && PocketNative?.openCachedMediaFile);
           const alreadyCached = Boolean(hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, resolvedSize));
-          const route = resolvedStream.source === "direct" ? "http-p2p" : "relay-stream";
+          const route: FileTransferRoute = resolvedStream.source === "direct" ? "http-p2p" : "relay-stream";
+          setPreviewRoute(route);
           trace.stage("first_byte", route, { bytes: resolvedSize });
           const meta = { streamUrl, streamSource: resolvedStream.source, size: resolvedSize, mime: resolvedMime, cacheKey, fileName: targetName, cachedReady: alreadyCached };
           setMediaMeta(meta);
@@ -1709,6 +1713,7 @@ export function MobileFileViewerModal({
     const targetPath = activeTarget.path;
     const targetName = activeTarget.displayName || targetPath.split(/[\\/]/).filter(Boolean).pop() || "file";
     const trace = createMobileFilePreviewTrace({ pathOrName: targetPath, hasDirect: Boolean(getDirectEndpoint(agent.deviceId)) });
+    setPreviewRoute("relay-rpc");
 
     void (async () => {
       try {
@@ -1771,7 +1776,7 @@ export function MobileFileViewerModal({
       ctrl.abort();
       relayAbortRef.current?.abort();
     };
-  }, [activeTarget, agent.deviceId, agent.key, startRelayMediaDownload, visible]);
+  }, [activeTarget, agent.deviceId, agent.key, retryRev, startRelayMediaDownload, visible]);
 
   const previewKind = useMemo(
     () =>
@@ -2962,19 +2967,27 @@ export function MobileFileViewerModal({
                   ? `正在加载 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}…`
                   : "正在读取文件…"}
               </Text>
+              {formatMobilePreviewRouteBadge(previewRoute) ? (
+                <Text style={{ color: p.muted, fontSize: 11 }}>{formatMobilePreviewRouteBadge(previewRoute)}</Text>
+              ) : null}
             </View>
           ) : error ? (
             <View style={{ flex: 1, justifyContent: "center" }}>
               <EmptyState
                 mood="waiting"
                 title="文件读取失败"
-                body={error}
+                body={formatMobilePreviewRouteBadge(previewRoute) ? `${error}（${formatMobilePreviewRouteBadge(previewRoute)}）` : error}
                 action={
-                  onOpenFolder && activeTarget ? (
-                    <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
-                      查看所在目录
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+                    <PocketButton variant="soft" size="sm" icon="refresh" onPress={() => { setError(null); setRetryRev((v) => v + 1); }}>
+                      重试
                     </PocketButton>
-                  ) : undefined
+                    {onOpenFolder && activeTarget ? (
+                      <PocketButton variant="ghost" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
+                        查看所在目录
+                      </PocketButton>
+                    ) : null}
+                  </View>
                 }
               />
             </View>

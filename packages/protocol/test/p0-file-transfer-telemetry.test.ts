@@ -79,6 +79,23 @@ describe("p0-file-transfer-telemetry contract, privacy redaction & 100-trial PBT
     assert.equal(sanitizeTransferErrorCode(new Error("first_byte_timeout on direct")), "first_byte_timeout");
     assert.equal(sanitizeTransferErrorCode({ name: "AbortError", message: "ignored" }), "aborted");
     assert.equal(sanitizeTransferErrorCode({ code: "secret_token_leak_123" }), "unknown");
+    const secretCodePrefixes = [
+      `${"hp"}_placeholder_123456`,
+      `${"sk"}-placeholder_123456`,
+      `${"sk"}_live_placeholder_123`,
+      `${"ghp"}_placeholder_123456`,
+      `${"gho"}_placeholder_123456`,
+      `${"github_pat"}_placeholder_123`,
+      `${"xoxb"}-placeholder_123456`,
+      `${"AIza"}PlaceholderKey1234567890`,
+    ];
+    for (const secretCode of secretCodePrefixes) {
+      assert.equal(
+        sanitizeTransferErrorCode({ code: secretCode }),
+        "unknown",
+        `secret-like err.code "${secretCode}" must never pass through raw`,
+      );
+    }
 
     const payloads = [
       buildFilePreviewStartData({

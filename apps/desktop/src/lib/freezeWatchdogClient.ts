@@ -28,8 +28,8 @@ export interface NativeHeartbeatPayload {
 
 let lastClickLabel = "";
 let latestWvRssMb: number | null = null;
-let activePreview: ActivePreviewContext | null = null;
-let activeUploadId: string | null = null;
+const activePreviews = new Map<string, ActivePreviewContext>();
+const activeUploads = new Set<string>();
 let inFlightRpcs = 0;
 
 export function recordLastClickLabel(label: string): void {
@@ -40,18 +40,42 @@ export function recordLatestWebViewRssMb(mb: number | null | undefined): void {
   latestWvRssMb = typeof mb === "number" && Number.isFinite(mb) && mb >= 0 ? Math.round(mb) : null;
 }
 
-export function setActivePreviewContext(ctx: ActivePreviewContext | null): void {
-  activePreview = ctx
-    ? { traceId: sanitizeTraceId(ctx.traceId), ext: sanitizeFileExt(ctx.ext) }
-    : null;
+export function setActivePreviewContext(ctx: ActivePreviewContext | null, removeTraceId?: string): void {
+  if (ctx) {
+    const cleanId = sanitizeTraceId(ctx.traceId);
+    activePreviews.delete(cleanId);
+    activePreviews.set(cleanId, { traceId: cleanId, ext: sanitizeFileExt(ctx.ext) });
+    return;
+  }
+  if (removeTraceId) {
+    activePreviews.delete(sanitizeTraceId(removeTraceId));
+  } else {
+    activePreviews.clear();
+  }
 }
 
-export function setActiveUploadContext(traceId: string | null): void {
-  activeUploadId = traceId ? sanitizeTraceId(traceId) : null;
+export function setActiveUploadContext(traceId: string | null, removeTraceId?: string): void {
+  if (traceId) {
+    const cleanId = sanitizeTraceId(traceId);
+    activeUploads.delete(cleanId);
+    activeUploads.add(cleanId);
+    return;
+  }
+  if (removeTraceId) {
+    activeUploads.delete(sanitizeTraceId(removeTraceId));
+  } else {
+    activeUploads.clear();
+  }
 }
 
 export function adjustInFlightRpcCount(delta: number): void {
   inFlightRpcs = Math.max(0, inFlightRpcs + delta);
+}
+
+function latestFrom<V>(iter: Iterable<V>): V | null {
+  let last: V | null = null;
+  for (const v of iter) last = v;
+  return last;
 }
 
 export function getWatchdogRuntimeContext(): {
@@ -61,14 +85,14 @@ export function getWatchdogRuntimeContext(): {
   activeUploadId: string | null;
   inFlightRpcs: number;
 } {
-  return { lastClickLabel, wvRssMb: latestWvRssMb, activePreview, activeUploadId, inFlightRpcs };
+  return { lastClickLabel, wvRssMb: latestWvRssMb, activePreview: latestFrom(activePreviews.values()), activeUploadId: latestFrom(activeUploads.values()), inFlightRpcs };
 }
 
 export function resetWatchdogClientForTest(): void {
   lastClickLabel = "";
   latestWvRssMb = null;
-  activePreview = null;
-  activeUploadId = null;
+  activePreviews.clear();
+  activeUploads.clear();
   inFlightRpcs = 0;
 }
 

@@ -76,11 +76,13 @@ const ERROR_CODE_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/decode|parse|解析/i, "decode_failed"], [/offline|离线|disconnect/i, "offline"], [/network|fetch|socket|econn|reset/i, "network"],
 ];
 
+const RAW_CODE_SECRET_RE = /(?:token|secret|pass|key|hp_|sk[_-]|gh[pousr]_|github_pat_|xox|aiza)/i;
+
 export function sanitizeTransferErrorCode(err: unknown): string {
   const obj = err && typeof err === "object" ? (err as { code?: unknown; name?: unknown; status?: unknown; message?: unknown }) : null;
   if (obj?.name === "AbortError") return "aborted";
   const rawCode = typeof obj?.code === "string" ? obj.code.trim().toLowerCase() : "";
-  if (rawCode && /^[a-z0-9_.-]{1,48}$/.test(rawCode) && !/token|secret|pass|key/i.test(rawCode)) return rawCode.replace(/[.-]/g, "_").slice(0, FILE_TELEMETRY_ERROR_CODE_MAX_LEN);
+  if (rawCode && /^[a-z0-9_.-]{1,48}$/.test(rawCode) && !RAW_CODE_SECRET_RE.test(rawCode)) return rawCode.replace(/[.-]/g, "_").slice(0, FILE_TELEMETRY_ERROR_CODE_MAX_LEN);
   if (typeof obj?.status === "number" && Number.isInteger(obj.status) && obj.status >= 100 && obj.status < 600) return `http_${obj.status}`;
   const msg = typeof err === "string" ? err : typeof obj?.message === "string" ? obj.message : "";
   const httpMatch = /\bhttp\s*(\d{3})\b/i.exec(msg);

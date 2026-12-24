@@ -1354,7 +1354,7 @@ export class Host {
     this.chunkedPut = new ChunkedPutManager({
       filesDir: () => this.filesDir,
       putThroughHc: (localId, file) => this.hc.put(localId, file),
-      onLog: (level, msg, data) => this.note(level, "files", msg, data),
+      onLog: (level, msg, data, kind) => this.note(level, kind ?? "files", msg, data),
     });
     this.direct = new DirectServer({
       port: opts.config.directPort,

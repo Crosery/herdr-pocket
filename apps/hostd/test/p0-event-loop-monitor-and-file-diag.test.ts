@@ -56,9 +56,20 @@ describe("p0-event-loop-monitor-and-file-diag", () => {
       assert.equal(mon.sampleNow(), null);
       assert.equal(events.length, 2);
 
-      // Privacy-sanitized anomaly keeps errorType + app frames only, strips local paths & tokens.
-      const fakeTok = `${"hp"}_placeholder_${"secret_host_tok"}`;
-      const err = new TypeError(`read /Users/alice/work/secret.txt failed Bearer dummy_secret_123456 ${fakeTok}`);
+      // Privacy-sanitized anomaly keeps errorType + app frames only, strips local paths & all 8 secret classes.
+      const fakeSecrets = [
+        `${"hp"}_placeholder_secret_host_tok`,
+        `${"sk"}-placeholder_secret_openai_999`,
+        `${"sk"}_placeholder_secret_under_888`,
+        `${"AIza"}PlaceholderGoogleKey123456789012345`,
+        `${"ghp"}_placeholder_github_1234567890`,
+        `${"gho"}_placeholder_oauth_1234567890`,
+        `${"github_pat"}_placeholder_fine_123456`,
+        `${"xoxb"}-placeholder-slack-1234567890`,
+      ];
+      const err = new TypeError(
+        `read /Users/alice/work/secret.txt failed Bearer dummy_secret_123456 ${fakeSecrets.join(" ")} https://pocket.example.com/?api_key=rawApiKey1&apikey=rawApiKey2&sig=rawSig3`,
+      );
       err.stack = [
         err.message,
         "    at readFileSlice (/Users/alice/repo/apps/hostd/src/files.ts:1265:14)",
@@ -68,16 +79,25 @@ describe("p0-event-loop-monitor-and-file-diag", () => {
       assert.equal(report.errorType, "TypeError");
       assert.deepEqual(report.frames, ["apps/hostd/src/files.ts:1265:14"]);
       const reportJson = JSON.stringify(report);
-      assert.ok(!reportJson.includes("alice") && !reportJson.includes(fakeTok) && !reportJson.includes("dummy_secret"));
+      for (const forbidden of [
+        "alice",
+        "dummy_secret",
+        "rawApiKey1",
+        "rawApiKey2",
+        "rawSig3",
+        ...fakeSecrets,
+      ]) {
+        assert.ok(!reportJson.includes(forbidden), `host anomaly leaked "${forbidden}": ${reportJson}`);
+      }
     } finally {
       mon.stop();
     }
   });
 
-  test("hostd file diagnostics emit sanitized slow/error events for files.read, fileTicket, and direct-put", () => {
-    const logs: Array<{ level: string; kind: string; data?: Record<string, unknown> }> = [];
-    const emit = (level: string, kind: string, _msg: string, data?: Record<string, unknown>) => {
-      logs.push({ level, kind, data });
+  test("hostd file diagnostics emit sanitized slow/error events with exact kind and error level", () => {
+    const logs: Array<{ level: string; kind: string; msg?: string; data?: Record<string, unknown> }> = [];
+    const emit = (level: string, kind: string, msg: string, data?: Record<string, unknown>) => {
+      logs.push({ level, kind, msg, data });
     };
 
     emitHostFileReadDiagnostic(emit, { pathOrExt: "/Users/alice/secret/photo.png", ms: 2_153, bytes: 1024, ok: true });
@@ -89,14 +109,22 @@ describe("p0-event-loop-monitor-and-file-diag", () => {
     });
     emitHostFileTicketDiagnostic(emit, { pathOrExt: "/Users/alice/secret/doc.pdf", ms: 1_250, bytes: 4096, ok: true });
     emitHostDirectPutDiagnostic(
-      (level, msg, data) => logs.push({ level, kind: msg, data }),
+      (level, msg, data, kind) => logs.push({ level, kind: kind ?? "files", msg, data }),
       { name: "archive.zip", transport: "http-direct", bytes: 500_000, totalMs: 500, ok: true },
+    );
+    emitHostDirectPutDiagnostic(
+      (level, msg, data, kind) => logs.push({ level, kind: kind ?? "files", msg, data }),
+      { name: "archive.zip", transport: "http-direct", bytes: 12_000, totalMs: 900, ok: false, error: { status: 413, message: "payload exceeds declared size" } },
     );
 
     assert.ok(logs.some((l) => l.kind === "files.preview.stage" && l.data?.ext === "png"));
-    assert.ok(logs.some((l) => l.kind === "files.preview.error" && l.data?.errorCode === "not_found"));
+    assert.ok(logs.some((l) => l.kind === "files.preview.error" && l.level === "error" && l.data?.errorCode === "not_found"));
     assert.ok(logs.some((l) => l.kind === "files.preview.stage" && l.data?.stage === "ticket" && l.data?.ext === "pdf"));
-    assert.ok(logs.some((l) => l.kind === "files.upload.done" && l.data?.route === "http-p2p"));
+    assert.ok(logs.some((l) => l.kind === "files.upload.done" && l.level === "info" && l.data?.route === "http-p2p"));
+    assert.ok(
+      logs.some((l) => l.kind === "files.upload.error" && l.level === "error" && l.data?.errorCode === "http_413"),
+      "hostd direct-put failure must emit level=error and kind=files.upload.error",
+    );
     const json = JSON.stringify(logs);
     assert.ok(!json.includes("/Users/") && !json.includes("alice") && !json.includes("secret"));
   });

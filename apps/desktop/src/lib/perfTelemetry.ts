@@ -539,7 +539,8 @@ export function startDesktopPerfTelemetry(): () => void {
       const byKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
       const activeId = activeTabIdForSpace(shell, (k) => byKey.get(k), live.spaces);
       const tab = shell.tabs.find((t) => t.id === activeId);
-      const leaf = tab ? tabLeaves(tab)[0] : undefined;
+      const leaves = tab ? tabLeaves(tab) : [];
+      const leaf = (tab?.split?.focusedPaneId ? leaves.find((l) => l.id === tab.split!.focusedPaneId) : undefined) ?? leaves[0];
       return {
         pagePath: typeof window !== "undefined" ? window.location?.pathname || "/" : "/",
         activeTabKind: leaf?.content.kind ?? "idle",

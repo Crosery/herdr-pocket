@@ -35,6 +35,14 @@ export interface MobileFilePreviewTrace {
  * Sanitized Mobile file preview lifecycle tracer emitting `files.preview.*` to `applog`
  * (which flushes `POST /v1/logs` immediately on `error` / `stall` with zero path/token leaks).
  */
+export function formatMobilePreviewRouteBadge(route: FileTransferRoute | null | undefined): string | null {
+  if (route === "http-p2p") return "局域网直连";
+  if (route === "webrtc") return "P2P 直连";
+  if (route === "relay-stream") return "中继流式";
+  if (route === "relay-rpc") return "中继读取";
+  return null;
+}
+
 export function createMobileFilePreviewTrace(opts: {
   pathOrName: string;
   hasDirect: boolean;

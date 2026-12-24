@@ -266,13 +266,13 @@ export class ChunkedPutManager {
   private opts: {
     filesDir: () => string;
     putThroughHc: (localId: string, file: string) => Promise<string>;
-    onLog?: (level: "info" | "warn", msg: string, data?: Record<string, unknown>) => void;
+    onLog?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>, kind?: string) => void;
   };
 
   constructor(opts: {
     filesDir: () => string;
     putThroughHc: (localId: string, file: string) => Promise<string>;
-    onLog?: (level: "info" | "warn", msg: string, data?: Record<string, unknown>) => void;
+    onLog?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>, kind?: string) => void;
   }) {
     this.opts = opts;
     this.sweeper = setInterval(() => {

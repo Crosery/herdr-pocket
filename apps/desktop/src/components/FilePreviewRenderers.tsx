@@ -409,7 +409,10 @@ export function PocketDocViewer({
     [previewHtml],
   );
   const docIframeRef = useRef<HTMLIFrameElement>(null);
-  useEffect(() => () => releaseIframeElement(docIframeRef.current), []);
+  useEffect(() => {
+    const el = docIframeRef.current;
+    return () => releaseIframeElement(el);
+  }, [styledHtml]);
 
   return (
     <div className="pk-pv-shell">
@@ -653,9 +656,10 @@ export function PocketPdfViewer({
     return `${url.split("#")[0]}#${hash}`;
   }, [url, view]);
   useEffect(() => {
-    if (!active) releaseIframeElement(pdfFrameRef.current);
+    if (!active) return;
+    const el = pdfFrameRef.current;
+    return () => releaseIframeElement(el);
   }, [active]);
-  useEffect(() => () => releaseIframeElement(pdfFrameRef.current), []);
 
   return (
     <div className="pk-pv-shell">
@@ -716,9 +720,10 @@ export function PocketImageViewer({
   }, [src]);
 
   useEffect(() => {
-    if (!active) releaseImageElement(imgRef.current);
+    if (!active) return;
+    const el = imgRef.current;
+    return () => releaseImageElement(el);
   }, [active]);
-  useEffect(() => () => releaseImageElement(imgRef.current), []);
 
   const pct = zoom === "fit" ? null : Math.round(zoom * 100);
   const stepZoom = (dir: -1 | 1) => {
