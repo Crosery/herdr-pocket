@@ -31,6 +31,7 @@ import {
 import {
   getWatchdogRuntimeContext,
   makeLagTracker,
+  reportDesktopJsLagFreeze,
   resetWatchdogClientForTest,
   setActivePreviewContext,
   setActiveUploadContext,
@@ -331,6 +332,26 @@ describe("p0-file-preview-no-hang-and-telemetry", () => {
       wall += 900;
       assert.equal(tracker.tickNow(), 0);
       assert.equal(freezes.length, 1);
+
+      // Regression: desktop JS lag freeze emits `perf.freeze` at `warn` (immediate flush to disk/relay)
+      // without polluting `console.error` during real-browser hydration or heavy dev builds.
+      const beforeEntries = logStore.get().entries.length;
+      const origConsoleError = console.error;
+      const consoleErrs: unknown[][] = [];
+      console.error = (...args: unknown[]) => {
+        consoleErrs.push(args);
+      };
+      try {
+        reportDesktopJsLagFreeze(520, { pagePath: "/assistant", totalTabs: 3 });
+      } finally {
+        console.error = origConsoleError;
+      }
+      const added = logStore.get().entries.slice(beforeEntries);
+      assert.ok(
+        added.some((e) => e.scope === "perf.freeze" && e.level === "warn" && e.data?.source === "js_lag_tracker" && e.data?.blockMs === 520),
+        "reportDesktopJsLagFreeze must record warn-level perf.freeze with source=js_lag_tracker",
+      );
+      assert.equal(consoleErrs.length, 0, "JS lag perf.freeze telemetry must never call console.error");
     } finally {
       tracker.stop();
     }

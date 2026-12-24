@@ -193,6 +193,23 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
   };
 }
 
+/** Emits a structured `perf.freeze` telemetry record at `warn` level so it flushes immediately to disk/relay without polluting `console.error`. */
+export function reportDesktopJsLagFreeze(
+  blockMs: number,
+  shell: { pagePath: string; totalTabs: number },
+): void {
+  const rt = getWatchdogRuntimeContext();
+  logger.warn("perf.freeze", `main thread blocked ${blockMs}ms`, {
+    source: "js_lag_tracker",
+    blockMs,
+    pagePath: shell.pagePath,
+    lastClickLabel: rt.lastClickLabel || undefined,
+    activePreview: rt.activePreview ?? undefined,
+    totalTabs: shell.totalTabs,
+    wvRssMb: rt.wvRssMb ?? undefined,
+  });
+}
+
 export function startDesktopFreezeWatchdogClient(opts: {
   readShellInfo: () => { pagePath: string; activeTabKind: string; totalTabs: number; activeFileExt?: string };
   sendHeartbeat?: (ctx: NativeHeartbeatPayload) => Promise<void> | void;
@@ -208,17 +225,7 @@ export function startDesktopFreezeWatchdogClient(opts: {
 
   const lag = makeLagTracker({
     onFreeze: (blockMs) => {
-      const shell = opts.readShellInfo();
-      const rt = getWatchdogRuntimeContext();
-      logger.error("perf.freeze", `main thread blocked ${blockMs}ms`, {
-        source: "js_lag_tracker",
-        blockMs,
-        pagePath: shell.pagePath,
-        lastClickLabel: rt.lastClickLabel || undefined,
-        activePreview: rt.activePreview ?? undefined,
-        totalTabs: shell.totalTabs,
-        wvRssMb: rt.wvRssMb ?? undefined,
-      });
+      reportDesktopJsLagFreeze(blockMs, opts.readShellInfo());
     },
   });
 
