@@ -1534,7 +1534,7 @@ export class ComputerUseEngine {
       ...updateFields,
       ...(install.installPath ? { installPath: install.installPath } : {}),
       source: install.source,
-      upstream: { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
+      upstream: this.opts.spawnOpenCu && !this.opts.runtimeDeps ? OPENCU_UPSTREAM : { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
       sessions: this.listSessions(),
       ...(devices ? { devices } : {}),
       ...(caps.note ? { note: caps.note } : {}),
