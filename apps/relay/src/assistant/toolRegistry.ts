@@ -629,9 +629,9 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     [CHANNEL_REPLY_TOOL_MAP.feishu_group]: "回复飞书群聊", [CHANNEL_REPLY_TOOL_MAP.qq]: "回复 QQ 消息",
     [CHANNEL_REPLY_TOOL_MAP.wecom]: "回复企业微信消息", [CHANNEL_REPLY_TOOL_MAP.dingtalk]: "回复钉钉消息",
     [CONNECTOR_SETUP_TOOL_NAME]: "生成外部连接接入卡",
-    "connector.github_api": "调用 GitHub 接口", "connector.email_bridge": "检查邮箱通道",
-    "connector.calendar_sync": "读取外部日历", "connector.webhook_dispatch": "检查 Webhook 通道",
-    "connector.rss_read": "读取 RSS 订阅", "connector.custom_api": "调用外部接口",
+    connector_github_api: "调用 GitHub 接口", connector_email_bridge: "检查邮箱通道",
+    connector_calendar_sync: "读取外部日历", connector_webhook_dispatch: "检查 Webhook 通道",
+    connector_rss_read: "读取 RSS 订阅", connector_custom_api: "调用外部接口",
   };
   return map[name] ?? `执行 ${name}`;
 }

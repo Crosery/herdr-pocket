@@ -325,10 +325,29 @@ import {
   tail,
   toolInput,
 } from "./quietRuns.ts";
-import { buildBuiltinTools, CALENDAR_TRIGGER_TOOLS, describeRelayToolRunningTitle, READ_ONLY_TOOLS, selectToolsForTurn, WAKE_TOOLS } from "./toolRegistry.ts";
+import {
+  buildBuiltinTools,
+  CALENDAR_TRIGGER_TOOLS,
+  describeRelayToolRunningTitle,
+  READ_ONLY_TOOLS,
+  selectToolsForTurn,
+  WAKE_TOOLS,
+} from "./toolRegistry.ts";
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
-import { ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET, ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO, HANDOFF_CHECKPOINT_SETTING_KEY, HANDOFF_MESSAGE_PREFIX, buildStructuredHandoffPacket, estimateMessagesTokenDelta, evaluateProactiveHandoffUsage, isContextOverflowError, sanitizePersistedHandoffCheckpoint, scrubHandoffText, type PersistedHandoffCheckpoint } from "./contextHandoff.ts";
+import {
+  ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET,
+  ASSISTANT_PROACTIVE_HANDOFF_THRESHOLD_RATIO,
+  HANDOFF_CHECKPOINT_SETTING_KEY,
+  HANDOFF_MESSAGE_PREFIX,
+  buildStructuredHandoffPacket,
+  estimateMessagesTokenDelta,
+  evaluateProactiveHandoffUsage,
+  isContextOverflowError,
+  sanitizePersistedHandoffCheckpoint,
+  scrubHandoffText,
+  type PersistedHandoffCheckpoint,
+} from "./contextHandoff.ts";
 
 const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
 
@@ -5565,7 +5584,7 @@ export class Assistant {
       return { out: res.out, step: res.step };
     }
     if (isDynamicConnectorToolName(name) && this.connectorSetupFlow) {
-      return this.connectorSetupFlow.executeDynamicTool(name, input);
+      return await this.connectorSetupFlow.executeDynamicTool(name, input);
     }
     switch (name) {
       case "list_agents": {

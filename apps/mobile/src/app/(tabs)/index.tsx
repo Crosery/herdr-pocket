@@ -3005,7 +3005,7 @@ const Bubble = memo(function Bubble({
           onOpenMedia={openSignedMedia}
         />
       ) : null}
-      {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} /> : null}
+      {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}

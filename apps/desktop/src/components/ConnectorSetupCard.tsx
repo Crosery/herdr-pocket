@@ -23,6 +23,7 @@ import {
   Webhook,
 } from "lucide-react";
 import {
+  formatUnlockedConnectorToolLabel,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
   type ConnectorSetupCardPayload,
@@ -32,6 +33,7 @@ import {
 import {
   applyConnectorReadyToCard,
   connectorReadyStore,
+  matchesExternalKindReadyEvent,
   submitConnectorSetupCard,
 } from "../lib/connectorSetupClient";
 import { PocketButton, PocketSelect } from "./PocketUI";
@@ -120,12 +122,19 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
 
   const effectiveCard = useMemo<ConnectorSetupCardPayload>(() => {
     let cur = localCard ?? card;
-    const readyEvent = readyBySetup ?? (cur.status !== "connected" ? readyByKind : undefined);
+    const readyEvent =
+      readyBySetup ??
+      (matchesExternalKindReadyEvent(cur, readyByKind) ? readyByKind : undefined);
     if (readyEvent && cur.status !== "connected") {
       cur = applyConnectorReadyToCard(cur, readyEvent);
     }
     return cur;
   }, [card, localCard, readyByKind, readyBySetup]);
+
+  const unlockedCapabilityLabels = useMemo(() => {
+    if (!effectiveCard.unlockedTools?.length) return [];
+    return [...new Set(effectiveCard.unlockedTools.map((t) => formatUnlockedConnectorToolLabel(t)))];
+  }, [effectiveCard.unlockedTools]);
 
   // Wipe secret input buffers immediately once the card transitions to connected.
   useEffect(() => {
@@ -288,12 +297,12 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
                   : "已连接 · 正在继续任务")}
             </span>
           </div>
-          {(effectiveCard.accountHint || (effectiveCard.unlockedTools && effectiveCard.unlockedTools.length > 0)) ? (
+          {(effectiveCard.accountHint || unlockedCapabilityLabels.length > 0) ? (
             <div className="csc-connected-meta">
               {effectiveCard.accountHint ? <span className="mono">{effectiveCard.accountHint}</span> : null}
-              {effectiveCard.unlockedTools?.map((toolName) => (
-                <span key={toolName} className="csc-unlocked-chip">
-                  {toolName}
+              {unlockedCapabilityLabels.map((label) => (
+                <span key={label} className="csc-unlocked-chip">
+                  {label}
                 </span>
               ))}
             </div>

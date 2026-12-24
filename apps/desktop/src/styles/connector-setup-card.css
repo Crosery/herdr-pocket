@@ -342,8 +342,9 @@
   background: var(--surface);
   border: 1px solid var(--csc-ok-border);
   color: var(--ink);
-  font-size: calc(11px * var(--ts, 1));
-  font-family: var(--font-mono);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  font-family: var(--font-body);
 }
 
 .csc-actions {

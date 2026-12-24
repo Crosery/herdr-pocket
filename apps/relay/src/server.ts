@@ -138,12 +138,23 @@ import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./l
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
 import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assistant/queueHttp.ts";
 import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
-import { ASSISTANT_ATTACHMENT_ID_RE, ASSISTANT_ATTACHMENT_SECURITY_HEADERS, AssistantAttachmentError, AssistantAttachmentStore } from "./assistant/attachments.ts";
-import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
+import {
+  ASSISTANT_ATTACHMENT_ID_RE,
+  ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
+  AssistantAttachmentError,
+  AssistantAttachmentStore,
+} from "./assistant/attachments.ts";
+import {
+  ASSISTANT_MEDIA_SECURITY_HEADERS,
+  AssistantMediaStore,
+  AssistantPluginRuntime,
+} from "./assistant/pluginRuntime.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester, type ConnectorProbeFn } from "./assistant/connectorTest.ts";
 import { ConnectorSetupFlow } from "./assistant/connectorSetupFlow.ts";
+import { createImCredentialVerifier } from "./assistant/connectorDynamicExecutor.ts";
+import type { LookupFn } from "./assistant/plugins.ts";
 import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
@@ -251,8 +262,8 @@ export interface RelayOptions {
   federationRateLimitMax?: number;
   /** Optional built-in RFC 5389 UDP STUN reflector port (`POCKET_STUN_PORT`), host, and public URLs (`POCKET_STUN_PUBLIC_URLS`). */
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
-  /** Optional injectable connector connectivity probe for deterministic zero-network testing. */
-  connectorProbe?: ConnectorProbeFn;
+  /** Optional injectable connector probes & dynamic fetch/lookup for deterministic zero-network testing. */
+  connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn;
 }
 
 interface Conn {
@@ -779,11 +790,11 @@ export class Relay {
     });
     this.connectorSetupFlow = new ConnectorSetupFlow({
       store: this.store, config: this.config, connectorTester: this.connectorTester, turnMailbox: this.turnMailbox,
-      getItemById: (id) => this.assistant.findItemById(id),
-      upsertItem: (item) => this.assistant.upsertConnectorSetupCardItem(item),
+      getItemById: (id) => this.assistant.findItemById(id), upsertItem: (item) => this.assistant.upsertConnectorSetupCardItem(item),
       broadcastConnectorReady: (ev, item) => this.assistant.broadcastConnectorReady(ev, item),
-      onConfigMutated: (by, reason) => this.reconfigure("config", by, reason),
-      onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
+      onConfigMutated: (by, reason) => this.reconfigure("config", by, reason), onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
+      verifyImCredentials: opts.connectorProbe ? undefined : createImCredentialVerifier(() => ({ feishu: this.feishuBridge, qq: this.qqBridge, wechat: this.wechatBridge, wecom: this.wecomBridge, dingtalk: this.dingtalkBridge }), () => this.config),
+      ...(opts.connectorDynamicFetch ? { dynamicFetch: opts.connectorDynamicFetch } : {}), ...(opts.connectorDynamicLookup ? { dynamicLookup: opts.connectorDynamicLookup } : {}),
     });
     this.assistant.setConnectorSetupFlow(this.connectorSetupFlow);
     this.assistant.onNotice((notice) => {
@@ -3533,10 +3544,12 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/connectors/setup-card") {
-      const body = (await readJson(req, 16 * 1024)) ?? {};
-      const actor = auth === "admin" ? "admin" : auth.name;
-      const result = await this.connectorSetupFlow.submitSetupCard(body, actor);
-      sendJson(res, result.ok ? 200 : 400, result);
+      try {
+        const result = await this.connectorSetupFlow.submitSetupCard((await readJson(req, 16 * 1024)) ?? {}, auth === "admin" ? "admin" : auth.name);
+        sendJson(res, result.ok ? 200 : 400, result.ok ? result : { ...result, error: { code: "bad_request", message: result.message } });
+      } catch (err) {
+        if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message); else throw err;
+      }
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/social/connect") {

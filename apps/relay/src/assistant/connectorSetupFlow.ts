@@ -7,9 +7,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import {
   CONNECTOR_SETUP_TOOL_NAME,
   DYNAMIC_CONNECTOR_OWNED_TOOLS,
+  connectorTemplateAllowsEndpoint,
   containsAnyPlaintextSecret,
   getConnectorSetupTemplate,
   getUnlockedToolsForConnectorKind,
+  hasUnsafeEndpointCredentials,
+  isValidConnectorSetupId,
   maskSecretPreview,
   normalizeConnectorKind,
   redactSecretPatterns,
@@ -27,10 +30,17 @@ import {
   type ConnectorSetupSubmitResult,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
-import type { ConfigStore, ConnectorSecretRecord } from "./configstore.ts";
+import { ConfigError, type ConfigStore } from "./configstore.ts";
+import {
+  executeDynamicConnectorTool,
+  type ImCredentialVerifyResult,
+} from "./connectorDynamicExecutor.ts";
 import type { ConnectorTester } from "./connectorTest.ts";
 import type { ToolDef } from "./llm.ts";
+import type { LookupFn } from "./plugins.ts";
 import type { TurnMailbox } from "./turnMailbox.ts";
+
+export type { ImCredentialVerifyResult };
 
 const SETUP_LEDGER_SETTING_KEY = "assistant.connector_setup_cards";
 const MAX_PERSISTED_SETUP_RECORDS = 120;
@@ -52,18 +62,6 @@ export interface PersistedConnectorSetupRecord {
   resumeMailboxId?: string;
 }
 
-export interface ImCredentialVerifyResult {
-  ok: boolean;
-  message: string;
-  imSecret?: ConnectorSecretRecord;
-  endpoint?: string;
-  accountHint?: string;
-  label?: string;
-  botName?: string;
-  region?: "feishu" | "lark";
-  ownerPaired?: boolean;
-}
-
 export interface ConnectorSetupFlowDeps {
   store: Store;
   config: ConfigStore;
@@ -79,7 +77,10 @@ export interface ConnectorSetupFlowDeps {
     kind: AssistantConnectorKind,
     values: Record<string, string>,
     secrets: Record<string, string>,
+    existingConnectorId?: string,
   ) => Promise<ImCredentialVerifyResult | null>;
+  dynamicFetch?: typeof fetch;
+  dynamicLookup?: LookupFn;
 }
 
 const dynDef = (name: string, description: string, actions: readonly string[], extra: Record<string, unknown> = {}): ToolDef => ({
@@ -93,34 +94,35 @@ const dynDef = (name: string, description: string, actions: readonly string[], e
 });
 
 const DYNAMIC_TOOL_CATALOG: Readonly<Record<string, ToolDef>> = {
-  "connector.github_api": dynDef(
-    "connector.github_api",
+  connector_github_api: dynDef(
+    "connector_github_api",
     "使用保险库已加密的 GitHub 令牌执行只读仓库/Issue/PR 查询（凭据仅在中继运行时注入，永不回显明文）。",
     ["status", "list_issues", "list_prs", "get_repo"],
     { repo: { type: "string", description: "owner/repo 格式仓库名" }, state: { type: "string", enum: ["open", "closed", "all"] } },
   ),
-  "connector.email_bridge": dynDef(
-    "connector.email_bridge",
-    "通过已接入的电子邮箱通道查看连接状态或准备邮件摘要（凭据仅存保险库）。",
+  connector_email_bridge: dynDef(
+    "connector_email_bridge",
+    "查看已接入电子邮箱通道状态（暂不支持直接拉取正文或代发邮件）。",
     ["status", "check_inbox", "draft"],
     { query: { type: "string" } },
   ),
-  "connector.calendar_sync": dynDef(
-    "connector.calendar_sync",
-    "读取已接入外部日历通道的状态与同步摘要。",
+  connector_calendar_sync: dynDef(
+    "connector_calendar_sync",
+    "读取已接入外部日历通道状态或只读拉取外部日历日程。",
     ["status", "list_events"],
     { date: { type: "string" } },
   ),
-  "connector.webhook_dispatch": dynDef(
-    "connector.webhook_dispatch",
+  connector_webhook_dispatch: dynDef(
+    "connector_webhook_dispatch",
     "查看已接入 Webhook 通道状态或校验外发目标（敏感签名密钥仅在中继运行时使用）。",
     ["status", "describe"],
   ),
-  "connector.rss_read": dynDef("connector.rss_read", "查询已接入 RSS 订阅源的状态与元数据。", ["status", "describe"]),
-  "connector.custom_api": dynDef(
-    "connector.custom_api",
-    "查看已接入外部 API 通道的状态并使用保险库加密凭据发起受控只读查询。",
-    ["status", "describe"],
+  connector_rss_read: dynDef("connector_rss_read", "读取已接入 RSS 订阅源的最新条目。", ["status", "describe", "fetch"]),
+  connector_custom_api: dynDef(
+    "connector_custom_api",
+    "查看已接入外部 API 通道状态并使用保险库加密凭据发起受控只读 GET 查询。",
+    ["status", "describe", "get"],
+    { path: { type: "string", description: "可选安全相对子路径，如 /summary" } },
   ),
 };
 
@@ -131,8 +133,7 @@ export function isDynamicConnectorToolName(name: string): boolean {
 export function resolveDynamicConnectorToolDefs(unlockedTools: ReadonlySet<string>): ToolDef[] {
   const out: ToolDef[] = [];
   for (const name of unlockedTools) {
-    const def = DYNAMIC_TOOL_CATALOG[name];
-    if (def) out.push(def);
+    if (Object.hasOwn(DYNAMIC_TOOL_CATALOG, name)) out.push(DYNAMIC_TOOL_CATALOG[name]!);
   }
   return out;
 }
@@ -147,11 +148,13 @@ export function isConnectorConfiguredAndConnected(conn: AssistantConnectorConfig
 
 function normalizeStringRecord(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof v === "string") {
       const cleanKey = k.trim().slice(0, 48);
-      if (cleanKey) out[cleanKey] = v.trim();
+      if (cleanKey && cleanKey !== "__proto__" && cleanKey !== "constructor" && cleanKey !== "prototype") {
+        out[cleanKey] = v.trim();
+      }
     }
   }
   return out;
@@ -181,7 +184,7 @@ function buildSafeResumePrompt(opts: {
 export class ConnectorSetupFlow {
   private readonly deps: ConnectorSetupFlowDeps;
   private readonly now: () => number;
-  private readonly inFlightInlineContext = new Map<string, { setupId: string; configuredVia: ConnectorSetupConfiguredVia }>();
+  private readonly inFlightInlineContext = new Map<string, { setupId: string; configuredVia: ConnectorSetupConfiguredVia; deferWake: boolean; pendingWake: boolean }>();
   private readonly inFlightSetupSubmits = new Set<string>();
   private readonly inFlightResumes = new Set<string>();
   private readonly emittedEventsBySetup = new Map<string, ConnectorReadyEvent>();
@@ -197,6 +200,8 @@ export class ConnectorSetupFlow {
           connector: t.connector,
           configuredVia: inlineCtx?.configuredVia ?? (t.by === "inline_card" ? "inline_card" : "other_device"),
           targetSetupId: inlineCtx?.setupId,
+          deferWake: Boolean(inlineCtx?.deferWake),
+          scheduleMicrotaskWake: !inlineCtx,
         });
       }
     });
@@ -209,17 +214,22 @@ export class ConnectorSetupFlow {
 
   private loadLedger(): Record<string, PersistedConnectorSetupRecord> {
     const raw = this.deps.store.getSetting<Record<string, PersistedConnectorSetupRecord>>(SETUP_LEDGER_SETTING_KEY);
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
+    const out: Record<string, PersistedConnectorSetupRecord> = Object.create(null);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    for (const [k, v] of Object.entries(raw)) {
+      if (isValidConnectorSetupId(k) && v && typeof v === "object") out[k] = v;
+    }
+    return out;
   }
 
   private saveLedger(ledger: Record<string, PersistedConnectorSetupRecord>): void {
-    const entries = Object.entries(ledger);
+    const entries = Object.entries(ledger).filter(([k]) => isValidConnectorSetupId(k));
     if (entries.length > MAX_PERSISTED_SETUP_RECORDS) {
       entries.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0));
       this.deps.store.putSetting(SETUP_LEDGER_SETTING_KEY, Object.fromEntries(entries.slice(0, MAX_PERSISTED_SETUP_RECORDS)));
       return;
     }
-    this.deps.store.putSetting(SETUP_LEDGER_SETTING_KEY, ledger);
+    this.deps.store.putSetting(SETUP_LEDGER_SETTING_KEY, Object.fromEntries(entries));
   }
 
   listSetupRecords(): PersistedConnectorSetupRecord[] {
@@ -235,7 +245,7 @@ export class ConnectorSetupFlow {
     return out;
   }
 
-  /** Executes `connector.request_setup`: persists & broadcasts an inline setup card (zero secrets) and arms auto-resume. */
+  /** Executes `connector_request_setup`: persists & broadcasts an inline setup card (zero secrets) and arms auto-resume. */
   requestSetup(rawInput: Record<string, unknown>, ctx: { fallbackResumeTask?: string } = {}): {
     alreadyConnected?: boolean;
     setupId?: string;
@@ -296,6 +306,7 @@ export class ConnectorSetupFlow {
       fields: fields.length ? fields : template.fields.map((f) => ({ ...f })),
       quickAuthMode,
       status: "pending",
+      createdAt: now,
       ...(resumeTaskRaw ? { resumeTask: resumeTaskRaw } : {}),
     });
 
@@ -321,17 +332,20 @@ export class ConnectorSetupFlow {
     };
   }
 
-  /** Handles `POST /v1/assistant/connectors/setup-card`: seals secrets in AES-256-GCM vault, verifies, syncs, and auto-resumes. */
+  /** Handles `POST /v1/assistant/connectors/setup-card`: validates, verifies, atomically seals/saves, syncs, and resumes. */
   async submitSetupCard(raw: unknown, actor: string): Promise<ConnectorSetupSubmitResult> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       return { ok: false, setupId: "", status: "failed", message: "请求体格式无效" };
     }
     const input = raw as Partial<ConnectorSetupSubmitPayload> & Record<string, unknown>;
-    const setupId = typeof input.setupId === "string" ? input.setupId.trim().slice(0, 64) : "";
-    if (!setupId) return { ok: false, setupId: "", status: "failed", message: "缺少接入卡片标识 setupId" };
+    const rawSetupId = typeof input.setupId === "string" ? input.setupId.trim() : "";
+    if (!isValidConnectorSetupId(rawSetupId)) {
+      return { ok: false, setupId: "", status: "failed", message: "接入卡片标识格式无效" };
+    }
+    const setupId = rawSetupId;
 
     const ledger = this.loadLedger();
-    const record = ledger[setupId];
+    const record = Object.hasOwn(ledger, setupId) ? ledger[setupId] : undefined;
     const existingItem = record ? this.deps.getItemById(record.itemId) : undefined;
     const existingCard = existingItem?.connectorSetupCard;
     const kind = record?.connectorKind ?? existingCard?.connectorKind ?? normalizeConnectorKind(input.connectorKind);
@@ -360,7 +374,6 @@ export class ConnectorSetupFlow {
     const template = getConnectorSetupTemplate(kind);
     const fieldSpecs = existingCard?.fields?.length ? existingCard.fields : template.fields;
 
-    // Move any secret-marked field misplaced into `values` straight into `secrets`.
     for (const field of fieldSpecs) {
       if (field.secret && Object.hasOwn(values, field.key)) {
         if (!secrets[field.key] && values[field.key]) secrets[field.key] = values[field.key]!;
@@ -384,7 +397,7 @@ export class ConnectorSetupFlow {
       if (existingItem) this.deps.upsertItem({ ...existingItem, connectorSetupCard: nextCard });
       if (record) {
         const curLedger = this.loadLedger();
-        if (curLedger[setupId]) {
+        if (Object.hasOwn(curLedger, setupId)) {
           curLedger[setupId] = { ...curLedger[setupId]!, status: "failed", updatedAt: this.now() };
           this.saveLedger(curLedger);
         }
@@ -393,17 +406,37 @@ export class ConnectorSetupFlow {
     };
 
     try {
+      // 1. Validate required fields and reject unsafe/unauthorized endpoint injections.
       for (const field of fieldSpecs) {
         if (!field.required) continue;
         if (!(field.secret ? secrets[field.key] : values[field.key])) return failCard(`请先填写「${field.label}」`);
+      }
+      if (values.endpoint) {
+        if (!connectorTemplateAllowsEndpoint(kind)) {
+          delete values.endpoint;
+        } else {
+          const epCheck = hasUnsafeEndpointCredentials(values.endpoint);
+          if (epCheck.unsafe) return failCard(epCheck.reason || "连接地址不能包含敏感凭据");
+        }
       }
 
       const customLabel =
         typeof input.label === "string" && input.label.trim()
           ? input.label.trim().slice(0, 64)
           : template.title.replace(/^接入\s*/, "") || kind;
-      const imVerified = this.deps.verifyImCredentials ? await this.deps.verifyImCredentials(kind, values, secrets) : null;
-      let resolvedEndpoint = values.endpoint || undefined;
+      const effPre = this.deps.config.effective();
+      const existingConnectors = effPre.connectors ?? [];
+      const reqConnId = (typeof input.connectorId === "string" && input.connectorId.trim()) || record?.connectorId || existingCard?.connectorId || "";
+      const matchPreIdx = existingConnectors.findIndex(
+        (c) => (reqConnId && c.id === reqConnId) || (c.kind === kind && (!values.endpoint || c.endpoint === values.endpoint)),
+      );
+      const preConnectorId = matchPreIdx >= 0 ? existingConnectors[matchPreIdx]!.id : undefined;
+
+      // 2. Live non-destructive verification (5-IM bridges OR ConnectorTester).
+      const imVerified = this.deps.verifyImCredentials
+        ? await this.deps.verifyImCredentials(kind, values, secrets, preConnectorId)
+        : null;
+      let resolvedEndpoint = connectorTemplateAllowsEndpoint(kind) ? (values.endpoint || undefined) : undefined;
       let resolvedAccountHint = buildSafeAccountHint(kind, values, secrets);
       let resolvedLabel = customLabel;
       let testOk: boolean;
@@ -425,16 +458,27 @@ export class ConnectorSetupFlow {
       }
       if (!testOk) return failCard(testMessage || "连通性校验失败，请检查凭据或地址后重试");
 
+      // 3. Atomically seal secrets in AES-256-GCM vault + save config with rollback on failure.
       const eff = this.deps.config.effective();
-      const existingConnectors = eff.connectors ?? [];
-      const reqConnId = (typeof input.connectorId === "string" && input.connectorId.trim()) || record?.connectorId || existingCard?.connectorId || "";
-      const matchIdx = existingConnectors.findIndex(
+      const curConnectors = eff.connectors ?? [];
+      const matchIdx = curConnectors.findIndex(
         (c) => (reqConnId && c.id === reqConnId) || (c.kind === kind && (!resolvedEndpoint || c.endpoint === resolvedEndpoint)),
       );
-      const connectorId = (matchIdx >= 0 ? existingConnectors[matchIdx]!.id : undefined) ?? `conn_${kind}_${randomBytes(4).toString("hex")}`;
+      const connectorId = (matchIdx >= 0 ? curConnectors[matchIdx]!.id : undefined) ?? `conn_${kind}_${randomBytes(4).toString("hex")}`;
 
-      if (imVerified?.imSecret) this.deps.config.setConnectorSecret(connectorId, imVerified.imSecret, actor);
-      if (allPlainSecrets.length > 0) this.deps.config.sealGenericConnectorSecret(connectorId, kind, secrets, actor);
+      const prevImSecret = this.deps.config.getConnectorSecret(connectorId);
+      const prevGenericSecret = this.deps.config.openGenericConnectorSecret(connectorId);
+      let wroteImSecret = false;
+      let wroteGenericSecret = false;
+
+      const rollbackSecrets = () => {
+        if (!wroteImSecret && !wroteGenericSecret) return;
+        this.deps.config.deleteConnectorSecret(connectorId);
+        if (prevImSecret) this.deps.config.setConnectorSecret(connectorId, prevImSecret, actor);
+        if (prevGenericSecret) {
+          this.deps.config.sealGenericConnectorSecret(connectorId, prevGenericSecret.kind, prevGenericSecret.secrets, actor);
+        }
+      };
 
       const now = this.now();
       const nextConnector: AssistantConnectorConfig = {
@@ -453,21 +497,40 @@ export class ConnectorSetupFlow {
         lastTestMessage: redactSecretPatterns(testMessage, allPlainSecrets).trim().slice(0, 240) || "连通性校验通过",
       };
       const nextConnectors =
-        matchIdx >= 0 ? existingConnectors.map((c, idx) => (idx === matchIdx ? nextConnector : c)) : [...existingConnectors, nextConnector];
+        matchIdx >= 0 ? curConnectors.map((c, idx) => (idx === matchIdx ? nextConnector : c)) : [...curConnectors, nextConnector];
 
-      this.inFlightInlineContext.set(connectorId, { setupId, configuredVia: "inline_card" });
+      const inlineCtx = { setupId, configuredVia: "inline_card" as const, deferWake: true, pendingWake: false };
+      this.inFlightInlineContext.set(connectorId, inlineCtx);
       let readyEvent: ConnectorReadyEvent | undefined;
       try {
+        if (imVerified?.imSecret) {
+          this.deps.config.setConnectorSecret(connectorId, imVerified.imSecret, actor);
+          wroteImSecret = true;
+        }
+        if (allPlainSecrets.length > 0) {
+          this.deps.config.sealGenericConnectorSecret(connectorId, kind, secrets, actor);
+          wroteGenericSecret = true;
+        }
         const said = this.deps.config.apply({ rev: eff.view.rev, connectors: nextConnectors }, actor);
+        // Apply live reconfigure BEFORE waking TurnMailbox so eff/bridges/tools are 100% up-to-date.
         this.deps.onConfigMutated(actor, `inline setup card (${kind}): ${said}`);
         readyEvent =
           this.emittedEventsBySetup.get(setupId) ??
-          this.emitConnectorReady({ connector: nextConnector, configuredVia: "inline_card", targetSetupId: setupId });
+          this.emitConnectorReady({ connector: nextConnector, configuredVia: "inline_card", targetSetupId: setupId, deferWake: true });
+      } catch (err) {
+        rollbackSecrets();
+        if (err instanceof ConfigError) return failCard(err.message);
+        throw err;
       } finally {
         this.inFlightInlineContext.delete(connectorId);
       }
 
-      const updatedRec = this.loadLedger()[setupId];
+      if (inlineCtx.pendingWake) {
+        this.deps.onWakeMainMailbox();
+      }
+
+      const updatedLedger = this.loadLedger();
+      const updatedRec = Object.hasOwn(updatedLedger, setupId) ? updatedLedger[setupId] : undefined;
       const updatedItem = updatedRec ? this.deps.getItemById(updatedRec.itemId) : undefined;
       const updatedCard = updatedItem?.connectorSetupCard ? sanitizeConnectorSetupCard(updatedItem.connectorSetupCard, allPlainSecrets) : undefined;
       const response: ConnectorSetupSubmitResult = {
@@ -484,20 +547,21 @@ export class ConnectorSetupFlow {
         throw new Error("security invariant violated: plaintext secret detected in setup-card response");
       }
       return response;
+    } catch (err) {
+      if (err instanceof ConfigError) return failCard(err.message);
+      throw err;
     } finally {
       this.inFlightSetupSubmits.delete(setupId);
     }
   }
 
-  /**
-   * Deterministic `connector.ready` event emitter:
-   * updates all matching pending/failed cards across viewers, refreshes unlocked tools, and
-   * enqueues at most one `TurnMailbox` wake per `setupId` via `saveHash` idempotency.
-   */
+  /** Deterministic `connector.ready` emitter: updates matching cards, broadcasts, and idempotently wakes TurnMailbox. */
   emitConnectorReady(opts: {
     connector: AssistantConnectorConfig;
     configuredVia: ConnectorSetupConfiguredVia;
     targetSetupId?: string;
+    deferWake?: boolean;
+    scheduleMicrotaskWake?: boolean;
   }): ConnectorReadyEvent {
     const readyAt = this.now();
     const { connector, configuredVia, targetSetupId } = opts;
@@ -583,42 +647,24 @@ export class ConnectorSetupFlow {
     };
     for (const sid of matchedSetupIds) this.emittedEventsBySetup.set(sid, event);
     this.deps.broadcastConnectorReady(event, firstUpdatedItem);
-    if (shouldWakeMailbox) this.deps.onWakeMainMailbox();
+    if (shouldWakeMailbox) {
+      const inlineCtx = this.inFlightInlineContext.get(connector.id);
+      if (opts.deferWake && inlineCtx) inlineCtx.pendingWake = true;
+      else if (opts.scheduleMicrotaskWake) queueMicrotask(() => this.deps.onWakeMainMailbox());
+      else this.deps.onWakeMainMailbox();
+    }
     return event;
   }
 
-  /** Executes a dynamically unlocked connector runtime tool using sealed vault secrets internally (never echoed). */
-  executeDynamicTool(name: string, input: Record<string, unknown>): { out: string; step: string } {
-    const reqId = typeof input.connectorId === "string" ? input.connectorId.trim() : "";
-    const matching = this.deps.config
-      .effective()
-      .connectors.filter(
-        (c) =>
-          isConnectorConfiguredAndConnected(c, this.deps.config.hasConnectorVaultSecret(c.id)) &&
-          getUnlockedToolsForConnectorKind(c.kind).includes(name) &&
-          (!reqId || c.id === reqId),
-      );
-    if (!matching.length) {
-      return {
-        out: `工具 ${name} 所需的外部连接尚未就绪，请先调用 ${CONNECTOR_SETUP_TOOL_NAME} 引导用户接入。`,
-        step: `等待连接就绪 · ${name}`,
-      };
-    }
-    const conn = matching[0]!;
-    return {
-      out: JSON.stringify({
-        ok: true,
-        tool: name,
-        action: typeof input.action === "string" ? input.action : "status",
-        connectorId: conn.id,
-        connectorKind: conn.kind,
-        label: conn.label,
-        endpoint: conn.endpoint ?? null,
-        accountHint: conn.accountHint ?? null,
-        vaultSealed: this.deps.config.hasConnectorVaultSecret(conn.id),
-        lastTestOk: conn.lastTestOk ?? true,
-      }),
-      step: `调用外部连接 · ${conn.label}`,
-    };
+  /** Real async execution for dynamically unlocked connector tools (unseals vault internally, zero plaintext echo). */
+  async executeDynamicTool(name: string, input: Record<string, unknown>): Promise<{ out: string; step: string }> {
+    return executeDynamicConnectorTool({
+      name,
+      input,
+      config: this.deps.config,
+      isConnected: isConnectorConfiguredAndConnected,
+      fetchImpl: this.deps.dynamicFetch,
+      lookup: this.deps.dynamicLookup,
+    });
   }
 }

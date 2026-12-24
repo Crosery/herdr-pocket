@@ -9,6 +9,7 @@ import { Pressable, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
+  formatUnlockedConnectorToolLabel,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
   type ConnectorSetupCardPayload,
@@ -17,6 +18,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   applyMobileConnectorReadyToCard,
+  matchesMobileExternalKindReadyEvent,
   submitMobileConnectorSetupCard,
   useMobileConnectorReady,
 } from "../lib/connectorSetupClient";
@@ -79,12 +81,19 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
 
   const effectiveCard = useMemo<ConnectorSetupCardPayload>(() => {
     let cur = localCard ?? card;
-    const readyEvent = readyBySetup ?? (cur.status !== "connected" ? readyByKind : undefined);
+    const readyEvent =
+      readyBySetup ??
+      (matchesMobileExternalKindReadyEvent(cur, readyByKind) ? readyByKind : undefined);
     if (readyEvent && cur.status !== "connected") {
       cur = applyMobileConnectorReadyToCard(cur, readyEvent);
     }
     return cur;
   }, [card, localCard, readyByKind, readyBySetup]);
+
+  const unlockedCapabilityLabels = useMemo(() => {
+    if (!effectiveCard.unlockedTools?.length) return [];
+    return [...new Set(effectiveCard.unlockedTools.map((t) => formatUnlockedConnectorToolLabel(t)))];
+  }, [effectiveCard.unlockedTools]);
 
   useEffect(() => {
     if (effectiveCard.status === "connected") {
@@ -239,12 +248,12 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               {effectiveCard.statusMessage || (effectiveCard.configuredVia === "other_device" ? "已通过其他设备连接，正在继续之前的任务" : "已连接 · 正在继续任务")}
             </Text>
           </View>
-          {(effectiveCard.accountHint || (effectiveCard.unlockedTools && effectiveCard.unlockedTools.length > 0)) ? (
+          {(effectiveCard.accountHint || unlockedCapabilityLabels.length > 0) ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {effectiveCard.accountHint ? <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>{effectiveCard.accountHint}</Text> : null}
-              {effectiveCard.unlockedTools?.map((tool) => (
-                <View key={tool} style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: okBorder }}>
-                  <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.ink }}>{tool}</Text>
+              {unlockedCapabilityLabels.map((label) => (
+                <View key={label} style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: okBorder }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.ink }}>{label}</Text>
                 </View>
               ))}
             </View>
@@ -342,6 +351,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
                     ) : null}
                   </View>
                 )}
+                {field.hint ? <Text testID={`mobile-connector-setup-hint-${field.key}`} style={{ fontFamily: fonts.body, fontSize: 11.5, lineHeight: 16, color: p.faint }}>{field.hint}</Text> : null}
               </View>
             );
           })}

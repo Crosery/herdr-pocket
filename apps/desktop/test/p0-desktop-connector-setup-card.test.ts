@@ -1,17 +1,22 @@
 /**
- * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (Desktop Layer 3A):
+ * Permanent P0 Real Vite + Real Headless Chrome Acceptance Suite (Desktop Layer 3A + Round-2):
  * - Mounts the REAL `<ConnectorSetupCard />` React component + real Desktop stylesheets
  *   (`tokens.css`, `app.css`, `connector-setup-card.css`) + `connectorReadyStore` in Headless Chrome
  * - Verifies across Light + Dark themes and Wide (1280x800) + Narrow (540x720) viewports:
- *   1. Password masking (`type="password"`) + reveal toggle (`password <-> text`) + zero plaintext secret in DOM after connect
- *   2. Submit failure (`校验失败`) preserves editable form for retry -> valid retry transitions to `已连接` banner
- *   3. Cross-device `connector_ready` (`configuredVia: "other_device"`) live-updates pending card immediately
- *   4. Zero viewport clipping, zero horizontal overflow, zero `elementFromPoint` occlusion on every interactive control
- *   5. Zero console/page errors, zero Emoji, zero `--mint-*` tokens in `connector-setup-card.css`, zero native `<select>`
+ *   1. [P0-2/P1-3] Real HTTP 400 response via `/pocket/` trailing-slash subpath preserves exact Chinese error message
+ *      (NEVER bare `"HTTP 400"`) and never generates `//v1/...`
+ *   2. [P0-5] Connected capability pills render clean Chinese labels (`读取 GitHub 仓库与 Issue`, `外部日历同步`)
+ *      with ZERO raw English tool IDs (`connector_github_api`, `connector_calendar_sync`)
+ *   3. [P1-2] `(connectorId, readyAt)` dedup prevents duplicate subscriber fires/toasts; card-specific `setupIds`
+ *      never flip unrelated same-kind cards; `resetConnectorReadyClientState` & `pruneConnectorReadyByActiveKinds` clear state
+ *   4. Password masking (`type="password"`) + reveal toggle + zero plaintext secret in DOM after connect
+ *   5. Zero viewport clipping, zero horizontal overflow, zero `elementFromPoint` occlusion, zero console/page errors,
+ *      zero Emoji, zero `--mint-*` tokens, zero native `<select>`
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -57,13 +62,16 @@ import {
   sanitizeConnectorSetupCard,
   type ConnectorSetupCardPayload,
   type ConnectorSetupSubmitPayload,
-  type ConnectorSetupSubmitResult,
 } from "@herdr-pocket/protocol";
 import { ToastProvider } from "./components/PocketUI";
 import { ConnectorSetupCard } from "./components/ConnectorSetupCard";
 import {
+  pruneConnectorReadyByActiveKinds,
   publishConnectorReadyEvent,
   resetConnectorReadyClientState,
+  resolveConnectorSetupCardUrl,
+  submitConnectorSetupCard,
+  subscribeConnectorReady,
 } from "./lib/connectorSetupClient";
 
 const GOOD_SECRET = "vault-desktop-valid-secret-882211";
@@ -79,6 +87,7 @@ function makeInitialGithubCard(): ConnectorSetupCardPayload {
     fields: CONNECTOR_SETUP_TEMPLATES.github.fields.map((f) => ({ ...f })),
     quickAuthMode: "vault_form",
     status: "pending",
+    createdAt: 1_760_000_000_000,
     resumeTask: "查一下仓库最新未关闭 Issue",
   });
 }
@@ -93,6 +102,7 @@ function makeInitialCalendarCard(): ConnectorSetupCardPayload {
     fields: CONNECTOR_SETUP_TEMPLATES.calendar.fields.map((f) => ({ ...f })),
     quickAuthMode: "vault_form",
     status: "pending",
+    createdAt: 1_760_000_000_000,
     resumeTask: "同步明天会议",
   });
 }
@@ -101,83 +111,58 @@ function HarnessApp() {
   const [ghCard, setGhCard] = useState<ConnectorSetupCardPayload>(() => makeInitialGithubCard());
   const [calCard, setCalCard] = useState<ConnectorSetupCardPayload>(() => makeInitialCalendarCard());
   const [resetSeq, setResetSeq] = useState(0);
-  const [submissions, setSubmissions] = useState<ConnectorSetupSubmitPayload[]>([]);
+  const [apiBase, setApiBase] = useState<string>("");
 
-  const handleSubmit = async (payload: ConnectorSetupSubmitPayload): Promise<ConnectorSetupSubmitResult> => {
-    setSubmissions((prev) => [...prev, payload]);
-    if (payload.secrets.token === BAD_SECRET) {
-      return {
-        ok: false,
-        setupId: payload.setupId,
-        status: "failed",
-        message: "GitHub 令牌鉴权失败，请检查后重试",
-        card: sanitizeConnectorSetupCard({
-          ...ghCard,
-          status: "failed",
-          statusMessage: "GitHub 令牌鉴权失败，请检查后重试",
-        }),
-      };
-    }
-    if (payload.secrets.token === GOOD_SECRET) {
-      const readyAt = Date.now();
-      return {
-        ok: true,
-        setupId: payload.setupId,
-        status: "connected",
-        message: "已连接，正在继续之前的任务",
-        card: sanitizeConnectorSetupCard({
-          ...ghCard,
-          connectorId: "conn_gh_live_1",
-          status: "connected",
-          statusMessage: "已连接，正在继续之前的任务",
-          connectedAt: readyAt,
-          configuredVia: "inline_card",
-          unlockedTools: ["connector.github_api"],
-          accountHint: "github (••••2211)",
-        }),
-        readyEvent: {
-          connectorId: "conn_gh_live_1",
-          connectorKind: "github",
-          setupIds: [payload.setupId],
-          unlockedTools: ["connector.github_api"],
-          configuredVia: "inline_card",
-          readyAt,
-          label: "GitHub",
-          accountHint: "github (••••2211)",
-        },
-        resumed: true,
-      };
-    }
-    return {
-      ok: false,
-      setupId: payload.setupId,
-      status: "failed",
-      message: "请填写有效的访问令牌",
-    };
+  const handleSubmit = async (payload: ConnectorSetupSubmitPayload) => {
+    return await submitConnectorSetupCard(payload, {
+      serverOverride: apiBase,
+      tokenOverride: "desktop-test-token",
+    });
   };
 
   (window as unknown as Record<string, unknown>).__CSC_HARNESS__ = {
     GOOD_SECRET,
     BAD_SECRET,
-    getSubmissions: () => submissions,
+    setApiBase: (nextBase: string) => setApiBase(nextBase),
+    resolveUrl: (srv: string) => resolveConnectorSetupCardUrl(srv),
     setTheme: (theme: "light" | "dark") => {
       document.documentElement.setAttribute("data-theme", theme);
     },
     resetAll: () => {
       resetConnectorReadyClientState();
-      setSubmissions([]);
       setGhCard(makeInitialGithubCard());
       setCalCard(makeInitialCalendarCard());
       setResetSeq((n) => n + 1);
+    },
+    testDedupAndScoping: () => {
+      resetConnectorReadyClientState();
+      let fireCount = 0;
+      const unsub = subscribeConnectorReady(() => { fireCount += 1; });
+      const ev = {
+        connectorId: "conn_dedup_1",
+        connectorKind: "calendar" as const,
+        setupIds: ["csetup_other_unrelated"],
+        unlockedTools: ["connector_calendar_sync"],
+        configuredVia: "inline_card" as const,
+        readyAt: 1_760_000_010_000,
+      };
+      const first = publishConnectorReadyEvent(ev);
+      const second = publishConnectorReadyEvent(ev);
+      const third = publishConnectorReadyEvent(ev);
+      unsub();
+      // Publish external settings event then prune by empty active set
+      publishConnectorReadyEvent({ ...ev, setupIds: [], readyAt: 1_760_000_020_000 });
+      pruneConnectorReadyByActiveKinds(new Set());
+      return { fireCount, first, second, third };
     },
     emitCrossDeviceCalendarReady: () => {
       publishConnectorReadyEvent({
         connectorId: "conn_cal_remote_1",
         connectorKind: "calendar",
         setupIds: ["csetup_desktop_cal_2"],
-        unlockedTools: ["connector.calendar_sync", "list_calendar_tasks"],
+        unlockedTools: ["connector_calendar_sync", "list_calendar_tasks"],
         configuredVia: "other_device",
-        readyAt: Date.now(),
+        readyAt: 1_760_000_050_000,
         label: "外部日历",
         accountHint: "cal.example.com",
       });
@@ -465,20 +450,88 @@ class HeadlessCdpSession {
   }
 }
 
-describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narrow, Masking, Retry, Cross-Device Sync, 0 Clipping/Occlusion)", () => {
-  test("stylesheet has zero --mint-* tokens and component passes real Headless Chrome acceptance", async (t) => {
+describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (HTTP 400 Chinese Error, Subpath URL, Chinese Pills, Dedup, Light+Dark, Wide+Narrow)", () => {
+  test("passes real Headless Chrome acceptance with live loopback HTTP 400/200 subpath server", async (t) => {
     const cssText = fs.readFileSync(path.join(DESKTOP_ROOT, "src/styles/connector-setup-card.css"), "utf8");
     assert.equal(/--mint-/i.test(cssText), false, "connector-setup-card.css must use 0 --mint-* tokens");
 
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser acceptance");
 
-    const port = await reserveLoopbackPort();
+    // Live loopback HTTP API mounted under `/pocket/` subpath (testing trailing slash & real HTTP 400 body!)
+    const seenPaths: string[] = [];
+    const apiServer = http.createServer((req, res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+      res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+      if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+      seenPaths.push(req.url ?? "");
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { setupId: string; secrets?: Record<string, string> };
+        if (req.url !== "/pocket/v1/assistant/connectors/setup-card") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, message: "wrong subpath" }));
+          return;
+        }
+        if (body.secrets?.token === "vault-desktop-valid-secret-882211") {
+          const readyAt = 1_760_000_040_000;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            ok: true,
+            setupId: body.setupId,
+            status: "connected",
+            message: "已连接，正在继续之前的任务",
+            card: {
+              setupId: body.setupId,
+              connectorKind: "github",
+              connectorId: "conn_gh_live_1",
+              title: "接入 GitHub",
+              reason: "需要读取你的仓库 Issue 与 PR 状态以继续任务",
+              requiredPermissions: ["读取仓库与 Issue/PR"],
+              fields: [],
+              status: "connected",
+              statusMessage: "已连接，正在继续之前的任务",
+              connectedAt: readyAt,
+              configuredVia: "inline_card",
+              unlockedTools: ["connector_github_api"],
+              accountHint: "github (••••2211)",
+            },
+            readyEvent: {
+              connectorId: "conn_gh_live_1",
+              connectorKind: "github",
+              setupIds: [body.setupId],
+              unlockedTools: ["connector_github_api"],
+              configuredVia: "inline_card",
+              readyAt,
+              label: "GitHub",
+            },
+            resumed: true,
+          }));
+          return;
+        }
+        // Genuine HTTP 400 with structured Chinese message + error object ([P0-2]!)
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          ok: false,
+          setupId: body.setupId,
+          status: "failed",
+          message: "GitHub 令牌鉴权失败，请检查权限后重试",
+          error: { code: "bad_request", message: "GitHub 令牌鉴权失败，请检查权限后重试" },
+        }));
+      });
+    });
+    const apiPort = await reserveLoopbackPort();
+    await new Promise<void>((resolve) => apiServer.listen(apiPort, "127.0.0.1", resolve));
+    t.after(() => { apiServer.closeAllConnections(); apiServer.close(); });
+
+    const vitePort = await reserveLoopbackPort();
     const vite: ViteDevServer = await createViteServer({
       root: DESKTOP_ROOT,
       configFile: path.join(DESKTOP_ROOT, "vite.config.ts"),
       logLevel: "silent",
-      server: { host: "127.0.0.1", port, strictPort: true },
+      server: { host: "127.0.0.1", port: vitePort, strictPort: true },
       plugins: [harnessPlugin()],
     });
     await vite.listen();
@@ -488,7 +541,27 @@ describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narr
     t.after(async () => { await cdp.close(); });
 
     await cdp.setViewport(1280, 800);
-    await cdp.navigate(`http://127.0.0.1:${port}${HARNESS_HTML_PATH}`);
+    await cdp.navigate(`http://127.0.0.1:${vitePort}${HARNESS_HTML_PATH}`);
+    // Trailing-slash `/pocket/` subpath base URL ([P1-3]!)
+    const subpathBase = `http://127.0.0.1:${apiPort}/pocket/`;
+    await cdp.evalJson(`window.__CSC_HARNESS__.setApiBase(${JSON.stringify(subpathBase)})`);
+
+    // Verify P1-3 URL resolution & P1-2 dedup + scoping
+    const unitChecks = await cdp.evalJson<{
+      resolvedSubpath: string;
+      resolvedTrailing: string;
+      dedup: { fireCount: number; first: boolean; second: boolean; third: boolean };
+    }>(`(() => ({
+      resolvedSubpath: window.__CSC_HARNESS__.resolveUrl("https://pocket.example.com/pocket/"),
+      resolvedTrailing: window.__CSC_HARNESS__.resolveUrl("https://pocket.example.com/"),
+      dedup: window.__CSC_HARNESS__.testDedupAndScoping(),
+    }))()`);
+    assert.equal(unitChecks.resolvedSubpath, "https://pocket.example.com/pocket/v1/assistant/connectors/setup-card");
+    assert.equal(unitChecks.resolvedTrailing, "https://pocket.example.com/v1/assistant/connectors/setup-card");
+    assert.equal(unitChecks.dedup.fireCount, 1, "duplicate (connectorId, readyAt) must fire listener strictly once");
+    assert.equal(unitChecks.dedup.first, true);
+    assert.equal(unitChecks.dedup.second, false);
+    assert.equal(unitChecks.dedup.third, false);
 
     const combos: Array<{ theme: "light" | "dark"; width: number; height: number }> = [
       { theme: "light", width: 1280, height: 800 },
@@ -502,7 +575,6 @@ describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narr
       await cdp.evalJson(`(() => { window.__CSC_HARNESS__.setTheme(${JSON.stringify(combo.theme)}); window.__CSC_HARNESS__.resetAll(); return true; })()`);
       await new Promise((r) => setTimeout(r, 40));
 
-      // 1. Check initial DOM: zero Emoji, zero native <select>, password masked + reveal toggle works
       const initial = await cdp.evalJson<{
         cardCount: number;
         hasNativeSelect: boolean;
@@ -530,17 +602,14 @@ describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narr
         const vh = window.innerHeight;
         const clipped = [];
         const occluded = [];
-        const controls = Array.from(ghCard.querySelectorAll('button, input'));
-        for (const el of controls) {
+        for (const el of Array.from(ghCard.querySelectorAll('button, input'))) {
           el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
           const rect = el.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
           if (rect.left < -0.5 || rect.right > vw + 0.5 || rect.top < -0.5 || rect.bottom > vh + 0.5) {
             clipped.push(el.getAttribute('data-testid') || el.tagName);
           }
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const hit = document.elementFromPoint(cx, cy);
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
           if (!hit || (hit !== el && !el.contains(hit))) {
             occluded.push((el.getAttribute('data-testid') || el.tagName) + '->' + (hit ? hit.tagName : 'null'));
           }
@@ -559,16 +628,16 @@ describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narr
       })()`);
 
       assert.equal(initial.cardCount, 2);
-      assert.equal(initial.hasNativeSelect, false, `${combo.theme}@${combo.width}: must never render native <select>`);
-      assert.equal(initial.hasEmoji, false, `${combo.theme}@${combo.width}: must contain 0 Emoji`);
+      assert.equal(initial.hasNativeSelect, false);
+      assert.equal(initial.hasEmoji, false);
       assert.equal(initial.initialInputType, "password");
       assert.equal(initial.revealedInputType, "text");
       assert.equal(initial.remaskedInputType, "password");
-      assert.equal(initial.overflowX, false, `${combo.theme}@${combo.width}: horizontal overflow detected`);
+      assert.equal(initial.overflowX, false, `${combo.theme}@${combo.width}: horizontal overflow`);
       assert.deepEqual(initial.clippedControls, [], `${combo.theme}@${combo.width}: clipped controls`);
       assert.deepEqual(initial.occludedControls, [], `${combo.theme}@${combo.width}: occluded controls`);
 
-      // 2. Real interaction: invalid submit -> failed error bar + editable retry -> valid submit -> connected + secret wiped
+      // Real HTTP 400 -> Chinese error preserved (never "HTTP 400") -> retry -> connected with Chinese capability pills!
       const interaction = await cdp.evalJson<{
         failedStatus: string;
         errorText: string;
@@ -588,59 +657,51 @@ describe("P0 Desktop Real Browser: <ConnectorSetupCard /> (Light+Dark, Wide+Narr
         const tokenInput = ghCard.querySelector('[data-testid="connector-setup-field-token"]');
         const submitBtn = ghCard.querySelector('[data-testid="connector-setup-submit"]');
 
-        // Fail first
         setInput(tokenInput, window.__CSC_HARNESS__.BAD_SECRET);
         await new Promise((r) => setTimeout(r, 20));
         submitBtn.click();
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 90));
         const failedStatus = ghCard.getAttribute('data-status') || '';
-        const errorEl = ghCard.querySelector('[data-testid="connector-setup-error"]');
-        const errorText = errorEl ? errorEl.textContent.trim() : '';
+        const errorText = (ghCard.querySelector('[data-testid="connector-setup-error"]')?.textContent || '').trim();
         const retryLabel = submitBtn.textContent.trim();
 
-        // Retry with valid secret
         setInput(tokenInput, window.__CSC_HARNESS__.GOOD_SECRET);
         await new Promise((r) => setTimeout(r, 20));
         submitBtn.click();
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 90));
         const connectedStatus = ghCard.getAttribute('data-status') || '';
-        const bannerEl = ghCard.querySelector('[data-testid="connector-setup-connected-banner"]');
-        const connectedBanner = bannerEl ? bannerEl.textContent.trim() : '';
+        const connectedBanner = (ghCard.querySelector('[data-testid="connector-setup-connected-banner"]')?.textContent || '').trim();
         const secretLeakedInDom =
           document.body.innerHTML.includes(window.__CSC_HARNESS__.GOOD_SECRET) ||
           document.body.innerHTML.includes(window.__CSC_HARNESS__.BAD_SECRET);
 
-        // Cross-device connector_ready event updates second card live!
         window.__CSC_HARNESS__.emitCrossDeviceCalendarReady();
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 50));
         const calCard = document.querySelector('[data-setup-id="csetup_desktop_cal_2"]');
         const calStatusAfterCrossDevice = calCard.getAttribute('data-status') || '';
-        const calBannerEl = calCard.querySelector('[data-testid="connector-setup-connected-banner"]');
-        const calBannerAfterCrossDevice = calBannerEl ? calBannerEl.textContent.trim() : '';
+        const calBannerAfterCrossDevice = (calCard.querySelector('[data-testid="connector-setup-connected-banner"]')?.textContent || '').trim();
 
         return {
-          failedStatus,
-          errorText,
-          retryLabel,
-          connectedStatus,
-          connectedBanner,
-          secretLeakedInDom,
-          calStatusAfterCrossDevice,
-          calBannerAfterCrossDevice,
+          failedStatus, errorText, retryLabel, connectedStatus, connectedBanner,
+          secretLeakedInDom, calStatusAfterCrossDevice, calBannerAfterCrossDevice,
         };
       })()`);
 
       assert.equal(interaction.failedStatus, "failed");
-      assert.match(interaction.errorText, /鉴权失败/);
+      assert.equal(interaction.errorText, "GitHub 令牌鉴权失败，请检查权限后重试", "must surface exact Relay Chinese error instead of bare HTTP 400");
+      assert.equal(interaction.errorText.includes("HTTP 400"), false);
       assert.match(interaction.retryLabel, /重新校验并连接/);
       assert.equal(interaction.connectedStatus, "connected");
-      assert.match(interaction.connectedBanner, /已连接/);
-      assert.equal(interaction.secretLeakedInDom, false, "plaintext secrets must NEVER survive in DOM");
+      assert.match(interaction.connectedBanner, /读取 GitHub 仓库与 Issue/);
+      assert.equal(interaction.connectedBanner.includes("connector_github_api"), false, "must NOT expose raw English tool ID in UI");
+      assert.equal(interaction.secretLeakedInDom, false);
       assert.equal(interaction.calStatusAfterCrossDevice, "connected");
       assert.match(interaction.calBannerAfterCrossDevice, /已通过其他设备连接/);
-      assert.match(interaction.calBannerAfterCrossDevice, /connector\.calendar_sync/);
+      assert.match(interaction.calBannerAfterCrossDevice, /外部日历同步/);
+      assert.equal(interaction.calBannerAfterCrossDevice.includes("connector_calendar_sync"), false, "must NOT expose raw English tool ID in UI");
     }
 
+    assert.ok(seenPaths.length >= 8 && seenPaths.every((p) => p === "/pocket/v1/assistant/connectors/setup-card"));
     assert.deepEqual(cdp.pageErrors, [], `uncaught page errors: ${cdp.pageErrors.join("; ")}`);
     assert.deepEqual(cdp.consoleErrors, [], `console.error output: ${cdp.consoleErrors.join("; ")}`);
   });

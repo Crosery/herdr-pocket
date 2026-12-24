@@ -39,7 +39,7 @@ import {
   type AssistantItem,
   type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
-import { applyMobileConnectorReadyToItems, publishMobileConnectorReadyEvent } from "./connectorSetupClient";
+import { applyMobileConnectorReadyToItems, pruneMobileConnectorReadyByActiveKinds, publishMobileConnectorReadyEvent, resetMobileConnectorReadyState } from "./connectorSetupClient";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
 import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
 import type { Attachment } from "./attach";
@@ -815,6 +815,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   itemMutationSeqById.clear();
   canonicalToRenderKey.clear();
   clearMobileAssistantAttachmentCache();
+  resetMobileConnectorReadyState();
   if (mode === "reset-clear" || mode === "remote-reset") {
     clearWarmSnapshot(activeServer);
   } else {
@@ -854,6 +855,12 @@ useSettings.subscribe(() => {
     resetAssistantThreadFences("server-switch");
   }
 });
+if (typeof useAssistantConfig.subscribe === "function") {
+  useAssistantConfig.subscribe((s, prev) => {
+    if (s.config === prev.config || !s.config) return;
+    pruneMobileConnectorReadyByActiveKinds(new Set((s.config.connectors ?? []).filter((c) => c.enabled && c.lastTestOk !== false).map((c) => c.kind)));
+  });
+}
 
 /** The assistant screen is in view (or not): what arrives while it is counts as read. */
 export function setAssistantWatching(on: boolean): void {
@@ -1373,8 +1380,9 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_event": {
       if (f.type === "assistant_event" && f.item) upsertItem(f.item);
       useAssistant.setState((prev) => ({ items: applyMobileConnectorReadyToItems(prev.items, f.event) }));
-      publishMobileConnectorReadyEvent(f.event);
-      onAssistantConfigFrame({ type: "assistant_config", rev: 0, what: "config" });
+      if (publishMobileConnectorReadyEvent(f.event)) {
+        onAssistantConfigFrame({ type: "assistant_config", rev: 0, what: "config" });
+      }
       return true;
     }
     default: return false;

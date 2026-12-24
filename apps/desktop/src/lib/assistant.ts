@@ -1,4 +1,9 @@
-import { applyConnectorReadyToItems, publishConnectorReadyEvent } from "./connectorSetupClient";
+import {
+  applyConnectorReadyToItems,
+  pruneConnectorReadyByActiveKinds,
+  publishConnectorReadyEvent,
+  resetConnectorReadyClientState,
+} from "./connectorSetupClient";
 import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch,
   type AssistantSourceDeviceHint,
   type AssistantSubAssistantConfig,
@@ -642,6 +647,7 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   optimisticBusyTurn = null;
   itemMutationSeqById.clear();
   clearAssistantAttachmentBlobCache();
+  resetConnectorReadyClientState();
   serverBusy = false;
   serverBusyLabel = null;
   serverBusyMutationSeq = ++liveMutationSeq;
@@ -887,8 +893,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
     case "assistant_event": {
       if (f.type === "assistant_event" && f.item) upsertAssistantItem(f.item);
       assistantStore.set((prev) => ({ ...prev, items: applyConnectorReadyToItems(prev.items, f.event) }));
-      publishConnectorReadyEvent(f.event);
-      void loadAssistantConfig();
+      if (publishConnectorReadyEvent(f.event)) void loadAssistantConfig();
       return true;
     }
     default:
@@ -1407,6 +1412,7 @@ function publishConfig(config: AssistantConfigView, seq?: number) {
     lastPublishedConfigSeq = ++configLoadSeq;
   }
   assistantConfigStore.set({ config });
+  pruneConnectorReadyByActiveKinds(new Set((config.connectors ?? []).filter((c) => c.enabled && c.lastTestOk !== false).map((c) => c.kind)));
 }
 
 export async function loadAssistantConfig(): Promise<boolean> {

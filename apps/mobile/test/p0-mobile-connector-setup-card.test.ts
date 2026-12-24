@@ -1,9 +1,9 @@
 /**
- * Permanent P0 Mobile Real React Render & State-Flow Suite (Layer 3A):
- * - Compiles and genuinely renders `<MobileConnectorSetupCard />` in BOTH Light & Dark themes
- * - Exercises password masking (`secureTextEntry`) + reveal toggle, failed submit retry,
- *   successful connected transition + secret wiping, and cross-device `connector_ready` live update
- * - Verifies `applyMobileConnectorReadyToItems` + zero Emoji + zero retired client wording
+ * Permanent P0 Mobile Real React Render & State-Flow Suite (Layer 3A + Round-2):
+ * - [P0-5] Connected capability pills show clean Chinese labels (0 raw English tool IDs)
+ * - [P1-2] `(connectorId, readyAt)` dedup, `setupIds` scoping (no cross-card pollution), reset & unbind prune
+ * - [P1-3] `resolveRelaySubpathUrl` subpath/trailing-slash URL safety & HTTP 400 Chinese error preservation
+ * - [P1-4] Renders `field.hint` & wires `onOpenSettings` button cleanly across Light & Dark themes
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
@@ -58,16 +58,16 @@ installMobileTsxHooks({
     "./mock": `export function isMockServer() { return false; }`,
     "./store": `
       export const useSettings = Object.assign(
-        (sel) => { const s = { server: "https://pocket.example.com", textScale: 1 }; return sel ? sel(s) : s; },
-        { getState: () => ({ server: "https://pocket.example.com", textScale: 1 }) },
+        (sel) => { const s = { server: "https://pocket.example.com/pocket/", textScale: 1 }; return sel ? sel(s) : s; },
+        { getState: () => ({ server: "https://pocket.example.com/pocket/", textScale: 1 }) },
       );
     `,
     "../lib/auth": `export async function loadToken() { return "mobile-test-token"; }`,
     "../lib/mock": `export function isMockServer() { return false; }`,
     "../lib/store": `
       export const useSettings = Object.assign(
-        (sel) => { const s = { server: "https://pocket.example.com", textScale: 1 }; return sel ? sel(s) : s; },
-        { getState: () => ({ server: "https://pocket.example.com", textScale: 1 }) },
+        (sel) => { const s = { server: "https://pocket.example.com/pocket/", textScale: 1 }; return sel ? sel(s) : s; },
+        { getState: () => ({ server: "https://pocket.example.com/pocket/", textScale: 1 }) },
       );
     `,
     "../theme/theme": `
@@ -87,8 +87,11 @@ const { CONNECTOR_SETUP_TEMPLATES, sanitizeConnectorSetupCard } = await import("
 const { MobileConnectorSetupCard } = await import("../src/components/MobileConnectorSetupCard.tsx");
 const {
   applyMobileConnectorReadyToItems,
+  pruneMobileConnectorReadyByActiveKinds,
   publishMobileConnectorReadyEvent,
   resetMobileConnectorReadyState,
+  resolveMobileConnectorSetupCardUrl,
+  submitMobileConnectorSetupCard,
 } = await import("../src/lib/connectorSetupClient.ts");
 
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
@@ -102,31 +105,30 @@ function makeGithubCard(setupId = "csetup_mob_gh_1"): ConnectorSetupCardPayload 
     title: "接入 GitHub",
     reason: "需要读取你的仓库 Issue 列表以继续任务",
     requiredPermissions: [...CONNECTOR_SETUP_TEMPLATES.github.requiredPermissions],
-    fields: CONNECTOR_SETUP_TEMPLATES.github.fields.map((f) => ({ ...f })),
+    fields: CONNECTOR_SETUP_TEMPLATES.github.fields.map((f, idx) =>
+      idx === 0 ? { ...f, hint: "仅需只读仓库权限即可" } : { ...f },
+    ),
     quickAuthMode: "vault_form",
     status: "pending",
+    createdAt: 1_760_000_000_000,
     resumeTask: "查一下最新 Issue",
   });
 }
 
-describe("P0 Mobile: <MobileConnectorSetupCard /> Masking, Submit Retry, Cross-Device Connected Sync & Theme Parity", () => {
-  test("renders masked secret field, toggles visibility, handles failure -> retry -> connected transition in both Light & Dark themes", async () => {
+describe("P0 Mobile: <MobileConnectorSetupCard /> Masking, Hints, Settings Nav, Chinese Pills, Subpath URL & Dedup", () => {
+  test("renders field.hint, onOpenSettings, masked secret toggle, failure retry -> connected Chinese pills in Light & Dark", async () => {
     for (const dark of [false, true]) {
       host.reset();
       host.setDark(dark);
       resetMobileConnectorReadyState();
       const submitted: ConnectorSetupSubmitPayload[] = [];
+      let openedSettingsCount = 0;
       const card = makeGithubCard(`csetup_mob_${dark ? "dark" : "light"}`);
 
       const onSubmit = async (payload: ConnectorSetupSubmitPayload): Promise<ConnectorSetupSubmitResult> => {
         submitted.push(payload);
         if (payload.secrets.token === BAD_SECRET) {
-          return {
-            ok: false,
-            setupId: payload.setupId,
-            status: "failed",
-            message: "令牌鉴权失败，请检查后重试",
-          };
+          return { ok: false, setupId: payload.setupId, status: "failed", message: "令牌鉴权失败，请检查后重试" };
         }
         return {
           ok: true,
@@ -139,96 +141,129 @@ describe("P0 Mobile: <MobileConnectorSetupCard /> Masking, Submit Retry, Cross-D
             status: "connected",
             statusMessage: "已连接，正在继续之前的任务",
             configuredVia: "inline_card",
-            unlockedTools: ["connector.github_api"],
+            unlockedTools: ["connector_github_api"],
             accountHint: "github (••••k-222)",
           }),
         };
       };
 
-      const props = { card, onSubmit };
+      const props = { card, onSubmit, onOpenSettings: () => { openedSettingsCount += 1; } };
       let tree = host.render(MobileConnectorSetupCard, props);
 
-      // 1. Initial render: pending badge, zero emoji, secret input has secureTextEntry=true
+      // P1-4: field.hint rendered + onOpenSettings button works
       const text0 = collectText(tree);
       assert.equal(EMOJI_RE.test(text0), false, `dark=${dark}: must contain 0 Emoji`);
-      assert.match(text0, /接入 GitHub/);
-      assert.match(text0, /待接入/);
+      assert.match(text0, /仅需只读仓库权限即可/);
+      assert.match(text0, /前往设置/);
+      const settingsBtn = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-secondary")[0]!;
+      (settingsBtn.props.onPress as () => void)();
+      assert.equal(openedSettingsCount, 1);
+
+      // Secret masked by default -> toggle reveals
       const tokenInputs0 = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token");
-      assert.equal(tokenInputs0.length, 1);
-      assert.equal(tokenInputs0[0]!.props.secureTextEntry, true, `dark=${dark}: secret input must mask by default`);
-
-      // 2. Toggle eye icon -> secureTextEntry becomes false, toggle again -> true
-      const toggleBtns = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-toggle-secret-token");
-      assert.equal(toggleBtns.length, 1);
-      (toggleBtns[0]!.props.onPress as () => void)();
+      assert.equal(tokenInputs0[0]!.props.secureTextEntry, true);
+      const toggleBtn = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-toggle-secret-token")[0]!;
+      (toggleBtn.props.onPress as () => void)();
       tree = host.render(MobileConnectorSetupCard, props);
-      const tokenInputs1 = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token");
-      assert.equal(tokenInputs1[0]!.props.secureTextEntry, false);
+      const tokenInput1 = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token")[0]!;
+      assert.equal(tokenInput1.props.secureTextEntry, false);
 
-      // 3. Enter invalid secret and submit -> error banner shown, form stays editable for retry
-      (tokenInputs1[0]!.props.onChangeText as (v: string) => void)(BAD_SECRET);
+      // Failed submit -> error banner + retry
+      (tokenInput1.props.onChangeText as (v: string) => void)(BAD_SECRET);
       tree = host.render(MobileConnectorSetupCard, props);
-      const submitBtnFail = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-submit")[0]!;
-      await (submitBtnFail.props.onPress as () => Promise<void>)();
+      await (findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-submit")[0]!.props.onPress as () => Promise<void>)();
       tree = host.render(MobileConnectorSetupCard, props);
       const errNodes = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-error");
-      assert.equal(errNodes.length, 1, `dark=${dark}: failed submit must display error banner`);
+      assert.equal(errNodes.length, 1);
       assert.match(collectText([errNodes[0]!]), /令牌鉴权失败/);
-      assert.match(collectText(tree), /重新校验并连接/);
 
-      // 4. Retry with valid secret -> transitions to connected banner and removes secret inputs
-      const retryInput = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token")[0]!;
-      (retryInput.props.onChangeText as (v: string) => void)(GOOD_SECRET);
+      // Retry with valid secret -> connected banner with Chinese capability label (0 raw English tool ID!)
+      (findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token")[0]!.props.onChangeText as (v: string) => void)(GOOD_SECRET);
       tree = host.render(MobileConnectorSetupCard, props);
-      const submitBtnOk = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-submit")[0]!;
-      await (submitBtnOk.props.onPress as () => Promise<void>)();
+      await (findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-submit")[0]!.props.onPress as () => Promise<void>)();
       tree = host.render(MobileConnectorSetupCard, props);
 
-      const bannerNodes = findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-connected-banner");
-      assert.equal(bannerNodes.length, 1, `dark=${dark}: valid retry must render connected banner`);
       const finalText = collectText(tree);
       assert.match(finalText, /已连接/);
-      assert.match(finalText, /connector\.github_api/);
-      assert.equal(finalText.includes(GOOD_SECRET), false, "plaintext secret must never appear in rendered card");
-      assert.equal(finalText.includes(BAD_SECRET), false);
-      assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-connector-setup-field-token").length, 0);
+      assert.match(finalText, /读取 GitHub 仓库与 Issue/);
+      assert.equal(finalText.includes("connector_github_api"), false, "must NOT expose raw English tool ID");
+      assert.equal(finalText.includes(GOOD_SECRET), false);
       assert.equal(submitted.length, 2);
     }
   });
 
-  test("cross-device connector_ready event immediately updates both MobileConnectorSetupCard and AssistantItem list", () => {
+  test("[P1-2/P1-3] subpath URL avoids //v1/..., HTTP 400 preserves Chinese message, dedup & scoping prevent cross-card pollution", async () => {
     host.reset();
     host.setDark(false);
     resetMobileConnectorReadyState();
-    const card = makeGithubCard("csetup_mob_cross_1");
+
+    // P1-3: trailing slash & /pocket/ subpath resolution
+    assert.equal(
+      resolveMobileConnectorSetupCardUrl("https://pocket.example.com/pocket/"),
+      "https://pocket.example.com/pocket/v1/assistant/connectors/setup-card",
+    );
+    assert.equal(
+      resolveMobileConnectorSetupCardUrl("https://pocket.example.com/"),
+      "https://pocket.example.com/v1/assistant/connectors/setup-card",
+    );
+
+    let capturedUrl = "";
+    const http400Res = await submitMobileConnectorSetupCard(
+      { setupId: "csetup_mob_sub", connectorKind: "github", values: {}, secrets: { token: BAD_SECRET } },
+      {
+        serverOverride: "https://pocket.example.com/pocket/",
+        tokenOverride: "tok_1",
+        fetchImpl: async (url) => {
+          capturedUrl = String(url);
+          return new Response(
+            JSON.stringify({ ok: false, setupId: "csetup_mob_sub", status: "failed", message: "自定义中继中文报错" }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        },
+      },
+    );
+    assert.equal(capturedUrl, "https://pocket.example.com/pocket/v1/assistant/connectors/setup-card");
+    assert.equal(http400Res.ok, false);
+    assert.equal(http400Res.message, "自定义中继中文报错");
+
+    // P1-2: card-specific setupIds MUST NOT flip unrelated card of same kind; duplicate (connectorId, readyAt) deduped
+    const cardA = makeGithubCard("csetup_mob_A");
+    const cardB = makeGithubCard("csetup_mob_B");
     const items: AssistantItem[] = [
-      { id: "item-csetup_mob_cross_1", ts: 1_760_000_000_000, role: "assistant", text: "", connectorSetupCard: card },
+      { id: "item-A", ts: 1_760_000_000_000, role: "assistant", text: "", connectorSetupCard: cardA },
+      { id: "item-B", ts: 1_760_000_000_000, role: "assistant", text: "", connectorSetupCard: cardB },
     ];
-
-    let tree = host.render(MobileConnectorSetupCard, { card });
-    assert.match(collectText(tree), /待接入/);
-
-    const event = {
+    const evForA = {
       connectorId: "conn_desktop_gh_9",
       connectorKind: "github" as const,
-      setupIds: [card.setupId],
-      unlockedTools: ["connector.github_api"],
+      setupIds: [cardA.setupId],
+      unlockedTools: ["connector_github_api"],
       configuredVia: "other_device" as const,
       readyAt: 1_760_000_010_000,
       label: "GitHub",
-      accountHint: "github (••••9012)",
     };
+    assert.equal(publishMobileConnectorReadyEvent(evForA), true);
+    assert.equal(publishMobileConnectorReadyEvent(evForA), false, "duplicate ready event must be suppressed");
 
-    // 1. Live store push flips mounted card without manual refresh
-    publishMobileConnectorReadyEvent(event);
-    tree = host.render(MobileConnectorSetupCard, { card });
-    const text = collectText(tree);
-    assert.match(text, /已通过其他设备连接/);
-    assert.match(text, /connector\.github_api/);
-
-    // 2. Thread items list helper reconciles item card status cleanly
-    const updatedItems = applyMobileConnectorReadyToItems(items, event);
+    const updatedItems = applyMobileConnectorReadyToItems(items, evForA);
     assert.equal(updatedItems[0]?.connectorSetupCard?.status, "connected");
-    assert.equal(updatedItems[0]?.connectorSetupCard?.configuredVia, "other_device");
+    assert.equal(updatedItems[1]?.connectorSetupCard?.status, "pending", "unrelated card B must remain pending");
+
+    // Card B stays pending even when rendered after card A's targeted ready event!
+    const treeB = host.render(MobileConnectorSetupCard, { card: cardB });
+    assert.match(collectText(treeB), /待接入/);
+
+    // External settings event (setupIds=[]) flips card B cleanly with Chinese pill, then prune clears byKind
+    const externalEv = { ...evForA, setupIds: [], readyAt: 1_760_000_020_000 };
+    publishMobileConnectorReadyEvent(externalEv);
+    const treeBConnected = host.render(MobileConnectorSetupCard, { card: cardB });
+    assert.match(collectText(treeBConnected), /已通过其他设备连接/);
+    assert.match(collectText(treeBConnected), /读取 GitHub 仓库与 Issue/);
+    assert.equal(collectText(treeBConnected).includes("connector_github_api"), false);
+
+    pruneMobileConnectorReadyByActiveKinds(new Set());
+    const cardC = makeGithubCard("csetup_mob_C");
+    const treeC = host.render(MobileConnectorSetupCard, { card: cardC });
+    assert.match(collectText(treeC), /待接入/, "pruned kind must not flip new card C");
   });
 });
