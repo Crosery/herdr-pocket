@@ -1,4 +1,6 @@
 import { PeerMessageRow } from "./PeerMessageRow";
+import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
+import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import * as ReactNative from "react-native";
 import {
@@ -3547,13 +3549,9 @@ function SessionChatView({
     isShell: Boolean(agent.isShell),
     status: agent.status,
   });
+  const endedForMain = !sub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey));
   const isMainInitialLoading = Boolean(
-    !sub &&
-      canFetchSession &&
-      !rows.length &&
-      !((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) &&
-      !sessionCleared &&
-      (q.isLoading || (q.isFetching && !q.data)),
+    !sub && canFetchSession && !rows.length && !endedForMain && !sessionCleared && !q.isError && (q.isLoading || (q.isFetching && !q.data)),
   );
   const initialLoadingKey = isMainInitialLoading ? conv : null;
   const [revealedLoadingKey, setRevealedLoadingKey] = useState<string | null>(null);
@@ -3563,6 +3561,20 @@ function SessionChatView({
     return () => clearTimeout(timer);
   }, [initialLoadingKey]);
   const showInitialLoadingPill = Boolean(initialLoadingKey && revealedLoadingKey === initialLoadingKey);
+  const mobileEmptyNotice = resolveMobileChatEmptyNotice({
+    isSub: Boolean(sub),
+    hasRenderedRows: rows.length > 0,
+    showEndedRecovery: endedForMain,
+    sessionCleared,
+    isInitialLoading: sub ? Boolean(!q.isError && (q.isLoading || (q.isFetching && !q.data))) : isMainInitialLoading,
+    isQueryError: q.isError,
+    queryError: q.error,
+    queryData: q.data,
+    canFetchSession,
+  });
+  const handleRetryEvents = useCallback(() => {
+    void q.refetch();
+  }, [q]);
   const onListContentSizeChange = useCallback((_: number, height: number) => {
     view.current.content = height;
     settle();
@@ -3596,7 +3608,7 @@ function SessionChatView({
   );
 
   // Pending local messages and streamed events stay visible while a snapshot is loading.
-  if (sub && q.isLoading && !rows.length) {
+  if (sub && mobileEmptyNotice.kind === "loading") {
     return (
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm }}>
         <PocketSpinner size={28} />
@@ -3604,64 +3616,36 @@ function SessionChatView({
       </View>
     );
   }
-  if (sub && q.isError && !rows.length) {
-    return <EmptyState mood="waiting" title="对话没加载出来" body={(q.error as Error).message} action={<PocketButton variant="text" onPress={() => q.refetch()}>再试一次</PocketButton>} />;
+  if (sub && (mobileEmptyNotice.kind === "events_error" || mobileEmptyNotice.kind === "uniflo_cooldown")) {
+    return <MobileChatEmptyNotice descriptor={mobileEmptyNotice} retrying={q.isFetching} onRetry={handleRetryEvents} centered />;
   }
   if (sub && !rows.length) return <EmptyState mood="sleepy" title="还没有对话" />;
-  const showEndedRecovery = !sub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey));
-  const connectionNote = !linkOnline && streamState !== "live"
-    ? "和服务器断开了，正在重连"
-    : showEndedRecovery
-      ? null
-      : streamState === "stale" || (streamState === "error" && !waitingForSession)
-        ? "实时更新暂时中断，正在重试"
-        : q.isError && streamState !== "live" ? "对话同步失败，正在重试" : null;
+  const showEndedRecovery = endedForMain;
+  const connectionNote = resolveMobileConnectionNote({
+    linkOnline,
+    streamState,
+    showEndedRecovery,
+    waitingForSession,
+    isQueryError: q.isError,
+    emptyNoticeKind: mobileEmptyNotice.kind,
+  });
 
   return (
     <MdImageContext.Provider value={renderMarkdownImage}>
     <SubCtx.Provider value={subCtx}>
       <View style={{ flex: 1 }}>
         {showEndedRecovery ? (
-          <View
-            style={{
-              flexShrink: 0,
-              marginTop: 6,
-              marginHorizontal: space.lg,
-              marginBottom: 4,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: space.sm,
-              paddingHorizontal: space.md,
-              paddingVertical: space.xs,
-              borderRadius: radius.md,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-            }}
-          >
+          <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
             <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
-            <Text style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12 }}>
-              终端会话已退出，旧记录已清空
-            </Text>
-            {onSwitchToTerminal ? (
-              <PocketButton variant="soft" onPress={onSwitchToTerminal}>
-                查看终端
-              </PocketButton>
-            ) : null}
+            <Text style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12 }}>终端会话已退出，旧记录已清空</Text>
+            {onSwitchToTerminal ? <PocketButton variant="soft" onPress={onSwitchToTerminal}>查看终端</PocketButton> : null}
           </View>
         ) : !sub && sessionCleared && !rows.length ? (
           <Text style={{ textAlign: "center", color: p.muted, fontSize: 12, paddingVertical: space.sm }}>已开启新对话</Text>
+        ) : !sub && (mobileEmptyNotice.kind === "events_error" || mobileEmptyNotice.kind === "uniflo_cooldown") ? (
+          <MobileChatEmptyNotice descriptor={mobileEmptyNotice} retrying={q.isFetching} onRetry={handleRetryEvents} onSwitchToTerminal={onSwitchToTerminal} />
         ) : showInitialLoadingPill ? (
-          <View
-            pointerEvents="none"
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              paddingVertical: space.sm,
-            }}
-          >
+          <View pointerEvents="none" style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: space.sm }}>
             <PocketSpinner size={12} color={p.muted} />
             <Text style={{ color: p.faint, fontSize: 12 }}>正在同步对话…</Text>
           </View>

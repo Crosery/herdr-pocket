@@ -4,10 +4,12 @@ import { lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink, writeFile
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { ensureAntigravityProjectTrust } from "./antigravityTrust.ts";
 import {
   analyzeShellCommandForTrust,
   ensureClaudeProjectTrust,
   ensureGeminiProjectTrust,
+  extractAntigravityCliOverrides,
   extractHarnessTargetDirs,
   normalizeTrustHarness,
   pathKey,
@@ -23,6 +25,7 @@ import {
 
 export {
   analyzeShellCommandForTrust,
+  ensureAntigravityProjectTrust,
   resolveProjectTrustPaths,
   type AnalyzeShellOptions,
   type ShellLaunchTarget,
@@ -393,6 +396,9 @@ export async function ensureWorkspaceTrust(
   if (harness === "claude") {
     return ensureClaudeProjectTrust(cwd, options);
   }
+  if (harness === "antigravity") {
+    return ensureAntigravityProjectTrust(cwd, options);
+  }
   return ensureGeminiProjectTrust(cwd, options);
 }
 
@@ -408,7 +414,11 @@ export async function ensureWorkspaceTrustForCommand(
   if (!harness) return [];
   const homeDir = env?.HOME || process.env.HOME || homedir();
   const resolvedBase = resolveDirArg(cwd, cwd, homeDir);
-  const targetDirs = extractHarnessTargetDirs(harness, argv.slice(1), resolvedBase, homeDir);
+  const argsAfterProgram = argv.slice(1);
+  const agyCli = harness === "antigravity"
+    ? extractAntigravityCliOverrides(argsAfterProgram, resolvedBase, homeDir)
+    : undefined;
+  const targetDirs = extractHarnessTargetDirs(harness, argsAfterProgram, resolvedBase, homeDir);
   const seen = new Set<string>();
   const results: WorkspaceTrustResult[] = [];
   for (const dir of targetDirs) {
@@ -422,6 +432,9 @@ export async function ensureWorkspaceTrustForCommand(
         claudeConfigDir: env?.CLAUDE_CONFIG_DIR,
         geminiTrustedFoldersPath: env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
         geminiSandbox: env?.SANDBOX,
+        antigravityAppDataDir:
+          agyCli?.appDataDir ?? (agyCli?.geminiDir ? undefined : (env ? (env.AGY_APP_DATA_DIR ?? "") : undefined)),
+        antigravityGeminiDir: agyCli?.geminiDir,
       }),
     );
   }
@@ -430,7 +443,7 @@ export async function ensureWorkspaceTrustForCommand(
 
 /**
  * Analyzes a shell command line destined for a shell pane (`hrp agents send --raw`, etc.)
- * and pre-seeds workspace trust configs for every detected Codex / Claude / Gemini target.
+ * and pre-seeds workspace trust configs for every detected Codex / Claude / Gemini / Antigravity target.
  */
 export async function prepareShellCommandTrust(
   commandText: string,
@@ -446,6 +459,12 @@ export async function prepareShellCommandTrust(
       claudeConfigDir: target.env.CLAUDE_CONFIG_DIR ?? options.env?.CLAUDE_CONFIG_DIR,
       geminiTrustedFoldersPath: target.env.GEMINI_CLI_TRUSTED_FOLDERS_PATH ?? options.env?.GEMINI_CLI_TRUSTED_FOLDERS_PATH,
       geminiSandbox: target.env.SANDBOX ?? options.env?.SANDBOX,
+      antigravityAppDataDir:
+        target.antigravityAppDataDir ??
+        (target.antigravityGeminiDir
+          ? undefined
+          : (target.env.AGY_APP_DATA_DIR ?? (options.env ? (options.env.AGY_APP_DATA_DIR ?? "") : undefined))),
+      antigravityGeminiDir: target.antigravityGeminiDir,
     });
   }
   return plan;
