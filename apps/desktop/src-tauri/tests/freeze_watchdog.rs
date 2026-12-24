@@ -1,15 +1,27 @@
 use herdr_pocket_desktop_lib::freeze_watchdog::{
     clear_breadcrumb, consume_unrecovered_breadcrumb, drain_relay_for_test, emit_watchdog_event,
-    init_log_for_test, report_unrecovered_on_boot, write_breadcrumb, FreezeBreadcrumb,
-    FreezeWatchdogState, WatchdogEvent, WebViewHeartbeat, BREADCRUMB_FILE, FREEZE_WARN_MS,
-    HEARTBEAT_INTERVAL_MS, SLEEP_JUMP_GUARD_MS, WATCHDOG_POLL_MS,
+    init_log_for_test, log_dir_for_test, report_unrecovered_on_boot, write_breadcrumb,
+    FreezeBreadcrumb, FreezeWatchdogState, WatchdogEvent, WebViewHeartbeat, BREADCRUMB_FILE,
+    FREEZE_WARN_MS, HEARTBEAT_INTERVAL_MS, SLEEP_JUMP_GUARD_MS, WATCHDOG_POLL_MS,
 };
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 static RELAY_QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn shared_log_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR
+        .get_or_init(|| {
+            let d = unique_temp_dir("shared-log");
+            init_log_for_test(d.clone());
+            d
+        })
+        .clone();
+    log_dir_for_test().unwrap_or(dir)
+}
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +55,7 @@ fn freeze_detected_after_2500ms_writes_disk_log_relay_queue_and_recovers_cleanly
     assert_eq!(FREEZE_WARN_MS, 2_500);
 
     let dir = unique_temp_dir("freeze-recover");
-    init_log_for_test(dir.clone());
+    let log_dir = shared_log_dir();
     let _ = drain_relay_for_test(10_000);
 
     let mut wd = FreezeWatchdogState::new();
@@ -107,16 +119,14 @@ fn freeze_detected_after_2500ms_writes_disk_log_relay_queue_and_recovers_cleanly
         "relay queue must contain perf.freeze.recovered entry: {relayed:?}"
     );
 
-    // Verify local disk log contains perf.freeze when log_dir matches our test dir.
-    let log_file = dir.join("herdr-pocket-desktop.log");
-    if log_file.is_file() {
-        let text = fs::read_to_string(&log_file).expect("read log");
-        assert!(text.contains("\"kind\":\"perf.freeze\""), "disk log missing perf.freeze");
-        assert!(
-            text.contains("\"kind\":\"perf.freeze.recovered\""),
-            "disk log missing perf.freeze.recovered"
-        );
-    }
+    // Verify local disk log deterministically contains both perf.freeze and perf.freeze.recovered.
+    let log_file = log_dir.join("herdr-pocket-desktop.log");
+    let text = fs::read_to_string(&log_file).expect("shared disk log must exist after flush");
+    assert!(text.contains("\"kind\":\"perf.freeze\""), "disk log missing perf.freeze");
+    assert!(
+        text.contains("\"kind\":\"perf.freeze.recovered\""),
+        "disk log missing perf.freeze.recovered"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -125,6 +135,7 @@ fn freeze_detected_after_2500ms_writes_disk_log_relay_queue_and_recovers_cleanly
 fn cold_boot_reports_perf_freeze_unrecovered_and_consumes_breadcrumb_once() {
     let _guard = RELAY_QUEUE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = unique_temp_dir("unrecovered-boot");
+    let log_dir = shared_log_dir();
     let _ = drain_relay_for_test(10_000);
 
     // Simulate previous process dying while frozen (unrecovered breadcrumb left on disk).
@@ -153,6 +164,12 @@ fn cold_boot_reports_perf_freeze_unrecovered_and_consumes_breadcrumb_once() {
             .iter()
             .any(|e| e["kind"] == "perf.freeze.unrecovered" && e["level"] == "error"),
         "relay queue must contain perf.freeze.unrecovered: {relayed:?}"
+    );
+    let log_text = fs::read_to_string(log_dir.join("herdr-pocket-desktop.log"))
+        .expect("disk log must exist after unrecovered boot flush");
+    assert!(
+        log_text.contains("\"kind\":\"perf.freeze.unrecovered\""),
+        "disk log missing perf.freeze.unrecovered"
     );
 
     // Recovered breadcrumbs must never report as unrecovered.
