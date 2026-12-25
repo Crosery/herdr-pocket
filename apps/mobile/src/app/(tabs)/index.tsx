@@ -51,6 +51,7 @@ import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
+import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -58,18 +59,8 @@ import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
-import {
-  clearAssistant,
-  decideAction,
-  getAssistantItemRenderKey,
-  hydrateWarmAssistantSnapshot,
-  loadAssistant,
-  sendToAssistant,
-  setAssistantWatching,
-  stopAssistantTurn,
-  useAssistant,
-  useAssistantDraft,
-} from "../../lib/assistant";
+import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
+import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 
 /** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
 export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
@@ -351,7 +342,7 @@ export default function AssistantScreen() {
     const key = `${link} ${server}`;
     if (loadedFor.current === key) return;
     loadedFor.current = key;
-    if (link === "online" || isMockServer(server)) void loadAssistant();
+    if (link === "online" || isMockServer(server)) { void loadAssistant(); void loadMobileProjectBotOverview(); }
   }, [link, server]);
 
   useFocusEffect(
@@ -711,6 +702,7 @@ export default function AssistantScreen() {
       ) : null}
 
       <PocketKeyboardAvoidingView style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
+        <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />
         <AssistantChatBody
           listRef={list}
           atBottomRef={atBottomRef}
@@ -3006,6 +2998,7 @@ const Bubble = memo(function Bubble({
         />
       ) : null}
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
+      {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}

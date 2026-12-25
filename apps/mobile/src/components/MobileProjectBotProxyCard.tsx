@@ -1,0 +1,481 @@
+/**
+ * Mobile Attributed Proxy Card, On-Demand `pbproxy:` Hydrator, and Compact Collapsible Overview Bar.
+ * Strictly receives `palette` from parent and uses pure RN primitives (NEVER imports `../theme/theme` or `./pocket`).
+ */
+import { memo, useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Text } from "react-native-paper";
+import { MaterialCommunityIcons } from "@expo/vector-icons";
+import {
+  ADVISOR_COLUMN_LABELS, ADVISOR_READ_ONLY_BADGE_LABEL, ADVISOR_TABLE_COLUMNS,
+  PROJECT_ALIGNMENT_FIELD_LABELS, PROJECT_ALIGNMENT_REQUIRED_FIELDS, PROJECT_BOT_DEFAULT_COLORS,
+  PROJECT_BOT_ROLE_LABEL, PROJECT_CARD_KIND_LABELS, PROJECT_ITEM_STATUS_LABELS,
+  isPseudoConfirmationText, validateProjectAlignmentSpec,
+  type AdvisorOptionRow, type AdvisorRecommendationTable, type AssistantItem,
+  type ProjectAlignmentSpec, type ProjectBotRecord, type ProjectItemRecord,
+} from "@herdr-pocket/protocol";
+import {
+  consultMobileProjectAdvisor, fetchMobileProjectItem, handSessionToMobileProjectBot,
+  loadMobileProjectBotOverview, parseProjectProxyMarker, replyMobileProjectItem,
+  useMobileProjectBots, type MobileProjectBotClientOptions,
+} from "../lib/mobileProjectBotClient";
+import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
+
+const FALLBACK_PALETTE = makePalette(false);
+const HANDOVER_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
+const MOBILE_OVERVIEW_LIST_MAX_HEIGHT = 290;
+
+export interface MobileProjectBotProxyCardProps {
+  bot: ProjectBotRecord;
+  item: ProjectItemRecord;
+  palette?: Palette;
+  apiOptions?: MobileProjectBotClientOptions;
+  onReplySubmit?: (payload: {
+    projectId: string; itemId: string; mode: "accept_all" | "custom_reply";
+    text: string; alignment: Partial<ProjectAlignmentSpec>;
+  }) => Promise<ProjectItemRecord | void>;
+  onConsultAdvisor?: (payload: {
+    projectId: string; itemId: string; question: string;
+  }) => Promise<AdvisorRecommendationTable | void>;
+  onHandToBot?: (payload: {
+    projectId: string; itemId: string; sourceSessionKey: string;
+  }) => Promise<ProjectItemRecord | void>;
+  onEnterProject?: (bot: ProjectBotRecord) => void;
+}
+
+export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard({
+  bot, item, palette, apiOptions, onReplySubmit, onConsultAdvisor, onHandToBot, onEnterProject,
+}: MobileProjectBotProxyCardProps) {
+  const p = palette ?? FALLBACK_PALETTE;
+  const safeAlignment = item?.alignment && typeof item.alignment === "object" ? item.alignment : {};
+  const [collapsed, setCollapsed] = useState(false);
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [advisorCollapsed, setAdvisorCollapsed] = useState(false);
+  const [replyText, setReplyText] = useState("");
+  const [draftAlignment, setDraftAlignment] = useState<Partial<ProjectAlignmentSpec>>(() => ({ ...safeAlignment }));
+  const [advisorTable, setAdvisorTable] = useState<AdvisorRecommendationTable | null>(() => item?.advisorTable ?? null);
+  const [status, setStatus] = useState(item?.status ?? "needs_you");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [handoverDone, setHandoverDone] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => { if (item?.status) setStatus(item.status); }, [item?.status]);
+  useEffect(() => {
+    setDraftAlignment({ ...(item?.alignment && typeof item.alignment === "object" ? item.alignment : {}) });
+    setAdvisorTable(item?.advisorTable ?? null);
+  }, [item?.itemId]);
+
+  const effectiveAlignment = useMemo<Partial<ProjectAlignmentSpec>>(
+    () => ({ ...safeAlignment, ...draftAlignment }),
+    [safeAlignment, draftAlignment],
+  );
+  const validation = useMemo(() => validateProjectAlignmentSpec(effectiveAlignment), [effectiveAlignment]);
+  const liveAdvisor = advisorTable ?? item?.advisorTable ?? null;
+  const advisorRows: AdvisorOptionRow[] = Array.isArray(liveAdvisor?.rows)
+    ? liveAdvisor.rows.filter((r): r is AdvisorOptionRow => Boolean(r && typeof r === "object"))
+    : [];
+
+  if (!bot || !item || !bot.projectId || !item.itemId) return null;
+
+  const accentColor = bot.color || PROJECT_BOT_DEFAULT_COLORS[0];
+  const statusLabel = PROJECT_ITEM_STATUS_LABELS[status] ?? "需要你";
+  const kindLabel = PROJECT_CARD_KIND_LABELS[item.cardKind] ?? "需求对齐";
+  const busy = busyAction !== null;
+
+  const submitDecision = async (mode: "accept_all" | "custom_reply") => {
+    setErrorMsg(null);
+    const trimmedReply = replyText.trim();
+    if (mode === "custom_reply" && trimmedReply && isPseudoConfirmationText(trimmedReply)) {
+      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认需求，请明确边界与不做范围");
+      return;
+    }
+    if (!validation.ok) {
+      setReplyOpen(true);
+      setErrorMsg(validation.errorMessage || "请先补齐 6 要素与不做范围");
+      return;
+    }
+    setBusyAction(mode);
+    try {
+      const text = mode === "accept_all" ? "手机端全采纳当前 6 要素对齐，按方案推进。" : trimmedReply || "已补充并确认 6 要素边界。";
+      if (onReplySubmit) {
+        const next = await onReplySubmit({ projectId: bot.projectId, itemId: item.itemId, mode, text, alignment: effectiveAlignment });
+        setStatus(next?.status ?? "working");
+      } else {
+        const res = await replyMobileProjectItem(
+          bot.projectId, item.itemId, { mode, text, alignment: effectiveAlignment, nextStatus: "working" }, apiOptions,
+        );
+        setStatus(res.item.status);
+      }
+      setReplyOpen(false);
+      setReplyText("");
+    } catch (err) {
+      setErrorMsg((err as Error).message || "提交确认失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConsult = async () => {
+    setErrorMsg(null);
+    setBusyAction("advisor");
+    try {
+      const question = `围绕「${item.title}」对比备选方案`;
+      if (onConsultAdvisor) {
+        const table = await onConsultAdvisor({ projectId: bot.projectId, itemId: item.itemId, question });
+        if (table) { setAdvisorTable(table); setAdvisorCollapsed(false); }
+      } else {
+        const res = await consultMobileProjectAdvisor(
+          bot.projectId,
+          { itemId: item.itemId, trigger: "pm_tradeoff", explicitUserAsk: true, question, options: ["A. 最小增量闭环", "B. 边界重构升级"] },
+          apiOptions,
+        );
+        setAdvisorTable(res.table);
+        setAdvisorCollapsed(false);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message || "顾问对比失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleHandToBot = async () => {
+    setErrorMsg(null);
+    setBusyAction("handover");
+    try {
+      const sourceSessionKey = item.sourceSessionKey?.trim() || `mobile-thread:${bot.projectId}:${item.itemId}`;
+      if (onHandToBot) {
+        await onHandToBot({ projectId: bot.projectId, itemId: item.itemId, sourceSessionKey });
+      } else {
+        await handSessionToMobileProjectBot(
+          bot.projectId,
+          {
+            title: (item.title || "").replace(HANDOVER_PREFIX_RE, "").trim() || undefined,
+            sourceSessionKey,
+            alignment: effectiveAlignment,
+            messages: [
+              { id: `mh_u_${item.itemId}`, role: "user", text: item.title || "待接管项目事项", ts: item.createdAt || Date.now() },
+              { id: `mh_a_${item.itemId}`, role: "assistant", text: item.summary || "已同步手机端上下文。", ts: item.updatedAt || Date.now() },
+            ],
+          },
+          apiOptions,
+        );
+      }
+      setHandoverDone(true);
+    } catch (err) {
+      setErrorMsg((err as Error).message || "移交项目经理接管失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <View
+      testID="mobile-project-bot-proxy-card"
+      style={{
+        borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider,
+        borderLeftWidth: 4, borderLeftColor: accentColor, backgroundColor: p.surface, padding: space.md, gap: space.sm,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, flexWrap: "wrap" }}>
+          <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: accentColor }} />
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{bot.name}</Text>
+          <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface2 }}>
+            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.primary }}>{PROJECT_BOT_ROLE_LABEL}</Text>
+          </View>
+          <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface2 }}>
+            <Text style={{ fontSize: 11, color: p.muted }}>{statusLabel}</Text>
+          </View>
+          <View testID="mobile-proxy-kind-badge" style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface2 }}>
+            <Text style={{ fontSize: 10.5, color: p.faint }}>{kindLabel}</Text>
+          </View>
+        </View>
+        <Pressable testID="mobile-proxy-collapse-btn" accessibilityRole="button" onPress={() => setCollapsed((v) => !v)} style={{ paddingHorizontal: 6, paddingVertical: 4 }}>
+          <MaterialCommunityIcons name={collapsed ? "chevron-down" : "chevron-up"} size={16} color={p.muted} />
+        </Pressable>
+      </View>
+
+      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
+      {item.summary ? <Text style={{ fontSize: 12.5, color: p.muted, lineHeight: 18 }}>{item.summary}</Text> : null}
+
+      {!collapsed ? (
+        <View style={{ gap: space.sm }}>
+          <View style={{ borderRadius: radius.sm, backgroundColor: p.surface2, padding: space.sm, gap: 4 }}>
+            <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.ink }}>
+              6 要素对齐：{validation.completedCount}/{validation.totalCount}
+            </Text>
+            {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
+              <Text key={field} style={{ fontSize: 11.5, color: field === "outOfScope" ? p.primary : p.muted }}>
+                {PROJECT_ALIGNMENT_FIELD_LABELS[field]}：{effectiveAlignment[field]?.trim() || "待明确"}
+              </Text>
+            ))}
+          </View>
+
+          {errorMsg ? (
+            <View testID="mobile-proxy-error" style={{ borderRadius: radius.sm, backgroundColor: p.errorContainer, padding: space.sm }}>
+              <Text style={{ fontSize: 12, color: p.error }}>{errorMsg}</Text>
+            </View>
+          ) : null}
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable
+              testID="mobile-proxy-accept-btn"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void submitDecision("accept_all")}
+              style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: p.primary, opacity: pressed || busy ? 0.72 : 1 })}
+            >
+              <Text style={{ fontSize: 12.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
+                {status === "working" ? "已采纳执行中" : "全采纳"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              testID="mobile-proxy-custom-btn"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => setReplyOpen((v) => !v)}
+              style={({ pressed }) => ({ paddingHorizontal: 11, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
+            >
+              <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.ink }}>{replyOpen ? "收起回复" : "自定义回复"}</Text>
+            </Pressable>
+
+            {bot.advisorEnabled ? (
+              <Pressable
+                testID="mobile-proxy-advisor-btn"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => void handleConsult()}
+                style={({ pressed }) => ({ paddingHorizontal: 11, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
+              >
+                <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.ink }}>
+                  {busyAction === "advisor" ? "顾问对比中…" : "请顾问对比"}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              testID="mobile-proxy-handover-btn"
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => void handleHandToBot()}
+              style={({ pressed }) => ({ paddingHorizontal: 10, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
+            >
+              <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>{handoverDone ? "已移交接管" : "移交项目经理接管"}</Text>
+            </Pressable>
+
+            {onEnterProject ? (
+              <Pressable
+                testID="mobile-proxy-enter-btn"
+                accessibilityRole="button"
+                onPress={() => onEnterProject(bot)}
+                style={({ pressed }) => ({ paddingHorizontal: 10, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
+              >
+                <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink }}>进入该项目</Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          {replyOpen ? (
+            <View testID="mobile-proxy-reply-form" style={{ gap: 6, padding: space.sm, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
+              {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
+                <View key={field} style={{ gap: 3 }}>
+                  <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: field === "outOfScope" ? p.primary : p.muted }}>
+                    {PROJECT_ALIGNMENT_FIELD_LABELS[field]}{field === "outOfScope" ? "（必填）" : ""}
+                  </Text>
+                  <TextInput
+                    testID={field === "outOfScope" ? "mobile-proxy-outofscope-input" : `mobile-proxy-field-${field}`}
+                    value={draftAlignment[field] ?? ""}
+                    onChangeText={(v) => setDraftAlignment((prev) => ({ ...prev, [field]: v }))}
+                    placeholder={`填写明确的${PROJECT_ALIGNMENT_FIELD_LABELS[field]}`}
+                    placeholderTextColor={p.faint}
+                    style={{ borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: radius.xs, padding: 8, color: p.ink, backgroundColor: p.surface }}
+                  />
+                </View>
+              ))}
+              <TextInput
+                testID="mobile-proxy-reply-input"
+                value={replyText}
+                onChangeText={setReplyText}
+                placeholder="补充拍板意见（禁止「随便 / 看着办 / 都行」）"
+                placeholderTextColor={p.faint}
+                style={{ borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: radius.xs, padding: 8, color: p.ink, backgroundColor: p.surface }}
+              />
+              <Pressable
+                testID="mobile-proxy-submit-reply-btn"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => void submitDecision("custom_reply")}
+                style={{ alignSelf: "flex-end", paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: p.primary }}
+              >
+                <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>提交回复</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {liveAdvisor ? (
+            <View testID="mobile-advisor-consult-card" style={{ borderRadius: radius.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, backgroundColor: p.surface2, padding: space.sm, gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>方案选型对比</Text>
+                  <Text testID="mobile-advisor-readonly-badge" style={{ fontSize: 10.5, fontFamily: fonts.bodySemi, color: p.primary }}>
+                    {liveAdvisor.badgeLabel || ADVISOR_READ_ONLY_BADGE_LABEL}
+                  </Text>
+                </View>
+                <Pressable testID="mobile-advisor-collapse-btn" accessibilityRole="button" onPress={() => setAdvisorCollapsed((v) => !v)}>
+                  <Text style={{ fontSize: 11, color: p.muted }}>{advisorCollapsed ? "展开对比表" : "收起对比表"}</Text>
+                </Pressable>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink, flex: 1 }}>
+                  倾向建议：{liveAdvisor.preferredOption || advisorRows[0]?.option || "待补充"}
+                </Text>
+                {liveAdvisor.preferredOption ? (
+                  <Pressable
+                    testID="mobile-advisor-adopt-btn"
+                    accessibilityRole="button"
+                    onPress={() => { setReplyOpen(true); setReplyText(`采纳顾问倾向方案：${liveAdvisor.preferredOption}`); }}
+                    style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: p.primary }}
+                  >
+                    <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.primary }}>采纳此倾向</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <Text style={{ fontSize: 11.5, color: p.muted }}>{liveAdvisor.plainLanguageSummary || "仅作只读参考，不改代码不审批。"}</Text>
+              {!advisorCollapsed && advisorRows.length > 0 ? (
+                <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator>
+                  <View style={{ minWidth: 520, gap: 4 }}>
+                    <View style={{ flexDirection: "row", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: p.divider, paddingBottom: 4 }}>
+                      {ADVISOR_TABLE_COLUMNS.map((col) => (
+                        <Text key={col} style={{ width: 108, fontSize: 11, fontFamily: fonts.bodyBold, color: p.muted, paddingRight: 6 }}>
+                          {ADVISOR_COLUMN_LABELS[col]}
+                        </Text>
+                      ))}
+                    </View>
+                    {advisorRows.map((row, idx) => (
+                      <View key={`${row.option || "opt"}-${idx}`} style={{ flexDirection: "row", paddingVertical: 3 }}>
+                        {ADVISOR_TABLE_COLUMNS.map((col) => (
+                          <Text key={col} style={{ width: 108, fontSize: 11, color: p.ink, paddingRight: 6 }}>
+                            {typeof row[col] === "string" ? row[col] : ""}
+                          </Text>
+                        ))}
+                      </View>
+                    ))}
+                  </View>
+                </ScrollView>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+/** Auto-hydrating inline resolver for `pbproxy:<projectId>:<itemId>` routing receipts in mobile chat bubbles. */
+export const MobileInlineProjectProxyReceipt = memo(function MobileInlineProjectProxyReceipt({
+  incidentKey,
+  palette,
+  apiOptions,
+  onEnterProject,
+}: {
+  incidentKey?: string;
+  palette: Palette;
+  apiOptions?: MobileProjectBotClientOptions;
+  onEnterProject?: (bot: ProjectBotRecord) => void;
+}) {
+  const marker = parseProjectProxyMarker(incidentKey);
+  const overview = useMobileProjectBots((s) => s.overview);
+  const itemsByProject = useMobileProjectBots((s) => s.itemsByProject);
+  const projects = Array.isArray(overview?.projects) ? overview.projects : [];
+  const entry = marker ? projects.find((e) => e?.bot?.projectId === marker.projectId) : undefined;
+  const cached = marker && Array.isArray(itemsByProject[marker.projectId]) ? itemsByProject[marker.projectId]! : [];
+  const item = marker
+    ? cached.find((x) => x.itemId === marker.itemId) ??
+      (entry?.latestNeedsYouItem?.itemId === marker.itemId ? entry.latestNeedsYouItem : undefined)
+    : undefined;
+
+  useEffect(() => {
+    if (!marker || (entry && item)) return;
+    if (!entry) void loadMobileProjectBotOverview(apiOptions);
+    if (!item) void fetchMobileProjectItem(marker.projectId, marker.itemId, apiOptions);
+  }, [marker?.projectId, marker?.itemId, Boolean(entry), Boolean(item)]);
+
+  if (!marker || !entry || !item) return null;
+  return <MobileProjectBotProxyCard bot={entry.bot} item={item} palette={palette} apiOptions={apiOptions} onEnterProject={onEnterProject} />;
+});
+
+/** Compact collapsible top overview strip mounted above mobile assistant chat (zero expo-system-ui). */
+export const MobileProjectOverviewStrip = memo(function MobileProjectOverviewStrip({
+  palette,
+  inlineItems,
+  padLeft = space.md,
+  padRight = space.md,
+  onEnterProject,
+}: {
+  palette: Palette;
+  inlineItems?: readonly AssistantItem[];
+  padLeft?: number;
+  padRight?: number;
+  onEnterProject?: (bot: ProjectBotRecord) => void;
+}) {
+  const overview = useMobileProjectBots((s) => s.overview);
+  const [expanded, setExpanded] = useState(false);
+
+  const inlineIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const m of Array.isArray(inlineItems) ? inlineItems : []) {
+      const parsed = parseProjectProxyMarker(m?.incidentKey);
+      if (parsed) ids.add(parsed.itemId);
+    }
+    return ids;
+  }, [inlineItems]);
+
+  const projects = Array.isArray(overview?.projects) ? overview.projects.filter((e) => Boolean(e?.bot?.projectId)) : [];
+  const pendingCards = projects.filter((e) => Boolean(e.latestNeedsYouItem?.itemId) && !inlineIds.has(e.latestNeedsYouItem!.itemId));
+
+  if (projects.length === 0) return null;
+  const totals = overview?.totals;
+
+  return (
+    <View testID="mobile-project-overview-strip" style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.xs }}>
+      <Pressable
+        testID="mobile-project-overview-toggle"
+        accessibilityRole="button"
+        onPress={() => setExpanded((v) => !v)}
+        style={{
+          flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8,
+          paddingHorizontal: space.sm, paddingVertical: 7, borderRadius: radius.sm,
+          backgroundColor: palette.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: palette.divider,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, flexWrap: "wrap" }}>
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: palette.ink }}>项目总览</Text>
+          <Text style={{ fontSize: 11, color: palette.primary }}>需要你 {totals?.needs_you ?? 0}</Text>
+          <Text style={{ fontSize: 11, color: palette.muted }}>工作中 {totals?.working ?? 0}</Text>
+          <Text style={{ fontSize: 11, color: palette.muted }}>已完成 {totals?.done ?? 0}</Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {pendingCards.length > 0 ? (
+            <Text style={{ fontSize: 11, color: palette.primary }}>{expanded ? "收起" : `待拍板 (${pendingCards.length})`}</Text>
+          ) : null}
+          <MaterialCommunityIcons name={expanded ? "chevron-up" : "chevron-down"} size={15} color={palette.muted} />
+        </View>
+      </Pressable>
+      {expanded && pendingCards.length > 0 ? (
+        <ScrollView nestedScrollEnabled style={{ maxHeight: MOBILE_OVERVIEW_LIST_MAX_HEIGHT }} contentContainerStyle={{ gap: space.xs }}>
+          {pendingCards.map((entry) => (
+            <MobileProjectBotProxyCard
+              key={`${entry.bot.projectId}:${entry.latestNeedsYouItem!.itemId}`}
+              bot={entry.bot}
+              item={entry.latestNeedsYouItem!}
+              palette={palette}
+              onEnterProject={onEnterProject}
+            />
+          ))}
+        </ScrollView>
+      ) : null}
+    </View>
+  );
+});
