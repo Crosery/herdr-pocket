@@ -40,21 +40,13 @@ import {
   type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
 import {
-  canPortalUseWebRtc,
-  canStreamUseDirectTransport,
-  classifyDirectRouteKind,
-  extractSelectedCandidatePair,
-  type DirectStreamPolicyInput,
-  type PortalWebRtcPolicyInput,
+  canPortalUseWebRtc, canStreamUseDirectTransport, classifyDirectRouteKind, extractSelectedCandidatePair,
+  type DirectStreamPolicyInput, type PortalWebRtcPolicyInput,
 } from "./directRouting";
 import {
-  DIRECT_OPEN_TOTAL_BUDGET_MS,
-  NATIVE_UDP_STAGGER_AFTER_TCP_MS,
-  canRunNativeUdpPunch,
-  computeWebRtcStaggerMs,
-  openNativeTcpOrMappedTunnel,
-  openNativeUdpP2pTunnel,
-  prepareOfferTcpEndpoints,
+  DIRECT_OPEN_TOTAL_BUDGET_MS, NATIVE_UDP_STAGGER_AFTER_TCP_MS, canRunNativeUdpPunch,
+  computeNetworkFingerprint, computeWebRtcStaggerMs, desktopRouteMemory, detectNetworkTopologyHints,
+  openNativeTcpOrMappedTunnel, openNativeUdpP2pTunnel, prepareOfferTcpEndpoints, routeKeyForEndpoint,
   type UdpPunchSignaler,
 } from "./directNativeP2p";
 export type { UdpPunchSignaler };
@@ -766,7 +758,7 @@ export function localDirectQuery(deviceId: string, auth: LocalDirectAuth): strin
   return `local=1&device=${encodeURIComponent(deviceId)}&nonce=${auth.nonce}&proof=${auth.proof}`;
 }
 
-type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; displayAddr: string; endpointKind?: string };
+type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; remotePort?: number; displayAddr: string; endpointKind?: string };
 type WebRtcDialWinner = {
   kind: "webrtc";
   pc: RTCPeerConnection;
@@ -2053,27 +2045,26 @@ export class DirectLink {
       return new DirectLink(to, win, handlers);
     }
 
-    // HTTPS browser origins block cleartext ws:// to private/VPN IPs: use standards-based WebRTC STUN P2P directly.
+    const routePref = desktopRouteMemory.getRoutePreference();
+    if (!preferLoopback && routePref === "relay_only") throw new DirectError("offline", "当前链路策略为「仅中继」，已跳过直连探测");
     if (httpsBrowser) {
-      if (!signalWebRtc) {
-        throw new DirectError("unsupported", "未提供 WebRTC 信令通道");
-      }
-      logger.info("link.direct", `probing WebRTC P2P for ${to}`);
-      const win = await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, undefined, relayStunUrls);
-      return new DirectLink(to, win, handlers);
+      if (!signalWebRtc) throw new DirectError("unsupported", "未提供 WebRTC 信令通道");
+      logger.info("link.direct", `probing WebRTC direct for ${to}`);
+      return new DirectLink(to, await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, undefined, relayStunUrls), handlers);
     }
 
-    const endpoints = prepareOfferTcpEndpoints(offer);
+    const netFingerprint = computeNetworkFingerprint(offer?.addrs);
+    const topology = detectNetworkTopologyHints({ localAddrs: offer?.addrs });
+    const endpoints = prepareOfferTcpEndpoints(offer, { hostId: to, fingerprint: netFingerprint, preference: routePref, topology });
     const candidates = endpoints.length > 0 ? endpoints.map((e) => e.host) : (offer ? [...offer.addrs] : []);
+    const dialStartedAt = Date.now();
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const waiters: Array<() => void> = [];
     let settled = false;
     const cancelStaggers = () => { for (const t of timers) clearTimeout(t); timers.length = 0; for (const wake of waiters.splice(0)) wake(); };
     const stagger = (ms: number) => new Promise<void>((resolve) => { if (settled || ms <= 0) { resolve(); return; } waiters.push(resolve); timers.push(setTimeout(resolve, ms)); });
     const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
-    const rtcAttempt = new AbortController();
-    const udpAttempt = new AbortController();
-    const tcpAttempt = new AbortController();
+    const rtcAttempt = new AbortController(), udpAttempt = new AbortController(), tcpAttempt = new AbortController();
     const hasNative = native.available();
     const canNativeUdp = canRunNativeUdpPunch(offer, { hasNative, hasSignalUdpPunch: Boolean(signalUdpPunch), preferLoopback, httpsBrowser });
     if (offer && endpoints.length > 0) {
@@ -2089,7 +2080,8 @@ export class DirectLink {
             if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
             const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
             win.endpointKind = tunnel.endpointKind;
-            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? offer.port} (${tunnel.endpointKind ?? "tcp"})`);
+            win.remotePort = tunnel.remotePort ?? offer.port;
+            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${win.remotePort} (${tunnel.endpointKind ?? "tcp"})`);
             return win;
           },
         });
@@ -2121,7 +2113,8 @@ export class DirectLink {
           if (settled || udpAttempt.signal.aborted || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", "native udp tunnel unavailable");
           const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
           win.endpointKind = "native-udp-p2p";
-          logger.info("link.direct", `native UDP connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? "?"} (local:${tunnel.localPort})`);
+          win.remotePort = tunnel.remotePort ?? offer.udpPunch?.port ?? offer.port;
+          logger.info("link.direct", `native UDP connected -> ${tunnel.remoteAddr}:${win.remotePort} (local:${tunnel.localPort})`);
           return win;
         },
       });
@@ -2159,19 +2152,18 @@ export class DirectLink {
         ),
       );
       cancelStaggers();
+      if (win.kind === "ws" && win.displayAddr && win.endpointKind !== "native-udp-p2p") {
+        const epKind = win.endpointKind === "vpn" || win.endpointKind === "mapped_public" || win.endpointKind === "public" ? win.endpointKind : "lan";
+        desktopRouteMemory.recordSuccess(to, netFingerprint, routeKeyForEndpoint({ host: win.displayAddr, port: win.remotePort ?? win.port, kind: epKind }), Math.max(1, Date.now() - dialStartedAt));
+      }
       return new DirectLink(to, win, handlers);
     } catch (agg) {
-      settled = true;
-      cancelStaggers();
+      settled = true; cancelStaggers();
+      for (const ep of endpoints) desktopRouteMemory.recordFailure(to, netFingerprint, routeKeyForEndpoint(ep));
       if (agg && typeof agg === "object" && "errors" in agg && Array.isArray((agg as { errors: unknown[] }).errors)) {
-        throw summarizeDirectOpenErrors(
-          (agg as { errors: unknown[] }).errors,
-          racers.map((r) => r.label),
-        );
+        throw summarizeDirectOpenErrors((agg as { errors: unknown[] }).errors, racers.map((r) => r.label));
       }
-      throw agg instanceof DirectError
-        ? agg
-        : new DirectError("offline", agg instanceof Error ? agg.message : "无法直连这台电脑");
+      throw agg instanceof DirectError ? agg : new DirectError("offline", agg instanceof Error ? agg.message : "无法直连这台电脑");
     }
   }
 

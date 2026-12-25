@@ -1,0 +1,346 @@
+/**
+ * Mobile Remote Desktop Controls & Local Chinese Text Input Bar.
+ *
+ * Receives `palette` cleanly from parent (`MobilePortalModal`) and NEVER imports `expo-system-ui`,
+ * `../theme/theme`, or `./pocket` so headless/mobile unit tests stay lightweight and zero-regression.
+ *
+ * Provides:
+ * - `适应 / 填充 / 1:1` zoom mode toggle
+ * - Local Chinese input send bar with「发送」&「发送并回车」
+ * - Hide-remote-cursor toggle (eliminates double cursor)
+ * - 「文字锐利优先」sharpness preset toggle
+ * - Pure-Chinese `DirectRoutePreference` selector（「自动选路 / 仅中继 / 优先虚拟组网 / 跳过虚拟组网」）
+ * - Optional gentle freeze recovery banner with 1-tap rebuild
+ */
+import React from "react";
+import { Pressable, ScrollView, TextInput, View } from "react-native";
+import { Text } from "react-native-paper";
+import {
+  DIRECT_ROUTE_PREFERENCE_OPTIONS,
+  PORTAL_MOBILE_ZOOM_LABELS,
+  PORTAL_SHARP_HOLD_PRESET,
+  type DirectRoutePreference,
+  type PortalMobileZoomMode,
+} from "@herdr-pocket/protocol";
+import type { MobileFreezeBannerState } from "../lib/portalFreezeWatch";
+
+export interface MobilePortalControlsPalette {
+  surface: string;
+  surface2: string;
+  surface3: string;
+  glass: string;
+  divider: string;
+  ink: string;
+  muted: string;
+  faint: string;
+  primary: string;
+  onPrimary: string;
+  accentContainer: string;
+  accentText: string;
+}
+
+export interface MobilePortalControlsBarProps {
+  palette: MobilePortalControlsPalette;
+  insideFullscreen: boolean;
+  readOnlySpace: boolean;
+  cuInteractive: boolean;
+  keyboardOpen: boolean;
+  textInput: string;
+  onChangeText: (next: string) => void;
+  onSendText: (appendEnter: boolean) => void;
+  onSendQuickKey: (key: string) => void;
+  zoomMode: PortalMobileZoomMode;
+  onSelectZoomMode: (mode: PortalMobileZoomMode) => void;
+  hideRemoteCursor: boolean;
+  onToggleHideRemoteCursor: () => void;
+  sharpHoldActive: boolean;
+  onToggleSharpHold: () => void;
+  routePreference: DirectRoutePreference;
+  onSelectRoutePreference: (pref: DirectRoutePreference) => void;
+  freezeBanner?: MobileFreezeBannerState | null;
+  onManualRebuild?: () => void;
+}
+
+const ZOOM_MODES: readonly PortalMobileZoomMode[] = ["fit", "fill", "native"];
+
+export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
+  const {
+    palette: p,
+    insideFullscreen,
+    readOnlySpace,
+    cuInteractive,
+    keyboardOpen,
+    textInput,
+    onChangeText,
+    onSendText,
+    onSendQuickKey,
+    zoomMode,
+    onSelectZoomMode,
+    hideRemoteCursor,
+    onToggleHideRemoteCursor,
+    sharpHoldActive,
+    onToggleSharpHold,
+    routePreference,
+    onSelectRoutePreference,
+    freezeBanner,
+    onManualRebuild,
+  } = props;
+
+  return (
+    <View
+      style={{
+        gap: 6,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: insideFullscreen ? 12 : 0,
+        backgroundColor: insideFullscreen ? p.glass : p.surface,
+        borderTopWidth: 1,
+        borderWidth: insideFullscreen ? 1 : 0,
+        borderColor: p.divider,
+      }}
+    >
+      {freezeBanner ? (
+        <View
+          accessibilityRole="alert"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderRadius: 10,
+            backgroundColor: p.accentContainer,
+            borderWidth: 1,
+            borderColor: p.divider,
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ fontSize: 12, fontWeight: "700", color: p.accentText }}>
+              {freezeBanner.title}
+            </Text>
+            <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
+              {freezeBanner.detail}
+            </Text>
+          </View>
+          {onManualRebuild ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="立即重建画面"
+              onPress={onManualRebuild}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 999,
+                backgroundColor: p.primary,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.onPrimary }}>重连画面</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+      >
+        {ZOOM_MODES.map((mode) => {
+          const active = zoomMode === mode;
+          return (
+            <Pressable
+              key={mode}
+              accessibilityRole="button"
+              accessibilityLabel={`缩放模式 ${PORTAL_MOBILE_ZOOM_LABELS[mode]}`}
+              accessibilityState={{ selected: active }}
+              onPress={() => onSelectZoomMode(mode)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 999,
+                backgroundColor: active ? p.primary : p.surface2,
+                borderWidth: 1,
+                borderColor: active ? p.primary : p.divider,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: "600",
+                  color: active ? p.onPrimary : p.ink,
+                }}
+              >
+                {PORTAL_MOBILE_ZOOM_LABELS[mode]}
+              </Text>
+            </Pressable>
+          );
+        })}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={PORTAL_SHARP_HOLD_PRESET.label}
+          accessibilityState={{ selected: sharpHoldActive }}
+          onPress={onToggleSharpHold}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: 999,
+            backgroundColor: sharpHoldActive ? p.accentContainer : p.surface2,
+            borderWidth: 1,
+            borderColor: sharpHoldActive ? p.primary : p.divider,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11.5,
+              fontWeight: "600",
+              color: sharpHoldActive ? p.accentText : p.ink,
+            }}
+          >
+            {PORTAL_SHARP_HOLD_PRESET.label}
+          </Text>
+        </Pressable>
+
+        {!readOnlySpace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={hideRemoteCursor ? "显示远端光标" : "隐藏远端光标"}
+            accessibilityState={{ selected: hideRemoteCursor }}
+            onPress={onToggleHideRemoteCursor}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: hideRemoteCursor ? p.accentContainer : p.surface2,
+              borderWidth: 1,
+              borderColor: hideRemoteCursor ? p.primary : p.divider,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "600",
+                color: hideRemoteCursor ? p.accentText : p.ink,
+              }}
+            >
+              {hideRemoteCursor ? "已隐藏远端光标" : "隐藏远端光标"}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {DIRECT_ROUTE_PREFERENCE_OPTIONS.map((opt) => {
+          const active = routePreference === opt.value;
+          return (
+            <Pressable
+              key={opt.value}
+              accessibilityRole="button"
+              accessibilityLabel={`链路策略 ${opt.label}`}
+              accessibilityState={{ selected: active }}
+              onPress={() => onSelectRoutePreference(opt.value)}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 999,
+                backgroundColor: active ? p.accentContainer : p.surface2,
+                borderWidth: 1,
+                borderColor: active ? p.primary : p.divider,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: "600",
+                  color: active ? p.accentText : p.muted,
+                }}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      {keyboardOpen && !readOnlySpace ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <TextInput
+            value={textInput}
+            onChangeText={onChangeText}
+            editable={cuInteractive}
+            autoFocus={!insideFullscreen}
+            returnKeyType="send"
+            onSubmitEditing={() => onSendText(false)}
+            placeholder={cuInteractive ? "本地输入中文后发送到远端…" : "请先点击「接管」后再输入"}
+            placeholderTextColor={p.faint}
+            style={{
+              flex: 1,
+              height: 38,
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              color: p.ink,
+              fontSize: 13.5,
+            }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="发送文字"
+            disabled={!cuInteractive || !textInput}
+            onPress={() => onSendText(false)}
+            style={{
+              paddingHorizontal: 10,
+              height: 36,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: p.primary,
+              opacity: cuInteractive && textInput ? 1 : 0.45,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.onPrimary }}>发送</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="发送并回车"
+            disabled={!cuInteractive || !textInput}
+            onPress={() => onSendText(true)}
+            style={{
+              paddingHorizontal: 10,
+              height: 36,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.primary,
+              opacity: cuInteractive && textInput ? 1 : 0.45,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.accentText }}>发送并回车</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="退格"
+            disabled={!cuInteractive}
+            onPress={() => onSendQuickKey("Backspace")}
+            style={{
+              paddingHorizontal: 9,
+              height: 36,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              opacity: cuInteractive ? 1 : 0.45,
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>退格</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}

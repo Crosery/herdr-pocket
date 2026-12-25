@@ -1,23 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  DIRECT_PORTAL_FS_PREFIX,
-  PortalFrameProgress,
-  RELAY_PORTAL_STREAM_SESSION_PATH,
-  resolvePortalInputBanner,
-  resolveRelaySubpathUrl,
-  utf8Decode,
-  type BrowserCursorOverlay,
-  type HostPortalCapabilities,
-  type PortalFileTicket,
-  type PortalFramePayload,
-  type PortalFrameTransport,
-  type PortalHeartbeatPayload,
-  type PortalInputAction,
-  type PortalInputBannerState,
-  type PortalItem,
-  type PortalKind,
-  type PortalStreamEvent,
-  type RemoteWindowInfo,
+  DIRECT_PORTAL_FS_PREFIX, PortalFrameProgress, RELAY_PORTAL_STREAM_SESSION_PATH,
+  resolvePortalInputBanner, resolveRelaySubpathUrl, sanitizePortalPulseMessage, utf8Decode,
+  type BrowserCursorOverlay, type HostPortalCapabilities, type PortalFileTicket, type PortalFramePayload,
+  type PortalFrameTransport, type PortalHeartbeatPayload, type PortalInputAction, type PortalInputBannerState,
+  type PortalItem, type PortalKind, type PortalPulseMessage, type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "./bridge";
 import { localHostIdStore } from "./fonts";
@@ -1205,15 +1192,20 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
     }
     return;
   }
+  const pulse = sanitizePortalPulseMessage(ev);
+  if (pulse) {
+    const pHostId = hostId || resolveUniquePortalHostId(state.itemsByKey, pulse.portalId);
+    if (pHostId && isPortalMarkedClosed(pHostId, pulse.portalId)) return;
+    dispatchDirectPulse(pHostId || hostId, pulse.portalId, { kind: "portal_pulse", pulse });
+    return;
+  }
   if (e.kind === "portal_heartbeat" && e.portalId) {
     const hb = e as PortalHeartbeatPayload;
     const hbHostId = hostId || resolveUniquePortalHostId(state.itemsByKey, hb.portalId);
     if (hbHostId && isPortalMarkedClosed(hbHostId, hb.portalId)) return;
     const hbKey = makePortalKey(hbHostId, hb.portalId);
-    setState((prev) => ({
-      ...prev,
-      heartbeatsByKey: { ...prev.heartbeatsByKey, [hbKey]: hb },
-    }));
+    setState((prev) => ({ ...prev, heartbeatsByKey: { ...prev.heartbeatsByKey, [hbKey]: hb } }));
+    dispatchDirectPulse(hbHostId || hostId, hb.portalId, { kind: "portal_heartbeat", heartbeat: hb });
     return;
   }
   if (e.kind === "portal_frame" && e.portalId && (e.data || e.rawBytes)) {
@@ -1289,40 +1281,41 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   }
 }
 
+export type DirectPortalTelemetryEvent =
+  | { kind: "portal_pulse"; pulse: PortalPulseMessage }
+  | { kind: "portal_heartbeat"; heartbeat: PortalHeartbeatPayload };
+
 const directFrameListeners = new Map<string, Set<(frame: PortalFramePayload) => void>>();
+const directPulseListeners = new Map<string, Set<(ev: DirectPortalTelemetryEvent) => void>>();
 const lastDirectStoreCommitAt = new Map<string, number>();
 
 function directFrameKey(hostId: string | undefined, portalId: string): string {
   return hostId ? `${hostId}\u0000${portalId}` : portalId;
 }
 
-/**
- * Zero-React-render frame subscription for high-FPS `<canvas>` renderers (`PortalRemoteStage`).
- * Delivers incoming binary/JPEG frames directly without cloning `portalStore` on every frame.
- */
-export function subscribePortalFrameDirect(
-  hostId: string,
-  portalId: string,
-  cb: (frame: PortalFramePayload) => void,
-): () => void {
+export function subscribePortalPulseDirect(hostId: string, portalId: string, cb: (ev: DirectPortalTelemetryEvent) => void): () => void {
+  const key = directFrameKey(hostId, portalId);
+  let set = directPulseListeners.get(key);
+  if (!set) { set = new Set(); directPulseListeners.set(key, set); }
+  set.add(cb);
+  return () => { const s = directPulseListeners.get(key); if (!s) return; s.delete(cb); if (s.size === 0) directPulseListeners.delete(key); };
+}
+
+function dispatchDirectPulse(hostId: string | undefined, portalId: string, ev: DirectPortalTelemetryEvent): void {
+  const scoped = directPulseListeners.get(directFrameKey(hostId, portalId));
+  if (scoped) for (const cb of scoped) cb(ev);
+  if (hostId) { const bare = directPulseListeners.get(portalId); if (bare) for (const cb of bare) cb(ev); }
+}
+
+/** Zero-React-render frame subscription for high-FPS `<canvas>` renderers (`PortalRemoteStage`). */
+export function subscribePortalFrameDirect(hostId: string, portalId: string, cb: (frame: PortalFramePayload) => void): () => void {
   const key = directFrameKey(hostId, portalId);
   let set = directFrameListeners.get(key);
-  if (!set) {
-    set = new Set();
-    directFrameListeners.set(key, set);
-  }
+  if (!set) { set = new Set(); directFrameListeners.set(key, set); }
   set.add(cb);
   const existing = selectPortalFrame(portalStore.get(), hostId, portalId);
   if (existing) cb(existing);
-  return () => {
-    const s = directFrameListeners.get(key);
-    if (!s) return;
-    s.delete(cb);
-    if (s.size === 0) {
-      directFrameListeners.delete(key);
-      lastDirectStoreCommitAt.delete(key);
-    }
-  };
+  return () => { const s = directFrameListeners.get(key); if (!s) return; s.delete(cb); if (s.size === 0) { directFrameListeners.delete(key); lastDirectStoreCommitAt.delete(key); } };
 }
 
 function hasDirectFrameListeners(hostId: string | undefined, portalId: string): boolean {
@@ -2639,6 +2632,12 @@ export function subscribePortalFrames(
             stopSubscription();
             return;
           }
+          if (ev?.kind === "host_resumed") {
+            lastStreamActivityAt = Date.now();
+            void sendPortalInput(hostId, portalId, { type: "config", keyframe: true }).catch(() => {});
+            void capture().catch(() => {});
+            return;
+          }
           if (ev?.portalId === portalId) {
             if (ev.kind === "portal_frame" && (ev.data || ev.rawBytes) && !progress.accept(ev.seq)) return;
             if (ev.kind === "portal_heartbeat" && ev.idle && !busy && progress.requestRepair(ev.lastSentSeq)) {
@@ -2646,10 +2645,7 @@ export function subscribePortalFrames(
             }
           }
           const hasFrameYet = Boolean(selectPortalFrame(state, hostId, portalId));
-          if (
-            ev?.portalId === portalId &&
-            (ev?.kind === "portal_frame" || (ev?.kind === "portal_heartbeat" && hasFrameYet))
-          ) {
+          if (ev?.portalId === portalId && (ev?.kind === "portal_frame" || ev?.kind === "portal_pulse" || (ev?.kind === "portal_heartbeat" && hasFrameYet))) {
             lastStreamActivityAt = Date.now();
             consecutivePollErrors = 0;
           }

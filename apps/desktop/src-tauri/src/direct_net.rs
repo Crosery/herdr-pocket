@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ const TCP_PREWARM_CONNECT_TIMEOUT_MS: u64 = 1_500;
 const TCP_TUNNEL_RECONNECT_TIMEOUT_MS: u64 = 2_500;
 const TCP_IO_TIMEOUT_MS: u64 = 1_200;
 const TCP_TUNNEL_RACE_MS: u64 = 3_200;
+const HEDGED_DIAL_STAGGER_MS: u64 = 250;
 const PREPARED_UDP_TTL_SECS: u64 = 30;
 const PREPARED_UDP_MAX_ENTRIES: usize = 16;
 const DEFAULT_DNS_RESOLVERS: [(Ipv4Addr, u16); 2] = [(Ipv4Addr::new(223, 5, 5, 5), 53), (Ipv4Addr::new(119, 29, 29, 29), 53)];
@@ -65,6 +66,14 @@ pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool { let o = ip.octets(); o[0] == 198 &&
 pub fn is_rfc1918_v4(ip: Ipv4Addr) -> bool { let o = ip.octets(); o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) }
 pub fn is_cgnat_v4(ip: Ipv4Addr) -> bool { let o = ip.octets(); o[0] == 100 && (64..=127).contains(&o[1]) }
 pub fn is_routable_physical_v4(ip: Ipv4Addr) -> bool { !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() && !is_fake_ip_v4(ip) && !is_cgnat_v4(ip) && ip.octets()[0] < 224 }
+pub fn is_ipv6_link_local(ip: Ipv6Addr) -> bool { (ip.segments()[0] & 0xffc0) == 0xfe80 }
+pub fn is_ipv6_ula(ip: Ipv6Addr) -> bool { (ip.segments()[0] & 0xfe00) == 0xfc00 }
+pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool { (ip.segments()[0] & 0xe000) == 0x2000 }
+pub fn is_allowed_direct_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() || is_ipv6_link_local(ip) || is_ipv6_ula(ip) { return false; }
+    if ip.to_ipv4_mapped().is_some() { return false; }
+    ip.is_loopback() || is_global_unicast_v6(ip)
+}
 
 pub fn is_excluded_iface_name(name: &str) -> bool {
     let l = name.trim().to_ascii_lowercase();
@@ -223,7 +232,53 @@ pub fn bind_physical_udp_socket(nic: Option<&PhysicalNic>) -> Result<UdpSocket, 
     Ok(sock)
 }
 
+#[cfg(unix)]
+fn apply_physical_if_sockopt_v6(fd: libc::c_int, nic: &PhysicalNic) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        if nic.if_index > 0 {
+            let idx = nic.if_index;
+            let _ = libc::setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF, &idx as *const _ as *const libc::c_void, std::mem::size_of::<u32>() as libc::socklen_t);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if let Ok(c) = std::ffi::CString::new(nic.name.as_str()) {
+            let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, c.as_ptr() as *const libc::c_void, c.as_bytes_with_nul().len() as libc::socklen_t);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { let _ = (fd, nic); }
+}
+
 fn connect_tcp_with_nic(sa: &SocketAddr, timeout: Duration, nic: Option<&PhysicalNic>) -> Result<TcpStream, String> {
+    #[cfg(unix)]
+    if let (SocketAddr::V6(v6), Some(n)) = (sa, nic) {
+        use std::os::unix::io::FromRawFd;
+        unsafe {
+            let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+            if fd < 0 { return Err("socket(AF_INET6) failed".into()); }
+            apply_physical_if_sockopt_v6(fd, n);
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            if flags >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK); }
+            let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            addr.sin6_port = v6.port().to_be();
+            addr.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+            let rc = libc::connect(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t);
+            let mut ok = rc == 0;
+            if !ok && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS) {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                if libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) > 0 {
+                    let (mut so_err, mut slen): (libc::c_int, libc::socklen_t) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                    if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut so_err as *mut _ as *mut libc::c_void, &mut slen) == 0 && so_err == 0 { ok = true; }
+                }
+            }
+            if !ok { libc::close(fd); return Err(format!("{sa}: physical NIC IPv6 connect timed out")); }
+            if flags >= 0 { let _ = libc::fcntl(fd, libc::F_SETFL, flags); }
+            let s = TcpStream::from_raw_fd(fd); let _ = s.set_nodelay(true); return Ok(s);
+        }
+    }
     #[cfg(unix)]
     if let (SocketAddr::V4(v4), Some(n)) = (sa, nic) {
         use std::os::unix::io::FromRawFd;
@@ -470,37 +525,60 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
     let mut targets: Vec<(IpAddr, u16, Option<String>)> = Vec::new();
     for ep in endpoints {
         if ep.port == 0 { continue; }
-        let Ok(ip) = ep.host.trim().parse::<IpAddr>() else { continue };
-        if let IpAddr::V4(v4) = ip { if is_fake_ip_v4(v4) || v4.is_link_local() { continue; } }
+        let cleaned = ep.host.trim().trim_start_matches('[').trim_end_matches(']');
+        let Ok(ip) = cleaned.parse::<IpAddr>() else { continue };
+        match ip {
+            IpAddr::V4(v4) => { if is_fake_ip_v4(v4) || v4.is_link_local() || v4.is_unspecified() { continue; } }
+            IpAddr::V6(v6) => { if !is_allowed_direct_v6(v6) { continue; } }
+        }
         if !targets.iter().any(|(i, p, _)| *i == ip && *p == ep.port) { targets.push((ip, ep.port, ep.kind)); if targets.len() >= 8 { break; } }
     }
     if targets.is_empty() { return Err("no valid direct IP candidates".into()); }
     let (nics, has_tun) = enumerate_physical_nics();
     let phys_nic = if has_tun { nics.into_iter().next() } else { None };
     let (tx, rx) = mpsc::channel::<Result<(IpAddr, u16, Option<String>, Option<PhysicalNic>, TcpStream), String>>();
+    let cancel = Arc::new(AtomicBool::new(false));
     let total = targets.len();
-    for (ip, port, kind) in targets {
-        let (tx_i, want) = (tx.clone(), expected_host_id.clone());
+    let mut launched = 0usize;
+    let spawn_candidate = |ip: IpAddr, port: u16, kind: Option<String>, tx_i: mpsc::Sender<Result<(IpAddr, u16, Option<String>, Option<PhysicalNic>, TcpStream), String>>| {
+        let (want, cancel_i) = (expected_host_id.clone(), Arc::clone(&cancel));
         let use_nic = match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !is_cgnat_v4(v4) && (kind.as_deref() == Some("mapped_public") || kind.as_deref() == Some("public") || !is_rfc1918_v4(v4)) => phys_nic.clone(),
+            IpAddr::V6(v6) if !v6.is_loopback() && is_global_unicast_v6(v6) => phys_nic.clone(),
             _ => None,
         };
         std::thread::spawn(move || {
+            if cancel_i.load(Ordering::Acquire) { return; }
             let sa = SocketAddr::new(ip, port);
-            let res = probe_direct_http_host(&sa, want.as_deref(), use_nic.as_ref()).and_then(|()| connect_tcp_with_nic(&sa, Duration::from_millis(TCP_PREWARM_CONNECT_TIMEOUT_MS), use_nic.as_ref()).map(|s| (ip, port, kind, use_nic, s)));
-            let _ = tx_i.send(res);
+            let res = probe_direct_http_host(&sa, want.as_deref(), use_nic.as_ref()).and_then(|()| {
+                if cancel_i.load(Ordering::Acquire) { return Err(format!("{sa}: cancelled")); }
+                connect_tcp_with_nic(&sa, Duration::from_millis(TCP_PREWARM_CONNECT_TIMEOUT_MS), use_nic.as_ref()).map(|s| (ip, port, kind, use_nic, s))
+            });
+            if !cancel_i.load(Ordering::Acquire) { let _ = tx_i.send(res); }
         });
-    }
-    drop(tx);
-    let (deadline, mut last_err) = (Instant::now() + Duration::from_millis(TCP_TUNNEL_RACE_MS), String::from("direct HTTP probe timed out"));
-    for _ in 0..total {
-        let rem = deadline.saturating_duration_since(Instant::now()); if rem.is_zero() { break; }
-        match rx.recv_timeout(rem) {
-            Ok(Ok((ip, port, kind, used_nic, stream))) => return Ok(DirectTunnelInfo { local_port: ensure_tunnel_listener(ip, port, stream, used_nic)?, remote_addr: ip.to_string(), remote_port: Some(port), endpoint_kind: kind }),
-            Ok(Err(e)) => last_err = e,
-            Err(_) => break,
+    };
+    let (deadline, mut last_err, mut completed) = (Instant::now() + Duration::from_millis(TCP_TUNNEL_RACE_MS), String::from("direct HTTP probe timed out"), 0usize);
+    let stagger = Duration::from_millis(HEDGED_DIAL_STAGGER_MS);
+    while completed < total {
+        if launched < total {
+            let (ip, port, kind) = targets[launched].clone();
+            spawn_candidate(ip, port, kind, tx.clone());
+            launched += 1;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() { break; }
+        let wait = if launched < total { rem.min(stagger) } else { rem };
+        match rx.recv_timeout(wait) {
+            Ok(Ok((ip, port, kind, used_nic, stream))) => {
+                cancel.store(true, Ordering::Release);
+                return Ok(DirectTunnelInfo { local_port: ensure_tunnel_listener(ip, port, stream, used_nic)?, remote_addr: ip.to_string(), remote_port: Some(port), endpoint_kind: kind });
+            }
+            Ok(Err(e)) => { completed += 1; last_err = e; }
+            Err(mpsc::RecvTimeoutError::Timeout) => { if launched >= total { break; } }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    cancel.store(true, Ordering::Release);
     Err(last_err)
 }
 
@@ -608,5 +686,73 @@ mod tests {
         assert_eq!(p1, p2);
         let stored = direct_tunnels().lock().unwrap().get(&(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port)).and_then(|e| e.2.lock().ok().and_then(|g| g.clone()));
         assert_eq!(stored, Some(nic_b));
+    }
+    #[test]
+    fn ipv6_global_unicast_classifier_and_hedged_dial_beats_fake_syn_ack() {
+        assert!(is_global_unicast_v6("240e:3b7:1234::1".parse().unwrap()));
+        assert!(is_global_unicast_v6("2001:db8::42".parse().unwrap()));
+        assert!(!is_global_unicast_v6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_v6("fc00::1".parse().unwrap()));
+        assert!(!is_global_unicast_v6("fd12:3456::1".parse().unwrap()));
+        assert!(!is_global_unicast_v6("::1".parse().unwrap()));
+
+        // Blackhole TCP listener simulates a proxy fake SYN-ACK that accepts TCP and never replies.
+        let blackhole = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bh_port = blackhole.local_addr().unwrap().port();
+        let _bh_thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for c in blackhole.incoming().flatten().take(2) { held.push(c); std::thread::sleep(Duration::from_secs(2)); }
+        });
+
+        // Healthy second responder answers GET /v1/direct-ping with X-Pocket-Host.
+        let healthy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ok_port = healthy.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in healthy.incoming().flatten().take(3) {
+                let mut buf = [0u8; 256];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nX-Pocket-Host: host-hedged-1\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let started = Instant::now();
+        let info = open_direct_tunnel_endpoints_blocking(
+            vec![
+                DirectEndpointInput { host: "127.0.0.1".into(), port: bh_port, kind: Some("public".into()) },
+                DirectEndpointInput { host: "127.0.0.1".into(), port: ok_port, kind: Some("lan".into()) },
+            ],
+            Some("host-hedged-1".into()),
+        ).expect("hedged dial must recover past fake SYN-ACK blackhole");
+        assert_eq!(info.remote_port, Some(ok_port));
+        assert!(started.elapsed() < Duration::from_millis(1_500), "hedged dial took too long: {:?}", started.elapsed());
+    }
+    #[test]
+    fn ipv6_rejects_v4_mapped_and_connects_real_loopback_v6_listener() {
+        assert!(!is_allowed_direct_v6("::ffff:198.18.0.1".parse().unwrap()));
+        assert!(!is_allowed_direct_v6("::ffff:169.254.1.2".parse().unwrap()));
+        assert!(!is_allowed_direct_v6("fe80::1".parse().unwrap()));
+        assert!(!is_allowed_direct_v6("fc00::1".parse().unwrap()));
+        assert!(is_allowed_direct_v6("::1".parse().unwrap()));
+        assert!(is_allowed_direct_v6("240e:3b7:100::1".parse().unwrap()));
+
+        let v6_srv = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind [::1]");
+        let v6_port = v6_srv.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in v6_srv.incoming().flatten().take(3) {
+                let mut buf = [0u8; 256];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nX-Pocket-Host: host-v6-loop\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let info = open_direct_tunnel_endpoints_blocking(
+            vec![
+                DirectEndpointInput { host: "::ffff:198.18.0.1".into(), port: v6_port, kind: Some("public".into()) },
+                DirectEndpointInput { host: "[::1]".into(), port: v6_port, kind: Some("public".into()) },
+            ],
+            Some("host-v6-loop".into()),
+        ).expect("real [::1] IPv6 direct tunnel must succeed while skipping ::ffff:198.18.0.1");
+        assert_eq!(info.remote_addr, "::1");
+        assert_eq!(info.remote_port, Some(v6_port));
+        assert!(info.local_port > 0);
     }
 }

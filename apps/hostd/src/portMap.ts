@@ -16,6 +16,13 @@ import {
   type DirectEndpoint, type DirectUdpEndpoint,
 } from "@herdr-pocket/protocol";
 import { isPhysicalLanInterface, isVirtualBridgeInterface } from "./direct.ts";
+import { diagnoseOsFirewall, type FirewallDiagnosticResult } from "./directIpv6.ts";
+
+export { diagnoseOsFirewall, type FirewallDiagnosticResult };
+export const UPNP_ERR_CONFLICT_IN_MAPPING = 718;
+export const UPNP_ERR_ONLY_PERMANENT_LEASES = 725;
+const UPNP_PERMANENT_LEASE_SECS = 0;
+const UPNP_CONFLICT_ALT_PORT_SPAN = 3;
 
 export const NATPMP_DEFAULT_PORT = 5351, NATPMP_VERSION = 0, NATPMP_OP_EXTERNAL_ADDR = 0, NATPMP_OP_MAP_UDP = 1, NATPMP_OP_MAP_TCP = 2;
 export const PCP_VERSION = 2, PCP_OP_MAP = 1, PCP_PROTO_TCP = 6, PCP_PROTO_UDP = 17, PCP_PACKET_BYTES = 60;
@@ -369,13 +376,92 @@ export class RouterPortMapper {
     return { protocol: "pcp", gateway, localIp, externalIp: tcp.externalIp, externalTcpPort: tcp.externalPort, externalUdpPort, leaseSecs: Math.max(MIN_PORTMAP_LEASE_SECS, tcp.leaseSecs || lease), pcpTcpNonce: tcpNonce, pcpUdpNonce };
   }
 
-  private async upnpSoap(controlUrl: URL, serviceType: string, action: string, fields: Record<string, string | number>): Promise<string | null> {
+  private async upnpSoapDetailed(
+    controlUrl: URL,
+    serviceType: string,
+    action: string,
+    fields: Record<string, string | number>,
+  ): Promise<{ ok: boolean; status: number; body: string; errorCode: number | null }> {
     const body = buildUpnpSoapEnvelope(serviceType, action, fields);
     const res = await fetchUpnpHttp(controlUrl, {
-      method: "POST", body,
-      headers: { "Content-Type": 'text/xml; charset="utf-8"', "Content-Length": String(Buffer.byteLength(body, "utf8")), SOAPACTION: `"${serviceType}#${action}"` },
+      method: "POST",
+      body,
+      headers: {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "Content-Length": String(Buffer.byteLength(body, "utf8")),
+        SOAPACTION: `"${serviceType}#${action}"`,
+      },
     });
-    return res && res.status >= 200 && res.status < 300 ? res.body : null;
+    if (!res) return { ok: false, status: 0, body: "", errorCode: null };
+    const ok = res.status >= 200 && res.status < 300;
+    const rawErr = ok ? null : parseXmlTagValue(res.body, "errorCode");
+    const parsedErr = rawErr && /^\d+$/.test(rawErr) ? Number(rawErr) : null;
+    return { ok, status: res.status, body: res.body, errorCode: parsedErr };
+  }
+
+  private async upnpSoap(controlUrl: URL, serviceType: string, action: string, fields: Record<string, string | number>): Promise<string | null> {
+    const res = await this.upnpSoapDetailed(controlUrl, serviceType, action, fields);
+    return res.ok ? res.body : null;
+  }
+
+  private async addUpnpPortWithRecovery(
+    controlUrl: URL,
+    serviceType: string,
+    protocol: "TCP" | "UDP",
+    internalPort: number,
+    localIp: string,
+    lease: number,
+    description: string,
+  ): Promise<{ externalPort: number; leaseSecs: number; reusedExisting?: boolean; permanentFallback?: boolean } | null> {
+    const requestAdd = (extPort: number, leaseDuration: number) =>
+      this.upnpSoapDetailed(controlUrl, serviceType, "AddPortMapping", {
+        NewRemoteHost: "",
+        NewExternalPort: extPort,
+        NewProtocol: protocol,
+        NewInternalPort: internalPort,
+        NewInternalClient: localIp,
+        NewEnabled: 1,
+        NewPortMappingDescription: description,
+        NewLeaseDuration: leaseDuration,
+      });
+
+    const first = await requestAdd(internalPort, lease);
+    if (first.ok) return { externalPort: internalPort, leaseSecs: lease };
+
+    if (first.errorCode === UPNP_ERR_ONLY_PERMANENT_LEASES) {
+      const perm = await requestAdd(internalPort, UPNP_PERMANENT_LEASE_SECS);
+      if (perm.ok) {
+        return { externalPort: internalPort, leaseSecs: lease, permanentFallback: true };
+      }
+      if (perm.errorCode !== UPNP_ERR_CONFLICT_IN_MAPPING) return null;
+    }
+
+    if (first.errorCode === UPNP_ERR_CONFLICT_IN_MAPPING || first.errorCode === UPNP_ERR_ONLY_PERMANENT_LEASES) {
+      const existing = await this.upnpSoapDetailed(controlUrl, serviceType, "GetSpecificPortMappingEntry", {
+        NewRemoteHost: "",
+        NewExternalPort: internalPort,
+        NewProtocol: protocol,
+      });
+      if (existing.ok) {
+        const ownerClient = parseXmlTagValue(existing.body, "NewInternalClient");
+        const ownerPort = Number(parseXmlTagValue(existing.body, "NewInternalPort") ?? "");
+        const ownerEnabled = parseXmlTagValue(existing.body, "NewEnabled");
+        if (ownerClient === localIp && ownerPort === internalPort && ownerEnabled !== "0") {
+          return { externalPort: internalPort, leaseSecs: lease, reusedExisting: true };
+        }
+      }
+      for (let delta = 1; delta <= UPNP_CONFLICT_ALT_PORT_SPAN; delta += 1) {
+        const altPort = internalPort + delta;
+        if (!isValidDirectPort(altPort)) break;
+        const alt = await requestAdd(altPort, lease);
+        if (alt.ok) return { externalPort: altPort, leaseSecs: lease };
+        if (alt.errorCode === UPNP_ERR_ONLY_PERMANENT_LEASES) {
+          const altPerm = await requestAdd(altPort, UPNP_PERMANENT_LEASE_SECS);
+          if (altPerm.ok) return { externalPort: altPort, leaseSecs: lease, permanentFallback: true };
+        }
+      }
+    }
+    return null;
   }
 
   private async tryUpnp(gateway: string, localIp: string, lease: number, subnets: readonly PhysicalLanSubnet[]): Promise<ActiveMapping | null> {
@@ -396,20 +482,24 @@ export class RouterPortMapper {
       if (!safeCtrl) { this.lastError = "rejected unsafe UPnP controlURL"; continue; }
       const extIp = parseXmlTagValue((await this.upnpSoap(safeCtrl, wan.serviceType, "GetExternalIPAddress", {})) ?? "", "NewExternalIPAddress");
       if (!extIp || !this.acceptExternalIp(extIp)) continue;
-      const tcpOk = await this.upnpSoap(safeCtrl, wan.serviceType, "AddPortMapping", {
-        NewRemoteHost: "", NewExternalPort: this.opts.tcpPort, NewProtocol: "TCP", NewInternalPort: this.opts.tcpPort,
-        NewInternalClient: localIp, NewEnabled: 1, NewPortMappingDescription: "Herdr Pocket Direct", NewLeaseDuration: lease,
-      });
-      if (!tcpOk) continue;
+      const tcpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "TCP", this.opts.tcpPort, localIp, lease, "Herdr Pocket Direct");
+      if (!tcpMapped) continue;
       let externalUdpPort: number | null = null;
       if (this.opts.udpPort && isValidDirectPort(this.opts.udpPort)) {
-        const udpOk = await this.upnpSoap(safeCtrl, wan.serviceType, "AddPortMapping", {
-          NewRemoteHost: "", NewExternalPort: this.opts.udpPort, NewProtocol: "UDP", NewInternalPort: this.opts.udpPort,
-          NewInternalClient: localIp, NewEnabled: 1, NewPortMappingDescription: "Herdr Pocket UDP", NewLeaseDuration: lease,
-        });
-        if (udpOk) externalUdpPort = this.opts.udpPort;
+        const udpMapped = await this.addUpnpPortWithRecovery(safeCtrl, wan.serviceType, "UDP", this.opts.udpPort, localIp, lease, "Herdr Pocket UDP");
+        if (udpMapped) externalUdpPort = udpMapped.externalPort;
       }
-      return { protocol: "upnp", gateway, localIp, externalIp: extIp, externalTcpPort: this.opts.tcpPort, externalUdpPort, leaseSecs: lease, upnpControlUrl: safeCtrl, upnpServiceType: wan.serviceType };
+      return {
+        protocol: "upnp",
+        gateway,
+        localIp,
+        externalIp: extIp,
+        externalTcpPort: tcpMapped.externalPort,
+        externalUdpPort,
+        leaseSecs: tcpMapped.leaseSecs,
+        upnpControlUrl: safeCtrl,
+        upnpServiceType: wan.serviceType,
+      };
     }
     return null;
   }

@@ -35,6 +35,7 @@ import {
   type DirectUdpPunchOffer,
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
+import { buildIpv6DirectEndpoints, diagnoseOsFirewall, type FirewallDiagnosticResult } from "./directIpv6.ts";
 
 /** Maximum unredeemed single-use direct-link tickets retained in memory under reconnect storms. */
 export const MAX_PENDING_TICKETS = 256;
@@ -384,7 +385,7 @@ export class DirectServer {
       res.end();
     });
     http.on("upgrade", (req, socket, head) => this.upgrade(wss, req, socket, head));
-    const listen = (port: number) =>
+    const listenOn = (port: number, host: string) =>
       new Promise<number>((resolve, reject) => {
         const onError = (e: Error) => {
           http.off("listening", onListening);
@@ -396,8 +397,17 @@ export class DirectServer {
         };
         http.once("error", onError);
         http.once("listening", onListening);
-        http.listen(port, "0.0.0.0");
+        http.listen(port, host);
       });
+    const listen = async (port: number) => {
+      try {
+        return await listenOn(port, "::");
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EADDRINUSE") throw e;
+        return await listenOn(port, "0.0.0.0");
+      }
+    };
     const wanted = this.opts.port ?? DIRECT_PORT;
     try {
       this.port = await listen(wanted);
@@ -431,6 +441,18 @@ export class DirectServer {
     this.localToken = randomBytes(32).toString("hex");
     this.usedLocalNonces.clear();
     this.publishLocalBootstrap();
+    if (this.opts.log) {
+      void this.diagnoseFirewall().then((diag) => {
+        if (diag.blockingInbound || diag.stealthMode) {
+          this.opts.log?.(`direct links: ${diag.summaryZh}；${diag.adviceZh}`);
+        }
+      }).catch(() => {});
+    }
+  }
+
+  /** Runs non-destructive OS firewall diagnostics to surface inbound direct-connection blocks. */
+  async diagnoseFirewall(): Promise<FirewallDiagnosticResult> {
+    return await diagnoseOsFirewall();
   }
 
   /** The loopback token (tests only; production clients read the 0600 bootstrap file). */
@@ -539,7 +561,11 @@ export class DirectServer {
     const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
     const addrs = directAddrs();
-    const endpoints = sanitizeDirectEndpoints(this.opts.extraEndpoints?.(), addrs, this.port);
+    const rawExtra = [
+      ...(this.opts.extraEndpoints?.() ?? []),
+      ...buildIpv6DirectEndpoints(this.port),
+    ];
+    const endpoints = sanitizeDirectEndpoints(rawExtra, addrs, this.port);
     const udpPunch = this.opts.udpOffer?.(deviceId, ticket, key, expiresAt);
     return {
       port: this.port,

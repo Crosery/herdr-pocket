@@ -115,6 +115,7 @@ import {
   toLegacyAuth,
 } from "./httpAuth.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
+import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
   TeaFederationRateLimiter,
@@ -1450,7 +1451,7 @@ export class Relay {
     this.feishuUserOAuth.close();
     this.connectorQuickAuth.close();
     this.connectorSetupFlow.dispose();
-    this.portalStreams.close();
+    this.portalStreams.close(); disposeRelayHostGrace(this);
     for (const s of this.streams.values()) s.binaryQueue?.dispose();
     this.feishuBridge?.close();
     this.wechatBridge?.close();
@@ -5795,7 +5796,7 @@ export class Relay {
   private removeDevice(id: string, why: string): boolean {
     this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
-    this.portalStreams.revokeDevice(id);
+    this.portalStreams.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
     if (hc) {
@@ -6044,100 +6045,55 @@ export class Relay {
   private onConnection(ws: WebSocket, device: Device): void {
     const conn: Conn = { ws, device: { ...device }, missedPongs: 0 };
     let announceOnline = true;
+    const hostGraceHooks = () => ({
+      hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
+      failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
+      failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
+      endStreams: (c: Conn) => this.endStreams(c),
+      sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
+      syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
+      recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
+      finalizeOfflineBroadcast: (id: string, name: string) => {
+        this.events.record({ kind: "device", msg: `offline host "${name}"`, device: id });
+        if (this.agents.delete(id)) this.broadcast({ type: "agents", seq: ++this.seq, deviceId: id, agents: [] });
+        const d = this.store.getDevice(id); if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
+      },
+    });
     if (device.kind === "host") {
-      const prev = this.hostConns.get(device.id);
-      if (prev) {
-        // A newer connection of the same host wins.
-        this.hostConns.delete(device.id);
-        // Fail in-flight RPCs & end streams tied to the superseded host socket immediately.
-        this.failPendingForHost(device.id, prev);
-        this.failPendingForCaller(prev);
-        this.endStreams(prev);
-        prev.ws.close(4000, "replaced");
-      }
-      this.hostConns.set(device.id, conn);
-      this.store.touch(device.id);
-      this.events.record({ kind: "device", msg: `online ${device.kind} "${device.name}"`, device: device.id });
+      announceOnline = handleRelayHostConnect(this, conn, hostGraceHooks()).announceOnline;
     } else {
       let set = this.viewerConns.get(device.id);
-      if (!set) {
-        set = new Set();
-        this.viewerConns.set(device.id, set);
-      }
-      const wasOnline = set.size > 0;
-      announceOnline = !wasOnline;
+      if (!set) { set = new Set(); this.viewerConns.set(device.id, set); }
+      const wasOnline = set.size > 0; announceOnline = !wasOnline;
       while (set.size >= MAX_VIEWER_CONNS_PER_DEVICE) {
-        const oldest = set.values().next().value;
-        if (!oldest) break;
-        set.delete(oldest);
-        this.failPendingForCaller(oldest);
-        this.endStreams(oldest);
-        oldest.ws.close(4000, "replaced");
+        const oldest = set.values().next().value; if (!oldest) break;
+        set.delete(oldest); this.failPendingForCaller(oldest); this.endStreams(oldest); oldest.ws.close(4000, "replaced");
       }
-      set.add(conn);
-      this.store.touch(device.id);
-      if (!wasOnline) {
-        this.events.record({ kind: "device", msg: `online ${device.kind} "${device.name}"`, device: device.id });
-      }
+      set.add(conn); this.store.touch(device.id);
+      if (!wasOnline) this.events.record({ kind: "device", msg: `online ${device.kind} "${device.name}"`, device: device.id });
     }
 
     this.syncHeartbeat();
     ws.on("pong", () => (conn.missedPongs = 0));
     ws.on("message", (data, isBinary) => {
-      conn.missedPongs = 0;
-      if (!this.isActiveConn(conn)) return;
-      if (isBinary) {
-        this.onBinaryMessage(conn, data);
-        return;
-      }
+      conn.missedPongs = 0; if (!this.isActiveConn(conn)) return;
+      if (isBinary) { this.onBinaryMessage(conn, data); return; }
       const rawText = typeof data === "string" ? data : data.toString();
       let raw: unknown;
-      try {
-        raw = JSON.parse(rawText);
-      } catch {
-        this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid json" } });
-        return;
-      }
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
-        return;
-      }
-      try {
-        this.onFrame(conn, raw as ClientFrame, rawText);
-      } catch {
-        this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
-      }
+      try { raw = JSON.parse(rawText); } catch { this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid json" } }); return; }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) { this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } }); return; }
+      try { this.onFrame(conn, raw as ClientFrame, rawText); } catch { this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } }); }
     });
     ws.on("close", () => {
       if (this.closing) return;
-      if (device.kind === "host") {
-        if (this.hostConns.get(device.id) !== conn) return; // replaced
-        this.hostConns.delete(device.id);
-        this.syncHeartbeat();
-        this.store.touch(device.id);
-        this.failPendingForHost(device.id, conn);
-        this.failPendingForCaller(conn);
-        this.endStreams(conn);
-        this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
-        if (this.agents.delete(device.id)) {
-          this.broadcast({ type: "agents", seq: ++this.seq, deviceId: device.id, agents: [] });
-        }
-        const d = this.store.getDevice(device.id);
-        if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
-        return;
-      }
+      if (device.kind === "host") { handleRelayHostDisconnect(this, conn, hostGraceHooks()); return; }
       const curSet = this.viewerConns.get(device.id);
       if (!curSet?.delete(conn)) return; // already removed or replaced
-      this.store.touch(device.id);
-      this.failPendingForCaller(conn);
-      this.endStreams(conn);
+      this.store.touch(device.id); this.failPendingForCaller(conn); this.endStreams(conn);
       if (curSet.size === 0) {
         this.viewerConns.delete(device.id);
-        if (this.viewerConns.size === 0) {
-          this.stopTeaFederationPollLoop();
-        }
-        this.ownerActivity.markViewerDisconnected();
-        this.syncHeartbeat();
+        if (this.viewerConns.size === 0) this.stopTeaFederationPollLoop();
+        this.ownerActivity.markViewerDisconnected(); this.syncHeartbeat();
         this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
         const d = this.store.getDevice(device.id);
         if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
@@ -6356,7 +6312,7 @@ export class Relay {
     while (this.streams.has(relayId)) {
       relayId = `vs${++this.streamSeq}:${frame.id}`;
     }
-    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream });
+    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream }); recordRelayStreamParams(this, relayId, frame.params);
     byCaller.set(frame.id, relayId);
     this.send(target, { type: "stream_subscribe", id: relayId, from: caller.device.id, stream: frame.stream, params: frame.params });
   }

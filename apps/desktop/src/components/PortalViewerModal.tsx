@@ -41,7 +41,20 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { Agent, BrowserSpaceOwnership, FileEntry, PortalInputAction, PortalItem, RemoteWindowInfo } from "@herdr-pocket/protocol";
+import {
+  DIRECT_ROUTE_PREFERENCE_OPTIONS,
+  PORTAL_SHARP_HOLD_PRESET,
+  formatRoutePreferenceLabel,
+  normalizeDirectRoutePreference,
+  type Agent,
+  type BrowserSpaceOwnership,
+  type DirectRoutePreference,
+  type FileEntry,
+  type PortalInputAction,
+  type PortalItem,
+  type RemoteWindowInfo,
+} from "@herdr-pocket/protocol";
+import { DirectFastReprobeScheduler, applyDesktopRoutePreferenceChange, desktopRouteMemory } from "../lib/routeMemory";
 import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClipboard } from "../lib/bridge";
@@ -69,7 +82,7 @@ import {
   updatePortalStreamConfig,
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
-import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
+import { ensureDirectLinkNow, getDirectLink, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openFileTab } from "../shell/shellStore";
 import {
@@ -97,6 +110,7 @@ const QUALITY_PRESETS: Array<{ id: string; label: string; fps: number; maxWidth:
   { id: "hd30", label: "高清 · 30帧", fps: 30, maxWidth: 1440, quality: 68 },
   { id: "hd60", label: "超清 · 60帧", fps: 60, maxWidth: 1600, quality: 66 },
   { id: "raw60", label: "原画 · 60帧", fps: 60, maxWidth: 2240, quality: 82 },
+  { id: PORTAL_SHARP_HOLD_PRESET.id, label: PORTAL_SHARP_HOLD_PRESET.label, fps: PORTAL_SHARP_HOLD_PRESET.fps, maxWidth: PORTAL_SHARP_HOLD_PRESET.maxWidth, quality: PORTAL_SHARP_HOLD_PRESET.quality },
 ];
 
 const MOD_OPTIONS: Array<{ id: string; label: string }> = [
@@ -250,7 +264,7 @@ function RevealExplorer({
             agent={agent}
           />
         ) : (
-          <div className="faint portal-empty-preview">点选左侧任意远程文件即可通过 P2P 直连预览</div>
+          <div className="faint portal-empty-preview">点选左侧任意远程文件即可通过直连预览</div>
         )}
       </div>
     </div>
@@ -328,6 +342,7 @@ export function PortalViewerModal({
     typeof window !== "undefined" && window.innerWidth < 720 ? "trackpad" : "pointer",
   );
   const [presetId, setPresetId] = useState<string>("hd60");
+  const [routePref, setRoutePref] = useState<DirectRoutePreference>(() => desktopRouteMemory.getRoutePreference());
   const [showRemoteCursor, setShowRemoteCursor] = useState(true);
   const [shortcutOpen, setShortcutOpen] = useState(false);
   const [immersive, setImmersive] = useState(false);
@@ -610,16 +625,27 @@ export function PortalViewerModal({
     });
   };
 
+  useEffect(() => {
+    if (!open || !itemHostId || !itemId || !canPreview || typeof document === "undefined") return;
+    const syncVis = () => {
+      void sendPortalInput(itemHostId, itemId, { type: "config", viewerHidden: document.visibilityState === "hidden" } as unknown as PortalInputAction).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", syncVis);
+    return () => document.removeEventListener("visibilitychange", syncVis);
+  }, [canPreview, itemHostId, itemId, open]);
+
+  const handleSelectRoutePref = (raw: string) => {
+    const next = applyDesktopRoutePreferenceChange(hostId, raw, getDirectLink, ensureDirectLinkNow);
+    setRoutePref(next);
+    toast(`已切换为「${formatRoutePreferenceLabel(next)}」`);
+  };
+
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
     const next = QUALITY_PRESETS.find((p) => p.id === nextId);
-    if (!next || !item || !item.canInteract) return;
-    void updatePortalStreamConfig(item.hostId, item.id, {
-      fps: next.fps,
-      maxWidth: next.maxWidth,
-      quality: next.quality,
-      showCursor: showRemoteCursor,
-    });
+    if (!next || !item || !canPreview) return;
+    void updatePortalStreamConfig(item.hostId, item.id, { fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor });
+    void sendPortalInput(item.hostId, item.id, { type: "config", fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor, qualityMode: next.id } as unknown as PortalInputAction).catch(() => {});
   };
 
   const handleToggleCursor = () => {
@@ -720,8 +746,14 @@ export function PortalViewerModal({
   const rttMs = transport.rttMs ?? relayRttMs;
   const handleRetryP2p = () => {
     ensureDirectLinkNow(hostId, true);
-    toast("正在尝试建立 P2P 直连…");
+    toast("正在尝试建立直连…");
   };
+  useEffect(() => {
+    if (!open || !hostId || transport.isDirect || routePref === "relay_only") return;
+    const sched = new DirectFastReprobeScheduler();
+    sched.schedule(() => ensureDirectLinkNow(hostId, false), () => desktopRouteMemory.getRoutePreference() !== "relay_only" && !getDirectLink(hostId)?.open);
+    return () => sched.stop();
+  }, [hostId, open, routePref, transport.isDirect]);
   const fpsStatusText =
     metrics.fps > 0 && !(heartbeat?.idle && metrics.fps <= 1)
       ? `${metrics.fps} fps · ${metrics.kbps} KB/s`
@@ -867,7 +899,7 @@ export function PortalViewerModal({
             <div className="portal-launch-card">
               <div className="portal-launch-title">
                 <FolderSearch size={15} />
-                <span>跨端打开或定位文件（支持 open / open -R 效果与 HTML 多资源 P2P 预览）</span>
+                <span>跨端打开或定位文件（支持 open / open -R 效果与 HTML 多资源直连预览）</span>
               </div>
               <div className="portal-launch-row">
                 <PocketInput
@@ -1085,59 +1117,24 @@ export function PortalViewerModal({
               )}
 
               <div className="portal-bar-actions">
-                <PocketSelect
-                  size="sm"
-                  ariaLabel="画面清晰度与帧率"
-                  value={presetId}
-                  onValueChange={handleSelectPreset}
-                  options={QUALITY_PRESETS.map((p) => ({ value: p.id, label: p.label }))}
-                />
+                <PocketSelect size="sm" ariaLabel="画面清晰度与帧率" value={presetId} onValueChange={handleSelectPreset} options={QUALITY_PRESETS.map((p) => ({ value: p.id, label: p.label }))} />
+                <PocketSelect size="sm" ariaLabel="连接选路策略" value={routePref} onValueChange={handleSelectRoutePref} options={DIRECT_ROUTE_PREFERENCE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))} />
 
                 {!transport.isDirect ? (
-                  <button
-                    type="button"
-                    className="portal-cap-pill accent mono"
-                    style={{ cursor: "pointer" }}
-                    title={transport.addr ? `${transport.label} (${transport.addr}) · ${fpsStatusText}` : "当前走中继传输，点击重试 P2P 直连"}
-                    onClick={handleRetryP2p}
-                  >
+                  <button type="button" className="portal-cap-pill accent mono" style={{ cursor: "pointer" }} title={transport.addr ? `${transport.label} (${transport.addr}) · ${fpsStatusText}` : "当前走中继传输，点击重试直连"} onClick={handleRetryP2p}>
                     {compactStatusPill}
                   </button>
                 ) : (
-                  <span
-                    className="portal-cap-pill accent mono"
-                    title={transport.addr ? `${transport.label} (${transport.addr}) · ${fpsStatusText}` : fpsStatusText}
-                  >
+                  <span className="portal-cap-pill accent mono" title={transport.addr ? `${transport.label} (${transport.addr}) · ${fpsStatusText}` : fpsStatusText}>
                     {compactStatusPill}
                   </span>
                 )}
 
-                {!readOnlySpace && <PocketIconButton
-                  size="sm"
-                  tooltip={shortcutOpen ? "收起操控与快捷工具栏" : "展开操控、快捷键、剪贴板与文本输入"}
-                  active={shortcutOpen}
-                  onClick={() => setShortcutOpen((v) => !v)}
-                >
-                  <Keyboard size={13} />
-                </PocketIconButton>}
-                <PocketIconButton
-                  size="sm"
-                  tooltip={immersive ? "退出全屏" : "全屏预览"}
-                  active={immersive}
-                  onClick={() => setImmersive((v) => !v)}
-                >
+                {!readOnlySpace && <PocketIconButton size="sm" tooltip={shortcutOpen ? "收起操控与快捷工具栏" : "展开操控、快捷键、剪贴板与文本输入"} active={shortcutOpen} onClick={() => setShortcutOpen((v) => !v)}><Keyboard size={13} /></PocketIconButton>}
+                <PocketIconButton size="sm" tooltip={immersive ? "退出全屏" : "全屏预览"} active={immersive} onClick={() => setImmersive((v) => !v)}>
                   {immersive ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                 </PocketIconButton>
-                <PocketIconButton
-                  size="sm"
-                  tooltip="关闭此次回传"
-                  onClick={() => {
-                    const closingId = item.id;
-                    setImmersive(false);
-                    onSelectPortalId(null);
-                    void closePortalSurface(item.hostId, closingId);
-                  }}
-                >
+                <PocketIconButton size="sm" tooltip="关闭此次回传" onClick={() => { const closingId = item.id; setImmersive(false); onSelectPortalId(null); void closePortalSurface(item.hostId, closingId); }}>
                   <Trash2 size={13} />
                 </PocketIconButton>
               </div>
@@ -1551,7 +1548,7 @@ export function PortalViewerModal({
                   type="button"
                   className="portal-cap-pill accent"
                   style={{ cursor: "pointer" }}
-                  title="当前走中继传输，点击重试 P2P 直连"
+                  title="当前走中继传输，点击重试直连"
                   onClick={handleRetryP2p}
                 >
                   {transportLabel}
