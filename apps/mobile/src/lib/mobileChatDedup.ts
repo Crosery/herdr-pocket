@@ -17,6 +17,7 @@ import {
   type AgentStatus,
 } from "@herdr-pocket/protocol";
 import type { PendingSend, SendState } from "./store";
+import { pendingHasAttachments, samePendingAttachmentSet } from "./mobilePendingAttachments.ts";
 
 export type MobileSendDelivery = "auto" | "steer" | "interrupt";
 export type MobilePendingSendLike = PendingSend & { delivery?: MobileSendDelivery };
@@ -218,9 +219,9 @@ export function textHasMediaAttachmentHint(raw: string): boolean {
 /** PC-parity user echo matcher supporting `deliveredText`, `uploadedPaths`, shell-escaped paths, stripped media paths, image-only sends, and long-text PTY drift. */
 export function matchMobilePendingUserText(
   said: string,
-  x: Pick<PendingSend, "text" | "pictures" | "deliveredText" | "uploadedPaths">,
+  x: Pick<PendingSend, "text" | "pictures" | "attachments" | "deliveredText" | "uploadedPaths">,
 ): boolean {
-  const hasPics = Boolean(x.pictures?.length || x.uploadedPaths?.length);
+  const hasPics = pendingHasAttachments(x);
   const unescapedSaid = unescapeShellPath(said);
   if (sameMessage(said, x.text, hasPics) || sameMessage(unescapedSaid, x.text, hasPics)) return true;
   if (matchesTruncatedOrExpandedUserEcho(said, x.text) || matchesTruncatedOrExpandedUserEcho(unescapedSaid, x.text)) {
@@ -487,12 +488,8 @@ export function matchMobilePendingUserSpan(
 }
 
 function samePendingPayload(a: PendingSend, b: PendingSend): boolean {
-  const aPics = a.pictures?.length ?? 0;
-  const bPics = b.pictures?.length ?? 0;
-  if (aPics !== bPics) return false;
-  if (!a.text.trim() && !b.text.trim() && aPics > 0) {
-    return (a.pictures ?? []).every((uri, idx) => uri === b.pictures?.[idx]);
-  }
+  if (!samePendingAttachmentSet(a, b)) return false;
+  if (!a.text.trim() && !b.text.trim() && (pendingHasAttachments(a) || pendingHasAttachments(b))) return true;
   return matchMobilePendingUserText(a.text, b) && matchMobilePendingUserText(b.text, a);
 }
 
@@ -1080,7 +1077,7 @@ export function reconcileMobilePendingSends(
     const state = at !== undefined ? "sent" : shown.find((x) => x.id === last.id)?.state;
     if (state === "sent") {
       const parsedSlash = classifySlashAction(last.text, agent.harness, {
-        hasAttachments: Boolean(last.pictures?.length),
+        hasAttachments: pendingHasAttachments(last),
       });
       if (parsedSlash && (!parsedSlash.expectsAssistantReply || at !== undefined)) {
         awaiting = false;

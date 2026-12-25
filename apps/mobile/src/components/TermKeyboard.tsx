@@ -4,6 +4,7 @@ import { Text } from "react-native-paper";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSettings } from "../lib/store";
+import { encodeMobileCtrlEnter, encodeMobileShiftEnter } from "../lib/mobileKittyKeys";
 import { clampPadRow, PAD_PAGES, PAD_SNIPPETS, type PadKey } from "../lib/termpad";
 import { dispatchTermKeyboardKey, dispatchTermKeyboardRepeat } from "../lib/termKeyboardRouting";
 import { usePalette } from "../theme/theme";
@@ -32,10 +33,13 @@ export function TermKeyboard({
 }) {
   const p = usePalette();
   const row = clampPadRow(useSettings((x) => x.termPadRow));
+  const kittyEnabled = useSettings((x) => x.termKittyKeys);
   const setRow = (v: number) => useSettings.getState().set({ termPadRow: clampPadRow(v) });
+  const toggleKitty = () => useSettings.getState().set({ termKittyKeys: !kittyEnabled });
   const [page, setPage] = useState<"letters" | "symbols">("letters");
   const [shift, setShift] = useState<"off" | "once" | "lock">("off");
   const [ctrl, setCtrl] = useState(false);
+  const [alt, setAlt] = useState(false);
   const [drag, setDrag] = useState<number | null>(null);
   const size = drag ?? row;
   const repeat = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -98,9 +102,10 @@ export function TermKeyboard({
     if (k.kind === "shift") return setShift((s) => (s === "off" ? "once" : s === "once" ? "lock" : "off"));
     if (k.kind === "ctrl") return setCtrl((v) => !v);
     if (k.kind === "page") return setPage((x) => (x === "letters" ? "symbols" : "letters"));
-    const mods = { ctrl, shift: shift !== "off" };
+    const mods = { ctrl, shift: shift !== "off", alt, kitty: kittyEnabled };
     dispatchTermKeyboardKey(k, mods, onSend, onNamedKey);
     setCtrl(false);
+    setAlt(false);
     if (shift === "once") setShift("off");
   }
 
@@ -210,11 +215,32 @@ export function TermKeyboard({
         <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={{ gap: 6, alignItems: "center" }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="输入换行 (Shift+Enter)"
+            accessibilityState={{ selected: alt }}
+            accessibilityLabel={alt ? "Alt 已按下，配合方向键或字符发送 Alt 组合键" : "Alt 修饰键，可发送 Alt 加方向键"}
             onPress={() => {
               tap();
-              onSend("\x1b[27;2;13~");
+              setAlt((v) => !v);
+            }}
+            style={({ pressed }) => ({
+              height: 28,
+              paddingHorizontal: 10,
+              borderRadius: radius.pill,
+              justifyContent: "center",
+              borderWidth: 1,
+              borderColor: alt ? p.primary : keyBorder,
+              backgroundColor: pressed || alt ? p.accentContainer : p.surface,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: alt ? p.accentText : p.ink }}>Alt</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={kittyEnabled ? "输入换行 (Shift+Enter, CSI u)" : "输入换行 (Shift+Enter)"}
+            onPress={() => {
+              tap();
+              onSend(encodeMobileShiftEnter(kittyEnabled));
               setCtrl(false);
+              setAlt(false);
               if (shift === "once") setShift("off");
             }}
             style={({ pressed }) => ({
@@ -229,6 +255,48 @@ export function TermKeyboard({
           >
             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.accentText }}>换行</Text>
           </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="发送 Ctrl+Enter 增强组合键"
+            onPress={() => {
+              tap();
+              onSend(encodeMobileCtrlEnter(kittyEnabled));
+              setCtrl(false);
+              setAlt(false);
+              if (shift === "once") setShift("off");
+            }}
+            style={({ pressed }) => ({
+              height: 28,
+              paddingHorizontal: 10,
+              borderRadius: radius.pill,
+              justifyContent: "center",
+              borderWidth: 1,
+              borderColor: keyBorder,
+              backgroundColor: pressed ? p.accentContainer : p.surface,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>^↵</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: kittyEnabled }}
+            accessibilityLabel={kittyEnabled ? "Kitty CSI u 键盘编码已开启，点按切换为传统编码" : "传统键盘编码，点按开启 Kitty CSI u"}
+            onPress={() => {
+              tap();
+              toggleKitty();
+            }}
+            style={({ pressed }) => ({
+              height: 28,
+              paddingHorizontal: 9,
+              borderRadius: radius.pill,
+              justifyContent: "center",
+              borderWidth: 1,
+              borderColor: kittyEnabled ? p.primary : keyBorder,
+              backgroundColor: pressed || kittyEnabled ? p.accentContainer : p.surface,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: kittyEnabled ? p.accentText : p.muted }}>CSI u</Text>
+          </Pressable>
           {PAD_SNIPPETS.map((s) => (
             <Pressable
               key={s}
@@ -238,6 +306,7 @@ export function TermKeyboard({
                 tap();
                 onSend(s);
                 setCtrl(false);
+                setAlt(false);
                 if (shift === "once") setShift("off");
               }}
               style={({ pressed }) => ({

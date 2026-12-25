@@ -38,6 +38,7 @@ public class PocketNativeModule: Module {
       "onNotice",
       "onNotifier",
       "onUpdateProgress",
+      "onUploadProgress",
       "onVoiceModelProgress",
       "onEnrollProgress",
       "onVoiceTest"
@@ -193,6 +194,38 @@ public class PocketNativeModule: Module {
       }
       ImagePick.start(from: presenter, promise: promise, max: max, maxSide: maxSide, quality: quality)
     }.runOnQueue(.main)
+
+    AsyncFunction("pickFiles") { (max: Int, maxInlineBytes: Int, promise: Promise) in
+      guard let presenter = self.appContext?.utilities?.currentViewController() else {
+        promise.reject("E_NO_ACTIVITY", "the app is not in front")
+        return
+      }
+      FilePick.start(from: presenter, promise: promise, max: max, maxInlineBytes: maxInlineBytes)
+    }.runOnQueue(.main)
+
+    AsyncFunction("readFileChunk") { (uri: String, offset: Double, length: Int, promise: Promise) in
+      FilePick.ioQueue.async {
+        do {
+          promise.resolve(try FilePick.readChunk(uriOrPath: uri, offset: Int64(offset), length: length))
+        } catch {
+          promise.reject("E_FILE_CHUNK", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("uploadFileDirect") { (url: String, uri: String, uploadId: String, promise: Promise) in
+      FilePick.uploadDirect(urlString: url, uriOrPath: uri, uploadId: uploadId) { result in
+        promise.resolve(result)
+      }
+    }
+
+    Function("cancelFileUpload") { (uploadId: String) in
+      FilePick.cancelUpload(uploadId: uploadId)
+    }
+
+    Function("releasePickedFile") { (uri: String) in
+      FilePick.releaseFile(uriOrPath: uri)
+    }
 
     /// A local test notification, to check that alerts really show up.
     Function("testNotice") { (title: String, body: String) in

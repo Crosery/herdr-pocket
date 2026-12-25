@@ -65,6 +65,52 @@ export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey
     );
   }
   const sent = send.state === "sent";
+  const prog = !sent ? send.uploadProgress : undefined;
+  if (prog) {
+    const clampedPct = Math.max(0, Math.min(100, Math.round(prog.pct)));
+    const modeLabel = prog.mode === "direct" ? "直连" : "中继";
+    const prefix =
+      prog.fileCount && prog.fileCount > 1 && prog.fileIndex
+        ? `上传 ${prog.fileIndex}/${prog.fileCount}`
+        : prog.fileName
+          ? `上传 ${prog.fileName}`
+          : "上传中";
+    const statusText = `${prefix} · ${clampedPct}% (${modeLabel})`;
+    return (
+      <View
+        accessibilityLiveRegion="polite"
+        style={{ alignItems: "flex-end", gap: 4, maxWidth: "100%" }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, maxWidth: "100%" }}>
+          <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, color: p.accentText, fontSize: 11.5, fontFamily: fonts.mono }}>
+            {statusText}
+          </Text>
+          <Pressable
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => undefined);
+              forget(agentKey, [send.id]);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="取消当前文件上传"
+            hitSlop={8}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 2,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            })}
+          >
+            <Text style={{ color: p.muted, fontFamily: fonts.bodySemi, fontSize: 11 }}>取消</Text>
+          </Pressable>
+        </View>
+        <View style={{ width: 156, height: 4, borderRadius: 2, backgroundColor: p.surface2, overflow: "hidden" }}>
+          <View style={{ width: `${clampedPct}%`, height: "100%", backgroundColor: p.primary }} />
+        </View>
+      </View>
+    );
+  }
   return (
     <View accessible accessibilityLiveRegion="polite" accessibilityLabel={sent ? `已发送 ${time}` : "正在发送"} style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
       <Text style={{ color: p.faint, fontSize: 11 }}>{sent ? time : "发送中"}</Text>

@@ -38,6 +38,7 @@ class PocketNativeModule : Module() {
       "onNotice",
       "onNotifier",
       "onUpdateProgress",
+      "onUploadProgress",
       "onVoiceModelProgress",
       "onEnrollProgress",
       "onVoiceTest",
@@ -244,8 +245,45 @@ class PocketNativeModule : Module() {
       else ImagePick.start(activity, promise, max, maxSide, quality)
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("pickFiles") { max: Int, maxInlineBytes: Int, promise: Promise ->
+      val activity = appContext.currentActivity
+      if (activity == null) promise.reject("E_NO_ACTIVITY", "the app is not in front", null)
+      else FilePick.start(activity, promise, max, maxInlineBytes)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("readFileChunk") { uri: String, offset: Double, length: Int, promise: Promise ->
+      val ctx = context
+      FilePick.ioExecutor.execute {
+        try {
+          promise.resolve(FilePick.readChunk(ctx, uri, offset.toLong(), length))
+        } catch (e: Throwable) {
+          promise.reject("E_FILE_CHUNK", e.message ?: "could not read file chunk", e)
+        }
+      }
+    }
+
+    AsyncFunction("uploadFileDirect") { url: String, uri: String, uploadId: String, promise: Promise ->
+      val ctx = context
+      FilePick.ioExecutor.execute {
+        try {
+          promise.resolve(FilePick.uploadDirect(ctx, url, uri, uploadId))
+        } catch (e: Throwable) {
+          promise.reject("E_FILE_UPLOAD", e.message ?: "direct file upload failed", e)
+        }
+      }
+    }
+
+    Function("cancelFileUpload") { uploadId: String ->
+      FilePick.cancelUpload(uploadId)
+    }
+
+    Function("releasePickedFile") { uri: String ->
+      FilePick.releaseFile(context, uri)
+    }
+
     OnActivityResult { _, payload ->
       if (payload.requestCode == ImagePick.REQUEST) ImagePick.onResult(context, payload.resultCode, payload.data)
+      else if (payload.requestCode == FilePick.REQUEST) FilePick.onResult(context, payload.resultCode, payload.data)
     }
 
     /** A local test notification, to check that alerts really show up. */
