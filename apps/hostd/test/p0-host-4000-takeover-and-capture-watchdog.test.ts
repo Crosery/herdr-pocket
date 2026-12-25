@@ -279,7 +279,7 @@ describe("P0 Track 7: Host 4000 Stop-Reconnect, IOSurface UseCount, Capture Watc
     });
     t.after(() => mgr.stop());
 
-    // Seed a synthetic window item directly so we don't require macOS Screen Recording permission in headless CI.
+    // Seed a synthetic window item and stub captureFrame so headless Linux/macOS/Windows CI never invokes OS screen capture.
     const itemMap = (mgr as unknown as { items: Map<string, Record<string, unknown>> }).items;
     itemMap.set("ptl-live-1", {
       id: "ptl-live-1",
@@ -290,6 +290,8 @@ describe("P0 Track 7: Host 4000 Stop-Reconnect, IOSurface UseCount, Capture Watc
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
+    (mgr as unknown as { captureFrame: () => Promise<{ frame: null; unchanged: true; nativeSeq: string }> }).captureFrame =
+      async () => ({ frame: null, unchanged: true, nativeSeq: "1" });
 
     const pulses: PortalPulseMessage[] = [];
     const unsub = mgr.subscribe(
