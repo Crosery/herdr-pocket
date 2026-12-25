@@ -2314,16 +2314,16 @@ export class HcAdapter extends EventEmitter {
   async sendShell(address: string, text: string, enter = true): Promise<void> {
     const initial = this.terminals.get(address);
     const pid = initial?.foreground?.pid ?? initial?.pid;
+    let started = false;
     const checkShell = () => {
       const live = this.terminals.get(address);
       if (!live || !this.isShell(address) || (live.foreground?.pid ?? live.pid) !== pid) {
-        throw new Error("shell foreground changed");
+        throw Object.assign(new Error("shell foreground changed"), { beforeSend: !started });
       }
     };
     checkShell();
     await this.list();
     checkShell();
-    let started = false;
     try {
       await this.screens.paste(address, text, initial?.cols, initial?.rows, enter, {
         checkTarget: () => {
@@ -2335,7 +2335,7 @@ export class HcAdapter extends EventEmitter {
     } catch (err) {
       // Once the paste may have started, replaying even part of it is unsafe.
       // Named keys cannot preserve control bytes or multiline paste semantics.
-      if (started || /[\x00-\x1f\x7f]/.test(text)) throw err;
+      if (started || (err as { beforeSend?: unknown })?.beforeSend === true || /[\x00-\x1f\x7f]/.test(text)) throw err;
       await this.list();
       checkShell();
       // hc normalizes key names to lowercase, including single letters.
