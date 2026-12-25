@@ -158,12 +158,25 @@ export async function chooseVisible(
       }
       const selected = rows.findIndex((r) => r.selected);
       if (selected >= 0) {
-        const matches =
+        const allMatches =
           wanted !== undefined
             ? rows
                 .map((row, i) => ({ i, label: row.label }))
                 .filter(({ label }) => matchesPickerRow(kind, label, wanted, opts?.aliases, opts?.exactModel))
             : [];
+        let matches = allMatches;
+        // When broad fallback aliases match multiple coexisting rows (e.g. `Gemini 2.5 Pro` + `Gemini Pro`),
+        // disambiguate in strict priority order (`wanted` first, then aliases in declared order) whenever a higher-priority term matches uniquely.
+        if (kind === "model" && wanted !== undefined && allMatches.length > 1) {
+          for (const term of [wanted, ...(opts?.aliases ?? [])]) {
+            if (!term.trim()) continue;
+            const exactHits = allMatches.filter(({ label }) => matchesPickerRow(kind, label, term, undefined, opts?.exactModel));
+            if (exactHits.length === 1) {
+              matches = exactHits;
+              break;
+            }
+          }
+        }
         if (!wanted || matches.length === 1) {
           const target = wanted ? matches[0]!.i : selected;
           if (target === selected) {
