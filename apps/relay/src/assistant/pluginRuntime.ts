@@ -442,32 +442,26 @@ export class AssistantMediaStore {
   }
 }
 
-export interface PluginRuntimeConfigSlice {
-  values: Record<string, string | number | boolean>;
-  secrets: Record<string, string>;
+export interface PluginRuntimeConfigSlice { values: Record<string, string | number | boolean>; secrets: Record<string, string>; }
+
+export interface PluginToolOutcomeEvent {
+  pluginId: string; toolName: string; modelId?: string; ok: boolean; latencyMs: number; errorMessage?: string; scenarioTag?: string;
 }
 
 export interface AssistantPluginRuntimeOptions {
-  mediaStore?: AssistantMediaStore;
-  store?: Store;
-  dbPath?: string;
-  mediaDir?: string;
+  mediaStore?: AssistantMediaStore; store?: Store; dbPath?: string; mediaDir?: string;
   /** Official or custom SDK v1 plugin definitions (defaults to `ASSISTANT_SDK_PLUGINS`). */
   plugins?: readonly AssistantPluginDefinition[];
   /** Resolves plaintext config & sealed secrets for a plugin inside the relay process. */
   getPluginConfig?: (pluginId: string) => PluginRuntimeConfigSlice;
-  /** Optional custom fetch implementation (for hermetic testing). */
-  fetchImpl?: typeof fetch;
-  /** Optional DNS lookup function for SSRF tests. */
-  lookup?: LookupFn;
+  /** Optional custom fetch implementation & DNS lookup for hermetic testing. */
+  fetchImpl?: typeof fetch; lookup?: LookupFn;
   /** Maximum response bytes read per `ctx.fetchSafe` request (defaults to 25 MiB). */
   maxFetchResponseBytes?: number;
-  /**
-   * Explicit allowlist of exact loopback origins (e.g. `http://127.0.0.1:54321`) permitted
-   * ONLY in integration/benchmark tests running real local HTTP stubs. Empty by default so
-   * SSRF protection blocks every loopback/private/link-local host unconditionally.
-   */
+  /** Explicit allowlist of exact loopback origins permitted ONLY in integration tests. */
   allowTestLoopbackOrigins?: ReadonlySet<string>;
+  /** Optional sanitized outcome observer for usage-driven model capability learning. */
+  onToolOutcome?: (event: PluginToolOutcomeEvent) => void;
 }
 
 /** Redacts every secret value (raw and URL-encoded) from any string output or error message. */
@@ -631,32 +625,20 @@ export class AssistantPluginRuntime {
   private readonly lookup?: LookupFn;
   private readonly maxFetchResponseBytes: number;
   private readonly allowTestLoopbackOrigins: ReadonlySet<string>;
+  private readonly onToolOutcome?: (event: PluginToolOutcomeEvent) => void;
 
   constructor(opts: AssistantPluginRuntimeOptions = {}) {
-    if (opts.mediaStore) {
-      this.mediaStore = opts.mediaStore;
-      this.ownedMediaStore = false;
-    } else {
-      this.mediaStore = new AssistantMediaStore({
-        store: opts.store,
-        dbPath: opts.dbPath,
-        mediaDir: opts.mediaDir,
-      });
-      this.ownedMediaStore = true;
-    }
+    if (opts.mediaStore) { this.mediaStore = opts.mediaStore; this.ownedMediaStore = false; }
+    else { this.mediaStore = new AssistantMediaStore({ store: opts.store, dbPath: opts.dbPath, mediaDir: opts.mediaDir }); this.ownedMediaStore = true; }
     this.getPluginConfigFn = opts.getPluginConfig ?? (() => ({ values: {}, secrets: {} }));
     this.fetchImpl = opts.fetchImpl;
     this.lookup = opts.lookup;
     this.maxFetchResponseBytes =
       typeof opts.maxFetchResponseBytes === "number" && Number.isFinite(opts.maxFetchResponseBytes) && opts.maxFetchResponseBytes > 0
-        ? Math.floor(opts.maxFetchResponseBytes)
-        : DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES;
+        ? Math.floor(opts.maxFetchResponseBytes) : DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES;
     this.allowTestLoopbackOrigins = opts.allowTestLoopbackOrigins ?? new Set();
-
-    const defs = opts.plugins ?? ASSISTANT_SDK_PLUGINS;
-    for (const def of defs) {
-      this.registerPlugin(def);
-    }
+    this.onToolOutcome = opts.onToolOutcome;
+    for (const def of opts.plugins ?? ASSISTANT_SDK_PLUGINS) this.registerPlugin(def);
   }
 
   registerPlugin(rawDef: AssistantPluginDefinition): void {
@@ -1002,6 +984,24 @@ export class AssistantPluginRuntime {
     return this.executeToolAtDepth(toolName, input, enabledPlugins, 0);
   }
 
+  private deriveSafeScenarioTag(toolName: string, input: Record<string, unknown>): string {
+    if (toolName === "image_edit") return "image_edit";
+    if (toolName === "image_generate") {
+      if (input.kind === "sticker") return "sticker";
+      if (typeof input.referenceAssetId === "string" && input.referenceAssetId.trim()) return "image_ref";
+      if (input.style === "poster") return "poster";
+      if (input.style === "photo") return "portrait_photo";
+      return "text2image";
+    }
+    if (toolName === "video_generate") {
+      if (input.mode === "keyframes" || (input.firstFrameAssetId && input.lastFrameAssetId)) return "keyframes";
+      if (input.mode === "image2video" || input.firstFrameAssetId) return "image2video";
+      return "text2video";
+    }
+    if (toolName === "tts_speak") return "tts_speech";
+    return toolName;
+  }
+
   private async executeToolAtDepth(
     toolName: string,
     input: Record<string, unknown>,
@@ -1009,46 +1009,44 @@ export class AssistantPluginRuntime {
     callDepth: number,
   ): Promise<AssistantPluginToolExecutionResult> {
     const hit = this.toolIndex.get(toolName);
-    if (!hit) {
-      throw new Error(`未找到插件工具：${toolName}`);
-    }
+    if (!hit) throw new Error(`未找到插件工具：${toolName}`);
     const pluginId = hit.plugin.manifest.id;
-    if (enabledPlugins[pluginId] !== true) {
-      throw new Error(`插件「${hit.plugin.manifest.nameZh}（${pluginId}）」未启用，请先在插件中心开启`);
-    }
+    if (enabledPlugins[pluginId] !== true) throw new Error(`插件「${hit.plugin.manifest.nameZh}（${pluginId}）」未启用，请先在插件中心开启`);
     const toolSpec = hit.plugin.tools.find((t) => t.name === toolName);
-    if (!toolSpec) {
-      throw new Error(`插件「${pluginId}」未实现工具：${toolName}`);
-    }
+    if (!toolSpec) throw new Error(`插件「${pluginId}」未实现工具：${toolName}`);
     const secrets = this.collectAllSecrets();
     const ctx = this.buildContext(pluginId, enabledPlugins, callDepth);
+    const hasDynamicModels = Boolean(hit.plugin.manifest.configFields?.some((f) => Boolean(f.dynamicModels)));
+    const configuredModel = (typeof input.model === "string" && input.model.trim()) || (typeof ctx.getConfig("model") === "string" ? String(ctx.getConfig("model")).trim() : "");
+    const scenarioTag = this.deriveSafeScenarioTag(toolName, input);
+    const t0 = performance.now();
     try {
       const res = await toolSpec.execute(input, ctx);
-      return {
-        ...res,
-        out: redactPluginSecrets(res.out, secrets),
+      const safeRes: AssistantPluginToolExecutionResult = {
+        ...res, out: redactPluginSecrets(res.out, secrets),
         ...(res.step ? { step: redactPluginSecrets(res.step, secrets) } : {}),
         ...(res.data ? { data: redactPluginSecretsDeep(res.data, secrets) } : {}),
         ...(res.media ? { media: redactPluginSecretsDeep(res.media, secrets) } : {}),
       };
+      if (this.onToolOutcome && hasDynamicModels && toolSpec.readOnly !== true) {
+        const usedModel = (typeof safeRes.data?.model === "string" && safeRes.data.model.trim()) || configuredModel;
+        try { this.onToolOutcome({ pluginId, toolName, modelId: usedModel || undefined, ok: true, latencyMs: Math.round(performance.now() - t0), scenarioTag }); } catch { /* ignore observer errors */ }
+      }
+      return safeRes;
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      throw new Error(redactPluginSecrets(rawMsg, secrets));
+      const safeErr = redactPluginSecrets(err instanceof Error ? err.message : String(err), secrets);
+      if (this.onToolOutcome && hasDynamicModels && toolSpec.readOnly !== true) {
+        try { this.onToolOutcome({ pluginId, toolName, modelId: configuredModel || undefined, ok: false, latencyMs: Math.round(performance.now() - t0), errorMessage: safeErr, scenarioTag }); } catch { /* ignore observer errors */ }
+      }
+      throw new Error(safeErr);
     }
   }
 
-  close(): void {
-    if (this.ownedMediaStore) {
-      this.mediaStore.close();
-    }
-  }
+  close(): void { if (this.ownedMediaStore) this.mediaStore.close(); }
 }
 
 let sharedDefaultRuntime: AssistantPluginRuntime | null = null;
-
 export function getDefaultAssistantPluginRuntime(): AssistantPluginRuntime {
-  if (!sharedDefaultRuntime) {
-    sharedDefaultRuntime = new AssistantPluginRuntime();
-  }
+  if (!sharedDefaultRuntime) sharedDefaultRuntime = new AssistantPluginRuntime();
   return sharedDefaultRuntime;
 }

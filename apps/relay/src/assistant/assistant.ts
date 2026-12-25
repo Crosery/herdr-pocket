@@ -446,10 +446,9 @@ export interface AssistantOptions {
   busyMessageMode?: AssistantBusyMessageMode;
   /** Controlled on-disk storage for multimodal assistant image attachments. */
   attachments?: AssistantAttachmentStore;
-  /** Assistant Plugin SDK v1 runtime & bounded media store. */
-  pluginRuntime?: AssistantPluginRuntime;
-  /** Masked view of saved SDK v1 plugin parameters (secrets never exposed in plaintext). */
-  pluginConfigViews?: () => Record<string, AssistantPluginConfigView>;
+  /** Assistant Plugin SDK v1 runtime, masked configs & budget-safe learned model context. */
+  pluginRuntime?: AssistantPluginRuntime; pluginConfigViews?: () => Record<string, AssistantPluginConfigView>;
+  learnedPluginModelsContext?: (enabledPlugins: Partial<Record<string, boolean>>) => string;
   /** Resolves live multi-provider web search / fetch configuration. */
   webSearch?: () => WebSearchConfig;
   /** Sealed action-chain API key & assistant provider secret reuse (never exposed in plaintext). */
@@ -4274,7 +4273,8 @@ export class Assistant {
       this.recentTurnTools.length > 0 ||
       Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim());
     const skillPlaybookDyn = opts.occasion === "text" ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
-    const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn].filter(Boolean).join("\n\n") || undefined;
+    const learnedModelsDyn = opts.occasion === "text" ? (this.opts.learnedPluginModelsContext?.(plugins) ?? "") : "";
+    const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn, learnedModelsDyn].filter(Boolean).join("\n\n") || undefined;
     const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
       {
         assistantName: this.name,

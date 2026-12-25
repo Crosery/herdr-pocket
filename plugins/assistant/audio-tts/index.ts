@@ -48,6 +48,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         type: "object",
         properties: {
           text: { type: "string", description: "要朗读的文本内容（最多 4000 字）" },
+          model: { type: "string", description: "可选指定上游语音模型 ID（省略则使用插件默认模型）" },
           voice: { type: "string", description: "音色名称（默认使用插件默认音色）" },
           speed: { type: "number", description: "语速（0.5–2.0，默认 1.0）" },
           format: { type: "string", enum: ["mp3", "wav", "opus"], description: "输出音频格式（默认 mp3）" },
@@ -67,6 +68,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
 
         const provider = resolveProvider(ctx);
         const model =
+          (typeof input.model === "string" && input.model.trim()) ||
           (typeof ctx.getConfig("model") === "string" && String(ctx.getConfig("model")).trim()) ||
           DEFAULT_TTS_MODEL;
         const voice =
@@ -147,7 +149,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
             voice,
           }),
           step: `合成了语音「${label}」`,
-          data: { assetId: asset.assetId, url: asset.url, voice, durationSec },
+          data: { assetId: asset.assetId, url: asset.url, voice, durationSec, model },
           media: [asset],
         };
       },

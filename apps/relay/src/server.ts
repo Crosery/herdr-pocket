@@ -147,11 +147,10 @@ import {
   AssistantAttachmentError,
   AssistantAttachmentStore,
 } from "./assistant/attachments.ts";
-import {
-  ASSISTANT_MEDIA_SECURITY_HEADERS,
-  AssistantMediaStore,
-  AssistantPluginRuntime,
-} from "./assistant/pluginRuntime.ts";
+import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
+import { PluginCapabilityLearner } from "./assistant/pluginCapabilityLearner.ts";
+import { PluginModelCatalogService } from "./assistant/pluginModelCatalog.ts";
+import { handlePluginModelRoutes } from "./assistant/pluginModelRoutes.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester, type ConnectorProbeFn } from "./assistant/connectorTest.ts";
@@ -270,6 +269,7 @@ export interface RelayOptions {
   /** Optional injectable connector probes & dynamic/QR/OAuth fetch overrides for deterministic zero-network testing. */
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn;
   socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
+  pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
 }
 
 interface Conn {
@@ -630,6 +630,7 @@ export class Relay {
   readonly ownerActivity: OwnerActivityTracker;
   readonly assistantMediaStore: AssistantMediaStore;
   readonly assistantPluginRuntime: AssistantPluginRuntime;
+  readonly pluginCapabilityLearner: PluginCapabilityLearner; readonly pluginModelCatalog: PluginModelCatalogService;
   private sideAssistant: SideAssistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
@@ -739,9 +740,24 @@ export class Relay {
       targets: opts.assistant?.targets ?? [], name: opts.assistant?.name,
       firstByteMs: opts.assistant?.firstByteMs, live: opts.live, webSearch: opts.webSearch,
     });
+    this.pluginCapabilityLearner = new PluginCapabilityLearner({
+      store: this.store, memoryStore: this.memoryMesh, log: this.log,
+      getDefaultModel: (pluginId) => { const m = this.config.getPluginConfigRaw(pluginId).values.model; return typeof m === "string" ? m : undefined; },
+    });
     this.assistantPluginRuntime = new AssistantPluginRuntime({
       mediaStore: this.assistantMediaStore, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+      onToolOutcome: (ev) => { this.pluginCapabilityLearner.recordPluginToolOutcome(ev); },
     });
+    this.pluginModelCatalog = new PluginModelCatalogService({
+      store: this.store, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+      getEnabledPlugins: () => this.assistant?.settings().plugins ?? {}, pluginRuntime: this.assistantPluginRuntime, log: this.log,
+      ...(opts.pluginModelFetchImpl ? { fetchImpl: opts.pluginModelFetchImpl } : {}),
+      ...(opts.pluginModelLookup ? { lookup: opts.pluginModelLookup } : {}),
+      ...(opts.pluginModelAllowTestLoopbackOrigins ? { allowTestLoopbackOrigins: opts.pluginModelAllowTestLoopbackOrigins } : {}),
+      ...(opts.pluginModelSyncIntervalMs !== undefined ? { syncIntervalMs: opts.pluginModelSyncIntervalMs } : {}),
+      onCatalogUpdated: (snapshot) => { this.pluginCapabilityLearner.profilePluginCatalog(snapshot.pluginId, snapshot); },
+    });
+    this.pluginModelCatalog.startBackgroundSync();
     setPromptEdits(this.config.promptEdits());
     this.eff = this.config.effective();
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
@@ -751,6 +767,7 @@ export class Relay {
       attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
       pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
+      learnedPluginModelsContext: (ep) => this.pluginCapabilityLearner.buildLearnedPluginModelsContext(ep),
       actionChainSecrets: {
         getKey: () => this.config.getActionChainApiKey(), setKey: (plain) => this.config.sealActionChainApiKey(plain),
         listAssistantModels: () => this.config.listAssistantDecisionCandidates(),
@@ -1453,7 +1470,7 @@ export class Relay {
     await this.stun.close();
     await new Promise<void>((r) => this.http.close(() => r()));
     this.releases.close();
-    this.assistantPluginRuntime.close();
+    this.pluginModelCatalog.stop(); this.assistantPluginRuntime.close();
     this.assistantMediaStore.close();
     this.assistantAttachments.close();
     if (this.ownUiBundleSynced) {
@@ -2953,6 +2970,7 @@ export class Relay {
       this.serveAssistantMediaBytes(req, res, found, false);
       return;
     }
+    if (await handlePluginModelRoutes({ req, res, path, catalogService: this.pluginModelCatalog, capabilityLearner: this.pluginCapabilityLearner, readJson, sendJson, sendError })) return;
     if (path === "/v1/assistant/plugins/configs" && req.method === "GET") {
       const enabledPlugins = this.assistant.settings().plugins ?? {};
       const configs = this.config.getPluginConfigViews();
@@ -2969,23 +2987,19 @@ export class Relay {
     }
     const pluginCfgMatch = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/(config|test)$/.exec(path);
     if (pluginCfgMatch && req.method === "POST") {
-      const pluginId = pluginCfgMatch[1]!;
-      const action = pluginCfgMatch[2]!;
+      const pluginId = pluginCfgMatch[1]!; const action = pluginCfgMatch[2]!;
       const body = ((await readJson(req, 64 * 1024)) ?? {}) as Record<string, unknown>;
       const actorName = auth === "admin" ? "admin" : auth.name;
       const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
       if (action === "config") {
         try {
           const patch: AssistantPluginConfigPatch = {
-            ...(body.values && typeof body.values === "object" && !Array.isArray(body.values)
-              ? { values: body.values as AssistantPluginConfigPatch["values"] }
-              : {}),
-            ...(body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
-              ? { secrets: body.secrets as AssistantPluginConfigPatch["secrets"] }
-              : {}),
+            ...(body.values && typeof body.values === "object" && !Array.isArray(body.values) ? { values: body.values as AssistantPluginConfigPatch["values"] } : {}),
+            ...(body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets) ? { secrets: body.secrets as AssistantPluginConfigPatch["secrets"] } : {}),
           };
           const savedView = this.config.savePluginConfig(pluginId, patch, actorName);
           const health = await this.assistantPluginRuntime.healthCheck(pluginId, enabledPlugins);
+          this.pluginModelCatalog.triggerBackgroundRefresh(pluginId, true);
           this.events.record({ kind: "config", level: "info", msg: `${actorName}: updated plugin ${pluginId} params` });
           this.toViewers({ type: "assistant_settings", settings: this.assistant.settings() });
           sendJson(res, 200, { config: { ...savedView, health }, health });
@@ -2996,25 +3010,11 @@ export class Relay {
         return;
       }
       if (action === "test") {
-        const draftValues =
-          body.values && typeof body.values === "object" && !Array.isArray(body.values)
-            ? (body.values as Record<string, string | number | boolean>)
-            : undefined;
-        const draftSecrets =
-          body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
-            ? Object.fromEntries(
-                Object.entries(body.secrets as Record<string, unknown>).filter(
-                  ([, v]) => typeof v === "string" && v.trim().length > 0,
-                ) as Array<[string, string]>,
-              )
-            : undefined;
-        const health = await this.assistantPluginRuntime.healthCheck(
-          pluginId,
-          enabledPlugins,
-          draftValues || draftSecrets
-            ? { values: draftValues ?? {}, secrets: draftSecrets ?? {} }
-            : undefined,
-        );
+        const draftValues = body.values && typeof body.values === "object" && !Array.isArray(body.values) ? (body.values as Record<string, string | number | boolean>) : undefined;
+        const draftSecrets = body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
+          ? Object.fromEntries(Object.entries(body.secrets as Record<string, unknown>).filter(([, v]) => typeof v === "string" && v.trim().length > 0) as Array<[string, string]>)
+          : undefined;
+        const health = await this.assistantPluginRuntime.healthCheck(pluginId, enabledPlugins, draftValues || draftSecrets ? { values: draftValues ?? {}, secrets: draftSecrets ?? {} } : undefined);
         sendJson(res, 200, health);
         return;
       }
@@ -3177,34 +3177,21 @@ export class Relay {
           return;
         }
         try {
-          sendJson(
-            res,
-            200,
-            this.assistant.updateSettings(
-              {
-                ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}),
-                ...(hasBusyMessageMode ? { busyMessageMode: body.busyMessageMode as AssistantBusyMessageMode } : {}),
-                ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}),
-                ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
-                ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}),
-                ...(hasCustomName ? { customName: normalizedCustomName } : {}),
-                ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}),
-                ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
-                ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}),
-                ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
-                ...(hasTeaHouseEnabled ? { teaHouseEnabled: normalizedTeaHouseEnabled } : {}),
-                ...(hasActionChainEnabled ? { actionChainEnabled: body.actionChainEnabled as boolean } : {}),
-                ...(hasActionChainBackend ? { actionChainBackend: normalizedActionChainBackend ?? null } : {}),
-                ...(hasActionChainApiKey ? { actionChainApiKey: normalizedActionChainApiKey ?? null } : {}),
-              },
-              auth === "admin" ? "admin" : auth.name,
-            ),
-          );
-        } catch (err) {
-          if (err instanceof ConfigError) {
-            sendError(res, err.status, err.code, err.message);
-            return;
+          const updatedSettings = this.assistant.updateSettings({
+            ...(hasConfirm ? { confirm: body.confirm as AssistantConfirm } : {}), ...(hasBusyMessageMode ? { busyMessageMode: body.busyMessageMode as AssistantBusyMessageMode } : {}),
+            ...(hasPlugins ? { plugins: body.plugins as Partial<Record<AssistantPluginId, boolean>> } : {}), ...(hasWebhooks ? { webhooks: body.webhooks } : {}),
+            ...(hasAvatarId ? { avatarId: normalizedAvatarId } : {}), ...(hasCustomName ? { customName: normalizedCustomName } : {}),
+            ...(hasStatusIndicatorSkin ? { statusIndicatorSkin: body.statusIndicatorSkin as StatusIndicatorSkin } : {}), ...(hasAgentIconTheme ? { agentIconTheme: normalizedAgentIconTheme } : {}),
+            ...(hasLiveAvatarDiyEnabled ? { liveAvatarDiyEnabled: body.liveAvatarDiyEnabled as boolean } : {}), ...(hasLiveAvatarRig ? { liveAvatarRig: normalizedLiveAvatarRig } : {}),
+            ...(hasTeaHouseEnabled ? { teaHouseEnabled: normalizedTeaHouseEnabled } : {}), ...(hasActionChainEnabled ? { actionChainEnabled: body.actionChainEnabled as boolean } : {}),
+            ...(hasActionChainBackend ? { actionChainBackend: normalizedActionChainBackend ?? null } : {}), ...(hasActionChainApiKey ? { actionChainApiKey: normalizedActionChainApiKey ?? null } : {}),
+          }, auth === "admin" ? "admin" : auth.name);
+          if (hasPlugins) {
+            for (const [pid, en] of Object.entries(body.plugins as Record<string, unknown>)) { if (en === true) this.pluginModelCatalog.triggerBackgroundRefresh(pid, false); }
           }
+          sendJson(res, 200, updatedSettings);
+        } catch (err) {
+          if (err instanceof ConfigError) { sendError(res, err.status, err.code, err.message); return; }
           throw err;
         }
         return;
