@@ -4,7 +4,7 @@
  * password masking (`secureTextEntry`) with reveal toggle, live `connector_ready` sync,
  * and immediate secret-state wiping upon connection (zero emojis, zero native selects).
  */
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { Pressable, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -12,8 +12,10 @@ import {
   formatUnlockedConnectorToolLabel,
   getUnlockedToolsForConnectorKind,
   resolveConnectorQrPlatform,
+  resolveDefaultConnectorQuickAuthMode,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
+  type ConnectorQuickAuthPreset,
   type ConnectorSetupCardPayload,
   type ConnectorSetupSubmitPayload,
   type ConnectorSetupSubmitResult,
@@ -28,13 +30,21 @@ import {
 } from "../lib/connectorSetupClient";
 import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
 import { MobileConnectorInlineQrPanel, type MobileQrRendererComponent } from "./MobileConnectorInlineQrPanel";
+import { MobileConnectorQuickAuthPanel } from "./MobileConnectorQuickAuthPanel";
 
 type ConnectorIconName = ComponentProps<typeof MaterialCommunityIcons>["name"];
 const FALLBACK_PALETTE = makePalette(false);
+const COPY_RESET_MS = 2_000;
+
+async function copyMobileTextFallback(text: string): Promise<void> {
+  const clip = await import("expo-clipboard").catch(() => null);
+  if (clip?.setStringAsync) await clip.setStringAsync(text);
+}
 
 export interface MobileConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
   palette?: Palette;
+  source?: "inline_card" | "settings";
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
@@ -42,6 +52,7 @@ export interface MobileConnectorSetupCardProps {
   qrPollIntervalMs?: number;
   QrComponent?: MobileQrRendererComponent;
   onOpenExternalUrl?: (url: string) => void | Promise<void>;
+  onCopyText?: (text: string) => void | Promise<void>;
 }
 
 function connectorIconName(kind: AssistantConnectorKind): ConnectorIconName {
@@ -60,6 +71,7 @@ function connectorIconName(kind: AssistantConnectorKind): ConnectorIconName {
 export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   card,
   palette,
+  source = "inline_card",
   onSubmit,
   onCardUpdated,
   onOpenSettings,
@@ -67,6 +79,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   qrPollIntervalMs,
   QrComponent,
   onOpenExternalUrl,
+  onCopyText,
 }: MobileConnectorSetupCardProps) {
   const p = palette ?? FALLBACK_PALETTE;
   const readyBySetup = useMobileConnectorReady((s) => s.bySetupId[card.setupId]);
@@ -76,6 +89,11 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   const [manualExpanded, setManualExpanded] = useState(false);
   const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
   const [userOAuthDone, setUserOAuthDone] = useState(false);
+  const [managedWebhookUrl, setManagedWebhookUrl] = useState<string | null>(null);
+  const [oneTimeSigningSecret, setOneTimeSigningSecret] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<"url" | "secret" | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current); }, []);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -221,8 +239,74 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   const isConnected = effectiveCard.status === "connected";
   const isCancelled = effectiveCard.status === "cancelled";
   const errorText = localError ?? (effectiveCard.status === "failed" ? effectiveCard.statusMessage ?? "校验未通过，请修改后重试" : null);
-  const qrPlatform = effectiveCard.qrPlatform ?? (effectiveCard.quickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
-  const isQrFirst = effectiveCard.quickAuthMode === "qr" && Boolean(qrPlatform);
+  const resolvedQuickAuthMode = effectiveCard.quickAuthMode ?? resolveDefaultConnectorQuickAuthMode(effectiveCard.connectorKind);
+  const qrPlatform = effectiveCard.qrPlatform ?? (resolvedQuickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
+  const isQrFirst = resolvedQuickAuthMode === "qr" && Boolean(qrPlatform);
+  const isQuickAuthFirst =
+    !isQrFirst &&
+    (resolvedQuickAuthMode === "device_flow" ||
+      resolvedQuickAuthMode === "oauth_link" ||
+      resolvedQuickAuthMode === "auto_discover" ||
+      resolvedQuickAuthMode === "managed_webhook");
+  const hasQuickAuthHero = isQrFirst || isQuickAuthFirst;
+
+  const handleApplyPreset = useCallback((preset: ConnectorQuickAuthPreset, opts?: { expandManual?: boolean }) => {
+    if (preset.endpoint) setValues((prev) => ({ ...prev, endpoint: preset.endpoint! }));
+    if (opts?.expandManual) setManualExpanded(true);
+  }, []);
+
+  const handleExpandManual = useCallback((prefill?: Record<string, string>) => {
+    if (prefill) setValues((prev) => ({ ...prev, ...prefill }));
+    setManualExpanded(true);
+  }, []);
+
+  const handleQuickAuthConnected = useCallback(
+    (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; signingSecret?: string; maskedSecretHint?: string }) => {
+      if (info.webhookUrl) setManagedWebhookUrl(info.webhookUrl);
+      if (info.signingSecret) setOneTimeSigningSecret(info.signingSecret);
+      const readyAt = Date.now();
+      const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qa`;
+      const unlockedTools = effectiveCard.unlockedTools?.length
+        ? effectiveCard.unlockedTools
+        : getUnlockedToolsForConnectorKind(effectiveCard.connectorKind);
+      const nextCard = sanitizeConnectorSetupCard({
+        ...effectiveCard,
+        connectorId,
+        status: "connected",
+        statusMessage: info.statusMessage || "已一键连接 · 已自动恢复任务",
+        connectedAt: readyAt,
+        configuredVia: source === "settings" ? "settings" : "inline_card",
+        unlockedTools,
+        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        ...(info.webhookUrl ? { webhookUrl: info.webhookUrl } : {}),
+      });
+      setLocalCard(nextCard);
+      setManualExpanded(false);
+      onCardUpdated?.(nextCard);
+      if (effectiveCard.status !== "connected") {
+        publishMobileConnectorReadyEvent({
+          connectorId,
+          connectorKind: effectiveCard.connectorKind,
+          setupIds: [effectiveCard.setupId],
+          unlockedTools,
+          configuredVia: source === "settings" ? "settings" : "inline_card",
+          readyAt,
+          ...(info.label ? { label: info.label } : {}),
+          ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        });
+      }
+    },
+    [effectiveCard, onCardUpdated, source],
+  );
+
+  const handleCopyValue = useCallback((kind: "url" | "secret", text: string) => {
+    void Promise.resolve((onCopyText ?? copyMobileTextFallback)(text)).catch(() => {});
+    setCopiedField(kind);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => { copyTimerRef.current = null; setCopiedField(null); }, COPY_RESET_MS);
+  }, [onCopyText]);
+
+  const activeWebhookUrl = managedWebhookUrl ?? effectiveCard.webhookUrl ?? null;
 
   const handleQrConnected = useCallback(
     (info: { connectorId?: string; label?: string; accountHint?: string; flowKind: "bot" | "user_oauth" }) => {
@@ -319,6 +403,24 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               ))}
             </View>
           ) : null}
+          {activeWebhookUrl ? (
+            <View testID="mobile-connector-qa-webhook-result" style={{ padding: space.xs + 2, borderRadius: radius.sm, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: okBorder, gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ flex: 1, fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{activeWebhookUrl}</Text>
+                <Pressable testID="mobile-connector-qa-copy-webhook" accessibilityRole="button" onPress={() => handleCopyValue("url", activeWebhookUrl)} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.ink }}>{copiedField === "url" ? "已复制" : "复制地址"}</Text>
+                </Pressable>
+              </View>
+              {oneTimeSigningSecret ? (
+                <View testID="mobile-connector-qa-webhook-secret" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 4, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider }}>
+                  <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 11, color: p.muted }}>签名密钥仅显示一次，请妥善保存</Text>
+                  <Pressable testID="mobile-connector-qa-copy-secret" accessibilityRole="button" onPress={() => handleCopyValue("secret", oneTimeSigningSecret)} style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: p.ink }}>{copiedField === "secret" ? "已复制" : "复制签名密钥"}</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
           {effectiveCard.connectorKind === "feishu" && effectiveCard.supportsUserOAuth ? (
             <View style={{ paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: okBorder, gap: space.xs }}>
               {userOAuthDone ? (
@@ -371,9 +473,23 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               onOpenExternalUrl={onOpenExternalUrl}
               onConnected={handleQrConnected}
             />
+          ) : isQuickAuthFirst ? (
+            <MobileConnectorQuickAuthPanel
+              card={effectiveCard}
+              mode={resolvedQuickAuthMode as "device_flow" | "oauth_link" | "auto_discover" | "managed_webhook"}
+              palette={p}
+              source={source}
+              apiOptions={qrApiOptions}
+              pollIntervalMs={qrPollIntervalMs}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onCopyText={onCopyText}
+              onApplyPreset={handleApplyPreset}
+              onExpandManual={handleExpandManual}
+              onConnected={handleQuickAuthConnected}
+            />
           ) : null}
 
-          {isQrFirst ? (
+          {hasQuickAuthHero ? (
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <Pressable
                 testID="mobile-connector-setup-toggle-manual"
@@ -395,7 +511,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
             </View>
           ) : null}
 
-          {!isQrFirst || manualExpanded ? (
+          {!hasQuickAuthHero || manualExpanded ? (
             <View testID="mobile-connector-setup-manual-form" style={{ gap: space.sm + 2 }}>
           {effectiveCard.fields.map((field) => {
             const currentVal = field.secret ? (secrets[field.key] ?? "") : (values[field.key] ?? field.defaultValue ?? "");
@@ -511,7 +627,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
 
           <View style={{ gap: space.xs }}>
             <Text style={{ fontFamily: fonts.body, fontSize: 11, color: p.faint }}>
-              凭据经 AES-256 加密直存保险库，不进对话历史
+              凭据直存加密保险库，不进对话历史
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: space.sm }}>
               {onOpenSettings ? (

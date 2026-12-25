@@ -10,6 +10,10 @@ export type SocialBrandId =
   | "slack"
   | "discord"
   | "email"
+  | "github"
+  | "calendar"
+  | "rss"
+  | "custom_api"
   | "webhook";
 
 interface SocialBrandIconProps {
@@ -115,6 +119,48 @@ export function SocialBrandIcon({ brand, size = 28, style }: SocialBrandIconProp
           <svg width={size * 0.58} height={size * 0.58} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <rect x="3" y="5" width="18" height="14" rx="2.5" />
             <path d="M3.5 7l8.5 6 8.5-6" />
+          </svg>
+        </span>
+      );
+    case "github":
+      return (
+        <span style={{ ...wrapStyle, background: "rgba(36, 41, 47, 0.12)", color: "var(--ink)" }} aria-hidden="true">
+          <svg width={size * 0.58} height={size * 0.58} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="6" y1="3" x2="6" y2="15" />
+            <circle cx="18" cy="6" r="3" />
+            <circle cx="6" cy="18" r="3" />
+            <path d="M18 9a9 9 0 0 1-9 9" />
+          </svg>
+        </span>
+      );
+    case "calendar":
+      return (
+        <span style={{ ...wrapStyle, background: "rgba(59, 130, 246, 0.13)", color: "#2563EB" }} aria-hidden="true">
+          <svg width={size * 0.58} height={size * 0.58} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="2.5" />
+            <line x1="16" y1="2" x2="16" y2="6" />
+            <line x1="8" y1="2" x2="8" y2="6" />
+            <line x1="3" y1="10" x2="21" y2="10" />
+          </svg>
+        </span>
+      );
+    case "rss":
+      return (
+        <span style={{ ...wrapStyle, background: "rgba(249, 115, 22, 0.13)", color: "#EA580C" }} aria-hidden="true">
+          <svg width={size * 0.58} height={size * 0.58} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M4 11a9 9 0 0 1 9 9" />
+            <path d="M4 4a16 16 0 0 1 16 16" />
+            <circle cx="5" cy="19" r="1.5" fill="currentColor" />
+          </svg>
+        </span>
+      );
+    case "custom_api":
+      return (
+        <span style={{ ...wrapStyle, background: "rgba(99, 102, 241, 0.13)", color: "#4F46E5" }} aria-hidden="true">
+          <svg width={size * 0.58} height={size * 0.58} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <line x1="3" y1="12" x2="21" y2="12" />
+            <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
           </svg>
         </span>
       );

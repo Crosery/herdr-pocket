@@ -35,6 +35,7 @@ import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MobilePluginCoverArt } from "../../components/MobilePluginCoverArt";
 import { MobileOpenCuRuntimePanel } from "../../components/MobileOpenCuRuntimePanel";
 import { MobileSdkPluginCenter, MobileSdkPluginDetailPage } from "../../components/MobileSdkPluginCenter";
+import { MobileSettingsQuickConnectSection } from "../../components/MobileSettingsQuickConnectSection";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
@@ -1550,6 +1551,14 @@ export default function PluginsScreen() {
                 })}
               </Card>
             )}
+            <MobileSettingsQuickConnectSection
+              palette={p}
+              connectors={allConnectors}
+              query={query}
+              onOpenExternalUrl={(u) => Linking.openURL(u)}
+              onCopyText={(t) => Clipboard.setStringAsync(t).then(() => setToast("已复制"))}
+              onConnected={(_k, label) => { setToast(`已一键接入「${label}」`); void loadConfig(); }}
+            />
           </>
         ) : null}
 
@@ -1619,51 +1628,17 @@ export default function PluginsScreen() {
                         </View>
                       </Pressable>
                       <View style={{ paddingHorizontal: 14, paddingBottom: 12 }}>
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
-                            gap: space.sm,
-                            marginTop: 6,
-                          }}
-                        >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: queryWords.length > 0 ? "space-between" : "flex-end", gap: space.sm, marginTop: 6 }}>
                           {queryWords.length > 0 ? (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                gap: 4,
-                                height: 22,
-                                paddingHorizontal: 7,
-                                borderRadius: 4,
-                                borderWidth: 1,
-                                borderColor: p.divider,
-                                backgroundColor: p.surface2,
-                              }}
-                            >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, height: 22, paddingHorizontal: 7, borderRadius: 4, borderWidth: 1, borderColor: p.divider, backgroundColor: p.surface2 }}>
                               <MaterialCommunityIcons name="palette-outline" size={11} color={p.muted} />
-                              <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                                外观主题
-                              </Text>
+                              <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>外观主题</Text>
                             </View>
                           ) : null}
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                             {card.local ? (
                               !active ? (
-                                <Pressable
-                                  accessibilityRole="button"
-                                  onPress={handleActivateTheme}
-                                  style={{
-                                    height: 28,
-                                    paddingHorizontal: 11,
-                                    borderRadius: 6,
-                                    borderWidth: 1,
-                                    borderColor: p.divider,
-                                    backgroundColor: p.surface,
-                                    justifyContent: "center",
-                                  }}
-                                >
+                                <Pressable accessibilityRole="button" onPress={handleActivateTheme} style={{ height: 28, paddingHorizontal: 11, borderRadius: 6, borderWidth: 1, borderColor: p.divider, backgroundColor: p.surface, justifyContent: "center" }}>
                                   <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 12 }}>启用</Text>
                                 </Pressable>
                               ) : null

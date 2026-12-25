@@ -155,6 +155,8 @@ import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
 import { ConnectorTester, type ConnectorProbeFn } from "./assistant/connectorTest.ts";
 import { ConnectorSetupFlow } from "./assistant/connectorSetupFlow.ts";
+import { ConnectorQuickAuthManager } from "./assistant/connectorQuickAuth.ts";
+import { handleConnectorQuickAuthRoutes } from "./assistant/connectorQuickAuthRoutes.ts";
 import { createImCredentialVerifier } from "./assistant/connectorDynamicExecutor.ts";
 import type { LookupFn } from "./assistant/plugins.ts";
 import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
@@ -267,7 +269,7 @@ export interface RelayOptions {
   /** Optional built-in RFC 5389 UDP STUN reflector port (`POCKET_STUN_PORT`), host, and public URLs (`POCKET_STUN_PUBLIC_URLS`). */
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
   /** Optional injectable connector probes & dynamic/QR/OAuth fetch overrides for deterministic zero-network testing. */
-  connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn;
+  connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn; githubOAuthClientId?: string; connectorQuickAuthFetch?: typeof fetch; connectorQuickAuthLookup?: LookupFn; connectorQuickAuthPollIntervalMs?: number;
   socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
   pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
 }
@@ -444,6 +446,7 @@ export class Relay {
   private wss: WebSocketServer;
   private readonly connectorTester: ConnectorTester;
   readonly connectorSetupFlow: ConnectorSetupFlow;
+  readonly connectorQuickAuth!: ConnectorQuickAuthManager;
   readonly feishuUserOAuth!: FeishuUserOAuthManager;
   private feishuBridge!: FeishuBridgeManager;
   private wechatBridge!: WechatBridgeManager;
@@ -795,31 +798,29 @@ export class Relay {
       getItemById: (id) => this.assistant.findItemById(id), upsertItem: (item) => this.assistant.upsertConnectorSetupCardItem(item),
       broadcastConnectorReady: (ev, item) => this.assistant.broadcastConnectorReady(ev, item),
       onConfigMutated: (by, reason) => this.reconfigure("config", by, reason), onWakeMainMailbox: () => { this.assistant.wakeFromConnectorReady(); },
-      prewarmQrProvision: (platform, actor, waitMs) => this.socialProvisioner.beginReady(platform, actor, waitMs),
-      cancelQrProvision: (id) => { this.socialProvisioner.cancel(id); },
+      prewarmQrProvision: (platform, actor, waitMs) => this.socialProvisioner.beginReady(platform, actor, waitMs), cancelQrProvision: (id) => { this.socialProvisioner.cancel(id); },
+      prewarmQuickAuth: (kind, actor, waitMs) => this.connectorQuickAuth.prewarmCard(kind, actor, waitMs), cancelQuickAuth: (id) => { this.connectorQuickAuth.cancel(id); },
       getFeishuBridge: () => this.feishuBridge,
       verifyImCredentials: opts.connectorProbe ? undefined : createImCredentialVerifier(() => ({ feishu: this.feishuBridge, qq: this.qqBridge, wechat: this.wechatBridge, wecom: this.wecomBridge, dingtalk: this.dingtalkBridge }), () => this.config),
       ...(opts.connectorDynamicFetch ? { dynamicFetch: opts.connectorDynamicFetch } : {}), ...(opts.connectorDynamicLookup ? { dynamicLookup: opts.connectorDynamicLookup } : {}),
     });
     this.feishuUserOAuth = new FeishuUserOAuthManager({
       store: this.store, sealer,
-      ...(opts.feishuUserOAuthFetch ? { fetchImpl: opts.feishuUserOAuthFetch } : {}),
-      ...(opts.feishuUserOAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.feishuUserOAuthPollIntervalMs } : {}),
+      ...(opts.feishuUserOAuthFetch ? { fetchImpl: opts.feishuUserOAuthFetch } : {}), ...(opts.feishuUserOAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.feishuUserOAuthPollIntervalMs } : {}),
       resolveAppCredentials: ({ connectorId, region }) => {
-        const list = this.eff.connectors.filter((c) => c.kind === "feishu" && (!connectorId || c.id === connectorId));
-        for (const c of list) {
+        for (const c of this.eff.connectors) {
+          if (c.kind !== "feishu" || (connectorId && c.id !== connectorId)) continue;
           const sec = this.config.getConnectorSecret(c.id);
-          if (sec?.kind === "feishu" && sec.appId && sec.appSecret && (!region || sec.region === region)) {
-            return { connectorId: c.id, region: sec.region, appId: sec.appId, appSecret: sec.appSecret, label: c.label };
-          }
+          if (sec?.kind === "feishu" && sec.appId && sec.appSecret && (!region || sec.region === region)) return { connectorId: c.id, region: sec.region, appId: sec.appId, appSecret: sec.appSecret, label: c.label };
         }
         return null;
       },
-      onAuthorized: (info) => {
-        this.connectorSetupFlow.notifyExternalConnectorReady("feishu", info.connectorId, info.region === "lark" ? "Lark" : "飞书", {
-          configuredVia: "inline_card", ...(info.accountHint ? { accountHint: info.accountHint } : {}),
-        });
-      },
+      onAuthorized: (info) => { this.connectorSetupFlow.notifyExternalConnectorReady("feishu", info.connectorId, info.region === "lark" ? "Lark" : "飞书", { configuredVia: "inline_card", ...(info.accountHint ? { accountHint: info.accountHint } : {}) }); },
+    });
+    this.connectorQuickAuth = new ConnectorQuickAuthManager({
+      store: this.store, config: this.config, connectorSetupFlow: this.connectorSetupFlow, eventHooks: this.assistant.fiveLayer.eventHooks, onConfigMutated: (by, reason) => this.reconfigure("config", by, reason),
+      ...(opts.githubOAuthClientId ? { githubClientId: opts.githubOAuthClientId } : {}), ...(opts.connectorQuickAuthFetch ? { fetchImpl: opts.connectorQuickAuthFetch } : {}),
+      ...(opts.connectorQuickAuthLookup ? { lookup: opts.connectorQuickAuthLookup } : {}), ...(opts.connectorQuickAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.connectorQuickAuthPollIntervalMs } : {}),
     });
     this.assistant.setConnectorSetupFlow(this.connectorSetupFlow);
     this.assistant.onNotice((notice) => {
@@ -1447,6 +1448,7 @@ export class Relay {
     this.syncHeartbeat();
     this.socialProvisioner.close();
     this.feishuUserOAuth.close();
+    this.connectorQuickAuth.close();
     this.connectorSetupFlow.dispose();
     this.portalStreams.close();
     for (const s of this.streams.values()) s.binaryQueue?.dispose();
@@ -3516,15 +3518,10 @@ export class Relay {
       sendJson(res, 200, result);
       return;
     }
-    if (req.method === "POST" && path === "/v1/assistant/connectors/setup-card") {
-      try {
-        const result = await this.connectorSetupFlow.submitSetupCard((await readJson(req, 16 * 1024)) ?? {}, auth === "admin" ? "admin" : auth.name);
-        sendJson(res, result.ok ? 200 : 400, result.ok ? result : { ...result, error: { code: "bad_request", message: result.message } });
-      } catch (err) {
-        if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message); else throw err;
-      }
-      return;
-    }
+    if (await handleConnectorQuickAuthRoutes({
+      req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
+      connectorSetupFlow: this.connectorSetupFlow, connectorQuickAuth: this.connectorQuickAuth, readJson, sendJson, sendError,
+    })) return;
     if (req.method === "POST" && path === "/v1/assistant/social/connect") {
       const body = (await readJson(req, 16 * 1024)) ?? {};
       const actorName = auth === "admin" ? "admin" : auth.name;
