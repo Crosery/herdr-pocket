@@ -332,7 +332,7 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
-import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
+import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, computeColdStartEventsRetryDelayMs, createPostSwitchModelRefresher, isModelSwitchTimeoutError, isTransientColdStartEventsError, reconcileModelSwitchAfterTimeout } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
@@ -1878,7 +1878,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           : extractResponseCooldownFailure(res);
         if (cooldownFailure) {
           setChatBindingSession(false);
-          setSessionEventsError(cooldownFailure);
+          if (eventsLenRef.current === 0) setSessionEventsError(cooldownFailure);
           scheduleSlowBackgroundBind();
           return;
         }
@@ -1889,7 +1889,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         } else {
           setChatBindingSession(false);
           setBindFailed(res === null);
-          setSessionEventsError(lastBindErr ? parseSessionEventsError(lastBindErr) : null);
+          if (eventsLenRef.current === 0) setSessionEventsError(lastBindErr ? parseSessionEventsError(lastBindErr) : null);
           scheduleSlowBackgroundBind();
         }
       };
@@ -1940,34 +1940,35 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     const initialEpoch = sessionEpochRef.current;
-    const hadEventsBeforeFetch = eventsLenRef.current > 0;
-    if (!hadEventsBeforeFetch) {
-      setChatInitialLoading(true);
-    }
+    if (eventsLenRef.current === 0) setChatInitialLoading(true);
     const fetchOpts = resolveInitialSessionFetchOptions({
       sessionSwitched,
       hydratedFromSwr: hydratedFromSwrRef.current,
       cachedEventCount: eventsLenRef.current,
     });
-    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
-      .then((res) => {
-        if (!alive) return;
-        applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, {
-          forceReplace: fetchOpts.forceReplace,
-          merger,
-          reqEpoch: initialEpoch,
-        });
-      })
-      .catch((err) => {
-        if (!alive) return;
-        merger.onInitialReady();
-        if (initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) {
+    let coldRetryTimer: number | null = null;
+    const fetchInitialEvents = (attempt: number) => {
+      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
+        .then((res) => {
+          if (!alive) return;
+          applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, { forceReplace: fetchOpts.forceReplace, merger, reqEpoch: initialEpoch });
+          setChatInitialLoading(false);
+        })
+        .catch((err) => {
+          if (!alive) return;
+          merger.onInitialReady();
+          if (initialEpoch !== sessionEpochRef.current || eventsLenRef.current > 0) { setChatInitialLoading(false); return; }
           setSessionEventsError(parseSessionEventsError(err));
-        }
-      })
-      .finally(() => {
-        if (alive) setChatInitialLoading(false);
-      });
+          setChatInitialLoading(false);
+          const nextDelay = isTransientColdStartEventsError(err) ? computeColdStartEventsRetryDelayMs(attempt) : null;
+          if (nextDelay !== null) {
+            coldRetryTimer = window.setTimeout(() => {
+              if (alive && initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) fetchInitialEvents(attempt + 1);
+            }, nextDelay);
+          }
+        });
+    };
+    fetchInitialEvents(0);
 
     const trackHostClockSample = (ev: unknown) => {
       const evAt = (ev as { at?: unknown }).at;
@@ -2062,6 +2063,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
     return () => {
       alive = false;
+      if (coldRetryTimer !== null) window.clearTimeout(coldRetryTimer);
       if (activeMergerRef.current === merger) activeMergerRef.current = null;
       merger.dispose();
       unsubSession();
@@ -3989,11 +3991,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSending(true);
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
-          agent: agent.key,
-          target: codexSwitchTarget(agent),
-          ...(modelId ? { modelId } : {}),
-          ...(thinkingLevel ? { thinkingLevel } : {}),
-        });
+          agent: agent.key, target: codexSwitchTarget(agent),
+          ...(modelId ? { modelId } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
+        }, AGENT_SET_MODEL_RPC_TIMEOUT_MS);
         if (seq !== modelSwitchSeq.current) return;
         if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
           modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
@@ -4001,10 +4001,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           return;
         }
         if (res.currentModel || res.currentThinking) {
-          applyModelMetaOverride({
-            ...(res.currentModel ? { currentModel: res.currentModel } : {}),
-            ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}),
-          });
+          applyModelMetaOverride({ ...(res.currentModel ? { currentModel: res.currentModel } : {}), ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}) });
         } else {
           clearModelMetaOverride();
         }
@@ -4013,31 +4010,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } catch (e) {
         if (seq !== modelSwitchSeq.current) return;
         const err = e as { code?: string; message?: string };
-        const rpcUnsupported = err?.code === "unsupported";
-        if (!codex && rpcUnsupported && plan.commands.length > 0) {
+        if (isModelSwitchTimeoutError(e)) {
+          const rec = await reconcileModelSwitchAfterTimeout({
+            requested: { modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel },
+            fetchModels: () => rpcCall(agent.deviceId, "agent.models", { agent: agent.key }),
+          });
+          if (seq !== modelSwitchSeq.current) return;
+          if (rec.outcome === "confirmed") {
+            applyModelMetaOverride({ ...(rec.observed.currentModel ? { currentModel: rec.observed.currentModel } : {}), ...(rec.observed.currentThinking ? { currentThinking: rec.observed.currentThinking } : {}) });
+            modelMeta.refresh();
+            toast(`已切换：${labelDesc}`);
+          } else {
+            modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
+            toast(rec.notice);
+          }
+          return;
+        }
+        if (!codex && err?.code === "unsupported" && plan.commands.length > 0) {
           try {
             for (const cmd of plan.commands) {
-              await rpcCall(agent.deviceId, "terminal.send", {
-                agent: agent.key,
-                text: cmd,
-                enter: true,
-                ...(!isPlainShellChat ? { requireAgent: true } : {}),
-              });
+              await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true, ...(!isPlainShellChat ? { requireAgent: true } : {}) });
             }
-            clearModelMetaOverride();
-            modelMeta.refresh();
-            toast(`已发送切换指令：${labelDesc}`);
-          } catch (fallbackErr) {
-            clearModelMetaOverride();
-            toast((fallbackErr as Error).message || "切换失败", true);
-          }
-        } else {
-          clearModelMetaOverride();
-          toast(err?.message || "切换失败", true);
-        }
-      } finally {
-        if (seq === modelSwitchSeq.current) setSending(false);
-      }
+            clearModelMetaOverride(); modelMeta.refresh(); toast(`已发送切换指令：${labelDesc}`);
+          } catch (fallbackErr) { clearModelMetaOverride(); toast((fallbackErr as Error).message || "切换失败", true); }
+        } else { clearModelMetaOverride(); toast(err?.message || "切换失败", true); }
+      } finally { if (seq === modelSwitchSeq.current) setSending(false); }
     },
     [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, toast],
   );

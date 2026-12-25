@@ -37,6 +37,7 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { call, subscribe } from "../lib/relay";
+import { computeMobileEventsRetryDelayMs, shouldAutoRetryMobileColdStartEvents } from "../lib/session";
 import {
   MOBILE_THUMB_DEFAULT_MAX_PX,
   MOBILE_THUMB_RPC_TIMEOUT_MS,
@@ -329,9 +330,10 @@ function makeMdStyles(p: Palette, scale: number) {
     code_block: { fontFamily: fonts.mono, fontSize: 12.5 * scale, backgroundColor: p.surface2, borderRadius: radius.sm, padding: space.md, borderWidth: 0 },
     blockquote: { backgroundColor: p.surface2, borderLeftColor: p.accentText, borderLeftWidth: 3, paddingHorizontal: space.md, borderRadius: radius.xs },
     hr: { backgroundColor: p.divider },
-    table: { borderColor: p.divider, borderRadius: radius.xs },
-    th: { padding: 6 },
-    td: { padding: 6, borderColor: p.divider },
+    table: { borderColor: p.divider, backgroundColor: p.surface, borderRadius: radius.sm },
+    thead: { backgroundColor: p.surface2 }, tbody: { backgroundColor: p.surface }, tr: { borderBottomColor: p.divider },
+    th: { paddingHorizontal: 10, paddingVertical: 8, borderRightColor: p.lineSoft, color: p.ink, fontFamily: fonts.bodyBold, fontWeight: "700" as const },
+    td: { paddingHorizontal: 10, paddingVertical: 7, borderRightColor: p.lineSoft, color: p.ink },
   };
 }
 
@@ -2642,6 +2644,8 @@ function SessionChatView({
     queryKey: ["session.events", agent.key, sub ?? null, session ?? null],
     queryFn: () => call(agent.deviceId, "session.events", { agent: agent.key, sub, limit: initialFetchPlan.initialLimit }),
     enabled: active && canFetchSession,
+    retry: (failureCount, err) => shouldAutoRetryMobileColdStartEvents(failureCount, err, liveEventsRef.current.length > 0),
+    retryDelay: (attemptIndex) => computeMobileEventsRetryDelayMs(attemptIndex),
     refetchInterval: !active || !canFetchSession || (!linkOnline && streamState !== "live") ? false : streamState === "live" && !!session ? 30_000 : 3000,
   });
   const [liveEvents, setLiveEvents] = useState<ConvEvent[]>(() => initialSwrEntry?.events ?? []);
@@ -3550,16 +3554,10 @@ function SessionChatView({
     status: agent.status,
   });
   const endedForMain = !sub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey));
-  const isMainInitialLoading = Boolean(
-    !sub && canFetchSession && !rows.length && !endedForMain && !sessionCleared && !q.isError && (q.isLoading || (q.isFetching && !q.data)),
-  );
+  const isMainInitialLoading = Boolean(!sub && canFetchSession && !rows.length && !endedForMain && !sessionCleared && !q.isError && (q.isLoading || (q.isFetching && !q.data)));
   const initialLoadingKey = isMainInitialLoading ? conv : null;
   const [revealedLoadingKey, setRevealedLoadingKey] = useState<string | null>(null);
-  useEffect(() => {
-    if (!initialLoadingKey) return;
-    const timer = setTimeout(() => setRevealedLoadingKey(initialLoadingKey), MOBILE_INITIAL_LOADING_REVEAL_MS);
-    return () => clearTimeout(timer);
-  }, [initialLoadingKey]);
+  useEffect(() => { if (!initialLoadingKey) return; const timer = setTimeout(() => setRevealedLoadingKey(initialLoadingKey), MOBILE_INITIAL_LOADING_REVEAL_MS); return () => clearTimeout(timer); }, [initialLoadingKey]);
   const showInitialLoadingPill = Boolean(initialLoadingKey && revealedLoadingKey === initialLoadingKey);
   const mobileEmptyNotice = resolveMobileChatEmptyNotice({
     isSub: Boolean(sub),

@@ -7,7 +7,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { chooseOpenCodeModel, chooseVisible } from "./modelPicker.ts";
+import { chooseOpenCodeModel, chooseVisible, pickerRows } from "./modelPicker.ts";
+import {
+  buildModelPickerAliases,
+  INTER_COMMAND_DISPATCH_DELAY_MS,
+  INTER_KEY_CHORD_DELAY_MS,
+  pollPostSwitchScreen,
+  POST_SWITCH_SNAPSHOT_LINES,
+  PROMPT_CLEAR_SETTLE_DELAY_MS,
+  resolveFoldedThinkingSwitch,
+  resolveSiblingEffortModel,
+} from "./modelSwitchPlan.ts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -2994,13 +3004,12 @@ export async function setAgentModelAndThinking(
 
   let modelId = rawModelId;
   let thinkingLevel = rawThinkingLevel;
+  let activeCatalog: readonly AgentModelOption[] | undefined =
+    transport.agyCatalog && hNorm === "antigravity" ? transport.agyCatalog : undefined;
 
   if (modelId && (/\s/.test(modelId) || hNorm === "antigravity")) {
-    const catalog =
-      transport.agyCatalog && hNorm === "antigravity"
-        ? transport.agyCatalog
-        : readCachedHarnessModelsSync(hNorm, { homeDir: home });
-    const aliasHit = resolveHumanModelAlias(hNorm, modelId, catalog);
+    activeCatalog = activeCatalog ?? readCachedHarnessModelsSync(hNorm, { homeDir: home });
+    const aliasHit = resolveHumanModelAlias(hNorm, modelId, activeCatalog);
     if (aliasHit.matchedCatalog && aliasHit.modelId) {
       modelId = aliasHit.modelId;
       if (!thinkingLevel && aliasHit.extractedEffort) {
@@ -3009,56 +3018,43 @@ export async function setAgentModelAndThinking(
     }
   }
 
-  if (hNorm === "antigravity" && thinkingLevel) {
-    const baseCandidate = modelId || agent.model?.trim() || "";
-    const stemMatch = AGY_EFFORT_SUFFIX_RE.exec(baseCandidate);
-    const stem = stemMatch?.[1] || baseCandidate;
-    if (stem) {
-      const cachedAgy =
-        transport.agyCatalog ??
-        cliCatalogCache.get("antigravity")?.models ??
-        (stemMatch ? undefined : await getAgyCatalog().catch(() => []));
-      const targetLower = `${stem}-${thinkingLevel}`.toLowerCase();
-      const exactSibling = cachedAgy?.find((m) => m.id.toLowerCase() === targetLower);
-      const siblingId = exactSibling
-        ? exactSibling.id
-        : cachedAgy
-            ?.map((m) => m.effortModelMap?.[thinkingLevel as AgentThinkingLevel])
-            .find((v) => v?.toLowerCase() === targetLower);
-      if (siblingId) {
-        modelId = siblingId;
-      } else if (stemMatch && (!cachedAgy || cachedAgy.length === 0)) {
-        const allowed = inferModelThinkingLevels("antigravity", baseCandidate);
-        if (allowed.includes(thinkingLevel)) {
-          modelId = `${stem}-${thinkingLevel}`;
-        }
-      }
-    }
-  } else if (hNorm === "gemini" && thinkingLevel && !modelId && agent.model?.trim()) {
-    const baseAgentModel = agent.model.trim();
-    if (/-(low|medium|high)$/i.test(baseAgentModel) && ["low", "medium", "high"].includes(thinkingLevel)) {
-      modelId = baseAgentModel.replace(/-(low|medium|high)$/i, `-${thinkingLevel}`);
-    }
-  }
+  const siblingResolved = await resolveSiblingEffortModel({
+    hNorm,
+    modelId,
+    agentModel: agent.model,
+    thinkingLevel,
+    cachedCatalog: activeCatalog ?? (hNorm === "antigravity" ? cliCatalogCache.get("antigravity")?.models : undefined),
+    loadAgyCatalog: getAgyCatalog,
+  });
+  modelId = siblingResolved.modelId;
+  if (siblingResolved.catalog?.length) activeCatalog = siblingResolved.catalog;
 
-  const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
+  const { effectiveThinkingLevel, allowBlindLegacyEffortFallback } = resolveFoldedThinkingSwitch({
+    hNorm,
+    rawModelId,
+    resolvedModelId: modelId,
+    thinkingLevel,
+  });
+  const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel: effectiveThinkingLevel });
+  const getPickerAliases = (targetId: string | undefined, localCodex?: readonly AgentModelOption[]) =>
+    targetId
+      ? buildModelPickerAliases({
+          harness: hNorm,
+          modelId: targetId,
+          catalog: activeCatalog ?? readCachedHarnessModelsSync(hNorm, { homeDir: home }),
+          localCodexModels: localCodex,
+        })
+      : [];
 
   const clearPromptLine = async () => {
     transport.assertForeground?.();
-    // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) so stray TUI residue
-    // such as leaked SGR mouse sequences (`[<35;...`) can never prefix `/model` or `/effort`.
-    if (agent.source === "hc") {
-      await transport.hc.input(agent.localId, "\x05\x15").catch(() => undefined);
-    } else if (transport.herdr) {
-      await transport.herdr.keys(agent.localId, ["ctrl+e", "ctrl+u"]).catch(() => undefined);
-    }
-    await wait(45);
+    if (agent.source === "hc") await transport.hc.input(agent.localId, "\x05\x15").catch(() => undefined);
+    else if (transport.herdr) await transport.herdr.keys(agent.localId, ["ctrl+e", "ctrl+u"]).catch(() => undefined);
+    await wait(PROMPT_CLEAR_SETTLE_DELAY_MS);
   };
   const sendLine = async (line: string) => {
     transport.assertForeground?.();
-    if (line.startsWith("/")) {
-      await clearPromptLine();
-    }
+    if (line.startsWith("/")) await clearPromptLine();
     transport.assertForeground?.();
     if (agent.source === "hc") await transport.hc.send(agent.localId, line, true);
     else if (transport.herdr) await transport.herdr.send(agent.localId, line, true);
@@ -3082,12 +3078,12 @@ export async function setAgentModelAndThinking(
   const panelOnly = hNorm === "codex" || hNorm === "dsh" || hNorm === "opencode" || hNorm === "factory" || (!modelCmd?.argHint && hNorm !== "omp" && hNorm !== "amp");
   if (panelOnly && (modelId || hNorm === "codex" || hNorm === "dsh")) {
     // Never write a process-global default to stand in for a live instance change.
-    if (thinkingLevel && !["codex", "dsh", "factory"].includes(hNorm)) throw new Error("该选择器没有可精确寻址的思考档位");
+    if (effectiveThinkingLevel && !["codex", "dsh", "factory"].includes(hNorm)) throw new Error("该选择器没有可精确寻址的思考档位");
     if (!modelId && !agent.model) throw new Error("无法核实当前模型");
     const targetModelId = modelId ?? agent.model;
-    const modelAliases: string[] = [];
+    let localCodex: AgentModelOption[] | undefined;
     if (hNorm === "codex" && targetModelId) {
-      const localCodex = readLocalConfiguredDetails(home).models.filter((m) => m.provider === "codex");
+      localCodex = readLocalConfiguredDetails(home).models.filter((m) => m.provider === "codex");
       const target = stripModelEffortSuffix(targetModelId).toLowerCase();
       const found = localCodex.find(m => m.id.toLowerCase() === target && m.thinkingLevels !== undefined)
         ?? localCodex.find(m => m.id.toLowerCase() === target);
@@ -3095,10 +3091,8 @@ export async function setAgentModelAndThinking(
           (found?.thinkingLevels && !found.thinkingLevels.includes(thinkingLevel)))) {
         throw new Error("该模型不支持持续模式");
       }
-      if (found?.label && !localCodex.some(m => m.id !== found.id && m.label === found.label)) {
-        modelAliases.push(found.label);
-      }
     }
+    const modelAliases = getPickerAliases(targetModelId, localCodex);
     await sendLine(hNorm === "opencode" ? "/models" : "/model");
     if (hNorm === "opencode" && targetModelId) {
       const typeFilter = async (text: string) => {
@@ -3130,38 +3124,40 @@ export async function setAgentModelAndThinking(
   if (thinkingLevel && !["amp", "factory"].includes(hNorm) && !builtin.some(c => ["/effort", "/thinking", "/reasoning", "/reasoning-effort"].includes(c.name)) && hNorm !== "gemini")
     throw new Error("当前 Harness 未声明可设置的思考档位");
 
-  const beforeScreen = agent.source === "hc" ? await transport.hc.snapshotText(agent.localId, 30).catch(() => "") : "";
+  const beforeScreen = agent.source === "hc" ? await transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES).catch(() => "") : "";
   for (let i = 0; i < plan.commands.length; i++) {
-    if (i > 0) await wait(200);
+    if (i > 0) await wait(INTER_COMMAND_DISPATCH_DELAY_MS);
     await sendLine(plan.commands[i]!);
   }
   for (const chord of plan.keys ?? []) {
-    await wait(120);
+    await wait(INTER_KEY_CHORD_DELAY_MS);
     await sendKeys(chord);
   }
   if (agent.source === "hc" && (plan.commands.length > 0 || (plan.keys?.length ?? 0) > 0)) {
-    await wait(320);
-    const afterScreen = await transport.hc.snapshotText(agent.localId, 30).catch(() => "");
-    if (endsInPanel(afterScreen)) {
-      if (modelId && !thinkingLevel && !beforeScreen.includes(afterScreen)) {
-        await chooseVisible("model", modelId, readPicker, sendKeys); return { note: "已通过终端模型选择器提交" };
+    const poll = await pollPostSwitchScreen({
+      beforeScreen,
+      readSnapshot: () => transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES),
+      endsInPanel: (screen) => endsInPanel(screen) || pickerRows(screen, "model").length > 0,
+      isCommandErrorOutput,
+    });
+    if (poll.openedPanel) {
+      if (modelId && !effectiveThinkingLevel && !beforeScreen.includes(poll.screen)) {
+        await chooseVisible("model", modelId, readPicker, sendKeys, { aliases: getPickerAliases(modelId) });
+        const pickerThinking = thinkingLevel ?? AGY_EFFORT_SUFFIX_RE.exec(modelId)?.[2]?.toLowerCase();
+        return {
+          currentModel: modelId,
+          ...(pickerThinking ? { currentThinking: pickerThinking } : {}),
+          note: "已通过终端模型选择器提交",
+        };
       }
-      // Leave the visible chooser or consent prompt intact for manual interaction.
       if (modelId || thinkingLevel) {
         throw new Error(`未能直接应用切换，${agent.harness} 弹出了选择面板（可能不支持该参数）`);
       }
     }
-    if (afterScreen && afterScreen !== beforeScreen) {
-      const beforeSet = new Set(beforeScreen.split("\n").map((l) => l.trim()).filter(Boolean));
-      const newLines = afterScreen
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l && !beforeSet.has(l))
-        .slice(0, 6)
-        .join("\n");
-      if (isCommandErrorOutput(newLines)) {
-        throw new Error(newLines.split("\n")[0] || "切换模型或思考等级失败");
-      }
+    if (poll.errorLine) throw new Error(poll.errorLine || "切换模型或思考等级失败");
+    if (allowBlindLegacyEffortFallback && thinkingLevel && !beforeScreen.trim() && !poll.screen.trim()) {
+      await wait(INTER_COMMAND_DISPATCH_DELAY_MS);
+      await sendLine(`/effort ${thinkingLevel}`);
     }
   }
 

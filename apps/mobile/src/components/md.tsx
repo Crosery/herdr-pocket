@@ -17,7 +17,15 @@ import { isSafeMarkdownLink, parseClickableFileTarget, preprocessMarkdownFileLin
 import { fixCjkEmphasis } from "../lib/markdown";
 import { isMermaidFenceInfo } from "../lib/mermaidOffline";
 import { MobileMermaidBlock } from "./MobileMermaidBlock";
+import {
+  createMdTableRules,
+  isNumericTableCellContext,
+  preventNumericDecimalWrap,
+  TABULAR_NUMS_TEXT_STYLE,
+  type MdTableAstNode,
+} from "./MdTableBlock";
 import { installMarkdownImageRule, markdownImageKind } from "../lib/markdownImages";
+export { preventNumericDecimalWrap } from "./MdTableBlock";
 import {
   decodeHtmlEntities,
   normalizeMarkdownHtml,
@@ -539,6 +547,12 @@ const RULES = {
       ) => React.ReactNode
     )(node, children, parent, styles, inheritedStyles);
   },
+  ...createMdTableRules(),
+  code_inline: (node: MdAstNode, _children: unknown, parent: MdTableAstNode[], styles: StyleMap, inheritedStyles: object = {}) => {
+    const raw = node.content ?? "";
+    const tabular = isNumericTableCellContext(parent, raw) ? TABULAR_NUMS_TEXT_STYLE : undefined;
+    return <Text key={node.key} style={[inheritedStyles, styles.code_inline, tabular]}>{preventNumericDecimalWrap(raw)}</Text>;
+  },
   textgroup: (node: MdAstNode, children: React.ReactNode, _parent: unknown, styles: StyleMap) => (
     <Text key={node.key} selectable style={styles.textgroup}>
       {children}
@@ -563,9 +577,10 @@ const RULES = {
       if (task) content = task.rest;
     }
     if (!content) return null;
+    const tabular = isNumericTableCellContext(parent as MdTableAstNode[], content) ? TABULAR_NUMS_TEXT_STYLE : undefined;
     return (
-      <Text key={node.key} style={[inheritedStyles, styles.text]}>
-        {content}
+      <Text key={node.key} style={[inheritedStyles, styles.text, tabular]}>
+        {preventNumericDecimalWrap(content)}
       </Text>
     );
   },
@@ -631,7 +646,9 @@ function compiledStyleFor(style: StyleMap): StyleMap {
     const baseRule =
       k === "code_inline"
         ? { ...lib.styles[k], borderWidth: 0, borderColor: "transparent", padding: 0 }
-        : lib.styles[k];
+        : k === "th" || k === "td" || k === "tr" || k === "table"
+          ? {}
+          : lib.styles[k];
     merged[k] = { ...baseRule, ...StyleSheet.flatten(style[k]) };
   }
   for (const k of Object.keys(merged)) merged[`_VIEW_SAFE_${k}`] = lib.removeTextStyleProps(merged[k]!);

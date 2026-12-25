@@ -83,6 +83,138 @@ export function takeScannedInvite(server: string, code: string): boolean {
 
 import { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } from "./mobileFilePreviewTelemetry";
 
+/**
+ * RPC timeout (ms) for `agent.setModel`: live TUI model switching under heavy host load
+ * includes prompt clear, slash dispatch, progressive screen polling, and picker navigation.
+ */
+export const AGENT_SET_MODEL_RPC_TIMEOUT_MS = 30_000;
+/** Calm non-error notice shown when `agent.setModel` timed out and terminal state is still being reconciled. */
+export const MODEL_SWITCH_TIMEOUT_PENDING_NOTICE = "切换指令已发出，正在核对终端状态";
+/** Bounded automatic retry base delays (ms) when mobile cold-start `session.events` hits a transient error. */
+export const MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS = [800, 1_800, 3_500] as const;
+/** Maximum jitter (ms) added to mobile cold-start `session.events` auto-retry delays. */
+export const MOBILE_COLD_START_EVENTS_RETRY_JITTER_MS = 400;
+
+const MOBILE_MODEL_SWITCH_TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|请求超时|超时|没有及时回应/i;
+const MOBILE_TRANSIENT_EVENTS_ERROR_RE =
+  /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\beconnreset\b|\beconnrefused\b|\bfetch\s+failed\b|\bnetwork\b|(?::\s*5\d\d(?:\s|$)|\bHTTP\s+5\d\d\b)|请求超时|超时|没有及时回应/i;
+const MOBILE_COOLDOWN_EVENTS_ERROR_RE = /\buniflo\s+events\s+cooldown\b|\bevents\s+cooldown\b/i;
+const MOBILE_MODEL_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+
+/** True when a mobile `agent.setModel` RPC failure represents a transport/RPC timeout. */
+export function isMobileModelSwitchTimeoutError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "string") return MOBILE_MODEL_SWITCH_TIMEOUT_RE.test(err);
+  if (typeof err !== "object") return false;
+  const rec = err as { code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof rec.code === "string" ? rec.code.trim().toLowerCase() : "";
+  const name = typeof rec.name === "string" ? rec.name.trim() : "";
+  const msg = typeof rec.message === "string" ? rec.message : "";
+  return code === "timeout" || name === "TimeoutError" || name === "AbortError" || MOBILE_MODEL_SWITCH_TIMEOUT_RE.test(msg);
+}
+
+function normMobileModel(raw: string | undefined): string {
+  return (raw ?? "").trim().toLowerCase();
+}
+
+function mobileModelLeaf(id: string): string {
+  const slash = id.lastIndexOf("/");
+  return slash >= 0 ? id.slice(slash + 1) : id;
+}
+
+/** True when an observed `agent.models` snapshot already matches the requested model/thinking switch. */
+export function doesMobileObservedModelMatchTarget(
+  requested: { modelId?: string; thinkingLevel?: string },
+  observed: { currentModel?: string; currentThinking?: string } | null | undefined,
+): boolean {
+  if (!observed) return false;
+  const wantModel = normMobileModel(requested.modelId);
+  const wantThinking = normMobileModel(requested.thinkingLevel);
+  if (!wantModel && !wantThinking) return false;
+  if (wantModel) {
+    const obsModel = normMobileModel(observed.currentModel);
+    if (!obsModel) return false;
+    const exact = reqEquals(wantModel, obsModel);
+    if (!exact) return false;
+  }
+  if (wantThinking) {
+    const explicit = normMobileModel(observed.currentThinking);
+    const inferred = MOBILE_MODEL_EFFORT_SUFFIX_RE.exec(normMobileModel(observed.currentModel))?.[2]?.toLowerCase() ?? "";
+    if ((explicit || inferred) !== wantThinking) return false;
+  }
+  return true;
+}
+
+function reqEquals(wantModel: string, obsModel: string): boolean {
+  if (wantModel === obsModel) return true;
+  if (!wantModel.includes("/") || !obsModel.includes("/")) {
+    return mobileModelLeaf(wantModel) === mobileModelLeaf(obsModel);
+  }
+  return false;
+}
+
+export type MobileModelSwitchTimeoutReconcileResult<T extends { currentModel?: string; currentThinking?: string }> =
+  | { outcome: "confirmed"; observed: T }
+  | { outcome: "pending"; notice: string; observed?: T };
+
+/**
+ * Performs a read-only `agent.models` refresh check when mobile `agent.setModel` times out.
+ * Returns `"confirmed"` when the terminal already moved to the target selection; otherwise
+ * returns a calm pending notice instead of alarming the user with a hard failure.
+ */
+export async function reconcileMobileModelSwitchAfterTimeout<
+  T extends { currentModel?: string; currentThinking?: string },
+>(opts: {
+  requested: { modelId?: string; thinkingLevel?: string };
+  fetchModels: () => Promise<T | null | undefined>;
+}): Promise<MobileModelSwitchTimeoutReconcileResult<T>> {
+  try {
+    const observed = await opts.fetchModels();
+    if (observed && doesMobileObservedModelMatchTarget(opts.requested, observed)) {
+      return { outcome: "confirmed", observed };
+    }
+    return {
+      outcome: "pending",
+      notice: MODEL_SWITCH_TIMEOUT_PENDING_NOTICE,
+      ...(observed ? { observed } : {}),
+    };
+  } catch {
+    return {
+      outcome: "pending",
+      notice: MODEL_SWITCH_TIMEOUT_PENDING_NOTICE,
+    };
+  }
+}
+
+/** True when mobile cold-start `session.events` should perform a bounded jittered auto-retry. */
+export function shouldAutoRetryMobileColdStartEvents(
+  failureCount: number,
+  err: unknown,
+  hasRenderedRows: boolean,
+): boolean {
+  if (hasRenderedRows) return false;
+  if (failureCount < 0 || failureCount >= MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS.length) return false;
+  if (!err) return false;
+  const msg = typeof err === "string" ? err : typeof err === "object" && err && "message" in err ? String((err as { message?: unknown }).message ?? "") : "";
+  const code = typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code ?? "").toLowerCase() : "";
+  if (code === "uniflo_cooldown" || code === "cooldown" || MOBILE_COOLDOWN_EVENTS_ERROR_RE.test(msg)) return false;
+  return code === "timeout" || MOBILE_TRANSIENT_EVENTS_ERROR_RE.test(msg);
+}
+
+/** Computes bounded jittered retry delay (ms) for mobile cold-start `session.events`. */
+export function computeMobileEventsRetryDelayMs(
+  attemptIndex: number,
+  random: () => number = Math.random,
+): number {
+  const clampedIdx = Math.min(
+    MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS.length - 1,
+    Math.max(0, attemptIndex),
+  );
+  const base = MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS[clampedIdx]!;
+  const frac = Math.min(1, Math.max(0, random()));
+  return base + Math.floor(frac * MOBILE_COLD_START_EVENTS_RETRY_JITTER_MS);
+}
+
 /** Relay messages are already written for people; only fill in when there is none. */
 export function friendlyError(e: unknown): string {
   if (e instanceof RelayError) return e.message || "出了点小问题，再试一次吧";

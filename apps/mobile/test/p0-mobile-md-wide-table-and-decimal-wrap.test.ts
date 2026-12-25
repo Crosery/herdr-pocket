@@ -1,0 +1,367 @@
+/**
+ * Permanent P0 Regression & Compiled Light/Dark Component Render Suite:
+ * 1. Mobile Markdown 12-column wide tables wrapped in horizontal `<ScrollView nestedScrollEnabled showsHorizontalScrollIndicator>`,
+ *    content-estimated column minWidth/maxWidth (never collapsing into vertical 1-char stacks),
+ *    distinct header surface & Light/Dark border parity, and `tabular-nums` on numeric cells.
+ * 2. Pure `preventNumericDecimalWrap()` protecting `38.2%` / `78.7%` / `0.0%` / `1.2.3` in prose &
+ *    `code_inline` display nodes while keeping fenced `fence`/`code_block` & copied text 100% raw.
+ * 3. `MdTableBlock.tsx` purity guardrail: ZERO direct imports of `expo-system-ui`, `../theme/theme`, or `./pocket`.
+ * 4. Mobile `session.ts` 30s model-switch timeout constant, read-only timeout reconciliation, and
+ *    bounded jittered cold-start `session.events` auto-retry (0 overwrite when rows already exist).
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  findNodes,
+  flattenStyle,
+  installMobileTsxHooks,
+  MOBILE_ROOT,
+  nodePath,
+  type RenderedNode,
+} from "./_tsxRenderHelper.mjs";
+
+const HOST_KEY = "__HP_B17_MOBILE_MD_TABLE_HOST__";
+const DARK_KEY = "__HP_B17_MOBILE_MD_TABLE_DARK__";
+const COPIED_KEY = "__HP_B17_MOBILE_MD_TABLE_COPIED__";
+const renderHost = createInteractiveReactHost();
+(globalThis as Record<string, unknown>)[HOST_KEY] = renderHost;
+(globalThis as Record<string, unknown>)[DARK_KEY] = false;
+(globalThis as Record<string, unknown>)[COPIED_KEY] = [] as string[];
+
+const mdDisplayPkgLink = nodePath.join(MOBILE_ROOT, "node_modules", "react-native-markdown-display", "package.json");
+
+installMobileTsxHooks({
+  namespace: "hp-b17-mobile-md-table",
+  resolveOverride(specifier, context) {
+    const parent = context?.parentURL ?? "";
+    if (parent.includes("MdTableBlock.tsx") && (specifier === "expo-system-ui" || specifier === "../theme/theme" || specifier === "./pocket")) {
+      throw new Error(`MdTableBlock.tsx must never directly import ${specifier}`);
+    }
+    if (specifier === "../theme/theme") {
+      return { url: "virtual-hp-b17-mobile-md-table:theme-hook", shortCircuit: true };
+    }
+    if (specifier === "./MobileMermaidBlock") {
+      return { url: "virtual-hp-b17-mobile-md-table:mermaid-stub", shortCircuit: true };
+    }
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    "react-native": `
+      import { createElement } from "react";
+      export const Platform = { OS: "ios", constants: { interfaceIdiom: "phone" }, select: (m) => m.ios ?? m.default };
+      export const StyleSheet = {
+        create: (obj) => obj,
+        flatten: (st) => {
+          if (!st) return {};
+          if (!Array.isArray(st)) return st;
+          return Object.assign({}, ...st.filter(Boolean).map((x) => StyleSheet.flatten(x)));
+        },
+      };
+      export function View(props) { return createElement("View", props, props?.children); }
+      export function Text(props) { return createElement("Text", props, props?.children); }
+      export function ScrollView(props) { return createElement("ScrollView", props, props?.children); }
+      export function Pressable(props) { return createElement("Pressable", props, props?.children); }
+      export function Image(props) { return createElement("Image", props); }
+    `,
+    "@expo/vector-icons": `
+      import { createElement } from "react";
+      export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }
+    `,
+    "expo-clipboard": `
+      export async function setStringAsync(text) {
+        globalThis[${JSON.stringify(COPIED_KEY)}].push(text);
+      }
+    `,
+    "expo-haptics": `
+      export async function selectionAsync() {}
+    `,
+    "react-native-reanimated": `
+      export const Easing = { bezier: () => (t) => t, linear: (t) => t, ease: (t) => t, inOut: (x) => x };
+      export default {};
+    `,
+    "theme-hook": `
+      import { makePalette } from ${JSON.stringify(new URL("../src/theme/tokens.ts", import.meta.url).href)};
+      export function usePalette() {
+        return makePalette(Boolean(globalThis[${JSON.stringify(DARK_KEY)}]));
+      }
+    `,
+    "mermaid-stub": `
+      import { createElement } from "react";
+      export function MobileMermaidBlock(props) { return createElement("MobileMermaidBlock", props); }
+    `,
+    "react-native-markdown-display": `
+      import { createElement } from "react";
+      import { realpathSync } from "node:fs";
+      import { createRequire } from "node:module";
+      const req = createRequire(realpathSync(${JSON.stringify(mdDisplayPkgLink)}));
+      export const MarkdownIt = req("markdown-it");
+      export const styles = {
+        body: {}, text: {}, textgroup: {}, paragraph: {},
+        code_inline: { borderWidth: 1, borderColor: "#CCCCCC", padding: 10 },
+        table: { borderWidth: 1, borderColor: "#000000" },
+        thead: {}, tbody: {},
+        tr: { borderBottomWidth: 1, borderColor: "#000000", flexDirection: "row" },
+        th: { flex: 1, padding: 5 },
+        td: { flex: 1, padding: 5 },
+      };
+      export function removeTextStyleProps(s) { return s; }
+      export const renderRules = {
+        body: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.body }, ch),
+        paragraph: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.paragraph }, ch),
+        textgroup: (n, ch, _p, s) => createElement("Text", { key: n.key, style: s.textgroup }, ch),
+        text: (n, _ch, _p, s, inh) => createElement("Text", { key: n.key, style: [inh, s.text] }, n.content),
+        strong: (n, ch, _p, s) => createElement("Text", { key: n.key, style: s.strong }, ch),
+        em: (n, ch, _p, s) => createElement("Text", { key: n.key, style: s.em }, ch),
+        code_inline: (n, _ch, _p, s, inh) => createElement("Text", { key: n.key, style: [inh, s.code_inline] }, n.content),
+        fence: (n, _ch, _p, s) => createElement("Text", { key: n.key, style: s.fence }, n.content),
+        code_block: (n, _ch, _p, s) => createElement("Text", { key: n.key, style: s.code_block }, n.content),
+        blockquote: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.blockquote }, ch),
+        bullet_list: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.bullet_list }, ch),
+        ordered_list: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.ordered_list }, ch),
+        list_item: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.list_item }, ch),
+        table: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.table }, ch),
+        thead: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.thead }, ch),
+        tbody: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.tbody }, ch),
+        tr: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.tr }, ch),
+        th: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.th }, ch),
+        td: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.td }, ch),
+        softbreak: (n) => createElement("Text", { key: n.key }, "\\n"),
+        hardbreak: (n) => createElement("Text", { key: n.key }, "\\n"),
+        unknown: () => null,
+      };
+      function tokensToAst(tokens) {
+        let seq = 0;
+        const root = { key: "root", type: "body", children: [] };
+        const stack = [root];
+        for (const tok of tokens) {
+          if (tok.nesting === 1) {
+            const type = tok.type.replace(/_open$/, "");
+            const parent = stack[stack.length - 1];
+            const node = { key: "k" + (++seq), type, index: parent.children.length, content: tok.content || "", children: [], attributes: {} };
+            parent.children.push(node);
+            stack.push(node);
+          } else if (tok.nesting === -1) {
+            if (stack.length > 1) stack.pop();
+          } else if (tok.type === "inline" && Array.isArray(tok.children)) {
+            const parent = stack[stack.length - 1];
+            const tg = { key: "k" + (++seq), type: "textgroup", index: parent.children.length, content: "", children: [] };
+            for (const ch of tok.children) {
+              tg.children.push({ key: "k" + (++seq), type: ch.type, index: tg.children.length, content: ch.content || "", sourceInfo: ch.info, info: ch.info, children: [] });
+            }
+            parent.children.push(tg);
+          } else {
+            const parent = stack[stack.length - 1];
+            parent.children.push({ key: "k" + (++seq), type: tok.type, index: parent.children.length, content: tok.content || "", sourceInfo: tok.info, info: tok.info, children: [] });
+          }
+        }
+        return root.children;
+      }
+      export class AstRenderer {
+        constructor(rules, style) { this._rules = rules; this._style = style; }
+        renderNode(node, parents) {
+          const fn = this._rules[node.type] || this._rules.unknown;
+          const nextParents = [node, ...parents];
+          const ch = (node.children || []).map((c) => this.renderNode(c, nextParents));
+          return fn(node, ch, parents, this._style, {});
+        }
+        render = (nodes) => this.renderNode({ key: "body", type: "body", children: nodes }, []);
+      }
+      export function parser(source, render, md) {
+        return render(tokensToAst(md.parse(source, {})));
+      }
+    `,
+    "./relay": `
+      export class RelayError extends Error { constructor(code, message) { super(message); this.code = code; } }
+      export const pairDevice = async () => ({});
+      export const normalizeServer = (s) => s;
+      export const revokeDevice = async () => {};
+      export const startLink = () => {};
+      export const stopLink = () => {};
+    `,
+    "./linkRestart": `export const pairingMustRestartLink = () => false;`,
+    "./auth": `export const clearToken = async () => {}; export const loadToken = async () => null; export const saveToken = async () => {};`,
+    "./mock": `export const isMockServer = () => false;`,
+    "./store": `export const useSettings = { getState: () => ({ server: "", deviceId: "", set() {}, signOut() {} }) };`,
+    "./mobileFilePreviewTelemetry": `export const createMobileFilePreviewTrace = () => ({}); export const formatMobilePreviewRouteBadge = () => "";`,
+  },
+});
+
+const {
+  computeTableColumnLayout,
+  MD_TABLE_COL_MAX_WIDTH,
+  MD_TABLE_COL_MIN_WIDTH,
+  NUMERIC_WRAP_WORD_JOINER,
+  preventNumericDecimalWrap,
+} = (await import("../src/components/MdTableBlock.tsx")) as typeof import("../src/components/MdTableBlock.tsx");
+const { Md } = (await import("../src/components/md.tsx")) as unknown as {
+  Md: (props: { children: string; style: Record<string, object> }) => unknown;
+};
+const { makePalette } = (await import("../src/theme/tokens.ts")) as typeof import("../src/theme/tokens.ts");
+const {
+  AGENT_SET_MODEL_RPC_TIMEOUT_MS,
+  computeMobileEventsRetryDelayMs,
+  isMobileModelSwitchTimeoutError,
+  MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS,
+  MOBILE_COLD_START_EVENTS_RETRY_JITTER_MS,
+  MODEL_SWITCH_TIMEOUT_PENDING_NOTICE,
+  reconcileMobileModelSwitchAfterTimeout,
+  shouldAutoRetryMobileColdStartEvents,
+} = (await import("../src/lib/session.ts")) as typeof import("../src/lib/session.ts");
+
+function buildTableStyles(dark: boolean) {
+  const p = makePalette(dark);
+  return {
+    body: { color: p.ink },
+    table: { borderColor: p.divider, backgroundColor: p.surface, borderRadius: 12 },
+    thead: { backgroundColor: p.surface2 },
+    tbody: { backgroundColor: p.surface },
+    tr: { borderBottomColor: p.divider },
+    th: { borderRightColor: p.lineSoft, color: p.ink },
+    td: { borderRightColor: p.lineSoft, color: p.ink },
+    code_inline: { color: p.accentText, backgroundColor: p.lineSoft },
+  };
+}
+
+test("MdTableBlock.tsx loaded cleanly at runtime with zero expo-system-ui / theme / pocket imports", () => {
+  assert.equal(typeof preventNumericDecimalWrap, "function");
+  assert.equal(typeof computeTableColumnLayout, "function");
+  assert.ok(MD_TABLE_COL_MIN_WIDTH >= 64);
+  assert.ok(MD_TABLE_COL_MAX_WIDTH >= MD_TABLE_COL_MIN_WIDTH);
+});
+
+test("preventNumericDecimalWrap locks decimals & percentages cleanly without altering prose words or double-inserting", () => {
+  const wj = NUMERIC_WRAP_WORD_JOINER;
+  assert.equal(preventNumericDecimalWrap("命中率 38.2%，缓存 78.7%，错误 0.0%"), `命中率 38${wj}.${wj}2${wj}%，缓存 78${wj}.${wj}7${wj}%，错误 0${wj}.${wj}0${wj}%`);
+  assert.equal(preventNumericDecimalWrap("版本 1.2.3 发布"), `版本 1${wj}.${wj}2${wj}.${wj}3 发布`);
+  assert.equal(preventNumericDecimalWrap("foo.bar end. Next"), "foo.bar end. Next");
+  // Idempotent on already-protected strings
+  const once = preventNumericDecimalWrap("38.2% 78.7% 0.0%");
+  assert.equal(preventNumericDecimalWrap(once), once);
+});
+
+test("Compiled <Md> renders 12-column wide table with horizontal ScrollView, non-crushed widths, Light/Dark parity, tabular-nums, and raw fenced code", () => {
+  const twelveColMarkdown = [
+    "缓存命中率 `38.2%`，总进度 78.7%，失败率 0.0%。",
+    "",
+    "| 服务模块 | 环境 | QPS | 命中率 | 错误率 | P50延迟 | P95延迟 | P99延迟 | 内存占用 | CPU占比 | 重试次数 | 状态说明 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| 网关路由核心 | 生产 | 1,240 | 38.2% | 0.0% | 12.5ms | 28.4ms | 45.1ms | 256MB | 18.4% | 0 | 运行稳定正常 |",
+    "| 对话事件同步 | 生产 | 890 | 78.7% | 0.0% | 9.2ms | 19.0ms | 34.8ms | 192MB | 14.2% | 2 | 延迟表现优秀 |",
+    "",
+    "```ts",
+    "export const RATIO = 38.2;",
+    "export const PCT = '78.7% / 0.0%';",
+    "```",
+  ].join("\n");
+
+  const headerBgByTheme: Record<string, unknown> = {};
+  const borderByTheme: Record<string, unknown> = {};
+
+  for (const [themeLabel, isDark] of [["light", false], ["dark", true]] as const) {
+    (globalThis as Record<string, unknown>)[DARK_KEY] = isDark;
+    (globalThis as Record<string, unknown>)[COPIED_KEY] = [];
+    renderHost.reset();
+
+    const tree = renderHost.render(Md, {
+      children: twelveColMarkdown,
+      style: buildTableStyles(isDark),
+    }) as RenderedNode[];
+
+    // 1. Horizontal ScrollView wrapping the 12-column table
+    const scrollNodes = findNodes(tree, (n) => n.tag === "ScrollView" && n.props?.testID === "md-table-scroll");
+    assert.equal(scrollNodes.length, 1, `${themeLabel}: table must be wrapped in horizontal ScrollView`);
+    assert.equal(scrollNodes[0]!.props?.horizontal, true);
+    assert.equal(scrollNodes[0]!.props?.nestedScrollEnabled, true);
+    assert.equal(scrollNodes[0]!.props?.showsHorizontalScrollIndicator, true);
+
+    const container = findNodes(tree, (n) => n.props?.testID === "md-table-container")[0];
+    assert.ok(container, `${themeLabel}: table container must render`);
+    const containerStyle = flattenStyle(container.props?.style);
+    assert.ok(
+      typeof containerStyle.minWidth === "number" && containerStyle.minWidth >= 12 * MD_TABLE_COL_MIN_WIDTH,
+      `${themeLabel}: 12-column table minWidth (${String(containerStyle.minWidth)}) must prevent 1-char vertical collapse`,
+    );
+    borderByTheme[themeLabel] = containerStyle.borderColor;
+
+    // 2. Distinct header surface background
+    const headNode = findNodes(tree, (n) => n.props?.testID === "md-table-head")[0];
+    assert.ok(headNode);
+    const headStyle = flattenStyle(headNode.props?.style);
+    headerBgByTheme[themeLabel] = headStyle.backgroundColor;
+    assert.notEqual(headStyle.backgroundColor, containerStyle.backgroundColor, `${themeLabel}: thead bg must be distinct from tbody`);
+
+    // 3. Every one of the 12 header cells has sane minWidth/maxWidth & zero flex:1 squeeze
+    for (let col = 0; col < 12; col += 1) {
+      const th = findNodes(tree, (n) => n.props?.testID === `md-table-th-${col}`)[0];
+      assert.ok(th, `${themeLabel}: missing header col ${col}`);
+      const thStyle = flattenStyle(th.props?.style);
+      assert.ok(typeof thStyle.minWidth === "number" && thStyle.minWidth >= MD_TABLE_COL_MIN_WIDTH);
+      assert.ok(typeof thStyle.maxWidth === "number" && thStyle.maxWidth <= MD_TABLE_COL_MAX_WIDTH);
+      assert.equal(thStyle.flexShrink, 0);
+    }
+
+    // 4. Numeric body cells apply tabular-nums & decimal Word Joiner protection
+    const pctCell = findNodes(tree, (n) => n.props?.testID === "md-table-td-3")[0];
+    assert.ok(pctCell, `${themeLabel}: missing numeric percentage cell`);
+    const pctTexts = findNodes([pctCell], (n) => n.tag === "Text");
+    const hasTabular = pctTexts.some((t) => {
+      const fv = flattenStyle(t.props?.style).fontVariant;
+      return Array.isArray(fv) && fv.includes("tabular-nums");
+    });
+    assert.equal(hasTabular, true, `${themeLabel}: numeric table cells must enable fontVariant: ["tabular-nums"]`);
+    assert.ok(collectText([pctCell]).includes(`38${NUMERIC_WRAP_WORD_JOINER}.${NUMERIC_WRAP_WORD_JOINER}2${NUMERIC_WRAP_WORD_JOINER}%`));
+
+    // 5. Prose and inline code protect 38.2% / 78.7% / 0.0%, while fenced code & copied text have ZERO \u2060!
+    const allRenderedText = collectText(tree);
+    assert.ok(allRenderedText.includes(`78${NUMERIC_WRAP_WORD_JOINER}.${NUMERIC_WRAP_WORD_JOINER}7${NUMERIC_WRAP_WORD_JOINER}%`));
+    assert.ok(allRenderedText.includes(`0${NUMERIC_WRAP_WORD_JOINER}.${NUMERIC_WRAP_WORD_JOINER}0${NUMERIC_WRAP_WORD_JOINER}%`));
+
+    const copyBtn = findNodes(tree, (n) => n.tag === "Pressable" && collectText([n]).includes("复制"))[0];
+    assert.ok(copyBtn, `${themeLabel}: CodeFenceBlock copy button must render`);
+    (copyBtn.props?.onPress as () => void)();
+    const copied = (globalThis as Record<string, unknown>)[COPIED_KEY] as string[];
+    assert.equal(copied.length, 1);
+    assert.equal(copied[0], "export const RATIO = 38.2;\nexport const PCT = '78.7% / 0.0%';");
+    assert.equal(copied[0]!.includes(NUMERIC_WRAP_WORD_JOINER), false, "fenced code copy payload must have 0 Word Joiner pollution");
+  }
+
+  assert.notEqual(headerBgByTheme.light, headerBgByTheme.dark, "Light & Dark table headers must bind distinct theme tokens");
+  assert.notEqual(borderByTheme.light, borderByTheme.dark, "Light & Dark table borders must bind distinct theme tokens");
+  assert.equal(computeTableColumnLayout(undefined).totalWidth, 0);
+});
+
+test("Mobile session.ts exports 30s model-switch timeout, read-only timeout reconciliation, and bounded jittered cold-start auto-retry", async () => {
+  assert.equal(AGENT_SET_MODEL_RPC_TIMEOUT_MS, 30_000);
+  assert.equal(MODEL_SWITCH_TIMEOUT_PENDING_NOTICE, "切换指令已发出，正在核对终端状态");
+  assert.equal(isMobileModelSwitchTimeoutError({ code: "timeout", message: "timed out" }), true);
+  assert.equal(isMobileModelSwitchTimeoutError(new Error("请求超时")), true);
+  assert.equal(isMobileModelSwitchTimeoutError({ code: "unsupported", message: "unsupported" }), false);
+
+  const confirmed = await reconcileMobileModelSwitchAfterTimeout({
+    requested: { modelId: "gemini-4-neon-xhigh", thinkingLevel: "xhigh" },
+    fetchModels: async () => ({ currentModel: "gemini-4-neon-xhigh", currentThinking: "xhigh" }),
+  });
+  assert.equal(confirmed.outcome, "confirmed");
+
+  const pending = await reconcileMobileModelSwitchAfterTimeout({
+    requested: { modelId: "gemini-4-neon-xhigh", thinkingLevel: "xhigh" },
+    fetchModels: async () => ({ currentModel: "gemini-4-neon-high", currentThinking: "high" }),
+  });
+  assert.equal(pending.outcome, "pending");
+  assert.equal(pending.notice, MODEL_SWITCH_TIMEOUT_PENDING_NOTICE);
+
+  // Cold-start bounded jittered retry: retries transient timeout when 0 rows exist, NEVER when rows already exist or cooldown active.
+  assert.equal(shouldAutoRetryMobileColdStartEvents(0, new Error("request timed out"), false), true);
+  assert.equal(shouldAutoRetryMobileColdStartEvents(MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS.length, new Error("request timed out"), false), false);
+  assert.equal(shouldAutoRetryMobileColdStartEvents(0, new Error("request timed out"), true), false);
+  assert.equal(shouldAutoRetryMobileColdStartEvents(0, new Error("uniflo events cooldown (2 failures)"), false), false);
+
+  const d0 = computeMobileEventsRetryDelayMs(0, () => 0.5);
+  assert.equal(d0, MOBILE_COLD_START_EVENTS_RETRY_DELAYS_MS[0] + Math.floor(0.5 * MOBILE_COLD_START_EVENTS_RETRY_JITTER_MS));
+});
