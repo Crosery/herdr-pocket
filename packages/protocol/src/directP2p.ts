@@ -18,6 +18,8 @@ export const DIRECT_UDP_REPLAY_WINDOW_SIZE = 64;
 export const DIRECT_UDP_MAX_ENDPOINTS = 8;
 export const DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS = 5_000;
 export const DIRECT_UDP_WIRE_VERSION = 1;
+export const DIRECT_UDP_CIPHER_CHACHA20 = 1;
+export const DIRECT_UDP_CIPHER_AES256GCM = 2;
 export const DIRECT_UDP_DNS_BYPASS_RESOLVERS = ["223.5.5.5", "119.29.29.29"] as const;
 export const DIRECT_UDP_DNS_PORT = 53;
 
@@ -31,7 +33,14 @@ export interface DirectUdpPunchOffer {
   stunUrls?: string[];
 }
 export type DirectTransportRouteKind = "local" | "lan-p2p" | "vpn-p2p" | "mapped-tcp-p2p" | "native-udp-p2p" | "webrtc-p2p";
-export interface DirectUdpPunchParams { sessionToken: string; nonce: string; viewerEndpoints: DirectUdpEndpoint[]; }
+export type DirectUdpCipherSuite = typeof DIRECT_UDP_CIPHER_CHACHA20 | typeof DIRECT_UDP_CIPHER_AES256GCM;
+export interface DirectUdpPunchParams {
+  sessionToken: string;
+  nonce: string;
+  viewerEndpoints: DirectUdpEndpoint[];
+  /** Negotiated AEAD cipher suite (1 = ChaCha20-Poly1305, 2 = AES-256-GCM). */
+  cipherSuite?: DirectUdpCipherSuite;
+}
 export interface DirectUdpPunchResult {
   accepted: boolean;
   hostPort: number;
@@ -183,7 +192,7 @@ export function formatDirectRouteLabel(kind: DirectTransportRouteKind | "relay")
     case "vpn-p2p": return { label: "VPN 直连", shortLabel: "VPN" };
     case "mapped-tcp-p2p": return { label: "直连(路由器映射)", shortLabel: "映射直连" };
     case "native-udp-p2p": return { label: "直连(UDP穿透)", shortLabel: "UDP直连" };
-    case "webrtc-p2p": return { label: "WebRTC P2P", shortLabel: "P2P" };
+    case "webrtc-p2p": return { label: "WebRTC 直连", shortLabel: "WebRTC" };
     default: return { label: "中继转发", shortLabel: "中继" };
   }
 }

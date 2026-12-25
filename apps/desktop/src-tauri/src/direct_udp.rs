@@ -18,11 +18,17 @@ use std::time::{Duration, Instant};
 const PUNCH_WAVES: usize = 10;
 const PUNCH_WAVE_INTERVAL_MS: u64 = 120;
 const PUNCH_TOTAL_TIMEOUT_MS: u64 = 3_500;
+const UDP_PUNCH_RECV_SLICE_MS: u64 = 30;
 const UDP_KEEPALIVE_MS: u64 = 10_000;
 const UDP_IDLE_TIMEOUT_MS: u64 = 35_000;
 const UDP_RETRANSMIT_MS: u64 = 120;
 const UDP_MAX_PACKET_BYTES: usize = 1_200;
 const UDP_MAX_CHUNK_BYTES: usize = 1_024;
+const UDP_MAX_INFLIGHT_CHUNKS: usize = 32;
+const UDP_MAX_REORDER_CHUNKS: u32 = 64;
+const UDP_BRIDGE_IDLE_SLEEP_MS: u64 = 4;
+const UDP_BRIDGE_ACCEPT_TIMEOUT_MS: u64 = 10_000;
+const UDP_BRIDGE_ACCEPT_POLL_MS: u64 = 15;
 const UDP_SYMMETRIC_SPRAY_RADIUS: u16 = 4;
 const UDP_HEADER_BYTES: usize = 24;
 const UDP_TAG_BYTES: usize = 16;
@@ -73,6 +79,9 @@ pub(crate) fn derive_udp_keys(offer_key: &[u8], session_token: &str) -> ([u8; 32
     let mut sid = [0u8; 8]; sid.copy_from_slice(&h2.finalize()[..8]);
     (key, sid)
 }
+
+pub(crate) fn seq_lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
+pub(crate) fn seq_diff(a: u32, b: u32) -> i32 { a.wrapping_sub(b) as i32 }
 
 pub(crate) struct ReplayWindow { highest: u64, bitmap: u64 }
 impl ReplayWindow {
@@ -132,7 +141,7 @@ pub fn open_p2p_udp_tunnel_blocking(req: OpenP2pUdpTunnelRequest) -> Result<Dire
     if targets.is_empty() { return Err("no valid UDP punch endpoints".into()); }
 
     let (mut send_ctr, mut replay) = (1u64, ReplayWindow::new());
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(30)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(UDP_PUNCH_RECV_SLICE_MS)));
     let (deadline, mut latched, mut buf) = (Instant::now() + Duration::from_millis(PUNCH_TOTAL_TIMEOUT_MS), None, [0u8; UDP_MAX_PACKET_BYTES + 64]);
     for _ in 0..PUNCH_WAVES {
         if Instant::now() >= deadline { break; }
@@ -160,21 +169,42 @@ pub fn open_p2p_udp_tunnel_blocking(req: OpenP2pUdpTunnelRequest) -> Result<Dire
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("udp bridge bind failed: {e}"))?;
     let local_port = listener.local_addr().map_err(|e| format!("udp bridge addr: {e}"))?.port();
     let _ = req.expected_host_id;
-    std::thread::spawn(move || run_udp_tcp_bridge(listener, sock, peer, cipher, sid, send_ctr, replay));
+    std::thread::spawn(move || run_udp_tcp_bridge_with_timeout(listener, sock, peer, cipher, sid, send_ctr, replay, Duration::from_millis(UDP_BRIDGE_ACCEPT_TIMEOUT_MS)));
     Ok(DirectTunnelInfo { local_port, remote_addr: peer.ip().to_string(), remote_port: Some(peer.port()), endpoint_kind: Some("native-udp-p2p".into()) })
 }
 
-fn run_udp_tcp_bridge(listener: TcpListener, sock: UdpSocket, peer: SocketAddr, cipher: Aes256Gcm, sid: [u8; 8], mut send_ctr: u64, mut replay: ReplayWindow) {
-    let _ = listener.set_nonblocking(false);
-    let Ok((mut tcp, _)) = listener.accept() else { return };
-    let _ = tcp.set_nodelay(true); let _ = tcp.set_nonblocking(true); let _ = sock.set_nonblocking(true);
+fn run_udp_tcp_bridge_with_timeout(listener: TcpListener, sock: UdpSocket, peer: SocketAddr, cipher: Aes256Gcm, sid: [u8; 8], mut send_ctr: u64, mut replay: ReplayWindow, accept_timeout: Duration) {
+    let _ = listener.set_nonblocking(true);
+    let _ = sock.set_nonblocking(true);
+    let accept_deadline = Instant::now() + accept_timeout;
+    let mut ubuf = [0u8; UDP_MAX_PACKET_BYTES + 64];
+    let mut tcp = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                while let Ok((n, _)) = sock.recv_from(&mut ubuf) {
+                    if let Some((UDP_PKT_CLOSE, _)) = open_udp_frame(&cipher, &sid, UDP_DIR_HOST_TO_VIEWER, &ubuf[..n], &mut replay) {
+                        drop(listener); return;
+                    }
+                }
+                if Instant::now() >= accept_deadline {
+                    if let Some(pkt) = seal_udp_frame(&cipher, &sid, UDP_PKT_CLOSE, UDP_DIR_VIEWER_TO_HOST, send_ctr, &[]) { let _ = sock.send_to(&pkt, peer); }
+                    drop(listener); return;
+                }
+                std::thread::sleep(Duration::from_millis(UDP_BRIDGE_ACCEPT_POLL_MS));
+            }
+            Err(_) => { drop(listener); return; }
+        }
+    };
+    drop(listener); // Release listening FD immediately once the single local WS bridge connects.
+    let _ = tcp.set_nodelay(true); let _ = tcp.set_nonblocking(true);
     let (mut next_send_seq, mut next_recv_seq) = (0u32, 0u32);
     let (mut inflight, mut reorder): (BTreeMap<u32, (Vec<u8>, Instant)>, BTreeMap<u32, Vec<u8>>) = (BTreeMap::new(), BTreeMap::new());
     let (mut last_rx, mut last_ka) = (Instant::now(), Instant::now());
-    let (mut tbuf, mut ubuf) = ([0u8; UDP_MAX_CHUNK_BYTES], [0u8; UDP_MAX_PACKET_BYTES + 64]);
+    let mut tbuf = [0u8; UDP_MAX_CHUNK_BYTES];
     loop {
         let mut active = false;
-        if inflight.len() < 32 {
+        if inflight.len() < UDP_MAX_INFLIGHT_CHUNKS {
             match tcp.read(&mut tbuf) {
                 Ok(0) => {
                     if let Some(pkt) = seal_udp_frame(&cipher, &sid, UDP_PKT_CLOSE, UDP_DIR_VIEWER_TO_HOST, send_ctr, &[]) { let _ = sock.send_to(&pkt, peer); }
@@ -197,11 +227,12 @@ fn run_udp_tcp_bridge(listener: TcpListener, sock: UdpSocket, peer: SocketAddr, 
             active = true; last_rx = Instant::now();
             match ptype {
                 UDP_PKT_CLOSE => { let _ = tcp.shutdown(Shutdown::Both); return; }
-                UDP_PKT_ACK if payload.len() >= 4 => { let ack = u32::from_be_bytes(payload[0..4].try_into().unwrap()); inflight.retain(|&s, _| s >= ack); }
+                UDP_PKT_ACK if payload.len() >= 4 => { let ack = u32::from_be_bytes(payload[0..4].try_into().unwrap()); inflight.retain(|&s, _| !seq_lt(s, ack)); }
                 UDP_PKT_DATA if payload.len() >= 8 => {
                     let (seq, ack) = (u32::from_be_bytes(payload[0..4].try_into().unwrap()), u32::from_be_bytes(payload[4..8].try_into().unwrap()));
-                    inflight.retain(|&s, _| s >= ack);
-                    if seq >= next_recv_seq && seq < next_recv_seq.saturating_add(64) { reorder.entry(seq).or_insert_with(|| payload[8..].to_vec()); }
+                    inflight.retain(|&s, _| !seq_lt(s, ack));
+                    let delta = seq_diff(seq, next_recv_seq);
+                    if delta >= 0 && (delta as u32) < UDP_MAX_REORDER_CHUNKS { reorder.entry(seq).or_insert_with(|| payload[8..].to_vec()); }
                     while let Some(chunk) = reorder.remove(&next_recv_seq) {
                         next_recv_seq = next_recv_seq.wrapping_add(1);
                         let _ = tcp.set_nonblocking(false);
@@ -225,7 +256,7 @@ fn run_udp_tcp_bridge(listener: TcpListener, sock: UdpSocket, peer: SocketAddr, 
             last_ka = now;
             if let Some(pkt) = seal_udp_frame(&cipher, &sid, UDP_PKT_KEEPALIVE, UDP_DIR_VIEWER_TO_HOST, send_ctr, &0u64.to_be_bytes()) { send_ctr += 1; let _ = sock.send_to(&pkt, peer); }
         }
-        if !active { std::thread::sleep(Duration::from_millis(4)); }
+        if !active { std::thread::sleep(Duration::from_millis(UDP_BRIDGE_IDLE_SLEEP_MS)); }
     }
     let _ = tcp.shutdown(Shutdown::Both);
 }
@@ -283,5 +314,45 @@ mod tests {
         cli.write_all(b"ping-udp").unwrap();
         let mut got = [0u8; 8]; cli.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"ping-udp");
+    }
+
+    #[test]
+    fn accept_timeout_exits_thread_sends_close_and_releases_listener_fd() {
+        let (udp_key, sid) = derive_udp_keys(&[0x55u8; 32], "tok-accept-timeout");
+        let cipher = Aes256Gcm::new_from_slice(&udp_key).unwrap();
+        let peer_sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        let _ = peer_sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let local_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            run_udp_tcp_bridge_with_timeout(listener, local_udp, peer_addr, cipher, sid, 1, ReplayWindow::new(), Duration::from_millis(120));
+        });
+        handle.join().expect("bridge thread must exit cleanly on accept timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut buf = [0u8; 256];
+        let (n, _) = peer_sock.recv_from(&mut buf).expect("peer must receive UDP_PKT_CLOSE on accept timeout");
+        let mut rw = ReplayWindow::new();
+        let verify_c = Aes256Gcm::new_from_slice(&udp_key).unwrap();
+        assert_eq!(open_udp_frame(&verify_c, &sid, UDP_DIR_VIEWER_TO_HOST, &buf[..n], &mut rw).map(|x| x.0), Some(UDP_PKT_CLOSE));
+        // Listener FD must be released (short bounded wait handles transient sibling fork()->exec() in parallel cargo test).
+        let rebind_deadline = Instant::now() + Duration::from_millis(500);
+        let mut rebound = false;
+        while Instant::now() < rebind_deadline {
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() { rebound = true; break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rebound, "listener FD on port {port} must be released after accept timeout");
+    }
+
+    #[test]
+    fn modular_u32_sequence_comparison_handles_wraparound_without_deadlock() {
+        assert!(seq_lt(u32::MAX, 0));
+        assert!(seq_lt(u32::MAX - 5, 2));
+        assert!(!seq_lt(0, u32::MAX));
+        assert_eq!(seq_diff(0, u32::MAX), 1);
+        assert_eq!(seq_diff(2, u32::MAX - 1), 4);
     }
 }

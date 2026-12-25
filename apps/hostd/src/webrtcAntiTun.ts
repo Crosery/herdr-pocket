@@ -28,6 +28,7 @@ export const ANTI_TUN_PROBE_CACHE_MAX_ENTRIES = 64;
 export const ANTI_TUN_MAX_PHYSICAL_NICS = 4;
 export const ANTI_TUN_MAX_STUN_ENDPOINTS = 4;
 export const ANTI_TUN_DEFAULT_STUN_PORT = 3478;
+export const ANTI_TUN_DIRECT_DNS_MIN_TIMEOUT_MS = 100;
 
 const TUN_ONLY_IFACE_RE = /^(?:utun|tun)/i;
 const MESH_VPN_IFACE_RE = /^(?:tailscale|wg|zt)/i;
@@ -165,7 +166,7 @@ export async function resolveStunHostAntiTunIpv4(
           bindAddress: opts?.bindAddress,
           resolvers: opts?.directDnsResolvers,
           port: opts?.directDnsPort,
-          timeoutMs: Math.max(100, timeoutMs),
+          timeoutMs: Math.max(ANTI_TUN_DIRECT_DNS_MIN_TIMEOUT_MS, timeoutMs),
         });
         return directIp && !isDisallowedStunServerIpv4(directIp) ? directIp : null;
       }

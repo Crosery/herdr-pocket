@@ -10,22 +10,27 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { describe, test } from "node:test";
 import {
   DIRECT_FROM_HOST,
+  DIRECT_UDP_CIPHER_AES256GCM,
   DirectCipher,
   type DirectAead,
   type DirectOffer,
 } from "@herdr-pocket/protocol";
 import { DirectError, DirectLink, classifyDirectLinkKind } from "../src/lib/direct.ts";
 import {
+  WEBRTC_FALLBACK_AFTER_NATIVE_UDP_MS,
   WEBRTC_STAGGER_AFTER_TCP_MS,
   WEBRTC_STAGGER_AFTER_UDP_MS,
   buildDirectTransportLadder,
   canRunNativeUdpPunch,
   computeWebRtcStaggerMs,
+  formatDirectRouteLabel,
   openNativeUdpP2pTunnel,
   prepareOfferTcpEndpoints,
+  resolveDirectHttpEndpoint,
   selectBestDirectTransportRoute,
+  shouldSuppressWebRtcForHairpin,
 } from "../src/lib/directNativeP2p.ts";
-import { describeHostTransport } from "../src/lib/networkMeta.ts";
+import { describeHostTransport, summarizeDirectError } from "../src/lib/networkMeta.ts";
 import { native } from "../src/lib/native.ts";
 
 const nodeAead: DirectAead = {
@@ -208,6 +213,90 @@ describe("P0 Track 1: Desktop Native Anti-TUN Direct P2P Routing & Telemetry", (
         }),
         (err: unknown) => err instanceof DirectError && err.code === "offline",
       );
+    } finally {
+      native.available = origAvail;
+      native.openDirectTunnel = origOpenTcp;
+      native.probePhysicalStun = origProbeStun;
+      native.openP2pUdpTunnel = origOpenUdp;
+      restoreWs();
+    }
+  });
+
+  test("Round-2 P0-3/P0-4/P0-2/P1-1: directEndpoint blocks native-udp-p2p, hairpin suppresses ONLY WebRTC, TCP win cancels UDP via AbortSignal, AES-256-GCM negotiated, zero P2P in new copy", async () => {
+    // 1. resolveDirectHttpEndpoint MUST return null for single-connection native-udp-p2p, webrtc, closed, or port<=0.
+    assert.equal(resolveDirectHttpEndpoint({ open: true, transportKind: "ws", linkKind: "native-udp-p2p", addr: "127.0.0.1", port: 51002 }), null);
+    assert.equal(resolveDirectHttpEndpoint({ open: true, transportKind: "webrtc", linkKind: "webrtc-p2p", addr: "webrtc", port: 0 }), null);
+    assert.equal(resolveDirectHttpEndpoint({ open: true, transportKind: "ws", linkKind: "lan-p2p", addr: "10.0.50.40", port: 0 }), null);
+    assert.equal(resolveDirectHttpEndpoint({ open: false, transportKind: "ws", linkKind: "mapped-tcp-p2p", addr: "203.0.113.42", port: 47421 }), null);
+    assert.deepEqual(
+      resolveDirectHttpEndpoint({ open: true, transportKind: "ws", linkKind: "mapped-tcp-p2p", addr: "127.0.0.1", port: 51001 }),
+      { addr: "127.0.0.1", port: 51001 },
+    );
+
+    // 2. Hairpin cooldown suppresses ONLY WebRTC; WebRTC fallback stagger after native UDP is 2200ms.
+    assert.equal(WEBRTC_FALLBACK_AFTER_NATIVE_UDP_MS, 2_200);
+    assert.equal(computeWebRtcStaggerMs(true, true), 2_200);
+    assert.equal(shouldSuppressWebRtcForHairpin(Date.now() + 60_000), true);
+    assert.equal(shouldSuppressWebRtcForHairpin(Date.now() - 1), false);
+    assert.equal(shouldSuppressWebRtcForHairpin(undefined), false);
+
+    // 3. summarizeDirectError Chinese translation & 0 "P2P" across all formatDirectRouteLabel outputs.
+    assert.equal(summarizeDirectError("native udp unavailable (timeout)"), "原生 UDP 穿透未通，已自动走中继转发");
+    assert.equal(summarizeDirectError("UDP hole punch timed out"), "原生 UDP 穿透未通，已自动走中继转发");
+    for (const kind of ["local", "lan-p2p", "vpn-p2p", "mapped-tcp-p2p", "native-udp-p2p", "webrtc-p2p", "relay"] as const) {
+      const lbl = formatDirectRouteLabel(kind);
+      assert.equal(/P2P/i.test(lbl.label), false, `route label for ${kind} must not contain P2P`);
+      assert.equal(/P2P/i.test(lbl.shortLabel), false, `route shortLabel for ${kind} must not contain P2P`);
+    }
+
+    // 4. openNativeUdpP2pTunnel negotiates cipherSuite=2 (AES-256-GCM) and honors AbortSignal cancellation.
+    const key = randomBytes(32);
+    const offer: DirectOffer = {
+      port: 7421,
+      addrs: ["10.0.50.40"],
+      endpoints: [{ host: "203.0.113.42", port: 47421, kind: "mapped_public" }],
+      udpPunch: { port: 47422, sessionToken: "tok-r2-abort", publicEndpoints: [{ host: "203.0.113.42", port: 47422 }] },
+      ticket: "tkt-r2",
+      key: key.toString("base64"),
+      expiresAt: Date.now() + 60_000,
+    };
+    let negotiatedSuite: number | undefined;
+    await openNativeUdpP2pTunnel(
+      "host-r2",
+      offer,
+      async (p) => {
+        negotiatedSuite = p.cipherSuite;
+        return { accepted: true, hostPort: 47422, hostEndpoints: [{ host: "203.0.113.42", port: 47422 }], sessionToken: p.sessionToken, nonce: p.nonce };
+      },
+      undefined,
+      {
+        probePhysicalStun: async () => ({ probeId: "p-r2", localPort: 53000, publicEndpoints: [{ host: "198.51.100.12", port: 53000 }] }),
+        openP2pUdpTunnel: async () => ({ localPort: 53001, remoteAddr: "203.0.113.42", remotePort: 47422, endpointKind: "native-udp-p2p" }),
+      },
+    );
+    assert.equal(negotiatedSuite, DIRECT_UDP_CIPHER_AES256GCM);
+
+    // 5. TCP win in DirectLink.open cancels in-flight native UDP punch cleanly via AbortSignal!
+    const origAvail = native.available;
+    const origOpenTcp = native.openDirectTunnel;
+    const origProbeStun = native.probePhysicalStun;
+    const origOpenUdp = native.openP2pUdpTunnel;
+    const restoreWs = installFakeDirectWebSocket(key, "host-r2", []);
+    let signalUdpCalled = false;
+    let openUdpCalled = false;
+    try {
+      native.available = () => true;
+      native.openDirectTunnel = async () => ({ localPort: 53010, remoteAddr: "203.0.113.42", remotePort: 47421, endpointKind: "mapped_public" });
+      native.probePhysicalStun = () => new Promise(() => {}); // intentionally hangs if not aborted
+      native.openP2pUdpTunnel = async () => { openUdpCalled = true; throw new Error("should never run"); };
+      const won = await DirectLink.open("host-r2", offer, { onStream: () => {}, onClose: () => {} }, {
+        signalUdpPunch: async (p) => { signalUdpCalled = true; return { accepted: true, hostPort: 47422, hostEndpoints: [], sessionToken: p.sessionToken, nonce: p.nonce }; },
+      });
+      assert.equal(won.linkKind, "mapped-tcp-p2p");
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(signalUdpCalled, false, "TCP win must cancel in-flight native UDP before signalUdpPunch runs");
+      assert.equal(openUdpCalled, false, "TCP win must prevent openP2pUdpTunnel from running");
+      won.close();
     } finally {
       native.available = origAvail;
       native.openDirectTunnel = origOpenTcp;

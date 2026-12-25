@@ -11,6 +11,8 @@ import {
   DIRECT_PORTMAP_LEASE_SECS,
   DIRECT_PORTMAP_RENEW_FRACTION,
   DIRECT_TRANSPORT_ROUTE_PRIORITY,
+  DIRECT_UDP_CIPHER_AES256GCM,
+  DIRECT_UDP_CIPHER_CHACHA20,
   DIRECT_UDP_DNS_BYPASS_RESOLVERS,
   DIRECT_UDP_DNS_PORT,
   DIRECT_UDP_IDLE_TIMEOUT_MS,
@@ -160,5 +162,11 @@ describe("P0 Track 1: Direct P2P Protocol Contract & Constants", () => {
     assert.equal(snap.routes["native-udp-p2p"].tx, 2048);
     assert.equal(snap.offRelayBytes, 3072);
     assert.equal(snap.relayBytes, 512);
+    assert.equal(DIRECT_UDP_CIPHER_CHACHA20, 1);
+    assert.equal(DIRECT_UDP_CIPHER_AES256GCM, 2);
+    for (const k of ["local", "lan-p2p", "vpn-p2p", "mapped-tcp-p2p", "native-udp-p2p", "webrtc-p2p", "relay"] as const) {
+      assert.equal(/P2P/i.test(formatDirectRouteLabel(k).label), false);
+      assert.equal(/P2P/i.test(formatDirectRouteLabel(k).shortLabel), false);
+    }
   });
 });

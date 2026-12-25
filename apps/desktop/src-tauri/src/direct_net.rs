@@ -21,9 +21,13 @@ const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQ: u16 = 0x0001;
 const STUN_BINDING_OK: u16 = 0x0101;
 const STUN_ATTR_XOR_MAPPED: u16 = 0x0020;
+const STUN_DEFAULT_PORT: u16 = 3_478;
 const STUN_PROBE_TIMEOUT_MS: u64 = 900;
+const STUN_RECV_SLICE_TIMEOUT_MS: u64 = 120;
 const DNS_BYPASS_TIMEOUT_MS: u64 = 900;
 const TCP_PROBE_TIMEOUT_MS: u64 = 1_800;
+const TCP_PREWARM_CONNECT_TIMEOUT_MS: u64 = 1_500;
+const TCP_TUNNEL_RECONNECT_TIMEOUT_MS: u64 = 2_500;
 const TCP_IO_TIMEOUT_MS: u64 = 1_200;
 const TCP_TUNNEL_RACE_MS: u64 = 3_200;
 const PREPARED_UDP_TTL_SECS: u64 = 30;
@@ -247,6 +251,48 @@ fn connect_tcp_with_nic(sa: &SocketAddr, timeout: Duration, nic: Option<&Physica
             let s = TcpStream::from_raw_fd(fd); let _ = s.set_nodelay(true); return Ok(s);
         }
     }
+    #[cfg(windows)]
+    if let (SocketAddr::V4(v4), Some(n)) = (sa, nic) {
+        if n.if_index > 0 {
+            use std::os::windows::io::FromRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                closesocket, connect, getsockopt, ioctlsocket, select, setsockopt, socket, AF_INET,
+                FD_SET, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN,
+                SOCK_STREAM, SOL_SOCKET, SO_ERROR, TIMEVAL, WSAEWOULDBLOCK, WSAGetLastError,
+            };
+            unsafe {
+                let s = socket(AF_INET as i32, SOCK_STREAM, 0);
+                if s != INVALID_SOCKET {
+                    let idx_be = n.if_index.to_be();
+                    let _ = setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, &idx_be as *const _ as *const u8, std::mem::size_of::<u32>() as i32);
+                    let mut nb: u32 = 1;
+                    let _ = ioctlsocket(s, FIONBIO, &mut nb);
+                    let mut addr: SOCKADDR_IN = std::mem::zeroed();
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = v4.port().to_be();
+                    addr.sin_addr.S_un.S_addr = u32::from(*v4.ip()).to_be();
+                    let rc = connect(s, &addr as *const _ as *const SOCKADDR, std::mem::size_of::<SOCKADDR_IN>() as i32);
+                    let mut ok = rc == 0;
+                    if !ok && WSAGetLastError() == WSAEWOULDBLOCK {
+                        let mut wfds: FD_SET = std::mem::zeroed();
+                        wfds.fd_count = 1; wfds.fd_array[0] = s;
+                        let tv = TIMEVAL { tv_sec: timeout.as_secs() as i32, tv_usec: timeout.subsec_micros() as i32 };
+                        if select(0, std::ptr::null_mut(), &mut wfds, std::ptr::null_mut(), &tv) > 0 {
+                            let (mut so_err, mut slen): (i32, i32) = (0, std::mem::size_of::<i32>() as i32);
+                            if getsockopt(s, SOL_SOCKET, SO_ERROR, &mut so_err as *mut _ as *mut u8, &mut slen) == 0 && so_err == 0 { ok = true; }
+                        }
+                    }
+                    if ok {
+                        let mut blk: u32 = 0; let _ = ioctlsocket(s, FIONBIO, &mut blk);
+                        let stream = TcpStream::from_raw_socket(s as u64); let _ = stream.set_nodelay(true);
+                        return Ok(stream);
+                    }
+                    closesocket(s);
+                    return Err(format!("{sa}: physical NIC connect timed out"));
+                }
+            }
+        }
+    }
     let _ = nic;
     TcpStream::connect_timeout(sa, timeout).map(|s| { let _ = s.set_nodelay(true); s }).map_err(|e| format!("{sa}: {e}"))
 }
@@ -346,8 +392,9 @@ pub fn decode_stun_xor_mapped_v4(pkt: &[u8], expected_tx: &[u8; 12]) -> Option<S
 }
 
 type TunnelSlot = Arc<Mutex<Option<TcpStream>>>;
-fn direct_tunnels() -> &'static Mutex<HashMap<(IpAddr, u16), (u16, TunnelSlot)>> {
-    static MAP: OnceLock<Mutex<HashMap<(IpAddr, u16), (u16, TunnelSlot)>>> = OnceLock::new();
+type NicSlot = Arc<Mutex<Option<PhysicalNic>>>;
+fn direct_tunnels() -> &'static Mutex<HashMap<(IpAddr, u16), (u16, TunnelSlot, NicSlot)>> {
+    static MAP: OnceLock<Mutex<HashMap<(IpAddr, u16), (u16, TunnelSlot, NicSlot)>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -360,22 +407,25 @@ fn pipe_bidirectional(client: TcpStream, upstream: TcpStream) {
 
 fn ensure_tunnel_listener(ip: IpAddr, port: u16, prewarmed: TcpStream, bind_nic: Option<PhysicalNic>) -> Result<u16, String> {
     let mut map = direct_tunnels().lock().map_err(|_| "direct tunnel map poisoned".to_string())?;
-    if let Some((local_port, slot)) = map.get(&(ip, port)) {
+    if let Some((local_port, slot, nic_slot)) = map.get(&(ip, port)) {
         if let Ok(mut g) = slot.lock() { *g = Some(prewarmed); }
+        if let Ok(mut ng) = nic_slot.lock() { *ng = bind_nic; }
         return Ok(*local_port);
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("bind local tunnel failed: {e}"))?;
     let local_port = listener.local_addr().map_err(|e| format!("read tunnel port failed: {e}"))?.port();
     let slot: TunnelSlot = Arc::new(Mutex::new(Some(prewarmed)));
-    let (slot_bg, remote) = (Arc::clone(&slot), SocketAddr::new(ip, port));
+    let nic_slot: NicSlot = Arc::new(Mutex::new(bind_nic));
+    let (slot_bg, nic_bg, remote) = (Arc::clone(&slot), Arc::clone(&nic_slot), SocketAddr::new(ip, port));
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let _ = conn.set_nodelay(true);
-            let (ready, nic_i) = (slot_bg.lock().ok().and_then(|mut g| g.take()), bind_nic.clone());
+            let ready = slot_bg.lock().ok().and_then(|mut g| g.take());
+            let nic_i = nic_bg.lock().ok().and_then(|g| g.clone());
             std::thread::spawn(move || {
                 let upstream = match ready {
                     Some(s) => s,
-                    None => match connect_tcp_with_nic(&remote, Duration::from_millis(2_500), nic_i.as_ref()) {
+                    None => match connect_tcp_with_nic(&remote, Duration::from_millis(TCP_TUNNEL_RECONNECT_TIMEOUT_MS), nic_i.as_ref()) {
                         Ok(s) => s, Err(_) => { let _ = conn.shutdown(Shutdown::Both); return; }
                     },
                 };
@@ -383,7 +433,7 @@ fn ensure_tunnel_listener(ip: IpAddr, port: u16, prewarmed: TcpStream, bind_nic:
             });
         }
     });
-    map.insert((ip, port), (local_port, slot));
+    map.insert((ip, port), (local_port, slot, nic_slot));
     Ok(local_port)
 }
 
@@ -437,7 +487,7 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
         };
         std::thread::spawn(move || {
             let sa = SocketAddr::new(ip, port);
-            let res = probe_direct_http_host(&sa, want.as_deref(), use_nic.as_ref()).and_then(|()| connect_tcp_with_nic(&sa, Duration::from_millis(1_500), use_nic.as_ref()).map(|s| (ip, port, kind, use_nic, s)));
+            let res = probe_direct_http_host(&sa, want.as_deref(), use_nic.as_ref()).and_then(|()| connect_tcp_with_nic(&sa, Duration::from_millis(TCP_PREWARM_CONNECT_TIMEOUT_MS), use_nic.as_ref()).map(|s| (ip, port, kind, use_nic, s)));
             let _ = tx_i.send(res);
         });
     }
@@ -476,13 +526,13 @@ pub fn probe_physical_stun_blocking(stun_urls: Vec<String>) -> Result<UdpProbeIn
     for raw in stun_urls.iter().take(4) {
         let body = raw.trim().strip_prefix("stun:").or_else(|| raw.trim().strip_prefix("STUN:")).unwrap_or(raw.trim());
         if body.starts_with('[') { continue; }
-        let (host, port) = match body.rsplit_once(':') { Some((h, p)) => (h, p.parse::<u16>().unwrap_or(3478)), None => (body, 3478) };
+        let (host, port) = match body.rsplit_once(':') { Some((h, p)) => (h, p.parse::<u16>().unwrap_or(STUN_DEFAULT_PORT)), None => (body, STUN_DEFAULT_PORT) };
         if port == 0 { continue; }
         if let Some(ip) = resolve_host_anti_tun_v4(host, nic.as_ref(), &dns_srvs, Duration::from_millis(DNS_BYPASS_TIMEOUT_MS)) {
             let _ = sock.send_to(&req, SocketAddrV4::new(ip, port));
         }
     }
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(STUN_RECV_SLICE_TIMEOUT_MS)));
     let (deadline, mut public_endpoints, mut buf) = (Instant::now() + Duration::from_millis(STUN_PROBE_TIMEOUT_MS), Vec::new(), [0u8; 256]);
     while Instant::now() < deadline && public_endpoints.is_empty() {
         if let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -542,5 +592,21 @@ mod tests {
     fn best_effort_physical_nic_udp_socket_binds_cleanly() {
         let sock = bind_physical_udp_socket(select_physical_ipv4_interface().as_ref()).expect("best-effort NIC bind");
         assert!(sock.local_addr().unwrap().port() > 0);
+    }
+    #[test]
+    fn ensure_tunnel_listener_refreshes_bind_nic_on_slot_reuse() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let c1 = TcpStream::connect(("127.0.0.1", up_port)).unwrap();
+        let _s1 = upstream.accept().unwrap();
+        let nic_a = PhysicalNic { name: "en7".into(), ipv4: Ipv4Addr::new(198, 51, 100, 10), if_index: 7 };
+        let nic_b = PhysicalNic { name: "en8".into(), ipv4: Ipv4Addr::new(198, 51, 100, 20), if_index: 8 };
+        let p1 = ensure_tunnel_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port, c1, Some(nic_a)).unwrap();
+        let c2 = TcpStream::connect(("127.0.0.1", up_port)).unwrap();
+        let _s2 = upstream.accept().unwrap();
+        let p2 = ensure_tunnel_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port, c2, Some(nic_b.clone())).unwrap();
+        assert_eq!(p1, p2);
+        let stored = direct_tunnels().lock().unwrap().get(&(IpAddr::V4(Ipv4Addr::LOCALHOST), up_port)).and_then(|e| e.2.lock().ok().and_then(|g| g.clone()));
+        assert_eq!(stored, Some(nic_b));
     }
 }

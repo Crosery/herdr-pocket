@@ -48,6 +48,7 @@ import {
   type PortalWebRtcPolicyInput,
 } from "./directRouting";
 import {
+  DIRECT_OPEN_TOTAL_BUDGET_MS,
   NATIVE_UDP_STAGGER_AFTER_TCP_MS,
   canRunNativeUdpPunch,
   computeWebRtcStaggerMs,
@@ -2071,6 +2072,8 @@ export class DirectLink {
     const stagger = (ms: number) => new Promise<void>((resolve) => { if (settled || ms <= 0) { resolve(); return; } waiters.push(resolve); timers.push(setTimeout(resolve, ms)); });
     const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
     const rtcAttempt = new AbortController();
+    const udpAttempt = new AbortController();
+    const tcpAttempt = new AbortController();
     const hasNative = native.available();
     const canNativeUdp = canRunNativeUdpPunch(offer, { hasNative, hasSignalUdpPunch: Boolean(signalUdpPunch), preferLoopback, httpsBrowser });
     if (offer && endpoints.length > 0) {
@@ -2080,7 +2083,7 @@ export class DirectLink {
           label: "tunnel",
           run: async () => {
             logger[quietProbe ? "debug" : "info"]("link.direct", `probing ${candidates.join(", ")}:${offer.port} via native tunnel`);
-            const tunnel = await openNativeTcpOrMappedTunnel(to, offer, endpoints).catch((error: unknown) => {
+            const tunnel = await openNativeTcpOrMappedTunnel(to, offer, endpoints, undefined, tcpAttempt.signal).catch((error: unknown) => {
               throw new DirectError("offline", `native tunnel unavailable (${nativeTunnelFailure(error)})`);
             });
             if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
@@ -2112,13 +2115,13 @@ export class DirectLink {
         run: async () => {
           if (endpoints.length > 0) await stagger(NATIVE_UDP_STAGGER_AFTER_TCP_MS);
           if (settled) throw new DirectError("offline", "cancelled");
-          const tunnel = await openNativeUdpP2pTunnel(to, offer, signalUdpPunch, relayStunUrls).catch((error: unknown) => {
+          const tunnel = await openNativeUdpP2pTunnel(to, offer, signalUdpPunch, relayStunUrls, { signal: udpAttempt.signal }).catch((error: unknown) => {
             throw new DirectError("offline", `native udp unavailable (${nativeTunnelFailure(error)})`);
           });
-          if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", "native udp tunnel unavailable");
+          if (settled || udpAttempt.signal.aborted || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", "native udp tunnel unavailable");
           const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
           win.endpointKind = "native-udp-p2p";
-          logger.info("link.direct", `native UDP P2P connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? "?"} (local:${tunnel.localPort})`);
+          logger.info("link.direct", `native UDP connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? "?"} (local:${tunnel.localPort})`);
           return win;
         },
       });
@@ -2137,6 +2140,7 @@ export class DirectLink {
     if (racers.length === 0) {
       throw new DirectError("offline", "这台电脑没有可直连的地址");
     }
+    timers.push(setTimeout(() => { if (!settled) { settled = true; tcpAttempt.abort(); rtcAttempt.abort(); udpAttempt.abort(); cancelStaggers(); } }, DIRECT_OPEN_TOTAL_BUDGET_MS));
 
     try {
       const win = await Promise.any(
@@ -2147,7 +2151,8 @@ export class DirectLink {
               throw new DirectError("offline", "cancelled");
             }
             settled = true;
-            if (res.kind === "ws") rtcAttempt.abort();
+            if (res.kind === "ws") { rtcAttempt.abort(); if (res.endpointKind === "native-udp-p2p") tcpAttempt.abort(); else udpAttempt.abort(); }
+            else { tcpAttempt.abort(); udpAttempt.abort(); }
             cancelStaggers();
             return res;
           }),

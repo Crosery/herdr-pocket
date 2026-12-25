@@ -62,6 +62,9 @@ export function classifyLatency(ms: number | null | undefined): LatencyQualityIn
 export function summarizeDirectError(raw: string | null | undefined): string | null {
   const s = raw?.trim();
   if (!s) return null;
+  if (/native udp|udp hole punch|udp tunnel/i.test(s)) {
+    return "原生 UDP 穿透未通，已自动走中继转发";
+  }
   if (/native tunnel unavailable|dial timed out|connect error/i.test(s)) {
     return "直连通道暂不可达（跨网段或未通 VPN），已自动走中继转发";
   }

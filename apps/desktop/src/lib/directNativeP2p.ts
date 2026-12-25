@@ -11,6 +11,7 @@
  */
 import {
   DIRECT_TRANSPORT_ROUTE_PRIORITY,
+  DIRECT_UDP_CIPHER_AES256GCM,
   buildDirectTransportLadder,
   classifyDirectRouteKind,
   formatDirectRouteLabel,
@@ -32,8 +33,11 @@ export { buildDirectTransportLadder, classifyDirectRouteKind, formatDirectRouteL
 export const NATIVE_UDP_STAGGER_AFTER_TCP_MS = 180;
 /** Stagger (ms) before starting WebRTC signaling when only TCP candidates are racing. */
 export const WEBRTC_STAGGER_AFTER_TCP_MS = 350;
-/** Stagger (ms) before starting WebRTC signaling when native Anti-TUN UDP P2P is racing. */
-export const WEBRTC_STAGGER_AFTER_UDP_MS = 600;
+/** Stagger (ms) before starting WebRTC fallback when native Anti-TUN UDP hole punching is racing (prevents 1s proxy-hairpin WebRTC preemption). */
+export const WEBRTC_FALLBACK_AFTER_NATIVE_UDP_MS = 2_200;
+export const WEBRTC_STAGGER_AFTER_UDP_MS = WEBRTC_FALLBACK_AFTER_NATIVE_UDP_MS;
+/** Hard wall-clock ceiling (ms) for a full `DirectLink.open` race across native TCP/UDP + WebRTC. */
+export const DIRECT_OPEN_TOTAL_BUDGET_MS = 8_500;
 /** Byte length of the random hex nonce sent in `direct.udp_punch` RPC handshakes. */
 const UDP_PUNCH_NONCE_BYTES = 16;
 
@@ -45,9 +49,9 @@ export function prepareOfferTcpEndpoints(offer: DirectOffer | null | undefined):
   return sanitizeDirectEndpoints(offer.endpoints, offer.addrs, offer.port);
 }
 
-/** Computes the WebRTC start stagger so native mapped-TCP and Anti-TUN UDP P2P win before proxy-hairpinned WebRTC. */
+/** Computes the WebRTC start stagger so native mapped-TCP and Anti-TUN UDP win before proxy-hairpinned WebRTC. */
 export function computeWebRtcStaggerMs(hasTcpCandidates: boolean, hasNativeUdpRacer: boolean): number {
-  if (hasNativeUdpRacer) return WEBRTC_STAGGER_AFTER_UDP_MS;
+  if (hasNativeUdpRacer) return WEBRTC_FALLBACK_AFTER_NATIVE_UDP_MS;
   if (hasTcpCandidates) return WEBRTC_STAGGER_AFTER_TCP_MS;
   return 0;
 }
@@ -59,6 +63,27 @@ export function canRunNativeUdpPunch(
 ): boolean {
   if (opts.preferLoopback || opts.httpsBrowser || !opts.hasNative || !opts.hasSignalUdpPunch) return false;
   return Boolean(offer?.udpPunch && offer.udpPunch.port > 0 && offer.udpPunch.sessionToken);
+}
+
+/**
+ * Returns the HTTP-capable direct endpoint (`{ addr, port }`) for file upload/preview/Portal HTTP traffic.
+ * Strictly returns `null` for single-connection `native-udp-p2p` bridges, `webrtc`, or invalid ports so
+ * HTTP fetches never hit a single-connection local UDP bridge and hang.
+ */
+export function resolveDirectHttpEndpoint(
+  link: { open: boolean; transportKind: string; linkKind: string; addr: string; port: number } | null | undefined,
+): { addr: string; port: number } | null {
+  if (!link?.open) return null;
+  if (link.transportKind === "webrtc" || link.linkKind === "webrtc-p2p" || link.linkKind === "native-udp-p2p") {
+    return null;
+  }
+  if (!link.addr || !Number.isInteger(link.port) || link.port <= 0) return null;
+  return { addr: link.addr, port: link.port };
+}
+
+/** True when a host's proxy-hairpin cooldown should suppress WebRTC signaling ONLY (never native TCP/UDP). */
+export function shouldSuppressWebRtcForHairpin(hairpinBlockedUntil: number | undefined, now = Date.now()): boolean {
+  return Boolean(hairpinBlockedUntil && now < hairpinBlockedUntil);
 }
 
 /** Deterministically selects the highest-priority healthy transport route (excluding hairpinned WebRTC). */
@@ -83,21 +108,36 @@ function generatePunchNonceHex(): string {
   return out;
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new Error("cancelled"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("cancelled"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+    );
+  });
+}
+
 /** Opens a native TCP tunnel racing LAN, VPN, and router-mapped public endpoints via physical-NIC binding. */
 export async function openNativeTcpOrMappedTunnel(
   to: string,
   offer: DirectOffer,
   endpoints: DirectEndpoint[],
   openFn: typeof native.openDirectTunnel = native.openDirectTunnel,
+  signal?: AbortSignal,
 ): Promise<DirectTunnelInfo | null> {
+  if (signal?.aborted) return null;
   const legacyAddrs = offer.addrs.length > 0 ? offer.addrs : endpoints.map((e) => e.host);
-  return await openFn(legacyAddrs, offer.port, to, endpoints);
+  return await raceWithAbort(openFn(legacyAddrs, offer.port, to, endpoints), signal);
 }
 
 /**
- * Executes the full Desktop Anti-TUN UDP hole-punching flow:
+ * Executes the full Desktop Anti-TUN UDP hole-punching flow with AbortSignal cancellation and AES-256-GCM cipher negotiation:
  * 1. Physical-NIC STUN discovery (`probe_physical_stun` with `IP_BOUND_IF` + Fake-IP DNS bypass)
- * 2. Relay-authenticated endpoint exchange (`direct.udp_punch`) triggering Hostd 10-wave punch
+ * 2. Relay-authenticated endpoint exchange (`direct.udp_punch`, `cipherSuite: 2`) triggering Hostd 10-wave punch
  * 3. Native 10-wave symmetric NAT UDP punch + authenticated `prflx` latching + `127.0.0.1` TCP/WS bridge
  */
 export async function openNativeUdpP2pTunnel(
@@ -108,8 +148,11 @@ export async function openNativeUdpP2pTunnel(
   deps?: {
     probePhysicalStun?: typeof native.probePhysicalStun;
     openP2pUdpTunnel?: typeof native.openP2pUdpTunnel;
+    signal?: AbortSignal;
   },
 ): Promise<DirectTunnelInfo | null> {
+  const signal = deps?.signal;
+  if (signal?.aborted) return null;
   const udp = offer.udpPunch;
   if (!udp || !udp.sessionToken || udp.port <= 0) return null;
   const probeFn = deps?.probePhysicalStun ?? native.probePhysicalStun;
@@ -119,26 +162,34 @@ export async function openNativeUdpP2pTunnel(
     ...(udp.stunUrls ?? []),
     ...selectWebRtcStunUrls({ pool: "cn" }),
   ]);
-  const probe = await probeFn(mergedStun);
+  const probe = await raceWithAbort(probeFn(mergedStun), signal);
+  if (signal?.aborted) return null;
   const nonce = generatePunchNonceHex();
   const viewerEndpoints = sanitizeDirectUdpEndpoints(probe?.publicEndpoints);
-  const punchRes = await signalUdpPunch({
-    sessionToken: udp.sessionToken,
-    nonce,
-    viewerEndpoints,
-  });
-  if (!punchRes?.accepted) return null;
+  const punchRes = await raceWithAbort(
+    signalUdpPunch({
+      sessionToken: udp.sessionToken,
+      nonce,
+      viewerEndpoints,
+      cipherSuite: DIRECT_UDP_CIPHER_AES256GCM,
+    }),
+    signal,
+  );
+  if (signal?.aborted || !punchRes?.accepted) return null;
   const hostEndpoints = sanitizeDirectUdpEndpoints([
     ...(punchRes.hostEndpoints ?? []),
     ...(udp.publicEndpoints ?? []),
   ]);
-  if (hostEndpoints.length === 0) return null;
-  return await openFn({
-    probeId: probe?.probeId ?? null,
-    hostEndpoints,
-    sessionToken: udp.sessionToken,
-    keyBase64: offer.key,
-    nonce,
-    expectedHostId: to,
-  });
+  if (hostEndpoints.length === 0 || signal?.aborted) return null;
+  return await raceWithAbort(
+    openFn({
+      probeId: probe?.probeId ?? null,
+      hostEndpoints,
+      sessionToken: udp.sessionToken,
+      keyBase64: offer.key,
+      nonce,
+      expectedHostId: to,
+    }),
+    signal,
+  );
 }

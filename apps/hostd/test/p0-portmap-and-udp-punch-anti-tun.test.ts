@@ -9,9 +9,10 @@
  * - End-to-end encrypted UDP-to-DirectServer WebSocket handshake + RFC 1035 Fake-IP DNS bypass
  */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { createServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { describe, test } from "node:test";
 import { DIRECT_PATH } from "@herdr-pocket/protocol";
 import { DirectServer } from "../src/direct.ts";
@@ -35,6 +36,8 @@ import {
   UDP_CIPHER_CHACHA20,
   UDP_DIR_HOST_TO_VIEWER,
   UDP_DIR_VIEWER_TO_HOST,
+  UDP_MAX_INFLIGHT_WINDOW,
+  UDP_PKT_ACK,
   UDP_PKT_DATA,
   UDP_PKT_PUNCH,
   UDP_PKT_PUNCH_ACK,
@@ -47,6 +50,8 @@ import {
   parseDnsAResponse,
   resolveHostDirectUdpDns,
   sealUdpPacket,
+  seqDiff32,
+  seqLt32,
 } from "../src/udpDirect.ts";
 import { classifyHostNetworkInterfaces, type HostInterfaceMap } from "../src/webrtcAntiTun.ts";
 
@@ -381,6 +386,210 @@ describe("P0 Track 1: Hostd Router Port Mapping, Anti-TUN DNS Bypass & Encrypted
       assert.equal(parseDnsAResponse(resp, 0x9999), null);
     } finally {
       await new Promise<void>((r) => dnsSrv.close(() => r()));
+    }
+  });
+
+  test("Round-2 P0-1 & P0-4: >256 KiB large-frame TCP-over-UDP sliding-window backpressure + Suite 2 AES-256-GCM punch", async () => {
+    const payloadBytes = 280 * 1024; // 280 KiB (> 256 KiB, far above old 128 KiB cliff!)
+    const bigPayload = Buffer.alloc(payloadBytes);
+    for (let i = 0; i < payloadBytes; i += 1) bigPayload[i] = (i * 31 + 17) & 0xff;
+    const expectedSha = createHash("sha256").update(bigPayload).digest("hex");
+
+    const tcpBackend = createTcpServer((sock) => {
+      let headerDone = false;
+      let acc = "";
+      sock.on("data", (chunk: Buffer) => {
+        if (headerDone) return;
+        acc += chunk.toString("latin1");
+        if (acc.includes("\r\n\r\n")) {
+          headerDone = true;
+          sock.write(bigPayload);
+        }
+      });
+    });
+    await new Promise<void>((r) => tcpBackend.listen(0, "127.0.0.1", r));
+    const tcpPort = (tcpBackend.address() as { port: number }).port;
+
+    const udpSrv = new UdpDirectServer({
+      port: 0,
+      host: "127.0.0.1",
+      tcpBridgePort: () => tcpPort,
+      getPublicEndpoints: () => [{ host: "203.0.113.42", port: 47422 }],
+    });
+    const viewer = createSocket("udp4");
+    try {
+      const udpPort = await udpSrv.start();
+      await new Promise<void>((r) => viewer.bind(0, "127.0.0.1", r));
+      const diag = udpSrv.getDiagnostics();
+      assert.equal(diag.port, udpPort);
+      assert.equal(diag.boundHost, "127.0.0.1");
+      assert.equal(diag.mappedExternalIp, "203.0.113.42");
+
+      const offerKey = randomBytes(32);
+      const ticket = "tkt-big-280k";
+      const udpOffer = udpSrv.issueOffer("viewer-big", ticket, offerKey, Date.now() + 60_000)!;
+      const sessKey = deriveUdpSessionKey(offerKey, udpOffer.sessionToken);
+      const sessSid = deriveUdpSessionId(udpOffer.sessionToken);
+
+      // Suite 2 (AES-256-GCM) negotiated in RPC -> Hostd's initial 10-wave punch datagrams MUST decrypt as Suite 2!
+      const hostWavePkt = new Promise<Buffer>((resolve) => viewer.once("message", (m) => resolve(Buffer.from(m))));
+      const punchRes = await udpSrv.handlePunchRpc("viewer-big", {
+        sessionToken: udpOffer.sessionToken,
+        nonce: "fedcba9876543210",
+        viewerEndpoints: [{ host: "127.0.0.1", port: viewer.address().port }],
+        cipherSuite: UDP_CIPHER_AES256GCM,
+      });
+      assert.equal(punchRes.accepted, true);
+      const waveOpened = openUdpPacket(await hostWavePkt, sessKey, sessSid, UDP_DIR_HOST_TO_VIEWER);
+      assert.ok(waveOpened, "Hostd punch wave must authenticate cleanly under negotiated AES-256-GCM");
+      assert.equal(waveOpened.suite, UDP_CIPHER_AES256GCM);
+      assert.equal(waveOpened.type, UDP_PKT_PUNCH);
+
+      // Complete Suite 2 punch latch & stream the 280 KiB payload back over sliding-window UDP with TCP pause/resume backpressure.
+      const recvReplay = new UdpReplayWindow();
+      const reorder = new Map<number, Buffer>();
+      const receivedParts: Buffer[] = [];
+      let nextSeq = 0;
+      let totalReceived = 0;
+      let sendCounter = 1n;
+      let maxObservedUnackedBurst = 0;
+      let unackedInFlight = 0;
+
+      const done = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`280 KiB transfer timed out at ${totalReceived}/${payloadBytes}`)), 8_000);
+        viewer.on("message", (msg) => {
+          const opened = openUdpPacket(msg, sessKey, sessSid, UDP_DIR_HOST_TO_VIEWER, recvReplay);
+          if (!opened) return;
+          if (opened.type === UDP_PKT_DATA && opened.payload.length >= 8) {
+            const seq = opened.payload.readUInt32BE(0);
+            const data = opened.payload.subarray(8);
+            if (!reorder.has(seq) && !seqLt32(seq, nextSeq)) {
+              reorder.set(seq, Buffer.from(data));
+              unackedInFlight += 1;
+              if (unackedInFlight > maxObservedUnackedBurst) maxObservedUnackedBurst = unackedInFlight;
+            }
+            while (reorder.has(nextSeq)) {
+              const part = reorder.get(nextSeq)!;
+              reorder.delete(nextSeq);
+              receivedParts.push(part);
+              totalReceived += part.length;
+              nextSeq = (nextSeq + 1) >>> 0;
+            }
+            // Send cumulative ACK every 4 chunks or on completion to exercise real sliding-window pause/resume.
+            if (unackedInFlight >= 4 || totalReceived >= payloadBytes) {
+              unackedInFlight = 0;
+              const ackBody = Buffer.alloc(4);
+              ackBody.writeUInt32BE(nextSeq, 0);
+              const ackPkt = sealUdpPacket({
+                key: sessKey, sessionId: sessSid, suite: UDP_CIPHER_AES256GCM,
+                type: UDP_PKT_ACK, direction: UDP_DIR_VIEWER_TO_HOST, counter: sendCounter++, payload: ackBody,
+              });
+              viewer.send(ackPkt, udpPort, "127.0.0.1");
+            }
+            if (totalReceived >= payloadBytes) {
+              clearTimeout(timer);
+              resolve();
+            }
+          }
+        });
+      });
+
+      const punchPkt = sealUdpPacket({
+        key: sessKey, sessionId: sessSid, suite: UDP_CIPHER_AES256GCM,
+        type: UDP_PKT_PUNCH, direction: UDP_DIR_VIEWER_TO_HOST, counter: sendCounter++, payload: Buffer.from("fedcba9876543210"),
+      });
+      await new Promise<void>((r) => viewer.send(punchPkt, udpPort, "127.0.0.1", () => r()));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(udpSrv.getLatchedPeer(udpOffer.sessionToken), { host: "127.0.0.1", port: viewer.address().port });
+
+      const reqLead = Buffer.from(`GET ${DIRECT_PATH}?ticket=${encodeURIComponent(ticket)} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
+      const dataHdr = Buffer.alloc(8);
+      dataHdr.writeUInt32BE(0, 0); dataHdr.writeUInt32BE(0, 4);
+      const dataPkt = sealUdpPacket({
+        key: sessKey, sessionId: sessSid, suite: UDP_CIPHER_AES256GCM,
+        type: UDP_PKT_DATA, direction: UDP_DIR_VIEWER_TO_HOST, counter: sendCounter++, payload: Buffer.concat([dataHdr, reqLead]),
+      });
+      await new Promise<void>((r) => viewer.send(dataPkt, udpPort, "127.0.0.1", () => r()));
+      await done;
+
+      const full = Buffer.concat(receivedParts);
+      assert.equal(full.length, payloadBytes);
+      assert.equal(createHash("sha256").update(full).digest("hex"), expectedSha);
+      assert.ok(UDP_MAX_INFLIGHT_WINDOW === 32 && maxObservedUnackedBurst <= UDP_MAX_INFLIGHT_WINDOW, `sliding window must cap unacked burst <= ${UDP_MAX_INFLIGHT_WINDOW}`);
+      assert.ok(udpSrv.getLatchedPeer(udpOffer.sessionToken), "session must remain healthy after >256 KiB transfer");
+    } finally {
+      await udpSrv.stop();
+      await new Promise<void>((r) => viewer.close(() => r()));
+      await new Promise<void>((r) => tcpBackend.close(() => r()));
+    }
+  });
+
+  test("Round-2 P1-1 & P1-3: SSDP ignores 1ms non-router TV/NAS reply and picks 30ms IGD router; 32-bit modular seq math wraps cleanly", async () => {
+    // 32-bit modular wraparound checks.
+    assert.equal(seqLt32(0xffffffff, 0), true);
+    assert.equal(seqLt32(0xfffffffe, 2), true);
+    assert.equal(seqLt32(0, 0xffffffff), false);
+    assert.equal(seqDiff32(0, 0xffffffff), 1);
+    assert.equal(seqDiff32(2, 0xfffffffe), 4);
+
+    // Mock HTTP server hosting BOTH a non-router TV/NAS XML (/tv.xml) and a real IGD router XML (/igd.xml).
+    const httpSrv = createServer((req, res) => {
+      if (req.url === "/tv.xml") {
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        res.end(`<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/ctl/AV</controlURL></service></serviceList></device></root>`);
+        return;
+      }
+      if (req.url === "/igd.xml") {
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        res.end(`<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>`);
+        return;
+      }
+      if (req.url === "/ctl/IPConn" && req.method === "POST") {
+        const act = String(req.headers.soapaction ?? "");
+        res.writeHead(200, { "Content-Type": "text/xml" });
+        if (act.includes("GetExternalIPAddress")) res.end(`<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.99</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>`);
+        else res.end(`<s:Envelope><s:Body><ok/></s:Body></s:Envelope>`);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise<void>((r) => httpSrv.listen(0, "127.0.0.1", r));
+    const httpPort = (httpSrv.address() as { port: number }).port;
+
+    const ssdpSrv = createSocket("udp4");
+    await new Promise<void>((r) => ssdpSrv.bind(0, "127.0.0.1", r));
+    const ssdpPort = ssdpSrv.address().port;
+    let replied = false;
+    ssdpSrv.on("message", (_msg, rinfo) => {
+      if (replied) return;
+      replied = true;
+      // Non-router TV/NAS replies first at ~1ms!
+      setTimeout(() => {
+        ssdpSrv.send(Buffer.from(`HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:${httpPort}/tv.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n`), rinfo.port, rinfo.address);
+      }, 1);
+      // Real IGD router replies 30ms later!
+      setTimeout(() => {
+        ssdpSrv.send(Buffer.from(`HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:${httpPort}/igd.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n`), rinfo.port, rinfo.address);
+      }, 30);
+    });
+    const deadUdp = createSocket("udp4");
+    await new Promise<void>((r) => deadUdp.bind(0, "127.0.0.1", r));
+
+    const mapper = new RouterPortMapper({
+      tcpPort: 7421, udpPort: 7422, gatewayIp: "127.0.0.1", localIp: "10.0.50.40",
+      natPmpPort: deadUdp.address().port, pcpPort: deadUdp.address().port,
+      ssdpHost: "127.0.0.1", ssdpPort, udpTimeoutMs: 60, ssdpTimeoutMs: 160, allowTestLoopback: true,
+    });
+    try {
+      const status = await mapper.start();
+      assert.equal(status.protocol, "upnp", "must ignore 1ms TV/NAS reply and succeed with 30ms IGD router");
+      assert.equal(status.externalIp, "203.0.113.99");
+      assert.equal(status.externalPort, 7421);
+      await mapper.stop();
+    } finally {
+      await new Promise<void>((r) => deadUdp.close(() => r()));
+      await new Promise<void>((r) => ssdpSrv.close(() => r()));
+      await new Promise<void>((r) => httpSrv.close(() => r()));
     }
   });
 });

@@ -22,6 +22,7 @@ export const PCP_VERSION = 2, PCP_OP_MAP = 1, PCP_PROTO_TCP = 6, PCP_PROTO_UDP =
 export const SSDP_MULTICAST_ADDR = "239.255.255.250", SSDP_MULTICAST_PORT = 1900;
 export const PORTMAP_UDP_TIMEOUT_MS = 1_500, PORTMAP_SSDP_TIMEOUT_MS = 2_000, UPNP_HTTP_TIMEOUT_MS = 2_500;
 export const UPNP_MAX_XML_BYTES = 64 * 1024, PORTMAP_MIN_RENEW_MS = 10_000;
+export const MIN_PORTMAP_LEASE_SECS = 60, MAX_SSDP_LOCATIONS = 16;
 const ROUTE_CMD_TIMEOUT_MS = 1_500;
 const TUN_OR_VPN_IFACE_RE = /^(?:utun|tun|tap|tailscale|wg|zt|ppp|ipsec)/i;
 const IPV4_RE = /\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/;
@@ -255,7 +256,10 @@ async function discoverSsdpLocations(opts: { ssdpHost: string; ssdpPort: number;
     const finish = () => { if (settled) return; settled = true; clearTimeout(timer); try { sock.close(); } catch { /* ignore */ } resolve([...found]); };
     const timer = setTimeout(finish, opts.timeoutMs); timer.unref?.();
     sock.on("error", finish);
-    sock.on("message", (msg) => { const m = /^location:\s*(.+)$/im.exec(msg.toString("utf8")); if (m?.[1]) { found.add(m[1].trim()); finish(); } });
+    sock.on("message", (msg) => {
+      const m = /^location:\s*(.+)$/im.exec(msg.toString("utf8"));
+      if (m?.[1]) { found.add(m[1].trim()); if (found.size >= MAX_SSDP_LOCATIONS) finish(); }
+    });
     sock.bind(0, opts.bindAddress, () => {
       for (const st of targets) {
         sock.send(Buffer.from(`M-SEARCH * HTTP/1.1\r\nHOST: ${SSDP_MULTICAST_ADDR}:${SSDP_MULTICAST_PORT}\r\nMAN: "ssdp:discover"\r\nMX: 1\r\nST: ${st}\r\n\r\n`), opts.ssdpPort, opts.ssdpHost, () => {});
@@ -289,12 +293,13 @@ export class RouterPortMapper {
     const m = this.active; this.active = null;
     if (!m) return;
     const natPort = this.opts.natPmpPort ?? NATPMP_DEFAULT_PORT, pcpPort = this.opts.pcpPort ?? NATPMP_DEFAULT_PORT, timeoutMs = this.opts.udpTimeoutMs ?? PORTMAP_UDP_TIMEOUT_MS;
+    const bindAddr = this.opts.allowTestLoopback ? undefined : m.localIp;
     if (m.protocol === "natpmp") {
-      await udpExchange(m.gateway, natPort, buildNatPmpMapRequest("tcp", this.opts.tcpPort, 0, 0), timeoutMs);
-      if (this.opts.udpPort && m.externalUdpPort) await udpExchange(m.gateway, natPort, buildNatPmpMapRequest("udp", this.opts.udpPort, 0, 0), timeoutMs);
+      await udpExchange(m.gateway, natPort, buildNatPmpMapRequest("tcp", this.opts.tcpPort, 0, 0), timeoutMs, bindAddr);
+      if (this.opts.udpPort && m.externalUdpPort) await udpExchange(m.gateway, natPort, buildNatPmpMapRequest("udp", this.opts.udpPort, 0, 0), timeoutMs, bindAddr);
     } else if (m.protocol === "pcp") {
-      if (m.pcpTcpNonce) await udpExchange(m.gateway, pcpPort, buildPcpMapRequest(m.localIp, "tcp", this.opts.tcpPort, 0, 0, m.pcpTcpNonce), timeoutMs);
-      if (this.opts.udpPort && m.pcpUdpNonce) await udpExchange(m.gateway, pcpPort, buildPcpMapRequest(m.localIp, "udp", this.opts.udpPort, 0, 0, m.pcpUdpNonce), timeoutMs);
+      if (m.pcpTcpNonce) await udpExchange(m.gateway, pcpPort, buildPcpMapRequest(m.localIp, "tcp", this.opts.tcpPort, 0, 0, m.pcpTcpNonce), timeoutMs, bindAddr);
+      if (this.opts.udpPort && m.pcpUdpNonce) await udpExchange(m.gateway, pcpPort, buildPcpMapRequest(m.localIp, "udp", this.opts.udpPort, 0, 0, m.pcpUdpNonce), timeoutMs, bindAddr);
     } else if (m.protocol === "upnp" && m.upnpControlUrl && m.upnpServiceType) {
       await this.upnpSoap(m.upnpControlUrl, m.upnpServiceType, "DeletePortMapping", { NewRemoteHost: "", NewExternalPort: m.externalTcpPort, NewProtocol: "TCP" });
       if (m.externalUdpPort) await this.upnpSoap(m.upnpControlUrl, m.upnpServiceType, "DeletePortMapping", { NewRemoteHost: "", NewExternalPort: m.externalUdpPort, NewProtocol: "UDP" });
@@ -324,7 +329,7 @@ export class RouterPortMapper {
     if (!isRfc1918PrivateIpv4(detected.gateway) && !(this.opts.allowTestLoopback && isLoopbackDirectHost(detected.gateway))) {
       this.lastError = "rejected non-RFC1918 gateway"; return;
     }
-    const lease = Math.max(60, Math.floor(this.opts.leaseSecs ?? DIRECT_PORTMAP_LEASE_SECS));
+    const lease = Math.max(MIN_PORTMAP_LEASE_SECS, Math.floor(this.opts.leaseSecs ?? DIRECT_PORTMAP_LEASE_SECS));
     const mapped = (await this.tryNatPmp(detected.gateway, detected.localIp, lease))
       ?? (await this.tryPcp(detected.gateway, detected.localIp, lease))
       ?? (await this.tryUpnp(detected.gateway, detected.localIp, lease, subnets));
@@ -336,30 +341,32 @@ export class RouterPortMapper {
 
   private async tryNatPmp(gateway: string, localIp: string, lease: number): Promise<ActiveMapping | null> {
     const port = this.opts.natPmpPort ?? NATPMP_DEFAULT_PORT, timeoutMs = this.opts.udpTimeoutMs ?? PORTMAP_UDP_TIMEOUT_MS;
-    const ext = parseNatPmpExternalAddrResponse((await udpExchange(gateway, port, buildNatPmpExternalAddrRequest(), timeoutMs)) ?? Buffer.alloc(0));
+    const bindAddr = this.opts.allowTestLoopback ? undefined : localIp;
+    const ext = parseNatPmpExternalAddrResponse((await udpExchange(gateway, port, buildNatPmpExternalAddrRequest(), timeoutMs, bindAddr)) ?? Buffer.alloc(0));
     if (!ext || !this.acceptExternalIp(ext.externalIp)) return null;
-    const tcp = parseNatPmpMapResponse((await udpExchange(gateway, port, buildNatPmpMapRequest("tcp", this.opts.tcpPort, this.opts.tcpPort, lease), timeoutMs)) ?? Buffer.alloc(0), "tcp");
+    const tcp = parseNatPmpMapResponse((await udpExchange(gateway, port, buildNatPmpMapRequest("tcp", this.opts.tcpPort, this.opts.tcpPort, lease), timeoutMs, bindAddr)) ?? Buffer.alloc(0), "tcp");
     if (!tcp || !isValidDirectPort(tcp.externalPort)) return null;
     let externalUdpPort: number | null = null;
     if (this.opts.udpPort && isValidDirectPort(this.opts.udpPort)) {
-      const udp = parseNatPmpMapResponse((await udpExchange(gateway, port, buildNatPmpMapRequest("udp", this.opts.udpPort, this.opts.udpPort, lease), timeoutMs)) ?? Buffer.alloc(0), "udp");
+      const udp = parseNatPmpMapResponse((await udpExchange(gateway, port, buildNatPmpMapRequest("udp", this.opts.udpPort, this.opts.udpPort, lease), timeoutMs, bindAddr)) ?? Buffer.alloc(0), "udp");
       if (udp && isValidDirectPort(udp.externalPort)) externalUdpPort = udp.externalPort;
     }
-    return { protocol: "natpmp", gateway, localIp, externalIp: ext.externalIp, externalTcpPort: tcp.externalPort, externalUdpPort, leaseSecs: Math.max(60, tcp.leaseSecs || lease) };
+    return { protocol: "natpmp", gateway, localIp, externalIp: ext.externalIp, externalTcpPort: tcp.externalPort, externalUdpPort, leaseSecs: Math.max(MIN_PORTMAP_LEASE_SECS, tcp.leaseSecs || lease) };
   }
 
   private async tryPcp(gateway: string, localIp: string, lease: number): Promise<ActiveMapping | null> {
     const port = this.opts.pcpPort ?? NATPMP_DEFAULT_PORT, timeoutMs = this.opts.udpTimeoutMs ?? PORTMAP_UDP_TIMEOUT_MS;
+    const bindAddr = this.opts.allowTestLoopback ? undefined : localIp;
     const tcpNonce = this.active?.pcpTcpNonce ?? randomBytes(12);
-    const tcp = parsePcpMapResponse((await udpExchange(gateway, port, buildPcpMapRequest(localIp, "tcp", this.opts.tcpPort, this.opts.tcpPort, lease, tcpNonce), timeoutMs)) ?? Buffer.alloc(0), tcpNonce);
+    const tcp = parsePcpMapResponse((await udpExchange(gateway, port, buildPcpMapRequest(localIp, "tcp", this.opts.tcpPort, this.opts.tcpPort, lease, tcpNonce), timeoutMs, bindAddr)) ?? Buffer.alloc(0), tcpNonce);
     if (!tcp || !isValidDirectPort(tcp.externalPort) || !this.acceptExternalIp(tcp.externalIp)) return null;
     let externalUdpPort: number | null = null, pcpUdpNonce: Buffer | undefined;
     if (this.opts.udpPort && isValidDirectPort(this.opts.udpPort)) {
       pcpUdpNonce = this.active?.pcpUdpNonce ?? randomBytes(12);
-      const udp = parsePcpMapResponse((await udpExchange(gateway, port, buildPcpMapRequest(localIp, "udp", this.opts.udpPort, this.opts.udpPort, lease, pcpUdpNonce), timeoutMs)) ?? Buffer.alloc(0), pcpUdpNonce);
+      const udp = parsePcpMapResponse((await udpExchange(gateway, port, buildPcpMapRequest(localIp, "udp", this.opts.udpPort, this.opts.udpPort, lease, pcpUdpNonce), timeoutMs, bindAddr)) ?? Buffer.alloc(0), pcpUdpNonce);
       if (udp && isValidDirectPort(udp.externalPort)) externalUdpPort = udp.externalPort;
     }
-    return { protocol: "pcp", gateway, localIp, externalIp: tcp.externalIp, externalTcpPort: tcp.externalPort, externalUdpPort, leaseSecs: Math.max(60, tcp.leaseSecs || lease), pcpTcpNonce: tcpNonce, pcpUdpNonce };
+    return { protocol: "pcp", gateway, localIp, externalIp: tcp.externalIp, externalTcpPort: tcp.externalPort, externalUdpPort, leaseSecs: Math.max(MIN_PORTMAP_LEASE_SECS, tcp.leaseSecs || lease), pcpTcpNonce: tcpNonce, pcpUdpNonce };
   }
 
   private async upnpSoap(controlUrl: URL, serviceType: string, action: string, fields: Record<string, string | number>): Promise<string | null> {

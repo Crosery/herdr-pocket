@@ -20,14 +20,18 @@ import {
   type DirectEndpoint, type DirectUdpEndpoint, type DirectUdpPunchOffer,
   type DirectUdpPunchParams, type DirectUdpPunchResult,
 } from "@herdr-pocket/protocol";
-import { RouterPortMapper } from "./portMap.ts";
+import { RouterPortMapper, collectPhysicalLanSubnets, detectDefaultLanGateway } from "./portMap.ts";
+import { classifyHostNetworkInterfaces } from "./webrtcAntiTun.ts";
 
 export const UDP_P2P_MAGIC_0 = 0x48, UDP_P2P_MAGIC_1 = 0x50, UDP_P2P_HEADER_BYTES = 24, UDP_P2P_TAG_BYTES = 16;
 export const UDP_CIPHER_CHACHA20 = 1, UDP_CIPHER_AES256GCM = 2;
 export const UDP_PKT_PUNCH = 1, UDP_PKT_PUNCH_ACK = 2, UDP_PKT_DATA = 3, UDP_PKT_ACK = 4, UDP_PKT_KEEPALIVE = 5, UDP_PKT_CLOSE = 6;
 export const UDP_DIR_VIEWER_TO_HOST = 1, UDP_DIR_HOST_TO_VIEWER = 2;
 export const UDP_DATA_SUBHEADER_BYTES = 8, UDP_MAX_CHUNK_BYTES = 1_024, UDP_DNS_BYPASS_TIMEOUT_MS = 1_200;
-const UDP_RETRANSMIT_MS = 120, UDP_TICK_MS = 80, UDP_MAX_INFLIGHT_CHUNKS = 32, UDP_MAX_REORDER_CHUNKS = 64, UDP_MAX_SESSIONS = 128;
+export const UDP_DNS_MIN_TIMEOUT_MS = 50, STUN_DNS_BYPASS_TIMEOUT_MS = 600, STUN_DEFAULT_PORT = 3_478;
+export const UDP_MAX_INFLIGHT_WINDOW = 32, UDP_MAX_REORDER_CHUNKS = 64, UDP_MAX_PENDING_QUEUE_BYTES = 2 * 1024 * 1024;
+export const UDP_STALL_UNACKED_TIMEOUT_MS = 15_000;
+const UDP_RETRANSMIT_MS = 120, UDP_TICK_MS = 80, UDP_MAX_SESSIONS = 128;
 const UDP_KEY_DOMAIN = "herdr-pocket/udp-key/v1:", UDP_SID_DOMAIN = "herdr-pocket/udp-sid/v1:";
 const DNS_HEADER_BYTES = 12, DNS_TYPE_A = 1, DNS_CLASS_IN = 1, DNS_MAX_POINTER_JUMPS = 16;
 const STUN_MAGIC_COOKIE = 0x2112a442, STUN_BINDING_REQ = 0x0001, STUN_BINDING_OK = 0x0101, STUN_HEADER_BYTES = 20;
@@ -52,9 +56,13 @@ interface UdpSessionState {
   sessionToken: string; sessionId: Buffer; sessionIdHex: string; deviceId: string; ticket: string; key: Buffer;
   expiresAt: number; suite: UdpCipherSuite; nonce: string; sendCounter: bigint; replay: UdpReplayWindow;
   peer: DirectUdpEndpoint | null; lastRxAt: number; lastKeepaliveAt: number; nextSendSeq: number; nextRecvSeq: number;
-  inflight: Map<number, { chunk: Buffer; sentAt: number }>; reorder: Map<number, Buffer>;
+  inflight: Map<number, { chunk: Buffer; sentAt: number; firstSentAt: number }>;
+  pendingQueue: Buffer[]; pendingBytes: number; bridgePaused: boolean;
+  reorder: Map<number, Buffer>;
   punchTimers: NodeJS.Timeout[]; tcpBridge: TcpSocket | null; bridgeAuthChecked: boolean; bridgeLeadBuf: Buffer; closed: boolean;
 }
+export function seqLt32(a: number, b: number): boolean { return ((a - b) | 0) < 0; }
+export function seqDiff32(a: number, b: number): number { return (a - b) | 0; }
 
 export function encodeDnsAQuery(host: string, txId = randomBytes(2).readUInt16BE(0)): { packet: Buffer; txId: number } | null {
   const clean = host.trim().replace(/\.$/, "");
@@ -113,7 +121,7 @@ export async function resolveHostDirectUdpDns(
   const query = encodeDnsAQuery(host);
   if (!query) return null;
   const resolvers = opts?.resolvers?.length ? opts.resolvers : DIRECT_UDP_DNS_BYPASS_RESOLVERS;
-  const port = opts?.port ?? DIRECT_UDP_DNS_PORT, timeoutMs = Math.max(50, opts?.timeoutMs ?? UDP_DNS_BYPASS_TIMEOUT_MS);
+  const port = opts?.port ?? DIRECT_UDP_DNS_PORT, timeoutMs = Math.max(UDP_DNS_MIN_TIMEOUT_MS, opts?.timeoutMs ?? UDP_DNS_BYPASS_TIMEOUT_MS);
   const sock = createSocket("udp4");
   return await new Promise((resolve) => {
     let settled = false;
@@ -203,6 +211,7 @@ export function openUdpPacket(
 
 export class UdpDirectServer {
   port: number | null = null;
+  boundHost: string | null = null;
   private readonly opts: UdpDirectServerOptions;
   private sock: DgramSocket | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
@@ -215,19 +224,38 @@ export class UdpDirectServer {
 
   async start(): Promise<number> {
     if (this.sock && this.port !== null) return this.port;
-    const sock = createSocket("udp4");
-    this.sock = sock;
-    sock.on("message", (msg, rinfo) => this.onDatagram(msg, rinfo));
-    sock.on("error", (err) => this.opts.log?.(`udp direct error: ${err.message}`));
-    const bound = await new Promise<number>((resolve, reject) => {
-      const onErr = (err: Error) => { this.sock = null; try { sock.close(); } catch { /* ignore */ } reject(err); };
-      sock.once("error", onErr);
-      sock.bind(this.opts.port ?? 0, this.opts.host ?? "0.0.0.0", () => { sock.off("error", onErr); resolve(sock.address().port); });
-    });
-    this.port = bound;
+    const preferredHost = this.opts.host ?? (await detectDefaultLanGateway(collectPhysicalLanSubnets()))?.localIp ?? "0.0.0.0";
+    const bindOn = async (host: string): Promise<{ sock: DgramSocket; port: number; host: string }> => {
+      const sock = createSocket("udp4");
+      sock.on("message", (msg, rinfo) => this.onDatagram(msg, rinfo));
+      const boundPort = await new Promise<number>((resolve, reject) => {
+        const onErr = (err: Error) => { try { sock.close(); } catch { /* ignore */ } reject(err); };
+        sock.once("error", onErr);
+        sock.bind(this.opts.port ?? 0, host, () => { sock.off("error", onErr); resolve(sock.address().port); });
+      });
+      sock.on("error", (err) => this.opts.log?.(`udp direct error: ${err.message}`));
+      return { sock, port: boundPort, host };
+    };
+    let bound: { sock: DgramSocket; port: number; host: string };
+    try { bound = await bindOn(preferredHost); } catch (err) {
+      if (preferredHost === "0.0.0.0" || this.opts.host) throw err;
+      bound = await bindOn("0.0.0.0");
+    }
+    this.sock = bound.sock; this.port = bound.port; this.boundHost = bound.host;
     this.tickTimer = setInterval(() => this.tick(), UDP_TICK_MS);
     this.tickTimer.unref?.();
-    return bound;
+    return bound.port;
+  }
+
+  getDiagnostics(): { port: number | null; boundHost: string | null; proxyTunActive: boolean; mappedExternalIp: string | null; reflexiveEndpoint: DirectUdpEndpoint | null; proxyExitSuspected: boolean; diagnosticNote: string | null } {
+    const cls = classifyHostNetworkInterfaces();
+    const mappedExternalIp = sanitizeDirectUdpEndpoints(this.opts.getPublicEndpoints?.())[0]?.host ?? null;
+    const reflexive = this.cachedStunEp?.ep ?? null;
+    const mismatch = Boolean(mappedExternalIp && reflexive && reflexive.host !== mappedExternalIp);
+    const proxyExitSuspected = Boolean(mismatch || (cls.hasProxyTun && (!mappedExternalIp || !reflexive)));
+    const diagnosticNote = mismatch ? "STUN 反射公网 IP 与路由器出口不一致，可能经过系统代理或海外出口"
+      : cls.hasProxyTun ? "检测到本机存在代理/TUN 虚拟网卡，已优先绑定物理局域网网卡发起探测" : null;
+    return { port: this.port, boundHost: this.boundHost, proxyTunActive: cls.hasProxyTun, mappedExternalIp, reflexiveEndpoint: reflexive, proxyExitSuspected, diagnosticNote };
   }
 
   issueOffer(deviceId: string, ticket: string, offerKey: Buffer, expiresAt: number): DirectUdpPunchOffer | undefined {
@@ -239,7 +267,8 @@ export class UdpDirectServer {
     const state: UdpSessionState = {
       sessionToken, sessionId, sessionIdHex: sessionId.toString("hex"), deviceId, ticket, key: deriveUdpSessionKey(offerKey, sessionToken),
       expiresAt, suite: UDP_CIPHER_CHACHA20, nonce: "", sendCounter: 1n, replay: new UdpReplayWindow(), peer: null,
-      lastRxAt: now, lastKeepaliveAt: now, nextSendSeq: 0, nextRecvSeq: 0, inflight: new Map(), reorder: new Map(),
+      lastRxAt: now, lastKeepaliveAt: now, nextSendSeq: 0, nextRecvSeq: 0, inflight: new Map(), pendingQueue: [],
+      pendingBytes: 0, bridgePaused: false, reorder: new Map(),
       punchTimers: [], tcpBridge: null, bridgeAuthChecked: false, bridgeLeadBuf: Buffer.alloc(0), closed: false,
     };
     this.byToken.set(sessionToken, state); this.bySid.set(state.sessionIdHex, state);
@@ -256,6 +285,7 @@ export class UdpDirectServer {
     if (!state || state.closed || state.deviceId !== deviceId || state.expiresAt < Date.now()) throw new Error("invalid or expired UDP punch session");
     if (!NONCE_HEX_RE.test(nonce)) throw new Error("invalid UDP punch nonce");
     state.nonce = nonce;
+    if (params.cipherSuite === UDP_CIPHER_AES256GCM || params.cipherSuite === UDP_CIPHER_CHACHA20) state.suite = params.cipherSuite;
     this.startPunchWaves(state, sanitizeDirectUdpEndpoints(params.viewerEndpoints), nonce);
     const known = sanitizeDirectUdpEndpoints(this.opts.getPublicEndpoints?.());
     if (known.length === 0) {
@@ -285,9 +315,10 @@ export class UdpDirectServer {
       this.pendingStun.set(txHex, (ep) => finish(ep));
       for (const u of urls.slice(0, 3)) {
         const body = u.slice(5); if (body.startsWith("[")) continue;
-        const idx = body.lastIndexOf(":"), host = idx >= 0 ? body.slice(0, idx) : body, port = idx >= 0 ? Number(body.slice(idx + 1)) : 3478;
+        const idx = body.lastIndexOf(":"), host = idx >= 0 ? body.slice(0, idx) : body, port = idx >= 0 ? Number(body.slice(idx + 1)) : STUN_DEFAULT_PORT;
         if (!isValidDirectPort(port)) continue;
-        void (/^\d+\.\d+\.\d+\.\d+$/.test(host) ? Promise.resolve(host) : resolveHostDirectUdpDns(host, { timeoutMs: 600 })).then((ip) => {
+        const bindAddress = this.boundHost && this.boundHost !== "0.0.0.0" && this.boundHost !== "127.0.0.1" ? this.boundHost : undefined;
+        void (/^\d+\.\d+\.\d+\.\d+$/.test(host) ? Promise.resolve(host) : resolveHostDirectUdpDns(host, { bindAddress, timeoutMs: STUN_DNS_BYPASS_TIMEOUT_MS })).then((ip) => {
           if (!settled && ip && this.sock) this.sock.send(req, port, ip, () => {});
         });
       }
@@ -374,7 +405,8 @@ export class UdpDirectServer {
       const seq = opened.payload.readUInt32BE(0), ackSeq = opened.payload.readUInt32BE(4);
       this.processAck(state, ackSeq);
       const chunk = opened.payload.subarray(UDP_DATA_SUBHEADER_BYTES);
-      if (seq >= state.nextRecvSeq && seq < state.nextRecvSeq + UDP_MAX_REORDER_CHUNKS && !state.reorder.has(seq)) state.reorder.set(seq, Buffer.from(chunk));
+      const delta = seqDiff32(seq, state.nextRecvSeq);
+      if (delta >= 0 && delta < UDP_MAX_REORDER_CHUNKS && !state.reorder.has(seq)) state.reorder.set(seq, Buffer.from(chunk));
       while (state.reorder.has(state.nextRecvSeq)) {
         const nextChunk = state.reorder.get(state.nextRecvSeq)!;
         state.reorder.delete(state.nextRecvSeq);
@@ -387,19 +419,40 @@ export class UdpDirectServer {
   }
 
   private processAck(state: UdpSessionState, ackSeq: number): void {
-    for (const seq of [...state.inflight.keys()]) if (seq < ackSeq) state.inflight.delete(seq);
+    for (const seq of [...state.inflight.keys()]) if (seqLt32(seq, ackSeq)) state.inflight.delete(seq);
+    this.flushSendWindow(state);
+    if (state.bridgePaused && state.inflight.size < UDP_MAX_INFLIGHT_WINDOW && state.pendingBytes === 0) {
+      state.bridgePaused = false;
+      state.tcpBridge?.resume();
+    }
+  }
+
+  private flushSendWindow(state: UdpSessionState): void {
+    if (!state.peer || state.closed) return;
+    while (state.inflight.size < UDP_MAX_INFLIGHT_WINDOW && state.pendingQueue.length > 0) {
+      const slice = state.pendingQueue.shift()!;
+      state.pendingBytes = Math.max(0, state.pendingBytes - slice.length);
+      const seq = state.nextSendSeq; state.nextSendSeq = (state.nextSendSeq + 1) >>> 0;
+      const body = Buffer.alloc(UDP_DATA_SUBHEADER_BYTES + slice.length);
+      body.writeUInt32BE(seq, 0); body.writeUInt32BE(state.nextRecvSeq, 4); slice.copy(body, UDP_DATA_SUBHEADER_BYTES);
+      const now = Date.now();
+      state.inflight.set(seq, { chunk: body, sentAt: now, firstSentAt: now });
+      this.sendPacket(state, state.peer, UDP_PKT_DATA, body);
+    }
   }
 
   private enqueueReliableData(state: UdpSessionState, data: Buffer): void {
     if (!state.peer || state.closed) return;
     for (let off = 0; off < data.length; off += UDP_MAX_CHUNK_BYTES) {
-      if (state.inflight.size >= UDP_MAX_INFLIGHT_CHUNKS * 4) { this.destroySession(state); return; }
-      const slice = data.subarray(off, Math.min(data.length, off + UDP_MAX_CHUNK_BYTES));
-      const seq = state.nextSendSeq; state.nextSendSeq = (state.nextSendSeq + 1) >>> 0;
-      const body = Buffer.alloc(UDP_DATA_SUBHEADER_BYTES + slice.length);
-      body.writeUInt32BE(seq, 0); body.writeUInt32BE(state.nextRecvSeq, 4); slice.copy(body, UDP_DATA_SUBHEADER_BYTES);
-      state.inflight.set(seq, { chunk: body, sentAt: Date.now() });
-      this.sendPacket(state, state.peer, UDP_PKT_DATA, body);
+      const slice = Buffer.from(data.subarray(off, Math.min(data.length, off + UDP_MAX_CHUNK_BYTES)));
+      state.pendingQueue.push(slice);
+      state.pendingBytes += slice.length;
+    }
+    if (state.pendingBytes > UDP_MAX_PENDING_QUEUE_BYTES) { this.destroySession(state); return; }
+    this.flushSendWindow(state);
+    if (state.tcpBridge && !state.bridgePaused && (state.inflight.size >= UDP_MAX_INFLIGHT_WINDOW || state.pendingBytes > 0)) {
+      state.bridgePaused = true;
+      state.tcpBridge.pause();
     }
   }
 
@@ -433,9 +486,12 @@ export class UdpDirectServer {
       if (!s.peer && s.expiresAt < now) { this.destroySession(s); continue; }
       if (s.peer && now - s.lastRxAt > DIRECT_UDP_IDLE_TIMEOUT_MS) { this.destroySession(s); continue; }
       if (s.peer) {
+        let stalled = false;
         for (const e of s.inflight.values()) {
+          if (now - e.firstSentAt >= UDP_STALL_UNACKED_TIMEOUT_MS) { stalled = true; break; }
           if (now - e.sentAt >= UDP_RETRANSMIT_MS) { e.sentAt = now; this.sendPacket(s, s.peer, UDP_PKT_DATA, e.chunk); }
         }
+        if (stalled) { this.destroySession(s); continue; }
         if (now - s.lastKeepaliveAt >= DIRECT_UDP_KEEPALIVE_MS) {
           s.lastKeepaliveAt = now;
           const ts = Buffer.alloc(8); ts.writeBigUInt64BE(BigInt(now), 0);
@@ -459,7 +515,7 @@ export class UdpDirectServer {
     if (this.tickTimer) { clearInterval(this.tickTimer); this.tickTimer = null; }
     this.pendingStun.clear(); this.cachedStunEp = null;
     for (const s of [...this.byToken.values()]) this.destroySession(s);
-    const sock = this.sock; this.sock = null; this.port = null;
+    const sock = this.sock; this.sock = null; this.port = null; this.boundHost = null;
     if (!sock) return;
     await new Promise<void>((resolve) => { try { sock.close(() => resolve()); } catch { resolve(); } });
   }
