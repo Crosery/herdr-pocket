@@ -2,13 +2,14 @@
  * Relay Dynamic Upstream Plugin Model Catalog Fetcher & Periodic SWR Auto-Sync.
  *
  * Security & reliability invariants:
- * - Supports draft credentials (during editing before saving) AND stored sealed credentials,
- *   with strict origin isolation: changing `baseUrl` origin in a draft NEVER inherits saved secrets.
- * - Outbound requests enforce `assertPublicHttpUrl` + DNS-pinned socket connections (or
- *   `redirect: "error"` for injected test fetchers), strict HTTP redirect rejection,
- *   `PLUGIN_MODEL_FETCH_TIMEOUT_MS` timeout, and `PLUGIN_MODEL_FETCH_MAX_BYTES` (2 MiB) cap.
- * - API keys are never embedded in URLs, fingerprints, catalog records, or error messages.
- * - Single-flight per plugin + bounded exponential backoff + `.unref()` periodic SWR timer.
+ * - Unsaved draft requests (changed provider/baseUrl/apiKey or draft overrides) run in strictly
+ *   ephemeral preview mode: they NEVER overwrite persisted `snapshots`, `failCounts`, `nextRefreshAt`,
+ *   `lastError`, SQLite, or live assistant memory.
+ * - Strict origin isolation: changing `baseUrl` origin in a draft NEVER inherits saved secrets.
+ * - Outbound requests enforce `assertPublicHttpUrl` + DNS-pinned sockets (or `redirect: "error"`
+ *   for injected test fetchers), strict HTTP redirect rejection, timeout, and 2 MiB byte cap.
+ * - Model IDs and labels are strictly sanitized against newline/prompt injection on ingress.
+ * - Endpoint switches that fail (404/403/etc.) clear stale models from the old endpoint.
  */
 import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
@@ -25,6 +26,8 @@ import {
   PLUGIN_MODEL_FETCH_TIMEOUT_MS,
   classifyPluginModelCapabilities,
   getOfficialAssistantPluginMeta,
+  sanitizeSafePluginModelId,
+  sanitizeSafePromptText,
   type PluginModelCatalogSnapshot,
   type PluginModelFetchDraftRequest,
   type PluginModelModality,
@@ -36,11 +39,20 @@ import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
 
 const PLUGIN_MODEL_CATALOGS_SETTING_KEY = "assistant.pluginModelCatalogs.v1";
 const ENDPOINT_FINGERPRINT_HEX_LEN = 16;
-const MAX_MODEL_ID_CHARS = 160;
-const MAX_MODEL_LABEL_CHARS = 160;
+const MAX_MODEL_LABEL_CHARS = 120;
 const MAX_ERROR_SNIPPET_CHARS = 180;
 const MAX_HEADERS_BYTES = 32 * 1024;
 const MAX_BACKOFF_EXPONENT = 6;
+const GEMINI_IMAGE_HINT_MIN_RANK_SCORE = 95;
+const HTTP_OK_MIN = 200;
+const HTTP_OK_MAX = 300;
+const HTTP_REDIRECT_MIN = 300;
+const HTTP_REDIRECT_MAX = 400;
+const HTTP_UNAUTHORIZED = 401;
+const HTTP_FORBIDDEN = 403;
+const HTTP_NOT_FOUND = 404;
+const HTTP_BAD_REQUEST = 400;
+const HTTP_BAD_GATEWAY = 502;
 const GEMINI_IMAGE_HINTS_RE = /(?:image|imagen|flash-image|banana)/i;
 
 export class PluginModelFetchError extends Error {
@@ -55,11 +67,13 @@ export class PluginModelFetchError extends Error {
 }
 
 export interface PluginModelCatalogUpdateMeta { isInitial: boolean; addedIds: string[]; removedIds: string[]; usedDraft: boolean; }
+export interface PluginModelFetchOutcome { snapshot: PluginModelCatalogSnapshot; ephemeral: boolean; profiledByHook: boolean; }
 
 export interface PluginModelCatalogServiceOptions {
   store?: Store;
   getPluginConfig: (pluginId: string) => PluginRuntimeConfigSlice;
   getEnabledPlugins?: () => Partial<Record<string, boolean>>;
+  hasLearnedProfiles?: (pluginId: string) => boolean;
   pluginRuntime?: AssistantPluginRuntime; fetchImpl?: typeof fetch; lookup?: LookupFn;
   allowTestLoopbackOrigins?: ReadonlySet<string>; now?: () => number; syncIntervalMs?: number; staleMs?: number;
   onCatalogUpdated?: (snapshot: PluginModelCatalogSnapshot, meta: PluginModelCatalogUpdateMeta) => void;
@@ -71,7 +85,6 @@ const originOfUrl = (raw: unknown): string | null => {
   try { return new URL(raw.trim()).origin; } catch { return null; }
 };
 const trimBaseUrl = (raw: unknown): string => (typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "");
-const normalizeModelId = (raw: string): string => raw.trim().replace(/^models\//i, "").slice(0, MAX_MODEL_ID_CHARS);
 const computeEndpointFingerprint = (provider: string, baseUrl: string): string =>
   createHash("sha256").update(`${provider.toLowerCase()}|${trimBaseUrl(baseUrl).toLowerCase()}`).digest("hex").slice(0, ENDPOINT_FINGERPRINT_HEX_LEN);
 
@@ -79,14 +92,14 @@ function buildModelsCandidateUrls(baseUrl: string, provider: string): string[] {
   const clean = trimBaseUrl(baseUrl);
   if (!clean) return [];
   if (/\/models$/i.test(clean)) return [clean];
-  const primary = `${clean}/models`;
   try {
     const parsed = new URL(clean);
     if (parsed.pathname === "" || parsed.pathname === "/") {
-      return [primary, provider === "gemini" ? `${clean}/v1beta/models` : `${clean}/v1/models`];
+      // Gemini bare origins serve `/v1beta/models` natively; try it first to avoid a 404 RTT.
+      return provider === "gemini" ? [`${clean}/v1beta/models`, `${clean}/models`] : [`${clean}/models`, `${clean}/v1/models`];
     }
   } catch { /* syntax checked downstream */ }
-  return [primary];
+  return [`${clean}/models`];
 }
 
 function extractRawUpstreamEntries(payload: unknown): Array<{ id: string; label?: string; geminiMethods?: string[] }> {
@@ -99,22 +112,23 @@ function extractRawUpstreamEntries(payload: unknown): Array<{ id: string; label?
   const out: Array<{ id: string; label?: string; geminiMethods?: string[] }> = [];
   for (const item of rawList) {
     if (typeof item === "string") {
-      const id = normalizeModelId(item);
+      const id = sanitizeSafePluginModelId(item);
       if (id) out.push({ id });
       continue;
     }
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const id = normalizeModelId(
+    const id = sanitizeSafePluginModelId(
       (typeof rec.id === "string" && rec.id) || (typeof rec.name === "string" && rec.name) || (typeof rec.model === "string" && rec.model) || "",
     );
     if (!id) continue;
-    const rawLabel = (typeof rec.displayName === "string" && rec.displayName.trim()) ||
-      (typeof rec.display_name === "string" && rec.display_name.trim()) ||
-      (typeof rec.label === "string" && rec.label.trim()) || undefined;
+    const rawLabel = (typeof rec.displayName === "string" && rec.displayName) ||
+      (typeof rec.display_name === "string" && rec.display_name) ||
+      (typeof rec.label === "string" && rec.label) || "";
+    const label = sanitizeSafePromptText(rawLabel, MAX_MODEL_LABEL_CHARS) || undefined;
     const geminiMethods = Array.isArray(rec.supportedGenerationMethods)
       ? rec.supportedGenerationMethods.filter((m): m is string => typeof m === "string") : undefined;
-    out.push({ id, ...(rawLabel ? { label: rawLabel.slice(0, MAX_MODEL_LABEL_CHARS) } : {}), ...(geminiMethods?.length ? { geminiMethods } : {}) });
+    out.push({ id, ...(label ? { label } : {}), ...(geminiMethods?.length ? { geminiMethods } : {}) });
   }
   return out;
 }
@@ -137,7 +151,7 @@ function buildSortedModelOptions(
       label: entry.label || entry.id,
       modality,
       modalityMatch: classified.modalityMatch || Boolean(geminiBoost),
-      rankScore: geminiBoost ? Math.max(classified.rankScore, 95) : classified.rankScore,
+      rankScore: geminiBoost ? Math.max(classified.rankScore, GEMINI_IMAGE_HINT_MIN_RANK_SCORE) : classified.rankScore,
       capabilities: classified.capabilities,
       strengthsZh: classified.strengthsZh,
       bestFor: classified.bestFor,
@@ -157,11 +171,11 @@ async function readFetchResponseBounded(res: Response, maxBytes: number): Promis
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     try { await res.body?.cancel(); } catch { /* ignore */ }
-    throw new PluginModelFetchError(502, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
+    throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
   }
   if (!res.body || typeof res.body.getReader !== "function") {
     const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.byteLength > maxBytes) throw new PluginModelFetchError(502, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
+    if (buf.byteLength > maxBytes) throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
     return Buffer.from(buf).toString("utf8");
   }
   const reader = res.body.getReader();
@@ -175,7 +189,7 @@ async function readFetchResponseBounded(res: Response, maxBytes: number): Promis
       total += value.byteLength;
       if (total > maxBytes) {
         try { await reader.cancel("response_too_large"); } catch { /* ignore */ }
-        throw new PluginModelFetchError(502, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
+        throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`);
       }
       chunks.push(value);
     }
@@ -209,15 +223,15 @@ function pinnedNodeHttpGet(
       },
       (res) => {
         const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400) {
+        if (status >= HTTP_REDIRECT_MIN && status < HTTP_REDIRECT_MAX) {
           res.destroy();
-          reject(new PluginModelFetchError(502, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向"));
+          reject(new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向"));
           return;
         }
         const declared = Number(res.headers["content-length"]);
         if (Number.isFinite(declared) && declared > maxBytes) {
           res.destroy();
-          reject(new PluginModelFetchError(502, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`));
+          reject(new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`));
           return;
         }
         const chunks: Buffer[] = [];
@@ -230,7 +244,7 @@ function pinnedNodeHttpGet(
           if (total > maxBytes) {
             settled = true;
             res.destroy();
-            reject(new PluginModelFetchError(502, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`));
+            reject(new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", `上游模型列表超过大小限制（>${maxBytes} 字节）`));
             return;
           }
           chunks.push(buf);
@@ -246,30 +260,26 @@ function pinnedNodeHttpGet(
 
 export class PluginModelCatalogService {
   private readonly store?: Store; private readonly getPluginConfig: (pluginId: string) => PluginRuntimeConfigSlice;
-  private readonly getEnabledPlugins?: () => Partial<Record<string, boolean>>; private readonly pluginRuntime?: AssistantPluginRuntime;
-  private readonly fetchImpl?: typeof fetch; private readonly lookup: LookupFn; private readonly allowTestLoopbackOrigins: ReadonlySet<string>;
+  private readonly getEnabledPlugins?: () => Partial<Record<string, boolean>>;
+  private readonly hasLearnedProfiles?: (pluginId: string) => boolean;
+  private readonly pluginRuntime?: AssistantPluginRuntime; private readonly fetchImpl?: typeof fetch;
+  private readonly lookup: LookupFn; private readonly allowTestLoopbackOrigins: ReadonlySet<string>;
   private readonly nowFn: () => number; private readonly syncIntervalMs: number; private readonly staleMs: number;
   private readonly onCatalogUpdated?: (snapshot: PluginModelCatalogSnapshot, meta: PluginModelCatalogUpdateMeta) => void;
   private readonly log?: (msg: string) => void;
   private readonly snapshots = new Map<string, PluginModelCatalogSnapshot>();
-  private readonly inflight = new Map<string, Promise<PluginModelCatalogSnapshot>>();
+  private readonly inflight = new Map<string, Promise<PluginModelFetchOutcome>>();
   private readonly failCounts = new Map<string, number>();
   private readonly activeControllers = new Set<AbortController>();
   private syncTimer: ReturnType<typeof setInterval> | null = null; private stopped = false;
 
   constructor(opts: PluginModelCatalogServiceOptions) {
-    this.store = opts.store;
-    this.getPluginConfig = opts.getPluginConfig;
-    this.getEnabledPlugins = opts.getEnabledPlugins;
-    this.pluginRuntime = opts.pluginRuntime;
-    this.fetchImpl = opts.fetchImpl;
+    this.store = opts.store; this.getPluginConfig = opts.getPluginConfig; this.getEnabledPlugins = opts.getEnabledPlugins;
+    this.hasLearnedProfiles = opts.hasLearnedProfiles; this.pluginRuntime = opts.pluginRuntime; this.fetchImpl = opts.fetchImpl;
     this.lookup = opts.lookup ?? ((host) => dns.lookup(host, { all: true }));
     this.allowTestLoopbackOrigins = opts.allowTestLoopbackOrigins ?? new Set();
-    this.nowFn = opts.now ?? (() => Date.now());
-    this.syncIntervalMs = opts.syncIntervalMs ?? PLUGIN_MODEL_CATALOG_SYNC_INTERVAL_MS;
-    this.staleMs = opts.staleMs ?? PLUGIN_MODEL_CATALOG_STALE_MS;
-    this.onCatalogUpdated = opts.onCatalogUpdated;
-    this.log = opts.log;
+    this.nowFn = opts.now ?? (() => Date.now()); this.syncIntervalMs = opts.syncIntervalMs ?? PLUGIN_MODEL_CATALOG_SYNC_INTERVAL_MS;
+    this.staleMs = opts.staleMs ?? PLUGIN_MODEL_CATALOG_STALE_MS; this.onCatalogUpdated = opts.onCatalogUpdated; this.log = opts.log;
     const raw = this.store?.getSetting<Record<string, PluginModelCatalogSnapshot>>(PLUGIN_MODEL_CATALOGS_SETTING_KEY);
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       for (const [id, snap] of Object.entries(raw)) {
@@ -306,30 +316,37 @@ export class PluginModelCatalogService {
 
   private resolveEffectiveCreds(pluginId: string, draft?: PluginModelFetchDraftRequest) {
     const saved = this.getPluginConfig(pluginId);
-    const usedDraft = Boolean((draft?.values && Object.keys(draft.values).length > 0) || (draft?.secrets && Object.keys(draft.secrets).length > 0));
     const savedBaseUrl = trimBaseUrl(saved.values?.baseUrl);
+    const savedProvider = (typeof saved.values?.provider === "string" && saved.values.provider.trim()) || "openai_compat";
+    const savedKey = typeof saved.secrets?.apiKey === "string" ? saved.secrets.apiKey.trim() : "";
+
     const draftBaseUrl = draft?.values && draft.values.baseUrl !== undefined ? trimBaseUrl(draft.values.baseUrl) : undefined;
+    const draftProvider = typeof draft?.values?.provider === "string" && draft.values.provider.trim() ? draft.values.provider.trim() : undefined;
+    const draftKey = typeof draft?.secrets?.apiKey === "string" ? draft.secrets.apiKey.trim() : "";
+
     const baseUrl = draftBaseUrl !== undefined ? draftBaseUrl : savedBaseUrl;
+    const provider = draftProvider || savedProvider;
     let inheritSavedSecrets = true;
     if (draftBaseUrl !== undefined && savedBaseUrl) {
       const dOrg = originOfUrl(draftBaseUrl);
       const sOrg = originOfUrl(savedBaseUrl);
       if (!dOrg || !sOrg || dOrg !== sOrg) inheritSavedSecrets = false;
     }
-    const provider =
-      (typeof draft?.values?.provider === "string" && draft.values.provider.trim()) ||
-      (typeof saved.values?.provider === "string" && saved.values.provider.trim()) ||
-      "openai_compat";
-    const apiKey =
-      (typeof draft?.secrets?.apiKey === "string" && draft.secrets.apiKey.trim()) ||
-      (inheritSavedSecrets && typeof saved.secrets?.apiKey === "string" ? saved.secrets.apiKey.trim() : "");
-    return { provider, baseUrl, apiKey, usedDraft };
+    const apiKey = draftKey || (inheritSavedSecrets ? savedKey : "");
+
+    // Treat request as ephemeral draft preview whenever any unsaved credential differs from persisted config.
+    const baseDiffers = draftBaseUrl !== undefined && draftBaseUrl !== savedBaseUrl;
+    const providerDiffers = draftProvider !== undefined && draftProvider !== savedProvider;
+    const keyDiffers = Boolean(draftKey) && draftKey !== savedKey;
+    const noSavedCreds = !savedBaseUrl || !savedKey;
+    const isEphemeralDraft = Boolean(baseDiffers || providerDiffers || keyDiffers || (noSavedCreds && (draftBaseUrl !== undefined || Boolean(draftKey))));
+    return { provider, baseUrl, apiKey, isEphemeralDraft };
   }
 
   private async requestModelsJson(urlStr: string, headers: Record<string, string>, secretValues: readonly string[]) {
     let parsed: URL;
     try { parsed = new URL(urlStr); } catch {
-      throw new PluginModelFetchError(400, "bad_request", "服务地址格式无效，请以 http:// 或 https:// 开头");
+      throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "服务地址格式无效，请以 http:// 或 https:// 开头");
     }
     let pinnedAddress: string | undefined;
     if (!this.allowTestLoopbackOrigins.has(parsed.origin)) {
@@ -340,10 +357,10 @@ export class PluginModelCatalogService {
           return records;
         });
       } catch (err) {
-        throw new PluginModelFetchError(400, "bad_request", redactPluginSecrets(err instanceof Error ? err.message : String(err), secretValues));
+        throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", redactPluginSecrets(err instanceof Error ? err.message : String(err), secretValues));
       }
     } else {
-      if (parsed.username || parsed.password) throw new PluginModelFetchError(400, "bad_request", "服务地址不能携带内嵌账号或密码");
+      if (parsed.username || parsed.password) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "服务地址不能携带内嵌账号或密码");
       pinnedAddress = parsed.hostname.replace(/^\[|\]$/g, "");
     }
 
@@ -358,18 +375,18 @@ export class PluginModelCatalogService {
           res = await this.fetchImpl(parsed.toString(), { method: "GET", headers: { Accept: "application/json", ...headers }, redirect: "error", signal: ctrl.signal });
         } catch (err) {
           if (/redirect/i.test(err instanceof Error ? err.message : String(err))) {
-            throw new PluginModelFetchError(502, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向");
+            throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向");
           }
           throw err;
         }
-        if (res.status >= 300 && res.status < 400) {
+        if (res.status >= HTTP_REDIRECT_MIN && res.status < HTTP_REDIRECT_MAX) {
           try { await res.body?.cancel(); } catch { /* ignore */ }
-          throw new PluginModelFetchError(502, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向");
+          throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", "出于安全限制，拉取模型列表禁止 HTTP 重定向");
         }
         return { status: res.status, bodyText: await readFetchResponseBounded(res, PLUGIN_MODEL_FETCH_MAX_BYTES) };
       }
       const targetAddr = pinnedAddress ?? parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-      if (!isIP(targetAddr)) throw new PluginModelFetchError(400, "bad_request", "无法解析上游服务地址");
+      if (!isIP(targetAddr)) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "无法解析上游服务地址");
       return await pinnedNodeHttpGet(parsed, targetAddr, headers, ctrl.signal, PLUGIN_MODEL_FETCH_MAX_BYTES);
     } finally {
       clearTimeout(timer);
@@ -377,57 +394,71 @@ export class PluginModelCatalogService {
     }
   }
 
-  async fetchModels(pluginId: string, opts: { draft?: PluginModelFetchDraftRequest; force?: boolean } = {}): Promise<PluginModelCatalogSnapshot> {
+  async fetchModelsWithMeta(
+    pluginId: string,
+    opts: { draft?: PluginModelFetchDraftRequest; force?: boolean } = {},
+  ): Promise<PluginModelFetchOutcome> {
     const fieldSpec = this.resolveDynamicModelField(pluginId);
-    if (!fieldSpec) throw new PluginModelFetchError(404, "not_found", `插件「${pluginId}」暂不支持动态模型列表`);
-    const hasDraft = Boolean((opts.draft?.values && Object.keys(opts.draft.values).length > 0) || (opts.draft?.secrets && Object.keys(opts.draft.secrets).length > 0));
-    if (!hasDraft && !opts.force) {
+    if (!fieldSpec) throw new PluginModelFetchError(HTTP_NOT_FOUND, "not_found", `插件「${pluginId}」暂不支持动态模型列表`);
+    const creds = this.resolveEffectiveCreds(pluginId, opts.draft);
+    if (!creds.isEphemeralDraft && !opts.force) {
       const cached = this.snapshots.get(pluginId);
-      if (cached && this.nowFn() < cached.nextRefreshAt) return cached;
+      if (cached && this.nowFn() < cached.nextRefreshAt) {
+        return { snapshot: cached, ephemeral: false, profiledByHook: false };
+      }
       const existing = this.inflight.get(pluginId);
       if (existing) return existing;
     }
-    const work = this.executeFetch(pluginId, fieldSpec.modality, opts.draft);
-    if (!hasDraft) {
+    const work = this.executeFetch(pluginId, fieldSpec.modality, creds);
+    if (!creds.isEphemeralDraft) {
       this.inflight.set(pluginId, work);
       work.finally(() => { if (this.inflight.get(pluginId) === work) this.inflight.delete(pluginId); }).catch(() => undefined);
     }
     return work;
   }
 
-  private async executeFetch(pluginId: string, modality: PluginModelModality, draft?: PluginModelFetchDraftRequest): Promise<PluginModelCatalogSnapshot> {
+  async fetchModels(pluginId: string, opts: { draft?: PluginModelFetchDraftRequest; force?: boolean } = {}): Promise<PluginModelCatalogSnapshot> {
+    const res = await this.fetchModelsWithMeta(pluginId, opts);
+    return res.snapshot;
+  }
+
+  private async executeFetch(
+    pluginId: string,
+    modality: PluginModelModality,
+    creds: { provider: string; baseUrl: string; apiKey: string; isEphemeralDraft: boolean },
+  ): Promise<PluginModelFetchOutcome> {
     const now = this.nowFn();
-    const creds = this.resolveEffectiveCreds(pluginId, draft);
     const secretsToRedact = creds.apiKey ? [creds.apiKey] : [];
-    if (!creds.baseUrl) throw new PluginModelFetchError(400, "bad_request", "请先填写服务地址后再拉取模型");
-    if (!creds.apiKey) throw new PluginModelFetchError(400, "bad_request", "请先填写 API 密钥后再拉取模型");
+    if (!creds.baseUrl) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "请先填写服务地址后再拉取模型");
+    if (!creds.apiKey) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "请先填写 API 密钥后再拉取模型");
 
     const headers: Record<string, string> = creds.provider === "gemini"
       ? { "x-goog-api-key": creds.apiKey }
       : { Authorization: `Bearer ${creds.apiKey}` };
     const candidates = buildModelsCandidateUrls(creds.baseUrl, creds.provider);
-    if (candidates.length === 0) throw new PluginModelFetchError(400, "bad_request", "服务地址格式无效");
+    if (candidates.length === 0) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "服务地址格式无效");
+    const nextFingerprint = computeEndpointFingerprint(creds.provider, creds.baseUrl);
 
     try {
       let lastRes: { status: number; bodyText: string } | null = null;
       for (let i = 0; i < candidates.length; i += 1) {
         lastRes = await this.requestModelsJson(candidates[i]!, headers, secretsToRedact);
-        if ((lastRes.status >= 200 && lastRes.status < 300) || lastRes.status !== 404) break;
+        if ((lastRes.status >= HTTP_OK_MIN && lastRes.status < HTTP_OK_MAX) || lastRes.status !== HTTP_NOT_FOUND) break;
       }
-      if (!lastRes || lastRes.status < 200 || lastRes.status >= 300) {
+      if (!lastRes || lastRes.status < HTTP_OK_MIN || lastRes.status >= HTTP_OK_MAX) {
         const snippet = redactPluginSecrets((lastRes?.bodyText ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_SNIPPET_CHARS), secretsToRedact);
         const code = lastRes?.status ?? 0;
-        const msg = code === 401 || code === 403
+        const msg = code === HTTP_UNAUTHORIZED || code === HTTP_FORBIDDEN
           ? `上游鉴权失败（HTTP ${code}），请检查 API 密钥`
           : `拉取模型列表失败（HTTP ${code}）${snippet ? `：${snippet}` : ""}`;
-        throw new PluginModelFetchError(502, "upstream_error", msg);
+        throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", msg);
       }
       let parsedPayload: unknown;
       try { parsedPayload = JSON.parse(lastRes.bodyText); } catch {
-        throw new PluginModelFetchError(502, "upstream_error", "上游返回的模型列表不是有效 JSON");
+        throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", "上游返回的模型列表不是有效 JSON");
       }
 
-      const prev = this.snapshots.get(pluginId);
+      const prev = creds.isEphemeralDraft ? undefined : this.snapshots.get(pluginId);
       const prevById = new Map((prev?.models ?? []).map((m) => [m.id, m] as const));
       const models = buildSortedModelOptions(parsedPayload, modality, prevById, now);
       const nextIds = new Set(models.map((m) => m.id));
@@ -436,36 +467,50 @@ export class PluginModelCatalogService {
       const removedIds = isInitial ? [] : [...prevById.keys()].filter((id) => !nextIds.has(id));
 
       const snapshot: PluginModelCatalogSnapshot = {
-        pluginId,
-        provider: creds.provider,
-        endpointFingerprint: computeEndpointFingerprint(creds.provider, creds.baseUrl),
-        models,
-        fetchedAt: now,
-        nextRefreshAt: now + this.staleMs,
-        addedIds,
-        removedIds,
+        pluginId, provider: creds.provider, endpointFingerprint: nextFingerprint,
+        models, fetchedAt: now, nextRefreshAt: now + this.staleMs, addedIds, removedIds,
       };
+      if (creds.isEphemeralDraft) {
+        return { snapshot, ephemeral: true, profiledByHook: false };
+      }
+
       this.failCounts.delete(pluginId);
       this.snapshots.set(pluginId, snapshot);
       this.persist();
-      if (isInitial || addedIds.length > 0 || removedIds.length > 0) {
-        try { this.onCatalogUpdated?.(snapshot, { isInitial, addedIds, removedIds, usedDraft: creds.usedDraft }); } catch (cbErr) {
+      let profiledByHook = false;
+      const missingProfiles = this.hasLearnedProfiles ? !this.hasLearnedProfiles(pluginId) : false;
+      if (isInitial || addedIds.length > 0 || removedIds.length > 0 || missingProfiles) {
+        profiledByHook = true;
+        try { this.onCatalogUpdated?.(snapshot, { isInitial, addedIds, removedIds, usedDraft: false }); } catch (cbErr) {
           this.log?.(`plugin-models: profile hook failed for ${pluginId}: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`);
         }
       }
-      return snapshot;
+      return { snapshot, ephemeral: false, profiledByHook };
     } catch (err) {
       const safeMsg = redactPluginSecrets(err instanceof Error ? err.message : String(err), secretsToRedact);
-      const fails = (this.failCounts.get(pluginId) ?? 0) + 1;
-      this.failCounts.set(pluginId, fails);
-      const backoffMs = Math.min(PLUGIN_MODEL_CATALOG_RETRY_MAX_MS, PLUGIN_MODEL_CATALOG_RETRY_MIN_MS * (2 ** Math.min(MAX_BACKOFF_EXPONENT, fails - 1)));
-      const prev = this.snapshots.get(pluginId);
-      if (prev) {
-        this.snapshots.set(pluginId, { ...prev, nextRefreshAt: now + backoffMs, lastError: safeMsg });
-        this.persist();
+      if (!creds.isEphemeralDraft) {
+        const fails = (this.failCounts.get(pluginId) ?? 0) + 1;
+        this.failCounts.set(pluginId, fails);
+        const backoffMs = Math.min(PLUGIN_MODEL_CATALOG_RETRY_MAX_MS, PLUGIN_MODEL_CATALOG_RETRY_MIN_MS * (2 ** Math.min(MAX_BACKOFF_EXPONENT, fails - 1)));
+        const prev = this.snapshots.get(pluginId);
+        if (prev) {
+          const endpointChanged = prev.endpointFingerprint !== nextFingerprint;
+          const nextSnap: PluginModelCatalogSnapshot = endpointChanged
+            ? {
+                pluginId, provider: creds.provider, endpointFingerprint: nextFingerprint,
+                models: [], fetchedAt: now, nextRefreshAt: now + backoffMs,
+                addedIds: [], removedIds: prev.models.map((m) => m.id), lastError: safeMsg,
+              }
+            : { ...prev, nextRefreshAt: now + backoffMs, lastError: safeMsg };
+          this.snapshots.set(pluginId, nextSnap);
+          this.persist();
+          if (endpointChanged && prev.models.length > 0) {
+            try { this.onCatalogUpdated?.(nextSnap, { isInitial: false, addedIds: [], removedIds: nextSnap.removedIds, usedDraft: false }); } catch { /* ignore */ }
+          }
+        }
       }
       if (err instanceof PluginModelFetchError) throw new PluginModelFetchError(err.status, err.code, safeMsg);
-      throw new PluginModelFetchError(502, "upstream_error", safeMsg || "拉取上游模型列表失败");
+      throw new PluginModelFetchError(HTTP_BAD_GATEWAY, "upstream_error", safeMsg || "拉取上游模型列表失败");
     }
   }
 
@@ -478,6 +523,13 @@ export class PluginModelCatalogService {
 
   triggerBackgroundRefresh(pluginId: string, force = false): void {
     if (this.stopped || !this.resolveDynamicModelField(pluginId)) return;
+    const cached = this.snapshots.get(pluginId);
+    if (!force && cached && !this.isStale(pluginId) && this.hasLearnedProfiles && !this.hasLearnedProfiles(pluginId)) {
+      try {
+        this.onCatalogUpdated?.(cached, { isInitial: true, addedIds: cached.models.map((m) => m.id), removedIds: [], usedDraft: false });
+      } catch { /* ignore */ }
+      return;
+    }
     const creds = this.resolveEffectiveCreds(pluginId);
     if (!creds.baseUrl || !creds.apiKey) return;
     void this.fetchModels(pluginId, { force }).catch(() => undefined);

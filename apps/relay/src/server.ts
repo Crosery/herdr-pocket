@@ -750,7 +750,8 @@ export class Relay {
     });
     this.pluginModelCatalog = new PluginModelCatalogService({
       store: this.store, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
-      getEnabledPlugins: () => this.assistant?.settings().plugins ?? {}, pluginRuntime: this.assistantPluginRuntime, log: this.log,
+      getEnabledPlugins: () => this.assistant?.settings().plugins ?? {}, hasLearnedProfiles: (id) => this.pluginCapabilityLearner.hasProfiles(id),
+      pluginRuntime: this.assistantPluginRuntime, log: this.log,
       ...(opts.pluginModelFetchImpl ? { fetchImpl: opts.pluginModelFetchImpl } : {}),
       ...(opts.pluginModelLookup ? { lookup: opts.pluginModelLookup } : {}),
       ...(opts.pluginModelAllowTestLoopbackOrigins ? { allowTestLoopbackOrigins: opts.pluginModelAllowTestLoopbackOrigins } : {}),

@@ -269,6 +269,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
       name: "video_job_status",
       description:
         "轮询异步视频任务状态（queued / running / succeeded / failed）；任务成功后自动下载并落盘 MP4 资产返回可内联播放链接。",
+      readOnly: true,
       input_schema: {
         type: "object",
         properties: {

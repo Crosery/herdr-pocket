@@ -1,5 +1,5 @@
 /**
- * Shared protocol contracts, constants, and deterministic modality classifiers for
+ * Shared protocol contracts, constants, sanitizers, and deterministic modality classifiers for
  * dynamic upstream plugin model catalogs and usage-driven assistant capability learning.
  */
 
@@ -25,24 +25,25 @@ export const PLUGIN_MODEL_FETCH_MAX_BYTES = 2 * 1024 * 1024;
 export const PLUGIN_MODEL_MAX_SCENARIOS = 6;
 /** Exponential moving average weight for empirical per-model latency updates. */
 export const PLUGIN_MODEL_LATENCY_EMA_ALPHA = 0.35;
+/** Maximum safe length for a sanitized single-line upstream model identifier. */
+export const PLUGIN_MODEL_MAX_SAFE_ID_CHARS = 96;
+/** Default modality rank score for models matching the plugin's modality regex without a family rule. */
+export const DEFAULT_MATCHING_MODALITY_RANK_SCORE = 75;
+/** Default rank score for custom/other models not matching the plugin's primary modality regex. */
+export const NON_MATCHING_MODALITY_RANK_SCORE = 20;
 /** Canonical memory store dedup prefix for plugin model capability profiles. */
 export const PLUGIN_CAPABILITY_MEMORY_TOPIC_PREFIX = "plugin-cap:";
 
 export const PLUGIN_MODEL_MODALITIES = ["image", "video", "audio", "chat"] as const;
 export type PluginModelModality = (typeof PLUGIN_MODEL_MODALITIES)[number];
 
-export interface PluginDynamicModelsSpec {
-  modality: PluginModelModality;
-  refreshable: true;
-}
+export interface PluginDynamicModelsSpec { modality: PluginModelModality; refreshable: true; }
 
 export interface PluginModelOption {
   id: string;
   label: string;
   modality: PluginModelModality;
-  /** True when the model ID matches the plugin's target modality heuristics. */
   modalityMatch?: boolean;
-  /** Higher score sorts earlier within the same plugin catalog. */
   rankScore?: number;
   capabilities: string[];
   strengthsZh: string;
@@ -68,6 +69,8 @@ export interface PluginModelCapabilityProfile {
   pluginId: string;
   modelId: string;
   modality: PluginModelModality;
+  modalityMatch?: boolean;
+  rankScore?: number;
   capabilities: string[];
   strengthsZh: string;
   bestFor: string[];
@@ -136,6 +139,8 @@ const VIDEO_MODALITY_RE =
   /(?:^|[-_/.:])(?:video|veo|sora|kling|runway|hailuo|wan\d|wan-|seedance|luma|vidu|pika|gen-?[34]|minimax-video|cogvideo|hunyuan-video|ray-?2)/i;
 const AUDIO_MODALITY_RE =
   /(?:^|[-_/.:])(?:tts|speech|audio|whisper|cosyvoice|minimax-speech|eleven|fish-speech|kokoro|bark|f5-tts|gpt-4o-mini-tts|voice)/i;
+const CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g;
+const PROMPT_INJECTION_DELIMS_RE = /[#<>`]/g;
 
 const IMAGE_RULES: readonly ModelTraitRule[] = [
   { pattern: /gpt-image/i, score: 100, capabilities: ["text2image", "image_edit", "typography"], strengthsZh: "指令遵循与中英文海报排版稳健，支持文生图与改图", bestFor: ["中文海报", "文生图", "精细改图"] },
@@ -163,53 +168,101 @@ export function pluginCapabilityMemoryTopicKey(pluginId: string): string {
   return `${PLUGIN_CAPABILITY_MEMORY_TOPIC_PREFIX}${pluginId.trim().toLowerCase()}`;
 }
 
-export function isValidPluginDynamicModelsSpec(raw: unknown): raw is PluginDynamicModelsSpec {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const obj = raw as Record<string, unknown>;
-  return (
-    typeof obj.modality === "string" &&
-    (PLUGIN_MODEL_MODALITIES as readonly string[]).includes(obj.modality) &&
-    obj.refreshable === true
-  );
+/** Strips newlines, control chars, and Markdown/XML prompt delimiters into a safe single-line token. */
+export function sanitizeSafePromptText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== "string" || maxChars <= 0) return "";
+  return raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(CTRL_AND_BIDI_RE, "")
+    .replace(PROMPT_INJECTION_DELIMS_RE, "")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .slice(0, maxChars);
 }
 
 /**
- * Deterministic, zero-cost modality & capability classifier for any upstream model ID.
- * Never hides custom gateway model names: non-matching IDs keep `modalityMatch: false`
- * with a lower rank score so UI can prioritize matching models while exposing `showAll`.
+ * Sanitizes an upstream or user-supplied model ID for safe storage and prompt rendering.
+ * Truncates at the first newline/CR so injected trailing instructions are dropped completely,
+ * then strips control characters and Markdown/XML control symbols (`#`, `<`, `>`, backticks).
  */
-export function classifyPluginModelCapabilities(
-  modelId: string,
-  modality: PluginModelModality,
-): ClassifiedPluginModelTrait {
-  const id = modelId.trim();
-  const rules =
-    modality === "image" ? IMAGE_RULES : modality === "video" ? VIDEO_RULES : modality === "audio" ? AUDIO_RULES : [];
+export function sanitizeSafePluginModelId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const firstLine = raw.split(/[\r\n]/)[0] ?? "";
+  return sanitizeSafePromptText(firstLine.trim().replace(/^models\//i, ""), PLUGIN_MODEL_MAX_SAFE_ID_CHARS);
+}
+
+export function isValidPluginDynamicModelsSpec(raw: unknown): raw is PluginDynamicModelsSpec {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return typeof obj.modality === "string" && (PLUGIN_MODEL_MODALITIES as readonly string[]).includes(obj.modality) && obj.refreshable === true;
+}
+
+/** Defensive wire normalizer ensuring malformed/fallback HTTP payloads never crash UI `.map()`. */
+export function normalizePluginModelsApiResponse(pluginId: string, raw: unknown): PluginModelsApiResponse {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const rawCat = obj.catalog && typeof obj.catalog === "object" && !Array.isArray(obj.catalog) ? (obj.catalog as Record<string, unknown>) : null;
+  const catalog: PluginModelCatalogSnapshot | null = rawCat && Array.isArray(rawCat.models)
+    ? {
+        pluginId: typeof rawCat.pluginId === "string" ? rawCat.pluginId : pluginId,
+        provider: typeof rawCat.provider === "string" ? rawCat.provider : "openai_compat",
+        endpointFingerprint: typeof rawCat.endpointFingerprint === "string" ? rawCat.endpointFingerprint : "",
+        models: rawCat.models.filter((m): m is PluginModelOption => Boolean(m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string")),
+        fetchedAt: typeof rawCat.fetchedAt === "number" ? rawCat.fetchedAt : 0,
+        nextRefreshAt: typeof rawCat.nextRefreshAt === "number" ? rawCat.nextRefreshAt : 0,
+        addedIds: Array.isArray(rawCat.addedIds) ? rawCat.addedIds.filter((x): x is string => typeof x === "string") : [],
+        removedIds: Array.isArray(rawCat.removedIds) ? rawCat.removedIds.filter((x): x is string => typeof x === "string") : [],
+        ...(typeof rawCat.lastError === "string" ? { lastError: rawCat.lastError } : {}),
+      }
+    : null;
+  const profiles = Array.isArray(obj.profiles)
+    ? obj.profiles.filter((p): p is PluginModelCapabilityProfile => Boolean(p && typeof p === "object" && typeof (p as { modelId?: unknown }).modelId === "string"))
+    : [];
+  const usage = Array.isArray(obj.usage)
+    ? obj.usage.filter((u): u is PluginModelUsageRecord => Boolean(u && typeof u === "object" && typeof (u as { modelId?: unknown }).modelId === "string"))
+    : [];
+  return {
+    pluginId: typeof obj.pluginId === "string" ? obj.pluginId : pluginId,
+    catalog,
+    profiles,
+    usage,
+    stale: typeof obj.stale === "boolean" ? obj.stale : !catalog,
+    refreshing: obj.refreshing === true,
+  };
+}
+
+export function normalizePluginLearningApiResponse(pluginId: string, raw: unknown): PluginLearningApiResponse {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  return {
+    pluginId: typeof obj.pluginId === "string" ? obj.pluginId : pluginId,
+    profiles: Array.isArray(obj.profiles)
+      ? obj.profiles.filter((p): p is PluginModelCapabilityProfile => Boolean(p && typeof p === "object" && typeof (p as { modelId?: unknown }).modelId === "string"))
+      : [],
+    usage: Array.isArray(obj.usage)
+      ? obj.usage.filter((u): u is PluginModelUsageRecord => Boolean(u && typeof u === "object" && typeof (u as { modelId?: unknown }).modelId === "string"))
+      : [],
+    updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : 0,
+    memoryTopicKey: typeof obj.memoryTopicKey === "string" ? obj.memoryTopicKey : pluginCapabilityMemoryTopicKey(pluginId),
+  };
+}
+
+/** Deterministic modality & capability classifier for any upstream model ID (never hides custom gateway models). */
+export function classifyPluginModelCapabilities(modelId: string, modality: PluginModelModality): ClassifiedPluginModelTrait {
+  const id = sanitizeSafePluginModelId(modelId);
+  const rules = modality === "image" ? IMAGE_RULES : modality === "video" ? VIDEO_RULES : modality === "audio" ? AUDIO_RULES : [];
   for (const rule of rules) {
     if (rule.pattern.test(id)) {
       return { modalityMatch: true, rankScore: rule.score, capabilities: [...rule.capabilities], strengthsZh: rule.strengthsZh, bestFor: [...rule.bestFor] };
     }
   }
   const modalityMatch =
-    modality === "image"
-      ? IMAGE_MODALITY_RE.test(id)
-      : modality === "video"
-        ? VIDEO_MODALITY_RE.test(id)
-        : modality === "audio"
-          ? AUDIO_MODALITY_RE.test(id)
-          : true;
-
+    modality === "image" ? IMAGE_MODALITY_RE.test(id)
+      : modality === "video" ? VIDEO_MODALITY_RE.test(id)
+        : modality === "audio" ? AUDIO_MODALITY_RE.test(id) : true;
   if (modalityMatch) {
-    if (modality === "image") return { modalityMatch: true, rankScore: 75, capabilities: ["text2image"], strengthsZh: "支持上游文生图任务，具体特长将随调用持续学习", bestFor: ["文生图", "常规配图"] };
-    if (modality === "video") return { modalityMatch: true, rankScore: 75, capabilities: ["text2video"], strengthsZh: "支持上游视频生成任务，具体特长将随调用持续学习", bestFor: ["文生视频", "短片生成"] };
-    if (modality === "audio") return { modalityMatch: true, rankScore: 75, capabilities: ["tts"], strengthsZh: "支持上游语音合成任务，具体特长将随调用持续学习", bestFor: ["语音合成", "文本朗读"] };
-    return { modalityMatch: true, rankScore: 75, capabilities: ["chat"], strengthsZh: "通用上游对话模型，将随实测持续记录表现", bestFor: ["通用推理"] };
+    if (modality === "image") return { modalityMatch: true, rankScore: DEFAULT_MATCHING_MODALITY_RANK_SCORE, capabilities: ["text2image"], strengthsZh: "支持上游文生图任务，具体特长将随调用持续学习", bestFor: ["文生图", "常规配图"] };
+    if (modality === "video") return { modalityMatch: true, rankScore: DEFAULT_MATCHING_MODALITY_RANK_SCORE, capabilities: ["text2video"], strengthsZh: "支持上游视频生成任务，具体特长将随调用持续学习", bestFor: ["文生视频", "短片生成"] };
+    if (modality === "audio") return { modalityMatch: true, rankScore: DEFAULT_MATCHING_MODALITY_RANK_SCORE, capabilities: ["tts"], strengthsZh: "支持上游语音合成任务，具体特长将随调用持续学习", bestFor: ["语音合成", "文本朗读"] };
+    return { modalityMatch: true, rankScore: DEFAULT_MATCHING_MODALITY_RANK_SCORE, capabilities: ["chat"], strengthsZh: "通用上游对话模型，将随实测持续记录表现", bestFor: ["通用推理"] };
   }
-  return {
-    modalityMatch: false,
-    rankScore: 20,
-    capabilities: [modality],
-    strengthsZh: "上游自定义或非典型命名模型，已保留可选并将在调用后学习表现",
-    bestFor: ["自定义网关模型"],
-  };
+  return { modalityMatch: false, rankScore: NON_MATCHING_MODALITY_RANK_SCORE, capabilities: [modality], strengthsZh: "上游自定义或非典型命名模型，已保留可选并将在调用后学习表现", bestFor: ["自定义网关模型"] };
 }

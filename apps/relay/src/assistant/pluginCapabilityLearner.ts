@@ -1,16 +1,17 @@
 /**
  * Assistant Proactive Plugin Model Capability Profiling & Usage-Driven Learning Engine.
  *
- * 1. Proactive profiling (`profilePluginCatalog`): triggered on plugin enable/config save or
- *    upstream SWR diff (`addedIds`/`removedIds`), persisted in SQLite (`assistant.pluginModelLearning.v1`)
- *    and upserted into `MemoryMeshStore` under dedup key `plugin-cap:<pluginId>`.
- * 2. Continuous usage learning (`recordPluginToolOutcome`): hooked into `AssistantPluginRuntime`
- *    tool execution completion; records strictly sanitized reliability, EMA latency, scenarios,
- *    and concise Chinese notes with ZERO secrets or user prompts stored.
- * 3. Prompt-budget-safe injection (`buildLearnedPluginModelsContext`): returns `""` when no
- *    dynamic-model plugin is enabled with profiles, capped strictly at `<= 900` chars.
+ * Security & ranking invariants:
+ * - Every `modelId`, `defaultModel`, `strengthsZh`, and `learnedNoteZh` is sanitized into a safe
+ *   single-line string (zero `\r`, `\n`, `#`, `<`, `>`, backticks) before entering SQLite,
+ *   `MemoryMeshStore`, or the assistant system prompt.
+ * - Ranking prioritizes empirical reliability/usage > `modalityMatch === true` & `rankScore` desc
+ *   > non-matching models so aggregator gateways never bury media models behind alphabetical chat IDs.
+ * - `resetPluginLearning` clears `usage`, observations, and `fallback` profiles, and deletes the
+ *   `plugin-cap:<pluginId>` memory node when no upstream catalog profiles remain.
  */
 import {
+  ASSISTANT_MEMORY_LIMITS,
   PLUGIN_MODEL_LATENCY_EMA_ALPHA,
   PLUGIN_MODEL_LEARNING_MAX_OBSERVATIONS_PER_MODEL,
   PLUGIN_MODEL_LEARNING_PROMPT_MAX_CHARS,
@@ -18,6 +19,8 @@ import {
   classifyPluginModelCapabilities,
   getOfficialAssistantPluginMeta,
   pluginCapabilityMemoryTopicKey,
+  sanitizeSafePluginModelId,
+  sanitizeSafePromptText,
   type PluginLearningApiResponse,
   type PluginModelCapabilityProfile,
   type PluginModelCatalogSnapshot,
@@ -31,16 +34,17 @@ const PLUGIN_MODEL_LEARNING_SETTING_KEY = "assistant.pluginModelLearning.v1";
 const MAX_MODELS_IN_MEMORY_FACT = 6;
 const MAX_MODELS_PER_PLUGIN_IN_PROMPT = 4;
 const MS_PER_SECOND = 1000;
+const WHOLE_SECOND_DISPLAY_THRESHOLD_SEC = 10;
+const MAX_SCENARIO_TAG_CHARS = 32;
+const PROMPT_MAX_BEST_FOR_TAGS = 2;
+const PROMPT_MAX_NOTE_SCENARIOS = 2;
+const PROMPT_TRUNCATION_RESERVE_CHARS = 2;
+const PROMPT_MIN_TRUNCATED_LINE_CHARS = 16;
+const MAX_STRENGTH_TEXT_CHARS = 120;
+const MAX_BEST_FOR_TAG_CHARS = 24;
 const MEMORY_MILESTONE_CALLS = new Set([1, 2, 3, 5, 10, 20, 40]);
 
-interface StoredUsageObservation {
-  ok: boolean;
-  latencyMs: number;
-  scenario: string;
-  errorKind?: string;
-  at: number;
-}
-
+interface StoredUsageObservation { ok: boolean; latencyMs: number; scenario: string; errorKind?: string; at: number; }
 interface StoredPluginLearningState {
   profilesByPlugin: Record<string, Record<string, PluginModelCapabilityProfile>>;
   usageByPlugin: Record<string, Record<string, PluginModelUsageRecord>>;
@@ -49,22 +53,14 @@ interface StoredPluginLearningState {
 }
 
 export interface PluginToolOutcomeInput {
-  pluginId: string;
-  toolName: string;
-  modelId?: string;
-  ok: boolean;
-  latencyMs: number;
-  errorMessage?: string;
-  scenarioTag?: string;
-  at?: number;
+  pluginId: string; toolName: string; modelId?: string; ok: boolean;
+  latencyMs: number; errorMessage?: string; scenarioTag?: string; at?: number;
 }
 
 export interface PluginCapabilityLearnerOptions {
-  store?: Store;
-  memoryStore?: MemoryMeshStore;
+  store?: Store; memoryStore?: MemoryMeshStore;
   getDefaultModel?: (pluginId: string) => string | undefined;
-  now?: () => number;
-  log?: (msg: string) => void;
+  now?: () => number; log?: (msg: string) => void;
 }
 
 const SCENARIO_LABEL_ZH: Readonly<Record<string, string>> = {
@@ -82,14 +78,14 @@ const ERROR_KIND_LABEL_ZH: Readonly<Record<string, string>> = {
 };
 
 function sanitizeScenarioTag(raw: string | undefined, toolName: string): string {
-  const clean = (raw ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+  const clean = (raw ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, MAX_SCENARIO_TAG_CHARS);
   if (clean) return clean;
   if (toolName === "image_edit") return "image_edit";
   if (toolName === "image_generate") return "text2image";
   if (toolName === "video_generate") return "text2video";
   if (toolName === "video_storyboard") return "storyboard";
   if (toolName === "tts_speak") return "tts_speech";
-  return toolName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32) || "general";
+  return toolName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, MAX_SCENARIO_TAG_CHARS) || "general";
 }
 
 /** Converts arbitrary upstream error text into a bounded safe error category (0 secrets/URLs). */
@@ -114,27 +110,62 @@ const modalityForPlugin = (pluginId: string): PluginModelModality =>
 const formatLatencySec = (ms: number): string => {
   if (!Number.isFinite(ms) || ms <= 0) return "0.1s";
   const sec = ms / MS_PER_SECOND;
-  return sec >= 10 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+  return sec >= WHOLE_SECOND_DISPLAY_THRESHOLD_SEC ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
 };
 
 const scenarioLabel = (tag: string): string => SCENARIO_LABEL_ZH[tag] ?? tag;
 const sameStringList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
 function synthesizeLearnedNoteZh(rec: {
-  okCalls: number;
-  totalCalls: number;
-  avgLatencyMs: number;
-  bestScenarios: readonly string[];
-  avoidScenarios: readonly string[];
-  lastErrorKind?: string;
+  okCalls: number; totalCalls: number; avgLatencyMs: number;
+  bestScenarios: readonly string[]; avoidScenarios: readonly string[]; lastErrorKind?: string;
 }): string {
   const parts = [`实测 ${rec.okCalls}/${rec.totalCalls} 成功`, `平均 ${formatLatencySec(rec.avgLatencyMs)}`];
-  if (rec.bestScenarios.length > 0) parts.push(`擅长${rec.bestScenarios.slice(0, 2).map(scenarioLabel).join("与")}`);
+  if (rec.bestScenarios.length > 0) parts.push(`擅长${rec.bestScenarios.slice(0, PROMPT_MAX_NOTE_SCENARIOS).map(scenarioLabel).join("与")}`);
   if (rec.avoidScenarios.length > 0) {
     const reason = rec.lastErrorKind ? ERROR_KIND_LABEL_ZH[rec.lastErrorKind] : undefined;
-    parts.push(`暂避${rec.avoidScenarios.slice(0, 2).map(scenarioLabel).join("、")}${reason ? `（${reason}）` : ""}`);
+    parts.push(`暂避${rec.avoidScenarios.slice(0, PROMPT_MAX_NOTE_SCENARIOS).map(scenarioLabel).join("、")}${reason ? `（${reason}）` : ""}`);
   }
   return parts.join("，");
+}
+
+function resolveProfileRankMeta(profile: PluginModelCapabilityProfile, fallbackModality: PluginModelModality): { match: boolean; score: number } {
+  if (typeof profile.modalityMatch === "boolean" && typeof profile.rankScore === "number") {
+    return { match: profile.modalityMatch, score: profile.rankScore };
+  }
+  const trait = classifyPluginModelCapabilities(profile.modelId, profile.modality ?? fallbackModality);
+  return {
+    match: typeof profile.modalityMatch === "boolean" ? profile.modalityMatch : trait.modalityMatch,
+    score: typeof profile.rankScore === "number" ? profile.rankScore : trait.rankScore,
+  };
+}
+
+function sortProfilesByRelevance(
+  profiles: readonly PluginModelCapabilityProfile[],
+  usageMap: Readonly<Record<string, PluginModelUsageRecord>>,
+  fallbackModality: PluginModelModality,
+): PluginModelCapabilityProfile[] {
+  return [...profiles].sort((a, b) => {
+    const depDiff = Number(Boolean(a.deprecated)) - Number(Boolean(b.deprecated));
+    if (depDiff !== 0) return depDiff;
+    const uA = usageMap[a.modelId];
+    const uB = usageMap[b.modelId];
+    const hasUA = Boolean(uA && uA.totalCalls > 0);
+    const hasUB = Boolean(uB && uB.totalCalls > 0);
+    if (hasUA !== hasUB) return Number(hasUB) - Number(hasUA);
+    if (hasUA && hasUB && uA && uB) {
+      const rateDiff = uB.okCalls / Math.max(1, uB.totalCalls) - uA.okCalls / Math.max(1, uA.totalCalls);
+      if (rateDiff !== 0) return rateDiff;
+      if (uB.totalCalls !== uA.totalCalls) return uB.totalCalls - uA.totalCalls;
+      if (uA.avgLatencyMs !== uB.avgLatencyMs) return uA.avgLatencyMs - uB.avgLatencyMs;
+    }
+    const rA = resolveProfileRankMeta(a, fallbackModality);
+    const rB = resolveProfileRankMeta(b, fallbackModality);
+    const matchDiff = Number(rB.match) - Number(rA.match);
+    if (matchDiff !== 0) return matchDiff;
+    if (rB.score !== rA.score) return rB.score - rA.score;
+    return a.modelId.localeCompare(b.modelId);
+  });
 }
 
 export class PluginCapabilityLearner {
@@ -146,11 +177,8 @@ export class PluginCapabilityLearner {
   private state: StoredPluginLearningState;
 
   constructor(opts: PluginCapabilityLearnerOptions = {}) {
-    this.store = opts.store;
-    this.memoryStore = opts.memoryStore;
-    this.getDefaultModel = opts.getDefaultModel;
-    this.nowFn = opts.now ?? (() => Date.now());
-    this.log = opts.log;
+    this.store = opts.store; this.memoryStore = opts.memoryStore; this.getDefaultModel = opts.getDefaultModel;
+    this.nowFn = opts.now ?? (() => Date.now()); this.log = opts.log;
     const raw = this.store?.getSetting<Partial<StoredPluginLearningState>>(PLUGIN_MODEL_LEARNING_SETTING_KEY);
     this.state = raw && typeof raw === "object" && !Array.isArray(raw)
       ? {
@@ -164,6 +192,17 @@ export class PluginCapabilityLearner {
 
   private persist(): void { this.store?.putSetting(PLUGIN_MODEL_LEARNING_SETTING_KEY, this.state); }
 
+  private deleteMemoryForPlugin(pluginId: string, nowMs: number): void {
+    if (!this.memoryStore) return;
+    const topicKey = pluginCapabilityMemoryTopicKey(pluginId);
+    try {
+      const existing = this.memoryStore.list({ limit: ASSISTANT_MEMORY_LIMITS.maxNodes, nowMs }).nodes.filter((n) => n.topicKey === topicKey);
+      for (const node of existing) this.memoryStore.delete(node.id, { nowMs });
+    } catch (err) {
+      this.log?.(`plugin-learning: memory delete skipped for ${pluginId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   private syncMemoryForPlugin(pluginId: string, evolutionReason: string, nowMs: number): void {
     if (!this.memoryStore) return;
     const meta = getOfficialAssistantPluginMeta(pluginId);
@@ -171,34 +210,30 @@ export class PluginCapabilityLearner {
     const modality = modalityForPlugin(pluginId);
     const profiles = this.listProfiles(pluginId).filter((p) => !p.deprecated);
     const usageMap = this.state.usageByPlugin[pluginId] ?? {};
-    const usageList = Object.values(usageMap);
-    if (profiles.length === 0 && usageList.length === 0) return;
-
-    const seen = new Set<string>();
-    const orderedIds: string[] = [];
-    for (const u of [...usageList].sort((a, b) => b.okCalls / Math.max(1, b.totalCalls) - a.okCalls / Math.max(1, a.totalCalls) || b.totalCalls - a.totalCalls)) {
-      if (!seen.has(u.modelId)) { seen.add(u.modelId); orderedIds.push(u.modelId); }
-    }
-    for (const p of profiles) {
-      if (!seen.has(p.modelId)) { seen.add(p.modelId); orderedIds.push(p.modelId); }
+    if (profiles.length === 0 && Object.keys(usageMap).length === 0) {
+      this.deleteMemoryForPlugin(pluginId, nowMs);
+      return;
     }
 
+    const orderedIds = this.orderedModelIdsForPlugin(pluginId, profiles, usageMap);
     const segments = orderedIds.slice(0, MAX_MODELS_IN_MEMORY_FACT).map((modelId) => {
-      const trait = this.state.profilesByPlugin[pluginId]?.[modelId]?.strengthsZh ?? "上游可用模型";
+      const safeId = sanitizeSafePluginModelId(modelId);
+      const trait = sanitizeSafePromptText(this.state.profilesByPlugin[pluginId]?.[modelId]?.strengthsZh ?? "上游可用模型", MAX_STRENGTH_TEXT_CHARS);
       const use = usageMap[modelId];
-      return use ? `${modelId}（${trait}；${use.learnedNoteZh}）` : `${modelId}（${trait}）`;
+      const safeNote = use ? sanitizeSafePromptText(use.learnedNoteZh, MAX_STRENGTH_TEXT_CHARS) : "";
+      return safeNote ? `${safeId}（${trait}；${safeNote}）` : `${safeId}（${trait}）`;
     });
     try {
       this.memoryStore.create(
         {
-          fact: `插件「${pluginLabel}（${pluginId}）」已记录 ${profiles.length || orderedIds.length} 个模型能力：${segments.join("；")}`,
-          summary: `${pluginLabel} 模型能力与实测档案（${orderedIds.length} 个模型）`,
+          fact: sanitizeSafePromptText(`插件「${pluginLabel}（${pluginId}）」已记录 ${profiles.length || orderedIds.length} 个模型能力：${segments.join("；")}`, ASSISTANT_MEMORY_LIMITS.maxFactChars),
+          summary: sanitizeSafePromptText(`${pluginLabel} 模型能力与实测档案（${orderedIds.length} 个模型）`, ASSISTANT_MEMORY_LIMITS.maxSummaryChars),
           category: "plugin_capability",
           tags: ["plugin-capability", pluginId, modality],
           temporalKind: "understanding",
           authority: "assistant",
           topicKey: pluginCapabilityMemoryTopicKey(pluginId),
-          evolutionReason,
+          evolutionReason: sanitizeSafePromptText(evolutionReason, MAX_STRENGTH_TEXT_CHARS),
         },
         { nowMs, defaultAuthority: "assistant", skipAutoLinks: true },
       );
@@ -207,30 +242,59 @@ export class PluginCapabilityLearner {
     }
   }
 
+  private orderedModelIdsForPlugin(
+    pluginId: string,
+    activeProfiles: readonly PluginModelCapabilityProfile[],
+    usageMap: Readonly<Record<string, PluginModelUsageRecord>>,
+  ): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of sortProfilesByRelevance(activeProfiles, usageMap, modalityForPlugin(pluginId))) {
+      if (!seen.has(p.modelId)) { seen.add(p.modelId); out.push(p.modelId); }
+    }
+    const sortedUsageOnly = Object.values(usageMap)
+      .filter((u) => !seen.has(u.modelId))
+      .sort((a, b) => (b.okCalls / Math.max(1, b.totalCalls) - a.okCalls / Math.max(1, a.totalCalls)) || (b.totalCalls - a.totalCalls) || (a.avgLatencyMs - b.avgLatencyMs));
+    for (const u of sortedUsageOnly) { seen.add(u.modelId); out.push(u.modelId); }
+    return out;
+  }
+
+  /** Builds pure in-memory capability profiles for ephemeral draft preview (ZERO state/SQLite/memory mutation). */
+  buildPreviewProfiles(pluginId: string, snapshot: PluginModelCatalogSnapshot, nowMs = this.nowFn()): PluginModelCapabilityProfile[] {
+    const modality = modalityForPlugin(pluginId);
+    const list: PluginModelCapabilityProfile[] = [];
+    for (const opt of snapshot.models) {
+      const safeId = sanitizeSafePluginModelId(opt.id);
+      if (!safeId) continue;
+      const trait = classifyPluginModelCapabilities(safeId, opt.modality ?? modality);
+      list.push({
+        pluginId,
+        modelId: safeId,
+        modality: opt.modality ?? modality,
+        modalityMatch: typeof opt.modalityMatch === "boolean" ? opt.modalityMatch : trait.modalityMatch,
+        rankScore: typeof opt.rankScore === "number" ? opt.rankScore : trait.rankScore,
+        capabilities: opt.capabilities.length > 0 ? [...opt.capabilities] : trait.capabilities,
+        strengthsZh: sanitizeSafePromptText(opt.strengthsZh || trait.strengthsZh, MAX_STRENGTH_TEXT_CHARS),
+        bestFor: (opt.bestFor.length > 0 ? opt.bestFor : trait.bestFor).map((t) => sanitizeSafePromptText(t, MAX_BEST_FOR_TAG_CHARS)).filter(Boolean),
+        profiledAt: nowMs,
+        source: opt.source,
+      });
+    }
+    return sortProfilesByRelevance(list, this.state.usageByPlugin[pluginId] ?? {}, modality);
+  }
+
   profilePluginCatalog(
     pluginId: string,
     snapshot: PluginModelCatalogSnapshot,
     opts: { reason?: string; nowMs?: number } = {},
   ): PluginModelCapabilityProfile[] {
     const now = opts.nowMs ?? this.nowFn();
-    const modality = modalityForPlugin(pluginId);
     const prevMap = this.state.profilesByPlugin[pluginId] ?? {};
     const nextMap: Record<string, PluginModelCapabilityProfile> = {};
     const activeIds = new Set<string>();
-
-    for (const opt of snapshot.models) {
-      activeIds.add(opt.id);
-      const trait = classifyPluginModelCapabilities(opt.id, opt.modality ?? modality);
-      nextMap[opt.id] = {
-        pluginId,
-        modelId: opt.id,
-        modality: opt.modality ?? modality,
-        capabilities: opt.capabilities.length > 0 ? [...opt.capabilities] : trait.capabilities,
-        strengthsZh: opt.strengthsZh || trait.strengthsZh,
-        bestFor: opt.bestFor.length > 0 ? [...opt.bestFor] : trait.bestFor,
-        profiledAt: now,
-        source: opt.source,
-      };
+    for (const prof of this.buildPreviewProfiles(pluginId, snapshot, now)) {
+      activeIds.add(prof.modelId);
+      nextMap[prof.modelId] = prof;
     }
 
     const usageMap = this.state.usageByPlugin[pluginId] ?? {};
@@ -254,7 +318,7 @@ export class PluginCapabilityLearner {
 
   recordPluginToolOutcome(input: PluginToolOutcomeInput): PluginModelUsageRecord | null {
     const pluginId = input.pluginId.trim();
-    const modelId = (input.modelId ?? "").trim();
+    const modelId = sanitizeSafePluginModelId(input.modelId);
     if (!pluginId || !modelId) return null;
 
     const now = input.at ?? this.nowFn();
@@ -267,8 +331,9 @@ export class PluginCapabilityLearner {
       const modality = modalityForPlugin(pluginId);
       const trait = classifyPluginModelCapabilities(modelId, modality);
       this.state.profilesByPlugin[pluginId]![modelId] = {
-        pluginId, modelId, modality, capabilities: trait.capabilities,
-        strengthsZh: trait.strengthsZh, bestFor: trait.bestFor, profiledAt: now, source: "fallback",
+        pluginId, modelId, modality, modalityMatch: trait.modalityMatch, rankScore: trait.rankScore,
+        capabilities: trait.capabilities, strengthsZh: trait.strengthsZh, bestFor: trait.bestFor,
+        profiledAt: now, source: "fallback",
       };
     }
 
@@ -290,8 +355,7 @@ export class PluginCapabilityLearner {
     const scenarioStats = new Map<string, { ok: number; fail: number }>();
     for (const obs of nextObs) {
       const slot = scenarioStats.get(obs.scenario) ?? { ok: 0, fail: 0 };
-      if (obs.ok) slot.ok += 1;
-      else slot.fail += 1;
+      if (obs.ok) slot.ok += 1; else slot.fail += 1;
       scenarioStats.set(obs.scenario, slot);
     }
 
@@ -327,12 +391,15 @@ export class PluginCapabilityLearner {
     return record;
   }
 
+  hasProfiles(pluginId: string): boolean {
+    return Object.values(this.state.profilesByPlugin[pluginId] ?? {}).some((p) => !p.deprecated);
+  }
+
   listProfiles(pluginId: string): PluginModelCapabilityProfile[] {
-    const usageMap = this.state.usageByPlugin[pluginId] ?? {};
-    return Object.values(this.state.profilesByPlugin[pluginId] ?? {}).sort((a, b) =>
-      (Number(Boolean(a.deprecated)) - Number(Boolean(b.deprecated))) ||
-      ((usageMap[b.modelId]?.totalCalls ?? 0) - (usageMap[a.modelId]?.totalCalls ?? 0)) ||
-      a.modelId.localeCompare(b.modelId),
+    return sortProfilesByRelevance(
+      Object.values(this.state.profilesByPlugin[pluginId] ?? {}),
+      this.state.usageByPlugin[pluginId] ?? {},
+      modalityForPlugin(pluginId),
     );
   }
 
@@ -359,18 +426,23 @@ export class PluginCapabilityLearner {
     const profMap = this.state.profilesByPlugin[pluginId];
     if (profMap) {
       for (const [modelId, prof] of Object.entries(profMap)) {
-        if (prof.deprecated) delete profMap[modelId];
+        if (prof.deprecated || prof.source === "fallback") delete profMap[modelId];
       }
+      if (Object.keys(profMap).length === 0) delete this.state.profilesByPlugin[pluginId];
     }
     this.state.updatedAtByPlugin[pluginId] = now;
     this.persist();
-    this.syncMemoryForPlugin(pluginId, "重置实测学习记录", now);
+    if (this.listProfiles(pluginId).length === 0) {
+      this.deleteMemoryForPlugin(pluginId, now);
+    } else {
+      this.syncMemoryForPlugin(pluginId, "重置实测学习记录", now);
+    }
     return this.getPluginLearning(pluginId);
   }
 
   /**
-   * Builds a strictly bounded Chinese summary of enabled dynamic-model plugins' learned
-   * capabilities & empirical performance for runtime assistant prompt injection.
+   * Builds a strictly bounded, injection-safe Chinese summary of enabled dynamic-model plugins'
+   * learned capabilities & empirical performance for runtime assistant prompt injection.
    */
   buildLearnedPluginModelsContext(
     enabledPlugins: Partial<Record<string, boolean>>,
@@ -390,21 +462,19 @@ export class PluginCapabilityLearner {
       if (profiles.length === 0 && Object.keys(usageMap).length === 0) continue;
 
       const label = getOfficialAssistantPluginMeta(pluginId)?.nameZh ?? pluginId;
-      const defaultModel = this.getDefaultModel?.(pluginId)?.trim();
-      const rankedIds: string[] = [];
-      const seen = new Set<string>();
-      for (const u of Object.values(usageMap).sort((a, b) => (b.okCalls / Math.max(1, b.totalCalls) - a.okCalls / Math.max(1, a.totalCalls)) || (a.avgLatencyMs - b.avgLatencyMs))) {
-        if (!seen.has(u.modelId)) { seen.add(u.modelId); rankedIds.push(u.modelId); }
-      }
-      for (const p of profiles) {
-        if (!seen.has(p.modelId)) { seen.add(p.modelId); rankedIds.push(p.modelId); }
-      }
+      const defaultModel = sanitizeSafePluginModelId(this.getDefaultModel?.(pluginId));
+      const rankedIds = this.orderedModelIdsForPlugin(pluginId, profiles, usageMap);
       const items = rankedIds.slice(0, MAX_MODELS_PER_PLUGIN_IN_PROMPT).map((modelId) => {
+        const safeId = sanitizeSafePluginModelId(modelId);
         const use = usageMap[modelId];
-        if (use) return `${modelId}（${use.learnedNoteZh}）`;
-        const bestStr = this.state.profilesByPlugin[pluginId]?.[modelId]?.bestFor.slice(0, 2).join("/") ?? "";
-        return bestStr ? `${modelId}（擅长${bestStr}）` : modelId;
-      });
+        if (use) return `${safeId}（${sanitizeSafePromptText(use.learnedNoteZh, MAX_STRENGTH_TEXT_CHARS)}）`;
+        const bestStr = (this.state.profilesByPlugin[pluginId]?.[modelId]?.bestFor ?? [])
+          .slice(0, PROMPT_MAX_BEST_FOR_TAGS)
+          .map((t) => sanitizeSafePromptText(t, MAX_BEST_FOR_TAG_CHARS))
+          .filter(Boolean)
+          .join("/");
+        return bestStr ? `${safeId}（擅长${bestStr}）` : safeId;
+      }).filter(Boolean);
       if (items.length > 0) lines.push(`${defaultModel ? `- ${label}（默认 ${defaultModel}）：` : `- ${label}：`}${items.join("；")}`);
     }
 
@@ -414,8 +484,8 @@ export class PluginCapabilityLearner {
       const candidate = `${out}\n${line}`;
       if (candidate.length <= hardCap) out = candidate;
       else {
-        const remaining = hardCap - out.length - 2;
-        if (remaining > 16) out = `${out}\n${line.slice(0, remaining)}…`;
+        const remaining = hardCap - out.length - PROMPT_TRUNCATION_RESERVE_CHARS;
+        if (remaining > PROMPT_MIN_TRUNCATED_LINE_CHARS) out = `${out}\n${line.slice(0, remaining)}…`;
         break;
       }
     }

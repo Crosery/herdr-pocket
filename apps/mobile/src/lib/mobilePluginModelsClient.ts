@@ -4,8 +4,11 @@
  * and zero dependency on `apps/mobile/src/lib/assistant.ts`.
  */
 import {
+  PLUGIN_MODEL_CATALOG_STALE_MS,
   classifyPluginModelCapabilities,
   getOfficialAssistantPluginMeta,
+  normalizePluginLearningApiResponse,
+  normalizePluginModelsApiResponse,
   pluginCapabilityMemoryTopicKey,
   type PluginLearningApiResponse,
   type PluginModelCapabilityProfile,
@@ -18,7 +21,8 @@ import {
 } from "@herdr-pocket/protocol";
 
 const MOBILE_PLUGIN_MODEL_API_TIMEOUT_MS = 15_000;
-const DEMO_STALE_WINDOW_MS = 6 * 60 * 60 * 1000;
+const MOBILE_DEMO_USAGE_TOTAL_CALLS = 3;
+const MOBILE_DEMO_USAGE_AVG_LATENCY_MS = 2100;
 
 interface MockMobilePluginModelState {
   catalog: PluginModelCatalogSnapshot | null;
@@ -60,52 +64,27 @@ function buildMobileDemoState(pluginId: string, provider: string): MockMobilePlu
   const models: PluginModelOption[] = raw.map((item) => {
     const trait = classifyPluginModelCapabilities(item.id, modality);
     return {
-      id: item.id,
-      label: item.label,
-      modality,
-      modalityMatch: trait.modalityMatch,
-      rankScore: trait.rankScore,
-      capabilities: trait.capabilities,
-      strengthsZh: trait.strengthsZh,
-      bestFor: trait.bestFor,
-      source: "upstream",
-      addedAt: now,
+      id: item.id, label: item.label, modality, modalityMatch: trait.modalityMatch, rankScore: trait.rankScore,
+      capabilities: trait.capabilities, strengthsZh: trait.strengthsZh, bestFor: trait.bestFor,
+      source: "upstream", addedAt: now,
     };
   });
   const catalog: PluginModelCatalogSnapshot = {
-    pluginId,
-    provider,
-    endpointFingerprint: `demo-${pluginId}`,
-    models,
-    fetchedAt: now,
-    nextRefreshAt: now + DEMO_STALE_WINDOW_MS,
-    addedIds: models.map((m) => m.id),
-    removedIds: [],
+    pluginId, provider, endpointFingerprint: `demo-${pluginId}`, models,
+    fetchedAt: now, nextRefreshAt: now + PLUGIN_MODEL_CATALOG_STALE_MS,
+    addedIds: models.map((m) => m.id), removedIds: [],
   };
   const profiles: PluginModelCapabilityProfile[] = models.map((m) => ({
-    pluginId,
-    modelId: m.id,
-    modality: m.modality,
-    capabilities: m.capabilities,
-    strengthsZh: m.strengthsZh,
-    bestFor: m.bestFor,
-    profiledAt: now,
-    source: m.source,
+    pluginId, modelId: m.id, modality: m.modality, modalityMatch: m.modalityMatch, rankScore: m.rankScore,
+    capabilities: m.capabilities, strengthsZh: m.strengthsZh, bestFor: m.bestFor, profiledAt: now, source: m.source,
   }));
   const firstId = models[0]?.id ?? "gpt-image-1";
   const usage: PluginModelUsageRecord[] = [
     {
-      pluginId,
-      modelId: firstId,
-      totalCalls: 3,
-      okCalls: 3,
-      failCalls: 0,
-      avgLatencyMs: 2100,
-      lastUsedAt: now,
-      lastOutcome: "ok",
+      pluginId, modelId: firstId, totalCalls: MOBILE_DEMO_USAGE_TOTAL_CALLS, okCalls: MOBILE_DEMO_USAGE_TOTAL_CALLS, failCalls: 0,
+      avgLatencyMs: MOBILE_DEMO_USAGE_AVG_LATENCY_MS, lastUsedAt: now, lastOutcome: "ok",
       bestScenarios: [modality === "video" ? "text2video" : modality === "audio" ? "tts_speech" : "text2image"],
-      avoidScenarios: [],
-      learnedNoteZh: "实测 3/3 成功，平均 2.1s，擅长主力生成任务",
+      avoidScenarios: [], learnedNoteZh: `实测 ${MOBILE_DEMO_USAGE_TOTAL_CALLS}/${MOBILE_DEMO_USAGE_TOTAL_CALLS} 成功，平均 2.1s，擅长主力生成任务`,
     },
   ];
   return { catalog, profiles, usage, updatedAt: now };
@@ -117,11 +96,11 @@ async function resolveMobileServerContext(): Promise<{ server: string | null; is
   return { server, isDemo: !server || isMockServer(server) };
 }
 
-async function mobilePluginApi<T>(
+async function mobilePluginApi(
   server: string,
   path: string,
   init: { method?: "GET" | "POST" | "DELETE"; body?: unknown } = {},
-): Promise<T> {
+): Promise<unknown> {
   const { loadToken } = await import("./auth");
   const token = await loadToken();
   const ctrl = new AbortController();
@@ -142,7 +121,7 @@ async function mobilePluginApi<T>(
       const errObj = parsed.error as { message?: string } | undefined;
       throw new Error(errObj?.message || `请求失败（HTTP ${res.status}）`);
     }
-    return parsed as T;
+    return parsed;
   } finally {
     clearTimeout(timer);
   }
@@ -153,17 +132,12 @@ export async function getMobilePluginModels(pluginId: string): Promise<PluginMod
   if (isDemo || !server) {
     const existing = mobileMockStore.get(pluginId);
     return {
-      pluginId,
-      catalog: existing?.catalog ?? null,
-      profiles: existing?.profiles ?? [],
-      usage: existing?.usage ?? [],
-      stale: !existing?.catalog,
-      refreshing: false,
+      pluginId, catalog: existing?.catalog ?? null, profiles: existing?.profiles ?? [],
+      usage: existing?.usage ?? [], stale: !existing?.catalog, refreshing: false,
     };
   }
-  return mobilePluginApi<PluginModelsApiResponse>(server, `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
-    method: "GET",
-  });
+  const raw = await mobilePluginApi(server, `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, { method: "GET" });
+  return normalizePluginModelsApiResponse(pluginId, raw);
 }
 
 export async function fetchMobilePluginModels(
@@ -173,23 +147,18 @@ export async function fetchMobilePluginModels(
   const { server, isDemo } = await resolveMobileServerContext();
   if (isDemo || !server) {
     const provider = typeof draft?.values?.provider === "string" && draft.values.provider.trim()
-      ? draft.values.provider.trim()
-      : "openai_compat";
+      ? draft.values.provider.trim() : "openai_compat";
     const built = buildMobileDemoState(pluginId, provider);
     mobileMockStore.set(pluginId, built);
     return {
-      pluginId,
-      catalog: built.catalog,
-      profiles: built.profiles,
-      usage: built.usage,
-      stale: false,
-      refreshing: false,
+      pluginId, catalog: built.catalog, profiles: built.profiles,
+      usage: built.usage, stale: false, refreshing: false,
     };
   }
-  return mobilePluginApi<PluginModelsApiResponse>(server, `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
-    method: "POST",
-    body: draft ?? {},
+  const raw = await mobilePluginApi(server, `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
+    method: "POST", body: draft ?? {},
   });
+  return normalizePluginModelsApiResponse(pluginId, raw);
 }
 
 export async function resetMobilePluginLearning(pluginId: string): Promise<PluginLearningApiResponse> {
@@ -197,24 +166,13 @@ export async function resetMobilePluginLearning(pluginId: string): Promise<Plugi
   if (isDemo || !server) {
     const prev = mobileMockStore.get(pluginId);
     const now = Date.now();
-    const next: MockMobilePluginModelState = {
-      catalog: prev?.catalog ?? null,
-      profiles: prev?.profiles ?? [],
-      usage: [],
-      updatedAt: now,
-    };
+    const next: MockMobilePluginModelState = { catalog: prev?.catalog ?? null, profiles: prev?.profiles ?? [], usage: [], updatedAt: now };
     mobileMockStore.set(pluginId, next);
     return {
-      pluginId,
-      profiles: next.profiles,
-      usage: [],
-      updatedAt: now,
-      memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
+      pluginId, profiles: next.profiles, usage: [],
+      updatedAt: now, memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
     };
   }
-  return mobilePluginApi<PluginLearningApiResponse>(
-    server,
-    `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`,
-    { method: "DELETE" },
-  );
+  const raw = await mobilePluginApi(server, `/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`, { method: "DELETE" });
+  return normalizePluginLearningApiResponse(pluginId, raw);
 }

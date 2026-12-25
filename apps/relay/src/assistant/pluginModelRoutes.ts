@@ -14,6 +14,9 @@ import { PluginModelFetchError, type PluginModelCatalogService } from "./pluginM
 const PLUGIN_MODELS_ROUTE_RE = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/models$/;
 const PLUGIN_LEARNING_ROUTE_RE = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/learning$/;
 const PLUGIN_MODELS_MAX_BODY_BYTES = 32 * 1024;
+const HTTP_OK = 200;
+const HTTP_NOT_FOUND = 404;
+const HTTP_BAD_GATEWAY = 502;
 
 export interface PluginModelRouteDeps {
   req: IncomingMessage;
@@ -62,15 +65,13 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
   if (modelsMatch) {
     const pluginId = modelsMatch[1]!;
     if (!catalogService.resolveDynamicModelField(pluginId)) {
-      sendError(res, 404, "not_found", `插件「${pluginId}」不支持动态模型列表`);
+      sendError(res, HTTP_NOT_FOUND, "not_found", `插件「${pluginId}」不支持动态模型列表`);
       return true;
     }
 
     if (req.method === "GET") {
       const stale = catalogService.isStale(pluginId);
-      if (stale) {
-        catalogService.refreshIfStale(pluginId);
-      }
+      if (stale) catalogService.refreshIfStale(pluginId);
       const learning = capabilityLearner.getPluginLearning(pluginId);
       const payload: PluginModelsApiResponse = {
         pluginId,
@@ -80,7 +81,7 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
         stale,
         refreshing: catalogService.isRefreshing(pluginId),
       };
-      sendJson(res, 200, payload);
+      sendJson(res, HTTP_OK, payload);
       return true;
     }
 
@@ -88,27 +89,33 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
       const rawBody = await readJson(req, PLUGIN_MODELS_MAX_BODY_BYTES);
       const draft = parseDraftRequest(rawBody);
       try {
-        const catalog = await catalogService.fetchModels(pluginId, { draft, force: true });
-        const profiles = capabilityLearner.profilePluginCatalog(pluginId, catalog, {
-          reason: "手动拉取上游模型更新档案",
-        });
+        const fetched = await catalogService.fetchModelsWithMeta(pluginId, { draft, force: true });
         const learning = capabilityLearner.getPluginLearning(pluginId);
+        // Ephemeral unsaved draft previews NEVER mutate persisted learning state or assistant memory.
+        // Non-ephemeral fetches skip re-profiling when `onCatalogUpdated` already profiled once.
+        const profiles = fetched.ephemeral
+          ? capabilityLearner.buildPreviewProfiles(pluginId, fetched.snapshot)
+          : fetched.profiledByHook
+            ? learning.profiles
+            : capabilityLearner.profilePluginCatalog(pluginId, fetched.snapshot, {
+                reason: "手动拉取上游模型更新档案",
+              });
         const payload: PluginModelsApiResponse = {
           pluginId,
-          catalog,
+          catalog: fetched.snapshot,
           profiles,
           usage: learning.usage,
           stale: false,
           refreshing: false,
         };
-        sendJson(res, 200, payload);
+        sendJson(res, HTTP_OK, payload);
       } catch (err) {
         if (err instanceof PluginModelFetchError) {
           const rpcCode: RpcErrorCode =
             err.code === "not_found" ? "not_found" : err.code === "bad_request" ? "bad_request" : "internal";
           sendError(res, err.status, rpcCode, err.message);
         } else {
-          sendError(res, 502, "internal", err instanceof Error ? err.message : "拉取上游模型列表失败");
+          sendError(res, HTTP_BAD_GATEWAY, "internal", err instanceof Error ? err.message : "拉取上游模型列表失败");
         }
       }
       return true;
@@ -119,12 +126,12 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
   if (learningMatch) {
     const pluginId = learningMatch[1]!;
     if (req.method === "GET") {
-      sendJson(res, 200, capabilityLearner.getPluginLearning(pluginId));
+      sendJson(res, HTTP_OK, capabilityLearner.getPluginLearning(pluginId));
       return true;
     }
     if (req.method === "DELETE") {
       const reset = capabilityLearner.resetPluginLearning(pluginId);
-      sendJson(res, 200, { ok: true, ...reset });
+      sendJson(res, HTTP_OK, { ok: true, ...reset });
       return true;
     }
   }

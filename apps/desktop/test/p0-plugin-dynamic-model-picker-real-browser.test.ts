@@ -634,11 +634,12 @@ describe("Track 4 Real Chrome Acceptance: Dynamic Model Picker & Learned Capabil
       await cdp.evalJson(`document.querySelector('[data-testid="plugin-model-custom-toggle"]')?.click()`);
       await cdp.waitFor(`Boolean(document.querySelector('[data-testid="plugin-model-select-image-gen"]'))`);
 
-      // 6. Light + Dark x Wide + Narrow 0-clipping & 0-occlusion hit-test gate
+      // 6. Light + Dark x Wide (1280px), Narrow Mobile (430px), & Narrow Drawer (400px) 0-clipping & 0-occlusion hit-test gate
       for (const theme of ["light", "dark"] as const) {
         for (const [vw, vh] of [
           [1280, 900],
           [430, 900],
+          [400, 820],
         ] as const) {
           await cdp.setViewport(vw, vh);
           await cdp.evalJson(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
@@ -675,6 +676,157 @@ describe("Track 4 Real Chrome Acceptance: Dynamic Model Picker & Learned Capabil
 
       assert.deepEqual(cdp.pageErrors, [], `Unexpected page errors: ${JSON.stringify(cdp.pageErrors)}`);
       assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${JSON.stringify(cdp.consoleErrors)}`);
+    } finally {
+      if (cdp) await cdp.close();
+      if (vite) await vite.close();
+      fs.rmSync(viteCacheDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Round-2 P0-1 regression: malformed {} fallback payload from /models never crashes React tree and 10+ models cap default learned cards to 8 with expand toggle", async (t) => {
+    const chromeBin = findHeadlessChromeBinary();
+    if (!chromeBin) {
+      t.skip("Headless Chromium binary unavailable in this environment");
+      return;
+    }
+
+    const manyModels = Array.from({ length: 12 }, (_, i) => ({
+      id: i === 0 ? "gpt-image-1" : `flux-model-${i}`,
+      label: `Model ${i}`,
+      modality: "image",
+      modalityMatch: true,
+      rankScore: 100 - i,
+      capabilities: ["text2image"],
+      strengthsZh: "测试模型能力说明",
+      bestFor: ["文生图"],
+      source: "upstream",
+      addedAt: Date.now(),
+    }));
+    const manyProfiles = manyModels.map((m) => ({
+      pluginId: "image-gen",
+      modelId: m.id,
+      modality: "image",
+      modalityMatch: true,
+      rankScore: m.rankScore,
+      capabilities: m.capabilities,
+      strengthsZh: m.strengthsZh,
+      bestFor: m.bestFor,
+      profiledAt: Date.now(),
+      source: "upstream",
+    }));
+
+    const harnessEntry = `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import "./src/styles/tokens.css";
+      import "./src/styles/app.css";
+      import "./src/styles/plugin-media.css";
+      import { ToastProvider } from "./src/components/PocketUI";
+      import { SdkPluginCenterSection } from "./src/components/SdkPluginCenterSection";
+      import { resolveAssistantPlugins } from "./src/lib/assistant";
+      import { startRelayLink } from "./src/lib/relay";
+      import { settingsStore } from "./src/lib/store";
+
+      class DummySocket { readyState = 1; addEventListener() {} removeEventListener() {} close() {} send() {} }
+      (window as unknown as Record<string, unknown>).WebSocket = DummySocket;
+      const ORIGIN = window.location.origin;
+      settingsStore.set({ server: ORIGIN });
+      startRelayLink(ORIGIN, "tok-malformed-test");
+
+      function Harness() {
+        return (
+          <ToastProvider>
+            <main style={{ padding: 12, maxWidth: 400, margin: "0 auto", background: "var(--page)", color: "var(--ink)" }}>
+              <SdkPluginCenterSection
+                plugins={resolveAssistantPlugins({ "image-gen": true })}
+                serverConnected={true}
+                savingKey={null}
+                queryWords={[]}
+                initialExpandedId="image-gen"
+                onTogglePlugin={() => {}}
+              />
+            </main>
+          </ToastProvider>
+        );
+      }
+      createRoot(document.getElementById("root")!).render(<Harness />);
+      (window as unknown as Record<string, unknown>).__TRACK4_R2_READY__ = true;
+    `;
+
+    const virtualHarnessFile = path.join(DESKTOP_ROOT, "__track4_r2_harness.tsx");
+    const virtualPlugin: Plugin = {
+      name: "hp-track4-r2-harness",
+      resolveId(id) { return id === "/__track4_r2_harness.tsx" || id === virtualHarnessFile ? virtualHarnessFile : null; },
+      load(id) { return id === virtualHarnessFile ? harnessEntry : null; },
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          const urlPath = (req.url || "").split("?")[0] || "";
+          if (urlPath === "/__track4_r2_harness.html") {
+            const rawHtml = `<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0"><div id="root"></div><script type="module" src="/__track4_r2_harness.tsx"></script></body></html>`;
+            void server.transformIndexHtml("/__track4_r2_harness.html", rawHtml).then((html) => {
+              res.setHeader("content-type", "text/html; charset=utf-8"); res.end(html);
+            });
+            return;
+          }
+          if (urlPath === "/v1/assistant/plugins/configs") {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ configs: {}, health: {} }));
+            return;
+          }
+          if (urlPath === "/v1/assistant/plugins/image-gen/models" && req.method === "GET") {
+            // Intentionally return malformed empty `{}` wildcard payload (missing catalog/profiles/usage)
+            res.setHeader("content-type", "application/json");
+            res.end("{}");
+            return;
+          }
+          if (urlPath === "/v1/assistant/plugins/image-gen/models" && req.method === "POST") {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({
+              pluginId: "image-gen",
+              catalog: { pluginId: "image-gen", provider: "openai_compat", endpointFingerprint: "fp", models: manyModels, fetchedAt: Date.now(), nextRefreshAt: Date.now() + 3600_000, addedIds: [], removedIds: [] },
+              profiles: manyProfiles,
+              usage: [],
+              stale: false,
+              refreshing: false,
+            }));
+            return;
+          }
+          next();
+        });
+      },
+    };
+
+    const port = await reserveLoopbackPort();
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-track4-r2-"));
+    let vite: ViteDevServer | null = null;
+    let cdp: HeadlessCdpSession | null = null;
+    try {
+      vite = await createViteServer({
+        root: DESKTOP_ROOT, cacheDir: viteCacheDir, configFile: false, plugins: [react(), virtualPlugin],
+        resolve: { dedupe: ["react", "react-dom"], alias: { "@herdr-pocket/protocol": path.resolve(DESKTOP_ROOT, "../../packages/protocol/src/index.ts") } },
+        server: { host: "127.0.0.1", port, strictPort: true }, logLevel: "silent",
+      });
+      await vite.listen();
+      cdp = await HeadlessCdpSession.launch(chromeBin);
+      await cdp.setViewport(400, 820);
+      await cdp.goto(`http://127.0.0.1:${port}/__track4_r2_harness.html`);
+      await cdp.waitFor(`window.__TRACK4_R2_READY__ === true && Boolean(document.querySelector('[data-testid="plugin-fetch-models-btn"]'))`);
+
+      // Wait briefly to confirm GET `{}` hydration did not crash React tree
+      await new Promise((r) => setTimeout(r, 120));
+      assert.deepEqual(cdp.pageErrors, [], "Malformed {} GET /models must never crash React");
+      assert.deepEqual(cdp.consoleErrors, [], "Malformed {} GET /models must emit zero console errors");
+
+      // Fetch 12 models -> default learned drawer renders 8 items + expand-all button reveals all 12
+      await cdp.evalJson(`document.querySelector('[data-testid="plugin-fetch-models-btn"]')?.click()`);
+      await cdp.waitFor(`Boolean(document.querySelector('[data-testid="plugin-learned-profiles-panel"]'))`);
+      await cdp.evalJson(`document.querySelector('[data-testid="plugin-learned-profiles-panel"] summary')?.click()`);
+      await cdp.waitFor(`document.querySelectorAll('[data-testid^="plugin-learned-model-"]').length === 8`);
+      await cdp.evalJson(`document.querySelector('[data-testid="plugin-learned-expand-all-btn"]')?.click()`);
+      await cdp.waitFor(`document.querySelectorAll('[data-testid^="plugin-learned-model-"]').length === 12`);
+
+      assert.deepEqual(cdp.pageErrors, []);
+      assert.deepEqual(cdp.consoleErrors, []);
     } finally {
       if (cdp) await cdp.close();
       if (vite) await vite.close();

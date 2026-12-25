@@ -16,9 +16,10 @@ const STUBS: Record<string, string> = {
     import React from "react";
     export const Platform = { OS: "ios" };
     export const View = ({ children, testID }) => React.createElement("div", { "data-rn": "View", "data-testid": testID }, children);
+    export const ScrollView = ({ children, testID }) => React.createElement("div", { "data-rn": "ScrollView", "data-testid": testID }, children);
     export const Pressable = ({ children, testID, accessibilityLabel }) =>
       React.createElement("button", { type: "button", "data-rn": "Pressable", "data-testid": testID, "aria-label": accessibilityLabel }, typeof children === "function" ? children({ pressed: false }) : children);
-    export default { Platform, View, Pressable };
+    export default { Platform, View, ScrollView, Pressable };
   `,
   "react-native-paper": `
     import React from "react";
@@ -95,4 +96,11 @@ test("mobilePluginModelsClient Demo mode fetches modality models, profiles capab
   const reset = await resetMobilePluginLearning("image-gen");
   assert.deepEqual(reset.usage, []);
   assert.equal(reset.memoryTopicKey, "plugin-cap:image-gen");
+
+  // Defensive normalization handles malformed empty payloads cleanly
+  const { normalizePluginModelsApiResponse } = await import("../../../packages/protocol/src/index.ts");
+  const normalized = normalizePluginModelsApiResponse("image-gen", {});
+  assert.deepEqual(normalized.profiles, []);
+  assert.deepEqual(normalized.usage, []);
+  assert.equal(normalized.catalog, null);
 });

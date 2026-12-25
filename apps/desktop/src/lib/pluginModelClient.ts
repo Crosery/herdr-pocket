@@ -3,8 +3,11 @@
  * Kept isolated from `assistant.ts` to preserve modular ownership and ratchet budgets.
  */
 import {
+  PLUGIN_MODEL_CATALOG_STALE_MS,
   classifyPluginModelCapabilities,
   getOfficialAssistantPluginMeta,
+  normalizePluginLearningApiResponse,
+  normalizePluginModelsApiResponse,
   pluginCapabilityMemoryTopicKey,
   type PluginLearningApiResponse,
   type PluginModelCapabilityProfile,
@@ -20,6 +23,8 @@ import { getActiveToken, restRequest } from "./relay";
 import { settingsStore } from "./store";
 
 const PLUGIN_MODEL_API_TIMEOUT_MS = 15_000;
+const DEMO_USAGE_TOTAL_CALLS = 4;
+const DEMO_USAGE_AVG_LATENCY_MS = 2400;
 
 interface MockPluginModelState {
   catalog: PluginModelCatalogSnapshot | null;
@@ -65,65 +70,40 @@ function buildDemoState(pluginId: string, provider: string): MockPluginModelStat
   const models: PluginModelOption[] = raw.map((item) => {
     const trait = classifyPluginModelCapabilities(item.id, modality);
     return {
-      id: item.id,
-      label: item.label,
-      modality,
-      modalityMatch: trait.modalityMatch,
-      rankScore: trait.rankScore,
-      capabilities: trait.capabilities,
-      strengthsZh: trait.strengthsZh,
-      bestFor: trait.bestFor,
-      source: "upstream",
-      addedAt: now,
+      id: item.id, label: item.label, modality, modalityMatch: trait.modalityMatch, rankScore: trait.rankScore,
+      capabilities: trait.capabilities, strengthsZh: trait.strengthsZh, bestFor: trait.bestFor,
+      source: "upstream", addedAt: now,
     };
   });
   const catalog: PluginModelCatalogSnapshot = {
-    pluginId,
-    provider,
-    endpointFingerprint: `demo-${pluginId}`,
-    models,
-    fetchedAt: now,
-    nextRefreshAt: now + 6 * 60 * 60 * 1000,
-    addedIds: models.map((m) => m.id),
-    removedIds: [],
+    pluginId, provider, endpointFingerprint: `demo-${pluginId}`, models,
+    fetchedAt: now, nextRefreshAt: now + PLUGIN_MODEL_CATALOG_STALE_MS,
+    addedIds: models.map((m) => m.id), removedIds: [],
   };
   const profiles: PluginModelCapabilityProfile[] = models.map((m) => ({
-    pluginId,
-    modelId: m.id,
-    modality: m.modality,
-    capabilities: m.capabilities,
-    strengthsZh: m.strengthsZh,
-    bestFor: m.bestFor,
-    profiledAt: now,
-    source: m.source,
+    pluginId, modelId: m.id, modality: m.modality, modalityMatch: m.modalityMatch, rankScore: m.rankScore,
+    capabilities: m.capabilities, strengthsZh: m.strengthsZh, bestFor: m.bestFor, profiledAt: now, source: m.source,
   }));
   const firstId = models[0]?.id ?? "gpt-image-1";
   const usage: PluginModelUsageRecord[] = [
     {
-      pluginId,
-      modelId: firstId,
-      totalCalls: 4,
-      okCalls: 4,
-      failCalls: 0,
-      avgLatencyMs: 2400,
-      lastUsedAt: now,
-      lastOutcome: "ok",
+      pluginId, modelId: firstId, totalCalls: DEMO_USAGE_TOTAL_CALLS, okCalls: DEMO_USAGE_TOTAL_CALLS, failCalls: 0,
+      avgLatencyMs: DEMO_USAGE_AVG_LATENCY_MS, lastUsedAt: now, lastOutcome: "ok",
       bestScenarios: [modality === "video" ? "text2video" : modality === "audio" ? "tts_speech" : "text2image"],
-      avoidScenarios: [],
-      learnedNoteZh: "实测 4/4 成功，平均 2.4s，擅长主力生成任务",
+      avoidScenarios: [], learnedNoteZh: `实测 ${DEMO_USAGE_TOTAL_CALLS}/${DEMO_USAGE_TOTAL_CALLS} 成功，平均 2.4s，擅长主力生成任务`,
     },
   ];
   return { catalog, profiles, usage, updatedAt: now };
 }
 
-async function pluginModelRest<T>(
+async function pluginModelRest(
   path: string,
   init: { method?: "GET" | "POST" | "DELETE"; body?: unknown } = {},
-): Promise<T> {
+): Promise<unknown> {
   const server = settingsStore.get().server;
   if (!server) throw new Error("还没连上服务器");
   const token = getActiveToken() ?? undefined;
-  return restRequest<T>(server, path, {
+  return restRequest<unknown>(server, path, {
     method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
     token,
     timeoutMs: PLUGIN_MODEL_API_TIMEOUT_MS,
@@ -136,17 +116,12 @@ export async function getPluginModels(pluginId: string): Promise<PluginModelsApi
   if (!server || isMockServer(server)) {
     const existing = mockStoreByPlugin.get(pluginId);
     return {
-      pluginId,
-      catalog: existing?.catalog ?? null,
-      profiles: existing?.profiles ?? [],
-      usage: existing?.usage ?? [],
-      stale: !existing?.catalog,
-      refreshing: false,
+      pluginId, catalog: existing?.catalog ?? null, profiles: existing?.profiles ?? [],
+      usage: existing?.usage ?? [], stale: !existing?.catalog, refreshing: false,
     };
   }
-  return pluginModelRest<PluginModelsApiResponse>(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
-    method: "GET",
-  });
+  const raw = await pluginModelRest(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, { method: "GET" });
+  return normalizePluginModelsApiResponse(pluginId, raw);
 }
 
 export async function fetchPluginModels(
@@ -156,23 +131,18 @@ export async function fetchPluginModels(
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) {
     const provider = typeof draft?.values?.provider === "string" && draft.values.provider.trim()
-      ? draft.values.provider.trim()
-      : "openai_compat";
+      ? draft.values.provider.trim() : "openai_compat";
     const built = buildDemoState(pluginId, provider);
     mockStoreByPlugin.set(pluginId, built);
     return {
-      pluginId,
-      catalog: built.catalog,
-      profiles: built.profiles,
-      usage: built.usage,
-      stale: false,
-      refreshing: false,
+      pluginId, catalog: built.catalog, profiles: built.profiles,
+      usage: built.usage, stale: false, refreshing: false,
     };
   }
-  return pluginModelRest<PluginModelsApiResponse>(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
-    method: "POST",
-    body: draft ?? {},
+  const raw = await pluginModelRest(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/models`, {
+    method: "POST", body: draft ?? {},
   });
+  return normalizePluginModelsApiResponse(pluginId, raw);
 }
 
 export async function getPluginLearning(pluginId: string): Promise<PluginLearningApiResponse> {
@@ -180,16 +150,12 @@ export async function getPluginLearning(pluginId: string): Promise<PluginLearnin
   if (!server || isMockServer(server)) {
     const existing = mockStoreByPlugin.get(pluginId);
     return {
-      pluginId,
-      profiles: existing?.profiles ?? [],
-      usage: existing?.usage ?? [],
-      updatedAt: existing?.updatedAt ?? 0,
-      memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
+      pluginId, profiles: existing?.profiles ?? [], usage: existing?.usage ?? [],
+      updatedAt: existing?.updatedAt ?? 0, memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
     };
   }
-  return pluginModelRest<PluginLearningApiResponse>(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`, {
-    method: "GET",
-  });
+  const raw = await pluginModelRest(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`, { method: "GET" });
+  return normalizePluginLearningApiResponse(pluginId, raw);
 }
 
 export async function resetPluginLearning(pluginId: string): Promise<PluginLearningApiResponse> {
@@ -197,22 +163,13 @@ export async function resetPluginLearning(pluginId: string): Promise<PluginLearn
   if (!server || isMockServer(server)) {
     const prev = mockStoreByPlugin.get(pluginId);
     const now = Date.now();
-    const next: MockPluginModelState = {
-      catalog: prev?.catalog ?? null,
-      profiles: prev?.profiles ?? [],
-      usage: [],
-      updatedAt: now,
-    };
+    const next: MockPluginModelState = { catalog: prev?.catalog ?? null, profiles: prev?.profiles ?? [], usage: [], updatedAt: now };
     mockStoreByPlugin.set(pluginId, next);
     return {
-      pluginId,
-      profiles: next.profiles,
-      usage: [],
-      updatedAt: now,
-      memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
+      pluginId, profiles: next.profiles, usage: [],
+      updatedAt: now, memoryTopicKey: pluginCapabilityMemoryTopicKey(pluginId),
     };
   }
-  return pluginModelRest<PluginLearningApiResponse>(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`, {
-    method: "DELETE",
-  });
+  const raw = await pluginModelRest(`/v1/assistant/plugins/${encodeURIComponent(pluginId)}/learning`, { method: "DELETE" });
+  return normalizePluginLearningApiResponse(pluginId, raw);
 }
