@@ -10,14 +10,26 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
-import { ADVISOR_READ_ONLY_BADGE_LABEL, containsTimeEstimate, formatProjectProxyMarker } from "@herdr-pocket/protocol";
+import {
+  ADVISOR_READ_ONLY_BADGE_LABEL,
+  ADVISOR_TABLE_COLUMNS,
+  PROTOCOL_VERSION,
+  containsTimeEstimate,
+  formatProjectProxyMarker,
+  type AdvisorRecommendationTable,
+  type ProjectBotOverviewSnapshot,
+  type ProjectBotRecord,
+  type ProjectItemRecord,
+} from "@herdr-pocket/protocol";
 import {
   normalizeAdvisorTable,
   normalizeOverviewSnapshot,
@@ -256,24 +268,25 @@ describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Na
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for mandatory real-browser UI verification");
 
-    const { Relay } = await import("../../relay/src/server.ts");
-    const { Store } = await import("../../relay/src/store.ts");
-    const { ProjectBotStore } = await import("../../relay/src/assistant/projectBotStore.ts");
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t8-desktop-ux-"));
-    const relayDbPath = path.join(tempDir, "relay.db");
-
-    // Seed Project Manager, pending + historical working items, and pbproxy assistant bubble BEFORE Relay boots
-    // so cold-start reload hydrates both the thread and the historical pbproxy item via GET .../items/:itemId!
-    const seedStore = new Store(relayDbPath);
-    const seedPm = new ProjectBotStore(seedStore);
-    seedPm.createBot({
+    // Standalone pure node:http + RFC 6455 WS test backend (zero apps/relay/node_modules `ws` dependency
+    // so isolated apps/desktop CI runs the full real Chromium E2E suite without skipping).
+    const now = Date.now();
+    const botProfile: ProjectBotRecord = {
       projectId: "proj-gateway",
       name: "核心网关",
       repoPath: "/workspace/core-gateway",
       color: "#E11D48",
+      soulSummary: "负责核心网关需求对齐与验收把关",
+      memorySummary: "",
+      secretGrants: [],
       advisorEnabled: true,
-    });
-    const seededPending = seedPm.createItem("proj-gateway", {
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    };
+    const items = new Map<string, ProjectItemRecord>();
+    const seededPending: ProjectItemRecord = {
+      itemId: "item-t8-pending-1",
+      projectId: "proj-gateway",
       title: "跨项目只读总览与代理卡验收",
       summary: "待确认 6 要素对齐边界后进入执行阶段",
       status: "needs_you",
@@ -286,8 +299,16 @@ describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Na
         acceptance: "点击全采纳状态变更为工作中，顾问展示 5 列方案表",
         outOfScope: "不做自动合入生产分支",
       },
-    });
-    const historicalWorking = seedPm.createItem("proj-gateway", {
+      replies: [],
+      premiseAttackCount: 0,
+      sameErrorFailureCount: 0,
+      reviewRounds: 0,
+      createdAt: now - 4_000,
+      updatedAt: now - 1_500,
+    };
+    const historicalWorking: ProjectItemRecord = {
+      itemId: "item-t8-hist-working-1",
+      projectId: "proj-gateway",
       title: "历史已拍板代理卡持续可见",
       summary: "已进入执行中，刷新页面后仍需按需水合可见",
       status: "working",
@@ -300,27 +321,171 @@ describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Na
         acceptance: "历史卡状态为工作中并可见",
         outOfScope: "不做离线本地缓存",
       },
-    });
-    const now = Date.now();
-    seedStore.putAssistantItem("seed-t8-u1", now - 3_000, {
-      id: "seed-t8-u1", ts: now - 3_000, role: "user", text: "看看核心网关当前有哪些需要拍板的事项", via: "text",
-    });
-    seedStore.putAssistantItem("seed-t8-a-hist", now - 2_000, {
-      id: "seed-t8-a-hist", ts: now - 2_000, role: "assistant", via: "text",
-      text: "已转交「核心网关」项目经理处理，下方为历史已拍板事项代理卡。",
-      incidentKey: formatProjectProxyMarker("proj-gateway", historicalWorking.itemId),
-    });
-    seedStore.close();
+      replies: [],
+      premiseAttackCount: 0,
+      sameErrorFailureCount: 0,
+      reviewRounds: 0,
+      createdAt: now - 6_000,
+      updatedAt: now - 2_000,
+    };
+    items.set(seededPending.itemId, seededPending);
+    items.set(historicalWorking.itemId, historicalWorking);
 
-    const relay = new Relay({
-      dbPath: relayDbPath,
-      adminToken: "track8-desktop-admin-token-0123456789",
-      log: () => {},
-      releasePollIntervalMs: 0,
+    const desktopDev = { device: { id: "dev-t8-desktop", name: "Desktop-T8", kind: "viewer" as const, platform: "mac", online: true }, token: "tok-t8-desktop-0123456789" };
+    const threadItems = [
+      { id: "seed-t8-u1", ts: now - 3_000, role: "user", text: "看看核心网关当前有哪些需要拍板的事项", via: "text" },
+      {
+        id: "seed-t8-a-hist", ts: now - 2_000, role: "assistant", via: "text",
+        text: "已转交「核心网关」项目经理处理，下方为历史已拍板事项代理卡。",
+        incidentKey: formatProjectProxyMarker("proj-gateway", historicalWorking.itemId),
+      },
+    ];
+
+    const buildOverview = (): ProjectBotOverviewSnapshot => {
+      const list = [...items.values()];
+      const counts = {
+        needs_you: list.filter((it) => it.status === "needs_you").length,
+        blocked: list.filter((it) => it.status === "blocked").length,
+        working: list.filter((it) => it.status === "working").length,
+        ready_to_ship: list.filter((it) => it.status === "ready_to_ship").length,
+        done: list.filter((it) => it.status === "done").length,
+        archived: list.filter((it) => it.status === "archived").length,
+      };
+      const latestNeedsYouItem = list.find((it) => it.status === "needs_you");
+      return {
+        generatedAt: Date.now(),
+        llmCalls: 0,
+        activeProjectId: botProfile.projectId,
+        totalProjects: 1,
+        totals: { ...counts },
+        projects: [{
+          bot: botProfile,
+          counts,
+          totalItems: list.length,
+          ...(latestNeedsYouItem ? { latestNeedsYouItem } : {}),
+          latestUpdatedAt: Math.max(...list.map((it) => it.updatedAt), botProfile.updatedAt),
+        }],
+      };
+    };
+
+    const sendWsTextFrame = (socket: net.Socket, payload: string) => {
+      const data = Buffer.from(payload, "utf8");
+      const header = data.length < 126
+        ? Buffer.from([0x81, data.length])
+        : Buffer.from([0x81, 126, (data.length >> 8) & 0xff, data.length & 0xff]);
+      if (!socket.destroyed) socket.write(Buffer.concat([header, data]));
+    };
+
+    const wsSockets = new Set<net.Socket>();
+    const relayHttp = http.createServer(async (req, res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const p = url.pathname;
+      const sendJson = (status: number, body: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(body));
+      };
+      let body: Record<string, unknown> = {};
+      if (req.method === "POST" || req.method === "PATCH" || req.method === "PUT") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw) { try { body = JSON.parse(raw) as Record<string, unknown>; } catch {} }
+      }
+      if (p === "/v1/assistant/project-bots/overview" && req.method === "GET") return sendJson(200, buildOverview());
+      if (p === "/v1/assistant/project-bots" && req.method === "GET") return sendJson(200, { bots: [botProfile] });
+      const itemMatch = p.match(/^\/v1\/assistant\/project-bots\/([^/]+)\/items\/([^/]+)$/);
+      if (itemMatch && req.method === "GET") {
+        const found = items.get(decodeURIComponent(itemMatch[2]!));
+        return found ? sendJson(200, { item: found }) : sendJson(404, { error: "not_found" });
+      }
+      const replyMatch = p.match(/^\/v1\/assistant\/project-bots\/([^/]+)\/items\/([^/]+)\/reply$/);
+      if (replyMatch && req.method === "POST") {
+        const found = items.get(decodeURIComponent(replyMatch[2]!));
+        if (!found) return sendJson(404, { error: "not_found" });
+        if (body.mode === "accept_all") found.status = "working";
+        found.updatedAt = Date.now();
+        return sendJson(200, { item: found, peerBotsWoken: 0 });
+      }
+      const advMatch = p.match(/^\/v1\/assistant\/project-bots\/([^/]+)\/advisor\/consult$/);
+      if (advMatch && req.method === "POST") {
+        const table: AdvisorRecommendationTable = {
+          columns: ADVISOR_TABLE_COLUMNS,
+          readOnly: true,
+          badgeLabel: ADVISOR_READ_ONLY_BADGE_LABEL,
+          trigger: "pm_tradeoff",
+          preferredOption: "方案 A：独立项目账本",
+          plainLanguageSummary: "方案 A 通过独立项目存储彻底隔离上下文，适合多项目并行研发。",
+          tokenEstimate: 120,
+          rows: [
+            {
+              option: "方案 A：独立项目账本",
+              pros: "跨项目零串话，权限边界清晰",
+              cons: "初次需建项目经理",
+              blastRadiusAndComplexity: "仅影响本项目隔离库，复杂度低",
+              conditionalRecommendation: "多项目并行时强烈推荐",
+            },
+            {
+              option: "方案 B：单线程混排",
+              pros: "无需切换视图",
+              cons: "上下文易交叉污染",
+              blastRadiusAndComplexity: "影响全局对话流，排查成本高",
+              conditionalRecommendation: "仅适合单项目临时排障",
+            },
+          ],
+        };
+        const targetId = typeof body.itemId === "string" ? body.itemId : seededPending.itemId;
+        const found = items.get(targetId);
+        if (found) { found.advisorTable = table; found.updatedAt = Date.now(); }
+        return sendJson(200, { table, isolated: true, readOnly: true, ...(found ? { item: found } : {}) });
+      }
+      if (p === "/v1/assistant" && req.method === "GET") {
+        return sendJson(200, {
+          items: threadItems,
+          busy: false,
+          busyLabel: null,
+          ready: true,
+          voice: false,
+          model: "demo-model",
+          reminders: [],
+          settings: { customName: "小羊", tutorialStatus: 2 },
+          memorySummary: { count: 0 },
+        });
+      }
+      if (p === "/v1/assistant/thread") return sendJson(200, { items: threadItems, hasMore: false, activeTurn: null });
+      if (p === "/v1/assistant/settings") return sendJson(200, { configured: true, mode: "custom", customName: "小羊", tutorialStatus: 2 });
+      if (p === "/v1/assistant/config") return sendJson(200, { rev: 1, onboardingCompleted: true, providers: [], llm: null, voice: null, mode: "custom" });
+      if (p === "/v1/assistant/status") return sendJson(200, { configured: true, busy: false, activeTurn: null });
+      if (p === "/v1/health") return sendJson(200, { ok: true, version: "0.3.46-beta.17", stun: { enabled: false } });
+      if (p === "/v1/workspace") return sendJson(200, { entries: [], cursor: 0 });
+      if (p === "/v1/ui-state") return sendJson(200, { state: {} });
+      return sendJson(200, { ok: true, items: [], reminders: [], bots: [botProfile], plugins: [], tasks: [], feeds: [], connectors: [] });
     });
-    const relayPort = await relay.listen(0, "127.0.0.1");
+    relayHttp.on("upgrade", (req, socket) => {
+      const key = req.headers["sec-websocket-key"];
+      if (!key || Array.isArray(key)) { socket.destroy(); return; }
+      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      wsSockets.add(socket);
+      socket.on("close", () => wsSockets.delete(socket));
+      socket.on("error", () => wsSockets.delete(socket));
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/v1/ws") {
+        sendWsTextFrame(socket, JSON.stringify({
+          type: "welcome", version: PROTOCOL_VERSION, serverVersion: "0.3.46-beta.17",
+          binaryPortal: true, tutorialStatus: 2, uiState: {}, device: desktopDev.device, seq: 1,
+        }));
+        sendWsTextFrame(socket, JSON.stringify({ type: "snapshot", seq: 1, devices: [desktopDev.device], agents: [] }));
+      } else {
+        sendWsTextFrame(socket, JSON.stringify({ type: "hello", ts: Date.now() }));
+      }
+    });
+    await new Promise<void>((resolve) => relayHttp.listen(0, "127.0.0.1", () => resolve()));
+    const relayPort = (relayHttp.address() as net.AddressInfo).port;
     const relayUrl = `http://127.0.0.1:${relayPort}`;
-    const desktopDev = relay.store.createDevice({ name: "Desktop-T8", kind: "viewer", platform: "mac" });
 
     const vitePort = await reserveLoopbackPort();
     const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t8-desk-vite-"));
@@ -333,10 +498,10 @@ describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Na
         (vite.httpServer as { closeAllConnections?: () => void } | null)?.closeAllConnections?.();
         await vite.close().catch(() => {});
       }
-      (relay.http as { closeAllConnections?: () => void } | null)?.closeAllConnections?.();
-      await relay.close().catch(() => {});
+      for (const s of wsSockets) { try { s.destroy(); } catch {} }
+      relayHttp.closeAllConnections?.();
+      await new Promise<void>((resolve) => relayHttp.close(() => resolve()));
       fs.rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
-      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     });
 
     vite = await createViteServer({
@@ -473,7 +638,7 @@ describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Na
       `Boolean(document.querySelector('[data-testid="project-overview-strip"]')?.textContent?.includes('工作中 2'))`,
       "proxy accept-all updated overview count to 工作中 2",
     );
-    assert.equal(relay.assistant.projectBots.getItem("proj-gateway", seededPending.itemId).status, "working");
+    assert.equal(items.get(seededPending.itemId)?.status, "working");
     assert.deepEqual(browser.pageErrors, [], `pageErrors: ${JSON.stringify(browser.pageErrors)}`);
     assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${JSON.stringify(browser.consoleErrors)}`);
   });

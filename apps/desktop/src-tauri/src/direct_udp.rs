@@ -119,14 +119,15 @@ pub(crate) fn open_udp_frame(cipher: &Aes256Gcm, sid: &[u8; 8], expected_dir: u8
     Some((pkt[3] & 0x0F, plain))
 }
 
+pub(crate) fn targets_are_loopback_only(targets: &[SocketAddr]) -> bool {
+    !targets.is_empty() && targets.iter().all(|t| t.ip().is_loopback())
+}
+
 pub fn open_p2p_udp_tunnel_blocking(req: OpenP2pUdpTunnelRequest) -> Result<DirectTunnelInfo, String> {
     let offer_key = decode_b64(&req.key_base64)?;
     if offer_key.len() != 32 || req.session_token.trim().is_empty() { return Err("invalid UDP tunnel key or session token".into()); }
     let (udp_key, sid) = derive_udp_keys(&offer_key, req.session_token.trim());
     let cipher = Aes256Gcm::new_from_slice(&udp_key).map_err(|_| "cipher init failed".to_string())?;
-    let sock = req.probe_id.as_deref()
-        .and_then(|id| prepared_udp_sockets().lock().ok().and_then(|mut m| m.remove(id)).map(|p| p.sock))
-        .unwrap_or(bind_physical_udp_socket(select_physical_ipv4_interface().as_ref())?);
     let mut targets: Vec<SocketAddr> = Vec::new();
     for ep in &req.host_endpoints {
         let Ok(ip) = ep.host.trim().parse::<Ipv4Addr>() else { continue };
@@ -139,6 +140,15 @@ pub fn open_p2p_udp_tunnel_blocking(req: OpenP2pUdpTunnelRequest) -> Result<Dire
         }
     }
     if targets.is_empty() { return Err("no valid UDP punch endpoints".into()); }
+    let only_loopback = targets_are_loopback_only(&targets);
+    let sock = match req.probe_id.as_deref()
+        .and_then(|id| prepared_udp_sockets().lock().ok().and_then(|mut m| m.remove(id)).map(|p| p.sock))
+    {
+        Some(prepared) => prepared,
+        None if only_loopback => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("udp loopback bind failed: {e}"))?,
+        None => bind_physical_udp_socket(select_physical_ipv4_interface().as_ref())?,
+    };
 
     let (mut send_ctr, mut replay) = (1u64, ReplayWindow::new());
     let _ = sock.set_read_timeout(Some(Duration::from_millis(UDP_PUNCH_RECV_SLICE_MS)));
@@ -354,5 +364,17 @@ mod tests {
         assert!(!seq_lt(0, u32::MAX));
         assert_eq!(seq_diff(0, u32::MAX), 1);
         assert_eq!(seq_diff(2, u32::MAX - 1), 4);
+    }
+
+    #[test]
+    fn loopback_only_targets_bypass_physical_nic_binding_for_linux_compatibility() {
+        let lo = vec![SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001))];
+        let mixed = vec![
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 40001)),
+        ];
+        assert!(targets_are_loopback_only(&lo));
+        assert!(!targets_are_loopback_only(&mixed));
+        assert!(!targets_are_loopback_only(&[]));
     }
 }
