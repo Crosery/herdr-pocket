@@ -165,35 +165,45 @@ export interface ProjectBotOverviewSnapshot {
 }
 
 export const PROJECT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+export const PROJECT_ITEM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,79}$/;
 export const PROJECT_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+export const RESERVED_PROJECT_IDS: ReadonlySet<string> = new Set(["overview"]);
 
 const PSEUDO_CONFIRMATION_EXACT = new Set([
-  "随便", "看着办", "你看着办", "都行", "都可以", "你定", "你决定", "你来定", "你拍板",
-  "无所谓", "随你", "随你便", "差不多", "差不多就行", "先这样", "待定", "暂无", "没有", "无",
-  "好", "行", "ok", "okay", "whatever", "anything", "up to you", "your call", "you decide", "idk", "tbd", "none", "n/a",
+  "随便", "随便你", "都随便", "随意", "看着办", "你看着办", "都行", "都可以", "可以",
+  "你定", "你决定", "你来定", "你拍板", "你说了算", "听你的", "全听你的",
+  "无所谓", "随你", "随你便", "差不多", "差不多就行", "先这样", "先这样吧", "待定",
+  "暂无", "没有", "无", "好", "好的", "行", "嗯",
+  "ok", "okay", "whatever", "anything", "up to you", "your call", "you decide", "idk", "tbd", "none", "n/a",
 ]);
 
 const PSEUDO_CONFIRMATION_PHRASE_RE =
-  /^(?:都?随便|你?看着办|都行|都可以|你来?定|你决定|无所谓|随你(?:便)?|差不多就行|先这样吧?|待定|whatever|up\s+to\s+you|you\s+decide|anything\s+is\s+fine)$/i;
+  /^(?:都?随便(?:你|啦|吧)?|随意|你?看着办|都行|都可以|你来?定|你决定|你拍板|你说了算|全?听你的|无所谓|随你(?:便)?|差不多(?:就行)?|先这样|待定|whatever|up\s+to\s+you|you\s+decide|anything\s+is\s+fine)$/i;
 
-const TIME_ESTIMATE_FORBIDDEN_RE =
-  /(?:\b\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|wk|wks|week|weeks|mo|month|months)\b|\d+(?:\.\d+)?\s*(?:小时|天|工作日|人天|周|个月))/i;
+const TRAILING_ZH_PARTICLES_RE = /[吧呀啊嘛呢啦咯呗哦哈]+$/u;
+
+/** Blocks Arabic-numeral AND Chinese-numeral / vague hour/day/week/month effort estimates in Advisor output. */
+export const TIME_ESTIMATE_FORBIDDEN_RE =
+  /(?:\b\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|wk|wks|week|weeks|mo|month|months)\b|(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半几数]{1,3})\s*(?:个(?:小时|工作日|星期|月)|小时|工作日|人天|天|周|星期)|[半几数]\s*月)/i;
 
 function normalizeConfirmationProbe(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s,，。！!？?~～、；;:：""''`()（）[\]【】]+/g, " ").trim();
 }
 
-/** Deterministically detects evasive pseudo-confirmations that fail real requirement alignment. */
+/** Deterministically detects evasive pseudo-confirmations (including Chinese particle variants) that fail real alignment. */
 export function isPseudoConfirmationText(raw: string | null | undefined): boolean {
   if (typeof raw !== "string") return false;
   const normalized = normalizeConfirmationProbe(raw);
   if (!normalized) return false;
   const compact = normalized.replace(/\s+/g, "");
+  const stripped = compact.replace(TRAILING_ZH_PARTICLES_RE, "");
   return (
     PSEUDO_CONFIRMATION_EXACT.has(normalized) ||
     PSEUDO_CONFIRMATION_EXACT.has(compact) ||
+    (Boolean(stripped) && PSEUDO_CONFIRMATION_EXACT.has(stripped)) ||
     PSEUDO_CONFIRMATION_PHRASE_RE.test(normalized) ||
-    PSEUDO_CONFIRMATION_PHRASE_RE.test(compact)
+    PSEUDO_CONFIRMATION_PHRASE_RE.test(compact) ||
+    (Boolean(stripped) && PSEUDO_CONFIRMATION_PHRASE_RE.test(stripped))
   );
 }
 
@@ -215,7 +225,7 @@ export function validateProjectAlignmentSpec(
     return { ok: true, missingFields, pseudoConfirmedFields, completedCount, totalCount };
   }
   const reasons: string[] = [];
-  if (missingFields.includes("outOfScope")) reasons.push("必须明确填写「不做范围」(outOfScope)");
+  if (missingFields.includes("outOfScope")) reasons.push("必须明确填写「不做范围」");
   const otherMissing = missingFields.filter((f) => f !== "outOfScope");
   if (otherMissing.length > 0) reasons.push(`缺少必填对齐要素：${otherMissing.map((f) => PROJECT_ALIGNMENT_FIELD_LABELS[f]).join("、")}`);
   if (pseudoConfirmedFields.length > 0) {
@@ -228,7 +238,7 @@ export function containsTimeEstimate(raw: string): boolean {
   return TIME_ESTIMATE_FORBIDDEN_RE.test(raw);
 }
 
-/** Validates strict 5-column Advisor table structure, read-only markers, <=700 token ceiling, and 0 time estimates. */
+/** Validates strict 5-column Advisor table structure, read-only markers, <=700 budget ceiling, and 0 time estimates. */
 export function validateAdvisorRecommendationTable(
   table: AdvisorRecommendationTable | null | undefined,
 ): { ok: boolean; errors: string[] } {
@@ -254,7 +264,7 @@ export function validateAdvisorRecommendationTable(
   if (!table.plainLanguageSummary?.trim()) errors.push("缺少大白话总结");
   else if (containsTimeEstimate(table.plainLanguageSummary)) errors.push("大白话总结禁止包含工时/天数估算");
   if (typeof table.tokenEstimate !== "number" || table.tokenEstimate > PROJECT_BOT_LIMITS.maxAdvisorTokens) {
-    errors.push(`顾问输出超过 ${PROJECT_BOT_LIMITS.maxAdvisorTokens} token 预算`);
+    errors.push(`顾问输出超过 ${PROJECT_BOT_LIMITS.maxAdvisorTokens} 字数预算`);
   }
   return { ok: errors.length === 0, errors };
 }

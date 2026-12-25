@@ -1,18 +1,29 @@
 /**
- * Mobile REST client & Zustand store for Project Manager Attributed Proxy Cards
- * and isolated read-only Advisor comparisons (30-second in-place decision flow).
+ * Mobile REST client & Zustand store for Project Manager Attributed Proxy Cards,
+ * lossless handover, on-demand `pbproxy:` hydration, and read-only Advisor comparisons.
+ * Defensively normalizes malformed payloads (`null`/`{}`/missing arrays) with zero crashes.
  */
 import { create } from "zustand";
 import {
+  ADVISOR_READ_ONLY_BADGE_LABEL,
+  ADVISOR_TABLE_COLUMNS,
   PROJECT_BOT_API_PREFIX,
+  PROJECT_BOT_DEFAULT_COLORS,
   PROJECT_BOT_OVERVIEW_PATH,
+  createEmptyProjectStatusCounts,
+  isValidProjectItemCardKind,
+  isValidProjectItemStatus,
   parseProjectProxyMarker,
+  type AdvisorOptionRow,
   type AdvisorRecommendationTable,
   type AdvisorRiskTier,
   type AdvisorTriggerKind,
   type ProjectAlignmentSpec,
   type ProjectAlignmentValidationResult,
+  type ProjectBotOverviewEntry,
   type ProjectBotOverviewSnapshot,
+  type ProjectBotRecord,
+  type ProjectHandoverMessage,
   type ProjectItemRecord,
   type ProjectItemReply,
   type ProjectItemStatus,
@@ -22,6 +33,7 @@ import { isMockServer } from "./mock";
 import { useSettings } from "./store";
 
 const MOBILE_PROJECT_BOT_TIMEOUT_MS = 12_000;
+const inFlightMobileItemHydrations = new Map<string, Promise<ProjectItemRecord | null>>();
 
 export { parseProjectProxyMarker };
 
@@ -31,13 +43,135 @@ export interface MobileProjectBotClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+export function normalizeMobileAdvisorTable(raw: unknown): AdvisorRecommendationTable | null {
+  const rec = asRecord(raw);
+  if (!rec || !Array.isArray(rec.rows)) return null;
+  const rows: AdvisorOptionRow[] = [];
+  for (const r of rec.rows) {
+    const obj = asRecord(r);
+    if (!obj) continue;
+    rows.push({
+      option: typeof obj.option === "string" ? obj.option : "",
+      pros: typeof obj.pros === "string" ? obj.pros : "",
+      cons: typeof obj.cons === "string" ? obj.cons : "",
+      blastRadiusAndComplexity: typeof obj.blastRadiusAndComplexity === "string" ? obj.blastRadiusAndComplexity : "",
+      conditionalRecommendation: typeof obj.conditionalRecommendation === "string" ? obj.conditionalRecommendation : "",
+    });
+  }
+  return {
+    columns: ADVISOR_TABLE_COLUMNS,
+    rows,
+    preferredOption: typeof rec.preferredOption === "string" ? rec.preferredOption : rows[0]?.option ?? "",
+    plainLanguageSummary: typeof rec.plainLanguageSummary === "string" ? rec.plainLanguageSummary : "",
+    trigger: typeof rec.trigger === "string" ? (rec.trigger as AdvisorTriggerKind) : "pm_tradeoff",
+    readOnly: true,
+    badgeLabel: typeof rec.badgeLabel === "string" && rec.badgeLabel.trim() ? rec.badgeLabel : ADVISOR_READ_ONLY_BADGE_LABEL,
+    tokenEstimate: typeof rec.tokenEstimate === "number" && Number.isFinite(rec.tokenEstimate) ? rec.tokenEstimate : 0,
+    ...(typeof rec.premiseAttackCount === "number" ? { premiseAttackCount: rec.premiseAttackCount } : {}),
+  };
+}
+
+export function normalizeMobileBotRecord(raw: unknown): ProjectBotRecord | null {
+  const rec = asRecord(raw);
+  if (!rec || typeof rec.projectId !== "string" || !rec.projectId.trim()) return null;
+  return {
+    projectId: rec.projectId.trim(),
+    name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : rec.projectId.trim(),
+    repoPath: typeof rec.repoPath === "string" ? rec.repoPath : "",
+    color: typeof rec.color === "string" && rec.color.trim() ? rec.color : PROJECT_BOT_DEFAULT_COLORS[0],
+    soulSummary: typeof rec.soulSummary === "string" ? rec.soulSummary : "",
+    memorySummary: typeof rec.memorySummary === "string" ? rec.memorySummary : "",
+    secretGrants: Array.isArray(rec.secretGrants) ? rec.secretGrants.filter((x): x is string => typeof x === "string") : [],
+    advisorEnabled: rec.advisorEnabled !== false,
+    createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
+    updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+  };
+}
+
+export function normalizeMobileItemRecord(raw: unknown): ProjectItemRecord | null {
+  const rec = asRecord(raw);
+  if (!rec || typeof rec.itemId !== "string" || !rec.itemId.trim() || typeof rec.projectId !== "string" || !rec.projectId.trim()) {
+    return null;
+  }
+  const alignmentRaw = asRecord(rec.alignment) ?? {};
+  const alignment: Partial<ProjectAlignmentSpec> = {};
+  for (const k of ["goal", "users", "happyPath", "constraints", "acceptance", "outOfScope"] as const) {
+    if (typeof alignmentRaw[k] === "string") alignment[k] = alignmentRaw[k] as string;
+  }
+  const advisorTable = normalizeMobileAdvisorTable(rec.advisorTable);
+  return {
+    itemId: rec.itemId.trim(),
+    projectId: rec.projectId.trim(),
+    title: typeof rec.title === "string" ? rec.title : "",
+    summary: typeof rec.summary === "string" ? rec.summary : "",
+    status: isValidProjectItemStatus(rec.status) ? rec.status : "needs_you",
+    cardKind: isValidProjectItemCardKind(rec.cardKind) ? rec.cardKind : "pm_alignment",
+    alignment,
+    ...(advisorTable ? { advisorTable } : {}),
+    ...(typeof rec.sourceSessionKey === "string" ? { sourceSessionKey: rec.sourceSessionKey } : {}),
+    ...(typeof rec.sourceAgentKey === "string" ? { sourceAgentKey: rec.sourceAgentKey } : {}),
+    ...(Array.isArray(rec.handoverMessages) ? { handoverMessages: rec.handoverMessages as ProjectHandoverMessage[] } : {}),
+    replies: Array.isArray(rec.replies) ? (rec.replies as ProjectItemReply[]) : [],
+    premiseAttackCount: typeof rec.premiseAttackCount === "number" ? rec.premiseAttackCount : 0,
+    sameErrorFailureCount: typeof rec.sameErrorFailureCount === "number" ? rec.sameErrorFailureCount : 0,
+    reviewRounds: typeof rec.reviewRounds === "number" ? rec.reviewRounds : 0,
+    createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
+    updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+  };
+}
+
+export function normalizeMobileOverviewSnapshot(raw: unknown): ProjectBotOverviewSnapshot | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const projectsRaw = Array.isArray(rec.projects) ? rec.projects : [];
+  const projects: ProjectBotOverviewEntry[] = [];
+  const computedTotals = createEmptyProjectStatusCounts();
+  for (const p of projectsRaw) {
+    const entry = asRecord(p);
+    const bot = normalizeMobileBotRecord(entry?.bot);
+    if (!entry || !bot) continue;
+    const rawCounts = asRecord(entry.counts) ?? {};
+    const counts = createEmptyProjectStatusCounts();
+    for (const k of Object.keys(counts) as ProjectItemStatus[]) {
+      const n = typeof rawCounts[k] === "number" && Number.isFinite(rawCounts[k]) ? Math.max(0, Math.trunc(rawCounts[k])) : 0;
+      counts[k] = n;
+      computedTotals[k] += n;
+    }
+    const latestNeedsYouItem = normalizeMobileItemRecord(entry.latestNeedsYouItem) ?? undefined;
+    projects.push({
+      bot,
+      counts,
+      totalItems: typeof entry.totalItems === "number" && Number.isFinite(entry.totalItems) ? entry.totalItems : 0,
+      ...(latestNeedsYouItem ? { latestNeedsYouItem } : {}),
+      latestUpdatedAt: typeof entry.latestUpdatedAt === "number" ? entry.latestUpdatedAt : bot.updatedAt,
+    });
+  }
+  const rawTotals = asRecord(rec.totals);
+  const totals = createEmptyProjectStatusCounts();
+  for (const k of Object.keys(totals) as ProjectItemStatus[]) {
+    totals[k] = rawTotals && typeof rawTotals[k] === "number" && Number.isFinite(rawTotals[k]) ? Math.max(0, Math.trunc(rawTotals[k])) : computedTotals[k];
+  }
+  return {
+    generatedAt: typeof rec.generatedAt === "number" ? rec.generatedAt : Date.now(),
+    llmCalls: 0,
+    activeProjectId: typeof rec.activeProjectId === "string" && rec.activeProjectId.trim() ? rec.activeProjectId : null,
+    totalProjects: typeof rec.totalProjects === "number" && Number.isFinite(rec.totalProjects) ? rec.totalProjects : projects.length,
+    totals,
+    projects,
+  };
+}
+
 interface MobileProjectBotStoreState {
   overview: ProjectBotOverviewSnapshot | null;
   itemsByProject: Record<string, ProjectItemRecord[]>;
   loading: boolean;
   error: string | null;
   setOverview: (overview: ProjectBotOverviewSnapshot | null) => void;
-  upsertItem: (item: ProjectItemRecord) => void;
+  upsertItem: (item: ProjectItemRecord | null) => void;
   setLoading: (loading: boolean) => void;
   setError: (error: string | null) => void;
 }
@@ -47,12 +181,13 @@ export const useMobileProjectBots = create<MobileProjectBotStoreState>()((set) =
   itemsByProject: {},
   loading: false,
   error: null,
-  setOverview: (overview) =>
+  setOverview: (raw) =>
     set((prev) => {
+      const overview = normalizeMobileOverviewSnapshot(raw);
       const nextMap = { ...prev.itemsByProject };
       for (const entry of overview?.projects ?? []) {
         if (entry.latestNeedsYouItem) {
-          const cur = nextMap[entry.bot.projectId] ?? [];
+          const cur = Array.isArray(nextMap[entry.bot.projectId]) ? nextMap[entry.bot.projectId]! : [];
           nextMap[entry.bot.projectId] = [
             entry.latestNeedsYouItem,
             ...cur.filter((x) => x.itemId !== entry.latestNeedsYouItem!.itemId),
@@ -63,11 +198,13 @@ export const useMobileProjectBots = create<MobileProjectBotStoreState>()((set) =
     }),
   upsertItem: (item) =>
     set((prev) => {
-      const cur = prev.itemsByProject[item.projectId] ?? [];
+      const safe = normalizeMobileItemRecord(item);
+      if (!safe) return prev;
+      const cur = Array.isArray(prev.itemsByProject[safe.projectId]) ? prev.itemsByProject[safe.projectId]! : [];
       return {
         itemsByProject: {
           ...prev.itemsByProject,
-          [item.projectId]: [item, ...cur.filter((x) => x.itemId !== item.itemId)],
+          [safe.projectId]: [safe, ...cur.filter((x) => x.itemId !== safe.itemId)],
         },
       };
     }),
@@ -97,9 +234,7 @@ async function mobileProjectBotRequest<T>(
       signal: controller.signal,
     });
     const parsed = (await res.json().catch(() => null)) as ({ error?: { message?: string } } & T) | null;
-    if (!res.ok) {
-      throw new Error(parsed?.error?.message || `请求失败 (${res.status})`);
-    }
+    if (!res.ok) throw new Error(parsed?.error?.message || `请求失败 (${res.status})`);
     return parsed as T;
   } finally {
     clearTimeout(timer);
@@ -113,11 +248,8 @@ export async function loadMobileProjectBotOverview(
   if (!server || isMockServer(server)) return useMobileProjectBots.getState().overview;
   useMobileProjectBots.getState().setLoading(true);
   try {
-    const snapshot = await mobileProjectBotRequest<ProjectBotOverviewSnapshot>(
-      PROJECT_BOT_OVERVIEW_PATH,
-      { method: "GET" },
-      opts,
-    );
+    const raw = await mobileProjectBotRequest<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" }, opts);
+    const snapshot = normalizeMobileOverviewSnapshot(raw);
     useMobileProjectBots.getState().setOverview(snapshot);
     useMobileProjectBots.getState().setError(null);
     return snapshot;
@@ -129,54 +261,89 @@ export async function loadMobileProjectBotOverview(
   }
 }
 
+/** On-demand single-flight hydration for `pbproxy:<projectId>:<itemId>` mobile bubbles. */
+export async function fetchMobileProjectItem(
+  projectId: string,
+  itemId: string,
+  opts?: MobileProjectBotClientOptions,
+): Promise<ProjectItemRecord | null> {
+  const server = opts?.server ?? useSettings.getState().server;
+  if (!server || isMockServer(server)) return null;
+  const cacheKey = `${projectId}:${itemId}`;
+  const pending = inFlightMobileItemHydrations.get(cacheKey);
+  if (pending) return pending;
+  const task = (async () => {
+    try {
+      const raw = await mobileProjectBotRequest<{ item?: unknown }>(
+        `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/items/${encodeURIComponent(itemId)}`,
+        { method: "GET" },
+        opts,
+      );
+      const item = normalizeMobileItemRecord(raw?.item);
+      if (item) useMobileProjectBots.getState().upsertItem(item);
+      return item;
+    } catch {
+      return null;
+    } finally {
+      inFlightMobileItemHydrations.delete(cacheKey);
+    }
+  })();
+  inFlightMobileItemHydrations.set(cacheKey, task);
+  return task;
+}
+
 export async function replyMobileProjectItem(
   projectId: string,
   itemId: string,
-  input: {
-    mode: ProjectItemReply["mode"];
-    text?: string;
-    alignment?: Partial<ProjectAlignmentSpec>;
-    nextStatus?: ProjectItemStatus;
-  },
+  input: { mode: ProjectItemReply["mode"]; text?: string; alignment?: Partial<ProjectAlignmentSpec>; nextStatus?: ProjectItemStatus },
   opts?: MobileProjectBotClientOptions,
 ): Promise<{ item: ProjectItemRecord; validation?: ProjectAlignmentValidationResult; peerBotsWoken: 0 }> {
-  const out = await mobileProjectBotRequest<{
-    item: ProjectItemRecord;
-    validation?: ProjectAlignmentValidationResult;
-    peerBotsWoken: 0;
-  }>(
+  const out = await mobileProjectBotRequest<{ item?: unknown; validation?: ProjectAlignmentValidationResult; peerBotsWoken?: 0 }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/items/${encodeURIComponent(itemId)}/reply`,
     { method: "POST", body: input },
     opts,
   );
-  useMobileProjectBots.getState().upsertItem(out.item);
+  const item = normalizeMobileItemRecord(out?.item);
+  if (!item) throw new Error("提交项目拍板返回数据异常");
+  useMobileProjectBots.getState().upsertItem(item);
   void loadMobileProjectBotOverview(opts);
-  return out;
+  return { item, ...(out?.validation ? { validation: out.validation } : {}), peerBotsWoken: 0 };
+}
+
+export async function handSessionToMobileProjectBot(
+  projectId: string,
+  input: { title?: string; summary?: string; sourceSessionKey: string; sourceAgentKey?: string; messages: ProjectHandoverMessage[]; alignment?: Partial<ProjectAlignmentSpec> },
+  opts?: MobileProjectBotClientOptions,
+): Promise<{ item: ProjectItemRecord; preservedMessageCount: number; deduplicated?: boolean }> {
+  const out = await mobileProjectBotRequest<{ item?: unknown; preservedMessageCount?: number; deduplicated?: boolean }>(
+    `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/hand-to-bot`,
+    { method: "POST", body: input },
+    opts,
+  );
+  const item = normalizeMobileItemRecord(out?.item);
+  if (!item) throw new Error("移交项目经理返回数据异常");
+  useMobileProjectBots.getState().upsertItem(item);
+  void loadMobileProjectBotOverview(opts);
+  return {
+    item,
+    preservedMessageCount: typeof out?.preservedMessageCount === "number" ? out.preservedMessageCount : item.handoverMessages?.length ?? 0,
+    ...(typeof out?.deduplicated === "boolean" ? { deduplicated: out.deduplicated } : {}),
+  };
 }
 
 export async function consultMobileProjectAdvisor(
   projectId: string,
-  input: {
-    itemId?: string;
-    trigger?: AdvisorTriggerKind;
-    riskTier?: AdvisorRiskTier;
-    explicitUserAsk?: boolean;
-    question: string;
-    options?: string[];
-    contextSummary?: string;
-  },
+  input: { itemId?: string; trigger?: AdvisorTriggerKind; riskTier?: AdvisorRiskTier; explicitUserAsk?: boolean; question: string; options?: string[]; contextSummary?: string },
   opts?: MobileProjectBotClientOptions,
 ): Promise<{ table: AdvisorRecommendationTable; isolated: true; readOnly: true; item?: ProjectItemRecord }> {
-  const out = await mobileProjectBotRequest<{
-    table: AdvisorRecommendationTable;
-    isolated: true;
-    readOnly: true;
-    item?: ProjectItemRecord;
-  }>(
+  const out = await mobileProjectBotRequest<{ table?: unknown; item?: unknown }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/advisor/consult`,
     { method: "POST", body: input },
     opts,
   );
-  if (out.item) useMobileProjectBots.getState().upsertItem(out.item);
-  return out;
+  const table = normalizeMobileAdvisorTable(out?.table);
+  if (!table) throw new Error("顾问返回结果格式异常");
+  const item = normalizeMobileItemRecord(out?.item) ?? undefined;
+  if (item) useMobileProjectBots.getState().upsertItem(item);
+  return { table, isolated: true, readOnly: true, ...(item ? { item } : {}) };
 }

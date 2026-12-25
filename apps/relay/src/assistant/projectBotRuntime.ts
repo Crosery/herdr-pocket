@@ -1,6 +1,7 @@
 /**
  * Orchestrates Project Manager lifecycle, Attributed Proxy Card routing from Chief Assistant,
- * 6-element alignment validation, lossless Hand-to-Bot session handover, and isolated read-only Advisor calls.
+ * unbypassable 6-element alignment validation, idempotent Hand-to-Bot session handover,
+ * and atomic TOCTOU-safe read-only Advisor consultations.
  */
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
@@ -13,7 +14,7 @@ import {
   type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
-import { consultAdvisorEngine, evaluateAdvisorTriggerPolicy } from "./advisorEngine.ts";
+import { MAX_AUTO_PREMISE_ATTACKS, consultAdvisorEngine, evaluateAdvisorTriggerPolicy } from "./advisorEngine.ts";
 import type { Llm } from "./llm.ts";
 import {
   ProjectBotStore, ProjectBotStoreError,
@@ -22,10 +23,11 @@ import {
 
 const REPLY_ID_HEX_CHARS = 10;
 const ROUTING_TITLE_MAX_CHARS = 72;
+const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
 
 export interface ReplyProjectItemInput {
   actor?: string; mode?: ProjectItemReply["mode"]; text?: string;
-  alignment?: Partial<ProjectAlignmentSpec>; nextStatus?: ProjectItemStatus; validateAlignment?: boolean;
+  alignment?: Partial<ProjectAlignmentSpec>; nextStatus?: ProjectItemStatus;
 }
 export interface ReplyProjectItemResult {
   item: ProjectItemRecord; validation?: ProjectAlignmentValidationResult; peerBotsWoken: 0;
@@ -35,7 +37,7 @@ export interface HandToBotInput {
   messages: ProjectHandoverMessage[]; alignment?: Partial<ProjectAlignmentSpec>;
   status?: ProjectItemStatus; cardKind?: ProjectItemCardKind;
 }
-export interface HandToBotResult { item: ProjectItemRecord; preservedMessageCount: number; }
+export interface HandToBotResult { item: ProjectItemRecord; preservedMessageCount: number; deduplicated?: boolean; }
 export interface ProjectAdvisorConsultRequest {
   itemId?: string; trigger?: AdvisorTriggerKind; riskTier?: AdvisorRiskTier;
   explicitUserAsk?: boolean; question: string; options?: string[]; contextSummary?: string;
@@ -67,6 +69,25 @@ function sanitizeHandoverMessages(raw: unknown): ProjectHandoverMessage[] {
   return out;
 }
 
+function mergeHandoverMessages(
+  existing: readonly ProjectHandoverMessage[] | undefined,
+  incoming: readonly ProjectHandoverMessage[],
+): ProjectHandoverMessage[] {
+  const merged: ProjectHandoverMessage[] = [];
+  const seen = new Set<string>();
+  for (const m of [...(existing ?? []), ...incoming]) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    merged.push(m);
+    if (merged.length >= PROJECT_BOT_LIMITS.maxHandoverMessages) break;
+  }
+  return merged;
+}
+
+function stripHandoverPrefix(raw: string): string {
+  return raw.trim().replace(HANDOVER_TITLE_PREFIX_RE, "").trim();
+}
+
 export class ProjectBotRuntime {
   readonly store: ProjectBotStore;
   private readonly now: () => number;
@@ -96,15 +117,19 @@ export class ProjectBotRuntime {
 
   /**
    * Routes a Proxy Card reply back to the originating Project Manager.
-   * Enforces strict projectId isolation (403), 6-element alignment with non-empty `outOfScope`,
-   * and deterministic rejection of pseudo-confirmations (`随便`/`看着办`/`都行`/`你定`/`无所谓` etc.).
+   * Unbypassably enforces strict projectId isolation (403), 6-element alignment with non-empty `outOfScope`
+   * across ALL modes for non-canceled `pm_alignment` transitions, and rejects pseudo-confirmations.
    */
   replyToItem(projectId: string, itemId: string, input: ReplyProjectItemInput): ReplyProjectItemResult {
     const existing = this.store.getItemScoped(projectId, itemId);
     const mode: ProjectItemReply["mode"] = input.mode ?? "custom_reply";
     const replyText = typeof input.text === "string" ? input.text.trim().slice(0, PROJECT_BOT_LIMITS.maxFieldChars) : "";
+    const nextStatus: ProjectItemStatus =
+      input.nextStatus && isValidProjectItemStatus(input.nextStatus)
+        ? input.nextStatus
+        : existing.status === "needs_you" ? "working" : existing.status;
 
-    if (replyText && isPseudoConfirmationText(replyText)) {
+    if (nextStatus !== "canceled" && replyText && isPseudoConfirmationText(replyText)) {
       throw new ProjectBotStoreError(
         400, "bad_request",
         "不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认需求，请明确边界与不做范围",
@@ -113,9 +138,7 @@ export class ProjectBotRuntime {
     }
 
     const mergedAlignment: Partial<ProjectAlignmentSpec> = { ...existing.alignment, ...(input.alignment ?? {}) };
-    const shouldValidateAlignment =
-      input.validateAlignment === true ||
-      (input.validateAlignment !== false && existing.cardKind === "pm_alignment" && input.nextStatus !== "canceled" && (mode === "accept_all" || mode === "custom_reply"));
+    const shouldValidateAlignment = existing.cardKind === "pm_alignment" && nextStatus !== "canceled";
 
     let validation: ProjectAlignmentValidationResult | undefined;
     if (shouldValidateAlignment) {
@@ -124,11 +147,6 @@ export class ProjectBotRuntime {
         throw new ProjectBotStoreError(400, "bad_request", validation.errorMessage ?? "需求对齐 6 要素未完整填写", { validation });
       }
     }
-
-    const nextStatus: ProjectItemStatus =
-      input.nextStatus && isValidProjectItemStatus(input.nextStatus)
-        ? input.nextStatus
-        : existing.status === "needs_you" ? "working" : existing.status;
 
     const reply: ProjectItemReply = {
       id: `rep_${randomUUID().replace(/-/g, "").slice(0, REPLY_ID_HEX_CHARS)}`,
@@ -144,25 +162,45 @@ export class ProjectBotRuntime {
     return { item, ...(validation ? { validation } : {}), peerBotsWoken };
   }
 
-  /** Losslessly hands over an active managed session into a project item retaining full message history. */
+  /** Losslessly & idempotently hands over a managed session into a project item, enforcing cross-project 403 isolation. */
   handToBot(projectId: string, input: HandToBotInput): HandToBotResult {
     const bot = this.store.getBot(projectId);
     if (!bot) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
     const sourceSessionKey = typeof input.sourceSessionKey === "string" ? input.sourceSessionKey.trim() : "";
-    if (!sourceSessionKey) throw new ProjectBotStoreError(400, "bad_request", "移交接管需要提供有效的 sourceSessionKey");
+    if (!sourceSessionKey) throw new ProjectBotStoreError(400, "bad_request", "移交接管需要提供有效的当前会话");
     const messages = sanitizeHandoverMessages(input.messages);
     if (messages.length === 0) throw new ProjectBotStoreError(400, "bad_request", "移交接管的会话消息不能为空");
+
+    const existing = this.store.findItemBySourceSessionKey(sourceSessionKey);
+    if (existing) {
+      if (existing.projectId !== projectId) {
+        throw new ProjectBotStoreError(403, "forbidden", "该会话已归属其他项目经理，禁止跨项目接管");
+      }
+      const mergedMessages = mergeHandoverMessages(existing.handoverMessages, messages);
+      const summary = input.summary?.trim() || `已从当前会话无损同步 ${mergedMessages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
+      const { item } = this.store.saveItemMutation(projectId, existing.itemId, {
+        summary,
+        ...(input.alignment ? { alignment: input.alignment } : {}),
+        ...(input.sourceAgentKey?.trim() ? { sourceAgentKey: input.sourceAgentKey.trim() } : {}),
+        handoverMessages: mergedMessages,
+      });
+      return { item, preservedMessageCount: item.handoverMessages?.length ?? 0, deduplicated: true };
+    }
+
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.text.trim();
-    const title = input.title?.trim() || (lastUser ? `接管会话：${lastUser.slice(0, 48)}` : `接管会话 ${sourceSessionKey.slice(0, 32)}`);
-    const summary = input.summary?.trim() || `已从会话 ${sourceSessionKey} 无损移交 ${messages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
+    const cleanedTitle = input.title ? stripHandoverPrefix(input.title) : "";
+    const title = cleanedTitle
+      ? `接管会话：${cleanedTitle.slice(0, 48)}`
+      : lastUser ? `接管会话：${stripHandoverPrefix(lastUser).slice(0, 48)}` : "接管当前会话";
+    const summary = input.summary?.trim() || `已从当前会话无损移交 ${messages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
     const item = this.store.createItem(projectId, {
       title, summary, status: input.status ?? "needs_you", cardKind: input.cardKind ?? "pm_alignment",
       alignment: input.alignment, sourceSessionKey, sourceAgentKey: input.sourceAgentKey?.trim() || undefined, handoverMessages: messages,
     });
-    return { item, preservedMessageCount: item.handoverMessages?.length ?? 0 };
+    return { item, preservedMessageCount: item.handoverMessages?.length ?? 0, deduplicated: false };
   }
 
-  /** Runs an isolated, strictly read-only Advisor consultation for a project (or specific project item). */
+  /** Runs an isolated, strictly read-only Advisor consultation with atomic SQLite `attack_premise` slot reservation. */
   async consultAdvisor(projectId: string, req: ProjectAdvisorConsultRequest): Promise<ProjectAdvisorConsultResponse> {
     const bot = this.store.getBot(projectId);
     if (!bot) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
@@ -170,7 +208,8 @@ export class ProjectBotRuntime {
     const item = req.itemId ? this.store.getItemScoped(projectId, req.itemId) : undefined;
     const trigger: AdvisorTriggerKind = req.trigger ?? (req.options?.length ? "pm_tradeoff" : "direct_mention");
     const riskTier: AdvisorRiskTier = req.riskTier ?? "T2";
-    const explicitUserAsk = req.explicitUserAsk ?? (trigger === "direct_mention" || trigger === "pm_tradeoff");
+    const explicitUserAsk = req.explicitUserAsk ?? (trigger === "direct_mention");
+
     const decision = evaluateAdvisorTriggerPolicy({
       trigger, riskTier, explicitUserAsk,
       premiseAttackCount: item?.premiseAttackCount ?? 0,
@@ -178,17 +217,44 @@ export class ProjectBotRuntime {
       reviewRounds: item?.reviewRounds ?? 0,
     });
     if (!decision.allowed) {
-      throw new ProjectBotStoreError(409, "conflict", decision.message ?? "当前条件不满足顾问触发规则", { blockedReason: decision.reason });
+      const isLowRiskAutoBlock = decision.reason === "t0_t1_no_auto_trigger";
+      throw new ProjectBotStoreError(
+        isLowRiskAutoBlock ? 403 : 409,
+        isLowRiskAutoBlock ? "forbidden" : "conflict",
+        decision.message ?? "当前条件不满足顾问触发规则",
+        { blockedReason: decision.reason },
+      );
     }
-    const result = await consultAdvisorEngine({
-      bot, item, trigger, riskTier, explicitUserAsk, question: req.question,
-      options: req.options, contextSummary: req.contextSummary, llm: this.getAdvisorLlm?.(),
-    });
+
+    let reservedPremiseCount: number | undefined;
+    if (item && trigger === "attack_premise") {
+      const slot = this.store.tryReservePremiseAttack(projectId, item.itemId, MAX_AUTO_PREMISE_ATTACKS);
+      if (!slot.reserved) {
+        throw new ProjectBotStoreError(
+          409, "conflict",
+          `单事项自动前提质疑已达上限（${MAX_AUTO_PREMISE_ATTACKS} 次），请交由人工拍板`,
+          { blockedReason: "premise_attack_cap_reached" },
+        );
+      }
+      reservedPremiseCount = slot.premiseAttackCount;
+    }
+
+    let result;
+    try {
+      result = await consultAdvisorEngine({
+        bot, item, trigger, riskTier, explicitUserAsk, question: req.question,
+        options: req.options, contextSummary: req.contextSummary,
+        ...(reservedPremiseCount !== undefined ? { premiseAttackCountOverride: reservedPremiseCount } : {}),
+        llm: this.getAdvisorLlm?.(),
+      });
+    } catch (err) {
+      if (item && reservedPremiseCount !== undefined) this.store.releasePremiseAttack(projectId, item.itemId);
+      throw err;
+    }
+
     let updatedItem: ProjectItemRecord | undefined;
     if (item) {
-      updatedItem = this.store.saveItemMutation(projectId, item.itemId, {
-        advisorTable: result.table, incrementPremiseAttack: trigger === "attack_premise",
-      }).item;
+      updatedItem = this.store.saveItemMutation(projectId, item.itemId, { advisorTable: result.table }).item;
     }
     return { table: result.table, isolated: true, pollutedExecutionThread: false, readOnly: true, ...(updatedItem ? { item: updatedItem } : {}) };
   }

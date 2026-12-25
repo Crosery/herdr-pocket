@@ -51,7 +51,7 @@ import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
-import { MobileInlineProjectProxyReceipt } from "../../components/MobileProjectBotProxyCard";
+import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -702,6 +702,7 @@ export default function AssistantScreen() {
       ) : null}
 
       <PocketKeyboardAvoidingView style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
+        <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />
         <AssistantChatBody
           listRef={list}
           atBottomRef={atBottomRef}
@@ -2997,7 +2998,7 @@ const Bubble = memo(function Bubble({
         />
       ) : null}
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
-      {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} /> : null}
+      {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}

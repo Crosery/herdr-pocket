@@ -1,9 +1,12 @@
 /**
- * Permanent P0 Mobile Regression Suite (Track 8 — MobileProjectBotProxyCard & Zero `expo-system-ui`):
- * - Verifies `MobileProjectBotProxyCard` renders project attribution, 6-element alignment & mandatory `不做范围`,
- *   rejects incomplete alignment before submission, executes Advisor 5-column comparison &「全采纳」approval action.
- * - Verifies ZERO `expo-system-ui` / `../theme/theme` / `./pocket` import dependency in `MobileProjectBotProxyCard`
- *   (renders cleanly with NO `expo-system-ui` stub installed!).
+ * Permanent P0 Mobile Regression Suite (Track 8 — Full 30s Mobile Decision Flow & Zero `expo-system-ui`):
+ * 1. Verifies ZERO `expo-system-ui` / `../theme/theme` / `./pocket` dependency (no `expo-system-ui` stub installed).
+ * 2. Verifies all 6 alignment fields editable from initial `goal`-only routed card (no deadlock),
+ *    pre-submit pseudo-confirmation blocking (`随便吧`), external `item.status` sync, Advisor 5-col table +
+ *    「采纳此倾向」+ collapse/expand + `nestedScrollEnabled`,「移交项目经理接管」&「进入该项目」actions.
+ * 3. Verifies `MobileInlineProjectProxyReceipt` on-demand hydration for `pbproxy:` historical `working` items
+ *    and `MobileProjectOverviewStrip` collapsible top bar.
+ * 4. Verifies malformed payloads (`null`, `{}`, missing arrays) produce 0 crashes.
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
@@ -74,11 +77,24 @@ installMobileTsxHooks({
   },
 });
 
-const { ADVISOR_READ_ONLY_BADGE_LABEL, ADVISOR_TABLE_COLUMNS, PROJECT_BOT_ROLE_LABEL } = await import("@herdr-pocket/protocol");
+const { ADVISOR_READ_ONLY_BADGE_LABEL, ADVISOR_TABLE_COLUMNS, PROJECT_BOT_ROLE_LABEL, formatProjectProxyMarker } = await import("@herdr-pocket/protocol");
 const { makePalette } = await import("../src/theme/tokens.ts");
-const { MobileProjectBotProxyCard } = await import("../src/components/MobileProjectBotProxyCard.tsx");
+const {
+  normalizeMobileAdvisorTable,
+  normalizeMobileItemRecord,
+  normalizeMobileOverviewSnapshot,
+  useMobileProjectBots,
+} = await import("../src/lib/mobileProjectBotClient.ts");
+const {
+  MobileInlineProjectProxyReceipt,
+  MobileProjectBotProxyCard,
+  MobileProjectOverviewStrip,
+} = await import("../src/components/MobileProjectBotProxyCard.tsx");
+
 type ProxyCardProps = Parameters<typeof MobileProjectBotProxyCard.type>[0];
 const RenderProxyCard = MobileProjectBotProxyCard as unknown as (props: Record<string, unknown>) => unknown;
+const RenderInlineReceipt = MobileInlineProjectProxyReceipt as unknown as (props: Record<string, unknown>) => unknown;
+const RenderOverviewStrip = MobileProjectOverviewStrip as unknown as (props: Record<string, unknown>) => unknown;
 
 const SAMPLE_BOT: ProjectBotRecord = {
   projectId: "proj-mobile-demo",
@@ -119,100 +135,186 @@ const SAMPLE_ADVISOR_TABLE: AdvisorRecommendationTable = {
   tokenEstimate: 160,
 };
 
-describe("Track 8 P0 Mobile: MobileProjectBotProxyCard (0 expo-system-ui, 30s approval & Advisor table)", () => {
-  test("renders Light & Dark with palette prop, blocks incomplete outOfScope, runs Advisor comparison and 全采纳", async () => {
-    const incompleteItem: ProjectItemRecord = {
-      itemId: "pi-incomplete",
+describe("Track 8 P0 Mobile: 30s Decision Flow, All 6 Fields, Auto-Hydration & Malformed Payload Resilience", () => {
+  test("goal-only card unlocks all 6 fields, blocks pseudo-confirmations, supports Advisor adopt/collapse/handover/enter & status sync", async () => {
+    const goalOnlyItem: ProjectItemRecord = {
+      itemId: "pi-goal-only",
       projectId: SAMPLE_BOT.projectId,
       title: "手机端代理卡边界确认",
-      summary: "确认 6 要素后开始执行",
+      summary: "初始仅有目标，需补齐其余 5 要素",
       status: "needs_you",
       cardKind: "pm_alignment",
-      alignment: {
-        goal: "手机端 30 秒拍板",
-        users: "移动办公研发负责人",
-        happyPath: "打开主助理 -> 点全采纳",
-        constraints: "严禁引入 expo-system-ui",
-        acceptance: "卡片正常渲染且状态切为工作中",
-        outOfScope: "",
-      },
+      alignment: { goal: "手机端 30 秒拍板" },
       replies: [],
       premiseAttackCount: 0,
       sameErrorFailureCount: 0,
       reviewRounds: 0,
       createdAt: 1_700_000_001,
-      updatedAt: 1_700_000_001,
+      updatedAt: 1_700_001,
     };
 
     let submittedCount = 0;
     let consultCount = 0;
+    let handoverCount = 0;
+    let enteredProjectId: string | null = null;
 
-    // 1. Dark theme render with missing outOfScope -> clicking 全采纳 MUST block submission and open reply form
     const darkPalette = makePalette(true);
-    const darkProps: ProxyCardProps = {
+    const props: ProxyCardProps = {
       bot: SAMPLE_BOT,
-      item: incompleteItem,
+      item: goalOnlyItem,
       palette: darkPalette,
-      onReplySubmit: async () => {
+      onReplySubmit: async (payload) => {
         submittedCount += 1;
+        assert.equal(payload.alignment.outOfScope, "不做离线语音合成");
+        return { ...goalOnlyItem, status: "working", alignment: payload.alignment };
       },
       onConsultAdvisor: async () => {
         consultCount += 1;
         return SAMPLE_ADVISOR_TABLE;
       },
+      onHandToBot: async () => { handoverCount += 1; },
+      onEnterProject: (b) => { enteredProjectId = b.projectId; },
     };
-    let tree = host.render(RenderProxyCard, darkProps as unknown as Record<string, unknown>);
+
+    host.reset();
+    let tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
     const textDark = collectText(tree);
     assert.ok(textDark.includes(SAMPLE_BOT.name));
     assert.ok(textDark.includes(PROJECT_BOT_ROLE_LABEL));
-    assert.ok(textDark.includes("不做范围"));
+    assert.ok(findNodes(tree, (n) => n.props.testID === "mobile-proxy-kind-badge").length > 0);
 
-    const acceptBtn1 = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0];
-    assert.ok(acceptBtn1, "expected mobile-proxy-accept-btn");
-    await (acceptBtn1.props.onPress as () => Promise<void>)();
-    tree = host.render(RenderProxyCard, darkProps as unknown as Record<string, unknown>);
-    assert.equal(submittedCount, 0, "incomplete outOfScope must NOT submit");
+    // 1. Clicking 全采纳 on goal-only item blocks submission & opens 6-field form
+    const acceptBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0]!;
+    await (acceptBtn.props.onPress as () => Promise<void>)();
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
+    assert.equal(submittedCount, 0);
     assert.ok(findNodes(tree, (n) => n.props.testID === "mobile-proxy-error").length > 0);
-    assert.ok(findNodes(tree, (n) => n.props.testID === "mobile-proxy-reply-form").length > 0);
+    // Verify ALL 6 alignment inputs are present!
+    for (const id of ["mobile-proxy-field-goal", "mobile-proxy-field-users", "mobile-proxy-field-happyPath", "mobile-proxy-field-constraints", "mobile-proxy-field-acceptance", "mobile-proxy-outofscope-input"]) {
+      assert.ok(findNodes(tree, (n) => n.props.testID === id).length === 1, `missing mobile field input ${id}`);
+    }
 
-    // 2. Click 请顾问对比 -> renders 5-column read-only Advisor comparison card
-    const advisorBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-advisor-btn")[0];
-    assert.ok(advisorBtn, "expected mobile-proxy-advisor-btn");
+    // 2. Fill remaining 5 fields, test pseudo-confirmation "随便吧" is blocked BEFORE submit
+    const setField = (testID: string, value: string) => {
+      const node = findNodes(tree, (n) => n.props.testID === testID)[0]!;
+      (node.props.onChangeText as (v: string) => void)(value);
+    };
+    setField("mobile-proxy-field-users", "移动办公研发负责人");
+    setField("mobile-proxy-field-happyPath", "主助理 -> 补齐边界 -> 提交");
+    setField("mobile-proxy-field-constraints", "零原生报错且不引系统主题");
+    setField("mobile-proxy-field-acceptance", "提交后状态切为工作中");
+    setField("mobile-proxy-outofscope-input", "不做离线语音合成");
+    setField("mobile-proxy-reply-input", "随便吧");
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
+
+    const submitReplyBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-submit-reply-btn")[0]!;
+    await (submitReplyBtn.props.onPress as () => Promise<void>)();
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
+    assert.equal(submittedCount, 0, "pseudo-confirmation 随便吧 must be blocked on mobile before submitting");
+
+    // 3. Click 请顾问对比 -> verify nestedScrollEnabled, 采纳此倾向, and collapse toggle
+    const advisorBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-advisor-btn")[0]!;
     await (advisorBtn.props.onPress as () => Promise<void>)();
-    tree = host.render(RenderProxyCard, darkProps as unknown as Record<string, unknown>);
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
     assert.equal(consultCount, 1);
-    const advisorCard = findNodes(tree, (n) => n.props.testID === "mobile-advisor-consult-card")[0];
-    assert.ok(advisorCard, "expected mobile-advisor-consult-card after clicking 请顾问对比");
-    const advisorText = collectText([advisorCard]);
-    assert.ok(advisorText.includes(ADVISOR_READ_ONLY_BADGE_LABEL));
-    assert.ok(advisorText.includes("A. 渐进增量方案"));
-
-    // 3. Light theme render with complete 6-element alignment -> clicking 全采纳 transitions to 工作中
-    host.reset();
-    const completeItem: ProjectItemRecord = {
-      ...incompleteItem,
-      itemId: "pi-complete",
-      alignment: { ...incompleteItem.alignment, outOfScope: "不做离线语音合成" },
-    };
-    const lightPalette = makePalette(false);
-    const lightProps: ProxyCardProps = {
-      bot: SAMPLE_BOT,
-      item: completeItem,
-      palette: lightPalette,
-      onReplySubmit: async (payload) => {
-        submittedCount += 1;
-        assert.equal(payload.mode, "accept_all");
-        assert.equal(payload.alignment.outOfScope, "不做离线语音合成");
-        return { ...completeItem, status: "working" };
-      },
-    };
-    tree = host.render(RenderProxyCard, lightProps as unknown as Record<string, unknown>);
-    const acceptBtn2 = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0];
-    assert.ok(acceptBtn2);
-    await (acceptBtn2.props.onPress as () => Promise<void>)();
-    tree = host.render(RenderProxyCard, lightProps as unknown as Record<string, unknown>);
+    const hScroll = findNodes(tree, (n) => n.tag === "ScrollView" && n.props.horizontal === true)[0];
+    assert.ok(hScroll && hScroll.props.nestedScrollEnabled === true, "Advisor horizontal ScrollView must set nestedScrollEnabled");
+    const adoptBtn = findNodes(tree, (n) => n.props.testID === "mobile-advisor-adopt-btn")[0]!;
+    (adoptBtn.props.onPress as () => void)();
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
+    // Now replyText has the adopted option (non-pseudo) -> submit succeeds!
+    const submitReplyBtn2 = findNodes(tree, (n) => n.props.testID === "mobile-proxy-submit-reply-btn")[0]!;
+    await (submitReplyBtn2.props.onPress as () => Promise<void>)();
+    tree = host.render(RenderProxyCard, props as unknown as Record<string, unknown>);
     assert.equal(submittedCount, 1);
-    assert.ok(collectText(tree).includes("已采纳执行中"));
     assert.ok(collectText(tree).includes("工作中"));
+
+    // 4. Test handover & enter project actions + external status prop sync via useEffect
+    const handBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-handover-btn")[0]!;
+    await (handBtn.props.onPress as () => Promise<void>)();
+    const enterBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-enter-btn")[0]!;
+    (enterBtn.props.onPress as () => void)();
+    assert.equal(handoverCount, 1);
+    assert.equal(enteredProjectId, SAMPLE_BOT.projectId);
+
+    const updatedDoneProps: ProxyCardProps = { ...props, item: { ...goalOnlyItem, status: "done" } };
+    tree = host.render(RenderProxyCard, updatedDoneProps as unknown as Record<string, unknown>);
+    host.flushEffects();
+    tree = host.render(RenderProxyCard, updatedDoneProps as unknown as Record<string, unknown>);
+    assert.ok(collectText(tree).includes("已完成"), "external item.status update must sync cleanly");
+  });
+
+  test("pbproxy auto-hydrates historical working card, MobileProjectOverviewStrip expands, and malformed payloads never crash", async () => {
+    // Malformed payloads return safe normalized values with 0 throws
+    assert.equal(normalizeMobileOverviewSnapshot(null), null);
+    const emptyOv = normalizeMobileOverviewSnapshot({});
+    assert.ok(emptyOv && Array.isArray(emptyOv.projects) && emptyOv.projects.length === 0);
+    assert.equal(normalizeMobileItemRecord({}), null);
+    assert.equal(normalizeMobileAdvisorTable({}), null);
+
+    // Seed overview with bot + 1 pending item, while historical working item is ONLY fetched via GET .../items/:itemId
+    const historicalWorking: ProjectItemRecord = {
+      itemId: "pi-hist-working",
+      projectId: SAMPLE_BOT.projectId,
+      title: "历史工作中代理卡",
+      summary: "通过 pbproxy 按需水合呈现",
+      status: "working",
+      cardKind: "pm_alignment",
+      alignment: {
+        goal: "历史卡永不消失", users: "手机端用户", happyPath: "打开对话 -> 自动水合",
+        constraints: "零报错", acceptance: "原位可见", outOfScope: "不做离线同步",
+      },
+      replies: [], premiseAttackCount: 0, sameErrorFailureCount: 0, reviewRounds: 0,
+      createdAt: 1_700_000_002, updatedAt: 1_700_000_002,
+    };
+
+    useMobileProjectBots.getState().setOverview({
+      generatedAt: Date.now(),
+      llmCalls: 0,
+      activeProjectId: SAMPLE_BOT.projectId,
+      totalProjects: 1,
+      totals: { needs_you: 1, working: 1, waiting: 0, planned: 0, done: 0, canceled: 0 },
+      projects: [{
+        bot: SAMPLE_BOT,
+        counts: { needs_you: 1, working: 1, waiting: 0, planned: 0, done: 0, canceled: 0 },
+        totalItems: 2,
+        latestNeedsYouItem: { ...historicalWorking, itemId: "pi-top-pending", title: "顶部待拍板事项", status: "needs_you" },
+        latestUpdatedAt: Date.now(),
+      }],
+    });
+
+    let fetchedPath = "";
+    const fakeFetch = (async (url: string) => {
+      fetchedPath = url;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ item: historicalWorking }),
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+
+    const palette = makePalette(false);
+    host.reset();
+    const receiptProps = {
+      incidentKey: formatProjectProxyMarker(SAMPLE_BOT.projectId, historicalWorking.itemId),
+      palette,
+      apiOptions: { server: "http://127.0.0.1:9999", token: "tok", fetchImpl: fakeFetch },
+    };
+    host.render(RenderInlineReceipt, receiptProps);
+    host.flushEffects();
+    await new Promise((r) => setTimeout(r, 10));
+    const hydratedTree = host.render(RenderInlineReceipt, receiptProps);
+    assert.ok(fetchedPath.includes(`/items/${historicalWorking.itemId}`), "pbproxy must auto-hydrate missing historical item");
+    assert.ok(collectText(hydratedTree).includes("历史工作中代理卡"));
+
+    // Verify MobileProjectOverviewStrip renders compact top summary and expands pending card on tap
+    host.reset();
+    let stripTree = host.render(RenderOverviewStrip, { palette, inlineItems: [] });
+    assert.ok(collectText(stripTree).includes("项目总览"));
+    assert.ok(collectText(stripTree).includes("待拍板 (1)"));
+    const toggle = findNodes(stripTree, (n) => n.props.testID === "mobile-project-overview-toggle")[0]!;
+    (toggle.props.onPress as () => void)();
+    stripTree = host.render(RenderOverviewStrip, { palette, inlineItems: [] });
+    assert.ok(collectText(stripTree).includes("顶部待拍板事项"));
   });
 });

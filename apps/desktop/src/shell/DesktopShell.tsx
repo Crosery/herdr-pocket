@@ -2486,9 +2486,12 @@ export const DesktopShell = memo(function DesktopShell({
     const onEnterProject = (ev: Event) => {
       const bot = (ev as CustomEvent<{ repoPath?: string; name?: string }>).detail;
       shellStore.set({ workbenchMode: "work" });
-      const targetPath = bot?.repoPath?.trim().toLowerCase();
+      const targetPath = bot?.repoPath?.trim().toLowerCase().replace(/[\\/]+$/, "");
       if (targetPath) {
-        const hit = allAgents(liveStore.get().agents).find((a) => (a.cwd || "").trim().toLowerCase().startsWith(targetPath));
+        const hit = allAgents(liveStore.get().agents).find((a) => {
+          const cwd = (a.cwd || "").trim().toLowerCase().replace(/[\\/]+$/, "");
+          return cwd === targetPath || cwd.startsWith(`${targetPath}/`) || cwd.startsWith(`${targetPath}\\`);
+        });
         if (hit) openAgentTab(hit.key, canUseChatUi(hit) ? "chat" : "term");
       }
     };

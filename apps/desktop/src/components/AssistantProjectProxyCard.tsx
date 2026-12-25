@@ -1,9 +1,10 @@
 /**
  * Inline Attributed Proxy Card rendered inside the Chief Assistant stream.
- * Displays project color badge, Project Manager label, 6-element alignment progress
- * (highlighting mandatory `outOfScope`), and bidirectionally reversible actions.
+ * - Defensively handles partial/malformed payloads with zero crashes.
+ * - Pre-validates 6-element alignment & pseudo-confirmations before submission.
+ * - Auto-hydrates `pbproxy:<projectId>:<itemId>` receipts on demand so routed & historical cards never vanish.
  */
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -18,18 +19,24 @@ import {
 import {
   PROJECT_ALIGNMENT_FIELD_LABELS,
   PROJECT_ALIGNMENT_REQUIRED_FIELDS,
+  PROJECT_BOT_DEFAULT_COLORS,
   PROJECT_BOT_ROLE_LABEL,
   PROJECT_CARD_KIND_LABELS,
   PROJECT_ITEM_STATUS_LABELS,
+  isPseudoConfirmationText,
   validateProjectAlignmentSpec,
   type AdvisorRecommendationTable,
   type ProjectAlignmentSpec,
   type ProjectBotRecord,
+  type ProjectHandoverMessage,
   type ProjectItemRecord,
 } from "@herdr-pocket/protocol";
+import { assistantStore } from "../lib/assistant";
 import {
   consultProjectAdvisor,
+  fetchProjectItem,
   handSessionToProjectBot,
+  loadProjectBotOverview,
   parseProjectProxyMarker,
   projectBotStore,
   replyProjectItem,
@@ -38,6 +45,9 @@ import {
 import { AdvisorConsultCard } from "./AdvisorConsultCard";
 import { PocketBadge, PocketButton, PocketInput, PocketTextarea, fs, useToast } from "./PocketUI";
 
+const MAX_HANDOVER_CONTEXT_MESSAGES = 12;
+const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
+
 export interface AssistantProjectProxyCardProps {
   bot: ProjectBotRecord;
   item: ProjectItemRecord;
@@ -45,6 +55,26 @@ export interface AssistantProjectProxyCardProps {
   activeAgentKey?: string;
   onEnterProject?: (bot: ProjectBotRecord) => void;
   defaultCollapsed?: boolean;
+}
+
+function buildHandoverMessages(item: ProjectItemRecord): ProjectHandoverMessage[] {
+  const thread = assistantStore.get().items;
+  const recent = Array.isArray(thread)
+    ? thread
+        .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.text === "string" && m.text.trim())
+        .slice(-MAX_HANDOVER_CONTEXT_MESSAGES)
+        .map((m) => ({
+          id: m.id,
+          role: m.role === "user" ? ("user" as const) : ("assistant" as const),
+          text: m.text,
+          ts: m.ts,
+        }))
+    : [];
+  if (recent.length > 0) return recent;
+  return [
+    { id: `h_u_${item.itemId}`, role: "user", text: item.title || "待接管项目事项", ts: item.createdAt || Date.now() },
+    { id: `h_a_${item.itemId}`, role: "assistant", text: item.summary || "已整理初步对齐上下文。", ts: item.updatedAt || Date.now() },
+  ];
 }
 
 export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard({
@@ -56,21 +86,33 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   defaultCollapsed = false,
 }: AssistantProjectProxyCardProps) {
   const toast = useToast();
+  const safeAlignment = item?.alignment && typeof item.alignment === "object" ? item.alignment : {};
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyText, setReplyText] = useState("");
-  const [draftAlignment, setDraftAlignment] = useState<Partial<ProjectAlignmentSpec>>(() => ({ ...item.alignment }));
-  const [advisorTable, setAdvisorTable] = useState<AdvisorRecommendationTable | null>(() => item.advisorTable ?? null);
+  const [draftAlignment, setDraftAlignment] = useState<Partial<ProjectAlignmentSpec>>(() => ({ ...safeAlignment }));
+  const [advisorTable, setAdvisorTable] = useState<AdvisorRecommendationTable | null>(() => item?.advisorTable ?? null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [handoverDone, setHandoverDone] = useState(false);
 
+  useEffect(() => {
+    setDraftAlignment({ ...(item?.alignment && typeof item.alignment === "object" ? item.alignment : {}) });
+    setAdvisorTable(item?.advisorTable ?? null);
+  }, [item?.itemId]);
+
   const effectiveAlignment = useMemo<Partial<ProjectAlignmentSpec>>(
-    () => ({ ...item.alignment, ...draftAlignment }),
-    [item.alignment, draftAlignment],
+    () => ({ ...safeAlignment, ...draftAlignment }),
+    [safeAlignment, draftAlignment],
   );
   const validation = useMemo(() => validateProjectAlignmentSpec(effectiveAlignment), [effectiveAlignment]);
-  const liveAdvisorTable = advisorTable ?? item.advisorTable ?? null;
+  const liveAdvisorTable = advisorTable ?? item?.advisorTable ?? null;
+
+  if (!bot || !item || !bot.projectId || !item.itemId) return null;
+
+  const badgeColor = bot.color || PROJECT_BOT_DEFAULT_COLORS[0];
+  const statusLabel = PROJECT_ITEM_STATUS_LABELS[item.status] ?? "需要你";
+  const kindLabel = PROJECT_CARD_KIND_LABELS[item.cardKind] ?? "需求对齐";
 
   const handleAcceptAll = async () => {
     setErrorMsg(null);
@@ -98,11 +140,20 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
 
   const handleCustomReplySubmit = async () => {
     setErrorMsg(null);
+    const trimmedReply = replyText.trim();
+    if (trimmedReply && isPseudoConfirmationText(trimmedReply)) {
+      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认需求，请明确边界与不做范围");
+      return;
+    }
+    if (!validation.ok) {
+      setErrorMsg(validation.errorMessage || "请补齐 6 要素与不做范围后再提交");
+      return;
+    }
     setBusyAction("reply");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "custom_reply",
-        text: replyText.trim() || "已补充并确认 6 要素边界。",
+        text: trimmedReply || "已补充并确认 6 要素边界。",
         alignment: effectiveAlignment,
         nextStatus: "working",
       });
@@ -140,19 +191,24 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setErrorMsg(null);
     setBusyAction("handover");
     try {
-      const sessionKey = activeSessionKey || item.sourceSessionKey || `session:${bot.projectId}:${item.itemId}`;
+      const cleanBaseTitle = (item.title || "").replace(HANDOVER_TITLE_PREFIX_RE, "").trim();
+      const sessionKey =
+        activeSessionKey?.trim() ||
+        item.sourceSessionKey?.trim() ||
+        (activeAgentKey ? `agent:${activeAgentKey}` : `thread:${bot.projectId}:${item.itemId}`);
       const res = await handSessionToProjectBot(bot.projectId, {
-        title: `接管：${item.title}`,
+        title: cleanBaseTitle || undefined,
         sourceSessionKey: sessionKey,
         sourceAgentKey: activeAgentKey || item.sourceAgentKey,
         alignment: effectiveAlignment,
-        messages: [
-          { id: `h_u_${item.itemId}`, role: "user", text: item.title, ts: item.createdAt },
-          { id: `h_a_${item.itemId}`, role: "assistant", text: item.summary || "已整理初步对齐上下文。", ts: item.updatedAt },
-        ],
+        messages: buildHandoverMessages(item),
       });
       setHandoverDone(true);
-      toast(`已无损移交 ${res.preservedMessageCount} 条上下文给「${bot.name}」项目经理`);
+      toast(
+        res.deduplicated
+          ? `已同步最新 ${res.preservedMessageCount} 条上下文给「${bot.name}」项目经理`
+          : `已无损移交 ${res.preservedMessageCount} 条上下文给「${bot.name}」项目经理`,
+      );
     } catch (err) {
       setErrorMsg((err as Error).message || "移交项目经理接管失败");
     } finally {
@@ -174,7 +230,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
       style={{
         borderRadius: 14,
         border: "1px solid var(--divider)",
-        borderLeft: `4px solid ${bot.color}`,
+        borderLeft: `4px solid ${badgeColor}`,
         background: "var(--surface)",
         padding: "12px 14px",
         display: "flex",
@@ -187,19 +243,16 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-          <span
-            aria-hidden="true"
-            style={{ width: 9, height: 9, borderRadius: 99, background: bot.color, flexShrink: 0 }}
-          />
+          <span aria-hidden="true" style={{ width: 9, height: 9, borderRadius: 99, background: badgeColor, flexShrink: 0 }} />
           <strong style={{ fontSize: fs(13), color: "var(--ink)", overflowWrap: "anywhere" }}>{bot.name}</strong>
           <PocketBadge tone="pink">
             <Briefcase size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
             <span>{PROJECT_BOT_ROLE_LABEL}</span>
           </PocketBadge>
           <PocketBadge tone={item.status === "needs_you" ? "warn" : item.status === "done" ? "mint" : "neutral"}>
-            {PROJECT_ITEM_STATUS_LABELS[item.status]}
+            {statusLabel}
           </PocketBadge>
-          <span style={{ fontSize: fs(11), color: "var(--faint)" }}>{PROJECT_CARD_KIND_LABELS[item.cardKind]}</span>
+          <span style={{ fontSize: fs(11), color: "var(--faint)" }}>{kindLabel}</span>
         </div>
         <PocketButton
           size="sm"
@@ -293,54 +346,25 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
           ) : null}
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-            <PocketButton
-              size="sm"
-              variant="primary"
-              data-testid="proxy-accept-all-btn"
-              disabled={busyAction !== null}
-              onClick={() => void handleAcceptAll()}
-            >
+            <PocketButton size="sm" variant="primary" data-testid="proxy-accept-all-btn" disabled={busyAction !== null} onClick={() => void handleAcceptAll()}>
               <Check size={12.5} />
               <span>{item.status === "working" ? "已采纳执行中" : "全采纳"}</span>
             </PocketButton>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              data-testid="proxy-custom-reply-btn"
-              disabled={busyAction !== null}
-              onClick={() => setReplyOpen((v) => !v)}
-            >
+            <PocketButton size="sm" variant="soft" data-testid="proxy-custom-reply-btn" disabled={busyAction !== null} onClick={() => setReplyOpen((v) => !v)}>
               <Edit3 size={12.5} />
               <span>{replyOpen ? "收起自定义回复" : "自定义回复"}</span>
             </PocketButton>
             {bot.advisorEnabled ? (
-              <PocketButton
-                size="sm"
-                variant="soft"
-                data-testid="proxy-consult-advisor-btn"
-                disabled={busyAction !== null}
-                onClick={() => void handleConsultAdvisor()}
-              >
+              <PocketButton size="sm" variant="soft" data-testid="proxy-consult-advisor-btn" disabled={busyAction !== null} onClick={() => void handleConsultAdvisor()}>
                 <Scale size={12.5} />
                 <span>{busyAction === "advisor" ? "顾问对比中…" : "请顾问对比"}</span>
               </PocketButton>
             ) : null}
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="proxy-hand-to-bot-btn"
-              disabled={busyAction !== null}
-              onClick={() => void handleHandToBot()}
-            >
+            <PocketButton size="sm" variant="ghost" data-testid="proxy-hand-to-bot-btn" disabled={busyAction !== null} onClick={() => void handleHandToBot()}>
               <Forward size={12.5} />
               <span>{handoverDone ? "已移交接管" : "移交项目经理接管"}</span>
             </PocketButton>
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="proxy-enter-project-btn"
-              onClick={handleEnter}
-            >
+            <PocketButton size="sm" variant="ghost" data-testid="proxy-enter-project-btn" onClick={handleEnter}>
               <ArrowUpRight size={12.5} />
               <span>进入该项目</span>
             </PocketButton>
@@ -379,7 +403,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
               />
               <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
                 <PocketButton size="sm" variant="ghost" onClick={() => setReplyOpen(false)}>取消</PocketButton>
-                <PocketButton size="sm" variant="primary" disabled={busyAction !== null} onClick={() => void handleCustomReplySubmit()}>
+                <PocketButton size="sm" variant="primary" data-testid="proxy-custom-submit-btn" disabled={busyAction !== null} onClick={() => void handleCustomReplySubmit()}>
                   <span>提交给项目经理</span>
                 </PocketButton>
               </div>
@@ -401,7 +425,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   );
 });
 
-/** Thin inline resolver mounted inside assistant message bubbles for `pbproxy:` routing receipts. */
+/** Auto-hydrating inline resolver for `pbproxy:<projectId>:<itemId>` routing receipts (retains working/done history across reloads). */
 export const AssistantInlineProjectProxyReceipt = memo(function AssistantInlineProjectProxyReceipt({
   incidentKey,
 }: {
@@ -410,11 +434,37 @@ export const AssistantInlineProjectProxyReceipt = memo(function AssistantInlineP
   const marker = parseProjectProxyMarker(incidentKey);
   const overview = projectBotStore.use((s) => s.overview);
   const itemsByProject = projectBotStore.use((s) => s.itemsByProject);
+  const [hydrating, setHydrating] = useState(false);
+
+  const projects = Array.isArray(overview?.projects) ? overview.projects : [];
+  const entry = marker ? projects.find((p) => p?.bot?.projectId === marker.projectId) : undefined;
+  const cachedList = marker && Array.isArray(itemsByProject[marker.projectId]) ? itemsByProject[marker.projectId]! : [];
+  const item = marker
+    ? cachedList.find((x) => x.itemId === marker.itemId) ??
+      (entry?.latestNeedsYouItem?.itemId === marker.itemId ? entry.latestNeedsYouItem : undefined)
+    : undefined;
+
+  useEffect(() => {
+    if (!marker) return;
+    if (entry && item) return;
+    let cancelled = false;
+    setHydrating(true);
+    const jobs: Promise<unknown>[] = [];
+    if (!entry) jobs.push(loadProjectBotOverview());
+    if (!item) jobs.push(fetchProjectItem(marker.projectId, marker.itemId));
+    void Promise.all(jobs).finally(() => {
+      if (!cancelled) setHydrating(false);
+    });
+    return () => { cancelled = true; };
+  }, [marker?.projectId, marker?.itemId, Boolean(entry), Boolean(item)]);
+
   if (!marker) return null;
-  const entry = overview?.projects.find((p) => p.bot.projectId === marker.projectId);
-  const item =
-    (itemsByProject[marker.projectId] ?? []).find((x) => x.itemId === marker.itemId) ??
-    (entry?.latestNeedsYouItem?.itemId === marker.itemId ? entry.latestNeedsYouItem : undefined);
-  if (!entry || !item) return null;
+  if (!entry || !item) {
+    return hydrating ? (
+      <div data-testid="proxy-receipt-hydrating" style={{ fontSize: fs(11.5), color: "var(--muted)", padding: "6px 2px" }}>
+        正在同步项目经理代理卡…
+      </div>
+    ) : null;
+  }
   return <AssistantProjectProxyCard bot={entry.bot} item={item} />;
 });

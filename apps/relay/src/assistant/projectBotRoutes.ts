@@ -53,6 +53,15 @@ function asAlignment(raw: unknown): Partial<ProjectAlignmentSpec> | undefined {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Partial<ProjectAlignmentSpec>) : undefined;
 }
 
+/** Rejects any `:projectId` write whose body carries a conflicting `projectId` with HTTP 403. */
+function assertBodyProjectScope(urlProjectId: string, body: Record<string, unknown>): void {
+  if (body.projectId === undefined || body.projectId === null) return;
+  const candidate = typeof body.projectId === "string" ? body.projectId.trim().toLowerCase() : String(body.projectId).trim().toLowerCase();
+  if (candidate !== urlProjectId) {
+    throw new ProjectBotStoreError(403, "forbidden", "请求体中的项目标识与目标项目不一致，禁止跨项目写入");
+  }
+}
+
 /** Handles all `/v1/assistant/project-bots*` endpoints. Returns true when matched. */
 export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise<boolean> {
   const { req, res, path, runtime, actorName, readJson, sendJson, sendError } = deps;
@@ -97,6 +106,7 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
       }
       if (req.method === "PATCH") {
         const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
+        assertBodyProjectScope(projectId, body);
         sendJson(res, HTTP_OK, runtime.updateBot(projectId, {
           ...(typeof body.name === "string" ? { name: body.name } : {}),
           ...(typeof body.repoPath === "string" ? { repoPath: body.repoPath } : {}),
@@ -127,6 +137,7 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
       }
       if (req.method === "POST") {
         const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
+        assertBodyProjectScope(projectId, body);
         const item = runtime.createItem(projectId, {
           itemId: typeof body.itemId === "string" ? body.itemId : undefined,
           title: typeof body.title === "string" ? body.title : "",
@@ -154,17 +165,19 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
     const replyMatch = BOT_ITEM_REPLY_RE.exec(path);
     if (replyMatch) {
       if (req.method !== "POST") { sendError(res, HTTP_METHOD_NOT_ALLOWED, "bad_request", "method not allowed"); return true; }
+      const projectId = replyMatch[1]!;
       const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
+      assertBodyProjectScope(projectId, body);
       const mode: ProjectItemReply["mode"] =
         body.mode === "accept_all" || body.mode === "custom_reply" || body.mode === "advisor_decision" || body.mode === "system"
           ? body.mode : "custom_reply";
-      sendJson(res, HTTP_OK, runtime.replyToItem(replyMatch[1]!, replyMatch[2]!, {
+      // Server NEVER reads `validateAlignment` from client payloads to prevent alignment-gate bypass.
+      sendJson(res, HTTP_OK, runtime.replyToItem(projectId, replyMatch[2]!, {
         actor: typeof body.actor === "string" ? body.actor : actorName,
         mode,
         text: typeof body.text === "string" ? body.text : undefined,
         alignment: asAlignment(body.alignment),
         nextStatus: isValidProjectItemStatus(body.nextStatus) ? body.nextStatus : undefined,
-        validateAlignment: typeof body.validateAlignment === "boolean" ? body.validateAlignment : undefined,
       }));
       return true;
     }
@@ -172,8 +185,10 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
     const handoverMatch = BOT_HANDOVER_RE.exec(path);
     if (handoverMatch) {
       if (req.method !== "POST") { sendError(res, HTTP_METHOD_NOT_ALLOWED, "bad_request", "method not allowed"); return true; }
+      const projectId = handoverMatch[1]!;
       const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
-      sendJson(res, HTTP_CREATED, runtime.handToBot(handoverMatch[1]!, {
+      assertBodyProjectScope(projectId, body);
+      const out = runtime.handToBot(projectId, {
         title: typeof body.title === "string" ? body.title : undefined,
         summary: typeof body.summary === "string" ? body.summary : undefined,
         sourceSessionKey: typeof body.sourceSessionKey === "string" ? body.sourceSessionKey : "",
@@ -182,17 +197,20 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
         alignment: asAlignment(body.alignment),
         status: isValidProjectItemStatus(body.status) ? body.status : undefined,
         cardKind: typeof body.cardKind === "string" ? (body.cardKind as ProjectItemCardKind) : undefined,
-      }));
+      });
+      sendJson(res, out.deduplicated ? HTTP_OK : HTTP_CREATED, out);
       return true;
     }
 
     const advisorMatch = BOT_ADVISOR_RE.exec(path);
     if (advisorMatch) {
       if (req.method !== "POST") { sendError(res, HTTP_METHOD_NOT_ALLOWED, "bad_request", "method not allowed"); return true; }
+      const projectId = advisorMatch[1]!;
       const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
+      assertBodyProjectScope(projectId, body);
       const question = typeof body.question === "string" ? body.question.trim() : "";
       if (!question) { sendError(res, HTTP_BAD_REQUEST, "bad_request", "顾问咨询问题不能为空"); return true; }
-      sendJson(res, HTTP_OK, await runtime.consultAdvisor(advisorMatch[1]!, {
+      sendJson(res, HTTP_OK, await runtime.consultAdvisor(projectId, {
         itemId: typeof body.itemId === "string" ? body.itemId : undefined,
         trigger: typeof body.trigger === "string" && VALID_TRIGGERS.has(body.trigger as AdvisorTriggerKind) ? (body.trigger as AdvisorTriggerKind) : undefined,
         riskTier: typeof body.riskTier === "string" && VALID_RISK_TIERS.has(body.riskTier as AdvisorRiskTier) ? (body.riskTier as AdvisorRiskTier) : undefined,

@@ -1897,7 +1897,7 @@ export function AssistantView({
       )}
 
       <div className="asst-stage-lower" data-testid="assistant-stage-lower">
-      <ProjectOverviewStrip activeAgentKey={effectiveDriverAgent?.key} />
+      <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
       {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>

@@ -1,13 +1,12 @@
 /**
- * Permanent P0 Real-Browser UX Acceptance Suite (Track 8 — Desktop Proxy Card & Read-Only Advisor):
- * - Boots a REAL Relay server + REAL Vite dev server + REAL Headless Chromium.
- * - Verifies Project Overview Strip, inline `AssistantProjectProxyCard`, `AdvisorConsultCard`,
- *   and `ProjectBotDrawer` across BOTH Light & Dark themes AND BOTH Wide (1440x900) & Narrow (920x840) viewports.
- * - Executes REAL user clicks on「请顾问对比」,「全采纳」, and「管理 / 新建项目经理」, verifying:
- *   1. Fixed 5-column Advisor table +「只读参谋 · 不改代码不审批」badge + 0 hour/day time estimates.
- *   2. Real backend state transition (`needs_you` -> `working`) in Relay SQLite on「全采纳」.
- *   3. Zero clipping & `elementFromPoint` zero occlusion on every visible control.
- *   4. Zero console errors & zero uncaught page errors.
+ * Permanent P0 Real-Browser UX & Resilience Suite (Track 8 — Desktop Proxy Card & Read-Only Advisor):
+ * 1. Defensive malformed-payload normalization (`null`, `{}`, missing arrays) produces 0 crashes.
+ * 2. Real Relay + Real Vite + Real Headless Chromium across Light & Dark × Wide (1440×900) & Narrow (920×840):
+ *    - Seeds BOTH a `pbproxy:` inline bubble for a historical `working` item (auto-hydrated on demand!)
+ *      AND a `needs_you` card on the top `ProjectOverviewStrip` (plus verifying `pbproxy:` dedup).
+ *    - Verifies real clicks on「请顾问对比」,「全采纳」,「管理 / 新建项目经理」, `data-active-project="true"`,
+ *      fixed 5-column Advisor table,「只读参谋 · 不改代码不审批」badge, 0 time estimates,
+ *      `elementFromPoint` 0 occlusion, 0 clipping, 0 console/page errors.
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -18,7 +17,12 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
-import { ADVISOR_READ_ONLY_BADGE_LABEL, containsTimeEstimate } from "@herdr-pocket/protocol";
+import { ADVISOR_READ_ONLY_BADGE_LABEL, containsTimeEstimate, formatProjectProxyMarker } from "@herdr-pocket/protocol";
+import {
+  normalizeAdvisorTable,
+  normalizeOverviewSnapshot,
+  normalizeProjectItemRecord,
+} from "../src/lib/projectBotClient.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(__dirname, "..");
@@ -95,11 +99,7 @@ class HeadlessCdpSession {
     this.userDataDir = userDataDir;
     ws.addEventListener("message", (ev) => {
       const msg = JSON.parse(String(ev.data)) as {
-        id?: number;
-        method?: string;
-        params?: Record<string, unknown>;
-        result?: unknown;
-        error?: { message?: string };
+        id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string };
       };
       if (typeof msg.id === "number") {
         const slot = this.pending.get(msg.id);
@@ -191,16 +191,13 @@ class HeadlessCdpSession {
       await this.send("Page.navigate", { url });
       await this.waitUntil("document.readyState === 'complete'", "readyState complete");
     } finally {
-      if (scriptId) {
-        await this.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }).catch(() => {});
-      }
+      if (scriptId) await this.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }).catch(() => {});
     }
   }
 
   async eval<T = unknown>(expression: string): Promise<T> {
     const res = (await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })) as {
-      result?: { value?: T };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
+      result?: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } };
     };
     if (res.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "eval error");
     return res.result?.value as T;
@@ -216,7 +213,7 @@ class HeadlessCdpSession {
       await new Promise((r) => setTimeout(r, CDP_POLL_INTERVAL_MS));
     }
     const diag = await this.eval<string>(
-      `JSON.stringify({ href: location.href, readyState: document.readyState, hasStage: Boolean(document.querySelector('[data-testid="pure-assistant-stage"]')), hasStrip: Boolean(document.querySelector('[data-testid="project-overview-strip"]')), hasCard: Boolean(document.querySelector('[data-testid="assistant-project-proxy-card"]')), text: (document.body?.innerText || "").slice(0, 260) })`,
+      `JSON.stringify({ href: location.href, readyState: document.readyState, hasStage: Boolean(document.querySelector('[data-testid="pure-assistant-stage"]')), hasStrip: Boolean(document.querySelector('[data-testid="project-overview-strip"]')), cards: document.querySelectorAll('[data-testid="assistant-project-proxy-card"]').length, text: (document.body?.innerText || "").slice(0, 260) })`,
     ).catch((e) => String(e));
     throw new Error(`Timed out waiting for: ${label} | diag=${diag} | pageErrors=${JSON.stringify(this.pageErrors)} | consoleErrors=${JSON.stringify(this.consoleErrors)}`);
   }
@@ -240,32 +237,43 @@ class HeadlessCdpSession {
   }
 }
 
-describe("Track 8 P0 Real-Browser UX: Desktop Project Proxy Card & Read-Only Advisor (Light+Dark × Wide+Narrow)", () => {
-  test("real Chromium renders overview strip + proxy card, clicks 请顾问对比 & 全采纳 with 0 clipping, 0 occlusion, 0 errors", async (t) => {
+describe("Track 8 P0 Desktop Resilience & Real-Browser UX (Light+Dark × Wide+Narrow)", () => {
+  test("malformed/null/{} payloads normalize safely with 0 throws", () => {
+    assert.equal(normalizeOverviewSnapshot(null), null);
+    const emptyOv = normalizeOverviewSnapshot({});
+    assert.ok(emptyOv);
+    assert.deepEqual(emptyOv.projects, []);
+    assert.equal(emptyOv.totals.needs_you, 0);
+    assert.equal(normalizeProjectItemRecord({}), null);
+    assert.equal(normalizeProjectItemRecord(null), null);
+    assert.equal(normalizeAdvisorTable({}), null);
+    assert.equal(normalizeAdvisorTable(null), null);
+    const partialTable = normalizeAdvisorTable({ rows: [{ option: "A" }] });
+    assert.ok(partialTable && partialTable.rows.length === 1 && partialTable.readOnly === true);
+  });
+
+  test("real Chromium hydrates pbproxy historical & pending cards, deduplicates strip, clicks 请顾问对比 & 全采纳 with 0 clip/occlusion/errors", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for mandatory real-browser UI verification");
 
     const { Relay } = await import("../../relay/src/server.ts");
+    const { Store } = await import("../../relay/src/store.ts");
+    const { ProjectBotStore } = await import("../../relay/src/assistant/projectBotStore.ts");
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t8-desktop-ux-"));
-    const relay = new Relay({
-      dbPath: path.join(tempDir, "relay.db"),
-      adminToken: "track8-desktop-admin-token-0123456789",
-      log: () => {},
-      releasePollIntervalMs: 0,
-    });
-    const relayPort = await relay.listen(0, "127.0.0.1");
-    const relayUrl = `http://127.0.0.1:${relayPort}`;
-    const desktopDev = relay.store.createDevice({ name: "Desktop-T8", kind: "viewer", platform: "mac" });
+    const relayDbPath = path.join(tempDir, "relay.db");
 
-    // Seed a Project Manager and a complete 6-element pm_alignment item ready for decision
-    relay.assistant.projectBots.createBot({
+    // Seed Project Manager, pending + historical working items, and pbproxy assistant bubble BEFORE Relay boots
+    // so cold-start reload hydrates both the thread and the historical pbproxy item via GET .../items/:itemId!
+    const seedStore = new Store(relayDbPath);
+    const seedPm = new ProjectBotStore(seedStore);
+    seedPm.createBot({
       projectId: "proj-gateway",
       name: "核心网关",
       repoPath: "/workspace/core-gateway",
       color: "#E11D48",
       advisorEnabled: true,
     });
-    const seededItem = relay.assistant.projectBots.createItem("proj-gateway", {
+    const seededPending = seedPm.createItem("proj-gateway", {
       title: "跨项目只读总览与代理卡验收",
       summary: "待确认 6 要素对齐边界后进入执行阶段",
       status: "needs_you",
@@ -279,13 +287,40 @@ describe("Track 8 P0 Real-Browser UX: Desktop Project Proxy Card & Read-Only Adv
         outOfScope: "不做自动合入生产分支",
       },
     });
-    relay.store.putAssistantItem("seed-t8-u1", Date.now() - 2_000, {
-      id: "seed-t8-u1", ts: Date.now() - 2_000, role: "user", text: "看看核心网关当前有哪些需要拍板的事项",
+    const historicalWorking = seedPm.createItem("proj-gateway", {
+      title: "历史已拍板代理卡持续可见",
+      summary: "已进入执行中，刷新页面后仍需按需水合可见",
+      status: "working",
+      cardKind: "pm_alignment",
+      alignment: {
+        goal: "历史代理卡刷新不消失",
+        users: "桌面与移动端用户",
+        happyPath: "刷新页面 -> 按需拉取 item -> 原位呈现",
+        constraints: "零重复渲染",
+        acceptance: "历史卡状态为工作中并可见",
+        outOfScope: "不做离线本地缓存",
+      },
     });
-    relay.store.putAssistantItem("seed-t8-a1", Date.now() - 1_000, {
-      id: "seed-t8-a1", ts: Date.now() - 1_000, role: "assistant",
-      text: "已转交「核心网关」项目经理处理，请在下方代理卡确认边界或咨询只读顾问。",
+    const now = Date.now();
+    seedStore.putAssistantItem("seed-t8-u1", now - 3_000, {
+      id: "seed-t8-u1", ts: now - 3_000, role: "user", text: "看看核心网关当前有哪些需要拍板的事项", via: "text",
     });
+    seedStore.putAssistantItem("seed-t8-a-hist", now - 2_000, {
+      id: "seed-t8-a-hist", ts: now - 2_000, role: "assistant", via: "text",
+      text: "已转交「核心网关」项目经理处理，下方为历史已拍板事项代理卡。",
+      incidentKey: formatProjectProxyMarker("proj-gateway", historicalWorking.itemId),
+    });
+    seedStore.close();
+
+    const relay = new Relay({
+      dbPath: relayDbPath,
+      adminToken: "track8-desktop-admin-token-0123456789",
+      log: () => {},
+      releasePollIntervalMs: 0,
+    });
+    const relayPort = await relay.listen(0, "127.0.0.1");
+    const relayUrl = `http://127.0.0.1:${relayPort}`;
+    const desktopDev = relay.store.createDevice({ name: "Desktop-T8", kind: "viewer", platform: "mac" });
 
     const vitePort = await reserveLoopbackPort();
     const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-t8-desk-vite-"));
@@ -339,19 +374,13 @@ describe("Track 8 P0 Real-Browser UX: Desktop Project Proxy Card & Read-Only Adv
       }
     `;
 
-    const viewports = [
-      { width: 1440, height: 900 },
-      { width: 920, height: 840 },
-    ];
-
     for (const theme of ["light", "dark"] as const) {
-      for (const vp of viewports) {
+      for (const vp of [{ width: 1440, height: 900 }, { width: 920, height: 840 }]) {
         await browser.navigate("about:blank");
         await browser.setViewport(vp.width, vp.height);
         await browser.setColorScheme(theme);
         await browser.navigate(appUrl, buildInitScript(theme));
 
-        // Enter Private Assistant stage
         await browser.waitUntil<boolean>(
           `(() => {
             const later = [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "稍后再说");
@@ -364,40 +393,35 @@ describe("Track 8 P0 Real-Browser UX: Desktop Project Proxy Card & Read-Only Adv
           `enter assistant stage (${theme} ${vp.width}x${vp.height})`,
         );
 
-        // Wait for Project Overview Strip + Proxy Card
+        // Wait for BOTH overview strip pending card AND auto-hydrated historical `pbproxy:` card in thread!
         await browser.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="project-overview-strip"]')) && Boolean(document.querySelector('[data-testid="assistant-project-proxy-card"]'))`,
-          `proxy card rendered (${theme} ${vp.width}x${vp.height})`,
+          `Boolean(document.querySelector('[data-testid="project-overview-strip"] [data-item-id=${JSON.stringify(seededPending.itemId)}]')) && Boolean(document.querySelector('.chat-scroll [data-item-id=${JSON.stringify(historicalWorking.itemId)}]'))`,
+          `both overview pending card and hydrated pbproxy historical card rendered (${theme} ${vp.width}x${vp.height})`,
         );
 
-        // Real click「请顾问对比」and verify 5-column table + read-only badge + 0 time estimates
+        // Real click「请顾问对比」on the pending card
         await browser.eval<void>(`(() => {
-          const btn = document.querySelector('[data-testid="proxy-consult-advisor-btn"]');
+          const card = document.querySelector('[data-item-id=${JSON.stringify(seededPending.itemId)}]');
+          const btn = card?.querySelector('[data-testid="proxy-consult-advisor-btn"]');
           if (!(btn instanceof HTMLElement)) throw new Error("missing proxy-consult-advisor-btn");
           btn.click();
         })()`);
 
         await browser.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="advisor-five-col-table"]'))`,
+          `Boolean(document.querySelector('[data-item-id=${JSON.stringify(seededPending.itemId)}] [data-testid="advisor-five-col-table"]'))`,
           `advisor 5-col table rendered (${theme} ${vp.width}x${vp.height})`,
         );
 
         const audit = await browser.eval<{
-          colCount: number;
-          badgeText: string;
-          tableText: string;
-          clipped: string[];
-          occluded: string[];
-          hasOutOfScope: boolean;
+          colCount: number; badgeText: string; tableText: string; clipped: string[]; occluded: string[];
+          hasOutOfScope: boolean; activeChipAttr: string | null; pendingCardInstances: number;
         }>(`(() => {
           const strip = document.querySelector('[data-testid="project-overview-strip"]');
-          const table = document.querySelector('[data-testid="advisor-five-col-table"]');
-          const badge = document.querySelector('[data-testid="advisor-readonly-badge"]');
-          const colCount = table ? table.querySelectorAll('thead th').length : 0;
-          const badgeText = (badge?.textContent || '').trim();
-          const tableText = (table?.textContent || '').trim();
-          const hasOutOfScope = (strip?.textContent || '').includes('不做范围');
-
+          const card = document.querySelector('[data-item-id=${JSON.stringify(seededPending.itemId)}]');
+          const table = card.querySelector('[data-testid="advisor-five-col-table"]');
+          const badge = card.querySelector('[data-testid="advisor-readonly-badge"]');
+          const activeChip = strip.querySelector('[data-testid="overview-project-chip-proj-gateway"]');
+          const pendingCardInstances = document.querySelectorAll('[data-item-id=${JSON.stringify(seededPending.itemId)}]').length;
           const vw = window.innerWidth;
           const vh = window.innerHeight;
           const clipped = [];
@@ -414,39 +438,43 @@ describe("Track 8 P0 Real-Browser UX: Desktop Project Proxy Card & Read-Only Adv
             const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             if (!hit || (hit !== b && !b.contains(hit))) occluded.push(label);
           }
-          return { colCount, badgeText, tableText, clipped, occluded, hasOutOfScope };
+          return {
+            colCount: table ? table.querySelectorAll('thead th').length : 0,
+            badgeText: (badge?.textContent || '').trim(),
+            tableText: (table?.textContent || '').trim(),
+            clipped, occluded,
+            hasOutOfScope: (strip?.textContent || '').includes('不做范围'),
+            activeChipAttr: activeChip?.getAttribute('data-active-project') ?? null,
+            pendingCardInstances,
+          };
         })()`);
 
-        assert.equal(audit.colCount, 5, `${theme} ${vp.width}x${vp.height}: advisor table must have strictly 5 columns`);
-        assert.ok(audit.badgeText.includes(ADVISOR_READ_ONLY_BADGE_LABEL), `missing read-only badge: ${audit.badgeText}`);
-        assert.equal(audit.hasOutOfScope, true, "proxy card must surface mandatory 不做范围");
-        assert.equal(containsTimeEstimate(audit.tableText), false, "rendered advisor table must have 0 time estimates");
-        assert.deepEqual(audit.clipped, [], `${theme} ${vp.width}x${vp.height}: clipped buttons: ${audit.clipped.join(", ")}`);
-        assert.deepEqual(audit.occluded, [], `${theme} ${vp.width}x${vp.height}: occluded buttons: ${audit.occluded.join(", ")}`);
+        assert.equal(audit.colCount, 5);
+        assert.ok(audit.badgeText.includes(ADVISOR_READ_ONLY_BADGE_LABEL));
+        assert.equal(audit.hasOutOfScope, true);
+        assert.equal(audit.activeChipAttr, "true");
+        assert.equal(audit.pendingCardInstances, 1, "pending card must not be duplicated");
+        assert.equal(containsTimeEstimate(audit.tableText), false);
+        assert.deepEqual(audit.clipped, [], `${theme} ${vp.width}x${vp.height}: clipped: ${audit.clipped.join(", ")}`);
+        assert.deepEqual(audit.occluded, [], `${theme} ${vp.width}x${vp.height}: occluded: ${audit.occluded.join(", ")}`);
       }
     }
 
-    // Open ProjectBotDrawer and verify Pocket primitives + 0 native <select>, then close cleanly
+    // Open & close ProjectBotDrawer (0 native <select>)
     await browser.eval<void>(`document.querySelector('[data-testid="overview-manage-project-bots-btn"]')?.click()`);
     await browser.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="project-bot-drawer"]'))`, "drawer opened");
-    const nativeSelectCount = await browser.eval<number>(`document.querySelectorAll('[data-testid="project-bot-drawer"] select').length`);
-    assert.equal(nativeSelectCount, 0, "ProjectBotDrawer MUST NEVER render native <select>");
+    assert.equal(await browser.eval<number>(`document.querySelectorAll('[data-testid="project-bot-drawer"] select').length`), 0);
     await browser.eval<void>(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
-    await browser.waitUntil<boolean>(`!document.querySelector('[data-testid="project-bot-drawer"]')`, "drawer closed cleanly");
+    await browser.waitUntil<boolean>(`!document.querySelector('[data-testid="project-bot-drawer"]')`, "drawer closed");
 
-    // Final real interaction: click「全采纳」and assert real SQLite status transition needs_you -> working
-    await browser.eval<void>(`document.querySelector('[data-testid="proxy-accept-all-btn"]')?.click()`);
+    // Click「全采纳」and verify real SQLite state transition needs_you -> working
+    await browser.eval<void>(`document.querySelector('[data-item-id=${JSON.stringify(seededPending.itemId)}] [data-testid="proxy-accept-all-btn"]')?.click()`);
     await browser.waitUntil<boolean>(
-      `(() => {
-        const strip = document.querySelector('[data-testid="project-overview-strip"]');
-        return Boolean(strip && (strip.textContent || '').includes('工作中 1'));
-      })()`,
-      "proxy accept-all updated overview count to 工作中 1",
+      `Boolean(document.querySelector('[data-testid="project-overview-strip"]')?.textContent?.includes('工作中 2'))`,
+      "proxy accept-all updated overview count to 工作中 2",
     );
-    const updated = relay.assistant.projectBots.getItem("proj-gateway", seededItem.itemId);
-    assert.equal(updated.status, "working");
-
-    assert.deepEqual(browser.pageErrors, [], `unexpected page errors: ${JSON.stringify(browser.pageErrors)}`);
-    assert.deepEqual(browser.consoleErrors, [], `unexpected console errors: ${JSON.stringify(browser.consoleErrors)}`);
+    assert.equal(relay.assistant.projectBots.getItem("proj-gateway", seededPending.itemId).status, "working");
+    assert.deepEqual(browser.pageErrors, [], `pageErrors: ${JSON.stringify(browser.pageErrors)}`);
+    assert.deepEqual(browser.consoleErrors, [], `consoleErrors: ${JSON.stringify(browser.consoleErrors)}`);
   });
 });
