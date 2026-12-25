@@ -602,7 +602,7 @@ describe("Track 4: Dynamic Plugin Model Catalog, SWR Sync & Usage-Driven Capabil
         headers,
         body: JSON.stringify({
           values: { provider: "openai_compat", baseUrl: "https://api.example.com/v1" },
-          secrets: { apiKey: "sk-relay-rest-draft-key" },
+          secrets: { apiKey: "test-key-relay-rest-draft" },
         }),
       });
       assert.equal(resPostDraft.status, 200);
@@ -627,7 +627,7 @@ describe("Track 4: Dynamic Plugin Model Catalog, SWR Sync & Usage-Driven Capabil
         headers,
         body: JSON.stringify({
           values: { provider: "openai_compat", baseUrl: "https://api.example.com/v1", model: "flux-1.1-pro" },
-          secrets: { apiKey: "sk-relay-rest-saved-key" },
+          secrets: { apiKey: "test-key-relay-rest-saved" },
         }),
       });
       assert.equal(resCfg.status, 200);
