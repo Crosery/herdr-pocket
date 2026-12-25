@@ -99,13 +99,37 @@ export function PocketLightbox({
   const live = useRef({ shown, fit, natural: effectiveNatural, stage });
   live.current = { shown, fit, natural: effectiveNatural, stage };
 
-  // A new item starts fitted.
-  useEffect(() => {
-    setNatural(null);
+  const syncNaturalFromElement = useCallback((el: HTMLImageElement | null) => {
+    if (!el || !el.complete || el.naturalWidth <= 0 || el.naturalHeight <= 0) return false;
+    const w = el.naturalWidth;
+    const h = el.naturalHeight;
+    setNatural((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+    return true;
+  }, []);
+
+  // A new item starts fitted. Hydrate synchronously before paint when the image is already
+  // cached/decoded so a post-paint effect never clobbers `onLoad` or leaves controls disabled.
+  useLayoutEffect(() => {
+    let cancelled = false;
+    const el = imageSrc ? imgRef.current : null;
+    if (!syncNaturalFromElement(el)) {
+      setNatural(null);
+      if (el && typeof el.decode === "function") {
+        void el
+          .decode()
+          .then(() => {
+            if (!cancelled && imgRef.current === el) syncNaturalFromElement(el);
+          })
+          .catch(() => {});
+      }
+    }
     setMode("fit");
     setView({ scale: 1, x: 0, y: 0 });
     setRotationDeg(0);
-  }, [current?.id, imageSrc]);
+    return () => {
+      cancelled = true;
+    };
+  }, [current?.id, imageSrc, syncNaturalFromElement]);
 
   useEffect(() => {
     overlayStore.set((p) => ({ open: p.open + 1 }));
@@ -318,8 +342,7 @@ export function PocketLightbox({
             draggable={false}
             style={imgStyle}
             onLoad={(e) => {
-              const el = e.currentTarget;
-              if (el.naturalWidth > 0 && el.naturalHeight > 0) setNatural({ w: el.naturalWidth, h: el.naturalHeight });
+              syncNaturalFromElement(e.currentTarget);
             }}
             onDoubleClick={(e) => {
               e.preventDefault();

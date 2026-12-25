@@ -3,6 +3,7 @@
  * Lets the whole UI be demoed without a relay or a computer.
  */
 import { createDemoRestoreSettings } from "./restoreSettings.ts";
+import { handleMockTerminalPutRpc } from "./mockPut.ts";
 import {
   createDemoToolUpdates,
   livePeer,
@@ -12,7 +13,6 @@ import {
   normalizeSwitchHarness,
   stripModelEffortSuffix,
   type ModelSwitchTarget,
-  PUT_LIMITS,
   agentKey,
   canonicalUnifloHarnessId,
   demoCodexModels,
@@ -1259,13 +1259,12 @@ export function mockLink(): Link {
           inTurn.delete(p.agent ?? "");
           if (p.agent) setAgent(p.agent, { status: "idle", statusSince: now() });
           return { ok: true };
-        case "terminal.put": {
-          // Like `hc put`: each picture lands in the terminal's own folder on its computer.
-          const files = (p as { files?: { name?: string }[] }).files ?? [];
-          if (!files.length || files.length > PUT_LIMITS.files) throw new Error(`一次可以发 1 到 ${PUT_LIMITS.files} 张图片`);
-          const local = agents.find((x) => x.key === p.agent)?.localId ?? "t1";
-          return { paths: files.map((f, i) => `/Users/demo/.local/state/herdr-core/default/files/${local}/${(f.name ?? "").replace(/[^A-Za-z0-9._-]+/g, "-") || `image-${i + 1}.jpg`}`) };
-        }
+        case "terminal.put":
+        case "terminal.putBegin":
+        case "terminal.putChunk":
+        case "terminal.putFinish":
+        case "terminal.putAbort":
+          return handleMockTerminalPutRpc(method, p as Record<string, unknown>, agents.find((x) => x.key === p.agent)?.localId ?? "t1");
         case "terminal.input":
           if (p.agent && typeof (p as { data?: unknown }).data === "string") typeInto(p.agent, (p as { data: string }).data);
           return { ok: true };

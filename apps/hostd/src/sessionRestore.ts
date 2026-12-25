@@ -33,6 +33,7 @@ import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
+import { TransientRecoveryRetry, isTransientModeAShellRace, rollbackPreSendModeAFailure, type PreparedLaunch as RawPreparedLaunch } from "./sessionRecoveryRetry.ts";
 import { base } from "./util.ts";
 import { boundedMap } from "./boundedMap.ts";
 import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, waitForWakeReady, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
@@ -921,6 +922,7 @@ export class AgentSessionRestorer {
   private sameShellTimer: NodeJS.Timeout | null = null;
   private recoveryInFlight = false;
   private emptyRecoveryRetries = 0;
+  private transientRetry = new TransientRecoveryRetry();
   private autoResumedCount = 0;
   private deferredForUniflo = false;
   private stopped = false;
@@ -2083,11 +2085,15 @@ export class AgentSessionRestorer {
   }
 
   /** Schedules a single post-startup / post-reconnect recovery pass after the settle window. */
-  scheduleRecovery(delayOverrideMs?: number): void {
+  scheduleRecovery(delayOverrideMs?: number, replace = false): void {
     if (this.stopped) return;
     if (this.deps.autoResumeEnabled && !this.deps.autoResumeEnabled()) return;
     if (Object.keys(this.state.entries).length === 0) return;
-    if (this.recoveryTimer) return;
+    if (this.recoveryTimer) {
+      if (!replace) return;
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
     const settleMs = delayOverrideMs ?? this.deps.settleMs ?? DEFAULT_SETTLE_MS;
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = null;
@@ -3167,6 +3173,8 @@ export class AgentSessionRestorer {
     let prunedCleanExits = false;
     let deferredForUnifloInPass = false;
     let stateMutatedInPass = false;
+    const transientPass = this.transientRetry.beginPass();
+    let retryDelayMs: number | null = null;
     try {
       // Bring up local Uniflo BEFORE launching resumed CLIs so restored sessions bind to ChatUI immediately.
       if (this.deps.unifloReady && !this.deps.unifloReady() && this.deps.ensureUnifloReady) {
@@ -3206,7 +3214,7 @@ export class AgentSessionRestorer {
       const curBoot = this.bootBucket();
       const curBootId = this.bootId();
       const curBootKey = this.bootKey();
-      const rebooted = this.hasRebooted();
+      const rebooted = this.hasRebooted() || this.transientRetry.isRebootHintActive();
       const mode: AutoResumeMode = this.deps.autoResumeMode ? this.deps.autoResumeMode() : "working_first";
       const now = this.now();
       const baseStaggerMs = this.deps.staggerMs ?? DEFAULT_STAGGER_MS;
@@ -3245,32 +3253,7 @@ export class AgentSessionRestorer {
         return allTermsByAddr;
       };
 
-      type PreparedLaunch =
-        | {
-            kind: "modeA";
-            entry: PersistedAgentEntry;
-            tier: RecoveryTier;
-            genKey: string;
-            initial: HcTerminal;
-            lockKeys: string[];
-            rootKey?: string;
-            entryCanonId?: string;
-            cmd: string;
-            resolveMs: number;
-            verifyMs: number;
-          }
-        | {
-            kind: "modeB";
-            entry: PersistedAgentEntry;
-            tier: RecoveryTier;
-            respawnKey: string;
-            lockKeys: string[];
-            rootKey?: string;
-            entryCanonId?: string;
-            resolved: { argv: string[]; cwd?: string };
-            resolveMs: number;
-            verifyMs: number;
-          };
+      type PreparedLaunch = RawPreparedLaunch<PersistedAgentEntry, RecoveryTier>;
 
       const prepareOne = async (
         snapshotEntry: PersistedAgentEntry,
@@ -3373,6 +3356,7 @@ export class AgentSessionRestorer {
               return null;
             }
             if (freshT.pid !== liveT.pid || freshT.created_ms !== liveT.created_ms) {
+              transientPass.noteSkip(entry.address, tier);
               recordSkip("replaced");
               return null;
             }
@@ -3502,6 +3486,9 @@ export class AgentSessionRestorer {
               (x.kind === "modeA" && (!current || current.pid !== x.initial.pid ||
                 current.created_ms !== x.initial.created_ms || current.state === "finished" ||
                 !isActualBareShell(current, liveByLocal.get(x.entry.address))))) {
+              if (isTransientModeAShellRace({ recoveryEnabled: this.recoveryEnabled(), entryStillTracked: this.state.entries[x.entry.address] === x.entry, exitedToShellAt: x.entry.exitedToShellAt, tier, autoResumeMode: this.deps.autoResumeMode?.(), launchKind: x.kind, initial: x.kind === "modeA" ? x.initial : undefined, current })) {
+                transientPass.noteSkip(x.entry.address, tier);
+              }
               this.releaseResumeLock(x.lockKeys, false);
               recordSkip("changed");
               return false;
@@ -3516,6 +3503,7 @@ export class AgentSessionRestorer {
           // Crash-safe at-most-once: persist `lastResumeKey` ONCE per wave BEFORE launching any process in the wave.
           for (const item of prepared) {
             if (item.kind === "modeA") {
+              item.prevResumeKey = item.entry.lastResumeKey;
               item.entry.lastResumeKey = item.genKey;
               delete item.entry.observedBareShellPid;
               delete item.entry.observedBareShellBootKey;
@@ -3617,6 +3605,10 @@ export class AgentSessionRestorer {
                   });
                 }
               } catch (err) {
+                if (item.kind === "modeA" && rollbackPreSendModeAFailure(item.entry, item.genKey, item.prevResumeKey, err)) {
+                  waveRespawnMutated = true;
+                  transientPass.noteSkip(item.entry.address, item.tier);
+                }
                 const verb = item.kind === "modeA" ? "auto-resume send" : "auto-respawn";
                 this.deps.log("warn", `${verb} failed for ${item.entry.address}: ${(err as Error).message}`);
               } finally {
@@ -3699,6 +3691,12 @@ export class AgentSessionRestorer {
           totalMs,
         });
       }
+      if (!this.stopped && (!deferredForUnifloInPass || transientPass.count > 0)) {
+        retryDelayMs = transientPass.finish(rebooted, this.bootWorkingAddrs, this.state.entries);
+        if (retryDelayMs !== null) {
+          this.deps.log("info", "auto-recovery scheduled retry after transient skips", { transientSkips: transientPass.count, retryDelayMs, attempt: this.transientRetry.getAttempts() });
+        }
+      }
       const result = { resumedInPlace, respawned, skipped };
       if (resumedInPlace + respawned > 0) {
         this.deps.onRecoveryCompleted?.(result);
@@ -3717,6 +3715,7 @@ export class AgentSessionRestorer {
       }
       this.recoveryInput.clear();
       this.recoveryInFlight = false;
+      if (retryDelayMs !== null) this.scheduleRecovery(retryDelayMs, true);
     }
   }
 
@@ -3726,6 +3725,7 @@ export class AgentSessionRestorer {
 
   stop(): void {
     this.stopped = true;
+    this.transientRetry.reset();
     this.recoveryStop.abort();
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
