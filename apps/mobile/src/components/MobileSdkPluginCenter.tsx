@@ -14,12 +14,8 @@ import {
   type AssistantPluginId,
   type OfficialAssistantPluginCatalogEntry,
 } from "@herdr-pocket/protocol";
-import {
-  MOBILE_COVER_DEFAULT_HEIGHT,
-  MOBILE_COVER_DETAIL_HEIGHT,
-  MobilePluginCoverArt,
-  type MobileCoverBadgeTone,
-} from "./MobilePluginCoverArt";
+import { MOBILE_COVER_DEFAULT_HEIGHT, MOBILE_COVER_DETAIL_HEIGHT, MobilePluginCoverArt, type MobileCoverBadgeTone } from "./MobilePluginCoverArt";
+import { MobilePluginDynamicModelField } from "./MobilePluginDynamicModelField";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
   image: "image-outline",
@@ -119,18 +115,11 @@ function makeInitialDraft(
 
 function statusInkColor(tone: string, p: MobileSdkPluginPalette): string {
   const isDark = p.dark ?? /^#[0123]/i.test(p.surface.trim());
-  switch (tone) {
-    case "mint":
-      return p.accentText;
-    case "sky":
-      return isDark ? "#38BDF8" : "#0369A1";
-    case "warn":
-      return isDark ? "#FACC15" : "#A16207";
-    case "blush":
-      return isDark ? "#FB7185" : "#B91C1C";
-    default:
-      return p.faint ?? p.muted;
-  }
+  if (tone === "mint") return p.accentText;
+  if (tone === "sky") return isDark ? "#38BDF8" : "#0369A1";
+  if (tone === "warn") return isDark ? "#FACC15" : "#A16207";
+  if (tone === "blush") return isDark ? "#FB7185" : "#B91C1C";
+  return p.faint ?? p.muted;
 }
 
 function galleryCategoryChip(entry: OfficialAssistantPluginCatalogEntry): { label: string; icon: string } {
@@ -570,6 +559,17 @@ export function MobileSdkPluginDetailPage({
                       <Text style={{ fontSize: 13, color: p.accentText }}>{checked ? "开启" : "关闭"}</Text>
                     </Pressable>
                   )}
+                </View>
+              );
+            }
+            if (field.dynamicModels) {
+              return (
+                <View key={field.key} style={sepStyle}>
+                  <MobilePluginDynamicModelField
+                    palette={p} entry={entry} field={field} value={String(draft.values[field.key] ?? "")}
+                    draftValues={draft.values} draftSecrets={draft.secrets} savedConfig={savedCfg}
+                    onChange={(nextVal) => setFieldVal(field.key, nextVal)} onToast={onToast} renderInput={ui?.renderInput}
+                  />
                 </View>
               );
             }

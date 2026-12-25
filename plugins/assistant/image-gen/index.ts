@@ -146,6 +146,7 @@ async function callImageEndpoint(
     mode: "generate" | "edit";
     prompt: string;
     size: string;
+    model?: string;
     aspectRatio?: string;
     style?: string;
     referenceDataUri?: string;
@@ -155,6 +156,7 @@ async function callImageEndpoint(
   const baseUrl = trimBaseUrl(ctx.getConfig("baseUrl"));
   const apiKey = ctx.getSecret("apiKey")?.trim() ?? "";
   const model =
+    (typeof opts.model === "string" && opts.model.trim()) ||
     (typeof ctx.getConfig("model") === "string" && String(ctx.getConfig("model")).trim()) ||
     DEFAULT_IMAGE_MODEL;
 
@@ -232,6 +234,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         type: "object",
         properties: {
           prompt: { type: "string", description: "画面主体、构图、光线与风格描述" },
+          model: { type: "string", description: "可选指定上游生图模型 ID（省略则使用插件默认模型）" },
           size: { type: "string", description: "输出分辨率（如 1024x1024、1024x1536、1536x1024）" },
           aspectRatio: { type: "string", description: "画幅比例（如 1:1、16:9、9:16、4:3）" },
           style: { type: "string", description: "可选视觉风格（illustration / photo / sticker / poster / minimal / pixel / clay）" },
@@ -265,6 +268,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
           mode: "generate",
           prompt,
           size,
+          model: typeof input.model === "string" ? input.model.trim() : undefined,
           aspectRatio,
           style,
           referenceDataUri,
@@ -333,6 +337,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
           assetId: { type: "string", description: "媒体库中已有的源图资产 ID（med_...）" },
           imageUrl: { type: "string", description: "公开 HTTP/HTTPS 源图地址（与 assetId 二选一）" },
           prompt: { type: "string", description: "改图或重绘指令" },
+          model: { type: "string", description: "可选指定上游改图模型 ID（省略则使用插件默认模型）" },
           size: { type: "string", description: "输出分辨率（默认 1024x1024）" },
           style: { type: "string", description: "可选目标风格" },
           label: { type: "string", description: "改图结果名称" },
@@ -372,6 +377,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
           mode: "edit",
           prompt,
           size,
+          model: typeof input.model === "string" ? input.model.trim() : undefined,
           style,
           referenceDataUri,
         });
@@ -409,6 +415,8 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
             sourceAssetId: assetId || undefined,
             url: asset.url,
             mimeType: asset.mimeType,
+            model: result.model,
+            provider: result.provider,
           },
           media: [asset],
           images: [{ mime: asset.mimeType, data: bytesToBase64(result.bytes) }],

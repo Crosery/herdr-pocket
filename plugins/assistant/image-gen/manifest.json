@@ -41,7 +41,8 @@
       "label": "默认模型",
       "type": "string",
       "placeholder": "gpt-image-1",
-      "defaultValue": "gpt-image-1"
+      "defaultValue": "gpt-image-1",
+      "dynamicModels": { "modality": "image", "refreshable": true }
     }
   ],
   "tools": ["image_generate", "image_edit", "image_prompt_refine"]

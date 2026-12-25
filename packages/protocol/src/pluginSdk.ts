@@ -4,6 +4,12 @@
  * Desktop, HarmonyOS NEXT, and Mobile.
  */
 
+import {
+  isValidPluginDynamicModelsSpec,
+  type PluginDynamicModelsSpec,
+} from "./pluginModelCatalog.ts";
+export * from "./pluginModelCatalog.ts";
+
 export const PLUGIN_SDK_VERSION = 1 as const;
 
 /** Maximum nested `ctx.invokePluginTool(...)` call depth before cycle protection trips. */
@@ -15,56 +21,22 @@ export const ASSISTANT_MEDIA_PREFIX = "/v1/assistant/media";
 /** Opaque random asset ID format (`med_` + 24 lowercase hex chars = 96 bits entropy). */
 export const ASSISTANT_MEDIA_ASSET_ID_RE = /^med_[a-f0-9]{24}$/;
 
-export const CORE_ASSISTANT_PLUGIN_IDS = [
-  "herdr",
-  "uniflo",
-  "browser",
-  "workspace",
-  "webfetch",
-  "webhooks",
-] as const;
+export const CORE_ASSISTANT_PLUGIN_IDS = ["herdr", "uniflo", "browser", "workspace", "webfetch", "webhooks"] as const;
 
 export const SDK_ASSISTANT_PLUGIN_IDS = [
-  "image-gen",
-  "video-gen",
-  "sticker-studio",
-  "audio-tts",
-  "diagram-craft",
-  "doc-digest",
-  "translate-pro",
-  "rss-radar",
-  "schedule-brief",
+  "image-gen", "video-gen", "sticker-studio", "audio-tts", "diagram-craft",
+  "doc-digest", "translate-pro", "rss-radar", "schedule-brief",
 ] as const;
 
-export const ALL_ASSISTANT_PLUGIN_IDS = [
-  ...CORE_ASSISTANT_PLUGIN_IDS,
-  ...SDK_ASSISTANT_PLUGIN_IDS,
-] as const;
+export const ALL_ASSISTANT_PLUGIN_IDS = [...CORE_ASSISTANT_PLUGIN_IDS, ...SDK_ASSISTANT_PLUGIN_IDS] as const;
 
 export type CoreAssistantPluginId = (typeof CORE_ASSISTANT_PLUGIN_IDS)[number];
 export type SdkAssistantPluginId = (typeof SDK_ASSISTANT_PLUGIN_IDS)[number];
 
-export const SDK_PLUGIN_CATEGORIES = [
-  "media",
-  "creative",
-  "productivity",
-  "research",
-  "dev",
-  "social",
-  "automation",
-] as const;
-
+export const SDK_PLUGIN_CATEGORIES = ["media", "creative", "productivity", "research", "dev", "social", "automation"] as const;
 export type SdkPluginCategory = (typeof SDK_PLUGIN_CATEGORIES)[number];
 
-export const PLUGIN_CONFIG_FIELD_TYPES = [
-  "url",
-  "secret",
-  "string",
-  "select",
-  "number",
-  "boolean",
-] as const;
-
+export const PLUGIN_CONFIG_FIELD_TYPES = ["url", "secret", "string", "select", "number", "boolean"] as const;
 export type PluginConfigFieldType = (typeof PLUGIN_CONFIG_FIELD_TYPES)[number];
 
 export interface PluginConfigFieldOption {
@@ -81,7 +53,9 @@ export interface PluginConfigField {
   defaultValue?: string | number | boolean;
   options?: readonly PluginConfigFieldOption[];
   help?: string;
+  dynamicModels?: PluginDynamicModelsSpec;
 }
+export type AssistantPluginConfigField = PluginConfigField;
 
 export type AssistantMediaKind = "image" | "sticker" | "video" | "audio" | "svg";
 
@@ -354,6 +328,9 @@ export function validateAssistantPluginManifestV1(
         if (typeof field.type !== "string" || !FIELD_TYPE_SET.has(field.type)) {
           errors.push(`configField "${String(field.key)}" has unsupported type "${String(field.type)}"`);
         }
+        if (field.dynamicModels !== undefined && !isValidPluginDynamicModelsSpec(field.dynamicModels)) {
+          errors.push(`configField "${String(field.key)}" has invalid dynamicModels spec`);
+        }
         if (field.type === "select") {
           if (!Array.isArray(field.options) || field.options.length === 0) {
             errors.push(`select configField "${String(field.key)}" requires non-empty options`);
@@ -610,6 +587,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
         type: "string",
         placeholder: "gpt-image-1",
         defaultValue: "gpt-image-1",
+        dynamicModels: { modality: "image", refreshable: true },
       },
     ],
   },
@@ -659,6 +637,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
         type: "string",
         placeholder: "video-gen-1",
         defaultValue: "video-gen-1",
+        dynamicModels: { modality: "video", refreshable: true },
       },
     ],
   },
@@ -747,6 +726,7 @@ export const OFFICIAL_ASSISTANT_PLUGIN_CATALOG: readonly OfficialAssistantPlugin
         type: "string",
         placeholder: "tts-1",
         defaultValue: "tts-1",
+        dynamicModels: { modality: "audio", refreshable: true },
       },
       {
         key: "defaultVoice",

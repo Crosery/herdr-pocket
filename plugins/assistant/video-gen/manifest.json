@@ -40,7 +40,8 @@
       "label": "默认模型",
       "type": "string",
       "placeholder": "video-gen-1",
-      "defaultValue": "video-gen-1"
+      "defaultValue": "video-gen-1",
+      "dynamicModels": { "modality": "video", "refreshable": true }
     }
   ],
   "tools": ["video_generate", "video_job_status", "video_storyboard"]

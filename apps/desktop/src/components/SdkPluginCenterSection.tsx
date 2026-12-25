@@ -50,6 +50,7 @@ import {
   useToast,
 } from "./PocketUI";
 import { PluginCoverArt } from "./PluginCoverArt";
+import { PluginDynamicModelField } from "./PluginDynamicModelField";
 
 const SDK_ICON_MAP: Record<string, typeof Blocks> = {
   image: ImageIcon,
@@ -123,18 +124,11 @@ function galleryActionLabelFor(
 }
 
 function readinessToneClass(tone: string): string {
-  switch (tone) {
-    case "mint":
-      return "is-mint";
-    case "sky":
-      return "is-sky";
-    case "warn":
-      return "is-warn";
-    case "blush":
-      return "is-blush";
-    default:
-      return "is-neutral";
-  }
+  if (tone === "mint") return "is-mint";
+  if (tone === "sky") return "is-sky";
+  if (tone === "warn") return "is-warn";
+  if (tone === "blush") return "is-blush";
+  return "is-neutral";
 }
 
 export interface SdkPluginConfigsController {
@@ -590,16 +584,21 @@ export function SdkPluginDetailView({
                       </div>
                     );
                   }
+                  if (field.dynamicModels) {
+                    return (
+                      <PluginDynamicModelField
+                        key={field.key} entry={entry} field={field} value={String(draft.values[field.key] ?? "")}
+                        draftValues={draft.values} draftSecrets={draft.secrets} savedConfig={savedCfg}
+                        serverConnected={serverConnected} onChange={(nextVal) => controller.updateFieldValue(entry.id, field.key, nextVal)}
+                      />
+                    );
+                  }
                   return (
                     <div key={field.key} className="sdk-setting-row">
-                      <div className="sdk-setting-row-head">
-                        <span className="sdk-setting-label">{field.label}</span>
-                      </div>
+                      <div className="sdk-setting-row-head"><span className="sdk-setting-label">{field.label}</span></div>
                       <PocketInput
-                        type={field.type === "number" ? "number" : "text"}
-                        className="sdk-detail-input"
-                        value={String(draft.values[field.key] ?? "")}
-                        placeholder={field.placeholder ?? ""}
+                        type={field.type === "number" ? "number" : "text"} className="sdk-detail-input"
+                        value={String(draft.values[field.key] ?? "")} placeholder={field.placeholder ?? ""}
                         data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
                         onChange={(e) => controller.updateFieldValue(entry.id, field.key, e.target.value)}
                       />
