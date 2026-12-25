@@ -180,7 +180,6 @@ export function classifyDirectRouteKind(
   if (isLoopbackDirectHost(host)) return "local";
   if (opts?.endpointKind === "mapped_public" || opts?.endpointKind === "public" || opts?.endpointKind === "mapped-tcp-p2p") return "mapped-tcp-p2p";
   if (opts?.endpointKind === "vpn" || isCgnatVpnDirectHost(host)) return "vpn-p2p";
-  if (isPublicRoutableIpv4(host)) return "mapped-tcp-p2p";
   return "lan-p2p";
 }
 

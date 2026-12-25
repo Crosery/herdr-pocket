@@ -121,7 +121,13 @@ describe("P0 Track 1: Direct P2P Protocol Contract & Constants", () => {
     assert.equal(classifyDirectRouteKind("127.0.0.1"), "local");
     assert.equal(classifyDirectRouteKind("10.0.50.40"), "lan-p2p");
     assert.equal(classifyDirectRouteKind("100.77.12.34"), "vpn-p2p");
+    // Legacy bare-IP 2-arg contract: without explicit endpointKind, non-CGNAT non-loopback IPv4 stays lan-p2p.
+    assert.equal(classifyDirectRouteKind("100.63.255.255"), "lan-p2p");
+    assert.equal(classifyDirectRouteKind("100.128.0.1"), "lan-p2p");
+    assert.equal(classifyDirectRouteKind("192.0.2.42"), "lan-p2p");
+    assert.equal(classifyDirectRouteKind("198.51.100.8"), "lan-p2p");
     assert.equal(classifyDirectRouteKind("203.0.113.42", { endpointKind: "mapped_public" }), "mapped-tcp-p2p");
+    assert.equal(classifyDirectRouteKind("203.0.113.42", { endpointKind: "public" }), "mapped-tcp-p2p");
     assert.equal(classifyDirectRouteKind("203.0.113.42", { transportKind: "udp" }), "native-udp-p2p");
     assert.equal(classifyDirectRouteKind("203.0.113.42", { transportKind: "webrtc" }), "webrtc-p2p");
 
