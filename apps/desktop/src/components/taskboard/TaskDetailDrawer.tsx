@@ -1,60 +1,21 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle,
-  ArrowUpRight,
-  Bot,
-  Check,
-  CheckCircle2,
-  Clock,
-  Cloud,
-  CloudOff,
-  Copy,
-  Edit3,
-  ExternalLink,
-  Eye,
-  FileText,
-  GitBranch,
-  Hash,
-  RefreshCw,
-  Send,
-  Sparkles,
-  Target,
-  Trash2,
-  User,
-  X,
+  AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, Clock, Cloud, CloudOff, Copy, Edit3, ExternalLink,
+  Eye, FileText, GitBranch, Hash, RefreshCw, Send, Sparkles, Target, Trash2, User, X,
 } from "lucide-react";
-import type { Agent, Device, TaskExecutor } from "@herdr-pocket/protocol";
+import type { Agent, Device, GovernanceItemSummary, TaskExecutor } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "../../lib/bridge";
+import { fetchTaskGovernanceSummary } from "../../lib/governanceClient";
 import { RichMarkdown } from "../../lib/markdown";
 import type { BoardSync, TaskCard, TaskPriority, TaskStatus } from "../../lib/taskBoardStore";
-import {
-  type DetailDraftState,
-  type DetailEditableField,
-  type TaskTraceSyncPresentation,
-} from "../../lib/taskSyncUi";
+import { type DetailDraftState, type DetailEditableField, type TaskTraceSyncPresentation } from "../../lib/taskSyncUi";
 import { VendorIcon } from "../MascotAndVendor";
-import {
-  PocketBadge,
-  PocketButton,
-  PocketIconButton,
-  PocketInput,
-  PocketModal,
-  PocketSelect,
-  PocketTextarea,
-  useToast,
-} from "../PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketTextarea, useToast } from "../PocketUI";
+import { GovernanceAuditBadge } from "./GovernanceAuditBadge";
 import { MiniDatePicker } from "./MiniDatePicker";
 import {
-  DEFAULT_VISIBLE_TRACE_MESSAGES,
-  PRIORITY_META,
-  SOURCE_META,
-  STATUS_LABEL,
-  STATUS_ORDER,
-  TOGGLE_DONE_STATUS,
-  buildTaskTimelineEntries,
-  computeQuickRescheduleTargets,
-  formatTimestampFull,
-  formatTimestampShort,
+  DEFAULT_VISIBLE_TRACE_MESSAGES, PRIORITY_META, SOURCE_META, STATUS_LABEL, STATUS_ORDER, TOGGLE_DONE_STATUS,
+  buildTaskTimelineEntries, computeQuickRescheduleTargets, formatTimestampFull, formatTimestampShort,
 } from "./calendarUtils";
 import { formatTaskDetailSourceRef, resolveTaskExecutor } from "./taskCalendarFilter";
 
@@ -91,6 +52,9 @@ export interface TaskDetailDrawerProps {
   dispatchAgentKey: string;
   dispatchBusy: boolean;
   scheduleBlock: ReactNode;
+  governanceSummary?: GovernanceItemSummary | null;
+  governanceBusy?: boolean;
+  onRefreshGovernance?: () => void;
   onClose: () => void;
   onUpdateTask: (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => void;
   onExecutorChange?: (executor: TaskExecutor) => void;
@@ -121,6 +85,9 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   dispatchAgentKey,
   dispatchBusy,
   scheduleBlock,
+  governanceSummary,
+  governanceBusy,
+  onRefreshGovernance,
   onClose,
   onUpdateTask,
   onExecutorChange,
@@ -146,7 +113,28 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [unsavedConfirmOpen, setUnsavedConfirmOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [fetchedGov, setFetchedGov] = useState<{ taskId: string; summary: GovernanceItemSummary | null } | null>(null);
+  const [govLoading, setGovLoading] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+
+  const loadGovernanceSummary = useCallback(async (targetId: string) => {
+    setGovLoading(true);
+    const next = await fetchTaskGovernanceSummary(targetId, { isDemo });
+    setFetchedGov({ taskId: targetId, summary: next });
+    setGovLoading(false);
+  }, [isDemo]);
+
+  useEffect(() => {
+    if (!task || governanceSummary !== undefined || isDemo) return;
+    let alive = true;
+    setGovLoading(true);
+    void fetchTaskGovernanceSummary(task.id, { isDemo }).then((next) => {
+      if (!alive) return;
+      setFetchedGov({ taskId: task.id, summary: next });
+      setGovLoading(false);
+    });
+    return () => { alive = false; };
+  }, [task?.id, governanceSummary, isDemo]);
 
   useEffect(() => {
     setEditingTitle(false);
@@ -673,6 +661,13 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                 )}
                 {renderRemoteHint("notes")}
               </section>
+
+              <GovernanceAuditBadge
+                itemId={task.id}
+                summary={governanceSummary !== undefined ? governanceSummary : (fetchedGov?.taskId === task.id ? fetchedGov.summary : null)}
+                busy={governanceBusy ?? govLoading}
+                onRefresh={onRefreshGovernance ?? (governanceSummary === undefined && !isDemo ? () => void loadGovernanceSummary(task.id) : undefined)}
+              />
 
               {/* AI Execution Trace & Timeline Card */}
               <section
