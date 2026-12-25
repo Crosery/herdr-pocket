@@ -19,10 +19,10 @@ import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, obse
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
 import {
-  AGY_MODAL_APPROVAL_BASE_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
+  AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
   PERMISSION_MENU_PROMPT_BASE_RE, filterScannablePromptLines, findFramedComposerRange,
-  isNonInteractiveFooterOrSwarmLine, matchesStrictInteractivePromptLine,
+  isNonInteractiveFooterOrSwarmLine, isSingleConfirmOrChoicePromptLine, matchesStrictInteractivePromptLine,
 } from "./screenApprovalGuard.ts";
 
 export { encodeFastPtyKeys };
@@ -206,8 +206,6 @@ const MENU_CHROME_LINE_RE =
   /^(?:[─━═┄┈\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯\s]+|question\s+\d+\s*(?:of|\/)\s*\d+)$/i;
 const MENU_HINT_LINE_RE =
   /\b(?:enter\s+to\s+(?:select|confirm|submit)|esc\s+to\s+(?:cancel|dismiss|reject|back)|use\s+arrow|space\s+to\s+toggle|tab\s+to\s+|shift\+tab\s+to\s+cycle|\?\s+for\s+shortcuts)\b|↑\/↓|←\/→/i;
-const AUTH_MODAL_RE =
-  /\b(?:please\s+(?:log\s*in|sign\s*in|authenticate)|(?:login|sign[- ]?in|authentication|re-?authentication)\s+required|sign\s+in\s+(?:with|to)\b|log\s+in\s+(?:with|to)\b|waiting\s+for\s+(?:browser\s+)?(?:auth|authentication|login|sign[- ]?in)|authorize\s+in\s+(?:your\s+)?browser|open\s+(?:this|the)\s+url\s+to\s+(?:auth|authenticate|log\s*in|sign\s*in)|(?:enter|paste|provide)\s+(?:your\s+|the\s+)?(?:api\s*key|auth(?:entication)?\s+code|verification\s+code|device\s+code|access\s+token|one-time\s+code)|device\s+code\s*[:：]|verification\s+code\s*[:：]|oauth\s+(?:login|flow|authorization|callback|token\s+expired)|session\s+expired\b.*(?:log\s*in|sign\s*in|auth))\b|请(?:先)?登录|登录以继续|扫码登录|授权登录|等待浏览器(?:授权|登录)|请输入\s*(?:API\s*Key|验证码|授权码)|需要重新(?:登录|认证)/i;
 const IDLE_PROMPT_GLYPH_RE = /^[❯›>▌]\s*$/;
 const COMPOSER_BORDER_LINE_RE = /^[╭╰┌└─━═┄┈-][─━═┄┈-]{6,}[╮╯┐┘─━═┄┈-]?$/;
 const QUESTION_HEADER_LINE_RE = /^[?？☐]\s+\S/;
@@ -234,7 +232,7 @@ function hasComposerBelow(afterLines: readonly string[]): boolean {
     const line = afterLines[i]!;
     if (IDLE_PROMPT_GLYPH_RE.test(line)) return true;
     if (/^▌\s+\S/.test(line)) return true;
-    if (/^[❯›>]\s+\S/.test(line)) {
+    if (/^[❯›>]\s+\S/.test(line) && !isSingleConfirmOrChoicePromptLine(line)) {
       const below = afterLines.slice(i + 1);
       if (below.some((b) => IDLE_COMPOSER_FOOTER_RE.test(b) || AGY_NON_WORKING_FOOTER_RE.test(b))) {
         return true;

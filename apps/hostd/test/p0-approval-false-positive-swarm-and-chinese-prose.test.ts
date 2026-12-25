@@ -62,6 +62,15 @@ const CHINESE_DECLARATIVE_PROSE_CASES: readonly string[] = [
   "允许执行只读命令后返回结果。",
   "已决定是否继续下一步，无需额外等待。",
   "Swarm(发布协同) worker-2: 允许执行结果已记录",
+  // Round-2 QA P1-1: unpunctuated static policy/doc statements starting with 是否允许/是否确认执行/是否授权
+  "是否允许外网访问已在文档说明",
+  "是否确认执行策略见 README",
+  "是否授权给第三方需经安全评审",
+  "是否允许自动重试：默认关闭",
+  // Round-2 QA P1-2: Chinese meta-discussion / noun compounds ending with ？
+  "请问确认执行结果有没有同步到生产环境？",
+  "为什么允许执行日志里没有记录？",
+  "昨天授权确认弹窗误报是什么原因？",
 ];
 
 const GENUINE_APPROVAL_CASES: ReadonlyArray<{
@@ -77,6 +86,10 @@ const GENUINE_APPROVAL_CASES: ReadonlyArray<{
   {
     label: "Chinese standalone heading",
     screen: "授权确认",
+  },
+  {
+    label: "Chinese concise unpunctuated 是否允许执行",
+    screen: "是否允许执行",
   },
   {
     label: "Chinese command approval with 吗？",
@@ -99,6 +112,18 @@ const GENUINE_APPROVAL_CASES: ReadonlyArray<{
   {
     label: "Chinese imperative without question mark",
     screen: "请确认执行生产发布",
+  },
+  {
+    label: "Round-2 QA P1-3a: contextual leading clause + Chinese imperative",
+    screen: "检测到高危命令，请确认执行",
+  },
+  {
+    label: "Round-2 QA P1-3a: Chinese imperative + trailing consequence clause",
+    screen: "请确认执行，完成后将自动重启服务",
+  },
+  {
+    label: "Chinese config question with trailing ？ must not be suppressed by static policy guard",
+    screen: "是否授权写入系统配置？",
   },
   {
     label: "English permission required (y/n)",
@@ -190,7 +215,7 @@ describe("P0 approval false-positive guard for Swarm footers and declarative Chi
     assert.equal(isInteractiveApprovalOrQuestion(framedWithEnglishAndAuthSwarmFooter), false);
   });
 
-  test("20 adversarial Chinese narrative, past-tense, negated, quoted, and Swarm/peer lines never trigger permission", () => {
+  test("27 adversarial Chinese narrative, policy, meta-question, past-tense, negated, and Swarm/peer lines never trigger permission", () => {
     for (const line of CHINESE_DECLARATIVE_PROSE_CASES) {
       assert.equal(
         detectScreenInteraction(line, { harness: "antigravity" }),
@@ -287,8 +312,86 @@ describe("P0 approval false-positive guard for Swarm footers and declarative Chi
     assert.equal(detectScreenInteraction("请先登录以继续")?.kind, "auth");
   });
 
+  test("Round-2 Product P0-1 / QA P1-3b: command preview boxes, horizontal callout boxes, and single-line confirm button boxes never suppress real approval/auth prompts", () => {
+    // 1. Command preview rounded box followed by English [y/n] approval
+    const cmdBoxEnApproval = [
+      "╭──────────────────────────────────────────╮",
+      "│ > rm -rf ./dist                          │",
+      "╰──────────────────────────────────────────╯",
+      "Do you want to proceed? [y/n]",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(cmdBoxEnApproval.split("\n")), null);
+    assert.equal(detectScreenInteraction(cmdBoxEnApproval, { harness: "claude-code" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(cmdBoxEnApproval), true);
+
+    // 2. Command preview rounded box followed by Chinese approval prompt
+    const cmdBoxCnApproval = [
+      "╭──────────────────────────────────────────╮",
+      "│ > rm -rf ./dist                          │",
+      "╰──────────────────────────────────────────╯",
+      "是否允许执行此命令？",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(cmdBoxCnApproval.split("\n")), null);
+    assert.equal(detectScreenInteraction(cmdBoxCnApproval, { harness: "antigravity" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(cmdBoxCnApproval), true);
+
+    // 3. Command preview rounded box followed by Auth / Device code modal
+    const cmdBoxAuthModal = [
+      "╭──────────────────────────────────────────╮",
+      "│ > rm -rf ./dist                          │",
+      "╰──────────────────────────────────────────╯",
+      "Authentication required. Device code: ABCD-1234",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(cmdBoxAuthModal.split("\n")), null);
+    assert.equal(detectScreenInteraction(cmdBoxAuthModal, { harness: "codex" })?.kind, "auth");
+
+    // 4. Horizontal ruled callout box (`─── / > Important / ───`) followed by [y/n] + `? for shortcuts`
+    const ruledCalloutWithYnAndFooter = [
+      "────────────────────────────────────────────",
+      "> Important",
+      "────────────────────────────────────────────",
+      "Delete cached artifacts? [y/n]",
+      "  ? for shortcuts",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(ruledCalloutWithYnAndFooter.split("\n")), null);
+    assert.equal(detectScreenInteraction(ruledCalloutWithYnAndFooter, { harness: "codex" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(ruledCalloutWithYnAndFooter), true);
+
+    // 5. Single-line confirm button boxes (`│ ❯ Allow │` / `│ > Allow once │` / `│ > 允许 │` + `shift+tab`)
+    const singleAllowBtnBox = [
+      "Do you want to proceed?",
+      "╭──────────────────────────────────────────╮",
+      "│ ❯ Allow                                  │",
+      "╰──────────────────────────────────────────╯",
+      "  shift+tab to cycle",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(singleAllowBtnBox.split("\n")), null);
+    assert.equal(detectScreenInteraction(singleAllowBtnBox, { harness: "claude-code" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(singleAllowBtnBox), true);
+
+    const singleAllowOnceBtnBox = [
+      "╭──────────────────────────────────────────╮",
+      "│ > Allow once                             │",
+      "╰──────────────────────────────────────────╯",
+      "  shift+tab to cycle",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(singleAllowOnceBtnBox.split("\n")), null);
+    assert.equal(detectScreenInteraction(singleAllowOnceBtnBox, { harness: "claude-code" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(singleAllowOnceBtnBox), true);
+
+    const singleCnAllowBtnBox = [
+      "是否允许执行该命令？",
+      "────────────────────────────────────────────",
+      "> 允许",
+      "────────────────────────────────────────────",
+      "  shift+tab to cycle",
+    ].join("\n");
+    assert.equal(findFramedComposerRange(singleCnAllowBtnBox.split("\n")), null);
+    assert.equal(detectScreenInteraction(singleCnAllowBtnBox, { harness: "antigravity" })?.kind, "permission");
+    assert.equal(isInteractiveApprovalOrQuestion(singleCnAllowBtnBox), true);
+  });
+
   test("screenApprovalGuard helpers enforce strict framed-composer bounds and defense-in-depth regex stripping", () => {
-    // Framed composer detection distinguishes chat composers from modal choice boxes.
     const framedLines = SWARM_FOOTER_FALSE_POSITIVE_SCREEN.split("\n").map((l) => l.trim()).filter(Boolean);
     assert.deepEqual(findFramedComposerRange(framedLines), { start: 1, end: 3 });
 
@@ -309,6 +412,7 @@ describe("P0 approval false-positive guard for Swarm footers and declarative Chi
       false,
     );
     assert.equal(matchesStrictInteractivePromptLine("允许执行只读命令后返回结果。", naiveBareRegex), false);
+    assert.equal(matchesStrictInteractivePromptLine("请问确认执行结果有没有同步到生产环境？", naiveBareRegex), false);
     assert.equal(matchesStrictInteractivePromptLine("是否允许执行？", naiveBareRegex), true);
     assert.equal(matchesStrictInteractivePromptLine("Permission required: Allow once (y/n)", naiveBareRegex), true);
 
