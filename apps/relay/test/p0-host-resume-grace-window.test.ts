@@ -165,9 +165,9 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
     h.send({ type: "agents", agents: [{ localId: "a1", source: "hc", name: "worker", status: "idle" }] });
     await v.next((f) => f.type === "agents" && Array.isArray(f.agents) && f.agents.length === 1);
 
-    v.send({ type: "stream_subscribe", id: "exp-s1", to: host.device.id, stream: "terminal", params: { agent: "a1" } });
+    v.send({ type: "stream_subscribe", id: "exp-s1", to: host.device.id, stream: "portal", params: { portalId: "p-exp", fps: 30 } });
     const sub = await h.next((f) => f.type === "stream_subscribe");
-    h.send({ type: "stream_open", id: String(sub.id), result: { kind: "terminal" } });
+    h.send({ type: "stream_open", id: String(sub.id), result: { kind: "portal" } });
     await v.next((f) => f.type === "stream_open" && f.id === "exp-s1");
 
     // Host drops and never comes back -> after 180ms grace, viewer receives offline error & empty agents
@@ -296,5 +296,63 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
     assert.equal(getHostResumeGraceManager(rRevoke).pendingCount(), 0, "revokeDevice must immediately cancel host grace");
     const errFrame = await wsV2.next((f) => f.type === "stream_open" && f.id === "rev-s1" && Boolean(f.error), 2_000);
     assert.equal((errFrame.error as { code?: string }).code, "offline");
+  });
+
+  test("5. Stateful terminal streams immediately receive offline on host disconnect even when portal streams stay in 30s grace", async (t) => {
+    const relay = new Relay({ dbPath: ":memory:", adminToken: ADMIN, log: () => {} });
+    const port = await relay.listen(0, "127.0.0.1");
+    t.after(async () => {
+      getHostResumeGraceManager(relay).disposeAll();
+      await relay.close();
+    });
+
+    // 5a. Terminal-only host disconnect -> zero grace hold, immediate offline error
+    const hostA = relay.store.createDevice({ name: "term-only-mac", kind: "host" });
+    const viewerA = relay.store.createDevice({ name: "term-only-viewer", kind: "viewer" });
+    const hA = await WsClient.open(port, hostA.token);
+    const vA = await WsClient.open(port, viewerA.token);
+    t.after(() => { hA.close(); vA.close(); });
+    await Promise.all([hA.next((f) => f.type === "snapshot"), vA.next((f) => f.type === "snapshot")]);
+
+    vA.send({ type: "stream_subscribe", id: "t-only", to: hostA.device.id, stream: "terminal", params: { agent: "a1" } });
+    const subA = await hA.next((f) => f.type === "stream_subscribe");
+    hA.send({ type: "stream_open", id: String(subA.id), result: { kind: "terminal" } });
+    await vA.next((f) => f.type === "stream_open" && f.id === "t-only");
+
+    hA.ws.terminate();
+    const tOnlyErr = await vA.next((f) => f.type === "stream_open" && f.id === "t-only" && Boolean(f.error), 1_500);
+    assert.equal((tOnlyErr.error as { code?: string }).code, "offline");
+    assert.equal(getHostResumeGraceManager(relay).hasPendingGrace(hostA.device.id), false);
+
+    // 5b. Mixed terminal + portal host disconnect -> terminal gets immediate offline, portal stays held in grace and resumes
+    const hostB = relay.store.createDevice({ name: "mixed-mac", kind: "host" });
+    const viewerB = relay.store.createDevice({ name: "mixed-viewer", kind: "viewer" });
+    const hB1 = await WsClient.open(port, hostB.token);
+    const vB = await WsClient.open(port, viewerB.token);
+    t.after(() => { hB1.close(); vB.close(); });
+    await Promise.all([hB1.next((f) => f.type === "snapshot"), vB.next((f) => f.type === "snapshot")]);
+
+    vB.send({ type: "stream_subscribe", id: "mix-term", to: hostB.device.id, stream: "terminal", params: { agent: "a2" } });
+    const subTerm = await hB1.next((f) => f.type === "stream_subscribe" && f.stream === "terminal");
+    hB1.send({ type: "stream_open", id: String(subTerm.id), result: { kind: "terminal" } });
+    await vB.next((f) => f.type === "stream_open" && f.id === "mix-term");
+
+    vB.send({ type: "stream_subscribe", id: "mix-portal", to: hostB.device.id, stream: "portal", params: { portalId: "p-mix" } });
+    const subPortal = await hB1.next((f) => f.type === "stream_subscribe" && f.stream === "portal");
+    hB1.send({ type: "stream_open", id: String(subPortal.id), result: { kind: "portal" } });
+    await vB.next((f) => f.type === "stream_open" && f.id === "mix-portal");
+
+    hB1.ws.terminate();
+    const mixTermErr = await vB.next((f) => f.type === "stream_open" && f.id === "mix-term" && Boolean(f.error), 1_500);
+    assert.equal((mixTermErr.error as { code?: string }).code, "offline");
+    assert.equal(getHostResumeGraceManager(relay).hasPendingGrace(hostB.device.id), true);
+
+    const hB2 = await WsClient.open(port, hostB.token);
+    t.after(() => hB2.close());
+    await hB2.next((f) => f.type === "snapshot");
+    const replayedPortal = await hB2.next((f) => f.type === "stream_subscribe" && f.id === String(subPortal.id), 1_500);
+    assert.equal(replayedPortal.stream, "portal");
+    const resumedPortal = await vB.next((f) => f.type === "stream_event" && f.id === "mix-portal" && (f.event as { kind?: string })?.kind === "host_resumed", 1_500);
+    assert.equal((resumedPortal.event as { resumed?: boolean }).resumed, true);
   });
 });

@@ -6049,7 +6049,7 @@ export class Relay {
       hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
       failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
       failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
-      endStreams: (c: Conn) => this.endStreams(c),
+      endStreams: (c: Conn, filter?: (s: { stream: string }) => boolean) => this.endStreams(c, filter),
       sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
       syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
       recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
@@ -6321,7 +6321,7 @@ export class Relay {
    * A connection is gone. End any streams it subscribed to (and notify target hosts),
    * and if it is a host connection, notify callers waiting on streams to that host.
    */
-  private endStreams(conn: Conn): void {
+  private endStreams(conn: Conn, filter?: (s: { stream: string }) => boolean): void {
     const byCaller = this.callerStreams.get(conn);
     if (byCaller) {
       for (const relayId of byCaller.values()) {
@@ -6336,7 +6336,7 @@ export class Relay {
     }
     if (conn.device.kind !== "host") return;
     for (const [relayId, s] of this.streams) {
-      if (s.target === conn.device.id && s.targetConn === conn) {
+      if (s.target === conn.device.id && s.targetConn === conn && (!filter || filter(s))) {
         s.binaryQueue?.dispose();
         this.streams.delete(relayId);
         const callerMap = this.callerStreams.get(s.caller);

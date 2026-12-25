@@ -16,6 +16,12 @@ import { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE } from "@herdr-pocket
 export { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE };
 
 const MAX_RETAINED_STREAM_PARAMS = 4_096;
+/** Only stateless frame streams (`portal`) survive brief host disconnects; stateful terminal/session streams must immediately surface `offline` so viewers trigger full history resync on reconnect. */
+const GRACE_ELIGIBLE_STREAMS = new Set(["portal"]);
+
+export function isGraceEligibleStream(stream: string): boolean {
+  return GRACE_ELIGIBLE_STREAMS.has(stream);
+}
 
 export interface GraceConnLike {
   ws: { readyState: number; close(code?: number, reason?: string): void };
@@ -36,7 +42,7 @@ export interface HostResumeHooks<TConn extends GraceConnLike = GraceConnLike> {
   isClosing: () => boolean;
   failPendingForHost: (deviceId: string, conn: TConn) => void;
   failPendingForCaller: (conn: TConn) => void;
-  endStreams: (conn: TConn) => void;
+  endStreams: (conn: TConn, filter?: (s: { stream: string }) => boolean) => void;
   sendFrame: (conn: TConn, frame: Record<string, unknown>) => void;
   syncHeartbeat: () => void;
   touchDevice: (deviceId: string) => void;
@@ -185,9 +191,11 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
     hooks.failPendingForCaller(conn);
 
     const activeStreamIds: string[] = [];
+    let hasNonGraceStream = false;
     for (const [relayId, s] of hooks.streams) {
       if (s.target === deviceId && s.targetConn === conn) {
-        activeStreamIds.push(relayId);
+        if (isGraceEligibleStream(s.stream)) activeStreamIds.push(relayId);
+        else hasNonGraceStream = true;
       }
     }
 
@@ -196,6 +204,9 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       hooks.finalizeOfflineBroadcast(deviceId, conn.device.name);
       return { heldInGrace: false, retainedStreams: 0, expiresAt: null };
     }
+
+    // Immediately notify stateful non-portal streams (e.g. terminal) of disconnect while holding portal streams in grace.
+    if (hasNonGraceStream) hooks.endStreams(conn, (s) => !isGraceEligibleStream(s.stream));
 
     const existing = this.parked.get(deviceId);
     if (existing) {
