@@ -55,7 +55,7 @@ export const ATTENTION_CATEGORY_META: Record<
   completed: { label: "任务完成", shortLabel: "完成", priority: 3 },
 };
 
-const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|授权|允许|审批|权限|确认执行/i;
+const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|(?<!已|未|不|无需|不必|不用|不要|完成|暂未|不需要)(?:授权|允许|确认执行)|审批|权限/i;
 const LONG_TASK_MS = LONG_TASK_ALERT_THRESHOLD_MS;
 const PEEK_DURATION_MS = 5_600;
 const DEMO_HOLD_MS = 12_000;

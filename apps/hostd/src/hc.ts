@@ -18,6 +18,12 @@ import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
+import {
+  AGY_MODAL_APPROVAL_BASE_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
+  INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
+  PERMISSION_MENU_PROMPT_BASE_RE, filterScannablePromptLines, findFramedComposerRange,
+  isNonInteractiveFooterOrSwarmLine, matchesStrictInteractivePromptLine,
+} from "./screenApprovalGuard.ts";
 
 export { encodeFastPtyKeys };
 
@@ -66,9 +72,6 @@ const MODAL_PICKER_TAIL_PATTERNS: readonly RegExp[] = [
   /(?:按\s*|(?<![a-z0-9]))esc\s*(?:键)?\s*取消/i,
 ];
 
-const INTERACTIVE_APPROVAL_RE =
-  /\b(?:do you want to (?:proceed|continue|run|edit|create|delete|execute|allow)|would you like to|allow (?:once|always|execution|this tool)|allow tool execution|permission required|approve|reject|yes,?\s*(?:and\s+)?(?:proceed|allow|don't ask again)|press (?:a )?number to choose|chat about this|type your(?: own)? answer|enter to submit answer)\b|\[y\/n\]|\(y\/n\)|是否允许|允许执行|是否继续|按数字选择|输入.{0,8}回答|确认执行|授权确认/i;
-
 const WORKING_INLINE_HINT_RE =
   /\(\s*(?:[^()]*[•·]\s*)?esc\s+(?:to\s+)?(?:cancel|interrupt)\s*\)\s*$|\(\s*按\s*esc\s*(?:键)?\s*(?:取消|中断)\s*\)\s*$/i;
 
@@ -86,8 +89,14 @@ const TABBED_VIEWER_HEADER_RE = /(?:^|\s)(?:Settings\s+Status\s+(?:Config|Usage)
  * human approval, permission decision, auth check, or question picker.
  */
 export function isInteractiveApprovalOrQuestion(screen: string): boolean {
-  const tail = stripTerminalAnsi(screen).split("\n").map((l) => l.trim()).filter(Boolean).slice(-14).join("\n");
-  return INTERACTIVE_APPROVAL_RE.test(tail);
+  const tail = stripTerminalAnsi(screen)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-INTERACTIVE_APPROVAL_TAIL_LINES);
+  return filterScannablePromptLines(tail).some((line) =>
+    matchesStrictInteractivePromptLine(line, INTERACTIVE_APPROVAL_BASE_RE),
+  );
 }
 
 /**
@@ -96,32 +105,17 @@ export function isInteractiveApprovalOrQuestion(screen: string): boolean {
  * dismissable Swarm overlay.
  */
 function hasFramedAgyComposer(screen: string): boolean {
-  const nonEmpty = stripTerminalAnsi(screen)
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const nonEmpty = stripTerminalAnsi(screen).split("\n").map((l) => l.trim()).filter(Boolean);
   if (nonEmpty.length < 3) return false;
   const tail16 = nonEmpty.slice(-16);
-  const footer = tail16.slice(-4);
-  const hasAgyFooter = footer.some(
+  const hasAgyFooter = tail16.slice(-4).some(
     (l) =>
       AGY_NON_WORKING_FOOTER_RE.test(l) ||
       AGY_WORKING_FOOTER_RE.test(l) ||
       AGY_ARTIFACT_HINT_RE.test(l) ||
       /\balt\+s\s+board\b/i.test(l),
   );
-  if (!hasAgyFooter) return false;
-  for (let i = tail16.length - 1; i >= 1; i -= 1) {
-    if (
-      AGY_COMPOSER_PROMPT_LINE_RE.test(tail16[i]!) &&
-      AGY_BORDER_LINE_RE.test(tail16[i - 1]!) &&
-      i + 1 < tail16.length &&
-      AGY_BORDER_LINE_RE.test(tail16[i + 1]!)
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return hasAgyFooter && findFramedComposerRange(tail16) !== null;
 }
 
 /**
@@ -203,14 +197,8 @@ const AGY_COMPOSER_PROMPT_LINE_RE = /^>(?:\s.*)?$/;
 const AGY_BORDER_LINE_RE = /^[─━═┄┈-]{8,}$/;
 const AGY_ACTIVE_SPINNER_RE =
   /^[⣾⣽⣻⢿⡿⣟⣯⣷⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✢✶✳✻✽]\s+\S|^[●⏺•]\s+Running\b|\(\s*(?:[^()]*[•·]\s*)?esc\s+(?:to\s+)?(?:cancel|interrupt)\s*\)/i;
-const AGY_MODAL_APPROVAL_RE =
-  /\b(?:do you want to (?:proceed|continue|run|edit|create|delete|execute|allow)|would you like to|allow (?:once|always|execution|this tool|this command)|allow tool execution|permission required|approve\s+plan\?|proceed\?|yes,?\s*(?:and\s+)?(?:proceed|allow|don't ask again)|press (?:a )?number to choose|press enter to (?:approve|proceed|confirm|submit)|enter to (?:select|confirm|submit)|space to toggle|use arrow keys|chat about this|type your(?: own)? answer|submit answers?|trust (?:this|the) (?:folder|directory|workspace|files)|do you trust|question \d+\s*(?:of|\/)\s*\d+|esc\s+(?:to\s+)?(?:cancel|reject|decline|dismiss))\b|\[y\/n\]|\(y\/n\)|↑\/↓|是否允许|允许执行|是否继续|按数字选择|输入.{0,8}回答|确认执行|授权确认|信任(?:此|该)?(?:目录|文件夹|工作区)/i;
-const INTERACTIVE_PROMPT_TAIL_RE =
-  /\b(?:do you want to (?:proceed|continue|run|edit|create|delete|execute|allow)|allow (?:once|always|execution|this tool|this command)|allow tool execution|permission required|approve\s+(?:plan|this|changes|execution|command)\??|yes,?\s*(?:and\s+)?(?:proceed|allow|don't ask again)|press (?:a )?number to choose|press enter to (?:approve|proceed|confirm|submit)|enter to (?:select|confirm|submit|submit answer)|space to toggle|type your(?: own)? answer|submit answers?|trust (?:this|the) (?:folder|directory|workspace|files)|do you trust)\b|\[\s*y\s*\/\s*n\s*\]|\(\s*y\s*\/\s*n\s*\)|\[\s*yes\s*\/\s*no\s*\]|\(\s*yes\s*\/\s*no\s*\)|是否允许|允许执行|是否继续\s*[?？(（\[]|按数字选择|输入.{0,8}回答|确认执行|授权确认|信任(?:此|该)?(?:目录|文件夹|工作区)/i;
 const QUESTION_TAIL_KIND_RE =
   /\b(?:press (?:a )?number to choose|type your(?: own)? answer|enter to submit answer|submit answers?|space to toggle)\b|按数字选择|输入.{0,8}回答/i;
-const PERMISSION_MENU_PROMPT_RE =
-  /\b(?:do you want to (?:proceed|continue|run|edit|create|delete|execute|allow|make(?:\s+this\s+edit)?|apply|overwrite|write)|would you like to (?:proceed|continue|run|edit|create|delete|execute|allow|make|apply|overwrite|write)|run the following command|allow (?:once|always|execution|this tool|this command|[^?\n]{0,40}\bto run)|allow tool execution|permission required|approve\s+(?:plan|this|changes|execution|command)\??|trust (?:this|the) (?:folder|directory|workspace|files)|do you trust)\b|是否允许|允许执行|确认执行|授权确认|信任(?:此|该)?(?:目录|文件夹|工作区)/i;
 const OPEN_WH_QUESTION_RE = /^\s*[?？☐◆●•▸▶\s]*(?:which|what|where|when|who|how)\b/i;
 const PERMISSION_CHOICE_LABEL_RE =
   /\b(?:yes,?\s*(?:and\s+)?(?:allow|don't ask|proceed)|allow\s+(?:once|always|this|execution)|approve\s+(?:once|always|plan|this)|trust\s+(?:this\s+|the\s+|parent\s+|current\s+)?(?:folder|directory|workspace|files)(?:\s+only)?)\b|允许(?:一次|本次|始终)|始终允许|授权|信任(?:此|该|当前|父)?(?:目录|文件夹|工作区)/i;
@@ -280,7 +268,7 @@ function extractMenuPrompt(lines: readonly string[], firstChoiceIdx: number): st
     if (!cleaned) continue;
     if (
       !questionFallback &&
-      (PERMISSION_MENU_PROMPT_RE.test(cleaned) || AUTH_MODAL_RE.test(cleaned) || /[?？]\s*$/.test(cleaned))
+      (matchesStrictInteractivePromptLine(cleaned, PERMISSION_MENU_PROMPT_BASE_RE) || AUTH_MODAL_RE.test(cleaned) || /[?？]\s*$/.test(cleaned))
     ) {
       questionFallback = cleaned;
     } else if (/^\$\s+\S/.test(cleaned)) {
@@ -859,7 +847,7 @@ export function detectScreenInteraction(
       const aboveLines = firstChoiceIdx > 0 ? tail.slice(Math.max(0, firstChoiceIdx - 14), firstChoiceIdx) : [];
       const aboveText = aboveLines.join("\n");
       const aboveMatchesPermission = aboveLines.some(
-        (line) => !OPEN_WH_QUESTION_RE.test(line) && PERMISSION_MENU_PROMPT_RE.test(line),
+        (line) => !OPEN_WH_QUESTION_RE.test(line) && matchesStrictInteractivePromptLine(line, PERMISSION_MENU_PROMPT_BASE_RE),
       );
       const choicesText = choices.map((c) => c.label).join("\n");
       const multiSelect = choices.some((c) => c.checked !== undefined);
@@ -881,11 +869,16 @@ export function detectScreenInteraction(
     }
   }
 
+  // An active framed chat composer (`─── / > ... / ───`) with no choice menu replacing it
+  // vetoes non-modal tail heuristics so Swarm/Agent/cron footers below it never false-trigger.
+  if (findFramedComposerRange(tail)) return null;
+
   // Priority 2: Auth / OAuth / API-key gate modal.
-  const authTailStart = Math.max(0, tail.length - 10);
+  const authTailStart = Math.max(0, tail.length - AUTH_PROMPT_TAIL_LINES);
   let authMatchIdx = -1;
   for (let i = tail.length - 1; i >= authTailStart; i -= 1) {
-    if (AUTH_MODAL_RE.test(tail[i]!)) {
+    const line = tail[i]!;
+    if (!isNonInteractiveFooterOrSwarmLine(line) && AUTH_MODAL_RE.test(line)) {
       authMatchIdx = i;
       break;
     }
@@ -906,10 +899,10 @@ export function detectScreenInteraction(
   }
 
   // Priority 3: Interactive approval / `[y/n]` / question prompt without a numbered choice list.
-  const promptTailStart = Math.max(0, tail.length - 8);
+  const promptTailStart = Math.max(0, tail.length - INTERACTIVE_PROMPT_TAIL_LINES);
   let promptMatchIdx = -1;
   for (let i = tail.length - 1; i >= promptTailStart; i -= 1) {
-    if (INTERACTIVE_PROMPT_TAIL_RE.test(tail[i]!)) {
+    if (matchesStrictInteractivePromptLine(tail[i]!, INTERACTIVE_PROMPT_TAIL_BASE_RE)) {
       promptMatchIdx = i;
       break;
     }
@@ -1207,8 +1200,8 @@ export function isFalseAntigravityReviewBlock(opts: {
   // Hard vetoes: never demote if a real interactive menu or approval prompt is on screen.
   if (parseTerminalChoices(rawLines).length > 0) return false;
   if (isInteractiveApprovalOrQuestion(tail16.slice(promptIdx - 1).join("\n"))) return false;
-  const aboveComposer = tail16.slice(Math.max(0, promptIdx - 4), promptIdx - 1).join("\n");
-  if (aboveComposer && AGY_MODAL_APPROVAL_RE.test(aboveComposer)) return false;
+  const aboveComposer = tail16.slice(Math.max(0, promptIdx - 4), promptIdx - 1);
+  if (aboveComposer.some((l) => matchesStrictInteractivePromptLine(l, AGY_MODAL_APPROVAL_BASE_RE))) return false;
 
   return true;
 }
@@ -1260,7 +1253,7 @@ export function isFalseBlockedState(opts: {
   const tail16 = nonEmpty.slice(-16);
 
   // Hard Veto: explicit auth/OAuth/login prompt on screen.
-  if (AUTH_MODAL_RE.test(tail16.join("\n"))) return false;
+  if (filterScannablePromptLines(tail16).some((l) => AUTH_MODAL_RE.test(l))) return false;
 
   const harness = opts.harness.toLowerCase();
   let promptIdx = -1;
@@ -1309,7 +1302,7 @@ export function isFalseBlockedState(opts: {
 
   // Hard Veto: approval / question / confirmation / `[y/n]` / modal picker UI.
   if (isInteractiveApprovalOrQuestion(fromComposer)) return false;
-  if (aboveComposerRecent.length > 0 && AGY_MODAL_APPROVAL_RE.test(aboveComposerRecent.join("\n"))) return false;
+  if (aboveComposerRecent.some((l) => matchesStrictInteractivePromptLine(l, AGY_MODAL_APPROVAL_BASE_RE))) return false;
   if (tail24.slice(promptIdx + 1).some((l) => MODAL_PICKER_TAIL_PATTERNS.some((re) => re.test(l)))) return false;
 
   // Hard Veto: for `statusKind === "question"`, also reject active `? ...` / `☐ ...` question headers above composer.
