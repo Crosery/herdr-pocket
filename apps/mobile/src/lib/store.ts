@@ -21,6 +21,7 @@ import {
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import { normalizeMobileCompanionId } from "./mobileCompanion";
 import type { TermKeyLayout } from "./termkeys";
+import { clampTermFontSize, normalizeTermViewMode, type TermViewMode } from "./terminalZoom";
 
 export const safeAsyncStorage: StateStorage = {
   getItem: async (name) => {
@@ -115,6 +116,12 @@ interface SettingsState {
   termInput: "pad" | "system";
   /** Key row height of that panel in dp (clampPadRow). */
   termPadRow: number;
+  /** Enable Kitty Keyboard Protocol (`CSI u`) enhanced encoding in the mobile terminal keyboard. */
+  termKittyKeys: boolean;
+  /** Persisted mobile terminal pinch-to-zoom font size in dp (null uses default readable size). */
+  termFontSize: number | null;
+  /** Persisted mobile terminal view mode (`"fit"` or `"read"`, null auto-selects by column count). */
+  termViewMode: TermViewMode | null;
   /** Background alerts (a resident service keeps the push channel open). */
   alertsOn: boolean;
   alertBlocked: boolean;
@@ -178,6 +185,9 @@ export const useSettings = create<SettingsState>()(
       termKeys: null,
       termInput: "pad",
       termPadRow: 34,
+      termKittyKeys: false,
+      termFontSize: null,
+      termViewMode: null,
       alertsOn: true,
       alertBlocked: true,
       alertDone: true,
@@ -231,6 +241,12 @@ export const useSettings = create<SettingsState>()(
           ...("portalControlMode" in patch
             ? { portalControlMode: normalizeMobilePortalControlMode(patch.portalControlMode) }
             : {}),
+          ...("termFontSize" in patch
+            ? { termFontSize: patch.termFontSize === null ? null : clampTermFontSize(patch.termFontSize) }
+            : {}),
+          ...("termViewMode" in patch
+            ? { termViewMode: normalizeTermViewMode(patch.termViewMode) }
+            : {}),
         }),
       signOut: () =>
         set((s) => ({
@@ -264,6 +280,12 @@ export const useSettings = create<SettingsState>()(
           agentIconTheme: normalizeAgentIconThemeId(rehydrated?.agentIconTheme),
           portalControlMode: normalizeMobilePortalControlMode(rehydrated?.portalControlMode),
           portalTrackpadHintSeen: rehydrated?.portalTrackpadHintSeen === true,
+          termKittyKeys: rehydrated?.termKittyKeys === true,
+          termFontSize:
+            typeof rehydrated?.termFontSize === "number" && Number.isFinite(rehydrated.termFontSize)
+              ? clampTermFontSize(rehydrated.termFontSize)
+              : null,
+          termViewMode: normalizeTermViewMode(rehydrated?.termViewMode),
         });
       },
     },
@@ -375,6 +397,24 @@ export function findAgent(key: string): Agent | undefined {
  */
 export type SendState = "sending" | "sent" | "queued" | "uncertain" | "failed";
 
+export interface PendingAttachmentMeta {
+  id: string;
+  kind: "image" | "file";
+  name: string;
+  mime: string;
+  bytes: number;
+  uri?: string;
+  previewUri?: string;
+}
+
+export interface PendingUploadProgress {
+  pct: number;
+  fileName?: string;
+  fileIndex?: number;
+  fileCount?: number;
+  mode?: "direct" | "relay";
+}
+
 /** A message sent from this phone, shown at once and followed until the agent's conversation shows it. */
 export interface PendingSend {
   id: string;
@@ -383,6 +423,10 @@ export interface PendingSend {
   ts: number;
   /** Image URIs of the pictures sent with it, for thumbnails. */
   pictures?: string[];
+  /** Metadata for attached images/files shown on the pending bubble while uploading or queued. */
+  attachments?: PendingAttachmentMeta[];
+  /** Transient live upload progress (`0..100`) while uploading attachments; stripped before persistence. */
+  uploadProgress?: PendingUploadProgress;
   /** Exact wire text submitted to the host terminal (including uploaded file paths). */
   deliveredText?: string;
   /** Remote file paths returned by `terminal.put` for attached pictures. */
@@ -413,7 +457,13 @@ export interface PendingSend {
 interface PendingState {
   byAgent: Record<string, PendingSend[]>;
   /** Adds a message in the `sending` state; returns its id. */
-  add: (agentKey: string, text: string, pictures?: string[], baselineIds?: string[]) => string;
+  add: (
+    agentKey: string,
+    text: string,
+    pictures?: string[],
+    baselineIds?: string[],
+    attachments?: PendingAttachmentMeta[],
+  ) => string;
   update: (agentKey: string, id: string, patch: Partial<Omit<PendingSend, "id">>) => void;
   drop: (agentKey: string, ids: string[]) => void;
   clearAgent: (agentKey: string) => void;
@@ -430,6 +480,10 @@ function compactPendingByAgent(byAgent: Record<string, PendingSend[]>): Record<s
       .slice(-20)
       .map((item) => {
         const copy: PendingSend = { ...item };
+        delete copy.uploadProgress;
+        if (Array.isArray(copy.attachments)) {
+          copy.attachments = copy.attachments.map(({ previewUri: _p, ...rest }) => ({ ...rest }));
+        }
         // Keep baselineIds bounded in persistence so storage stays lean.
         if (copy.baselineIds && copy.baselineIds.length > 64) {
           copy.baselineIds = copy.baselineIds.slice(-64);
@@ -458,7 +512,16 @@ export function rehydratePendingByAgent(byAgent: unknown): Record<string, Pendin
       const base: PendingSend = {
         ...item,
         ts: validTs,
+        uploadProgress: undefined,
         ...(Array.isArray(item.pictures) ? { pictures: item.pictures.filter((u): u is string => typeof u === "string") } : { pictures: undefined }),
+        ...(Array.isArray(item.attachments)
+          ? {
+              attachments: item.attachments.filter(
+                (a): a is PendingAttachmentMeta =>
+                  Boolean(a && typeof a === "object" && typeof a.id === "string" && typeof a.name === "string"),
+              ),
+            }
+          : { attachments: undefined }),
         ...(Array.isArray(item.baselineIds) ? { baselineIds: item.baselineIds.filter((b): b is string => typeof b === "string") } : { baselineIds: undefined }),
         ...(typeof item.hostTs === "number" && Number.isFinite(item.hostTs) ? { hostTs: item.hostTs } : { hostTs: undefined }),
         ...(typeof item.baselineEventId === "string" && item.baselineEventId ? { baselineEventId: item.baselineEventId } : { baselineEventId: undefined }),
@@ -503,7 +566,7 @@ export const usePending = create<PendingState>()(
   persist(
     (set) => ({
       byAgent: {},
-      add: (agentKey, text, pictures, baselineIds) => {
+      add: (agentKey, text, pictures, baselineIds, attachments) => {
         const id = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         set((s) => ({
           byAgent: {
@@ -515,6 +578,7 @@ export const usePending = create<PendingState>()(
                 text,
                 ts: Date.now(),
                 pictures: pictures?.length ? pictures : undefined,
+                ...(attachments?.length ? { attachments } : {}),
                 ...(baselineIds !== undefined ? { baselineIds: baselineIds.slice(-64) } : {}),
                 state: "sending" as const,
               },

@@ -13,6 +13,31 @@ export interface PickedImage {
   bytes: number;
 }
 
+/** A generic file from `pickFiles`. */
+export interface PickedFile {
+  name: string;
+  mime: string;
+  /** Local staged URI (`file://...`) for chunked reading or direct streaming without JS OOM. */
+  uri: string;
+  /** Exact byte size on disk (0 for empty files). */
+  bytes: number;
+  /** Standard Base64 without line breaks when `0 < bytes <= maxInlineBytes`; empty otherwise. */
+  data?: string;
+}
+
+export interface DirectFileUploadResult {
+  ok: boolean;
+  status: number;
+  receivedBytes: number;
+  error?: string;
+}
+
+export interface NativeUploadProgressEvent {
+  uploadId: string;
+  sent: number;
+  total: number;
+}
+
 export type VoiceTier = "auto" | "denoise" | "sv" | "tse";
 
 export interface VoiceBenchmarkResult {
@@ -126,6 +151,20 @@ interface PocketNativeModule {
    * each a base64 JPEG whose longest side is at most `maxSide`. Cancelled: [].
    */
   pickImages?(max: number, maxSide: number, quality: number): Promise<PickedImage[]>;
+  /**
+   * Generic document/file picker (absent in older builds): up to `max` files of any MIME type.
+   * Files with `0 < bytes <= maxInlineBytes` also include inline base64 `data`; larger files
+   * return only metadata + staged local `uri` for `readFileChunk` / `uploadFileDirect`. Cancelled: [].
+   */
+  pickFiles?(max: number, maxInlineBytes: number): Promise<PickedFile[]>;
+  /** Reads a byte range `[offset, offset + length)` from a staged picked file as single-line Base64. */
+  readFileChunk?(uri: string, offset: number, length: number): Promise<string>;
+  /** Streams a staged picked file over HTTP POST directly from disk without JS heap inflation. */
+  uploadFileDirect?(url: string, uri: string, uploadId: string): Promise<DirectFileUploadResult>;
+  /** Cancels an in-flight `uploadFileDirect` transfer by `uploadId`. */
+  cancelFileUpload?(uploadId: string): void;
+  /** Releases a staged picked file from the native staging cache directory. */
+  releasePickedFile?(uri: string): void;
   /** On-device voice denoising and owner voiceprint filtering (absent in older builds). */
   voiceState?(): NativeVoiceState;
   setVoiceSettings?(denoise: boolean, filter: boolean, threshold: number): void;
@@ -148,6 +187,7 @@ interface PocketNativeModule {
   /** iOS also reports `notificationsAllowed` when the person changes it in system settings. */
   addListener(event: "onNotifier", fn: (e: { connected: boolean; notificationsAllowed?: boolean }) => void): EventSubscription;
   addListener(event: "onUpdateProgress", fn: (e: { received: number; total: number }) => void): EventSubscription;
+  addListener(event: "onUploadProgress", fn: (e: NativeUploadProgressEvent) => void): EventSubscription;
   addListener(event: "onVoiceModelProgress", fn: (e: { received: number; total: number }) => void): EventSubscription;
   addListener(event: "onEnrollProgress", fn: (e: { level: number; seconds: number; full: boolean }) => void): EventSubscription;
   addListener(

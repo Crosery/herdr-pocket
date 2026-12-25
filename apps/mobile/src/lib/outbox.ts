@@ -8,6 +8,7 @@
  */
 import { create } from "zustand";
 import type { Agent } from "@herdr-pocket/protocol";
+import * as attachMod from "./attach";
 import { sameMessage, SendCancelledError, sendWithPictures, type Attachment } from "./attach";
 import {
   matchMobilePendingUserText,
@@ -15,13 +16,14 @@ import {
   type MobileConvRowLike,
   type MobileFollowedResult,
 } from "./mobileChatDedup";
+import { samePendingAttachmentSet } from "./mobilePendingAttachments.ts";
 import { RelayError } from "./relay";
 import {
   getMobileSessionEvents,
   registerMobileSessionResetCleanup,
   triggerMobileSessionReset,
 } from "./sessionReset";
-import { findAgent, usePending, type PendingSend } from "./store";
+import { findAgent, usePending, type PendingAttachmentMeta, type PendingSend } from "./store";
 
 /** A send-queue event from the computer (`queue` on the terminal stream). */
 export interface QueueEvent {
@@ -33,8 +35,13 @@ export interface QueueEvent {
 
 export type SendResult = { ok: true } | { ok: false; message: string };
 
-/** Pictures of messages not delivered yet, kept for a retry, by message id. */
+/** Explicit error when retrying a pending message whose non-image file source is no longer available. */
+export const MISSING_FILE_ATTACHMENT_ERROR = "原文件附件已失效，请重新选择文件后发送";
+
+/** Pictures and files of messages not delivered yet, kept for a retry, by message id. */
 const keep = new Map<string, Attachment[]>();
+/** Active upload AbortControllers keyed by pending message id for instant cancellation. */
+const controllers = new Map<string, AbortController>();
 /** Cancelled / forgotten message ids that must abort before calling `terminal.send` (CLI-P1-10). */
 const cancelled = new Set<string>();
 /** Per agent: the send in progress, so the next one waits its turn. */
@@ -102,6 +109,15 @@ export const useCapturedCommands = create<{
 const patch = (agentKey: string, id: string, p: Partial<Omit<PendingSend, "id">>) => usePending.getState().update(agentKey, id, p);
 const find = (agentKey: string, id: string) => usePending.getState().byAgent[agentKey]?.find((x) => x.id === id);
 
+/** Local image check that tolerates minimal `./attach` mocks in isolated unit tests. */
+function isImageAtt(a: Attachment): boolean {
+  return (a as { kind?: string }).kind !== "file";
+}
+
+function safeReleaseStaged(items: readonly Attachment[]): void {
+  attachMod.releaseStagedAttachments?.(items);
+}
+
 /** Sweeps `keep` Map so entries evicted by `usePending`'s `.slice(-20)` cap never leak base64 pictures (CLI-P2-04). */
 function sweepOrphanedKeep(): void {
   if (keep.size === 0) return;
@@ -111,7 +127,11 @@ function sweepOrphanedKeep(): void {
     for (const item of list) activeIds.add(item.id);
   }
   for (const id of keep.keys()) {
-    if (!activeIds.has(id)) keep.delete(id);
+    if (!activeIds.has(id)) {
+      const stale = keep.get(id);
+      if (stale) safeReleaseStaged(stale);
+      keep.delete(id);
+    }
   }
 }
 
@@ -150,8 +170,9 @@ function attachmentsFromDataUris(id: string, uris?: string[]): Attachment[] {
     const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
     out.push({
       id: `${id}-att-${idx}`,
+      kind: "image",
       name: `image-${idx + 1}.${ext}`,
-      mime: mime as Attachment["mime"],
+      mime,
       data,
       width: 0,
       height: 0,
@@ -161,26 +182,71 @@ function attachmentsFromDataUris(id: string, uris?: string[]): Attachment[] {
   return out;
 }
 
+function restoreAttachmentsForPending(x: PendingSend): { list: Attachment[]; missingFiles: boolean } {
+  const list: Attachment[] = attachmentsFromDataUris(x.id, x.pictures);
+  const fileMetas = (x.attachments ?? []).filter((a) => a.kind === "file");
+  if (!fileMetas.length) return { list, missingFiles: false };
+
+  const canReadStaged = Boolean(attachMod.canReadStagedFiles?.());
+  let missingFiles = false;
+  for (const meta of fileMetas) {
+    if (canReadStaged && meta.uri && meta.bytes > 0) {
+      list.push({
+        id: meta.id,
+        kind: "file",
+        name: meta.name,
+        mime: meta.mime,
+        bytes: meta.bytes,
+        uri: meta.uri,
+        data: "",
+      });
+    } else {
+      missingFiles = true;
+    }
+  }
+  return { list, missingFiles };
+}
+
+function buildPendingAttachmentMeta(items: readonly Attachment[]): PendingAttachmentMeta[] {
+  return items.map((x) => {
+    const isImg = isImageAtt(x);
+    return {
+      id: x.id,
+      kind: isImg ? "image" : "file",
+      name: x.name,
+      mime: x.mime,
+      bytes: x.bytes,
+      ...(!isImg && "uri" in x && x.uri ? { uri: x.uri } : {}),
+      ...(isImg && x.data ? { previewUri: `data:${x.mime};base64,${x.data}` } : {}),
+    };
+  });
+}
+
 /** Shows the message at once, then sends it after any earlier ones to the same agent. */
 export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [], delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
   // Store-level rapid double-submit guard (PC parity with Desktop `sendPromptNow`).
   const now = Date.now();
   const existing = usePending.getState().byAgent[agent.key] ?? [];
+  const imageUris = pictures
+    .filter((x) => isImageAtt(x) && Boolean(x.data))
+    .map((x) => `data:${x.mime};base64,${x.data}`);
+  const attachmentsMeta = pictures.length ? buildPendingAttachmentMeta(pictures) : undefined;
   const dupRecent = existing.find(
     (x) =>
       x.state !== "failed" &&
       !x.echo &&
       now - x.ts < 800 &&
-      (x.pictures?.length ?? 0) === pictures.length &&
-      sameMessage(x.text, text, pictures.length > 0),
+      samePendingAttachmentSet({ pictures: imageUris, attachments: attachmentsMeta }, x) &&
+      (text.trim() === "" && pictures.length > 0 ? true : sameMessage(x.text, text, pictures.length > 0)),
   );
   if (dupRecent) return Promise.resolve({ ok: true });
   const baselineIds = snapshotBaselineEventIds(agent.key);
   const id = usePending.getState().add(
     agent.key,
     text,
-    pictures.map((x) => `data:${x.mime};base64,${x.data}`),
+    imageUris,
     baselineIds,
+    attachmentsMeta,
   );
   if (pictures.length) keep.set(id, pictures);
   sweepOrphanedKeep();
@@ -197,9 +263,20 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
     return Promise.resolve({ ok: false, message: "找不到这个 agent 了" });
   }
   cancelled.delete(id);
-  if (!keep.has(id) && x.pictures?.length) {
-    const restored = attachmentsFromDataUris(id, x.pictures);
-    if (restored.length) keep.set(id, restored);
+  const expectedFiles = (x.attachments ?? []).filter((a) => a.kind === "file").length;
+  const kept = keep.get(id);
+  const keptFiles = (kept ?? []).filter((a) => !isImageAtt(a)).length;
+  if (!kept || (expectedFiles > 0 && keptFiles < expectedFiles)) {
+    const restored = restoreAttachmentsForPending(x);
+    if (restored.missingFiles) {
+      patch(agentKey, id, {
+        state: "failed",
+        error: MISSING_FILE_ATTACHMENT_ERROR,
+        uploadProgress: undefined,
+      });
+      return Promise.resolve({ ok: false, message: MISSING_FILE_ATTACHMENT_ERROR });
+    }
+    if (restored.list.length) keep.set(id, restored.list);
   }
   const baselineIds = snapshotBaselineEventIds(agentKey);
   patch(agentKey, id, {
@@ -218,10 +295,17 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
   return deliver(agent, id, x.text, "auto");
 }
 
-/** Takes messages off the screen (and their kept pictures), aborting any queued/uploading send (CLI-P1-10). */
+/** Takes messages off the screen (and their kept attachments), aborting any queued/uploading send (CLI-P1-10). */
 export function forget(agentKey: string, ids: string[]) {
   for (const id of ids) {
     cancelled.add(id);
+    const ctrl = controllers.get(id);
+    if (ctrl) {
+      controllers.delete(id);
+      ctrl.abort();
+    }
+    const kept = keep.get(id);
+    if (kept) safeReleaseStaged(kept);
     keep.delete(id);
   }
   usePending.getState().drop(agentKey, ids);
@@ -256,28 +340,65 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
   const run = (lines.get(agent.key) ?? Promise.resolve()).then(async (): Promise<SendResult> => {
     if (isAborted()) {
       cancelled.delete(id);
+      const stale = keep.get(id);
+      if (stale) safeReleaseStaged(stale);
       keep.delete(id);
       return { ok: false, message: "已取消发送" };
     }
+    const ctrl = new AbortController();
+    controllers.set(id, ctrl);
     try {
+      const curItem = find(agent.key, id);
+      const expectedFiles = (curItem?.attachments ?? []).filter((a) => a.kind === "file").length;
       let pictures = keep.get(id);
-      if (!pictures?.length) {
-        const restored = attachmentsFromDataUris(id, find(agent.key, id)?.pictures);
-        if (restored.length) {
-          keep.set(id, restored);
-          pictures = restored;
+      const keptFiles = (pictures ?? []).filter((a) => !isImageAtt(a)).length;
+      if (!pictures?.length || (expectedFiles > 0 && keptFiles < expectedFiles)) {
+        if (curItem) {
+          const restored = restoreAttachmentsForPending(curItem);
+          if (restored.missingFiles) {
+            patch(agent.key, id, {
+              state: "failed",
+              error: MISSING_FILE_ATTACHMENT_ERROR,
+              uploadProgress: undefined,
+            });
+            return { ok: false, message: MISSING_FILE_ATTACHMENT_ERROR };
+          }
+          if (restored.list.length) {
+            keep.set(id, restored.list);
+            pictures = restored.list;
+          }
         }
       }
       const { accepted, sent, paths } = await sendWithPictures(agent, text, pictures ?? [], delivery, {
         isCancelled: isAborted,
+        signal: ctrl.signal,
+        onProgress: (prog) => {
+          if (isAborted()) return;
+          patch(agent.key, id, {
+            uploadProgress: {
+              pct: prog.pct,
+              fileName: prog.fileName,
+              fileIndex: prog.fileIndex,
+              fileCount: prog.fileCount,
+              mode: prog.mode,
+            },
+          });
+        },
       });
       if (isAborted()) {
         cancelled.delete(id);
+        const stale = keep.get(id);
+        if (stale) safeReleaseStaged(stale);
         keep.delete(id);
         return { ok: false, message: "已取消发送" };
       }
-      if (!accepted.queueId) keep.delete(id);
+      if (!accepted.queueId) {
+        const doneAtts = keep.get(id);
+        if (doneAtts) safeReleaseStaged(doneAtts);
+        keep.delete(id);
+      }
       const watermarkPatch: Partial<Omit<PendingSend, "id">> = {
+        uploadProgress: undefined,
         ...(typeof accepted.hostTs === "number" && Number.isFinite(accepted.hostTs) ? { hostTs: accepted.hostTs } : {}),
         ...(typeof accepted.baselineEventId === "string" && accepted.baselineEventId ? { baselineEventId: accepted.baselineEventId } : {}),
         ...(typeof accepted.baselinePos === "number" && Number.isFinite(accepted.baselinePos) ? { baselinePos: accepted.baselinePos } : {}),
@@ -348,13 +469,17 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
     } catch (e) {
       if (e instanceof SendCancelledError || isAborted()) {
         cancelled.delete(id);
+        const stale = keep.get(id);
+        if (stale) safeReleaseStaged(stale);
         keep.delete(id);
         return { ok: false, message: "已取消发送" };
       }
       const uncertain = e instanceof RelayError && e.uncertain;
       const message = uncertain ? "发送结果待确认" : (e as Error).message || "没发出去";
-      patch(agent.key, id, { state: uncertain ? "uncertain" : "failed", error: message });
+      patch(agent.key, id, { state: uncertain ? "uncertain" : "failed", error: message, uploadProgress: undefined });
       return { ok: false, message };
+    } finally {
+      if (controllers.get(id) === ctrl) controllers.delete(id);
     }
   });
   lines.set(agent.key, run);
@@ -378,8 +503,10 @@ export function onQueueEvent(agentKey: string, ev: QueueEvent) {
   if (ev.status === "queued" && (ev.position ?? 0) > 0) patch(agentKey, x.id, { state: "queued" });
   else if (ev.status === "sending" && !x.waiting && x.state !== "sent") patch(agentKey, x.id, { state: "sending" });
   else if (ev.status === "sent") {
+    const doneAtts = keep.get(x.id);
+    if (doneAtts) safeReleaseStaged(doneAtts);
     keep.delete(x.id);
-    patch(agentKey, x.id, { state: x.waiting ? "queued" : "sent", sentAt: Date.now() });
+    patch(agentKey, x.id, { state: x.waiting ? "queued" : "sent", sentAt: Date.now(), uploadProgress: undefined });
   }
   else if (ev.status === "failed") patch(agentKey, x.id, { state: "failed", error: ev.message || "电脑那边没打进去" });
 }

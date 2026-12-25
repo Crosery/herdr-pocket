@@ -143,6 +143,8 @@ import { Md, MdImageContext } from "./md";
 import { DocumentImage } from "./DocumentImage";
 import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
 import { ReplyDots, SendMark } from "./outbox";
+import { MobileCommandCard as MobileCommandCardView } from "./MobileCommandCard";
+import { MobilePendingFileChips } from "./MobileComposerAttachments";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
@@ -1020,6 +1022,7 @@ const UserBubble = memo(function UserBubble({
           a11y={`这条消息带了 ${shown.count} 个附件`}
         />
       ) : null}
+      {send?.attachments?.length ? <MobilePendingFileChips attachments={send.attachments} /> : null}
       {injected ? <FoldChip label="附加内容" icon="paperclip" body={injected} align="flex-end" a11y="这条消息的附加内容" /> : null}
       {send && agentKey ? (
         <SendMark send={send} agentKey={agentKey} time={clock(send.ts)} />
@@ -2191,82 +2194,14 @@ const MobileCommandCard = memo(function MobileCommandCard({
 }: {
   row: Extract<Row, { type: "command_result" }>;
 }) {
-  const p = usePalette();
   const ctx = useContext(SubCtx);
-  const [expanded, setExpanded] = useState(false);
-  const lines = useMemo(() => (row.text ? row.text.split("\n") : []), [row.text]);
-  const collapsible = lines.length > 14;
-  const shownText = collapsible && !expanded ? lines.slice(0, 14).join("\n") : row.text;
-  const interactive = row.panelState === "interactive_open";
-
   return (
-    <View
-      style={{
-        borderRadius: radius.card,
-        borderWidth: 1,
-        borderColor: row.isError ? p.error : interactive ? p.accentText : p.divider,
-        backgroundColor: p.surface2,
-        padding: space.md,
-        gap: space.sm,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-        <MaterialCommunityIcons
-          name={row.isError ? "alert-circle-outline" : "console"}
-          size={14}
-          color={row.isError ? p.error : p.accentText}
-        />
-        <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.monoBold, fontSize: 12, color: row.isError ? p.error : p.ink }}>
-          {row.command}
-        </Text>
-        {row.ts > 0 ? <Text style={{ color: p.faint, fontSize: 11 }}>{clock(row.ts)}</Text> : null}
-        {row.captureId && ctx?.agentKey ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭输出卡片"
-            onPress={() => useCapturedCommands.getState().dismiss(ctx.agentKey!, row.captureId!)}
-            style={{ padding: 2 }}
-          >
-            <MaterialCommunityIcons name="close" size={14} color={p.muted} />
-          </Pressable>
-        ) : null}
-      </View>
-      {shownText ? (
-        <View style={{ borderRadius: radius.sm, backgroundColor: p.surface, padding: space.sm, borderWidth: 1, borderColor: p.divider }}>
-          <Text selectable style={{ fontFamily: fonts.mono, fontSize: 12, lineHeight: 17, color: p.ink }}>
-            {shownText}
-          </Text>
-        </View>
-      ) : null}
-      {collapsible || interactive ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm, alignItems: "center" }}>
-          {collapsible ? (
-            <Pressable onPress={() => setExpanded((v) => !v)}>
-              <Text style={{ color: p.accentText, fontSize: 12, fontWeight: "600" }}>
-                {expanded ? "收起输出" : `展开全部（${lines.length} 行）`}
-              </Text>
-            </Pressable>
-          ) : null}
-          {interactive && ctx?.onSwitchToTerminal ? (
-            <PocketButton size="sm" variant="primary" onPress={ctx.onSwitchToTerminal}>
-              切到终端继续操作
-            </PocketButton>
-          ) : null}
-          {interactive && ctx?.agentKey && ctx?.deviceId ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              onPress={() => {
-                void call(ctx.deviceId!, "terminal.keys", { agent: ctx.agentKey!, keys: ["esc"] }).catch(() => {});
-                if (row.captureId) useCapturedCommands.getState().markPanelClosed(ctx.agentKey!, row.captureId);
-              }}
-            >
-              关闭面板 (Esc)
-            </PocketButton>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
+    <MobileCommandCardView
+      row={row}
+      agentKey={ctx?.agentKey}
+      deviceId={ctx?.deviceId}
+      onSwitchToTerminal={ctx?.onSwitchToTerminal}
+    />
   );
 });
 

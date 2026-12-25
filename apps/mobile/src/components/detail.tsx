@@ -89,7 +89,9 @@ import {
 } from "@herdr-pocket/protocol";
 import { loadAssistant, sendToAssistant, useAssistant } from "../lib/assistant";
 import { call, subscribe, type RelayError } from "../lib/relay";
-import { addPictures, canPickImages, pickImages, type Attachment } from "../lib/attach";
+import { addAttachments, canPickFiles, canPickImages, isImageAttachment, pickFiles, pickImages, releaseStagedAttachments, type Attachment } from "../lib/attach";
+import { formatBtwDuration, formatMobileBtwTranscript, stripMobileAnsiTail } from "../lib/mobileBtwFormat";
+import { TERM_FONT_SIZE_DEFAULT, clampTermFontSize, computePinchTermFontSize } from "../lib/terminalZoom";
 import { clearMobileDraft, getMobileDraft, hydrateMobileDrafts, onDraftsHydrated, setMobileDraftPictures, setMobileDraftText } from "../lib/drafts";
 import {
   cancelMobilePendingSwitch,
@@ -138,6 +140,7 @@ import {
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
+import { MobileAttachPickerSheet, MobileAttachmentPreviewStrip, MobileQueuedAttachmentsSummary } from "./MobileComposerAttachments";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { MobileTerminalModelButton } from "./MobileTerminalModelButton";
 import { shouldShowModelPicker, shouldShowTerminalModelButton } from "../lib/terminalModeUi";
@@ -276,66 +279,6 @@ interface MobileBtwCard {
   error?: string;
   model?: string;
   durationMs?: number;
-}
-
-function formatBtwDuration(ms?: number): string | null {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function clipBtwText(text: string, max: number): string {
-  const clean = text.trim();
-  if (clean.length <= max) return clean;
-  return `${clean.slice(0, Math.max(0, max - 1))}…`;
-}
-
-function formatMobileBtwTranscript(events: readonly ConvEvent[], maxChars = 40_000): string {
-  const lines: string[] = [];
-  for (const ev of events) {
-    if (ev.partial) continue;
-    if (ev.kind === "user_message" && !ev.synthetic && ev.text?.trim()) {
-      lines.push(`USER: ${clipBtwText(ev.text, 4000)}`);
-    } else if (ev.kind === "assistant_message" && ev.text?.trim()) {
-      lines.push(`ASSISTANT: ${clipBtwText(ev.text, 4000)}`);
-    } else if (ev.kind === "tool_call" && ev.name?.trim()) {
-      let detail = "";
-      try {
-        detail = clipBtwText(typeof ev.input === "string" ? ev.input : JSON.stringify(ev.input ?? ""), 300);
-      } catch {
-        detail = "";
-      }
-      lines.push(detail ? `TOOL: ${ev.name} ${detail}` : `TOOL: ${ev.name}`);
-    } else if (ev.kind === "tool_result" && ev.is_error) {
-      lines.push("TOOL RESULT: failed");
-    }
-  }
-  const picked: string[] = [];
-  let size = 0;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    size += line.length + 1;
-    if (size > maxChars) {
-      picked.push("[earlier conversation omitted]");
-      break;
-    }
-    picked.push(line);
-  }
-  return picked.reverse().join("\n");
-}
-
-function stripMobileAnsiTail(raw: string, maxLines = 180): string {
-  if (!raw) return "";
-  const clean = raw
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\r/g, "");
-  return clean
-    .split("\n")
-    .map((l) => l.replace(/\s+$/, ""))
-    .filter((l) => l.trim().length > 0)
-    .slice(-maxLines)
-    .join("\n");
 }
 
 /** Per-font-size cell metrics, measured once from the real fonts (mono cell, CJK fallback glyph). */
@@ -656,11 +599,15 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
           ),
     [agent.isShell, usageReport?.quotas, agent.harness, usageReport?.model, agent.model],
   );
+  const savedTermMode = useSettings((s) => s.termViewMode);
+  const savedTermFontSize = useSettings((s) => s.termFontSize);
   const [follow, setFollow] = useState(true);
   const [copied, setCopied] = useState(false);
   const [width, setWidth] = useState(0);
-  const [modePick, setMode] = useState<"fit" | "read" | null>(null);
-  const [zoom, setZoom] = useState(READ_SIZE);
+  const [modePick, setMode] = useState<"fit" | "read" | null>(() => savedTermMode);
+  const [zoom, setZoom] = useState(() => clampTermFontSize(savedTermFontSize, READ_SIZE));
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const [liveState, setLiveStateNow] = useState<LiveState>("connecting");
   const liveRef = useRef<LiveState>("connecting");
   const setLiveState = useCallback((s: LiveState) => {
@@ -842,14 +789,24 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
         const t = e.nativeEvent.touches;
         if (t.length !== 2 || !pinch.current) return;
         const d = Math.hypot(t[0]!.pageX - t[1]!.pageX, t[0]!.pageY - t[1]!.pageY);
-        const next = Math.round(Math.max(5, Math.min(22, (pinch.current.size * d) / pinch.current.d)) * 2) / 2;
+        const next = computePinchTermFontSize(pinch.current.size, pinch.current.d, d);
         if (next !== zoom || mode !== "read") {
           setMode("read");
           setZoom(next);
+          zoomRef.current = next;
         }
       }}
       onTouchEnd={(e) => {
-        if (e.nativeEvent.touches.length < 2) pinch.current = null;
+        if (e.nativeEvent.touches.length < 2 && pinch.current) {
+          pinch.current = null;
+          useSettings.getState().set({ termViewMode: "read", termFontSize: zoomRef.current });
+        }
+      }}
+      onTouchCancel={() => {
+        if (pinch.current) {
+          pinch.current = null;
+          useSettings.getState().set({ termViewMode: "read", termFontSize: zoomRef.current });
+        }
       }}
     >
       {probe}
@@ -892,12 +849,23 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
           {q.isFetching ? <PocketSpinner size={12} color={p.termChromeMuted} style={{ marginRight: 8 }} /> : null}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={mode === "fit" ? "切换到正常字号，可以左右滑动" : "切换到适应宽度"}
+            accessibilityLabel={mode === "fit" ? "切换到正常字号，可以左右滑动" : "切换到适应宽度（长按重置字号）"}
             onPress={() => {
               if (mode === "fit") {
-                setZoom(READ_SIZE);
+                const nextZoom = clampTermFontSize(useSettings.getState().termFontSize, READ_SIZE);
+                setZoom(nextZoom);
                 setMode("read");
-              } else setMode("fit");
+                useSettings.getState().set({ termViewMode: "read", termFontSize: nextZoom });
+              } else {
+                setMode("fit");
+                useSettings.getState().set({ termViewMode: "fit" });
+              }
+            }}
+            onLongPress={() => {
+              Haptics.selectionAsync().catch(() => undefined);
+              setZoom(TERM_FONT_SIZE_DEFAULT);
+              setMode("read");
+              useSettings.getState().set({ termViewMode: "read", termFontSize: TERM_FONT_SIZE_DEFAULT });
             }}
             style={({ pressed }) => ({
               flexDirection: "row",
@@ -1759,8 +1727,11 @@ export function Composer({
   }, []);
   const [previewGallery, setPreviewGallery] = useState<{ items: MobileLightboxItem[]; index: number } | null>(null);
   const openPicturesLightbox = useCallback((pics: readonly Attachment[], startIndex: number) => {
-    if (!pics.length) return;
-    const items: MobileLightboxItem[] = pics.map((pic, idx) => ({
+    const target = pics[startIndex];
+    const imgs = pics.filter((pic) => isImageAttachment(pic) && Boolean(pic.data));
+    if (!imgs.length) return;
+    const mappedIndex = target ? imgs.findIndex((x) => x.id === target.id) : 0;
+    const items: MobileLightboxItem[] = imgs.map((pic, idx) => ({
       id: pic.id,
       name: pic.name || `图片 ${idx + 1}`,
       uri: `data:${pic.mime};base64,${pic.data}`,
@@ -1769,9 +1740,10 @@ export function Composer({
       width: pic.width,
       height: pic.height,
     }));
-    setPreviewGallery({ items, index: Math.max(0, Math.min(startIndex, items.length - 1)) });
+    setPreviewGallery({ items, index: Math.max(0, mappedIndex) });
   }, []);
   const [picking, setPicking] = useState(false);
+  const [attachSheetOpen, setAttachSheetOpen] = useState(false);
   const [extra, setExtra] = useState(false);
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
   const v3InputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
@@ -3143,20 +3115,42 @@ export function Composer({
   async function attach() {
     if (!canPickImages()) return setToast("这个版本的 App 还不能选图片，更新 App 后再试");
     const room = PUT_LIMITS.files - pictures.length;
-    if (room <= 0) return setToast(`一次最多发 ${PUT_LIMITS.files} 张图片`);
+    if (room <= 0) return setToast(`一次最多发 ${PUT_LIMITS.files} 个附件`);
     setPicking(true);
     try {
       const picked = await pickImages(room);
       if (!picked.length) return;
       let note: string | undefined;
       setPictures((cur) => {
-        const r = addPictures(cur, picked);
+        const r = addAttachments(cur, picked);
         note = r.note;
         return r.list;
       });
       if (note) setToast(note);
     } catch (e) {
       setToast(`图片没读出来：${(e as Error).message}`);
+    } finally {
+      setPicking(false);
+    }
+  }
+
+  async function attachFiles() {
+    if (!canPickFiles()) return setToast("当前版本的 App 还不支持选文件，更新 App 后再试");
+    const room = PUT_LIMITS.files - pictures.length;
+    if (room <= 0) return setToast(`一次最多发 ${PUT_LIMITS.files} 个附件`);
+    setPicking(true);
+    try {
+      const picked = await pickFiles(room);
+      if (!picked.length) return;
+      let note: string | undefined;
+      setPictures((cur) => {
+        const r = addAttachments(cur, picked);
+        note = r.note;
+        return r.list;
+      });
+      if (note) setToast(note);
+    } catch (e) {
+      setToast(`文件没读出来：${(e as Error).message}`);
     } finally {
       setPicking(false);
     }
@@ -4155,28 +4149,11 @@ export function Composer({
                   <View style={{ flexShrink: 0, minWidth: 20, height: 20, paddingHorizontal: 5, borderRadius: 10, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
                     <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11 }}>{idx + 1}</Text>
                   </View>
-                  {q.pictures[0] ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`预览排队消息的 ${q.pictures.length} 张图片`}
-                      onPress={() => openPicturesLightbox(q.pictures, 0)}
-                      hitSlop={4}
-                      style={({ pressed }) => ({ flexShrink: 0, opacity: pressed ? 0.78 : 1 })}
-                    >
-                      <Image
-                        source={{ uri: `data:${q.pictures[0].mime};base64,${q.pictures[0].data}` }}
-                        style={{ width: 24, height: 24, borderRadius: 5, backgroundColor: p.surface3 }}
-                      />
-                    </Pressable>
-                  ) : null}
-                  <Text numberOfLines={2} style={{ flex: 1, flexShrink: 1, minWidth: 0, fontSize: 13, lineHeight: 17.5, color: p.ink }}>
-                    {q.text || "（仅图片）"}
-                  </Text>
-                  {q.pictures.length > 1 ? (
-                    <View style={{ flexShrink: 0, paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }}>
-                      <Text style={{ fontSize: 11, color: p.muted }}>{`+${q.pictures.length}图`}</Text>
-                    </View>
-                  ) : null}
+                  <MobileQueuedAttachmentsSummary
+                    attachments={q.pictures}
+                    text={q.text}
+                    onPreviewImages={() => openPicturesLightbox(q.pictures, 0)}
+                  />
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
@@ -4377,38 +4354,19 @@ export function Composer({
       ) : null}
       {padOpen ? <TermKeyboard onSend={direct.push} onNamedKey={(k) => void press(k)} onSystem={switchToSystem} onClose={closePad} /> : null}
       {mode === "chat" && pictures.length ? (
-        <View style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 8, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
-            {pictures.map((x, i) => (
-              <View key={x.id} style={{ width: 60, height: 60 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
-                  onPress={() => openPicturesLightbox(pictures, i)}
-                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
-                >
-                  <Image
-                    source={{ uri: `data:${x.mime};base64,${x.data}` }}
-                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
-                    style={{ width: 60, height: 60, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
-                  />
-                </Pressable>
-                <Pressable
-                  onPress={() => setPictures((cur) => cur.filter((y) => y.id !== x.id))}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel={`移除第 ${i + 1} 张图片`}
-                  style={({ pressed }) => ({ position: "absolute", top: -7, right: -7, width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.primaryPressed : p.primary, borderWidth: 2, borderColor: p.surface })}
-                >
-                  <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
-                </Pressable>
-              </View>
-            ))}
-          </ScrollView>
-          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>
-            {`${pictures.length}/${PUT_LIMITS.files}`}
-          </Text>
-        </View>
+        <MobileAttachmentPreviewStrip
+          attachments={pictures}
+          padLeft={padLeft}
+          padRight={padRight}
+          onPreviewImage={(_list, i) => openPicturesLightbox(pictures, i)}
+          onRemove={(id) => {
+            setPictures((cur) => {
+              const removed = cur.filter((y) => y.id === id);
+              if (removed.length) releaseStagedAttachments(removed);
+              return cur.filter((y) => y.id !== id);
+            });
+          }}
+        />
       ) : null}
       {mode === "chat" && activeBtwCard ? (() => {
         const dur = formatBtwDuration(activeBtwCard.durationMs);
@@ -5381,12 +5339,18 @@ export function Composer({
           {
             key: "image",
             label: "添加图片",
-            sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 张` : "从相册选取并随消息发送",
+            sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送",
             icon: "image-outline",
             disabled: !online || picking,
-            onPress: () => {
-              void attach();
-            },
+            onPress: attach,
+          },
+          {
+            key: "file",
+            label: "添加文件",
+            sub: "PDF、代码、文档、压缩包等任意文件",
+            icon: "file-plus-outline",
+            disabled: !online || picking,
+            onPress: attachFiles,
           },
           {
             key: "keys",
@@ -5592,7 +5556,7 @@ export function Composer({
                 visible
                 onDismiss={() => setV3PlusOpen(false)}
                 title="输入工具"
-                sub="图片、快捷按键、模型与用量"
+                sub="图片、文件、快捷按键、模型与用量"
                 actions={v3PlusActions}
               />
             ) : null}
@@ -5658,7 +5622,7 @@ export function Composer({
                 onPress={() => setExtra((v) => !v)}
                 a11y={extra ? "收起快捷按键" : "显示回车、Esc、方向键等快捷按键"}
               />
-              <IconTile icon="image" size={rowFit.iconSize} disabled={!online || picking} onPress={attach} a11y="添加图片，和消息一起发给它" />
+              <IconTile icon="image" size={rowFit.iconSize} disabled={!online || picking} onPress={() => setAttachSheetOpen(true)} a11y="添加图片或文件，和消息一起发给它" />
             </View>
             {/* Strictly budgeted middle metadata strip: ZERO horizontal clipping behind Send across 320-430dp+ */}
             <View
@@ -6085,6 +6049,14 @@ export function Composer({
         </View>
       </PocketSheet>
       ) : null}
+      <MobileAttachPickerSheet
+        visible={attachSheetOpen}
+        count={pictures.length}
+        disabled={!online || picking}
+        onDismiss={() => setAttachSheetOpen(false)}
+        onPickImages={attach}
+        onPickFiles={attachFiles}
+      />
       {previewGallery !== null ? (
         <MobileLightboxModal
           visible
