@@ -51,6 +51,8 @@ import {
 
 const OVERVIEW_CARDS_MAX_HEIGHT_PX = 340;
 const OVERVIEW_AUTO_EXPAND_MAX_CARDS = 1;
+const DRAWER_PREVIEW_ITEMS_LIMIT = 4;
+const DRAWER_ITEM_TITLE_PREVIEW_CHARS = 18;
 
 const COLOR_OPTIONS = PROJECT_BOT_DEFAULT_COLORS.map((hex, idx) => ({
   value: hex,
@@ -413,9 +415,9 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
                   </div>
                   {items.length > 0 ? (
                     <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                      {items.slice(0, 4).map((it) => (
+                      {items.slice(0, DRAWER_PREVIEW_ITEMS_LIMIT).map((it) => (
                         <PocketBadge key={it.itemId} tone={it.status === "needs_you" ? "warn" : "neutral"}>
-                          {PROJECT_ITEM_STATUS_LABELS[it.status] ?? "需要你"} · {(it.title || "").slice(0, 18)}
+                          {PROJECT_ITEM_STATUS_LABELS[it.status] ?? "需要你"} · {(it.title || "").slice(0, DRAWER_ITEM_TITLE_PREVIEW_CHARS)}
                         </PocketBadge>
                       ))}
                     </div>

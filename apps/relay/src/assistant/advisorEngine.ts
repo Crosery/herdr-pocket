@@ -32,6 +32,13 @@ const TIME_ESTIMATE_SCRUB_GLOBAL_RE = new RegExp(TIME_ESTIMATE_FORBIDDEN_RE.sour
 const DEFAULT_OPTION_MAX_CHARS = 72;
 const DEFAULT_CELL_MAX_CHARS = 140;
 const DEFAULT_SUMMARY_MAX_CHARS = 180;
+const DENSE_OPTIONS_THRESHOLD = 4;
+const DENSE_OPTION_MAX_CHARS = 32;
+const DENSE_CELL_MAX_CHARS = 40;
+const DENSE_SUMMARY_MAX_CHARS = 88;
+const MAX_BUDGET_COMPRESS_PASSES = 12;
+const SCOPE_HINT_TITLE_MAX_CHARS = 24;
+const SUMMARY_QUESTION_MAX_CHARS = 36;
 const MIN_COMPRESSED_CELL_CHARS = 12;
 const MIN_COMPRESSED_OPTION_CHARS = 12;
 const MIN_COMPRESSED_SUMMARY_CHARS = 36;
@@ -124,9 +131,9 @@ function fitAdvisorTableToBudget(
   summaryInput: string,
   maxTokens = ADVISOR_MAX_TOKEN_BUDGET,
 ): { rows: AdvisorOptionRow[]; preferredOption: string; plainLanguageSummary: string; tokenEstimate: number } {
-  let optionCap = rowsInput.length >= 4 ? 32 : DEFAULT_OPTION_MAX_CHARS;
-  let cellCap = rowsInput.length >= 4 ? 40 : DEFAULT_CELL_MAX_CHARS;
-  let summaryCap = rowsInput.length >= 4 ? 88 : DEFAULT_SUMMARY_MAX_CHARS;
+  let optionCap = rowsInput.length >= DENSE_OPTIONS_THRESHOLD ? DENSE_OPTION_MAX_CHARS : DEFAULT_OPTION_MAX_CHARS;
+  let cellCap = rowsInput.length >= DENSE_OPTIONS_THRESHOLD ? DENSE_CELL_MAX_CHARS : DEFAULT_CELL_MAX_CHARS;
+  let summaryCap = rowsInput.length >= DENSE_OPTIONS_THRESHOLD ? DENSE_SUMMARY_MAX_CHARS : DEFAULT_SUMMARY_MAX_CHARS;
 
   const preferredIndex = Math.max(0, rowsInput.findIndex((r) => r.option === preferredInput));
   const compactOnce = () => {
@@ -143,7 +150,7 @@ function fitAdvisorTableToBudget(
   };
 
   let state = compactOnce();
-  for (let pass = 0; pass < 12 && state.tokenEstimate > maxTokens; pass += 1) {
+  for (let pass = 0; pass < MAX_BUDGET_COMPRESS_PASSES && state.tokenEstimate > maxTokens; pass += 1) {
     optionCap = Math.max(MIN_COMPRESSED_OPTION_CHARS, Math.floor(optionCap * COMPRESS_STEP_RATIO));
     cellCap = Math.max(MIN_COMPRESSED_CELL_CHARS, Math.floor(cellCap * COMPRESS_STEP_RATIO));
     summaryCap = Math.max(MIN_COMPRESSED_SUMMARY_CHARS, Math.floor(summaryCap * COMPRESS_STEP_RATIO));
@@ -163,10 +170,10 @@ function buildDeterministicRows(
     .map((o) => scrubTimeEstimates(String(o ?? ""), DEFAULT_OPTION_MAX_CHARS))
     .filter(Boolean)
     .slice(0, PROJECT_BOT_LIMITS.maxAdvisorOptions);
-  const scopeHint = item?.title ? `围绕「${item.title.slice(0, 24)}」` : `围绕项目「${bot.name}」`;
+  const scopeHint = item?.title ? `围绕「${item.title.slice(0, SCOPE_HINT_TITLE_MAX_CHARS)}」` : `围绕项目「${bot.name}」`;
 
   if (cleanedOpts.length >= 2) {
-    const dense = cleanedOpts.length >= 4;
+    const dense = cleanedOpts.length >= DENSE_OPTIONS_THRESHOLD;
     const rows: AdvisorOptionRow[] = cleanedOpts.map((opt, idx) =>
       idx === 0
         ? {
@@ -194,7 +201,7 @@ function buildDeterministicRows(
     );
     const preferredOption = rows[trigger === "attack_premise" || trigger === "circuit_breaker" ? 1 : 0]!.option;
     const plainLanguageSummary = scrubTimeEstimates(
-      `${scopeHint}针对「${question.slice(0, 36)}」，倾向选「${preferredOption}」：先锁清不做范围与回滚路径，本建议只读不改代码不审批。`,
+      `${scopeHint}针对「${question.slice(0, SUMMARY_QUESTION_MAX_CHARS)}」，倾向选「${preferredOption}」：先锁清不做范围与回滚路径，本建议只读不改代码不审批。`,
       DEFAULT_SUMMARY_MAX_CHARS,
     );
     return { rows, preferredOption, plainLanguageSummary };

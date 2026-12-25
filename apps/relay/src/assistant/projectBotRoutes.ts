@@ -16,6 +16,7 @@ const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
 const HTTP_OK = 200;
 const HTTP_CREATED = 201;
 const HTTP_BAD_REQUEST = 400;
+const HTTP_FORBIDDEN = 403;
 const HTTP_NOT_FOUND = 404;
 const HTTP_METHOD_NOT_ALLOWED = 405;
 const HTTP_INTERNAL = 500;
@@ -58,7 +59,7 @@ function assertBodyProjectScope(urlProjectId: string, body: Record<string, unkno
   if (body.projectId === undefined || body.projectId === null) return;
   const candidate = typeof body.projectId === "string" ? body.projectId.trim().toLowerCase() : String(body.projectId).trim().toLowerCase();
   if (candidate !== urlProjectId) {
-    throw new ProjectBotStoreError(403, "forbidden", "请求体中的项目标识与目标项目不一致，禁止跨项目写入");
+    throw new ProjectBotStoreError(HTTP_FORBIDDEN, "forbidden", "请求体中的项目标识与目标项目不一致，禁止跨项目写入");
   }
 }
 

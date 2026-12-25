@@ -23,6 +23,7 @@ import {
 
 const REPLY_ID_HEX_CHARS = 10;
 const ROUTING_TITLE_MAX_CHARS = 72;
+const HANDOVER_TITLE_MAX_CHARS = 48;
 const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
 
 export interface ReplyProjectItemInput {
@@ -190,8 +191,8 @@ export class ProjectBotRuntime {
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.text.trim();
     const cleanedTitle = input.title ? stripHandoverPrefix(input.title) : "";
     const title = cleanedTitle
-      ? `接管会话：${cleanedTitle.slice(0, 48)}`
-      : lastUser ? `接管会话：${stripHandoverPrefix(lastUser).slice(0, 48)}` : "接管当前会话";
+      ? `接管会话：${cleanedTitle.slice(0, HANDOVER_TITLE_MAX_CHARS)}`
+      : lastUser ? `接管会话：${stripHandoverPrefix(lastUser).slice(0, HANDOVER_TITLE_MAX_CHARS)}` : "接管当前会话";
     const summary = input.summary?.trim() || `已从当前会话无损移交 ${messages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
     const item = this.store.createItem(projectId, {
       title, summary, status: input.status ?? "needs_you", cardKind: input.cardKind ?? "pm_alignment",
