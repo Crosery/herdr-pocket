@@ -1557,7 +1557,7 @@ export default function PluginsScreen() {
               query={query}
               onOpenExternalUrl={(u) => Linking.openURL(u)}
               onCopyText={(t) => Clipboard.setStringAsync(t).then(() => setToast("已复制"))}
-              onConnected={(_k, label) => { setToast(`已一键接入「${label}」`); void loadConfig(); }}
+              onConnected={(_k, label) => { setToast(`已接入「${label}」`); void loadConfig(); }}
             />
           </>
         ) : null}
