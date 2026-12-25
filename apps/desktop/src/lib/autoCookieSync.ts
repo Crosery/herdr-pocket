@@ -128,8 +128,23 @@ export interface AutoCookieSyncTargetRequest {
   interactive?: boolean;
   reloadPanels?: boolean;
   force?: boolean;
-  /** Optional target URL being opened; local/preview URLs (`pocket-local://`, `file://`, `localhost`, `127.0.0.1`, `about:blank`, `blob:`, `data:`) skip Chrome cookie sync with 0 backend calls. */
+  /** Optional target URL being opened; local/preview URLs skip Chrome cookie sync with 0 backend calls. */
   targetUrl?: string;
+  /** Current AI browser space ownership; `"agentHandoff"` suppresses automatic cookie sync. */
+  ownership?: "agentWorking" | "agentHandoff" | "user";
+  /** True while user is resolving an AI handoff; suppresses automatic cookie sync until control returns. */
+  handoffOriginated?: boolean;
+}
+
+/** Returns true when automatic background cookie sync must pause during an active AI handoff/takeover. */
+export function shouldSuppressAutoCookieSyncForHandoff(opts: {
+  ownership?: string | null;
+  handoffOriginated?: boolean;
+  trigger?: AutoCookieSyncTrigger;
+  interactive?: boolean;
+}): boolean {
+  if (opts.trigger === "manual" || opts.interactive) return false;
+  return opts.ownership === "agentHandoff" || opts.handoffOriginated === true;
 }
 
 /**
@@ -435,66 +450,34 @@ export function createAutoCookieSyncController(
     const force = Boolean(req.force);
 
     // 1. Strict local-host boundary: never auto-sync local Chrome cookies to a remote computer.
-    if (
-      !isStrictLocalHostCookieSyncAllowed({
-        target: req.target,
-        isLocalHost: req.isLocalHost,
-        localHostId: req.localHostId,
-        targetHostId: req.targetHostId,
-        trigger: req.trigger,
-        requireExplicitTargetHost: opts.requireExplicitTargetHost,
-      })
-    ) {
-      return finishImmediate({
-        status: "remote_skipped",
-        target: req.target,
-        targetKey,
-      });
+    if (!isStrictLocalHostCookieSyncAllowed({ target: req.target, isLocalHost: req.isLocalHost, localHostId: req.localHostId, targetHostId: req.targetHostId, trigger: req.trigger, requireExplicitTargetHost: opts.requireExplicitTargetHost })) {
+      return finishImmediate({ status: "remote_skipped", target: req.target, targetKey });
     }
 
     // 2. Privacy config guards: master kill-switch blocks ALL triggers; auto toggle blocks auto triggers.
     const cfg = opts.getConfig();
-    if (cfg.cookieImport === "off") {
-      return finishImmediate({
-        status: "disabled",
-        target: req.target,
-        targetKey,
-      });
+    if (cfg.cookieImport === "off" || (!cfg.autoImportCookies && !isManual)) {
+      return finishImmediate({ status: "disabled", target: req.target, targetKey });
     }
-    if (!cfg.autoImportCookies && !isManual) {
-      return finishImmediate({
-        status: "disabled",
-        target: req.target,
-        targetKey,
-      });
+
+    // 2b. Suppress automatic background cookie sync while human is actively resolving an AI handoff/takeover.
+    if (shouldSuppressAutoCookieSyncForHandoff(req)) {
+      return finishImmediate({ status: "throttled", target: req.target, targetKey, reason: "人工接管/协助期间已暂停自动 Cookie 同步" });
     }
 
     // 3. Per-target single-flight deduplication: overlapping callers coalesce onto the running flight.
     const existing = inFlight.get(targetKey);
-    if (existing) {
-      return existing;
-    }
+    if (existing) return existing;
 
     // 4. Local / preview / loopback URLs never need Chrome cookie import (saves 120-260ms).
     if (!interactive && !isManual && shouldSkipAutoCookieSyncForUrl(req.targetUrl)) {
-      return finishImmediate({
-        status: "unchanged",
-        target: req.target,
-        targetKey,
-        reason: "本地或预览地址无需同步浏览器 Cookie",
-      });
+      return finishImmediate({ status: "unchanged", target: req.target, targetKey, reason: "本地或预览地址无需同步浏览器 Cookie" });
     }
 
     // 4b. Session Keychain permission denial anti-spam latch.
     const bypassDenialLatch = isManual || interactive;
     if (permissionDenied && !bypassDenialLatch) {
-      return finishImmediate({
-        status: "permission_denied",
-        target: req.target,
-        targetKey,
-        ...(permissionDeniedSource ? { sourceId: permissionDeniedSource } : {}),
-        ...(permissionDeniedReason ? { reason: permissionDeniedReason } : {}),
-      });
+      return finishImmediate({ status: "permission_denied", target: req.target, targetKey, ...(permissionDeniedSource ? { sourceId: permissionDeniedSource } : {}), ...(permissionDeniedReason ? { reason: permissionDeniedReason } : {}) });
     }
 
     const currentNow = now();
@@ -502,32 +485,14 @@ export function createAutoCookieSyncController(
     // 5. Windows source_locked exponential backoff (bypassed by explicit manual/force retry).
     if (!isManual && !force) {
       const lockState = lockBackoffByTarget.get(targetKey);
-      if (lockState && currentNow < lockState.untilMs) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (lockState && currentNow < lockState.untilMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
     // 6. Focus throttle window & active-input guard (startup, first-panel, space-open, manual, and force bypass).
     if (req.trigger === "focus" && !force) {
-      if (opts.isUserActive?.()) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (opts.isUserActive?.()) return finishImmediate({ status: "throttled", target: req.target, targetKey });
       const lastCheck = lastCheckAtByTarget.get(targetKey);
-      if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
     const preferredSource = (cfg.autoImportSource || "auto").trim() || "auto";
