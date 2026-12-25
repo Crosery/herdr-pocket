@@ -135,7 +135,7 @@ function extractSignals(target: GovernanceRoleToolTarget): ExtractedToolSignals 
       let allPrim = val.length > 0;
       for (const item of val) {
         walk(item, depth + 1, keyHint);
-        if (typeof item === "string" && item.trim()) prims.push(item.trim());
+        if (typeof item === "string") { if (item.trim()) prims.push(item.trim()); }
         else if (typeof item === "number" && Number.isFinite(item)) prims.push(String(item));
         else allPrim = false;
       }

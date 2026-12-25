@@ -247,6 +247,8 @@ describe("P0 Track 9 Hostd: Git Diff Anti-Tampering, Dual Fingerprint, Real Exit
       { command: "python3.11", args: ["-c", "open('src/auth.ts','w').write('x')"] },
       { executable: "git", argv: ["-C", ".", "restore", "src/auth.ts"] },
       { cmd: "sed", arguments: ["-e", "s/a/b/", "-i", "src/auth.ts"] },
+      { argv: ["sed", "-e", "s/a/b/", "-i", "", "src/auth.ts"] },
+      { argv: ["git", "restore", "src/auth.ts", ""] },
       ["node", "-e", "require('fs').writeFileSync('src/auth.ts','x')"],
     ]) {
       assert.equal(
