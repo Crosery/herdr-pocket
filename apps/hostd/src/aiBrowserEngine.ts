@@ -1,5 +1,5 @@
 import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
-import { HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS, needsViewportFlush, withBoundedViewportFlush } from "./portal/humanInputLane.ts";
+import { HUMAN_VIEWPORT_FLUSH_GRACE_MS, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS, needsViewportFlush, withBoundedViewportFlush } from "./portal/humanInputLane.ts";
 import {
   computeSnapshotDiff,
   isRefTarget,
@@ -2657,12 +2657,13 @@ export class AiBrowserEngine {
     const synced = needsViewportFlush(pending, targetSess);
     const runResize = () =>
       typeof targetSess.setViewport === "function"
-        ? targetSess.setViewport(pending.width, pending.height, pending.dpr ?? 1)
+        ? targetSess.setViewport(pending.width, pending.height, pending.dpr ?? 1, { timeoutMs: HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS })
         : typeof targetSess.dispatchInput === "function"
           ? targetSess.dispatchInput({ type: "viewport", width: pending.width, height: pending.height, dpr: pending.dpr ?? 1 })
           : Promise.resolve();
-    const outcome = await withBoundedViewportFlush(runResize, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS);
-    if (synced && outcome.completed && !outcome.timedOut) {
+    const outcome = await withBoundedViewportFlush(runResize, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS + HUMAN_VIEWPORT_FLUSH_GRACE_MS);
+    const applied = outcome.completed && !outcome.timedOut && !needsViewportFlush(pending, targetSess);
+    if (synced && applied) {
       targetSess.markHumanInputViewportSynced?.();
       return true;
     }

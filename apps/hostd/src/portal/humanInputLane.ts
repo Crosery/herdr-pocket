@@ -8,6 +8,8 @@ export const HUMAN_INPUT_QUEUE_MAX_PENDING = 8;
 export const HUMAN_INPUT_STALE_DROP_AGE_MS = 4_000;
 /** Bounded timeout (ms) for flushing a deferred viewport before human click so slow resize never blocks clicks 5s+. */
 export const HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS = 1_200;
+/** Extra outer grace (ms) so CdpSession's inner CDP timeout settles & releases activeCapture cleanly first. */
+export const HUMAN_VIEWPORT_FLUSH_GRACE_MS = 50;
 
 export type HumanInputActionKind = "pointer_down" | "pointer_up" | "pointer_click" | "pointer_move" | "key" | "text" | "other";
 export type HumanInputButton = "left" | "right" | "middle";

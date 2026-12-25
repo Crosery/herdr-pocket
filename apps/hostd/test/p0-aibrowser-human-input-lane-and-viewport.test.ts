@@ -527,4 +527,90 @@ describe("Track 2 P0 Hostd: HumanInputLane & Immediate Viewport Alignment", () =
     assert.ok(freshElapsed < 50, `fresh click after slow capture must complete in < 50ms (got ${freshElapsed.toFixed(1)}ms)`);
     assert.deepEqual(mouseEvents.map((e) => e.type), ["mouseMoved", "mousePressed", "mouseReleased"]);
   });
+
+  test("Round-3 real CdpSession + WebSocketServer: 5s slow Emulation.setDeviceMetricsOverride releases activeCapture at 1.2s so first click succeeds (< 1800ms) at (640, 410)", async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const timers: NodeJS.Timeout[] = [];
+    const mouseEvents: Array<{ type: string; x: number; y: number }> = [];
+    let delayEmulation = false;
+
+    server.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        if (delayEmulation && msg.method === "Emulation.setDeviceMetricsOverride") {
+          const delayed = setTimeout(() => {
+            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id: msg.id, result: {} }));
+          }, 5_000);
+          delayed.unref?.();
+          timers.push(delayed);
+          return;
+        }
+        if (msg.method === "Input.dispatchMouseEvent") {
+          const p = (msg.params ?? {}) as { type: string; x: number; y: number };
+          mouseEvents.push({ type: p.type, x: p.x, y: p.y });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+
+    const realSess = new CdpSession("ptl-aib-r3", "tgt-r3", "https://pocket.example.com/live", undefined, false, {
+      width: 1280,
+      height: 820,
+      dpr: 1,
+    });
+    const dir = mkdtempSync(join(tmpdir(), "hp-b17-r3-real-cdp-"));
+    const realPool = {
+      onPopupCreated: () => () => {},
+      onTargetDestroyed: () => () => {},
+      resolveBinaryInfo: async () => ({ bin: "mock-chromium", isHeadlessShell: false, profileDir: dir }),
+      get: (key: string) => (key === realSess.portalId ? realSess : undefined),
+      open: async (key: string) => {
+        (realSess as unknown as { portalId: string }).portalId = key;
+        return { url: realSess.url, title: realSess.title, targetId: realSess.targetId };
+      },
+      close: () => realSess.close(),
+      closeAll: () => realSess.close(),
+      disposeBrowserContext: async () => {},
+      shutdown: () => realSess.close(),
+    };
+    const engine = new AiBrowserEngine({ pool: realPool as unknown as CdpBrowserPool, profileRoot: join(dir, "profile") });
+
+    t.after(() => {
+      for (const timer of timers) clearTimeout(timer);
+      engine.shutdown();
+      realSess.close();
+      for (const ws of server.clients) ws.terminate();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await realSess.connect(`ws://127.0.0.1:${addr.port}`, { skipInitialNavigate: true });
+    const opened = await engine.act({ op: "open", url: "https://pocket.example.com/live", agentKey: "agent-r3", explicitCreate: true });
+    assert.equal(opened.ok, true);
+
+    // Queue 698x902 during agentWorking, then simulate 5s stalled Emulation.setDeviceMetricsOverride on direct takeover click
+    await engine.dispatchPortalInput(opened.spaceId, { type: "viewport", width: 698, height: 902, dpr: 2 });
+    delayEmulation = true;
+
+    const clickStart = performance.now();
+    let clickErr: unknown = null;
+    try {
+      await engine.dispatchPortalInput(opened.spaceId, { type: "pointer", action: "down", nx: 0.5, ny: 0.5, button: "left" });
+    } catch (err) {
+      clickErr = err;
+    }
+    const elapsedMs = performance.now() - clickStart;
+
+    assert.equal(clickErr, null, `first click behind 5s slow Emulation.setDeviceMetricsOverride must succeed (got ${String(clickErr)})`);
+    assert.ok(elapsedMs < 1_800, `first click must finish in < 1800ms instead of 3710ms activeCapture lock (got ${Math.round(elapsedMs)}ms)`);
+    assert.deepEqual(realSess.getCommittedViewport(), { width: 1280, height: 820 }, "timed-out resize must preserve committedViewport 1280x820");
+    assert.ok(
+      mouseEvents.some((e) => e.type === "mousePressed" && e.x === 640 && e.y === 410),
+      `mousePressed must land accurately at (640, 410) on currently rendered 1280x820 frame, got: ${JSON.stringify(mouseEvents)}`,
+    );
+  });
 });

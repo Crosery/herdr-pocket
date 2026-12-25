@@ -14,7 +14,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
-import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, HumanInputTimeoutError, resolveHumanInputViewport, type HumanInputBudget, type HumanInputLaneStats } from "./humanInputLane.ts";
+import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, HumanInputTimeoutError, resolveHumanInputViewport, withBoundedViewportFlush, type HumanInputBudget, type HumanInputLaneStats } from "./humanInputLane.ts";
 import { downscaleJpegToFit } from "./thumbResize.ts";
 
 export interface RunningCefEndpoint {
@@ -662,6 +662,8 @@ export const MAX_BODY_CHARS_HARD_CAP = 16 * 1024 * 1024;
 export const NETWORK_IDLE_QUIET_MS = 500;
 /** Max unused anonymous blank BrowserContext+Target pairs kept pre-warmed for ephemeral spaces. */
 export const MAX_WARM_ANONYMOUS_CONTEXTS = 2;
+/** Default per-command CDP timeout (ms) for general control/emulation commands. */
+const CDP_DEFAULT_COMMAND_TIMEOUT_MS = 12_000;
 /** Compact default timeout for `Runtime.evaluate` so heavy SPA pages fail fast instead of stalling batches 45s+. */
 export const CDP_EVAL_DEFAULT_TIMEOUT_MS = 6_000;
 /** Shorter timeout for auxiliary page probes (auth-gate, scroll hooks, nav checks). */
@@ -4088,7 +4090,7 @@ export class CdpSession {
     }
   }
 
-  private cdp(method: string, params: Record<string, unknown>, timeoutMs = 12_000, budget?: Pick<HumanInputBudget, "signal" | "remainingMs">): Promise<any> {
+  private cdp(method: string, params: Record<string, unknown>, timeoutMs = CDP_DEFAULT_COMMAND_TIMEOUT_MS, budget?: Pick<HumanInputBudget, "signal" | "remainingMs">): Promise<any> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP 未连接"));
     const effectiveTimeoutMs = budget?.remainingMs ? budget.remainingMs() : timeoutMs;
     if (budget?.signal?.aborted || effectiveTimeoutMs <= 0) return Promise.reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`));
@@ -4116,7 +4118,7 @@ export class CdpSession {
     });
   }
 
-  async setViewport(width: number, height: number, dpr = 1): Promise<void> {
+  async setViewport(width: number, height: number, dpr = 1, opts?: { timeoutMs?: number }): Promise<void> {
     if (this.closed || !this.ws) return;
     if (this.managedExternally && !this.externalResizeHandler) return;
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
@@ -4124,6 +4126,7 @@ export class CdpSession {
     const nextW = Math.min(3840, Math.max(320, Math.round(width)));
     const nextH = Math.min(2160, Math.max(240, Math.round(height)));
     const nextDpr = resolveEffectiveViewportDpr(safeDprInput, this.managedExternally, this.isSoftwareRenderer, this.backingScale);
+    const resizeTimeoutMs = typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? Math.round(opts.timeoutMs) : CDP_DEFAULT_COMMAND_TIMEOUT_MS;
     this.hasExplicitViewport = true;
     if (Math.abs(nextW - this.viewportW) <= VIEWPORT_RESIZE_HYSTERESIS_PX && Math.abs(nextH - this.viewportH) <= VIEWPORT_RESIZE_HYSTERESIS_PX && Math.abs(nextDpr - this.viewportDpr) < 0.01) return;
     const resizeGen = ++this.viewportResizeGen;
@@ -4135,11 +4138,11 @@ export class CdpSession {
       await this.enqueueCapture(async () => {
         if (this.closed || !this.ws) return;
         if (this.managedExternally && this.externalResizeHandler) {
-          await this.externalResizeHandler(nextW, nextH, nextDpr);
-          resizeSucceeded = true;
+          const ext = await withBoundedViewportFlush(() => this.externalResizeHandler!(nextW, nextH, nextDpr), resizeTimeoutMs);
+          if (ext.completed && !ext.timedOut) resizeSucceeded = true;
         } else {
           if (this.windowBoundsHandler) await this.windowBoundsHandler(nextW, nextH).catch(() => {});
-          await this.cdp("Emulation.setDeviceMetricsOverride", { width: nextW, height: nextH, deviceScaleFactor: nextDpr, mobile: false });
+          await this.cdp("Emulation.setDeviceMetricsOverride", { width: nextW, height: nextH, deviceScaleFactor: nextDpr, mobile: false }, resizeTimeoutMs);
           resizeSucceeded = true;
         }
       }).catch(() => {});
@@ -4152,6 +4155,7 @@ export class CdpSession {
         this.viewportH = this.committedViewport.height;
       }
     }
+    if (!resizeSucceeded) return;
     if (this.screencastActive) {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
