@@ -6416,234 +6416,29 @@ pub fn query_os_modifiers() -> OsModifierState {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectTunnelInfo {
-    pub local_port: u16,
-    pub remote_addr: String,
-}
-
-type TunnelSlot = std::sync::Arc<Mutex<Option<std::net::TcpStream>>>;
-type TunnelEntry = (u16, TunnelSlot);
-
-fn direct_tunnels() -> &'static Mutex<HashMap<(std::net::IpAddr, u16), TunnelEntry>> {
-    static MAP: OnceLock<Mutex<HashMap<(std::net::IpAddr, u16), TunnelEntry>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn pipe_bidirectional(client: std::net::TcpStream, upstream: std::net::TcpStream) {
-    use std::net::Shutdown;
-    let Ok(mut c_in) = client.try_clone() else {
-        return;
-    };
-    let Ok(mut u_out) = upstream.try_clone() else {
-        return;
-    };
-    let mut u_in = upstream;
-    let mut c_out = client;
-    let t1 = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut c_in, &mut u_out);
-        let _ = u_out.shutdown(Shutdown::Write);
-    });
-    let _ = std::io::copy(&mut u_in, &mut c_out);
-    let _ = c_out.shutdown(Shutdown::Write);
-    let _ = t1.join();
-}
-
-fn ensure_tunnel_listener(
-    ip: std::net::IpAddr,
-    port: u16,
-    prewarmed: std::net::TcpStream,
-) -> Result<u16, String> {
-    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    let mut map = direct_tunnels()
-        .lock()
-        .map_err(|_| "direct tunnel map poisoned".to_string())?;
-    if let Some((local_port, slot)) = map.get(&(ip, port)) {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(prewarmed);
-        }
-        return Ok(*local_port);
-    }
-
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("bind local tunnel failed: {e}"))?;
-    let local_port = listener
-        .local_addr()
-        .map_err(|e| format!("read tunnel port failed: {e}"))?
-        .port();
-    let slot: TunnelSlot = Arc::new(Mutex::new(Some(prewarmed)));
-    let slot_bg = Arc::clone(&slot);
-    let remote = SocketAddr::new(ip, port);
-
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(client) = conn else { continue };
-            let _ = client.set_nodelay(true);
-            let ready = slot_bg.lock().ok().and_then(|mut g| g.take());
-            std::thread::spawn(move || {
-                let upstream = match ready {
-                    Some(s) => s,
-                    None => match TcpStream::connect_timeout(&remote, Duration::from_millis(2500)) {
-                        Ok(s) => {
-                            let _ = s.set_nodelay(true);
-                            s
-                        }
-                        Err(_) => {
-                            let _ = client.shutdown(Shutdown::Both);
-                            return;
-                        }
-                    },
-                };
-                pipe_bidirectional(client, upstream);
-            });
-        }
-    });
-
-    map.insert((ip, port), (local_port, slot));
-    Ok(local_port)
-}
-
-fn probe_direct_http_host(
-    sa: &std::net::SocketAddr,
-    expected_host_id: Option<&str>,
-) -> Result<(), String> {
-    use std::io::{ErrorKind, Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    let mut probe =
-        TcpStream::connect_timeout(sa, Duration::from_millis(1800)).map_err(|e| format!("{sa}: {e}"))?;
-    let _ = probe.set_nodelay(true);
-    let _ = probe.set_read_timeout(Some(Duration::from_millis(1200)));
-    let _ = probe.set_write_timeout(Some(Duration::from_millis(1200)));
-    probe
-        .write_all(b"GET /v1/direct-ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .map_err(|e| format!("{sa} probe write: {e}"))?;
-
-    let mut buf = [0u8; 512];
-    let mut len = 0usize;
-    loop {
-        match probe.read(&mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                len += n;
-                if len == buf.len() || buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => break,
-            Err(e) => return Err(format!("{sa} probe read: {e}")),
-        }
-    }
-
-    let text = String::from_utf8_lossy(&buf[..len]);
-    if !text.starts_with("HTTP/1.") {
-        return Err(format!("{sa}: not a direct HTTP responder"));
-    }
-    if let Some(want) = expected_host_id.map(str::trim).filter(|s| !s.is_empty()) {
-        for line in text.lines().skip(1) {
-            let trimmed = line.trim_end_matches('\r');
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("x-pocket-host") {
-                    let got = v.trim();
-                    if got != want {
-                        return Err(format!("{sa}: host mismatch (expected {want}, got {got})"));
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn open_direct_tunnel_blocking(
-    addrs: Vec<String>,
-    port: u16,
-    expected_host_id: Option<String>,
-) -> Result<DirectTunnelInfo, String> {
-    use std::net::{IpAddr, SocketAddr, TcpStream};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    if port == 0 {
-        return Err("invalid direct port".into());
-    }
-    let mut ips: Vec<IpAddr> = Vec::new();
-    for raw in addrs {
-        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-                if ips.len() >= 8 {
-                    break;
-                }
-            }
-        }
-    }
-    if ips.is_empty() {
-        return Err("no valid direct IP candidates".into());
-    }
-
-    let (tx, rx) = mpsc::channel::<Result<(IpAddr, TcpStream), String>>();
-    let total = ips.len();
-    for ip in ips {
-        let tx_i = tx.clone();
-        let want_host = expected_host_id.clone();
-        std::thread::spawn(move || {
-            let sa = SocketAddr::new(ip, port);
-            let res = probe_direct_http_host(&sa, want_host.as_deref()).and_then(|()| {
-                TcpStream::connect_timeout(&sa, Duration::from_millis(1500))
-                    .map(|s| {
-                        let _ = s.set_nodelay(true);
-                        (ip, s)
-                    })
-                    .map_err(|e| format!("{ip}: {e}"))
-            });
-            let _ = tx_i.send(res);
-        });
-    }
-    drop(tx);
-
-    let deadline = Instant::now() + Duration::from_millis(3200);
-    let mut last_err = String::from("direct HTTP probe timed out");
-    for _ in 0..total {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(rem) {
-            Ok(Ok((ip, stream))) => {
-                let local_port = ensure_tunnel_listener(ip, port, stream)?;
-                return Ok(DirectTunnelInfo {
-                    local_port,
-                    remote_addr: ip.to_string(),
-                });
-            }
-            Ok(Err(e)) => {
-                last_err = e;
-            }
-            Err(_) => break,
-        }
-    }
-    Err(last_err)
-}
+pub use crate::direct_net::{DirectEndpointInput, DirectTunnelInfo, open_direct_tunnel_blocking};
 
 #[tauri::command]
 pub async fn open_direct_tunnel(
     addrs: Vec<String>,
     port: u16,
     expected_host_id: Option<String>,
+    endpoints: Option<Vec<DirectEndpointInput>>,
 ) -> Result<DirectTunnelInfo, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(open_direct_tunnel_blocking(addrs, port, expected_host_id));
+        let res = match endpoints {
+            Some(mut eps) if !eps.is_empty() => {
+                if port > 0 {
+                    for host in addrs {
+                        eps.push(DirectEndpointInput { host, port, kind: None });
+                    }
+                }
+                crate::direct_net::open_direct_tunnel_endpoints_blocking(eps, expected_host_id)
+            }
+            _ => open_direct_tunnel_blocking(addrs, port, expected_host_id),
+        };
+        let _ = tx.send(res);
     });
     rx.await
         .map_err(|_| "direct tunnel worker aborted".to_string())?

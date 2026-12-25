@@ -1726,7 +1726,7 @@ export class Relay {
         online: this.onlineDeviceCount(),
         assistant: [...new Set(this.eff.targets.map((t) => t.provider))],
         voice: this.eff.live ? (this.eff.live.provider ?? "moss-live") : null,
-        ...(stunUrls.length > 0 ? { relayStunUrls: stunUrls } : {}),
+        stun: this.stun.healthSummary(), ...(stunUrls.length > 0 ? { relayStunUrls: stunUrls } : {}),
       });
       return;
     }

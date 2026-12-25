@@ -5,6 +5,7 @@ import { isIPv4 } from "node:net";
 import { networkInterfaces } from "node:os";
 import { normalizeStunUrl } from "@herdr-pocket/protocol";
 import { isPhysicalLanInterface, isVirtualBridgeInterface, rankDirectInterfacePriority } from "./direct.ts";
+import { resolveHostDirectUdpDns } from "./udpDirect.ts";
 
 /** RFC 5389 framing and anti-TUN physical-NIC STUN probe budget constants. */
 const STUN_MAGIC_COOKIE = 0x2112a442;
@@ -27,6 +28,7 @@ export const ANTI_TUN_PROBE_CACHE_MAX_ENTRIES = 64;
 export const ANTI_TUN_MAX_PHYSICAL_NICS = 4;
 export const ANTI_TUN_MAX_STUN_ENDPOINTS = 4;
 export const ANTI_TUN_DEFAULT_STUN_PORT = 3478;
+export const ANTI_TUN_DIRECT_DNS_MIN_TIMEOUT_MS = 100;
 
 const TUN_ONLY_IFACE_RE = /^(?:utun|tun)/i;
 const MESH_VPN_IFACE_RE = /^(?:tailscale|wg|zt)/i;
@@ -42,6 +44,7 @@ export interface PhysicalNicStunProbeResult { localAddress: string; interfaceNam
 export interface ProbePhysicalNicOptions {
   stunUrls: readonly string[]; ifaces?: HostInterfaceMap; timeoutMs?: number; retryMs?: number; cacheTtlMs?: number;
   bypassCache?: boolean; now?: () => number; resolveHost?: (host: string) => Promise<string | null>;
+  preferredInterfaceName?: string; directDnsResolvers?: readonly string[]; directDnsPort?: number;
 }
 export interface ResolveAntiTunIceOptions {
   ifaces?: HostInterfaceMap; stunPool: "cn" | "global"; stunUrls: readonly string[]; hasTunOrVpn: boolean;
@@ -65,7 +68,10 @@ export function isPublicGlobalIpv4(ip: string): boolean {
 }
 
 /** Classifies NICs into physical LAN, mesh VPN (100.64.0.0/10), proxy TUN (198.18.0.0/15 or tunnel-only), and virtual bridges. */
-export function classifyHostNetworkInterfaces(ifaces: HostInterfaceMap = networkInterfaces()): HostInterfaceClassification {
+export function classifyHostNetworkInterfaces(
+  ifaces: HostInterfaceMap = networkInterfaces(),
+  preferredInterfaceName?: string,
+): HostInterfaceClassification {
   const physicalLan: ClassifiedNicEntry[] = [], meshVpn: ClassifiedNicEntry[] = [];
   const proxyTun: Array<{ name: string; address?: string; reason: "fake_ip" | "tunnel_only" }> = [];
   const virtualBridge: ClassifiedNicEntry[] = [];
@@ -85,8 +91,10 @@ export function classifyHostNetworkInterfaces(ifaces: HostInterfaceMap = network
     }
     if (isTunOnly && !sawTunMeshOrFake) proxyTun.push({ name, reason: "tunnel_only" });
   }
+  const pref = preferredInterfaceName?.trim().toLowerCase() || "";
   physicalLan.sort(
     (a, b) =>
+      (pref ? Number(b.name.toLowerCase() === pref) - Number(a.name.toLowerCase() === pref) : 0) ||
       rankDirectInterfacePriority(a.name, a.address) - rankDirectInterfacePriority(b.name, b.address) ||
       a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) ||
       a.address.localeCompare(b.address),
@@ -137,12 +145,33 @@ const probeCache = new Map<string, { result: PhysicalNicStunProbeResult | null; 
 const probeInFlight = new Map<string, Promise<PhysicalNicStunProbeResult | null>>();
 export function clearAntiTunProbeCache(): void { probeCache.clear(); probeInFlight.clear(); }
 
-async function resolveIpv4WithTimeout(host: string, timeoutMs: number, resolver?: (h: string) => Promise<string | null>): Promise<string | null> {
+/** Resolves an IPv4 STUN host, bypassing Fake-IP 198.18.0.0/15 system DNS via direct RFC 1035 UDP DNS when no custom resolver is injected. */
+export async function resolveStunHostAntiTunIpv4(
+  host: string,
+  timeoutMs: number,
+  opts?: { resolver?: (h: string) => Promise<string | null>; bindAddress?: string; directDnsResolvers?: readonly string[]; directDnsPort?: number },
+): Promise<string | null> {
   if (isIPv4(host)) return isDisallowedStunServerIpv4(host) ? null : host;
   let timer: NodeJS.Timeout | undefined;
   try {
-    const task = (resolver ? resolver(host) : lookup(host, { family: 4 }).then((r) => r.address))
-      .then((ip) => (ip && !isDisallowedStunServerIpv4(ip.trim()) ? ip.trim() : null));
+    const task = (async () => {
+      if (opts?.resolver) {
+        const ip = await opts.resolver(host);
+        return ip && !isDisallowedStunServerIpv4(ip.trim()) ? ip.trim() : null;
+      }
+      const sysIp = await lookup(host, { family: 4 }).then((r) => r.address.trim()).catch(() => null);
+      if (sysIp && !isDisallowedStunServerIpv4(sysIp)) return sysIp;
+      if (sysIp === null || isFakeIpIpv4(sysIp)) {
+        const directIp = await resolveHostDirectUdpDns(host, {
+          bindAddress: opts?.bindAddress,
+          resolvers: opts?.directDnsResolvers,
+          port: opts?.directDnsPort,
+          timeoutMs: Math.max(ANTI_TUN_DIRECT_DNS_MIN_TIMEOUT_MS, timeoutMs),
+        });
+        return directIp && !isDisallowedStunServerIpv4(directIp) ? directIp : null;
+      }
+      return null;
+    })();
     return await Promise.race([task.catch(() => null), new Promise<null>((r) => { timer = setTimeout(() => r(null), Math.max(1, timeoutMs)); timer.unref?.(); })]);
   } finally { if (timer) clearTimeout(timer); }
 }
@@ -155,7 +184,7 @@ export async function probePhysicalNicStunReflexive(opts: ProbePhysicalNicOption
   const nowFn = opts.now ?? Date.now;
   const timeoutMs = Math.max(50, opts.timeoutMs ?? ANTI_TUN_STUN_PROBE_TIMEOUT_MS);
   const retryMs = Math.max(25, Math.min(timeoutMs - 10, opts.retryMs ?? ANTI_TUN_STUN_PROBE_RETRY_MS));
-  const physicalNics = classifyHostNetworkInterfaces(opts.ifaces).physicalLan.slice(0, ANTI_TUN_MAX_PHYSICAL_NICS);
+  const physicalNics = classifyHostNetworkInterfaces(opts.ifaces, opts.preferredInterfaceName).physicalLan.slice(0, ANTI_TUN_MAX_PHYSICAL_NICS);
   const endpoints = opts.stunUrls.map(parseStunIpv4Endpoint).filter((e): e is NonNullable<typeof e> => e !== null).slice(0, ANTI_TUN_MAX_STUN_ENDPOINTS);
   if (physicalNics.length === 0 || endpoints.length === 0) return null;
 
@@ -234,7 +263,12 @@ export async function probePhysicalNicStunReflexive(opts: ProbePhysicalNicOption
       }
       for (const ep of asyncEndpoints) {
         const rem = Math.max(1, Math.ceil(deadlineAt - performance.now()));
-        void resolveIpv4WithTimeout(ep.host, rem, opts.resolveHost).then((ip) => {
+        void resolveStunHostAntiTunIpv4(ep.host, rem, {
+          resolver: opts.resolveHost,
+          bindAddress: physicalNics[0]?.address,
+          directDnsResolvers: opts.directDnsResolvers,
+          directDnsPort: opts.directDnsPort,
+        }).then((ip) => {
           unresolvedEps -= 1;
           if (settled) return;
           if (ip) {

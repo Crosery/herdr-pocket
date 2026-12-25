@@ -1,14 +1,10 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
-  PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
+  DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
   isPortalBatchPacket, isPortalVideoPacket, isProxyHairpinEvictReason, normalizeStunUrlList,
   portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState,
-  type Agent,
-  type ClientFrame,
-  type Device,
-  type DeviceKind,
-  type DirectOffer,
+  type Agent, type ClientFrame, type Device, type DeviceKind, type DirectOffer, type DirectUdpPunchParams, type DirectUdpPunchResult,
   type JoinClaim,
   type JoinRequest,
   type JoinTicket,
@@ -46,6 +42,7 @@ import {
   shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
+import { resolveDirectHttpEndpoint, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
 import {
   DIRECT_STALL_BACKOFF_MAX_MS,
   PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
@@ -2328,11 +2325,12 @@ class SocketClient {
           const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
           if (this.closed) return null;
           // Local host MUST strictly stay on 127.0.0.1 loopback — never signal WebRTC STUN/ICE for localhost.
-          const signalWebRtc = preferLoopback
-            ? undefined
-            : (webrtcOffer: WebRtcOfferParams) =>
-                this.relayCall(to, "webrtc.offer", webrtcOffer, WEBRTC_SIGNAL_TIMEOUT_MS) as Promise<WebRtcAnswerResult>;
-          link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc, quietProbe: !preferLoopback && t.fails > 0, relayStunUrls: this.relayStunUrls });
+          const suppressRtcHairpin = shouldSuppressWebRtcForHairpin(t.hairpinBlockedUntil, Date.now());
+          const signalWebRtc = (preferLoopback || suppressRtcHairpin) ? undefined : (webrtcOffer: WebRtcOfferParams) =>
+            this.relayCall(to, "webrtc.offer", webrtcOffer, WEBRTC_SIGNAL_TIMEOUT_MS) as Promise<WebRtcAnswerResult>;
+          const signalUdpPunch = preferLoopback ? undefined : (punchParams: DirectUdpPunchParams) =>
+            this.relayCall(to, "direct.udp_punch", punchParams, DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS) as Promise<DirectUdpPunchResult>;
+          link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc, signalUdpPunch, quietProbe: !preferLoopback && t.fails > 0, relayStunUrls: this.relayStunUrls });
         }
         if (this.closed) {
           link.close();
@@ -2481,10 +2479,11 @@ class SocketClient {
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       state.stallEvictions = nextEvictions;
       state.lastStallEvictAt = evictedAt;
-      if (isProxyHairpinEvictReason(link.lastEvictReason)) {
-        state.hairpinBlockedUntil = evictedAt + backoffMs;
+      const isHairpinEvict = isProxyHairpinEvictReason(link.lastEvictReason);
+      if (isHairpinEvict) state.hairpinBlockedUntil = evictedAt + backoffMs;
+      if (state.next !== Infinity) {
+        state.next = evictedAt + (isHairpinEvict && native.available() ? Math.min(backoffMs, REMOTE_CLOSE_RETRY_MS) : backoffMs);
       }
-      if (state.next !== Infinity) state.next = evictedAt + backoffMs;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
       if (t && t.next !== Infinity) t.next = Date.now() + 250;
@@ -2592,7 +2591,7 @@ class SocketClient {
     const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
     const t0 = nowMs();
     const elapsed = (since = t0) => nowMs() - since;
-    const signalingMethod = method === "direct.offer" || method === "webrtc.offer";
+    const signalingMethod = method === "direct.offer" || method === "webrtc.offer" || method === "direct.udp_punch";
     const localId = localHostIdStore.get();
     const isLocalTarget = localId !== null && localId === to;
     if (isLocalTarget && native.available() && !signalingMethod && !this.direct.get(to)?.open) {
@@ -2782,8 +2781,7 @@ class SocketClient {
   }
 
   directEndpoint(to: string): { addr: string; port: number } | null {
-    const link = this.direct.get(to);
-    return link?.open ? { addr: link.addr, port: link.port } : null;
+    return resolveDirectHttpEndpoint(this.direct.get(to));
   }
 
   /**

@@ -733,11 +733,9 @@ export interface PortalResolvedTransport {
 }
 
 const DIRECT_TRANSPORT_LABELS: Record<PortalFrameTransport, string> = {
-  local: "本机直连",
-  "lan-p2p": "局域网 P2P",
-  "vpn-p2p": "Tailscale P2P",
-  "webrtc-p2p": "WebRTC P2P",
-  relay: "中继转发",
+  local: "本机直连", "lan-p2p": "局域网 P2P", "vpn-p2p": "Tailscale P2P",
+  "mapped-tcp-p2p": "直连(路由器映射)", "native-udp-p2p": "直连(UDP穿透)",
+  "webrtc-p2p": "WebRTC P2P", relay: "中继转发",
 };
 
 /** Resolves actual portal transport strictly from the live direct socket or measured frame delivery path. */

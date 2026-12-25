@@ -1,5 +1,6 @@
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
+import type { DirectEndpoint, DirectTransportRouteKind, DirectUdpPunchOffer, DirectUdpPunchParams, DirectUdpPunchResult } from "./directP2p.ts";
 import type { FileEncoding } from "./fileEncoding.ts";
 export * from "./fileEncoding.ts";
 import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
@@ -1583,14 +1584,10 @@ export interface RpcMethods {
   };
   /** Subagent sessions under the agent's session (or under `sub`), newest first. */
   "session.children": { params: { agent: string; sub?: string }; result: { sessions: SubSession[] } };
-  /**
-   * A one-time ticket for a direct link to this computer (on the same network, or over a VPN such as
-   * Tailscale), so calls, streams and files skip the relay. Asked through the relay, which has already
-   * authenticated the phone. The phone connects to `ws://<one of addrs>:<port>${DIRECT_PATH}?ticket=`
-   * within a minute, and both ends seal every frame with `key` (`DirectCipher`). `unsupported` when
-   * the computer has direct links off.
-   */
+  /** One-time ticket for a direct link (LAN/VPN/router-mapped TCP/native UDP); `unsupported` if direct links are off. */
   "direct.offer": { params: Record<string, never>; result: DirectOffer };
+  /** Exchanges physical-NIC STUN UDP endpoints to trigger 10-wave symmetric NAT UDP hole punching on hostd. */
+  "direct.udp_punch": { params: DirectUdpPunchParams; result: DirectUdpPunchResult };
   /** WebRTC P2P SDP offer/answer handshake carried through the authenticated relay. */
   "webrtc.offer": { params: WebRtcOfferParams; result: WebRtcAnswerResult };
   /** What can be created on this computer: spaces, programs, suggested folders. */
@@ -3237,7 +3234,7 @@ export interface PortalFileTicket {
   isDir: boolean;
 }
 
-export type PortalFrameTransport = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p" | "relay";
+export type PortalFrameTransport = DirectTransportRouteKind | "relay";
 
 export interface PortalFramePayload {
   portalId: string;
@@ -7744,6 +7741,10 @@ export interface DirectOffer {
   /** 32 bytes, base64: the ChaCha20-Poly1305 key of the one link this ticket opens. */
   key: string;
   expiresAt: number;
+  /** Typed direct TCP endpoints including router-mapped public ports (backward-compatible extension). */
+  endpoints?: DirectEndpoint[];
+  /** Optional native encrypted UDP hole-punching offer metadata. */
+  udpPunch?: DirectUdpPunchOffer;
 }
 
 export const DIRECT_PATH = "/v1/direct";
@@ -9714,7 +9715,6 @@ export * from "./teaEngine.ts";
 export * from "./onboardingRecommend.ts"; export * from "./pluginSdk.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
-export * from "./assistantUnread.ts";
-export * from "./assistantProse.ts";
-export * from "./webrtcRouting.ts";
+export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
+export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
 export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts";

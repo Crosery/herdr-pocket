@@ -221,9 +221,14 @@ export function resolveRelayAdvertisedStunUrls(opts: { explicitUrls?: readonly s
     return norm ? [norm] : [];
   } catch { return []; }
 }
+export interface RelayStunHealthSummary {
+  enabled: boolean;
+  port?: number;
+}
 export interface RelayStunController {
   start(): Promise<number | null>;
   advertisedUrls(publicUrl?: string): string[];
+  healthSummary(): RelayStunHealthSummary;
   close(): Promise<void>;
   readonly boundPort: number | null;
   readonly boundHost: string | null;
@@ -244,6 +249,10 @@ export function createRelayStunController(opts: { stunPort?: number | null; stun
       catch (err) { opts.log?.(`stun reflector disabled: ${(err as Error).message}`); await reflector.close(); reflector = null; return null; }
     },
     advertisedUrls(publicUrl?: string) { return resolveRelayAdvertisedStunUrls({ explicitUrls, publicUrl, boundPort: reflector?.port ?? null }); },
+    healthSummary(): RelayStunHealthSummary {
+      const activePort = reflector?.port ?? null;
+      return activePort !== null && activePort > 0 ? { enabled: true, port: activePort } : { enabled: false };
+    },
     async close() { const r = reflector; reflector = null; if (r) await r.close(); },
   };
 }
