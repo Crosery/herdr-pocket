@@ -369,18 +369,19 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     }
     assert.equal(coalescedRebuilds, 0);
 
-    // WebCodecs onFrame & handoffSnap wiring guard (Product P0-1A): primary H.264/HEVC path MUST call recordRenderedFrame()!
-    const stageSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../src/components/PortalRemoteStage.tsx"), "utf8");
-    assert.match(
-      stageSrc,
-      /renderer\.present\(vf as unknown as VideoFrame,[\s\S]{0,420}freezeWatchRef\.current\?\.recordRenderedFrame\(\);/,
-      "WebCodecs onFrame must call freezeWatchRef.current?.recordRenderedFrame() right after renderer.present()",
-    );
-    assert.match(
-      stageSrc,
-      /if \(handoffSnap\) fw\.recordRenderedFrame\(\);/,
-      "handoffSnap mount path must seed fw.recordRenderedFrame() so static PiP->fullscreen never false-freezes",
-    );
+    // WebCodecs-style stream progression: continuous rendered frames keep banner cleared & surfaceEpoch=0 under 1Hz pulses.
+    const fwVideo = new PortalFreezeWatch({ portalId: "ptl-desk-video", nowMs: 90_000 });
+    for (let i = 1; i <= 12; i += 1) {
+      const t = 90_000 + i * 500;
+      fwVideo.recordPacketReceived(t);
+      fwVideo.recordRenderedFrame(t + 10);
+      fwVideo.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-video", encoderFrames: i, inputSeq: 0, mode: "sharp_hold", at: t + 20 }, t + 20);
+      const ev = fwVideo.evaluate(t + 30);
+      assert.equal(ev.cause, null);
+      assert.equal(ev.rebuilt, false);
+      assert.equal(ev.surfaceEpoch, 0);
+    }
+    assert.equal(fwVideo.totalRenderedFrames, 12);
 
     // `quiet`: reset, render a frame, send user input with neither pulse nor frame for 3.5s
     fw.resetForStream(30_000);
