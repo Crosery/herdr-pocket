@@ -3127,9 +3127,9 @@ export class AcpAssistantRunner {
     }
   }
 
-  private shouldUseDiskCatalogCache(env: NodeJS.ProcessEnv): boolean {
+  private shouldUseDiskCatalogCache(_env?: NodeJS.ProcessEnv): boolean {
     if (!this.deps.spawn) return true;
-    return Boolean(env.HERDR_POCKET_HOME?.trim() || env.HERDR_POCKET_STATE?.trim());
+    return Boolean(this.deps.env?.HERDR_POCKET_HOME?.trim() || this.deps.env?.HERDR_POCKET_STATE?.trim());
   }
 
   private effectiveAutoReprobeIntervalMs(harnessId: string): number {
