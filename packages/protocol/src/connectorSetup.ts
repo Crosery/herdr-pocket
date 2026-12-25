@@ -4,15 +4,25 @@
  * for inline Assistant Connector Setup Cards & deterministic `connector.ready` events.
  */
 import type { AssistantConnectorConfig, AssistantConnectorKind, SocialQrPlatform } from "./index.ts";
+import {
+  CONNECTOR_QUICK_AUTH_METADATA,
+  sanitizeConnectorQuickAuthPresets,
+  sanitizeConnectorQuickAuthUrl,
+  sanitizeDeviceUserCode,
+  type ConnectorQuickAuthPreset,
+  type ConnectorSetupQuickAuthMode,
+  type ZeroFrictionConnectorQuickAuthMode,
+} from "./connectorQuickAuthPresets.ts";
+
+export * from "./connectorQuickAuthPresets.ts";
 
 /** Pure underscore tool name (Anthropic `^[a-zA-Z0-9_-]{1,64}$` & OpenAI compatible). */
 export const CONNECTOR_SETUP_TOOL_NAME = "connector_request_setup" as const;
 export const CONNECTOR_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 export const CONNECTOR_SETUP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-export const CONNECTOR_PROVISION_ATTEMPT_ID_RE = /^(?:sp|fuo)_[A-Za-z0-9_-]{4,36}$/;
+export const CONNECTOR_PROVISION_ATTEMPT_ID_RE = /^(?:sp|fuo|cqa)_[A-Za-z0-9_-]{4,36}$/;
 export const CONNECTOR_SETUP_CARD_STATUSES = ["pending", "connected", "failed", "cancelled"] as const;
 export type ConnectorSetupCardStatus = (typeof CONNECTOR_SETUP_CARD_STATUSES)[number];
-export type ConnectorSetupQuickAuthMode = "oauth" | "qr" | "vault_form";
 export type ConnectorSetupConfiguredVia = "inline_card" | "settings" | "other_device";
 export type ConnectorSetupFieldKind = "text" | "url" | "email" | "select";
 export const CONNECTOR_AUTH_SCOPES_MODES = ["read_only", "read_write"] as const;
@@ -95,6 +105,18 @@ export interface ConnectorSetupCardPayload {
   requiredPermissions: string[];
   fields: ConnectorSetupFieldSpec[];
   quickAuthMode?: ConnectorSetupQuickAuthMode;
+  /** Plain-language Chinese primary CTA label for zero-friction onboarding. */
+  quickAuthActionLabel?: string;
+  /** Strictly host-pinned official HTTPS quick-auth / authorization URL. */
+  quickAuthUrl?: string;
+  /** Sanitized RFC 8628 device user code (e.g. GitHub `WDJB-MJHT`). */
+  deviceUserCode?: string;
+  /** Official 1-click provider presets (e.g. Email / Calendar / Slack / Discord / Telegram). */
+  quickAuthPresets?: readonly ConnectorQuickAuthPreset[];
+  /** Pre-warmed quick-auth attempt ID (`sp_*`, `fuo_*`, or `cqa_*`). */
+  quickAuthAttemptId?: string;
+  /** Expiry epoch timestamp (ms) of the pre-warmed quick-auth attempt. */
+  quickAuthExpiresAt?: number;
   /** Official IM platform identifier when `quickAuthMode === "qr"`. */
   qrPlatform?: SocialQrPlatform;
   /** Pre-warmed server QR provisioning attempt ID so the card can immediately poll and open authorization. */
@@ -115,6 +137,8 @@ export interface ConnectorSetupCardPayload {
   configuredVia?: ConnectorSetupConfiguredVia;
   unlockedTools?: string[];
   accountHint?: string;
+  /** Persisted non-secret Relay managed webhook URL (safe to display/copy across remounts; never carries secrets). */
+  webhookUrl?: string;
 }
 
 export interface ConnectorReadyEvent {
@@ -155,6 +179,11 @@ export interface ConnectorSetupTemplate {
   title: string;
   defaultReason: string;
   quickAuthMode: ConnectorSetupQuickAuthMode;
+  /** Zero-friction default quick-auth mode for ALL 14 connectors (never `vault_form`). */
+  preferredQuickAuthMode: ZeroFrictionConnectorQuickAuthMode;
+  quickAuthActionLabel: string;
+  quickAuthUrl?: string;
+  quickAuthPresets?: readonly ConnectorQuickAuthPreset[];
   qrPlatform?: SocialQrPlatform;
   authScopesMode?: ConnectorAuthScopesMode;
   supportsUserOAuth?: boolean;
@@ -236,18 +265,25 @@ const tpl = (
   requiredPermissions: readonly string[],
   fields: readonly ConnectorSetupFieldSpec[],
   extra?: { qrPlatform?: SocialQrPlatform; authScopesMode?: ConnectorAuthScopesMode; supportsUserOAuth?: boolean },
-): ConnectorSetupTemplate => ({
-  kind,
-  title,
-  defaultReason,
-  quickAuthMode,
-  ...(extra?.qrPlatform ? { qrPlatform: extra.qrPlatform } : {}),
-  ...(extra?.authScopesMode ? { authScopesMode: extra.authScopesMode } : {}),
-  ...(extra?.supportsUserOAuth ? { supportsUserOAuth: true } : {}),
-  requiredPermissions,
-  fields,
-  unlockedTools: DYNAMIC_CONNECTOR_TOOL_MAP[kind],
-});
+): ConnectorSetupTemplate => {
+  const qa = CONNECTOR_QUICK_AUTH_METADATA[kind];
+  return {
+    kind,
+    title,
+    defaultReason,
+    quickAuthMode,
+    preferredQuickAuthMode: qa.preferredQuickAuthMode,
+    quickAuthActionLabel: qa.quickAuthActionLabel,
+    ...(qa.quickAuthUrl ? { quickAuthUrl: qa.quickAuthUrl } : {}),
+    ...(qa.quickAuthPresets ? { quickAuthPresets: qa.quickAuthPresets } : {}),
+    ...(extra?.qrPlatform ? { qrPlatform: extra.qrPlatform } : {}),
+    ...(extra?.authScopesMode ? { authScopesMode: extra.authScopesMode } : {}),
+    ...(extra?.supportsUserOAuth ? { supportsUserOAuth: true } : {}),
+    requiredPermissions,
+    fields,
+    unlockedTools: DYNAMIC_CONNECTOR_TOOL_MAP[kind],
+  };
+};
 
 export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, ConnectorSetupTemplate>> = {
   github: tpl("github", "接入 GitHub", "需要访问你的 GitHub 仓库、Issue 或 PR 信息以继续任务", "vault_form",
@@ -263,7 +299,7 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
     ]),
   calendar: tpl("calendar", "接入外部日历", "需要读取或同步外部日历日程以完成安排", "vault_form",
     ["读取日程列表", "创建与更新提醒事项"], [
-      urlField("日历订阅或 CalDAV 地址", "https://cal.example.com/dav/"),
+      urlField("日历订阅链接", "https://cal.example.com/calendar.ics"),
       textField("username", "账号标识（可选）", "可选，填写日历账号", false),
       secretField("password", "访问令牌 / 密码（可选）", "可选，填写日历访问凭据", false),
     ]),
@@ -530,6 +566,45 @@ export function sanitizeConnectorSetupCard(
       : undefined;
   const authScopesMode = sanitizeConnectorAuthScopesMode(card.authScopesMode);
   const supportsUserOAuth = card.supportsUserOAuth === true || (card.supportsUserOAuth !== false && tplMeta.supportsUserOAuth === true);
+  const quickAuthActionLabel = safeText(card.quickAuthActionLabel, 64);
+  const rawQuickAuthUrl =
+    status !== "connected" && status !== "cancelled"
+      ? sanitizeConnectorQuickAuthUrl(card.quickAuthUrl, card.connectorKind)
+      : undefined;
+  const quickAuthUrl = rawQuickAuthUrl && !containsAnyPlaintextSecret(rawQuickAuthUrl, extraSecrets) ? rawQuickAuthUrl : undefined;
+  const rawDeviceUserCode = status !== "connected" && status !== "cancelled" ? sanitizeDeviceUserCode(card.deviceUserCode) : undefined;
+  const deviceUserCode = rawDeviceUserCode && !containsAnyPlaintextSecret(rawDeviceUserCode, extraSecrets) ? rawDeviceUserCode : undefined;
+  const quickAuthPresets = sanitizeConnectorQuickAuthPresets(
+    card.quickAuthPresets,
+    card.connectorKind,
+    (text) => redactSecretPatterns(text, extraSecrets),
+  );
+  const rawQuickAttemptId = typeof card.quickAuthAttemptId === "string" ? card.quickAuthAttemptId.trim() : "";
+  const quickAuthAttemptId =
+    status !== "connected" &&
+    status !== "cancelled" &&
+    CONNECTOR_PROVISION_ATTEMPT_ID_RE.test(rawQuickAttemptId) &&
+    !FORBIDDEN_PROTO_KEYS.has(rawQuickAttemptId)
+      ? rawQuickAttemptId
+      : undefined;
+  const quickAuthExpiresAt =
+    status !== "connected" &&
+    status !== "cancelled" &&
+    typeof card.quickAuthExpiresAt === "number" &&
+    Number.isFinite(card.quickAuthExpiresAt) &&
+    card.quickAuthExpiresAt > 0
+      ? Math.trunc(card.quickAuthExpiresAt)
+      : undefined;
+  const rawWebhookUrl = typeof card.webhookUrl === "string" ? card.webhookUrl.trim() : "";
+  let webhookUrl: string | undefined;
+  if (status !== "cancelled" && rawWebhookUrl && rawWebhookUrl.length <= 512 && !hasUnsafeEndpointCredentials(rawWebhookUrl).unsafe && !containsAnyPlaintextSecret(rawWebhookUrl, extraSecrets)) {
+    try {
+      const parsedWh = new URL(rawWebhookUrl);
+      if ((parsedWh.protocol === "https:" || parsedWh.protocol === "http:") && !parsedWh.username && !parsedWh.password) {
+        webhookUrl = redactSecretPatterns(parsedWh.href, extraSecrets);
+      }
+    } catch { /* ignore */ }
+  }
   return {
     setupId: String(card.setupId).trim().slice(0, 64),
     connectorKind: card.connectorKind,
@@ -539,6 +614,12 @@ export function sanitizeConnectorSetupCard(
     requiredPermissions: perms,
     fields,
     ...(resolvedQuickAuthMode ? { quickAuthMode: resolvedQuickAuthMode } : {}),
+    ...(quickAuthActionLabel ? { quickAuthActionLabel } : {}),
+    ...(quickAuthUrl ? { quickAuthUrl } : {}),
+    ...(deviceUserCode ? { deviceUserCode } : {}),
+    ...(quickAuthPresets?.length ? { quickAuthPresets } : {}),
+    ...(quickAuthAttemptId ? { quickAuthAttemptId } : {}),
+    ...(quickAuthExpiresAt !== undefined ? { quickAuthExpiresAt } : {}),
     ...(qrPlatform ? { qrPlatform } : {}),
     ...(provisionAttemptId && status !== "connected" && status !== "cancelled" ? { provisionAttemptId } : {}),
     ...(qrUrl ? { qrUrl } : {}),
@@ -553,6 +634,7 @@ export function sanitizeConnectorSetupCard(
     ...(card.configuredVia ? { configuredVia: card.configuredVia } : {}),
     ...(unlocked?.length ? { unlockedTools: unlocked } : {}),
     ...(accountHint ? { accountHint } : {}),
+    ...(webhookUrl ? { webhookUrl } : {}),
   };
 }
 

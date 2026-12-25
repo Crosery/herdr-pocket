@@ -89,6 +89,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { loadAssistant, sendToAssistant, useAssistant } from "../lib/assistant";
 import { call, subscribe, type RelayError } from "../lib/relay";
+import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, isMobileModelSwitchTimeoutError, reconcileMobileModelSwitchAfterTimeout } from "../lib/session";
 import { addAttachments, canPickFiles, canPickImages, isImageAttachment, pickFiles, pickImages, releaseStagedAttachments, type Attachment } from "../lib/attach";
 import { formatBtwDuration, formatMobileBtwTranscript, stripMobileAnsiTail } from "../lib/mobileBtwFormat";
 import { TERM_FONT_SIZE_DEFAULT, clampTermFontSize, computePinchTermFontSize } from "../lib/terminalZoom";
@@ -2492,7 +2493,7 @@ export function Composer({
     void call(agent.deviceId, "agent.setModel", {
       agent: agent.key, target: codexSwitchTarget(agent),
       ...(cleanModel ? { modelId: cleanModel } : {}), ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
-    }).then((res) => {
+    }, AGENT_SET_MODEL_RPC_TIMEOUT_MS).then((res) => {
         if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
         if (!isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking }, res)) {
           const isCur = () => draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq;
@@ -2501,65 +2502,56 @@ export function Composer({
           return;
         }
         const reconciled = reconcileMobilePostSwitchModel({
-          observedModel: res.currentModel,
-          observedThinking: res.currentThinking,
-          requestedModel: resolvedRequestedModel ?? optimisticGuard.currentModel,
-          requestedThinking: cleanThinking,
-          previousModel,
-          previousThinking,
+          observedModel: res.currentModel, observedThinking: res.currentThinking,
+          requestedModel: resolvedRequestedModel ?? optimisticGuard.currentModel, requestedThinking: cleanThinking,
+          previousModel, previousThinking,
         });
         const confirmedModel = !reconciled.isStaleModel && reconciled.currentModel
           ? preserveMobileProviderQualifiedModel(reconciled.currentModel, resolvedRequestedModel ?? optimisticGuard.currentModel)
           : optimisticGuard.currentModel;
-        const confirmedThinking = !reconciled.isStaleThinking && reconciled.currentThinking
-          ? reconciled.currentThinking
-          : optimisticGuard.currentThinking;
-        setModelSwitchGuard({
-          ...optimisticGuard,
-          currentModel: confirmedModel,
-          currentThinking: confirmedThinking,
-        });
-        setModelData((cur) =>
-          cur
-            ? {
-                ...cur,
-                ...(confirmedModel ? { currentModel: confirmedModel } : {}),
-                ...(confirmedThinking
-                  ? { currentThinking: confirmedThinking }
-                  : resolvedRequestedModel
-                    ? { currentThinking: undefined }
-                    : {}),
-                ...(res.modelRoles ? { modelRoles: res.modelRoles } : {}),
-              }
-            : cur,
-        );
-        setToast(isCodex && cleanThinking && !cleanModel
-          ? `已切换到${formatEffortLabel(cleanThinking)}`
-          : (!isCodex && res.note) || `已切换：${desc}`);
+        const confirmedThinking = !reconciled.isStaleThinking && reconciled.currentThinking ? reconciled.currentThinking : optimisticGuard.currentThinking;
+        setModelSwitchGuard({ ...optimisticGuard, currentModel: confirmedModel, currentThinking: confirmedThinking });
+        setModelData((cur) => cur ? {
+          ...cur, ...(confirmedModel ? { currentModel: confirmedModel } : {}),
+          ...(confirmedThinking ? { currentThinking: confirmedThinking } : resolvedRequestedModel ? { currentThinking: undefined } : {}),
+          ...(res.modelRoles ? { modelRoles: res.modelRoles } : {}),
+        } : cur);
+        setToast(isCodex && cleanThinking && !cleanModel ? `已切换到${formatEffortLabel(cleanThinking)}` : (!isCodex && res.note) || `已切换：${desc}`);
         refreshSoon();
       })
       .catch(async (e: unknown) => {
         const err = e as { code?: string; message?: string };
-        const rpcUnsupported = err?.code === "unsupported";
-        if (!isCodex && rpcUnsupported && plan.commands.length > 0) {
-          try {
-            for (const cmd of plan.commands) {
-              await call(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
-            }
-            if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-            setToast(`已下发切换指令：${desc}`);
+        if (isMobileModelSwitchTimeoutError(e)) {
+          const isCur = () => draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq;
+          if (!isCur()) return;
+          const rec = await reconcileMobileModelSwitchAfterTimeout({
+            requested: { modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking },
+            fetchModels: () => loadModelsRef.current(),
+          });
+          if (!isCur()) return;
+          if (rec.outcome === "confirmed") {
+            commitFetchedModelDataRef.current(rec.observed, reqAgentKey);
+            setModelSwitchGuard({ ...optimisticGuard, currentModel: rec.observed.currentModel ?? optimisticGuard.currentModel, currentThinking: rec.observed.currentThinking ?? optimisticGuard.currentThinking });
+            setToast(`已切换：${desc}`);
             refreshSoon();
+          } else {
+            modelSwitchRefresher.schedule(() => void loadModelsRef.current().then((d) => { if (isCur()) commitFetchedModelDataRef.current(d, reqAgentKey); }), isCur);
+            setToast(rec.notice);
+          }
+          return;
+        }
+        if (!isCodex && err?.code === "unsupported" && plan.commands.length > 0) {
+          try {
+            for (const cmd of plan.commands) await call(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
+            if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
+            setToast(`已下发切换指令：${desc}`); refreshSoon();
           } catch (fallbackErr) {
             if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-            setModelSwitchGuard(prevGuard);
-            setModelData(prevModelData);
-            setToast((fallbackErr as Error).message || "切换失败");
+            setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast((fallbackErr as Error).message || "切换失败");
           }
         } else {
           if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-          setModelSwitchGuard(prevGuard);
-          setModelData(prevModelData);
-          setToast(err?.message || "切换失败");
+          setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast(err?.message || "切换失败");
         }
       });
   }
@@ -2568,13 +2560,8 @@ export function Composer({
     const clean = modelId.trim();
     if (!clean || (modelData ?? fallbackModelData).modelRoles?.[slot] === clean) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-    setEditingRole(null);
-    setModelFilter("");
-    void call(agent.deviceId, "agent.setModel", {
-      agent: agent.key,
-      roleSlot: slot,
-      modelId: clean,
-    })
+    setEditingRole(null); setModelFilter("");
+    void call(agent.deviceId, "agent.setModel", { agent: agent.key, roleSlot: slot, modelId: clean }, AGENT_SET_MODEL_RPC_TIMEOUT_MS)
       .then((res) => {
         if (res.modelRoles) {
           setModelData((cur) => {

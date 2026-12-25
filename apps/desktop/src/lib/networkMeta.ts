@@ -30,6 +30,12 @@ export function describeHostTransport(
     if (kind === "vpn-p2p") {
       return { via: "direct", label: "VPN 直连", shortLabel: "VPN", tone: "mint", addr: directAddr };
     }
+    if (kind === "mapped-tcp-p2p") {
+      return { via: "direct", label: "直连(路由器映射)", shortLabel: "映射直连", tone: "mint", addr: directAddr };
+    }
+    if (kind === "native-udp-p2p") {
+      return { via: "direct", label: "直连(UDP穿透)", shortLabel: "UDP直连", tone: "mint", addr: directAddr };
+    }
     if (kind === "webrtc-p2p" || /webrtc/i.test(directAddr)) {
       return { via: "direct", label: "WebRTC P2P", shortLabel: "P2P", tone: "lav", addr: directAddr };
     }
@@ -56,6 +62,9 @@ export function classifyLatency(ms: number | null | undefined): LatencyQualityIn
 export function summarizeDirectError(raw: string | null | undefined): string | null {
   const s = raw?.trim();
   if (!s) return null;
+  if (/native udp|udp hole punch|udp tunnel/i.test(s)) {
+    return "原生 UDP 穿透未通，已自动走中继转发";
+  }
   if (/native tunnel unavailable|dial timed out|connect error/i.test(s)) {
     return "直连通道暂不可达（跨网段或未通 VPN），已自动走中继转发";
   }

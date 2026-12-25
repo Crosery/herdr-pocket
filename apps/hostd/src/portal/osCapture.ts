@@ -1306,8 +1306,10 @@ import AppKit
 import CoreGraphics
 import CoreImage
 import CoreMedia
+import CoreVideo
 import Foundation
 import ImageIO
+import IOSurface
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -1482,42 +1484,60 @@ func cursorMetaString(w: Int, h: Int, bounds: CGRect, seq: UInt64 = 0) -> String
 final class StreamReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   let cond = NSCondition()
   var latestBuffer: CVImageBuffer?
+  private var latestSurface: IOSurfaceRef?
   var latestSeq: UInt64 = 0
   var latestFrameAtMs: Int64 = 0
   var stoppedError: Error?
+
+  deinit {
+    if let surf = latestSurface { IOSurfaceDecrementUseCount(surf) }
+    latestSurface = nil
+    latestBuffer = nil
+  }
 
   func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
     guard type == .screen, sampleBuffer.isValid else { return }
     if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
        let statusRaw = attachments.first?[SCStreamFrameInfo.status] as? Int,
-       let status = SCFrameStatus(rawValue: statusRaw),
-       status != .complete {
-      return
-    }
+       let status = SCFrameStatus(rawValue: statusRaw), status != .complete { return }
     guard let buf = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    let nextSurf = CVPixelBufferGetIOSurface(buf)?.takeUnretainedValue()
+    if let s = nextSurf { IOSurfaceIncrementUseCount(s) }
     cond.lock()
+    let prevSurf = latestSurface
     latestBuffer = buf
-    latestSeq &+= 1
-    if latestSeq == 0 { latestSeq = 1 }
+    latestSurface = nextSurf
+    latestSeq &+= 1; if latestSeq == 0 { latestSeq = 1 }
     latestFrameAtMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
     cond.broadcast()
     cond.unlock()
+    if let p = prevSurf { IOSurfaceDecrementUseCount(p) }
+  }
+
+  func checkoutLatest(waitSeconds: TimeInterval = 0.09) -> (buffer: CVImageBuffer, surface: IOSurfaceRef?, seq: UInt64, frameAtMs: Int64)? {
+    cond.lock()
+    if latestBuffer == nil {
+      let dl = Date(timeIntervalSinceNow: waitSeconds)
+      while latestBuffer == nil && stoppedError == nil && Date() < dl { if !cond.wait(until: dl) { break } }
+    }
+    guard let buf = latestBuffer else { cond.unlock(); return nil }
+    let surf = latestSurface
+    if let s = surf { IOSurfaceIncrementUseCount(s) }
+    let out = (buf, surf, latestSeq, latestFrameAtMs)
+    cond.unlock()
+    return out
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    cond.lock()
-    stoppedError = error
-    cond.broadcast()
-    cond.unlock()
+    cond.lock(); stoppedError = error; cond.broadcast(); cond.unlock()
   }
 
   func clear() {
     cond.lock()
-    latestBuffer = nil
-    latestSeq = 0
-    latestFrameAtMs = 0
-    stoppedError = nil
+    let prevSurf = latestSurface
+    latestBuffer = nil; latestSurface = nil; latestSeq = 0; latestFrameAtMs = 0; stoppedError = nil
     cond.unlock()
+    if let p = prevSurf { IOSurfaceDecrementUseCount(p) }
   }
 }
 
@@ -1555,8 +1575,11 @@ private final class VideoToolboxEncoder {
   private var lastUnit: (data: Data, isKeyframe: Bool)?
   private var lastMaxQp: Int = 0
   private var targetBitrate: Int = 0
-  private var postIdrRefineLeft: Int = 0
-  private var postMotionRefineLeft: Int = 0
+  private var refineDebt: Int = 0
+  private var refinePassCount: Int = 0
+  private var refineStartMs: Int64 = 0
+  private var refineIntervalMs: Int64 = 100
+  private var nextRefineAtMs: Int64 = 0
   private var hasEmittedFirst: Bool = false
 
   init?(codec: String, width: Int, height: Int, fps: Int, targetBitrate: Int = 0) {
@@ -1691,47 +1714,32 @@ private final class VideoToolboxEncoder {
     }
   }
 
-  /// Returns nil when unchanged and all Post-IDR/Post-Motion sharpening passes finished (0 B/s idle silence).
+  /// Adaptive text refinement (100ms -> 1.6s, max 30s) returning nil once debt clears (0 B/s idle silence).
   func encode(pixelBuffer: CVImageBuffer, hasDirty: Bool, forceKey: Bool) -> (data: Data, isKeyframe: Bool, refinementPass: Int)? {
     guard let sess = session else { return nil }
-    var wantKey = forceKey || !hasEmittedFirst
+    let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    let wantKey = forceKey || !hasEmittedFirst
     var maxQp = 34
     var refinementPass = 0
     if wantKey {
-      hasEmittedFirst = true
-      postIdrRefineLeft = 2
-      postMotionRefineLeft = 0
+      hasEmittedFirst = true; refineDebt = 3; refinePassCount = 0; refineStartMs = nowMs; refineIntervalMs = 100; nextRefineAtMs = nowMs + 100
     } else if hasDirty {
-      postMotionRefineLeft = 1
-    } else if postIdrRefineLeft > 0 {
-      refinementPass = 3 - postIdrRefineLeft
-      postIdrRefineLeft -= 1
-      maxQp = 22
-    } else if postMotionRefineLeft > 0 {
-      refinementPass = 1
-      postMotionRefineLeft -= 1
-      maxQp = 22
-    } else {
-      return nil
-    }
+      refineDebt = max(refineDebt, 2); refinePassCount = 0; refineStartMs = nowMs; refineIntervalMs = 100; nextRefineAtMs = nowMs + 100
+    } else if refineDebt > 0 {
+      if nowMs - refineStartMs > 30_000 { refineDebt = 0; return nil }
+      if nowMs < nextRefineAtMs { return nil }
+      refinePassCount += 1; refineDebt -= 1; refinementPass = refinePassCount; maxQp = 22
+      refineIntervalMs = min(1_600, refineIntervalMs * 2); nextRefineAtMs = nowMs + refineIntervalMs
+    } else { return nil }
     if maxQp != lastMaxQp {
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: maxQp))
-      lastMaxQp = maxQp
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: maxQp)); lastMaxQp = maxQp
     }
-    lock.lock()
-    lastUnit = nil
-    lock.unlock()
-    let nowUs = Int64((Date().timeIntervalSince1970 * 1_000_000.0).rounded())
-    let pts = CMTime(value: nowUs, timescale: 1_000_000)
+    lock.lock(); lastUnit = nil; lock.unlock()
+    let pts = CMTime(value: nowMs * 1_000, timescale: 1_000_000)
     let frameProps: CFDictionary? = wantKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
-    let encSt = VTCompressionSessionEncodeFrame(sess, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
-    guard encSt == noErr else { return nil }
-    let flushSt = VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid)
-    guard flushSt == noErr else { return nil }
-    lock.lock()
-    let unit = lastUnit
-    lastUnit = nil
-    lock.unlock()
+    guard VTCompressionSessionEncodeFrame(sess, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil) == noErr,
+          VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid) == noErr else { return nil }
+    lock.lock(); let unit = lastUnit; lastUnit = nil; lock.unlock()
     guard let u = unit else { return nil }
     return (u.data, u.isKeyframe, refinementPass)
   }
@@ -1956,18 +1964,16 @@ final class PortalEngine: @unchecked Sendable {
 
     capLock.lock()
     if let existing = slotObjs[target] as? StreamSlot {
-      if existing.receiver.stoppedError != nil {
-        oldToStop.append(existing)
-        slotObjs.removeValue(forKey: target)
-        needStart = true
+      var liveDisplayStale = false
+      if target.hasPrefix("display:"), let did = CGDirectDisplayID(target.dropFirst(8)) {
+        let liveB = CGDisplayBounds(did)
+        liveDisplayStale = liveB.width <= 0 || liveB.height <= 0 || abs(liveB.origin.x - existing.bounds.origin.x) > 1 || abs(liveB.origin.y - existing.bounds.origin.y) > 1 || abs(liveB.width - existing.bounds.width) > 1 || abs(liveB.height - existing.bounds.height) > 1
+      }
+      if existing.receiver.stoppedError != nil || liveDisplayStale {
+        oldToStop.append(existing); slotObjs.removeValue(forKey: target); needStart = true
       } else {
-        existing.lastAccessAt = now
-        existing.bounds = bounds
-        if existing.cfgKey != cfgKey {
-          existing.cfgKey = cfgKey
-          existing.cachedFrameJpeg = nil
-          needUpdate = true
-        }
+        existing.lastAccessAt = now; existing.bounds = bounds
+        if existing.cfgKey != cfgKey { existing.cfgKey = cfgKey; existing.cachedFrameJpeg = nil; needUpdate = true }
         slot = existing
       }
     } else {
@@ -2015,21 +2021,11 @@ final class PortalEngine: @unchecked Sendable {
       }
     }
 
-    if let active = slot {
-      let recv = active.receiver
-      recv.cond.lock()
-      if recv.latestBuffer == nil {
-        let dl = Date(timeIntervalSinceNow: 0.09)
-        while recv.latestBuffer == nil && recv.stoppedError == nil && Date() < dl {
-          if !recv.cond.wait(until: dl) { break }
-        }
-      }
-      let buf = recv.latestBuffer
-      let seq = recv.latestSeq
-      let frameAtMs = recv.latestFrameAtMs
-      recv.cond.unlock()
+    if let active = slot, let checked = active.receiver.checkoutLatest(waitSeconds: 0.09) {
+      defer { if let s = checked.surface { IOSurfaceDecrementUseCount(s) } }
+      let pxBuf = checked.buffer; let seq = checked.seq; let frameAtMs = checked.frameAtMs
       let streamFreshForAction = freshSinceMs <= 0 || frameAtMs >= freshSinceMs
-      if streamFreshForAction, let pxBuf = buf {
+      if streamFreshForAction {
         let w = CVPixelBufferGetWidth(pxBuf)
         let h = CVPixelBufferGetHeight(pxBuf)
         if abs(w - outW) <= 2 && abs(h - outH) <= 2 {
@@ -2921,13 +2917,8 @@ class PersistServeChild {
     }
   }
 
-  dispose(): void {
-    this.disposed = true;
-    const cur = this.active;
-    this.active = null;
-    cur?.finish(null);
-    this.killProc();
-  }
+  reset(): void { const cur = this.active; this.active = null; cur?.finish(null); this.killProc(); }
+  dispose(): void { this.disposed = true; this.reset(); }
 }
 
 function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number): {
@@ -3140,18 +3131,17 @@ export class OsCaptureDriver {
     this.deps = deps;
   }
 
-  dispose(): void {
-    this.disposed = true;
-    this.closeX11();
-    this.captureInflight.clear();
+  /** Resets persistent capture workers and caches so watchdog rebuilds open a fresh OS capture stream. */
+  resetCaptureTarget(windowId?: string): void {
     this.clearLastFrameCache();
-    this.bridgeCapture.dispose();
-    this.bridgeControl.dispose();
-    this.macServeCaptureBin.dispose();
-    this.macServeCapture.dispose();
-    this.macServeControl.dispose();
-    this.winServeCapture.dispose();
-    this.winServeControl.dispose();
+    if (windowId) this.displayBoundsCache.delete(windowId); else this.displayBoundsCache.clear();
+    this.closeX11(); this.macServeCaptureBin.reset(); this.macServeCapture.reset(); this.winServeCapture.reset();
+  }
+
+  dispose(): void {
+    this.disposed = true; this.closeX11(); this.captureInflight.clear(); this.clearLastFrameCache();
+    this.bridgeCapture.dispose(); this.bridgeControl.dispose(); this.macServeCaptureBin.dispose();
+    this.macServeCapture.dispose(); this.macServeControl.dispose(); this.winServeCapture.dispose(); this.winServeControl.dispose();
   }
 
   private exec(cmd: string, args: string[], timeoutMs = 6000, env?: NodeJS.ProcessEnv): Promise<CaptureExecResult> {

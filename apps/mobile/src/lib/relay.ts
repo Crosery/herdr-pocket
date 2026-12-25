@@ -1656,7 +1656,7 @@ class SocketLink implements Link {
   private callOnce(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
     const link = this.direct.get(to);
     const relayOpen = this.ws?.readyState === WebSocket.OPEN;
-    if (!link?.open || method === "direct.offer" || method === "webrtc.offer") {
+    if (!link?.open || method === "direct.offer" || method === "webrtc.offer" || method === "direct.udp_punch") {
       return this.relayCall(to, method, params, timeoutMs);
     }
     const relayRtt = useLive.getState().rttMs;
@@ -1872,7 +1872,7 @@ export function getDirectTransportInfo(to: string): {
       kind: link.kind,
       traffic,
       isDirect: true,
-      label: isRtc ? "WebRTC 直连" : classifyDirectAddr(link.addr).label,
+      label: isRtc ? "WebRTC 直连" : classifyDirectAddr(link.addr, link.kind === "mapped-tcp-p2p" ? "mapped_public" : undefined).label,
       addr: isRtc ? null : link.addr,
       rttMs: link.getRttMs(),
     };

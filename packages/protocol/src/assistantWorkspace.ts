@@ -594,3 +594,5 @@ export class WorkspaceReplica {
     if (failure) throw failure;
   }
 }
+
+export * from "./projectBot.ts";

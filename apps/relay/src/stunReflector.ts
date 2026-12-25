@@ -24,6 +24,9 @@ export const STUN_DEFAULT_BIND_HOST = "0.0.0.0";
 export const STUN_REFLECTOR_MAX_PPS_PER_IP = 30;
 export const STUN_REFLECTOR_BURST_PER_IP = 30;
 export const STUN_REFLECTOR_MAX_TRACKED_IPS = 4096;
+/** Target UDP receive socket buffer (1 MiB) so bursty STUN/fuzz traffic never overflows small container defaults. */
+export const STUN_REFLECTOR_RECV_BUFFER_BYTES = 1024 * 1024;
+const STUN_RECV_BUFFER_FALLBACKS = [STUN_REFLECTOR_RECV_BUFFER_BYTES, 512 * 1024, 256 * 1024] as const;
 export function normalizeStunRemoteAddress(raw: string): string {
   const bare = raw.trim().toLowerCase().split("%")[0] ?? "";
   return bare.startsWith("::ffff:") && isIPv4(bare.slice(7)) ? bare.slice(7) : bare;
@@ -187,6 +190,9 @@ export class StunReflector {
       sock.once("error", onErr);
       sock.bind(this.opts.port, host, () => {
         sock.off("error", onErr);
+        for (const sz of STUN_RECV_BUFFER_FALLBACKS) {
+          try { sock.setRecvBufferSize(sz); break; } catch { /* kernel cap or unsupported */ }
+        }
         sock.on("error", (err) => this.opts.onError?.(err));
         const addr = sock.address();
         this.boundHost = typeof addr === "object" ? addr.address : host;
@@ -221,9 +227,14 @@ export function resolveRelayAdvertisedStunUrls(opts: { explicitUrls?: readonly s
     return norm ? [norm] : [];
   } catch { return []; }
 }
+export interface RelayStunHealthSummary {
+  enabled: boolean;
+  port?: number;
+}
 export interface RelayStunController {
   start(): Promise<number | null>;
   advertisedUrls(publicUrl?: string): string[];
+  healthSummary(): RelayStunHealthSummary;
   close(): Promise<void>;
   readonly boundPort: number | null;
   readonly boundHost: string | null;
@@ -244,6 +255,10 @@ export function createRelayStunController(opts: { stunPort?: number | null; stun
       catch (err) { opts.log?.(`stun reflector disabled: ${(err as Error).message}`); await reflector.close(); reflector = null; return null; }
     },
     advertisedUrls(publicUrl?: string) { return resolveRelayAdvertisedStunUrls({ explicitUrls, publicUrl, boundPort: reflector?.port ?? null }); },
+    healthSummary(): RelayStunHealthSummary {
+      const activePort = reflector?.port ?? null;
+      return activePort !== null && activePort > 0 ? { enabled: true, port: activePort } : { enabled: false };
+    },
     async close() { const r = reflector; reflector = null; if (r) await r.close(); },
   };
 }

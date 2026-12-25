@@ -40,7 +40,8 @@
       "label": "语音模型",
       "type": "string",
       "placeholder": "tts-1",
-      "defaultValue": "tts-1"
+      "defaultValue": "tts-1",
+      "dynamicModels": { "modality": "audio", "refreshable": true }
     },
     {
       "key": "defaultVoice",

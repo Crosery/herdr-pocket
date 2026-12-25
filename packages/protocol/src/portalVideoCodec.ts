@@ -28,11 +28,7 @@ export type PortalVideoMime = "image/jpeg" | "image/png" | "image/webp" | "video
 export type PortalStreamFormat = "image" | "annexb" | "avcc" | "hvcc";
 
 export const PORTAL_VIDEO_CODEC_IDS: Readonly<Record<PortalVideoCodec, number>> = {
-  jpeg: 0,
-  png: 1,
-  webp: 2,
-  h264: 3,
-  hevc: 4,
+  jpeg: 0, png: 1, webp: 2, h264: 3, hevc: 4,
 };
 
 const CODEC_ID_TO_NAME: readonly PortalVideoCodec[] = ["jpeg", "png", "webp", "h264", "hevc"];
@@ -1579,3 +1575,5 @@ export function uint8ArraysEqual(a: Uint8Array | null, b: Uint8Array | null): bo
   }
   return true;
 }
+
+export * from "./portalResilience.ts";

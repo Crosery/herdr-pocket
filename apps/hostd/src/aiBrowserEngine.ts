@@ -1,4 +1,5 @@
 import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
+import { HUMAN_VIEWPORT_FLUSH_GRACE_MS, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS, needsViewportFlush, withBoundedViewportFlush } from "./portal/humanInputLane.ts";
 import {
   computeSnapshotDiff,
   isRefTarget,
@@ -2509,6 +2510,7 @@ export class AiBrowserEngine {
         sp.handoffReason = reason;
         sp.authState = "needs_human";
         this.setSpaceAuthBlackout(sp, true);
+        await this.flushPendingViewport(sp, activeSess);
         this.emitSpaceChanged(sp);
         return {
           resumed: false,
@@ -2645,19 +2647,46 @@ export class AiBrowserEngine {
     }
   }
 
-  private async flushPendingViewport(sp: ManagedSpace, sess?: CdpSession | null): Promise<void> {
+  private async flushPendingViewport(sp: ManagedSpace, sess?: CdpSession | null): Promise<boolean> {
     const pending = sp.pendingViewport;
-    if (!pending) return;
+    if (!pending) return false;
     sp.pendingViewport = undefined;
+    sp.lastViewport = { ...pending };
     const targetSess = sess ?? this.getActiveSession(sp.id);
-    if (!targetSess || targetSess.closed) return;
-    if (typeof targetSess.setViewport === "function") {
-      await targetSess.setViewport(pending.width, pending.height, pending.dpr ?? 1).catch(() => {});
-    } else if (typeof targetSess.dispatchInput === "function") {
-      await targetSess
-        .dispatchInput({ type: "viewport", width: pending.width, height: pending.height, dpr: pending.dpr ?? 1 })
-        .catch(() => {});
+    if (!targetSess || targetSess.closed) return false;
+    const synced = needsViewportFlush(pending, targetSess);
+    const runResize = () =>
+      typeof targetSess.setViewport === "function"
+        ? targetSess.setViewport(pending.width, pending.height, pending.dpr ?? 1, { timeoutMs: HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS })
+        : typeof targetSess.dispatchInput === "function"
+          ? targetSess.dispatchInput({ type: "viewport", width: pending.width, height: pending.height, dpr: pending.dpr ?? 1 })
+          : Promise.resolve();
+    const outcome = await withBoundedViewportFlush(runResize, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS + HUMAN_VIEWPORT_FLUSH_GRACE_MS);
+    const applied = outcome.completed && !outcome.timedOut && !needsViewportFlush(pending, targetSess);
+    if (synced && applied) {
+      targetSess.markHumanInputViewportSynced?.();
+      return true;
     }
+    return false;
+  }
+
+  private async transitionToAuthGateHandoff(
+    sp: ManagedSpace,
+    sess: CdpSession | null | undefined,
+    reason: string,
+  ): Promise<void> {
+    const prevOwnership = sp.ownership;
+    sp.ownership = "agentHandoff";
+    sp.handoffOriginated = true;
+    sp.handoffReason = reason;
+    sp.statusText = "需要你协助完成验证/登录";
+    this.clearSpaceCursors(sp);
+    if (typeof sess?.setCursorOverlay === "function") sess.setCursorOverlay(null);
+    await this.flushPendingViewport(sp, sess);
+    sp.revision += 1;
+    sp.updatedAt = Date.now();
+    this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", { actor: "agent", trigger: "auth_gate", reason });
+    this.emitSpaceChanged(sp);
   }
 
   private teardownSpace(sp: ManagedSpace, reason?: string): void {
@@ -3005,24 +3034,27 @@ export class AiBrowserEngine {
       this.clearSpaceCursors(sp);
       ownershipChanged = true;
     }
-    const prevUrl = sess.url;
-    const prevTitle = sess.title;
-    const res = await sess.dispatchInput(input);
-    if (sp && transferredToUser) {
+    // Flush any deferred stage viewport strictly BEFORE dispatching human input so (nx, ny) maps 1:1.
+    if (sp && (transferredToUser || sp.ownership !== "agentWorking") && sp.pendingViewport) {
       await this.flushPendingViewport(sp, sess);
     }
-    if (sp) {
-      const pg = sp.pages.find((p) => p.label === sp.activePage);
-      const navChanged = Boolean((res.url && res.url !== prevUrl) || (res.title && res.title !== prevTitle));
-      if (pg && navChanged) {
-        this.observePageUrl(pg, res.url, res.title);
-      }
-      if (ownershipChanged || navChanged) {
-        sp.updatedAt = Date.now();
-        this.emitSpaceChanged(sp);
+    const prevUrl = sess.url;
+    const prevTitle = sess.title;
+    let res: { url?: string; title?: string } | undefined;
+    try {
+      res = await sess.dispatchInput(input);
+    } finally {
+      if (sp) {
+        const pg = sp.pages.find((p) => p.label === sp.activePage);
+        const navChanged = Boolean((res?.url && res.url !== prevUrl) || (res?.title && res.title !== prevTitle));
+        if (pg && navChanged) this.observePageUrl(pg, res?.url, res?.title);
+        if (ownershipChanged || navChanged) {
+          sp.updatedAt = Date.now();
+          this.emitSpaceChanged(sp);
+        }
       }
     }
-    return res;
+    return res!;
   }
 
   private previewScanCursor = 0;
@@ -3735,22 +3767,7 @@ export class AiBrowserEngine {
               .evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`, CDP_EVAL_AUXILIARY_TIMEOUT_MS)
               .catch(() => null);
             if (typeof endGateReason === "string" && endGateReason.trim()) {
-              const prevOwnership = endSp.ownership;
-              endSp.ownership = "agentHandoff";
-              endSp.handoffOriginated = true;
-              endSp.handoffReason = endGateReason;
-              endSp.statusText = "需要你协助完成验证/登录";
-              this.clearSpaceCursors(endSp);
-              if (typeof endSess.setCursorOverlay === "function") endSess.setCursorOverlay(null);
-              await this.flushPendingViewport(endSp, endSess);
-              endSp.revision += 1;
-              endSp.updatedAt = Date.now();
-              this.emitOwnershipTransitionLog("handoff", endSp, prevOwnership, "agentHandoff", {
-                actor: "agent",
-                trigger: "auth_gate",
-                reason: endGateReason,
-              });
-              this.emitSpaceChanged(endSp);
+              await this.transitionToAuthGateHandoff(endSp, endSess, endGateReason);
               lastResult = {
                 ok: false,
                 code: "AUTH_GATE_HANDOFF",
@@ -5844,22 +5861,7 @@ export class AiBrowserEngine {
           .catch(() => null);
         if (typeof authGateReason === "string" && authGateReason.trim()) {
           await releaseAllHeldInputs(curSess).catch(() => {});
-          const prevOwnership = sp.ownership;
-          sp.ownership = "agentHandoff";
-          sp.handoffOriginated = true;
-          sp.handoffReason = authGateReason;
-          sp.statusText = "需要你协助完成验证/登录";
-          this.clearSpaceCursors(sp);
-          if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
-          await this.flushPendingViewport(sp, curSess);
-          sp.revision += 1;
-          sp.updatedAt = Date.now();
-          this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
-            actor: "agent",
-            trigger: "auth_gate",
-            reason: authGateReason,
-          });
-          this.emitSpaceChanged(sp);
+          await this.transitionToAuthGateHandoff(sp, curSess, authGateReason);
           return {
             ok: false,
             code: "AUTH_GATE_HANDOFF",
@@ -6241,22 +6243,7 @@ export class AiBrowserEngine {
       }
       if (loc?.handoff) {
         await releaseAllHeldInputs(curSess).catch(() => {});
-        const prevOwnership = sp.ownership;
-        sp.ownership = "agentHandoff";
-        sp.handoffOriginated = true;
-        sp.handoffReason = loc.handoff;
-        sp.statusText = "需要你协助完成验证/登录";
-        this.clearSpaceCursors(sp);
-        if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
-        await this.flushPendingViewport(sp, curSess);
-        sp.revision += 1;
-        sp.updatedAt = Date.now();
-        this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
-          actor: "agent",
-          trigger: "auth_gate",
-          reason: loc.handoff,
-        });
-        this.emitSpaceChanged(sp);
+        await this.transitionToAuthGateHandoff(sp, curSess, loc.handoff);
         return {
           ok: false,
           spaceId: sp.id,

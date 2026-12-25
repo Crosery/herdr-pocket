@@ -65,23 +65,10 @@ import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
-import {
-  assistantAvatarStore,
-  deriveCompanionExpression,
-  deriveCompanionMood,
-  moodToCompanionExpression,
-  resolveAssistantDisplayName,
-} from "../lib/assistantAvatarStore";
-import {
-  computeAssistantThreadSignature,
-  createInitialScrollIntentSnapshot,
-  evaluateAssistantScrollTransition,
-  hasActiveUpwardUserIntent,
-  isNearScrollBottom,
-  selectLatestConversationContext,
-  shouldRenderStandaloneThinkingOrb,
-  type ScrollIntentSnapshot,
-} from "../lib/assistantScrollFocus";
+import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
+import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
+import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
+import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
 import {
   buildAssistantActivityGroupRow,
   findLatestPendingAssistantItemId,
@@ -1910,6 +1897,7 @@ export function AssistantView({
       )}
 
       <div className="asst-stage-lower" data-testid="assistant-stage-lower">
+      <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
       {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2973,6 +2961,7 @@ const AssistantBubble = memo(function AssistantBubble({
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
       {!isUser && item.connectorSetupCard ? <ConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={onOpenConfig} /> : null}
+      {!isUser && item.incidentKey ? <AssistantInlineProjectProxyReceipt incidentKey={item.incidentKey} /> : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <AssistantInlineExtras
           anchors={item.anchors}

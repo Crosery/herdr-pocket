@@ -106,6 +106,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         type: "object",
         properties: {
           prompt: { type: "string", description: "镜头运动、主体动作与画面描述" },
+          model: { type: "string", description: "可选指定上游生视频模型 ID（省略则使用插件默认模型）" },
           mode: {
             type: "string",
             enum: ["text2video", "image2video", "keyframes"],
@@ -132,6 +133,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         const apiKey = ctx.getSecret("apiKey")?.trim() ?? "";
         const provider = resolveProvider(ctx);
         const model =
+          (typeof input.model === "string" && input.model.trim()) ||
           (typeof ctx.getConfig("model") === "string" && String(ctx.getConfig("model")).trim()) ||
           DEFAULT_VIDEO_MODEL;
         if (!baseUrl || !apiKey) {
@@ -254,6 +256,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
             jobId,
             status,
             mode,
+            model,
             ...(firstFrameAssetId ? { firstFrameAssetId } : {}),
             ...(lastFrameAssetId ? { lastFrameAssetId } : {}),
             ...(immediateAsset ? { assetId: immediateAsset.assetId, url: immediateAsset.url } : {}),
@@ -266,6 +269,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
       name: "video_job_status",
       description:
         "轮询异步视频任务状态（queued / running / succeeded / failed）；任务成功后自动下载并落盘 MP4 资产返回可内联播放链接。",
+      readOnly: true,
       input_schema: {
         type: "object",
         properties: {

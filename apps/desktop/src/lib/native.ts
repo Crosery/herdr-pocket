@@ -5,7 +5,7 @@
  * embedded browser, cookie import and dictation go through native-engineer's ./bridge.
  * Outside Tauri every call answers "unsupported" instead of throwing, so each screen renders.
  */
-import type { AgentModelsResult, HerdrDoc, RpcResult } from "@herdr-pocket/protocol";
+import type { AgentModelsResult, DirectEndpoint, DirectUdpEndpoint, HerdrDoc, RpcResult } from "@herdr-pocket/protocol";
 import * as bridge from "./bridge";
 import { normalizeFileUriPath } from "./chatImages";
 import type { VoiceAiTier } from "./voicePresets";
@@ -46,17 +46,11 @@ export interface TrafficLightMetrics {
   safeTop: number;
 }
 
-const UNSUPPORTED_TRAFFIC_LIGHTS: TrafficLightMetrics = {
-  supported: false,
-  fullscreen: false,
-  safeLeft: 0,
-  safeTop: 0,
-};
+const UNSUPPORTED_TRAFFIC_LIGHTS: TrafficLightMetrics = { supported: false, fullscreen: false, safeLeft: 0, safeTop: 0 };
 
-export interface DirectTunnelInfo {
-  localPort: number;
-  remoteAddr: string;
-}
+export interface DirectTunnelInfo { localPort: number; remoteAddr: string; remotePort?: number; endpointKind?: string; }
+export interface UdpProbeInfo { probeId: string; localPort: number; interfaceName?: string; publicEndpoints: DirectUdpEndpoint[]; }
+export interface OpenP2pUdpTunnelRequest { probeId?: string | null; hostEndpoints: DirectUdpEndpoint[]; sessionToken: string; keyBase64: string; nonce: string; expectedHostId?: string; }
 
 export interface SystemSoundItem {
   id: string;
@@ -1526,8 +1520,12 @@ export const native = {
     inTauri() ? invoke<void>("workspace_state_save", { raw }) : Promise.resolve(),
   queryOsModifiers: async (): Promise<OsModifierState> =>
     inTauri() ? invoke<OsModifierState>("query_os_modifiers").catch(() => UNSUPPORTED_OS_MODIFIERS) : UNSUPPORTED_OS_MODIFIERS,
-  openDirectTunnel: async (addrs: string[], port: number, expectedHostId?: string): Promise<DirectTunnelInfo | null> =>
-    inTauri() ? invoke<DirectTunnelInfo>("open_direct_tunnel", { addrs, port, expectedHostId }) : null,
+  openDirectTunnel: async (addrs: string[], port: number, expectedHostId?: string, endpoints?: DirectEndpoint[]): Promise<DirectTunnelInfo | null> =>
+    inTauri() ? invoke<DirectTunnelInfo>("open_direct_tunnel", { addrs, port, expectedHostId, ...(endpoints?.length ? { endpoints } : {}) }) : null,
+  probePhysicalStun: async (stunUrls: string[]): Promise<UdpProbeInfo | null> =>
+    inTauri() ? invoke<UdpProbeInfo>("probe_physical_stun", { stunUrls }).catch(() => null) : null,
+  openP2pUdpTunnel: async (req: OpenP2pUdpTunnelRequest): Promise<DirectTunnelInfo | null> =>
+    inTauri() ? invoke<DirectTunnelInfo>("open_p2p_udp_tunnel", { req }) : null,
   localPortalCaptureFrame: async (params: {
     windowId: string;
     maxWidth?: number;

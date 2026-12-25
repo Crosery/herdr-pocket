@@ -7,16 +7,26 @@
  */
 import {
   WEBRTC_PORTAL_MAX_BUFFERED_BYTES,
+  buildDirectTransportLadder,
+  classifyDirectRouteKind,
   computeHairpinBackoffMs,
   evaluatePortalWebRtcEligibility,
+  formatDirectRouteLabel,
   isPrivateOrNonPublicIp,
   isProxyHairpinEvictReason,
   normalizeIpLiteral,
+  type DirectTransportRouteKind,
   type RpcMethod,
   type StreamKind,
   type WebRtcProxyHairpinInput,
   type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
+export {
+  buildDirectTransportLadder,
+  classifyDirectRouteKind,
+  formatDirectRouteLabel,
+  type DirectTransportRouteKind,
+};
 
 export interface SelectedCandidatePairSnapshot {
   localCandidateType: string | null;

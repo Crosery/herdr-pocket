@@ -144,19 +144,8 @@ import {
   PEER_INTERRUPT_SETTLE_POLLS,
   resolvePeerDeliveryFlags,
 } from "./peers.ts";
-import {
-  MAX_SPLIT_PANES,
-  ONE_PANE,
-  SPATIAL_ERROR_CODES,
-  SpatialControlError,
-  THREAD_READ_MIN_BYTES,
-  THREAD_READ_RESULT_MAX_BYTES,
-  encodeThreadPointer,
-  isThreadPointer,
-  parseGridSpec,
-  type SpatialTabLayout,
-  type ThreadReadResult,
-} from "./spatialLayout.ts";
+import { MAX_SPLIT_PANES, ONE_PANE, SPATIAL_ERROR_CODES, SpatialControlError, THREAD_READ_MIN_BYTES, THREAD_READ_RESULT_MAX_BYTES, encodeThreadPointer, isThreadPointer, parseGridSpec, type SpatialTabLayout, type ThreadReadResult } from "./spatialLayout.ts";
+import { itemGovernanceCommand } from "./cliItemGovernance.ts";
 
 // ---------------------------------------------------------------------------
 // Command & Plugin Registry (self-describing tree for help & capabilities)
@@ -291,18 +280,8 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     defaultScope: "target-agent",
     example: "hrp agents read <thread-pointer>",
   },
-  {
-    id: "tasks",
-    group: "manage",
-    usage: "hrp tasks [list|add|batch]",
-    kind: "write",
-    summary: "查看、创建或批量导入日历任务（alias: hrp task；直连 /v1/host/tasks，秒级同步到桌面/手机日历）",
-    extra: "list add batch --date --time --priority --goal --notes --wake --file",
-    verb: "tasks",
-    targetKind: "relay-tasks",
-    defaultScope: "host-tasks",
-    example: "hrp tasks add '<title>' --date 2026-12-15 --time 09:30-10:30 --priority p0",
-  },
+  { id: "tasks", group: "manage", usage: "hrp tasks [list|add|batch]", kind: "write", summary: "查看、创建或批量导入日历任务（alias: hrp task；直连 /v1/host/tasks，秒级同步到桌面/手机日历）", extra: "list add batch --date --time --priority --goal --notes --wake --file", verb: "tasks", targetKind: "relay-tasks", defaultScope: "host-tasks", example: "hrp tasks add '<title>' --date 2026-12-15 --time 09:30-10:30 --priority p0" },
+  { id: "item", group: "manage", usage: "hrp item <audit|verdict|merge> <item-id>", kind: "write", summary: "跨引擎确定性治理审计、服务端验票与快进合入锁", extra: "audit verdict issue verify merge --status --evidence --source --json --ai", verb: "item", targetKind: "governance-item", defaultScope: "local-repo", example: "hrp item audit TICK-1 --json" },
   {
     id: "agents",
     group: "manage",
@@ -501,6 +480,8 @@ async function main(): Promise<void> {
     case "tasks":
     case "task":
       return tasksCommand(rest, leadingFlags);
+    case "item":
+      return itemGovernanceCommand(rest, leadingFlags);
     case "where":
       return peerCommand("where", rest, leadingFlags);
     case "whoami":
@@ -751,14 +732,9 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
     );
     return;
   }
-  if (topic === "tasks" || topic === "task") {
-    printTasksHelp(ctx);
-    return;
-  }
-  if (topic === "logs") {
-    printLogsHelp(ctx);
-    return;
-  }
+  if (topic === "tasks" || topic === "task") { printTasksHelp(ctx); return; }
+  if (topic === "item") return itemGovernanceCommand(["help"], flags);
+  if (topic === "logs") { printLogsHelp(ctx); return; }
   if (topic === "plugin" || topic === "plugins") {
     printPluginHelp(ctx);
     return;

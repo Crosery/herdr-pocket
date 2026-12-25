@@ -141,7 +141,7 @@ function egoPhaseMeta(phase: EgoSpacePhase): { label: string; shortLabel: string
 }
 
 function compactTransportLabel(kind: string): string {
-  if (kind === "local") return "直连";
+  if (kind === "local" || kind === "mapped-tcp-p2p" || kind === "native-udp-p2p") return "直连";
   if (kind === "lan-p2p" || kind === "vpn-p2p" || kind === "webrtc-p2p") return "P2P";
   return "中继";
 }

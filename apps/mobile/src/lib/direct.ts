@@ -8,15 +8,19 @@ import {
   DIRECT_FROM_PHONE,
   DIRECT_PATH,
   DirectCipher,
+  classifyDirectRouteKind,
   computeInteractiveRttThresholdMs,
   decodeBinaryPortalStreamFrame,
   detectWebRtcProxyHairpin,
   evaluatePortalWebRtcEligibility,
+  formatDirectRouteLabel,
   isProxyHairpinEvictReason,
   portalFrameAckBudgetMs,
+  sanitizeDirectEndpoints,
   utf8Decode,
   type DirectAead,
   type DirectOffer,
+  type DirectTransportRouteKind,
   type RpcError,
   type RpcMethod,
   type StreamKind,
@@ -25,6 +29,12 @@ import {
   type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
 import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
+import {
+  computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink,
+  evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory,
+  registerActiveMobileDirectLink, unregisterActiveMobileDirectLink,
+} from "./routeMemory.ts";
+export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
 
 export const DIRECT_AEAD_KEY_BYTES = 32;
 export const DIRECT_AEAD_NONCE_BYTES = 12;
@@ -304,18 +314,12 @@ export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_
   return "timeout";
 }
 
-export function classifyDirectAddr(addr: string): { kind: "local" | "lan-p2p" | "vpn-p2p"; label: string } {
-  const host = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "127.0.0.1" || host === "::1" || host === "localhost") {
-    return { kind: "local", label: "本机直连" };
-  }
-  const m = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
-  if (m) {
-    const oct2 = Number(m[1]);
-    if (oct2 >= 64 && oct2 <= 127) return { kind: "vpn-p2p", label: "Tailscale 直连" };
-  }
-  if (host.startsWith("fd7a:115c:a1e0:")) return { kind: "vpn-p2p", label: "Tailscale 直连" };
-  return { kind: "lan-p2p", label: "局域网直连" };
+export function classifyDirectAddr(addr: string, endpointKind?: string | null): { kind: DirectTransportRouteKind; label: string } {
+  const kind = classifyDirectRouteKind(addr, { endpointKind });
+  if (kind === "local") return { kind, label: "本机直连" };
+  if (kind === "vpn-p2p") return { kind, label: "Tailscale 直连" };
+  if (kind === "lan-p2p") return { kind, label: "局域网直连" };
+  return { kind, label: formatDirectRouteLabel(kind).label };
 }
 
 export class DirectError extends Error {
@@ -353,7 +357,7 @@ export class DirectLink {
   private readonly ws?: WebSocket;
   private readonly cipher?: DirectCipher;
   private readonly rtc?: MobileRtc;
-  readonly kind: ReturnType<typeof classifyDirectAddr>["kind"] | "webrtc-p2p";
+  readonly kind: DirectTransportRouteKind;
   private handlers: DirectHandlers;
   private pending = new Map<
     string,
@@ -394,9 +398,10 @@ export class DirectLink {
   private consecutiveTimeouts = 0;
   private closed = false;
 
-  private constructor(to: string, handlers: DirectHandlers, transport: {addr: string; port: number; ws: WebSocket; cipher: DirectCipher} | {rtc: MobileRtc}) {
+  private constructor(to: string, handlers: DirectHandlers, transport: {addr: string; port: number; endpointKind?: string; ws: WebSocket; cipher: DirectCipher} | {rtc: MobileRtc}) {
     this.to = to;
     this.handlers = handlers;
+    registerActiveMobileDirectLink(to, this);
     this.restartPing();
     this.initPingTimer = setTimeout(() => {
       this.initPingTimer = null;
@@ -411,8 +416,8 @@ export class DirectLink {
       this.rtc.onClose = () => this.close();
       return;
     }
-    const {addr, port, ws, cipher} = transport;
-    this.kind = classifyDirectAddr(addr).kind;
+    const {addr, port, endpointKind, ws, cipher} = transport;
+    this.kind = classifyDirectAddr(addr, endpointKind).kind;
     this.addr = addr;
     this.port = port;
     this.ws = ws;
@@ -683,113 +688,60 @@ export class DirectLink {
    * when none does in time (the phone is on another network, a firewall is in the way).
    */
   static open(to: string, offer: DirectOffer, handlers: DirectHandlers, signal?: AbortSignal): Promise<DirectLink> {
+    const routePref = mobileRouteMemory.getRoutePreference();
+    if (routePref === "relay_only") {
+      return Promise.reject(new DirectError("offline", "当前链路策略为「仅中继」，已跳过直连探测"));
+    }
+    const rawEndpoints = offer ? sanitizeDirectEndpoints(offer.endpoints, offer.addrs, offer.port) : [];
+    const fingerprint = computeMobileNetworkFingerprint(offer?.addrs);
+    const topology = detectMobileNetworkTopology({ localAddrs: offer?.addrs });
+    const endpoints = mobileRouteMemory.rankEndpoints(to, fingerprint, rawEndpoints, { preference: routePref, topology });
     if (
-      !offer ||
-      typeof offer.key !== "string" ||
-      !offer.key ||
-      typeof offer.ticket !== "string" ||
-      !offer.ticket ||
-      !Number.isInteger(offer.port) ||
-      offer.port < 1 ||
-      offer.port > 65535 ||
-      !Array.isArray(offer.addrs) ||
-      offer.addrs.length === 0
+      !offer || typeof offer.key !== "string" || !offer.key || typeof offer.ticket !== "string" || !offer.ticket ||
+      ((!Number.isInteger(offer.port) || offer.port < 1 || offer.port > 65535) && endpoints.length === 0) || endpoints.length === 0
     ) {
       return Promise.reject(new DirectError("offline", "这台电脑没有可用的直连参数"));
     }
     let key: Uint8Array;
-    try {
-      key = fromBase64(offer.key);
-      if (key.byteLength !== 32) {
-        return Promise.reject(new DirectError("offline", "直连密钥无效"));
-      }
-    } catch {
-      return Promise.reject(new DirectError("offline", "直连密钥无效"));
-    }
+    try { key = fromBase64(offer.key); if (key.byteLength !== 32) return Promise.reject(new DirectError("offline", "直连密钥无效")); } catch { return Promise.reject(new DirectError("offline", "直连密钥无效")); }
+    const dialStartedAt = Date.now();
     return new Promise((resolve, reject) => {
-      let left = offer.addrs.length;
-      let done = false;
+      let left = endpoints.length, done = false;
       const tries: WebSocket[] = [];
-      const closeSilently = (w: WebSocket) => {
-        w.onopen = w.onmessage = w.onerror = w.onclose = null;
-        try {
-          w.close();
-        } catch {
-          /* ignore */
-        }
-      };
+      const closeSilently = (w: WebSocket) => { w.onopen = w.onmessage = w.onerror = w.onclose = null; try { w.close(); } catch { /* ignore */ } };
       if (!left) return reject(new DirectError("offline", "这台电脑没有可用的地址"));
-      const finish = () => {
-        done = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", cancel);
-      };
-      const cancel = () => {
-        if (done) return;
-        finish();
-        for (const w of tries) closeSilently(w);
-        reject(new DirectError("timeout", "直连没有接通"));
-      };
+      const finish = () => { done = true; clearTimeout(timer); signal?.removeEventListener("abort", cancel); };
+      const cancel = () => { if (done) return; finish(); for (const w of tries) closeSilently(w); reject(new DirectError("timeout", "直连没有接通")); };
       const timer = setTimeout(cancel, DIAL_MS);
       if (signal?.aborted) return cancel();
       signal?.addEventListener("abort", cancel, {once: true});
-      const give = (why: string) => {
-        if (--left > 0 || done) return;
-        finish();
-        reject(new DirectError("offline", why));
-      };
-      for (const addr of offer.addrs) {
-        const host = typeof addr === "string" ? formatDirectWsHost(addr) : "";
-        const wsUrl = `ws://${host}:${offer.port}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`;
+      const give = (why: string) => { if (--left > 0 || done) return; finish(); reject(new DirectError("offline", why)); };
+      for (const ep of endpoints) {
+        const addr = ep.host, epPort = ep.port, host = formatDirectWsHost(addr);
+        const wsUrl = `ws://${host}:${epPort}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`;
         let ws: WebSocket;
         try {
-          // Validate URL synchronously in JS before calling React Native's native WebSocketModule.connect,
-          // where OkHttp throws an uncaught IllegalArgumentException on mqt_v_native and crashes Android.
           if (!host || /[\s/\\?#%]/.test(host)) throw new Error("invalid direct host");
           const parsed = new URL(wsUrl);
-          const effectivePort = parsed.port ? Number(parsed.port) : 80;
-          if (parsed.protocol !== "ws:" || effectivePort !== offer.port) throw new Error("invalid direct url");
+          if (parsed.protocol !== "ws:" || (parsed.port ? Number(parsed.port) : 80) !== epPort) throw new Error("invalid direct url");
           ws = new WebSocket(wsUrl);
-        } catch {
-          // Guard invalid/scoped IPv6 addresses so remaining valid IPs still dial (CLI-P2-01).
-          give("直连地址无效");
-          continue;
-        }
-        ws.binaryType = "arraybuffer";
-        tries.push(ws);
+        } catch { give("直连地址无效"); continue; }
+        ws.binaryType = "arraybuffer"; tries.push(ws);
         const cipher = new DirectCipher(aead, key, DIRECT_FROM_PHONE);
         let failed = false;
-        const fail = (why: string) => {
-          if (failed) return;
-          failed = true;
-          closeSilently(ws);
-          give(why);
-        };
+        const fail = (why: string) => { if (failed) return; failed = true; mobileRouteMemory.recordFailure(to, fingerprint, mobileRouteKey(ep)); closeSilently(ws); give(why); };
         ws.onmessage = (ev) => {
           if (done || failed) return;
-          handlers.traffic?.add(classifyDirectAddr(addr).kind, "rx", ev.data);
+          handlers.traffic?.add(classifyDirectAddr(addr, ep.kind).kind, "rx", ev.data);
           let f: Frame | null = null;
-          try {
-            const text =
-              typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer));
-            f = text === null ? null : (JSON.parse(text) as Frame);
-          } catch {
-            f = null;
-          }
-          // Only the key holder can seal this greeting. A proven identity mismatch must
-          // stop the entire dial, even if another address or ICE would otherwise succeed.
-          if (f?.type === "welcome" && f.device !== to) {
-            finish();
-            for (const w of tries) closeSilently(w);
-            return reject(new DirectError("forbidden", "对方不是这台电脑"));
-          }
+          try { const text = typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer)); f = text === null ? null : (JSON.parse(text) as Frame); } catch { f = null; }
+          if (f?.type === "welcome" && f.device !== to) { finish(); for (const w of tries) closeSilently(w); return reject(new DirectError("forbidden", "对方不是这台电脑")); }
           if (f?.type !== "welcome") return fail("对方不是这台电脑");
-          finish();
-          for (const w of tries) if (w !== ws) closeSilently(w);
-          resolve(new DirectLink(to, handlers, {addr, port: offer.port, ws, cipher}));
+          finish(); for (const w of tries) if (w !== ws) closeSilently(w);
+          mobileRouteMemory.recordSuccess(to, fingerprint, mobileRouteKey(ep), Math.max(1, Date.now() - dialStartedAt));
+          resolve(new DirectLink(to, handlers, {addr, port: epPort, endpointKind: ep.kind, ws, cipher}));
         };
-        ws.onerror = () => fail("连不上");
-        ws.onclose = () => fail("连不上");
+        ws.onerror = () => fail("连不上"); ws.onclose = () => fail("连不上");
       }
     });
   }
@@ -1055,30 +1007,14 @@ export class DirectLink {
   close() {
     if (this.closed) return;
     this.closed = true;
+    unregisterActiveMobileDirectLink(this.to, this);
     clearInterval(this.pingTimer);
-    if (this.initPingTimer) {
-      clearTimeout(this.initPingTimer);
-      this.initPingTimer = null;
-    }
-    if (this.pongTimer) {
-      clearTimeout(this.pongTimer);
-      this.pongTimer = null;
-    }
-    if (this.pongWaiters.length > 0) {
-      const waiters = this.pongWaiters.splice(0);
-      for (const w of waiters) w(null);
-    }
-    for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
-      p.reject(new DirectError("offline", "直连断开了", true));
-    }
-    this.pending.clear();
-    this.rtcStreams.clear();
-    this.rtc?.close();
-    if (this.ws) {
-      this.ws.onopen = this.ws.onmessage = this.ws.onerror = this.ws.onclose = null;
-      try { this.ws.close(); } catch { /* already closed */ }
-    }
+    if (this.initPingTimer) { clearTimeout(this.initPingTimer); this.initPingTimer = null; }
+    if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = null; }
+    if (this.pongWaiters.length > 0) for (const w of this.pongWaiters.splice(0)) w(null);
+    for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(new DirectError("offline", "直连断开了", true)); }
+    this.pending.clear(); this.rtcStreams.clear(); this.rtc?.close();
+    if (this.ws) { this.ws.onopen = this.ws.onmessage = this.ws.onerror = this.ws.onclose = null; try { this.ws.close(); } catch { /* already closed */ } }
     this.handlers.onClose(this);
   }
 }

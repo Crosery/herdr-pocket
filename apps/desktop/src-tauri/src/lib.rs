@@ -15,7 +15,7 @@ mod plain_clipboard;
 mod commands;
 mod config;
 pub mod cookies;
-pub mod diagnostics;
+pub mod diagnostics; pub mod direct_net; pub mod direct_udp;
 mod drag_paths;
 pub mod energy;
 pub mod file_encoding;
@@ -1449,7 +1449,7 @@ pub fn run() {
             commands::local_agent_btw,
             commands::query_os_modifiers,
             commands::query_traffic_light_metrics,
-            commands::open_direct_tunnel,
+            commands::open_direct_tunnel, direct_net::probe_physical_stun, direct_udp::open_p2p_udp_tunnel,
             updater::update_fetch_github_latest,
             updater::update_download_and_stage,
             updater::update_cancel_download,

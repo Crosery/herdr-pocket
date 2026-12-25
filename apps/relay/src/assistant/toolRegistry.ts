@@ -7,6 +7,7 @@
  */
 import {
   ASSISTANT_CONNECTOR_KINDS,
+  CONNECTOR_QUICK_AUTH_MODES,
   CONNECTOR_SETUP_TOOL_NAME,
   DYNAMIC_CONNECTOR_OWNED_TOOLS,
   HERDR_COMMANDS,
@@ -615,7 +616,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
         title: S("可选卡片标题"),
         reason: S("说明为何需要此连接以及将用来做什么"),
         requiredPermissions: SA(),
-        quickAuthMode: E(["oauth", "qr", "vault_form"]),
+        quickAuthMode: E(CONNECTOR_QUICK_AUTH_MODES),
         resumeTask: S("用户接入完成后要自动续跑的原始任务描述"),
         connectorId: S("可选已有连接 ID"),
         force: B("即使已有同类型连接也强制下发新卡片"),

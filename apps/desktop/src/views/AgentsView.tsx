@@ -332,7 +332,7 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
-import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
+import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, COLD_START_AUTO_RETRY_BANNER_TEXT, computeColdStartEventsRetryDelayMs, createPostSwitchModelRefresher, isModelSwitchTimeoutError, isTransientColdStartEventsError, reconcileModelSwitchAfterTimeout } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
@@ -953,6 +953,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [subEventsError, setSubEventsError] = useState<SessionEventsFailureInfo | null>(null);
   const [subInitialLoading, setSubInitialLoading] = useState(false);
   const [retryingEvents, setRetryingEvents] = useState(false);
+  const [coldAutoRetrying, setColdAutoRetrying] = useState(false);
+  const coldRetryTimerRef = useRef<number | null>(null);
+  const coldRetryGenRef = useRef(0);
+  const clearColdRetryTimer = useCallback((invalidateInFlight = true) => { if (invalidateInFlight) coldRetryGenRef.current += 1; if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
   const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
   const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
@@ -1457,23 +1461,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       cachedFoldedRef.current = [];
       foldCacheRef.current = null;
       cachedSegmentsRef.current = [];
-      setEventsState({
-        sessionKey: eventsOwnerRef.current.sessionKey ?? null,
-        events: [],
-      });
-      setOlderCursor(null);
-      setLoadingOlder(false);
-      setLoadOlderError(false);
-      setHasLoadedOlder(false);
-      setSessionEventsError(null);
-      setSubEventsError(null);
-      eventsRetryGuardRef.current.invalidate();
-      setRetryingEvents(false);
-      setChoiceLines([]);
-      setSubs([]);
-      setSubTrail([]);
-      setActiveChildSubs([]);
-      setSubEvents([]);
+      setEventsState({ sessionKey: eventsOwnerRef.current.sessionKey ?? null, events: [] });
+      setOlderCursor(null); setLoadingOlder(false); setLoadOlderError(false); setHasLoadedOlder(false);
+      setSessionEventsError(null); setSubEventsError(null); clearColdRetryTimer();
+      eventsRetryGuardRef.current.invalidate(); setRetryingEvents(false);
+      setChoiceLines([]); setSubs([]); setSubTrail([]); setActiveChildSubs([]); setSubEvents([]);
       if (opts?.clearAgentTransientState) {
         clearAgentChatQueueState(activeAgentKeyRef.current, { preserveOutgoing: opts.preserveOutgoing });
         dismissBtwTurn(activeAgentKeyRef.current);
@@ -1878,7 +1870,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           : extractResponseCooldownFailure(res);
         if (cooldownFailure) {
           setChatBindingSession(false);
-          setSessionEventsError(cooldownFailure);
+          if (eventsLenRef.current === 0) setSessionEventsError(cooldownFailure);
           scheduleSlowBackgroundBind();
           return;
         }
@@ -1889,7 +1881,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         } else {
           setChatBindingSession(false);
           setBindFailed(res === null);
-          setSessionEventsError(lastBindErr ? parseSessionEventsError(lastBindErr) : null);
+          if (eventsLenRef.current === 0) setSessionEventsError(lastBindErr ? parseSessionEventsError(lastBindErr) : null);
           scheduleSlowBackgroundBind();
         }
       };
@@ -1939,35 +1931,39 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       merger.onInitialReady();
     }
 
+    clearColdRetryTimer();
     const initialEpoch = sessionEpochRef.current;
-    const hadEventsBeforeFetch = eventsLenRef.current > 0;
-    if (!hadEventsBeforeFetch) {
-      setChatInitialLoading(true);
-    }
-    const fetchOpts = resolveInitialSessionFetchOptions({
-      sessionSwitched,
-      hydratedFromSwr: hydratedFromSwrRef.current,
-      cachedEventCount: eventsLenRef.current,
-    });
-    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
-      .then((res) => {
-        if (!alive) return;
-        applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, {
-          forceReplace: fetchOpts.forceReplace,
-          merger,
-          reqEpoch: initialEpoch,
+    const coldGen = coldRetryGenRef.current;
+    if (eventsLenRef.current === 0) setChatInitialLoading(true);
+    const fetchOpts = resolveInitialSessionFetchOptions({ sessionSwitched, hydratedFromSwr: hydratedFromSwrRef.current, cachedEventCount: eventsLenRef.current });
+    const fetchInitialEvents = (attempt: number) => {
+      if (!alive || coldGen !== coldRetryGenRef.current) return;
+      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
+        .then((res) => {
+          if (!alive || coldGen !== coldRetryGenRef.current) return;
+          clearColdRetryTimer();
+          applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, { forceReplace: fetchOpts.forceReplace, merger, reqEpoch: initialEpoch });
+          setChatInitialLoading(false);
+        })
+        .catch((err) => {
+          if (!alive || coldGen !== coldRetryGenRef.current) return;
+          merger.onInitialReady();
+          if (initialEpoch !== sessionEpochRef.current || eventsLenRef.current > 0) { clearColdRetryTimer(); setChatInitialLoading(false); return; }
+          setChatInitialLoading(false);
+          const nextDelay = isTransientColdStartEventsError(err) ? computeColdStartEventsRetryDelayMs(attempt) : null;
+          if (nextDelay !== null) {
+            setColdAutoRetrying(true);
+            coldRetryTimerRef.current = window.setTimeout(() => {
+              coldRetryTimerRef.current = null;
+              if (alive && coldGen === coldRetryGenRef.current && initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) fetchInitialEvents(attempt + 1);
+            }, nextDelay);
+          } else {
+            clearColdRetryTimer();
+            setSessionEventsError(parseSessionEventsError(err));
+          }
         });
-      })
-      .catch((err) => {
-        if (!alive) return;
-        merger.onInitialReady();
-        if (initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) {
-          setSessionEventsError(parseSessionEventsError(err));
-        }
-      })
-      .finally(() => {
-        if (alive) setChatInitialLoading(false);
-      });
+    };
+    fetchInitialEvents(0);
 
     const trackHostClockSample = (ev: unknown) => {
       const evAt = (ev as { at?: unknown }).at;
@@ -2007,7 +2003,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
           const ce = ev.event as ConvEvent;
           if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
-          setSessionEventsError(null);
+          clearColdRetryTimer(false); setSessionEventsError(null);
           merger.onStreamEvent(ce);
         }
       },
@@ -2061,10 +2057,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     );
 
     return () => {
-      alive = false;
+      alive = false; clearColdRetryTimer();
       if (activeMergerRef.current === merger) activeMergerRef.current = null;
-      merger.dispose();
-      unsubSession();
+      merger.dispose(); unsubSession();
     };
   }, [
     agent.deviceId,
@@ -3989,11 +3984,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSending(true);
       try {
         const res = await rpcCall(agent.deviceId, "agent.setModel", {
-          agent: agent.key,
-          target: codexSwitchTarget(agent),
-          ...(modelId ? { modelId } : {}),
-          ...(thinkingLevel ? { thinkingLevel } : {}),
-        });
+          agent: agent.key, target: codexSwitchTarget(agent),
+          ...(modelId ? { modelId } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
+        }, AGENT_SET_MODEL_RPC_TIMEOUT_MS);
         if (seq !== modelSwitchSeq.current) return;
         if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
           modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
@@ -4001,10 +3994,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           return;
         }
         if (res.currentModel || res.currentThinking) {
-          applyModelMetaOverride({
-            ...(res.currentModel ? { currentModel: res.currentModel } : {}),
-            ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}),
-          });
+          applyModelMetaOverride({ ...(res.currentModel ? { currentModel: res.currentModel } : {}), ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}) });
         } else {
           clearModelMetaOverride();
         }
@@ -4013,31 +4003,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } catch (e) {
         if (seq !== modelSwitchSeq.current) return;
         const err = e as { code?: string; message?: string };
-        const rpcUnsupported = err?.code === "unsupported";
-        if (!codex && rpcUnsupported && plan.commands.length > 0) {
+        if (isModelSwitchTimeoutError(e)) {
+          const rec = await reconcileModelSwitchAfterTimeout({
+            requested: { modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel },
+            fetchModels: () => rpcCall(agent.deviceId, "agent.models", { agent: agent.key }),
+          });
+          if (seq !== modelSwitchSeq.current) return;
+          if (rec.outcome === "confirmed") {
+            applyModelMetaOverride({ ...(rec.observed.currentModel ? { currentModel: rec.observed.currentModel } : {}), ...(rec.observed.currentThinking ? { currentThinking: rec.observed.currentThinking } : {}) });
+            modelMeta.refresh();
+            toast(`已切换：${labelDesc}`);
+          } else {
+            modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
+            toast(rec.notice);
+          }
+          return;
+        }
+        if (!codex && err?.code === "unsupported" && plan.commands.length > 0) {
           try {
             for (const cmd of plan.commands) {
-              await rpcCall(agent.deviceId, "terminal.send", {
-                agent: agent.key,
-                text: cmd,
-                enter: true,
-                ...(!isPlainShellChat ? { requireAgent: true } : {}),
-              });
+              await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true, ...(!isPlainShellChat ? { requireAgent: true } : {}) });
             }
-            clearModelMetaOverride();
-            modelMeta.refresh();
-            toast(`已发送切换指令：${labelDesc}`);
-          } catch (fallbackErr) {
-            clearModelMetaOverride();
-            toast((fallbackErr as Error).message || "切换失败", true);
-          }
-        } else {
-          clearModelMetaOverride();
-          toast(err?.message || "切换失败", true);
-        }
-      } finally {
-        if (seq === modelSwitchSeq.current) setSending(false);
-      }
+            clearModelMetaOverride(); modelMeta.refresh(); toast(`已发送切换指令：${labelDesc}`);
+          } catch (fallbackErr) { clearModelMetaOverride(); toast((fallbackErr as Error).message || "切换失败", true); }
+        } else { clearModelMetaOverride(); toast(err?.message || "切换失败", true); }
+      } finally { if (seq === modelSwitchSeq.current) setSending(false); }
     },
     [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, toast],
   );
@@ -5705,6 +5695,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const showEmptyState = emptyNoticeKind !== "none";
   const handleRetrySessionEvents = useCallback(() => {
     if (retryingEvents) return;
+    clearColdRetryTimer();
     const targetAgentKey = agent.key;
     const targetSubKey = activeSub?.key;
     if (targetSubKey) {
@@ -5718,14 +5709,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     if (!agent.sessionKey) { setBindFailed(false); setBindAttemptNonce((n) => n + 1); return; }
     const token = eventsRetryGuardRef.current.begin(targetAgentKey, undefined);
-    const retryEpoch = sessionEpochRef.current;
-    const targetSessionKey = agent.sessionKey;
+    const retryEpoch = sessionEpochRef.current; const targetSessionKey = agent.sessionKey;
     setRetryingEvents(true);
     void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
       .then((res) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) applySessionEventsResponse("initial", targetAgentKey, targetSessionKey, res, { forceReplace: eventsLenRef.current === 0, reqEpoch: retryEpoch }); })
       .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current) && retryEpoch === sessionEpochRef.current && eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err)); })
       .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
-  }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, retryingEvents]);
+  }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, clearColdRetryTimer, retryingEvents]);
   const handleRetrySessionBind = useCallback(() => {
     const nextAttempt = bindAttemptNonce + 1;
     trackSessionBindRetry({ harness: agent.harness, status: agent.status, source: agent.source, attempt: nextAttempt });
@@ -6353,7 +6343,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
-          {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
+          {chatDomHibernated && !visible && stickRef.current ? null : !activeSub && !hasAnyRenderedRows && (coldAutoRetrying || retryingEvents) && !sessionEventsError ? (
+            <div className="chat-top-status chat-recovery" role="status" aria-live="polite" data-testid="chat-cold-auto-retry-banner">
+              <span className="act-spin" aria-hidden /><span>{COLD_START_AUTO_RETRY_BANNER_TEXT}</span>
+              <PocketButton size="sm" variant="soft" disabled={retryingEvents} data-testid="chat-cold-retry-now-btn" onClick={handleRetrySessionEvents}>{retryingEvents ? "正在重试…" : "立即重试"}</PocketButton>
+            </div>
+          ) : showEmptyState ? (
             <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
           ) : (
             <>

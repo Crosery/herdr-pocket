@@ -375,3 +375,5 @@ export interface SafetyBoundaryDecision {
   payloadHash: string;
   approvalCard?: SafetyBoundaryApprovalCard;
 }
+
+export * from "./governanceLedger.ts";

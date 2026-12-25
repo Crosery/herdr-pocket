@@ -1967,7 +1967,7 @@ export function mockLink(): Link {
         }
         case "tools.updateStatus":
           return demoToolUpdates.status(_to, params as RpcParams<"tools.updateStatus">);
-        case "webrtc.offer":
+        case "webrtc.offer": case "direct.udp_punch":
           throw new Error("演示模式不支持 WebRTC 直连");
         case "files.list": {
           const fp = (params ?? {}) as { agent?: string; path?: string; hidden?: boolean; all?: boolean };

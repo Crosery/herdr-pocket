@@ -250,25 +250,9 @@ import {
   runAssistantActionExecution,
   syncActionItemInMemory,
 } from "./actionGuard.ts";
-import {
-  HARNESS_NAMES,
-  HOST_QUOTAS_TIMEOUT_MS,
-  ago,
-  buildBackendBoard,
-  buildSocialChannelBoardLines,
-  buildTodoOnlyBoard,
-  buildVoiceBoard,
-  collectAlertsReport,
-  fmtClock,
-  fmtTime,
-  formatQuotasReport,
-  handlesFor,
-  parseAgo,
-  spaceOf,
-  span,
-  titleOf,
-  tokens,
-} from "./boardAndAlerts.ts";
+import { HARNESS_NAMES, HOST_QUOTAS_TIMEOUT_MS, ago, buildBackendBoard, buildSocialChannelBoardLines, buildTodoOnlyBoard, buildVoiceBoard, collectAlertsReport, fmtClock, fmtTime, formatQuotasReport, handlesFor, parseAgo, spaceOf, span, titleOf, tokens } from "./boardAndAlerts.ts";
+import { ProjectBotRuntime } from "./projectBotRuntime.ts";
+import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 import {
   createDeltaBuffer,
   extractThinkingTraceDetail,
@@ -446,10 +430,9 @@ export interface AssistantOptions {
   busyMessageMode?: AssistantBusyMessageMode;
   /** Controlled on-disk storage for multimodal assistant image attachments. */
   attachments?: AssistantAttachmentStore;
-  /** Assistant Plugin SDK v1 runtime & bounded media store. */
-  pluginRuntime?: AssistantPluginRuntime;
-  /** Masked view of saved SDK v1 plugin parameters (secrets never exposed in plaintext). */
-  pluginConfigViews?: () => Record<string, AssistantPluginConfigView>;
+  /** Assistant Plugin SDK v1 runtime, masked configs & budget-safe learned model context. */
+  pluginRuntime?: AssistantPluginRuntime; pluginConfigViews?: () => Record<string, AssistantPluginConfigView>;
+  learnedPluginModelsContext?: (enabledPlugins: Partial<Record<string, boolean>>) => string;
   /** Resolves live multi-provider web search / fetch configuration. */
   webSearch?: () => WebSearchConfig;
   /** Sealed action-chain API key & assistant provider secret reuse (never exposed in plaintext). */
@@ -880,6 +863,7 @@ export class Assistant {
   readonly turnMailbox: TurnMailbox;
   readonly turnSlots: TurnSlots;
   readonly fiveLayer: FiveLayerRuntime;
+  readonly projectBots: ProjectBotRuntime;
   private pendingMailboxEntryId: string | null = null;
   private pendingInternalWakePrompt: string | null = null;
   private boardSig = "";
@@ -954,6 +938,7 @@ export class Assistant {
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
+    this.projectBots = new ProjectBotRuntime({ store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -2664,12 +2649,19 @@ export class Assistant {
   }
   listQueue(query?: { channel?: string; includeDone?: boolean; limit?: number }): AssistantQueueActionResponse { return buildAssistantQueueListResponse(this.queueController(), query); }
   handleQueueAction(body: Record<string, unknown>, ctx?: AssistantQueueHttpContext): AssistantQueueActionResponse { return dispatchAssistantQueueAction(this.queueController(), body, ctx); }
+  handleProjectBotHttp(deps: Omit<ProjectBotRouteDeps, "runtime">): Promise<boolean> { return handleProjectBotRoutes({ ...deps, runtime: this.projectBots }); }
 
   private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string): AssistantItem {
     this.queuedTurnCancelled = false; if (mailboxEntryId) this.pendingMailboxEntryId = mailboxEntryId;
     this.ownerActivity.record({ surface: inferPocketSurfaceFromDevice(sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined), kind: "chat_send", label: "助理对话", deviceId: sourceDevice?.viewerDeviceId ?? from?.id, deviceName: sourceDevice?.viewerDeviceName ?? from?.name });
     this.outboundGateway.acknowledgeFromOwnerActivity({ channel: "app", actor: from?.name, text: text || (attachments ? `[附带 ${attachments.length} 张图片]` : "") });
     const item = this.put(buildUserChatItem(mailboxEntryId ?? newId("u"), this.now(), text, from, sourceDevice, attachments));
+    const routed = !attachments?.length ? this.projectBots.tryRouteMainAssistantMessage(text) : null;
+    if (routed) {
+      this.put({ id: newId("pb"), ts: this.now() + 1, role: "assistant", text: routed.receiptText, incidentKey: routed.proxyMarker, via: "text" });
+      if (mailboxEntryId) { this.turnMailbox.settleInFlight(mailboxEntryId); this.pendingMailboxEntryId = null; }
+      return item;
+    }
     if (from) this.askers.push(from.name); this.schedule(); return item;
   }
   private drainFollowThroughMailbox(): void {
@@ -4274,7 +4266,8 @@ export class Assistant {
       this.recentTurnTools.length > 0 ||
       Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim());
     const skillPlaybookDyn = opts.occasion === "text" ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
-    const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn].filter(Boolean).join("\n\n") || undefined;
+    const learnedModelsDyn = opts.occasion === "text" ? (this.opts.learnedPluginModelsContext?.(plugins) ?? "") : "";
+    const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn, learnedModelsDyn].filter(Boolean).join("\n\n") || undefined;
     const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
       {
         assistantName: this.name,

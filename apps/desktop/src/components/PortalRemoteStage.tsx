@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Lock, RotateCcw, Unlock } from "lucide-react";
-import type { PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import type { PortalFramePayload, PortalInputAction, PortalItem, PortalViewerLogEntry } from "@herdr-pocket/protocol";
+import { PORTAL_PULSE_INTERVAL_MS } from "@herdr-pocket/protocol";
+import { PortalFreezeWatch, PortalInputWatch, type FreezeBannerState } from "../lib/portalFreezeWatch";
 import {
   trackBrowserBlankStage,
   trackBrowserCursorState,
@@ -27,7 +29,9 @@ import {
   selectPortalFrame,
   stepTrackpadCursor,
   subscribePortalFrameDirect,
+  subscribePortalPulseDirect,
 } from "../lib/portalClient";
+import { getDirectLink } from "../lib/relay";
 import {
   computePortalFrameRect,
   resolvePortalFrameLayoutDims,
@@ -136,6 +140,9 @@ export function PortalRemoteStage({
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const [freezeBanner, setFreezeBanner] = useState<FreezeBannerState | null>(null);
+  const freezeWatchRef = useRef<PortalFreezeWatch | null>(null);
+  const inputWatchRef = useRef<PortalInputWatch | null>(null);
   const forceDirect2dRef = useRef(false);
   const rendererRef = useRef<PortalCrispRenderer | null>(null);
   const videoDecoderRef = useRef<PortalWebCodecsDecoder | null>(null);
@@ -144,6 +151,18 @@ export function PortalRemoteStage({
   const latestVideoIncomingRef = useRef<PortalFramePayload | null>(null);
   const onSendInputRef = useRef(onSendInput);
   onSendInputRef.current = onSendInput;
+  const hasSeenPulseRef = useRef(false);
+  const lastTrackedInputRef = useRef<PortalInputAction | null>(null);
+  const dispatchTrackedInput = useCallback((input: PortalInputAction) => {
+    freezeWatchRef.current?.recordUserInput();
+    lastTrackedInputRef.current = input;
+    const seq = inputWatchRef.current?.recordInputDispatched() ?? 0;
+    const res = onSendInputRef.current(input);
+    if (seq > 0 && !hasSeenPulseRef.current) {
+      void Promise.resolve(res).then(() => { if (!hasSeenPulseRef.current) inputWatchRef.current?.recordInputConfirmed(seq); }).catch(() => {});
+    }
+    return res;
+  }, []);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
   const panRef = useRef(pan);
@@ -273,8 +292,8 @@ export function PortalRemoteStage({
     const renderer = ensureRenderer(canvas);
     if (src) {
       renderer.present(src, layout);
+      freezeWatchRef.current?.recordRenderedFrame();
     } else if (renderer.hasResidentFrame()) {
-      // Immediately re-project retained WebGL2 video texture on zoom, pan, resize, or theme change.
       renderer.redrawWithLayout(layout);
     }
   }, [ensureRenderer, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
@@ -513,6 +532,7 @@ export function PortalRemoteStage({
                 zoom: liveZoom,
                 backgroundColor: pageBg,
               });
+              freezeWatchRef.current?.recordRenderedFrame();
             },
             onRequestKeyframe: () => {
               void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
@@ -763,17 +783,59 @@ export function PortalRemoteStage({
       liveDimsRef.current = { w: item.width, h: item.height };
       setLiveDims(liveDimsRef.current);
     }
+    const sendViewerLog = (entry: PortalViewerLogEntry) => {
+      void Promise.resolve(onSendInputRef.current({ type: "config", viewerLog: entry } as unknown as PortalInputAction)).catch(() => {});
+    };
+    const fw = new PortalFreezeWatch({
+      portalId: item.id,
+      callbacks: {
+        onBannerChange: setFreezeBanner,
+        onRebuildSurface: () => {
+          rendererRef.current?.dispose(); rendererRef.current = null; videoDecoderRef.current?.reset();
+          setCanvasEpoch((e) => e + 1);
+          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+        },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    const iw = new PortalInputWatch({
+      portalId: item.id,
+      callbacks: {
+        onBypassFallback: () => {
+          const direct = getDirectLink(item.hostId);
+          if (direct?.open && direct.linkKind !== "local") direct.evictForStall("input_blackhole");
+          const replay = lastTrackedInputRef.current;
+          if (replay) void Promise.resolve(onSendInputRef.current(replay)).catch(() => {});
+          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+        },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    hasSeenPulseRef.current = false;
+    freezeWatchRef.current = fw; inputWatchRef.current = iw;
+    if (handoffSnap) fw.recordRenderedFrame();
     const stallWatchTimer = setInterval(() => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
       videoDecoderRef.current?.checkStall();
-    }, Math.round(WEBCODECS_STALL_QUEUE_MS / 2));
+      fw.evaluate(); iw.evaluate();
+    }, Math.min(PORTAL_PULSE_INTERVAL_MS, Math.round(WEBCODECS_STALL_QUEUE_MS / 2)));
+    const unsubPulse = subscribePortalPulseDirect(item.hostId, item.id, (ev) => {
+      if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
+      if (ev.kind === "portal_pulse") {
+        hasSeenPulseRef.current = true;
+        fw.recordPulse(ev.pulse);
+        iw.recordPulseInputSeq(ev.pulse.inputSeq);
+      } else {
+        fw.recordHeartbeat();
+      }
+    });
     const unsubDirect = subscribePortalFrameDirect(item.hostId, item.id, (nextFrame) => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
+      fw.recordPacketReceived();
       decodeIncomingFrame(nextFrame);
     });
     return () => {
-      clearInterval(stallWatchTimer);
-      unsubDirect();
+      clearInterval(stallWatchTimer); unsubPulse(); unsubDirect(); freezeWatchRef.current = null; inputWatchRef.current = null; setFreezeBanner(null);
       const outCanvas = canvasRef.current;
       if (outCanvas && hasLiveFrameRef.current) {
         const snap =
@@ -860,7 +922,7 @@ export function PortalRemoteStage({
       lastMoveCoordRef.current = { nx: pend.nx, ny: pend.ny };
       pendingMoveRef.current = null;
       void Promise.resolve(
-        onSendInput({
+        dispatchTrackedInput({
           type: "pointer",
           action: pend.action,
           nx: pend.nx,
@@ -888,7 +950,7 @@ export function PortalRemoteStage({
     const transport = localId === item.hostId ? "local" : resolvePortalTransport(item.hostId, localId, liveFrameRef.current).kind;
     stageWheel.push(
       { type: "wheel", nx, ny, deltaX, deltaY, ...(mods.length ? { modifiers: mods } : {}) },
-      onSendInput,
+      dispatchTrackedInput,
       transport,
       item.kind === "browser",
     );
@@ -1035,7 +1097,7 @@ export function PortalRemoteStage({
           onStagePointerHover?.(null);
         }, 80);
         if (dragBtnRef.current) {
-          onSendInput({
+          dispatchTrackedInput({
             type: "pointer",
             action: "up",
             nx: cursorPosRef.current.nx,
@@ -1099,7 +1161,7 @@ export function PortalRemoteStage({
         pendingMoveRef.current = null;
         const mods = mergeMods(e);
         triggerRipple(nx, ny, btn === "right");
-        void onSendInput({
+        void dispatchTrackedInput({
           type: "pointer",
           action: "down",
           nx,
@@ -1153,7 +1215,7 @@ export function PortalRemoteStage({
             if (gap < 320 || dragLocked) {
               tpDragActiveRef.current = true;
               if (!dragLocked) {
-                onSendInput({ type: "pointer", action: "down", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+                dispatchTrackedInput({ type: "pointer", action: "down", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
               }
             }
           }
@@ -1192,13 +1254,13 @@ export function PortalRemoteStage({
             if (pointersRef.current.size < 2) twoFingerRef.current = null;
             if (!hadMoved && tracked && Date.now() - tracked.downAt < 260) {
               triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-              onSendInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
+              dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
             }
             return;
           }
           if (tpDragActiveRef.current && !dragLocked) {
             tpDragActiveRef.current = false;
-            onSendInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+            dispatchTrackedInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
             return;
           }
           if (tracked) {
@@ -1207,7 +1269,7 @@ export function PortalRemoteStage({
             if (moved <= 6 && dur < 280) {
               if (dragLocked) {
                 setDragLocked(false);
-                onSendInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+                dispatchTrackedInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
                 return;
               }
               const now = Date.now();
@@ -1215,7 +1277,7 @@ export function PortalRemoteStage({
               tapHistoryRef.current = { at: now, nx: cursorNxNy.nx, ny: cursorNxNy.ny };
               const mods = mergeMods(e);
               triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false);
-              onSendInput({
+              dispatchTrackedInput({
                 type: "pointer",
                 action: isDbl ? "dblclick" : "click",
                 nx: cursorNxNy.nx,
@@ -1235,7 +1297,7 @@ export function PortalRemoteStage({
         pendingMoveRef.current = null;
         const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
         const mods = mergeMods(e);
-        void onSendInput({
+        void dispatchTrackedInput({
           type: "pointer",
           action: "up",
           nx,
@@ -1249,7 +1311,7 @@ export function PortalRemoteStage({
         e.preventDefault();
         if (controlMode === "trackpad") {
           triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-          onSendInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
+          dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
         }
       }}
       onWheel={(e) => {
@@ -1284,14 +1346,9 @@ export function PortalRemoteStage({
         }
         e.preventDefault();
         if (e.key.length === 1 && mods.length === 0) {
-          onSendInput({ type: "text", text: e.key });
+          dispatchTrackedInput({ type: "text", text: e.key });
         } else {
-          onSendInput({
-            type: "key",
-            key: e.key,
-            action: "press",
-            ...(mods.length ? { modifiers: mods } : {}),
-          });
+          dispatchTrackedInput({ type: "key", key: e.key, action: "press", ...(mods.length ? { modifiers: mods } : {}) });
         }
         if (latchedMods.length) onConsumeLatchedMods();
       }}
@@ -1299,40 +1356,25 @@ export function PortalRemoteStage({
         if (controlMode === "view" || !item.canInteract) return;
         const clipText = e.clipboardData.getData("text/plain");
         if (clipText) {
-          e.preventDefault();
-          lastPasteAtRef.current = Date.now();
+          e.preventDefault(); lastPasteAtRef.current = Date.now();
           if (imeInputRef.current) imeInputRef.current.value = "";
-          onSendInput({ type: "text", text: clipText });
+          dispatchTrackedInput({ type: "text", text: clipText });
         }
       }}
     >
       <textarea
-        ref={imeInputRef}
-        className="portal-ime-sink"
-        aria-hidden="true"
-        tabIndex={-1}
-        autoComplete="off"
-        autoCorrect="off"
-        autoCapitalize="off"
-        spellCheck={false}
-        onCompositionStart={() => {
-          composingRef.current = true;
-        }}
+        ref={imeInputRef} className="portal-ime-sink" aria-hidden="true" tabIndex={-1}
+        autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+        onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={(e) => {
-          composingRef.current = false;
-          const committed = e.currentTarget.value || e.data || "";
-          e.currentTarget.value = "";
-          if (committed && controlMode !== "view" && item.canInteract) {
-            onSendInput({ type: "text", text: committed });
-          }
+          composingRef.current = false; const committed = e.currentTarget.value || e.data || ""; e.currentTarget.value = "";
+          if (committed && controlMode !== "view" && item.canInteract) dispatchTrackedInput({ type: "text", text: committed });
         }}
         onInput={(e) => {
-          if (composingRef.current) return;
-          const val = e.currentTarget.value;
-          e.currentTarget.value = "";
+          if (composingRef.current) return; const val = e.currentTarget.value; e.currentTarget.value = "";
           if (!val || controlMode === "view" || !item.canInteract) return;
           if (Date.now() - lastPasteAtRef.current < 80) return;
-          onSendInput({ type: "text", text: val });
+          dispatchTrackedInput({ type: "text", text: val });
         }}
       />
       {hasLiveFrame ? (
@@ -1340,6 +1382,20 @@ export function PortalRemoteStage({
       ) : (
         placeholder
       )}
+
+      {freezeBanner ? (
+        <div
+          className="inline-alert"
+          role="status"
+          data-testid="portal-freeze-banner"
+          style={{ position: "absolute", top: 10, left: 12, right: 12, zIndex: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <span><strong>{freezeBanner.title}</strong>：{freezeBanner.detail}</span>
+          <PocketButton size="sm" variant="soft" onClick={() => { setCanvasEpoch((e) => e + 1); setFreezeBanner(null); onSendInput({ type: "config", keyframe: true }); }}>
+            <RotateCcw size={12} /><span>重连画面</span>
+          </PocketButton>
+        </div>
+      ) : null}
 
       {renderStageOverlay ? renderStageOverlay(stageFrameRect) : null}
 
@@ -1374,93 +1430,15 @@ export function PortalRemoteStage({
       ) : null}
 
       {controlMode === "trackpad" && hasLiveFrame ? (
-        <div
-          className="portal-trackpad-bar"
-          onPointerDown={(e) => e.stopPropagation()}
-          onPointerUp={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <PocketButton
-            size="sm"
-            variant="soft"
-            onClick={() => {
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false);
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "left",
-                ...(latchedMods.length ? { modifiers: latchedMods } : {}),
-              });
-              if (latchedMods.length) onConsumeLatchedMods();
-            }}
-          >
-            左键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            onClick={() => {
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "right",
-                ...(latchedMods.length ? { modifiers: latchedMods } : {}),
-              });
-              if (latchedMods.length) onConsumeLatchedMods();
-            }}
-          >
-            右键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "middle",
-              });
-            }}
-          >
-            中键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant={dragLocked ? "primary" : "ghost"}
-            onClick={() => {
-              const next = !dragLocked;
-              setDragLocked(next);
-              onSendInput({
-                type: "pointer",
-                action: next ? "down" : "up",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "left",
-              });
-            }}
-          >
-            {dragLocked ? <Lock size={12} /> : <Unlock size={12} />}
-            <span>{dragLocked ? "松开拖拽" : "拖拽锁定"}</span>
+        <div className="portal-trackpad-bar" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+          <PocketButton size="sm" variant="soft" onClick={() => { triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false); dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left", ...(latchedMods.length ? { modifiers: latchedMods } : {}) }); if (latchedMods.length) onConsumeLatchedMods(); }}>左键</PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => { triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true); dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right", ...(latchedMods.length ? { modifiers: latchedMods } : {}) }); if (latchedMods.length) onConsumeLatchedMods(); }}>右键</PocketButton>
+          <PocketButton size="sm" variant="ghost" onClick={() => { dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "middle" }); }}>中键</PocketButton>
+          <PocketButton size="sm" variant={dragLocked ? "primary" : "ghost"} onClick={() => { const next = !dragLocked; setDragLocked(next); dispatchTrackedInput({ type: "pointer", action: next ? "down" : "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" }); }}>
+            {dragLocked ? <Lock size={12} /> : <Unlock size={12} />}<span>{dragLocked ? "松开拖拽" : "拖拽锁定"}</span>
           </PocketButton>
           {Math.abs(zoom - 1) > 0.01 ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                onZoomChange(1);
-                onPanChange({ x: 0, y: 0 });
-              }}
-            >
-              <RotateCcw size={12} />
-              <span>{Math.round(zoom * 100)}%</span>
-            </PocketButton>
+            <PocketButton size="sm" variant="ghost" onClick={() => { onZoomChange(1); onPanChange({ x: 0, y: 0 }); }}><RotateCcw size={12} /><span>{Math.round(zoom * 100)}%</span></PocketButton>
           ) : null}
         </div>
       ) : null}

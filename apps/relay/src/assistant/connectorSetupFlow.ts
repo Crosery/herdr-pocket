@@ -6,9 +6,9 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   CONNECTOR_SETUP_TOOL_NAME, DYNAMIC_CONNECTOR_OWNED_TOOLS, connectorTemplateAllowsEndpoint,
-  containsAnyPlaintextSecret, getConnectorSetupTemplate, getUnlockedToolsForConnectorKind,
-  hasUnsafeEndpointCredentials, isValidConnectorSetupId, maskSecretPreview, normalizeConnectorKind,
-  redactSecretPatterns, resolveConnectorQrPlatform, sanitizeConnectorAuthScopesMode, sanitizeConnectorQrUrl,
+  containsAnyPlaintextSecret, getConnectorQuickAuthMeta, getConnectorSetupTemplate, getUnlockedToolsForConnectorKind,
+  hasUnsafeEndpointCredentials, isValidConnectorQuickAuthMode, isValidConnectorSetupId, maskSecretPreview, normalizeConnectorKind,
+  redactSecretPatterns, resolveConnectorQrPlatform, resolveDefaultConnectorQuickAuthMode, sanitizeConnectorAuthScopesMode, sanitizeConnectorQrUrl,
   sanitizeConnectorSetupCard, sanitizeConnectorSetupFieldSpec,
   type AssistantConnectorConfig, type AssistantConnectorKind, type AssistantItem, type ConnectorReadyEvent,
   type ConnectorSetupCardPayload, type ConnectorSetupConfiguredVia, type ConnectorSetupFieldSpec,
@@ -33,42 +33,22 @@ const QR_PREWARM_WAIT_MS = 3_500;
 const IM_CONNECTOR_KINDS = new Set<AssistantConnectorKind>(["feishu", "wechat", "wecom", "dingtalk", "qq"]);
 
 export interface PersistedConnectorSetupRecord {
-  setupId: string;
-  itemId: string;
-  connectorKind: AssistantConnectorKind;
-  connectorId?: string;
-  resumeTask?: string;
-  status: ConnectorSetupCardPayload["status"];
-  createdAt: number;
-  updatedAt: number;
-  connectedAt?: number;
-  configuredVia?: ConnectorSetupConfiguredVia;
-  resumedAt?: number;
-  resumeMailboxId?: string;
+  setupId: string; itemId: string; connectorKind: AssistantConnectorKind; connectorId?: string; resumeTask?: string;
+  status: ConnectorSetupCardPayload["status"]; createdAt: number; updatedAt: number; connectedAt?: number;
+  configuredVia?: ConnectorSetupConfiguredVia; resumedAt?: number; resumeMailboxId?: string;
 }
 
 export interface ConnectorSetupFlowDeps {
-  store: Store;
-  config: ConfigStore;
-  connectorTester: ConnectorTester;
-  turnMailbox: TurnMailbox;
-  now?: () => number;
-  getItemById: (id: string) => AssistantItem | undefined;
-  upsertItem: (item: AssistantItem) => AssistantItem;
+  store: Store; config: ConfigStore; connectorTester: ConnectorTester; turnMailbox: TurnMailbox; now?: () => number;
+  getItemById: (id: string) => AssistantItem | undefined; upsertItem: (item: AssistantItem) => AssistantItem;
   broadcastConnectorReady: (event: ConnectorReadyEvent, item?: AssistantItem) => void;
-  onConfigMutated: (by: string, reason: string) => void;
-  onWakeMainMailbox: () => void;
-  verifyImCredentials?: (
-    kind: AssistantConnectorKind,
-    values: Record<string, string>,
-    secrets: Record<string, string>,
-    existingConnectorId?: string,
-  ) => Promise<ImCredentialVerifyResult | null>;
+  onConfigMutated: (by: string, reason: string) => void; onWakeMainMailbox: () => void;
+  verifyImCredentials?: (kind: AssistantConnectorKind, values: Record<string, string>, secrets: Record<string, string>, existingConnectorId?: string) => Promise<ImCredentialVerifyResult | null>;
   prewarmQrProvision?: (platform: SocialQrPlatform, actor: string, waitMs: number) => Promise<SocialProvisionAttemptView | null>;
   cancelQrProvision?: (attemptId: string) => void;
-  getFeishuBridge?: () => FeishuUserBridgeAdapter | null;
-  dynamicFetch?: typeof fetch;
-  dynamicLookup?: LookupFn;
+  prewarmQuickAuth?: (kind: AssistantConnectorKind, actor: string, waitMs: number) => Promise<{ attemptId?: string; actionLabel?: string; url?: string; userCode?: string; expiresAt?: number } | null>;
+  cancelQuickAuth?: (attemptId: string) => void;
+  getFeishuBridge?: () => FeishuUserBridgeAdapter | null; dynamicFetch?: typeof fetch; dynamicLookup?: LookupFn;
 }
 
 const dynDef = (name: string, description: string, actions: readonly string[], extra: Record<string, unknown> = {}): ToolDef => ({
@@ -215,7 +195,10 @@ export class ConnectorSetupFlow {
     this.unsubscribeConfig = undefined;
     for (const timer of this.prewarmTimers) clearTimeout(timer);
     this.prewarmTimers.clear();
-    for (const attemptId of this.prewarmedAttempts.values()) this.deps.cancelQrProvision?.(attemptId);
+    for (const attemptId of this.prewarmedAttempts.values()) {
+      if (attemptId.startsWith("cqa_")) this.deps.cancelQuickAuth?.(attemptId);
+      else this.deps.cancelQrProvision?.(attemptId);
+    }
     this.prewarmedAttempts.clear();
   }
 
@@ -298,7 +281,8 @@ export class ConnectorSetupFlow {
       : [...template.requiredPermissions];
     const quickAuthRaw = rawInput.quickAuthMode ?? rawInput.quick_auth_mode;
     const quickAuthMode: ConnectorSetupQuickAuthMode =
-      quickAuthRaw === "oauth" || quickAuthRaw === "qr" || quickAuthRaw === "vault_form" ? quickAuthRaw : template.quickAuthMode;
+      isValidConnectorQuickAuthMode(quickAuthRaw) ? quickAuthRaw : resolveDefaultConnectorQuickAuthMode(kind);
+    const qaMeta = getConnectorQuickAuthMeta(kind);
     const qrPlatform = resolveConnectorQrPlatform(rawInput.qrPlatform ?? rawInput.qr_platform ?? template.qrPlatform ?? (quickAuthMode === "qr" ? kind : undefined));
     const authScopesMode = sanitizeConnectorAuthScopesMode(rawInput.authScopesMode ?? rawInput.auth_scopes_mode) ?? template.authScopesMode;
     const resumeTaskRaw =
@@ -315,6 +299,12 @@ export class ConnectorSetupFlow {
       requiredPermissions: requiredPermissions.length ? requiredPermissions : [...template.requiredPermissions],
       fields: fields.length ? fields : template.fields.map((f) => ({ ...f })),
       quickAuthMode,
+      quickAuthActionLabel: typeof rawInput.quickAuthActionLabel === "string" && rawInput.quickAuthActionLabel.trim() ? rawInput.quickAuthActionLabel : qaMeta.quickAuthActionLabel,
+      ...(typeof rawInput.quickAuthUrl === "string" ? { quickAuthUrl: rawInput.quickAuthUrl } : qaMeta.quickAuthUrl ? { quickAuthUrl: qaMeta.quickAuthUrl } : {}),
+      ...(typeof rawInput.deviceUserCode === "string" ? { deviceUserCode: rawInput.deviceUserCode } : {}),
+      ...(qaMeta.quickAuthPresets?.length ? { quickAuthPresets: qaMeta.quickAuthPresets } : {}),
+      ...(typeof rawInput.quickAuthAttemptId === "string" ? { quickAuthAttemptId: rawInput.quickAuthAttemptId } : {}),
+      ...(typeof rawInput.quickAuthExpiresAt === "number" ? { quickAuthExpiresAt: rawInput.quickAuthExpiresAt } : {}),
       ...(qrPlatform ? { qrPlatform } : {}),
       ...(typeof rawInput.provisionAttemptId === "string" ? { provisionAttemptId: rawInput.provisionAttemptId } : {}),
       ...(typeof rawInput.qrUrl === "string" ? { qrUrl: rawInput.qrUrl } : {}),
@@ -329,54 +319,51 @@ export class ConnectorSetupFlow {
     const item = this.deps.upsertItem({ id: itemId, ts: now, role: "assistant", text: "", via: "text", connectorSetupCard: card });
     const ledger = this.loadLedger();
     ledger[setupId] = {
-      setupId,
-      itemId: item.id,
-      connectorKind: kind,
-      ...(card.connectorId ? { connectorId: card.connectorId } : {}),
-      ...(card.resumeTask ? { resumeTask: card.resumeTask } : {}),
-      status: "pending",
-      createdAt: now,
-      updatedAt: now,
+      setupId, itemId: item.id, connectorKind: kind, ...(card.connectorId ? { connectorId: card.connectorId } : {}),
+      ...(card.resumeTask ? { resumeTask: card.resumeTask } : {}), status: "pending", createdAt: now, updatedAt: now,
     };
     this.saveLedger(ledger);
     const prewarmPromise =
       quickAuthMode === "qr" && qrPlatform && !card.qrUrl && this.deps.prewarmQrProvision
-        ? this.prewarmCardQr(setupId, item.id, qrPlatform)
-        : undefined;
+        ? this.prewarmCardQr(setupId, item.id, qrPlatform) : undefined;
     return {
-      setupId,
-      item,
-      card,
-      ...(prewarmPromise ? { prewarmPromise } : {}),
-      out:
-        quickAuthMode === "qr"
-          ? `已在对话中向用户展示「${card.title}」一键授权与扫码接入卡片（setupId=${setupId}，status=pending）。用户点击授权或扫码确认后，系统会自动解锁能力并续跑原任务，请简短告知用户直接点卡片按钮或扫码完成即可。`
-          : `已在对话中向用户展示「${card.title}」内联接入卡片（setupId=${setupId}，status=pending）。用户填好并校验通过后，系统会自动解锁能力并续跑原任务，请简短告知用户直接在卡片中完成接入即可。`,
+      setupId, item, card, ...(prewarmPromise ? { prewarmPromise } : {}),
+      out: quickAuthMode === "qr"
+        ? `已在对话中向用户展示「${card.title}」一键授权与扫码接入卡片（setupId=${setupId}，status=pending）。用户点击授权或扫码确认后，系统会自动解锁能力并续跑原任务，请简短告知用户直接点卡片按钮或扫码完成即可。`
+        : `已在对话中向用户展示「${card.title}」一键快捷接入卡片（setupId=${setupId}，status=pending）。用户点击按钮完成接入后，系统会自动解锁能力并续跑原任务，请简短告知用户直接在卡片中一键完成即可。`,
       step: `已发接入卡 · ${card.title}`,
     };
   }
 
-  /** Awaits bounded QR pre-warming BEFORE broadcasting frame-0 so viewers immediately receive `qrUrl` & `provisionAttemptId`. */
+  /** Awaits bounded QR or Quick-Auth pre-warming BEFORE broadcasting frame-0 so viewers immediately receive actionable 1-click metadata. */
   async requestSetupReady(rawInput: Record<string, unknown>, ctx: { fallbackResumeTask?: string } = {}) {
     const kind = normalizeConnectorKind(rawInput.connectorKind ?? rawInput.kind ?? rawInput.connector_kind);
     const tpl = kind ? getConnectorSetupTemplate(kind) : undefined;
     const quickAuthRaw = rawInput.quickAuthMode ?? rawInput.quick_auth_mode;
     const quickAuthMode: ConnectorSetupQuickAuthMode | undefined =
-      quickAuthRaw === "oauth" || quickAuthRaw === "qr" || quickAuthRaw === "vault_form" ? quickAuthRaw : tpl?.quickAuthMode;
+      isValidConnectorQuickAuthMode(quickAuthRaw) ? quickAuthRaw : (kind ? resolveDefaultConnectorQuickAuthMode(kind) : undefined);
     const qrPlatform = resolveConnectorQrPlatform(rawInput.qrPlatform ?? rawInput.qr_platform ?? tpl?.qrPlatform ?? (quickAuthMode === "qr" ? kind : undefined));
     const alreadyConnected = Boolean(kind && rawInput.force !== true && this.deps.config.effective().connectors.some((c) => c.kind === kind && isConnectorConfiguredAndConnected(c, this.deps.config.hasConnectorVaultSecret(c.id))));
     let prewarmedView: SocialProvisionAttemptView | null = null;
+    let quickPrewarm: { attemptId?: string; actionLabel?: string; url?: string; userCode?: string; expiresAt?: number } | null = null;
     if (!this.disposed && !alreadyConnected && quickAuthMode === "qr" && qrPlatform && typeof rawInput.qrUrl !== "string" && this.deps.prewarmQrProvision) {
       prewarmedView = await this.racePrewarmQr(qrPlatform);
+    } else if (!this.disposed && !alreadyConnected && kind && quickAuthMode === "device_flow" && typeof rawInput.quickAuthAttemptId !== "string" && this.deps.prewarmQuickAuth) {
+      quickPrewarm = await this.deps.prewarmQuickAuth(kind, "connector_setup_card", QR_PREWARM_WAIT_MS).catch(() => null);
     }
     const safeQrUrl = prewarmedView?.id && qrPlatform ? sanitizeConnectorQrUrl(prewarmedView.qrUrl, qrPlatform) : undefined;
     const enrichedInput = prewarmedView?.id && safeQrUrl
       ? { ...rawInput, provisionAttemptId: prewarmedView.id, qrUrl: safeQrUrl, ...(typeof prewarmedView.expiresAt === "number" ? { qrExpiresAt: prewarmedView.expiresAt } : {}) }
-      : rawInput;
+      : quickPrewarm
+        ? { ...rawInput, ...(quickPrewarm.actionLabel ? { quickAuthActionLabel: quickPrewarm.actionLabel } : {}), ...(quickPrewarm.url ? { quickAuthUrl: quickPrewarm.url } : {}), ...(quickPrewarm.userCode ? { deviceUserCode: quickPrewarm.userCode } : {}), ...(quickPrewarm.attemptId ? { quickAuthAttemptId: quickPrewarm.attemptId } : {}), ...(typeof quickPrewarm.expiresAt === "number" ? { quickAuthExpiresAt: quickPrewarm.expiresAt } : {}) }
+        : rawInput;
     const res = this.requestSetup(enrichedInput, ctx);
     if (prewarmedView?.id && safeQrUrl) {
       if (res.setupId && !res.alreadyConnected && !this.disposed) this.prewarmedAttempts.set(res.setupId, prewarmedView.id);
       else this.deps.cancelQrProvision?.(prewarmedView.id);
+    } else if (quickPrewarm?.attemptId) {
+      if (res.setupId && !res.alreadyConnected && !this.disposed) this.prewarmedAttempts.set(res.setupId, quickPrewarm.attemptId);
+      else this.deps.cancelQuickAuth?.(quickPrewarm.attemptId);
     } else if (res.prewarmPromise) {
       const updatedCard = await res.prewarmPromise;
       if (updatedCard && res.item) {
@@ -426,7 +413,7 @@ export class ConnectorSetupFlow {
     kind: AssistantConnectorKind,
     connectorId: string,
     label?: string,
-    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string; sourceAttemptId?: string } = {},
+    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string; sourceAttemptId?: string; webhookUrl?: string } = {},
   ): ConnectorReadyEvent {
     const existing = this.deps.config.effective().connectors.find((c) => c.id === connectorId);
     const connector: AssistantConnectorConfig = existing ?? {
@@ -439,6 +426,7 @@ export class ConnectorSetupFlow {
       configuredVia: opts.configuredVia ?? "inline_card",
       ...(opts.targetSetupId ? { targetSetupId: opts.targetSetupId } : {}),
       ...(opts.sourceAttemptId ? { sourceAttemptId: opts.sourceAttemptId } : {}),
+      ...(opts.webhookUrl ? { webhookUrl: opts.webhookUrl } : {}),
     });
   }
 
@@ -494,13 +482,17 @@ export class ConnectorSetupFlow {
 
     const failCard = (rawMessage: string): ConnectorSetupSubmitResult => {
       const safeMessage = redactSecretPatterns(rawMessage, allPlainSecrets).trim() || "连通性校验未通过，请核对后重试";
+      const qaMeta = getConnectorQuickAuthMeta(kind);
       const nextCard = sanitizeConnectorSetupCard(
         existingCard
           ? { ...existingCard, status: "failed", statusMessage: safeMessage }
           : {
               setupId, connectorKind: kind, title: template.title, reason: template.defaultReason,
               requiredPermissions: [...template.requiredPermissions], fields: template.fields.map((f) => ({ ...f })),
-              quickAuthMode: template.quickAuthMode, status: "failed", statusMessage: safeMessage,
+              quickAuthMode: resolveDefaultConnectorQuickAuthMode(kind), quickAuthActionLabel: qaMeta.quickAuthActionLabel,
+              ...(qaMeta.quickAuthUrl ? { quickAuthUrl: qaMeta.quickAuthUrl } : {}),
+              ...(qaMeta.quickAuthPresets?.length ? { quickAuthPresets: qaMeta.quickAuthPresets } : {}),
+              status: "failed", statusMessage: safeMessage,
             },
         allPlainSecrets,
       );
@@ -671,6 +663,7 @@ export class ConnectorSetupFlow {
     configuredVia: ConnectorSetupConfiguredVia;
     targetSetupId?: string;
     sourceAttemptId?: string;
+    webhookUrl?: string;
     deferWake?: boolean;
     scheduleMicrotaskWake?: boolean;
   }): ConnectorReadyEvent {
@@ -691,7 +684,10 @@ export class ConnectorSetupFlow {
       const prewarmId = this.prewarmedAttempts.get(rec.setupId);
       if (prewarmId) {
         this.prewarmedAttempts.delete(rec.setupId);
-        if (prewarmId !== opts.sourceAttemptId) this.deps.cancelQrProvision?.(prewarmId);
+        if (prewarmId !== opts.sourceAttemptId) {
+          if (prewarmId.startsWith("cqa_")) this.deps.cancelQuickAuth?.(prewarmId);
+          else this.deps.cancelQrProvision?.(prewarmId);
+        }
       }
 
       matchedSetupIds.push(rec.setupId);
@@ -713,6 +709,7 @@ export class ConnectorSetupFlow {
           configuredVia,
           unlockedTools,
           ...(connector.accountHint ? { accountHint: connector.accountHint } : {}),
+          ...(opts.webhookUrl ? { webhookUrl: opts.webhookUrl } : connector.kind === "webhook" && connector.endpoint ? { webhookUrl: connector.endpoint } : {}),
         });
         const updatedItem = this.deps.upsertItem({ ...item, connectorSetupCard: nextCard });
         if (!firstUpdatedItem) firstUpdatedItem = updatedItem;
