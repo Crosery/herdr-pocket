@@ -52,9 +52,11 @@ import {
   NATIVE_UDP_STAGGER_AFTER_TCP_MS,
   canRunNativeUdpPunch,
   computeWebRtcStaggerMs,
+  desktopRouteMemory,
   openNativeTcpOrMappedTunnel,
   openNativeUdpP2pTunnel,
   prepareOfferTcpEndpoints,
+  routeKeyForEndpoint,
   type UdpPunchSignaler,
 } from "./directNativeP2p";
 export type { UdpPunchSignaler };
@@ -2053,27 +2055,24 @@ export class DirectLink {
       return new DirectLink(to, win, handlers);
     }
 
-    // HTTPS browser origins block cleartext ws:// to private/VPN IPs: use standards-based WebRTC STUN P2P directly.
     if (httpsBrowser) {
-      if (!signalWebRtc) {
-        throw new DirectError("unsupported", "未提供 WebRTC 信令通道");
-      }
-      logger.info("link.direct", `probing WebRTC P2P for ${to}`);
-      const win = await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, undefined, relayStunUrls);
-      return new DirectLink(to, win, handlers);
+      if (!signalWebRtc) throw new DirectError("unsupported", "未提供 WebRTC 信令通道");
+      logger.info("link.direct", `probing WebRTC direct for ${to}`);
+      return new DirectLink(to, await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, undefined, relayStunUrls), handlers);
     }
 
-    const endpoints = prepareOfferTcpEndpoints(offer);
+    const routePref = desktopRouteMemory.getRoutePreference();
+    if (!preferLoopback && routePref === "relay_only") throw new DirectError("offline", "当前链路策略为「仅中继」，已跳过直连探测");
+    const endpoints = prepareOfferTcpEndpoints(offer, { hostId: to, preference: routePref });
     const candidates = endpoints.length > 0 ? endpoints.map((e) => e.host) : (offer ? [...offer.addrs] : []);
+    const dialStartedAt = Date.now();
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const waiters: Array<() => void> = [];
     let settled = false;
     const cancelStaggers = () => { for (const t of timers) clearTimeout(t); timers.length = 0; for (const wake of waiters.splice(0)) wake(); };
     const stagger = (ms: number) => new Promise<void>((resolve) => { if (settled || ms <= 0) { resolve(); return; } waiters.push(resolve); timers.push(setTimeout(resolve, ms)); });
     const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
-    const rtcAttempt = new AbortController();
-    const udpAttempt = new AbortController();
-    const tcpAttempt = new AbortController();
+    const rtcAttempt = new AbortController(), udpAttempt = new AbortController(), tcpAttempt = new AbortController();
     const hasNative = native.available();
     const canNativeUdp = canRunNativeUdpPunch(offer, { hasNative, hasSignalUdpPunch: Boolean(signalUdpPunch), preferLoopback, httpsBrowser });
     if (offer && endpoints.length > 0) {
@@ -2159,19 +2158,18 @@ export class DirectLink {
         ),
       );
       cancelStaggers();
+      if (win.kind === "ws" && win.displayAddr) {
+        const epKind = win.endpointKind === "vpn" || win.endpointKind === "mapped_public" || win.endpointKind === "public" ? win.endpointKind : "lan";
+        desktopRouteMemory.recordSuccess(to, "default", routeKeyForEndpoint({ host: win.displayAddr, port: win.port, kind: epKind }), Math.max(1, Date.now() - dialStartedAt));
+      }
       return new DirectLink(to, win, handlers);
     } catch (agg) {
-      settled = true;
-      cancelStaggers();
+      settled = true; cancelStaggers();
+      for (const ep of endpoints) desktopRouteMemory.recordFailure(to, "default", routeKeyForEndpoint(ep));
       if (agg && typeof agg === "object" && "errors" in agg && Array.isArray((agg as { errors: unknown[] }).errors)) {
-        throw summarizeDirectOpenErrors(
-          (agg as { errors: unknown[] }).errors,
-          racers.map((r) => r.label),
-        );
+        throw summarizeDirectOpenErrors((agg as { errors: unknown[] }).errors, racers.map((r) => r.label));
       }
-      throw agg instanceof DirectError
-        ? agg
-        : new DirectError("offline", agg instanceof Error ? agg.message : "无法直连这台电脑");
+      throw agg instanceof DirectError ? agg : new DirectError("offline", agg instanceof Error ? agg.message : "无法直连这台电脑");
     }
   }
 

@@ -22,11 +22,15 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import Svg, { Path } from "react-native-svg";
 import {
   DIRECT_PORTAL_FS_PREFIX,
+  PORTAL_PULSE_INTERVAL_MS,
+  PORTAL_SHARP_HOLD_PRESET,
   PortalFrameProgress,
+  sanitizePortalPulseMessage,
   type Agent,
   type BrowserCursorOverlay,
   type ComputerUseOwnership,
   type Device,
+  type DirectRoutePreference,
   type FileEntry,
   type HostPortalCapabilities,
   type PortalComputerUseState,
@@ -34,10 +38,14 @@ import {
   type PortalHeartbeatPayload,
   type PortalInputAction,
   type PortalItem,
+  type PortalMobileZoomMode,
   type PortalStreamEvent,
   type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
+import { MobilePortalFreezeWatch, type MobileFreezeBannerState } from "../lib/portalFreezeWatch";
+import { mobileRouteMemory } from "../lib/routeMemory";
+import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import {
@@ -1810,6 +1818,13 @@ function MobilePortalModalContent({
     setControlModeState(normalizeMobilePortalControlMode(savedControlMode));
   }, [savedControlMode]);
   const [presetId, setPresetId] = useState<MobilePortalPreset["id"]>(DEFAULT_MOBILE_PORTAL_PRESET_ID);
+  const [sharpHoldActive, setSharpHoldActive] = useState(false);
+  const [zoomMode, setZoomMode] = useState<PortalMobileZoomMode>("fit");
+  const [hideRemoteCursor, setHideRemoteCursor] = useState(false);
+  const [routePref, setRoutePref] = useState<DirectRoutePreference>(() => mobileRouteMemory.getRoutePreference());
+  const [freezeBanner, setFreezeBanner] = useState<MobileFreezeBannerState | null>(null);
+  const [surfaceEpoch, setSurfaceEpoch] = useState(0);
+  const freezeWatchRef = useRef<MobilePortalFreezeWatch | null>(null);
   const [viewport, setViewport] = useState<PortalViewportTransform>(INITIAL_VIEWPORT);
   const [fullscreen, setFullscreen] = useState(false);
   const [landscapeRotated, setLandscapeRotated] = useState(false);
@@ -2024,9 +2039,8 @@ function MobilePortalModalContent({
   const handleStageVisualReady = useCallback((dims: { width?: number; height?: number }) => {
     frameSizeRef.current = dims;
     setHasFrame(true);
-    setFrameDims((prev) =>
-      prev.width === dims.width && prev.height === dims.height ? prev : dims,
-    );
+    freezeWatchRef.current?.recordRenderedFrame();
+    setFrameDims((prev) => (prev.width === dims.width && prev.height === dims.height ? prev : dims));
   }, []);
 
   const fetchFrameOnce = useCallback(async () => {
@@ -2188,6 +2202,17 @@ function MobilePortalModalContent({
       };
     };
 
+    const fw = new MobilePortalFreezeWatch({
+      portalId: active.id,
+      callbacks: {
+        onBannerChange: setFreezeBanner,
+        onRebuildSurface: (nextEpoch) => { setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); capture(); },
+        onViewerLog: (entry) => { void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", viewerLog: entry } as unknown as PortalInputAction }).catch(() => {}); },
+      },
+    });
+    freezeWatchRef.current = fw;
+    const freezeTimer = setInterval(() => { if (alive) fw.evaluate(); }, PORTAL_PULSE_INTERVAL_MS);
+
     const unsub = subscribe(
       deviceId,
       "portal",
@@ -2195,6 +2220,8 @@ function MobilePortalModalContent({
       (raw) => {
         const ev = raw as Partial<PortalStreamEvent>;
         if (!alive || !ev) return;
+        const pulse = sanitizePortalPulseMessage(raw);
+        if (pulse && pulse.portalId === active.id) { fw.recordPulse(pulse); return; }
         if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
           if (ev.action === "opened" || ev.action === "closed") {
             lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`);
@@ -2204,25 +2231,19 @@ function MobilePortalModalContent({
         } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
           setHeartbeat(ev as PortalHeartbeatPayload);
           if (ev.idle && !capturing && progress.requestRepair(ev.lastSentSeq)) capture();
-        } else if (
-          ev.kind === "portal_frame" &&
-          ev.portalId === active.id &&
-          (Boolean(ev.data) || Boolean(ev.rawBytes?.byteLength))
-        ) {
+        } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.data) || Boolean(ev.rawBytes?.byteLength))) {
           const f = ev as PortalFramePayload;
+          fw.recordPacketReceived();
           if (!progress.accept(f.seq)) return;
-          lastFrameRef.current = f;
-          frameSizeRef.current = { width: f.width, height: f.height };
+          lastFrameRef.current = f; frameSizeRef.current = { width: f.width, height: f.height };
           stageRef.current?.pushFrame(f);
         }
       },
     );
     streamSubRef.current = unsub;
     return () => {
-      alive = false;
-      ackSinkRef.current = null;
-      streamSubRef.current = null;
-      unsub();
+      alive = false; clearInterval(freezeTimer); freezeWatchRef.current = null; setFreezeBanner(null);
+      ackSinkRef.current = null; streamSubRef.current = null; unsub();
     };
   }, [active?.id, active?.kind, active?.url, deviceId, visible]);
 
@@ -3001,12 +3022,33 @@ function MobilePortalModalContent({
     setViewport(clamped);
   };
 
-  const sendTypedText = () => {
+    const handleSelectZoomMode = (mode: PortalMobileZoomMode) => {
+    setZoomMode(mode);
+    const nextZoom = mode === "fit" ? PORTAL_ZOOM_MIN : mode === "fill" ? 1.35 : 2;
+    const clamped = gestureClassifierRef.current.setViewport({ zoom: nextZoom, panX: 0, panY: 0 });
+    viewportRef.current = clamped; setViewport(clamped);
+  };
+  const handleToggleHideRemoteCursor = () => {
+    const next = !hideRemoteCursor; setHideRemoteCursor(next);
+    if (!active) return;
+    void sendInput({ type: "config", showCursor: !next });
+  };
+  const handleToggleSharpHold = () => {
+    const next = !sharpHoldActive; setSharpHoldActive(next);
+    if (!active) return;
+    const cfg = next ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
+    streamSubRef.current?.updateParams?.({ portalId: active.id, fps: cfg.fps, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: !hideRemoteCursor, binaryFrames: true });
+    void sendInput({ type: "config", fps: cfg.fps, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: !hideRemoteCursor, qualityMode: next ? "sharp_hold" : "hd60" } as unknown as PortalInputAction);
+  };
+  const handleSelectRoutePref = (pref: DirectRoutePreference) => {
+    const next = mobileRouteMemory.setRoutePreference(pref); setRoutePref(next);
+    if (next !== "relay_only" && deviceId) ensureDirectLinkNow(deviceId);
+  };
+  const sendTypedText = (appendEnter = false) => {
     if (!canSendMobilePortalInput(active, { type: "text" })) return;
-    const txt = textInput;
-    if (!txt) return;
+    const txt = textInput; if (!txt) return;
     setTextInput("");
-    void sendInput({ type: "text", text: txt });
+    void sendInput({ type: "text", text: txt }).then(() => { if (appendEnter) void sendInput({ type: "key", key: "Enter", action: "press" }); });
   };
 
   const renderRemoteStageSurface = (isFull: boolean) => {
@@ -3039,15 +3081,7 @@ function MobilePortalModalContent({
             transform: rotated ? [{ rotate: "90deg" }] : undefined,
           }}
         >
-          <PortalFrameStage
-            ref={stageRef}
-            deviceId={deviceId}
-            zoom={zoom}
-            panOffsetX={panOffsetX}
-            panOffsetY={panOffsetY}
-            onAckFrame={handleStageAckFrame}
-            onFrameVisualReady={handleStageVisualReady}
-          />
+          <PortalFrameStage key={surfaceEpoch} ref={stageRef} deviceId={deviceId} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onAckFrame={handleStageAckFrame} onFrameVisualReady={handleStageVisualReady} />
           {hasFrame && active ? (
             <MobileAiCursorOverlay
               portalId={active.id}
@@ -3181,72 +3215,19 @@ function MobilePortalModalContent({
     );
   };
 
-  const renderKeyboardDock = (insideFullscreen: boolean) => {
-    if (!keyboardOpen || readOnlySpace) return null;
-    return (
-      <View
-        style={{
-          gap: space.xs,
-          paddingHorizontal: space.md,
-          paddingVertical: space.sm,
-          borderRadius: insideFullscreen ? radius.md : 0,
-          backgroundColor: insideFullscreen ? p.glass : p.surface,
-          borderTopWidth: insideFullscreen ? 1 : 1,
-          borderWidth: insideFullscreen ? 1 : 0,
-          borderColor: p.divider,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <TextInput
-            value={textInput}
-            onChangeText={setTextInput}
-            editable={cuInteractive}
-            autoFocus={!insideFullscreen}
-            returnKeyType="send"
-            onSubmitEditing={sendTypedText}
-            placeholder={cuInteractive ? "输入文字发送到远端…" : "请先点击「接管」后再输入"}
-            placeholderTextColor={p.faint}
-            style={{
-              flex: 1,
-              height: 38,
-              paddingHorizontal: 12,
-              borderRadius: radius.sm,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              color: p.ink,
-              fontSize: 13.5,
-            }}
-          />
-          <PocketButton size="sm" disabled={!cuInteractive || !textInput} onPress={sendTypedText}>
-            发送
-          </PocketButton>
-          <PocketButton size="sm" variant="soft" disabled={!cuInteractive} onPress={() => sendQuickKey("Enter")}>
-            回车
-          </PocketButton>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="退格"
-            disabled={!cuInteractive}
-            onPress={() => sendQuickKey("Backspace")}
-            style={({ pressed }) => ({
-              width: 36,
-              height: 36,
-              borderRadius: radius.sm,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              opacity: cuInteractive ? 1 : 0.45,
-            })}
-          >
-            <MaterialCommunityIcons name="backspace-outline" size={17} color={p.ink} />
-          </Pressable>
-        </View>
-      </View>
-    );
-  };
+  const renderKeyboardDock = (insideFullscreen: boolean) => (
+    <MobilePortalControlsBar
+      palette={p} insideFullscreen={insideFullscreen} readOnlySpace={readOnlySpace} cuInteractive={cuInteractive}
+      keyboardOpen={keyboardOpen} textInput={textInput} onChangeText={setTextInput}
+      onSendText={(appendEnter) => sendTypedText(appendEnter)} onSendQuickKey={(key) => sendQuickKey(key)}
+      zoomMode={zoomMode} onSelectZoomMode={handleSelectZoomMode}
+      hideRemoteCursor={hideRemoteCursor} onToggleHideRemoteCursor={handleToggleHideRemoteCursor}
+      sharpHoldActive={sharpHoldActive} onToggleSharpHold={handleToggleSharpHold}
+      routePreference={routePref} onSelectRoutePreference={handleSelectRoutePref}
+      freezeBanner={freezeBanner}
+      onManualRebuild={() => { setSurfaceEpoch((e) => e + 1); stageRef.current?.reset(); void sendInput({ type: "config", keyframe: true }); }}
+    />
+  );
 
   const controlActionLabel = portalControlState.controlActionLabel;
   const controlActionIcon = !cuInteractive

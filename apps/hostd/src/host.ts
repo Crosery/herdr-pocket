@@ -49,6 +49,7 @@ import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
   FILES_LIMITS,
+  HOST_WS_CLOSE_REPLACED_CODE,
   SILENT_USAGE_SAMPLE_LIMIT,
   SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
@@ -2834,16 +2835,17 @@ export class Host {
       // the proxy while the relay restarted left the socket connecting forever, never retrying.
       ws.terminate();
     });
-    ws.on("close", (code) => {
+    ws.on("close", (code, reasonBuf) => {
       clearInterval(beat);
       if (this.ws !== ws) return;
-      this.ws = null;
-      this.welcomedSocket = null;
-      // EB-21: fail pending relay RPC calls immediately rather than stranding callers until timeout.
+      this.ws = null; this.welcomedSocket = null;
       this.failAllCalls("offline: relay connection closed");
-      // Streams of direct links do not need the relay.
       this.stopStreams((id) => !this.streamReply.has(id));
-      if (code === 4001) {
+      const closeReason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
+      if (code === HOST_WS_CLOSE_REPLACED_CODE) {
+        this.log(`relay closed socket with code ${HOST_WS_CLOSE_REPLACED_CODE} (${closeReason || "replaced"}): another hostd instance took over this device; stopping reconnect loop.`);
+        this.stopped = true;
+      } else if (code === 4001) {
         this.log("this computer was removed from the relay. Run `herdr-pocket login` to pair again.");
         this.stopped = true;
       }
@@ -2852,10 +2854,7 @@ export class Host {
       this.reconnectAttempt += 1;
       this.log(`disconnected, retrying in ${(delayMs / 1000).toFixed(1)}s`);
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        this.connect();
-      }, delayMs);
+      this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, delayMs);
       this.reconnectTimer.unref?.();
     });
     ws.on("error", () => {});

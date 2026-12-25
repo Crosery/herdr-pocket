@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Lock, RotateCcw, Unlock } from "lucide-react";
-import type { PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import type { PortalFramePayload, PortalInputAction, PortalItem, PortalViewerLogEntry } from "@herdr-pocket/protocol";
+import { PORTAL_PULSE_INTERVAL_MS } from "@herdr-pocket/protocol";
+import { PortalFreezeWatch, PortalInputWatch, type FreezeBannerState } from "../lib/portalFreezeWatch";
 import {
   trackBrowserBlankStage,
   trackBrowserCursorState,
@@ -136,6 +138,9 @@ export function PortalRemoteStage({
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const [freezeBanner, setFreezeBanner] = useState<FreezeBannerState | null>(null);
+  const freezeWatchRef = useRef<PortalFreezeWatch | null>(null);
+  const inputWatchRef = useRef<PortalInputWatch | null>(null);
   const forceDirect2dRef = useRef(false);
   const rendererRef = useRef<PortalCrispRenderer | null>(null);
   const videoDecoderRef = useRef<PortalWebCodecsDecoder | null>(null);
@@ -144,6 +149,15 @@ export function PortalRemoteStage({
   const latestVideoIncomingRef = useRef<PortalFramePayload | null>(null);
   const onSendInputRef = useRef(onSendInput);
   onSendInputRef.current = onSendInput;
+  const dispatchTrackedInput = useCallback((input: PortalInputAction) => {
+    freezeWatchRef.current?.recordUserInput();
+    const seq = inputWatchRef.current?.recordInputDispatched() ?? 0;
+    const res = onSendInputRef.current(input);
+    if (seq > 0) {
+      void Promise.resolve(res).then(() => { inputWatchRef.current?.recordInputConfirmed(seq); }).catch(() => {});
+    }
+    return res;
+  }, []);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
   const panRef = useRef(pan);
@@ -273,8 +287,8 @@ export function PortalRemoteStage({
     const renderer = ensureRenderer(canvas);
     if (src) {
       renderer.present(src, layout);
+      freezeWatchRef.current?.recordRenderedFrame();
     } else if (renderer.hasResidentFrame()) {
-      // Immediately re-project retained WebGL2 video texture on zoom, pan, resize, or theme change.
       renderer.redrawWithLayout(layout);
     }
   }, [ensureRenderer, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
@@ -763,17 +777,41 @@ export function PortalRemoteStage({
       liveDimsRef.current = { w: item.width, h: item.height };
       setLiveDims(liveDimsRef.current);
     }
+    const sendViewerLog = (entry: PortalViewerLogEntry) => {
+      void Promise.resolve(onSendInputRef.current({ type: "config", viewerLog: entry } as unknown as PortalInputAction)).catch(() => {});
+    };
+    const fw = new PortalFreezeWatch({
+      portalId: item.id,
+      callbacks: {
+        onBannerChange: setFreezeBanner,
+        onRebuildSurface: () => {
+          rendererRef.current?.dispose(); rendererRef.current = null; videoDecoderRef.current?.reset();
+          setCanvasEpoch((e) => e + 1);
+          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+        },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    const iw = new PortalInputWatch({
+      portalId: item.id,
+      callbacks: {
+        onBypassFallback: () => { void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {}); },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    freezeWatchRef.current = fw; inputWatchRef.current = iw;
     const stallWatchTimer = setInterval(() => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
       videoDecoderRef.current?.checkStall();
-    }, Math.round(WEBCODECS_STALL_QUEUE_MS / 2));
+      fw.evaluate(); iw.evaluate();
+    }, Math.min(PORTAL_PULSE_INTERVAL_MS, Math.round(WEBCODECS_STALL_QUEUE_MS / 2)));
     const unsubDirect = subscribePortalFrameDirect(item.hostId, item.id, (nextFrame) => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
+      fw.recordPacketReceived();
       decodeIncomingFrame(nextFrame);
     });
     return () => {
-      clearInterval(stallWatchTimer);
-      unsubDirect();
+      clearInterval(stallWatchTimer); unsubDirect(); freezeWatchRef.current = null; inputWatchRef.current = null; setFreezeBanner(null);
       const outCanvas = canvasRef.current;
       if (outCanvas && hasLiveFrameRef.current) {
         const snap =
@@ -860,7 +898,7 @@ export function PortalRemoteStage({
       lastMoveCoordRef.current = { nx: pend.nx, ny: pend.ny };
       pendingMoveRef.current = null;
       void Promise.resolve(
-        onSendInput({
+        dispatchTrackedInput({
           type: "pointer",
           action: pend.action,
           nx: pend.nx,
@@ -888,7 +926,7 @@ export function PortalRemoteStage({
     const transport = localId === item.hostId ? "local" : resolvePortalTransport(item.hostId, localId, liveFrameRef.current).kind;
     stageWheel.push(
       { type: "wheel", nx, ny, deltaX, deltaY, ...(mods.length ? { modifiers: mods } : {}) },
-      onSendInput,
+      dispatchTrackedInput,
       transport,
       item.kind === "browser",
     );
@@ -1341,6 +1379,20 @@ export function PortalRemoteStage({
         placeholder
       )}
 
+      {freezeBanner && hasLiveFrame ? (
+        <div
+          className="inline-alert"
+          role="status"
+          data-testid="portal-freeze-banner"
+          style={{ position: "absolute", top: 10, left: 12, right: 12, zIndex: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <span><strong>{freezeBanner.title}</strong>：{freezeBanner.detail}</span>
+          <PocketButton size="sm" variant="soft" onClick={() => { setCanvasEpoch((e) => e + 1); onSendInput({ type: "config", keyframe: true }); }}>
+            <RotateCcw size={12} /><span>重连画面</span>
+          </PocketButton>
+        </div>
+      ) : null}
+
       {renderStageOverlay ? renderStageOverlay(stageFrameRect) : null}
 
       {showOverlayCursor ? (
@@ -1374,93 +1426,15 @@ export function PortalRemoteStage({
       ) : null}
 
       {controlMode === "trackpad" && hasLiveFrame ? (
-        <div
-          className="portal-trackpad-bar"
-          onPointerDown={(e) => e.stopPropagation()}
-          onPointerUp={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <PocketButton
-            size="sm"
-            variant="soft"
-            onClick={() => {
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false);
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "left",
-                ...(latchedMods.length ? { modifiers: latchedMods } : {}),
-              });
-              if (latchedMods.length) onConsumeLatchedMods();
-            }}
-          >
-            左键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            onClick={() => {
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "right",
-                ...(latchedMods.length ? { modifiers: latchedMods } : {}),
-              });
-              if (latchedMods.length) onConsumeLatchedMods();
-            }}
-          >
-            右键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              onSendInput({
-                type: "pointer",
-                action: "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "middle",
-              });
-            }}
-          >
-            中键
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant={dragLocked ? "primary" : "ghost"}
-            onClick={() => {
-              const next = !dragLocked;
-              setDragLocked(next);
-              onSendInput({
-                type: "pointer",
-                action: next ? "down" : "up",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "left",
-              });
-            }}
-          >
-            {dragLocked ? <Lock size={12} /> : <Unlock size={12} />}
-            <span>{dragLocked ? "松开拖拽" : "拖拽锁定"}</span>
+        <div className="portal-trackpad-bar" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+          <PocketButton size="sm" variant="soft" onClick={() => { triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false); onSendInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left", ...(latchedMods.length ? { modifiers: latchedMods } : {}) }); if (latchedMods.length) onConsumeLatchedMods(); }}>左键</PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => { triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true); onSendInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right", ...(latchedMods.length ? { modifiers: latchedMods } : {}) }); if (latchedMods.length) onConsumeLatchedMods(); }}>右键</PocketButton>
+          <PocketButton size="sm" variant="ghost" onClick={() => { onSendInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "middle" }); }}>中键</PocketButton>
+          <PocketButton size="sm" variant={dragLocked ? "primary" : "ghost"} onClick={() => { const next = !dragLocked; setDragLocked(next); onSendInput({ type: "pointer", action: next ? "down" : "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" }); }}>
+            {dragLocked ? <Lock size={12} /> : <Unlock size={12} />}<span>{dragLocked ? "松开拖拽" : "拖拽锁定"}</span>
           </PocketButton>
           {Math.abs(zoom - 1) > 0.01 ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                onZoomChange(1);
-                onPanChange({ x: 0, y: 0 });
-              }}
-            >
-              <RotateCcw size={12} />
-              <span>{Math.round(zoom * 100)}%</span>
-            </PocketButton>
+            <PocketButton size="sm" variant="ghost" onClick={() => { onZoomChange(1); onPanChange({ x: 0, y: 0 }); }}><RotateCcw size={12} /><span>{Math.round(zoom * 100)}%</span></PocketButton>
           ) : null}
         </div>
       ) : null}

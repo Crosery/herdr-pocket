@@ -3,20 +3,15 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-import { PORTAL_HEARTBEAT_MS } from "@herdr-pocket/protocol";
-import type {
-  Agent,
-  HostPortalCapabilities,
-  PortalComputerUseState,
-  PortalEgoSpaceState,
-  PortalFileTicket,
-  PortalFramePayload,
-  PortalInputAction,
-  PortalItem,
-  PortalKind,
-  PortalStreamEvent,
-  RemoteWindowInfo,
+import {
+  PORTAL_HEARTBEAT_MS, PORTAL_PULSE_INTERVAL_MS, isPortalQualityMode, sanitizeViewerLogEntry,
+  type Agent, type HostPortalCapabilities, type PortalComputerUseState, type PortalEgoSpaceState,
+  type PortalFileTicket, type PortalFramePayload, type PortalInputAction, type PortalItem,
+  type PortalKind, type PortalPulseMessage, type PortalQualityMode, type PortalResilienceConfigExt,
+  type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
+import { PortalCaptureWatchdog } from "./captureWatchdog.ts";
+import { AdaptiveRefineScheduler, resolveAdaptiveTargetWidth } from "./portalAdaptiveRefine.ts";
 import { stateDir } from "@herdr-pocket/update";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
@@ -235,6 +230,11 @@ interface PortalWatcher {
   fastStreak: number;
   lastAbrChangeAt: number;
   initialCaptureTimer?: NodeJS.Timeout;
+  qualityMode: PortalQualityMode;
+  encoderFrames: number;
+  inputSeq: number;
+  watchdog?: PortalCaptureWatchdog;
+  refine?: AdaptiveRefineScheduler;
 }
 
 function browserFrameWindow(w: PortalWatcher): number {
@@ -2006,6 +2006,9 @@ export class PortalManager {
     }
     w.lastSentAt = now;
     w.lastSentSeq = frame.seq;
+    w.encoderFrames += 1;
+    w.watchdog?.recordSample(now);
+    w.refine?.recordFrameEncoded(frame.keyframe ? "keyframe" : "motion", now, frame.rawBytes?.byteLength ?? 0);
     if (cast && w.hasAck && frame.mime === "image/jpeg") cast.sent++;
     w.sentAtBySeq.set(frame.seq, now);
     if (w.sentAtBySeq.size > PORTAL_RTT_HISTORY) {
@@ -2032,6 +2035,7 @@ export class PortalManager {
     let lastErrCapAt = 0;
     const pump = () => {
       if (this.streamWatchers.get(streamId) !== w || w.pumpGen !== myGen) return;
+      if (w.watchdog?.isParked) { w.timer = setTimeout(pump, PORTAL_PULSE_INTERVAL_MS); w.timer.unref?.(); return; }
       const curItem = this.items.get(portalId);
       const budget = this.watcherBudget(w, curItem);
       const captureFps = w.transport === "relay" ? budget.targetFps : w.fps;
@@ -2294,7 +2298,8 @@ export class PortalManager {
               const scale = motionScale < 1 ? motionScale : ABR_SLOW_WIDTH_FACTOR;
               const width = Math.min(w.effectiveMaxWidth, w.browser?.session.motionWidth ?? w.effectiveMaxWidth);
               const minAbrWidth = w.rttEwmaMs >= WAN_HIGH_RTT_THRESHOLD_MS ? ABR_WAN_MIN_WIDTH : ABR_MIN_WIDTH;
-              const nextW = Math.min(w.maxWidth, Math.max(minAbrWidth, Math.round(width * scale)));
+              const proposedW = Math.min(w.maxWidth, Math.max(minAbrWidth, Math.round(width * scale)));
+              const nextW = resolveAdaptiveTargetWidth({ qualityMode: w.qualityMode, requestedMaxWidth: w.maxWidth, proposedAbrWidth: proposedW });
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;
@@ -2333,60 +2338,38 @@ export class PortalManager {
       const configEpoch = this.bumpPortalConfigEpoch(portalId);
       for (const [streamId, w] of this.streamWatchers) {
         if (w.portalId !== portalId || w.viewerId !== viewerId) continue;
-        if (typeof input.fps === "number" && Number.isFinite(input.fps)) {
-          w.fps = Math.min(480, Math.max(1, Math.round(input.fps)));
+        if (typeof input.fps === "number" && Number.isFinite(input.fps)) w.fps = Math.min(480, Math.max(1, Math.round(input.fps)));
+        if (typeof input.maxWidth === "number" && Number.isFinite(input.maxWidth)) { w.maxWidth = Math.min(2560, Math.max(480, Math.round(input.maxWidth))); w.effectiveMaxWidth = w.maxWidth; }
+        if (typeof input.quality === "number" && Number.isFinite(input.quality)) { w.quality = Math.min(92, Math.max(40, Math.round(input.quality))); w.effectiveQuality = w.quality; }
+        if (typeof input.showCursor === "boolean") w.showCursor = input.showCursor;
+        const ext = input as PortalInputAction & PortalResilienceConfigExt;
+        if (isPortalQualityMode(ext.qualityMode)) {
+          w.qualityMode = ext.qualityMode; w.refine?.setQualityMode(ext.qualityMode);
+          if (ext.qualityMode === "sharp_hold") w.effectiveMaxWidth = w.maxWidth;
         }
-        if (typeof input.maxWidth === "number" && Number.isFinite(input.maxWidth)) {
-          w.maxWidth = Math.min(2560, Math.max(480, Math.round(input.maxWidth)));
-          w.effectiveMaxWidth = w.maxWidth;
-        }
-        if (typeof input.quality === "number" && Number.isFinite(input.quality)) {
-          w.quality = Math.min(92, Math.max(40, Math.round(input.quality)));
-          w.effectiveQuality = w.quality;
-        }
-        if (typeof input.showCursor === "boolean") {
-          w.showCursor = input.showCursor;
-        }
-        if (Array.isArray(input.videoCodecs)) {
-          w.videoCodecs = input.videoCodecs.filter(
-            (c): c is "h264" | "hevc" => c === "h264" || c === "hevc",
-          );
-          w.pendingKeyframe = true;
-        }
-        if (input.keyframe === true) {
-          w.pendingKeyframe = true;
-        }
-        w.slowStreak = 0;
-        w.fastStreak = 0;
-        resetMotionSample(w);
-        w.lastHash = undefined;
-        w.lastNativeSeq = undefined;
-        if (item.kind === "window") {
-          this.startWindowWatcherLoop(streamId, w);
-        } else if (item.kind === "browser") {
-          w.pumpGen = (w.pumpGen ?? 0) + 1;
-          this.syncBestBrowserScreencastConfig(portalId);
-        }
+        if (typeof ext.viewerHidden === "boolean") w.watchdog?.setViewerHidden(ext.viewerHidden);
+        const vlog = ext.viewerLog ? sanitizeViewerLogEntry(ext.viewerLog) : null;
+        if (vlog) this.emitLog(vlog.level, `portal.viewer_log[${vlog.category}]: ${vlog.message}`, { portalId, cause: vlog.cause, surfaceEpoch: vlog.surfaceEpoch });
+        if (Array.isArray(input.videoCodecs)) { w.videoCodecs = input.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc"); w.pendingKeyframe = true; }
+        if (input.keyframe === true) w.pendingKeyframe = true;
+        w.slowStreak = 0; w.fastStreak = 0; resetMotionSample(w); w.lastHash = undefined; w.lastNativeSeq = undefined;
+        if (item.kind === "window") this.startWindowWatcherLoop(streamId, w);
+        else if (item.kind === "browser") { w.pumpGen = (w.pumpGen ?? 0) + 1; this.syncBestBrowserScreencastConfig(portalId); }
       }
       if (item.kind === "browser") {
         const prevLiveSeq = this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0;
-        void this.captureFrame(
-          portalId,
-          undefined,
-          () =>
-            this.getPortalConfigEpoch(portalId) !== configEpoch ||
-            ![...this.streamWatchers.values()].some((w) => w.portalId === portalId) ||
-            (this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0) > prevLiveSeq,
-        ).catch(() => {});
+        void this.captureFrame(portalId, undefined, () => this.getPortalConfigEpoch(portalId) !== configEpoch || ![...this.streamWatchers.values()].some((w) => w.portalId === portalId) || (this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0) > prevLiveSeq).catch(() => {});
       }
       return { title: item.title };
     }
 
     if (item.egoSpace?.pagePreview || (item.egoSpace && !item.windowId)) throw new Error("当前 EG 浏览器空间仅供查看");
-    if (input.type === "promptPermission") {
-      await this.capture.promptPermission(input.kind);
-      return { title: item.title };
+    const inputAt = Date.now();
+    for (const w of this.streamWatchers.values()) {
+      if (w.portalId !== portalId) continue;
+      if (!viewerId || !w.viewerId || w.viewerId === viewerId) { w.inputSeq += 1; w.watchdog?.recordInput(inputAt); }
     }
+    if (input.type === "promptPermission") { await this.capture.promptPermission(input.kind); return { title: item.title }; }
 
     if (input.type === "clipboard") {
       if (item.kind === "browser") {
@@ -2590,9 +2573,17 @@ export class PortalManager {
       rttEwmaMs: 0,
       effectiveQuality: quality,
       effectiveMaxWidth: maxWidth,
-      slowStreak: 0,
-      fastStreak: 0,
-      lastAbrChangeAt: 0,
+      slowStreak: 0, fastStreak: 0, lastAbrChangeAt: 0,
+      qualityMode: quality >= 86 && fps <= 20 ? "sharp_hold" : "hd60",
+      encoderFrames: 0, inputSeq: 0,
+      refine: new AdaptiveRefineScheduler({ qualityMode: quality >= 86 && fps <= 20 ? "sharp_hold" : "hd60" }),
+      watchdog: params.portalId ? new PortalCaptureWatchdog({
+        portalId: params.portalId,
+        callbacks: {
+          onRefresh: () => { entry.lastNativeSeq = undefined; entry.pendingKeyframe = true; },
+          onRebuild: () => { entry.lastNativeSeq = undefined; entry.lastHash = undefined; entry.pendingKeyframe = true; },
+        },
+      }) : undefined,
     };
     // Replacing an ID transfers ownership. An older cleanup cannot close the new subscription.
     this.unsubscribe(streamId);
@@ -2635,22 +2626,22 @@ export class PortalManager {
       entry.heartbeatTimer = setInterval(() => {
         if (this.streamWatchers.get(streamId) !== entry) return;
         const curItem = this.items.get(pid);
-        if (!curItem || curItem.streamError || entry.lastSentSeq <= 0 || entry.browser?.pending) return;
-        if (Date.now() - (entry.lastSentAt ?? 0) >= 550) {
+        if (!curItem || curItem.streamError) return;
+        const now = Date.now();
+        entry.watchdog?.evaluate(now);
+        const pulse: PortalPulseMessage = {
+          kind: "portal_pulse", portalId: pid, encoderFrames: entry.encoderFrames, inputSeq: entry.inputSeq,
+          mode: entry.qualityMode, parked: entry.watchdog?.isParked ?? false, refining: entry.refine?.isRefining ?? false, at: now,
+        };
+        entry.send(pulse as unknown as PortalStreamEvent);
+        if (entry.lastSentSeq > 0 && !entry.browser?.pending && now - (entry.lastSentAt ?? 0) >= 550) {
           entry.send({
-            kind: "portal_heartbeat",
-            portalId: pid,
-            lastSentSeq: entry.lastSentSeq,
-            fps: entry.fps,
-            idle: true,
-            ...(entry.rttEwmaMs > 0 ? { rttMs: Math.round(entry.rttEwmaMs) } : {}),
-            quality: entry.effectiveQuality,
-            ...(curItem.width ? { width: curItem.width } : {}),
-            ...(curItem.height ? { height: curItem.height } : {}),
-            at: Date.now(),
+            kind: "portal_heartbeat", portalId: pid, lastSentSeq: entry.lastSentSeq, fps: entry.fps, idle: true,
+            ...(entry.rttEwmaMs > 0 ? { rttMs: Math.round(entry.rttEwmaMs) } : {}), quality: entry.effectiveQuality,
+            ...(curItem.width ? { width: curItem.width } : {}), ...(curItem.height ? { height: curItem.height } : {}), at: now,
           });
         }
-      }, PORTAL_HEARTBEAT_MS);
+      }, Math.min(PORTAL_HEARTBEAT_MS, PORTAL_PULSE_INTERVAL_MS));
       entry.heartbeatTimer.unref?.();
     }
 

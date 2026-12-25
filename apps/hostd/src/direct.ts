@@ -35,6 +35,7 @@ import {
   type DirectUdpPunchOffer,
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
+import { buildIpv6DirectEndpoints } from "./directIpv6.ts";
 
 /** Maximum unredeemed single-use direct-link tickets retained in memory under reconnect storms. */
 export const MAX_PENDING_TICKETS = 256;
@@ -384,7 +385,7 @@ export class DirectServer {
       res.end();
     });
     http.on("upgrade", (req, socket, head) => this.upgrade(wss, req, socket, head));
-    const listen = (port: number) =>
+    const listenOn = (port: number, host: string) =>
       new Promise<number>((resolve, reject) => {
         const onError = (e: Error) => {
           http.off("listening", onListening);
@@ -396,8 +397,17 @@ export class DirectServer {
         };
         http.once("error", onError);
         http.once("listening", onListening);
-        http.listen(port, "0.0.0.0");
+        http.listen(port, host);
       });
+    const listen = async (port: number) => {
+      try {
+        return await listenOn(port, "::");
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EADDRINUSE") throw e;
+        return await listenOn(port, "0.0.0.0");
+      }
+    };
     const wanted = this.opts.port ?? DIRECT_PORT;
     try {
       this.port = await listen(wanted);
@@ -539,7 +549,11 @@ export class DirectServer {
     const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
     const addrs = directAddrs();
-    const endpoints = sanitizeDirectEndpoints(this.opts.extraEndpoints?.(), addrs, this.port);
+    const rawExtra = [
+      ...(this.opts.extraEndpoints?.() ?? []),
+      ...buildIpv6DirectEndpoints(this.port),
+    ];
+    const endpoints = sanitizeDirectEndpoints(rawExtra, addrs, this.port);
     const udpPunch = this.opts.udpOffer?.(deviceId, ticket, key, expiresAt);
     return {
       port: this.port,

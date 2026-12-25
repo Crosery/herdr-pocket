@@ -21,13 +21,31 @@ import {
   selectWebRtcStunUrls,
   type DirectEndpoint,
   type DirectOffer,
+  type DirectRoutePreference,
   type DirectTransportRouteKind,
   type DirectUdpPunchParams,
   type DirectUdpPunchResult,
 } from "@herdr-pocket/protocol";
 import { native, type DirectTunnelInfo } from "./native";
+import {
+  desktopRouteMemory,
+  detectNetworkTopologyHints,
+  nextFastDirectReprobeDelayMs,
+  routeKeyForEndpoint,
+  shouldSwitchRouteWithHysteresis,
+  type NetworkTopologyHints,
+} from "./routeMemory";
 
-export { buildDirectTransportLadder, classifyDirectRouteKind, formatDirectRouteLabel };
+export {
+  buildDirectTransportLadder,
+  classifyDirectRouteKind,
+  desktopRouteMemory,
+  detectNetworkTopologyHints,
+  formatDirectRouteLabel,
+  nextFastDirectReprobeDelayMs,
+  routeKeyForEndpoint,
+  shouldSwitchRouteWithHysteresis,
+};
 
 /** Stagger (ms) before starting native UDP hole punching when LAN/VPN/mapped TCP candidates exist. */
 export const NATIVE_UDP_STAGGER_AFTER_TCP_MS = 180;
@@ -43,10 +61,18 @@ const UDP_PUNCH_NONCE_BYTES = 16;
 
 export type UdpPunchSignaler = (params: DirectUdpPunchParams) => Promise<DirectUdpPunchResult>;
 
-/** Merges and orders all direct TCP endpoints (LAN -> VPN -> mapped_public -> public) from a `DirectOffer`. */
-export function prepareOfferTcpEndpoints(offer: DirectOffer | null | undefined): DirectEndpoint[] {
+/** Merges, filters by `DirectRoutePreference`, and ranks all direct TCP endpoints via 7-day `RouteMemory`. */
+export function prepareOfferTcpEndpoints(
+  offer: DirectOffer | null | undefined,
+  opts?: { hostId?: string; fingerprint?: string; preference?: DirectRoutePreference; topology?: NetworkTopologyHints },
+): DirectEndpoint[] {
   if (!offer) return [];
-  return sanitizeDirectEndpoints(offer.endpoints, offer.addrs, offer.port);
+  const raw = sanitizeDirectEndpoints(offer.endpoints, offer.addrs, offer.port);
+  if (!opts?.hostId && !opts?.preference) return raw;
+  return desktopRouteMemory.rankEndpoints(opts.hostId ?? "default", opts.fingerprint ?? "default", raw, {
+    preference: opts.preference,
+    topology: opts.topology,
+  });
 }
 
 /** Computes the WebRTC start stagger so native mapped-TCP and Anti-TUN UDP win before proxy-hairpinned WebRTC. */
