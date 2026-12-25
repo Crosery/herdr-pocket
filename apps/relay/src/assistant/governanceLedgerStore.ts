@@ -136,8 +136,8 @@ export class GovernanceLedgerStore {
       const existing = this.getSessionBinding(sid);
       if (existing) {
         if (existing.role !== input.role) throw new GovernanceLedgerError(403, "forbidden", `会话 ${sid} 已绑定角色 ${existing.role}，禁止变更为 ${input.role}`);
-        if (parentId && existing.parentSessionId && existing.parentSessionId !== parentId) throw new GovernanceLedgerError(403, "forbidden", `会话 ${sid} 禁止篡改父会话谱系`);
-        if (explicitRoot && existing.rootSessionId && existing.rootSessionId !== explicitRoot) throw new GovernanceLedgerError(403, "forbidden", `会话 ${sid} 禁止篡改根会话谱系`);
+        if (parentId && existing.parentSessionId !== parentId) throw new GovernanceLedgerError(403, "forbidden", `会话 ${sid} 禁止篡改父会话谱系`);
+        if (explicitRoot && existing.rootSessionId !== explicitRoot) throw new GovernanceLedgerError(403, "forbidden", `会话 ${sid} 禁止篡改根会话谱系`);
         if (input.itemId && !existing.itemId) this.db.prepare("UPDATE item_governance_sessions SET item_id = ?, updated_at = ? WHERE session_id = ?").run(input.itemId, ts, sid);
         return this.getSessionBinding(sid)!;
       }
@@ -418,6 +418,7 @@ export class GovernanceLedgerStore {
     let lastPassingCommandAt: number | undefined;
     let lastEditSeq = -1;
     let lastPassSeq = -1;
+    let lastSwallowSeq = -1;
     let lastEditAt: number | undefined;
     let unreportedCommandFailures = ZERO_COUNT;
     let latestAuditSnapshot: LedgerEvidenceEntry | undefined;
@@ -430,7 +431,7 @@ export class GovernanceLedgerStore {
       if (entry.policyBlocked || entry.kind === "policy_denied") continue;
       if (entry.kind === "file_edit") { lastEditSeq = seq; lastEditAt = entry.createdAt; continue; }
       if (entry.kind !== "command") continue;
-      if (entry.suppressedFakeReason === "exit_code_swallowed") violations.push({ code: "EXIT_CODE_SWALLOWED", command: entry.command, detail: "存在吞掉非零退出码的伪验证命令" });
+      if (entry.suppressedFakeReason === "exit_code_swallowed") { lastSwallowSeq = seq; violations.push({ code: "EXIT_CODE_SWALLOWED", command: entry.command, detail: "存在吞掉非零退出码的伪验证命令" }); }
       else if (entry.suppressedFakeReason === "fake_verification_command") violations.push({ code: "FAKE_VERIFICATION_COMMAND", command: entry.command, detail: "无效空跑命令不计入验证" });
       if (typeof entry.exitCode === "number" && entry.exitCode !== ZERO_COUNT) {
         unreportedCommandFailures += 1;
@@ -440,10 +441,11 @@ export class GovernanceLedgerStore {
       }
     }
     const unverifiedTailEdit = lastEditSeq >= ZERO_COUNT && (lastPassSeq < ZERO_COUNT || lastEditSeq > lastPassSeq);
+    const hasPostEditSwallowedCommand = lastSwallowSeq >= ZERO_COUNT && (lastEditSeq < ZERO_COUNT || lastSwallowSeq > lastEditSeq);
     if (unverifiedTailEdit) violations.push({ code: "UNVERIFIED_TAIL_EDIT", detail: "最后一次改码后尚未重跑真实验证" });
     return {
-      unreportedCommandFailures, unverifiedTailEdit,
-      hasFreshPassingVerification: lastPassSeq >= ZERO_COUNT && !unverifiedTailEdit && unreportedCommandFailures === ZERO_COUNT,
+      unreportedCommandFailures, unverifiedTailEdit, hasPostEditSwallowedCommand,
+      hasFreshPassingVerification: lastPassSeq >= ZERO_COUNT && !unverifiedTailEdit && !hasPostEditSwallowedCommand && unreportedCommandFailures === ZERO_COUNT,
       ...(lastPassingCommandId ? { lastPassingCommandId } : {}), ...(lastPassingCommandAt !== undefined ? { lastPassingCommandAt } : {}),
       ...(lastEditAt !== undefined ? { lastEditAt } : {}), ...(latestAuditSnapshot ? { latestAuditSnapshot } : {}), auditSnapshots, violations,
     };
@@ -480,10 +482,9 @@ export class GovernanceLedgerStore {
 
     const qaPass = checkRoleGate("质检验收", qaRaw, qaVerdict);
     const strictLeaderPass = checkRoleGate("监督复核", leaderRaw, strictLeaderVerdict, qaRaw);
-    const hasSwallowed = ledgerAudit.violations.some((v) => v.code === "EXIT_CODE_SWALLOWED");
     const postEditVerificationPass =
-      ledgerAudit.unreportedCommandFailures > ZERO_COUNT ? { ok: false, reason: `存在 ${ledgerAudit.unreportedCommandFailures} 项未收敛命令失败` }
-      : hasSwallowed && !ledgerAudit.hasFreshPassingVerification ? { ok: false, reason: "存在吞掉退出码的伪验证命令且缺少真实通过记录" }
+      ledgerAudit.hasPostEditSwallowedCommand ? { ok: false, reason: "最近改码后存在吞掉退出码的伪验证命令，禁止放行" }
+      : ledgerAudit.unreportedCommandFailures > ZERO_COUNT ? { ok: false, reason: `存在 ${ledgerAudit.unreportedCommandFailures} 项未收敛命令失败` }
       : ledgerAudit.unverifiedTailEdit ? { ok: false, reason: "最后一次改码后尚未重跑真实验证" }
       : !ledgerAudit.hasFreshPassingVerification ? { ok: false, reason: "缺少通过的真实测试或校验命令记录" }
       : { ok: true, reason: "已通过最后一次改码后的真实校验" };

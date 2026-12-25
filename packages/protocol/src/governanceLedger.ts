@@ -250,13 +250,15 @@ const FAKE_INFO_CMD_RE =
   /^\s*(?:echo|printf|true|:)(?:\s|$)|(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co|--list-tests|--dry-run)(?:\s|$)/i;
 const READONLY_NON_VERIFICATION_RE =
   /^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd\s+[^;&|]+&&\s*)?)?(?:ls|ll|pwd|cat|head|tail|less|more|which|whereis|type|env|printenv|whoami|id|date|uname|wc|stat|file|tree|du|df|ps|git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|ls-tree|describe))(?:\s|$)/i;
+const TRAILING_SWALLOW_SEGMENT_RE = /(?:\|\||;)\s*([^;&|]+)$/;
 const REAL_VERIFICATION_CMD_RE =
   /\b(?:test|tests|pytest|unittest|vitest|jest|mocha|ava|tap|playwright|cypress|tsc|typecheck|eslint|biome|ruff|flake8|mypy|pyright|pylint|verify|check|lint|build|compile|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|dotnet\s+(?:test|build)|mvn\s+(?:test|verify)|gradle(?:w)?\s+(?:test|check|assemble|build)|ctest|make\s+(?:test|check)|node\s+[^\n]*(?:--test|scripts\/verify\/)|hrp\s+item\s+audit)\b/i;
 
 /**
  * Single authoritative verification-command classifier shared by Hostd and Relay.
- * Rejects exit-code swallowers (all 8 variants), noop/info commands, and read-only
- * non-verification commands (`ls`, `git status`, etc.); excludes policy-blocked calls.
+ * Rejects exit-code swallowers (all operator, pipe, and trailing `;`/`||` non-verification
+ * mask variants), noop/info commands, and read-only non-verification commands; excludes
+ * policy-blocked calls.
  */
 export function classifyGovernanceVerificationCommand(
   command: string | undefined,
@@ -268,7 +270,19 @@ export function classifyGovernanceVerificationCommand(
   const hasRealInt = typeof exitCode === "number" && Number.isInteger(exitCode);
   if (!cmd) return { realVerification: false, policyBlocked: false, countsAsFailure: hasRealInt && exitCode !== 0 };
 
-  if (EXIT_SWALLOW_OPERATOR_RE.test(cmd) || (EXIT_SWALLOW_PIPE_RE.test(cmd) && !PIPEFAIL_ENABLED_RE.test(cmd))) {
+  const trimmedNoTrailSemi = cmd.replace(/;\s*$/, "");
+  const trailingMatch = TRAILING_SWALLOW_SEGMENT_RE.exec(trimmedNoTrailSemi);
+  const trailingSeg = trailingMatch?.[1]?.trim() ?? "";
+  const hasTrailingNonVerifySwallow =
+    Boolean(trailingSeg) &&
+    REAL_VERIFICATION_CMD_RE.test(trimmedNoTrailSemi.slice(0, trailingMatch!.index)) &&
+    (READONLY_NON_VERIFICATION_RE.test(trailingSeg) || FAKE_INFO_CMD_RE.test(trailingSeg) || !REAL_VERIFICATION_CMD_RE.test(trailingSeg));
+
+  if (
+    EXIT_SWALLOW_OPERATOR_RE.test(cmd) ||
+    (EXIT_SWALLOW_PIPE_RE.test(cmd) && !PIPEFAIL_ENABLED_RE.test(cmd)) ||
+    hasTrailingNonVerifySwallow
+  ) {
     return {
       realVerification: false,
       policyBlocked: false,

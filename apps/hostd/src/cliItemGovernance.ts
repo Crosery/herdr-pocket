@@ -213,7 +213,8 @@ export async function runItemGovernanceCli(argv: readonly string[], opts?: ItemG
       sourceSha = resolvedSha;
     }
 
-    const gitAudit = auditGitWorkspace({ repoDir, itemId, baseRef: parsed.values.base, targetRef: sourceSha ?? parsed.values.target });
+    const effectiveBase = parsed.values.base?.trim() || (sourceSha ? "HEAD" : undefined);
+    const gitAudit = auditGitWorkspace({ repoDir, itemId, baseRef: effectiveBase, targetRef: sourceSha ?? parsed.values.target });
     const liveFingerprint = { baseRef: gitAudit.baseRef, headSha: gitAudit.headSha, committedPatchId: gitAudit.committedPatchId, dirtyTreeHash: gitAudit.dirtyTreeHash };
     const res = await governanceHttp<GovernanceMergeGateResult>(
       conn, `${GOVERNANCE_API_PREFIX}/items/${encodeURIComponent(itemId)}/merge-gate`,

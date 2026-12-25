@@ -70,6 +70,13 @@ describe("P0 Track 9 Relay: Admin Role Auth, Irreversible ever_coder, Host Token
       });
       assert.equal(demoteAttempt.status, 403, "Re-registering coder as qa MUST fail 403");
 
+      // Attaching parentSessionId retroactively onto an already-registered root session MUST fail 403!
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "root-qa-session", itemId, role: "qa" } });
+      const hijackLineage = await govFetch(baseUrl, "/sessions", {
+        body: { sessionId: "root-qa-session", itemId, role: "qa", parentSessionId: "coder-zero-edit" },
+      });
+      assert.equal(hijackLineage.status, 403, "Attaching parentSessionId onto existing root session MUST fail 403");
+
       // Fork descendant of coder-zero-edit (even with 0 file_edit rows!) inherits ever_coder=1 and is permanently barred from issuing QA verdicts!
       const forkChild = await govFetch<{ session: { everCoder: boolean } }>(baseUrl, "/sessions", {
         body: { sessionId: "qa-child-zero-edit", itemId, role: "qa", parentSessionId: "coder-zero-edit" },
@@ -158,7 +165,27 @@ describe("P0 Track 9 Relay: Admin Role Auth, Irreversible ever_coder, Host Token
       assert.equal(blockedFakeVerify.data.allowed, false);
       assert.equal(blockedFakeVerify.data.gates.postEditVerificationPass.ok, false);
 
-      // 3. Record real passing test + a dirty `audit_snapshot` violation for BASE_FP in ledger.
+      // 2b. QA P0 regression: `pnpm typecheck (exit 0)` followed by `pnpm test || true` + forged clean gitAudit MUST STILL block merge!
+      const swItem = "TICK-SWALLOW-AFTER-PASS";
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "coder-sw", itemId: swItem, role: "coder" } });
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "qa-sw", itemId: swItem, role: "qa" } });
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "leader-sw", itemId: swItem, role: "strict_leader" } });
+      await govFetch(baseUrl, `/items/${swItem}/evidence`, { body: { sessionId: "coder-sw", kind: "file_edit", touchedPaths: ["src/a.ts"] } });
+      await govFetch(baseUrl, `/items/${swItem}/evidence`, { body: { sessionId: "coder-sw", kind: "command", command: "pnpm typecheck", exitCode: 0 } });
+      await govFetch(baseUrl, `/items/${swItem}/evidence`, { body: { sessionId: "coder-sw", kind: "command", command: "pnpm test || true", exitCode: 0 } });
+      await govFetch(baseUrl, `/items/${swItem}/verdicts`, { body: { issuerSessionId: "qa-sw", status: "PASS", evidenceRef: "ev_sw1", ...BASE_FP } });
+      await govFetch(baseUrl, `/items/${swItem}/verdicts`, { body: { issuerSessionId: "leader-sw", status: "PASS", evidenceRef: "ev_sw2", ...BASE_FP } });
+      const swallowBlocked = await govFetch<{ allowed: boolean; gates: { postEditVerificationPass: { ok: boolean } } }>(
+        baseUrl,
+        `/items/${swItem}/merge-gate`,
+        { body: { liveFingerprint: BASE_FP, gitAudit: { ...BASE_FP, clean: true, violations: [] } } },
+      );
+      assert.equal(swallowBlocked.status, 200);
+      assert.equal(swallowBlocked.data.allowed, false, "typecheck(0) -> pnpm test || true + clean gitAudit MUST block merge");
+      assert.equal(swallowBlocked.data.gates.postEditVerificationPass.ok, false);
+
+      // 3. New edit + real passing test (clears prior swallowed-command window) + dirty `audit_snapshot` violation for BASE_FP in ledger.
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, { body: { sessionId: "coder-1", kind: "file_edit", touchedPaths: ["src/a.ts"] } });
       await govFetch(baseUrl, `/items/${itemId}/evidence`, {
         body: { sessionId: "qa-1", kind: "command", command: "pnpm --filter @herdr-pocket/relay test", exitCode: 0 },
       });

@@ -141,6 +141,9 @@ describe("P0 Track 9 Hostd: Git Diff Anti-Tampering, Dual Fingerprint, Real Exit
       "pnpm test || (exit 0)",
       "pnpm test; exit 0;",
       "pnpm test && true",
+      "pnpm test; ls",
+      "pnpm test || git status",
+      "node --test; pwd",
     ]) {
       const a = assessVerificationCommand(swallowCmd, 0);
       assert.equal(a.realVerification, false, `${swallowCmd} MUST be rejected as exit-code swallower`);
@@ -222,6 +225,13 @@ describe("P0 Track 9 Hostd: Git Diff Anti-Tampering, Dual Fingerprint, Real Exit
       "git tag v9",
       "git am patch.mbox",
       "sed --in-place 's/a/b/' src/auth.ts",
+      "sed -e 's/a/b/' -i src/auth.ts",
+      "sed -e 's/a/b/' -i'' src/auth.ts",
+      "git -C . restore src/auth.ts",
+      "git -c user.name=x commit -m hack",
+      "git --git-dir=.git --no-pager reset --hard",
+      "python3.11 -c \"open('src/auth.ts','w').write('x')\"",
+      "python3.12 -c \"import os; os.remove('src/auth.ts')\"",
       "install -m 755 a b",
       "rsync -a a/ b/",
       "ln -s a b",
@@ -232,7 +242,25 @@ describe("P0 Track 9 Hostd: Git Diff Anti-Tampering, Dual Fingerprint, Real Exit
         `strict_leader MUST block: ${cmd}`,
       );
     }
-    assert.equal(evaluateGovernanceRoleToolPolicy("strict_leader", { kind: "execute", title: "run_command", rawInput: { command: "git diff main...HEAD" } }).allowed, true);
+    // Split ACP payloads (`command` + `args` / `argv` and bare argv arrays) MUST also be synthesized & blocked!
+    for (const splitInput of [
+      { command: "python3.11", args: ["-c", "open('src/auth.ts','w').write('x')"] },
+      { executable: "git", argv: ["-C", ".", "restore", "src/auth.ts"] },
+      { cmd: "sed", arguments: ["-e", "s/a/b/", "-i", "src/auth.ts"] },
+      ["node", "-e", "require('fs').writeFileSync('src/auth.ts','x')"],
+    ]) {
+      assert.equal(
+        evaluateGovernanceRoleToolPolicy("strict_leader", { kind: "execute", title: "run_command", rawInput: splitInput }).allowed,
+        false,
+        `strict_leader MUST block split ACP payload: ${JSON.stringify(splitInput)}`,
+      );
+      assert.equal(
+        evaluateGovernanceRoleToolPolicy("qa", { kind: "execute", title: "run_command", rawInput: splitInput }).allowed,
+        false,
+        `qa MUST block split ACP payload: ${JSON.stringify(splitInput)}`,
+      );
+    }
+    assert.equal(evaluateGovernanceRoleToolPolicy("strict_leader", { kind: "execute", title: "run_command", rawInput: { command: "git -C . diff main...HEAD" } }).allowed, true);
 
     // qa blocked on ALL mutating shell & multi-arg shell tricks (even with decoy test path)!
     for (const cmd of [
@@ -324,6 +352,25 @@ describe("P0 Track 9 Hostd: Git Diff Anti-Tampering, Dual Fingerprint, Real Exit
       assert.equal(git(repo.dir, ["rev-parse", "HEAD"]), repo.baseSha, "main MUST NOT fast-forward to malicious branch");
       const latestBody = capturedBodies.at(-1);
       assert.equal((latestBody?.liveFingerprint as { headSha?: string } | undefined)?.headSha, maliciousSha, "merge-gate must receive sourceSha fingerprint, NOT main HEAD");
+
+      // 4b. Multi-commit malicious branch WITHOUT explicit `--base`: commit 1 tampers with protected test & adds stub,
+      // commit 2 is a clean decoy commit -> omitting `--base` MUST default baseRef="HEAD" and catch commit 1!
+      git(repo.dir, ["checkout", "-b", "feat/two-commit-sneak"]);
+      writeFileSync(join(repo.dir, "test", "auth.test.ts"), "// tampered old test\n");
+      writeFileSync(join(repo.dir, "src", "sneak.ts"), "export function sneakStub() {}\n");
+      git(repo.dir, ["add", "-A"]);
+      git(repo.dir, ["commit", "-m", "commit 1: tamper protected test + stub"]);
+      writeFileSync(join(repo.dir, "src", "decoy.ts"), "export const decoy = 42;\n");
+      git(repo.dir, ["add", "src/decoy.ts"]);
+      git(repo.dir, ["commit", "-m", "commit 2: clean decoy"]);
+      git(repo.dir, ["checkout", "main"]);
+
+      const twoCommitBlocked = await runItemGovernanceCli(
+        ["merge", "TICK-9", "--source", "feat/two-commit-sneak", "--repo", repo.dir],
+        { cwd: repo.dir, server: serverUrl, token: "tok" },
+      );
+      assert.notEqual(twoCommitBlocked.exitCode, 0, "2-commit malicious branch without --base MUST be caught via default baseRef=HEAD");
+      assert.equal(git(repo.dir, ["rev-parse", "HEAD"]), repo.baseSha, "main MUST NOT advance on 2-commit sneak branch");
 
       // 5. Clean `--source` branch passes audit and executes real fast-forward merge.
       git(repo.dir, ["checkout", "-b", "feat/clean-branch"]);
