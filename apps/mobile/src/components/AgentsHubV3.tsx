@@ -6,7 +6,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
-import { ConnectionBanner, SpaceBadge } from "./agents";
+import { ConnectionBanner, openAgent, SpaceBadge } from "./agents";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
@@ -239,10 +239,7 @@ export function AgentsHubV3() {
               }
             : undefined
         }
-        onPress={() => {
-          Keyboard.dismiss();
-          router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
-        }}
+        onPress={() => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
         onLongPress={() => setMenu(agent)}
         style={({ pressed }) => ({
           flexDirection: "row",
@@ -384,9 +381,9 @@ export function AgentsHubV3() {
   const menuActions: SheetAction[] = menu
     ? [
         ...(canUseMobileChatUi(menu)
-          ? [{ key: "chat", label: "打开对话", icon: "chat-processing-outline" as const, onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "chat" } }) }]
+          ? [{ key: "chat", label: "打开对话", icon: "chat-processing-outline" as const, onPress: () => openAgent(menu.key, "chat") }]
           : []),
-        { key: "term", label: "看终端", icon: "console", onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "terminal" } }) },
+        { key: "term", label: "看终端", icon: "console", onPress: () => openAgent(menu.key, "terminal") },
         {
           key: "new",
           label: menuSpace ? `在「${menuSpace}」再开一个` : "在这台电脑上再开一个",
@@ -541,14 +538,8 @@ export function AgentsHubV3() {
                 setQuery("");
                 setSearching(false);
               }}
-              onOpenAgent={(agent) => {
-                Keyboard.dismiss();
-                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
-              }}
-              onOpenMessageAgent={(agent) => {
-                Keyboard.dismiss();
-                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: "chat" } });
-              }}
+              onOpenAgent={(agent) => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
+              onOpenMessageAgent={(agent) => openAgent(agent.key, "chat")}
               onArchivedHit={(hit) => {
                 Keyboard.dismiss();
                 setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
