@@ -8,6 +8,8 @@ export const UNIFLO_EVENTS_CACHE_TTL_POLL_MS = 2_000;
 export const UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS = 120_000;
 /** Default delay (ms) before triggering a deduplicated background refresh after serving stale-if-error. */
 export const UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS = 500;
+/** Cooldown buffer (ms) added after `cooldownUntil` so background refresh never lands 1ms early inside cooldown. */
+export const UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS = 50;
 /** Maximum cached head entries retained in `eventsCache` and the stale-if-error archive. */
 export const UNIFLO_EVENTS_CACHE_MAX_ENTRIES = 32;
 
@@ -26,6 +28,20 @@ export interface CachedEventsPageEntry {
 
 const TRANSIENT_ERROR_RE =
   /\b(?:timed?\s*out|timeout|aborterror|econnreset|econnrefused|epipe|etimedout|eai_again|socket\s+hang\s+up|fetch\s+failed|und_err_|uniflo\s+events\s+cooldown)\b|(?::\s*5\d\d(?:\s|$)|\bHTTP\s+5\d\d\b)/i;
+const TERMINAL_NOT_FOUND_RE = /(?::\s*(?:404|410)(?:\s|$)|\bHTTP\s+(?:404|410)\b)/i;
+
+/** True when an upstream Uniflo error indicates a permanently missing/deleted session (HTTP 404/410). */
+export function isTerminalNotFoundUnifloError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "object") {
+    const rec = err as { status?: unknown; message?: unknown; cause?: unknown };
+    if (rec.status === 404 || rec.status === 410) return true;
+    if (typeof rec.message === "string" && TERMINAL_NOT_FOUND_RE.test(rec.message)) return true;
+    if (rec.cause && rec.cause !== err && isTerminalNotFoundUnifloError(rec.cause)) return true;
+    return false;
+  }
+  return typeof err === "string" && TERMINAL_NOT_FOUND_RE.test(err);
+}
 
 /**
  * Classifies transient upstream Uniflo failures (`TimeoutError`, `ECONNRESET`, socket drops,
@@ -34,24 +50,13 @@ const TRANSIENT_ERROR_RE =
  */
 export function isTransientUnifloEventsError(err: unknown): boolean {
   if (!err) return false;
-  if (typeof err === "object") {
+  const isObj = typeof err === "object";
+  if (isObj) {
     const rec = err as { name?: unknown; code?: unknown; status?: unknown; cause?: unknown; message?: unknown };
     const name = typeof rec.name === "string" ? rec.name : "";
     if (name === "TimeoutError" || name === "AbortError") return true;
     const code = typeof rec.code === "string" ? rec.code.toUpperCase() : "";
-    if (
-      code === "ECONNRESET" ||
-      code === "ECONNREFUSED" ||
-      code === "ETIMEDOUT" ||
-      code === "EPIPE" ||
-      code === "EAI_AGAIN" ||
-      code === "UND_ERR_SOCKET" ||
-      code === "UND_ERR_CONNECT_TIMEOUT" ||
-      code === "UND_ERR_HEADERS_TIMEOUT" ||
-      code === "UND_ERR_BODY_TIMEOUT"
-    ) {
-      return true;
-    }
+    if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code)) return true;
     if (typeof rec.status === "number" && rec.status >= 500 && rec.status < 600) return true;
     if (typeof rec.message === "string" && TRANSIENT_ERROR_RE.test(rec.message)) return true;
     if (rec.cause && rec.cause !== err && isTransientUnifloEventsError(rec.cause)) return true;
@@ -129,14 +134,16 @@ export class UnifloEventsResilience {
   ): EventsPageResult | null {
     if (maxAgeMs <= 0) return null;
     const prefix = `${sessionKey}\0`;
-    let sawLiveCacheEntry = false;
+    let sawExpiredLiveEntry = false;
     let bestFromCache: CachedEventsPageEntry | null = null;
 
     for (const [k, entry] of eventsCache) {
       if (!k.startsWith(prefix)) continue;
-      sawLiveCacheEntry = true;
       const age = now - entry.at;
-      if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) continue;
+      if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) {
+        sawExpiredLiveEntry = true;
+        continue;
+      }
       if (entry.limit < clampedLimit && entry.result.more) continue;
       if (!bestFromCache || entry.at > bestFromCache.at || (entry.at === bestFromCache.at && entry.limit > bestFromCache.limit)) {
         bestFromCache = entry;
@@ -145,8 +152,9 @@ export class UnifloEventsResilience {
     if (bestFromCache) {
       return sliceCachedEventsPage(bestFromCache.result, clampedLimit);
     }
-    if (sawLiveCacheEntry) {
-      // An entry exists in `eventsCache` for this session but is expired (> maxAgeMs) or insufficient.
+    if (sawExpiredLiveEntry) {
+      // Short-circuit only when `eventsCache` explicitly holds an expired (> maxAgeMs) entry for this session;
+      // a non-expired narrower live entry still falls through to check a broader archived snapshot.
       return null;
     }
 
@@ -159,6 +167,14 @@ export class UnifloEventsResilience {
     }
     if (archived.limit < clampedLimit && archived.result.more) return null;
     return sliceCachedEventsPage(archived.result, clampedLimit);
+  }
+
+  /** Evicts all stale archive snapshots and cancels pending background refresh for a deleted (404/410) session. */
+  evictSession(sessionKey: string): void {
+    this.staleArchive.delete(sessionKey);
+    const timer = this.bgRefreshTimers.get(sessionKey);
+    if (timer) { clearTimeout(timer); this.bgRefreshTimers.delete(sessionKey); }
+    this.bgRefreshInflight.delete(sessionKey);
   }
 
   /**

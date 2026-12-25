@@ -6,6 +6,8 @@ export const POST_SWITCH_MODEL_REFRESH_DELAYS_MS = [800, 2000] as const;
 export const AGENT_SET_MODEL_RPC_TIMEOUT_MS = 30_000;
 /** Calm non-error notice shown when `agent.setModel` timed out and terminal state is still being reconciled. */
 export const MODEL_SWITCH_TIMEOUT_PENDING_NOTICE = "切换指令已发出，正在核对终端状态";
+/** Calm non-red status copy shown while cold-start `session.events` runs bounded automatic retries. */
+export const COLD_START_AUTO_RETRY_BANNER_TEXT = "连接暂时超时，正在自动重连…";
 /** Bounded automatic retry base delays (ms) when cold-start `session.events` hits a transient error. */
 export const COLD_START_EVENTS_AUTO_RETRY_DELAYS_MS = [800, 1_800, 3_500] as const;
 /** Maximum jitter (ms) added to cold-start `session.events` auto-retry delays to avoid synchronized spikes. */
@@ -77,7 +79,9 @@ export function doesObservedModelMatchTarget(
   const wantModel = normalizeModelToken(requested.modelId);
   const wantThinking = normalizeModelToken(requested.thinkingLevel);
   if (!wantModel && !wantThinking) return false;
-  if (wantModel && !modelsMatchTarget(wantModel, observed.currentModel ?? "")) {
+  const obsModel = normalizeModelToken(observed.currentModel);
+  const foldedModelMatch = Boolean(wantModel && wantThinking && modelsMatchTarget(`${wantModel}-${wantThinking}`, obsModel));
+  if (wantModel && !foldedModelMatch && !modelsMatchTarget(wantModel, obsModel)) {
     return false;
   }
   if (wantThinking && observedThinkingOf(observed) !== wantThinking) {

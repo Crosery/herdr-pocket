@@ -20,6 +20,7 @@ import { MobileMermaidBlock } from "./MobileMermaidBlock";
 import {
   createMdTableRules,
   isNumericTableCellContext,
+  isNumericTableValue,
   preventNumericDecimalWrap,
   TABULAR_NUMS_TEXT_STYLE,
   type MdTableAstNode,
@@ -550,8 +551,9 @@ const RULES = {
   ...createMdTableRules(),
   code_inline: (node: MdAstNode, _children: unknown, parent: MdTableAstNode[], styles: StyleMap, inheritedStyles: object = {}) => {
     const raw = node.content ?? "";
+    const isNumericInline = isNumericTableValue(raw.trim());
     const tabular = isNumericTableCellContext(parent, raw) ? TABULAR_NUMS_TEXT_STYLE : undefined;
-    return <Text key={node.key} style={[inheritedStyles, styles.code_inline, tabular]}>{preventNumericDecimalWrap(raw)}</Text>;
+    return <Text key={node.key} style={[inheritedStyles, styles.code_inline, tabular]}>{isNumericInline ? preventNumericDecimalWrap(raw) : raw}</Text>;
   },
   textgroup: (node: MdAstNode, children: React.ReactNode, _parent: unknown, styles: StyleMap) => (
     <Text key={node.key} selectable style={styles.textgroup}>
@@ -577,10 +579,11 @@ const RULES = {
       if (task) content = task.rest;
     }
     if (!content) return null;
+    const inLink = Array.isArray(parent) && parent.some((p) => p?.type === "link");
     const tabular = isNumericTableCellContext(parent as MdTableAstNode[], content) ? TABULAR_NUMS_TEXT_STYLE : undefined;
     return (
       <Text key={node.key} style={[inheritedStyles, styles.text, tabular]}>
-        {preventNumericDecimalWrap(content)}
+        {inLink ? content : preventNumericDecimalWrap(content)}
       </Text>
     );
   },

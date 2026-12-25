@@ -131,15 +131,14 @@ export function doesMobileObservedModelMatchTarget(
   const wantModel = normMobileModel(requested.modelId);
   const wantThinking = normMobileModel(requested.thinkingLevel);
   if (!wantModel && !wantThinking) return false;
-  if (wantModel) {
-    const obsModel = normMobileModel(observed.currentModel);
-    if (!obsModel) return false;
-    const exact = reqEquals(wantModel, obsModel);
-    if (!exact) return false;
+  const obsModel = normMobileModel(observed.currentModel);
+  const foldedModelMatch = Boolean(wantModel && wantThinking && obsModel && reqEquals(`${wantModel}-${wantThinking}`, obsModel));
+  if (wantModel && !foldedModelMatch) {
+    if (!obsModel || !reqEquals(wantModel, obsModel)) return false;
   }
   if (wantThinking) {
     const explicit = normMobileModel(observed.currentThinking);
-    const inferred = MOBILE_MODEL_EFFORT_SUFFIX_RE.exec(normMobileModel(observed.currentModel))?.[2]?.toLowerCase() ?? "";
+    const inferred = MOBILE_MODEL_EFFORT_SUFFIX_RE.exec(obsModel)?.[2]?.toLowerCase() ?? "";
     if ((explicit || inferred) !== wantThinking) return false;
   }
   return true;

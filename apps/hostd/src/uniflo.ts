@@ -29,16 +29,7 @@ import {
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
-import {
-  isTransientUnifloEventsError,
-  sliceCachedEventsPage,
-  UNIFLO_EVENTS_CACHE_MAX_ENTRIES,
-  UNIFLO_EVENTS_CACHE_TTL_LIVE_MS,
-  UNIFLO_EVENTS_CACHE_TTL_POLL_MS,
-  UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS,
-  UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS,
-  UnifloEventsResilience,
-} from "./unifloEventsResilience.ts";
+import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
 import { cleanTitle, run } from "./util.ts";
 export { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS } from "./unifloEventsResilience.ts";
 
@@ -4271,7 +4262,7 @@ export class UnifloAdapter {
       if (!stale) return null;
       if (priority !== "background") {
         const cdUntil = this.eventsFailureState.get(sessionKey)?.cooldownUntil ?? 0;
-        const bgDelayMs = Math.max(this.staleBackgroundRefreshDelayMs, cdUntil > now ? cdUntil - now : 0);
+        const bgDelayMs = Math.max(this.staleBackgroundRefreshDelayMs, cdUntil > now ? cdUntil - now + UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS : 0);
         this.eventsResilience.scheduleBackgroundRefresh(sessionKey, bgDelayMs, async () => {
           await this.events(sessionKey, clampedLimit, undefined, { bypassCache: true, priority: "background" }).catch(() => undefined);
         });
@@ -4333,6 +4324,13 @@ export class UnifloAdapter {
       try {
         r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
       } catch (err) {
+        if (isTerminalNotFoundUnifloError(err)) {
+          const evictPrefix = `${sessionKey}\0`;
+          for (const k of [...this.eventsCache.keys()]) { if (k.startsWith(evictPrefix)) this.eventsCache.delete(k); }
+          this.eventsResilience.evictSession(sessionKey);
+          this.eventsFailureState.delete(sessionKey);
+          throw err;
+        }
         this.recordEventsFailure(sessionKey, err);
         const stale = tryStaleFallback(err);
         if (stale) {

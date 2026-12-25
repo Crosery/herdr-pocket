@@ -2551,6 +2551,7 @@ export function Composer({
         const err = e as { code?: string; message?: string };
         if (isMobileModelSwitchTimeoutError(e)) {
           const isCur = () => draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq;
+          if (!isCur()) return;
           const rec = await reconcileMobileModelSwitchAfterTimeout({
             requested: { modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking },
             fetchModels: () => loadModelsRef.current(),

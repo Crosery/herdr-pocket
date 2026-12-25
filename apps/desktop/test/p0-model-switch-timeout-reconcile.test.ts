@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type Plugin, type ViteDevServer } from "vite";
 import {
   AGENT_SET_MODEL_RPC_TIMEOUT_MS,
+  COLD_START_AUTO_RETRY_BANNER_TEXT,
   COLD_START_EVENTS_AUTO_RETRY_DELAYS_MS,
   COLD_START_EVENTS_AUTO_RETRY_JITTER_MS,
   computeColdStartEventsRetryDelayMs,
@@ -82,6 +83,14 @@ describe("Desktop model switch 30s timeout & read-only reconciliation", () => {
     assert.equal(
       doesObservedModelMatchTarget(
         { modelId: "gemini-4-neon-xhigh", thinkingLevel: "xhigh" },
+        { currentModel: "gemini-4-neon-xhigh" },
+      ),
+      true,
+    );
+    // P2-2: Base model + thinkingLevel matches folded suffixed observed model
+    assert.equal(
+      doesObservedModelMatchTarget(
+        { modelId: "gemini-4-neon", thinkingLevel: "xhigh" },
         { currentModel: "gemini-4-neon-xhigh" },
       ),
       true,
@@ -149,12 +158,17 @@ const HARNESS_HTML = `<!doctype html>
 </html>`;
 
 const HARNESS_TSX = `
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
+import "./styles/chat-tools.css";
+import { ChatEmptyStateNotice } from "./components/ChatEmptyStateNotice";
+import { PocketButton } from "./components/PocketUI";
+import { parseSessionEventsError, resolveChatEmptyNoticeState, type SessionEventsFailureInfo } from "./lib/chatEmptyNotice";
 import {
   AGENT_SET_MODEL_RPC_TIMEOUT_MS,
+  COLD_START_AUTO_RETRY_BANNER_TEXT,
   reconcileModelSwitchAfterTimeout,
 } from "./lib/postSwitchModelRefresh";
 
@@ -162,6 +176,10 @@ function ReconcileHarness() {
   const [currentModel, setCurrentModel] = useState("gemini-4-neon-high");
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [lastTimeoutMs, setLastTimeoutMs] = useState<number>(0);
+  const [coldAutoRetrying, setColdAutoRetrying] = useState(true);
+  const [sessionEventsError, setSessionEventsError] = useState<SessionEventsFailureInfo | null>(null);
+  const [manualRetries, setManualRetries] = useState(0);
+  const coldTimerRef = useRef<number | null>(null);
 
   const triggerSwitch = async (mode: "confirm" | "pending") => {
     setLastTimeoutMs(AGENT_SET_MODEL_RPC_TIMEOUT_MS);
@@ -180,24 +198,61 @@ function ReconcileHarness() {
     }
   };
 
+  const handleManualRetry = () => {
+    if (coldTimerRef.current !== null) {
+      window.clearTimeout(coldTimerRef.current);
+      coldTimerRef.current = null;
+    }
+    setManualRetries((c) => c + 1);
+    setColdAutoRetrying(false);
+    setSessionEventsError(parseSessionEventsError(new Error("RPC timeout after 15000ms")));
+  };
+
+  const emptyDescriptor = resolveChatEmptyNoticeState({
+    hasAnyRenderedRows: false,
+    isPlainShellChat: false,
+    activeSub: false,
+    sessionEnded: false,
+    exitedToShell: false,
+    isShell: false,
+    sessionKey: "antigravity:reconcile-demo",
+    hostSources: ["hc", "uniflo"],
+    hasHistory: true,
+    bindFailed: false,
+    isInitialLoading: false,
+    isBindingSession: false,
+    agentStatus: "idle",
+    awaitingReply: false,
+    hasSending: false,
+    eventsError: sessionEventsError,
+  });
+
+  (window as unknown as Record<string, unknown>).__RECONCILE_HARNESS__ = {
+    resetToColdAutoRetry: () => {
+      setSessionEventsError(null);
+      setColdAutoRetrying(true);
+    },
+    getManualRetries: () => manualRetries,
+  };
+
   return (
-    <main style={{ minHeight: "100vh", background: "var(--page)", color: "var(--ink)", padding: 16, boxSizing: "border-box" }}>
+    <main className="t3-chat-column" style={{ minHeight: "100vh", background: "var(--page)", color: "var(--ink)", padding: 16, boxSizing: "border-box" }}>
       <div data-testid="current-model" style={{ marginBottom: 12 }}>{currentModel}</div>
       <div data-testid="timeout-ms" style={{ marginBottom: 12 }}>{lastTimeoutMs}</div>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <button data-testid="btn-timeout-confirm" onClick={() => void triggerSwitch("confirm")}>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+        <PocketButton size="sm" variant="soft" data-testid="btn-timeout-confirm" onClick={() => void triggerSwitch("confirm")}>
           超时后核对成功
-        </button>
-        <button data-testid="btn-timeout-pending" onClick={() => void triggerSwitch("pending")}>
+        </PocketButton>
+        <PocketButton size="sm" variant="soft" data-testid="btn-timeout-pending" onClick={() => void triggerSwitch("pending")}>
           超时后核对待确认
-        </button>
+        </PocketButton>
       </div>
       {notice ? (
         <div
           data-testid="switch-notice"
           data-error={String(notice.isError)}
           style={{
-            marginTop: 12,
+            marginBottom: 12,
             padding: "8px 12px",
             borderRadius: 10,
             background: "var(--surface)",
@@ -207,6 +262,25 @@ function ReconcileHarness() {
           {notice.text}
         </div>
       ) : null}
+      {coldAutoRetrying && !sessionEventsError ? (
+        <div className="chat-top-status chat-recovery" role="status" aria-live="polite" data-testid="chat-cold-auto-retry-banner">
+          <span className="act-spin" aria-hidden />
+          <span>{COLD_START_AUTO_RETRY_BANNER_TEXT}</span>
+          <PocketButton size="sm" variant="soft" data-testid="chat-cold-retry-now-btn" onClick={handleManualRetry}>
+            立即重试
+          </PocketButton>
+        </div>
+      ) : (
+        <ChatEmptyStateNotice
+          descriptor={emptyDescriptor}
+          loadingRevealed={true}
+          loadingOlder={false}
+          retryingEvents={false}
+          onRetryEvents={() => { setSessionEventsError(null); setColdAutoRetrying(true); }}
+          onRetryBind={() => {}}
+          onSwitchToTerminal={() => {}}
+        />
+      )}
     </main>
   );
 }
@@ -394,7 +468,48 @@ describe("Model switch timeout reconcile real Headless Chrome Light + Dark accep
       for (const [theme, dark] of [["light", false], ["dark", true]] as const) {
         for (const [vpLabel, width, height] of [["wide", 1280, 800], ["narrow", 360, 760]] as const) {
           await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 500 });
-          await evalJson(`document.documentElement.dataset.theme = ${JSON.stringify(dark ? "dark" : "light")};`);
+          await evalJson(`document.documentElement.dataset.theme = ${JSON.stringify(dark ? "dark" : "light")}; window.__RECONCILE_HARNESS__.resetToColdAutoRetry();`);
+
+          // Verify calm cold-start auto-retry banner + real <PocketButton /> (no red alert flash) -> 0 clip / 0 occlusion
+          const coldBanner = await evalJson<{ text: string; role: string; hasRedCard: boolean; clipped: boolean; occluded: boolean }>(`(async () => {
+            await new Promise((res) => setTimeout(res, 15));
+            const banner = document.querySelector('[data-testid="chat-cold-auto-retry-banner"]');
+            const btn = document.querySelector('[data-testid="chat-cold-retry-now-btn"]');
+            const r = btn.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            const occluded = !(hit && (hit === btn || btn.contains(hit)));
+            const clipped = r.left < 0 || r.right > window.innerWidth + 0.5 || r.top < 0 || r.bottom > window.innerHeight + 0.5;
+            return {
+              text: banner?.textContent || "",
+              role: banner?.getAttribute("role") || "",
+              hasRedCard: Boolean(document.querySelector('.chat-empty-recovery-card.is-error')),
+              clipped,
+              occluded,
+            };
+          })()`);
+          assert.equal(coldBanner.role, "status", `${theme}/${vpLabel}: auto-retry banner must be calm status, not alert`);
+          assert.equal(coldBanner.hasRedCard, false, `${theme}/${vpLabel}: must NOT flash red error card during auto-retry`);
+          assert.ok(coldBanner.text.includes(COLD_START_AUTO_RETRY_BANNER_TEXT));
+          assert.equal(coldBanner.clipped, false, `${theme}/${vpLabel}: retry-now PocketButton must not clip`);
+          assert.equal(coldBanner.occluded, false, `${theme}/${vpLabel}: retry-now PocketButton must not be occluded`);
+
+          // Clicking manual retry transitions cleanly to real <ChatEmptyStateNotice /> with 0 clip / 0 occlusion on its PocketButtons
+          const noticeCheck = await evalJson<{ kind: string; allBtnsClean: boolean }>(`(async () => {
+            document.querySelector('[data-testid="chat-cold-retry-now-btn"]').click();
+            await new Promise((res) => setTimeout(res, 20));
+            const card = document.querySelector('[data-testid="chat-empty-notice"]');
+            const btns = Array.from(document.querySelectorAll('[data-testid="chat-empty-notice"] button'));
+            const allBtnsClean = btns.length >= 2 && btns.every((b) => {
+              const r = b.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              const okHit = Boolean(hit && (hit === b || b.contains(hit)));
+              const okRect = r.left >= 0 && r.right <= window.innerWidth + 0.5 && r.top >= 0 && r.bottom <= window.innerHeight + 0.5;
+              return okHit && okRect;
+            });
+            return { kind: card?.getAttribute("data-empty-kind") || "", allBtnsClean };
+          })()`);
+          assert.equal(noticeCheck.kind, "events_error");
+          assert.equal(noticeCheck.allBtnsClean, true, `${theme}/${vpLabel}: ChatEmptyStateNotice PocketButtons must not clip or be occluded`);
 
           // Click pending path -> calm notice (data-error="false"), zero clipping, zero occlusion
           const pendingCheck = await evalJson<{ noticeText: string; isError: string; timeoutMs: string; clipped: boolean; occluded: boolean }>(`(async () => {

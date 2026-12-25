@@ -20,6 +20,9 @@ export const TABULAR_NUMS_TEXT_STYLE: TextStyle = { fontVariant: ["tabular-nums"
 
 const DECIMAL_DOT_BETWEEN_DIGITS_RE = /(?<=\d)\.(?=\d)/g;
 const DIGIT_BEFORE_PERCENT_RE = /(?<=\d)(?=%)/g;
+/** Tokens skipped by `preventNumericDecimalWrap` so URLs, paths, IPv4s, and letter-prefixed versions stay 100% raw. */
+const PROTECTED_NON_PROSE_TOKEN_RE =
+  /(https?:\/\/\S+|file:\/\/\S+|\S*\/\S+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b|\b[A-Za-z][A-Za-z0-9_-]*\d+(?:\.\d+)+\b)/g;
 const CJK_OR_FULLWIDTH_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
 const NUMERIC_CELL_VALUE_RE =
   /^[+-]?(?:[$€£¥₹])?\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:%|ms|s|us|ns|kb|mb|gb|tb|k|m|b|x|倍|次|行|条|个|项))?$/i;
@@ -36,19 +39,28 @@ export interface MdTableLayoutSpec { columns: readonly MdTableColumnSpec[]; tota
 type StyleMap = Record<string, object>;
 const tableLayoutCache = new WeakMap<MdTableAstNode, MdTableLayoutSpec>();
 
+function protectNumericSegment(segment: string): string {
+  if (!segment) return segment;
+  const hasDot = segment.includes(".");
+  const hasPct = segment.includes("%");
+  if (!hasDot && !hasPct) return segment;
+  let out = hasDot ? segment.replace(DECIMAL_DOT_BETWEEN_DIGITS_RE, `${NUMERIC_WRAP_WORD_JOINER}.${NUMERIC_WRAP_WORD_JOINER}`) : segment;
+  if (hasPct) out = out.replace(DIGIT_BEFORE_PERCENT_RE, NUMERIC_WRAP_WORD_JOINER);
+  return out;
+}
+
 /**
  * Pure display-only helper preventing decimal numbers (`38.2%`, `78.7%`, `0.0%`, `1.2.3`)
- * from breaking mid-number at `.` or before `%` in mobile prose & inline code nodes.
- * Never apply to fenced code blocks or clipboard copy payloads.
+ * from breaking mid-number at `.` or before `%` in mobile prose & numeric inline code nodes.
+ * Preserves URLs, file paths, IPv4 addresses, and letter-prefixed versions (`v0.3.46`) untouched.
+ * Never apply to fenced code blocks, links, or clipboard copy payloads.
  */
 export function preventNumericDecimalWrap(text: string): string {
   if (!text) return text;
-  const hasDot = text.includes(".");
-  const hasPct = text.includes("%");
-  if (!hasDot && !hasPct) return text;
-  let out = hasDot ? text.replace(DECIMAL_DOT_BETWEEN_DIGITS_RE, `${NUMERIC_WRAP_WORD_JOINER}.${NUMERIC_WRAP_WORD_JOINER}`) : text;
-  if (hasPct) out = out.replace(DIGIT_BEFORE_PERCENT_RE, NUMERIC_WRAP_WORD_JOINER);
-  return out;
+  if (!text.includes(".") && !text.includes("%")) return text;
+  const parts = text.split(PROTECTED_NON_PROSE_TOKEN_RE);
+  if (parts.length === 1) return protectNumericSegment(text);
+  return parts.map((part, idx) => (idx % 2 === 1 ? part : protectNumericSegment(part))).join("");
 }
 
 /** True when a trimmed cell string represents a numeric/percentage/metric value suitable for `tabular-nums`. */
@@ -140,11 +152,12 @@ export function MdTableBlock({ node, children, styles }: { node: MdTableAstNode;
   const layout = computeTableColumnLayout(node);
   const { borderColor, bodyBg, borderRadius } = pickTableColors(styles);
   return (
-    <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator testID="md-table-scroll" style={{ marginVertical: 8 }} contentContainerStyle={{ flexGrow: 1 }}>
+    <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator testID="md-table-scroll" style={{ marginVertical: 8 }}>
       <View
         testID="md-table-container"
         style={{
-          minWidth: layout.totalWidth > 0 ? layout.totalWidth : undefined,
+          width: layout.totalWidth > 0 ? layout.totalWidth : undefined,
+          alignSelf: "flex-start",
           borderWidth: MD_TABLE_BORDER_WIDTH,
           borderColor,
           borderRadius,

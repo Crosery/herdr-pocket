@@ -343,11 +343,11 @@ describe("setAgentModelAndThinking live picker alias matching & zero bogus /effo
     assert.equal(latePanel.probes, 4);
     assert.deepEqual(waited, [...POST_SWITCH_POLL_INTERVALS_MS.slice(0, 4)]);
 
-    // Command error detected immediately on probe 1
+    // Command error detected immediately on probe 1, skipping non-error echoed command line 1
     const errWaited: number[] = [];
     const errPoll = await pollPostSwitchScreen({
       beforeScreen: "antigravity ready > ",
-      readSnapshot: async () => "antigravity ready > \nUnknown model: bogus-id",
+      readSnapshot: async () => "antigravity ready > \n/model bogus-id\nUnknown model: bogus-id",
       endsInPanel: () => false,
       isCommandErrorOutput: (txt) => /unknown model/i.test(txt),
       waitFn: async (ms) => {
@@ -356,7 +356,51 @@ describe("setAgentModelAndThinking live picker alias matching & zero bogus /effo
     });
     assert.equal(errPoll.openedPanel, false);
     assert.equal(errPoll.probes, 1);
-    assert.match(errPoll.errorLine ?? "", /Unknown model/);
+    assert.equal(errPoll.errorLine, "Unknown model: bogus-id", "must report the real error line instead of echoed slash command");
     assert.deepEqual(errWaited, [POST_SWITCH_POLL_INTERVALS_MS[0]]);
+  });
+
+  test("dual-row picker menu (Gemini 2.5 Pro + Gemini Pro) disambiguates via version-preserving priority aliases", async () => {
+    const dualRows = ["Gemini Pro", "Gemini 2.5 Pro", "Gemini 2.5 Flash"];
+    const catalog = [
+      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "gemini", source: "catalog" as const },
+      { id: "gemini-pro", label: "Gemini Pro", provider: "gemini", source: "catalog" as const },
+    ];
+    let panelOpen = false;
+    let cursor = 0;
+    let confirmedRow = -1;
+
+    const res = await setAgentModelAndThinking(
+      { ...BASE_AGY_AGENT, harness: "antigravity", model: "gemini-pro" },
+      { modelId: "gemini-2.5-pro" },
+      {
+        agyCatalog: catalog,
+        hc: {
+          input: async () => {},
+          send: async (_addr, line) => {
+            if (line.startsWith("/model ")) panelOpen = true;
+          },
+          keys: async (_addr, keys) => {
+            for (const k of keys) {
+              if (k === "down") cursor = Math.min(dualRows.length - 1, cursor + 1);
+              else if (k === "up") cursor = Math.max(0, cursor - 1);
+              else if (k === "enter") {
+                confirmedRow = cursor;
+                panelOpen = false;
+              }
+            }
+          },
+          snapshotText: async () => (panelOpen ? makePickerScreen(dualRows, cursor) : "antigravity ready > "),
+        },
+      },
+    );
+    assert.equal(confirmedRow, 1, "must uniquely pick 'Gemini 2.5 Pro' instead of failing ambiguity against 'Gemini Pro'");
+    assert.equal(res.currentModel, "gemini-2.5-pro");
+
+    // Verify high-priority versioned alias precedes version-stripped fallback alias
+    const aliases = buildModelPickerAliases({ harness: "antigravity", modelId: "gemini-2.5-pro", catalog });
+    const verIdx = aliases.indexOf("Gemini 2.5 Pro");
+    const strippedIdx = aliases.indexOf("Gemini Pro");
+    assert.ok(verIdx >= 0 && strippedIdx > verIdx, `versioned alias must precede stripped alias: ${JSON.stringify(aliases)}`);
   });
 });

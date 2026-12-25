@@ -131,6 +131,7 @@ installMobileTsxHooks({
         tr: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.tr }, ch),
         th: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.th }, ch),
         td: (n, ch, _p, s) => createElement("View", { key: n.key, style: s.td }, ch),
+        link: (n, ch, _p, s) => createElement("Text", { key: n.key, style: s.link }, ch),
         softbreak: (n) => createElement("Text", { key: n.key }, "\\n"),
         hardbreak: (n) => createElement("Text", { key: n.key }, "\\n"),
         unknown: () => null,
@@ -151,8 +152,18 @@ installMobileTsxHooks({
           } else if (tok.type === "inline" && Array.isArray(tok.children)) {
             const parent = stack[stack.length - 1];
             const tg = { key: "k" + (++seq), type: "textgroup", index: parent.children.length, content: "", children: [] };
+            const inlineStack = [tg];
             for (const ch of tok.children) {
-              tg.children.push({ key: "k" + (++seq), type: ch.type, index: tg.children.length, content: ch.content || "", sourceInfo: ch.info, info: ch.info, children: [] });
+              const cur = inlineStack[inlineStack.length - 1];
+              if (ch.nesting === 1) {
+                const n = { key: "k" + (++seq), type: ch.type.replace(/_open$/, ""), index: cur.children.length, content: ch.content || "", children: [], attributes: {} };
+                cur.children.push(n);
+                inlineStack.push(n);
+              } else if (ch.nesting === -1) {
+                if (inlineStack.length > 1) inlineStack.pop();
+              } else {
+                cur.children.push({ key: "k" + (++seq), type: ch.type, index: cur.children.length, content: ch.content || "", sourceInfo: ch.info, info: ch.info, children: [] });
+              }
             }
             parent.children.push(tg);
           } else {
@@ -235,14 +246,48 @@ test("MdTableBlock.tsx loaded cleanly at runtime with zero expo-system-ui / them
   assert.ok(MD_TABLE_COL_MAX_WIDTH >= MD_TABLE_COL_MIN_WIDTH);
 });
 
-test("preventNumericDecimalWrap locks decimals & percentages cleanly without altering prose words or double-inserting", () => {
+test("preventNumericDecimalWrap locks decimals & percentages cleanly while leaving URLs, paths, IPv4, versions, links, and shell inline code 100% raw", () => {
   const wj = NUMERIC_WRAP_WORD_JOINER;
   assert.equal(preventNumericDecimalWrap("命中率 38.2%，缓存 78.7%，错误 0.0%"), `命中率 38${wj}.${wj}2${wj}%，缓存 78${wj}.${wj}7${wj}%，错误 0${wj}.${wj}0${wj}%`);
   assert.equal(preventNumericDecimalWrap("版本 1.2.3 发布"), `版本 1${wj}.${wj}2${wj}.${wj}3 发布`);
   assert.equal(preventNumericDecimalWrap("foo.bar end. Next"), "foo.bar end. Next");
+  // P1-1: URLs, file:// paths, slash paths, IPv4 addresses, and letter-prefixed versions MUST remain 100% raw (0 \u2060)!
+  const rawSamples = [
+    "https://pocket.example.com/v0.3.46/status?pct=38.2%",
+    "file:///workspace/demo/release-v0.3.46.tar.gz",
+    "apps/hostd/v1.2/config.json",
+    "10.0.50.40:7311",
+    "v0.3.46-beta.17",
+  ];
+  for (const sample of rawSamples) {
+    assert.equal(preventNumericDecimalWrap(sample), sample, `must NOT inject Word Joiner into ${sample}`);
+    assert.equal(preventNumericDecimalWrap(sample).includes(wj), false);
+  }
+  // Mixed sentence protects only standalone decimal/percentage while preserving URL/IP/version
+  const mixed = preventNumericDecimalWrap("发布 v0.3.46 到 10.0.50.40 成功率 99.5% 详见 https://pocket.example.com/v0.3.46");
+  assert.ok(mixed.includes("v0.3.46") && !mixed.includes(`v0${wj}.`));
+  assert.ok(mixed.includes("10.0.50.40") && !mixed.includes(`10${wj}.`));
+  assert.ok(mixed.includes("https://pocket.example.com/v0.3.46"));
+  assert.ok(mixed.includes(`99${wj}.${wj}5${wj}%`));
   // Idempotent on already-protected strings
   const once = preventNumericDecimalWrap("38.2% 78.7% 0.0%");
   assert.equal(preventNumericDecimalWrap(once), once);
+
+  // Compiled <Md>: inline shell/IP/version code AND markdown link labels stay 0 \u2060, while numeric inline code `38.2%` / `12.5ms` gets protected!
+  (globalThis as Record<string, unknown>)[DARK_KEY] = false;
+  renderHost.reset();
+  const mdInlineAndLink = [
+    "执行 `ssh root@10.0.50.40` 或 `git checkout v0.3.46`；指标 `38.2%` 与 `12.5ms`。",
+    "查看 [发布 1.2.3 说明](https://pocket.example.com/v1.2.3) 与 [38.2% 报告](https://pocket.example.com/r)。",
+  ].join("\n\n");
+  const tree = renderHost.render(Md, { children: mdInlineAndLink, style: buildTableStyles(false) }) as RenderedNode[];
+  const rendered = collectText(tree);
+  assert.ok(rendered.includes("ssh root@10.0.50.40"), "shell/IP inline code must stay raw");
+  assert.ok(rendered.includes("git checkout v0.3.46"), "version inline code must stay raw");
+  assert.ok(rendered.includes("发布 1.2.3 说明"), "link text with version must stay raw");
+  assert.ok(rendered.includes("38.2% 报告"), "link text with decimal% must stay raw");
+  assert.ok(rendered.includes(`38${wj}.${wj}2${wj}%`), "numeric inline code 38.2% must stay protected");
+  assert.ok(rendered.includes(`12${wj}.${wj}5ms`), "numeric inline code 12.5ms must stay protected");
 });
 
 test("Compiled <Md> renders 12-column wide table with horizontal ScrollView, non-crushed widths, Light/Dark parity, tabular-nums, and raw fenced code", () => {
@@ -284,9 +329,11 @@ test("Compiled <Md> renders 12-column wide table with horizontal ScrollView, non
     assert.ok(container, `${themeLabel}: table container must render`);
     const containerStyle = flattenStyle(container.props?.style);
     assert.ok(
-      typeof containerStyle.minWidth === "number" && containerStyle.minWidth >= 12 * MD_TABLE_COL_MIN_WIDTH,
-      `${themeLabel}: 12-column table minWidth (${String(containerStyle.minWidth)}) must prevent 1-char vertical collapse`,
+      typeof containerStyle.width === "number" && containerStyle.width >= 12 * MD_TABLE_COL_MIN_WIDTH,
+      `${themeLabel}: 12-column table width (${String(containerStyle.width)}) must prevent 1-char vertical collapse`,
     );
+    assert.equal(containerStyle.alignSelf, "flex-start");
+    assert.equal(scrollNodes[0]!.props?.contentContainerStyle, undefined, `${themeLabel}: ScrollView must not set flexGrow: 1 hollow cavity`);
     borderByTheme[themeLabel] = containerStyle.borderColor;
 
     // 2. Distinct header surface background
@@ -334,6 +381,23 @@ test("Compiled <Md> renders 12-column wide table with horizontal ScrollView, non
   assert.notEqual(headerBgByTheme.light, headerBgByTheme.dark, "Light & Dark table headers must bind distinct theme tokens");
   assert.notEqual(borderByTheme.light, borderByTheme.dark, "Light & Dark table borders must bind distinct theme tokens");
   assert.equal(computeTableColumnLayout(undefined).totalWidth, 0);
+
+  // P1-2: Narrow 2-column table hugs its exact column total width (zero flexGrow: 1 empty right cavity)
+  (globalThis as Record<string, unknown>)[DARK_KEY] = false;
+  renderHost.reset();
+  const narrowMd = ["| 指标 | 值 |", "| --- | --- |", "| CPU | 12.4% |", "| 内存 | 64MB |"].join("\n");
+  const narrowTree = renderHost.render(Md, { children: narrowMd, style: buildTableStyles(false) }) as RenderedNode[];
+  const narrowScroll = findNodes(narrowTree, (n) => n.tag === "ScrollView" && n.props?.testID === "md-table-scroll")[0];
+  const narrowContainer = findNodes(narrowTree, (n) => n.props?.testID === "md-table-container")[0];
+  const th0 = findNodes(narrowTree, (n) => n.props?.testID === "md-table-th-0")[0];
+  const th1 = findNodes(narrowTree, (n) => n.props?.testID === "md-table-th-1")[0];
+  assert.ok(narrowScroll && narrowContainer && th0 && th1);
+  assert.equal(narrowScroll.props?.contentContainerStyle, undefined);
+  const w0 = flattenStyle(th0.props?.style).width as number;
+  const w1 = flattenStyle(th1.props?.style).width as number;
+  const narrowBoxStyle = flattenStyle(narrowContainer.props?.style);
+  assert.equal(narrowBoxStyle.width, w0 + w1, "narrow 2-col table container width must equal exact column sum");
+  assert.equal(narrowBoxStyle.alignSelf, "flex-start");
 });
 
 test("Mobile session.ts exports 30s model-switch timeout, read-only timeout reconciliation, and bounded jittered cold-start auto-retry", async () => {
@@ -348,6 +412,13 @@ test("Mobile session.ts exports 30s model-switch timeout, read-only timeout reco
     fetchModels: async () => ({ currentModel: "gemini-4-neon-xhigh", currentThinking: "xhigh" }),
   });
   assert.equal(confirmed.outcome, "confirmed");
+
+  // P2-2: Base model + thinkingLevel reconciles cleanly against folded suffixed observed model
+  const foldedConfirmed = await reconcileMobileModelSwitchAfterTimeout({
+    requested: { modelId: "gemini-4-neon", thinkingLevel: "xhigh" },
+    fetchModels: async () => ({ currentModel: "gemini-4-neon-xhigh" }),
+  });
+  assert.equal(foldedConfirmed.outcome, "confirmed");
 
   const pending = await reconcileMobileModelSwitchAfterTimeout({
     requested: { modelId: "gemini-4-neon-xhigh", thinkingLevel: "xhigh" },

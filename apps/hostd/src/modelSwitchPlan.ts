@@ -94,12 +94,13 @@ export function buildModelPickerAliases(opts: ModelPickerAliasOptions): string[]
   const leafId = lowerId.includes("/") ? lowerId.slice(lowerId.lastIndexOf("/") + 1) : lowerId;
   const catalog = opts.catalog ?? [];
   const catalogHit = catalog.find((m) => m.id.toLowerCase() === lowerId);
+  const fallbackStrippedAliases: string[] = [];
   if (catalogHit?.label) {
     const conflict = catalog.some((m) => m.id.toLowerCase() !== lowerId && m.label?.trim().toLowerCase() === catalogHit.label.trim().toLowerCase());
     if (!conflict) {
       pushAlias(catalogHit.label);
       const strippedLabel = GEMINI_VERSIONED_LABEL_RE.exec(catalogHit.label.trim());
-      if (strippedLabel?.[1]) pushAlias(`Gemini ${strippedLabel[1].trim()}`);
+      if (strippedLabel?.[1]) fallbackStrippedAliases.push(`Gemini ${strippedLabel[1].trim()}`);
     }
   }
   for (const alias of KNOWN_PICKER_ALIASES_BY_ID[leafId] ?? []) pushAlias(alias);
@@ -109,11 +110,12 @@ export function buildModelPickerAliases(opts: ModelPickerAliasOptions): string[]
   const effort = suffixMatch?.[2]?.toLowerCase();
   const geminiVersioned = GEMINI_VERSIONED_ID_RE.exec(leafId);
   if (geminiVersioned?.[2]) {
+    // High priority first: preserve explicit version so dual-row menus (`Gemini 2.5 Pro` vs `Gemini Pro`) disambiguate cleanly.
+    pushAlias(formatDisplayWithEffort(stem, effort));
     const strippedSlug = `gemini-${geminiVersioned[2]}`;
     const strippedSuffix = AGY_FOLDED_EFFORT_SUFFIX_RE.exec(strippedSlug);
-    pushAlias(formatDisplayWithEffort(strippedSuffix?.[1] ?? strippedSlug, strippedSuffix?.[2]?.toLowerCase()));
-    pushAlias(strippedSlug);
-    pushAlias(formatDisplayWithEffort(stem, effort));
+    fallbackStrippedAliases.push(formatDisplayWithEffort(strippedSuffix?.[1] ?? strippedSlug, strippedSuffix?.[2]?.toLowerCase()));
+    fallbackStrippedAliases.push(strippedSlug);
   } else if (
     hNorm === "antigravity" ||
     hNorm === "gemini" ||
@@ -121,6 +123,7 @@ export function buildModelPickerAliases(opts: ModelPickerAliasOptions): string[]
   ) {
     pushAlias(formatDisplayWithEffort(stem, effort));
   }
+  for (const fallback of fallbackStrippedAliases) pushAlias(fallback);
   return aliases;
 }
 
@@ -232,7 +235,9 @@ export async function pollPostSwitchScreen(opts: {
     if (screen && screen !== opts.beforeScreen) {
       const added = extractAddedScreenLines(opts.beforeScreen, screen);
       if (added && opts.isCommandErrorOutput(added)) {
-        return { screen, openedPanel: false, errorLine: added.split("\n")[0], probes };
+        const lines = added.split("\n");
+        const errorLine = lines.find((line) => opts.isCommandErrorOutput(line)) ?? lines[0];
+        return { screen, openedPanel: false, errorLine, probes };
       }
     }
     if (!beforeTrimmed && !screen.trim() && probes >= POST_SWITCH_EMPTY_SCREEN_MAX_PROBES) break;

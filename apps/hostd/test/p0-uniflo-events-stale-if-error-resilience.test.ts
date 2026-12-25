@@ -9,7 +9,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, test } from "node:test";
 import { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UnifloAdapter } from "../src/uniflo.ts";
-import { isTransientUnifloEventsError } from "../src/unifloEventsResilience.ts";
+import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, UnifloEventsResilience } from "../src/unifloEventsResilience.ts";
 
 describe("UnifloAdapter.events() stale-if-error resilience", () => {
   test("exports named 120s stale-if-error cap and classifies transient vs terminal errors accurately", () => {
@@ -140,15 +140,45 @@ describe("UnifloAdapter.events() stale-if-error resilience", () => {
       }
       assert.equal(sawV2, true, "background single-flight refresh must silently update cache to v2 after recovery");
 
-      // 6. Terminal HTTP 404 MUST still throw even when cache exists.
+      // 6. Terminal HTTP 404 MUST throw AND evict cached/archived pages so a subsequent 503 NEVER resurrects deleted session!
       ageCacheEntries(5_000);
       mode = "404";
       await assert.rejects(uniflo.events(sessionKey, 80), /: 404/);
+      mode = "503";
+      await assert.rejects(
+        uniflo.events(sessionKey, 80),
+        /: 503/,
+        "subsequent 503 after 404 eviction must throw instead of resurrecting deleted session cache",
+      );
 
       // 7. Expired cache (> UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS = 120_000ms) MUST throw on transient error.
+      mode = "ok-v2";
+      await uniflo.events(sessionKey, 80);
       ageCacheEntries(UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS + 5_000);
       mode = "503";
       await assert.rejects(uniflo.events(sessionKey, 80), /: 503/);
+
+      // 7b. Narrow non-expired entry in eventsCache must NOT short-circuit broader staleArchive fallback;
+      // only an expired (> maxAgeMs) live cache entry short-circuits.
+      const resCoord = new UnifloEventsResilience();
+      const nowMs = Date.now();
+      const broadEvents = Array.from({ length: 80 }, (_, idx) => ({
+        session: "s:broad", id: `b-${idx}`, kind: "assistant_message" as const, pos: String(idx + 1), ts: nowMs + idx, text: `msg ${idx}`,
+      }));
+      const narrowEvents = broadEvents.slice(-20);
+      resCoord.recordSuccess("s:broad", 80, { events: broadEvents, more: true, nextBefore: "0" }, nowMs - 4_000);
+      const liveNarrowCache = new Map([
+        ["s:broad\u000020", { at: nowMs - 3_000, limit: 20, result: { events: narrowEvents, more: true, nextBefore: "60" } }],
+      ]);
+      const fromArchive = resCoord.findStaleFallback("s:broad", 80, liveNarrowCache, nowMs, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS);
+      assert.equal(fromArchive?.events.length, 80, "non-expired narrow live entry must fall through to broader staleArchive");
+      const liveExpiredCache = new Map([
+        ["s:broad\u000020", { at: nowMs - UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS - 1_000, limit: 20, result: { events: narrowEvents, more: true, nextBefore: "60" } }],
+      ]);
+      const blockedByExpired = resCoord.findStaleFallback("s:broad", 80, liveExpiredCache, nowMs, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS);
+      assert.equal(blockedByExpired, null, "expired live cache entry must still short-circuit fallback");
+      assert.equal(isTerminalNotFoundUnifloError(new Error("uniflo /v1/sessions/x/events: 410")), true);
+      assert.equal(isTerminalNotFoundUnifloError(new Error("uniflo /v1/sessions/x/events: 503")), false);
 
       // 8. High-concurrency stress: 50 concurrent mixed-limit callers hitting stale cache during transient 503
       // MUST coalesce to 1 upstream HTTP hit and all 50 resolve cleanly with properly sliced stale pages!
