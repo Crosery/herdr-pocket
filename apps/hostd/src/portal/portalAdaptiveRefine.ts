@@ -21,6 +21,9 @@ import {
 } from "@herdr-pocket/protocol";
 
 const LUMA_CELL_DELTA_THRESHOLD = 10;
+const MIN_ENCODED_SAMPLE_BYTES = 64;
+const ENCODED_SAMPLE_WINDOW_BYTES = 256;
+const ENCODED_LEN_DELTA_RATIO_THRESHOLD = 0.05;
 const REFINE_IDR_DEBT_UNITS = 3;
 const REFINE_MOTION_DEBT_UNITS = 2;
 const REFINE_SHARP_HOLD_EXTRA_DEBT = 1;
@@ -234,17 +237,17 @@ export class MicroChangeThrottle {
   evaluateEncodedBytes(bytes: Uint8Array | null | undefined, nowMs: number, forceEmit = false): MicroChangeEvaluation {
     const t = Math.floor(nowMs);
     const inInputGrace = this.lastInputAtMs > 0 && t - this.lastInputAtMs < PORTAL_INPUT_FULL_FPS_GRACE_MS;
-    if (!bytes || bytes.byteLength < 64) {
+    if (!bytes || bytes.byteLength < MIN_ENCODED_SAMPLE_BYTES) {
       this.lastEmittedAtMs = t;
       return { changeRatio: 1, microChange: false, inInputGrace, allowEmit: true, effectiveFpsCap: null };
     }
-    const sampleLen = 256;
+    const sampleLen = ENCODED_SAMPLE_WINDOW_BYTES;
     const sample = new Uint8Array(sampleLen);
     const step = Math.max(1, Math.floor(bytes.byteLength / sampleLen));
     for (let i = 0; i < sampleLen; i += 1) sample[i] = bytes[(i * step) % bytes.byteLength]!;
     let diff = 0;
     const prev = this.prevEncodedSample;
-    if (!prev || this.prevEncodedBytesLen <= 0 || Math.abs(bytes.byteLength - this.prevEncodedBytesLen) > bytes.byteLength * 0.05) {
+    if (!prev || this.prevEncodedBytesLen <= 0 || Math.abs(bytes.byteLength - this.prevEncodedBytesLen) > bytes.byteLength * ENCODED_LEN_DELTA_RATIO_THRESHOLD) {
       diff = sampleLen;
     } else {
       for (let i = 0; i < sampleLen; i += 1) {

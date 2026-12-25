@@ -149,6 +149,8 @@ export class PortalFreezeWatch {
       if (pulse.encoderFrames > this.renderedFrames && this.encoderFramesAdvancedAtMs === 0) {
         this.encoderFramesAdvancedAtMs = t;
       }
+    } else {
+      this.encoderFramesAdvancedAtMs = 0;
     }
   }
 

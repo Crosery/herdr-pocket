@@ -137,6 +137,8 @@ export class MobilePortalFreezeWatch {
       if (pulse.encoderFrames > this.renderedFrames && this.encoderAdvancedAtMs === 0) {
         this.encoderAdvancedAtMs = t;
       }
+    } else {
+      this.encoderAdvancedAtMs = 0;
     }
   }
 

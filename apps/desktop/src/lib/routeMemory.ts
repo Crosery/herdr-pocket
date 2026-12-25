@@ -26,6 +26,8 @@ const ROUTE_EMA_PREV_WEIGHT = 0.7;
 const ROUTE_EMA_SAMPLE_WEIGHT = 0.3;
 const MAX_STORED_HOST_FINGERPRINTS = 64;
 const MAX_ROUTES_PER_KEY = 12;
+const IPV6_PREFIX_HEXTET_COUNT = 3;
+const MAX_FINGERPRINT_PREFIXES = 3;
 
 export interface RouteMemoryStorage {
   getItem(key: string): string | null;
@@ -150,7 +152,7 @@ export function computeNetworkFingerprint(addrs?: readonly string[], connTypeHin
       continue;
     }
     if (clean.includes(":")) {
-      const segs = clean.split(":").slice(0, 3).join(":");
+      const segs = clean.split(":").slice(0, IPV6_PREFIX_HEXTET_COUNT).join(":");
       if (segs) prefixes.push(`v6:${segs}`);
     }
   }
@@ -158,7 +160,7 @@ export function computeNetworkFingerprint(addrs?: readonly string[], connTypeHin
     ? (navigator as Navigator & { connection?: { type?: string; effectiveType?: string } }).connection
     : undefined;
   const linkKind = connTypeHint?.trim() || navConn?.type || navConn?.effectiveType || "net";
-  const uniq = [...new Set(prefixes)].sort().slice(0, 3);
+  const uniq = [...new Set(prefixes)].sort().slice(0, MAX_FINGERPRINT_PREFIXES);
   return uniq.length > 0 ? `${linkKind}|${uniq.join(",")}` : linkKind;
 }
 

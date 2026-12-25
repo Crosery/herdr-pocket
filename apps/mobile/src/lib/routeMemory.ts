@@ -27,6 +27,8 @@ const MOBILE_ROUTE_EMA_PREV_WEIGHT = 0.7;
 const MOBILE_ROUTE_EMA_SAMPLE_WEIGHT = 0.3;
 const MOBILE_MAX_HOST_BUCKETS = 48;
 const MOBILE_MAX_ROUTES_PER_BUCKET = 12;
+const IPV6_PREFIX_HEXTET_COUNT = 3;
+const MAX_FINGERPRINT_PREFIXES = 3;
 
 export const MOBILE_ZOOM_FIT_SCALE = 1;
 export const MOBILE_ZOOM_FILL_FALLBACK_SCALE = 1.35;
@@ -144,11 +146,11 @@ export function computeMobileNetworkFingerprint(addrs?: readonly string[], netKi
     const oct = parseDirectIpv4Octets(clean);
     if (oct) { prefixes.push(`v4:${oct[0]}.${oct[1]}.${oct[2]}`); continue; }
     if (clean.includes(":")) {
-      const segs = clean.split(":").slice(0, 3).join(":");
+      const segs = clean.split(":").slice(0, IPV6_PREFIX_HEXTET_COUNT).join(":");
       if (segs) prefixes.push(`v6:${segs}`);
     }
   }
-  const uniq = [...new Set(prefixes)].sort().slice(0, 3);
+  const uniq = [...new Set(prefixes)].sort().slice(0, MAX_FINGERPRINT_PREFIXES);
   return uniq.length > 0 ? `${netKind}|${uniq.join(",")}` : netKind;
 }
 

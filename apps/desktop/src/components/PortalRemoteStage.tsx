@@ -532,6 +532,7 @@ export function PortalRemoteStage({
                 zoom: liveZoom,
                 backgroundColor: pageBg,
               });
+              freezeWatchRef.current?.recordRenderedFrame();
             },
             onRequestKeyframe: () => {
               void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
@@ -812,6 +813,7 @@ export function PortalRemoteStage({
     });
     hasSeenPulseRef.current = false;
     freezeWatchRef.current = fw; inputWatchRef.current = iw;
+    if (handoffSnap) fw.recordRenderedFrame();
     const stallWatchTimer = setInterval(() => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
       videoDecoderRef.current?.checkStall();

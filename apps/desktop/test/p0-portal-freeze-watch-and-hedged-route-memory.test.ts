@@ -343,11 +343,44 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     assert.equal(fw.totalRenderedFrames, 1);
     assert.equal(fw.banner, null);
 
-    // `video_lost`: host pulse encoderFrames advances past renderedFrames while zero video packets arrive for 3.5s
+    // `video_lost`: host pulse encoderFrames keeps advancing past renderedFrames while zero video packets arrive for 3.5s
     fw.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-1", encoderFrames: 5, inputSeq: 0, mode: "sharp_hold", at: 17_000 }, 17_000);
+    fw.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-1", encoderFrames: 6, inputSeq: 0, mode: "sharp_hold", at: 18_000 }, 18_000);
     const lost = fw.evaluate(17_000 + PORTAL_FREEZE_VIDEO_LOST_MS);
     assert.equal(lost.cause, "video_lost");
     assert.equal(lost.banner?.title, "视频帧传输受阻");
+
+    // Coalesced-frame idle survival (Product P0-1B): encoderFrames=10 vs renderedFrames=9 then 15s stationary -> 0 false video_lost & 0 rebuilds!
+    let coalescedRebuilds = 0;
+    const fwCoalesced = new PortalFreezeWatch({
+      portalId: "ptl-desk-coalesced",
+      nowMs: 80_000,
+      callbacks: { onRebuildSurface: () => { coalescedRebuilds += 1; } },
+    });
+    for (let i = 0; i < 9; i += 1) fwCoalesced.recordRenderedFrame(80_000 + i * 20);
+    fwCoalesced.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-coalesced", encoderFrames: 10, inputSeq: 0, mode: "sharp_hold", at: 80_500 }, 80_500);
+    for (let sec = 1; sec <= 15; sec += 1) {
+      const now = 80_500 + sec * 1_000;
+      fwCoalesced.recordHeartbeat(now);
+      fwCoalesced.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-coalesced", encoderFrames: 10, inputSeq: 0, mode: "sharp_hold", at: now }, now);
+      const res = fwCoalesced.evaluate(now);
+      assert.equal(res.cause, null, `coalesced-frame static idle at ${sec}s must never false-trigger video_lost`);
+      assert.equal(res.rebuilt, false);
+    }
+    assert.equal(coalescedRebuilds, 0);
+
+    // WebCodecs onFrame & handoffSnap wiring guard (Product P0-1A): primary H.264/HEVC path MUST call recordRenderedFrame()!
+    const stageSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../src/components/PortalRemoteStage.tsx"), "utf8");
+    assert.match(
+      stageSrc,
+      /renderer\.present\(vf as unknown as VideoFrame,[\s\S]{0,420}freezeWatchRef\.current\?\.recordRenderedFrame\(\);/,
+      "WebCodecs onFrame must call freezeWatchRef.current?.recordRenderedFrame() right after renderer.present()",
+    );
+    assert.match(
+      stageSrc,
+      /if \(handoffSnap\) fw\.recordRenderedFrame\(\);/,
+      "handoffSnap mount path must seed fw.recordRenderedFrame() so static PiP->fullscreen never false-freezes",
+    );
 
     // `quiet`: reset, render a frame, send user input with neither pulse nor frame for 3.5s
     fw.resetForStream(30_000);

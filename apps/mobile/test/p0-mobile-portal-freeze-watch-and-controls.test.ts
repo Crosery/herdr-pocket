@@ -159,6 +159,25 @@ describe("P0 Track 7: Mobile PortalFreezeWatch, RouteMemory & MobilePortalContro
       assert.equal(res.rebuilt, false);
     }
     assert.equal(idleRebuilds, 0);
+
+    // Coalesced-frame idle survival (Product P0-1B): encoderFrames=10 vs renderedFrames=9 then 15s static -> 0 false video_lost & 0 rebuilds!
+    let coalescedRebuilds = 0;
+    const fwCoalesced = new MobilePortalFreezeWatch({
+      portalId: "ptl-mob-coalesced",
+      nowMs: 200_000,
+      callbacks: { onRebuildSurface: () => { coalescedRebuilds += 1; } },
+    });
+    for (let i = 0; i < 9; i += 1) fwCoalesced.recordRenderedFrame(200_000 + i * 20);
+    fwCoalesced.recordPulse({ kind: "portal_pulse", portalId: "ptl-mob-coalesced", encoderFrames: 10, inputSeq: 0, mode: "sharp_hold", at: 200_500 }, 200_500);
+    for (let sec = 1; sec <= 15; sec += 1) {
+      const now = 200_500 + sec * 1_000;
+      fwCoalesced.recordHeartbeat(now);
+      fwCoalesced.recordPulse({ kind: "portal_pulse", portalId: "ptl-mob-coalesced", encoderFrames: 10, inputSeq: 0, mode: "sharp_hold", at: now }, now);
+      const res = fwCoalesced.evaluate(now);
+      assert.equal(res.cause, null, `mobile coalesced-frame static idle at ${sec}s must never false-trigger video_lost`);
+      assert.equal(res.rebuilt, false);
+    }
+    assert.equal(coalescedRebuilds, 0);
   });
 
   test("2. MobileRouteMemory persists 7-day storage, enforces 1.3x hysteresis in rankEndpoints, active-link preference enforcement & real zoom scale math", async () => {

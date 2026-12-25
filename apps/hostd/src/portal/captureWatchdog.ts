@@ -20,6 +20,8 @@ import {
   type PortalStreamEvent,
 } from "@herdr-pocket/protocol";
 
+const PORTAL_IDLE_HEARTBEAT_GAP_MS = 550;
+
 export interface CaptureWatchdogCallbacks {
   onRefresh?: (portalId: string, reason: "stall" | "unpark" | "input_stall") => void;
   onRebuild?: (portalId: string, attempt: number, backoffMs: number) => void;
@@ -284,7 +286,7 @@ export function tickPortalWatcherPulse(
     };
     entry.send(pulse as unknown as PortalStreamEvent);
   }
-  if (entry.lastSentSeq > 0 && !entry.browser?.pending && !entry.watchdog?.isParked && now - (entry.lastSentAt ?? 0) >= 550) {
+  if (entry.lastSentSeq > 0 && !entry.browser?.pending && !entry.watchdog?.isParked && now - (entry.lastSentAt ?? 0) >= PORTAL_IDLE_HEARTBEAT_GAP_MS) {
     entry.send({
       kind: "portal_heartbeat",
       portalId,

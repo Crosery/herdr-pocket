@@ -15,6 +15,8 @@ import { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE } from "@herdr-pocket
 
 export { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE };
 
+const MAX_RETAINED_STREAM_PARAMS = 4_096;
+
 export interface GraceConnLike {
   ws: { readyState: number; close(code?: number, reason?: string): void };
   device: { id: string; kind: string; name: string };
@@ -95,7 +97,7 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
 
   recordStreamParams(relayId: string, params: unknown): void {
     this.streamParams.set(relayId, params);
-    if (this.streamParams.size > 4_096) {
+    if (this.streamParams.size > MAX_RETAINED_STREAM_PARAMS) {
       const oldest = this.streamParams.keys().next().value;
       if (oldest !== undefined) this.streamParams.delete(oldest);
     }
