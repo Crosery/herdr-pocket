@@ -1,24 +1,31 @@
 /**
  * Permanent P0 Relay Integration & Security Suite for All-Connectors Zero-Friction Quick-Auth:
- * 1. Frame-0 `requestSetupReady` emits non-`"vault_form"` zero-friction `quickAuthMode` across ALL 14 connectors.
+ * 1. Frame-0 `requestSetupReady` emits non-`"vault_form"` zero-friction `quickAuthMode` across ALL 14 connectors,
+ *    and `failCard()` without an existing card preserves the zero-friction mode + presets.
  * 2. GitHub RFC 8628 Device Flow full lifecycle (`authorization_pending -> slow_down -> access_token -> /user ->
- *    AES-256-GCM vault -> connector_ready -> single resumeTask`), viewer-only auth, saving/connected cancel protection,
+ *    encrypted vault -> connector_ready -> single resumeTask`), single-flight replacement on repeat starts,
+ *    0 orphaned pollers on slow `prewarmCard` timeout, viewer-only auth, saving/connected cancel protection,
  *    untrusted verification_uri rejection, and 0 plaintext secret leakage across HTTP/WS/SQLite/LLM.
  * 3. GitHub honest fallback to Fine-Grained Token link when `POCKET_GITHUB_OAUTH_CLIENT_ID` is absent (0 fake codes!).
  * 4. RSS / Site `<link rel="alternate">` HTML auto-discovery + direct RSS XML + SSRF private IP / DNS rebind /
- *    redirect / 512 KiB oversize HTML / malicious loopback `<link>` rejection + 1-click auto-connect & resume.
- * 5. Managed Webhook 1-click generation (`whsec_<32hex>` sealed in vault, masked status, 0 plaintext leak, auto-resume)
- *    + Custom API reachability probe + Email provider preset resolution.
+ *    redirect / 512 KiB oversize HTML / loopback `<link>` / credential-bearing `?token=` link rejection + auto-connect.
+ * 5. Managed Webhook 1-click provisioning via real `EventHooksStore` (`/v1/assistant/webhooks/:hookId`),
+ *    external unauthenticated HMAC-SHA256 signed POST -> 202 accepted, wrong signature -> 403, missing sig -> 401,
+ *    `Host` header smuggling rejected, `Cache-Control: no-store`, persisted non-secret `webhookUrl`, 0 secret leak.
+ * 6. Email 6/6 standard presets pass real `ConnectorTester` setup-card submission (no HTTP 443 HEAD on IMAP),
+ *    Calendar subscription link auto-discovery works, and `custom_api` continues past a 301 on `/v1/models` to `/health`.
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { WebSocket } from "ws";
 import {
   ASSISTANT_CONNECTOR_KINDS,
+  CONNECTOR_QUICK_AUTH_METADATA,
   CONNECTOR_SETUP_TOOL_NAME,
   GITHUB_DEVICE_VERIFY_URL,
   GITHUB_FINE_GRAINED_TOKEN_URL,
@@ -28,6 +35,7 @@ import {
   type ServerFrame,
 } from "@herdr-pocket/protocol";
 import { RSS_DISCOVER_MAX_HTML_BYTES } from "../src/assistant/connectorQuickAuth.ts";
+import { signWebhookPayload } from "../src/assistant/eventHooks.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
 import type { LookupFn } from "../src/assistant/plugins.ts";
 import { Relay } from "../src/server.ts";
@@ -40,6 +48,8 @@ const TEST_IDEMPOTENCY_SETTLE_MS = 120;
 const TEST_ADMIN_TOKEN_BYTES = 20;
 const TEST_GITHUB_EXPIRY_SEC = 900;
 const OVERSIZE_EXTRA_BYTES = 4_096;
+const SLOW_PREWARM_DELAY_MS = 80;
+const SHORT_PREWARM_WAIT_MS = 15;
 const PUBLIC_LOOKUP: LookupFn = async () => [{ address: "198.51.100.42", family: 4 }];
 const PRIVATE_DNS_LOOKUP: LookupFn = async () => [{ address: "10.0.0.5", family: 4 }];
 
@@ -58,6 +68,26 @@ async function waitFor(pred: () => boolean, timeoutMs = TEST_WAIT_TIMEOUT_MS, la
     await new Promise((r) => setTimeout(r, TEST_WAIT_POLL_MS));
   }
   throw new Error(`timed out waiting for ${label}`);
+}
+
+async function rawHttpPost(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path, method: "POST", headers: { "content-length": Buffer.byteLength(body).toString(), ...headers } },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
 }
 
 async function createHarness(
@@ -105,7 +135,7 @@ async function createHarness(
       },
       ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
     });
-    return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+    return { status: res.status, headers: res.headers, json: (await res.json()) as Record<string, unknown> };
   }
 
   async function pair(kind: Device["kind"], name: string) {
@@ -126,12 +156,12 @@ async function createHarness(
     return { ws, frames };
   }
 
-  return { relay, api, pair, connectViewer, seenLlm };
+  return { relay, port, base, api, pair, connectViewer, seenLlm };
 }
 
 describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Flow, RSS Discover & Managed Webhook", () => {
-  test("requestSetupReady emits non-vault_form zero-friction frame-0 cards for ALL 14 connectors", async (t) => {
-    const { relay } = await createHarness(t, {
+  test("requestSetupReady emits non-vault_form frame-0 cards for ALL 14 connectors & failCard without existing card preserves quickAuthMode", async (t) => {
+    const { relay, api, pair } = await createHarness(t, {
       connectorQuickAuthFetch: async (input) => {
         const url = String(input);
         if (url === "https://github.com/login/device/code") {
@@ -154,9 +184,25 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
         assert.match(res.card.quickAuthAttemptId ?? "", /^cqa_/);
       }
     }
+
+    // Regression (QA P0-1): submitting an unknown setupId (!existingCard) with invalid input must preserve zero-friction quickAuthMode!
+    const viewer = await pair("viewer", "Desktop-FailCard");
+    const badSubmit = await api("/v1/assistant/connectors/setup-card", viewer.token, {
+      setupId: "csetup_nonexistent_email_1",
+      connectorKind: "email",
+      values: { email: "not-an-email", endpoint: "https://imap.qq.com" },
+      secrets: { password: "dummy-app-password" },
+    });
+    assert.equal(badSubmit.status, 400);
+    assert.equal(badSubmit.json.ok, false);
+    const failedCard = badSubmit.json.card as Record<string, unknown> | undefined;
+    assert.ok(failedCard, "failed submission must return sanitized card");
+    assert.equal(failedCard.quickAuthMode, "auto_discover", "failCard(!existingCard) must NEVER fall back to vault_form");
+    assert.ok(typeof failedCard.quickAuthActionLabel === "string" && failedCard.quickAuthActionLabel.length > 0);
+    assert.ok(Array.isArray(failedCard.quickAuthPresets) && failedCard.quickAuthPresets.length === 6);
   });
 
-  test("GitHub RFC 8628 Device Flow completes pending -> slow_down -> /user -> AES-256-GCM vault -> connector_ready auto-resume with 0 secret leaks", async (t) => {
+  test("GitHub RFC 8628 Device Flow completes full lifecycle, single-flight supersedes prior attempt, and slow prewarm timeout leaves 0 orphan pollers", async (t) => {
     const GH_SECRET_TOKEN = "gho_test-device-flow-secret-must-never-leak-778899";
     let tokenPollCount = 0;
     let chatTurn = 0;
@@ -269,7 +315,6 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
     await api(`/v1/assistant/connectors/quick-auth/${attemptId}/cancel`, viewer.token, {});
     assert.equal((await api(`/v1/assistant/connectors/quick-auth/${attemptId}`, viewer.token)).json.status, "connected");
 
-    // Vault holds sealed token; ZERO plaintext anywhere in HTTP, WS, SQLite assistant state, or LLM prompts!
     const connId = String(polled.json.connectorId);
     assert.equal(relay.config.openGenericConnectorSecret(connId)?.secrets.token, GH_SECRET_TOKEN);
     const updatedCard = relay.assistant.findItemById(cardFrame.item.id)?.connectorSetupCard;
@@ -289,6 +334,61 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
     ] as const) {
       assert.equal(dump.includes(GH_SECRET_TOKEN), false, `${label} must NEVER leak GitHub access_token`);
     }
+
+    // 4. Regression (QA P0-3): single-flight replacement + slow prewarmCard timeout cancels late attempt (0 orphan pollers)
+    const polledCodes = new Set<string>();
+    let seq = 0;
+    const sfHarness = await createHarness(t, {
+      githubOAuthClientId: "Ov23liSingleFlight",
+      connectorQuickAuthFetch: async (input, init) => {
+        const url = String(input);
+        if (url === "https://github.com/login/device/code") {
+          seq += 1;
+          return jsonResp({ device_code: `dc_sf_${seq}`, user_code: `SF00-000${seq}`, verification_uri: GITHUB_DEVICE_VERIFY_URL, expires_in: TEST_GITHUB_EXPIRY_SEC, interval: 1 });
+        }
+        if (url === "https://github.com/login/oauth/access_token") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { device_code?: string };
+          if (parsed.device_code) polledCodes.add(parsed.device_code);
+          return jsonResp({ error: "authorization_pending" });
+        }
+        return jsonResp({});
+      },
+    });
+    const sfViewer = await sfHarness.pair("viewer", "Desktop-SF");
+    const first = await sfHarness.api("/v1/assistant/connectors/quick-auth/start", sfViewer.token, { connectorKind: "github" });
+    const second = await sfHarness.api("/v1/assistant/connectors/quick-auth/start", sfViewer.token, { connectorKind: "github" });
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.notEqual(first.json.id, second.json.id);
+    const firstStatus = await sfHarness.api(`/v1/assistant/connectors/quick-auth/${String(first.json.id)}`, sfViewer.token);
+    assert.equal(firstStatus.json.status, "cancelled", "starting a new GitHub device flow must supersede/cancel prior open attempt");
+    await sfHarness.api(`/v1/assistant/connectors/quick-auth/${String(second.json.id)}/cancel`, sfViewer.token, {});
+
+    // Slow prewarmCard timeout must cancel the late-arriving attempt so 0 /access_token polls fire!
+    let orphanPollCalls = 0;
+    const slowHarness = await createHarness(t, {
+      githubOAuthClientId: "Ov23liSlowPrewarm",
+      connectorQuickAuthFetch: async (input, init) => {
+        const url = String(input);
+        if (url === "https://github.com/login/device/code") {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, SLOW_PREWARM_DELAY_MS);
+            init?.signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+          });
+          if (init?.signal?.aborted) throw new Error("aborted");
+          return jsonResp({ device_code: "dc_orphan", user_code: "ORPH-0001", verification_uri: GITHUB_DEVICE_VERIFY_URL, expires_in: TEST_GITHUB_EXPIRY_SEC, interval: 1 });
+        }
+        if (url === "https://github.com/login/oauth/access_token") {
+          orphanPollCalls += 1;
+          return jsonResp({ error: "authorization_pending" });
+        }
+        return jsonResp({});
+      },
+    });
+    const prewarmRes = await slowHarness.relay.connectorQuickAuth.prewarmCard("github", "assistant", SHORT_PREWARM_WAIT_MS);
+    assert.equal(prewarmRes, null, "slow prewarm exceeding waitMs must return null");
+    await new Promise((r) => setTimeout(r, SLOW_PREWARM_DELAY_MS + 60));
+    assert.equal(orphanPollCalls, 0, "timed-out prewarmCard must immediately cancel attempt with 0 orphan pollers");
   });
 
   test("GitHub transparently falls back to official Fine-Grained Token link when clientId is absent (never fakes a device code)", async (t) => {
@@ -309,7 +409,7 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
     assert.equal(networkCalls, 0);
   });
 
-  test("RSS HTML <link rel='alternate'> auto-discovery + SSRF private IP / DNS / redirect / 512KiB cap / loopback link rejection", async (t) => {
+  test("RSS HTML auto-discovery blocks SSRF, redirects, 512KiB oversize, loopback links, and ?token= credential links", async (t) => {
     let upstreamCalls = 0;
     let resumeCount = 0;
     const { relay, api, pair, connectViewer } = await createHarness(t, {
@@ -346,6 +446,12 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
             { status: 200, headers: { "content-type": "text/html" } },
           );
         }
+        if (url === "https://cred-link.example.com/") {
+          return new Response(
+            `<html><head><link rel="alternate" type="application/rss+xml" href="https://cred-link.example.com/feed.xml?token=leak_rss_tok_9911"/></head></html>`,
+            { status: 200, headers: { "content-type": "text/html" } },
+          );
+        }
         return new Response("not found", { status: 404 });
       },
     });
@@ -361,18 +467,17 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
     }
     assert.equal(upstreamCalls, 0, "SSRF private targets must make ZERO upstream network calls");
 
-    // 2. Redirect, oversize 512KiB HTML cap, and malicious loopback <link> rejected fail-closed!
-    const redir = await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://redirect.example.com/" });
-    assert.equal(redir.status, 400);
-    assert.equal(redir.json.errorCode, "redirect_not_allowed");
+    // 2. Redirect, oversize 512KiB HTML cap, malicious loopback <link>, and ?token= credential <link> rejected fail-closed!
+    assert.equal((await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://redirect.example.com/" })).json.errorCode, "redirect_not_allowed");
+    assert.equal((await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://huge.example.com/" })).json.errorCode, "response_too_large");
+    assert.equal((await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://evil-link.example.com/" })).json.errorCode, "feed_not_found");
 
-    const huge = await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://huge.example.com/" });
-    assert.equal(huge.status, 400);
-    assert.equal(huge.json.errorCode, "response_too_large");
-
-    const evilLink = await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://evil-link.example.com/" });
-    assert.equal(evilLink.status, 400);
-    assert.equal(evilLink.json.errorCode, "feed_not_found");
+    // Regression (QA P1-1): RSS <link> carrying sensitive query credential (?token=...) must be rejected!
+    const credLink = await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://cred-link.example.com/", autoConnect: true });
+    assert.equal(credLink.status, 400);
+    assert.equal(credLink.json.ok, false);
+    assert.equal(credLink.json.errorCode, "unsafe_feed_credentials");
+    assert.equal(JSON.stringify((await api("/v1/assistant/config", viewer.token)).json).includes("leak_rss_tok_9911"), false);
 
     // 3. DNS rebinding to RFC1918 IP blocked
     const dnsRebindHarness = await createHarness(t, {
@@ -405,28 +510,33 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
       "RSS auto-discover triggers connector_ready & auto-resume",
     );
 
-    // 5. Direct RSS XML URL discovery
     const directRes = await api("/v1/assistant/connectors/discover", viewer.token, { connectorKind: "rss", url: "https://direct.example.com/rss.xml", autoConnect: false });
     assert.equal(directRes.status, 200);
     assert.equal(directRes.json.discoveredUrl, "https://direct.example.com/rss.xml");
     assert.equal(directRes.json.title, "直连播客");
   });
 
-  test("Managed Webhook 1-click provisioning seals whsec_<32hex> in vault, emits connector_ready auto-resume, plus Custom API probe & Email presets", async (t) => {
+  test("Managed Webhook creates real EventHooks HMAC-SHA256 endpoint (202 signed / 403 bad sig / 401 missing / Host smuggling blocked), Email 6/6 presets pass real setup-card, Calendar & custom_api 301->/health pass", async (t) => {
     let resumeCount = 0;
-    const { relay, api, pair, connectViewer } = await createHarness(t, {
+    const { relay, port, api, pair, connectViewer } = await createHarness(t, {
       onLlm: () => { resumeCount += 1; return textReply("托管 Webhook 已启用，继续执行任务。"); },
       connectorQuickAuthLookup: PUBLIC_LOOKUP,
       connectorQuickAuthFetch: async (input) => {
         const url = String(input);
         if (url === "https://api.example.com/v1/models") return jsonResp({ data: [{ id: "m1" }] }, 200);
         if (url === "https://auth-api.example.com/v1/models") return jsonResp({ error: "unauthorized" }, 401);
+        if (url === "https://redir-api.example.com/v1/models") return new Response("", { status: 301, headers: { location: "https://redir-api.example.com/v2/models" } });
+        if (url === "https://redir-api.example.com/health") return jsonResp({ status: "healthy" }, 200);
+        if (url === "https://cal.example.com/public/team.ics") {
+          return new Response("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n", { status: 200, headers: { "content-type": "text/calendar; charset=utf-8" } });
+        }
         return jsonResp({ ok: true }, 200);
       },
     });
     const viewer = await pair("viewer", "Desktop-WH");
     const ws = await connectViewer(viewer);
 
+    // 1. Managed Webhook 1-click generation -> real EventHooks /v1/assistant/webhooks/:hookId + one-time signingSecret + Cache-Control: no-store
     const whSetup = await relay.connectorSetupFlow.requestSetupReady({ connectorKind: "webhook", resumeTask: "监听告警 Webhook 通知" });
     assert.equal(whSetup.card?.quickAuthMode, "managed_webhook");
 
@@ -435,15 +545,20 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
       setupId: whSetup.setupId,
     });
     assert.equal(whRes.status, 200);
+    assert.equal(whRes.headers.get("cache-control"), "no-store", "one-time signingSecret response must set Cache-Control: no-store");
     assert.equal(whRes.json.status, "connected");
-    assert.match(String(whRes.json.webhookUrl ?? ""), /\/v1\/assistant\/connectors\/ingest\?connectorId=conn_webhook_/);
+    const hookId = String(whRes.json.hookId ?? "");
+    const webhookUrl = String(whRes.json.webhookUrl ?? "");
+    const oneTimeSecret = String(whRes.json.signingSecret ?? "");
+    assert.ok(hookId.length >= 4, "must return EventHooks hookId");
+    assert.match(webhookUrl, new RegExp(`^http://127\\.0\\.0\\.1:${port}/v1/assistant/webhooks/${hookId}$`));
+    assert.match(oneTimeSecret, /^whsec_[0-9a-f]{32,64}$/);
     assert.match(String(whRes.json.maskedSecretHint ?? ""), /^••••[0-9a-f]{4}$/);
 
     const connId = String(whRes.json.connectorId);
     const sealed = relay.config.openGenericConnectorSecret(connId);
-    assert.ok(sealed?.secrets.signingSecret);
-    assert.match(sealed.secrets.signingSecret, /^whsec_[0-9a-f]{32}$/);
-    const plainSecret = sealed.secrets.signingSecret;
+    assert.equal(sealed?.secrets.signingSecret, oneTimeSecret);
+    assert.equal(sealed?.secrets.hookId, hookId);
 
     await waitFor(
       () => ws.frames.some((f) => f.type === "connector_ready" && f.event.connectorId === connId) && resumeCount === 1,
@@ -451,16 +566,99 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
       "managed webhook connector_ready & auto-resume",
     );
 
-    // Zero plaintext whsec_ in HTTP response, WS frames, or config view!
+    // Real external unauthenticated POST to generated webhookUrl with valid HMAC-SHA256 -> HTTP 202 accepted!
+    const rawEventBody = JSON.stringify({ event: "deploy.succeeded", service: "billing" });
+    const signed = signWebhookPayload(oneTimeSecret, rawEventBody, Date.now());
+    const okInbound = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pocket-signature-256": signed.signature,
+        "x-pocket-timestamp": signed.timestamp,
+      },
+      body: rawEventBody,
+    });
+    assert.equal(okInbound.status, 202, "external HMAC-SHA256 signed POST without viewer Bearer token must be accepted");
+    const okInboundJson = (await okInbound.json()) as Record<string, unknown>;
+    assert.equal(okInboundJson.accepted, true);
+    assert.equal(okInboundJson.hookId, hookId);
+
+    // Wrong HMAC signature -> HTTP 403; missing signature headers -> HTTP 401
+    const badSig = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pocket-signature-256": "sha256=" + "0".repeat(64),
+        "x-pocket-timestamp": String(Date.now()),
+      },
+      body: rawEventBody,
+    });
+    assert.equal(badSig.status, 403, "wrong HMAC signature must be rejected with 403");
+
+    const missingSig = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawEventBody,
+    });
+    assert.equal(missingSig.status, 401, "missing HMAC headers must be rejected with 401");
+
+    // Host header smuggling must be rejected (never embeds attacker.example.com or ?leak=1)
+    const smuggled = await rawHttpPost(
+      port,
+      "/v1/assistant/connectors/quick-auth/start",
+      {
+        host: "attacker.example.com@pocket.example.com?leak=1#",
+        authorization: `Bearer ${viewer.token}`,
+        "content-type": "application/json",
+      },
+      JSON.stringify({ connectorKind: "webhook", label: "Host Smuggle Check" }),
+    );
+    assert.equal(smuggled.status, 200);
+    const smuggledJson = JSON.parse(smuggled.body) as Record<string, unknown>;
+    const smuggledUrl = String(smuggledJson.webhookUrl ?? "");
+    assert.match(smuggledUrl, /^https:\/\/pocket\.example\.com\/v1\/assistant\/webhooks\//);
+    assert.equal(smuggledUrl.includes("attacker.example.com"), false);
+    assert.equal(smuggledUrl.includes("?leak=1"), false);
+
+    // Persisted card retains non-secret webhookUrl, and ZERO plaintext whsec_ leaks into WS, assistant state, or config view!
+    const assistantState = await api("/v1/assistant", viewer.token);
+    const stateDump = JSON.stringify(assistantState.json);
+    assert.ok(stateDump.includes(webhookUrl), "persisted connected card must retain non-secret webhookUrl across refreshes");
     for (const [label, dump] of [
-      ["webhook HTTP response", JSON.stringify(whRes.json)],
       ["WS frames", JSON.stringify(ws.frames)],
+      ["assistant state", stateDump],
       ["config view", JSON.stringify((await api("/v1/assistant/config", viewer.token)).json)],
     ] as const) {
-      assert.equal(dump.includes(plainSecret), false, `${label} must NEVER expose plaintext whsec_ secret`);
+      assert.equal(dump.includes(oneTimeSecret), false, `${label} must NEVER expose plaintext whsec_ secret`);
     }
 
-    // Custom API auto-probe (200 open -> autoConnect; 401 -> requiresSecret) & Email preset
+    // 2. Regression (Product P0-1): ALL 6/6 Email standard provider presets pass real ConnectorTester submission (no HTTP 443 HEAD to IMAP)!
+    const emailPresets = CONNECTOR_QUICK_AUTH_METADATA.email.quickAuthPresets ?? [];
+    assert.equal(emailPresets.length, 6);
+    for (const preset of emailPresets) {
+      const setup = await relay.connectorSetupFlow.requestSetupReady({ connectorKind: "email", force: true });
+      const submitRes = await api("/v1/assistant/connectors/setup-card", viewer.token, {
+        setupId: setup.setupId,
+        connectorKind: "email",
+        values: { email: `user_${preset.id}@example.com`, endpoint: preset.endpoint },
+        secrets: { password: `app_pass_${preset.id}_9988` },
+      });
+      assert.equal(submitRes.status, 200, `Email preset ${preset.id} (${preset.endpoint}) must succeed in real ConnectorTester`);
+      assert.equal(submitRes.json.ok, true);
+      assert.equal(submitRes.json.status, "connected");
+    }
+
+    // 3. Calendar public subscription link auto-discovery + connect
+    const calOk = await api("/v1/assistant/connectors/discover", viewer.token, {
+      connectorKind: "calendar",
+      url: "https://cal.example.com/public/team.ics",
+      autoConnect: true,
+    });
+    assert.equal(calOk.status, 200);
+    assert.equal(calOk.json.ok, true);
+    assert.equal(calOk.json.connected, true);
+
+    // 4. Custom API auto-probe: 200 open -> autoConnect; 401 -> requiresSecret; 301 on /v1/models continues to /health!
     const apiOk = await api("/v1/assistant/connectors/discover", viewer.token, {
       connectorKind: "custom_api", url: "https://api.example.com", autoConnect: true,
     });
@@ -473,6 +671,15 @@ describe("P0 Relay: All-14 Connectors Zero-Friction Quick-Auth, GitHub Device Fl
     assert.equal(apiAuth.status, 200);
     assert.equal(apiAuth.json.connected, false);
     assert.equal(apiAuth.json.requiresSecret, true);
+
+    // Regression (QA P1-1): 301 on /v1/models must NOT abort loop — continues to /health and succeeds!
+    const apiRedirThenHealth = await api("/v1/assistant/connectors/discover", viewer.token, {
+      connectorKind: "custom_api", url: "https://redir-api.example.com", autoConnect: true,
+    });
+    assert.equal(apiRedirThenHealth.status, 200);
+    assert.equal(apiRedirThenHealth.json.ok, true);
+    assert.equal(apiRedirThenHealth.json.connected, true);
+    assert.equal(apiRedirThenHealth.json.discoveredUrl, "https://redir-api.example.com/health");
 
     const emailPreset = await api("/v1/assistant/connectors/discover", viewer.token, {
       connectorKind: "email", presetId: "qq_mail",

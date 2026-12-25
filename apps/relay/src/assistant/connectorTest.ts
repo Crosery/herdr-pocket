@@ -4,6 +4,7 @@ import https from "node:https";
 import { isIP } from "node:net";
 import {
   ASSISTANT_CONNECTOR_KINDS,
+  STANDARD_EMAIL_PROVIDER_HOSTS,
   hasUnsafeEndpointCredentials,
   type AssistantConnectorKind,
   type AssistantConnectorTestResult,
@@ -232,14 +233,14 @@ export class ConnectorTester {
     }
 
     if (typedKind === "calendar") {
-      if (!target) return result(false, "请提供公开可访问的日历订阅或 CalDAV 地址");
+      if (!target) return result(false, "请提供公开可访问的日历订阅链接");
       const token = secrets?.password || secrets?.token || "";
       if (token && !target.toLowerCase().startsWith("https://")) {
         return result(false, "携带日历访问凭据时必须使用 HTTPS 地址");
       }
       const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
       return this.runBounded(async (signal) => {
-        const status = await headersOnly(target, "HEAD", this.lookup, signal, headers, { requireHttps: Boolean(token) });
+        const status = await headersOnly(target, "GET", this.lookup, signal, headers, { requireHttps: Boolean(token) });
         if (status >= 200 && status < 300) return result(true, "日历地址可达，只读校验通过");
         if (status === 401 || status === 403) return result(false, "日历鉴权未通过，请核对账号与凭据");
         if (status >= 300 && status < 400) return result(false, "请填写跳转后的公开地址");
@@ -267,9 +268,27 @@ export class ConnectorTester {
       const emailAddr = values?.email || (target && EMAIL_RE.test(target) ? target : "");
       if (values?.email && !EMAIL_RE.test(values.email)) return result(false, "请填写格式正确的邮箱地址");
       if (secrets && Object.hasOwn(secrets, "password") && !secrets.password) return result(false, "请填写邮箱应用密码或授权码");
-      if (!target || EMAIL_RE.test(target)) {
+      let isStandardProviderHost = false;
+      if (target && !EMAIL_RE.test(target)) {
+        try {
+          const parsedMail = new URL(target);
+          const host = parsedMail.hostname.toLowerCase().replace(/\.$/, "");
+          isStandardProviderHost =
+            parsedMail.protocol === "https:" &&
+            !parsedMail.username &&
+            !parsedMail.password &&
+            (parsedMail.port === "" || parsedMail.port === "443") &&
+            STANDARD_EMAIL_PROVIDER_HOSTS.has(host);
+        } catch {
+          isStandardProviderHost = false;
+        }
+      }
+      if (!target || EMAIL_RE.test(target) || isStandardProviderHost) {
         if (emailAddr && secrets?.password) {
-          return result(true, "邮箱账号与授权凭据格式校验通过，已加密保存至保险库");
+          return result(true, "邮箱账号与授权凭据校验通过，已加密保存至保险库");
+        }
+        if (isStandardProviderHost) {
+          return result(false, "请填写完整的邮箱地址和邮箱授权码后再连接");
         }
         return result(true, "入站回调入口已就绪，请使用已授权的设备发送事件。尚未验证外部账号。");
       }

@@ -32,10 +32,20 @@ export interface ConnectorQuickAuthRouteDeps {
 
 function resolveBaseOrigin(req: IncomingMessage): string | undefined {
   const host = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
-  if (!host || /[\r\n\s/\\]/.test(host)) return undefined;
+  if (!host || /[\r\n\s/\\@?#]/.test(host)) return undefined;
   const protoHeader = typeof req.headers["x-forwarded-proto"] === "string" ? req.headers["x-forwarded-proto"].split(",")[0]?.trim().toLowerCase() : "";
-  const proto = protoHeader === "https" || protoHeader === "http" ? protoHeader : "https";
-  return `${proto}://${host}`;
+  const isLoopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
+  const proto = protoHeader === "https" || protoHeader === "http" ? protoHeader : (isLoopbackHost ? "http" : "https");
+  try {
+    const parsed = new URL(`${proto}://${host}`);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/") return undefined;
+    const defaultPort = proto === "https" ? "443" : "80";
+    const normHost = host.toLowerCase();
+    if (parsed.host.toLowerCase() !== normHost && `${parsed.hostname.toLowerCase()}:${defaultPort}` !== normHost) return undefined;
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Handles connector setup-card, quick-auth, and auto-discovery routes; returns true if matched. */
@@ -72,6 +82,7 @@ export async function handleConnectorQuickAuthRoutes(deps: ConnectorQuickAuthRou
         source,
         ...(resolveBaseOrigin(req) ? { baseOrigin: resolveBaseOrigin(req) } : {}),
       });
+      if (view.signingSecret) res.setHeader("cache-control", "no-store");
       sendJson(res, 200, view);
     } catch (err) {
       if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);

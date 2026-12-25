@@ -26,6 +26,7 @@ import type { Store } from "../store.ts";
 import type { ConfigStore } from "./configstore.ts";
 import { RSS_DISCOVER_MAX_HTML_BYTES, RSS_DISCOVER_TIMEOUT_MS, runConnectorDiscovery } from "./connectorDiscover.ts";
 import type { ConnectorSetupFlow } from "./connectorSetupFlow.ts";
+import type { EventHooksStore } from "./eventHooks.ts";
 import type { LookupFn } from "./plugins.ts";
 
 export { RSS_DISCOVER_MAX_HTML_BYTES, RSS_DISCOVER_TIMEOUT_MS };
@@ -67,6 +68,7 @@ export interface ConnectorQuickAuthDeps {
   store: Store;
   config: ConfigStore;
   connectorSetupFlow: ConnectorSetupFlow;
+  eventHooks?: EventHooksStore;
   onConfigMutated: (by: string, reason: string) => void;
   githubClientId?: string;
   fetchImpl?: typeof fetch;
@@ -262,6 +264,8 @@ export class ConnectorQuickAuthManager {
       if (view.status === "fallback_link" && view.verificationUrl) {
         return { actionLabel: view.actionLabel ?? "前往 GitHub 创建令牌", url: view.verificationUrl };
       }
+      // Prevent orphaned background Device Flow poller if bounded pre-warm timed out while still starting.
+      if (view.status === "starting") this.cancel(view.id);
       return null;
     }
     const meta = getConnectorQuickAuthMeta(kind);
@@ -304,6 +308,15 @@ export class ConnectorQuickAuthManager {
         instruction: "当前自建中继尚未绑定 GitHub OAuth Client ID，请点下方按钮一键打开 GitHub 官方令牌页，创建后粘贴即通。",
         statusText: "已为你准备好 GitHub 一键创建令牌链接", createdAt, expiresAt: createdAt + GITHUB_DEVICE_FLOW_MAX_POLL_MS,
       };
+    }
+
+    // Single-flight replacement: supersede any prior open non-saving GitHub Device Flow attempt.
+    for (const prev of this.attempts.values()) {
+      if (prev.connectorKind === "github" && this.isOpen(prev) && prev.status !== "saving") {
+        prev.status = "cancelled";
+        prev.statusText = "已被新的 GitHub 授权会话替代";
+        prev.controller.abort();
+      }
     }
 
     let resolveReady!: () => void;
@@ -453,24 +466,38 @@ export class ConnectorQuickAuthManager {
     }
   }
 
-  /** 1-click managed Webhook provisioning: seals `whsec_<32hex>` in vault, creates Relay inbox URL, emits `connector_ready`. */
+  /** 1-click managed Webhook provisioning: creates real HMAC-SHA256 public webhook in EventHooksStore, seals in vault, emits `connector_ready`. */
   provisionManagedWebhook(opts: {
     actor: string; setupId?: string; label?: string; source?: "inline_card" | "settings"; baseOrigin?: string;
   }): ConnectorQuickAuthAttemptView {
     const now = this.now();
     const attemptId = `${ATTEMPT_PREFIX}${randomUUID().slice(0, 12)}`;
-    const signingSecret = `whsec_${randomBytes(MANAGED_WEBHOOK_SECRET_BYTES).toString("hex")}`;
+    const label = opts.label?.trim().slice(0, 64) || "托管 Webhook 接收地址";
+    const origin = (opts.baseOrigin?.trim() || DEFAULT_PUBLIC_RELAY_ORIGIN).replace(/\/+$/, "");
+
+    let hookId: string | undefined;
+    let signingSecret: string;
+    let endpointPath: string;
+    if (this.deps.eventHooks) {
+      const created = this.deps.eventHooks.createWebhook({ name: label, description: "一键生成的托管入站 Webhook", channel: "main" });
+      hookId = created.webhook.hookId;
+      signingSecret = created.secret;
+      endpointPath = created.webhook.endpointPath;
+    } else {
+      signingSecret = `whsec_${randomBytes(MANAGED_WEBHOOK_SECRET_BYTES).toString("hex")}`;
+      hookId = `whk_${randomBytes(MANAGED_WEBHOOK_ID_BYTES).toString("hex")}`;
+      endpointPath = `/v1/assistant/webhooks/${hookId}`;
+    }
+
     const maskedHint = maskSecretPreview(signingSecret) ?? "••••";
     const connectorId = `conn_webhook_${randomBytes(MANAGED_WEBHOOK_ID_BYTES).toString("hex")}`;
-    const origin = (opts.baseOrigin?.trim() || DEFAULT_PUBLIC_RELAY_ORIGIN).replace(/\/+$/, "");
-    const webhookUrl = `${origin}/v1/assistant/connectors/ingest?connectorId=${encodeURIComponent(connectorId)}`;
-    const label = opts.label?.trim().slice(0, 64) || "托管 Webhook 接收地址";
+    const webhookUrl = `${origin}${endpointPath}`;
 
     const eff = this.deps.config.effective();
     const existing = eff.connectors ?? [];
     const nextConnector: AssistantConnectorConfig = {
       id: connectorId, kind: "webhook", role: "subscription", label, enabled: true, endpoint: webhookUrl,
-      accountHint: `已托管签名密钥 (${maskedHint})`, note: "中继托管 Webhook · 签名密钥已加密保存在保险库",
+      accountHint: `已托管签名密钥 (${maskedHint})`, note: "中继托管 Webhook · HMAC-SHA256 验签与加密保险库保存",
       lastTestedAt: now, lastTestOk: true, lastTestMessage: "托管 Webhook 已一键生成并启用",
     };
 
@@ -478,11 +505,12 @@ export class ConnectorQuickAuthManager {
     let wroteSecret = false;
     this.deps.connectorSetupFlow.beginExternalConnect(connectorId);
     try {
-      this.deps.config.sealGenericConnectorSecret(connectorId, "webhook", { signingSecret }, opts.actor);
+      this.deps.config.sealGenericConnectorSecret(connectorId, "webhook", { signingSecret, ...(hookId ? { hookId } : {}) }, opts.actor);
       wroteSecret = true;
       const said = this.deps.config.apply({ rev: eff.view.rev, connectors: [...existing, nextConnector] }, opts.actor);
       this.deps.onConfigMutated(opts.actor, `managed webhook: ${said}`);
     } catch (err) {
+      if (hookId && this.deps.eventHooks) this.deps.eventHooks.deleteWebhook(hookId);
       if (wroteSecret) {
         this.deps.config.deleteConnectorSecret(connectorId);
         if (prevGeneric) this.deps.config.sealGenericConnectorSecret(connectorId, prevGeneric.kind, prevGeneric.secrets, opts.actor);
@@ -495,14 +523,15 @@ export class ConnectorQuickAuthManager {
     this.deps.connectorSetupFlow.notifyExternalConnectorReady("webhook", connectorId, label, {
       configuredVia: opts.source === "settings" ? "settings" : "inline_card",
       ...(opts.setupId ? { targetSetupId: opts.setupId } : {}),
-      accountHint: nextConnector.accountHint, sourceAttemptId: attemptId,
+      accountHint: nextConnector.accountHint, sourceAttemptId: attemptId, webhookUrl,
     });
 
     return {
       id: attemptId, connectorKind: "webhook", mode: "managed_webhook", status: "connected",
-      actionLabel: "一键生成专属接收地址", instruction: "已为你生成专属托管 Webhook 接收地址，签名密钥已加密存入保险库。",
+      actionLabel: "一键生成专属接收地址", instruction: "已为你生成专属托管 Webhook 接收地址与一次性签名密钥，外部系统可直接发 HMAC-SHA256 签名 POST。",
       statusText: "托管 Webhook 已就绪并自动恢复任务", createdAt: now, expiresAt: now + GITHUB_DEVICE_FLOW_MAX_POLL_MS,
-      connectorId, connectorLabel: label, accountHint: nextConnector.accountHint, webhookUrl, maskedSecretHint: maskedHint,
+      connectorId, connectorLabel: label, accountHint: nextConnector.accountHint,
+      ...(hookId ? { hookId } : {}), webhookUrl, maskedSecretHint: maskedHint, signingSecret,
     };
   }
 

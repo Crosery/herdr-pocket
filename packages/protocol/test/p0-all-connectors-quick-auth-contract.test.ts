@@ -4,10 +4,11 @@
  *   `preferredQuickAuthMode` and `resolveDefaultConnectorQuickAuthMode(kind)`.
  * - Strict official HTTPS-only host pinning for `sanitizeConnectorQuickAuthUrl` (port 443,
  *   zero userinfo, zero sensitive query parameters, unknown hosts rejected fail-closed).
+ * - `STANDARD_EMAIL_PROVIDER_HOSTS` covers all 6 email presets; Calendar presets expose honest
+ *   official subscription portal links with zero broken CalDAV root endpoints or dev jargon.
  * - `CONNECTOR_PROVISION_ATTEMPT_ID_RE` accepts `sp_*`, `fuo_*`, `cqa_*` and rejects traversal/prototype keys.
- * - `sanitizeConnectorSetupCard` preserves pending quick-auth metadata, redacts canary secrets,
- *   and strips ephemeral quick-auth fields (`quickAuthUrl`, `deviceUserCode`, `quickAuthAttemptId`,
- *   `quickAuthExpiresAt`) once `connected` or `cancelled`.
+ * - `sanitizeConnectorSetupCard` preserves pending quick-auth metadata and connected non-secret `webhookUrl`,
+ *   redacts canary secrets, and strips ephemeral fields on `connected`/`cancelled`.
  */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
@@ -19,6 +20,7 @@ import {
   CONNECTOR_SETUP_TEMPLATES,
   GITHUB_DEVICE_VERIFY_URL,
   GITHUB_FINE_GRAINED_TOKEN_URL,
+  STANDARD_EMAIL_PROVIDER_HOSTS,
   containsAnyPlaintextSecret,
   getConnectorQuickAuthMeta,
   getConnectorSetupTemplate,
@@ -37,6 +39,7 @@ const SAMPLE_CONNECTED_AT_MS = 1_760_000_590_000;
 const TOTAL_CONNECTOR_COUNT = 14;
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 const FORBIDDEN_CLIENT_COPY_RE = /连接器|配置|工具箱/;
+const DEV_JARGON_RE = /\b(?:CalDAV|ICS|AES-256)\b/i;
 
 const EXPECTED_ZERO_FRICTION_MODES: Readonly<Record<AssistantConnectorKind, ZeroFrictionConnectorQuickAuthMode>> = {
   feishu: "qr",
@@ -79,6 +82,7 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
       assert.ok(meta.quickAuthActionLabel.length >= 4, `${kind} must expose a clear Chinese CTA label`);
       assert.equal(EMOJI_RE.test(meta.quickAuthActionLabel), false, `${kind} CTA label must contain 0 Emoji`);
       assert.equal(FORBIDDEN_CLIENT_COPY_RE.test(meta.quickAuthActionLabel), false, `${kind} CTA label must avoid retired client copy`);
+      assert.equal(DEV_JARGON_RE.test(meta.quickAuthActionLabel), false, `${kind} CTA label must avoid dev jargon`);
       assert.ok(tpl.fields.length >= 1, `${kind} must retain manual fallback fields`);
 
       if (meta.quickAuthUrl) {
@@ -91,7 +95,11 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
       for (const preset of meta.quickAuthPresets ?? []) {
         assert.equal(EMOJI_RE.test(preset.label), false);
         assert.equal(FORBIDDEN_CLIENT_COPY_RE.test(preset.label), false);
-        if (preset.hint) assert.equal(FORBIDDEN_CLIENT_COPY_RE.test(preset.hint), false);
+        assert.equal(DEV_JARGON_RE.test(preset.label), false);
+        if (preset.hint) {
+          assert.equal(FORBIDDEN_CLIENT_COPY_RE.test(preset.hint), false);
+          assert.equal(DEV_JARGON_RE.test(preset.hint), false, `${kind} preset ${preset.id} hint must avoid dev jargon`);
+        }
         if (preset.authUrl) {
           assert.ok(sanitizeConnectorQuickAuthUrl(preset.authUrl, kind), `${kind} preset ${preset.id} authUrl must pass host pinning`);
         }
@@ -101,8 +109,21 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
       }
     }
 
-    assert.ok((CONNECTOR_QUICK_AUTH_METADATA.email.quickAuthPresets?.length ?? 0) >= 5, "email must expose common provider presets");
-    assert.ok((CONNECTOR_QUICK_AUTH_METADATA.calendar.quickAuthPresets?.length ?? 0) >= 4, "calendar must expose common CalDAV presets");
+    const emailPresets = CONNECTOR_QUICK_AUTH_METADATA.email.quickAuthPresets ?? [];
+    assert.equal(emailPresets.length, 6, "email must expose all 6 standard provider presets");
+    for (const ep of emailPresets) {
+      assert.ok(ep.endpoint, `email preset ${ep.id} must specify endpoint`);
+      const host = new URL(ep.endpoint).hostname.toLowerCase();
+      assert.equal(STANDARD_EMAIL_PROVIDER_HOSTS.has(host), true, `STANDARD_EMAIL_PROVIDER_HOSTS must whitelist ${host}`);
+    }
+
+    const calPresets = CONNECTOR_QUICK_AUTH_METADATA.calendar.quickAuthPresets ?? [];
+    assert.equal(calPresets.length, 4, "calendar must expose 4 major provider portals");
+    for (const cp of calPresets) {
+      assert.ok(cp.authUrl, `calendar preset ${cp.id} must provide official portal authUrl`);
+      assert.equal(cp.endpoint, undefined, `calendar preset ${cp.id} must not prefill broken CalDAV root endpoint`);
+    }
+    assert.equal(DEV_JARGON_RE.test(CONNECTOR_SETUP_TEMPLATES.calendar.fields[0]?.label ?? ""), false);
   });
 
   test("strict official HTTPS URL sanitization, device user code validation, and attempt ID regex reject spoofing & traversal", () => {
@@ -112,7 +133,7 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
     assert.equal(sanitizeConnectorQuickAuthUrl("https://discord.com/developers/applications", "discord"), "https://discord.com/developers/applications");
     assert.equal(sanitizeConnectorQuickAuthUrl("https://t.me/BotFather", "telegram"), "https://t.me/BotFather");
     assert.equal(sanitizeConnectorQuickAuthUrl("https://mail.qq.com/", "email"), "https://mail.qq.com/");
-    assert.equal(sanitizeConnectorQuickAuthUrl("https://caldav.icloud.com/", "calendar"), "https://caldav.icloud.com/");
+    assert.equal(sanitizeConnectorQuickAuthUrl("https://www.icloud.com/calendar/", "calendar"), "https://www.icloud.com/calendar/");
 
     for (const [badUrl, kind] of [
       ["http://github.com/login/device", "github"],
@@ -145,7 +166,7 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
     }
   });
 
-  test("sanitizeConnectorSetupCard preserves pending quick-auth metadata, redacts canary secrets, and strips ephemeral fields on connected/cancelled", () => {
+  test("sanitizeConnectorSetupCard preserves pending quick-auth metadata & connected non-secret webhookUrl, redacts canaries, and strips ephemeral fields", () => {
     const canary = "canary-quick-auth-secret-must-never-leak-9944";
     const pendingGithub: ConnectorSetupCardPayload = sanitizeConnectorSetupCard(
       {
@@ -191,16 +212,34 @@ describe("P0 Protocol: All-14 Connectors Zero-Friction Quick-Auth Contracts & Se
     assert.equal(tainted.quickAuthPresets?.length, 1);
     assert.equal(tainted.quickAuthPresets?.[0]?.authUrl, undefined);
 
-    for (const terminalStatus of ["connected", "cancelled"] as const) {
-      const done = sanitizeConnectorSetupCard({
+    const connectedWebhook = sanitizeConnectorSetupCard(
+      {
         ...pendingGithub,
-        status: terminalStatus,
+        connectorKind: "webhook",
+        status: "connected",
         connectedAt: SAMPLE_CONNECTED_AT_MS,
-      });
-      assert.equal(done.quickAuthUrl, undefined, `${terminalStatus} card must clear quickAuthUrl`);
-      assert.equal(done.deviceUserCode, undefined, `${terminalStatus} card must clear deviceUserCode`);
-      assert.equal(done.quickAuthAttemptId, undefined, `${terminalStatus} card must clear quickAuthAttemptId`);
-      assert.equal(done.quickAuthExpiresAt, undefined, `${terminalStatus} card must clear quickAuthExpiresAt`);
-    }
+        webhookUrl: "https://pocket.example.com/v1/assistant/webhooks/whk_clean123",
+      },
+      [canary],
+    );
+    assert.equal(connectedWebhook.webhookUrl, "https://pocket.example.com/v1/assistant/webhooks/whk_clean123");
+    assert.equal(connectedWebhook.quickAuthUrl, undefined);
+    assert.equal(connectedWebhook.deviceUserCode, undefined);
+
+    const badWebhookUrlCard = sanitizeConnectorSetupCard({
+      ...connectedWebhook,
+      webhookUrl: "https://pocket.example.com/v1/assistant/webhooks/whk_1?token=leak123",
+    });
+    assert.equal(badWebhookUrlCard.webhookUrl, undefined, "webhookUrl with credential query must be stripped");
+
+    const cancelled = sanitizeConnectorSetupCard({
+      ...connectedWebhook,
+      status: "cancelled",
+    });
+    assert.equal(cancelled.quickAuthUrl, undefined);
+    assert.equal(cancelled.deviceUserCode, undefined);
+    assert.equal(cancelled.quickAuthAttemptId, undefined);
+    assert.equal(cancelled.quickAuthExpiresAt, undefined);
+    assert.equal(cancelled.webhookUrl, undefined);
   });
 });

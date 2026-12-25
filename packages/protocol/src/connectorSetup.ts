@@ -137,6 +137,8 @@ export interface ConnectorSetupCardPayload {
   configuredVia?: ConnectorSetupConfiguredVia;
   unlockedTools?: string[];
   accountHint?: string;
+  /** Persisted non-secret Relay managed webhook URL (safe to display/copy across remounts; never carries secrets). */
+  webhookUrl?: string;
 }
 
 export interface ConnectorReadyEvent {
@@ -297,7 +299,7 @@ export const CONNECTOR_SETUP_TEMPLATES: Readonly<Record<AssistantConnectorKind, 
     ]),
   calendar: tpl("calendar", "接入外部日历", "需要读取或同步外部日历日程以完成安排", "vault_form",
     ["读取日程列表", "创建与更新提醒事项"], [
-      urlField("日历订阅或 CalDAV 地址", "https://cal.example.com/dav/"),
+      urlField("日历订阅链接", "https://cal.example.com/calendar.ics"),
       textField("username", "账号标识（可选）", "可选，填写日历账号", false),
       secretField("password", "访问令牌 / 密码（可选）", "可选，填写日历访问凭据", false),
     ]),
@@ -593,6 +595,16 @@ export function sanitizeConnectorSetupCard(
     card.quickAuthExpiresAt > 0
       ? Math.trunc(card.quickAuthExpiresAt)
       : undefined;
+  const rawWebhookUrl = typeof card.webhookUrl === "string" ? card.webhookUrl.trim() : "";
+  let webhookUrl: string | undefined;
+  if (status !== "cancelled" && rawWebhookUrl && rawWebhookUrl.length <= 512 && !hasUnsafeEndpointCredentials(rawWebhookUrl).unsafe && !containsAnyPlaintextSecret(rawWebhookUrl, extraSecrets)) {
+    try {
+      const parsedWh = new URL(rawWebhookUrl);
+      if ((parsedWh.protocol === "https:" || parsedWh.protocol === "http:") && !parsedWh.username && !parsedWh.password) {
+        webhookUrl = redactSecretPatterns(parsedWh.href, extraSecrets);
+      }
+    } catch { /* ignore */ }
+  }
   return {
     setupId: String(card.setupId).trim().slice(0, 64),
     connectorKind: card.connectorKind,
@@ -622,6 +634,7 @@ export function sanitizeConnectorSetupCard(
     ...(card.configuredVia ? { configuredVia: card.configuredVia } : {}),
     ...(unlocked?.length ? { unlockedTools: unlocked } : {}),
     ...(accountHint ? { accountHint } : {}),
+    ...(webhookUrl ? { webhookUrl } : {}),
   };
 }
 

@@ -38,8 +38,11 @@ export interface ConnectorQuickAuthAttemptView {
   connectorId?: string;
   connectorLabel?: string;
   accountHint?: string;
+  hookId?: string;
   webhookUrl?: string;
   maskedSecretHint?: string;
+  /** Returned ONCE in the initial HTTP `no-store` response on managed webhook creation; never persisted in cards/logs. */
+  signingSecret?: string;
   discoveredFeedUrl?: string;
   discoveredTitle?: string;
   presetId?: string;
@@ -74,6 +77,15 @@ export const GITHUB_DEVICE_VERIFY_URL = "https://github.com/login/device" as con
 export const GITHUB_FINE_GRAINED_TOKEN_URL =
   "https://github.com/settings/personal-access-tokens/new?name=Herdr+Pocket&description=Herdr+Pocket+Assistant" as const;
 
+export const STANDARD_EMAIL_PROVIDER_HOSTS: ReadonlySet<string> = new Set([
+  "imap.qq.com",
+  "imap.163.com",
+  "imap.gmail.com",
+  "outlook.office365.com",
+  "imap.mail.me.com",
+  "imap.fastmail.com",
+]);
+
 const DEVICE_USER_CODE_RE = /^[A-Za-z0-9-]{4,24}$/;
 const PRESET_ID_RE = /^[a-z0-9_-]{2,40}$/;
 const MAX_QUICK_AUTH_URL_LEN = 2_048;
@@ -107,15 +119,14 @@ const OFFICIAL_QUICK_AUTH_HOST_RULES: Readonly<Record<AssistantConnectorKind, Ho
   email: {
     hosts: [
       "mail.qq.com", "mail.163.com", "myaccount.google.com", "account.microsoft.com",
-      "account.apple.com", "app.fastmail.com", "imap.qq.com", "imap.163.com",
-      "imap.gmail.com", "outlook.office365.com", "imap.mail.me.com", "imap.fastmail.com",
+      "account.apple.com", "app.fastmail.com", ...STANDARD_EMAIL_PROVIDER_HOSTS,
     ],
     allowSubdomains: false,
   },
   calendar: {
     hosts: [
-      "caldav.icloud.com", "apidata.googleusercontent.com", "outlook.office365.com",
-      "caldav.fastmail.com", "account.apple.com", "calendar.google.com", "outlook.live.com", "app.fastmail.com",
+      "www.icloud.com", "account.apple.com", "calendar.google.com",
+      "outlook.live.com", "app.fastmail.com",
     ],
     allowSubdomains: false,
   },
@@ -125,8 +136,8 @@ const OFFICIAL_QUICK_AUTH_HOST_RULES: Readonly<Record<AssistantConnectorKind, Ho
 };
 
 export const EMAIL_QUICK_AUTH_PRESETS: readonly ConnectorQuickAuthPreset[] = [
-  { id: "qq_mail", label: "QQ 邮箱", endpoint: "https://imap.qq.com", authUrl: "https://mail.qq.com/", hint: "在 QQ 邮箱设置 -> 账户中开启 IMAP 并获取授权码" },
-  { id: "netease_163", label: "163 邮箱", endpoint: "https://imap.163.com", authUrl: "https://mail.163.com/", hint: "在网易邮箱设置中开启 IMAP 并生成授权密码" },
+  { id: "qq_mail", label: "QQ 邮箱", endpoint: "https://imap.qq.com", authUrl: "https://mail.qq.com/", hint: "在 QQ 邮箱设置 -> 账户中开启邮箱客户端授权并获取 16 位授权码" },
+  { id: "netease_163", label: "163 邮箱", endpoint: "https://imap.163.com", authUrl: "https://mail.163.com/", hint: "在网易邮箱设置中开启客户端授权并生成授权密码" },
   { id: "gmail", label: "Gmail", endpoint: "https://imap.gmail.com", authUrl: "https://myaccount.google.com/apppasswords", hint: "前往 Google 应用专用密码页一键生成密码" },
   { id: "outlook", label: "Outlook", endpoint: "https://outlook.office365.com", authUrl: "https://account.microsoft.com/security", hint: "在 Microsoft 安全设置中创建应用密码" },
   { id: "icloud_mail", label: "iCloud", endpoint: "https://imap.mail.me.com", authUrl: "https://account.apple.com/", hint: "在 Apple 账号安全页生成 App 专用密码" },
@@ -134,10 +145,10 @@ export const EMAIL_QUICK_AUTH_PRESETS: readonly ConnectorQuickAuthPreset[] = [
 ];
 
 export const CALENDAR_QUICK_AUTH_PRESETS: readonly ConnectorQuickAuthPreset[] = [
-  { id: "icloud_cal", label: "iCloud 日历", endpoint: "https://caldav.icloud.com/", authUrl: "https://account.apple.com/", hint: "已预填 iCloud CalDAV 地址，填入 Apple ID 与 App 专用密码即可" },
-  { id: "google_cal", label: "Google 日历", endpoint: "https://apidata.googleusercontent.com/caldav/v2/", authUrl: "https://calendar.google.com/", hint: "支持 Google 日历 ICS 订阅地址或 CalDAV 地址" },
-  { id: "outlook_cal", label: "Outlook 日历", endpoint: "https://outlook.office365.com/", authUrl: "https://outlook.live.com/calendar/", hint: "在 Outlook 日历共享设置中复制 ICS 订阅地址即可一键同步" },
-  { id: "fastmail_cal", label: "Fastmail 日历", endpoint: "https://caldav.fastmail.com/dav/calendars", authUrl: "https://app.fastmail.com/settings/security/tokens", hint: "已预填 Fastmail CalDAV 地址，使用专用应用密码即可接入" },
+  { id: "icloud_cal", label: "iCloud 日历", authUrl: "https://www.icloud.com/calendar/", hint: "打开 iCloud 日历共享设置，复制公开日历订阅链接并粘贴到下方即可自动接入" },
+  { id: "google_cal", label: "Google 日历", authUrl: "https://calendar.google.com/", hint: "在 Google 日历设置 -> 整合日历中复制公开订阅链接，粘贴到下方即可一键同步" },
+  { id: "outlook_cal", label: "Outlook 日历", authUrl: "https://outlook.live.com/calendar/", hint: "在 Outlook 日历共享设置中复制日历订阅链接，粘贴到下方即可自动接入" },
+  { id: "fastmail_cal", label: "Fastmail 日历", authUrl: "https://app.fastmail.com/calendar/", hint: "在 Fastmail 日历共享设置中复制日历订阅链接，粘贴到下方即可一键接入" },
 ];
 
 export const CONNECTOR_QUICK_AUTH_METADATA: Readonly<Record<AssistantConnectorKind, ConnectorQuickAuthMeta>> = {
@@ -177,7 +188,7 @@ export const CONNECTOR_QUICK_AUTH_METADATA: Readonly<Record<AssistantConnectorKi
     ],
   },
   email: { preferredQuickAuthMode: "auto_discover", quickAuthActionLabel: "选择常用邮箱一键接入", quickAuthPresets: EMAIL_QUICK_AUTH_PRESETS },
-  calendar: { preferredQuickAuthMode: "auto_discover", quickAuthActionLabel: "选择常用日历一键接入", quickAuthPresets: CALENDAR_QUICK_AUTH_PRESETS },
+  calendar: { preferredQuickAuthMode: "auto_discover", quickAuthActionLabel: "粘贴日历订阅链接自动接入", quickAuthPresets: CALENDAR_QUICK_AUTH_PRESETS },
   rss: { preferredQuickAuthMode: "auto_discover", quickAuthActionLabel: "输入网址自动发现订阅源" },
   webhook: { preferredQuickAuthMode: "managed_webhook", quickAuthActionLabel: "一键生成专属接收地址" },
   custom_api: { preferredQuickAuthMode: "auto_discover", quickAuthActionLabel: "输入接口地址自动探测接入" },

@@ -363,7 +363,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
-  const socialCount = (connectors ?? []).filter(c => c.enabled && c.kind !== "rss").length;
+  const socialCount = (connectors ?? []).filter(c => c.enabled).length;
   const rawAssistantPlugins = assistantStore.use(s => s.settings.plugins);
   const enabledPluginCount = useMemo(() => {
     const resolved = resolveAssistantPlugins(rawAssistantPlugins);
@@ -1034,7 +1034,7 @@ export function AssistantInlineOnboarding({
 
 interface SocialPlatformSpec {
   id: SocialBrandId;
-  kind: SocialAccountKind;
+  kind: AssistantConnectorConfig["kind"];
   name: string;
   tagline: string;
   qrPlatform?: SocialQrPlatform;
@@ -1163,6 +1163,19 @@ const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
   },
 ];
 
+const EXTRA_SERVICE_SPECS: readonly SocialPlatformSpec[] = [
+  { id: "github", kind: "github", name: "GitHub", tagline: "一键授权访问仓库、PR 与 Issue", endpointLabel: "", endpointPlaceholder: "", steps: [] },
+  { id: "calendar", kind: "calendar", name: "日历", tagline: "粘贴日历订阅链接，自动读取近期日程", endpointLabel: "", endpointPlaceholder: "", steps: [] },
+  { id: "rss", kind: "rss", name: "RSS 订阅", tagline: "输入网站首页或订阅地址自动识别接入", endpointLabel: "", endpointPlaceholder: "", steps: [] },
+  { id: "custom_api", kind: "custom_api", name: "自定义接口", tagline: "自动探测服务入口并安全保存访问凭据", endpointLabel: "", endpointPlaceholder: "", steps: [] },
+];
+
+function findServiceSpec(brand: SocialBrandId): SocialPlatformSpec {
+  return SOCIAL_PLATFORMS.find((p) => p.id === brand)
+    ?? EXTRA_SERVICE_SPECS.find((p) => p.id === brand)
+    ?? SOCIAL_PLATFORMS[SOCIAL_PLATFORMS.length - 1]!;
+}
+
 function brandForConnector(c: AssistantConnectorConfig): SocialBrandId {
   const lbl = (c.label || "").toLowerCase();
   const ep = (c.endpoint || "").toLowerCase();
@@ -1174,7 +1187,11 @@ function brandForConnector(c: AssistantConnectorConfig): SocialBrandId {
   if (c.kind === "telegram") return "telegram";
   if (c.kind === "slack") return "slack";
   if (c.kind === "discord") return "discord";
-  if ((c.kind as string) === "email") return "email";
+  if (c.kind === "email") return "email";
+  if (c.kind === "github") return "github";
+  if (c.kind === "calendar") return "calendar";
+  if (c.kind === "rss") return "rss";
+  if (c.kind === "custom_api") return "custom_api";
   return "webhook";
 }
 
@@ -1250,8 +1267,6 @@ export function AssistantSocialAccountsSpace() {
   const [selectedBrand, setSelectedBrand] = useState<SocialBrandId | null>(null);
   const [setupMode, setSetupMode] = useState<"qr" | "manual">("qr");
   const [connLabel, setConnLabel] = useState("");
-  const [connEndpoint, setConnEndpoint] = useState("");
-  const [connNote, setConnNote] = useState("");
   const [feishuRegion, setFeishuRegion] = useState<"feishu" | "lark">("feishu");
   const [feishuAppId, setFeishuAppId] = useState("");
   const [feishuAppSecret, setFeishuAppSecret] = useState("");
@@ -1273,8 +1288,8 @@ export function AssistantSocialAccountsSpace() {
   const qrReturnTimerRef = useRef<number | null>(null);
 
   const allConnectors = cfg?.connectors ?? [];
-  const socialConnectors = allConnectors.filter((c) => c.kind !== "rss");
-  const activeSpec = selectedBrand ? SOCIAL_PLATFORMS.find((p) => p.id === selectedBrand) ?? null : null;
+  const socialConnectors = allConnectors;
+  const activeSpec = selectedBrand ? findServiceSpec(selectedBrand) : null;
   const activePlatformConns = activeSpec ? socialConnectors.filter((c) => connectorMatchesSpec(c, activeSpec)) : [];
   const qrComplete = isSocialProvisionCompleteStatus(qrAttempt?.status);
 
@@ -1441,8 +1456,6 @@ export function AssistantSocialAccountsSpace() {
     stopActiveQr();
     setSelectedBrand(spec.id);
     setConnLabel(spec.name);
-    setConnEndpoint("");
-    setConnNote("");
     setFeishuRegion("feishu");
     setFeishuAppId("");
     setFeishuAppSecret("");
@@ -1510,23 +1523,6 @@ export function AssistantSocialAccountsSpace() {
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleAddConnector = async () => {
-    if (!activeSpec) return;
-    const label = connLabel.trim() || activeSpec.name;
-    const nextItem: AssistantConnectorConfig = {
-      id: `conn_${crypto.randomUUID()}`,
-      kind: activeSpec.kind as AssistantConnectorConfig["kind"],
-      role: "im",
-      label,
-      enabled: true,
-      ...(connEndpoint.trim() ? { endpoint: connEndpoint.trim() } : {}),
-      ...(connNote.trim() ? { note: connNote.trim() } : {}),
-    };
-    if (!await handleSaveConnectors([...allConnectors, nextItem], `已连接「${label}」`)) return;
-    setConnEndpoint("");
-    setConnNote("");
   };
 
   const handleConnectFeishuManual = async () => {
@@ -2111,14 +2107,7 @@ export function AssistantSocialAccountsSpace() {
             </div>
           </div>
         ) : (
-          <SettingsNonImConnectorDetail
-            kind={activeSpec.kind} name={activeSpec.name} endpointLabel={activeSpec.endpointLabel}
-            endpointPlaceholder={activeSpec.endpointPlaceholder} steps={activeSpec.steps}
-            connLabel={connLabel} connEndpoint={connEndpoint} connNote={connNote}
-            saving={saving} disabled={!cfg}
-            onChangeLabel={setConnLabel} onChangeEndpoint={setConnEndpoint} onChangeNote={setConnNote}
-            onSaveManual={() => void handleAddConnector()}
-          />
+          <SettingsNonImConnectorDetail key={activeSpec.kind} kind={activeSpec.kind} name={activeSpec.name} />
         )}
       </div>
       </div>
@@ -2143,7 +2132,7 @@ export function AssistantSocialAccountsSpace() {
           <div className="v3-social-list">
             {socialConnectors.map((c) => {
               const brand = brandForConnector(c);
-              const spec = SOCIAL_PLATFORMS.find((p) => p.id === brand) ?? SOCIAL_PLATFORMS[SOCIAL_PLATFORMS.length - 1]!;
+              const spec = findServiceSpec(brand);
               const badge = socialLiveBadge(c);
               return (
                 <div key={c.id} className="v3-asst-preset-row">

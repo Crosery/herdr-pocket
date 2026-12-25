@@ -413,7 +413,7 @@ export class ConnectorSetupFlow {
     kind: AssistantConnectorKind,
     connectorId: string,
     label?: string,
-    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string; sourceAttemptId?: string } = {},
+    opts: { configuredVia?: ConnectorSetupConfiguredVia; targetSetupId?: string; accountHint?: string; sourceAttemptId?: string; webhookUrl?: string } = {},
   ): ConnectorReadyEvent {
     const existing = this.deps.config.effective().connectors.find((c) => c.id === connectorId);
     const connector: AssistantConnectorConfig = existing ?? {
@@ -426,6 +426,7 @@ export class ConnectorSetupFlow {
       configuredVia: opts.configuredVia ?? "inline_card",
       ...(opts.targetSetupId ? { targetSetupId: opts.targetSetupId } : {}),
       ...(opts.sourceAttemptId ? { sourceAttemptId: opts.sourceAttemptId } : {}),
+      ...(opts.webhookUrl ? { webhookUrl: opts.webhookUrl } : {}),
     });
   }
 
@@ -481,13 +482,17 @@ export class ConnectorSetupFlow {
 
     const failCard = (rawMessage: string): ConnectorSetupSubmitResult => {
       const safeMessage = redactSecretPatterns(rawMessage, allPlainSecrets).trim() || "连通性校验未通过，请核对后重试";
+      const qaMeta = getConnectorQuickAuthMeta(kind);
       const nextCard = sanitizeConnectorSetupCard(
         existingCard
           ? { ...existingCard, status: "failed", statusMessage: safeMessage }
           : {
               setupId, connectorKind: kind, title: template.title, reason: template.defaultReason,
               requiredPermissions: [...template.requiredPermissions], fields: template.fields.map((f) => ({ ...f })),
-              quickAuthMode: template.quickAuthMode, status: "failed", statusMessage: safeMessage,
+              quickAuthMode: resolveDefaultConnectorQuickAuthMode(kind), quickAuthActionLabel: qaMeta.quickAuthActionLabel,
+              ...(qaMeta.quickAuthUrl ? { quickAuthUrl: qaMeta.quickAuthUrl } : {}),
+              ...(qaMeta.quickAuthPresets?.length ? { quickAuthPresets: qaMeta.quickAuthPresets } : {}),
+              status: "failed", statusMessage: safeMessage,
             },
         allPlainSecrets,
       );
@@ -658,6 +663,7 @@ export class ConnectorSetupFlow {
     configuredVia: ConnectorSetupConfiguredVia;
     targetSetupId?: string;
     sourceAttemptId?: string;
+    webhookUrl?: string;
     deferWake?: boolean;
     scheduleMicrotaskWake?: boolean;
   }): ConnectorReadyEvent {
@@ -703,6 +709,7 @@ export class ConnectorSetupFlow {
           configuredVia,
           unlockedTools,
           ...(connector.accountHint ? { accountHint: connector.accountHint } : {}),
+          ...(opts.webhookUrl ? { webhookUrl: opts.webhookUrl } : connector.kind === "webhook" && connector.endpoint ? { webhookUrl: connector.endpoint } : {}),
         });
         const updatedItem = this.deps.upsertItem({ ...item, connectorSetupCard: nextCard });
         if (!firstUpdatedItem) firstUpdatedItem = updatedItem;

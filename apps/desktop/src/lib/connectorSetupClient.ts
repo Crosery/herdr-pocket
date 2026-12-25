@@ -414,8 +414,10 @@ export async function startInlineConnectorQuickAuth(
         expiresAt: now + DEMO_QR_TTL_MS,
         connectorId: "conn_demo_webhook",
         connectorLabel: "托管 Webhook",
-        webhookUrl: "https://pocket.example.com/v1/assistant/connectors/ingest?connectorId=conn_demo_webhook",
-        maskedSecretHint: "••••demo",
+        hookId: "wh_demo",
+        webhookUrl: "https://pocket.example.com/v1/assistant/webhooks/wh_demo",
+        signingSecret: "whsec_demo_0000000000000000",
+        maskedSecretHint: "••••0000",
       };
     }
     return {

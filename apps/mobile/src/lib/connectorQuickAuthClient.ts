@@ -94,8 +94,10 @@ export async function startMobileConnectorQuickAuth(
         expiresAt: now + DEMO_QUICK_AUTH_TTL_MS,
         connectorId: "conn_mob_demo_webhook",
         connectorLabel: "托管 Webhook",
-        webhookUrl: "https://pocket.example.com/v1/assistant/connectors/ingest?connectorId=conn_mob_demo_webhook",
-        maskedSecretHint: "••••demo",
+        hookId: "wh_mob_demo",
+        webhookUrl: "https://pocket.example.com/v1/assistant/webhooks/wh_mob_demo",
+        signingSecret: "whsec_demo_0000000000000000",
+        maskedSecretHint: "••••0000",
       };
     }
     return {

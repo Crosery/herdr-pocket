@@ -26,20 +26,22 @@ const COPIED_RESET_MS = 2_000;
 export interface ConnectorQuickAuthPanelProps {
   card: ConnectorSetupCardPayload;
   mode: Exclude<ConnectorSetupQuickAuthMode, "qr" | "vault_form" | "oauth">;
+  source?: "inline_card" | "settings";
   apiOptions?: ConnectorClientOptions;
   pollIntervalMs?: number;
   onOpenExternalUrl?: (url: string) => void | Promise<void>;
   onApplyPreset?: (preset: ConnectorQuickAuthPreset, opts?: { expandManual?: boolean }) => void;
   onExpandManual?: (prefill?: Record<string, string>) => void;
   onConnected: (info: {
-    connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; maskedSecretHint?: string;
+    connectorId?: string; label?: string; accountHint?: string; statusMessage?: string;
+    webhookUrl?: string; maskedSecretHint?: string; signingSecret?: string;
   }) => void;
 }
 
 type DevicePhase = "idle" | "starting" | "pending" | "saving" | "fallback_link" | "expired" | "failed";
 
 export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
-  card, mode, apiOptions, pollIntervalMs = QUICK_AUTH_POLL_INTERVAL_MS,
+  card, mode, source = "inline_card", apiOptions, pollIntervalMs = QUICK_AUTH_POLL_INTERVAL_MS,
   onOpenExternalUrl, onApplyPreset, onExpandManual, onConnected,
 }: ConnectorQuickAuthPanelProps) {
   const meta = getConnectorQuickAuthMeta(card.connectorKind);
@@ -52,16 +54,8 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
   const [verifyUrl, setVerifyUrl] = useState<string | null>(() => (!initialExpired ? initialUrl : null));
   const [userCode, setUserCode] = useState<string | null>(() => (!initialExpired ? initialCode : null));
   const [expiresAt, setExpiresAt] = useState<number | null>(() => card.quickAuthExpiresAt ?? null);
-  const [phase, setPhase] = useState<DevicePhase>(() => {
-    if (mode !== "device_flow") return "idle";
-    if (initialExpired) return "expired";
-    if (initialCode && initialUrl) return "pending";
-    if (initialUrl && !card.quickAuthAttemptId && initialUrl.includes("personal-access-tokens")) return "fallback_link";
-    return "idle";
-  });
-  const [statusText, setStatusText] = useState<string>(() =>
-    initialExpired ? "授权码已过期，点击刷新授权码重试" : initialCode ? "正在等待授权确认…" : "",
-  );
+  const [phase, setPhase] = useState<DevicePhase>(() => (mode !== "device_flow" ? "idle" : initialExpired ? "expired" : initialCode && initialUrl ? "pending" : initialUrl && !card.quickAuthAttemptId && initialUrl.includes("personal-access-tokens") ? "fallback_link" : "idle"));
+  const [statusText, setStatusText] = useState<string>(() => (initialExpired ? "授权码已过期，点击刷新授权码重试" : initialCode ? "正在等待授权确认…" : ""));
   const [errorText, setErrorText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [discoverUrl, setDiscoverUrl] = useState("");
@@ -73,6 +67,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
   const mountedRef = useRef(true);
   const connectedDoneRef = useRef(false);
   const pollInFlightRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController>(new AbortController());
   const activeAttemptRef = useRef<string | null>(attemptId);
   activeAttemptRef.current = attemptId;
@@ -84,6 +79,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
     return () => {
       mountedRef.current = false;
       ctrl.abort();
+      if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
       if (activeAttemptRef.current && !connectedDoneRef.current) void cancelInlineConnectorQuickAuth(activeAttemptRef.current, apiOptions);
     };
   }, [apiOptions, card.setupId]);
@@ -120,6 +116,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
           return;
         }
         if (res.status === "saving") { setPhase("saving"); setStatusText(res.statusText || "已授权，正在加密保存…"); }
+        else if (res.status === "cancelled") { activeAttemptRef.current = null; setAttemptId(null); setPhase("idle"); setStatusText(res.statusText || "已取消本次快捷授权"); }
         else if (res.status === "expired") { setPhase("expired"); setAttemptId(null); setStatusText(res.statusText || "授权码已过期"); }
         else if (res.status === "failed") { setPhase("failed"); setAttemptId(null); setErrorText(res.error || res.statusText || "授权失败，请重试"); }
         else if (res.statusText) setStatusText(res.statusText);
@@ -141,9 +138,14 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
   }, [card.connectorKind, onOpenExternalUrl]);
 
   const handleStartDeviceFlow = useCallback(async (openAfter: boolean) => {
+    if (activeAttemptRef.current && !connectedDoneRef.current) {
+      const prevId = activeAttemptRef.current;
+      activeAttemptRef.current = null;
+      void cancelInlineConnectorQuickAuth(prevId, apiOptions);
+    }
     setBusy(true); setErrorText(null); setPhase("starting"); setStatusText("正在向 GitHub 申请一键授权码…");
     try {
-      const res = await startInlineConnectorQuickAuth({ connectorKind: "github", setupId: card.setupId, source: "inline_card" }, { ...apiOptions, signal: abortRef.current.signal });
+      const res = await startInlineConnectorQuickAuth({ connectorKind: "github", setupId: card.setupId, source }, { ...apiOptions, signal: abortRef.current.signal });
       if (!mountedRef.current) return;
       const safeUrl = sanitizeConnectorQuickAuthUrl(res.verificationUrl, "github") ?? null;
       const cleanCode = sanitizeDeviceUserCode(res.userCode) ?? null;
@@ -158,37 +160,42 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
     } catch (err) {
       if (mountedRef.current) { setPhase("failed"); setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "申请授权码失败，请重试"); }
     } finally { if (mountedRef.current) setBusy(false); }
-  }, [apiOptions, card.setupId, safeOpenOfficial]);
+  }, [apiOptions, card.setupId, safeOpenOfficial, source]);
 
   const handleCopyCode = useCallback(async () => {
     if (!userCode) return;
     try { await navigator.clipboard?.writeText(userCode); } catch { /* ignore */ }
     setCopiedCode(true);
-    setTimeout(() => { if (mountedRef.current) setCopiedCode(false); }, COPIED_RESET_MS);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => { copyTimerRef.current = null; if (mountedRef.current) setCopiedCode(false); }, COPIED_RESET_MS);
   }, [userCode]);
 
   const handleGenerateWebhook = useCallback(async () => {
     setBusy(true); setErrorText(null);
     try {
-      const res = await startInlineConnectorQuickAuth({ connectorKind: "webhook", setupId: card.setupId, source: "inline_card" }, { ...apiOptions, signal: abortRef.current.signal });
+      const res = await startInlineConnectorQuickAuth({ connectorKind: "webhook", setupId: card.setupId, source }, { ...apiOptions, signal: abortRef.current.signal });
       if (!mountedRef.current) return;
       if (res.status === "connected") {
         connectedDoneRef.current = true;
-        onConnected({ connectorId: res.connectorId, label: res.connectorLabel || "托管 Webhook", accountHint: res.accountHint, statusMessage: res.statusText || "托管 Webhook 已一键生成并启用", webhookUrl: res.webhookUrl, maskedSecretHint: res.maskedSecretHint });
+        onConnected({
+          connectorId: res.connectorId, label: res.connectorLabel || "托管 Webhook", accountHint: res.accountHint,
+          statusMessage: res.statusText || "托管 Webhook 已一键生成并启用",
+          webhookUrl: res.webhookUrl, maskedSecretHint: res.maskedSecretHint, signingSecret: res.signingSecret,
+        });
         return;
       }
       setErrorText(res.error || "生成托管 Webhook 失败，请重试");
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "生成托管 Webhook 失败，请重试");
     } finally { if (mountedRef.current) setBusy(false); }
-  }, [apiOptions, card.setupId, onConnected]);
+  }, [apiOptions, card.setupId, onConnected, source]);
 
   const handleDiscoverSubmit = useCallback(async () => {
     const clean = discoverUrl.trim();
-    if (!clean) { setErrorText(card.connectorKind === "rss" ? "请输入网站首页或 RSS 订阅地址" : "请输入接口或日历地址"); return; }
+    if (!clean) { setErrorText(card.connectorKind === "rss" ? "请输入网站首页或 RSS 订阅地址" : card.connectorKind === "calendar" ? "请粘贴日历订阅链接" : "请输入接口地址"); return; }
     setBusy(true); setErrorText(null);
     try {
-      const res = await discoverInlineConnector({ connectorKind: card.connectorKind, url: clean, setupId: card.setupId, autoConnect: true, source: "inline_card" }, { ...apiOptions, signal: abortRef.current.signal });
+      const res = await discoverInlineConnector({ connectorKind: card.connectorKind, url: clean, setupId: card.setupId, autoConnect: true, source }, { ...apiOptions, signal: abortRef.current.signal });
       if (!mountedRef.current) return;
       if (res.ok && res.connected) {
         connectedDoneRef.current = true;
@@ -198,7 +205,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
       if (res.ok && res.requiresSecret) { setStatusText(res.message); onExpandManual?.({ endpoint: res.discoveredUrl || clean }); return; }
       setErrorText(res.message || "未识别到可用地址，请检查后重试");
     } finally { if (mountedRef.current) setBusy(false); }
-  }, [apiOptions, card.connectorKind, card.setupId, discoverUrl, onConnected, onExpandManual]);
+  }, [apiOptions, card.connectorKind, card.setupId, discoverUrl, onConnected, onExpandManual, source]);
 
   const presets = useMemo(() => (card.quickAuthPresets?.length ? card.quickAuthPresets : (meta.quickAuthPresets ?? [])), [card.quickAuthPresets, meta.quickAuthPresets]);
   const activePreset = useMemo(() => presets.find((p) => p.id === selectedPresetId) ?? null, [presets, selectedPresetId]);
@@ -250,7 +257,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
       ) : null}
       {mode === "managed_webhook" ? (
         <div className="csc-qa-stage">
-          <div className="csc-qr-status-row"><span>无需手填任何地址，一键生成中继专属接收地址与加密签名密钥并立即生效。</span></div>
+          <div className="csc-qr-status-row"><span>无需手填任何地址，一键生成可验签的专属接收地址与签名密钥并立即生效。</span></div>
           <PocketButton type="button" variant="primary" size="md" disabled={busy} data-testid="connector-qa-webhook-generate" onClick={() => void handleGenerateWebhook()}>
             {busy ? <Loader2 size={14} className="csc-spin" aria-hidden="true" /> : <Sparkles size={14} aria-hidden="true" />}
             <span>{busy ? "正在生成…" : "一键生成并启用 Webhook"}</span>
@@ -262,7 +269,7 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
           {presets.length > 0 ? (
             <div className="csc-qa-presets" role="group" aria-label="常用服务商一键预设" data-testid="connector-qa-presets">
               {presets.map((preset) => (
-                <button key={preset.id} type="button" className={`csc-qa-preset-chip${selectedPresetId === preset.id ? " is-active" : ""}`} data-testid={`connector-qa-preset-${preset.id}`} aria-pressed={selectedPresetId === preset.id} onClick={() => { setSelectedPresetId(preset.id); setErrorText(null); onApplyPreset?.(preset, { expandManual: true }); }}>
+                <button key={preset.id} type="button" className={`csc-qa-preset-chip${selectedPresetId === preset.id ? " is-active" : ""}`} data-testid={`connector-qa-preset-${preset.id}`} aria-pressed={selectedPresetId === preset.id} onClick={() => { setSelectedPresetId(preset.id); setErrorText(null); onApplyPreset?.(preset, { expandManual: Boolean(preset.endpoint) }); }}>
                   {preset.label}
                 </button>
               ))}
@@ -273,14 +280,14 @@ export const ConnectorQuickAuthPanel = memo(function ConnectorQuickAuthPanel({
               <span>{activePreset.hint || `已自动填入 ${activePreset.label} 标准服务参数`}</span>
               {activePreset.authUrl ? (
                 <PocketButton type="button" variant="soft" size="sm" data-testid="connector-qa-preset-open-auth" onClick={() => void safeOpenOfficial(activePreset.authUrl)}>
-                  <ExternalLink size={12} aria-hidden="true" /><span>前往官方获取授权码</span>
+                  <ExternalLink size={12} aria-hidden="true" /><span>{card.connectorKind === "calendar" ? "前往官方获取订阅链接" : "前往官方获取授权码"}</span>
                 </PocketButton>
               ) : null}
             </div>
           ) : null}
           {card.connectorKind !== "email" ? (
             <div className="csc-qa-discover-row">
-              <input type="url" className="csc-input" data-testid="connector-qa-discover-input" value={discoverUrl} placeholder={card.connectorKind === "rss" ? "输入任意博客或网站地址，如 https://example.com" : card.connectorKind === "calendar" ? "粘贴 ICS 或 CalDAV 订阅地址即可自动探测" : "输入接口基础地址，如 https://api.example.com"} disabled={busy} onChange={(ev) => { setDiscoverUrl(ev.target.value); setErrorText(null); }} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); void handleDiscoverSubmit(); } }} />
+              <input type="url" className="csc-input" data-testid="connector-qa-discover-input" value={discoverUrl} placeholder={card.connectorKind === "rss" ? "输入任意博客或网站地址，如 https://example.com" : card.connectorKind === "calendar" ? "粘贴日历订阅链接即可自动接入" : "输入接口基础地址，如 https://api.example.com"} disabled={busy} onChange={(ev) => { setDiscoverUrl(ev.target.value); setErrorText(null); }} onKeyDown={(ev) => { if (ev.key === "Enter") { ev.preventDefault(); void handleDiscoverSubmit(); } }} />
               <PocketButton type="button" variant="primary" size="sm" disabled={busy} data-testid="connector-qa-discover-submit" onClick={() => void handleDiscoverSubmit()}>
                 {busy ? <Loader2 size={13} className="csc-spin" aria-hidden="true" /> : <Wand2 size={13} aria-hidden="true" />}
                 <span>{card.connectorKind === "rss" ? "自动识别并接入" : "自动探测并接入"}</span>

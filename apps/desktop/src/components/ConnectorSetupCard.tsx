@@ -3,7 +3,7 @@
  * Uses Pocket UI primitives, monochrome Lucide icons, password masking with reveal toggle,
  * and live deterministic `connector_ready` state transitions (zero emojis, zero native selects).
  */
-import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   Calendar,
@@ -55,6 +55,7 @@ const COPIED_WEBHOOK_RESET_MS = 2_000;
 
 export interface ConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
+  source?: "inline_card" | "settings";
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
@@ -108,6 +109,7 @@ function statusPillInfo(status: ConnectorSetupCardPayload["status"], submitting:
 
 export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   card,
+  source = "inline_card",
   onSubmit,
   onCardUpdated,
   onOpenSettings,
@@ -123,7 +125,15 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
   const [userOAuthDone, setUserOAuthDone] = useState(false);
   const [managedWebhookUrl, setManagedWebhookUrl] = useState<string | null>(null);
+  const [oneTimeSigningSecret, setOneTimeSigningSecret] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const copyWebhookTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copySecretTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copyWebhookTimerRef.current) clearTimeout(copyWebhookTimerRef.current);
+    if (copySecretTimerRef.current) clearTimeout(copySecretTimerRef.current);
+  }, []);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -294,8 +304,9 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   }, []);
 
   const handleQuickAuthConnected = useCallback(
-    (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; maskedSecretHint?: string }) => {
+    (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; maskedSecretHint?: string; signingSecret?: string }) => {
       if (info.webhookUrl) setManagedWebhookUrl(info.webhookUrl);
+      if (info.signingSecret) setOneTimeSigningSecret(info.signingSecret);
       const readyAt = Date.now();
       const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qa`;
       const unlockedTools = effectiveCard.unlockedTools?.length
@@ -307,9 +318,10 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         status: "connected",
         statusMessage: info.statusMessage || "已一键连接 · 已自动恢复任务",
         connectedAt: readyAt,
-        configuredVia: "inline_card",
+        configuredVia: source === "settings" ? "settings" : "inline_card",
         unlockedTools,
         ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        ...(info.webhookUrl ? { webhookUrl: info.webhookUrl } : {}),
       });
       setLocalCard(nextCard);
       setManualExpanded(false);
@@ -320,15 +332,16 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
           connectorKind: effectiveCard.connectorKind,
           setupIds: [effectiveCard.setupId],
           unlockedTools,
-          configuredVia: "inline_card",
+          configuredVia: source === "settings" ? "settings" : "inline_card",
           readyAt,
           ...(info.label ? { label: info.label } : {}),
           ...(info.accountHint ? { accountHint: info.accountHint } : {}),
         });
       }
     },
-    [effectiveCard, onCardUpdated],
+    [effectiveCard, onCardUpdated, source],
   );
+  const activeWebhookUrl = managedWebhookUrl ?? effectiveCard.webhookUrl ?? null;
 
   const handleQrConnected = useCallback(
     (info: { connectorId?: string; label?: string; accountHint?: string; flowKind: "bot" | "user_oauth" }) => {
@@ -431,22 +444,43 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
               ))}
             </div>
           ) : null}
-          {managedWebhookUrl ? (
+          {activeWebhookUrl ? (
             <div className="csc-qa-webhook-box" data-testid="connector-qa-webhook-result">
-              <span className="csc-qa-webhook-url mono">{managedWebhookUrl}</span>
+              <span className="csc-qa-webhook-url mono">{activeWebhookUrl}</span>
               <PocketButton
                 type="button"
                 variant="soft"
                 size="sm"
                 data-testid="connector-qa-copy-webhook"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(managedWebhookUrl).catch(() => {});
+                  void navigator.clipboard?.writeText(activeWebhookUrl).catch(() => {});
                   setCopiedWebhook(true);
-                  setTimeout(() => setCopiedWebhook(false), COPIED_WEBHOOK_RESET_MS);
+                  if (copyWebhookTimerRef.current) clearTimeout(copyWebhookTimerRef.current);
+                  copyWebhookTimerRef.current = setTimeout(() => { copyWebhookTimerRef.current = null; setCopiedWebhook(false); }, COPIED_WEBHOOK_RESET_MS);
                 }}
               >
                 {copiedWebhook ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                 <span>{copiedWebhook ? "已复制" : "复制地址"}</span>
+              </PocketButton>
+            </div>
+          ) : null}
+          {oneTimeSigningSecret ? (
+            <div className="csc-qa-webhook-box" data-testid="connector-qa-webhook-secret">
+              <span className="csc-field-hint">签名密钥仅本次展示，已加密保存至保险库</span>
+              <PocketButton
+                type="button"
+                variant="soft"
+                size="sm"
+                data-testid="connector-qa-copy-secret"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(oneTimeSigningSecret).catch(() => {});
+                  setCopiedSecret(true);
+                  if (copySecretTimerRef.current) clearTimeout(copySecretTimerRef.current);
+                  copySecretTimerRef.current = setTimeout(() => { copySecretTimerRef.current = null; setCopiedSecret(false); }, COPIED_WEBHOOK_RESET_MS);
+                }}
+              >
+                {copiedSecret ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                <span>{copiedSecret ? "已复制密钥" : "复制签名密钥"}</span>
               </PocketButton>
             </div>
           ) : null}
@@ -502,6 +536,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
             <ConnectorQuickAuthPanel
               card={effectiveCard}
               mode={resolvedQuickAuthMode as "device_flow" | "oauth_link" | "auto_discover" | "managed_webhook"}
+              source={source}
               apiOptions={qrApiOptions}
               pollIntervalMs={qrPollIntervalMs}
               onOpenExternalUrl={onOpenExternalUrl}
@@ -612,7 +647,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
           <div className="csc-actions">
             <span className="csc-vault-note">
               <Lock size={12} aria-hidden="true" />
-              <span>凭据经 AES-256 加密直存保险库，不进对话历史</span>
+              <span>凭据直存加密保险库，不进对话历史</span>
             </span>
             <div className="csc-actions-right">
               {onOpenSettings ? (

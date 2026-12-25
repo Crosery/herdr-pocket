@@ -8,6 +8,7 @@ import { isIP } from "node:net";
 import {
   getConnectorQuickAuthMeta,
   getConnectorSetupTemplate,
+  hasUnsafeEndpointCredentials,
   normalizeConnectorKind,
   redactSecretPatterns,
   type AssistantConnectorConfig,
@@ -270,13 +271,17 @@ export async function runConnectorDiscovery(
         return { ok: false, connectorKind: "rss", sourceUrl: fetched.url.toString(), message: `目标网站返回 HTTP ${fetched.status}，请确认网址公开可访问`, errorCode: `http_${fetched.status}` };
       }
       let discoveredUrl: string | undefined;
+      let rejectedUnsafeCredentialLink = false;
       let title = extractTitleFromMarkup(fetched.body);
       if (isDirectFeedBody(fetched.body, fetched.contentType)) {
-        discoveredUrl = fetched.url.toString();
+        const directStr = fetched.url.toString();
+        if (hasUnsafeEndpointCredentials(directStr).unsafe) rejectedUnsafeCredentialLink = true;
+        else discoveredUrl = directStr;
       } else {
         for (const cand of extractAlternateFeedLinks(fetched.body)) {
           try {
             const resolved = new URL(cand.href, fetched.url).toString();
+            if (hasUnsafeEndpointCredentials(resolved).unsafe) { rejectedUnsafeCredentialLink = true; continue; }
             const checkedFeed = await assertPublicHttpUrl(resolved, deps.lookup);
             discoveredUrl = checkedFeed.toString();
             if (cand.title) title = cand.title;
@@ -285,7 +290,13 @@ export async function runConnectorDiscovery(
         }
       }
       if (!discoveredUrl) {
-        return { ok: false, connectorKind: "rss", sourceUrl: fetched.url.toString(), message: "未在该网页中检测到 RSS / Atom 订阅链接，请直接填入具体订阅源地址", errorCode: "feed_not_found" };
+        return {
+          ok: false, connectorKind: "rss", sourceUrl: fetched.url.toString(),
+          message: rejectedUnsafeCredentialLink
+            ? "检测到的订阅链接包含敏感查询凭据，已出于安全拦截，请勿在链接中拼接密钥"
+            : "未在该网页中检测到 RSS / Atom 订阅链接，请直接填入具体订阅源地址",
+          errorCode: rejectedUnsafeCredentialLink ? "unsafe_feed_credentials" : "feed_not_found",
+        };
       }
       const feedHost = new URL(discoveredUrl).hostname;
       const resolvedTitle = customLabel || title || feedHost;
@@ -317,13 +328,23 @@ export async function runConnectorDiscovery(
         ? [checkedBase.toString()]
         : [`${normalizedBase}/v1/models`, `${normalizedBase}/health`, checkedBase.toString()];
       let lastStatus = 0;
+      let sawRedirect = false;
       let matchedUrl = checkedBase.toString();
       for (const candidate of probeUrls) {
-        const res = await pinnedPublicHttpGet({
-          rawUrl: candidate, lookup: deps.lookup, fetchImpl: deps.fetchImpl,
-          timeoutMs: CUSTOM_API_PROBE_TIMEOUT_MS, maxBytes: MAX_CUSTOM_API_PROBE_BYTES,
-          accept: "application/json, text/plain;q=0.8",
-        });
+        let res: { url: URL; status: number; contentType: string; body: string };
+        try {
+          res = await pinnedPublicHttpGet({
+            rawUrl: candidate, lookup: deps.lookup, fetchImpl: deps.fetchImpl,
+            timeoutMs: CUSTOM_API_PROBE_TIMEOUT_MS, maxBytes: MAX_CUSTOM_API_PROBE_BYTES,
+            accept: "application/json, text/plain;q=0.8",
+          });
+        } catch (err) {
+          if (err instanceof DiscoveryLimitError && err.code === "redirect_not_allowed") {
+            sawRedirect = true;
+            continue;
+          }
+          throw err;
+        }
         lastStatus = res.status;
         if (res.status >= 200 && res.status < 300) { matchedUrl = candidate; break; }
         if (res.status === 401 || res.status === 403) {
@@ -335,6 +356,9 @@ export async function runConnectorDiscovery(
         }
       }
       if (lastStatus < 200 || lastStatus >= 300) {
+        if (sawRedirect && lastStatus === 0) {
+          return { ok: false, connectorKind: "custom_api", sourceUrl: checkedBase.toString(), message: "目标接口地址发生跳转，请填入跳转后的最终公开地址", errorCode: "redirect_not_allowed" };
+        }
         return { ok: false, connectorKind: "custom_api", sourceUrl: checkedBase.toString(), message: `探测外部接口返回 HTTP ${lastStatus}，请核对地址后重试`, errorCode: `http_${lastStatus}` };
       }
       const host = checkedBase.hostname;

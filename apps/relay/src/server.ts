@@ -800,7 +800,7 @@ export class Relay {
       onAuthorized: (info) => { this.connectorSetupFlow.notifyExternalConnectorReady("feishu", info.connectorId, info.region === "lark" ? "Lark" : "飞书", { configuredVia: "inline_card", ...(info.accountHint ? { accountHint: info.accountHint } : {}) }); },
     });
     this.connectorQuickAuth = new ConnectorQuickAuthManager({
-      store: this.store, config: this.config, connectorSetupFlow: this.connectorSetupFlow, onConfigMutated: (by, reason) => this.reconfigure("config", by, reason),
+      store: this.store, config: this.config, connectorSetupFlow: this.connectorSetupFlow, eventHooks: this.assistant.fiveLayer.eventHooks, onConfigMutated: (by, reason) => this.reconfigure("config", by, reason),
       ...(opts.githubOAuthClientId ? { githubClientId: opts.githubOAuthClientId } : {}), ...(opts.connectorQuickAuthFetch ? { fetchImpl: opts.connectorQuickAuthFetch } : {}),
       ...(opts.connectorQuickAuthLookup ? { lookup: opts.connectorQuickAuthLookup } : {}), ...(opts.connectorQuickAuthPollIntervalMs !== undefined ? { pollIntervalOverrideMs: opts.connectorQuickAuthPollIntervalMs } : {}),
     });

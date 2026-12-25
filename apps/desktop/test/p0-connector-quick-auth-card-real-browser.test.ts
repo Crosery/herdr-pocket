@@ -3,12 +3,15 @@
  * All-Connectors Zero-Friction Quick-Auth Cards (`<ConnectorSetupCard />` + `<ConnectorQuickAuthPanel />`)
  * across Light + Dark themes and Wide (1280x800) + Narrow (540x720) viewports:
  * 1. GitHub Device Flow card: Frame-0 bold copyable `WDJB-MJHT` code, primary pink CTA `前往 GitHub 一键授权`,
- *    scannable QR plate, live polling -> `connected` with Chinese capability label `读取 GitHub 仓库与 Issue` (0 raw tool IDs).
+ *    live polling -> `connected` with Chinese capability label `读取 GitHub 仓库与 Issue` (0 raw tool IDs),
+ *    plus `status === "cancelled"` stops polling cleanly.
  * 2. RSS Auto-Discover card: single website URL box + `自动识别并接入` -> live loopback `/discover` -> `connected`.
  * 3. Managed Webhook 1-Click card: 0 manual inputs on Frame 0, `一键生成并启用 Webhook` -> `connected` with
- *    copyable Relay webhook URL & 0 plaintext `whsec_` secret in DOM.
- * 4. Email Provider Preset Chips card: 0 manual inputs on Frame 0, clicking `QQ 邮箱` shows official auth link &
- *    pre-fills `endpoint` in unfolded manual form; bidirectional `收起手动填凭证` / `手动填凭证` toggle works cleanly.
+ *    real `/v1/assistant/webhooks/:hookId` URL + one-time copyable signing secret (0 raw secret in persisted card)
+ *    + persisted non-secret `webhookUrl` survives card remount!
+ * 4. Email & Calendar Preset Chips cards: 0 manual inputs on Frame 0; clicking Email `QQ 邮箱` unfolds manual form
+ *    with endpoint pre-filled (bidirectionally collapsible); clicking Calendar `iCloud 日历` shows official
+ *    subscription link WITHOUT expanding broken manual form; zero `CalDAV`/`ICS`/`AES-256` dev jargon!
  * 5. Strict UI/UX gate: 0 viewport clipping, 0 horizontal overflow, 0 `elementFromPoint` occlusion,
  *    0 native `<select>`, 0 Emoji, 0 console errors, 0 uncaught page errors.
  */
@@ -39,6 +42,7 @@ const WIDE_VIEWPORT_H = 800;
 const NARROW_VIEWPORT_W = 540;
 const NARROW_VIEWPORT_H = 720;
 const MOCK_ATTEMPT_TTL_MS = 900_000;
+const MOCK_WEBHOOK_SECRET = "whsec_browser_test_0123456789abcdef0123456789abcdef";
 
 const HARNESS_HTML_PATH = "/__p0_all_connectors_qa_harness.html";
 const HARNESS_ENTRY_URL = "/src/__p0_all_connectors_qa_harness.tsx";
@@ -79,7 +83,7 @@ import { resetConnectorReadyClientState } from "./lib/connectorSetupClient";
 const MOCK_TTL_MS = ${MOCK_ATTEMPT_TTL_MS};
 const POLL_MS = ${HARNESS_POLL_MS};
 
-function makeQuickCard(kind: AssistantConnectorKind, setupId: string): ConnectorSetupCardPayload {
+function makeQuickCard(kind: AssistantConnectorKind, setupId: string, attemptId = "cqa_browser_gh_1"): ConnectorSetupCardPayload {
   const now = Date.now();
   const tpl = CONNECTOR_SETUP_TEMPLATES[kind];
   const meta = getConnectorQuickAuthMeta(kind);
@@ -98,7 +102,7 @@ function makeQuickCard(kind: AssistantConnectorKind, setupId: string): Connector
       ? {
           quickAuthUrl: GITHUB_DEVICE_VERIFY_URL,
           deviceUserCode: "WDJB-MJHT",
-          quickAuthAttemptId: "cqa_browser_gh_1",
+          quickAuthAttemptId: attemptId,
           quickAuthExpiresAt: now + MOCK_TTL_MS,
         }
       : {}),
@@ -110,10 +114,12 @@ function makeQuickCard(kind: AssistantConnectorKind, setupId: string): Connector
 function HarnessApp() {
   const [apiBase, setApiBase] = useState("");
   const [resetSeq, setResetSeq] = useState(0);
+  const [whRemountKey, setWhRemountKey] = useState(0);
   const [ghCard, setGhCard] = useState<ConnectorSetupCardPayload>(() => makeQuickCard("github", "csetup_qa_gh"));
   const [rssCard, setRssCard] = useState<ConnectorSetupCardPayload>(() => makeQuickCard("rss", "csetup_qa_rss"));
   const [whCard, setWhCard] = useState<ConnectorSetupCardPayload>(() => makeQuickCard("webhook", "csetup_qa_wh"));
   const [emailCard, setEmailCard] = useState<ConnectorSetupCardPayload>(() => makeQuickCard("email", "csetup_qa_email"));
+  const [calCard, setCalCard] = useState<ConnectorSetupCardPayload>(() => makeQuickCard("calendar", "csetup_qa_cal"));
   const openedUrls = useMemo<string[]>(() => [], [resetSeq]);
   const apiOptions = useMemo(() => ({ serverOverride: apiBase, tokenOverride: "desktop-qa-tok" }), [apiBase]);
 
@@ -121,12 +127,20 @@ function HarnessApp() {
     setApiBase: (u: string) => setApiBase(u),
     setTheme: (theme: "light" | "dark") => document.documentElement.setAttribute("data-theme", theme),
     getOpenedUrls: () => [...openedUrls],
+    getWhCard: () => whCard,
+    remountWebhookCard: () => setWhRemountKey((n) => n + 1),
+    mountCancelledGithubCard: () => {
+      setGhCard(makeQuickCard("github", "csetup_qa_gh_cancel", "cqa_browser_gh_cancel"));
+      setResetSeq((n) => n + 1);
+    },
     resetAll: () => {
       resetConnectorReadyClientState();
       setGhCard(makeQuickCard("github", "csetup_qa_gh"));
       setRssCard(makeQuickCard("rss", "csetup_qa_rss"));
       setWhCard(makeQuickCard("webhook", "csetup_qa_wh"));
       setEmailCard(makeQuickCard("email", "csetup_qa_email"));
+      setCalCard(makeQuickCard("calendar", "csetup_qa_cal"));
+      setWhRemountKey(0);
       setResetSeq((n) => n + 1);
     },
   };
@@ -150,8 +164,9 @@ function HarnessApp() {
       >
         <ConnectorSetupCard card={ghCard} onCardUpdated={setGhCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
         <ConnectorSetupCard card={rssCard} onCardUpdated={setRssCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
-        <ConnectorSetupCard card={whCard} onCardUpdated={setWhCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
+        <ConnectorSetupCard key={whRemountKey} card={whCard} onCardUpdated={setWhCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
         <ConnectorSetupCard card={emailCard} onCardUpdated={setEmailCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
+        <ConnectorSetupCard card={calCard} onCardUpdated={setCalCard} qrApiOptions={apiOptions} qrPollIntervalMs={POLL_MS} onOpenExternalUrl={handleOpen} />
       </div>
     </ToastProvider>
   );
@@ -357,7 +372,7 @@ class HeadlessCdpSession {
     await this.send("Page.navigate", { url });
     const deadline = Date.now() + CDP_STEP_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      const ready = await this.evalJson<boolean>(`Boolean(window.__ALL_QA_HARNESS__ && document.querySelectorAll('[data-testid="connector-quick-auth-panel"]').length === 4)`);
+      const ready = await this.evalJson<boolean>(`Boolean(window.__ALL_QA_HARNESS__ && document.querySelectorAll('[data-testid="connector-quick-auth-panel"]').length === 5)`);
       if (ready) return;
       await new Promise((r) => setTimeout(r, CDP_POLL_INTERVAL_MS));
     }
@@ -378,11 +393,12 @@ class HeadlessCdpSession {
 }
 
 describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards (Light+Dark x Wide+Narrow)", () => {
-  test("verifies GitHub Device Flow, RSS auto-discover, Managed Webhook 1-click, Email preset chips, manual toggle, and 0 clipping/occlusion", async (t) => {
+  test("verifies GitHub Device Flow (+ cancelled poll stop), RSS auto-discover, Managed Webhook (persisted URL + one-time secret), Email & Calendar presets, and 0 clipping/occlusion", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Headless Chrome/Chromium binary is required for real-browser acceptance");
 
     let ghPollCount = 0;
+    let ghCancelPollCount = 0;
     let allowGhConnect = false;
 
     const apiServer = http.createServer((req, res) => {
@@ -395,6 +411,21 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>) : {};
+        if (req.method === "GET" && url.startsWith("/pocket/v1/assistant/connectors/quick-auth/cqa_browser_gh_cancel")) {
+          ghCancelPollCount += 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            id: "cqa_browser_gh_cancel",
+            connectorKind: "github",
+            mode: "device_flow",
+            status: "cancelled",
+            instruction: "已取消",
+            statusText: "已取消本次快捷授权",
+            createdAt: Date.now() - 1_000,
+            expiresAt: Date.now() + MOCK_ATTEMPT_TTL_MS,
+          }));
+          return;
+        }
         if (req.method === "GET" && url.startsWith("/pocket/v1/assistant/connectors/quick-auth/cqa_browser_gh_1")) {
           ghPollCount += 1;
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -443,7 +474,7 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
           return;
         }
         if (req.method === "POST" && url === "/pocket/v1/assistant/connectors/quick-auth/start" && body.connectorKind === "webhook") {
-          res.writeHead(200, { "Content-Type": "application/json" });
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
           res.end(JSON.stringify({
             id: "cqa_browser_wh_1",
             connectorKind: "webhook",
@@ -455,9 +486,11 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
             expiresAt: Date.now() + MOCK_ATTEMPT_TTL_MS,
             connectorId: "conn_webhook_browser_1",
             connectorLabel: "托管 Webhook 接收地址",
-            accountHint: "已托管签名密钥 (••••9a8b)",
-            webhookUrl: "https://pocket.example.com/v1/assistant/connectors/ingest?connectorId=conn_webhook_browser_1",
-            maskedSecretHint: "••••9a8b",
+            accountHint: "已托管签名密钥 (••••cdef)",
+            hookId: "whk_browser_1",
+            webhookUrl: "https://pocket.example.com/v1/assistant/webhooks/whk_browser_1",
+            signingSecret: MOCK_WEBHOOK_SECRET,
+            maskedSecretHint: "••••cdef",
           }));
           return;
         }
@@ -516,9 +549,11 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
         ghManualFormCount: number;
         whManualFormCount: number;
         emailManualFormCount: number;
+        calManualFormCount: number;
         emailPresetCount: number;
         hasNativeSelect: boolean;
         hasEmoji: boolean;
+        hasDevJargon: boolean;
         overflowX: boolean;
         clipped: string[];
         occluded: string[];
@@ -526,6 +561,7 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
         const gh = document.querySelector('[data-setup-id="csetup_qa_gh"]');
         const wh = document.querySelector('[data-setup-id="csetup_qa_wh"]');
         const email = document.querySelector('[data-setup-id="csetup_qa_email"]');
+        const cal = document.querySelector('[data-setup-id="csetup_qa_cal"]');
         const vw = window.innerWidth;
         const vh = window.innerHeight;
         const clipped = [];
@@ -547,9 +583,11 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
           ghManualFormCount: gh.querySelectorAll('[data-testid="connector-setup-manual-form"]').length,
           whManualFormCount: wh.querySelectorAll('[data-testid="connector-setup-manual-form"]').length,
           emailManualFormCount: email.querySelectorAll('[data-testid="connector-setup-manual-form"]').length,
+          calManualFormCount: cal.querySelectorAll('[data-testid="connector-setup-manual-form"]').length,
           emailPresetCount: email.querySelectorAll('[data-testid^="connector-qa-preset-"]').length,
           hasNativeSelect: document.querySelectorAll('select').length > 0,
           hasEmoji: /\\p{Extended_Pictographic}/u.test(document.body.innerText),
+          hasDevJargon: /\\b(?:CalDAV|ICS|AES-256)\\b/i.test(document.body.innerText),
           overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           clipped,
           occluded,
@@ -557,17 +595,19 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
       })()`);
 
       assert.equal(frame0.ghCode, "WDJB-MJHT");
-      assert.equal(frame0.ghManualFormCount, 0, "GitHub manual form must be folded on Frame 0");
-      assert.equal(frame0.whManualFormCount, 0, "Webhook manual form must be folded on Frame 0");
-      assert.equal(frame0.emailManualFormCount, 0, "Email manual form must be folded on Frame 0");
-      assert.ok(frame0.emailPresetCount >= 5);
+      assert.equal(frame0.ghManualFormCount, 0);
+      assert.equal(frame0.whManualFormCount, 0);
+      assert.equal(frame0.emailManualFormCount, 0);
+      assert.equal(frame0.calManualFormCount, 0);
+      assert.ok(frame0.emailPresetCount >= 6);
       assert.equal(frame0.hasNativeSelect, false);
       assert.equal(frame0.hasEmoji, false);
+      assert.equal(frame0.hasDevJargon, false, `${combo.theme}@${combo.width}: UI copy must avoid CalDAV/ICS/AES-256 dev jargon`);
       assert.equal(frame0.overflowX, false, `${combo.theme}@${combo.width}: horizontal overflow`);
       assert.deepEqual(frame0.clipped, [], `${combo.theme}@${combo.width}: clipped controls`);
       assert.deepEqual(frame0.occluded, [], `${combo.theme}@${combo.width}: occluded controls`);
 
-      // Real interactive flow across all 4 cards!
+      // Real interactive flow across all 5 cards!
       allowGhConnect = true;
       const result = await cdp.evalJson<{
         openedUrls: string[];
@@ -577,18 +617,22 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
         rssBanner: string;
         whStatus: string;
         whUrlText: string;
+        whHasOneTimeSecretRow: boolean;
+        whCardJson: string;
+        whUrlAfterRemount: string;
+        whSecretRowAfterRemount: number;
         emailEndpointAfterPreset: string;
         emailManualCollapsedCount: number;
+        calManualCountAfterPreset: number;
       }>(`(async () => {
         const gh = document.querySelector('[data-setup-id="csetup_qa_gh"]');
         const rss = document.querySelector('[data-setup-id="csetup_qa_rss"]');
         const wh = document.querySelector('[data-setup-id="csetup_qa_wh"]');
         const email = document.querySelector('[data-setup-id="csetup_qa_email"]');
+        const cal = document.querySelector('[data-setup-id="csetup_qa_cal"]');
 
-        // 1. Click GitHub primary CTA -> opens official device URL; live poller completes to connected!
         gh.querySelector('[data-testid="connector-qa-primary-cta"]').click();
 
-        // 2. RSS auto-discover 1-click connect
         const rssInput = rss.querySelector('[data-testid="connector-qa-discover-input"]');
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         setter.call(rssInput, 'https://blog.example.com');
@@ -596,10 +640,8 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
         await new Promise((r) => setTimeout(r, 20));
         rss.querySelector('[data-testid="connector-qa-discover-submit"]').click();
 
-        // 3. Managed Webhook 1-click generate
         wh.querySelector('[data-testid="connector-qa-webhook-generate"]').click();
 
-        // 4. Email preset chip QQ 邮箱 -> unfolds manual form with endpoint pre-filled -> collapse back!
         email.querySelector('[data-testid="connector-qa-preset-qq_mail"]').click();
         await new Promise((r) => setTimeout(r, 30));
         email.querySelector('[data-testid="connector-qa-preset-open-auth"]').click();
@@ -608,7 +650,12 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
         await new Promise((r) => setTimeout(r, 25));
         const emailManualCollapsedCount = email.querySelectorAll('[data-testid="connector-setup-manual-form"]').length;
 
-        // Wait for GitHub live poller + RSS + Webhook connected transitions
+        // Calendar preset shows official subscription portal WITHOUT expanding manual form
+        cal.querySelector('[data-testid="connector-qa-preset-icloud_cal"]').click();
+        await new Promise((r) => setTimeout(r, 25));
+        cal.querySelector('[data-testid="connector-qa-preset-open-auth"]').click();
+        const calManualCountAfterPreset = cal.querySelectorAll('[data-testid="connector-setup-manual-form"]').length;
+
         const deadline = Date.now() + 3000;
         while (Date.now() < deadline) {
           if (
@@ -619,32 +666,62 @@ describe("P0 Desktop Real Browser: All-Connectors Zero-Friction Quick-Auth Cards
           await new Promise((r) => setTimeout(r, 40));
         }
 
+        const whHasOneTimeSecretRow = Boolean(wh.querySelector('[data-testid="connector-qa-webhook-secret"]'));
+        const whUrlText = (wh.querySelector('[data-testid="connector-qa-webhook-result"]')?.textContent || '').trim();
+        const whCardJson = JSON.stringify(window.__ALL_QA_HARNESS__.getWhCard());
+
+        // Remount Webhook card -> persisted non-secret webhookUrl survives, one-time secret row does NOT!
+        window.__ALL_QA_HARNESS__.remountWebhookCard();
+        await new Promise((r) => setTimeout(r, 40));
+        const whAfter = document.querySelector('[data-setup-id="csetup_qa_wh"]');
+        const whUrlAfterRemount = (whAfter.querySelector('[data-testid="connector-qa-webhook-result"]')?.textContent || '').trim();
+        const whSecretRowAfterRemount = whAfter.querySelectorAll('[data-testid="connector-qa-webhook-secret"]').length;
+
         return {
           openedUrls: window.__ALL_QA_HARNESS__.getOpenedUrls(),
           ghStatus: gh.getAttribute('data-status') || '',
           ghBanner: (gh.querySelector('[data-testid="connector-setup-connected-banner"]')?.textContent || '').trim(),
           rssStatus: rss.getAttribute('data-status') || '',
           rssBanner: (rss.querySelector('[data-testid="connector-setup-connected-banner"]')?.textContent || '').trim(),
-          whStatus: wh.getAttribute('data-status') || '',
-          whUrlText: (wh.querySelector('[data-testid="connector-qa-webhook-result"]')?.textContent || '').trim(),
+          whStatus: whAfter.getAttribute('data-status') || '',
+          whUrlText,
+          whHasOneTimeSecretRow,
+          whCardJson,
+          whUrlAfterRemount,
+          whSecretRowAfterRemount,
           emailEndpointAfterPreset,
           emailManualCollapsedCount,
+          calManualCountAfterPreset,
         };
       })()`);
 
       assert.ok(result.openedUrls.includes("https://github.com/login/device"));
       assert.ok(result.openedUrls.includes("https://mail.qq.com/"));
+      assert.ok(result.openedUrls.includes("https://www.icloud.com/calendar/"));
       assert.equal(result.ghStatus, "connected");
       assert.match(result.ghBanner, /读取 GitHub 仓库与 Issue/);
       assert.equal(result.ghBanner.includes("connector_github_api"), false);
       assert.equal(result.rssStatus, "connected");
       assert.match(result.rssBanner, /RSS 订阅拉取/);
       assert.equal(result.whStatus, "connected");
-      assert.match(result.whUrlText, /conn_webhook_browser_1/);
-      assert.equal(result.whUrlText.includes("whsec_"), false);
+      assert.match(result.whUrlText, /\/v1\/assistant\/webhooks\/whk_browser_1/);
+      assert.equal(result.whHasOneTimeSecretRow, true, "one-time signing secret copy row must appear on initial generation");
+      assert.equal(result.whCardJson.includes("whsec_"), false, "persisted card payload must NEVER contain raw whsec_ secret");
+      assert.match(result.whUrlAfterRemount, /\/v1\/assistant\/webhooks\/whk_browser_1/, "persisted non-secret webhookUrl must survive remount");
+      assert.equal(result.whSecretRowAfterRemount, 0, "one-time signing secret must disappear after remount");
       assert.equal(result.emailEndpointAfterPreset, "https://imap.qq.com/");
-      assert.equal(result.emailManualCollapsedCount, 0, "manual form toggle must be bidirectionally collapsible");
+      assert.equal(result.emailManualCollapsedCount, 0);
+      assert.equal(result.calManualCountAfterPreset, 0, "Calendar preset click must NOT expand manual form");
     }
+
+    // Regression (QA P1-2): status === "cancelled" stops GitHub Device Flow polling cleanly!
+    ghCancelPollCount = 0;
+    await cdp.evalJson(`window.__ALL_QA_HARNESS__.mountCancelledGithubCard()`);
+    await new Promise((r) => setTimeout(r, HARNESS_POLL_MS * 3));
+    const countAfterCancel = ghCancelPollCount;
+    assert.ok(countAfterCancel >= 1, "cancelled attempt must poll once");
+    await new Promise((r) => setTimeout(r, HARNESS_POLL_MS * 4));
+    assert.equal(ghCancelPollCount, countAfterCancel, "poller must stop immediately upon status === cancelled");
 
     assert.deepEqual(cdp.pageErrors, [], `uncaught page errors: ${cdp.pageErrors.join("; ")}`);
     assert.deepEqual(cdp.consoleErrors, [], `console.error output: ${cdp.consoleErrors.join("; ")}`);
