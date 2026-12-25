@@ -177,9 +177,22 @@ function ReconcileHarness() {
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [lastTimeoutMs, setLastTimeoutMs] = useState<number>(0);
   const [coldAutoRetrying, setColdAutoRetrying] = useState(true);
+  const [retryingEvents, setRetryingEvents] = useState(false);
   const [sessionEventsError, setSessionEventsError] = useState<SessionEventsFailureInfo | null>(null);
   const [manualRetries, setManualRetries] = useState(0);
+  const [staleTimerRevived, setStaleTimerRevived] = useState(false);
   const coldTimerRef = useRef<number | null>(null);
+  const coldRetryGenRef = useRef(0);
+  const resolvePendingRetryRef = useRef<(() => void) | null>(null);
+
+  const clearColdRetryTimer = () => {
+    coldRetryGenRef.current += 1;
+    if (coldTimerRef.current !== null) {
+      window.clearTimeout(coldTimerRef.current);
+      coldTimerRef.current = null;
+    }
+    setColdAutoRetrying(false);
+  };
 
   const triggerSwitch = async (mode: "confirm" | "pending") => {
     setLastTimeoutMs(AGENT_SET_MODEL_RPC_TIMEOUT_MS);
@@ -199,13 +212,24 @@ function ReconcileHarness() {
   };
 
   const handleManualRetry = () => {
-    if (coldTimerRef.current !== null) {
-      window.clearTimeout(coldTimerRef.current);
-      coldTimerRef.current = null;
-    }
+    if (retryingEvents) return;
+    clearColdRetryTimer();
     setManualRetries((c) => c + 1);
-    setColdAutoRetrying(false);
-    setSessionEventsError(parseSessionEventsError(new Error("RPC timeout after 15000ms")));
+    setRetryingEvents(true);
+    // Simulate an in-flight auto-retry rejection arriving AFTER clearColdRetryTimer() bumped coldRetryGenRef:
+    // generational guard MUST reject it so no stale timer or coldAutoRetrying state resurrects.
+    const staleGen = coldRetryGenRef.current - 1;
+    void Promise.reject(new Error("stale in-flight auto-retry timeout")).catch(() => {
+      if (staleGen !== coldRetryGenRef.current) return;
+      setStaleTimerRevived(true);
+      setColdAutoRetrying(true);
+      coldTimerRef.current = window.setTimeout(() => {}, 5000);
+    });
+    resolvePendingRetryRef.current = () => {
+      resolvePendingRetryRef.current = null;
+      setSessionEventsError(parseSessionEventsError(new Error("RPC timeout after 15000ms")));
+      setRetryingEvents(false);
+    };
   };
 
   const emptyDescriptor = resolveChatEmptyNoticeState({
@@ -229,10 +253,21 @@ function ReconcileHarness() {
 
   (window as unknown as Record<string, unknown>).__RECONCILE_HARNESS__ = {
     resetToColdAutoRetry: () => {
+      resolvePendingRetryRef.current = null;
+      setRetryingEvents(false);
       setSessionEventsError(null);
+      setStaleTimerRevived(false);
       setColdAutoRetrying(true);
     },
-    getManualRetries: () => manualRetries,
+    finishPendingRetry: () => {
+      resolvePendingRetryRef.current?.();
+    },
+    getStats: () => ({
+      manualRetries,
+      staleTimerRevived,
+      hasPendingColdTimer: coldTimerRef.current !== null,
+      coldGen: coldRetryGenRef.current,
+    }),
   };
 
   return (
@@ -262,12 +297,12 @@ function ReconcileHarness() {
           {notice.text}
         </div>
       ) : null}
-      {coldAutoRetrying && !sessionEventsError ? (
+      {(coldAutoRetrying || retryingEvents) && !sessionEventsError ? (
         <div className="chat-top-status chat-recovery" role="status" aria-live="polite" data-testid="chat-cold-auto-retry-banner">
           <span className="act-spin" aria-hidden />
           <span>{COLD_START_AUTO_RETRY_BANNER_TEXT}</span>
-          <PocketButton size="sm" variant="soft" data-testid="chat-cold-retry-now-btn" onClick={handleManualRetry}>
-            立即重试
+          <PocketButton size="sm" variant="soft" disabled={retryingEvents} data-testid="chat-cold-retry-now-btn" onClick={handleManualRetry}>
+            {retryingEvents ? "正在重试…" : "立即重试"}
           </PocketButton>
         </div>
       ) : (
@@ -275,7 +310,7 @@ function ReconcileHarness() {
           descriptor={emptyDescriptor}
           loadingRevealed={true}
           loadingOlder={false}
-          retryingEvents={false}
+          retryingEvents={retryingEvents}
           onRetryEvents={() => { setSessionEventsError(null); setColdAutoRetrying(true); }}
           onRetryBind={() => {}}
           onSwitchToTerminal={() => {}}
@@ -493,9 +528,48 @@ describe("Model switch timeout reconcile real Headless Chrome Light + Dark accep
           assert.equal(coldBanner.clipped, false, `${theme}/${vpLabel}: retry-now PocketButton must not clip`);
           assert.equal(coldBanner.occluded, false, `${theme}/${vpLabel}: retry-now PocketButton must not be occluded`);
 
-          // Clicking manual retry transitions cleanly to real <ChatEmptyStateNotice /> with 0 clip / 0 occlusion on its PocketButtons
-          const noticeCheck = await evalJson<{ kind: string; allBtnsClean: boolean }>(`(async () => {
+          // Clicking manual retry MUST stay in calm banner with disabled「正在重试…」while RPC is in-flight (ZERO「暂无消息」flash),
+          // and generational guard MUST prevent stale in-flight auto-retry rejections from reviving timers!
+          const inFlightCheck = await evalJson<{
+            bannerPresent: boolean;
+            btnText: string;
+            btnDisabled: boolean;
+            bodyText: string;
+            staleTimerRevived: boolean;
+            hasPendingColdTimer: boolean;
+            clipped: boolean;
+            occluded: boolean;
+          }>(`(async () => {
             document.querySelector('[data-testid="chat-cold-retry-now-btn"]').click();
+            await new Promise((res) => setTimeout(res, 25));
+            const banner = document.querySelector('[data-testid="chat-cold-auto-retry-banner"]');
+            const btn = document.querySelector('[data-testid="chat-cold-retry-now-btn"]');
+            const r = btn ? btn.getBoundingClientRect() : null;
+            const hit = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+            const stats = window.__RECONCILE_HARNESS__.getStats();
+            return {
+              bannerPresent: Boolean(banner),
+              btnText: (btn?.textContent || "").trim(),
+              btnDisabled: Boolean(btn && btn.disabled),
+              bodyText: document.body.textContent || "",
+              staleTimerRevived: stats.staleTimerRevived,
+              hasPendingColdTimer: stats.hasPendingColdTimer,
+              clipped: !r || r.left < 0 || r.right > window.innerWidth + 0.5 || r.top < 0 || r.bottom > window.innerHeight + 0.5,
+              occluded: !(hit && btn && (hit === btn || btn.contains(hit))),
+            };
+          })()`);
+          assert.equal(inFlightCheck.bannerPresent, true, `${theme}/${vpLabel}: calm banner must remain visible during in-flight manual retry`);
+          assert.equal(inFlightCheck.btnText, "正在重试…");
+          assert.equal(inFlightCheck.btnDisabled, true);
+          assert.equal(inFlightCheck.bodyText.includes("暂无消息"), false, `${theme}/${vpLabel}: must NEVER flash 暂无消息 while manual retry is in-flight`);
+          assert.equal(inFlightCheck.staleTimerRevived, false, `${theme}/${vpLabel}: generational guard must prevent stale timer resurrection`);
+          assert.equal(inFlightCheck.hasPendingColdTimer, false);
+          assert.equal(inFlightCheck.clipped, false);
+          assert.equal(inFlightCheck.occluded, false);
+
+          // Completing manual retry with error transitions cleanly to real <ChatEmptyStateNotice /> with 0 clip / 0 occlusion on its PocketButtons
+          const noticeCheck = await evalJson<{ kind: string; allBtnsClean: boolean }>(`(async () => {
+            window.__RECONCILE_HARNESS__.finishPendingRetry();
             await new Promise((res) => setTimeout(res, 20));
             const card = document.querySelector('[data-testid="chat-empty-notice"]');
             const btns = Array.from(document.querySelectorAll('[data-testid="chat-empty-notice"] button'));

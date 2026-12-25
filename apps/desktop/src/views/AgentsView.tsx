@@ -955,7 +955,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [retryingEvents, setRetryingEvents] = useState(false);
   const [coldAutoRetrying, setColdAutoRetrying] = useState(false);
   const coldRetryTimerRef = useRef<number | null>(null);
-  const clearColdRetryTimer = useCallback(() => { if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
+  const coldRetryGenRef = useRef(0);
+  const clearColdRetryTimer = useCallback(() => { coldRetryGenRef.current += 1; if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
   const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
   const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
@@ -1932,18 +1933,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
     clearColdRetryTimer();
     const initialEpoch = sessionEpochRef.current;
+    const coldGen = coldRetryGenRef.current;
     if (eventsLenRef.current === 0) setChatInitialLoading(true);
     const fetchOpts = resolveInitialSessionFetchOptions({ sessionSwitched, hydratedFromSwr: hydratedFromSwrRef.current, cachedEventCount: eventsLenRef.current });
     const fetchInitialEvents = (attempt: number) => {
+      if (!alive || coldGen !== coldRetryGenRef.current) return;
       void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
         .then((res) => {
-          if (!alive) return;
+          if (!alive || coldGen !== coldRetryGenRef.current) return;
           clearColdRetryTimer();
           applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, { forceReplace: fetchOpts.forceReplace, merger, reqEpoch: initialEpoch });
           setChatInitialLoading(false);
         })
         .catch((err) => {
-          if (!alive) return;
+          if (!alive || coldGen !== coldRetryGenRef.current) return;
           merger.onInitialReady();
           if (initialEpoch !== sessionEpochRef.current || eventsLenRef.current > 0) { clearColdRetryTimer(); setChatInitialLoading(false); return; }
           setChatInitialLoading(false);
@@ -1952,7 +1955,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             setColdAutoRetrying(true);
             coldRetryTimerRef.current = window.setTimeout(() => {
               coldRetryTimerRef.current = null;
-              if (alive && initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) fetchInitialEvents(attempt + 1);
+              if (alive && coldGen === coldRetryGenRef.current && initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) fetchInitialEvents(attempt + 1);
             }, nextDelay);
           } else {
             clearColdRetryTimer();
@@ -6340,10 +6343,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
-          {chatDomHibernated && !visible && stickRef.current ? null : !activeSub && !hasAnyRenderedRows && coldAutoRetrying && !sessionEventsError ? (
+          {chatDomHibernated && !visible && stickRef.current ? null : !activeSub && !hasAnyRenderedRows && (coldAutoRetrying || retryingEvents) && !sessionEventsError ? (
             <div className="chat-top-status chat-recovery" role="status" aria-live="polite" data-testid="chat-cold-auto-retry-banner">
               <span className="act-spin" aria-hidden /><span>{COLD_START_AUTO_RETRY_BANNER_TEXT}</span>
-              <PocketButton size="sm" variant="soft" data-testid="chat-cold-retry-now-btn" onClick={handleRetrySessionEvents}>立即重试</PocketButton>
+              <PocketButton size="sm" variant="soft" disabled={retryingEvents} data-testid="chat-cold-retry-now-btn" onClick={handleRetrySessionEvents}>{retryingEvents ? "正在重试…" : "立即重试"}</PocketButton>
             </div>
           ) : showEmptyState ? (
             <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
