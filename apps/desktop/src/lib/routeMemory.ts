@@ -64,7 +64,7 @@ const VPN_IFACE_RE = /^(?:utun\d+|tun\d+|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
 function isHotspotSubnetIpv4(addr: string): boolean {
   const oct = parseDirectIpv4Octets(addr);
   if (!oct) return false;
-  // iOS Personal Hotspot (172.20.10.0/24) & Android Tethering (192.168.43.0/24)
+  // iOS Personal Hotspot (RFC 1918 class-B tethering prefix) & Android Tethering (class-C prefix)
   return (oct[0] === 172 && oct[1] === 20 && oct[2] === 10) ||
     (oct[0] === 192 && oct[1] === 168 && oct[2] === 43);
 }
