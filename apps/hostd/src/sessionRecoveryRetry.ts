@@ -1,6 +1,10 @@
 import type { HcTerminal } from "./hc.ts";
 
-/** Bounded backoff delays (ms) for retrying auto-recovery after transient PTY races. */
+/**
+ * Bounded backoff delays (ms) for retrying auto-recovery after transient reboot / `hc`-restart PTY races.
+ * Matches `herdr-core`'s post-reboot shell re-spawn settle window and caps total retry span (4.5s) well
+ * below `ABANDONED_SHELL_RETIRE_MS` (60s) so retries converge rapidly and never loop indefinitely.
+ */
 export const TRANSIENT_RECOVERY_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000];
 
 /** Pre-send foreground race error emitted by `HcAdapter.sendShell` before writing PTY bytes. */
@@ -62,6 +66,47 @@ export function rollbackPreSendModeAFailure(
 }
 
 /**
+ * Returns true iff a Mode-A wave verification skip reflects a transient bare-shell
+ * PID/generation race (not recovery disabled, entry dismissed/exited, mode switch,
+ * or a finished terminal) that warrants a bounded retry pass.
+ */
+export function isTransientModeAShellRace(opts: {
+  recoveryEnabled: boolean;
+  entryStillTracked: boolean;
+  exitedToShellAt: number | undefined;
+  tier: string;
+  autoResumeMode: string | undefined;
+  launchKind: "modeA" | "modeB";
+  initial: HcTerminal | undefined;
+  current: HcTerminal | undefined;
+}): boolean {
+  if (!opts.recoveryEnabled || !opts.entryStillTracked || opts.exitedToShellAt != null) return false;
+  if (opts.tier === "background" && opts.autoResumeMode === "working_only") return false;
+  if (opts.launchKind !== "modeA" || !opts.initial) return false;
+  if (opts.current?.state === "finished") return false;
+  return (
+    !opts.current ||
+    opts.current.pid !== opts.initial.pid ||
+    opts.current.created_ms !== opts.initial.created_ms
+  );
+}
+
+/**
+ * Per-pass transient skip accumulator bound to a `TransientRecoveryRetry` controller.
+ * Preserves transiently skipped `working` addresses in `bootWorkingAddrs` across scheduled retries
+ * so `working_only` mode and auto-continuation are never lost when a working shell races on pass 1.
+ */
+export interface TransientPassTracker {
+  readonly count: number;
+  noteSkip(address: string, tier: string): void;
+  finish(
+    rebooted: boolean,
+    bootWorkingAddrs: Set<string>,
+    entries: Record<string, { exitedToShellAt?: number } | undefined>,
+  ): number | null;
+}
+
+/**
  * Bounded retry state for transient reboot/hc-restart races (`replaced`, bare-shell
  * `changed`, and pre-send `shell foreground changed`). Preserves the 24h reboot age
  * window across retries without holding `previousBootBucket`/`previousBootId` stale.
@@ -81,6 +126,30 @@ export class TransientRecoveryRetry {
 
   isRebootHintActive(): boolean {
     return this.preserveReboot;
+  }
+
+  beginPass(): TransientPassTracker {
+    let transientSkips = 0;
+    const workingAddrs = new Set<string>();
+    return {
+      get count() {
+        return transientSkips;
+      },
+      noteSkip: (address: string, tier: string) => {
+        transientSkips += 1;
+        if (tier === "working") workingAddrs.add(address);
+      },
+      finish: (rebooted, bootWorkingAddrs, entries) => {
+        const delayMs = this.recordPass({ transientSkips, rebooted });
+        if (delayMs !== null) {
+          for (const addr of workingAddrs) {
+            const entry = entries[addr];
+            if (entry && entry.exitedToShellAt == null) bootWorkingAddrs.add(addr);
+          }
+        }
+        return delayMs;
+      },
+    };
   }
 
   recordPass(opts: { transientSkips: number; rebooted: boolean }): number | null {

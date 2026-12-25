@@ -2335,7 +2335,7 @@ export class HcAdapter extends EventEmitter {
     } catch (err) {
       // Once the paste may have started, replaying even part of it is unsafe.
       // Named keys cannot preserve control bytes or multiline paste semantics.
-      if (started || /[\x00-\x1f\x7f]/.test(text)) throw err;
+      if (started || (err as { beforeSend?: unknown })?.beforeSend === true || /[\x00-\x1f\x7f]/.test(text)) throw err;
       await this.list();
       checkShell();
       // hc normalizes key names to lowercase, including single letters.

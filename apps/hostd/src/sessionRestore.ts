@@ -33,7 +33,7 @@ import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
-import { TransientRecoveryRetry, rollbackPreSendModeAFailure, type PreparedLaunch as RawPreparedLaunch } from "./sessionRecoveryRetry.ts";
+import { TransientRecoveryRetry, isTransientModeAShellRace, rollbackPreSendModeAFailure, type PreparedLaunch as RawPreparedLaunch } from "./sessionRecoveryRetry.ts";
 import { base } from "./util.ts";
 import { boundedMap } from "./boundedMap.ts";
 import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, waitForWakeReady, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
@@ -2085,11 +2085,15 @@ export class AgentSessionRestorer {
   }
 
   /** Schedules a single post-startup / post-reconnect recovery pass after the settle window. */
-  scheduleRecovery(delayOverrideMs?: number): void {
+  scheduleRecovery(delayOverrideMs?: number, replace = false): void {
     if (this.stopped) return;
     if (this.deps.autoResumeEnabled && !this.deps.autoResumeEnabled()) return;
     if (Object.keys(this.state.entries).length === 0) return;
-    if (this.recoveryTimer) return;
+    if (this.recoveryTimer) {
+      if (!replace) return;
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
     const settleMs = delayOverrideMs ?? this.deps.settleMs ?? DEFAULT_SETTLE_MS;
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = null;
@@ -3169,7 +3173,7 @@ export class AgentSessionRestorer {
     let prunedCleanExits = false;
     let deferredForUnifloInPass = false;
     let stateMutatedInPass = false;
-    let transientSkips = 0;
+    const transientPass = this.transientRetry.beginPass();
     let retryDelayMs: number | null = null;
     try {
       // Bring up local Uniflo BEFORE launching resumed CLIs so restored sessions bind to ChatUI immediately.
@@ -3352,7 +3356,7 @@ export class AgentSessionRestorer {
               return null;
             }
             if (freshT.pid !== liveT.pid || freshT.created_ms !== liveT.created_ms) {
-              transientSkips += 1;
+              transientPass.noteSkip(entry.address, tier);
               recordSkip("replaced");
               return null;
             }
@@ -3482,12 +3486,9 @@ export class AgentSessionRestorer {
               (x.kind === "modeA" && (!current || current.pid !== x.initial.pid ||
                 current.created_ms !== x.initial.created_ms || current.state === "finished" ||
                 !isActualBareShell(current, liveByLocal.get(x.entry.address))))) {
-              const shellRace =
-                this.recoveryEnabled() && x.entry.exitedToShellAt == null &&
-                !(tier === "background" && this.deps.autoResumeMode?.() === "working_only") &&
-                x.kind === "modeA" && current?.state !== "finished" &&
-                (!current || current.pid !== x.initial.pid || current.created_ms !== x.initial.created_ms);
-              if (shellRace) transientSkips += 1;
+              if (isTransientModeAShellRace({ recoveryEnabled: this.recoveryEnabled(), entryStillTracked: this.state.entries[x.entry.address] === x.entry, exitedToShellAt: x.entry.exitedToShellAt, tier, autoResumeMode: this.deps.autoResumeMode?.(), launchKind: x.kind, initial: x.kind === "modeA" ? x.initial : undefined, current })) {
+                transientPass.noteSkip(x.entry.address, tier);
+              }
               this.releaseResumeLock(x.lockKeys, false);
               recordSkip("changed");
               return false;
@@ -3605,9 +3606,8 @@ export class AgentSessionRestorer {
                 }
               } catch (err) {
                 if (item.kind === "modeA" && rollbackPreSendModeAFailure(item.entry, item.genKey, item.prevResumeKey, err)) {
-                  this.dirty = true;
-                  stateMutatedInPass = true;
-                  transientSkips += 1;
+                  waveRespawnMutated = true;
+                  transientPass.noteSkip(item.entry.address, item.tier);
                 }
                 const verb = item.kind === "modeA" ? "auto-resume send" : "auto-respawn";
                 this.deps.log("warn", `${verb} failed for ${item.entry.address}: ${(err as Error).message}`);
@@ -3691,10 +3691,10 @@ export class AgentSessionRestorer {
           totalMs,
         });
       }
-      if (!this.stopped && !deferredForUnifloInPass) {
-        retryDelayMs = this.transientRetry.recordPass({ transientSkips, rebooted });
+      if (!this.stopped && (!deferredForUnifloInPass || transientPass.count > 0)) {
+        retryDelayMs = transientPass.finish(rebooted, this.bootWorkingAddrs, this.state.entries);
         if (retryDelayMs !== null) {
-          this.deps.log("info", "auto-recovery scheduled retry after transient skips", { transientSkips, retryDelayMs, attempt: this.transientRetry.getAttempts() });
+          this.deps.log("info", "auto-recovery scheduled retry after transient skips", { transientSkips: transientPass.count, retryDelayMs, attempt: this.transientRetry.getAttempts() });
         }
       }
       const result = { resumedInPlace, respawned, skipped };
@@ -3715,7 +3715,7 @@ export class AgentSessionRestorer {
       }
       this.recoveryInput.clear();
       this.recoveryInFlight = false;
-      if (retryDelayMs !== null) this.scheduleRecovery(retryDelayMs);
+      if (retryDelayMs !== null) this.scheduleRecovery(retryDelayMs, true);
     }
   }
 

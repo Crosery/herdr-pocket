@@ -161,7 +161,7 @@ test("AgentSessionRestorer retries replaced and changed bare shells after reboot
       sendToTerminal: async (_addr, cmd) => {
         sent.push(cmd);
       },
-      spawnTerminal: async () => ({ terminal: "t999" }),
+      respawnTerminal: async () => ({ space: "sp1", tab: "tb1", terminal: "t999" }),
       log: (_level, msg, data) => logs.push({ msg, data }),
     });
 
@@ -240,7 +240,7 @@ test("AgentSessionRestorer rolls back lastResumeKey and retries only on pre-send
           throw Object.assign(new Error("shell foreground changed"), { beforeSend });
         }
       },
-      spawnTerminal: async () => ({ terminal: "t999" }),
+      respawnTerminal: async () => ({ space: "sp1", tab: "tb1", terminal: "t999" }),
       log: () => {},
     });
     try {
@@ -272,7 +272,6 @@ test("HcAdapter.sendShell tags pre-send foreground mismatch with beforeSend: tru
       ...makeShellTerm("t19", 222, 1_000),
       foreground: { pid: 333, name: "agy", argv: ["agy"], cwd: "/tmp" },
     });
-    return [...hc.terminals.values()];
   };
   await assert.rejects(
     () => hc.sendShell("t19", "agy --conversation=abc", true),
