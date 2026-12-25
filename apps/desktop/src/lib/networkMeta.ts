@@ -30,6 +30,12 @@ export function describeHostTransport(
     if (kind === "vpn-p2p") {
       return { via: "direct", label: "VPN 直连", shortLabel: "VPN", tone: "mint", addr: directAddr };
     }
+    if (kind === "mapped-tcp-p2p") {
+      return { via: "direct", label: "直连(路由器映射)", shortLabel: "映射直连", tone: "mint", addr: directAddr };
+    }
+    if (kind === "native-udp-p2p") {
+      return { via: "direct", label: "直连(UDP穿透)", shortLabel: "UDP直连", tone: "mint", addr: directAddr };
+    }
     if (kind === "webrtc-p2p" || /webrtc/i.test(directAddr)) {
       return { via: "direct", label: "WebRTC P2P", shortLabel: "P2P", tone: "lav", addr: directAddr };
     }

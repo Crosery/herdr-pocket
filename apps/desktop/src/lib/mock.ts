@@ -3140,7 +3140,7 @@ export const mockApi = {
     if (method === "terminal.putAbort") {
       return { ok: true };
     }
-    if (method === "webrtc.offer") {
+    if (method === "webrtc.offer" || method === "direct.udp_punch") {
       throw new Error("演示模式不支持 WebRTC 直连");
     }
     if (method === "workspace.preTrust") {

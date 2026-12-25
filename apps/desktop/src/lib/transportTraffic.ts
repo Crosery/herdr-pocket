@@ -25,6 +25,8 @@ export function formatTransportTrafficSummary(snap: TransportTrafficSnapshot): {
     ['local', '本机'],
     ['lan-p2p', '局域网'],
     ['vpn-p2p', 'VPN'],
+    ['mapped-tcp-p2p', '映射直连'],
+    ['native-udp-p2p', 'UDP直连'],
     ['webrtc-p2p', 'WebRTC'],
   ];
   for (const [key, label] of routeLabels) {

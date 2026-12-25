@@ -40,6 +40,7 @@ import { HostMetricsSampler } from "./hostMetrics.ts";
 import { AssistantServiceManager, AssistantWorkspaceError, handleAssistantServiceRpc } from "./assistantWorkspace.ts";
 import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
+import { createHostDirectP2pStack, type HostDirectP2pStack } from "./udpDirect.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -1247,6 +1248,7 @@ export class Host {
   /** Single-flight coalescing map for concurrent identical `files.list` directory scans. */
   private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
   private readonly assistantServices = new AssistantServiceManager();
+  private directP2p: HostDirectP2pStack;
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -1347,24 +1349,16 @@ export class Host {
       putThroughHc: (localId, file) => this.hc.put(localId, file),
       onLog: (level, msg, data, kind) => this.note(level, kind ?? "files", msg, data),
     });
+    this.directP2p = createHostDirectP2pStack({ getDirectTcpPort: () => this.direct.port, log: (m) => this.log(m) });
     this.direct = new DirectServer({
-      port: opts.config.directPort,
-      hostId: () => this.deviceId,
-      onOpen: (peer) => {
-        this.note("info", "direct", `direct peer open ${this.who(peer.deviceId)} (${peer.tag})`);
-        this.stopTelemetry?.notifyActivity();
-      },
+      port: opts.config.directPort, hostId: () => this.deviceId,
+      onOpen: (peer) => { this.note("info", "direct", `direct peer open ${this.who(peer.deviceId)} (${peer.tag})`); this.stopTelemetry?.notifyActivity(); },
       onFrame: (peer, f) => this.onDirectFrame(peer, f),
-      onClose: (peer) => {
-        this.note("info", "direct", `direct peer closed ${this.who(peer.deviceId)} (${peer.tag})`);
-        this.stopStreams((id) => id.startsWith(peer.tag));
-        this.stopTelemetry?.notifyActivity();
-      },
-      onHttpRequest: async (req, res) =>
-        (await this.chunkedPut.handleHttpRequest(req, res)) ||
-        (await this.portal.tickets.handleHttpRequest(req, res)),
-      log: (m) => this.log(m),
-      localBootstrapPath: opts.directBootstrapPath ?? null,
+      onClose: (peer) => { this.note("info", "direct", `direct peer closed ${this.who(peer.deviceId)} (${peer.tag})`); this.stopStreams((id) => id.startsWith(peer.tag)); this.stopTelemetry?.notifyActivity(); },
+      onHttpRequest: async (req, res) => (await this.chunkedPut.handleHttpRequest(req, res)) || (await this.portal.tickets.handleHttpRequest(req, res)),
+      log: (m) => this.log(m), localBootstrapPath: opts.directBootstrapPath ?? null,
+      extraEndpoints: () => this.directP2p.getExtraEndpoints(),
+      udpOffer: (d, t, k, e) => this.directP2p.issueUdpOffer(d, t, k, e),
     });
     this.webrtc = new WebRtcDirectServer({
       hostId: () => this.deviceId,
@@ -1465,6 +1459,7 @@ export class Host {
     try {
       await this.direct.start();
       this.log(`direct links on port ${this.direct.port}`);
+      if (this.direct.port) void this.directP2p.start(this.direct.port);
     } catch (e) {
       this.log(`direct links off: ${(e as Error).message}`);
     }
@@ -1878,8 +1873,7 @@ export class Host {
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
     this.assistantServices.close();
-    this.direct.stop();
-    this.webrtc.stop();
+    void this.directP2p.stop(); this.direct.stop(); this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
     this.streamStops.clear();
     this.streamMeta.clear();
@@ -2788,7 +2782,7 @@ export class Host {
         if (f.device.kind === "host") {
           this.welcomedSocket = ws;
           this.relaySupportsBinaryPortal = Boolean(f.binaryPortal);
-          this.webrtc.setRelayStunUrls(f.relayStunUrls);
+          this.webrtc.setRelayStunUrls(f.relayStunUrls); this.directP2p.setRelayStunUrls(f.relayStunUrls);
         }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
@@ -6628,6 +6622,10 @@ export class Host {
     "direct.offer": async (_p, from) => {
       if (!this.direct.port) throw new RpcFailure("unsupported", "这台电脑没有开直连");
       return this.direct.offer(from);
+    },
+    "direct.udp_punch": async (p, from) => {
+      if (!this.direct.port) throw new RpcFailure("unsupported", "这台电脑没有开直连");
+      try { return await this.directP2p.handleUdpPunch(from, p); } catch (e) { throw new RpcFailure("bad_request", (e as Error).message); }
     },
     "webrtc.offer": async (p, from) => {
       if (this.opts.config.direct === false || process.env.HERDR_POCKET_DIRECT === "0") {

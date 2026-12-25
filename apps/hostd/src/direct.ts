@@ -27,9 +27,12 @@ import {
   DIRECT_PATH,
   DIRECT_PING_PATH,
   DirectCipher,
+  sanitizeDirectEndpoints,
   type DirectAead,
+  type DirectEndpoint,
   type DirectLocalBootstrapFile,
   type DirectOffer,
+  type DirectUdpPunchOffer,
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
@@ -146,6 +149,10 @@ export interface DirectServerOptions {
    * daemon). Unset: the local token stays in memory only (tests, embedded hosts).
    */
   localBootstrapPath?: string | null;
+  /** Optional extra direct TCP endpoints (e.g. router-mapped public ports). */
+  extraEndpoints?: () => DirectEndpoint[];
+  /** Optional native encrypted UDP hole-punch offer builder bound to this ticket/key. */
+  udpOffer?: (deviceId: string, ticket: string, key: Buffer, expiresAt: number) => DirectUdpPunchOffer | undefined;
 }
 
 const MAX_DIRECT_ADDRS = 8;
@@ -531,7 +538,18 @@ export class DirectServer {
     const key = randomBytes(32);
     const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
-    return { port: this.port, addrs: directAddrs(), ticket, key: key.toString("base64"), expiresAt };
+    const addrs = directAddrs();
+    const endpoints = sanitizeDirectEndpoints(this.opts.extraEndpoints?.(), addrs, this.port);
+    const udpPunch = this.opts.udpOffer?.(deviceId, ticket, key, expiresAt);
+    return {
+      port: this.port,
+      addrs,
+      ticket,
+      key: key.toString("base64"),
+      expiresAt,
+      ...(endpoints.length > 0 ? { endpoints } : {}),
+      ...(udpPunch ? { udpPunch } : {}),
+    };
   }
 
   /** Phones connected now (device ids). */

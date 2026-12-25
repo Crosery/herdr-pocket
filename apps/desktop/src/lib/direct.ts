@@ -28,6 +28,7 @@ import {
   computeInteractiveRttThresholdMs,
   detectWebRtcProxyHairpin,
   type DirectOffer,
+  type DirectTransportRouteKind,
   type PortalFrameTransport,
   type RpcError,
   type RpcMethod,
@@ -41,10 +42,21 @@ import {
 import {
   canPortalUseWebRtc,
   canStreamUseDirectTransport,
+  classifyDirectRouteKind,
   extractSelectedCandidatePair,
   type DirectStreamPolicyInput,
   type PortalWebRtcPolicyInput,
 } from "./directRouting";
+import {
+  NATIVE_UDP_STAGGER_AFTER_TCP_MS,
+  canRunNativeUdpPunch,
+  computeWebRtcStaggerMs,
+  openNativeTcpOrMappedTunnel,
+  openNativeUdpP2pTunnel,
+  prepareOfferTcpEndpoints,
+  type UdpPunchSignaler,
+} from "./directNativeP2p";
+export type { UdpPunchSignaler };
 
 export { formatDirectWsHost, canPortalUseWebRtc, canStreamUseDirectTransport, type DirectStreamPolicyInput, type PortalWebRtcPolicyInput };
 import { native, type LocalDirectBootstrap } from "./native";
@@ -63,20 +75,10 @@ export function nativeTunnelFailure(error: unknown): string {
   return "unavailable";
 }
 
-export type DirectLinkKind = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p";
-
-/** Classifies a direct transport path from its remote address and socket kind. */
-export function classifyDirectLinkKind(displayAddr: string, transportKind: "ws" | "webrtc"): DirectLinkKind {
-  if (transportKind === "webrtc") return "webrtc-p2p";
-  const host = displayAddr.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "127.0.0.1" || host === "::1" || host === "localhost") return "local";
-  const m = /^100\.(\d+)\.\d+\.\d+$/.exec(host);
-  if (m) {
-    const oct2 = Number(m[1]);
-    if (oct2 >= 64 && oct2 <= 127) return "vpn-p2p";
-  }
-  if (host.startsWith("fd7a:115c:a1e0:")) return "vpn-p2p";
-  return "lan-p2p";
+export type DirectLinkKind = DirectTransportRouteKind;
+/** Classifies a direct transport path from its remote address, socket kind, and optional endpoint kind. */
+export function classifyDirectLinkKind(displayAddr: string, transportKind: "ws" | "webrtc", endpointKind?: string | null): DirectLinkKind {
+  return classifyDirectRouteKind(displayAddr, { transportKind, endpointKind });
 }
 
 export class DirectError extends Error {
@@ -763,7 +765,7 @@ export function localDirectQuery(deviceId: string, auth: LocalDirectAuth): strin
   return `local=1&device=${encodeURIComponent(deviceId)}&nonce=${auth.nonce}&proof=${auth.proof}`;
 }
 
-type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; displayAddr: string };
+type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; displayAddr: string; endpointKind?: string };
 type WebRtcDialWinner = {
   kind: "webrtc";
   pc: RTCPeerConnection;
@@ -1257,9 +1259,8 @@ export class DirectLink {
     this.handlers = handlers;
 
     if (winner.kind === "ws") {
-      this.addr = winner.addr;
-      this.displayAddr = winner.displayAddr;
-      this.linkKind = classifyDirectLinkKind(winner.displayAddr, "ws");
+      this.addr = winner.addr; this.displayAddr = winner.displayAddr;
+      this.linkKind = classifyDirectLinkKind(winner.displayAddr, "ws", winner.endpointKind);
       this.port = winner.port;
       this.ws = winner.ws;
       this.cipher = winner.cipher;
@@ -2021,10 +2022,11 @@ export class DirectLink {
     to: string,
     offer: DirectOffer | null,
     handlers: DirectHandlers,
-    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; quietProbe?: boolean; relayStunUrls?: readonly string[] },
+    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; signalUdpPunch?: UdpPunchSignaler; quietProbe?: boolean; relayStunUrls?: readonly string[] },
   ): Promise<DirectLink> {
     const preferLoopback = typeof opts === "boolean" ? opts : Boolean(opts?.preferLoopback);
     const signalWebRtc = typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
+    const signalUdpPunch = typeof opts === "object" && opts !== null ? opts.signalUdpPunch : undefined;
     const quietProbe = typeof opts === "object" && opts !== null ? Boolean(opts.quietProbe) : false;
     const relayStunUrls = typeof opts === "object" && opts !== null ? opts.relayStunUrls : undefined;
     const httpsBrowser = !native.available() && isHttpsOrigin();
@@ -2060,83 +2062,73 @@ export class DirectLink {
       return new DirectLink(to, win, handlers);
     }
 
-    const candidates = offer ? [...offer.addrs] : [];
+    const endpoints = prepareOfferTcpEndpoints(offer);
+    const candidates = endpoints.length > 0 ? endpoints.map((e) => e.host) : (offer ? [...offer.addrs] : []);
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     const waiters: Array<() => void> = [];
     let settled = false;
-    const cancelStaggers = () => {
-      for (const t of timers) clearTimeout(t);
-      timers.length = 0;
-      for (const wake of waiters.splice(0)) wake();
-    };
-    const stagger = (ms: number) =>
-      new Promise<void>((resolve) => {
-        if (settled || ms <= 0) {
-          resolve();
-          return;
-        }
-        const wake = () => resolve();
-        waiters.push(wake);
-        timers.push(setTimeout(wake, ms));
-      });
-
+    const cancelStaggers = () => { for (const t of timers) clearTimeout(t); timers.length = 0; for (const wake of waiters.splice(0)) wake(); };
+    const stagger = (ms: number) => new Promise<void>((resolve) => { if (settled || ms <= 0) { resolve(); return; } waiters.push(resolve); timers.push(setTimeout(resolve, ms)); });
     const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
     const rtcAttempt = new AbortController();
-
-    if (offer && candidates.length > 0) {
+    const hasNative = native.available();
+    const canNativeUdp = canRunNativeUdpPunch(offer, { hasNative, hasSignalUdpPunch: Boolean(signalUdpPunch), preferLoopback, httpsBrowser });
+    if (offer && endpoints.length > 0) {
       const key = decodeBase64(offer.key);
-      if (native.available()) {
+      if (hasNative) {
         racers.push({
           label: "tunnel",
           run: async () => {
-            logger[quietProbe ? "debug" : "info"](
-              "link.direct",
-              `probing ${candidates.join(", ")}:${offer.port} via native tunnel`,
-            );
-            const tunnel = await native.openDirectTunnel(candidates, offer.port, to).catch((error: unknown) => {
+            logger[quietProbe ? "debug" : "info"]("link.direct", `probing ${candidates.join(", ")}:${offer.port} via native tunnel`);
+            const tunnel = await openNativeTcpOrMappedTunnel(to, offer, endpoints).catch((error: unknown) => {
               throw new DirectError("offline", `native tunnel unavailable (${nativeTunnelFailure(error)})`);
             });
-            if (settled || !tunnel || tunnel.localPort <= 0) {
-              throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
-            }
-            const win = await dialCandidate(
-              "127.0.0.1",
-              tunnel.localPort,
-              offer.ticket,
-              key,
-              DIAL_LOCAL_MS,
-              tunnel.remoteAddr,
-              undefined,
-              to,
-            );
-            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${offer.port} (local:${tunnel.localPort})`);
+            if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
+            const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
+            win.endpointKind = tunnel.endpointKind;
+            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? offer.port} (${tunnel.endpointKind ?? "tcp"})`);
             return win;
           },
         });
       } else {
-        candidates.forEach((addr, idx) => {
+        endpoints.forEach((ep, idx) => {
           racers.push({
-            label: addr,
+            label: ep.host,
             run: async () => {
               if (idx > 0) await stagger(idx * 120);
               if (settled) throw new DirectError("offline", "cancelled");
-              const timeoutMs = addr === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS;
-              return await dialCandidate(addr, offer.port, offer.ticket, key, timeoutMs, addr, undefined, to);
+              const win = await dialCandidate(ep.host, ep.port, offer.ticket, key, ep.host === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS, ep.host, undefined, to);
+              win.endpointKind = ep.kind;
+              return win;
             },
           });
         });
       }
     }
-
+    if (offer && canNativeUdp && signalUdpPunch) {
+      const key = decodeBase64(offer.key);
+      racers.push({
+        label: "native-udp",
+        run: async () => {
+          if (endpoints.length > 0) await stagger(NATIVE_UDP_STAGGER_AFTER_TCP_MS);
+          if (settled) throw new DirectError("offline", "cancelled");
+          const tunnel = await openNativeUdpP2pTunnel(to, offer, signalUdpPunch, relayStunUrls).catch((error: unknown) => {
+            throw new DirectError("offline", `native udp unavailable (${nativeTunnelFailure(error)})`);
+          });
+          if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", "native udp tunnel unavailable");
+          const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
+          win.endpointKind = "native-udp-p2p";
+          logger.info("link.direct", `native UDP P2P connected -> ${tunnel.remoteAddr}:${tunnel.remotePort ?? "?"} (local:${tunnel.localPort})`);
+          return win;
+        },
+      });
+    }
     if (signalWebRtc && typeof RTCPeerConnection !== "undefined") {
       racers.push({
         label: "webrtc",
         run: async () => {
-          if (offer && candidates.length > 0) {
-            // Give local/VPN HTTP-verified TCP tunnel a 350ms head start before opening STUN signaling.
-            await stagger(350);
-            if (settled) throw new DirectError("offline", "cancelled");
-          }
+          const delayMs = computeWebRtcStaggerMs(endpoints.length > 0, canNativeUdp);
+          if (delayMs > 0) { await stagger(delayMs); if (settled) throw new DirectError("offline", "cancelled"); }
           return await dialWebRtc(to, signalWebRtc, DIAL_WEBRTC_MS, rtcAttempt.signal, relayStunUrls);
         },
       });

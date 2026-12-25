@@ -2,7 +2,7 @@
 export const WEBRTC_CHUNK_CHARS = 32_000;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 
-type Route = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p" | "relay";
+type Route = "local" | "lan-p2p" | "vpn-p2p" | "mapped-tcp-p2p" | "native-udp-p2p" | "webrtc-p2p" | "relay";
 type Bytes = { rx: number; tx: number };
 
 /** Count UTF-8 payloads without allocating another copy of a base64 or JSON frame. */
@@ -30,6 +30,8 @@ export class TransportTraffic {
     local: { rx: 0, tx: 0 },
     "lan-p2p": { rx: 0, tx: 0 },
     "vpn-p2p": { rx: 0, tx: 0 },
+    "mapped-tcp-p2p": { rx: 0, tx: 0 },
+    "native-udp-p2p": { rx: 0, tx: 0 },
     "webrtc-p2p": { rx: 0, tx: 0 },
     relay: { rx: 0, tx: 0 },
   };

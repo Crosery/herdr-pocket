@@ -4,6 +4,7 @@ import type {
   AgentStatus,
   ChatDisplayMode,
   Device,
+  DirectTransportRouteKind,
   PortalDisplayMode,
   SpaceInfo,
   StatusIndicatorSkin,
@@ -114,7 +115,7 @@ export interface AppSettings {
 export type SidebarAgentGrouping = "status" | "space" | "recent";
 export type SidebarStyleScheme = "a" | "b" | "c";
 
-export type DirectTransportKind = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p";
+export type DirectTransportKind = DirectTransportRouteKind;
 
 export interface DirectHostMeta {
   addr: string;
