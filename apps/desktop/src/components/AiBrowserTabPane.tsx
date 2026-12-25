@@ -123,7 +123,7 @@ import {
   isProprietaryMediaUrl,
   selectLocalAiBrowserMode,
 } from "../lib/browserMediaCompat";
-import { autoCookieSync, isBlankEphemeralSpace } from "../lib/autoCookieSync";
+import { autoCookieSync, isBlankEphemeralSpace, shouldSuppressAutoCookieSyncForHandoff } from "../lib/autoCookieSync";
 import { clientConfigStore, setConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
@@ -169,6 +169,7 @@ import {
   projectCursorToStage,
 } from "./AiBrowserCursorOverlay";
 import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
+import { AiBrowserHandoffBar, useDesktopPortalInputDispatch, useHandoffOriginated } from "./AiBrowserHandoffBar";
 import { BrowserAnnotationOverlay } from "./BrowserAnnotationOverlay";
 import { BrowserFindBar } from "./BrowserFindBar";
 import {
@@ -1626,7 +1627,14 @@ export function AiBrowserTabPane({
     }
   }, [toast]);
 
-  const ownership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? "user";
+  const resolvedOwnership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? cachedHubSpace?.ownership;
+  const ownership = resolvedOwnership ?? "user";
+  const effectiveHandoffOriginated = useHandoffOriginated(
+    hostId,
+    spaceId,
+    ownership,
+    Boolean(ownership === "agentHandoff" || space?.handoffReason || cachedHubSpace?.handoffReason || space?.authState === "needs_human"),
+  );
   const isAiAssociated = Boolean(
     space?.kind === "ai" ||
       space?.ownerAgentId ||
@@ -3063,32 +3071,7 @@ export function AiBrowserTabPane({
     return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
   }, []);
 
-  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const handleSendInput = useCallback(
-    async (input: PortalInputAction) => {
-      const isDiscrete =
-        (input.type === "pointer" &&
-          (input.action === "down" || input.action === "up" || input.action === "click" || input.action === "dblclick")) ||
-        input.type === "key" ||
-        input.type === "text" ||
-        input.type === "navigate";
-      const dispatchNow = async () => {
-        try {
-          await rpcCall(hostId, "portal.input", { portalId: resolvedPortalId, input }, 6_000);
-        } catch {
-          // ignore transient pointer errors
-        }
-      };
-      if (!isDiscrete) {
-        await dispatchNow();
-        return;
-      }
-      const next = inputQueueRef.current.then(dispatchNow, dispatchNow);
-      inputQueueRef.current = next.catch(() => {});
-      await next;
-    },
-    [hostId, resolvedPortalId],
-  );
+  const { handleSendInput, inputFeedback } = useDesktopPortalInputDispatch(hostId, resolvedPortalId);
 
   const statusText =
     portalItem?.aiBrowserStatusText ??
@@ -3258,33 +3241,27 @@ export function AiBrowserTabPane({
   const showMultiTabs = pages.length >= 1;
 
   // Auto-hydrate local AI/CEF browser spaces on mount while strictly skipping remote hosts
-  // (strictly requires `localHostId === hostId` so LAN peers never receive automatic cookie dumps)
-  // and isolating ephemeral CEF contexts via `spaceId`.
+  // and suppressing background sync during active AI handoff / handoff-originated user takeover.
   useEffect(() => {
     if (!isStrictLocalHost || !native.cookieImportSupported() || isBlankEphemeralSpace(spaceId)) return;
-    if (cefTab) {
-      const ephemeral = Boolean(cefTab.ephemeral || isEphemeralProfile);
-      void autoCookieSync.syncTarget({
-        target: "cef",
-        ...(ephemeral ? { spaceId } : {}),
-        isLocalHost: isStrictLocalHost,
-        localHostId,
-        targetHostId: hostId,
-        trigger: "space-open",
-        reloadPanels: false,
-      });
-      return;
-    }
-    void autoCookieSync.syncTarget({
-      target: "cdp",
-      spaceId,
+    if (!cefTab && !resolvedOwnership) return;
+    if (shouldSuppressAutoCookieSyncForHandoff({ ownership, handoffOriginated: effectiveHandoffOriginated, trigger: "space-open" })) return;
+    const common = {
       isLocalHost: isStrictLocalHost,
       localHostId,
       targetHostId: hostId,
-      trigger: "space-open",
+      trigger: "space-open" as const,
       reloadPanels: false,
-    });
-  }, [cefTab, hostId, isEphemeralProfile, isStrictLocalHost, localHostId, spaceId]);
+      ownership,
+      handoffOriginated: effectiveHandoffOriginated,
+    };
+    if (cefTab) {
+      const ephemeral = Boolean(cefTab.ephemeral || isEphemeralProfile);
+      void autoCookieSync.syncTarget({ target: "cef", ...(ephemeral ? { spaceId } : {}), ...common });
+      return;
+    }
+    void autoCookieSync.syncTarget({ target: "cdp", spaceId, ...common });
+  }, [cefTab, effectiveHandoffOriginated, hostId, isEphemeralProfile, isStrictLocalHost, localHostId, ownership, resolvedOwnership, spaceId]);
 
   const handleOpenDevTools = useCallback(async () => {
     const currentCef = cefTabRef.current;
@@ -3669,18 +3646,6 @@ export function AiBrowserTabPane({
               <Hand size={13} />
               <span className="aib-ctrl-label">接管</span>
             </PocketButton>
-          ) : hasLiveSession && ownership === "user" && isAiAssociated ? (
-            <PocketButton
-              size="sm"
-              variant="primary"
-              className="aib-ctrl-btn"
-              title="交还控制权给 AI 继续执行"
-              disabled={busyOp !== null}
-              onClick={() => void runAct("resume", { op: "resume" }, "已交还 AI 继续执行")}
-            >
-              <Play size={13} />
-              <span className="aib-ctrl-label">交还 AI</span>
-            </PocketButton>
           ) : null}
 
           <PocketIconButton
@@ -3905,26 +3870,20 @@ export function AiBrowserTabPane({
         </div>
       ) : null}
 
-      {/* Row 3 (conditional): Actionable handoff alert — ONLY shown when AI explicitly asks human to step in */}
-      {ownership === "agentHandoff" ? (
-        <div className="aib-handoff-banner inline-alert" role="status" data-testid="ai-browser-handoff-banner">
-          <div className="aib-handoff-copy">
-            <span className="aib-pulse-dot is-handoff" aria-hidden />
-            <span className="aib-handoff-text truncate" title={space?.handoffReason || statusText}>
-              AI 需要你协助：{space?.handoffReason || statusText}
-            </span>
-          </div>
-          <PocketButton
-            size="sm"
-            variant="primary"
-            disabled={busyOp !== null}
-            onClick={() => void runAct("takeover", { op: "takeover" }, "已接管，完成后点击「交还 AI」")}
-          >
-            <Hand size={12} />
-            <span>开始处理</span>
-          </PocketButton>
-        </div>
-      ) : null}
+      {/* Row 3 (conditional): Actionable AI handoff / takeover bar + transient input recovery feedback */}
+      <AiBrowserHandoffBar
+        ownership={ownership}
+        hasLiveSession={hasLiveSession}
+        isAiAssociated={isAiAssociated}
+        handoffOriginated={effectiveHandoffOriginated}
+        handoffReason={space?.handoffReason}
+        statusText={statusText}
+        currentUrl={currentUrl}
+        busyOp={busyOp}
+        inputFeedback={inputFeedback}
+        onTakeover={() => void runAct("takeover", { op: "takeover" }, "已接管，完成后点击「交还 AI」")}
+        onResume={() => void runAct("resume", { op: "resume" }, "已交还 AI 继续执行")}
+      />
 
       {/* Row 3b (conditional): Inline HTML5 video compatibility bar for codec-less CEF tabs */}
       {cefNeedsVideoRecovery ? (

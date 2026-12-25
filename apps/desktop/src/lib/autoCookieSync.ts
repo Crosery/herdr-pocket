@@ -128,8 +128,23 @@ export interface AutoCookieSyncTargetRequest {
   interactive?: boolean;
   reloadPanels?: boolean;
   force?: boolean;
-  /** Optional target URL being opened; local/preview URLs (`pocket-local://`, `file://`, `localhost`, `127.0.0.1`, `about:blank`, `blob:`, `data:`) skip Chrome cookie sync with 0 backend calls. */
+  /** Optional target URL being opened; local/preview URLs skip Chrome cookie sync with 0 backend calls. */
   targetUrl?: string;
+  /** Current AI browser space ownership; `"agentHandoff"` suppresses automatic cookie sync. */
+  ownership?: "agentWorking" | "agentHandoff" | "user";
+  /** True while user is resolving an AI handoff; suppresses automatic cookie sync until control returns. */
+  handoffOriginated?: boolean;
+}
+
+/** Returns true when automatic background cookie sync must pause during an active AI handoff/takeover. */
+export function shouldSuppressAutoCookieSyncForHandoff(opts: {
+  ownership?: string | null;
+  handoffOriginated?: boolean;
+  trigger?: AutoCookieSyncTrigger;
+  interactive?: boolean;
+}): boolean {
+  if (opts.trigger === "manual" || opts.interactive) return false;
+  return opts.ownership === "agentHandoff" || opts.handoffOriginated === true;
 }
 
 /**
@@ -435,66 +450,35 @@ export function createAutoCookieSyncController(
     const force = Boolean(req.force);
 
     // 1. Strict local-host boundary: never auto-sync local Chrome cookies to a remote computer.
-    if (
-      !isStrictLocalHostCookieSyncAllowed({
-        target: req.target,
-        isLocalHost: req.isLocalHost,
-        localHostId: req.localHostId,
-        targetHostId: req.targetHostId,
-        trigger: req.trigger,
-        requireExplicitTargetHost: opts.requireExplicitTargetHost,
-      })
-    ) {
-      return finishImmediate({
-        status: "remote_skipped",
-        target: req.target,
-        targetKey,
-      });
+    if (!isStrictLocalHostCookieSyncAllowed({ target: req.target, isLocalHost: req.isLocalHost, localHostId: req.localHostId, targetHostId: req.targetHostId, trigger: req.trigger, requireExplicitTargetHost: opts.requireExplicitTargetHost })) {
+      return finishImmediate({ status: "remote_skipped", target: req.target, targetKey });
     }
 
     // 2. Privacy config guards: master kill-switch blocks ALL triggers; auto toggle blocks auto triggers.
     const cfg = opts.getConfig();
-    if (cfg.cookieImport === "off") {
-      return finishImmediate({
-        status: "disabled",
-        target: req.target,
-        targetKey,
-      });
+    if (cfg.cookieImport === "off" || (!cfg.autoImportCookies && !isManual)) {
+      return finishImmediate({ status: "disabled", target: req.target, targetKey });
     }
-    if (!cfg.autoImportCookies && !isManual) {
-      return finishImmediate({
-        status: "disabled",
-        target: req.target,
-        targetKey,
-      });
+
+    // 2b. Suppress automatic background cookie sync while human is actively resolving an AI handoff/takeover.
+    const registryHandoffOriginated = Boolean(req.targetHostId && cleanSpaceId && isHandoffOriginatedSpace(req.targetHostId, cleanSpaceId));
+    if (shouldSuppressAutoCookieSyncForHandoff({ ...req, handoffOriginated: req.handoffOriginated === true || registryHandoffOriginated })) {
+      return finishImmediate({ status: "throttled", target: req.target, targetKey, reason: "人工接管/协助期间已暂停自动 Cookie 同步" });
     }
 
     // 3. Per-target single-flight deduplication: overlapping callers coalesce onto the running flight.
     const existing = inFlight.get(targetKey);
-    if (existing) {
-      return existing;
-    }
+    if (existing) return existing;
 
     // 4. Local / preview / loopback URLs never need Chrome cookie import (saves 120-260ms).
     if (!interactive && !isManual && shouldSkipAutoCookieSyncForUrl(req.targetUrl)) {
-      return finishImmediate({
-        status: "unchanged",
-        target: req.target,
-        targetKey,
-        reason: "本地或预览地址无需同步浏览器 Cookie",
-      });
+      return finishImmediate({ status: "unchanged", target: req.target, targetKey, reason: "本地或预览地址无需同步浏览器 Cookie" });
     }
 
     // 4b. Session Keychain permission denial anti-spam latch.
     const bypassDenialLatch = isManual || interactive;
     if (permissionDenied && !bypassDenialLatch) {
-      return finishImmediate({
-        status: "permission_denied",
-        target: req.target,
-        targetKey,
-        ...(permissionDeniedSource ? { sourceId: permissionDeniedSource } : {}),
-        ...(permissionDeniedReason ? { reason: permissionDeniedReason } : {}),
-      });
+      return finishImmediate({ status: "permission_denied", target: req.target, targetKey, ...(permissionDeniedSource ? { sourceId: permissionDeniedSource } : {}), ...(permissionDeniedReason ? { reason: permissionDeniedReason } : {}) });
     }
 
     const currentNow = now();
@@ -502,32 +486,14 @@ export function createAutoCookieSyncController(
     // 5. Windows source_locked exponential backoff (bypassed by explicit manual/force retry).
     if (!isManual && !force) {
       const lockState = lockBackoffByTarget.get(targetKey);
-      if (lockState && currentNow < lockState.untilMs) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (lockState && currentNow < lockState.untilMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
     // 6. Focus throttle window & active-input guard (startup, first-panel, space-open, manual, and force bypass).
     if (req.trigger === "focus" && !force) {
-      if (opts.isUserActive?.()) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (opts.isUserActive?.()) return finishImmediate({ status: "throttled", target: req.target, targetKey });
       const lastCheck = lastCheckAtByTarget.get(targetKey);
-      if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) {
-        return finishImmediate({
-          status: "throttled",
-          target: req.target,
-          targetKey,
-        });
-      }
+      if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
     const preferredSource = (cfg.autoImportSource || "auto").trim() || "auto";
@@ -624,77 +590,34 @@ export function createAutoCookieSyncController(
       const resolvedFingerprint = res.fingerprint || fp.fingerprint;
 
       if (res.status === "disabled") {
-        return {
-          status: "disabled",
-          target: req.target,
-          targetKey,
-          ...(safeReason ? { reason: safeReason } : {}),
-        };
+        return { status: "disabled", target: req.target, targetKey, ...(safeReason ? { reason: safeReason } : {}) };
       }
-
       if (res.status === "permission_denied") {
         permissionDenied = true;
         permissionDeniedSource = resolvedSourceId;
         permissionDeniedReason = safeReason || "钥匙串未授权";
         lastCheckAtByTarget.set(targetKey, finishedAt);
-        return {
-          status: "permission_denied",
-          target: req.target,
-          targetKey,
-          sourceId: resolvedSourceId,
-          sourceLabel: resolvedSourceLabel,
-          reason: permissionDeniedReason,
-        };
+        return { status: "permission_denied", target: req.target, targetKey, sourceId: resolvedSourceId, sourceLabel: resolvedSourceLabel, reason: permissionDeniedReason };
       }
-
       if (res.status === "source_locked") {
         const prevLock = lockBackoffByTarget.get(targetKey);
         const failures = (prevLock?.failures ?? 0) + 1;
         const delayMs = backoffScheduleMs[Math.min(failures - 1, backoffScheduleMs.length - 1)]!;
         lockBackoffByTarget.set(targetKey, { failures, untilMs: finishedAt + delayMs });
         lastCheckAtByTarget.set(targetKey, finishedAt);
-        return {
-          status: "source_locked",
-          target: req.target,
-          targetKey,
-          sourceId: resolvedSourceId,
-          sourceLabel: resolvedSourceLabel,
-          ...(safeReason ? { reason: safeReason } : {}),
-        };
+        return { status: "source_locked", target: req.target, targetKey, sourceId: resolvedSourceId, sourceLabel: resolvedSourceLabel, ...(safeReason ? { reason: safeReason } : {}) };
       }
-
       if (res.status === "needs_panel") {
         // Never persist a synced record and never throttle a follow-up first-panel recovery.
-        return {
-          status: "needs_panel",
-          target: req.target,
-          targetKey,
-          sourceId: resolvedSourceId,
-          sourceLabel: resolvedSourceLabel,
-          ...(safeReason ? { reason: safeReason } : {}),
-        };
+        return { status: "needs_panel", target: req.target, targetKey, sourceId: resolvedSourceId, sourceLabel: resolvedSourceLabel, ...(safeReason ? { reason: safeReason } : {}) };
       }
-
       if (res.status === "no_source") {
         lastCheckAtByTarget.set(targetKey, finishedAt);
-        return {
-          status: "no_source",
-          target: req.target,
-          targetKey,
-          ...(safeReason ? { reason: safeReason } : {}),
-        };
+        return { status: "no_source", target: req.target, targetKey, ...(safeReason ? { reason: safeReason } : {}) };
       }
-
       if (res.status === "error") {
         lastCheckAtByTarget.set(targetKey, finishedAt);
-        return {
-          status: "error",
-          target: req.target,
-          targetKey,
-          sourceId: resolvedSourceId,
-          sourceLabel: resolvedSourceLabel,
-          ...(safeReason ? { reason: safeReason } : {}),
-        };
+        return { status: "error", target: req.target, targetKey, sourceId: resolvedSourceId, sourceLabel: resolvedSourceLabel, ...(safeReason ? { reason: safeReason } : {}) };
       }
 
       if (res.status === "unchanged") {
@@ -846,6 +769,82 @@ export function markBlankEphemeralSpace(spaceId: string): void {
 export function isBlankEphemeralSpace(spaceId: string): boolean {
   const clean = spaceId.trim();
   return clean ? blankEphemeralOptOutSpaces.has(clean) : false;
+}
+
+/** Module-level registry keyed by `${hostId}:${spaceId}` so handoff takeover state survives unmount/remount. */
+const handoffOriginatedSpaces = new Set<string>();
+const handoffOriginatedListeners = new Set<() => void>();
+const makeHandoffSpaceKey = (hostId: string, spaceId: string): string => `${hostId.trim()}:${spaceId.trim()}`;
+const notifyHandoffOriginated = (): void => { for (const cb of handoffOriginatedListeners) { try { cb(); } catch { /* isolate */ } } };
+
+export function markHandoffOriginatedSpace(hostId: string, spaceId: string): void {
+  const key = makeHandoffSpaceKey(hostId, spaceId);
+  if (key.length > 1 && !handoffOriginatedSpaces.has(key)) { handoffOriginatedSpaces.add(key); notifyHandoffOriginated(); }
+}
+
+export function clearHandoffOriginatedSpace(hostId: string, spaceId: string): void {
+  const key = makeHandoffSpaceKey(hostId, spaceId);
+  if (handoffOriginatedSpaces.delete(key)) notifyHandoffOriginated();
+}
+
+export function isHandoffOriginatedSpace(hostId?: string | null, spaceId?: string | null): boolean {
+  if (!hostId || !spaceId) return false;
+  return handoffOriginatedSpaces.has(makeHandoffSpaceKey(hostId, spaceId));
+}
+
+export function syncHandoffOriginatedSpace(hostId: string, spaceId: string, opts: { ownership?: string | null; hasHandoffSignal?: boolean }): boolean {
+  if (!hostId.trim() || !spaceId.trim()) return false;
+  if (opts.hasHandoffSignal || opts.ownership === "agentHandoff") { markHandoffOriginatedSpace(hostId, spaceId); return true; }
+  if (opts.ownership === "agentWorking") { clearHandoffOriginatedSpace(hostId, spaceId); return false; }
+  return isHandoffOriginatedSpace(hostId, spaceId);
+}
+
+export function subscribeHandoffOriginatedSpaces(cb: () => void): () => void {
+  handoffOriginatedListeners.add(cb);
+  return () => { handoffOriginatedListeners.delete(cb); };
+}
+
+export function resetHandoffOriginatedSpacesForTest(): void {
+  handoffOriginatedSpaces.clear();
+  notifyHandoffOriginated();
+}
+
+export interface LocalAiPortalSyncCandidate {
+  spaceId: string;
+  hostId: string;
+  ownership?: "agentWorking" | "agentHandoff" | "user";
+  handoffOriginated: boolean;
+}
+
+/** Reconciles local AI browser portals for startup cookie sync, deferring handoff spaces without marking them synced. */
+export function collectLocalAiPortalCookieSyncCandidates(
+  items: ReadonlyArray<{ hostId: string; aiBrowserSpaceId?: string; aiBrowserOwnership?: "agentWorking" | "agentHandoff" | "user" }>,
+  localHostId: string,
+  syncedLocalCdpSpaces: Set<string>,
+): LocalAiPortalSyncCandidate[] {
+  const activeLocalSpaceKeys = new Set<string>();
+  const ready: LocalAiPortalSyncCandidate[] = [];
+  for (const item of items) {
+    const sid = item.aiBrowserSpaceId?.trim();
+    if (!sid || item.hostId !== localHostId) continue;
+    const spaceKey = makeHandoffSpaceKey(item.hostId, sid);
+    activeLocalSpaceKeys.add(spaceKey);
+    const handoffOriginated = syncHandoffOriginatedSpace(item.hostId, sid, { ownership: item.aiBrowserOwnership });
+    if (shouldSuppressAutoCookieSyncForHandoff({ ownership: item.aiBrowserOwnership, handoffOriginated, trigger: "startup" })) continue;
+    if (syncedLocalCdpSpaces.has(spaceKey) || isBlankEphemeralSpace(sid)) continue;
+    syncedLocalCdpSpaces.add(spaceKey);
+    ready.push({ spaceId: sid, hostId: item.hostId, ownership: item.aiBrowserOwnership, handoffOriginated });
+  }
+  for (const prevKey of [...syncedLocalCdpSpaces]) {
+    if (!activeLocalSpaceKeys.has(prevKey)) syncedLocalCdpSpaces.delete(prevKey);
+  }
+  for (const trackedKey of [...handoffOriginatedSpaces]) {
+    if (trackedKey.startsWith(`${localHostId.trim()}:`) && !activeLocalSpaceKeys.has(trackedKey)) {
+      handoffOriginatedSpaces.delete(trackedKey);
+      notifyHandoffOriginated();
+    }
+  }
+  return ready;
 }
 
 function getDefaultBrowserStorage(): AutoCookieSyncStorage | null {
