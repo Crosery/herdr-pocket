@@ -2514,6 +2514,10 @@ export class Relay {
         return;
       }
       if (await handleInboundWebhookHttp(req, res, path, this.assistant.fiveLayer.eventHooks, readBody)) return;
+      if (path === "/v1/assistant/governance" || path.startsWith("/v1/assistant/governance/")) {
+        const { handleGovernanceRoutes } = await import("./assistant/governanceRoutes.ts");
+        if (await handleGovernanceRoutes({ req, res, path, auth, httpServer: this.http, dbPath: this.opts.dbPath, storeKey: this.store, readJson, sendJson, sendError })) return;
+      }
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
         sendError(res, 401, "unauthorized", "需要手机的设备令牌");
@@ -3495,10 +3499,6 @@ export class Relay {
       const result = await this.connectorTester.check(target);
       sendJson(res, 200, result);
       return;
-    }
-    if (path.startsWith("/v1/assistant/governance")) {
-      const { handleGovernanceRoutes } = await import("./assistant/governanceRoutes.ts");
-      if (await handleGovernanceRoutes({ req, res, path, httpServer: this.http, dbPath: this.opts.dbPath, storeKey: this.store, readJson, sendJson, sendError })) return;
     }
     if (await handleConnectorQuickAuthRoutes({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name,

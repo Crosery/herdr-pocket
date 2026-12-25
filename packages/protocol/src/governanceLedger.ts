@@ -1,15 +1,12 @@
 /**
  * Cross-Engine Deterministic Governance Ledger, Server-Bound Role Verdicts,
- * Dual-Fingerprint Merge Lock, and 3-Round Review Circuit Breaker Contracts.
- *
- * Shared across `hostd` (tool policy, Git diff & exit-code audit, `hrp item` CLI),
- * `relay` (tamper-evident SQLite ledger, role-bound verdict authority, merge gate),
- * and `desktop` (task detail governance badge).
+ * Dual-Fingerprint Merge Lock, Shared Verification Classifier, and 3-Round
+ * Review Circuit Breaker Contracts.
  */
 
 /** Semantically named bounds & thresholds for deterministic governance (zero magic numbers). */
 export const GOVERNANCE_LIMITS = {
-  /** Maximum consecutive review rounds on an unresolved finding before circuit-breaking. */
+  /** Maximum consecutive review rounds on unresolved findings before circuit-breaking. */
   MAX_REVIEW_ROUNDS: 3,
   /** Consecutive review rounds with zero resolved findings (`resolvedCount === 0`) that trip the circuit breaker. */
   MAX_ZERO_LANDING_ROUNDS: 2,
@@ -21,6 +18,16 @@ export const GOVERNANCE_LIMITS = {
   SQLITE_BUSY_MAX_RETRIES: 16,
   /** Base backoff in milliseconds between transient SQLite busy retries. */
   SQLITE_BUSY_BASE_BACKOFF_MS: 5,
+  /** Byte length of the single Int32 slot used for `Atomics.wait` busy retry backoff. */
+  BUSY_WAIT_SLOT_BYTES: 4,
+  /** Hex character length used when generating short unique ledger/verdict/round IDs. */
+  RECORD_ID_HEX_CHARS: 16,
+  /** Short hex prefix length shown in CLI summaries and Desktop governance details. */
+  SHORT_HASH_DISPLAY_CHARS: 10,
+  /** Length of the `"+++ b/"` unified diff header prefix. */
+  DIFF_HEADER_PREFIX_LEN: 6,
+  /** Minimum contiguous added lines needed to inspect multi-line empty/stub function bodies. */
+  MIN_MULTILINE_HUNK_LINES: 2,
   /** Maximum characters stored for a single command string in evidence ledger. */
   MAX_COMMAND_CHARS: 1_024,
   /** Maximum characters stored for item identifiers. */
@@ -45,29 +52,18 @@ export const GOVERNANCE_LIMITS = {
 
 export const GOVERNANCE_API_PREFIX = "/v1/assistant/governance" as const;
 
-export const GOVERNANCE_ROLES = [
-  "pm",
-  "advisor",
-  "coder",
-  "qa",
-  "strict_leader",
-] as const;
-
+export const GOVERNANCE_ROLES = ["pm", "advisor", "coder", "qa", "strict_leader"] as const;
 export type GovernanceRole = (typeof GOVERNANCE_ROLES)[number];
 
 /** Only `qa` and `strict_leader` may issue merge-gating verdicts (resolved server-side). */
 export type GovernanceVerdictRole = "qa" | "strict_leader";
 
 export const VERDICT_STATUSES = ["PASS", "FAIL", "INCONCLUSIVE"] as const;
-
 /** `INCONCLUSIVE` NEVER counts as a passing verdict. */
 export type VerdictStatus = (typeof VERDICT_STATUSES)[number];
 
 export type GovernanceVerdictFreshness = "FRESH" | "STALE" | "MISSING";
-
-export type GovernanceCircuitBreakReason =
-  | "max_review_rounds"
-  | "zero_landing_theater";
+export type GovernanceCircuitBreakReason = "max_review_rounds" | "zero_landing_theater";
 
 export type GovernanceAuditViolationCode =
   | "PROTECTED_TEST_MODIFIED"
@@ -94,17 +90,11 @@ export interface GovernanceAuditViolation {
 export interface GovernanceDualFingerprint {
   baseRef: string;
   headSha: string;
-  /** Stable patch-id (`git diff <baseRef>...HEAD | git patch-id --stable`). */
   committedPatchId: string;
-  /** Stable SHA-256 over uncommitted working-tree diff + untracked files list & content. */
   dirtyTreeHash: string;
 }
 
-export type LedgerEvidenceKind =
-  | "command"
-  | "file_edit"
-  | "policy_denied"
-  | "audit_snapshot";
+export type LedgerEvidenceKind = "command" | "file_edit" | "policy_denied" | "audit_snapshot";
 
 export interface LedgerEvidenceEntry {
   id: string;
@@ -115,9 +105,7 @@ export interface LedgerEvidenceEntry {
   kind: LedgerEvidenceKind;
   command?: string;
   exitCode?: number | null;
-  /** True only when `command` is a real verification command with unswallowed real `exitCode === 0`. */
   realVerification: boolean;
-  /** True when execution was denied by role/safety policy (excluded from ledger failure gaps). */
   policyBlocked: boolean;
   suppressedFakeReason?: string;
   touchedPaths?: string[];
@@ -131,9 +119,8 @@ export interface GovernanceSessionBinding {
   sessionId: string;
   itemId?: string;
   role: GovernanceRole;
-  /** Optional parent session ID if forked from another session (blocks self-review via fork). */
+  everCoder?: boolean;
   parentSessionId?: string;
-  /** Optional root ancestor session ID of a fork tree. */
   rootSessionId?: string;
   registeredAt: number;
   updatedAt: number;
@@ -143,7 +130,6 @@ export interface GovernanceVerdictRecord {
   id: string;
   seq?: number;
   itemId: string;
-  /** Server-resolved role derived strictly from `issuerSessionId`'s managed registration. */
   role: GovernanceVerdictRole;
   issuerSessionId: string;
   status: VerdictStatus;
@@ -200,11 +186,7 @@ export interface GovernanceReviewRoundState {
   recordedAt: number;
 }
 
-export interface GovernanceMergeGateCheck {
-  ok: boolean;
-  reason: string;
-}
-
+export interface GovernanceMergeGateCheck { ok: boolean; reason: string }
 export interface GovernanceRoleVerdictView {
   status: VerdictStatus | null;
   freshness: GovernanceVerdictFreshness;
@@ -228,7 +210,6 @@ export interface GovernanceMergeGateResult {
   checkedAt: number;
 }
 
-/** Compact governance status snapshot for Desktop `TaskDetailDrawer` badge display. */
 export interface GovernanceItemSummary {
   itemId: string;
   qaStatus: VerdictStatus | null;
@@ -250,31 +231,90 @@ export interface GovernanceItemSummary {
   updatedAt: number;
 }
 
+export interface GovernanceCommandClassification {
+  realVerification: boolean;
+  policyBlocked: boolean;
+  countsAsFailure: boolean;
+  suppressedFakeReason?: "exit_code_swallowed" | "fake_verification_command" | "non_verification_command";
+}
+
 const GOVERNANCE_ROLE_SET = new Set<string>(GOVERNANCE_ROLES);
 const VERDICT_STATUS_SET = new Set<string>(VERDICT_STATUSES);
 const GOVERNANCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
+const PIPEFAIL_ENABLED_RE = /\bset\s+-[a-zA-Z]*o\s+pipefail\b|\bset\s+-o\s+pipefail\b/i;
+const EXIT_SWALLOW_PIPE_RE = /(?<!\|)\|(?!\|)\s*(?:tee|tail|head|cat|grep|egrep|fgrep|rg|sed|awk|wc|tr|cut|sort|uniq)\b/i;
+const EXIT_SWALLOW_OPERATOR_RE =
+  /(?:\|\|\s*(?:echo|printf|true|:|exit\s+0|\(\s*exit\s+0\s*\)|\{\s*exit\s+0\s*;?\s*\})(?:\s|;|$|\))|;\s*(?:echo|printf|true|:|exit\s+0|\(\s*exit\s+0\s*\))(?:\s|;|$)|&&\s*(?:true|:|exit\s+0)(?:\s|;|$))/i;
+const FAKE_INFO_CMD_RE =
+  /^\s*(?:echo|printf|true|:)(?:\s|$)|(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co|--list-tests|--dry-run)(?:\s|$)/i;
+const READONLY_NON_VERIFICATION_RE =
+  /^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd\s+[^;&|]+&&\s*)?)?(?:ls|ll|pwd|cat|head|tail|less|more|which|whereis|type|env|printenv|whoami|id|date|uname|wc|stat|file|tree|du|df|ps|git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|ls-tree|describe))(?:\s|$)/i;
+const REAL_VERIFICATION_CMD_RE =
+  /\b(?:test|tests|pytest|unittest|vitest|jest|mocha|ava|tap|playwright|cypress|tsc|typecheck|eslint|biome|ruff|flake8|mypy|pyright|pylint|verify|check|lint|build|compile|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|dotnet\s+(?:test|build)|mvn\s+(?:test|verify)|gradle(?:w)?\s+(?:test|check|assemble|build)|ctest|make\s+(?:test|check)|node\s+[^\n]*(?:--test|scripts\/verify\/)|hrp\s+item\s+audit)\b/i;
+
+/**
+ * Single authoritative verification-command classifier shared by Hostd and Relay.
+ * Rejects exit-code swallowers (all 8 variants), noop/info commands, and read-only
+ * non-verification commands (`ls`, `git status`, etc.); excludes policy-blocked calls.
+ */
+export function classifyGovernanceVerificationCommand(
+  command: string | undefined,
+  exitCode: unknown,
+  opts?: { policyBlocked?: boolean },
+): GovernanceCommandClassification {
+  if (opts?.policyBlocked) return { realVerification: false, policyBlocked: true, countsAsFailure: false };
+  const cmd = (command ?? "").trim();
+  const hasRealInt = typeof exitCode === "number" && Number.isInteger(exitCode);
+  if (!cmd) return { realVerification: false, policyBlocked: false, countsAsFailure: hasRealInt && exitCode !== 0 };
+
+  if (EXIT_SWALLOW_OPERATOR_RE.test(cmd) || (EXIT_SWALLOW_PIPE_RE.test(cmd) && !PIPEFAIL_ENABLED_RE.test(cmd))) {
+    return {
+      realVerification: false,
+      policyBlocked: false,
+      countsAsFailure: hasRealInt && exitCode !== 0,
+      suppressedFakeReason: "exit_code_swallowed",
+    };
+  }
+  if (FAKE_INFO_CMD_RE.test(cmd)) {
+    return {
+      realVerification: false,
+      policyBlocked: false,
+      countsAsFailure: hasRealInt && exitCode !== 0,
+      suppressedFakeReason: "fake_verification_command",
+    };
+  }
+  if (READONLY_NON_VERIFICATION_RE.test(cmd) || !REAL_VERIFICATION_CMD_RE.test(cmd)) {
+    return {
+      realVerification: false,
+      policyBlocked: false,
+      countsAsFailure: hasRealInt && exitCode !== 0,
+      suppressedFakeReason: "non_verification_command",
+    };
+  }
+  if (!hasRealInt) return { realVerification: false, policyBlocked: false, countsAsFailure: false };
+  return { realVerification: exitCode === 0, policyBlocked: false, countsAsFailure: exitCode !== 0 };
+}
+
 export function isGovernanceRole(value: unknown): value is GovernanceRole {
   return typeof value === "string" && GOVERNANCE_ROLE_SET.has(value);
 }
-
 export function isGovernanceVerdictRole(value: unknown): value is GovernanceVerdictRole {
   return value === "qa" || value === "strict_leader";
 }
-
 export function isVerdictStatus(value: unknown): value is VerdictStatus {
   return typeof value === "string" && VERDICT_STATUS_SET.has(value);
 }
-
 export function isValidGovernanceIdentifier(value: unknown, maxLen: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maxLen && GOVERNANCE_ID_RE.test(value);
 }
-
+export function isExactGovernanceRoute(path: string): boolean {
+  return path === GOVERNANCE_API_PREFIX || path.startsWith(`${GOVERNANCE_API_PREFIX}/`);
+}
 /** Strictly evaluates whether a verdict counts as passing (`INCONCLUSIVE` NEVER passes). */
 export function verdictCountsAsPass(status: VerdictStatus | null | undefined): boolean {
   return status === "PASS";
 }
-
 /** Checks whether a verdict's dual fingerprint matches the live workspace fingerprint exactly. */
 export function isDualFingerprintFresh(
   verdict: Pick<GovernanceVerdictRecord, "committedPatchId" | "dirtyTreeHash"> | undefined,

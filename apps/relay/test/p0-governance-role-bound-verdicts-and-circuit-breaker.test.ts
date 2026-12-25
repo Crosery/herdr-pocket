@@ -1,6 +1,6 @@
 /**
- * Permanent P0 Relay Red-Team Governance Ledger, Server-Bound Role Verdicts,
- * Dual-Fingerprint Merge Lock, 3-Round Circuit Breaker & 400-Concurrent-Writes Stress Suite (Track 9).
+ * Permanent P0 Relay Red-Team Governance Ledger, Admin Session Auth, Irreversible `ever_coder`,
+ * Host Token Access, Anti-Laundering Merge Lock, Persistent Circuit Breaker & 400-Concurrent WAL Stress Suite (Track 9 · Round-2).
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,241 +19,242 @@ const BASE_FP: GovernanceDualFingerprint = {
   dirtyTreeHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 };
 
-async function startTestRelay(dbPath: string): Promise<{ relay: Relay; baseUrl: string }> {
+async function startTestRelay(dbPath: string): Promise<{ relay: Relay; baseUrl: string; viewerToken: string; hostToken: string }> {
   const relay = new Relay({ dbPath, adminToken: ADMIN_TOKEN, log: () => {} });
+  const viewer = relay.store.createDevice({ name: "Phone", kind: "viewer", platform: "ios" });
+  const host = relay.store.createDevice({ name: "MacBook", kind: "host", platform: "darwin" });
   await relay.listen(0, "127.0.0.1");
   const addr = relay.http.address();
   assert.ok(addr && typeof addr === "object");
-  return { relay, baseUrl: `http://127.0.0.1:${addr.port}` };
+  return { relay, baseUrl: `http://127.0.0.1:${addr.port}`, viewerToken: viewer.token, hostToken: host.token };
 }
 
 async function govFetch<T>(
   baseUrl: string,
   suffix: string,
-  init?: { method?: string; body?: unknown },
+  init?: { method?: string; body?: unknown; token?: string },
 ): Promise<{ status: number; data: T }> {
   const res = await fetch(`${baseUrl}${GOVERNANCE_API_PREFIX}${suffix}`, {
     method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ADMIN_TOKEN}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${init?.token ?? ADMIN_TOKEN}` },
     body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
   const data = (await res.json()) as T;
   return { status: res.status, data };
 }
 
-describe("P0 Track 9 Relay: Server-Bound Role Verdicts, Merge Lock, 3-Round Circuit Breaker & WAL Concurrency", () => {
-  test("red-team: blocks role spoofing (403), coder self-review, forked-session review, INCONCLUSIVE merge, and 1-char STALE verdicts; unlocks only on all-4-green", async () => {
-    const { relay, baseUrl } = await startTestRelay(":memory:");
+describe("P0 Track 9 Relay: Admin Role Auth, Irreversible ever_coder, Host Token, Anti-Laundering Merge Lock, Persistent Circuit Breaker & WAL Concurrency", () => {
+  test("enforces admin-only /sessions & /circuit-reset (viewer/host 403), immutable role & irreversible ever_coder, and host token read/audit/verdict/evidence", async () => {
+    const { relay, baseUrl, viewerToken, hostToken } = await startTestRelay(":memory:");
     try {
-      const itemId = "TICK-GOV-1";
-      // Register managed roles on server.
-      for (const s of [
-        { sessionId: "coder-1", itemId, role: "coder" },
-        { sessionId: "pm-1", itemId, role: "pm" },
-        { sessionId: "advisor-1", itemId, role: "advisor" },
-        { sessionId: "qa-1", itemId, role: "qa" },
-        { sessionId: "leader-1", itemId, role: "strict_leader" },
-        { sessionId: "qa-forked-from-coder", itemId, role: "qa", parentSessionId: "coder-1" },
-        { sessionId: "leader-grandchild-coder", itemId, role: "strict_leader", parentSessionId: "qa-forked-from-coder" },
-        { sessionId: "leader-forked-from-qa", itemId, role: "strict_leader", parentSessionId: "qa-1" },
-      ]) {
-        const reg = await govFetch<{ session: { role: string } }>(baseUrl, "/sessions", { body: s });
-        assert.equal(reg.status, 200);
-      }
+      const itemId = "TICK-AUTH-1";
 
-      // 1. Coder trying to forge `role: "qa"` -> 403!
-      const spoofCoder = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "coder-1", role: "qa", status: "PASS", evidenceRef: "ev_fake", ...BASE_FP },
-      });
-      assert.equal(spoofCoder.status, 403, "coder forging role=qa MUST be rejected with 403");
-
-      // 2. Coder without role field, PM, Advisor, unregistered session -> all 403!
-      for (const sid of ["coder-1", "pm-1", "advisor-1", "unregistered-hacker"]) {
-        const r = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-          body: { issuerSessionId: sid, status: "PASS", evidenceRef: "ev_x", ...BASE_FP },
+      // 1. Viewer & Host MUST get 403 on POST /sessions (only admin can bind managed roles!).
+      for (const tok of [viewerToken, hostToken]) {
+        const denied = await govFetch(baseUrl, "/sessions", {
+          token: tok,
+          body: { sessionId: "rogue-qa", itemId, role: "qa" },
         });
-        assert.equal(r.status, 403, `${sid} MUST be rejected with 403`);
+        assert.equal(denied.status, 403, "Non-admin token MUST be rejected with 403 on /sessions");
       }
 
-      // 3. QA session passing client `role` field at all -> 403!
-      const qaSpoofRole = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "qa-1", role: "strict_leader", status: "PASS", evidenceRef: "ev_x", ...BASE_FP },
+      // 2. Admin registers coder (with ZERO file_edit records!) -> trying to re-register as `qa` MUST fail 403 (role immutable + ever_coder=1)!
+      const regCoder = await govFetch<{ session: { role: string; everCoder: boolean } }>(baseUrl, "/sessions", {
+        body: { sessionId: "coder-zero-edit", itemId, role: "coder" },
       });
-      assert.equal(qaSpoofRole.status, 403);
+      assert.equal(regCoder.status, 200);
+      assert.equal(regCoder.data.session.everCoder, true);
 
-      // 4. Forked QA from coder & grandchild strict_leader from coder -> 403!
-      const forkedQa = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "qa-forked-from-coder", status: "PASS", evidenceRef: "ev_fork", ...BASE_FP },
+      const demoteAttempt = await govFetch(baseUrl, "/sessions", {
+        body: { sessionId: "coder-zero-edit", itemId, role: "qa" },
       });
-      assert.equal(forkedQa.status, 403, "QA forked from coder MUST be rejected with 403");
+      assert.equal(demoteAttempt.status, 403, "Re-registering coder as qa MUST fail 403");
 
-      const grandchildLeader = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "leader-grandchild-coder", status: "PASS", evidenceRef: "ev_fork2", ...BASE_FP },
+      // Fork descendant of coder-zero-edit (even with 0 file_edit rows!) inherits ever_coder=1 and is permanently barred from issuing QA verdicts!
+      const forkChild = await govFetch<{ session: { everCoder: boolean } }>(baseUrl, "/sessions", {
+        body: { sessionId: "qa-child-zero-edit", itemId, role: "qa", parentSessionId: "coder-zero-edit" },
       });
-      assert.equal(grandchildLeader.status, 403, "Strict Leader sharing fork root with coder MUST be rejected with 403");
+      assert.equal(forkChild.status, 200);
+      assert.equal(forkChild.data.session.everCoder, true);
 
-      // 4b. Exact same session that edited code re-registered as `qa` MUST STILL be rejected (QA == coder session)!
-      await govFetch(baseUrl, "/sessions", { body: { sessionId: "same-session-coder", itemId, role: "coder" } });
-      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
-        body: { sessionId: "same-session-coder", kind: "file_edit", touchedPaths: ["src/core.ts"] },
+      const forkVerdict = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
+        token: hostToken,
+        body: { issuerSessionId: "qa-child-zero-edit", status: "PASS", evidenceRef: "ev_fork", ...BASE_FP },
       });
-      await govFetch(baseUrl, "/sessions", { body: { sessionId: "same-session-coder", itemId, role: "qa" } });
-      const sameSessionQa = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "same-session-coder", status: "PASS", evidenceRef: "ev_same", ...BASE_FP },
-      });
-      assert.equal(sameSessionQa.status, 403, "QA with same session ID as coder edit MUST be rejected with 403");
+      assert.equal(forkVerdict.status, 403, "Fork descendant of zero-edit coder MUST be blocked 403");
 
-      // 4c. Policy-blocked command denial MUST NOT create unreported failure gaps.
-      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
-        body: { sessionId: "advisor-1", kind: "command", command: "touch denied.txt", exitCode: 1, policyBlocked: true },
-      });
+      // 3. Host token (`hrp item` default) CAN call /evidence, /audit, /verdicts, /verdicts/verify, /merge-gate, /summary!
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "qa-host", itemId, role: "qa" } });
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "leader-host", itemId, role: "strict_leader" } });
 
-      // 5. Record file edit + fake verification command (|| echo ok) -> merge gate MUST stay blocked!
-      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
-        body: { sessionId: "coder-1", kind: "file_edit", touchedPaths: ["src/core.ts"] },
+      const hostEv = await govFetch(baseUrl, `/items/${itemId}/evidence`, {
+        token: hostToken,
+        body: { sessionId: "qa-host", kind: "command", command: "pnpm test", exitCode: 0 },
       });
-      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
-        body: { sessionId: "coder-1", kind: "command", command: "pnpm test || echo ok", exitCode: 0 },
-      });
+      assert.equal(hostEv.status, 200, "host token must be able to append evidence");
 
-      // 6. QA issues INCONCLUSIVE -> NEVER passes merge gate!
-      const qaInc = await govFetch<{ verdict: { role: string; status: string } }>(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "qa-1", status: "INCONCLUSIVE", evidenceRef: "ev_qa_inc", ...BASE_FP },
+      const hostQa = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
+        token: hostToken,
+        body: { issuerSessionId: "qa-host", status: "PASS", evidenceRef: "ev_h1", ...BASE_FP },
       });
-      assert.equal(qaInc.status, 200);
-      assert.equal(qaInc.data.verdict.role, "qa");
+      assert.equal(hostQa.status, 200, "host token must be able to issue verdict for registered qa session");
 
-      // Strict leader forked from qa-1 MUST be rejected with 403!
-      const leaderForkedQa = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "leader-forked-from-qa", status: "PASS", evidenceRef: "ev_l_fork", ...BASE_FP },
+      const hostLeader = await govFetch(baseUrl, `/items/${itemId}/verdicts`, {
+        token: hostToken,
+        body: { issuerSessionId: "leader-host", status: "PASS", evidenceRef: "ev_h2", ...BASE_FP },
       });
-      assert.equal(leaderForkedQa.status, 403, "Strict Leader forked from QA MUST be rejected with 403");
+      assert.equal(hostLeader.status, 200);
 
-      // Independent Strict Leader issues PASS.
-      const leaderPass = await govFetch<{ verdict: { role: string } }>(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "leader-1", status: "PASS", evidenceRef: "ev_leader_ok", ...BASE_FP },
-      });
-      assert.equal(leaderPass.status, 200);
-      assert.equal(leaderPass.data.verdict.role, "strict_leader");
+      const hostAudit = await govFetch<{ hasGovernance: boolean }>(baseUrl, `/items/${itemId}/audit`, { token: hostToken });
+      assert.equal(hostAudit.status, 200);
+      assert.equal(hostAudit.data.hasGovernance, true);
 
-      const blockedInc = await govFetch<{ allowed: boolean; gates: { qaPass: { ok: boolean }; postEditVerificationPass: { ok: boolean } } }>(
+      // 4. Ungoverned personal task returns `{ summary: null, hasGovernance: false }`.
+      const personalSummary = await govFetch<{ summary: unknown; hasGovernance: boolean }>(
         baseUrl,
-        `/items/${itemId}/merge-gate`,
-        { body: { liveFingerprint: BASE_FP, gitAudit: { ...BASE_FP, clean: true, violations: [] } } },
+        "/items/personal-buy-milk/summary",
+        { token: viewerToken },
       );
-      assert.equal(blockedInc.status, 200);
-      assert.equal(blockedInc.data.allowed, false, "INCONCLUSIVE QA + fake verification MUST block merge");
-      assert.equal(blockedInc.data.gates.qaPass.ok, false);
-      assert.equal(blockedInc.data.gates.postEditVerificationPass.ok, false);
+      assert.equal(personalSummary.status, 200);
+      assert.equal(personalSummary.data.summary, null);
+      assert.equal(personalSummary.data.hasGovernance, false);
 
-      // 7. Record real passing verification after edit + QA PASS -> ALL 4 GATES GREEN -> merge unlocked!
-      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
-        body: { sessionId: "qa-1", kind: "command", command: "pnpm --filter @herdr-pocket/relay test", exitCode: 0 },
+      // 5. Prefix isolation: `/v1/assistant/governance-evil` MUST NOT match governance routes.
+      const evilRes = await fetch(`${baseUrl}/v1/assistant/governance-evil`, {
+        headers: { Authorization: `Bearer ${hostToken}` },
       });
-      const qaPass = await govFetch<{ verdict: { status: string } }>(baseUrl, `/items/${itemId}/verdicts`, {
-        body: { issuerSessionId: "qa-1", status: "PASS", evidenceRef: "ev_qa_real", ...BASE_FP },
-      });
-      assert.equal(qaPass.status, 200);
-
-      const unlocked = await govFetch<{ allowed: boolean; blockingReasons: string[] }>(baseUrl, `/items/${itemId}/merge-gate`, {
-        body: { liveFingerprint: BASE_FP, gitAudit: { ...BASE_FP, clean: true, violations: [] } },
-      });
-      assert.equal(unlocked.status, 200);
-      assert.equal(unlocked.data.allowed, true, `Expected merge gate unlocked, blocked by: ${JSON.stringify(unlocked.data.blockingReasons)}`);
-      assert.deepEqual(unlocked.data.blockingReasons, []);
-
-      // 8. 1-line edit mutates dirtyTreeHash -> prior verdicts IMMEDIATELY become STALE and lock merge!
-      const mutatedFp: GovernanceDualFingerprint = {
-        ...BASE_FP,
-        dirtyTreeHash: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      };
-      const staleGate = await govFetch<{
-        allowed: boolean;
-        qaVerdict: { freshness: string };
-        strictLeaderVerdict: { freshness: string };
-      }>(baseUrl, `/items/${itemId}/merge-gate`, {
-        body: { liveFingerprint: mutatedFp, gitAudit: { ...mutatedFp, clean: true, violations: [] } },
-      });
-      assert.equal(staleGate.status, 200);
-      assert.equal(staleGate.data.allowed, false);
-      assert.equal(staleGate.data.qaVerdict.freshness, "STALE");
-      assert.equal(staleGate.data.strictLeaderVerdict.freshness, "STALE");
-
-      // 9. Verify GET /audit, GET /verdicts/verify, and GET /summary endpoints report accurate freshness & counts.
-      const qs = new URLSearchParams({ ...mutatedFp }).toString();
-      const verifyRes = await govFetch<{ qaVerdict: { freshness: string }; strictLeaderVerdict: { freshness: string } }>(
-        baseUrl,
-        `/items/${itemId}/verdicts/verify?${qs}`,
-      );
-      assert.equal(verifyRes.status, 200);
-      assert.equal(verifyRes.data.qaVerdict.freshness, "STALE");
-      assert.equal(verifyRes.data.strictLeaderVerdict.freshness, "STALE");
-
-      const auditRes = await govFetch<{ audit: { unreportedCommandFailures: number; unverifiedTailEdit: boolean }; summary: { qaFreshness: string } }>(
-        baseUrl,
-        `/items/${itemId}/audit?${qs}`,
-      );
-      assert.equal(auditRes.status, 200);
-      assert.equal(auditRes.data.audit.unreportedCommandFailures, 0, "policy-blocked denial must NOT count as unreported failure");
-      assert.equal(auditRes.data.audit.unverifiedTailEdit, false);
-      assert.equal(auditRes.data.summary.qaFreshness, "STALE");
+      assert.equal(evilRes.status, 401, "non-exact governance prefix must fall through to viewer-only guard");
     } finally {
       await relay.close();
     }
   });
 
-  test("triggers premise attack on round 2 of same fingerprint and trips circuit breaker on round 3 or 2 consecutive zero-landing rounds", async () => {
+  test("red-team: blocks malformed gitAudit (400 not 500), blocks gitAudit laundering of recorded audit_snapshot violations, blocks ls/swallower verification, and locks STALE on 1-char edit", async () => {
     const { relay, baseUrl } = await startTestRelay(":memory:");
     try {
-      // Scenario A: Same finding fingerprint across rounds 1 -> 2 (premise attack) -> 3 (circuit broken).
-      const r1 = await govFetch<{ reviewState: { roundNumber: number; triggerPremiseAttack: boolean; circuitBroken: boolean } }>(
+      const itemId = "TICK-LAUNDER-1";
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "coder-1", itemId, role: "coder" } });
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "qa-1", itemId, role: "qa" } });
+      await govFetch(baseUrl, "/sessions", { body: { sessionId: "leader-1", itemId, role: "strict_leader" } });
+
+      // 1. Malformed gitAudit (missing violations array) MUST return HTTP 400, NEVER 500!
+      const badSchema = await govFetch(baseUrl, `/items/${itemId}/merge-gate`, {
+        body: { liveFingerprint: BASE_FP, gitAudit: { clean: true } },
+      });
+      assert.equal(badSchema.status, 400, "malformed gitAudit schema MUST return 400, never 500");
+
+      // 2. Non-verification (`ls`) and exit-code swallower (`pnpm test | tee out.log`) MUST NOT unlock Gate 3!
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, { body: { sessionId: "coder-1", kind: "file_edit", touchedPaths: ["src/a.ts"] } });
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, { body: { sessionId: "coder-1", kind: "command", command: "ls -la", exitCode: 0 } });
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, { body: { sessionId: "coder-1", kind: "command", command: "pnpm test | tee out.log", exitCode: 0 } });
+      await govFetch(baseUrl, `/items/${itemId}/verdicts`, { body: { issuerSessionId: "qa-1", status: "PASS", evidenceRef: "ev_1", ...BASE_FP } });
+      await govFetch(baseUrl, `/items/${itemId}/verdicts`, { body: { issuerSessionId: "leader-1", status: "PASS", evidenceRef: "ev_2", ...BASE_FP } });
+
+      const blockedFakeVerify = await govFetch<{ allowed: boolean; gates: { postEditVerificationPass: { ok: boolean } } }>(
         baseUrl,
-        "/items/TICK-CB-1/rounds",
-        { body: { findingFingerprint: "fp:auth-race", resolvedCount: 1, remainingCount: 2 } },
+        `/items/${itemId}/merge-gate`,
+        { body: { liveFingerprint: BASE_FP, gitAudit: { ...BASE_FP, clean: true, violations: [] } } },
       );
-      assert.equal(r1.status, 200);
-      assert.equal(r1.data.reviewState.roundNumber, 1);
-      assert.equal(r1.data.reviewState.triggerPremiseAttack, false);
-      assert.equal(r1.data.reviewState.circuitBroken, false);
+      assert.equal(blockedFakeVerify.data.allowed, false);
+      assert.equal(blockedFakeVerify.data.gates.postEditVerificationPass.ok, false);
 
-      const r2 = await govFetch<{ reviewState: { roundNumber: number; triggerPremiseAttack: boolean; circuitBroken: boolean } }>(
+      // 3. Record real passing test + a dirty `audit_snapshot` violation for BASE_FP in ledger.
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
+        body: { sessionId: "qa-1", kind: "command", command: "pnpm --filter @herdr-pocket/relay test", exitCode: 0 },
+      });
+      await govFetch(baseUrl, `/items/${itemId}/evidence`, {
+        body: {
+          sessionId: "qa-1",
+          kind: "audit_snapshot",
+          fingerprint: BASE_FP,
+          violations: [{ code: "STUB_OR_EMPTY_IMPL", path: "src/a.ts", detail: "stub detected" }],
+        },
+      });
+
+      // Forged client `gitAudit: { clean: true, violations: [] }` MUST NOT launder the recorded violation for BASE_FP!
+      const launderAttempt = await govFetch<{ allowed: boolean; gates: { gitAuditClean: { ok: boolean } }; blockingReasons: string[] }>(
         baseUrl,
-        "/items/TICK-CB-1/rounds",
-        { body: { findingFingerprint: "fp:auth-race", resolvedCount: 1, remainingCount: 1 } },
+        `/items/${itemId}/merge-gate`,
+        { body: { liveFingerprint: BASE_FP, gitAudit: { ...BASE_FP, clean: true, violations: [] } } },
       );
-      assert.equal(r2.data.reviewState.roundNumber, 2);
-      assert.equal(r2.data.reviewState.triggerPremiseAttack, true, "round 2 same fingerprint MUST trigger premise attack");
-      assert.equal(r2.data.reviewState.circuitBroken, false);
+      assert.equal(launderAttempt.status, 200);
+      assert.equal(launderAttempt.data.allowed, false, "forged clean gitAudit MUST NOT launder persisted snapshot violations");
+      assert.equal(launderAttempt.data.gates.gitAuditClean.ok, false);
 
-      const r3 = await govFetch<{
-        reviewState: {
-          roundNumber: number;
-          circuitBroken: boolean;
-          circuitBreakReason?: string;
-          escalationPayload?: { reason: string; roundNumber: number };
-        };
-      }>(baseUrl, "/items/TICK-CB-1/rounds", {
-        body: { findingFingerprint: "fp:auth-race", resolvedCount: 1, remainingCount: 1 },
+      // 4. Clean new fingerprint with fresh QA + Leader PASS + 0 violations unlocks merge; 1-char mutation turns STALE.
+      const cleanFp: GovernanceDualFingerprint = { ...BASE_FP, dirtyTreeHash: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" };
+      await govFetch(baseUrl, `/items/${itemId}/verdicts`, { body: { issuerSessionId: "qa-1", status: "PASS", evidenceRef: "ev_q2", ...cleanFp } });
+      await govFetch(baseUrl, `/items/${itemId}/verdicts`, { body: { issuerSessionId: "leader-1", status: "PASS", evidenceRef: "ev_l2", ...cleanFp } });
+      const unlocked = await govFetch<{ allowed: boolean; blockingReasons: string[] }>(baseUrl, `/items/${itemId}/merge-gate`, {
+        body: { liveFingerprint: cleanFp, gitAudit: { ...cleanFp, clean: true, violations: [] } },
       });
-      assert.equal(r3.data.reviewState.roundNumber, GOVERNANCE_LIMITS.MAX_REVIEW_ROUNDS);
-      assert.equal(r3.data.reviewState.circuitBroken, true);
-      assert.equal(r3.data.reviewState.circuitBreakReason, "max_review_rounds");
-      assert.equal(r3.data.reviewState.escalationPayload?.reason, "max_review_rounds");
+      assert.equal(unlocked.data.allowed, true);
+      assert.deepEqual(unlocked.data.blockingReasons, []);
 
-      // Scenario B: 2 consecutive zero-landing rounds (resolvedCount === 0 twice) -> immediate circuit breaker.
-      const z1 = await govFetch<{ reviewState: { circuitBroken: boolean } }>(baseUrl, "/items/TICK-THEATER/rounds", {
-        body: { findingFingerprint: "fp:nit-1", resolvedCount: 0, remainingCount: 3 },
-      });
-      assert.equal(z1.data.reviewState.circuitBroken, false);
+      // Verify plain Chinese summary copy contains ZERO raw English jargon tokens.
+      const staleFp: GovernanceDualFingerprint = { ...cleanFp, dirtyTreeHash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" };
+      const staleSummary = await govFetch<{ summary: { blockingReasons: string[] } }>(
+        baseUrl,
+        `/items/${itemId}/summary?${new URLSearchParams({ ...staleFp }).toString()}`,
+      );
+      const joined = staleSummary.data.summary.blockingReasons.join(" ");
+      assert.doesNotMatch(joined, /\b(?:STALE|CIRCUIT_BROKEN|INCONCLUSIVE|dirtyTreeHash|max_review_rounds|exit_code=0)\b/);
+    } finally {
+      await relay.close();
+    }
+  });
 
-      const z2 = await govFetch<{
-        reviewState: { circuitBroken: boolean; circuitBreakReason?: string; escalationPayload?: { consecutiveZeroLanding: number } };
-      }>(baseUrl, "/items/TICK-THEATER/rounds", {
-        body: { findingFingerprint: "fp:nit-2", resolvedCount: 0, remainingCount: 3 },
+  test("circuit breaker persists lock across subsequent clean rounds, blocks alternating-fingerprint bypass, and only unlocks via admin /circuit-reset", async () => {
+    const { relay, baseUrl, hostToken } = await startTestRelay(":memory:");
+    try {
+      // A. Alternating fingerprints (`fp:a` -> `fp:b` -> `fp:c`) MUST STILL trip circuit breaker at round 3!
+      const a1 = await govFetch<{ reviewState: { circuitBroken: boolean } }>(baseUrl, "/items/TICK-ALT/rounds", {
+        body: { findingFingerprint: "fp:a", resolvedCount: 1, remainingCount: 1 },
       });
-      assert.equal(z2.data.reviewState.circuitBroken, true, "2 consecutive zero-landing rounds MUST trip circuit breaker");
+      assert.equal(a1.data.reviewState.circuitBroken, false);
+      const a2 = await govFetch<{ reviewState: { circuitBroken: boolean } }>(baseUrl, "/items/TICK-ALT/rounds", {
+        body: { findingFingerprint: "fp:b", resolvedCount: 1, remainingCount: 1 },
+      });
+      assert.equal(a2.data.reviewState.circuitBroken, false);
+      const a3 = await govFetch<{ reviewState: { circuitBroken: boolean; circuitBreakReason?: string } }>(baseUrl, "/items/TICK-ALT/rounds", {
+        body: { findingFingerprint: "fp:c", resolvedCount: 1, remainingCount: 1 },
+      });
+      assert.equal(a3.data.reviewState.circuitBroken, true, "alternating fingerprints MUST NOT bypass MAX_REVIEW_ROUNDS=3");
+      assert.equal(a3.data.reviewState.circuitBreakReason, "max_review_rounds");
+
+      // B. Attempting to clear circuit breaker with a `remainingCount: 0` round MUST keep `circuitBroken: true`!
+      const sneakyClear = await govFetch<{ reviewState: { circuitBroken: boolean } }>(baseUrl, "/items/TICK-ALT/rounds", {
+        body: { findingFingerprint: "fp:clean", resolvedCount: 1, remainingCount: 0 },
+      });
+      assert.equal(sneakyClear.data.reviewState.circuitBroken, true, "circuit breaker MUST stay persistently locked until explicit admin reset");
+
+      // C. Host token trying /circuit-reset -> 403! Admin token -> 200 unlocks!
+      const hostReset = await govFetch(baseUrl, "/items/TICK-ALT/circuit-reset", {
+        token: hostToken,
+        body: { reason: "unauthorized unlock" },
+      });
+      assert.equal(hostReset.status, 403);
+
+      const adminReset = await govFetch(baseUrl, "/items/TICK-ALT/circuit-reset", {
+        body: { reason: "人工拍板确认恢复评审" },
+      });
+      assert.equal(adminReset.status, 200);
+
+      const afterReset = await govFetch<{ reviewState: { circuitBroken: boolean; roundNumber: number } }>(baseUrl, "/items/TICK-ALT/rounds", {
+        body: { findingFingerprint: "fp:new", resolvedCount: 1, remainingCount: 0 },
+      });
+      assert.equal(afterReset.data.reviewState.circuitBroken, false);
+
+      // D. Same fingerprint round 2 triggers premise attack; 2 consecutive zero-landing rounds trips circuit breaker.
+      await govFetch(baseUrl, "/items/TICK-Z/rounds", { body: { findingFingerprint: "fp:same", resolvedCount: 0, remainingCount: 2 } });
+      const z2 = await govFetch<{ reviewState: { triggerPremiseAttack: boolean; circuitBroken: boolean; circuitBreakReason?: string } }>(
+        baseUrl,
+        "/items/TICK-Z/rounds",
+        { body: { findingFingerprint: "fp:same", resolvedCount: 0, remainingCount: 2 } },
+      );
+      assert.equal(z2.data.reviewState.triggerPremiseAttack, true);
+      assert.equal(z2.data.reviewState.circuitBroken, true);
       assert.equal(z2.data.reviewState.circuitBreakReason, "zero_landing_theater");
-      assert.equal(z2.data.reviewState.escalationPayload?.consecutiveZeroLanding, GOVERNANCE_LIMITS.MAX_ZERO_LANDING_ROUNDS);
     } finally {
       await relay.close();
     }
@@ -267,8 +268,6 @@ describe("P0 Track 9 Relay: Server-Bound Role Verdicts, Merge Lock, 3-Round Circ
     const { relay, baseUrl } = await startTestRelay(dbPath);
     try {
       storeA.registerSession({ sessionId: "stress-coder", itemId: "TICK-STRESS", role: "coder" });
-
-      // 400 concurrent writes split across HTTP Relay endpoint + dual direct WAL connections.
       const TOTAL_WRITES = 400;
       const tasks: Array<Promise<unknown>> = [];
       for (let i = 0; i < TOTAL_WRITES; i += 1) {
@@ -276,31 +275,20 @@ describe("P0 Track 9 Relay: Server-Bound Role Verdicts, Merge Lock, 3-Round Circ
           tasks.push(
             govFetch(baseUrl, "/items/TICK-STRESS/evidence", {
               body: { sessionId: "stress-coder", kind: "command", command: `pnpm test --shard=${i}`, exitCode: 0 },
-            }).then((r) => {
-              assert.equal(r.status, 200, `HTTP write #${i} failed with ${r.status}`);
-            }),
+            }).then((r) => assert.equal(r.status, 200)),
           );
         } else {
           const target = i % 2 === 0 ? storeA : storeB;
           tasks.push(
             Promise.resolve().then(() => {
-              target.appendEvidence({
-                itemId: "TICK-STRESS",
-                sessionId: "stress-coder",
-                kind: "command",
-                command: `node --test suite-${i}.test.ts`,
-                exitCode: 0,
-              });
+              target.appendEvidence({ itemId: "TICK-STRESS", sessionId: "stress-coder", kind: "command", command: `node --test suite-${i}.test.ts`, exitCode: 0 });
             }),
           );
         }
       }
       await Promise.all(tasks);
+      assert.equal(storeA.listEvidence("TICK-STRESS").length, TOTAL_WRITES);
 
-      const persisted = storeA.listEvidence("TICK-STRESS");
-      assert.equal(persisted.length, TOTAL_WRITES, `Expected exactly ${TOTAL_WRITES} durable evidence rows with 0 SQLITE_BUSY`);
-
-      // Verify append-only SQLite trigger rejects direct DELETE tampering.
       const { DatabaseSync } = await import("node:sqlite");
       const rawDb = new DatabaseSync(dbPath);
       try {

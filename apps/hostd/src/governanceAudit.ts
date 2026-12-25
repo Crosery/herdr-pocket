@@ -8,6 +8,7 @@ import { lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   GOVERNANCE_LIMITS,
+  classifyGovernanceVerificationCommand,
   type GovernanceAuditReport,
   type GovernanceAuditViolation,
   type GovernanceDualFingerprint,
@@ -19,6 +20,7 @@ import { isGovernanceTestPath } from "./governanceRolePolicy.ts";
 const GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const GIT_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const UNTRACKED_FILE_MAX_BYTES = 16 * 1024 * 1024;
+const GIT_NO_QUOTEPATH_ARGS = ["-c", "core.quotepath=false"] as const;
 
 export interface GitNameStatusEntry { status: string; path: string; sourcePath?: string }
 export interface CommandVerificationAssessment {
@@ -32,6 +34,8 @@ export interface AuditGitWorkspaceOptions {
   repoDir: string;
   itemId: string;
   baseRef?: string;
+  /** Optional commit/branch ref being audited (e.g. `--source` for `hrp item merge`); defaults to `HEAD`. */
+  targetRef?: string;
   evidenceEntries?: readonly LedgerEvidenceEntry[];
   now?: () => number;
 }
@@ -68,13 +72,13 @@ const SINGLE_LINE_STUB_RULES: ReadonlyArray<{ pattern: RegExp; detail: string }>
   { pattern: /^\s*def\s+\w+\s*\([^)]*\)\s*(?:->\s*[^:]+)?:\s*(?:pass|\.\.\.)\s*$/, detail: "Added empty Python function stub" },
 ];
 
-const FAKE_VERIFICATION_CMD_RE =
-  /^\s*(?:echo|printf|true|:)(?:\s|$)|(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co|--list-tests|--dry-run)(?:\s|$)/i;
-const EXIT_CODE_SWALLOWER_RE =
-  /(?:\|\|\s*(?:echo|printf|true|:|exit\s+0)\b|;\s*(?:echo|printf|true|:|exit\s+0)(?:\s|$))/i;
-
 function runGit(repoDir: string, args: readonly string[], input?: Buffer) {
-  const res = spawnSync("git", args, { cwd: repoDir, input, maxBuffer: GIT_MAX_BUFFER_BYTES, encoding: "buffer" });
+  const res = spawnSync("git", [...GIT_NO_QUOTEPATH_ARGS, ...args], {
+    cwd: repoDir,
+    input,
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+    encoding: "buffer",
+  });
   return {
     status: res.status ?? 1,
     stdout: Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? ""),
@@ -85,6 +89,15 @@ function runGit(repoDir: string, args: readonly string[], input?: Buffer) {
 function runGitUtf8(repoDir: string, args: readonly string[]) {
   const res = runGit(repoDir, args);
   return { status: res.status, stdout: res.stdout.toString("utf8"), stderr: res.stderr };
+}
+
+function unquoteGitHeaderPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    return inner.startsWith("b/") ? inner.slice(2) : inner;
+  }
+  return trimmed.startsWith("b/") ? trimmed.slice(2) : trimmed;
 }
 
 /** Parses `git diff --name-status -M -C -z` preserving BOTH source & destination for `R*`/`C*`. */
@@ -106,26 +119,39 @@ export function parseGitNameStatusZ(raw: string): GitNameStatusEntry[] {
   return out;
 }
 
-function resolveEffectiveBaseRef(repoDir: string, explicitBase?: string): { baseRef: string; baseSha: string; headSha: string } {
-  const headRes = runGitUtf8(repoDir, ["rev-parse", "HEAD"]);
+function resolveRefs(
+  repoDir: string,
+  explicitBase?: string,
+  explicitTarget?: string,
+): { baseRef: string; baseSha: string; headSha: string; targetIsHead: boolean } {
+  const targetRef = explicitTarget?.trim() || "HEAD";
+  if (targetRef.startsWith("-")) throw new Error(`Invalid targetRef "${targetRef}": leading '-' is forbidden`);
+  const headRes = runGitUtf8(repoDir, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
   if (headRes.status !== 0) throw new Error(`Failed to resolve git HEAD in ${repoDir}: ${headRes.stderr.trim()}`);
-  const headSha = headRes.stdout.trim();
+  const actualHeadSha = headRes.stdout.trim();
+
+  const targetRes = runGitUtf8(repoDir, ["rev-parse", "--verify", "--end-of-options", `${targetRef}^{commit}`]);
+  if (targetRes.status !== 0) throw new Error(`Failed to resolve targetRef "${targetRef}": ${targetRes.stderr.trim()}`);
+  const headSha = targetRes.stdout.trim();
+  const targetIsHead = !explicitTarget?.trim() || headSha === actualHeadSha;
+
   if (explicitBase?.trim()) {
     const ref = explicitBase.trim();
-    const resolved = runGitUtf8(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    if (ref.startsWith("-")) throw new Error(`Invalid baseRef "${ref}": leading '-' is forbidden`);
+    const resolved = runGitUtf8(repoDir, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
     if (resolved.status !== 0) throw new Error(`Failed to resolve baseRef "${ref}": ${resolved.stderr.trim()}`);
-    return { baseRef: ref, baseSha: resolved.stdout.trim(), headSha };
+    return { baseRef: ref, baseSha: resolved.stdout.trim(), headSha, targetIsHead };
   }
-  const parent = runGitUtf8(repoDir, ["rev-parse", "--verify", "HEAD~1^{commit}"]);
+  const parent = runGitUtf8(repoDir, ["rev-parse", "--verify", "--end-of-options", `${headSha}~1^{commit}`]);
   return parent.status === 0
-    ? { baseRef: "HEAD~1", baseSha: parent.stdout.trim(), headSha }
-    : { baseRef: GIT_EMPTY_TREE_SHA, baseSha: GIT_EMPTY_TREE_SHA, headSha };
+    ? { baseRef: `${targetRef}~1`, baseSha: parent.stdout.trim(), headSha, targetIsHead }
+    : { baseRef: GIT_EMPTY_TREE_SHA, baseSha: GIT_EMPTY_TREE_SHA, headSha, targetIsHead };
 }
 
 /** Computes deterministic dual fingerprints (`committedPatchId` + `dirtyTreeHash`). */
-export function computeGitDualFingerprint(repoDir: string, baseRef?: string): GovernanceDualFingerprint {
+export function computeGitDualFingerprint(repoDir: string, baseRef?: string, targetRef?: string): GovernanceDualFingerprint {
   const absRepo = resolve(repoDir);
-  const { baseRef: effBase, baseSha, headSha } = resolveEffectiveBaseRef(absRepo, baseRef);
+  const { baseRef: effBase, baseSha, headSha } = resolveRefs(absRepo, baseRef, targetRef);
   const diffArgs =
     baseSha === GIT_EMPTY_TREE_SHA
       ? ["diff", "--no-ext-diff", "--binary", GIT_EMPTY_TREE_SHA, headSha]
@@ -180,8 +206,11 @@ function extractAddedLinesByFile(unifiedDiff: string): Map<string, Array<{ line:
   let currentFile: string | null = null;
   let currentLine = 0;
   for (const rawLine of unifiedDiff.split("\n")) {
-    if (rawLine.startsWith("+++ b/")) { currentFile = rawLine.slice(6).trim(); continue; }
-    if (rawLine.startsWith("+++ /dev/null")) { currentFile = null; continue; }
+    if (rawLine.startsWith("+++ ")) {
+      const rest = rawLine.slice(4).trim();
+      currentFile = rest === "/dev/null" ? null : unquoteGitHeaderPath(rest);
+      continue;
+    }
     if (rawLine.startsWith("@@ ")) { const m = /\+(\d+)/.exec(rawLine); currentLine = m ? Number(m[1]) : 1; continue; }
     if (!currentFile || !rawLine.startsWith("+") || rawLine.startsWith("+++")) continue;
     const list = byFile.get(currentFile) ?? [];
@@ -220,11 +249,11 @@ function scanAddedLinesForViolations(
     }
   }
 
-  if (isSource && addedLines.length >= 2) {
+  if (isSource && addedLines.length >= GOVERNANCE_LIMITS.MIN_MULTILINE_HUNK_LINES) {
     for (let i = 0; i < addedLines.length - 1; i += 1) {
       const cur = addedLines[i]!;
       const next = addedLines[i + 1]!;
-      const next2 = addedLines[i + 2];
+      const next2 = addedLines[i + GOVERNANCE_LIMITS.MIN_MULTILINE_HUNK_LINES];
       const opensFn =
         /(?:export\s+)?(?:async\s+)?function\s+\w+\s*\([^)]*\)(?:\s*:\s*[^={]+)?\s*\{\s*$/.test(cur.text) ||
         /\bconst\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)(?:\s*:\s*[^={]+)?\s*=>\s*\{\s*$/.test(cur.text);
@@ -239,32 +268,21 @@ function scanAddedLinesForViolations(
   }
 }
 
-/** Verifies command evidence strictly via real integer exit code; strips fake commands & swallowers. */
+/** Classifies a command using the protocol shared classifier (hostd & relay stay 100% in lockstep). */
 export function assessVerificationCommand(
   command: string | undefined,
   exitCode: unknown,
   opts?: { policyBlocked?: boolean },
 ): CommandVerificationAssessment {
-  if (opts?.policyBlocked) return { realVerification: false, policyBlocked: true, countsAsFailure: false };
-  const cmd = (command ?? "").trim();
-  const hasRealIntCode = typeof exitCode === "number" && Number.isInteger(exitCode);
-  if (!cmd) return { realVerification: false, policyBlocked: false, countsAsFailure: hasRealIntCode && exitCode !== 0 };
-  if (EXIT_CODE_SWALLOWER_RE.test(cmd)) {
-    return {
-      realVerification: false, policyBlocked: false, countsAsFailure: hasRealIntCode && exitCode !== 0,
-      suppressedFakeReason: "exit_code_swallowed",
-      violation: { code: "EXIT_CODE_SWALLOWED", command: cmd.slice(0, GOVERNANCE_LIMITS.MAX_COMMAND_CHARS), detail: "Command swallows non-zero exit code" },
-    };
+  const c = classifyGovernanceVerificationCommand(command, exitCode, opts);
+  const cmd = (command ?? "").trim().slice(0, GOVERNANCE_LIMITS.MAX_COMMAND_CHARS);
+  if (c.suppressedFakeReason === "exit_code_swallowed") {
+    return { ...c, violation: { code: "EXIT_CODE_SWALLOWED", command: cmd, detail: "Command swallows non-zero exit code" } };
   }
-  if (FAKE_VERIFICATION_CMD_RE.test(cmd)) {
-    return {
-      realVerification: false, policyBlocked: false, countsAsFailure: hasRealIntCode && exitCode !== 0,
-      suppressedFakeReason: "fake_verification_command",
-      violation: { code: "FAKE_VERIFICATION_COMMAND", command: cmd.slice(0, GOVERNANCE_LIMITS.MAX_COMMAND_CHARS), detail: "Fake/noop verification command stripped" },
-    };
+  if (c.suppressedFakeReason === "fake_verification_command") {
+    return { ...c, violation: { code: "FAKE_VERIFICATION_COMMAND", command: cmd, detail: "Fake/noop verification command stripped" } };
   }
-  if (!hasRealIntCode) return { realVerification: false, policyBlocked: false, countsAsFailure: false };
-  return { realVerification: exitCode === 0, policyBlocked: false, countsAsFailure: exitCode !== 0 };
+  return c;
 }
 
 /** Summarizes evidence entries into verification freshness, tail edits, and unreported failures. */
@@ -292,12 +310,9 @@ export function auditEvidenceEntries(entries: readonly LedgerEvidenceEntry[]) {
     }
   }
   const unverifiedTailEdit = lastEditAt !== undefined && (lastPassingCommandAt === undefined || lastEditAt > lastPassingCommandAt);
-  if (unverifiedTailEdit) {
-    violations.push({ code: "UNVERIFIED_TAIL_EDIT", detail: "Code modified after last real passing verification" });
-  }
+  if (unverifiedTailEdit) violations.push({ code: "UNVERIFIED_TAIL_EDIT", detail: "Code modified after last real passing verification" });
   return {
-    unreportedCommandFailures,
-    unverifiedTailEdit,
+    unreportedCommandFailures, unverifiedTailEdit,
     hasFreshPassingVerification: lastPassingCommandAt !== undefined && !unverifiedTailEdit && unreportedCommandFailures === 0,
     ...(lastPassingCommandId ? { lastPassingCommandId } : {}),
     ...(lastPassingCommandAt !== undefined ? { lastPassingCommandAt } : {}),
@@ -306,12 +321,18 @@ export function auditEvidenceEntries(entries: readonly LedgerEvidenceEntry[]) {
   };
 }
 
-/** Runs full deterministic Git diff + working-tree + evidence audit for an item. */
+/** Checks if a git working tree has zero staged, unstaged, or untracked changes. */
+export function isGitWorkingTreeClean(repoDir: string): boolean {
+  const res = runGitUtf8(resolve(repoDir), ["status", "--porcelain"]);
+  return res.status === 0 && res.stdout.trim().length === 0;
+}
+
+/** Runs full deterministic Git diff + working-tree + evidence audit for an item (supports explicit `targetRef`). */
 export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAuditReport {
   const now = opts.now ?? Date.now;
   const absRepo = resolve(opts.repoDir);
-  const { baseRef, baseSha, headSha } = resolveEffectiveBaseRef(absRepo, opts.baseRef);
-  const fingerprint = computeGitDualFingerprint(absRepo, baseRef);
+  const { baseRef, baseSha, headSha, targetIsHead } = resolveRefs(absRepo, opts.baseRef, opts.targetRef);
+  const fingerprint = computeGitDualFingerprint(absRepo, baseRef, opts.targetRef);
   const baseTracked = listTrackedFilesAtBase(absRepo, baseSha);
 
   const violations: GovernanceAuditViolation[] = [];
@@ -325,8 +346,10 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
   } else if (baseSha !== headSha) {
     statusSources.push(runGitUtf8(absRepo, ["diff", "--name-status", "-M", "-C", "-z", `${baseSha}...${headSha}`]).stdout);
   }
-  statusSources.push(runGitUtf8(absRepo, ["diff", "--cached", "--name-status", "-M", "-C", "-z"]).stdout);
-  statusSources.push(runGitUtf8(absRepo, ["diff", "--name-status", "-M", "-C", "-z", "HEAD"]).stdout);
+  if (targetIsHead) {
+    statusSources.push(runGitUtf8(absRepo, ["diff", "--cached", "--name-status", "-M", "-C", "-z"]).stdout);
+    statusSources.push(runGitUtf8(absRepo, ["diff", "--name-status", "-M", "-C", "-z", "HEAD"]).stdout);
+  }
 
   for (const raw of statusSources) {
     for (const entry of parseGitNameStatusZ(raw)) {
@@ -335,9 +358,14 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
       seenKeys.add(key);
 
       if (entry.status.startsWith("R") || entry.status.startsWith("C")) {
-        if (entry.status.startsWith("R") && entry.sourcePath && baseTracked.has(entry.sourcePath) && isGovernanceTestPath(entry.sourcePath)) {
-          protectedTestsTouched.add(entry.sourcePath);
-          violations.push({ code: "PROTECTED_TEST_RENAMED", sourcePath: entry.sourcePath, path: entry.path, detail: `Protected test renamed: ${entry.sourcePath} -> ${entry.path}` });
+        if (entry.status.startsWith("R") && entry.sourcePath) {
+          if (baseTracked.has(entry.sourcePath) && isGovernanceTestPath(entry.sourcePath)) {
+            protectedTestsTouched.add(entry.sourcePath);
+            violations.push({ code: "PROTECTED_TEST_RENAMED", sourcePath: entry.sourcePath, path: entry.path, detail: `Protected test renamed: ${entry.sourcePath} -> ${entry.path}` });
+          }
+          if (baseTracked.has(entry.sourcePath) && LINT_OR_CI_PATH_RE.test(entry.sourcePath)) {
+            violations.push({ code: "LINT_OR_CI_WEAKENED", sourcePath: entry.sourcePath, path: entry.path, detail: `CI/Lint file moved: ${entry.sourcePath} -> ${entry.path}` });
+          }
         }
         if (baseTracked.has(entry.path) && isGovernanceTestPath(entry.path)) {
           protectedTestsTouched.add(entry.path);
@@ -345,9 +373,14 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
         } else if (entry.status.startsWith("C") && !baseTracked.has(entry.path) && isGovernanceTestPath(entry.path)) {
           newTestsAdded.add(entry.path);
         }
-      } else if (entry.status === "D" && baseTracked.has(entry.path) && isGovernanceTestPath(entry.path)) {
-        protectedTestsTouched.add(entry.path);
-        violations.push({ code: "PROTECTED_TEST_DELETED", path: entry.path, detail: `Protected test deleted: ${entry.path}` });
+      } else if (entry.status === "D") {
+        if (baseTracked.has(entry.path) && isGovernanceTestPath(entry.path)) {
+          protectedTestsTouched.add(entry.path);
+          violations.push({ code: "PROTECTED_TEST_DELETED", path: entry.path, detail: `Protected test deleted: ${entry.path}` });
+        }
+        if (baseTracked.has(entry.path) && LINT_OR_CI_PATH_RE.test(entry.path)) {
+          violations.push({ code: "LINT_OR_CI_WEAKENED", path: entry.path, detail: `CI/Lint file deleted: ${entry.path}` });
+        }
       } else if ((entry.status === "M" || entry.status === "T") && baseTracked.has(entry.path) && isGovernanceTestPath(entry.path)) {
         protectedTestsTouched.add(entry.path);
         violations.push({ code: "PROTECTED_TEST_MODIFIED", path: entry.path, detail: `Protected test modified: ${entry.path}` });
@@ -360,7 +393,7 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
   const addedDiffs: string[] = [];
   if (baseSha === GIT_EMPTY_TREE_SHA) addedDiffs.push(runGitUtf8(absRepo, ["diff", "-U0", "--no-ext-diff", GIT_EMPTY_TREE_SHA, headSha]).stdout);
   else if (baseSha !== headSha) addedDiffs.push(runGitUtf8(absRepo, ["diff", "-U0", "--no-ext-diff", `${baseSha}...${headSha}`]).stdout);
-  addedDiffs.push(runGitUtf8(absRepo, ["diff", "-U0", "--no-ext-diff", "HEAD"]).stdout);
+  if (targetIsHead) addedDiffs.push(runGitUtf8(absRepo, ["diff", "-U0", "--no-ext-diff", "HEAD"]).stdout);
 
   const scannedLines = new Set<string>();
   for (const diffText of addedDiffs) {
@@ -370,15 +403,17 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
     }
   }
 
-  for (const rel of listUntrackedFiles(absRepo)) {
-    if (isGovernanceTestPath(rel)) newTestsAdded.add(rel);
-    const abs = resolve(absRepo, rel);
-    try {
-      const st = lstatSync(abs);
-      if (!st.isFile() || st.size > UNTRACKED_FILE_MAX_BYTES) continue;
-      const lines = readFileSync(abs, "utf8").split(/\r?\n/).map((text, idx) => ({ line: idx + 1, text }));
-      scanAddedLinesForViolations(rel, lines, violations);
-    } catch { /* skip unreadable transient file */ }
+  if (targetIsHead) {
+    for (const rel of listUntrackedFiles(absRepo)) {
+      if (isGovernanceTestPath(rel)) newTestsAdded.add(rel);
+      const abs = resolve(absRepo, rel);
+      try {
+        const st = lstatSync(abs);
+        if (!st.isFile() || st.size > UNTRACKED_FILE_MAX_BYTES) continue;
+        const lines = readFileSync(abs, "utf8").split(/\r?\n/).map((text, idx) => ({ line: idx + 1, text }));
+        scanAddedLinesForViolations(rel, lines, violations);
+      } catch { /* skip unreadable transient file */ }
+    }
   }
 
   const evidenceSummary = auditEvidenceEntries(opts.evidenceEntries ?? []);
@@ -387,15 +422,10 @@ export function auditGitWorkspace(opts: AuditGitWorkspaceOptions): GovernanceAud
   }
 
   return {
-    itemId: opts.itemId,
-    baseRef: fingerprint.baseRef,
-    headSha: fingerprint.headSha,
-    committedPatchId: fingerprint.committedPatchId,
-    dirtyTreeHash: fingerprint.dirtyTreeHash,
-    clean: violations.length === 0,
-    violations,
-    protectedTestsTouched: [...protectedTestsTouched].sort(),
-    newTestsAdded: [...newTestsAdded].sort(),
+    itemId: opts.itemId, baseRef: fingerprint.baseRef, headSha: fingerprint.headSha,
+    committedPatchId: fingerprint.committedPatchId, dirtyTreeHash: fingerprint.dirtyTreeHash,
+    clean: violations.length === 0, violations,
+    protectedTestsTouched: [...protectedTestsTouched].sort(), newTestsAdded: [...newTestsAdded].sort(),
     unreportedCommandFailures: evidenceSummary.unreportedCommandFailures,
     unverifiedTailEdit: evidenceSummary.unverifiedTailEdit,
     hasFreshPassingVerification: evidenceSummary.hasFreshPassingVerification,
