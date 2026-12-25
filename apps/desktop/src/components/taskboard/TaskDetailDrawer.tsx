@@ -1,60 +1,20 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle,
-  ArrowUpRight,
-  Bot,
-  Check,
-  CheckCircle2,
-  Clock,
-  Cloud,
-  CloudOff,
-  Copy,
-  Edit3,
-  ExternalLink,
-  Eye,
-  FileText,
-  GitBranch,
-  Hash,
-  RefreshCw,
-  Send,
-  Sparkles,
-  Target,
-  Trash2,
-  User,
-  X,
+  AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, Clock, Cloud, CloudOff, Copy, Edit3, ExternalLink,
+  Eye, FileText, GitBranch, Hash, RefreshCw, Send, Sparkles, Target, Trash2, User, X,
 } from "lucide-react";
-import type { Agent, Device, TaskExecutor } from "@herdr-pocket/protocol";
+import type { Agent, Device, GovernanceItemSummary, TaskExecutor } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "../../lib/bridge";
 import { RichMarkdown } from "../../lib/markdown";
 import type { BoardSync, TaskCard, TaskPriority, TaskStatus } from "../../lib/taskBoardStore";
-import {
-  type DetailDraftState,
-  type DetailEditableField,
-  type TaskTraceSyncPresentation,
-} from "../../lib/taskSyncUi";
+import { type DetailDraftState, type DetailEditableField, type TaskTraceSyncPresentation } from "../../lib/taskSyncUi";
 import { VendorIcon } from "../MascotAndVendor";
-import {
-  PocketBadge,
-  PocketButton,
-  PocketIconButton,
-  PocketInput,
-  PocketModal,
-  PocketSelect,
-  PocketTextarea,
-  useToast,
-} from "../PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketTextarea, useToast } from "../PocketUI";
+import { GovernanceAuditBadge } from "./GovernanceAuditBadge";
 import { MiniDatePicker } from "./MiniDatePicker";
 import {
-  DEFAULT_VISIBLE_TRACE_MESSAGES,
-  PRIORITY_META,
-  SOURCE_META,
-  STATUS_LABEL,
-  STATUS_ORDER,
-  TOGGLE_DONE_STATUS,
-  buildTaskTimelineEntries,
-  computeQuickRescheduleTargets,
-  formatTimestampFull,
-  formatTimestampShort,
+  DEFAULT_VISIBLE_TRACE_MESSAGES, PRIORITY_META, SOURCE_META, STATUS_LABEL, STATUS_ORDER, TOGGLE_DONE_STATUS,
+  buildTaskTimelineEntries, computeQuickRescheduleTargets, formatTimestampFull, formatTimestampShort,
 } from "./calendarUtils";
 import { formatTaskDetailSourceRef, resolveTaskExecutor } from "./taskCalendarFilter";
 
@@ -91,6 +51,9 @@ export interface TaskDetailDrawerProps {
   dispatchAgentKey: string;
   dispatchBusy: boolean;
   scheduleBlock: ReactNode;
+  governanceSummary?: GovernanceItemSummary | null;
+  governanceBusy?: boolean;
+  onRefreshGovernance?: () => void;
   onClose: () => void;
   onUpdateTask: (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => void;
   onExecutorChange?: (executor: TaskExecutor) => void;
@@ -121,6 +84,9 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   dispatchAgentKey,
   dispatchBusy,
   scheduleBlock,
+  governanceSummary,
+  governanceBusy,
+  onRefreshGovernance,
   onClose,
   onUpdateTask,
   onExecutorChange,
@@ -673,6 +639,9 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                 )}
                 {renderRemoteHint("notes")}
               </section>
+
+              {/* Deterministic Governance Verdict & Merge Lock Badge */}
+              <GovernanceAuditBadge itemId={task.id} summary={governanceSummary} busy={governanceBusy} onRefresh={onRefreshGovernance} />
 
               {/* AI Execution Trace & Timeline Card */}
               <section

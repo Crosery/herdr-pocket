@@ -3484,39 +3484,21 @@ export class Relay {
         const epLower = (matched?.endpoint ?? targetEp).toLowerCase();
 
         if (matched) {
-          if (kind === "feishu") {
-            sendJson(res, 200, await this.feishuBridge.testConnector(matched.id));
-            return;
-          }
-          if (kind === "qq" || epLower.startsWith("qq://")) {
-            if (this.config.getConnectorSecret(matched.id)?.kind === "qq" || epLower.startsWith("qq://")) {
-              sendJson(res, 200, await this.qqBridge.testConnector(matched.id));
-              return;
-            }
-          }
-          if (kind === "wecom" || epLower.startsWith("wecom://")) {
-            if (this.config.getConnectorSecret(matched.id)?.kind === "wecom" || epLower.startsWith("wecom://")) {
-              sendJson(res, 200, await this.wecomBridge.testConnector(matched.id));
-              return;
-            }
-          }
-          if (kind === "dingtalk" || epLower.startsWith("dingtalk://")) {
-            if (this.config.getConnectorSecret(matched.id)?.kind === "dingtalk" || epLower.startsWith("dingtalk://")) {
-              sendJson(res, 200, await this.dingtalkBridge.testConnector(matched.id));
-              return;
-            }
-          }
-          if (kind === "wechat" && !epLower.startsWith("wecom://")) {
-            if (this.config.getConnectorSecret(matched.id)?.kind === "wechat" || /ilinkai\.weixin\.qq\.com/i.test(epLower)) {
-              sendJson(res, 200, await this.wechatBridge.testConnector(matched.id));
-              return;
-            }
-          }
+          const secKind = this.config.getConnectorSecret(matched.id)?.kind;
+          if (kind === "feishu") { sendJson(res, 200, await this.feishuBridge.testConnector(matched.id)); return; }
+          if ((kind === "qq" || epLower.startsWith("qq://")) && (secKind === "qq" || epLower.startsWith("qq://"))) { sendJson(res, 200, await this.qqBridge.testConnector(matched.id)); return; }
+          if ((kind === "wecom" || epLower.startsWith("wecom://")) && (secKind === "wecom" || epLower.startsWith("wecom://"))) { sendJson(res, 200, await this.wecomBridge.testConnector(matched.id)); return; }
+          if ((kind === "dingtalk" || epLower.startsWith("dingtalk://")) && (secKind === "dingtalk" || epLower.startsWith("dingtalk://"))) { sendJson(res, 200, await this.dingtalkBridge.testConnector(matched.id)); return; }
+          if (kind === "wechat" && !epLower.startsWith("wecom://") && (secKind === "wechat" || /ilinkai\.weixin\.qq\.com/i.test(epLower))) { sendJson(res, 200, await this.wechatBridge.testConnector(matched.id)); return; }
         }
       }
       const result = await this.connectorTester.check(target);
       sendJson(res, 200, result);
       return;
+    }
+    if (path.startsWith("/v1/assistant/governance")) {
+      const { handleGovernanceRoutes } = await import("./assistant/governanceRoutes.ts");
+      if (await handleGovernanceRoutes({ req, res, path, httpServer: this.http, dbPath: this.opts.dbPath, storeKey: this.store, readJson, sendJson, sendError })) return;
     }
     if (await handleConnectorQuickAuthRoutes({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name,

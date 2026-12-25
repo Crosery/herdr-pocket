@@ -1,45 +1,23 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix as posixPath, relative, resolve, sep } from "node:path";
+import type { GovernanceRole } from "@herdr-pocket/protocol";
+import { evaluateGovernanceRoleToolPolicy, type GovernanceRolePolicyDecision } from "./governanceRolePolicy.ts";
 
-/** Maximum object nesting depth inspected when scanning ACP tool inputs for blocked patterns. */
+export { evaluateGovernanceRoleToolPolicy, type GovernanceRolePolicyDecision };
+
+/** Maximum object nesting depth, node budget, char budget, symlink hops, and shell nesting depth. */
 export const MAX_TOOL_INPUT_SCAN_DEPTH = 6;
-/** Maximum nodes traversed in a single ACP tool input payload to avoid CPU/memory amplification. */
 export const MAX_TOOL_INPUT_SCAN_NODES = 128;
-/** Maximum aggregated character length scanned per permission check. */
 export const MAX_TOOL_INPUT_SCAN_CHARS = 16_384;
-/** Maximum manual readlink hops when resolving a dangling symlink target before failing closed. */
 const MAX_SYMLINK_HOPS = 16;
-/** Maximum nested shell-command recursion depth (`sh -c`, `eval`, `$(...)`, `<(...)`). */
 const MAX_SHELL_NESTING_DEPTH = 4;
 
-export interface AcpToolPolicyOption {
-  optionId: string;
-  kind?: string;
-  name?: string;
-}
-
-export interface AcpToolPolicyTarget {
-  kind?: string;
-  title?: string;
-  rawInput?: unknown;
-  locations?: readonly string[];
-  cwd?: string;
-}
-
-export interface AcpToolPolicyOptions {
-  /** Working directory of the ACP session used for resolving relative paths and blocking symlink escapes. */
-  cwd?: string;
-}
-
-export type AcpToolPolicyDecision =
-  | { outcome: "selected"; optionId: string }
-  | { outcome: "cancelled" };
-
-export interface AcpToolDangerResult {
-  dangerous: boolean;
-  reason?: string;
-}
+export interface AcpToolPolicyOption { optionId: string; kind?: string; name?: string }
+export interface AcpToolPolicyTarget { kind?: string; title?: string; rawInput?: unknown; locations?: readonly string[]; cwd?: string }
+export interface AcpToolPolicyOptions { cwd?: string }
+export type AcpToolPolicyDecision = { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
+export interface AcpToolDangerResult { dangerous: boolean; reason?: string }
 
 const BLOCKED_TOOL_KINDS = new Set(["delete", "unsafe"]);
 
@@ -1231,23 +1209,11 @@ export function evaluateAssistantToolPermission(req: {
   rawInput?: unknown;
   locations?: readonly string[];
   cwd?: string;
+  governanceRole?: GovernanceRole;
 }): AcpToolPolicyDecision {
-  const check = isDangerousToolForFullAuto(
-    {
-      kind: req.tool.kind,
-      title: req.tool.title,
-      rawInput: req.rawInput,
-      locations: req.locations,
-      cwd: req.cwd,
-    },
-    { cwd: req.cwd },
-  );
-  if (check.dangerous) {
-    return { outcome: "cancelled" };
-  }
+  const target: AcpToolPolicyTarget = { kind: req.tool.kind, title: req.tool.title, rawInput: req.rawInput, locations: req.locations, cwd: req.cwd };
+  if (req.governanceRole && !evaluateGovernanceRoleToolPolicy(req.governanceRole, target).allowed) return { outcome: "cancelled" };
+  if (isDangerousToolForFullAuto(target, { cwd: req.cwd }).dangerous) return { outcome: "cancelled" };
   const optionId = pickAutoAllowOptionId(req.options);
-  if (!optionId) {
-    return { outcome: "cancelled" };
-  }
-  return { outcome: "selected", optionId };
+  return optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
 }

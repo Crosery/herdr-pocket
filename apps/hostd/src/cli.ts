@@ -144,19 +144,8 @@ import {
   PEER_INTERRUPT_SETTLE_POLLS,
   resolvePeerDeliveryFlags,
 } from "./peers.ts";
-import {
-  MAX_SPLIT_PANES,
-  ONE_PANE,
-  SPATIAL_ERROR_CODES,
-  SpatialControlError,
-  THREAD_READ_MIN_BYTES,
-  THREAD_READ_RESULT_MAX_BYTES,
-  encodeThreadPointer,
-  isThreadPointer,
-  parseGridSpec,
-  type SpatialTabLayout,
-  type ThreadReadResult,
-} from "./spatialLayout.ts";
+import { MAX_SPLIT_PANES, ONE_PANE, SPATIAL_ERROR_CODES, SpatialControlError, THREAD_READ_MIN_BYTES, THREAD_READ_RESULT_MAX_BYTES, encodeThreadPointer, isThreadPointer, parseGridSpec, type SpatialTabLayout, type ThreadReadResult } from "./spatialLayout.ts";
+import { itemGovernanceCommand } from "./cliItemGovernance.ts";
 
 // ---------------------------------------------------------------------------
 // Command & Plugin Registry (self-describing tree for help & capabilities)
@@ -501,6 +490,8 @@ async function main(): Promise<void> {
     case "tasks":
     case "task":
       return tasksCommand(rest, leadingFlags);
+    case "item":
+      return itemGovernanceCommand(rest, leadingFlags);
     case "where":
       return peerCommand("where", rest, leadingFlags);
     case "whoami":
