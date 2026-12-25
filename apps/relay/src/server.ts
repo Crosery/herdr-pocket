@@ -2974,19 +2974,13 @@ export class Relay {
       return;
     }
     if (await handlePluginModelRoutes({ req, res, path, catalogService: this.pluginModelCatalog, capabilityLearner: this.pluginCapabilityLearner, readJson, sendJson, sendError })) return;
+    if (await this.assistant.handleProjectBotHttp({ req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError })) return;
     if (path === "/v1/assistant/plugins/configs" && req.method === "GET") {
-      const enabledPlugins = this.assistant.settings().plugins ?? {};
+      const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
       const configs = this.config.getPluginConfigViews();
       const health: Record<string, Awaited<ReturnType<AssistantPluginRuntime["healthCheck"]>>> = {};
-      for (const def of this.assistantPluginRuntime.listPlugins()) {
-        health[def.manifest.id] = await this.assistantPluginRuntime.healthCheck(def.manifest.id, {
-          herdr: true,
-          uniflo: true,
-          ...enabledPlugins,
-        });
-      }
-      sendJson(res, 200, { configs, health });
-      return;
+      for (const def of this.assistantPluginRuntime.listPlugins()) health[def.manifest.id] = await this.assistantPluginRuntime.healthCheck(def.manifest.id, enabledPlugins);
+      sendJson(res, 200, { configs, health }); return;
     }
     const pluginCfgMatch = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/(config|test)$/.exec(path);
     if (pluginCfgMatch && req.method === "POST") {

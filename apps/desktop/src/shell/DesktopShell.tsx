@@ -122,27 +122,17 @@ import {
   type PaletteFileHit,
 } from "./paletteAgents";
 import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
-import {
-  flushHostNow,
-  pullHostDocNow,
-  registerPendingSplitPlacement,
-  registerPendingTabPlacement,
-  syncHostNow,
-  useHerdrDocSync,
-} from "./herdrDocSync";
+import { flushHostNow, pullHostDocNow, registerPendingSplitPlacement, registerPendingTabPlacement, syncHostNow, useHerdrDocSync } from "./herdrDocSync";
 import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
 import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
+import { ProjectBotDrawer } from "../components/ProjectBotDrawer";
+import { PROJECT_BOT_ENTER_EVENT } from "../lib/projectBotClient";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
-import {
-  clearPendingRemoteFocus,
-  consumeRemoteChangedAgentModeKeys,
-  resolveSyncedAgentPaneMode,
-  syncedUiStateStore,
-} from "../lib/uiStateSync";
+import { clearPendingRemoteFocus, consumeRemoteChangedAgentModeKeys, resolveSyncedAgentPaneMode, syncedUiStateStore } from "../lib/uiStateSync";
 import {
   activeTabIdForSpace,
   applyRemoteFocusPositionToShell,
@@ -2492,6 +2482,19 @@ export const DesktopShell = memo(function DesktopShell({
   );
 
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  useEffect(() => {
+    const onEnterProject = (ev: Event) => {
+      const bot = (ev as CustomEvent<{ repoPath?: string; name?: string }>).detail;
+      shellStore.set({ workbenchMode: "work" });
+      const targetPath = bot?.repoPath?.trim().toLowerCase();
+      if (targetPath) {
+        const hit = allAgents(liveStore.get().agents).find((a) => (a.cwd || "").trim().toLowerCase().startsWith(targetPath));
+        if (hit) openAgentTab(hit.key, canUseChatUi(hit) ? "chat" : "term");
+      }
+    };
+    window.addEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
+    return () => window.removeEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
+  }, []);
 
   return (
     <div
@@ -2533,38 +2536,17 @@ export const DesktopShell = memo(function DesktopShell({
 
       <DesktopShellLiveSync />
       {palette ? (
-        <DesktopPaletteHost
-          mode={palette}
-          collapsed={collapsed}
-          onClose={handleClosePalette}
-          onToggleSidebar={onToggleSidebar}
-          onPairPhone={onPairPhone}
-          onConnectRelay={onConnectRelay}
-          onReopenGuide={onReopenGuide}
-          onAddComputer={handleOpenAddComputer}
-          onOpenHelp={handleOpenHelp}
-          onNewAgent={newAgent}
-          onNewSpace={newSpace}
-          onSpawnTerminal={handleShellNewTerminal}
-          onSplitFocusedTerminal={splitFocusedTerminal}
-          onJumpUrgent={jumpUrgentAgent}
-          cachedContentSearch={cachedContentSearch}
-          onDeepSearch={handleDeepPaletteSearch}
-        />
+        <DesktopPaletteHost mode={palette} collapsed={collapsed} onClose={handleClosePalette} onToggleSidebar={onToggleSidebar} onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onReopenGuide={onReopenGuide} onAddComputer={handleOpenAddComputer} onOpenHelp={handleOpenHelp} onNewAgent={newAgent} onNewSpace={newSpace} onSpawnTerminal={handleShellNewTerminal} onSplitFocusedTerminal={splitFocusedTerminal} onJumpUrgent={jumpUrgentAgent} cachedContentSearch={cachedContentSearch} onDeepSearch={handleDeepPaletteSearch} />
       ) : null}
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
       <QuotaAlertDock variant="desktop" />
       <SessionRecoveryModal />
+      <ProjectBotDrawer />
       <ModifierChordHud />
       <PocketDroplet />
       {helpOpen ? <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /> : null}
-      <SettingsFrame
-        onPairPhone={onPairPhone}
-        onConnectRelay={onConnectRelay}
-        onAddComputer={handleOpenAddComputer}
-        onReopenGuide={handleReopenGuideFromSettings}
-      />
+      <SettingsFrame onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onAddComputer={handleOpenAddComputer} onReopenGuide={handleReopenGuideFromSettings} />
       {create !== null ? <DesktopCreateAgentHost create={create} onClose={handleCloseCreate} /> : null}
       {addComputer ? <AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /> : null}
     </div>
