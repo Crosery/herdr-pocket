@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
+import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
 import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
@@ -2110,46 +2111,14 @@ export function AssistantSocialAccountsSpace() {
             </div>
           </div>
         ) : (
-          <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
-            <div className="v3-social-guide-box">
-              <strong>快速接入步骤</strong>
-              <ol>
-                {activeSpec.steps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">名称</label>
-              <PocketInput
-                value={connLabel}
-                onChange={(e) => setConnLabel(e.target.value)}
-                placeholder={`例如：${activeSpec.name}工作群`}
-              />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">{activeSpec.endpointLabel}</label>
-              <PocketInput
-                mono
-                value={connEndpoint}
-                onChange={(e) => setConnEndpoint(e.target.value)}
-                placeholder={activeSpec.endpointPlaceholder}
-              />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">备注（可选）</label>
-              <PocketInput
-                value={connNote}
-                onChange={(e) => setConnNote(e.target.value)}
-                placeholder="例如：仅提醒 @我 的消息"
-              />
-            </div>
-            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-              <PocketButton size="sm" variant="primary" disabled={saving || !cfg} onClick={() => void handleAddConnector()}>
-                保存并连接
-              </PocketButton>
-            </div>
-          </div>
+          <SettingsNonImConnectorDetail
+            kind={activeSpec.kind} name={activeSpec.name} endpointLabel={activeSpec.endpointLabel}
+            endpointPlaceholder={activeSpec.endpointPlaceholder} steps={activeSpec.steps}
+            connLabel={connLabel} connEndpoint={connEndpoint} connNote={connNote}
+            saving={saving} disabled={!cfg}
+            onChangeLabel={setConnLabel} onChangeEndpoint={setConnEndpoint} onChangeNote={setConnNote}
+            onSaveManual={() => void handleAddConnector()}
+          />
         )}
       </div>
       </div>
@@ -2258,7 +2227,7 @@ export function AssistantSocialAccountsSpace() {
                   <span className="v3-social-platform-sub">{spec.tagline}</span>
                 </div>
                 <span className="v3-social-platform-right">
-                  <span>{linked ? "已接入" : spec.qrPlatform ? "扫码接入" : "凭证接入"}</span>
+                  <span>{linked ? "已接入" : spec.qrPlatform ? "扫码接入" : "一键接入"}</span>
                   <ChevronRight size={14} />
                 </span>
               </button>
@@ -2266,6 +2235,7 @@ export function AssistantSocialAccountsSpace() {
           })}
         </div>
       </div>
+      <SettingsQuickServiceStrip disabled={!cfg} />
     </div>
   );
 }

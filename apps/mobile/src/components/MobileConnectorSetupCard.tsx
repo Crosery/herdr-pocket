@@ -12,8 +12,10 @@ import {
   formatUnlockedConnectorToolLabel,
   getUnlockedToolsForConnectorKind,
   resolveConnectorQrPlatform,
+  resolveDefaultConnectorQuickAuthMode,
   sanitizeConnectorSetupCard,
   type AssistantConnectorKind,
+  type ConnectorQuickAuthPreset,
   type ConnectorSetupCardPayload,
   type ConnectorSetupSubmitPayload,
   type ConnectorSetupSubmitResult,
@@ -28,6 +30,7 @@ import {
 } from "../lib/connectorSetupClient";
 import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
 import { MobileConnectorInlineQrPanel, type MobileQrRendererComponent } from "./MobileConnectorInlineQrPanel";
+import { MobileConnectorQuickAuthPanel } from "./MobileConnectorQuickAuthPanel";
 
 type ConnectorIconName = ComponentProps<typeof MaterialCommunityIcons>["name"];
 const FALLBACK_PALETTE = makePalette(false);
@@ -76,6 +79,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   const [manualExpanded, setManualExpanded] = useState(false);
   const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
   const [userOAuthDone, setUserOAuthDone] = useState(false);
+  const [managedWebhookUrl, setManagedWebhookUrl] = useState<string | null>(null);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const f of card.fields) {
@@ -221,8 +225,63 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   const isConnected = effectiveCard.status === "connected";
   const isCancelled = effectiveCard.status === "cancelled";
   const errorText = localError ?? (effectiveCard.status === "failed" ? effectiveCard.statusMessage ?? "校验未通过，请修改后重试" : null);
-  const qrPlatform = effectiveCard.qrPlatform ?? (effectiveCard.quickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
-  const isQrFirst = effectiveCard.quickAuthMode === "qr" && Boolean(qrPlatform);
+  const resolvedQuickAuthMode = effectiveCard.quickAuthMode ?? resolveDefaultConnectorQuickAuthMode(effectiveCard.connectorKind);
+  const qrPlatform = effectiveCard.qrPlatform ?? (resolvedQuickAuthMode === "qr" ? resolveConnectorQrPlatform(effectiveCard.connectorKind) : undefined);
+  const isQrFirst = resolvedQuickAuthMode === "qr" && Boolean(qrPlatform);
+  const isQuickAuthFirst =
+    !isQrFirst &&
+    (resolvedQuickAuthMode === "device_flow" ||
+      resolvedQuickAuthMode === "oauth_link" ||
+      resolvedQuickAuthMode === "auto_discover" ||
+      resolvedQuickAuthMode === "managed_webhook");
+  const hasQuickAuthHero = isQrFirst || isQuickAuthFirst;
+
+  const handleApplyPreset = useCallback((preset: ConnectorQuickAuthPreset, opts?: { expandManual?: boolean }) => {
+    if (preset.endpoint) setValues((prev) => ({ ...prev, endpoint: preset.endpoint! }));
+    if (opts?.expandManual) setManualExpanded(true);
+  }, []);
+
+  const handleExpandManual = useCallback((prefill?: Record<string, string>) => {
+    if (prefill) setValues((prev) => ({ ...prev, ...prefill }));
+    setManualExpanded(true);
+  }, []);
+
+  const handleQuickAuthConnected = useCallback(
+    (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; maskedSecretHint?: string }) => {
+      if (info.webhookUrl) setManagedWebhookUrl(info.webhookUrl);
+      const readyAt = Date.now();
+      const connectorId = info.connectorId || effectiveCard.connectorId || `conn_${effectiveCard.connectorKind}_qa`;
+      const unlockedTools = effectiveCard.unlockedTools?.length
+        ? effectiveCard.unlockedTools
+        : getUnlockedToolsForConnectorKind(effectiveCard.connectorKind);
+      const nextCard = sanitizeConnectorSetupCard({
+        ...effectiveCard,
+        connectorId,
+        status: "connected",
+        statusMessage: info.statusMessage || "已一键连接 · 已自动恢复任务",
+        connectedAt: readyAt,
+        configuredVia: "inline_card",
+        unlockedTools,
+        ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+      });
+      setLocalCard(nextCard);
+      setManualExpanded(false);
+      onCardUpdated?.(nextCard);
+      if (effectiveCard.status !== "connected") {
+        publishMobileConnectorReadyEvent({
+          connectorId,
+          connectorKind: effectiveCard.connectorKind,
+          setupIds: [effectiveCard.setupId],
+          unlockedTools,
+          configuredVia: "inline_card",
+          readyAt,
+          ...(info.label ? { label: info.label } : {}),
+          ...(info.accountHint ? { accountHint: info.accountHint } : {}),
+        });
+      }
+    },
+    [effectiveCard, onCardUpdated],
+  );
 
   const handleQrConnected = useCallback(
     (info: { connectorId?: string; label?: string; accountHint?: string; flowKind: "bot" | "user_oauth" }) => {
@@ -319,6 +378,11 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               ))}
             </View>
           ) : null}
+          {managedWebhookUrl ? (
+            <View testID="mobile-connector-qa-webhook-result" style={{ padding: space.xs + 2, borderRadius: radius.sm, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: okBorder }}>
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>{managedWebhookUrl}</Text>
+            </View>
+          ) : null}
           {effectiveCard.connectorKind === "feishu" && effectiveCard.supportsUserOAuth ? (
             <View style={{ paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: okBorder, gap: space.xs }}>
               {userOAuthDone ? (
@@ -371,9 +435,21 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               onOpenExternalUrl={onOpenExternalUrl}
               onConnected={handleQrConnected}
             />
+          ) : isQuickAuthFirst ? (
+            <MobileConnectorQuickAuthPanel
+              card={effectiveCard}
+              mode={resolvedQuickAuthMode as "device_flow" | "oauth_link" | "auto_discover" | "managed_webhook"}
+              palette={p}
+              apiOptions={qrApiOptions}
+              pollIntervalMs={qrPollIntervalMs}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onApplyPreset={handleApplyPreset}
+              onExpandManual={handleExpandManual}
+              onConnected={handleQuickAuthConnected}
+            />
           ) : null}
 
-          {isQrFirst ? (
+          {hasQuickAuthHero ? (
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <Pressable
                 testID="mobile-connector-setup-toggle-manual"
@@ -395,7 +471,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
             </View>
           ) : null}
 
-          {!isQrFirst || manualExpanded ? (
+          {!hasQuickAuthHero || manualExpanded ? (
             <View testID="mobile-connector-setup-manual-form" style={{ gap: space.sm + 2 }}>
           {effectiveCard.fields.map((field) => {
             const currentVal = field.secret ? (secrets[field.key] ?? "") : (values[field.key] ?? field.defaultValue ?? "");
