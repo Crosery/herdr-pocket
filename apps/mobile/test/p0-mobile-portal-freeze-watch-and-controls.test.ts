@@ -73,11 +73,16 @@ const {
 } = await import("../src/lib/portalFreezeWatch.ts");
 const {
   MobileRouteMemory,
+  computeMobileZoomScale,
   detectMobileNetworkTopology,
+  enforceMobileRoutePreferenceOnActiveLink,
+  evictMobileDirectLinkForBypass,
   filterMobileEndpointsByPreference,
   mobileRouteKey,
   nextMobileFastReprobeDelayMs,
+  registerActiveMobileDirectLink,
   shouldSwitchMobileRoute,
+  unregisterActiveMobileDirectLink,
 } = await import("../src/lib/routeMemory.ts");
 const { MobilePortalControlsBar } = await import("../src/components/MobilePortalControlsBar.tsx");
 
@@ -136,9 +141,27 @@ describe("P0 Track 7: Mobile PortalFreezeWatch, RouteMemory & MobilePortalContro
     for (let i = 0; i < 30; i += 1) if (rl.allow(50_000 + i * 50)) passed += 1;
     assert.equal(passed, PORTAL_VIEWER_LOG_MAX_PER_MIN);
     assert.ok(logs.length >= 2);
+
+    // Idle static desktop survival: 15s with 1Hz heartbeat/pulse MUST trigger ZERO freeze banners & ZERO rebuilds!
+    let idleRebuilds = 0;
+    const fwIdle = new MobilePortalFreezeWatch({
+      portalId: "ptl-mob-idle",
+      nowMs: 100_000,
+      callbacks: { onRebuildSurface: () => { idleRebuilds += 1; } },
+    });
+    fwIdle.recordRenderedFrame(100_050);
+    for (let sec = 1; sec <= 15; sec += 1) {
+      const now = 100_050 + sec * 1_000;
+      fwIdle.recordHeartbeat(now);
+      fwIdle.recordPulse({ kind: "portal_pulse", portalId: "ptl-mob-idle", encoderFrames: 1, inputSeq: 0, mode: "sharp_hold", at: now }, now);
+      const res = fwIdle.evaluate(now);
+      assert.equal(res.cause, null, `15s static idle heartbeat at ${sec}s must never false-freeze`);
+      assert.equal(res.rebuilt, false);
+    }
+    assert.equal(idleRebuilds, 0);
   });
 
-  test("2. MobileRouteMemory handles hotspot/VPN-over-WiFi, 7-day TTL, 1.3x hysteresis, fast reprobe & pure-Chinese RoutePreference", () => {
+  test("2. MobileRouteMemory persists 7-day storage, enforces 1.3x hysteresis in rankEndpoints, active-link preference enforcement & real zoom scale math", async () => {
     const hotspot = detectMobileNetworkTopology({ interfaceNames: ["bridge100", "ap1"] });
     assert.equal(hotspot.isPersonalHotspot, true);
     const vpnWifi = detectMobileNetworkTopology({ interfaceNames: ["en0", "utun3"], wifiConnected: true, localAddrs: ["100.64.5.9"] });
@@ -151,8 +174,13 @@ describe("P0 Track 7: Mobile PortalFreezeWatch, RouteMemory & MobilePortalContro
       [...DIRECT_FAST_REPROBE_DELAYS_MS],
     );
 
+    const backing = new Map<string, string>();
+    const asyncStorage = {
+      getItem: async (k: string) => backing.get(k) ?? null,
+      setItem: async (k: string, v: string) => { backing.set(k, v); },
+    };
     let clock = 500_000;
-    const mem = new MobileRouteMemory({ now: () => clock });
+    const mem = new MobileRouteMemory({ storage: asyncStorage, now: () => clock });
     const eps: DirectEndpoint[] = [
       { host: "198.51.100.12", port: 7421, kind: "lan" },
       { host: "100.64.88.2", port: 7421, kind: "vpn" },
@@ -164,12 +192,43 @@ describe("P0 Track 7: Mobile PortalFreezeWatch, RouteMemory & MobilePortalContro
 
     mem.recordSuccess("h1", "cell-5g", mobileRouteKey(eps[2]!), 22, clock);
     mem.recordFailure("h1", "cell-5g", mobileRouteKey(eps[1]!), clock);
-    const ranked = mem.rankEndpoints("h1", "cell-5g", eps, { nowMs: clock });
+    mem.setRoutePreference("no_tailnet");
+
+    // Re-hydrate in a fresh instance -> must restore 7-day routes & preference!
+    const restored = new MobileRouteMemory({ storage: null, now: () => clock });
+    await restored.attachStorage(asyncStorage);
+    assert.equal(restored.getRoutePreference(), "no_tailnet");
+    const ranked = restored.rankEndpoints("h1", "cell-5g", eps, { preference: "auto", nowMs: clock });
     assert.equal(ranked[0]!.host, "240e:3b7:200::8");
     assert.equal(ranked[2]!.host, "100.64.88.2");
 
+    // 1.3x hysteresis directly inside rankEndpoints: incumbent 100ms stays ahead of 85ms candidate!
+    restored.recordSuccess("h2", "wifi-a", mobileRouteKey(eps[0]!), 85, clock);
+    restored.recordSuccess("h2", "wifi-a", mobileRouteKey(eps[2]!), 100, clock + 50);
+    const hystRanked = restored.rankEndpoints("h2", "wifi-a", [eps[0]!, eps[2]!], { preference: "auto", nowMs: clock + 60 });
+    assert.equal(hystRanked[0]!.host, eps[2]!.host, "1.3x hysteresis must prevent flapping from 100ms incumbent to 85ms");
+
+    // Active link immediate enforcement + blackhole eviction
+    let closedVpn = 0;
+    let evictedLan = 0;
+    const fakeVpn = { open: true, kind: "vpn-p2p", close: () => { closedVpn += 1; }, evictForStall: () => {} };
+    const fakeLan = { open: true, kind: "lan-p2p", close: () => {}, evictForStall: () => { evictedLan += 1; } };
+    registerActiveMobileDirectLink("h-act", fakeVpn);
+    registerActiveMobileDirectLink("h-act", fakeLan);
+    assert.equal(enforceMobileRoutePreferenceOnActiveLink("h-act", "no_tailnet"), 1);
+    assert.equal(closedVpn, 1);
+    assert.equal(evictMobileDirectLinkForBypass("h-act"), 2);
+    assert.equal(evictedLan, 1);
+    unregisterActiveMobileDirectLink("h-act", fakeVpn);
+    unregisterActiveMobileDirectLink("h-act", fakeLan);
+
+    // Real frame/box zoom scale math (fit / fill / 1:1)
+    assert.equal(computeMobileZoomScale("fit", { width: 1920, height: 1080 }, { width: 400, height: 800 }), 1);
+    assert.ok(computeMobileZoomScale("fill", { width: 1920, height: 1080 }, { width: 400, height: 800 }) > 1.5);
+    assert.ok(computeMobileZoomScale("native", { width: 1920, height: 1080 }, { width: 400, height: 800 }) >= 2);
+
     clock += DIRECT_ROUTE_MEMORY_TTL_MS + 1;
-    assert.equal(mem.getEntry("h1", "cell-5g", mobileRouteKey(eps[2]!), clock), null);
+    assert.equal(restored.getEntry("h1", "cell-5g", mobileRouteKey(eps[2]!), clock), null);
   });
 
   test("3. MobilePortalControlsBar renders Light+Dark without expo-system-ui, supports 适应/填充/1:1, 发送并回车, hide-remote-cursor, sharp_hold & pure-Chinese route labels", () => {
@@ -243,5 +302,32 @@ describe("P0 Track 7: Mobile PortalFreezeWatch, RouteMemory & MobilePortalContro
       tapByLabel("立即重建画面");
       assert.equal(rebuilt, 1);
     }
+
+    // Read-only mode hides interactive-only 隐藏远端光标 while keeping zoom / 文字锐利优先 / route controls
+    const roTree = host.render(MobilePortalControlsBar, {
+      palette: makePalette(false),
+      insideFullscreen: false,
+      readOnlySpace: true,
+      cuInteractive: false,
+      keyboardOpen: false,
+      textInput: "",
+      onChangeText: () => {},
+      onSendText: () => {},
+      onSendQuickKey: () => {},
+      zoomMode: "fit" as PortalMobileZoomMode,
+      onSelectZoomMode: () => {},
+      hideRemoteCursor: false,
+      onToggleHideRemoteCursor: () => {},
+      sharpHoldActive: false,
+      onToggleSharpHold: () => {},
+      routePreference: "auto" as DirectRoutePreference,
+      onSelectRoutePreference: () => {},
+      freezeBanner: null,
+      onManualRebuild: () => {},
+    });
+    const roText = collectText(roTree);
+    assert.equal(roText.includes("隐藏远端光标"), false, "readOnlySpace must hide interactive-only hideRemoteCursor toggle");
+    assert.ok(roText.includes("文字锐利优先"));
+    assert.ok(roText.includes("适应"));
   });
 });

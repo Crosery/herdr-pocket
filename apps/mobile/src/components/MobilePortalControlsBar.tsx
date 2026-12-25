@@ -202,30 +202,32 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
           </Text>
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={hideRemoteCursor ? "显示远端光标" : "隐藏远端光标"}
-          accessibilityState={{ selected: hideRemoteCursor }}
-          onPress={onToggleHideRemoteCursor}
-          style={{
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 999,
-            backgroundColor: hideRemoteCursor ? p.accentContainer : p.surface2,
-            borderWidth: 1,
-            borderColor: hideRemoteCursor ? p.primary : p.divider,
-          }}
-        >
-          <Text
+        {!readOnlySpace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={hideRemoteCursor ? "显示远端光标" : "隐藏远端光标"}
+            accessibilityState={{ selected: hideRemoteCursor }}
+            onPress={onToggleHideRemoteCursor}
             style={{
-              fontSize: 11.5,
-              fontWeight: "600",
-              color: hideRemoteCursor ? p.accentText : p.ink,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: hideRemoteCursor ? p.accentContainer : p.surface2,
+              borderWidth: 1,
+              borderColor: hideRemoteCursor ? p.primary : p.divider,
             }}
           >
-            {hideRemoteCursor ? "已隐藏远端光标" : "隐藏远端光标"}
-          </Text>
-        </Pressable>
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "600",
+                color: hideRemoteCursor ? p.accentText : p.ink,
+              }}
+            >
+              {hideRemoteCursor ? "已隐藏远端光标" : "隐藏远端光标"}
+            </Text>
+          </Pressable>
+        ) : null}
 
         {DIRECT_ROUTE_PREFERENCE_OPTIONS.map((opt) => {
           const active = routePreference === opt.value;

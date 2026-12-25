@@ -122,6 +122,11 @@ export class MobilePortalFreezeWatch {
 
   recordPacketReceived(nowMs = Date.now()): void {
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, Math.floor(nowMs));
+    this.encoderAdvancedAtMs = 0;
+  }
+
+  recordHeartbeat(nowMs = Date.now()): void {
+    this.lastPulseAtMs = Math.max(this.lastPulseAtMs, Math.floor(nowMs));
   }
 
   recordPulse(pulse: PortalPulseMessage, nowMs = Date.now()): void {
@@ -129,7 +134,9 @@ export class MobilePortalFreezeWatch {
     this.lastPulseAtMs = t;
     if (pulse.encoderFrames > this.lastPulseEncoderFrames) {
       this.lastPulseEncoderFrames = pulse.encoderFrames;
-      if (this.encoderAdvancedAtMs === 0) this.encoderAdvancedAtMs = t;
+      if (pulse.encoderFrames > this.renderedFrames && this.encoderAdvancedAtMs === 0) {
+        this.encoderAdvancedAtMs = t;
+      }
     }
   }
 
@@ -290,6 +297,10 @@ export class MobilePortalInputWatch {
       this.oldestPendingAtMs = 0;
       this.bypassActive = false;
     }
+  }
+
+  recordPulseInputSeq(seq: number): void {
+    this.recordInputConfirmed(seq);
   }
 
   evaluate(nowMs = Date.now()): { blackhole: boolean; bypassActive: boolean; pendingMs: number } {

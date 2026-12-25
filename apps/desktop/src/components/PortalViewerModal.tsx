@@ -44,6 +44,7 @@ import {
 import {
   DIRECT_ROUTE_PREFERENCE_OPTIONS,
   PORTAL_SHARP_HOLD_PRESET,
+  formatRoutePreferenceLabel,
   normalizeDirectRoutePreference,
   type Agent,
   type BrowserSpaceOwnership,
@@ -53,7 +54,7 @@ import {
   type PortalItem,
   type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
-import { desktopRouteMemory } from "../lib/routeMemory";
+import { DirectFastReprobeScheduler, applyDesktopRoutePreferenceChange, desktopRouteMemory } from "../lib/routeMemory";
 import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClipboard } from "../lib/bridge";
@@ -81,7 +82,7 @@ import {
   updatePortalStreamConfig,
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
-import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
+import { ensureDirectLinkNow, getDirectLink, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openFileTab } from "../shell/shellStore";
 import {
@@ -263,7 +264,7 @@ function RevealExplorer({
             agent={agent}
           />
         ) : (
-          <div className="faint portal-empty-preview">点选左侧任意远程文件即可通过 P2P 直连预览</div>
+          <div className="faint portal-empty-preview">点选左侧任意远程文件即可通过直连预览</div>
         )}
       </div>
     </div>
@@ -634,15 +635,15 @@ export function PortalViewerModal({
   }, [canPreview, itemHostId, itemId, open]);
 
   const handleSelectRoutePref = (raw: string) => {
-    const next = desktopRouteMemory.setRoutePreference(normalizeDirectRoutePreference(raw));
+    const next = applyDesktopRoutePreferenceChange(hostId, raw, getDirectLink, ensureDirectLinkNow);
     setRoutePref(next);
-    if (next !== "relay_only" && hostId) ensureDirectLinkNow(hostId);
+    toast(`已切换为「${formatRoutePreferenceLabel(next)}」`);
   };
 
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
     const next = QUALITY_PRESETS.find((p) => p.id === nextId);
-    if (!next || !item || !item.canInteract) return;
+    if (!next || !item || !canPreview) return;
     void updatePortalStreamConfig(item.hostId, item.id, { fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor });
     void sendPortalInput(item.hostId, item.id, { type: "config", fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor, qualityMode: next.id } as unknown as PortalInputAction).catch(() => {});
   };
@@ -745,8 +746,14 @@ export function PortalViewerModal({
   const rttMs = transport.rttMs ?? relayRttMs;
   const handleRetryP2p = () => {
     ensureDirectLinkNow(hostId, true);
-    toast("正在尝试建立 P2P 直连…");
+    toast("正在尝试建立直连…");
   };
+  useEffect(() => {
+    if (!open || !hostId || transport.isDirect || routePref === "relay_only") return;
+    const sched = new DirectFastReprobeScheduler();
+    sched.schedule(() => ensureDirectLinkNow(hostId, false), () => desktopRouteMemory.getRoutePreference() !== "relay_only" && !getDirectLink(hostId)?.open);
+    return () => sched.stop();
+  }, [hostId, open, routePref, transport.isDirect]);
   const fpsStatusText =
     metrics.fps > 0 && !(heartbeat?.idle && metrics.fps <= 1)
       ? `${metrics.fps} fps · ${metrics.kbps} KB/s`
@@ -892,7 +899,7 @@ export function PortalViewerModal({
             <div className="portal-launch-card">
               <div className="portal-launch-title">
                 <FolderSearch size={15} />
-                <span>跨端打开或定位文件（支持 open / open -R 效果与 HTML 多资源 P2P 预览）</span>
+                <span>跨端打开或定位文件（支持 open / open -R 效果与 HTML 多资源直连预览）</span>
               </div>
               <div className="portal-launch-row">
                 <PocketInput
@@ -1541,7 +1548,7 @@ export function PortalViewerModal({
                   type="button"
                   className="portal-cap-pill accent"
                   style={{ cursor: "pointer" }}
-                  title="当前走中继传输，点击重试 P2P 直连"
+                  title="当前走中继传输，点击重试直连"
                   onClick={handleRetryP2p}
                 >
                   {transportLabel}

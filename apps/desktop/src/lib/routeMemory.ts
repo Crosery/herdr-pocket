@@ -136,6 +136,62 @@ export function routeKeyForEndpoint(ep: Pick<DirectEndpoint, "host" | "port" | "
   return `${ep.kind}:${ep.host.trim().toLowerCase()}:${ep.port}`;
 }
 
+/**
+ * Derives a stable, privacy-safe network fingerprint from local/offered subnet prefixes & browser
+ * connection type (never hardcoded `"default"` so switching Wi-Fi/hotspot/VPN isolates route memory).
+ */
+export function computeNetworkFingerprint(addrs?: readonly string[], connTypeHint?: string): string {
+  const prefixes: string[] = [];
+  for (const raw of addrs ?? []) {
+    const clean = raw.trim().toLowerCase().replace(/^\[+|\]+$/g, "");
+    const oct = parseDirectIpv4Octets(clean);
+    if (oct) {
+      prefixes.push(`v4:${oct[0]}.${oct[1]}.${oct[2]}`);
+      continue;
+    }
+    if (clean.includes(":")) {
+      const segs = clean.split(":").slice(0, 3).join(":");
+      if (segs) prefixes.push(`v6:${segs}`);
+    }
+  }
+  const navConn = typeof navigator !== "undefined"
+    ? (navigator as Navigator & { connection?: { type?: string; effectiveType?: string } }).connection
+    : undefined;
+  const linkKind = connTypeHint?.trim() || navConn?.type || navConn?.effectiveType || "net";
+  const uniq = [...new Set(prefixes)].sort().slice(0, 3);
+  return uniq.length > 0 ? `${linkKind}|${uniq.join(",")}` : linkKind;
+}
+
+/**
+ * Schedules bounded `10s -> 20s -> 30s` fast direct re-probes after falling back to relay.
+ */
+export class DirectFastReprobeScheduler {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private attempt = 0;
+
+  schedule(onProbe: (attempt: number) => void, shouldContinue: () => boolean): void {
+    this.stop();
+    const arm = () => {
+      if (!shouldContinue()) { this.stop(); return; }
+      const delayMs = nextFastDirectReprobeDelayMs(this.attempt);
+      const curAttempt = this.attempt;
+      this.attempt += 1;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        if (!shouldContinue()) return;
+        onProbe(curAttempt);
+        if (this.attempt < DIRECT_FAST_REPROBE_DELAYS_MS.length) arm();
+      }, delayMs);
+    };
+    arm();
+  }
+
+  stop(): void {
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
+    this.attempt = 0;
+  }
+}
+
 function defaultStorage(): RouteMemoryStorage | null {
   try {
     if (typeof globalThis.localStorage !== "undefined") return globalThis.localStorage;
@@ -281,6 +337,18 @@ export class DirectRouteMemory {
     });
 
     healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
+    // Apply 1.3x RTT hysteresis between top learned candidates to avoid route flapping on close RTTs.
+    if (healthy.length >= 2) {
+      const topRec = routes?.get(routeKeyForEndpoint(healthy[0]!.ep));
+      const secondRec = routes?.get(routeKeyForEndpoint(healthy[1]!.ep));
+      if (
+        topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
+        secondRec.lastSuccessAt > topRec.lastSuccessAt &&
+        !shouldSwitchRouteWithHysteresis(secondRec.emaRttMs, topRec.emaRttMs)
+      ) {
+        const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
+      }
+    }
     cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
     return healthy.length > 0
       ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
@@ -341,3 +409,30 @@ export class DirectRouteMemory {
 }
 
 export const desktopRouteMemory = new DirectRouteMemory();
+
+export interface DesktopActiveDirectLinkHandle {
+  readonly open: boolean;
+  readonly linkKind: string;
+  close(): void;
+}
+
+/** Applies a RoutePreference change immediately: closes any non-compliant live direct link and triggers reprobe when appropriate. */
+export function applyDesktopRoutePreferenceChange(
+  hostId: string,
+  raw: string,
+  getDirectLink: (id: string) => DesktopActiveDirectLinkHandle | null,
+  ensureDirectLinkNow: (id: string, force?: boolean) => void,
+  memory: DirectRouteMemory = desktopRouteMemory,
+): DirectRoutePreference {
+  const next = memory.setRoutePreference(normalizeDirectRoutePreference(raw));
+  const curLink = hostId ? getDirectLink(hostId) : null;
+  if (curLink?.open && curLink.linkKind !== "local") {
+    const nonCompliant =
+      next === "relay_only" ||
+      (next === "no_tailnet" && curLink.linkKind === "vpn-p2p") ||
+      (next === "tailnet_only" && curLink.linkKind !== "vpn-p2p");
+    if (nonCompliant) curLink.close();
+  }
+  if (next !== "relay_only" && hostId) ensureDirectLinkNow(hostId, true);
+  return next;
+}

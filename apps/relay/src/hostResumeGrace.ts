@@ -3,10 +3,13 @@
  *
  * When a host socket drops while viewers hold active streams (portal / terminal / session),
  * the relay preserves those stream subscriptions for up to `HOST_RESUME_GRACE_MS` instead of
- * immediately tearing down viewer sessions. If the host reconnects within the grace window,
- * retained streams are rebound seamlessly to the new host socket and viewers receive a clean
- * `host_resumed` stream notification; if the grace window expires, streams and offline state
- * are finalized cleanly with zero timer/memory leaks.
+ * immediately tearing down viewer sessions. If the host reconnects within the grace window:
+ * - Retained streams are rebound to the new host socket.
+ * - Original `stream_subscribe` frames (preserving exact `relayId` and `params`) are replayed
+ *   to the new host socket so real `hostd` immediately resumes producing frames (zero zombie streams).
+ * - Viewers receive `host_resumed` stream events and any viewer that joined mid-grace receives
+ *   the host `online` device broadcast.
+ * - `Relay.close()` and `removeDevice()` cleanly cancel timers and tear down parked streams.
  */
 import { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE } from "@herdr-pocket/protocol";
 
@@ -65,6 +68,7 @@ export interface HostDisconnectOutcome {
 
 export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike> {
   private readonly parked = new Map<string, ParkedHostGrace<TConn>>();
+  private readonly streamParams = new Map<string, unknown>();
   private graceMs: number;
   private readonly now: () => number;
 
@@ -87,6 +91,14 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
 
   pendingCount(): number {
     return this.parked.size;
+  }
+
+  recordStreamParams(relayId: string, params: unknown): void {
+    this.streamParams.set(relayId, params);
+    if (this.streamParams.size > 4_096) {
+      const oldest = this.streamParams.keys().next().value;
+      if (oldest !== undefined) this.streamParams.delete(oldest);
+    }
   }
 
   /** Handles a host WS connecting: supersedes active socket with 4000, or resumes a parked grace window. */
@@ -112,10 +124,18 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       clearTimeout(pending.timer);
       const reconnectedAt = this.now();
       let reboundStreams = 0;
-      for (const [, s] of hooks.streams) {
+      for (const [relayId, s] of hooks.streams) {
         if (s.target === deviceId && s.targetConn === pending.oldConn) {
           s.targetConn = conn;
           reboundStreams += 1;
+          // Replay original stream_subscribe to the new host socket so hostd rebuilds active streams immediately.
+          hooks.sendFrame(conn, {
+            type: "stream_subscribe",
+            id: relayId,
+            from: s.caller.device.id,
+            stream: s.stream,
+            params: this.streamParams.get(relayId),
+          });
           hooks.sendFrame(s.caller, {
             type: "stream_event",
             id: s.callerId,
@@ -129,13 +149,14 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
         }
       }
       hooks.recordEvent(
-        `resumed host "${conn.device.name}" within grace (${reboundStreams} stream(s) preserved)`,
+        `resumed host "${conn.device.name}" within grace (${reboundStreams} stream(s) replayed)`,
         deviceId,
       );
       return {
         resumed: true,
         reboundStreams,
-        announceOnline: false,
+        // Announce online so any viewer that joined during the grace window updates online status.
+        announceOnline: true,
         replacedPrevious,
       };
     }
@@ -187,6 +208,7 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       if (!current || current.oldConn !== conn) return;
       this.parked.delete(deviceId);
       clearTimeout(current.timer);
+      for (const sid of current.streamIds) this.streamParams.delete(sid);
       if (hooks.isClosing()) return;
       if (hooks.hostConns.has(deviceId)) return;
       hooks.endStreams(conn);
@@ -218,12 +240,24 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
     };
   }
 
-  /** Cancels and disposes all pending grace timers (e.g. during server shutdown). */
+  /** Immediately cancels a parked host grace entry (e.g. on device revocation) and ends its retained streams. */
+  cancelHostGrace(deviceId: string, endStreams?: (oldConn: TConn) => void): boolean {
+    const entry = this.parked.get(deviceId);
+    if (!entry) return false;
+    this.parked.delete(deviceId);
+    clearTimeout(entry.timer);
+    for (const sid of entry.streamIds) this.streamParams.delete(sid);
+    endStreams?.(entry.oldConn);
+    return true;
+  }
+
+  /** Cancels and disposes all pending grace timers (e.g. during Relay.close()). */
   disposeAll(): void {
     for (const entry of this.parked.values()) {
       clearTimeout(entry.timer);
     }
     this.parked.clear();
+    this.streamParams.clear();
   }
 }
 
@@ -244,6 +278,10 @@ export function setHostResumeGraceMsForRelay(relayInstance: object, graceMs: num
   getHostResumeGraceManager(relayInstance).setGraceMs(graceMs);
 }
 
+export function recordRelayStreamParams(relayInstance: object, relayId: string, params: unknown): void {
+  getHostResumeGraceManager(relayInstance).recordStreamParams(relayId, params);
+}
+
 export function handleRelayHostConnect<TConn extends GraceConnLike>(
   relayInstance: object,
   conn: TConn,
@@ -260,10 +298,14 @@ export function handleRelayHostDisconnect<TConn extends GraceConnLike>(
   return getHostResumeGraceManager<TConn>(relayInstance).onHostDisconnect(conn, hooks);
 }
 
-const HOST_GRACE_GLOBAL_KEY = Symbol.for("herdr.hostResumeGrace");
-(globalThis as Record<symbol, unknown>)[HOST_GRACE_GLOBAL_KEY] = {
-  handleRelayHostConnect,
-  handleRelayHostDisconnect,
-  getHostResumeGraceManager,
-  setHostResumeGraceMsForRelay,
-};
+export function cancelRelayHostGrace<TConn extends GraceConnLike>(
+  relayInstance: object,
+  deviceId: string,
+  endStreams?: (oldConn: TConn) => void,
+): boolean {
+  return getHostResumeGraceManager<TConn>(relayInstance).cancelHostGrace(deviceId, endStreams);
+}
+
+export function disposeRelayHostGrace(relayInstance: object): void {
+  getHostResumeGraceManager(relayInstance).disposeAll();
+}

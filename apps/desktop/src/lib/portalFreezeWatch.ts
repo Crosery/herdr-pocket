@@ -132,6 +132,12 @@ export class PortalFreezeWatch {
   /** Called when an encoded/raw frame arrives on the transport before canvas painting. */
   recordPacketReceived(nowMs = Date.now()): void {
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, Math.floor(nowMs));
+    this.encoderFramesAdvancedAtMs = 0;
+  }
+
+  /** Called when a host `portal_heartbeat` confirms the stream is alive & idle. */
+  recordHeartbeat(nowMs = Date.now()): void {
+    this.lastPulseAtMs = Math.max(this.lastPulseAtMs, Math.floor(nowMs));
   }
 
   /** Called when a 1Hz host `portal_pulse` telemetry message arrives. */
@@ -140,7 +146,7 @@ export class PortalFreezeWatch {
     this.lastPulseAtMs = t;
     if (pulse.encoderFrames > this.lastPulseEncoderFrames) {
       this.lastPulseEncoderFrames = pulse.encoderFrames;
-      if (this.encoderFramesAdvancedAtMs === 0) {
+      if (pulse.encoderFrames > this.renderedFrames && this.encoderFramesAdvancedAtMs === 0) {
         this.encoderFramesAdvancedAtMs = t;
       }
     }

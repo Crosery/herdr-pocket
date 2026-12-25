@@ -210,6 +210,8 @@ export interface MicroChangeEvaluation {
 
 export class MicroChangeThrottle {
   private prevGrid: Uint8Array | null = null;
+  private prevEncodedSample: Uint8Array | null = null;
+  private prevEncodedBytesLen = 0;
   private lastEmittedAtMs = 0;
   private lastInputAtMs = 0;
 
@@ -219,7 +221,52 @@ export class MicroChangeThrottle {
 
   reset(): void {
     this.prevGrid = null;
+    this.prevEncodedSample = null;
+    this.prevEncodedBytesLen = 0;
     this.lastEmittedAtMs = 0;
+  }
+
+  /**
+   * Lightweight micro-change gate for encoded image/video frames when raw RGBA pixels are not
+   * decoded on the host JS thread: samples 160x90-equivalent uniform byte probes and enforces the
+   * same `<1%` -> 4fps throttle + `1.5s` post-input full-FPS grace window.
+   */
+  evaluateEncodedBytes(bytes: Uint8Array | null | undefined, nowMs: number, forceEmit = false): MicroChangeEvaluation {
+    const t = Math.floor(nowMs);
+    const inInputGrace = this.lastInputAtMs > 0 && t - this.lastInputAtMs < PORTAL_INPUT_FULL_FPS_GRACE_MS;
+    if (!bytes || bytes.byteLength < 64) {
+      this.lastEmittedAtMs = t;
+      return { changeRatio: 1, microChange: false, inInputGrace, allowEmit: true, effectiveFpsCap: null };
+    }
+    const sampleLen = 256;
+    const sample = new Uint8Array(sampleLen);
+    const step = Math.max(1, Math.floor(bytes.byteLength / sampleLen));
+    for (let i = 0; i < sampleLen; i += 1) sample[i] = bytes[(i * step) % bytes.byteLength]!;
+    let diff = 0;
+    const prev = this.prevEncodedSample;
+    if (!prev || this.prevEncodedBytesLen <= 0 || Math.abs(bytes.byteLength - this.prevEncodedBytesLen) > bytes.byteLength * 0.05) {
+      diff = sampleLen;
+    } else {
+      for (let i = 0; i < sampleLen; i += 1) {
+        if (Math.abs(sample[i]! - prev[i]!) >= LUMA_CELL_DELTA_THRESHOLD) diff += 1;
+      }
+    }
+    const changeRatio = diff / sampleLen;
+    const microChange = prev !== null && changeRatio < PORTAL_MICRO_CHANGE_RATIO_THRESHOLD;
+    if (forceEmit || !microChange || inInputGrace) {
+      this.prevEncodedSample = sample;
+      this.prevEncodedBytesLen = bytes.byteLength;
+      this.lastEmittedAtMs = t;
+      return { changeRatio, microChange, inInputGrace, allowEmit: true, effectiveFpsCap: null };
+    }
+    const elapsed = t - this.lastEmittedAtMs;
+    if (this.lastEmittedAtMs > 0 && elapsed < PORTAL_MICRO_CHANGE_MIN_INTERVAL_MS) {
+      return { changeRatio, microChange: true, inInputGrace: false, allowEmit: false, effectiveFpsCap: PORTAL_MICRO_CHANGE_MAX_FPS };
+    }
+    this.prevEncodedSample = sample;
+    this.prevEncodedBytesLen = bytes.byteLength;
+    this.lastEmittedAtMs = t;
+    return { changeRatio, microChange: true, inInputGrace: false, allowEmit: true, effectiveFpsCap: PORTAL_MICRO_CHANGE_MAX_FPS };
   }
 
   evaluate(grid: Uint8Array, nowMs: number): MicroChangeEvaluation {

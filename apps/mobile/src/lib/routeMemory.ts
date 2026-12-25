@@ -18,12 +18,25 @@ import {
   parseDirectIpv4Octets,
   type DirectEndpoint,
   type DirectRoutePreference,
+  type PortalMobileZoomMode,
 } from "@herdr-pocket/protocol";
 
+const MOBILE_ROUTE_MEMORY_STORAGE_KEY = "herdr.mobile.direct.routeMemory.v1";
+const MOBILE_ROUTE_PREF_STORAGE_KEY = "herdr.mobile.direct.routePreference.v1";
 const MOBILE_ROUTE_EMA_PREV_WEIGHT = 0.7;
 const MOBILE_ROUTE_EMA_SAMPLE_WEIGHT = 0.3;
 const MOBILE_MAX_HOST_BUCKETS = 48;
 const MOBILE_MAX_ROUTES_PER_BUCKET = 12;
+
+export const MOBILE_ZOOM_FIT_SCALE = 1;
+export const MOBILE_ZOOM_FILL_FALLBACK_SCALE = 1.35;
+export const MOBILE_ZOOM_NATIVE_FALLBACK_SCALE = 2;
+export const MOBILE_ZOOM_MAX_SCALE = 4;
+
+export interface MobileRouteStorage {
+  getItem(key: string): string | null | Promise<string | null>;
+  setItem(key: string, value: string): void | Promise<void>;
+}
 
 export interface MobileRouteMemoryEntry {
   routeKey: string;
@@ -124,15 +137,133 @@ export function mobileRouteKey(ep: Pick<DirectEndpoint, "host" | "port" | "kind"
   return `${ep.kind}:${ep.host.trim().toLowerCase()}:${ep.port}`;
 }
 
+export function computeMobileNetworkFingerprint(addrs?: readonly string[], netKind = "mobile"): string {
+  const prefixes: string[] = [];
+  for (const raw of addrs ?? []) {
+    const clean = raw.trim().toLowerCase().replace(/^\[+|\]+$/g, "");
+    const oct = parseDirectIpv4Octets(clean);
+    if (oct) { prefixes.push(`v4:${oct[0]}.${oct[1]}.${oct[2]}`); continue; }
+    if (clean.includes(":")) {
+      const segs = clean.split(":").slice(0, 3).join(":");
+      if (segs) prefixes.push(`v6:${segs}`);
+    }
+  }
+  const uniq = [...new Set(prefixes)].sort().slice(0, 3);
+  return uniq.length > 0 ? `${netKind}|${uniq.join(",")}` : netKind;
+}
+
+/**
+ * Computes mobile viewport zoom scale from actual frame & stage dimensions for `fit / fill / 1:1`,
+ * using documented fallback constants only before frame dimensions are known.
+ */
+export function computeMobileZoomScale(
+  mode: PortalMobileZoomMode,
+  frameDims?: { width?: number; height?: number } | null,
+  stageDims?: { width?: number; height?: number } | null,
+): number {
+  if (mode === "fit") return MOBILE_ZOOM_FIT_SCALE;
+  const fw = frameDims?.width ?? 0;
+  const fh = frameDims?.height ?? 0;
+  const sw = stageDims?.width ?? 0;
+  const sh = stageDims?.height ?? 0;
+  if (fw > 0 && fh > 0 && sw > 0 && sh > 0) {
+    const containScale = Math.min(sw / fw, sh / fh);
+    const fitW = fw * containScale;
+    const fitH = fh * containScale;
+    if (mode === "fill") {
+      const fillRatio = Math.max(sw / Math.max(1, fitW), sh / Math.max(1, fitH));
+      return Math.min(MOBILE_ZOOM_MAX_SCALE, Math.max(MOBILE_ZOOM_FIT_SCALE, Number(fillRatio.toFixed(2))));
+    }
+    const nativeRatio = Math.max(fw / Math.max(1, fitW), fh / Math.max(1, fitH));
+    return Math.min(MOBILE_ZOOM_MAX_SCALE, Math.max(MOBILE_ZOOM_FIT_SCALE, Number(nativeRatio.toFixed(2))));
+  }
+  return mode === "fill" ? MOBILE_ZOOM_FILL_FALLBACK_SCALE : MOBILE_ZOOM_NATIVE_FALLBACK_SCALE;
+}
+
+export class MobileFastReprobeScheduler {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private attempt = 0;
+
+  schedule(onProbe: (attempt: number) => void, shouldContinue: () => boolean): void {
+    this.stop();
+    const arm = () => {
+      if (!shouldContinue()) { this.stop(); return; }
+      const delayMs = nextMobileFastReprobeDelayMs(this.attempt);
+      const curAttempt = this.attempt;
+      this.attempt += 1;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        if (!shouldContinue()) return;
+        onProbe(curAttempt);
+        if (this.attempt < DIRECT_FAST_REPROBE_DELAYS_MS.length) arm();
+      }, delayMs);
+    };
+    arm();
+  }
+
+  stop(): void {
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
+    this.attempt = 0;
+  }
+}
+
+function defaultMobileStorage(): MobileRouteStorage | null {
+  try {
+    if (typeof globalThis.localStorage !== "undefined") return globalThis.localStorage;
+  } catch { /* ignore */ }
+  return null;
+}
+
 export class MobileRouteMemory {
+  private storage: MobileRouteStorage | null;
   private readonly ttlMs: number;
   private readonly now: () => number;
   private buckets = new Map<string, Map<string, MobileRouteMemoryEntry>>();
   private preference: DirectRoutePreference = "auto";
 
-  constructor(opts?: { ttlMs?: number; now?: () => number }) {
+  constructor(opts?: { storage?: MobileRouteStorage | null; ttlMs?: number; now?: () => number }) {
+    this.storage = opts?.storage === undefined ? defaultMobileStorage() : opts.storage;
     this.ttlMs = Math.max(60_000, Math.floor(opts?.ttlMs ?? DIRECT_ROUTE_MEMORY_TTL_MS));
     this.now = opts?.now ?? (() => Date.now());
+    void this.hydrate();
+  }
+
+  attachStorage(storage: MobileRouteStorage | null): Promise<void> {
+    this.storage = storage;
+    return this.hydrate();
+  }
+
+  hasPersistentStorage(): boolean {
+    return this.storage !== null;
+  }
+
+  async hydrate(): Promise<void> {
+    if (!this.storage) return;
+    try {
+      const savedPref = await this.storage.getItem(MOBILE_ROUTE_PREF_STORAGE_KEY);
+      if (savedPref) this.preference = normalizeDirectRoutePreference(savedPref);
+      const raw = await this.storage.getItem(MOBILE_ROUTE_MEMORY_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, MobileRouteMemoryEntry[]>;
+      if (!parsed || typeof parsed !== "object") return;
+      for (const [bKey, list] of Object.entries(parsed)) {
+        if (!Array.isArray(list)) continue;
+        const map = new Map<string, MobileRouteMemoryEntry>();
+        for (const item of list) if (item && typeof item.routeKey === "string") map.set(item.routeKey, item);
+        if (map.size > 0) this.buckets.set(bKey, map);
+      }
+      this.pruneExpired();
+    } catch { /* ignore corrupted storage */ }
+  }
+
+  private persist(): void {
+    if (!this.storage) return;
+    try {
+      void this.storage.setItem(MOBILE_ROUTE_PREF_STORAGE_KEY, this.preference);
+      const obj: Record<string, MobileRouteMemoryEntry[]> = {};
+      for (const [bKey, map] of this.buckets) obj[bKey] = [...map.values()];
+      void this.storage.setItem(MOBILE_ROUTE_MEMORY_STORAGE_KEY, JSON.stringify(obj));
+    } catch { /* ignore storage errors */ }
   }
 
   getRoutePreference(): DirectRoutePreference {
@@ -141,6 +272,7 @@ export class MobileRouteMemory {
 
   setRoutePreference(pref: DirectRoutePreference): DirectRoutePreference {
     this.preference = normalizeDirectRoutePreference(pref);
+    this.persist();
     return this.preference;
   }
 
@@ -180,6 +312,7 @@ export class MobileRouteMemory {
       lastUpdatedAt: t,
     });
     this.trimBounds();
+    this.persist();
   }
 
   recordFailure(hostId: string, fingerprint: string, routeKey: string, nowMs = this.now()): number {
@@ -202,6 +335,7 @@ export class MobileRouteMemory {
       lastUpdatedAt: t,
     });
     this.trimBounds();
+    this.persist();
     return backoffMs;
   }
 
@@ -246,6 +380,17 @@ export class MobileRouteMemory {
     });
 
     healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
+    if (healthy.length >= 2) {
+      const topRec = routes?.get(mobileRouteKey(healthy[0]!.ep));
+      const secondRec = routes?.get(mobileRouteKey(healthy[1]!.ep));
+      if (
+        topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
+        secondRec.lastSuccessAt > topRec.lastSuccessAt &&
+        !shouldSwitchMobileRoute(secondRec.emaRttMs, topRec.emaRttMs)
+      ) {
+        const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
+      }
+    }
     cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
     return healthy.length > 0
       ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
@@ -269,3 +414,72 @@ export class MobileRouteMemory {
 }
 
 export const mobileRouteMemory = new MobileRouteMemory();
+
+export interface ActiveMobileDirectLinkHandle {
+  readonly open: boolean;
+  readonly kind: string;
+  close(): void;
+  evictForStall(reason: string): void;
+}
+
+const activeMobileDirectLinks = new Map<string, Set<ActiveMobileDirectLinkHandle>>();
+
+export function registerActiveMobileDirectLink(hostId: string, link: ActiveMobileDirectLinkHandle): void {
+  let set = activeMobileDirectLinks.get(hostId);
+  if (!set) { set = new Set(); activeMobileDirectLinks.set(hostId, set); }
+  set.add(link);
+}
+
+export function unregisterActiveMobileDirectLink(hostId: string, link: ActiveMobileDirectLinkHandle): void {
+  const set = activeMobileDirectLinks.get(hostId);
+  if (set) { set.delete(link); if (set.size === 0) activeMobileDirectLinks.delete(hostId); }
+}
+
+/** Immediately disconnects non-compliant live mobile direct links when RoutePreference changes. */
+export function enforceMobileRoutePreferenceOnActiveLink(hostId: string, pref: DirectRoutePreference): number {
+  const set = activeMobileDirectLinks.get(hostId);
+  if (!set || set.size === 0) return 0;
+  let closed = 0;
+  for (const link of [...set]) {
+    if (!link.open) continue;
+    const drop = pref === "relay_only" || (pref === "no_tailnet" && link.kind === "vpn-p2p") || (pref === "tailnet_only" && link.kind !== "vpn-p2p" && link.kind !== "local");
+    if (drop) { link.close(); closed += 1; }
+  }
+  return closed;
+}
+
+/** Evicts active mobile direct links to fall back cleanly to Relay on silent input blackhole. */
+export function evictMobileDirectLinkForBypass(hostId: string): number {
+  const set = activeMobileDirectLinks.get(hostId);
+  if (!set || set.size === 0) return 0;
+  let closed = 0;
+  for (const link of [...set]) {
+    if (link.open && link.kind !== "local") { link.evictForStall("input_blackhole"); closed += 1; }
+  }
+  return closed;
+}
+
+function isReactNativeRuntime(): boolean {
+  const g = globalThis as { navigator?: { product?: string }; HermesInternal?: unknown };
+  return g.navigator?.product === "ReactNative" || typeof g.HermesInternal !== "undefined";
+}
+
+/** Lazily attaches AsyncStorage in real React Native runtimes while staying zero-RN-dependency in Node tests. */
+export async function attachDefaultMobileRouteStorage(memory: MobileRouteMemory = mobileRouteMemory): Promise<boolean> {
+  if (memory.hasPersistentStorage()) return true;
+  if (!isReactNativeRuntime()) return false;
+  try {
+    const mod = (await import("@react-native-async-storage/async-storage")) as { default?: MobileRouteStorage } & Partial<MobileRouteStorage>;
+    const store = mod.default && typeof mod.default.getItem === "function"
+      ? mod.default
+      : typeof mod.getItem === "function" ? (mod as MobileRouteStorage) : null;
+    if (!store) return false;
+    memory.attachStorage(store);
+    await memory.hydrate();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+if (isReactNativeRuntime()) void attachDefaultMobileRouteStorage(mobileRouteMemory);

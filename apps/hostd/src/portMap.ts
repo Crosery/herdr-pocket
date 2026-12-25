@@ -445,7 +445,8 @@ export class RouterPortMapper {
       if (existing.ok) {
         const ownerClient = parseXmlTagValue(existing.body, "NewInternalClient");
         const ownerPort = Number(parseXmlTagValue(existing.body, "NewInternalPort") ?? "");
-        if (ownerClient === localIp && ownerPort === internalPort) {
+        const ownerEnabled = parseXmlTagValue(existing.body, "NewEnabled");
+        if (ownerClient === localIp && ownerPort === internalPort && ownerEnabled !== "0") {
           return { externalPort: internalPort, leaseSecs: lease, reusedExisting: true };
         }
       }

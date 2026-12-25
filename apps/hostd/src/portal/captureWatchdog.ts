@@ -14,6 +14,10 @@ import {
   PORTAL_CAPTURE_REBUILD_MAX_MS,
   PORTAL_CAPTURE_STALL_REFRESH_MS,
   PORTAL_HIDDEN_PARK_MS,
+  PORTAL_PULSE_INTERVAL_MS,
+  type PortalPulseMessage,
+  type PortalQualityMode,
+  type PortalStreamEvent,
 } from "@herdr-pocket/protocol";
 
 export interface CaptureWatchdogCallbacks {
@@ -236,4 +240,62 @@ export function areDisplayBoundsReusable(
     Math.abs(cached.width - live.width) <= 1 &&
     Math.abs(cached.height - live.height) <= 1
   );
+}
+
+export interface PortalWatcherPulseTarget {
+  lastPulseSentAt: number;
+  lastSentSeq: number;
+  lastSentAt?: number;
+  fps: number;
+  rttEwmaMs: number;
+  effectiveQuality: number;
+  qualityMode: PortalQualityMode;
+  encoderFrames: number;
+  inputSeq: number;
+  browser?: { pending?: unknown };
+  watchdog?: PortalCaptureWatchdog;
+  refine?: { poll(nowMs: number): unknown; readonly isRefining: boolean };
+  send: (ev: PortalStreamEvent) => void;
+}
+
+/**
+ * Evaluates watchdog + adaptive refinement and emits strictly 1Hz `portal_pulse`
+ * plus idle `portal_heartbeat` when the stream is active and not background-parked.
+ */
+export function tickPortalWatcherPulse(
+  portalId: string,
+  entry: PortalWatcherPulseTarget,
+  itemDims: { width?: number; height?: number },
+  now = Date.now(),
+): void {
+  entry.watchdog?.evaluate(now);
+  entry.refine?.poll(now);
+  if (entry.lastPulseSentAt === 0 || now - entry.lastPulseSentAt >= PORTAL_PULSE_INTERVAL_MS) {
+    entry.lastPulseSentAt = now;
+    const pulse: PortalPulseMessage = {
+      kind: "portal_pulse",
+      portalId,
+      encoderFrames: entry.encoderFrames,
+      inputSeq: entry.inputSeq,
+      mode: entry.qualityMode,
+      parked: entry.watchdog?.isParked ?? false,
+      refining: entry.refine?.isRefining ?? false,
+      at: now,
+    };
+    entry.send(pulse as unknown as PortalStreamEvent);
+  }
+  if (entry.lastSentSeq > 0 && !entry.browser?.pending && !entry.watchdog?.isParked && now - (entry.lastSentAt ?? 0) >= 550) {
+    entry.send({
+      kind: "portal_heartbeat",
+      portalId,
+      lastSentSeq: entry.lastSentSeq,
+      fps: entry.fps,
+      idle: true,
+      ...(entry.rttEwmaMs > 0 ? { rttMs: Math.round(entry.rttEwmaMs) } : {}),
+      quality: entry.effectiveQuality,
+      ...(itemDims.width ? { width: itemDims.width } : {}),
+      ...(itemDims.height ? { height: itemDims.height } : {}),
+      at: now,
+    });
+  }
 }

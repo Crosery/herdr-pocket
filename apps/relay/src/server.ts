@@ -115,6 +115,7 @@ import {
   toLegacyAuth,
 } from "./httpAuth.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
+import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
   TeaFederationRateLimiter,
@@ -1450,7 +1451,7 @@ export class Relay {
     this.feishuUserOAuth.close();
     this.connectorQuickAuth.close();
     this.connectorSetupFlow.dispose();
-    this.portalStreams.close();
+    this.portalStreams.close(); disposeRelayHostGrace(this);
     for (const s of this.streams.values()) s.binaryQueue?.dispose();
     this.feishuBridge?.close();
     this.wechatBridge?.close();
@@ -5819,7 +5820,7 @@ export class Relay {
   private removeDevice(id: string, why: string): boolean {
     this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
-    this.portalStreams.revokeDevice(id);
+    this.portalStreams.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
     if (hc) {
@@ -6068,32 +6069,22 @@ export class Relay {
   private onConnection(ws: WebSocket, device: Device): void {
     const conn: Conn = { ws, device: { ...device }, missedPongs: 0 };
     let announceOnline = true;
+    const hostGraceHooks = () => ({
+      hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
+      failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
+      failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
+      endStreams: (c: Conn) => this.endStreams(c),
+      sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
+      syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
+      recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
+      finalizeOfflineBroadcast: (id: string, name: string) => {
+        this.events.record({ kind: "device", msg: `offline host "${name}"`, device: id });
+        if (this.agents.delete(id)) this.broadcast({ type: "agents", seq: ++this.seq, deviceId: id, agents: [] });
+        const d = this.store.getDevice(id); if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
+      },
+    });
     if (device.kind === "host") {
-      const prev = this.hostConns.get(device.id);
-      if (prev) {
-        this.hostConns.delete(device.id);
-        this.failPendingForHost(device.id, prev); this.failPendingForCaller(prev); this.endStreams(prev);
-        prev.ws.close(4000, "replaced");
-      }
-      const kGrace = Symbol.for("herdr.hostResumeGrace");
-      const gStore = globalThis as Record<symbol, typeof import("./hostResumeGrace.ts") | undefined>;
-      if (!gStore[kGrace]) void import("./hostResumeGrace.ts");
-      const graceHooks = {
-        hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
-        failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
-        failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
-        endStreams: (c: Conn) => this.endStreams(c),
-        sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
-        syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
-        recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
-        finalizeOfflineBroadcast: (id: string, name: string) => {
-          this.events.record({ kind: "device", msg: `offline host "${name}"`, device: id });
-          if (this.agents.delete(id)) this.broadcast({ type: "agents", seq: ++this.seq, deviceId: id, agents: [] });
-          const dev = this.store.getDevice(id); if (dev) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(dev) });
-        },
-      };
-      if (gStore[kGrace]) { announceOnline = gStore[kGrace].handleRelayHostConnect(this, conn, graceHooks).announceOnline; }
-      else { this.hostConns.set(device.id, conn); this.store.touch(device.id); this.events.record({ kind: "device", msg: `online ${device.kind} "${device.name}"`, device: device.id }); }
+      announceOnline = handleRelayHostConnect(this, conn, hostGraceHooks()).announceOnline;
     } else {
       let set = this.viewerConns.get(device.id);
       if (!set) { set = new Set(); this.viewerConns.set(device.id, set); }
@@ -6119,28 +6110,7 @@ export class Relay {
     });
     ws.on("close", () => {
       if (this.closing) return;
-      if (device.kind === "host") {
-        const gMod = (globalThis as Record<symbol, typeof import("./hostResumeGrace.ts") | undefined>)[Symbol.for("herdr.hostResumeGrace")];
-        const finalize = (id: string, name: string) => {
-          this.events.record({ kind: "device", msg: `offline host "${name}"`, device: id });
-          if (this.agents.delete(id)) this.broadcast({ type: "agents", seq: ++this.seq, deviceId: id, agents: [] });
-          const d = this.store.getDevice(id); if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) });
-        };
-        if (gMod) {
-          gMod.handleRelayHostDisconnect(this, conn, {
-            hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
-            failPendingForHost: (id, c) => this.failPendingForHost(id, c), failPendingForCaller: (c) => this.failPendingForCaller(c),
-            endStreams: (c) => this.endStreams(c), sendFrame: (c, f) => this.send(c, f as ServerFrame),
-            syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id) => this.store.touch(id),
-            recordEvent: (msg, id) => this.events.record({ kind: "device", msg, device: id }), finalizeOfflineBroadcast: finalize,
-          });
-          return;
-        }
-        if (this.hostConns.get(device.id) !== conn) return;
-        this.hostConns.delete(device.id); this.syncHeartbeat(); this.store.touch(device.id);
-        this.failPendingForHost(device.id, conn); this.failPendingForCaller(conn); this.endStreams(conn);
-        finalize(device.id, device.name); return;
-      }
+      if (device.kind === "host") { handleRelayHostDisconnect(this, conn, hostGraceHooks()); return; }
       const curSet = this.viewerConns.get(device.id);
       if (!curSet?.delete(conn)) return; // already removed or replaced
       this.store.touch(device.id); this.failPendingForCaller(conn); this.endStreams(conn);
@@ -6366,7 +6336,7 @@ export class Relay {
     while (this.streams.has(relayId)) {
       relayId = `vs${++this.streamSeq}:${frame.id}`;
     }
-    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream });
+    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target, stream: frame.stream }); recordRelayStreamParams(this, relayId, frame.params);
     byCaller.set(frame.id, relayId);
     this.send(target, { type: "stream_subscribe", id: relayId, from: caller.device.id, stream: frame.stream, params: frame.params });
   }

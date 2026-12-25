@@ -37,6 +37,7 @@ import {
   PortalCaptureWatchdog,
   areDisplayBoundsReusable,
   computeCaptureRebuildBackoffMs,
+  tickPortalWatcherPulse,
 } from "../src/portal/captureWatchdog.ts";
 import {
   AdaptiveRefineScheduler,
@@ -318,14 +319,87 @@ describe("P0 Track 7: Host 4000 Stop-Reconnect, IOSurface UseCount, Capture Watc
     };
     await mgr.sendInput("ptl-live-1", cfgExt, "viewer-1");
 
-    // Wait just over 1s for the 1Hz portal_pulse tick
-    await new Promise((r) => setTimeout(r, 1_150));
-    assert.ok(pulses.length >= 1, `expected >= 1 portal_pulse message within 1.15s, got ${pulses.length}`);
+    // Wait just over 1s for the strictly 1Hz portal_pulse tick
+    await new Promise((r) => setTimeout(r, 1_250));
+    assert.ok(pulses.length >= 1 && pulses.length <= 2, `expected 1-2 strictly 1Hz portal_pulse messages in 1.25s, got ${pulses.length}`);
     assert.equal(pulses[0]!.portalId, "ptl-live-1");
     assert.equal(pulses[0]!.mode, "sharp_hold");
     assert.ok(
       portalLogs.some((m) => m.includes("portal.viewer_log[freeze]") && m.includes("not_drawn")),
       `expected viewer_log ingestion in hostd logs, got: ${JSON.stringify(portalLogs)}`,
     );
+
+    // Lightweight viewerHidden / viewerLog-only config MUST NOT bump configEpoch or clear lastNativeSeq/lastHash!
+    const internal = mgr as unknown as {
+      streamWatchers: Map<string, { lastHash?: string; lastNativeSeq?: number; watchdog?: PortalCaptureWatchdog }>;
+      portalConfigEpochByPortal?: Map<string, number>;
+    };
+    const watcher = internal.streamWatchers.get("stream-pulse-1")!;
+    watcher.lastHash = "steady-hash-1";
+    watcher.lastNativeSeq = 42;
+    const epochBefore = internal.portalConfigEpochByPortal?.get("ptl-live-1") ?? 0;
+
+    await mgr.sendInput(
+      "ptl-live-1",
+      { type: "config", viewerHidden: true, viewerLog: { kind: "viewer_log", portalId: "ptl-live-1", category: "freeze", level: "info", message: "bg", at: Date.now() } } as unknown as PortalInputAction,
+      "viewer-1",
+    );
+    assert.equal(internal.portalConfigEpochByPortal?.get("ptl-live-1") ?? 0, epochBefore, "lightweight viewerHidden/viewerLog config must NOT bump configEpoch");
+    assert.equal(watcher.lastHash, "steady-hash-1", "lightweight config must NOT clear lastHash");
+    assert.equal(watcher.lastNativeSeq, 42, "lightweight config must NOT clear lastNativeSeq");
+  });
+
+  test("6. Unchanged idle frames preserve 0 B/s silence (0 false watchdog stalls), 1Hz pulse drains refining->false & encoded micro-change throttles at 4fps", () => {
+    let refreshes = 0;
+    let rebuilds = 0;
+    let clock = 50_000;
+    const wd = new PortalCaptureWatchdog({
+      portalId: "ptl-idle-1",
+      now: () => clock,
+      callbacks: {
+        onRefresh: () => { refreshes += 1; },
+        onRebuild: () => { rebuilds += 1; },
+      },
+    });
+    const refine = new AdaptiveRefineScheduler({ qualityMode: "sharp_hold" });
+    refine.recordFrameEncoded("keyframe", clock, 350_000, 280_000);
+    const sent: Array<{ kind?: string; refining?: boolean }> = [];
+    const target = {
+      lastPulseSentAt: 0,
+      lastSentSeq: 1,
+      lastSentAt: clock,
+      fps: 20,
+      rttEwmaMs: 12,
+      effectiveQuality: 88,
+      qualityMode: "sharp_hold" as const,
+      encoderFrames: 1,
+      inputSeq: 0,
+      watchdog: wd,
+      refine,
+      send: (ev: unknown) => { sent.push(ev as { kind?: string; refining?: boolean }); },
+    };
+
+    // Simulate 10 seconds of static idle screen where capture returns unchanged:true every 400ms
+    for (let i = 0; i < 25; i += 1) {
+      clock += 400;
+      wd.recordSample(clock);
+      tickPortalWatcherPulse("ptl-idle-1", target, { width: 1920, height: 1080 }, clock);
+    }
+    assert.equal(refreshes, 0, "unchanged:true samples must keep watchdog healthy with 0 false refreshes");
+    assert.equal(rebuilds, 0, "unchanged:true samples must trigger 0 false rebuilds");
+    const pulses = sent.filter((e) => e.kind === "portal_pulse");
+    assert.ok(pulses.length >= 8 && pulses.length <= 12, `expected ~10 1Hz pulses over 10s (not 25), got ${pulses.length}`);
+    assert.equal(pulses[pulses.length - 1]!.refining, false, "refining must drain back to false once refinement debt clears");
+
+    // Encoded-byte micro-change throttle: tiny delta (<1%) capped at 4fps, full FPS during 1.5s input grace
+    const mc = new MicroChangeThrottle();
+    const frameA = new Uint8Array(8_192).fill(42);
+    const frameB = new Uint8Array(frameA);
+    frameB[10] = 99; // 1 byte diff -> tiny delta < 1%
+    assert.equal(mc.evaluateEncodedBytes(frameA, 1_000).allowEmit, true);
+    assert.equal(mc.evaluateEncodedBytes(frameB, 1_050).allowEmit, false, "micro encoded delta <250ms must throttle to 4fps");
+    assert.equal(mc.evaluateEncodedBytes(frameB, 1_260).allowEmit, true, "micro encoded delta >=250ms emits at 4fps");
+    mc.recordUserInput(1_300);
+    assert.equal(mc.evaluateEncodedBytes(frameB, 1_320).allowEmit, true, "1.5s input grace bypasses 4fps micro-change cap");
   });
 });

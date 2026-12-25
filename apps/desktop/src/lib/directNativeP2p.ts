@@ -28,6 +28,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { native, type DirectTunnelInfo } from "./native";
 import {
+  DirectFastReprobeScheduler,
+  computeNetworkFingerprint,
   desktopRouteMemory,
   detectNetworkTopologyHints,
   nextFastDirectReprobeDelayMs,
@@ -37,8 +39,10 @@ import {
 } from "./routeMemory";
 
 export {
+  DirectFastReprobeScheduler,
   buildDirectTransportLadder,
   classifyDirectRouteKind,
+  computeNetworkFingerprint,
   desktopRouteMemory,
   detectNetworkTopologyHints,
   formatDirectRouteLabel,

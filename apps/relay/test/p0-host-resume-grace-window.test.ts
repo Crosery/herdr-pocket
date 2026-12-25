@@ -94,8 +94,8 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
       v1.next((f) => f.type === "snapshot"),
     ]);
 
-    // Viewer opens an active portal stream to host
-    v1.send({ type: "stream_subscribe", id: "portal-s1", to: host.device.id, stream: "portal", params: { portalId: "p1" } });
+    // Viewer opens an active portal stream to host (sync first-connect grace, no prior warmup!)
+    v1.send({ type: "stream_subscribe", id: "portal-s1", to: host.device.id, stream: "portal", params: { portalId: "p1", fps: 30 } });
     const sub = await h1.next((f) => f.type === "stream_subscribe");
     h1.send({ type: "stream_open", id: String(sub.id), result: { kind: "portal" } });
     const opened = await v1.next((f) => f.type === "stream_open" && f.id === "portal-s1");
@@ -112,10 +112,25 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
       "viewer stream must NOT be torn down during 30s grace window",
     );
 
-    // Host reconnects within grace window -> stream rebound & viewer notified cleanly
+    // A second viewer joining mid-grace must also be told the host is online when it resumes
+    const viewer2 = relay.store.createDevice({ name: "grace-viewer-2", kind: "viewer" });
+    const v2 = await WsClient.open(port, viewer2.token);
+    t.after(() => v2.close());
+    await v2.next((f) => f.type === "snapshot");
+
+    // Host reconnects within grace window -> Relay replays stream_subscribe with original id+params (no zombie stream!)
     const h2 = await WsClient.open(port, host.token);
     t.after(() => h2.close());
     await h2.next((f) => f.type === "snapshot");
+
+    const replayedSub = await h2.next((f) => f.type === "stream_subscribe" && f.id === String(sub.id));
+    assert.equal(replayedSub.stream, "portal");
+    assert.deepEqual(replayedSub.params, { portalId: "p1", fps: 30 });
+
+    const onlineNotice = await v2.next(
+      (f) => f.type === "device" && (f.device as { id?: string; online?: boolean })?.id === host.device.id && (f.device as { online?: boolean }).online === true,
+    );
+    assert.equal((onlineNotice.device as { online?: boolean }).online, true);
 
     const resumedEv = await v1.next(
       (f) => f.type === "stream_event" && f.id === "portal-s1" && (f.event as { kind?: string })?.kind === "host_resumed",
@@ -123,7 +138,7 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
     assert.equal((resumedEv.event as { resumed?: boolean }).resumed, true);
     assert.equal(mgr.hasPendingGrace(host.device.id), false, "grace entry must clear upon host resume");
 
-    // New host socket can immediately send stream_event frames on the rebound stream!
+    // Reconnected host receives stream_subscribe and immediately pushes live frames back to viewer!
     h2.send({ type: "stream_event", id: String(sub.id), event: { kind: "portal_frame", seq: 99 } });
     const liveEv = await v1.next(
       (f) => f.type === "stream_event" && f.id === "portal-s1" && (f.event as { kind?: string })?.kind === "portal_frame",
@@ -231,5 +246,55 @@ describe("P0 Track 7: Relay 30s Host Resume Grace Window & 50-Host Concurrent Bl
     assert.equal(mgr.pendingCount(), 0, "all 50 grace timers must be cleared cleanly");
     assert.equal(resumedNotices.length, 50);
     mgr.disposeAll();
+  });
+
+  test("4. Relay.close() and DELETE /v1/devices/:id (revokeDevice) cancel parked host grace immediately (pendingCount === 0)", async (t) => {
+    // 4a. Relay.close() must clear parked grace timers automatically without manual disposeAll()
+    const rClose = new Relay({ dbPath: ":memory:", adminToken: ADMIN, log: () => {} });
+    const pClose = await rClose.listen(0, "127.0.0.1");
+    const hc1 = rClose.store.createDevice({ name: "close-mac", kind: "host" });
+    const vc1 = rClose.store.createDevice({ name: "close-viewer", kind: "viewer" });
+    const wsH1 = await WsClient.open(pClose, hc1.token);
+    const wsV1 = await WsClient.open(pClose, vc1.token);
+    t.after(() => { wsH1.close(); wsV1.close(); });
+    await Promise.all([wsH1.next((f) => f.type === "snapshot"), wsV1.next((f) => f.type === "snapshot")]);
+    wsV1.send({ type: "stream_subscribe", id: "cls-s1", to: hc1.device.id, stream: "portal", params: { portalId: "p-cls" } });
+    const sub1 = await wsH1.next((f) => f.type === "stream_subscribe");
+    wsH1.send({ type: "stream_open", id: String(sub1.id), result: { kind: "portal" } });
+    await wsV1.next((f) => f.type === "stream_open" && f.id === "cls-s1");
+
+    wsH1.ws.terminate();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(getHostResumeGraceManager(rClose).pendingCount(), 1);
+    await rClose.close();
+    assert.equal(getHostResumeGraceManager(rClose).pendingCount(), 0, "Relay.close() must dispose all pending grace timers");
+
+    // 4b. Revoking a parked host via DELETE /v1/devices/:id immediately cancels grace and tears down viewer stream
+    const rRevoke = new Relay({ dbPath: ":memory:", adminToken: ADMIN, log: () => {} });
+    const pRevoke = await rRevoke.listen(0, "127.0.0.1");
+    t.after(() => rRevoke.close());
+    const hc2 = rRevoke.store.createDevice({ name: "revoke-mac", kind: "host" });
+    const vc2 = rRevoke.store.createDevice({ name: "revoke-viewer", kind: "viewer" });
+    const wsH2 = await WsClient.open(pRevoke, hc2.token);
+    const wsV2 = await WsClient.open(pRevoke, vc2.token);
+    t.after(() => { wsH2.close(); wsV2.close(); });
+    await Promise.all([wsH2.next((f) => f.type === "snapshot"), wsV2.next((f) => f.type === "snapshot")]);
+    wsV2.send({ type: "stream_subscribe", id: "rev-s1", to: hc2.device.id, stream: "portal", params: { portalId: "p-rev" } });
+    const sub2 = await wsH2.next((f) => f.type === "stream_subscribe");
+    wsH2.send({ type: "stream_open", id: String(sub2.id), result: { kind: "portal" } });
+    await wsV2.next((f) => f.type === "stream_open" && f.id === "rev-s1");
+
+    wsH2.ws.terminate();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(getHostResumeGraceManager(rRevoke).pendingCount(), 1);
+
+    const delRes = await fetch(`http://127.0.0.1:${pRevoke}/v1/devices/${encodeURIComponent(hc2.device.id)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${ADMIN}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(getHostResumeGraceManager(rRevoke).pendingCount(), 0, "revokeDevice must immediately cancel host grace");
+    const errFrame = await wsV2.next((f) => f.type === "stream_open" && f.id === "rev-s1" && Boolean(f.error), 2_000);
+    assert.equal((errFrame.error as { code?: string }).code, "offline");
   });
 });

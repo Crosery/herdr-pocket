@@ -6,6 +6,7 @@
  * IPv4-mapped (`::ffff:0:0/96`), and virtual/VPN bridge interfaces.
  */
 import { execFile } from "node:child_process";
+import { isIPv6 } from "node:net";
 import { networkInterfaces } from "node:os";
 import {
   DIRECT_IPV6_MAX_ADDRS,
@@ -19,22 +20,13 @@ const FIREWALL_CMD_TIMEOUT_MS = 2_000;
 const GLOBAL_UNICAST_V6_MASK = 0xe000;
 const GLOBAL_UNICAST_V6_PREFIX = 0x2000;
 
-/** Parses the first 16-bit hextet of a canonical or compressed IPv6 literal, or returns `null`. */
+/** Parses the first 16-bit hextet of a strict RFC 4291 IPv6 literal (`isIPv6`), or returns `null`. */
 export function parseIpv6FirstHextet(raw: string): number | null {
   const clean = raw.trim().toLowerCase().replace(/^\[+|\]+$/g, "").split("%")[0] ?? "";
-  if (!clean || !clean.includes(":") || clean.includes(".")) return null;
+  if (!clean || !isIPv6(clean) || clean.includes(".")) return null;
   if (clean.startsWith("::")) return 0;
-  const parts = clean.split(":");
-  if (parts.length < 2 || parts.length > 8) return null;
-  const first = parts[0] ?? "";
+  const first = clean.split(":")[0] ?? "";
   if (!/^[0-9a-f]{1,4}$/.test(first)) return null;
-  // Validate remaining non-empty segments are hex hextets and at most one `::` compression exists.
-  const doubleColonCount = clean.split("::").length - 1;
-  if (doubleColonCount > 1) return null;
-  for (const seg of parts) {
-    if (seg === "") continue;
-    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
-  }
   return Number.parseInt(first, 16);
 }
 

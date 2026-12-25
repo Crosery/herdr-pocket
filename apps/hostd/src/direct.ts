@@ -35,7 +35,7 @@ import {
   type DirectUdpPunchOffer,
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
-import { buildIpv6DirectEndpoints } from "./directIpv6.ts";
+import { buildIpv6DirectEndpoints, diagnoseOsFirewall, type FirewallDiagnosticResult } from "./directIpv6.ts";
 
 /** Maximum unredeemed single-use direct-link tickets retained in memory under reconnect storms. */
 export const MAX_PENDING_TICKETS = 256;
@@ -441,6 +441,18 @@ export class DirectServer {
     this.localToken = randomBytes(32).toString("hex");
     this.usedLocalNonces.clear();
     this.publishLocalBootstrap();
+    if (this.opts.log) {
+      void this.diagnoseFirewall().then((diag) => {
+        if (diag.blockingInbound || diag.stealthMode) {
+          this.opts.log?.(`direct links: ${diag.summaryZh}；${diag.adviceZh}`);
+        }
+      }).catch(() => {});
+    }
+  }
+
+  /** Runs non-destructive OS firewall diagnostics to surface inbound direct-connection blocks. */
+  async diagnoseFirewall(): Promise<FirewallDiagnosticResult> {
+    return await diagnoseOsFirewall();
   }
 
   /** The loopback token (tests only; production clients read the 0600 bootstrap file). */

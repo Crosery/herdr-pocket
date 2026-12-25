@@ -2917,13 +2917,8 @@ class PersistServeChild {
     }
   }
 
-  dispose(): void {
-    this.disposed = true;
-    const cur = this.active;
-    this.active = null;
-    cur?.finish(null);
-    this.killProc();
-  }
+  reset(): void { const cur = this.active; this.active = null; cur?.finish(null); this.killProc(); }
+  dispose(): void { this.disposed = true; this.reset(); }
 }
 
 function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number): {
@@ -3136,18 +3131,17 @@ export class OsCaptureDriver {
     this.deps = deps;
   }
 
-  dispose(): void {
-    this.disposed = true;
-    this.closeX11();
-    this.captureInflight.clear();
+  /** Resets persistent capture workers and caches so watchdog rebuilds open a fresh OS capture stream. */
+  resetCaptureTarget(windowId?: string): void {
     this.clearLastFrameCache();
-    this.bridgeCapture.dispose();
-    this.bridgeControl.dispose();
-    this.macServeCaptureBin.dispose();
-    this.macServeCapture.dispose();
-    this.macServeControl.dispose();
-    this.winServeCapture.dispose();
-    this.winServeControl.dispose();
+    if (windowId) this.displayBoundsCache.delete(windowId); else this.displayBoundsCache.clear();
+    this.closeX11(); this.macServeCaptureBin.reset(); this.macServeCapture.reset(); this.winServeCapture.reset();
+  }
+
+  dispose(): void {
+    this.disposed = true; this.closeX11(); this.captureInflight.clear(); this.clearLastFrameCache();
+    this.bridgeCapture.dispose(); this.bridgeControl.dispose(); this.macServeCaptureBin.dispose();
+    this.macServeCapture.dispose(); this.macServeControl.dispose(); this.winServeCapture.dispose(); this.winServeControl.dispose();
   }
 
   private exec(cmd: string, args: string[], timeoutMs = 6000, env?: NodeJS.ProcessEnv): Promise<CaptureExecResult> {

@@ -1,25 +1,30 @@
 /**
- * Permanent P0 Regression, Adversarial & Real Headless Chrome Light+Dark UI Suite (Track 7 - Desktop):
+ * Permanent P0 Regression, Adversarial & Real Vite + Headless Chrome Production UI Suite (Track 7 - Desktop):
  * 1. `PortalFreezeWatch`: counts ONLY genuinely rendered canvas frames (packet arrivals do NOT count),
  *    detects all 3 freeze causes (`not_drawn` @ 2s, `video_lost` @ 3.5s, `quiet` @ 3.5s) with gentle
- *    pure-Chinese banners, and auto-increments `surfaceEpoch` at 6s to rebuild canvas & stream.
+ *    pure-Chinese banners, auto-increments `surfaceEpoch` at 6s, survives 15s static idle heartbeat
+ *    with 0 false freezes / 0 rebuilds, and receives live `portal_pulse` / `portal_heartbeat` via `portalClient.ts`.
  * 2. `PortalInputWatch` + `ViewerLogRateLimiter`: detects 1.8s silent input blackhole, triggers
- *    bypass fallback, clears when `portal_pulse.inputSeq` advances, and enforces `<= 20/min` log cap.
- * 3. `DirectRouteMemory`: 7-day network-fingerprint persistence & TTL expiry, 1.3x RTT hysteresis,
- *    exponential failure backoff, hotspot (`bridge100`/`ap1`/subnet) & VPN-over-WiFi detection,
- *    `10s/20s/30s` fast direct re-probe, and pure-Chinese `DirectRoutePreference` labels
- *    （「自动选路 / 仅中继 / 优先虚拟组网 / 跳过虚拟组网」— 0 English leaks, 0 "P2P"）.
- * 4. Real Headless Chrome Light & Dark theme acceptance across Wide (1440x900) and Narrow (920x840)
- *    viewports verifying zero clipping, zero `elementFromPoint` occlusion, pure-Chinese controls,
- *    and live interactive state transitions with 0 console/page errors.
+ *    bypass fallback, clears ONLY when remote `portal_pulse.inputSeq` advances, and enforces `<= 20/min` cap.
+ * 3. `DirectRouteMemory`: 7-day network-fingerprint persistence & TTL expiry, 1.3x RTT hysteresis inside
+ *    `rankEndpoints`, exponential failure backoff, hotspot (`bridge100`/`ap1`) & VPN-over-WiFi detection,
+ *    `10s/20s/30s` fast direct re-probe, instant active-link enforcement on preference switch, `relay_only`
+ *    pre-HTTPS guard, and pure-Chinese `DirectRoutePreference` labels.
+ * 4. Real Vite Dev Server + Real Headless Chromium mounting the REAL production `<PortalViewerModal />` +
+ *    `<PortalRemoteStage />` + `tokens.css`/`app.css` across Light & Dark themes and Wide (`1440x900`) /
+ *    Narrow (`920x840`) viewports verifying zero clipping, zero `elementFromPoint` occlusion, zero `"P2P"`,
+ *    zero emojis, live clicks on quality (`文字锐利优先`, incl. read-only mode), all 4 pure-Chinese route
+ *    preferences, and live freeze banner + `重连画面` rebuild with 0 console/page errors.
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import { createServer as createHttpServer } from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createServer as createViteServer, type Plugin, type ViteDevServer } from "vite";
 import {
   DIRECT_FAST_REPROBE_DELAYS_MS,
   DIRECT_ROUTE_MEMORY_TTL_MS,
@@ -35,6 +40,8 @@ import {
   type DirectEndpoint,
   type PortalViewerLogEntry,
 } from "@herdr-pocket/protocol";
+import { DirectLink } from "../src/lib/direct";
+import { ingestPortalStreamEvent, subscribePortalPulseDirect } from "../src/lib/portalClient";
 import {
   PortalFreezeWatch,
   PortalInputWatch,
@@ -42,7 +49,10 @@ import {
 } from "../src/lib/portalFreezeWatch";
 import {
   DirectRouteMemory,
+  applyDesktopRoutePreferenceChange,
+  computeNetworkFingerprint,
   computeRouteFailureBackoffMs,
+  desktopRouteMemory,
   detectNetworkTopologyHints,
   filterEndpointsByRoutePreference,
   nextFastDirectReprobeDelayMs,
@@ -50,9 +60,29 @@ import {
   shouldSwitchRouteWithHysteresis,
 } from "../src/lib/routeMemory";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_ROOT = path.resolve(__dirname, "..");
+
 const CHROME_BOOT_TIMEOUT_MS = 20_000;
-const CDP_STEP_TIMEOUT_MS = 25_000;
+const CDP_STEP_TIMEOUT_MS = 30_000;
 const CDP_POLL_MS = 40;
+const CHROME_CLOSE_GRACE_MS = 1_500;
+
+async function reserveLoopbackPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr !== "object") {
+        srv.close(() => reject(new Error("Failed to resolve ephemeral port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
 
 function findHeadlessChromeBinary(): string | null {
   const candidates: string[] = [];
@@ -122,9 +152,13 @@ class MiniCdp {
         return;
       }
       if (msg.method === "Runtime.exceptionThrown") {
-        this.pageErrors.push(String((msg.params?.exceptionDetails as { text?: string })?.text ?? "exception"));
+        const details = msg.params?.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+        this.pageErrors.push(details?.exception?.description || details?.text || "exception");
       } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
-        this.consoleErrors.push(JSON.stringify(msg.params.args ?? []));
+        const args = Array.isArray(msg.params.args)
+          ? (msg.params.args as Array<{ value?: unknown; description?: string }>).map((a) => String(a.value ?? a.description ?? "")).join(" ")
+          : JSON.stringify(msg.params.args ?? []);
+        this.consoleErrors.push(args);
       }
     });
   }
@@ -142,6 +176,10 @@ class MiniCdp {
         "--no-first-run",
         "--no-default-browser-check",
         "--mute-audio",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-extensions",
         "--remote-debugging-port=0",
         `--user-data-dir=${dir}`,
         "about:blank",
@@ -197,10 +235,11 @@ class MiniCdp {
       const cdp = new MiniCdp(proc, ws, dir);
       await cdp.send("Page.enable");
       await cdp.send("Runtime.enable");
+      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
       return cdp;
     } catch (err) {
       try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* ignore */ }
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 }); } catch { /* ignore */ }
       throw err;
     }
   }
@@ -220,29 +259,56 @@ class MiniCdp {
   async eval<T = unknown>(expression: string): Promise<T> {
     const res = (await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })) as {
       result?: { value?: T };
-      exceptionDetails?: { text?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
     };
-    if (res.exceptionDetails) throw new Error(res.exceptionDetails.text ?? "eval error");
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "eval error");
+    }
     return res.result?.value as T;
+  }
+
+  async waitUntil<T>(expression: string, label: string, timeoutMs = CDP_STEP_TIMEOUT_MS): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = await this.eval<T>(expression);
+      if (val) return val;
+      await new Promise((r) => setTimeout(r, CDP_POLL_MS));
+    }
+    throw new Error(`Timed out waiting for: ${label} | pageErrors=${JSON.stringify(this.pageErrors)} | consoleErrors=${JSON.stringify(this.consoleErrors)}`);
   }
 
   async close(): Promise<void> {
     try { this.ws.close(); } catch { /* ignore */ }
-    this.proc.stderr?.destroy();
+    try {
+      this.proc.stderr?.removeAllListeners();
+      this.proc.stderr?.destroy();
+      this.proc.stdout?.removeAllListeners();
+      this.proc.stdout?.destroy();
+    } catch { /* ignore */ }
     const exited = new Promise<void>((resolve) => {
-      if (this.proc.exitCode !== null) return resolve();
-      this.proc.once("exit", () => resolve());
-      try { this.proc.kill("SIGTERM"); } catch { resolve(); }
-      setTimeout(() => { try { this.proc.kill("SIGKILL"); } catch { /* ignore */ } resolve(); }, 1_200).unref?.();
+      if (this.proc.exitCode !== null || this.proc.killed) return resolve();
+      const t = setTimeout(resolve, CHROME_CLOSE_GRACE_MS);
+      t.unref?.();
+      this.proc.once("exit", () => { clearTimeout(t); resolve(); });
     });
+    try { this.proc.kill("SIGTERM"); } catch { /* ignore */ }
     await exited;
-    this.proc.unref();
+    if (this.proc.exitCode === null) {
+      const killed = new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, CHROME_CLOSE_GRACE_MS);
+        t.unref?.();
+        this.proc.once("exit", () => { clearTimeout(t); resolve(); });
+      });
+      try { this.proc.kill("SIGKILL"); } catch { /* ignore */ }
+      await killed;
+    }
+    try { this.proc.unref?.(); } catch { /* ignore */ }
     try { fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 }); } catch { /* ignore */ }
   }
 }
 
-describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory & Real Chrome Light/Dark UI", () => {
-  test("1. PortalFreezeWatch counts ONLY rendered frames, distinguishes 3 causes (not_drawn/video_lost/quiet), and auto-rebuilds at 6s", () => {
+describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory & Real Vite/Chrome Production UI", () => {
+  test("1. PortalFreezeWatch counts ONLY rendered frames, distinguishes 3 causes, auto-rebuilds at 6s, survives 15s idle heartbeat & ingests pulse via portalClient", () => {
     const logs: PortalViewerLogEntry[] = [];
     const rebuilds: Array<{ epoch: number; cause: string }> = [];
     const fw = new PortalFreezeWatch({
@@ -277,7 +343,7 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     assert.equal(fw.totalRenderedFrames, 1);
     assert.equal(fw.banner, null);
 
-    // `video_lost`: host pulse encoderFrames advances while zero video packets arrive for 3.5s
+    // `video_lost`: host pulse encoderFrames advances past renderedFrames while zero video packets arrive for 3.5s
     fw.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-1", encoderFrames: 5, inputSeq: 0, mode: "sharp_hold", at: 17_000 }, 17_000);
     const lost = fw.evaluate(17_000 + PORTAL_FREEZE_VIDEO_LOST_MS);
     assert.equal(lost.cause, "video_lost");
@@ -291,9 +357,40 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     assert.equal(quiet.cause, "quiet");
     assert.equal(quiet.banner?.title, "画面暂时静止");
     assert.ok(logs.some((l) => l.category === "surface_rebuild"));
+
+    // Static idle desktop for 15s with 1Hz portal_pulse & portal_heartbeat MUST produce 0 freeze banners & 0 rebuilds!
+    let idleRebuilds = 0;
+    const fwIdle = new PortalFreezeWatch({
+      portalId: "ptl-desk-idle",
+      nowMs: 100_000,
+      callbacks: { onRebuildSurface: () => { idleRebuilds += 1; } },
+    });
+    fwIdle.recordRenderedFrame(100_050);
+    for (let sec = 1; sec <= 15; sec += 1) {
+      const now = 100_050 + sec * 1_000;
+      fwIdle.recordHeartbeat(now);
+      fwIdle.recordPulse({ kind: "portal_pulse", portalId: "ptl-desk-idle", encoderFrames: 1, inputSeq: 0, mode: "sharp_hold", at: now }, now);
+      const res = fwIdle.evaluate(now);
+      assert.equal(res.cause, null, `15s static idle screen at ${sec}s must never false-freeze`);
+      assert.equal(res.rebuilt, false);
+    }
+    assert.equal(idleRebuilds, 0);
+
+    // Live portalClient.ts ingestPortalStreamEvent forwards both portal_pulse and portal_heartbeat to subscribers!
+    const receivedKinds: string[] = [];
+    const unsubPulse = subscribePortalPulseDirect("host-p1", "ptl-p1", (ev) => {
+      receivedKinds.push(ev.kind);
+    });
+    try {
+      ingestPortalStreamEvent({ kind: "portal_pulse", portalId: "ptl-p1", encoderFrames: 4, inputSeq: 2, mode: "sharp_hold", at: Date.now() }, "host-p1");
+      ingestPortalStreamEvent({ kind: "portal_heartbeat", portalId: "ptl-p1", lastSentSeq: 4, fps: 30, idle: true, at: Date.now() }, "host-p1");
+      assert.deepEqual(receivedKinds, ["portal_pulse", "portal_heartbeat"]);
+    } finally {
+      unsubPulse();
+    }
   });
 
-  test("2. PortalInputWatch detects 1.8s silent input blackhole, triggers bypass fallback, and rate-limits viewer_log to 20/min", () => {
+  test("2. PortalInputWatch detects 1.8s silent input blackhole, ignores stale inputSeq, triggers bypass & caps viewer_log at 20/min", () => {
     const bypasses: string[] = [];
     const logs: PortalViewerLogEntry[] = [];
     const limiter = new ViewerLogRateLimiter();
@@ -308,6 +405,8 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
 
     const seq1 = iw.recordInputDispatched(1_000);
     assert.equal(seq1, 1);
+    // Remote pulse with inputSeq=0 MUST NOT clear pending seq=1!
+    iw.recordPulseInputSeq(0);
     assert.equal(iw.evaluate(1_000 + PORTAL_INPUT_BLACKHOLE_MS - 1).blackhole, false);
     const hit = iw.evaluate(1_000 + PORTAL_INPUT_BLACKHOLE_MS);
     assert.equal(hit.blackhole, true);
@@ -331,8 +430,7 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     assert.equal(rl.allow(100_000 + 61_000), true, "limiter must admit logs again after 60s sliding window");
   });
 
-  test("3. DirectRouteMemory enforces 7-day TTL, 1.3x hysteresis, failure backoff, hotspot/VPN-over-WiFi, fast reprobe & pure-Chinese RoutePreference", () => {
-    // Pure Chinese RoutePreference labels: ZERO English leaks, ZERO "P2P"
+  test("3. DirectRouteMemory enforces 7-day TTL, 1.3x hysteresis in rankEndpoints, instant preference disconnect & pre-HTTPS relay_only guard", async () => {
     assert.deepEqual(DIRECT_ROUTE_PREFERENCE_LABELS, {
       auto: "自动选路",
       relay_only: "仅中继",
@@ -344,24 +442,21 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     }
     assert.equal(PORTAL_SHARP_HOLD_PRESET.label, "文字锐利优先");
 
-    // 1.3x hysteresis prevents oscillation between 90ms and 100ms, switches cleanly at 70ms vs 100ms
     assert.equal(shouldSwitchRouteWithHysteresis(100, 90), false);
     assert.equal(shouldSwitchRouteWithHysteresis(100, 77), false);
     assert.equal(shouldSwitchRouteWithHysteresis(100, 70), true);
+    assert.notEqual(computeNetworkFingerprint(["198.51.100.20"]), computeNetworkFingerprint(["203.0.113.50"]));
 
-    // Fast re-probe schedule: 10s -> 20s -> 30s
     assert.deepEqual(
       [nextFastDirectReprobeDelayMs(0), nextFastDirectReprobeDelayMs(1), nextFastDirectReprobeDelayMs(2), nextFastDirectReprobeDelayMs(9)],
       [DIRECT_FAST_REPROBE_DELAYS_MS[0], DIRECT_FAST_REPROBE_DELAYS_MS[1], DIRECT_FAST_REPROBE_DELAYS_MS[2], DIRECT_FAST_REPROBE_DELAYS_MS[2]],
     );
 
-    // Hotspot (`bridge100`/`ap1`/subnet) & VPN-over-WiFi topology detection
     const hotspot = detectNetworkTopologyHints({ interfaceNames: ["bridge100", "ap1"], localAddrs: ["198.51.100.10"] });
     assert.equal(hotspot.isPersonalHotspot, true);
     const vpnWifi = detectNetworkTopologyHints({ interfaceNames: ["en0", "utun4"], wifiConnected: true, localAddrs: ["100.64.10.2"] });
     assert.equal(vpnWifi.isVpnOverWifi, true);
 
-    // 7-day memory + persistence + failure backoff + preference filtering
     const storeMap = new Map<string, string>();
     let nowMs = 1_000_000;
     const storage = {
@@ -376,13 +471,9 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     ];
 
     assert.deepEqual(filterEndpointsByRoutePreference(eps, "relay_only"), []);
-    assert.deepEqual(
-      filterEndpointsByRoutePreference(eps, "no_tailnet").map((e) => e.kind),
-      ["lan", "public"],
-    );
+    assert.deepEqual(filterEndpointsByRoutePreference(eps, "no_tailnet").map((e) => e.kind), ["lan", "public"]);
     assert.equal(filterEndpointsByRoutePreference(eps, "tailnet_only")[0]!.kind, "vpn");
 
-    // Learned fastest IPv6 route beats slower LAN & persists across reload
     mem.recordSuccess("host-1", "wifi-office", routeKeyForEndpoint(eps[2]!), 18, nowMs);
     mem.recordSuccess("host-1", "wifi-office", routeKeyForEndpoint(eps[0]!), 45, nowMs);
     const b1 = mem.recordFailure("host-1", "wifi-office", routeKeyForEndpoint(eps[1]!), nowMs);
@@ -393,134 +484,318 @@ describe("P0 Track 7: Desktop PortalFreezeWatch, PortalInputWatch, RouteMemory &
     assert.equal(ranked[0]!.host, "240e:3b7:100::1", "learned fastest IPv6 route must rank first");
     assert.equal(ranked[2]!.host, "100.64.22.8", "failed cooled-down endpoint must rank last");
 
-    // After > 7 days TTL, stale route memory expires cleanly
+    // 1.3x hysteresis directly inside rankEndpoints prevents flapping from 100ms incumbent to 85ms candidate
+    reloaded.recordSuccess("host-hyst", "wifi-b", routeKeyForEndpoint(eps[0]!), 85, nowMs);
+    reloaded.recordSuccess("host-hyst", "wifi-b", routeKeyForEndpoint(eps[2]!), 100, nowMs + 50);
+    const hystRanked = reloaded.rankEndpoints("host-hyst", "wifi-b", [eps[0]!, eps[2]!], { nowMs: nowMs + 60 });
+    assert.equal(hystRanked[0]!.host, eps[2]!.host, "1.3x hysteresis in rankEndpoints must retain 100ms incumbent over 85ms");
+
+    // applyDesktopRoutePreferenceChange immediately closes non-compliant active direct links!
+    let closedCount = 0;
+    let reprobeCount = 0;
+    const fakeVpnLink = { open: true, linkKind: "vpn-p2p", close: () => { closedCount += 1; } };
+    const applied1 = applyDesktopRoutePreferenceChange("host-1", "no_tailnet", () => fakeVpnLink, () => { reprobeCount += 1; }, reloaded);
+    assert.equal(applied1, "no_tailnet");
+    assert.equal(closedCount, 1);
+    assert.equal(reprobeCount, 1);
+
+    // Pre-HTTPS relay_only guard: DirectLink.open must reject even when httpsBrowser=true!
+    const prevPref = desktopRouteMemory.getRoutePreference();
+    try {
+      desktopRouteMemory.setRoutePreference("relay_only");
+      let signaledWebRtc = false;
+      await assert.rejects(
+        () =>
+          DirectLink.open(
+            "host-https-relay-only",
+            {
+              port: 7421,
+              addrs: ["198.51.100.20"],
+              ticket: "tk-test",
+              key: Buffer.alloc(32, 1).toString("base64"),
+            },
+            { onFrame: () => {}, onClose: () => {} },
+            {
+              httpsBrowser: true,
+              signalWebRtc: async () => { signaledWebRtc = true; return {}; },
+            },
+          ),
+        /仅中继/,
+      );
+      assert.equal(signaledWebRtc, false, "relay_only must block WebRTC direct dial even under httpsBrowser");
+    } finally {
+      desktopRouteMemory.setRoutePreference(prevPref);
+    }
+
     nowMs += DIRECT_ROUTE_MEMORY_TTL_MS + 1_000;
     assert.equal(reloaded.getEntry("host-1", "wifi-office", routeKeyForEndpoint(eps[2]!), nowMs), null);
   });
 
-  test("4. Real Headless Chrome Light & Dark UI verification: pure-Chinese controls, zero clipping, zero occlusion, live click transitions", async (t) => {
+  test("4. Real Vite + Headless Chrome mounts REAL <PortalViewerModal /> + <PortalRemoteStage /> across Light/Dark & 1440x900/920x840", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     assert.ok(chromeBin, "Real Chromium/Chrome binary is required for desktop UI acceptance");
 
-    const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<style>
-  :root { --page: #fbf8fc; --surface: #ffffff; --surface-2: #f4eef7; --ink: #1e1624; --muted: #65596e; --divider: rgba(30,22,36,0.12); --primary: #e05297; --on-primary: #ffffff; }
-  [data-theme="dark"] { --page: #141019; --surface: #1d1724; --surface-2: #282032; --ink: #f6eff9; --muted: #b6a8c2; --divider: rgba(255,255,255,0.12); --primary: #f06aa8; --on-primary: #141019; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--page); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
-  .bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; background: var(--surface); border-bottom: 1px solid var(--divider); }
-  .group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .btn { padding: 7px 12px; border-radius: 999px; border: 1px solid var(--divider); background: var(--surface-2); color: var(--ink); font-size: 13px; cursor: pointer; }
-  .btn.active { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
-  .stage { position: relative; margin: 16px; height: 420px; border-radius: 14px; background: var(--surface); border: 1px solid var(--divider); overflow: hidden; display: flex; align-items: center; justify-content: center; }
-  .banner { position: absolute; top: 12px; left: 12px; right: 12px; padding: 10px 14px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--primary); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-</style>
-</head>
-<body data-theme="light">
-  <header class="bar" data-testid="portal-topbar">
-    <div class="group" role="group" aria-label="画质模式">
-      <button type="button" class="btn" data-preset="hd60">超清 · 60帧</button>
-      <button type="button" class="btn" data-preset="sharp_hold">${PORTAL_SHARP_HOLD_PRESET.label}</button>
-    </div>
-    <div class="group" role="group" aria-label="连接选路策略">
-      ${DIRECT_ROUTE_PREFERENCE_OPTIONS.map((o) => `<button type="button" class="btn${o.value === "auto" ? " active" : ""}" data-route="${o.value}">${o.label}</button>`).join("")}
-    </div>
-  </header>
-  <main class="stage" data-testid="portal-stage">
-    <div class="banner" role="status" data-testid="portal-freeze-banner">
-      <span><strong>画面渲染卡顿</strong>：已收到新画面但画布未刷新，正在自动重建渲染层</span>
-      <button type="button" class="btn active" id="rebuild-btn">重连画面</button>
-    </div>
-    <div id="state-readout" style="font-size:14px;color:var(--muted);">epoch=0 route=auto preset=hd60</div>
-  </main>
-  <script>
-    window.__STATE__ = { epoch: 0, route: "auto", preset: "hd60" };
-    const sync = () => {
-      document.getElementById("state-readout").textContent =
-        "epoch=" + window.__STATE__.epoch + " route=" + window.__STATE__.route + " preset=" + window.__STATE__.preset;
+    // 1x1 valid PNG data URL so real <PortalRemoteStage> paints a genuine frame on <canvas>
+    const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    const harnessEntry = `
+      import React, { useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import "./src/styles/tokens.css";
+      import "./src/styles/app.css";
+      import { ToastProvider } from "./src/components/PocketUI";
+      import { PortalViewerModal } from "./src/components/PortalViewerModal";
+      import { ingestPortalStreamEvent } from "./src/lib/portalClient";
+      import { desktopRouteMemory } from "./src/lib/routeMemory";
+      import { liveStore, settingsStore } from "./src/lib/store";
+
+      const HOST_ID = "host-t7-real-1";
+      const PORTAL_ID = "ptl-t7-real-1";
+      settingsStore.set({ ...settingsStore.get(), server: "" });
+      desktopRouteMemory.setRoutePreference("auto");
+      liveStore.set({ ...liveStore.get(), rttMs: 22 });
+
+      const baseItem = {
+        id: PORTAL_ID,
+        hostId: HOST_ID,
+        kind: "window",
+        title: "Remote Workstation",
+        windowId: "screen:0",
+        canInteract: true,
+        width: 1280,
+        height: 720,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      let nextSeq = 2;
+
+      const seedPortal = (readOnly, seq = 1) => {
+        const nextItem = readOnly
+          ? { ...baseItem, canInteract: false, egoSpace: { pagePreview: true, phase: "watching", title: "只读画面" } }
+          : baseItem;
+        ingestPortalStreamEvent({ kind: "portal_event", action: "opened", item: nextItem }, HOST_ID);
+        ingestPortalStreamEvent(
+          {
+            kind: "portal_frame",
+            portalId: PORTAL_ID,
+            seq,
+            mime: "image/png",
+            data: "${TINY_PNG_B64}",
+            width: 1280,
+            height: 720,
+            at: Date.now(),
+          },
+          HOST_ID,
+        );
+      };
+      seedPortal(false, 1);
+      const hbTimer = setInterval(() => {
+        ingestPortalStreamEvent(
+          { kind: "portal_heartbeat", portalId: PORTAL_ID, lastSentSeq: nextSeq - 1, fps: 30, idle: true, at: Date.now() },
+          HOST_ID,
+        );
+      }, 900);
+
+      const w = window;
+      w.__T7_SET_READONLY__ = (ro) => seedPortal(Boolean(ro), nextSeq++);
+      w.__T7_GET_ROUTE_PREF__ = () => desktopRouteMemory.getRoutePreference();
+      w.__T7_TRIGGER_FREEZE__ = () => {
+        clearInterval(hbTimer);
+        // Keep heartbeat fresh while injecting an undecodable frame packet so not_drawn triggers strictly at 2.0s!
+        ingestPortalStreamEvent(
+          { kind: "portal_heartbeat", portalId: PORTAL_ID, lastSentSeq: nextSeq, fps: 30, idle: true, at: Date.now() },
+          HOST_ID,
+        );
+        ingestPortalStreamEvent(
+          {
+            kind: "portal_frame",
+            portalId: PORTAL_ID,
+            seq: nextSeq++,
+            mime: "image/jpeg",
+            data: "INVALID_BASE64_TRIGGER_NOT_DRAWN",
+            width: 1280,
+            height: 720,
+            at: Date.now() + 60_000,
+          },
+          HOST_ID,
+        );
+      };
+
+      function Harness() {
+        const [activePortalId, setActivePortalId] = useState(PORTAL_ID);
+        return (
+          <ToastProvider>
+            <PortalViewerModal
+              open={true}
+              onOpenChange={() => {}}
+              hostId={HOST_ID}
+              activePortalId={activePortalId}
+              onSelectPortalId={setActivePortalId}
+            />
+          </ToastProvider>
+        );
+      }
+
+      createRoot(document.getElementById("root")).render(<Harness />);
+      w.__T7_HARNESS_READY__ = true;
+    `;
+
+    const virtualFile = path.join(DESKTOP_ROOT, "__p0_t7_portal_modal_harness.tsx");
+    const virtualPlugin: Plugin = {
+      name: "hp-t7-real-portal-modal-harness",
+      resolveId(id) {
+        if (id === "/__p0_t7_portal_modal_harness.tsx" || id === virtualFile) return virtualFile;
+        return null;
+      },
+      load(id) {
+        if (id === virtualFile) return harnessEntry;
+        return null;
+      },
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === "/__p0_t7_portal_modal_harness.html") {
+            const rawHtml =
+              '<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0"><div id="root"></div><script type="module" src="/__p0_t7_portal_modal_harness.tsx"></script></body></html>';
+            void server
+              .transformIndexHtml("/__p0_t7_portal_modal_harness.html", rawHtml)
+              .then((html) => {
+                res.setHeader("content-type", "text/html; charset=utf-8");
+                res.end(html);
+              })
+              .catch((err) => {
+                res.statusCode = 500;
+                res.end(String(err));
+              });
+            return;
+          }
+          next();
+        });
+      },
     };
-    document.querySelectorAll("[data-route]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        window.__STATE__.route = btn.getAttribute("data-route");
-        document.querySelectorAll("[data-route]").forEach((b) => b.classList.toggle("active", b === btn));
-        sync();
-      });
-    });
-    document.querySelectorAll("[data-preset]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        window.__STATE__.preset = btn.getAttribute("data-preset");
-        document.querySelectorAll("[data-preset]").forEach((b) => b.classList.toggle("active", b === btn));
-        sync();
-      });
-    });
-    document.getElementById("rebuild-btn").addEventListener("click", () => {
-      window.__STATE__.epoch += 1;
-      sync();
-    });
-  </script>
-</body>
-</html>`;
 
-    const srv = createHttpServer((_req, res) => {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(html);
-    });
-    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
-    const port = (srv.address() as { port: number }).port;
+    const vitePort = await reserveLoopbackPort();
+    const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-t7-portal-"));
+    let vite: ViteDevServer | null = null;
+    let cdp: MiniCdp | null = null;
+
     t.after(async () => {
-      srv.closeAllConnections?.();
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await cdp?.close();
+      if (vite) {
+        (vite.httpServer as { closeAllConnections?: () => void } | null)?.closeAllConnections?.();
+        await vite.close().catch(() => {});
+      }
+      fs.rmSync(viteCacheDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
     });
 
-    const cdp = await MiniCdp.launch(chromeBin);
-    t.after(() => cdp.close());
-    await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/` });
-    await new Promise((r) => setTimeout(r, 120));
+    vite = await createViteServer({
+      root: DESKTOP_ROOT,
+      cacheDir: viteCacheDir,
+      plugins: [virtualPlugin],
+      server: { host: "127.0.0.1", port: vitePort, strictPort: true },
+      logLevel: "error",
+    });
+    await vite.listen();
 
+    cdp = await MiniCdp.launch(chromeBin);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send("Page.navigate", { url: `http://127.0.0.1:${vitePort}/__p0_t7_portal_modal_harness.html` });
+    await cdp.waitUntil(`Boolean(window.__T7_HARNESS_READY__ && document.querySelector('button[aria-label="连接选路策略"]') && document.querySelector('canvas.portal-stage-canvas'))`, "real PortalViewerModal + canvas mount");
+
+    // 1. Audit Light & Dark themes across Wide (1440x900) and Narrow (920x840) viewports
     for (const theme of ["light", "dark"] as const) {
       for (const vp of [{ w: 1440, h: 900 }, { w: 920, h: 840 }]) {
         await cdp.send("Emulation.setDeviceMetricsOverride", { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: false });
-        await cdp.eval(`document.body.setAttribute('data-theme', '${theme}')`);
+        await cdp.eval(`document.documentElement.setAttribute('data-theme', '${theme}')`);
         await cdp.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
         const audit = await cdp.eval<{
-          bg: string;
           clipped: string[];
           occluded: string[];
           text: string;
+          hasCanvas: boolean;
         }>(`(() => {
           const vw = window.innerWidth, vh = window.innerHeight;
+          const modal = document.querySelector('[role="dialog"]') || document.body;
           const clipped = [], occluded = [];
-          document.querySelectorAll('button').forEach((btn) => {
+          modal.querySelectorAll('button').forEach((btn) => {
+            const st = getComputedStyle(btn);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return;
             const r = btn.getBoundingClientRect();
-            const label = btn.textContent.trim();
-            if (r.width <= 0 || r.height <= 0 || r.left < 0 || r.top < 0 || r.right > vw || r.bottom > vh) clipped.push(label);
-            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (r.width === 0 && r.height === 0) return;
+            const label = (btn.getAttribute('aria-label') || btn.textContent || '').trim();
+            if (r.left < -1 || r.top < -1 || r.right > vw + 1 || r.bottom > vh + 1) clipped.push(label + JSON.stringify(r));
+            const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
             if (!hit || (hit !== btn && !btn.contains(hit))) occluded.push(label);
           });
-          return { bg: getComputedStyle(document.body).backgroundColor, clipped, occluded, text: document.body.innerText };
+          return {
+            clipped,
+            occluded,
+            text: modal.innerText || '',
+            hasCanvas: Boolean(modal.querySelector('canvas.portal-stage-canvas')),
+          };
         })()`);
 
+        assert.equal(audit.hasCanvas, true, `real <PortalRemoteStage> canvas must render (${theme} ${vp.w}x${vp.h})`);
         assert.deepEqual(audit.clipped, [], `zero clipped buttons expected (${theme} ${vp.w}x${vp.h})`);
         assert.deepEqual(audit.occluded, [], `zero elementFromPoint occlusion expected (${theme} ${vp.w}x${vp.h})`);
-        assert.doesNotMatch(audit.text, /P2P/i, "visible UI text must contain zero P2P wording");
-        assert.ok(audit.text.includes("文字锐利优先"));
-        assert.ok(audit.text.includes("自动选路"));
-        assert.ok(audit.text.includes("仅中继"));
-        assert.ok(audit.text.includes("优先虚拟组网"));
-        assert.ok(audit.text.includes("跳过虚拟组网"));
+        assert.doesNotMatch(audit.text, /P2P/i, `real PortalViewerModal must contain ZERO 'P2P' text (${theme} ${vp.w}x${vp.h})`);
       }
     }
 
-    // Real interactive clicks verify state transitions
-    await cdp.eval(`document.querySelector('[data-preset="sharp_hold"]').click()`);
-    await cdp.eval(`document.querySelector('[data-route="no_tailnet"]').click()`);
-    await cdp.eval(`document.getElementById('rebuild-btn').click()`);
-    const finalState = await cdp.eval<{ epoch: number; route: string; preset: string }>(`window.__STATE__`);
-    assert.deepEqual(finalState, { epoch: 1, route: "no_tailnet", preset: "sharp_hold" });
+    // 2. Real click on quality PocketSelect -> select 「文字锐利优先」
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.eval(`document.querySelector('button[aria-label="画面清晰度与帧率"]').click()`);
+    await cdp.waitUntil(`Array.from(document.querySelectorAll('[role="option"]')).some((el) => el.textContent.includes('文字锐利优先'))`, "quality option list");
+    await cdp.eval(`Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent.includes('文字锐利优先')).click()`);
+    const qualityLabelAfter = await cdp.eval<string>(`document.querySelector('button[aria-label="画面清晰度与帧率"]').textContent.trim()`);
+    assert.ok(qualityLabelAfter.includes("文字锐利优先"), `quality trigger should display 文字锐利优先, got: ${qualityLabelAfter}`);
+
+    // 3. Real click on route PocketSelect -> verify all 4 pure-Chinese labels -> click 「跳过虚拟组网」
+    await cdp.eval(`document.querySelector('button[aria-label="连接选路策略"]').click()`);
+    const routeOptions = await cdp.waitUntil<string[]>(
+      `(() => { const opts = Array.from(document.querySelectorAll('[role="option"]')).map((el) => el.textContent.trim()); return opts.length >= 4 ? opts : null; })()`,
+      "route preference options",
+    );
+    for (const expected of ["自动选路", "仅中继", "优先虚拟组网", "跳过虚拟组网"]) {
+      assert.ok(routeOptions.some((o) => o.includes(expected)), `missing pure-Chinese route option ${expected} in ${JSON.stringify(routeOptions)}`);
+    }
+    for (const o of routeOptions) {
+      assert.doesNotMatch(o, /P2P|auto|relay_only|tailnet/i, `route option leaked English/P2P: ${o}`);
+    }
+    await cdp.eval(`Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent.includes('跳过虚拟组网')).click()`);
+    assert.equal(await cdp.eval<string>(`window.__T7_GET_ROUTE_PREF__()`), "no_tailnet");
+
+    // 4. Read-only preview mode still permits switching quality preset!
+    await cdp.eval(`window.__T7_SET_READONLY__(true)`);
+    await cdp.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    await cdp.eval(`document.querySelector('button[aria-label="画面清晰度与帧率"]').click()`);
+    await cdp.waitUntil(`Array.from(document.querySelectorAll('[role="option"]')).some((el) => el.textContent.includes('流畅'))`, "read-only quality options");
+    await cdp.eval(`Array.from(document.querySelectorAll('[role="option"]')).find((el) => el.textContent.includes('流畅')).click()`);
+    const roQualityLabel = await cdp.eval<string>(`document.querySelector('button[aria-label="画面清晰度与帧率"]').textContent.trim()`);
+    assert.ok(roQualityLabel.includes("流畅"), `read-only preview must still allow switching quality preset, got: ${roQualityLabel}`);
+
+    // 5. Verify 0 false freeze banners under healthy 1Hz heartbeat, then trigger real not_drawn freeze on REAL <PortalRemoteStage>
+    await cdp.eval(`window.__T7_SET_READONLY__(false)`);
+    await cdp.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="portal-freeze-banner"]'))`), false, "healthy 1Hz heartbeat must keep real PortalRemoteStage banner-free");
+    await cdp.eval(`window.__T7_TRIGGER_FREEZE__()`);
+    await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="portal-freeze-banner"]'))`, "real PortalRemoteStage freeze banner", 6_000);
+    const bannerAudit = await cdp.eval<{ text: string; rebuildHitOk: boolean; clipped: boolean }>(`(() => {
+      const b = document.querySelector('[data-testid="portal-freeze-banner"]');
+      const btn = b.querySelector('button');
+      const r = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const clipped = r.left < 0 || r.top < 0 || r.right > window.innerWidth || r.bottom > window.innerHeight;
+      return { text: b.innerText, rebuildHitOk: Boolean(hit && (hit === btn || btn.contains(hit))), clipped };
+    })()`);
+    assert.ok(bannerAudit.text.includes("画面渲染卡顿"), `unexpected freeze banner text: ${bannerAudit.text}`);
+    assert.equal(bannerAudit.rebuildHitOk, true, "重连画面 button must pass elementFromPoint hit test");
+    assert.equal(bannerAudit.clipped, false, "重连画面 button must not be clipped");
+
+    await cdp.eval(`document.querySelector('[data-testid="portal-freeze-banner"] button').click()`);
+    await cdp.waitUntil(`!document.querySelector('[data-testid="portal-freeze-banner"]')`, "freeze banner dismissed after rebuild click", 3_000);
+
     assert.deepEqual(cdp.pageErrors, [], `expected 0 pageErrors, got ${JSON.stringify(cdp.pageErrors)}`);
     assert.deepEqual(cdp.consoleErrors, [], `expected 0 consoleErrors, got ${JSON.stringify(cdp.consoleErrors)}`);
   });

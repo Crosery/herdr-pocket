@@ -119,6 +119,9 @@ describe("P0 Track 7: Global IPv6 Direct, UPnP 725/718 Recovery & OS Firewall Di
     assert.equal(isGlobalUnicastIpv6("::"), false);
     assert.equal(isGlobalUnicastIpv6("ff02::1"), false);
     assert.equal(isGlobalUnicastIpv6("::ffff:198.51.100.1"), false);
+    assert.equal(isGlobalUnicastIpv6("2001:::1"), false, "malformed triple-colon IPv6 must be rejected by isIPv6");
+    assert.equal(isGlobalUnicastIpv6("2001:db8"), false, "truncated non-IPv6 string must be rejected by isIPv6");
+    assert.equal(isGlobalUnicastIpv6("2001:gggg::1"), false, "non-hex IPv6 string must be rejected by isIPv6");
 
     const fakeNets = {
       lo0: [{ address: "::1", family: "IPv6", internal: true }],
@@ -297,6 +300,43 @@ describe("P0 Track 7: Global IPv6 Direct, UPnP 725/718 Recovery & OS Firewall Di
     const foreignStatus = await foreignMapper.start();
     assert.equal(foreignStatus.protocol, "upnp");
     assert.equal(foreignStatus.externalPort, 7422, "718 owned by foreign host must map alternate port 7422");
+
+    // 4c. Conflict owned by THIS host but disabled (NewEnabled === "0") -> refuse reuse and shift to 7422
+    const disabledRouter = await startMockUpnpRouter({
+      externalIp: "203.0.113.78",
+      onAddPortMapping: ({ extPort }) => {
+        if (extPort === 7421) {
+          return {
+            status: 500,
+            body: `<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>${UPNP_ERR_CONFLICT_IN_MAPPING}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>`,
+          };
+        }
+        return { status: 200, body: "<u:AddPortMappingResponse/>" };
+      },
+      onGetSpecific: () => ({
+        status: 200,
+        body: `<u:GetSpecificPortMappingEntryResponse><NewInternalClient>127.0.0.1</NewInternalClient><NewInternalPort>7421</NewInternalPort><NewEnabled>0</NewEnabled></u:GetSpecificPortMappingEntryResponse>`,
+      }),
+    });
+    t.after(() => disabledRouter.close());
+
+    const disabledMapper = new RouterPortMapper({
+      tcpPort: 7421,
+      gatewayIp: "127.0.0.1",
+      localIp: "127.0.0.1",
+      natPmpPort: 1,
+      pcpPort: 1,
+      ssdpHost: "127.0.0.1",
+      ssdpPort: disabledRouter.ssdpPort,
+      udpTimeoutMs: 120,
+      ssdpTimeoutMs: 600,
+      allowTestLoopback: true,
+      allowNonPublicExternalIpForTest: true,
+    });
+    t.after(() => disabledMapper.stop());
+    const disabledStatus = await disabledMapper.start();
+    assert.equal(disabledStatus.protocol, "upnp");
+    assert.equal(disabledStatus.externalPort, 7422, "718 with NewEnabled=0 must not be reused and must allocate 7422");
   });
 
   test("5. OS firewall diagnostics detect macOS block/stealth, Linux UFW deny, Windows Defender ON with pure-Chinese copy", async () => {
@@ -330,5 +370,10 @@ describe("P0 Track 7: Global IPv6 Direct, UPnP 725/718 Recovery & OS Firewall Di
     });
     assert.equal(winOn.status, "blocking");
     assert.doesNotMatch(winOn.summaryZh + winOn.adviceZh, /P2P/i);
+
+    const server = new DirectServer({ port: 0, hostId: () => "host-fw-diag", onFrame: () => {}, onClose: () => {} });
+    const liveDiag = await server.diagnoseFirewall();
+    assert.ok(["open", "blocking", "stealth", "unknown"].includes(liveDiag.status));
+    assert.doesNotMatch(liveDiag.summaryZh + liveDiag.adviceZh, /P2P/i);
   });
 });
