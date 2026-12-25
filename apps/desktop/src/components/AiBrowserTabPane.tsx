@@ -3646,18 +3646,6 @@ export function AiBrowserTabPane({
               <Hand size={13} />
               <span className="aib-ctrl-label">接管</span>
             </PocketButton>
-          ) : hasLiveSession && ownership === "user" && isAiAssociated ? (
-            <PocketButton
-              size="sm"
-              variant="primary"
-              className="aib-ctrl-btn"
-              title="交还控制权给 AI 继续执行"
-              disabled={busyOp !== null}
-              onClick={() => void runAct("resume", { op: "resume" }, "已交还 AI 继续执行")}
-            >
-              <Play size={13} />
-              <span className="aib-ctrl-label">交还 AI</span>
-            </PocketButton>
           ) : null}
 
           <PocketIconButton

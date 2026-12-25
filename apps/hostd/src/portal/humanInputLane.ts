@@ -6,46 +6,17 @@ export const HUMAN_INPUT_CDP_TIMEOUT_MS = 2_500;
 export const HUMAN_INPUT_QUEUE_MAX_PENDING = 8;
 /** Maximum queue age (ms) after which stale non-release inputs are dropped instead of replayed late. */
 export const HUMAN_INPUT_STALE_DROP_AGE_MS = 4_000;
+/** Bounded timeout (ms) for flushing a deferred viewport before human click so slow resize never blocks clicks 5s+. */
+export const HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS = 1_200;
 
 export type HumanInputActionKind = "pointer_down" | "pointer_up" | "pointer_click" | "pointer_move" | "key" | "text" | "other";
 export type HumanInputButton = "left" | "right" | "middle";
 
-export interface HumanInputDispatchTelemetry {
-  ok: boolean;
-  timedOut: boolean;
-  recovered: boolean;
-  ms: number;
-  viewportSynced: boolean;
-  dropped?: boolean;
-  kind: HumanInputActionKind;
-}
-
-export interface HumanInputLaneStats {
-  totalDispatched: number;
-  totalTimedOut: number;
-  totalRecovered: number;
-  totalDroppedStale: number;
-  totalDroppedOverflow: number;
-  pendingCount: number;
-  heldButtons: ReadonlyArray<HumanInputButton>;
-  lastTelemetry: HumanInputDispatchTelemetry | null;
-}
-
-export interface HumanInputLaneOptions {
-  commandTimeoutMs?: number;
-  maxPending?: number;
-  staleDropAgeMs?: number;
-  now?: () => number;
-  onPreemptPendingMove?: () => void;
-  onTelemetry?: (event: HumanInputDispatchTelemetry) => void;
-}
-
-export interface HumanInputEnqueueMeta {
-  kind: HumanInputActionKind;
-  button?: HumanInputButton;
-  label?: string;
-  timeoutMs?: number;
-}
+export interface HumanInputBudget { timeoutMs: number; signal: AbortSignal; remainingMs: () => number; }
+export interface HumanInputDispatchTelemetry { ok: boolean; timedOut: boolean; recovered: boolean; ms: number; viewportSynced: boolean; dropped?: boolean; kind: HumanInputActionKind; }
+export interface HumanInputLaneStats { totalDispatched: number; totalTimedOut: number; totalRecovered: number; totalDroppedStale: number; totalDroppedOverflow: number; pendingCount: number; heldButtons: ReadonlyArray<HumanInputButton>; lastTelemetry: HumanInputDispatchTelemetry | null; }
+export interface HumanInputLaneOptions { commandTimeoutMs?: number; maxPending?: number; staleDropAgeMs?: number; now?: () => number; onPreemptPendingMove?: () => void; onTelemetry?: (event: HumanInputDispatchTelemetry) => void; }
+export interface HumanInputEnqueueMeta { kind: HumanInputActionKind; button?: HumanInputButton; label?: string; timeoutMs?: number; }
 
 export class HumanInputTimeoutError extends Error {
   readonly code = "HUMAN_INPUT_TIMEOUT";
@@ -68,23 +39,33 @@ export function isHumanInputTimeoutError(err: unknown): boolean {
   return err instanceof Error && /超时|timeout/i.test(err.message);
 }
 
-/** Races a single CDP input command against a strict bounded timeout with `.unref()` timer cleanup. */
+/** Races a single CDP input command (or multi-step input) against a shared bounded budget + AbortSignal. */
 export function withBoundedCommandTimeout<T>(
-  task: (timeoutMs: number) => Promise<T>,
+  task: (budget: HumanInputBudget) => Promise<T>,
   timeoutMs = HUMAN_INPUT_CDP_TIMEOUT_MS,
   label = "Input",
+  externalController?: AbortController,
 ): Promise<T> {
   const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : HUMAN_INPUT_CDP_TIMEOUT_MS;
+  const controller = externalController ?? new AbortController();
+  const deadline = Date.now() + safeMs;
+  const budget: HumanInputBudget = {
+    timeoutMs: safeMs,
+    signal: controller.signal,
+    remainingMs: () => Math.max(0, deadline - Date.now()),
+  };
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(new HumanInputTimeoutError(`CDP ${label} 响应超时 (${safeMs}ms)`));
+      const err = new HumanInputTimeoutError(`CDP ${label} 响应超时 (${safeMs}ms)`);
+      controller.abort(err);
+      reject(err);
     }, safeMs);
     timer.unref?.();
     Promise.resolve()
-      .then(() => task(safeMs))
+      .then(() => task(budget))
       .then(
         (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
         (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } },
@@ -92,12 +73,31 @@ export function withBoundedCommandTimeout<T>(
   });
 }
 
+/** Bounds a viewport flush await so a slow renderer resize never blocks a human click for 5s+. */
+export async function withBoundedViewportFlush(
+  task: () => Promise<unknown>,
+  timeoutMs = HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS,
+): Promise<{ completed: boolean; timedOut: boolean }> {
+  const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS;
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(task).then(
+        () => ({ completed: true, timedOut: false }),
+        () => ({ completed: false, timedOut: false }),
+      ),
+      new Promise<{ completed: boolean; timedOut: boolean }>((resolve) => {
+        timer = setTimeout(() => resolve({ completed: false, timedOut: true }), safeMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Classifies a `PortalInputAction` for lane priority, preemption, and paired `down`/`up` tracking. */
-export function classifyPortalInputAction(input: PortalInputAction): {
-  kind: HumanInputActionKind;
-  button?: HumanInputButton;
-  isDiscrete: boolean;
-} {
+export function classifyPortalInputAction(input: PortalInputAction): { kind: HumanInputActionKind; button?: HumanInputButton; isDiscrete: boolean } {
   if (input.type === "pointer") {
     const button: HumanInputButton = input.button ?? "left";
     if (input.action === "move" || input.action === "drag") return { kind: "pointer_move", button, isDiscrete: false };
@@ -142,19 +142,10 @@ export function needsViewportFlush(
   pending: { width: number; height: number; dpr?: number } | null | undefined,
   current: { viewportW?: number; viewportH?: number; viewportDpr?: number } | null | undefined,
 ): boolean {
-  if (!pending || !Number.isFinite(pending.width) || !Number.isFinite(pending.height) || pending.width <= 0 || pending.height <= 0) {
-    return false;
-  }
+  if (!pending || !Number.isFinite(pending.width) || !Number.isFinite(pending.height) || pending.width <= 0 || pending.height <= 0) return false;
   if (!current || !Number.isFinite(current.viewportW) || !Number.isFinite(current.viewportH)) return true;
-  if (Math.round(pending.width) !== Math.round(current.viewportW!) || Math.round(pending.height) !== Math.round(current.viewportH!)) {
-    return true;
-  }
-  return Boolean(
-    typeof pending.dpr === "number" &&
-      Number.isFinite(pending.dpr) &&
-      typeof current.viewportDpr === "number" &&
-      Math.abs(pending.dpr - current.viewportDpr) >= 0.01,
-  );
+  if (Math.round(pending.width) !== Math.round(current.viewportW!) || Math.round(pending.height) !== Math.round(current.viewportH!)) return true;
+  return Boolean(typeof pending.dpr === "number" && Number.isFinite(pending.dpr) && typeof current.viewportDpr === "number" && Math.abs(pending.dpr - current.viewportDpr) >= 0.01);
 }
 
 interface QueuedHumanInput {
@@ -163,15 +154,12 @@ interface QueuedHumanInput {
   label: string;
   timeoutMs: number;
   enqueuedAt: number;
-  task: (timeoutMs: number) => Promise<unknown>;
+  task: (budget: HumanInputBudget) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
 }
 
-/**
- * Bounded, non-wedging, high-priority human input lane with per-command CDP timeouts,
- * stale move preemption, paired `down`/`up` preservation, and recovery telemetry.
- */
+/** Bounded, non-wedging high-priority human input lane with AbortSignal cancellation and recovery telemetry. */
 export class HumanInputLane {
   private readonly commandTimeoutMs: number;
   private readonly maxPending: number;
@@ -179,9 +167,9 @@ export class HumanInputLane {
   private readonly now: () => number;
   private readonly onPreemptPendingMove?: () => void;
   private readonly onTelemetry?: (event: HumanInputDispatchTelemetry) => void;
-
   private readonly queue: QueuedHumanInput[] = [];
   private readonly heldButtons = new Set<HumanInputButton>();
+  private activeController: AbortController | null = null;
   private running = false;
   private closed = false;
   private previousTimedOut = false;
@@ -219,10 +207,7 @@ export class HumanInputLane {
   private preemptQueuedMoves(nowMs: number): void {
     this.onPreemptPendingMove?.();
     for (let i = this.queue.length - 1; i >= 0; i -= 1) {
-      if (this.queue[i]!.kind === "pointer_move") {
-        const [removed] = this.queue.splice(i, 1);
-        if (removed) this.dropEntry(removed, "preempted", nowMs);
-      }
+      if (this.queue[i]!.kind === "pointer_move") { const [r] = this.queue.splice(i, 1); if (r) this.dropEntry(r, "preempted", nowMs); }
     }
   }
 
@@ -231,23 +216,20 @@ export class HumanInputLane {
       const item = this.queue[i]!;
       // NEVER drop paired `pointer_up` so held mouse buttons always release safely.
       if (item.kind === "pointer_up") continue;
-      if (nowMs - item.enqueuedAt > this.staleDropAgeMs) {
-        const [removed] = this.queue.splice(i, 1);
-        if (removed) this.dropEntry(removed, "stale", nowMs);
-      }
+      if (nowMs - item.enqueuedAt > this.staleDropAgeMs) { const [r] = this.queue.splice(i, 1); if (r) this.dropEntry(r, "stale", nowMs); }
     }
   }
 
-  enqueue<T>(meta: HumanInputEnqueueMeta, task: (timeoutMs: number) => Promise<T>): Promise<T> {
+  enqueue<T>(meta: HumanInputEnqueueMeta, task: (budget: HumanInputBudget) => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(new Error("浏览器已关闭"));
     const nowMs = this.now();
     if (meta.kind !== "pointer_move") this.preemptQueuedMoves(nowMs);
     this.pruneStaleEntries(nowMs);
     if (meta.kind !== "pointer_up") {
       while (this.queue.length >= this.maxPending) {
-        const evictIdx = this.queue.findIndex((item) => item.kind !== "pointer_up");
-        if (evictIdx < 0) break;
-        const [evicted] = this.queue.splice(evictIdx, 1);
+        const idx = this.queue.findIndex((item) => item.kind !== "pointer_up");
+        if (idx < 0) break;
+        const [evicted] = this.queue.splice(idx, 1);
         if (evicted) this.dropEntry(evicted, "overflow", nowMs);
       }
     }
@@ -255,7 +237,7 @@ export class HumanInputLane {
       this.queue.push({
         kind: meta.kind, button: meta.button, label: meta.label ?? meta.kind,
         timeoutMs: meta.timeoutMs ?? this.commandTimeoutMs, enqueuedAt: nowMs,
-        task: task as (timeoutMs: number) => Promise<unknown>,
+        task: task as (budget: HumanInputBudget) => Promise<unknown>,
         resolve: resolve as (value: unknown) => void, reject,
       });
       if (!this.running) void this.pump();
@@ -269,16 +251,15 @@ export class HumanInputLane {
       while (!this.closed && this.queue.length > 0) {
         const item = this.queue.shift()!;
         const startMs = this.now();
-        if (item.kind !== "pointer_up" && startMs - item.enqueuedAt > this.staleDropAgeMs) {
-          this.dropEntry(item, "stale", startMs);
-          continue;
-        }
+        if (item.kind !== "pointer_up" && startMs - item.enqueuedAt > this.staleDropAgeMs) { this.dropEntry(item, "stale", startMs); continue; }
         if (item.kind !== "pointer_move") this.onPreemptPendingMove?.();
         const viewportSynced = this.pendingViewportSynced;
         this.pendingViewportSynced = false;
         if (item.kind === "pointer_down" && item.button) this.heldButtons.add(item.button);
+        const controller = new AbortController();
+        this.activeController = controller;
         try {
-          const result = await withBoundedCommandTimeout(item.task, item.timeoutMs, item.label);
+          const result = await withBoundedCommandTimeout(item.task, item.timeoutMs, item.label, controller);
           const recovered = this.previousTimedOut;
           this.previousTimedOut = false;
           this.totalDispatched += 1;
@@ -292,6 +273,7 @@ export class HumanInputLane {
           this.emitTelemetry(telemetry);
           item.reject(timedOut ? new HumanInputTimeoutError(err instanceof Error ? err.message : String(err), telemetry) : err instanceof Error ? err : new Error(String(err)));
         } finally {
+          if (this.activeController === controller) this.activeController = null;
           if (item.kind === "pointer_up" && item.button) this.heldButtons.delete(item.button);
         }
       }
@@ -314,6 +296,8 @@ export class HumanInputLane {
     if (this.closed) return;
     this.closed = true;
     const err = reason ?? new Error("浏览器已关闭");
+    this.activeController?.abort(err);
+    this.activeController = null;
     while (this.queue.length > 0) this.queue.shift()!.reject(err);
     this.heldButtons.clear();
   }

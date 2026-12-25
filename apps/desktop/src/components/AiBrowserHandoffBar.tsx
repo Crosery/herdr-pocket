@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AlertTriangle, ExternalLink, Hand, Play } from "lucide-react";
 import type { BrowserSpaceOwnership, PortalInputAction } from "@herdr-pocket/protocol";
+import { isHandoffOriginatedSpace, subscribeHandoffOriginatedSpaces, syncHandoffOriginatedSpace } from "../lib/autoCookieSync";
 import { openExternalUrl } from "../lib/bridge";
 import { rpcCall } from "../lib/relay";
 import { PocketButton, fs } from "./PocketUI";
@@ -13,9 +14,12 @@ export const DESKTOP_PORTAL_INPUT_MAX_QUEUE = 6;
 export const DESKTOP_PORTAL_INPUT_FEEDBACK_MS = 3_000;
 export const DESKTOP_PORTAL_INPUT_TIMEOUT_MESSAGE = "点击响应超时，正在恢复连接…";
 
-/** Strictly permits only `http:` and `https:` URLs for 1-click system browser handoff (rejects javascript:/file:/data:). */
+const UNSAFE_URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/** Strictly permits only `http:` and `https:` URLs with zero ASCII control chars for system browser handoff. */
 export function resolveSafeExternalHttpUrl(rawUrl?: string | null): string | null {
-  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (typeof rawUrl !== "string" || UNSAFE_URL_CONTROL_CHAR_RE.test(rawUrl)) return null;
+  const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -40,11 +44,8 @@ function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && /超时|timeout/i.test(err.message);
 }
 
-export interface DesktopPortalInputDispatcher {
-  dispatch(input: PortalInputAction): Promise<void>;
-  dispose(): void;
-  getPendingCount(): number;
-}
+export interface DesktopPortalInputDispatcher { dispatch(input: PortalInputAction): Promise<void>; dispose(): void; getPendingCount(): number; getActiveTimerCount(): number; }
+export interface AiBrowserHandoffBarProps { ownership: BrowserSpaceOwnership; hasLiveSession: boolean; isAiAssociated: boolean; handoffOriginated: boolean; handoffReason?: string; statusText: string; currentUrl: string; busyOp: string | null; inputFeedback?: string | null; onTakeover: () => void; onResume: () => void; onOpenExternal?: (safeUrl: string) => void | Promise<void>; }
 
 /** Bounded, non-wedging client dispatcher for `portal.input` preserving paired `down`/`up` integrity. */
 export function createDesktopPortalInputDispatcher(opts: {
@@ -56,18 +57,23 @@ export function createDesktopPortalInputDispatcher(opts: {
   const timeoutMs = typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? Math.round(opts.timeoutMs) : DESKTOP_PORTAL_INPUT_TIMEOUT_MS;
   const maxQueue = typeof opts.maxQueue === "number" && Number.isFinite(opts.maxQueue) && opts.maxQueue >= 1 ? Math.floor(opts.maxQueue) : DESKTOP_PORTAL_INPUT_MAX_QUEUE;
   const queue: Array<{ input: PortalInputAction; resolve: () => void }> = [];
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  const activeResolvers = new Set<() => void>();
   let running = false;
   let disposed = false;
 
   const runBounded = (input: PortalInputAction): Promise<"ok" | "timeout" | "error"> =>
     new Promise((resolve) => {
       let settled = false;
-      const timer = setTimeout(() => { if (!settled) { settled = true; resolve("timeout"); } }, timeoutMs);
+      const finish = (res: "ok" | "timeout" | "error") => {
+        if (settled) return;
+        settled = true; clearTimeout(timer); activeTimers.delete(timer); activeResolvers.delete(cancel); resolve(res);
+      };
+      const cancel = () => finish("error");
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
       (timer as { unref?: () => void }).unref?.();
-      Promise.resolve().then(() => opts.send(input, timeoutMs)).then(
-        () => { if (!settled) { settled = true; clearTimeout(timer); resolve("ok"); } },
-        (err) => { if (!settled) { settled = true; clearTimeout(timer); resolve(isTimeoutError(err) ? "timeout" : "error"); } },
-      );
+      activeTimers.add(timer); activeResolvers.add(cancel);
+      Promise.resolve().then(() => opts.send(input, timeoutMs)).then(() => finish("ok"), (err) => finish(isTimeoutError(err) ? "timeout" : "error"));
     });
 
   const pump = async (): Promise<void> => {
@@ -102,8 +108,16 @@ export function createDesktopPortalInputDispatcher(opts: {
       }
       await new Promise<void>((resolve) => { queue.push({ input, resolve }); if (!running) void pump(); });
     },
-    dispose(): void { disposed = true; while (queue.length > 0) queue.shift()?.resolve(); },
-    getPendingCount(): number { return queue.length; },
+    dispose(): void {
+      disposed = true;
+      for (const timer of activeTimers) clearTimeout(timer);
+      activeTimers.clear();
+      for (const cancel of [...activeResolvers]) cancel();
+      activeResolvers.clear();
+      while (queue.length > 0) queue.shift()?.resolve();
+    },
+    getPendingCount: () => queue.length,
+    getActiveTimerCount: () => activeTimers.size,
   };
 }
 
@@ -131,30 +145,17 @@ export function useDesktopPortalInputDispatch(hostId: string, portalId: string) 
   return { handleSendInput: useCallback((input: PortalInputAction) => dispatcher.dispatch(input), [dispatcher]), inputFeedback };
 }
 
-/** Tracks whether an active human session originated from an AI handoff until control returns to AI. */
+/** Shares handoff-originated state across mounts via module-level registry until control returns to AI. */
 export function useHandoffOriginated(hostId: string, spaceId: string, ownership: BrowserSpaceOwnership, hasHandoffSignal: boolean): boolean {
-  const spaceKey = `${hostId}:${spaceId}`;
-  const [originatedKey, setOriginatedKey] = useState<string | null>(null);
+  const persisted = useSyncExternalStore(
+    subscribeHandoffOriginatedSpaces,
+    () => isHandoffOriginatedSpace(hostId, spaceId),
+    () => false,
+  );
   useEffect(() => {
-    if (hasHandoffSignal) setOriginatedKey(spaceKey);
-    else if (ownership === "agentWorking") setOriginatedKey((prev) => (prev === spaceKey ? null : prev));
-  }, [hasHandoffSignal, ownership, spaceKey]);
-  return hasHandoffSignal || originatedKey === spaceKey;
-}
-
-export interface AiBrowserHandoffBarProps {
-  ownership: BrowserSpaceOwnership;
-  hasLiveSession: boolean;
-  isAiAssociated: boolean;
-  handoffOriginated: boolean;
-  handoffReason?: string;
-  statusText: string;
-  currentUrl: string;
-  busyOp: string | null;
-  inputFeedback?: string | null;
-  onTakeover: () => void;
-  onResume: () => void;
-  onOpenExternal?: (safeUrl: string) => void | Promise<void>;
+    syncHandoffOriginatedSpace(hostId, spaceId, { ownership, hasHandoffSignal });
+  }, [hasHandoffSignal, hostId, ownership, spaceId]);
+  return hasHandoffSignal || (ownership !== "agentWorking" && persisted);
 }
 
 /** Actionable AI handoff & user-takeover strip with 1-click safe system browser handoff + timeout feedback. */
@@ -177,21 +178,17 @@ export function AiBrowserHandoffBar(props: AiBrowserHandoffBarProps) {
           className="aib-handoff-banner inline-alert"
           role="status"
           data-testid={showHandoff ? "ai-browser-handoff-banner" : "ai-browser-takeover-bar"}
-          style={{ flexWrap: "wrap", rowGap: 6, ...(!showHandoff ? { background: "linear-gradient(90deg, var(--mint-soft), var(--accent-soft))" } : {}) }}
+          style={{ flexWrap: "wrap", rowGap: 6, ...(!showHandoff ? { background: "linear-gradient(90deg, var(--mint-soft), var(--accent-soft))", borderBottomColor: "var(--divider)" } : {}) }}
         >
           <div className="aib-handoff-copy" style={showHandoff ? { alignItems: "flex-start" } : undefined}>
             <span className={`aib-pulse-dot${showHandoff ? " is-handoff" : ""}`} style={showHandoff ? { marginTop: 4 } : { background: "var(--mint-text)" }} aria-hidden />
             <div style={{ minWidth: 0, flex: "1 1 auto", display: "flex", flexDirection: "column", gap: 2 }}>
               <span className="aib-handoff-text truncate" title={showHandoff ? (handoffReason || statusText) : undefined}>
-                {showHandoff
-                  ? `AI 需要你协助：${handoffReason || statusText}`
-                  : handoffOriginated
-                    ? "你已接管协助操作，可直接点击或点右侧在系统浏览器中打开，完成后交还 AI"
-                    : "你已接管当前页面，完成后可点击右侧交还 AI"}
+                {showHandoff ? `AI 需要你协助：${handoffReason || statusText}` : handoffOriginated ? "协助中：可直接操作或用系统浏览器打开" : "已接管页面，完成后交还 AI"}
               </span>
               {showHandoff ? (
-                <span className="truncate" style={{ fontSize: fs(11), color: "var(--muted)", minWidth: 0 }} title="如页面需要真人验证或登录，可在此直接点击操作，或点右侧在系统浏览器中打开">
-                  如页面需要真人验证或登录，可在此直接点击操作，或点右侧在系统浏览器中打开
+                <span className="truncate" style={{ fontSize: fs(11), color: "var(--muted)", minWidth: 0 }} title="协助中：可直接操作或用系统浏览器打开">
+                  协助中：可直接操作或用系统浏览器打开
                 </span>
               ) : null}
             </div>

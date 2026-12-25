@@ -26,6 +26,7 @@ import {
   HUMAN_INPUT_CDP_TIMEOUT_MS,
   HUMAN_INPUT_QUEUE_MAX_PENDING,
   HUMAN_INPUT_STALE_DROP_AGE_MS,
+  HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS,
   HumanInputLane,
   HumanInputTimeoutError,
   resolveHumanInputViewport,
@@ -43,6 +44,8 @@ class ViewportOrderFakeSession {
   closed = false;
   evalHandler: ((expr: string) => Promise<unknown>) | null = null;
   dispatchThrowsTimeout = false;
+  setViewportDelayMs = 0;
+  readonly delayTimers: NodeJS.Timeout[] = [];
   viewportSyncedCount = 0;
   readonly callLog: Array<{ op: string; detail: string; viewportW: number; viewportH: number }> = [];
   readonly clickedCoords: Array<{ x: number; y: number; viewportW: number; viewportH: number }> = [];
@@ -72,6 +75,13 @@ class ViewportOrderFakeSession {
   }
 
   async setViewport(width: number, height: number, dpr = 1): Promise<void> {
+    if (this.setViewportDelayMs > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, this.setViewportDelayMs);
+        timer.unref?.();
+        this.delayTimers.push(timer);
+      });
+    }
     this.viewportW = width;
     this.viewportH = height;
     this.viewportDpr = dpr;
@@ -102,7 +112,11 @@ class ViewportOrderFakeSession {
     return { url: this.url, title: this.title };
   }
 
-  close(): void { this.closed = true; }
+  close(): void {
+    this.closed = true;
+    for (const t of this.delayTimers) clearTimeout(t);
+    this.delayTimers.length = 0;
+  }
 }
 
 class ViewportOrderFakePool {
@@ -388,5 +402,129 @@ describe("Track 2 P0 Hostd: HumanInputLane & Immediate Viewport Alignment", () =
       fallbackH: 820,
     });
     assert.deepEqual(afterResize, { width: 698, height: 902 });
+  });
+
+  test("QA P1-1: 5s slow Emulation.setDeviceMetricsOverride never stalls first click past HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS and failed resize never overwrites committedViewport", async (t) => {
+    assert.equal(HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS, 1_200);
+
+    // Part A: Engine flushPendingViewport is bounded by HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS (never waits 5s)
+    const dir = mkdtempSync(join(tmpdir(), "hp-b17-slow-vp-"));
+    const pool = new ViewportOrderFakePool();
+    const engine = new AiBrowserEngine({ pool: pool as unknown as CdpBrowserPool, profileRoot: join(dir, "profile") });
+    t.after(() => {
+      engine.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const opened = await engine.act({ op: "open", url: "https://pocket.example.com/slow-resize", agentKey: "agent-vp", explicitCreate: true });
+    const sess = engine.getActiveSession(opened.spaceId, "p1") as unknown as ViewportOrderFakeSession;
+    sess.setViewportDelayMs = 5_000;
+    await engine.dispatchPortalInput(opened.spaceId, { type: "viewport", width: 698, height: 902, dpr: 2 });
+
+    const clickStart = performance.now();
+    await engine.dispatchPortalInput(opened.spaceId, { type: "pointer", action: "down", nx: 0.5, ny: 0.5, button: "left" });
+    const elapsedMs = performance.now() - clickStart;
+    assert.ok(
+      elapsedMs >= HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS - 120 && elapsedMs <= HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS + 600,
+      `first click must not stall 5s behind slow resize (expected ~${HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS}ms, got ${Math.round(elapsedMs)}ms)`,
+    );
+    assert.deepEqual(sess.clickedCoords[0], { x: 640, y: 410, viewportW: 1280, viewportH: 820 }, "timed-out resize must click against currently rendered 1280x820 frame");
+    assert.equal(sess.viewportSyncedCount, 0, "timed-out viewport flush must not falsely report viewportSynced");
+
+    // Part B: Real CdpSession failed Emulation.setDeviceMetricsOverride must preserve original committedViewport (1280x820)
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    let failResize = false;
+    server.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string };
+        if (failResize && msg.method === "Emulation.setDeviceMetricsOverride") {
+          ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: "Target crashed during resize" } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+    const cdpSess = new CdpSession("ptl-aib-fail-vp", "tgt-fail-vp", "https://pocket.example.com", undefined, false, { width: 1280, height: 820, dpr: 1 });
+    t.after(() => {
+      cdpSess.close();
+      for (const ws of server.clients) ws.terminate();
+      server.close();
+    });
+    await cdpSess.connect(`ws://127.0.0.1:${addr.port}`, { skipInitialNavigate: true });
+    assert.deepEqual(cdpSess.getCommittedViewport(), { width: 1280, height: 820 });
+
+    failResize = true;
+    await cdpSess.setViewport(698, 902, 2);
+    assert.deepEqual(cdpSess.getCommittedViewport(), { width: 1280, height: 820 }, "failed setViewport must NEVER overwrite committedViewport");
+    assert.equal(cdpSess.viewportW, 1280);
+    assert.equal(cdpSess.viewportH, 820);
+  });
+
+  test("QA P1-2: 3.2s slow activeCapture aborts timed-out click cleanly with ZERO ghost mousePressed after capture finishes", async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(server, "listening");
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const timers: NodeJS.Timeout[] = [];
+    const mouseEvents: Array<{ type: string; x: number; y: number }> = [];
+    let captureStartedResolve!: () => void;
+    const captureStarted = new Promise<void>((r) => { captureStartedResolve = r; });
+
+    server.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        if (msg.method === "Page.captureScreenshot") {
+          captureStartedResolve();
+          const delayed = setTimeout(() => {
+            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ id: msg.id, result: { data: "AA==" } }));
+          }, 3_200);
+          delayed.unref?.();
+          timers.push(delayed);
+          return;
+        }
+        if (msg.method === "Input.dispatchMouseEvent") {
+          const p = (msg.params ?? {}) as { type: string; x: number; y: number };
+          mouseEvents.push({ type: p.type, x: p.x, y: p.y });
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+
+    const sess = new CdpSession("ptl-aib-ghost", "tgt-ghost", "https://pocket.example.com", undefined, false, { width: 698, height: 902, dpr: 2 });
+    t.after(() => {
+      for (const timer of timers) clearTimeout(timer);
+      sess.close();
+      for (const ws of server.clients) ws.terminate();
+      server.close();
+    });
+
+    await sess.connect(`ws://127.0.0.1:${addr.port}`, { skipInitialNavigate: true });
+    const slowCapture = sess.capturePng();
+    await captureStarted;
+
+    const start = performance.now();
+    await assert.rejects(
+      sess.dispatchInput({ type: "pointer", action: "down", nx: 0.5, ny: 0.5, button: "left" }),
+      HumanInputTimeoutError,
+    );
+    const timeoutElapsed = performance.now() - start;
+    assert.ok(timeoutElapsed <= HUMAN_INPUT_CDP_TIMEOUT_MS + 600, `must time out near 2.5s (got ${Math.round(timeoutElapsed)}ms)`);
+
+    // Wait for the 3.2s screenshot to resolve + settle margin, then prove 0 ghost mouse events fired!
+    await slowCapture;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(mouseEvents.length, 0, `timed-out input awaiting slow activeCapture MUST emit 0 ghost CDP mouse events, got: ${JSON.stringify(mouseEvents)}`);
+    assert.deepEqual(sess.getHeldInputs().mouseButtons, [], "no stuck mouse button after aborted click");
+
+    // Subsequent fresh click after capture finishes succeeds immediately (< 50ms)
+    const freshStart = performance.now();
+    await sess.dispatchInput({ type: "pointer", action: "click", nx: 0.5, ny: 0.5, button: "left" });
+    const freshElapsed = performance.now() - freshStart;
+    assert.ok(freshElapsed < 50, `fresh click after slow capture must complete in < 50ms (got ${freshElapsed.toFixed(1)}ms)`);
+    assert.deepEqual(mouseEvents.map((e) => e.type), ["mouseMoved", "mousePressed", "mouseReleased"]);
   });
 });

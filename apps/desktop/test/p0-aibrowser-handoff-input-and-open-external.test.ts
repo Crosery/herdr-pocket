@@ -79,7 +79,10 @@ registerHooks({
 });
 
 const {
+  collectLocalAiPortalCookieSyncCandidates,
   createAutoCookieSyncController,
+  isHandoffOriginatedSpace,
+  resetHandoffOriginatedSpacesForTest,
   shouldSuppressAutoCookieSyncForHandoff,
 } = await import("../src/lib/autoCookieSync.ts");
 const {
@@ -176,6 +179,67 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
     });
     assert.equal(normalSpace.status, "synced");
     assert.equal(runCalls, 2);
+
+    // 5. Product P0-1 + QA P1-4: shared module-level handoffOriginated registry & App.tsx syncLocalAiBrowserPortals
+    resetHandoffOriginatedSpacesForTest();
+    const syncedLocalCdpSpaces = new Set<string>();
+
+    // (a) Portal arrives in agentHandoff -> skipped, NOT added to syncedLocalCdpSpaces, registered in module Set
+    const whileHandoff = collectLocalAiPortalCookieSyncCandidates(
+      [{ hostId: "host-local", aiBrowserSpaceId: "ai-5", aiBrowserOwnership: "agentHandoff" }],
+      "host-local",
+      syncedLocalCdpSpaces,
+    );
+    assert.deepEqual(whileHandoff, []);
+    assert.equal(syncedLocalCdpSpaces.has("host-local:ai-5"), false, "skipped handoff space must NOT be marked synced");
+    assert.equal(isHandoffOriginatedSpace("host-local", "ai-5"), true);
+
+    // (b) User takes over (ownership -> user) & tab unmounts/remounts -> still suppressed even if caller omits handoffOriginated
+    const whileUserTakeover = collectLocalAiPortalCookieSyncCandidates(
+      [{ hostId: "host-local", aiBrowserSpaceId: "ai-5", aiBrowserOwnership: "user" }],
+      "host-local",
+      syncedLocalCdpSpaces,
+    );
+    assert.deepEqual(whileUserTakeover, []);
+    assert.equal(syncedLocalCdpSpaces.has("host-local:ai-5"), false);
+    const remountSync = await ctrl.syncTarget({
+      target: "cdp",
+      spaceId: "ai-5",
+      isLocalHost: true,
+      localHostId: "host-local",
+      targetHostId: "host-local",
+      trigger: "space-open",
+      ownership: "user",
+    });
+    assert.equal(remountSync.status, "throttled", "module-level registry must preserve suppression across unmount/remount");
+    assert.equal(runCalls, 2);
+
+    // (c) Control returns to AI (ownership -> agentWorking) -> cleared & resumed cleanly!
+    const afterHandBack = collectLocalAiPortalCookieSyncCandidates(
+      [{ hostId: "host-local", aiBrowserSpaceId: "ai-5", aiBrowserOwnership: "agentWorking" }],
+      "host-local",
+      syncedLocalCdpSpaces,
+    );
+    assert.equal(afterHandBack.length, 1);
+    assert.equal(afterHandBack[0]?.spaceId, "ai-5");
+    assert.equal(syncedLocalCdpSpaces.has("host-local:ai-5"), true);
+    assert.equal(isHandoffOriginatedSpace("host-local", "ai-5"), false);
+    const resumedRun = await ctrl.syncTarget({
+      target: "cdp",
+      spaceId: afterHandBack[0]!.spaceId,
+      isLocalHost: true,
+      localHostId: "host-local",
+      targetHostId: afterHandBack[0]!.hostId,
+      trigger: "startup",
+      ownership: afterHandBack[0]!.ownership,
+      handoffOriginated: afterHandBack[0]!.handoffOriginated,
+    });
+    assert.equal(resumedRun.status, "synced");
+    assert.equal(runCalls, 3);
+
+    // (d) Space closes -> both syncedLocalCdpSpaces and handoffOriginatedSpaces prune cleanly
+    collectLocalAiPortalCookieSyncCandidates([], "host-local", syncedLocalCdpSpaces);
+    assert.equal(syncedLocalCdpSpaces.size, 0);
   });
 
   test("client portal input dispatcher recovers immediately after slow/hung RPC, surfaces feedback, and never drops pointer.up", async () => {
@@ -226,6 +290,18 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
     assert.ok(sent.some((s) => s.action === "pointer:up"), "paired pointer.up MUST NEVER be dropped under queue overflow");
     assert.ok(sent.filter((s) => s.action === "pointer:click").length <= DESKTOP_PORTAL_INPUT_MAX_QUEUE, "excess clicks evicted cleanly");
     dispatcher.dispose();
+
+    // QA P2-1: dispose() actively clears all in-flight runBounded timers and resolves pending dispatch immediately
+    const hungDispatcher = createDesktopPortalInputDispatcher({
+      timeoutMs: 30_000,
+      send: () => new Promise(() => {}),
+    });
+    const inFlight = hungDispatcher.dispatch({ type: "pointer", action: "down", nx: 0.5, ny: 0.5, button: "left" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(hungDispatcher.getActiveTimerCount(), 1, "in-flight bounded RPC must track active timer");
+    hungDispatcher.dispose();
+    assert.equal(hungDispatcher.getActiveTimerCount(), 0, "dispose() must actively clear all in-flight timers");
+    await inFlight;
   });
 
   test("resolveSafeExternalHttpUrl permits only http:/https: and strictly blocks unsafe schemes", () => {
@@ -242,6 +318,12 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
       "vbscript:msgbox(1)",
       "chrome://settings",
       "not-a-valid-url",
+      "ht\ttps://pocket.example.com/login",
+      "https://pocket.example.com/login\r\n",
+      "https://pocket.example.com/\u0000",
+      "\u001fhttps://pocket.example.com",
+      "https://pocket.example.com/\u007f",
+      "https://pocket.example.com/\npath",
     ]) {
       assert.equal(resolveSafeExternalHttpUrl(unsafe), null, `unsafe URL "${unsafe}" MUST be rejected`);
     }
@@ -388,6 +470,7 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
       function Harness() {
         const [theme, setTheme] = useState<"light" | "dark">("light");
         const [shellWidth, setShellWidth] = useState<number>(1120);
+        const [mountPane, setMountPane] = useState<boolean>(true);
         const [probeUrl, setProbeUrl] = useState<string>("https://pocket.example.com/verify-step");
         const [probeOwnership, setProbeOwnership] = useState<"agentHandoff" | "user">("agentHandoff");
         const [showFeedback, setShowFeedback] = useState<boolean>(false);
@@ -400,6 +483,7 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
           (window as any).__track2Harness = {
             setTheme: (next: "light" | "dark") => setTheme(next),
             setShellWidth: (w: number) => setShellWidth(w),
+            setMountPane: (mounted: boolean) => setMountPane(mounted),
             setScenario: (next: { ownership: "agentHandoff" | "user"; url: string; feedback?: boolean }) => {
               currentOwnership = next.ownership;
               currentUrl = next.url;
@@ -417,7 +501,7 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
           <ToastProvider>
             <div style={{ width: "100vw", height: "100vh", padding: 12, boxSizing: "border-box", background: "var(--page)", display: "flex", flexDirection: "column", gap: 10 }}>
               <div data-testid="track2-aib-shell" style={{ width: shellWidth + "px", maxWidth: "100%", height: "420px", display: "flex", flexDirection: "column", overflow: "hidden", border: "1px solid var(--divider)", borderRadius: 10 }}>
-                <AiBrowserTabPane hostId="dev-mac" spaceId="ai-4" portalId="ptl-aib-ai-4" title="AI 浏览器" active />
+                {mountPane ? <AiBrowserTabPane hostId="dev-mac" spaceId="ai-4" portalId="ptl-aib-ai-4" title="AI 浏览器" active /> : null}
               </div>
               <div data-testid="track2-bar-probe" style={{ width: shellWidth + "px", maxWidth: "100%", border: "1px solid var(--divider)", borderRadius: 8, overflow: "hidden" }}>
                 <AiBrowserHandoffBar
@@ -504,7 +588,7 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
       });
       await browser.evalJson(`window.__track2Harness.setTheme(${JSON.stringify(theme)})`);
 
-      for (const [vpW, shellW] of [[1280, 1120], [440, 412]] as const) {
+      for (const [vpW, shellW] of [[1280, 1120], [560, 536], [440, 412]] as const) {
         await browser.setViewport(vpW, 720);
         await browser.evalJson(`window.__track2Harness.setShellWidth(${shellW})`);
 
@@ -535,10 +619,30 @@ describe("Track 2 P0 Desktop: Handoff Cookie Isolation, Bounded Input Queue & Sy
         })()`);
         assert.equal(fbOk, true, `[${theme} ${vpW}px] input timeout feedback banner must render cleanly`);
 
-        // 2) User takeover bar with valid https:// URL
+        // 2) User takeover bar with valid https:// URL + unmount/remount persistence + zero duplicate 交还 AI + zero text truncation
         await browser.evalJson(`window.__track2Harness.setScenario({ ownership: "user", url: "https://pocket.example.com/verify-step", feedback: false }); window.__track2Harness.clearOpenedUrls();`);
+        await browser.evalJson(`window.__track2Harness.setMountPane(false);`);
+        await browser.waitFor(`!document.querySelector('[data-testid="track2-aib-shell"] [data-testid="ai-browser-takeover-bar"]')`);
+        await browser.evalJson(`window.__track2Harness.setMountPane(true);`);
         await browser.waitFor(`Boolean(document.querySelector('[data-testid="track2-aib-shell"] [data-testid="ai-browser-takeover-bar"]'))`);
         await browser.evalJson(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+        const takeoverAudit = await browser.evalJson(`(() => {
+          const shell = document.querySelector('[data-testid="track2-aib-shell"]');
+          const resumeButtons = [...(shell?.querySelectorAll('button') ?? [])].filter((b) => (b.textContent || '').trim() === '交还 AI');
+          const bar = shell?.querySelector('[data-testid="ai-browser-takeover-bar"]');
+          const textEl = bar?.querySelector('.aib-handoff-text');
+          return {
+            resumeBtnCount: resumeButtons.length,
+            text: textEl ? (textEl.textContent || '').trim() : '',
+            truncated: textEl instanceof HTMLElement ? textEl.scrollWidth > textEl.clientWidth + 1 : true,
+            borderStyleAttr: bar instanceof HTMLElement ? bar.style.borderBottomColor : '',
+          };
+        })()`);
+        assert.equal(takeoverAudit.resumeBtnCount, 1, `[${theme} ${vpW}px] must render strictly 1 「交还 AI」 button (zero duplicate in toolbar), got ${takeoverAudit.resumeBtnCount}`);
+        assert.equal(takeoverAudit.text, "协助中：可直接操作或用系统浏览器打开", `[${theme} ${vpW}px] handoffOriginated copy must survive unmount/remount`);
+        assert.equal(takeoverAudit.truncated, false, `[${theme} ${vpW}px] narrow takeover banner copy must not truncate`);
+        assert.equal(takeoverAudit.borderStyleAttr, "var(--divider)", `[${theme} ${vpW}px] mint takeover bar must use var(--divider) bottom border`);
 
         const takeoverOpenGeo = await checkGeometry('[data-testid="track2-aib-shell"]', "ai-browser-open-external-btn");
         assert.equal(takeoverOpenGeo.ok, true, `[${theme} ${vpW}px] takeover open-external btn geometry failed: ${JSON.stringify(takeoverOpenGeo)}`);

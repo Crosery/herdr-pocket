@@ -14,7 +14,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
-import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, resolveHumanInputViewport, type HumanInputLaneStats } from "./humanInputLane.ts";
+import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, HumanInputTimeoutError, resolveHumanInputViewport, type HumanInputBudget, type HumanInputLaneStats } from "./humanInputLane.ts";
 import { downscaleJpegToFit } from "./thumbResize.ts";
 
 export interface RunningCefEndpoint {
@@ -1783,6 +1783,7 @@ export class CdpSession {
   private readonly heldMouseButtons = new Map<"left" | "right" | "middle", { x: number; y: number }>();
   private readonly humanInputLane: HumanInputLane;
   private viewportResizeInFlight = false;
+  private viewportResizeGen = 0;
   private committedViewport: { width: number; height: number } | null = null;
   private wheelInFlight = 0;
   private wheelFlush: NodeJS.Immediate | null = null;
@@ -1844,6 +1845,7 @@ export class CdpSession {
 
   markHumanInputViewportSynced(): void { this.humanInputLane.markViewportSynced(); }
   getHumanInputStats(): HumanInputLaneStats { return this.humanInputLane.getStats(); }
+  getCommittedViewport(): { width: number; height: number } | null { return this.committedViewport ? { ...this.committedViewport } : null; }
 
   private applyViewport(width: number, height: number, dpr: number): void {
     // CDP input and portal metadata use CSS pixels. Only the stream is sized in physical pixels.
@@ -3250,32 +3252,27 @@ export class CdpSession {
     return { url: this.url, title: this.title, moved: true };
   }
 
-  async clickPoint(
-    x: number,
-    y: number,
-    opts?: { button?: "left" | "right" | "middle"; clickCount?: number; holdMs?: number; timeoutMs?: number },
-  ): Promise<void> {
+  async clickPoint(x: number, y: number, opts?: { button?: "left" | "right" | "middle"; clickCount?: number; holdMs?: number; timeoutMs?: number; budget?: HumanInputBudget }): Promise<void> {
     const button = opts?.button ?? "left";
     const clickCount = opts?.clickCount ?? 1;
     const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
-    const cmdTimeout = opts?.timeoutMs ?? HUMAN_INPUT_CDP_TIMEOUT_MS;
-    const holdMs =
-      typeof opts?.holdMs === "number" && Number.isFinite(opts.holdMs) && opts.holdMs > 0
-        ? Math.min(MAX_KEY_HOLD_MS, Math.round(opts.holdMs))
-        : 0;
+    const budget = opts?.budget;
+    const stepMs = () => (budget ? budget.remainingMs() : (opts?.timeoutMs ?? HUMAN_INPUT_CDP_TIMEOUT_MS));
+    const assertActive = () => { if (budget && (budget.signal.aborted || budget.remainingMs() <= 0)) throw new HumanInputTimeoutError("CDP Input.dispatchMouseEvent 已超时取消"); };
+    const holdMs = typeof opts?.holdMs === "number" && Number.isFinite(opts.holdMs) && opts.holdMs > 0 ? Math.min(MAX_KEY_HOLD_MS, Math.round(opts.holdMs)) : 0;
     const cx = Math.round(x);
     const cy = Math.round(y);
+    assertActive();
     this.lastMousePos = { x: cx, y: cy };
-    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 }, cmdTimeout);
-    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons: buttonsMask, clickCount }, cmdTimeout);
+    await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none", buttons: 0 }, stepMs(), budget);
+    assertActive();
+    await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button, buttons: buttonsMask, clickCount }, stepMs(), budget);
     this.heldMouseButtons.set(button, { x: cx, y: cy });
     try {
-      if (holdMs > 0) {
-        await new Promise((r) => setTimeout(r, holdMs));
-      }
+      if (holdMs > 0) await new Promise((r) => setTimeout(r, holdMs));
     } finally {
       this.heldMouseButtons.delete(button);
-      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount }, cmdTimeout);
+      await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button, buttons: 0, clickCount }, HUMAN_INPUT_CDP_TIMEOUT_MS);
     }
   }
 
@@ -3356,9 +3353,9 @@ export class CdpSession {
     });
   }
 
-  async insertText(text: string, timeoutMs = HUMAN_INPUT_CDP_TIMEOUT_MS): Promise<void> {
+  async insertText(text: string, timeoutMs = HUMAN_INPUT_CDP_TIMEOUT_MS, budget?: HumanInputBudget): Promise<void> {
     if (!text) return;
-    await this.cdp("Input.insertText", { text }, timeoutMs);
+    await this.cdp("Input.insertText", { text }, budget ? budget.remainingMs() : timeoutMs, budget);
   }
 
   private static isModifierChord(chord: string): boolean {
@@ -3514,17 +3511,26 @@ export class CdpSession {
     return { releasedKeys, releasedMouseButtons };
   }
 
-  async pressKey(chord: string, extraModifiers: string[] = [], timeoutMs = HUMAN_INPUT_CDP_TIMEOUT_MS): Promise<void> {
+  async pressKey(chord: string, extraModifiers: string[] = [], timeoutMs = HUMAN_INPUT_CDP_TIMEOUT_MS, budget?: HumanInputBudget): Promise<void> {
+    const stepMs = () => (budget ? budget.remainingMs() : timeoutMs);
+    const assertActive = () => {
+      if (budget && (budget.signal.aborted || budget.remainingMs() <= 0)) {
+        throw new HumanInputTimeoutError("CDP Input.dispatchKeyEvent 已超时取消");
+      }
+    };
+    assertActive();
     await this.ensureInteractiveFocus().catch(() => false);
+    assertActive();
     const mergedModifiers = extraModifiers.length ? extraModifiers : this.collectHeldModifierChords();
     const { def, modifiers, commands } = parseCdpKeyChord(chord, mergedModifiers);
-    await this.cdp("Input.dispatchKeyEvent", buildCdpKeyDownPayload({ def, modifiers, commands, isEditableFocus: this.lastFocusEditable }), timeoutMs);
-    // In Blink, activating focused <button>/<a href> via Enter requires a keypress (`char`) event
-    // after `rawKeyDown`; sending `char` with "\r" preserves button activation with 0 macOS NSBeep.
-    if (!this.lastFocusEditable && def.key === "Enter" && modifiers === 0 && def.text) {
-      await this.cdp("Input.dispatchKeyEvent", { type: "char", key: def.key, code: def.code, modifiers, text: def.text, unmodifiedText: def.text, windowsVirtualKeyCode: def.windowsVirtualKeyCode, nativeVirtualKeyCode: def.windowsVirtualKeyCode }, timeoutMs);
+    await this.cdp("Input.dispatchKeyEvent", buildCdpKeyDownPayload({ def, modifiers, commands, isEditableFocus: this.lastFocusEditable }), stepMs(), budget);
+    try {
+      if (!this.lastFocusEditable && def.key === "Enter" && modifiers === 0 && def.text && !(budget?.signal.aborted || stepMs() <= 0)) {
+        await this.cdp("Input.dispatchKeyEvent", { type: "char", key: def.key, code: def.code, modifiers, text: def.text, unmodifiedText: def.text, windowsVirtualKeyCode: def.windowsVirtualKeyCode, nativeVirtualKeyCode: def.windowsVirtualKeyCode }, stepMs(), budget);
+      }
+    } finally {
+      await this.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: def.key, code: def.code, modifiers, windowsVirtualKeyCode: def.windowsVirtualKeyCode, nativeVirtualKeyCode: def.windowsVirtualKeyCode }, HUMAN_INPUT_CDP_TIMEOUT_MS);
     }
-    await this.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: def.key, code: def.code, modifiers, windowsVirtualKeyCode: def.windowsVirtualKeyCode, nativeVirtualKeyCode: def.windowsVirtualKeyCode }, timeoutMs);
   }
 
   /**
@@ -4082,28 +4088,29 @@ export class CdpSession {
     }
   }
 
-  private cdp(method: string, params: Record<string, unknown>, timeoutMs = 12_000): Promise<any> {
-    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("CDP 未连接"));
-    }
-    // A screenshot can temporarily rescale input coordinates by backingScale / viewportDpr.
-    // Wait only for the current surface to be restored, not for queued captures or wheel ACKs.
+  private cdp(method: string, params: Record<string, unknown>, timeoutMs = 12_000, budget?: Pick<HumanInputBudget, "signal" | "remainingMs">): Promise<any> {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP 未连接"));
+    const effectiveTimeoutMs = budget?.remainingMs ? budget.remainingMs() : timeoutMs;
+    if (budget?.signal?.aborted || effectiveTimeoutMs <= 0) return Promise.reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`));
     if (method === "Input.dispatchMouseEvent" && this.activeCapture) {
-      return this.activeCapture.then(() => this.cdp(method, params, timeoutMs));
+      return this.activeCapture.then(() => {
+        const afterMs = budget?.remainingMs ? budget.remainingMs() : timeoutMs;
+        if (budget?.signal?.aborted || afterMs <= 0) return Promise.reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`));
+        return this.cdp(method, params, afterMs, budget);
+      });
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP ${method} 超时`));
-      }, timeoutMs);
+      const cleanupAbort = () => { budget?.signal?.removeEventListener("abort", onAbort); };
+      const onAbort = () => { if (!this.pending.delete(id)) return; clearTimeout(timer); reject(new HumanInputTimeoutError(`CDP ${method} 已超时取消`)); };
+      const timer = setTimeout(() => { if (!this.pending.delete(id)) return; cleanupAbort(); reject(new Error(`CDP ${method} 超时`)); }, effectiveTimeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      budget?.signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, { resolve: (v) => { cleanupAbort(); resolve(v); }, reject: (e) => { cleanupAbort(); reject(e); }, timer });
       try {
         this.ws!.send(JSON.stringify({ id, method, params }));
       } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
+        this.pending.delete(id); clearTimeout(timer); cleanupAbort();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -4112,39 +4119,38 @@ export class CdpSession {
   async setViewport(width: number, height: number, dpr = 1): Promise<void> {
     if (this.closed || !this.ws) return;
     if (this.managedExternally && !this.externalResizeHandler) return;
-    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-      return;
-    }
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
     const safeDprInput = Number.isFinite(dpr) && dpr > 0 ? dpr : this.viewportDpr || 1;
     const nextW = Math.min(3840, Math.max(320, Math.round(width)));
     const nextH = Math.min(2160, Math.max(240, Math.round(height)));
-    const nextDpr = resolveEffectiveViewportDpr(
-      safeDprInput, this.managedExternally, this.isSoftwareRenderer, this.backingScale,
-    );
+    const nextDpr = resolveEffectiveViewportDpr(safeDprInput, this.managedExternally, this.isSoftwareRenderer, this.backingScale);
     this.hasExplicitViewport = true;
-    if (
-      Math.abs(nextW - this.viewportW) <= VIEWPORT_RESIZE_HYSTERESIS_PX &&
-      Math.abs(nextH - this.viewportH) <= VIEWPORT_RESIZE_HYSTERESIS_PX &&
-      Math.abs(nextDpr - this.viewportDpr) < 0.01
-    ) {
-      return;
-    }
+    if (Math.abs(nextW - this.viewportW) <= VIEWPORT_RESIZE_HYSTERESIS_PX && Math.abs(nextH - this.viewportH) <= VIEWPORT_RESIZE_HYSTERESIS_PX && Math.abs(nextDpr - this.viewportDpr) < 0.01) return;
+    const resizeGen = ++this.viewportResizeGen;
     this.viewportResizeInFlight = true;
     this.applyViewport(nextW, nextH, nextDpr);
     this.screencastConfigGen += 1;
+    let resizeSucceeded = false;
     try {
       await this.enqueueCapture(async () => {
         if (this.closed || !this.ws) return;
         if (this.managedExternally && this.externalResizeHandler) {
-          await this.externalResizeHandler(nextW, nextH, nextDpr).catch(() => {});
+          await this.externalResizeHandler(nextW, nextH, nextDpr);
+          resizeSucceeded = true;
         } else {
           if (this.windowBoundsHandler) await this.windowBoundsHandler(nextW, nextH).catch(() => {});
-          await this.cdp("Emulation.setDeviceMetricsOverride", { width: nextW, height: nextH, deviceScaleFactor: nextDpr, mobile: false }).catch(() => {});
+          await this.cdp("Emulation.setDeviceMetricsOverride", { width: nextW, height: nextH, deviceScaleFactor: nextDpr, mobile: false });
+          resizeSucceeded = true;
         }
-      });
+      }).catch(() => {});
     } finally {
-      this.viewportResizeInFlight = false;
-      this.committedViewport = { width: nextW, height: nextH };
+      if (resizeGen === this.viewportResizeGen) this.viewportResizeInFlight = false;
+      if (resizeSucceeded) {
+        this.committedViewport = { width: nextW, height: nextH };
+      } else if (resizeGen === this.viewportResizeGen && this.committedViewport) {
+        this.viewportW = this.committedViewport.width;
+        this.viewportH = this.committedViewport.height;
+      }
     }
     if (this.screencastActive) {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
@@ -4414,23 +4420,24 @@ export class CdpSession {
         this.flushPendingMove();
       } else {
         const kind = input.action === "down" ? "pointer_down" : input.action === "up" ? "pointer_up" : "pointer_click";
-        await this.humanInputLane.enqueue({ kind, button, label: "Input.dispatchMouseEvent" }, async (timeoutMs) => {
+        await this.humanInputLane.enqueue({ kind, button, label: "Input.dispatchMouseEvent" }, async (budget) => {
           this.pendingMove = null;
           const buttonsMask = button === "right" ? 2 : button === "middle" ? 4 : 1;
           if (input.action === "down") {
             if (!this.lastMousePos || this.lastMousePos.x !== x || this.lastMousePos.y !== y) {
-              await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, timeoutMs);
+              await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, budget.remainingMs(), budget);
             }
+            if (budget.signal.aborted || budget.remainingMs() <= 0) throw new HumanInputTimeoutError("CDP Input.dispatchMouseEvent 已超时取消");
             this.lastMousePos = { x, y };
+            await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: buttonsMask, clickCount: 1 }, budget.remainingMs(), budget);
             this.heldMouseButtons.set(button, { x, y });
-            await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: buttonsMask, clickCount: 1 }, timeoutMs);
           } else if (input.action === "up") {
             this.lastMousePos = { x, y };
             this.heldMouseButtons.delete(button);
-            await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 }, timeoutMs);
+            await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 }, budget.remainingMs(), budget);
           } else {
             this.lastMousePos = { x, y };
-            await this.clickPoint(x, y, { button, clickCount: input.action === "dblclick" ? 2 : 1, timeoutMs });
+            await this.clickPoint(x, y, { button, clickCount: input.action === "dblclick" ? 2 : 1, budget });
           }
         });
       }
@@ -4448,11 +4455,11 @@ export class CdpSession {
       this.flushPendingWheel();
     } else if (input.type === "text") {
       if (input.text) {
-        await this.humanInputLane.enqueue({ kind: "text", label: "Input.insertText" }, (timeoutMs) => this.insertText(input.text, timeoutMs));
+        await this.humanInputLane.enqueue({ kind: "text", label: "Input.insertText" }, (budget) => this.insertText(input.text, budget.remainingMs(), budget));
       }
     } else if (input.type === "key") {
-      await this.humanInputLane.enqueue({ kind: "key", label: "Input.dispatchKeyEvent" }, (timeoutMs) =>
-        this.pressKey(input.key, input.modifiers ?? [], timeoutMs),
+      await this.humanInputLane.enqueue({ kind: "key", label: "Input.dispatchKeyEvent" }, (budget) =>
+        this.pressKey(input.key, input.modifiers ?? [], budget.remainingMs(), budget),
       );
     } else if (input.type === "navigate") {
       if (input.action === "reload") await this.reload();

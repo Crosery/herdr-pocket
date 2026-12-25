@@ -72,8 +72,8 @@ import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
 import {
   autoCookieSync,
+  collectLocalAiPortalCookieSyncCandidates,
   installAutoCookieUserActivityTracker,
-  isBlankEphemeralSpace,
 } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
 import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
@@ -642,26 +642,18 @@ function PocketAppShell() {
           if (!isAutoCookieEnabled()) return;
           const localId = localHostIdStore.get();
           if (!localId) return;
-          const activeLocalSpaceKeys = new Set<string>();
-          for (const item of Object.values(portalStore.get().itemsByKey)) {
-            const sid = item.aiBrowserSpaceId?.trim();
-            if (!sid || item.hostId !== localId) continue;
-            const spaceKey = `${item.hostId}:${sid}`;
-            activeLocalSpaceKeys.add(spaceKey);
-            if (syncedLocalCdpSpaces.has(spaceKey) || isBlankEphemeralSpace(sid)) continue;
-            syncedLocalCdpSpaces.add(spaceKey);
+          for (const candidate of collectLocalAiPortalCookieSyncCandidates(Object.values(portalStore.get().itemsByKey), localId, syncedLocalCdpSpaces)) {
             void autoCookieSync.syncTarget({
               target: "cdp",
-              spaceId: sid,
+              spaceId: candidate.spaceId,
               isLocalHost: true,
               localHostId: localId,
-              targetHostId: item.hostId,
+              targetHostId: candidate.hostId,
               trigger: "startup",
               reloadPanels: false,
+              ownership: candidate.ownership,
+              handoffOriginated: candidate.handoffOriginated,
             });
-          }
-          for (const prevKey of [...syncedLocalCdpSpaces]) {
-            if (!activeLocalSpaceKeys.has(prevKey)) syncedLocalCdpSpaces.delete(prevKey);
           }
         };
         syncLocalAiBrowserPortals();
