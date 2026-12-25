@@ -956,7 +956,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [coldAutoRetrying, setColdAutoRetrying] = useState(false);
   const coldRetryTimerRef = useRef<number | null>(null);
   const coldRetryGenRef = useRef(0);
-  const clearColdRetryTimer = useCallback(() => { coldRetryGenRef.current += 1; if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
+  const clearColdRetryTimer = useCallback((invalidateInFlight = true) => { if (invalidateInFlight) coldRetryGenRef.current += 1; if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
   const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
   const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
@@ -2003,7 +2003,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
           const ce = ev.event as ConvEvent;
           if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
-          clearColdRetryTimer(); setSessionEventsError(null);
+          clearColdRetryTimer(false); setSessionEventsError(null);
           merger.onStreamEvent(ce);
         }
       },

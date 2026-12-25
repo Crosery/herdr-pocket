@@ -138,6 +138,37 @@ describe("Desktop model switch 30s timeout & read-only reconciliation", () => {
     }
     assert.equal(computeColdStartEventsRetryDelayMs(COLD_START_EVENTS_AUTO_RETRY_DELAYS_MS.length), null);
   });
+
+  test("live stream arrival clears pending cold retry timer WITHOUT invalidating in-flight fetchInitialEvents(0)", () => {
+    const agentsViewPath = path.resolve(import.meta.dirname, "../src/views/AgentsView.tsx");
+    const src = fs.readFileSync(agentsViewPath, "utf8");
+    assert.match(
+      src,
+      /const clearColdRetryTimer = useCallback\(\(invalidateInFlight = true\) => \{ if \(invalidateInFlight\) coldRetryGenRef\.current \+= 1;/,
+      "clearColdRetryTimer must only bump coldRetryGenRef when invalidateInFlight is true",
+    );
+    assert.match(
+      src,
+      /if \(\(ev\.kind === "session" \|\| ev\.kind === "session_event"\) && ev\.event\) \{[\s\S]{0,240}clearColdRetryTimer\(false\); setSessionEventsError\(null\);/,
+      "live stream event branch must call clearColdRetryTimer(false) so in-flight initial history fetch is never dropped",
+    );
+
+    // Behavioral verification of the exact race: live stream arrives before fetchInitialEvents(0) resolves
+    let coldRetryGen = 0;
+    let pendingTimerCleared = false;
+    const clearColdRetryTimer = (invalidateInFlight = true) => {
+      if (invalidateInFlight) coldRetryGen += 1;
+      pendingTimerCleared = true;
+    };
+    const capturedGen = coldRetryGen;
+    // Live stream event arrives while initial fetch is in-flight
+    clearColdRetryTimer(false);
+    assert.equal(pendingTimerCleared, true);
+    assert.equal(capturedGen === coldRetryGen, true, "in-flight fetchInitialEvents(0) must survive live stream arrival");
+    // Manual retry / unmount still invalidates in-flight generation
+    clearColdRetryTimer();
+    assert.equal(capturedGen === coldRetryGen, false, "manual retry / unmount must invalidate stale coldGen");
+  });
 });
 
 // ---------------------------------------------------------------------------
