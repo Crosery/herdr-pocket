@@ -15,20 +15,27 @@ import type {
   NeedsYouSource,
 } from "@herdr-pocket/protocol";
 import {
-  MOBILE_ROOT,
+  collectText,
   createInteractiveReactHost,
   createVirtualJsxRuntimeSource,
   createVirtualReactHostSource,
   createVirtualZustandMiddlewareSource,
   createVirtualZustandSource,
+  findNodes,
   installMobileTsxHooks,
-  nodeFs,
-  nodePath,
 } from "./_tsxRenderHelper.mjs";
 
 const HOST_KEY = "__HP_PHASE2B_MOB_BOT_HOST__";
-(globalThis as Record<string, unknown>)[HOST_KEY] = createInteractiveReactHost();
-(globalThis as Record<string, unknown>).__HP_PHASE2B_ASYNC__ = new Map<string, string>();
+const RELAY_CALLS_KEY = "__HP_PHASE2B_MOB_BOT_RELAY_CALLS__";
+const QUERY_DATA_KEY = "__HP_PHASE2B_MOB_BOT_QUERY_DATA__";
+const host = createInteractiveReactHost();
+const relayCalls: Array<{ to: string; method: string; params: Record<string, unknown> }> = [];
+const queryDataMap = new Map<string, unknown>();
+const g = globalThis as Record<string, unknown>;
+g[HOST_KEY] = host;
+g[RELAY_CALLS_KEY] = relayCalls;
+g[QUERY_DATA_KEY] = queryDataMap;
+g.__HP_PHASE2B_ASYNC__ = new Map<string, string>();
 
 installMobileTsxHooks({
   namespace: "hp-phase2b-mob-bot",
@@ -62,24 +69,43 @@ installMobileTsxHooks({
     "react-native-safe-area-context": `export function useSafeAreaInsets() { return { top: 47, bottom: 34, left: 0, right: 0 }; }`,
     "@expo/vector-icons": `import { createElement } from "react"; export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }`,
     "expo-router": `export const router = { push() {}, replace() {}, back() {}, navigate() {}, canGoBack() { return true; }, setParams() {} }; export function useFocusEffect() {} export function useIsFocused() { return true; } export function useLocalSearchParams() { return {}; }`,
-    "@tanstack/react-query": `export function useQueryClient() { return { invalidateQueries() {}, getQueryData() { return undefined; } }; }`,
+    "@tanstack/react-query": `export function useQueryClient() { return { invalidateQueries() {}, getQueryData(key) { return globalThis.${QUERY_DATA_KEY}.get(JSON.stringify(key)); } }; }`,
     "react-native-reanimated": `export const Easing = { bezier: () => (t) => t };`,
     "@react-native-async-storage/async-storage": `export default { async getItem(k) { return globalThis.__HP_PHASE2B_ASYNC__.get(k) ?? null; }, async setItem(k, v) { globalThis.__HP_PHASE2B_ASYNC__.set(k, v); }, async removeItem(k) { globalThis.__HP_PHASE2B_ASYNC__.delete(k); } };`,
     "expo-secure-store": `export async function getItemAsync() { return "tok_test"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
     "expo-constants": `export default { expoConfig: { version: "0.3.47-beta.1" }, nativeAppVersion: "0.3.47-beta.1" };`,
     "expo-crypto": `export async function getRandomBytesAsync(n) { return new Uint8Array(n); } export async function digestStringAsync() { return "0".repeat(64); } export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };`,
     expo: `export function requireOptionalNativeModule() { return null; } export function requireNativeView() { return null; }`,
-    "../pocket": `export function PocketSheet() { return null; } export function PocketDialog() { return null; } export function PocketSearch() { return null; }`,
-    "../rows": `export function Row() { return null; } export function RowDivider() { return null; } export function Toggle() { return null; }`,
-    "../ui": `export function EmptyState() { return null; } export function HarnessAvatar() { return null; } export function IconTile() { return null; } export function PageBackground() { return null; } export function PocketToast() { return null; }`,
-    "../agents": `export function ConnectionBanner() { return null; } export function SpaceBadge() { return null; }`,
+    "../pocket": `
+      import { createElement } from "react";
+      export function PocketSheet(props) { return props.visible ? createElement("PocketSheet", props, props.children) : null; }
+      export function PocketDialog(props) {
+        if (!props.visible) return null;
+        return createElement(
+          "PocketDialog",
+          props,
+          props.title ? createElement("Text", null, props.title) : null,
+          props.body ? createElement("Text", null, props.body) : null,
+          Array.isArray(props.actions)
+            ? props.actions.map((a, idx) =>
+                createElement("Pressable", { key: String(idx), accessibilityRole: "button", accessibilityLabel: a.label, disabled: a.disabled, onPress: a.onPress }, createElement("Text", null, a.label)),
+              )
+            : null,
+          props.children,
+        );
+      }
+      export function PocketSearch(props) { return createElement("PocketSearch", props); }
+    `,
+    "../rows": `import { createElement } from "react"; export function Row(props) { return createElement("Row", props, props.children); } export function RowDivider() { return null; } export function Toggle(props) { return createElement("Toggle", props); }`,
+    "../ui": `import { createElement } from "react"; export function EmptyState(props) { return createElement("EmptyState", props); } export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); } export function IconTile(props) { return createElement("IconTile", props); } export function PageBackground(props) { return createElement("PageBackground", props, props.children); } export function PocketToast(props) { return props.visible ? createElement("PocketToast", props, props.message) : null; }`,
+    "../agents": `import { createElement } from "react"; export function ConnectionBanner() { return null; } export function SpaceBadge(props) { return createElement("SpaceBadge", props); }`,
     "../CreateAgentSheet": `export function CreateAgentSheet() { return null; }`,
     "../HostMetricsSheet": `export function HostMetricsSheet() { return null; }`,
     "../HostToolsSheet": `export function HostToolsSheet() { return null; }`,
     "../MobilePortalModal": `export function MobilePortalModal() { return null; }`,
     "../MobileSmartSearchResults": `export function MobileSmartSearchResults() { return null; } export function useMobileSmartSearch() { return { results: { spaces: [], titles: [], messages: [] }, deepLoading: false, deepError: null, agentByKey: new Map(), agentBySessionKey: new Map() }; }`,
     "../../theme/theme": `import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}"; export function usePalette() { return makePalette(false); }`,
-    "../../lib/relay": `export async function call() { return { ok: true }; } export function pingNow() {}`,
+    "../../lib/relay": `export async function call(to, method, params) { globalThis.${RELAY_CALLS_KEY}.push({ to, method, params }); return { ok: true }; } export function pingNow() {}`,
   },
 });
 
@@ -340,7 +366,7 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
     assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-race"], undefined, "late GET/POST must NEVER resurrect deleted messages");
   });
 
-  test("3. Authoritative space.delete payload: sends spaceId ONLY when backed by real SpaceInfo.id, never synthesized from display name", () => {
+  test("3. Authoritative space.delete payload: ExperimentalSessionsHub sends spaceId ONLY when backed by real SpaceInfo.id, never synthesized from display name", async () => {
     const spaces = [
       { id: "a1", name: "notes" },
       { id: "notes", name: "other" },
@@ -361,9 +387,75 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
     const dupSpaces = [{ id: "id-1", name: "dup" }, { id: "id-2", name: "dup" }];
     assert.equal(spaceDeleteMod.resolveAuthoritativeSpaceId(dupSpaces, "dup"), undefined);
 
-    const hubSrc = nodeFs.readFileSync(nodePath.join(MOBILE_ROOT, "src/components/experimental/ExperimentalSessionsHub.tsx"), "utf8");
-    assert.match(hubSrc, /resolveAuthoritativeSpaceId/);
-    assert.equal(hubSrc.includes("|| cleanName"), false, "ExperimentalSessionsHub must NEVER synthesize spaceId from cleanName");
-    assert.equal(hubSrc.includes("/v1/assistant/"), false, "ExperimentalSessionsHub must NEVER contain raw /v1/assistant/ literals");
+    // Real compiled render + interactive delete flow in ExperimentalSessionsHub
+    storeMod.useSettings.setState({
+      server: "demo://herdr-pocket",
+      agentGrouping: "space",
+      foldedGroups: [],
+      hostFilter: null,
+      showShells: false,
+    });
+    storeMod.useLive.setState({
+      link: "online",
+      devices: { h1: { id: "h1", name: "Dev Mac", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 } },
+      agents: {
+        h1: [
+          {
+            key: "h1/ag-notes",
+            deviceId: "h1",
+            source: "herdr",
+            localId: "ag-notes",
+            harness: "claude",
+            status: "idle",
+            isShell: false,
+            where: "notes / 1",
+            title: "笔记助手",
+            updatedAt: 1_000,
+          },
+        ],
+      },
+    });
+
+    // Case A: cached spaces.list has NO matching SpaceInfo.name === "notes" (only an unrelated space whose id === "notes")
+    host.reset();
+    relayCalls.length = 0;
+    queryDataMap.clear();
+    queryDataMap.set(JSON.stringify(["spaces.list", "h1"]), { spaces: [{ id: "notes", name: "other" }] });
+
+    const treeA = host.render(sessionsHubMod.ExperimentalSessionsHub as unknown as (p: Record<string, unknown>) => unknown, {});
+    const textA = collectText(treeA);
+    assert.equal(textA.includes("/v1/assistant/"), false, "rendered ExperimentalSessionsHub must never expose raw /v1/assistant/ paths");
+    const delBtnA = findNodes(treeA, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间 notes")[0];
+    assert.ok(delBtnA, "expected space delete button for space 'notes'");
+    (delBtnA.props.onPress as () => void)();
+
+    const dialogTreeA = host.render(sessionsHubMod.ExperimentalSessionsHub as unknown as (p: Record<string, unknown>) => unknown, {});
+    const confirmBtnA = findNodes(dialogTreeA, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间")[0];
+    assert.ok(confirmBtnA, "expected PocketDialog confirm button '关闭空间'");
+    (confirmBtnA.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(relayCalls.length, 1);
+    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceName: "notes" } });
+    assert.equal("spaceId" in relayCalls[0]!.params, false, "must NEVER synthesize spaceId from display name when missing from spaces.list");
+
+    // Case B: cached spaces.list has authoritative SpaceInfo { id: "a1", name: "notes" }
+    host.reset();
+    relayCalls.length = 0;
+    queryDataMap.set(JSON.stringify(["spaces.list", "h1"]), { spaces });
+
+    const treeB = host.render(sessionsHubMod.ExperimentalSessionsHub as unknown as (p: Record<string, unknown>) => unknown, {});
+    const delBtnB = findNodes(treeB, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间 notes")[0];
+    assert.ok(delBtnB);
+    (delBtnB.props.onPress as () => void)();
+
+    const dialogTreeB = host.render(sessionsHubMod.ExperimentalSessionsHub as unknown as (p: Record<string, unknown>) => unknown, {});
+    const confirmBtnB = findNodes(dialogTreeB, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间")[0];
+    assert.ok(confirmBtnB);
+    (confirmBtnB.props.onPress as () => void)();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(relayCalls.length, 1);
+    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceId: "a1", spaceName: "notes" } });
   });
 });
