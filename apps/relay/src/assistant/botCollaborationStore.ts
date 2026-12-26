@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { BotHandoffRecord, BotRoomMessage, BotRoomRecord, ProjectItemRecord } from "@herdr-pocket/protocol";
+import { PROJECT_BOT_LIMITS, type BotHandoffRecord, type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type ProjectItemRecord } from "@herdr-pocket/protocol";
 import { conflict, missing } from "./botCollaborationProfile.ts";
 
 export interface BotExecution {
@@ -19,6 +19,21 @@ export interface BotExecution {
 
 function decode<T>(row: unknown): T {
   return JSON.parse((row as { data: string }).data) as T;
+}
+
+// Keep the list and detail snapshots identical without doing two more reads per room.
+const ROOM_QUERY = `SELECT r.*,
+  (SELECT json_group_array(m.bot_id ORDER BY m.rowid) FROM bot_room_members m WHERE m.room_id=r.room_id) AS members,
+  EXISTS(SELECT 1 FROM bot_handoffs h WHERE h.room_id=r.room_id AND h.status IN ('queued','running')) AS busy
+  FROM bot_rooms r`;
+
+function readRoom(r: Record<string, unknown>): BotRoomRecord {
+  return {
+    roomId: String(r.room_id), name: String(r.name), replyMode: r.mode as BotRoomRecord["replyMode"], leadBotId: String(r.lead),
+    memberBotIds: JSON.parse(String(r.members)), busy: Boolean(r.busy),
+    sequence: Number(r.sequence), stoppedThroughSequence: Number(r.stopped),
+    createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
+  };
 }
 
 export class BotCollaborationStore {
@@ -54,6 +69,7 @@ export class BotCollaborationStore {
           sender TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS bot_handoff_room ON bot_handoffs(room_id,sequence);
+        CREATE INDEX IF NOT EXISTS bot_room_activity ON bot_handoffs(room_id,status);
         CREATE INDEX IF NOT EXISTS bot_handoff_status ON bot_handoffs(status);
         CREATE TABLE IF NOT EXISTS bot_executions (
           run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, item_id TEXT NOT NULL,
@@ -109,18 +125,39 @@ export class BotCollaborationStore {
   }
 
   room(id: string): BotRoomRecord {
-    const r = this.db.prepare("SELECT * FROM bot_rooms WHERE room_id=?").get(id);
-    if (!r) missing("房间不存在");
-    return {
-      roomId: id, name: String(r.name), replyMode: r.mode as BotRoomRecord["replyMode"], leadBotId: String(r.lead),
-      memberBotIds: this.db.prepare("SELECT bot_id FROM bot_room_members WHERE room_id=? ORDER BY rowid").all(id).map(row => String(row.bot_id)),
-      sequence: Number(r.sequence), stoppedThroughSequence: Number(r.stopped),
-      createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
-    };
+    const row = this.db.prepare(ROOM_QUERY + " WHERE r.room_id=?").get(id);
+    if (!row) missing("房间不存在");
+    return readRoom(row);
   }
 
   listRooms(): BotRoomRecord[] {
-    return this.db.prepare("SELECT room_id FROM bot_rooms ORDER BY updated_at DESC,rowid DESC").all().map(r => this.room(String(r.room_id)));
+    return this.db.prepare(ROOM_QUERY + " ORDER BY r.updated_at DESC,r.rowid DESC").all().map(readRoom);
+  }
+
+  messagePage(roomId: string, cursor: { before?: number; after?: number }, byteBudget: number): BotRoomMessagePage {
+    const room = this.room(roomId);
+    const forward = cursor.after !== undefined;
+    const range = forward ? "sequence>? ORDER BY sequence" : "sequence<? ORDER BY sequence DESC";
+    const rows = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND " + range)
+      .iterate(roomId, cursor.after ?? cursor.before ?? Number.MAX_SAFE_INTEGER);
+    // Bound both the wire payload and the number of tiny messages. Always admit the
+    // first row, even if escaping the JSON takes a full-size message over budget.
+    const messages: BotRoomMessage[] = [];
+    let used = 0;
+    let hasMore = false;
+    for (const row of rows) {
+      used += Buffer.byteLength(String(row.data));
+      if (messages.length >= PROJECT_BOT_LIMITS.maxHandoverMessages || (messages.length && used > byteBudget)) {
+        hasMore = true;
+        break;
+      }
+      messages.push(decode<BotRoomMessage>(row));
+    }
+    const end = messages.at(-1)?.sequence;
+    return {
+      room, hasMore, messages: forward ? messages : messages.reverse(),
+      ...(hasMore ? (forward ? { nextAfterSequence: end } : { nextBeforeSequence: end }) : {}),
+    };
   }
 
   listMessages(roomId: string): BotRoomMessage[] {
@@ -149,10 +186,9 @@ export class BotCollaborationStore {
   stopRoom(roomId: string): BotRoomRecord {
     return this.atomic(() => {
       this.db.prepare("UPDATE bot_rooms SET stopped=sequence,updated_at=? WHERE room_id=?").run(this.now(), roomId);
-      const room = this.room(roomId);
       const rows = this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? AND status IN ('queued','running')").all(roomId);
       for (const row of rows) this.updateHandoff({ ...decode<BotHandoffRecord>(row), status: "stopped" });
-      return room;
+      return this.room(roomId);
     });
   }
 

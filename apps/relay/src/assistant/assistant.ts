@@ -55,7 +55,6 @@ import {
   type AssistantOriginChannel,
   type AssistantReachoutChannel,
   type AssistantTriageTier,
-  type ActionChainDiscoveredModel,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
   type DecisionBackendConfig,
@@ -154,9 +153,10 @@ import {
   type AssistantPluginMap,
 } from "./plugins.ts";
 import {
-  mediaAssetsToAttachments,
+  mediaAssetsToAttachments, redactPluginSecrets, redactPluginSecretsDeep,
   type AssistantPluginRuntime,
 } from "./pluginRuntime.ts";
+import { resolveActionChainAccess, type AssistantDecisionAccess } from "./pluginInheritance.ts";
 import {
   GOAL_MODE_MAX_ROUNDS,
   GOAL_PROGRESS_HEARTBEAT_ROUNDS,
@@ -252,6 +252,7 @@ import {
 } from "./actionGuard.ts";
 import { HARNESS_NAMES, HOST_QUOTAS_TIMEOUT_MS, ago, buildBackendBoard, buildSocialChannelBoardLines, buildTodoOnlyBoard, buildVoiceBoard, collectAlertsReport, fmtClock, fmtTime, formatQuotasReport, handlesFor, parseAgo, spaceOf, span, titleOf, tokens } from "./boardAndAlerts.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
+import { ASSISTANT_CU_AGENT_KEY, computerUseRecovery, describeOpenCuHost } from "./computerUse.ts";
 import { ProjectBotRuntime } from "./projectBotRuntime.ts";
 import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 import {
@@ -361,41 +362,9 @@ export {
   resolveTurnRoundBudget, shouldKeepFullCalendarBriefingBody, splitCalendarNoticeBodyAndDetails, titleOf,
 };
 
-export const ASSISTANT_CU_AGENT_KEY = "__assistant__";
-
-const OPENCU_STOP_HINT = "你已急停桌面操控，原会话不能恢复。请先关闭已停止的窗口，等你明确授权后才能开启新会话。禁止自动重试。";
-const OPENCU_INSTALL_HINT = "桌面引擎未就绪，请先在「设置 › 插件中心 › OpenCU」安装。";
-
-function computerUseRecovery(r: RpcResult<"cu.act">): { out: string; step: string } | undefined {
-  if (r.ownership === "stoppedByPerson" || r.errorCode === "STOPPED_BY_PERSON" || r.errorCode === "USER_STOPPED") {
-    return { out: OPENCU_STOP_HINT, step: "桌面操控已急停" };
-  }
-  if (r.errorCode === "SCREEN_LOCKED") {
-    return { out: "屏幕已锁定，请在电脑上解锁后再继续。", step: "等待解锁" };
-  }
-  if (r.ownership === "agentHandoff" || r.errorCode === "USER_TAKEN_OVER" || (r.ownership === "user" && !r.ok)) {
-    return {
-      out: "桌面操控已暂停。请你在电脑上处理后点「交还 AI」，再用 get_app_state 重新查看界面。",
-      step: "等待人工交还桌面",
-    };
-  }
-  if (r.ok && !r.isError) return;
-  if (r.platform === "android") return;
-  if (r.errorCode === "NOT_INSTALLED") return { out: OPENCU_INSTALL_HINT, step: "需要安装桌面引擎" };
-  const reason = `${r.errorCode ?? ""} ${r.errorMessage ?? ""}`;
-  if (/unknown[ _]tool|tool\b.*\bnot found|工具不存在/i.test(reason)) {
-    return { out: "当前引擎不支持这个工具。用 list_apps 查应用，或用 get_app_state 传入 app 查看窗口。", step: "工具不可用" };
-  }
-  if (/permission_denied|accessibility|ax_permission|screen.?record|辅助功能|屏幕录制/i.test(reason)) {
-    return {
-      out: "桌面操控缺少权限。请你在「设置 › 插件中心 › OpenCU」点击「一键 Setup 并打开系统授权」，按提示授权后重新检查。",
-      step: "等待你授权桌面操控",
-    };
-  }
-}
-
+export { ASSISTANT_CU_AGENT_KEY };
 const OPENCU_READ_ONLY_TOOLS = new Set([
-  "get_app_state", "list_apps", "wait_for_change", "get_screen_state",
+  "get_app_state", "list_apps", "wait_for_change", "get_screen_state", "ocr", "read_text",
   "list_installed_apps", "list_devices", "observe", "screenshot", "capture",
   "list_windows", "get_windows", "ui_tree", "get_ui_tree", "inspect", "status", "devices",
 ]);
@@ -438,10 +407,9 @@ export interface AssistantOptions {
   webSearch?: () => WebSearchConfig;
   /** Sealed action-chain API key & assistant provider secret reuse (never exposed in plaintext). */
   actionChainSecrets?: {
-    getKey(): { hasKey: boolean; preview?: string; secret?: string };
+    getKey(): { hasKey: boolean; preview?: string; secret?: string; boundTo?: string };
     setKey(plain: string | null): void;
-    listAssistantModels(): ActionChainDiscoveredModel[];
-    getProviderKey(providerId: string): string | undefined;
+    resolveAssistantBackend?(backend?: DecisionBackendConfig | null): AssistantDecisionAccess | undefined;
   };
   /** Text model; without it the assistant explains that it is not set up. */
   llm?: Llm;
@@ -2184,6 +2152,8 @@ export class Assistant {
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const actionChainBackend = sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND));
     const actionChainKey = this.opts.actionChainSecrets?.getKey();
+    const inherited = actionChainEnabled && !actionChainKey?.hasKey
+      ? this.opts.actionChainSecrets?.resolveAssistantBackend?.(actionChainBackend) : undefined;
     const pluginConfigs = this.opts.pluginConfigViews?.();
     const busyMode = this.busyMessageMode();
     return {
@@ -2199,6 +2169,7 @@ export class Assistant {
       ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
       ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
       ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
+      ...(inherited ? { actionChainInheritedFromAssistant: true, actionChainEffectiveProviderLabel: inherited.effectiveProviderLabel } : {}),
       ...(actionChainBackend ? { actionChainBackend } : {}),
       ...(actionChainKey?.hasKey
         ? {
@@ -2402,21 +2373,7 @@ export class Assistant {
   }
 
   resolveActionChainApiKey(backend?: DecisionBackendConfig | null, explicitKey?: string): string | undefined {
-    const direct = explicitKey?.trim();
-    if (direct) return direct;
-    const secrets = this.opts.actionChainSecrets;
-    if (!secrets) return undefined;
-    const src = backend?.localAuthSource?.trim();
-    if (src && src.startsWith("assistant:")) {
-      const provKey = secrets.getProviderKey(src.slice("assistant:".length));
-      if (provKey) return provKey;
-    }
-    const sealed = secrets.getKey().secret;
-    if (sealed) return sealed;
-    if (backend?.provider === "gemini_decisions") {
-      return secrets.getProviderKey("gemini");
-    }
-    return undefined;
+    return resolveActionChainAccess(this.opts.actionChainSecrets, backend, explicitKey).apiKey;
   }
 
   async discoverActionChainModels(_deviceId?: string): Promise<ActionChainDiscoverResult> {
@@ -2431,21 +2388,22 @@ export class Assistant {
     timeoutMs?: number;
   }): Promise<ActionChainProbeResult> {
     const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
-    const chosen =
-      (opts.deviceId?.trim() ? hosts.find((h) => h.id === opts.deviceId!.trim()) : undefined) ?? hosts[0];
+    const deviceId = opts.deviceId?.trim();
+    const chosen = deviceId ? hosts.find(h => h.id === deviceId) : hosts[0];
     if (!chosen) {
       return {
         ok: false,
         latencyMs: 0,
         provider: opts.backend.provider,
         model: opts.backend.model,
-        error: "当前没有在线的电脑端 hostd，请先确认宿主机在线",
+        error: deviceId ? "指定的电脑不在线，未改用其他电脑" : "当前没有在线的电脑端 hostd，请先确认宿主机在线",
       };
     }
     const resolvedKey = this.resolveActionChainApiKey(opts.backend, opts.apiKey);
+    const secrets = resolvedKey ? [resolvedKey] : [];
     const timeoutMs = Math.max(1_500, Math.min(20_000, opts.timeoutMs ?? 6_500));
     try {
-      return (await this.ask(
+      const result = await this.ask(
         chosen.id,
         "actionChain.probe" as RpcMethod,
         {
@@ -2454,7 +2412,8 @@ export class Assistant {
           timeoutMs,
         } as never,
         timeoutMs + 3_000,
-      )) as ActionChainProbeResult;
+      ) as ActionChainProbeResult;
+      return redactPluginSecretsDeep(result, secrets);
     } catch (err) {
       const msg = (err as Error).message || "宿主机连通测试失败";
       const friendly = /unknown method|unsupported/i.test(msg)
@@ -2465,7 +2424,7 @@ export class Assistant {
         latencyMs: 0,
         provider: opts.backend.provider,
         model: opts.backend.model,
-        error: friendly,
+        error: redactPluginSecrets(friendly, secrets),
       };
     }
   }
@@ -5542,6 +5501,9 @@ export class Assistant {
     if (blocked) return { out: blocked };
     const isManagedChannelReply = Object.values(CHANNEL_REPLY_TOOL_MAP).includes(name);
     const rawChannelReplyConfirmed = isManagedChannelReply && input.confirmed === true;
+    // Resolve before hashing: a changed set of online hosts must not redirect an approval.
+    const cuApproval = name === "computer_act" && typeof input.approvedActionId === "string" ? input.approvedActionId : undefined;
+    if (name === "computer_act") input = { ...input, device: this.resolveDevice(input.device) };
     const safetyCheck = evaluateToolSafetyBoundaryForTurn(name, input, this.fiveLayer, {
       askFirst: !this.direct(turn),
       ownerDelegatedBrowserResume: this.isOwnerDelegatedResumeTurn(turn),
@@ -6696,57 +6658,37 @@ export class Assistant {
         return { out: `已从日历删除任务 ${taskId}`, step: "删除了一条日历任务" };
       }
       case "computer_devices": {
-        const id = this.resolveDevice(input.device);
-        const status = await this.ask(id, "cu.status", { includeDevices: true }, 15_000);
-        if (!status.enabled) {
-          return {
-            out: `「${this.deviceName(id)}」的 OpenCU 桌面操控插件尚未开启。可在桌面端「设置 › 实验能力 / 插件中心」开启 OpenCU，或在电脑终端运行 hrp config set plugins.computerUse true。`,
-            step: "检查了电脑 OpenCU 状态",
-          };
-        }
-        const devices = status.devices ?? [];
-        const host = devices.find(device => device.kind === "host");
-        const devs = host
-          ? { host, android: devices.filter(device => device.kind === "android") }
-          : await this.ask(id, "cu.devices", {} as Record<string, never>, 15_000);
-        const desktopReady = status.desktopReady ?? status.installed;
-        const stopped = status.sessions?.some(session => session.target === "host" &&
-          session.ownership === "stoppedByPerson" && session.agentKey === ASSISTANT_CU_AGENT_KEY);
-        const lines = [
-          `电脑：${this.deviceName(id)} | platform=${status.platform} | desktopReady=${desktopReady ? "yes" : "no"} | installed=${status.installed ? "yes" : "no"}${status.version ? ` v${status.version}` : ""}`,
-          ...(stopped ? [OPENCU_STOP_HINT] : []),
-          ...(!desktopReady ? [OPENCU_INSTALL_HINT] : []),
-          `桌面目标：${devs.host.id} (${devs.host.label}, online=${desktopReady && devs.host.online ? "yes" : "no"}, supported=${devs.host.supported ? "yes" : "no"})`,
-          ...(devs.android.length
-            ? devs.android.map((a) => `Android 设备：${a.id} (${a.label}, online=${a.online ? "yes" : "no"}, supported=${a.supported ? "yes" : "no"})`)
-            : ["Android 设备：无"]),
-        ];
-        return { out: lines.join("\n"), step: "查看了 OpenCU 可操控设备" };
+        const { got, failed } = await this.onHosts(input.device, id =>
+          describeOpenCuHost(id, this.deviceName(id), this.ask.bind(this), turn.signal));
+        if (turn.signal?.aborted) throw new Error("cancelled");
+        got.sort((a, b) => a.id.localeCompare(b.id));
+        return { out: [...got.map(row => row.value), ...failed].join("\n\n"), step: "查看了 OpenCU 可操控设备" };
       }
       case "computer_act": {
         const toolName = typeof input.tool === "string" ? input.tool.trim() : "";
         if (!toolName) {
           throw new Error("需要提供 OpenCU tool 名称，例如 list_apps / get_app_state / activate_app / click / type_text / paste / press_key / scroll / run_actions");
         }
-        const id = this.resolveDevice(input.device);
+        const id = input.device as string; // Already resolved before the safety boundary.
         const argsObj =
           input.args && typeof input.args === "object" && !Array.isArray(input.args)
             ? (input.args as Record<string, unknown>)
             : undefined;
         const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase()) ||
           (toolName === "agent_desktop" && argsObj?.action === "status");
-        if (!isReadOnly && !this.direct(turn)) {
-          const opKey = `cu:${id}:${toolName}:${typeof input.target === "string" ? input.target : "host"}`;
-          const proposedAt = this.pendingPluginConfirms.get(opKey);
-          const userAgreedAfter =
-            proposedAt !== undefined &&
-            this.items.some((x) => x.role === "user" && x.ts > proposedAt);
-          if (input.confirmed === true && userAgreedAfter) {
-            this.pendingPluginConfirms.delete(opKey);
-          } else {
-            this.pendingPluginConfirms.set(opKey, this.now());
+        // High-risk approvals have already been verified and consumed by the
+        // boundary. Ask-first mode uses the same one-shot mechanism for local
+        // input, never a model-supplied "confirmed" flag or an unrelated reply.
+        if (!isReadOnly && !this.direct(turn) && safetyCheck.decision.riskClass === "local_safe") {
+          const approvals = this.fiveLayer.safetyApprovals;
+          const payloadHash = safetyCheck.decision.payloadHash;
+          if (!cuApproval || !approvals.verifyAndConsumeApproved(cuApproval, name, payloadHash).ok) {
+            const summary = `在「${this.deviceName(id)}」上通过 OpenCU 执行 ${toolName}`;
+            const redactedArgs = { device: id, tool: toolName, target: input.target ?? "host" };
+            const card = approvals.issuePending({ toolName: name, summary, payloadHash, redactedArgs });
+            this.propose({ kind: "safety_boundary", summary, toolName: name, safetyActionId: card.actionId, safetyPayloadHash: payloadHash, args: redactedArgs });
             return {
-              out: `尚未执行，需要你先确认：在「${this.deviceName(id)}」上通过 OpenCU 执行 ${toolName}。先用一句话问用户是否允许；得到同意后再带 confirmed=true 调用。`,
+              out: `尚未执行，需要你先确认：${summary}。请用户确认操作卡，批准后用原参数带 approvedActionId=${card.actionId} 执行一次。`,
               step: "等待确认桌面操控",
             };
           }
@@ -6767,7 +6709,7 @@ export class Assistant {
           COMPUTER_USE_RPC_TIMEOUT_MS,
           turn.signal,
         );
-        const recovery = computerUseRecovery(r);
+        const recovery = computerUseRecovery(r, toolName);
         if (recovery) return recovery;
         const agentDesktopMeta = r.meta?.["opencu/agentDesktop"];
         const consentRaw =
@@ -7102,14 +7044,14 @@ export class Assistant {
         });
         if (fiveLayerRes) return fiveLayerRes;
         const ownerDelegatedBrowserResume = this.isOwnerDelegatedResumeTurn(turn);
+        const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
+        const access = name === "run_action_chain" && actionChainEnabled
+          ? resolveActionChainAccess(this.opts.actionChainSecrets, sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
+          : undefined;
         const pluginResult = await executePluginTool(name, input, {
           plugins: this.pluginMap(),
           webhooks: this.storedWebhooks(),
-          actionChainEnabled: this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true,
-          actionChainBackend: sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)),
-          actionChainApiKey: this.resolveActionChainApiKey(
-            sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)),
-          ),
+          actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),
           pluginRuntime: this.pluginRuntime,
           resolveDevice: (ref) => this.resolveDevice(ref),
@@ -10384,7 +10326,7 @@ export class Assistant {
 const COMPUTER_ACT_TOOL: ToolDef = {
   name: "computer_act",
   description:
-    "操控已授权电脑或手机（list_apps / get_app_state / activate_app / click / drag / type_text / press_key / run_actions）。GPU/Canvas 或空 AX 树应用勿循环重试 AX，改用 get_app_state({app, includeScreenshot: true}) 视觉操控；需浏览器切 `browser_act`；遇急停、登录、支付或授权必须停下告知用户。",
+    "操控已授权电脑或手机。先 get_app_state({ app, includeOCR: true }) 观察；点击文字优先 click({ app, ocrTarget })；长文本、多行或命令优先 paste({ app, text, format: \"text\" })；多步用 run_actions({ app, actions: [{ method: \"click\", ocrTarget }], includeOCR: true })。GPU/Canvas 或空 AX 树勿循环重试，改用 get_app_state({app, includeScreenshot: true})；网页用 `browser_act`；遇急停、登录、支付或授权必须停下告知用户。",
   input_schema: {
     type: "object",
     properties: {
@@ -10394,10 +10336,10 @@ const COMPUTER_ACT_TOOL: ToolDef = {
         description:
           "OpenCU 工具名：list_apps / get_app_state / activate_app / click / drag / type_text / paste / press_key / scroll / set_value / select_text / perform_secondary_action / run_actions / agent_desktop / open_url",
       },
-      args: { type: "object", description: "工具参数；空 AX 树传 includeScreenshot: true" },
+      args: { type: "object", description: "指定 app；回车用 Return。批次每步用 method，可用 guard 和 until；坐标须新截图。步骤失败时先重读状态，不重放。" },
       target: { type: "string", description: "host 或 android:<序列号>" },
       session_id: { type: "string" },
-      confirmed: { type: "boolean" },
+      approvedActionId: { type: "string", description: "仅在用户批准操作卡后使用；原参数一次有效。" },
     },
     required: ["tool"],
   },

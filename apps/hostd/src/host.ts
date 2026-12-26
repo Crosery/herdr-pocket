@@ -48,6 +48,7 @@ import { WebSocket } from "ws";
 import {
   ACP_MAX_IMAGE_BASE64_CHARS,
   ACP_MAX_PROMPT_IMAGES,
+  privateRpcPayload, safePrivateRpcError,
   FILES_LIMITS,
   HOST_WS_CLOSE_REPLACED_CODE,
   SILENT_USAGE_SAMPLE_LIMIT,
@@ -264,6 +265,7 @@ import {
   runComputerUseTakeover, shutdownComputerUsePlugin, startResidentComputerUseBridge,
 } from "./computerUsePlugin.ts";
 import { discoverOpenCuRuntime, installOpenCuRuntime } from "./computerUseRuntime.ts";
+import { setWindowMoveConsent } from "./openCuStatus.ts";
 import { startSharedOpenCuAutoUpdater, stopSharedOpenCuAutoUpdater } from "./openCuUpdater.ts";
 import { run } from "./util.ts";
 import { changedKeys, maybeSyncInstalledSkillForPluginKeys, skillSyncKeys } from "./configcmd.ts";
@@ -295,7 +297,7 @@ const MUTATING = new Set([
   "git.commit", "git.checkout", "git.pull", "git.push", "tools.update", "tools.setAutoUpdate",
   "files.write", "files.delete", "portal.open", "portal.input", "portal.close", "browser.act",
   "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup",
-  "cu.setEnabled", "skill.install", "acp.prompt", "acp.cancel", "actionChain.run", "actionChain.cancel",
+  "cu.setEnabled", "cu.setWindowMoveConsent", "skill.install", "acp.prompt", "acp.cancel", "actionChain.run", "actionChain.cancel",
   "accounts.capture", "accounts.switch", "accounts.remove",
   "assistant.service.register", "assistant.service.restart", "assistant.service.stop",
 ]);
@@ -3013,7 +3015,8 @@ export class Host {
 
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>, reply: (x: ClientFrame) => void = (x) => this.send(x)): Promise<void> {
     const t0 = Date.now();
-    const logParams = f.method === "agent.peerMessage" || f.method === "agent.operatorMessage" ? undefined : f.params;
+    const omitPayload = privateRpcPayload(f.method);
+    const logParams = omitPayload ? undefined : f.params;
     const upload = UPLOAD_RPCS.has(f.method);
     const controlWork = CONTROL_WORK_RPCS.has(f.method) && (
       f.method !== "portal.input" ||
@@ -3048,7 +3051,7 @@ export class Host {
         const inp = f.method === "portal.input" ? (f.params as { input?: { type?: string; action?: string } } | undefined)?.input : undefined;
         const quietPortalTick = inp?.type === "ack" || inp?.type === "wheel" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
         if (!quietPortalTick) {
-          this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(logParams, result) ?? {}), ms });
+          this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(logParams, omitPayload ? undefined : result) ?? {}), ms });
         }
       } else if (!QUIET_READ_RPCS.has(f.method)) {
         const warnMs = f.method === "webrtc.offer" ? WEBRTC_OFFER_WARN_THRESHOLD_MS : READ_RPC_WARN_THRESHOLD_MS;
@@ -3058,12 +3061,12 @@ export class Host {
         this.note("warn", "rpc.read", `${f.method} from ${this.who(f.from)} slow (${ms}ms)`, { ...(callSummary(logParams) ?? {}), ms });
       }
     } catch (e) {
-      const error: RpcError = classifyRpcHandlerError(e);
+      const error = safePrivateRpcError(f.method, f.params, classifyRpcHandlerError(e));
       reply({ type: "rpc_result", id: f.id, error });
       // Reads that find nothing are normal; anything else failing is worth a line.
       const quiet = (error.code === "not_found" && !MUTATING.has(f.method)) || (e instanceof SessionReadFailure && e.duplicate);
       if (!quiet) {
-        this.note(error.code === "internal" ? "error" : "warn", "rpc", `${f.method} from ${this.who(f.from)} failed: ${error.code}: ${error.message}`, {
+        this.note(error.code === "internal" ? "error" : "warn", "rpc", `${f.method} from ${this.who(f.from)} failed: ${error.code}${omitPayload ? "" : ": " + error.message}`, {
           ...(callSummary(logParams) ?? {}),
           ms: Date.now() - t0,
         });
@@ -7957,7 +7960,7 @@ export class Host {
         throw e;
       });
       if (p.spaceName?.trim() === "~") this.dismissedDefaultHomeSpace = true;
-      const id = res.spaceId ?? p.spaceId;
+      const id = res.spaceId;
       this.sessionRestorer.forgetSpace(id, id ? undefined : p.spaceName);
       this.appSpacesReads.clear();
       await Promise.all([
@@ -8644,17 +8647,13 @@ export class Host {
     },
     "cu.status": async (p) => {
       this.ensureResidentComputerUseBridge();
-      try {
-        return await getComputerUseStatus({
-          inHostd: true,
-          includeDevices: Boolean((p as { includeDevices?: boolean } | undefined)?.includeDevices),
-        });
-      } catch (err) {
-        if (err instanceof ComputerUsePluginError) {
-          throw new RpcFailure(err.code, err.message);
-        }
-        throw err;
-      }
+      return getComputerUseStatus({
+        inHostd: true, includeDevices: p?.includeDevices === true, forceRefresh: p?.forceRefresh === true,
+      });
+    },
+    "cu.setWindowMoveConsent": async (p, from) => {
+      this.writable();
+      return setWindowMoveConsent(getResidentComputerUseEngine(), this.devices.get(from)?.kind, p);
     },
     "cu.doctor": async (p) => {
       this.ensureResidentComputerUseBridge();

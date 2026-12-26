@@ -6,6 +6,19 @@ import { forbidden, invalid, required } from "./botCollaborationProfile.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
 import type { ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 
+function messageCursor(query: URLSearchParams) {
+  const read = (key: string) => {
+    const values = query.getAll(key);
+    if (!values.length) return;
+    if (values.length !== 1 || !/^\d+$/.test(values[0]!) || !Number.isSafeInteger(Number(values[0]))) invalid("消息序号无效");
+    return Number(values[0]);
+  };
+  const before = read("beforeSequence");
+  const after = read("afterSequence");
+  if (before !== undefined && after !== undefined) invalid("一次只能向一个方向查询消息");
+  return { before, after };
+}
+
 /** Delegated from the existing authenticated viewer/admin project router. */
 export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): Promise<boolean> {
   const { path, req, res, sendJson, sendError, readJson } = deps;
@@ -15,7 +28,11 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   const child = path.startsWith(BOT_ROOMS_API_PREFIX + "/");
   if (!rooms && !child && path !== ASSISTANT_NEEDS_YOU_PATH && path !== BOT_HANDOFFS_API_PREFIX) return false;
   const query = new URL(req.url ?? path, "http://relay").searchParams;
-  const body = async () => (await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {};
+  const body = async () => {
+    const payload = (await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {};
+    if (typeof payload !== "object" || Array.isArray(payload)) invalid("请求内容必须是对象");
+    return payload;
+  };
   const ok = (data: unknown, status = 200): boolean => { sendJson(res, status, data); return true; };
   const badMethod = (): boolean => { sendError(res, 405, "bad_request", "method not allowed"); return true; };
   if (path === ASSISTANT_NEEDS_YOU_PATH) return method === "GET" ? ok(runtime.buildNeedsYouOverview()) : badMethod();
@@ -41,10 +58,10 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   if (id && roomFilter !== undefined && roomFilter !== id) forbidden("房间标识不符");
   if (method === "GET" && action !== "stop") {
     const roomId = id ?? roomFilter;
-    return ok({
-      rooms: runtime.store.listRooms(),
-      ...(roomId ? { room: runtime.store.room(roomId), messages: runtime.store.listMessages(roomId) } : {}),
-    });
+    if (!roomId) return ok({ rooms: runtime.store.listRooms() });
+    const page = runtime.store.messagePage(roomId, messageCursor(query), MAX_PROJECT_BOT_BODY_BYTES);
+    // Preserve the legacy collection query but never reload every room on a single-room poll.
+    return ok(child ? page : { rooms: runtime.store.listRooms(), ...page });
   }
   if (method === "DELETE" && !action) {
     const payload = await body();
@@ -65,7 +82,9 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   if (!id || !action) return badMethod();
   if (payload.roomId !== undefined && payload.roomId !== id) forbidden("房间标识不符");
   if (action === "stop") return ok({ room: runtime.stopRoom(id) });
-  if (["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"].some(key => key in payload)) invalid("房间消息不能指定发送身份或序号");
+  const reserved = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence",
+    "senderType", "senderId", "senderName", "messageId", "id", "createdAt"];
+  if (reserved.some(key => Object.hasOwn(payload, key))) invalid("房间消息不能指定发送身份或序号");
   const posted = runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined);
   return ok(posted, posted.deduplicated ? 200 : 201);
 }

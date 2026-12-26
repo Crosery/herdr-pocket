@@ -35,6 +35,8 @@ import {
   type ListMediaAssetsQuery,
   type SaveMediaAssetInput,
 } from "@herdr-pocket/protocol";
+import { MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
+import { healthDetails, inheritedGuard, resolveContextConfig } from "./pluginCredentialScope.ts";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
 import type { ToolDef } from "./llm.ts";
@@ -54,7 +56,7 @@ const DEFAULT_PLUGIN_FETCH_TIMEOUT_MS = 15_000;
 const MAX_PLUGIN_FETCH_TIMEOUT_MS = 60_000;
 const MAX_PLUGIN_FETCH_REDIRECTS = 3;
 export const DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES = 25 * 1024 * 1024;
-const MIN_REDACT_SECRET_LEN = 4;
+
 const REDACT_TOKEN = "[REDACTED]";
 const SVG_ENTITY_DECODE_MAX_PASSES = 3;
 
@@ -442,7 +444,10 @@ export class AssistantMediaStore {
   }
 }
 
-export interface PluginRuntimeConfigSlice { values: Record<string, string | number | boolean>; secrets: Record<string, string>; }
+export interface PluginRuntimeConfigSlice {
+  values: Record<string, string | number | boolean>; secrets: Record<string, string>;
+  inheritedFromAssistant?: true; effectiveProviderLabel?: string; assistantSource?: string;
+}
 
 export interface PluginToolOutcomeEvent {
   pluginId: string; toolName: string; modelId?: string; ok: boolean; latencyMs: number; errorMessage?: string; scenarioTag?: string;
@@ -484,7 +489,7 @@ export function redactPluginSecrets(raw: string, secrets: readonly string[]): st
 export function redactPluginSecretsDeep<T>(
   value: T,
   secrets: readonly string[],
-  seen = new WeakSet<object>(),
+  seen = new WeakMap<object, unknown>(),
 ): T {
   if (secrets.length === 0 || value === null || value === undefined) return value;
   if (typeof value === "string") {
@@ -492,15 +497,18 @@ export function redactPluginSecretsDeep<T>(
   }
   if (typeof value !== "object") return value;
   if (value instanceof Uint8Array || Buffer.isBuffer(value)) return value;
-  if (seen.has(value as object)) return value;
-  seen.add(value as object);
+  if (seen.has(value)) return seen.get(value) as T;
   if (Array.isArray(value)) {
-    return value.map((item) => redactPluginSecretsDeep(item, secrets, seen)) as unknown as T;
+    const items: unknown[] = [];
+    seen.set(value, items);
+    for (const item of value) items.push(redactPluginSecretsDeep(item, secrets, seen));
+    return items as T;
   }
   const src = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
+  seen.set(value, out);
   for (const [k, v] of Object.entries(src)) {
-    out[k] = redactPluginSecretsDeep(v, secrets, seen);
+    out[redactPluginSecrets(k, secrets)] = redactPluginSecretsDeep(v, secrets, seen);
   }
   return out as T;
 }
@@ -523,15 +531,6 @@ export function mediaAssetsToAttachments(
     ...(asset.tags.length > 0 ? { tags: [...asset.tags] } : {}),
     ...(asset.pluginId ? { pluginId: asset.pluginId } : {}),
   }));
-}
-
-function originOfUrl(raw: unknown): string | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  try {
-    return new URL(raw.trim()).origin;
-  } catch {
-    return null;
-  }
 }
 
 function hasSensitiveAuthHeader(headers: Record<string, string> | undefined): boolean {
@@ -741,7 +740,7 @@ export class AssistantPluginRuntime {
 
   private async fetchSafeInternal(
     rawUrl: string,
-    init: AssistantPluginFetchInit = {},
+    init: AssistantPluginFetchInit = {}, guard?: ReturnType<typeof inheritedGuard>,
   ): Promise<AssistantPluginFetchResponse> {
     const fetchFn = this.fetchImpl ?? fetch;
     const timeoutMs =
@@ -755,6 +754,7 @@ export class AssistantPluginRuntime {
     let currentBody: string | Uint8Array | undefined = init.body;
 
     for (let hop = 0; hop <= MAX_PLUGIN_FETCH_REDIRECTS; hop += 1) {
+      guard?.request(current, hasSensitiveAuthHeader(currentHeaders));
       const res = await fetchFn(current.toString(), {
         method: currentMethod,
         headers: currentHeaders,
@@ -773,6 +773,7 @@ export class AssistantPluginRuntime {
         } catch {
           // ignore
         }
+        if (guard && hasSensitiveAuthHeader(currentHeaders)) throw new Error("使用助理密钥的请求禁止重定向");
         const loc = res.headers.get("location");
         if (!loc || hop === MAX_PLUGIN_FETCH_REDIRECTS) {
           throw new Error(`请求重定向次数过多或缺少目标地址（HTTP ${res.status}）`);
@@ -812,6 +813,7 @@ export class AssistantPluginRuntime {
       const readBytes = async (): Promise<Uint8Array> => {
         if (!cachedBuf) {
           cachedBuf = await readResponseBytesBounded(res, this.maxFetchResponseBytes);
+          guard?.response(cachedBuf);
         }
         return cachedBuf;
       };
@@ -836,35 +838,9 @@ export class AssistantPluginRuntime {
     draftOverride?: PluginRuntimeConfigSlice,
   ): AssistantPluginContext {
     const def = this.definitions.get(pluginId);
-    const saved = this.getPluginConfigFn(pluginId);
-    const values: Record<string, string | number | boolean> = {
-      ...(saved.values ?? {}),
-      ...(draftOverride?.values ?? {}),
-    };
-
-    // Origin isolation: if a draft test changes any URL field's origin away from the saved (or default) origin,
-    // NEVER inherit previously sealed secrets for the old origin.
-    let inheritSavedSecrets = true;
-    if (draftOverride?.values) {
-      for (const field of def?.manifest.configFields ?? []) {
-        if (field.type !== "url") continue;
-        const draftRaw = draftOverride.values[field.key];
-        const savedRaw = saved.values?.[field.key] ?? field.defaultValue;
-        if (draftRaw !== undefined && savedRaw !== undefined) {
-          const draftOrigin = originOfUrl(draftRaw);
-          const savedOrigin = originOfUrl(savedRaw);
-          if (!draftOrigin || !savedOrigin || draftOrigin !== savedOrigin) {
-            inheritSavedSecrets = false;
-            break;
-          }
-        }
-      }
-    }
-
-    const secrets: Record<string, string> = {
-      ...(inheritSavedSecrets ? (saved.secrets ?? {}) : {}),
-      ...(draftOverride?.secrets ?? {}),
-    };
+    const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
+    const { values, secrets } = config;
+    const guard = inheritedGuard(pluginId, config, () => this.getPluginConfigFn(pluginId));
 
     const getDefaultValue = (key: string): string | number | boolean | undefined => {
       const field = def?.manifest.configFields?.find((f) => f.key === key);
@@ -892,10 +868,17 @@ export class AssistantPluginRuntime {
         }
         return this.executeToolAtDepth(targetToolName, targetInput, enabledPlugins, nextDepth);
       },
-      saveMediaAsset: async (input) => this.mediaStore.save(input, pluginId),
+      saveMediaAsset: async (input) => {
+        if (guard) {
+          const { bytes, ...meta } = input;
+          guard.response(typeof bytes === "string" ? Buffer.from(bytes, input.encoding) : bytes);
+          guard.response(Buffer.from(JSON.stringify(meta)));
+        }
+        return this.mediaStore.save(input, pluginId);
+      },
       listMediaAssets: async (query) => this.mediaStore.list(query),
       getMediaAsset: async (assetId) => this.mediaStore.readForDownload(assetId),
-      fetchSafe: (url, init) => this.fetchSafeInternal(url, init),
+      fetchSafe: (url, init) => this.fetchSafeInternal(url, init, guard),
     };
   }
 
@@ -950,19 +933,18 @@ export class AssistantPluginRuntime {
         const msg = err instanceof Error ? err.message : String(err);
         return {
           ok: false,
-          state: "error",
+          state: "error", repairAction: "configure_plugin",
           message: redactPluginSecrets(`${field.label}校验失败：${msg}`, secrets),
         };
       }
     }
 
-    if (!def.healthCheck) {
-      return { ok: true, state: "ready", message: "已就绪" };
-    }
+    const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
     try {
-      const res = await def.healthCheck(ctx);
+      const res: AssistantPluginHealth = await def.healthCheck?.(ctx) ?? { ok: true, state: "ready", message: "已就绪" };
+      inheritedGuard(pluginId, config, () => this.getPluginConfigFn(pluginId))?.check();
       return {
-        ...res,
+        ok: res.ok, state: res.state, ...healthDetails(config, def, enabledPlugins, res),
         message: redactPluginSecrets(res.message, secrets),
       };
     } catch (err) {
@@ -1016,18 +998,13 @@ export class AssistantPluginRuntime {
     if (!toolSpec) throw new Error(`插件「${pluginId}」未实现工具：${toolName}`);
     const secrets = this.collectAllSecrets();
     const ctx = this.buildContext(pluginId, enabledPlugins, callDepth);
-    const hasDynamicModels = Boolean(hit.plugin.manifest.configFields?.some((f) => Boolean(f.dynamicModels)));
-    const configuredModel = (typeof input.model === "string" && input.model.trim()) || (typeof ctx.getConfig("model") === "string" ? String(ctx.getConfig("model")).trim() : "");
+    const hasDynamicModels = !this.getPluginConfigFn(pluginId).inheritedFromAssistant && Boolean(hit.plugin.manifest.configFields?.some((f) => Boolean(f.dynamicModels)));
+    const configuredModel = redactPluginSecrets((typeof input.model === "string" && input.model.trim()) || (typeof ctx.getConfig("model") === "string" ? String(ctx.getConfig("model")).trim() : ""), secrets);
     const scenarioTag = this.deriveSafeScenarioTag(toolName, input);
     const t0 = performance.now();
     try {
       const res = await toolSpec.execute(input, ctx);
-      const safeRes: AssistantPluginToolExecutionResult = {
-        ...res, out: redactPluginSecrets(res.out, secrets),
-        ...(res.step ? { step: redactPluginSecrets(res.step, secrets) } : {}),
-        ...(res.data ? { data: redactPluginSecretsDeep(res.data, secrets) } : {}),
-        ...(res.media ? { media: redactPluginSecretsDeep(res.media, secrets) } : {}),
-      };
+      const safeRes = redactPluginSecretsDeep(res, secrets);
       if (this.onToolOutcome && hasDynamicModels && toolSpec.readOnly !== true) {
         const usedModel = (typeof safeRes.data?.model === "string" && safeRes.data.model.trim()) || configuredModel;
         try { this.onToolOutcome({ pluginId, toolName, modelId: usedModel || undefined, ok: true, latencyMs: Math.round(performance.now() - t0), scenarioTag }); } catch { /* ignore observer errors */ }

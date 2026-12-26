@@ -20,7 +20,7 @@ import type {
   HrpSkillTargetReport,
 } from "@herdr-pocket/protocol";
 import { readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
+import { OPENCU_CURRENT_UPSTREAM } from "./computerUseRuntime.ts";
 
 export const HRP_SKILL_NAME = "hrp";
 
@@ -143,7 +143,7 @@ export function resolveIndexedPlugins(opts?: {
       aliases: ["hrp cu", "herdr-pocket cu"],
       configKey: "plugins.computerUse",
       enabled: computerUseEnabled,
-      summary: `Cross-platform native OS & Android ADB automation powered by ${OPENCU_UPSTREAM.name} (${OPENCU_UPSTREAM.license})`,
+      summary: `Cross-platform native OS & Android ADB automation powered by ${OPENCU_CURRENT_UPSTREAM.name} (${OPENCU_CURRENT_UPSTREAM.license})`,
       referenceFile: "reference/plugin-computer-use.md",
       verbs: DEFAULT_COMPUTER_USE_VERBS,
     },
@@ -314,7 +314,7 @@ function renderComputerUsePluginReferenceMd(plugin: IndexedPluginSkillMeta): str
   return [
     "# Computer Use Plugin (`reference/plugin-computer-use.md`)",
     "",
-    `> Powered by **[${OPENCU_UPSTREAM.name}](${OPENCU_UPSTREAM.repoUrl})** (v${OPENCU_UPSTREAM.version}, **${OPENCU_UPSTREAM.license} License**, ${OPENCU_UPSTREAM.author})`,
+    `> Powered by **[${OPENCU_CURRENT_UPSTREAM.name}](${OPENCU_CURRENT_UPSTREAM.repoUrl})** (v${OPENCU_CURRENT_UPSTREAM.version}, **${OPENCU_CURRENT_UPSTREAM.license} License**, ${OPENCU_CURRENT_UPSTREAM.author})`,
     "",
     "Unified prefix: `hrp plugin computer-use <verb>` (core alias: `hrp cu`).",
     statusLine,

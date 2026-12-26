@@ -35,7 +35,7 @@ import {
   subscribeComputerUseNotifications,
   usedStandaloneComputerUseEngine,
 } from "./computerUsePlugin.ts";
-import { OPENCU_UPSTREAM, OPENCU_VERSION, discoverOpenCuRuntime } from "./computerUseRuntime.ts";
+import { OPENCU_UPSTREAM, OPENCU_CURRENT_UPSTREAM, discoverOpenCuRuntime } from "./computerUseRuntime.ts";
 import { resolveTargetOpenCuInstallVersion } from "./openCuUpdater.ts";
 import { loadConfig } from "./config.ts";
 
@@ -61,12 +61,12 @@ function resolveLiveCliUpstream(
   if (status?.upstream?.version) return status.upstream;
   if (status?.version) return { ...OPENCU_UPSTREAM, version: status.version };
   const found = discoverOpenCuRuntime(undefined, "inspect");
-  return found.installed && found.version ? { ...OPENCU_UPSTREAM, version: found.version } : OPENCU_UPSTREAM;
+  return found.installed && found.version ? { ...OPENCU_UPSTREAM, version: found.version } : OPENCU_CURRENT_UPSTREAM;
 }
 
 export const COMPUTER_USE_SKILL_GUIDE = [
   "# Herdr Pocket Computer Use (`hrp plugin computer-use` / `hrp cu`)",
-  `Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl})`,
+  `Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_CURRENT_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl})`,
   "",
   "## Routing Boundary",
   "- Web pages, web apps, DOM, cookies, HTTP APIs -> ALWAYS use `hrp plugin browser` (`ai-browser`).",
@@ -128,7 +128,7 @@ const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
 ];
 
 const CU_SUBCOMMAND_HELP: Record<string, string> = {
-  status: "cu status [--devices] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
+  status: "cu status [--devices] [--force] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
   doctor: "cu doctor [--target host|android:<serial>] [--serial <serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
   install: "cu install [--version latest|X.Y.Z] [--force] [--no-android]   Install verified Daily-AC/opencu runtime (interactive human TTY only).",
   update: "cu update [--version latest|X.Y.Z] [--no-android]   Update Daily-AC/opencu runtime to latest verified upstream release.",
@@ -758,7 +758,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
 
     if (sub === "skill" || sub === "guide") {
       const liveUpstream = resolveLiveCliUpstream();
-      const guide = COMPUTER_USE_SKILL_GUIDE.replace(`v${OPENCU_UPSTREAM.version}`, `v${liveUpstream.version}`);
+      const guide = COMPUTER_USE_SKILL_GUIDE.replace(`v${OPENCU_CURRENT_UPSTREAM.version}`, `v${liveUpstream.version}`);
       const next = [`${cctx.prefix} doctor`, `${cctx.prefix} devices`, `${cctx.prefix} state <app>`];
       if (wantJson) {
         emitJson({ plugin: "computer-use", prefix: cctx.prefix, upstream: liveUpstream, guide }, { next });
@@ -774,7 +774,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     }
 
     if (sub === "status" || sub === "sessions") {
-      const status = await getComputerUseStatus({ includeDevices: Boolean(values.devices) });
+      const status = await getComputerUseStatus({ includeDevices: values.devices, forceRefresh: values.force });
       const engineTag = status.runtimeMode === "pure-swift" ? " · 原生 Swift 引擎" : "";
       const autoTag = status.autoUpdateEnabled !== false && status.source !== "system" ? " · 自动跟随上游最新" : "";
       const updateTag = status.updateAvailable && status.latestVersion ? ` · 可更新至 v${status.latestVersion}` : "";
@@ -797,7 +797,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           st.kvRow(
             "运行时",
             status.installed
-              ? `${st.dot("ok")} v${status.version || OPENCU_VERSION} (${status.source})${engineTag}${autoTag}${updateTag} · ${st.dim(status.installPath || "")}`
+              ? `${st.dot("ok")} v${status.version || OPENCU_CURRENT_UPSTREAM.version} (${status.source})${engineTag}${autoTag}${updateTag} · ${st.dim(status.installPath || "")}`
               : `${st.dot("warn")} 未安装 ${st.dim(`(${cctx.prefix} install)`)}`,
           ),
           st.kvRow("能力", `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}`),

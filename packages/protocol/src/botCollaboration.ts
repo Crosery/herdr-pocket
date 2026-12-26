@@ -91,6 +91,8 @@ export interface BotRoomRecord {
   replyMode: BotRoomReplyMode;
   sequence: number;
   stoppedThroughSequence: number;
+  /** Server-observed outstanding handoffs, not a client-side "sending" flag. */
+  busy?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -99,11 +101,22 @@ export interface BotRoomMessage {
   roomId: string;
   sequence: number;
   role: "user" | "bot" | "system";
+  /** Stable member ids derived by the relay from the submitted text. */
+  mentions?: string[];
   botId?: string;
   runId?: string;
   text: string;
   createdAt: number;
   incidentKey?: string;
+}
+
+/** GET /:roomId/messages. Both directions use exclusive, non-contiguous message sequences. */
+export interface BotRoomMessagePage {
+  room: BotRoomRecord;
+  messages: BotRoomMessage[];
+  hasMore: boolean;
+  nextBeforeSequence?: number;
+  nextAfterSequence?: number;
 }
 
 type MentionTarget = { projectId: string; name: string };
