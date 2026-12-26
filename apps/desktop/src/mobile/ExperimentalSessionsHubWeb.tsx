@@ -10,8 +10,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, MoreHorizontal, Plus, Search, X } from "lucide-react";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
-import { EmptyState, PocketButton, PocketIconButton, PocketInput, PocketModal, fs } from "../components/PocketUI";
+import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, fs } from "../components/PocketUI";
 import { assistantStore } from "../lib/assistant";
+import {
+  NEEDS_YOU_DEFAULT_ACTIONS,
+  NEEDS_YOU_SOURCE_LABELS,
+  botCollaborationStore,
+  loadBotRooms,
+  loadNeedsYouSnapshot,
+  setWebActiveBotRoomId,
+  type NeedsYouItem,
+} from "../lib/botCollaborationClient";
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
 import { STATUS_LABEL, agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, updateSettings } from "../lib/store";
@@ -57,6 +66,8 @@ export function ExperimentalSessionsHubWeb({
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const assistantItems = assistantStore.use((s) => s.items);
   const projectOverview = projectBotStore.use((s) => s.overview);
+  const remoteNeedsYou = botCollaborationStore.use((s) => s.needsYou);
+  const rooms = botCollaborationStore.use((s) => s.rooms);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [groupBySpace, setGroupBySpace] = useState(false);
@@ -68,6 +79,8 @@ export function ExperimentalSessionsHubWeb({
 
   useEffect(() => {
     void loadProjectBotOverview();
+    void loadNeedsYouSnapshot();
+    void loadBotRooms();
   }, []);
 
   const hosts = useMemo(() => {
@@ -88,8 +101,30 @@ export function ExperimentalSessionsHubWeb({
     () => assistantItems.filter((it) => it.action?.state === "pending"),
     [assistantItems],
   );
+  const extraNeedsYou = useMemo<NeedsYouItem[]>(() => {
+    const blockedKeys = new Set(triage.needsYou.map((a) => a.key));
+    const map = new Map<string, NeedsYouItem>();
+    for (const item of remoteNeedsYou?.items ?? []) {
+      if (item.source === "agent_blocked" && item.agentKey && blockedKeys.has(item.agentKey)) continue;
+      map.set(item.id, item);
+    }
+    for (const it of pendingActions) {
+      const aid = it.action?.id;
+      if (!aid) continue;
+      const key = `approval:${aid}`;
+      if (!map.has(key)) {
+        const ts = it.action?.createdAt ?? it.ts ?? Date.now();
+        map.set(key, {
+          id: key, urgency: "now", source: "approval",
+          title: it.action?.summary || "助理待确认操作", summary: it.text || "点按前往助理确认执行",
+          createdAt: ts, updatedAt: ts, itemId: it.id, actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.approval,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt);
+  }, [pendingActions, remoteNeedsYou, triage.needsYou]);
   const botEntries = projectOverview?.projects ?? [];
-  const totalNeedsYou = triage.needsYou.length + pendingActions.length + (projectOverview?.totals.needs_you ?? 0);
+  const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
 
   const spaceGroups = useMemo(() => {
     if (!groupBySpace) return [];
@@ -220,8 +255,8 @@ export function ExperimentalSessionsHubWeb({
         </div>
       ) : null}
 
-      {/* Horizontal 协作助理 strip (hidden cleanly when 0 bots) */}
-      {botEntries.length > 0 ? (
+      {/* Horizontal 协作助理 strip (hidden cleanly when 0 bots and 0 rooms) */}
+      {botEntries.length > 0 || rooms.length > 0 ? (
         <div className="mp-exp-bot-strip" aria-label="协作助理">
           {botEntries.map((entry) => (
             <button
@@ -235,6 +270,20 @@ export function ExperimentalSessionsHubWeb({
               {(entry.counts.needs_you ?? 0) > 0 ? (
                 <span className="mp-exp-bot-badge num">需要你 {entry.counts.needs_you}</span>
               ) : null}
+            </button>
+          ))}
+          {rooms.map((room) => (
+            <button
+              key={room.roomId}
+              type="button"
+              className="mp-exp-bot-chip"
+              onClick={() => {
+                setWebActiveBotRoomId(room.roomId);
+                onOpenAssistant?.();
+              }}
+            >
+              <span className="mp-exp-bot-dot" />
+              <span className="truncate" style={{ maxWidth: 120 }}>{room.name}</span>
             </button>
           ))}
         </div>
@@ -274,7 +323,7 @@ export function ExperimentalSessionsHubWeb({
             onSelectSpace={(_sp, deviceId) => { updateSettings({ hostFilter: deviceId }); setQuery(""); setSearching(false); }}
             onSelectAgent={(key, tab) => onSelectAgent(key, tab)}
           />
-        ) : scoped.length === 0 && pendingActions.length === 0 ? (
+        ) : scoped.length === 0 && extraNeedsYou.length === 0 ? (
           <EmptyState
             mood="hello"
             title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"}
@@ -290,15 +339,34 @@ export function ExperimentalSessionsHubWeb({
                 </div>
                 <div className="mp-v3-list" style={{ borderColor: "var(--line-pink)" }}>
                   {triage.needsYou.map(renderRow)}
-                  {pendingActions.map((it) => (
-                    <button key={it.id} type="button" className="mp-v3-task-row" onClick={() => onOpenAssistant?.()}>
-                      <span className="grow" style={{ minWidth: 0 }}>
-                        <span className="mp-v3-task-title truncate">{it.action?.summary || "助理待确认操作"}</span>
-                        <span className="mp-v3-task-sub is-blocked"><span className="truncate">点按前往助理确认执行</span></span>
-                      </span>
-                      <ChevronRight size={16} className="faint" />
-                    </button>
-                  ))}
+                  {extraNeedsYou.map((item) => {
+                    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+                    const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className="mp-v3-task-row"
+                        onClick={() => {
+                          if (item.agentKey) onSelectAgent(item.agentKey, "chat");
+                          else if (item.botId) openProjectBotDrawer(item.botId);
+                          else onOpenAssistant?.();
+                        }}
+                      >
+                        <span className="grow" style={{ minWidth: 0 }}>
+                          <span className="row" style={{ gap: 6 }}>
+                            <PocketBadge tone={item.urgency === "now" ? "warn" : "neutral"}>{sourceLabel}</PocketBadge>
+                            <span className="mp-v3-task-title truncate">{item.title}</span>
+                          </span>
+                          <span className="mp-v3-task-sub is-blocked">
+                            <span className="truncate">{item.summary || actionLabel}</span>
+                          </span>
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--accent-text)", flexShrink: 0 }}>{actionLabel}</span>
+                        <ChevronRight size={16} className="faint" />
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ) : null}

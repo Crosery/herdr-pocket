@@ -46,6 +46,7 @@ export const SidebarBotsBlock = memo(function SidebarBotsBlock({
   collapsed: boolean;
 }) {
   const overview = projectBotStore.use((s) => s.overview);
+  const needsYou = botCollaborationStore.use((s) => s.needsYou);
   const rooms = botCollaborationStore.use((s) => s.rooms);
   const panelOpen = botCollaborationStore.use((s) => s.panelOpen);
   const panelBotId = botCollaborationStore.use((s) => s.panelBotId);
@@ -66,8 +67,8 @@ export const SidebarBotsBlock = memo(function SidebarBotsBlock({
   );
 
   const totalNeedsYou = useMemo(
-    () => entries.reduce((sum, e) => sum + (e.counts?.needs_you ?? 0), 0),
-    [entries],
+    () => Math.max(entries.reduce((sum, e) => sum + (e.counts?.needs_you ?? 0), 0), needsYou?.nowCount ?? 0),
+    [entries, needsYou],
   );
 
   const toggleFold = () => {
@@ -88,7 +89,7 @@ export const SidebarBotsBlock = memo(function SidebarBotsBlock({
           aria-label={totalNeedsYou > 0 ? `协作助理（${totalNeedsYou} 项需要你）` : "协作助理"}
           title={totalNeedsYou > 0 ? `协作助理 · ${totalNeedsYou} 项需要你` : "协作助理与多助理房间"}
           onClick={() => {
-            if (entries.length > 0 || rooms.length > 0) {
+            if (entries.length > 0 || rooms.length > 0 || totalNeedsYou > 0) {
               openBotActivityPanel(entries[0]?.bot.projectId ?? null, "overview");
             } else {
               openProjectBotDrawer(null);
@@ -156,7 +157,8 @@ export const SidebarBotsBlock = memo(function SidebarBotsBlock({
           ) : (
             entries.map((entry) => {
               const bot = entry.bot as ExtendedProjectBotRecord;
-              const needsCount = entry.counts?.needs_you ?? 0;
+              const feedBotNeeds = (needsYou?.items ?? []).filter((it) => it.botId === bot.projectId && it.urgency === "now").length;
+              const needsCount = Math.max(entry.counts?.needs_you ?? 0, feedBotNeeds);
               const roleLabel = bot.roleKind ? (BOT_ROLE_KIND_LABELS[bot.roleKind] ?? bot.roleKind) : "助理";
               const isActive = panelOpen && panelBotId === bot.projectId;
               return (

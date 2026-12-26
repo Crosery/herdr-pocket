@@ -15,12 +15,18 @@ import { decideAction, useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import {
+  NEEDS_YOU_DEFAULT_ACTIONS,
+  NEEDS_YOU_SOURCE_LABELS,
   buildLocalNeedsYouFallback,
   createMobileBotRoom,
   deleteMobileBotRoom,
+  isMobileBotRoomStopped,
+  loadMobileBotRoomMessages,
   loadMobileBotRooms,
   loadMobileNeedsYou,
+  resolveMobileBotRoomSenderName,
   sendMobileBotRoomMessage,
+  startMobileBotRoomMessageSync,
   stopMobileBotRoom,
   useMobileBotCollaboration,
   type BotRoomReplyMode,
@@ -164,6 +170,17 @@ export function ExperimentalAssistantHub({
 
   const activeRoom = useMemo(() => (activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null), [activeRoomId, rooms]);
   const activeRoomMessages = activeRoom ? (messagesByRoom[activeRoom.roomId] ?? []) : [];
+  const roomBots = useMemo(() => (projectOverview?.projects ?? []).map((e) => e.bot), [projectOverview]);
+  const activeRoomStopped = useMemo(() => isMobileBotRoomStopped(activeRoom), [activeRoom]);
+
+  useEffect(() => {
+    if (focused && activeRoom?.roomId) void loadMobileBotRoomMessages(activeRoom.roomId);
+  }, [focused, activeRoom?.roomId]);
+
+  useEffect(() => {
+    if (!focused || !activeRoom?.roomId || activeRoomStopped || (!activeRoom.busy && sendingRoomId !== activeRoom.roomId)) return undefined;
+    return startMobileBotRoomMessageSync(activeRoom.roomId);
+  }, [focused, activeRoom?.roomId, activeRoom?.busy, activeRoom?.sequence, activeRoomStopped, sendingRoomId]);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
@@ -238,21 +255,44 @@ export function ExperimentalAssistantHub({
               <MaterialCommunityIcons name="arrow-left" size={16} color={p.accentText} />
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>返回 {assistantName} 主对话</Text>
             </Pressable>
-            <Pressable onPress={() => void deleteMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
-              <Text style={{ fontSize: 12, color: p.error }}>删除房间</Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              {activeRoomStopped ? (
+                <Text testID="experimental-room-stopped-badge" style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.warn }}>
+                  已停止{activeRoom.stoppedThroughSequence ? ` #${activeRoom.stoppedThroughSequence}` : ""}
+                </Text>
+              ) : (
+                <Pressable accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
+                  <Text style={{ fontSize: 12, color: p.muted }}>停止</Text>
+                </Pressable>
+              )}
+              <Pressable onPress={() => void deleteMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
+                <Text style={{ fontSize: 12, color: p.error }}>删除房间</Text>
+              </Pressable>
+            </View>
           </View>
           <ScrollView contentContainerStyle={{ padding: padLeft, gap: space.sm, paddingBottom: v3Bar.scrollBottomPadding }}>
+            {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
+              <Pressable onPress={() => void loadMobileBotRoomMessages(activeRoom.roomId, { beforeSequence: activeRoom.nextBeforeSequence })} style={{ alignSelf: "center", paddingHorizontal: 12, paddingVertical: 5 }}>
+                <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>加载更早消息</Text>
+              </Pressable>
+            ) : null}
             {activeRoomMessages.length === 0 ? (
               <Text style={{ textAlign: "center", color: p.muted, fontSize: 13, paddingVertical: space.xl }}>
                 房间助理将按「{REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label}」协作回复。
               </Text>
-            ) : activeRoomMessages.map((m) => (
-              <View key={m.id} style={[styles.roomBubble, { alignSelf: m.role === "user" ? "flex-end" : "flex-start", backgroundColor: m.role === "user" ? p.accentContainer : p.surface, borderColor: p.divider }]}>
-                {m.botName ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: p.accentText }}>{m.botName}</Text> : null}
-                <Text style={{ color: p.ink, fontSize: 14.5, lineHeight: 20 }}>{m.text}</Text>
-              </View>
-            ))}
+            ) : activeRoomMessages.map((m) => {
+              const senderLabel = resolveMobileBotRoomSenderName(m, roomBots);
+              const isStopBoundary = Boolean(activeRoom.stoppedThroughSequence && m.sequence && m.sequence === activeRoom.stoppedThroughSequence);
+              return (
+                <View key={m.messageId || m.id} style={[styles.roomBubble, { alignSelf: m.role === "user" ? "flex-end" : "flex-start", backgroundColor: m.role === "user" ? p.accentContainer : p.surface, borderColor: p.divider }]}>
+                  {m.role !== "user" ? (
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: m.role === "system" ? p.muted : p.accentText }}>{senderLabel}</Text>
+                  ) : null}
+                  <Text style={{ color: p.ink, fontSize: 14.5, lineHeight: 20 }}>{m.text}</Text>
+                  {isStopBoundary ? <Text style={{ fontSize: 10.5, color: p.warn }}>已停于此</Text> : null}
+                </View>
+              );
+            })}
           </ScrollView>
           <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: v3Bar.composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
             <TextInput value={roomDraft} onChangeText={setRoomDraft} placeholder={`在「${activeRoom.name}」发消息…`} placeholderTextColor={p.faint} style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 14.5, paddingVertical: 6 }} />
@@ -340,37 +380,46 @@ export function ExperimentalAssistantHub({
         </View>
       </ExpSheet>
 
-      <ExpSheet visible={needsSheetOpen} onDismiss={() => setNeedsSheetOpen(false)} title={`需要你 (${needsYouItems.length})`} sub="阻塞会话、操作确认与助理拍板">
+      <ExpSheet visible={needsSheetOpen} onDismiss={() => setNeedsSheetOpen(false)} title={`需要你 (${needsYouItems.length})`} sub="等待输入、待审批、助理请示、协作交接与定时提醒">
         <View style={{ gap: space.sm }}>
           {needsYouItems.length === 0 ? (
             <Text style={{ textAlign: "center", color: p.muted, fontSize: 13.5, paddingVertical: space.lg }}>当前没有阻塞项，助理运行平稳。</Text>
-          ) : needsYouItems.map((item) => (
-            <View key={item.id} style={[styles.createBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
-              <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>{item.subtitle}</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(item.ts)}</Text>
-                {item.agentKey ? (
-                  <Pressable onPress={() => { setNeedsSheetOpen(false); router.push({ pathname: "/agent/[key]", params: { key: item.agentKey!, tab: "chat" } }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
-                    <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>立即处理</Text>
-                  </Pressable>
-                ) : item.actionId ? (
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    <Pressable onPress={() => void decideAction(item.actionId!, "cancel").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }]}>
-                      <Text style={{ fontSize: 12, color: p.muted }}>取消</Text>
-                    </Pressable>
-                    <Pressable onPress={() => void decideAction(item.actionId!, "confirm").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
-                      <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>允许</Text>
-                    </Pressable>
+          ) : needsYouItems.map((item) => {
+            const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+            const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
+            return (
+              <View key={item.id} style={[styles.createBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface }}>
+                    <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
                   </View>
-                ) : (
-                  <Pressable onPress={() => { setNeedsSheetOpen(false); router.navigate("/(tabs)/agents"); }} style={[styles.miniBtn, { backgroundColor: p.accentContainer }]}>
-                    <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>查看详情</Text>
-                  </Pressable>
-                )}
+                  <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
+                </View>
+                <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>{item.summary || item.subtitle}</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(item.createdAt || item.ts)}</Text>
+                  {item.source === "approval" && item.actionId ? (
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Pressable onPress={() => void decideAction(item.actionId!, "cancel").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }]}>
+                        <Text style={{ fontSize: 12, color: p.muted }}>取消</Text>
+                      </Pressable>
+                      <Pressable onPress={() => void decideAction(item.actionId!, "confirm").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
+                        <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>允许</Text>
+                      </Pressable>
+                    </View>
+                  ) : item.agentKey ? (
+                    <Pressable onPress={() => { setNeedsSheetOpen(false); router.push({ pathname: "/agent/[key]", params: { key: item.agentKey!, tab: "chat" } }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
+                      <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>{actionLabel}</Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable onPress={() => { setNeedsSheetOpen(false); if (item.source === "bot_decision" || item.source === "handoff") router.navigate("/(tabs)/agents"); }} style={[styles.miniBtn, { backgroundColor: p.accentContainer }]}>
+                      <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>{actionLabel}</Text>
+                    </Pressable>
+                  )}
+                </View>
               </View>
-            </View>
-          ))}
+            );
+          })}
         </View>
       </ExpSheet>
 

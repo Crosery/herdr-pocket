@@ -105,6 +105,7 @@ installMobileTsxHooks({
 });
 
 const storeMod = await import("../src/lib/store.ts");
+const spaceDeleteMod = await import("../src/lib/mobileSpaceDelete.ts");
 const collabMod = await import("../src/lib/mobileBotCollaborationClient.ts");
 const tabBarMod = await import("../src/components/experimental/ExperimentalTabBar.tsx");
 const sessionsHubMod = await import("../src/components/experimental/ExperimentalSessionsHub.tsx");
@@ -294,9 +295,25 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
       spaceName: "demo-space",
     });
     assert.deepEqual(sessionsHubMod.buildSpaceDeleteParams("demo-space"), {
-      spaceId: "demo-space",
       spaceName: "demo-space",
     });
+    assert.equal(
+      spaceDeleteMod.resolveAuthoritativeSpaceId([{ id: "a1", name: "notes" }, { id: "notes", name: "other" }], "notes"),
+      "a1",
+      "resolves authoritative spaceId strictly by exact SpaceInfo.name match, never by display name",
+    );
+    assert.equal(
+      spaceDeleteMod.resolveAuthoritativeSpaceId([{ id: "notes", name: "other" }], "notes"),
+      undefined,
+      "missing SpaceInfo match returns undefined instead of fabricating display name as spaceId",
+    );
+    assert.equal(
+      spaceDeleteMod.resolveAuthoritativeSpaceId([{ id: "s1", name: "dup" }, { id: "s2", name: "dup" }], "dup"),
+      undefined,
+      "ambiguous duplicate space names omit spaceId instead of guessing",
+    );
+    assert.deepEqual(spaceDeleteMod.buildMobileSpaceDeletePayload("notes", undefined), { spaceName: "notes" });
+    assert.deepEqual(spaceDeleteMod.buildMobileSpaceDeletePayload("notes", "a1"), { spaceId: "a1", spaceName: "notes" });
 
     storeMod.useSettings.getState().set({ defaultAgentMode: "terminal", agentGrouping: "space", foldedGroups: ["space:h1:demo", "space:h1:demo"] });
     assert.equal(storeMod.useSettings.getState().defaultAgentMode, "terminal");
@@ -374,9 +391,15 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
     assert.equal(displaySrc.includes("portalDisplayMode"), false, "display-settings.tsx must hide desktop-only portalDisplayMode");
     assert.equal(displaySrc.includes("智能体图标主题"), false, "display-settings.tsx must remove duplicate 智能体图标主题");
 
-    // Classic agents.tsx passes spaceId + spaceName
+    // Classic agents.tsx resolves authoritative spaceId and never fabricates spaceId from display name
     const agentsSrc = readMobile("src/app/(tabs)/agents.tsx");
-    assert.match(agentsSrc, /"space\.delete",\s*\{\s*spaceId:\s*tgt\.spaceId \|\| tgt\.name,\s*spaceName:\s*tgt\.name\s*\}/);
+    assert.match(agentsSrc, /resolveAuthoritativeSpaceId\(/);
+    assert.match(agentsSrc, /"space\.delete",\s*buildMobileSpaceDeletePayload\(tgt\.name,\s*tgt\.spaceId\)/);
+    assert.equal(agentsSrc.includes("tgt.spaceId || tgt.name"), false, "agents.tsx must never synthesize spaceId from display name");
+    const sessionsHubSrc = readMobile("src/components/experimental/ExperimentalSessionsHub.tsx");
+    assert.match(sessionsHubSrc, /resolveAuthoritativeSpaceId\(/);
+    assert.match(sessionsHubSrc, /buildMobileSpaceDeletePayload\(/);
+    assert.equal(sessionsHubSrc.includes("spaceId ||"), false, "ExperimentalSessionsHub.tsx must never synthesize spaceId from display name");
 
     // Classic index.tsx fixes
     const indexSrc = readMobile("src/app/(tabs)/index.tsx");

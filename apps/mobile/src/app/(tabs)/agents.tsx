@@ -21,15 +21,9 @@ import { allAgents, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
+import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
 import { usePalette } from "../../theme/theme";
-import {
-  agentStatusLabel,
-  effectiveAgentStatus,
-  fonts,
-  radius,
-  space,
-  statusColors,
-} from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
 /** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
@@ -517,7 +511,10 @@ function ClassicAgentsHub() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`关闭空间 ${g.space}`}
-                    onPress={() => setDeleteSpaceTarget({ host: g.host, spaceId: (g.data[0] as (Agent & { spaceId?: string }) | undefined)?.spaceId, name: g.space!, count: g.total })}
+                    onPress={() => {
+                      const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", g.host]);
+                      setDeleteSpaceTarget({ host: g.host, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.space!), name: g.space!, count: g.total });
+                    }}
                     hitSlop={6}
                     style={({ pressed }) => ({
                       width: 32,
@@ -897,7 +894,8 @@ function ClassicAgentsHub() {
               setToast("找不到在线电脑，无法关闭空间");
               return;
             }
-            setDeleteSpaceTarget({ host: targetHost, spaceId: (matchAgents[0] as (Agent & { spaceId?: string }) | undefined)?.spaceId, name, count: matchAgents.length });
+            const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", targetHost]);
+            setDeleteSpaceTarget({ host: targetHost, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, name), name, count: matchAgents.length });
           },
         }}
       />
@@ -922,7 +920,7 @@ function ClassicAgentsHub() {
               const tgt = deleteSpaceTarget;
               if (!tgt || deletingSpace) return;
               setDeletingSpace(true);
-              void call(tgt.host, "space.delete", { spaceId: tgt.spaceId || tgt.name, spaceName: tgt.name })
+              void call(tgt.host, "space.delete", buildMobileSpaceDeletePayload(tgt.name, tgt.spaceId))
                 .then(() => {
                   if (activeSpace === tgt.name) setSpaceFilter(null);
                   setDeleteSpaceTarget(null);

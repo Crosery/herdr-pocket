@@ -1,0 +1,369 @@
+/**
+ * Phase 2B contract & regression suite for Mobile Multi-Bot Alignment & Authoritative Space Delete:
+ * 1. Canonical 5-source `NeedsYouSource` + full field preservation (`id`, `createdAt`, `botId`, `actionLabel`, etc.) & legacy alias mapping.
+ * 2. Mobile `roleKind` & `templateId` exact parity with `@herdr-pocket/protocol`.
+ * 3. `BotRoomRecord` (`sequence`, `stoppedThroughSequence`) & `BotRoomMessage` (`messageId`, `role`, `botId`, `sequence`, `runId`, `mentions`) + sender resolution.
+ * 4. Strict POST `/v1/assistant/bot-rooms/:roomId/messages` body guard, `GET /:roomId/messages` hydration, metadata-never-wipes-messages, tombstone anti-resurrection, and busy/sequence targeted refresh.
+ * 5. Authoritative `space.delete` payload in `ExperimentalSessionsHub`: real `spaceId` -> `{ spaceId, spaceName }`, missing/ambiguous `spaceId` -> ONLY `{ spaceName }`.
+ */
+import assert from "node:assert/strict";
+import test, { describe } from "node:test";
+import type {
+  BotRoomMessage as ProtocolBotRoomMessage,
+  BotRoomRecord as ProtocolBotRoomRecord,
+  NeedsYouOverview,
+  NeedsYouSource,
+} from "@herdr-pocket/protocol";
+import {
+  MOBILE_ROOT,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  installMobileTsxHooks,
+  nodeFs,
+  nodePath,
+} from "./_tsxRenderHelper.mjs";
+
+const HOST_KEY = "__HP_PHASE2B_MOB_BOT_HOST__";
+(globalThis as Record<string, unknown>)[HOST_KEY] = createInteractiveReactHost();
+(globalThis as Record<string, unknown>).__HP_PHASE2B_ASYNC__ = new Map<string, string>();
+
+installMobileTsxHooks({
+  namespace: "hp-phase2b-mob-bot",
+  resolveOverride(specifier) {
+    if (specifier.endsWith("modules/pocket-native")) return { url: "virtual-hp-phase2b-mob-bot:pocket-native", shortCircuit: true };
+    return null;
+  },
+  stubs: {
+    react: createVirtualReactHostSource(HOST_KEY),
+    "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+    zustand: createVirtualZustandSource(),
+    "zustand/middleware": createVirtualZustandMiddlewareSource(),
+    "pocket-native": "export const PocketNative = null; export const PocketAnimatedImageView = null;",
+    "react-native": `
+      import { createElement } from "react";
+      const makeHost = (tag) => function Host(props) { return createElement(tag, props, props?.children); };
+      export const View = makeHost("View"); export const ScrollView = makeHost("ScrollView"); export const Pressable = makeHost("Pressable");
+      export const RefreshControl = makeHost("RefreshControl"); export const TextInput = makeHost("TextInput"); export const Text = makeHost("Text");
+      export const ActivityIndicator = makeHost("ActivityIndicator");
+      export const Keyboard = { dismiss() {}, addListener() { return { remove() {} }; } };
+      export const Platform = { OS: "ios", Version: 18, select: (m) => m.ios ?? m.default, constants: {} };
+      export const AppState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
+      export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s, flatten: (s) => s };
+      export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
+      export function useWindowDimensions() { return { width: 390, height: 844 }; }
+      export const Linking = { openURL: async () => true, canOpenURL: async () => true };
+      export const PermissionsAndroid = { PERMISSIONS: { POST_NOTIFICATIONS: "POST_NOTIFICATIONS", RECORD_AUDIO: "RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, request: async () => "granted" };
+      export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
+    `,
+    "react-native-paper": `import { createElement } from "react"; export function Text(props) { return createElement("Text", props, props?.children); }`,
+    "react-native-safe-area-context": `export function useSafeAreaInsets() { return { top: 47, bottom: 34, left: 0, right: 0 }; }`,
+    "@expo/vector-icons": `import { createElement } from "react"; export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }`,
+    "expo-router": `export const router = { push() {}, replace() {}, back() {}, navigate() {}, canGoBack() { return true; }, setParams() {} }; export function useFocusEffect() {} export function useIsFocused() { return true; } export function useLocalSearchParams() { return {}; }`,
+    "@tanstack/react-query": `export function useQueryClient() { return { invalidateQueries() {}, getQueryData() { return undefined; } }; }`,
+    "react-native-reanimated": `export const Easing = { bezier: () => (t) => t };`,
+    "@react-native-async-storage/async-storage": `export default { async getItem(k) { return globalThis.__HP_PHASE2B_ASYNC__.get(k) ?? null; }, async setItem(k, v) { globalThis.__HP_PHASE2B_ASYNC__.set(k, v); }, async removeItem(k) { globalThis.__HP_PHASE2B_ASYNC__.delete(k); } };`,
+    "expo-secure-store": `export async function getItemAsync() { return "tok_test"; } export async function setItemAsync() {} export async function deleteItemAsync() {}`,
+    "expo-constants": `export default { expoConfig: { version: "0.3.47-beta.1" }, nativeAppVersion: "0.3.47-beta.1" };`,
+    "expo-crypto": `export async function getRandomBytesAsync(n) { return new Uint8Array(n); } export async function digestStringAsync() { return "0".repeat(64); } export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };`,
+    expo: `export function requireOptionalNativeModule() { return null; } export function requireNativeView() { return null; }`,
+    "../pocket": `export function PocketSheet() { return null; } export function PocketDialog() { return null; } export function PocketSearch() { return null; }`,
+    "../rows": `export function Row() { return null; } export function RowDivider() { return null; } export function Toggle() { return null; }`,
+    "../ui": `export function EmptyState() { return null; } export function HarnessAvatar() { return null; } export function IconTile() { return null; } export function PageBackground() { return null; } export function PocketToast() { return null; }`,
+    "../agents": `export function ConnectionBanner() { return null; } export function SpaceBadge() { return null; }`,
+    "../CreateAgentSheet": `export function CreateAgentSheet() { return null; }`,
+    "../HostMetricsSheet": `export function HostMetricsSheet() { return null; }`,
+    "../HostToolsSheet": `export function HostToolsSheet() { return null; }`,
+    "../MobilePortalModal": `export function MobilePortalModal() { return null; }`,
+    "../MobileSmartSearchResults": `export function MobileSmartSearchResults() { return null; } export function useMobileSmartSearch() { return { results: { spaces: [], titles: [], messages: [] }, deepLoading: false, deepError: null, agentByKey: new Map(), agentBySessionKey: new Map() }; }`,
+    "../../theme/theme": `import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}"; export function usePalette() { return makePalette(false); }`,
+    "../../lib/relay": `export async function call() { return { ok: true }; } export function pingNow() {}`,
+  },
+});
+
+const {
+  ASSISTANT_NEEDS_YOU_PATH,
+  BOT_HANDOFFS_API_PREFIX,
+  BOT_PRESET_TEMPLATES,
+  BOT_ROLE_KINDS,
+  BOT_ROOMS_API_PREFIX,
+} = await import("@herdr-pocket/protocol");
+const storeMod = await import("../src/lib/store.ts");
+const botStoreMod = await import("../src/lib/mobileProjectBotClient.ts");
+const collab = await import("../src/lib/mobileBotCollaborationClient.ts");
+const spaceDeleteMod = await import("../src/lib/mobileSpaceDelete.ts");
+const sessionsHubMod = await import("../src/components/experimental/ExperimentalSessionsHub.tsx");
+
+const FORBIDDEN_POST_KEYS = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"] as const;
+
+describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
+  test("1. Needs-You 5-source normalization preserves id/createdAt/botId/actionLabel and roleKind/templateId match protocol", () => {
+    assert.equal(collab.NEEDS_YOU_API_PATH, ASSISTANT_NEEDS_YOU_PATH);
+    assert.equal(collab.BOT_ROOMS_API_PATH, BOT_ROOMS_API_PREFIX);
+    assert.equal(collab.BOT_HANDOFFS_API_PATH, BOT_HANDOFFS_API_PREFIX);
+    assert.deepEqual([...collab.BOT_ROLE_KINDS], [...BOT_ROLE_KINDS]);
+    assert.deepEqual(collab.BOT_PRESET_TEMPLATES.map((t) => t.id), BOT_PRESET_TEMPLATES.map((t) => t.id));
+
+    for (const rk of BOT_ROLE_KINDS) assert.equal(collab.normalizeMobileBotRoleKind(rk), rk);
+    assert.equal(collab.normalizeMobileBotRoleKind("pm"), "project");
+    assert.equal(collab.normalizeMobileBotRoleKind("researcher"), "specialist");
+    assert.equal(collab.normalizeMobileBotRoleKind("invalid_role"), undefined);
+
+    for (const tpl of BOT_PRESET_TEMPLATES) assert.equal(collab.normalizeMobileBotTemplateId(tpl.id), tpl.id);
+    assert.equal(collab.normalizeMobileBotTemplateId("unknown_tpl"), undefined);
+
+    const overview: NeedsYouOverview = {
+      generatedAt: 1_700_000_200_000,
+      nowCount: 3,
+      todayCount: 2,
+      items: [
+        { id: "agent:h1/1", urgency: "now", source: "agent_blocked", title: "阻塞终端", summary: "等待输入", createdAt: 1_700_000_010_000, deviceId: "h1", spaceId: "sp-1", spaceName: "主仓库", agentKey: "h1/1", actionLabel: "打开会话" },
+        { id: "approval:act-7", urgency: "now", source: "approval", title: "待批准", summary: "执行操作", createdAt: 1_700_000_020_000, itemId: "msg-7", actionLabel: "查看审批" },
+        { id: "decision:it-3", urgency: "now", source: "bot_decision", title: "确认发布边界", summary: "请决定", createdAt: 1_700_000_030_000, botId: "bot-pm", itemId: "it-3", spaceId: "sp-1", spaceName: "主仓库", actionLabel: "去决定" },
+        { id: "handoff:run-8", urgency: "today", source: "handoff", title: "转交遇阻", summary: "超时未答复", createdAt: 1_700_000_040_000, botId: "bot-rev", itemId: "it-3", actionLabel: "查看转交" },
+        { id: "schedule:job-4", urgency: "today", source: "schedule", title: "定时巡检", summary: "一切正常", createdAt: 1_700_000_050_000, itemId: "msg-9", actionLabel: "查看结果" },
+      ],
+    };
+    const snap = collab.normalizeNeedsYouSnapshot(overview);
+    assert.ok(snap);
+    assert.deepEqual(snap.items.map((x) => x.source), ["agent_blocked", "approval", "bot_decision", "handoff", "schedule"] satisfies NeedsYouSource[]);
+    assert.equal(snap.items[0]!.createdAt, 1_700_000_010_000);
+    assert.equal(snap.items[1]!.actionId, "act-7");
+    assert.equal(snap.items[2]!.botId, "bot-pm");
+    assert.equal(snap.items[2]!.projectId, "bot-pm");
+    assert.equal(snap.items[2]!.actionLabel, "去决定");
+
+    // Legacy aliases map cleanly to canonical 5-source union
+    const leg1 = collab.normalizeNeedsYouItem({ id: "l1", kind: "blocked_agent", title: "旧阻塞", agentKey: "h1/2", ts: 500 });
+    const leg2 = collab.normalizeNeedsYouItem({ id: "l2", source: "project_bot", title: "旧请示", projectId: "bot-pm", updatedAt: 600 });
+    const leg3 = collab.normalizeNeedsYouItem({ id: "l3", source: "assistant", title: "旧审批", ts: 700 });
+    assert.equal(leg1?.source, "agent_blocked");
+    assert.equal(leg1?.createdAt, 500);
+    assert.equal(leg2?.source, "bot_decision");
+    assert.equal(leg2?.botId, "bot-pm");
+    assert.equal(leg3?.source, "approval");
+    assert.deepEqual(collab.NEEDS_YOU_SOURCE_LABELS, {
+      agent_blocked: "等待输入",
+      approval: "待审批",
+      bot_decision: "助理请示",
+      handoff: "协作交接",
+      schedule: "定时提醒",
+    });
+  });
+
+  test("2. Strict POST body, GET /:roomId/messages hydration, metadata-never-wipes-messages, tombstone anti-resurrection, busy sync & stop", async () => {
+    storeMod.useSettings.setState({ server: "https://pocket.example.com" });
+    collab.useMobileBotCollaboration.getState().reset();
+    botStoreMod.useMobileProjectBots.setState({
+      overview: {
+        generatedAt: 1, llmCalls: 0, activeProjectId: "bot-pm", totalProjects: 2,
+        totals: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+        projects: [
+          { bot: { projectId: "bot-pm", name: "项目推进", repoPath: "/workspace/demo", color: "#E11D48", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 }, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 },
+          { bot: { projectId: "bot-rev", name: "代码审查", repoPath: "/workspace/demo", color: "#2563EB", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 }, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 },
+        ],
+      },
+    });
+
+    const rooms = new Map<string, ProtocolBotRoomRecord>();
+    const msgsMap = new Map<string, ProtocolBotRoomMessage[]>();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const getMessagesHits: string[] = [];
+    const raceGates = {
+      releaseGet: () => {},
+      releasePost: () => {},
+      markGet: () => {},
+      markPost: () => {},
+    };
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const p = url.pathname;
+      const method = init?.method ?? "GET";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (p === BOT_ROOMS_API_PREFIX && method === "GET") {
+        return new Response(JSON.stringify({ rooms: [...rooms.values()] }), { status: 200 });
+      }
+      if (p === BOT_ROOMS_API_PREFIX && method === "POST") {
+        const id = body.name === "竞态室" ? "r-race" : "r-live";
+        const room: ProtocolBotRoomRecord = {
+          roomId: id, name: String(body.name), memberBotIds: body.memberBotIds as string[],
+          leadBotId: String(body.leadBotId), replyMode: body.replyMode as ProtocolBotRoomRecord["replyMode"],
+          sequence: 0, stoppedThroughSequence: 0, createdAt: 100, updatedAt: 100,
+        };
+        rooms.set(id, room);
+        msgsMap.set(id, []);
+        return new Response(JSON.stringify({ room }), { status: 201 });
+      }
+      const msgMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/messages$/);
+      if (msgMatch && method === "GET") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        getMessagesHits.push(`${id}${url.search}`);
+        if (id === "r-race") {
+          raceGates.markGet();
+          await new Promise<void>((r) => { raceGates.releaseGet = r; });
+          return new Response(JSON.stringify({
+            room: { roomId: id, name: "竞态室", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead", sequence: 1, stoppedThroughSequence: 0, createdAt: 100, updatedAt: 120 },
+            messages: [{ messageId: "late-1", roomId: id, sequence: 1, role: "bot", botId: "bot-pm", text: "迟到消息", createdAt: 120 }],
+          }), { status: 200 });
+        }
+        const allMsgs = msgsMap.get(id) ?? [];
+        const afterSeq = url.searchParams.has("afterSequence") ? Number(url.searchParams.get("afterSequence")) : null;
+        const beforeSeq = url.searchParams.has("beforeSequence") ? Number(url.searchParams.get("beforeSequence")) : null;
+        const filtered = afterSeq !== null ? allMsgs.filter((m) => m.sequence > afterSeq) : beforeSeq !== null ? allMsgs.filter((m) => m.sequence < beforeSeq) : allMsgs;
+        return new Response(JSON.stringify({
+          rooms: [...rooms.values()], room: rooms.get(id), messages: filtered,
+          hasMore: beforeSeq !== null ? false : Boolean(allMsgs.length && allMsgs[0]!.sequence > 1),
+          ...(beforeSeq === null && allMsgs.length && allMsgs[0]!.sequence > 1 ? { nextBeforeSequence: allMsgs[0]!.sequence } : {}),
+          ...(allMsgs.length ? { nextAfterSequence: allMsgs[allMsgs.length - 1]!.sequence } : {}),
+        }), { status: 200 });
+      }
+      if (msgMatch && method === "POST") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        postedBodies.push(body);
+        if (FORBIDDEN_POST_KEYS.some((k) => k in body)) {
+          return new Response(JSON.stringify({ error: "invalid" }), { status: 400 });
+        }
+        if (id === "r-race") {
+          raceGates.markPost();
+          await new Promise<void>((r) => { raceGates.releasePost = r; });
+          return new Response(JSON.stringify({
+            room: { roomId: id, name: "竞态室", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead", sequence: 2, stoppedThroughSequence: 0, createdAt: 100, updatedAt: 130 },
+            message: { messageId: "late-u2", roomId: id, sequence: 2, role: "user", text: String(body.text), createdAt: 130 },
+            handoffs: [],
+            deduplicated: false,
+          }), { status: 201 });
+        }
+        const room = rooms.get(id)!;
+        const seq = room.sequence + 1;
+        room.sequence = seq;
+        room.updatedAt = 200 + seq;
+        const userMessage: ProtocolBotRoomMessage = { messageId: `mu-${seq}`, roomId: id, sequence: seq, role: "user", text: String(body.text), createdAt: 200 + seq };
+        msgsMap.get(id)!.push(userMessage);
+        setTimeout(() => {
+          const r = rooms.get(id);
+          if (!r || r.stoppedThroughSequence >= seq) return;
+          const bSeq = r.sequence + 1;
+          r.sequence = bSeq;
+          r.updatedAt = 300 + bSeq;
+          msgsMap.get(id)!.push({ messageId: `mb-${bSeq}`, roomId: id, sequence: bSeq, role: "bot", botId: "bot-rev", runId: `run-${bSeq}`, text: "移动端异步审查完成", createdAt: 300 + bSeq });
+        }, 35);
+        return new Response(JSON.stringify({
+          message: userMessage,
+          handoffs: [{ runId: `run-${seq}`, status: "running", fromBotId: "@viewer", toBotId: "bot-rev", kind: "question", text: userMessage.text, roomId: id, sequence: seq, depth: 1, createdAt: 200, updatedAt: 200 }],
+          room,
+          deduplicated: false,
+        }), { status: 201 });
+      }
+      const stopMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/stop$/);
+      if (stopMatch && method === "POST") {
+        const id = decodeURIComponent(stopMatch[1]!);
+        const room = rooms.get(id)!;
+        room.stoppedThroughSequence = room.sequence;
+        room.updatedAt = 900;
+        return new Response(JSON.stringify({ room }), { status: 200 });
+      }
+      const delMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)$/);
+      if (delMatch && method === "DELETE") {
+        const id = decodeURIComponent(delMatch[1]!);
+        rooms.delete(id);
+        msgsMap.delete(id);
+        return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const opts = { server: "https://pocket.example.com", token: "tok", fetchImpl: mockFetch };
+    await collab.createMobileBotRoom({ name: "联调室", memberBotIds: ["bot-pm", "bot-rev"], leadBotId: "bot-pm", replyMode: "lead" }, opts);
+
+    // (a) Opening room calls GET /:roomId/messages
+    msgsMap.get("r-live")!.push({ messageId: "hist-1", roomId: "r-live", sequence: 1, role: "bot", botId: "bot-pm", text: "历史消息", createdAt: 110 });
+    rooms.get("r-live")!.sequence = 1;
+    const hist = await collab.loadMobileBotRoomMessages("r-live", opts);
+    assert.ok(getMessagesHits.includes("r-live"));
+    assert.equal(hist.length, 1);
+    assert.equal(collab.resolveMobileBotRoomSenderName(hist[0]!), "项目推进");
+    assert.equal(collab.resolveMobileBotRoomSenderName({ role: "user" }), "你");
+    assert.equal(collab.resolveMobileBotRoomSenderName({ role: "system" }), "系统");
+    assert.equal(collab.resolveMobileBotRoomSenderName({ role: "bot", botId: "unknown" }), "协作助理");
+
+    // (b) Metadata-only GET /bot-rooms preserves messagesByRoom
+    await collab.loadMobileBotRooms(opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-live"]?.length, 1);
+
+    // (e) Strict POST body & optimistic replacement + history preserved
+    const afterPost = await collab.sendMobileBotRoomMessage("r-live", "请评审变更", { ...opts, requestId: "req-m-1" });
+    assert.deepEqual(postedBodies[0], { text: "请评审变更", requestId: "req-m-1" });
+    for (const k of FORBIDDEN_POST_KEYS) assert.equal(k in postedBodies[0]!, false);
+    assert.deepEqual(afterPost.map((m) => m.messageId), ["hist-1", "mu-2"]);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms[0]?.busy, true);
+
+    // (d) Sequence/busy-driven targeted refresh uses ?afterSequence=<maxSeq>, pulls async bot reply, and stops cleanly
+    const stopSync = collab.startMobileBotRoomMessageSync("r-live", { ...opts, intervalMs: 25, maxCycles: 12 });
+    await new Promise((r) => setTimeout(r, 140));
+    stopSync();
+    assert.ok(getMessagesHits.some((h) => h.startsWith("r-live?afterSequence=")), "busy poll must pass ?afterSequence=");
+    const afterSyncMsgs = collab.useMobileBotCollaboration.getState().messagesByRoom["r-live"] ?? [];
+    assert.deepEqual(afterSyncMsgs.map((m) => m.messageId), ["hist-1", "mu-2", "mb-3"]);
+    assert.equal(collab.resolveMobileBotRoomSenderName(afterSyncMsgs[2]!), "代码审查");
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms[0]?.busy, false);
+
+    // Optional ?beforeSequence pagination merges older history without losing newer messages
+    msgsMap.get("r-live")!.unshift({ messageId: "hist-0", roomId: "r-live", sequence: 0, role: "system", text: "历史开场", createdAt: 90 });
+    await collab.loadMobileBotRoomMessages("r-live", { ...opts, beforeSequence: 1 });
+    assert.ok(getMessagesHits.includes("r-live?beforeSequence=1"));
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-live"]?.some((m) => m.messageId === "hist-0"), true);
+
+    // stopMobileBotRoom updates stoppedThroughSequence without wiping messages
+    const stoppedRoom = await collab.stopMobileBotRoom("r-live", opts);
+    assert.equal(stoppedRoom?.stoppedThroughSequence, 3);
+    assert.equal(collab.isMobileBotRoomStopped(stoppedRoom), true);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-live"]?.length, 4);
+
+    // (c) Deleted-room tombstone & generation guard prevents late GET/POST resurrection
+    await collab.createMobileBotRoom({ name: "竞态室", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" }, opts);
+    const getStarted = new Promise<void>((r) => { raceGates.markGet = r; });
+    const postStarted = new Promise<void>((r) => { raceGates.markPost = r; });
+    const lateGet = collab.loadMobileBotRoomMessages("r-race", opts);
+    const latePost = collab.sendMobileBotRoomMessage("r-race", "迟到消息", opts);
+    await Promise.all([getStarted, postStarted]);
+    await collab.deleteMobileBotRoom("r-race", opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "r-race"), false);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-race"], undefined);
+    raceGates.releaseGet();
+    raceGates.releasePost();
+    await Promise.all([lateGet, latePost]);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "r-race"), false, "late GET/POST must NEVER resurrect deleted room");
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["r-race"], undefined, "late GET/POST must NEVER resurrect deleted messages");
+  });
+
+  test("3. Authoritative space.delete payload: sends spaceId ONLY when backed by real SpaceInfo.id, never synthesized from display name", () => {
+    const spaces = [
+      { id: "a1", name: "notes" },
+      { id: "notes", name: "other" },
+    ];
+    const resolvedId = spaceDeleteMod.resolveAuthoritativeSpaceId(spaces, "notes");
+    assert.equal(resolvedId, "a1", "must match real space id by name, never confuse with another space whose id equals name");
+    assert.deepEqual(sessionsHubMod.buildSpaceDeleteParams("notes", resolvedId), { spaceId: "a1", spaceName: "notes" });
+    assert.deepEqual(sessionsHubMod.buildExperimentalSpaceDeletePayload("notes", resolvedId), { spaceId: "a1", spaceName: "notes" });
+
+    // Missing authoritative spaceId -> MUST send ONLY { spaceName }, NEVER synthesize spaceId from display name!
+    assert.equal(spaceDeleteMod.resolveAuthoritativeSpaceId(spaces, "unlisted-space"), undefined);
+    assert.deepEqual(sessionsHubMod.buildSpaceDeleteParams("notes"), { spaceName: "notes" });
+    assert.deepEqual(sessionsHubMod.buildSpaceDeleteParams("notes", ""), { spaceName: "notes" });
+    assert.deepEqual(sessionsHubMod.buildSpaceDeleteParams("notes", null), { spaceName: "notes" });
+    assert.equal("spaceId" in sessionsHubMod.buildSpaceDeleteParams("notes"), false);
+
+    // Ambiguous duplicate display names -> omit spaceId cleanly
+    const dupSpaces = [{ id: "id-1", name: "dup" }, { id: "id-2", name: "dup" }];
+    assert.equal(spaceDeleteMod.resolveAuthoritativeSpaceId(dupSpaces, "dup"), undefined);
+
+    const hubSrc = nodeFs.readFileSync(nodePath.join(MOBILE_ROOT, "src/components/experimental/ExperimentalSessionsHub.tsx"), "utf8");
+    assert.match(hubSrc, /resolveAuthoritativeSpaceId/);
+    assert.equal(hubSrc.includes("|| cleanName"), false, "ExperimentalSessionsHub must NEVER synthesize spaceId from cleanName");
+    assert.equal(hubSrc.includes("/v1/assistant/"), false, "ExperimentalSessionsHub must NEVER contain raw /v1/assistant/ literals");
+  });
+});

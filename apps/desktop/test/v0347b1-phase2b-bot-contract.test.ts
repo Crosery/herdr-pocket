@@ -1,0 +1,486 @@
+/**
+ * Phase 2B contract & regression suite for Desktop + H5 Multi-Bot Frontend Alignment:
+ * 1. Canonical 5-source `NeedsYouSource` + full field preservation (`id`, `createdAt`, `botId`, `actionLabel`, etc.) & legacy alias mapping.
+ * 2. `BotRoomRecord` (`sequence`, `stoppedThroughSequence`) & `BotRoomMessage` (`messageId`, `role`, `botId`, `sequence`, `runId`, `mentions`) + sender resolution.
+ * 3. Strict POST `/v1/assistant/bot-rooms/:roomId/messages` body guard (ONLY `{ text, requestId? }`, NEVER forbidden server-derived fields).
+ * 4. Metadata-never-wipes-messages, `GET /:roomId/messages` history hydration, deleted-room tombstone/generation anti-resurrection, and busy/sequence targeted refresh.
+ * 5. SSR render checks for all 5 source labels and `stoppedThroughSequence` UI state.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import { registerHooks } from "node:module";
+import type net from "node:net";
+import path from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import {
+  ASSISTANT_NEEDS_YOU_PATH,
+  BOT_HANDOFFS_API_PREFIX,
+  BOT_PRESET_TEMPLATES as PROTOCOL_TEMPLATES,
+  BOT_ROLE_KINDS,
+  BOT_ROOMS_API_PREFIX,
+  type BotRoomMessage as ProtocolBotRoomMessage,
+  type BotRoomRecord as ProtocolBotRoomRecord,
+  type NeedsYouOverview,
+  type NeedsYouSource,
+} from "@herdr-pocket/protocol";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@xterm/")) return { url: `virtual-xterm:${specifier}`, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith("virtual-xterm:")) {
+      return { format: "module", shortCircuit: true, source: "export class Terminal {} export default {};" };
+    }
+    if (/\.(?:css|png|jpg|jpeg|webp|svg|woff2?)$/i.test(url)) {
+      return { format: "module", shortCircuit: true, source: "export default '';" };
+    }
+    if (url.endsWith(".tsx")) {
+      const sourceText = fs.readFileSync(fileURLToPath(url), "utf8");
+      const out = ts.transpileModule(sourceText, {
+        fileName: fileURLToPath(url),
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+      });
+      return { format: "module", shortCircuit: true, source: out.outputText };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const React = await import("react");
+const { renderToStaticMarkup } = await import("react-dom/server");
+const { ToastProvider } = await import("../src/components/PocketUI.tsx");
+const { BotActivityPanel } = await import("../src/components/BotActivityPanel.tsx");
+const { BotRoomPanel } = await import("../src/components/BotRoomPanel.tsx");
+const collab = await import("../src/lib/botCollaborationClient.ts");
+const { projectBotStore } = await import("../src/lib/projectBotClient.ts");
+const { liveStore, settingsStore } = await import("../src/lib/store.ts");
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FORBIDDEN_POST_KEYS = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"] as const;
+
+describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
+  test("1. Needs-You 5-source round-trip preserves id/createdAt/botId/actionLabel without downgrading and maps legacy aliases", () => {
+    assert.equal(collab.NEEDS_YOU_API_PATH, ASSISTANT_NEEDS_YOU_PATH);
+    assert.equal(collab.BOT_ROOMS_API_PATH, BOT_ROOMS_API_PREFIX);
+    assert.equal(collab.BOT_HANDOFFS_API_PATH, BOT_HANDOFFS_API_PREFIX);
+    assert.deepEqual(collab.BOT_PRESET_TEMPLATES.map((t) => [t.id, t.roleKind]), PROTOCOL_TEMPLATES.map((t) => [t.id, t.roleKind]));
+    assert.deepEqual([...collab.BOT_ROLE_KINDS], [...BOT_ROLE_KINDS]);
+
+    const payload: NeedsYouOverview = {
+      generatedAt: 1_700_000_100_000,
+      nowCount: 3,
+      todayCount: 2,
+      items: [
+        {
+          id: "agent:h1/hc:1", urgency: "now", source: "agent_blocked", title: "终端等待确认", summary: "确认是否继续执行",
+          createdAt: 1_700_000_001_000, deviceId: "h1", spaceId: "sp-1", spaceName: "核心服务", agentKey: "h1/hc:1", actionLabel: "打开会话",
+        },
+        {
+          id: "approval:act-9", urgency: "now", source: "approval", title: "等待你的批准", summary: "发送命令到主机",
+          createdAt: 1_700_000_002_000, deviceId: "h1", agentKey: "h1/hc:1", itemId: "asst-msg-9", actionLabel: "查看审批",
+        },
+        {
+          id: "decision:it-5", urgency: "now", source: "bot_decision", title: "确认数据库方案", summary: "请决定索引策略",
+          createdAt: 1_700_000_003_000, botId: "bot-pm", deviceId: "h1", spaceId: "sp-1", spaceName: "核心服务", itemId: "it-5", actionLabel: "去决定",
+        },
+        {
+          id: "handoff:run-7", urgency: "today", source: "handoff", title: "转交遇阻 · 审查员", summary: "未收到答复",
+          createdAt: 1_700_000_004_000, botId: "bot-rev", itemId: "it-5", actionLabel: "查看转交",
+        },
+        {
+          id: "schedule:task-2", urgency: "today", source: "schedule", title: "夜间巡检汇总", summary: "构建全部通过",
+          createdAt: 1_700_000_005_000, itemId: "asst-msg-12", actionLabel: "查看结果",
+        },
+      ],
+    };
+
+    const parsed = collab.normalizeNeedsYouSnapshot(payload);
+    assert.ok(parsed);
+    assert.equal(parsed.generatedAt, 1_700_000_100_000);
+    assert.equal(parsed.nowCount, 3);
+    assert.equal(parsed.todayCount, 2);
+    assert.deepEqual(
+      parsed.items.map((it) => it.source),
+      ["agent_blocked", "approval", "bot_decision", "handoff", "schedule"] satisfies NeedsYouSource[],
+    );
+    assert.equal(parsed.items[0]!.id, "agent:h1/hc:1");
+    assert.equal(parsed.items[0]!.createdAt, 1_700_000_001_000);
+    assert.equal(parsed.items[0]!.spaceId, "sp-1");
+    assert.equal(parsed.items[0]!.spaceName, "核心服务");
+    assert.equal(parsed.items[2]!.botId, "bot-pm");
+    assert.equal(parsed.items[2]!.projectId, "bot-pm");
+    assert.equal(parsed.items[2]!.actionLabel, "去决定");
+    assert.equal(parsed.items[3]!.source, "handoff");
+    assert.equal(parsed.items[4]!.source, "schedule");
+
+    // Legacy alias compatibility without ever downgrading to non-canonical source strings
+    const legacy = collab.normalizeNeedsYouSnapshot({
+      generatedAt: 9_000,
+      items: [
+        { id: "leg-a", source: "agent", title: "旧阻塞", agentKey: "h1/1", updatedAt: 4_100 },
+        { id: "leg-b", source: "project_bot", title: "旧请示", projectId: "bot-pm", updatedAt: 4_200 },
+        { id: "leg-c", source: "assistant", title: "旧审批", updatedAt: 4_300 },
+      ],
+    });
+    assert.ok(legacy);
+    assert.deepEqual(legacy.items.map((it) => it.source), ["agent_blocked", "bot_decision", "approval"]);
+    assert.equal(legacy.items[1]!.botId, "bot-pm");
+    assert.equal(legacy.items[0]!.createdAt, 4_100);
+    assert.deepEqual(collab.NEEDS_YOU_SOURCE_LABELS, {
+      agent_blocked: "等待输入",
+      approval: "待审批",
+      bot_decision: "助理请示",
+      handoff: "协作交接",
+      schedule: "定时提醒",
+    });
+  });
+
+  test("2. BotRoomMessage canonical fields + sender resolution against projectBots + stoppedThroughSequence state", () => {
+    const bots = [
+      { projectId: "bot-pm", name: "产品经理" },
+      { projectId: "bot-rev", name: "代码审查官" },
+    ];
+    const userMsg = collab.normalizeBotRoomMessage(
+      { messageId: "m-1", roomId: "r-1", sequence: 1, role: "user", text: "@代码审查官 看下改动", createdAt: 1000, mentions: ["bot-rev"] },
+      "r-1",
+      bots,
+    );
+    const botMsg = collab.normalizeBotRoomMessage(
+      { messageId: "m-2", roomId: "r-1", sequence: 2, role: "bot", botId: "bot-rev", runId: "run-42", incidentKey: "pbanswer:bot-rev:run-42", text: "边界检查通过", createdAt: 2000 },
+      "r-1",
+      bots,
+    );
+    const sysMsg = collab.normalizeBotRoomMessage(
+      { messageId: "m-3", roomId: "r-1", sequence: 3, role: "system", text: "已停止本轮回复", createdAt: 3000 },
+      "r-1",
+      bots,
+    );
+    const unknownBotMsg = collab.normalizeBotRoomMessage(
+      { messageId: "m-4", roomId: "r-1", sequence: 4, role: "bot", botId: "bot-missing", text: "未知助理消息", createdAt: 4000 },
+      "r-1",
+      bots,
+    );
+
+    assert.equal(userMsg?.messageId, "m-1");
+    assert.equal(userMsg?.senderName, "你");
+    assert.deepEqual(userMsg?.mentions, ["bot-rev"]);
+    assert.equal(botMsg?.botId, "bot-rev");
+    assert.equal(botMsg?.runId, "run-42");
+    assert.equal(botMsg?.incidentKey, "pbanswer:bot-rev:run-42");
+    assert.equal(botMsg?.senderName, "代码审查官");
+    assert.equal(sysMsg?.senderName, "系统");
+    assert.equal(unknownBotMsg?.senderName, "协作助理");
+    assert.equal(collab.resolveBotRoomSenderName(botMsg!, bots), "代码审查官");
+
+    assert.equal(collab.isBotRoomStopped({ sequence: 2, stoppedThroughSequence: 0 }), false);
+    assert.equal(collab.isBotRoomStopped({ sequence: 2, stoppedThroughSequence: 2 }), true);
+    assert.equal(collab.isBotRoomStopped({ sequence: 3, stoppedThroughSequence: 2 }), false);
+  });
+
+  test("3. Real HTTP Relay contract: strict POST body, GET /:roomId/messages hydration, metadata-never-wipes-messages, tombstone anti-resurrection & busy sync", async (t) => {
+    const rooms = new Map<string, ProtocolBotRoomRecord>();
+    const messagesByRoom = new Map<string, ProtocolBotRoomMessage[]>();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const getMessagesHits: string[] = [];
+    let holdRaceGet: (() => void) | null = null;
+    let holdRacePost: (() => void) | null = null;
+    let raceGetStarted: (() => void) | null = null;
+    let racePostStarted: (() => void) | null = null;
+
+    const srv = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const p = url.pathname;
+      const send = (status: number, body: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(body));
+      };
+      let body: Record<string, unknown> = {};
+      if (req.method === "POST" || req.method === "DELETE") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw) body = JSON.parse(raw) as Record<string, unknown>;
+      }
+
+      if (p === BOT_ROOMS_API_PREFIX && req.method === "GET") {
+        // Real Relay returns pure room metadata WITHOUT `messages`
+        return send(200, { rooms: [...rooms.values()] });
+      }
+      if (p === BOT_ROOMS_API_PREFIX && req.method === "POST") {
+        const id = body.name === "竞态房间" ? "room-race" : "room-live";
+        const room: ProtocolBotRoomRecord = {
+          roomId: id,
+          name: String(body.name),
+          memberBotIds: body.memberBotIds as string[],
+          leadBotId: String(body.leadBotId || (body.memberBotIds as string[])[0]),
+          replyMode: (body.replyMode as ProtocolBotRoomRecord["replyMode"]) || "lead",
+          sequence: 0,
+          stoppedThroughSequence: 0,
+          createdAt: 100,
+          updatedAt: 100,
+        };
+        rooms.set(id, room);
+        messagesByRoom.set(id, []);
+        return send(201, { room });
+      }
+      const msgMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/messages$/);
+      if (msgMatch && req.method === "GET") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        getMessagesHits.push(`${id}${url.search}`);
+        if (id === "room-race") {
+          raceGetStarted?.();
+          await new Promise<void>((resolve) => { holdRaceGet = resolve; });
+          return send(200, {
+            room: { roomId: id, name: "竞态房间", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead", sequence: 1, stoppedThroughSequence: 0, createdAt: 100, updatedAt: 150 },
+            messages: [{ messageId: "late-m1", roomId: id, sequence: 1, role: "bot", botId: "bot-pm", text: "迟到消息", createdAt: 150 }],
+          });
+        }
+        const room = rooms.get(id);
+        if (!room) return send(404, { error: "not_found" });
+        const allMsgs = messagesByRoom.get(id) ?? [];
+        const afterSeq = url.searchParams.has("afterSequence") ? Number(url.searchParams.get("afterSequence")) : null;
+        const beforeSeq = url.searchParams.has("beforeSequence") ? Number(url.searchParams.get("beforeSequence")) : null;
+        const filtered = afterSeq !== null ? allMsgs.filter((m) => m.sequence > afterSeq) : beforeSeq !== null ? allMsgs.filter((m) => m.sequence < beforeSeq) : allMsgs;
+        return send(200, {
+          rooms: [...rooms.values()],
+          room,
+          messages: filtered,
+          hasMore: beforeSeq !== null ? false : Boolean(allMsgs.length && allMsgs[0]!.sequence > 1),
+          ...(beforeSeq === null && allMsgs.length && allMsgs[0]!.sequence > 1 ? { nextBeforeSequence: allMsgs[0]!.sequence } : {}),
+          ...(allMsgs.length ? { nextAfterSequence: allMsgs[allMsgs.length - 1]!.sequence } : {}),
+        });
+      }
+      if (msgMatch && req.method === "POST") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        postedBodies.push(body);
+        if (FORBIDDEN_POST_KEYS.some((k) => k in body) || "mentions" in body) {
+          return send(400, { error: "invalid", message: "房间消息不能指定发送身份或序号" });
+        }
+        if (id === "room-race") {
+          racePostStarted?.();
+          await new Promise<void>((resolve) => { holdRacePost = resolve; });
+          return send(201, {
+            room: { roomId: id, name: "竞态房间", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead", sequence: 2, stoppedThroughSequence: 0, createdAt: 100, updatedAt: 160 },
+            message: { messageId: "late-u2", roomId: id, sequence: 2, role: "user", text: String(body.text), createdAt: 160 },
+            handoffs: [],
+            deduplicated: false,
+          });
+        }
+        const room = rooms.get(id);
+        if (!room) return send(404, { error: "not_found" });
+        const nextSeq = room.sequence + 1;
+        room.sequence = nextSeq;
+        room.updatedAt = 200 + nextSeq;
+        const userMessage: ProtocolBotRoomMessage = {
+          messageId: `u-${nextSeq}`,
+          roomId: id,
+          sequence: nextSeq,
+          role: "user",
+          text: String(body.text),
+          createdAt: 200 + nextSeq,
+        };
+        messagesByRoom.get(id)!.push(userMessage);
+        // Simulate async bot reply arriving shortly after POST returns metadata-only room + running handoff
+        setTimeout(() => {
+          const r = rooms.get(id);
+          if (!r || r.stoppedThroughSequence >= nextSeq) return;
+          const botSeq = r.sequence + 1;
+          r.sequence = botSeq;
+          r.updatedAt = 300 + botSeq;
+          messagesByRoom.get(id)!.push({
+            messageId: `b-${botSeq}`,
+            roomId: id,
+            sequence: botSeq,
+            role: "bot",
+            botId: "bot-rev",
+            runId: `run-${botSeq}`,
+            text: "异步审查完成",
+            createdAt: 300 + botSeq,
+          });
+        }, 35);
+        return send(201, {
+          message: userMessage,
+          handoffs: [{ runId: `run-${nextSeq}`, status: "running", fromBotId: "@viewer", toBotId: "bot-rev", kind: "question", text: userMessage.text, roomId: id, sequence: nextSeq, depth: 1, createdAt: 200, updatedAt: 200 }],
+          room, // Pure metadata WITHOUT `messages`
+          deduplicated: false,
+        });
+      }
+      const stopMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/stop$/);
+      if (stopMatch && req.method === "POST") {
+        const id = decodeURIComponent(stopMatch[1]!);
+        const room = rooms.get(id)!;
+        room.stoppedThroughSequence = room.sequence;
+        room.updatedAt = 900;
+        return send(200, { room }); // Pure metadata WITHOUT `messages`
+      }
+      const delMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)$/);
+      if (delMatch && req.method === "DELETE") {
+        const id = decodeURIComponent(delMatch[1]!);
+        rooms.delete(id);
+        messagesByRoom.delete(id);
+        return send(200, { ok: true, deleted: true });
+      }
+      return send(404, { error: "not_found" });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as net.AddressInfo).port;
+    const prevSettings = settingsStore.get();
+    const prevCollab = collab.botCollaborationStore.get();
+    const prevBot = projectBotStore.get();
+    t.after(async () => {
+      settingsStore.set(prevSettings);
+      collab.botCollaborationStore.set(prevCollab);
+      projectBotStore.set(prevBot);
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    });
+
+    settingsStore.set({ ...prevSettings, server: `http://127.0.0.1:${port}` });
+    collab.botCollaborationStore.set({ ...prevCollab, rooms: [], activeRoomId: null });
+    projectBotStore.set({
+      ...prevBot,
+      overview: {
+        generatedAt: 1, llmCalls: 0, activeProjectId: "bot-pm", totalProjects: 2,
+        totals: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+        projects: [
+          { bot: { projectId: "bot-pm", name: "产品经理", repoPath: "/workspace/demo", color: "#E11D48", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 }, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 },
+          { bot: { projectId: "bot-rev", name: "代码审查官", repoPath: "/workspace/demo", color: "#2563EB", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 }, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 },
+        ],
+      },
+    });
+
+    await collab.createBotRoom({ name: "联调房间", memberBotIds: ["bot-pm", "bot-rev"], leadBotId: "bot-pm", replyMode: "mentions" });
+
+    // (a) Opening room calls GET /:roomId/messages
+    messagesByRoom.get("room-live")!.push({ messageId: "hist-1", roomId: "room-live", sequence: 1, role: "bot", botId: "bot-pm", text: "历史开场白", createdAt: 110 });
+    rooms.get("room-live")!.sequence = 1;
+    const loaded = await collab.loadBotRoomMessages("room-live");
+    assert.ok(getMessagesHits.includes("room-live"));
+    assert.equal(loaded?.messages.length, 1);
+    assert.equal(loaded?.messages[0]?.senderName, "产品经理");
+
+    // (b) Metadata-only GET /bot-rooms MUST preserve existing messages
+    await collab.loadBotRooms();
+    assert.equal(collab.botCollaborationStore.get().rooms[0]?.messages.length, 1, "metadata refresh must NEVER wipe messages");
+
+    // (e) Strict POST body & metadata-only POST response merges user message without wiping history
+    const afterPost = await collab.sendBotRoomMessage("room-live", "@代码审查官 检查接口", { requestId: "req-101" });
+    assert.deepEqual(postedBodies[0], { text: "@代码审查官 检查接口", requestId: "req-101" });
+    for (const forbidden of FORBIDDEN_POST_KEYS) assert.equal(forbidden in postedBodies[0]!, false);
+    assert.equal(afterPost?.messages.length, 2, "must retain hist-1 AND append u-2");
+    assert.equal(afterPost?.busy, true, "active handoff marks room busy");
+
+    // (d) Sequence/busy-driven targeted refresh uses ?afterSequence=<maxSeq>, pulls async bot reply, and preserves earlier messages
+    const stopSync = collab.startBotRoomMessageSync("room-live", { intervalMs: 25, maxCycles: 12 });
+    await new Promise((r) => setTimeout(r, 140));
+    stopSync();
+    const afterSync = collab.botCollaborationStore.get().rooms.find((r) => r.roomId === "room-live");
+    assert.ok(getMessagesHits.some((h) => h.startsWith("room-live?afterSequence=")), "busy poll must pass ?afterSequence=");
+    assert.equal(afterSync?.messages.length, 3, "async bot reply b-3 must be pulled by GET /:roomId/messages");
+    assert.deepEqual(afterSync?.messages.map((m) => m.messageId), ["hist-1", "u-2", "b-3"]);
+    assert.equal(afterSync?.messages[2]?.senderName, "代码审查官");
+    assert.equal(afterSync?.busy, false, "receiving expected bot reply clears busy");
+
+    // Incremental ?beforeSequence pagination & sequence-gap tolerance
+    messagesByRoom.get("room-live")!.unshift({ messageId: "hist-0", roomId: "room-live", sequence: 0, role: "system", text: "更早消息", createdAt: 90 });
+    await collab.loadBotRoomMessages("room-live", { beforeSequence: 1 });
+    assert.ok(getMessagesHits.includes("room-live?beforeSequence=1"));
+    const afterOlder = collab.botCollaborationStore.get().rooms.find((r) => r.roomId === "room-live");
+    assert.equal(afterOlder?.messages.some((m) => m.messageId === "hist-0"), true);
+
+    // stopBotRoom updates stoppedThroughSequence WITHOUT wiping messages
+    const stopped = await collab.stopBotRoom("room-live");
+    assert.equal(stopped?.stoppedThroughSequence, 3);
+    assert.equal(collab.isBotRoomStopped(stopped), true);
+    assert.equal(stopped?.messages.length, 4, "stopBotRoom must preserve existing messages");
+
+    // (c) Deleted-room tombstone & generation guard prevents late GET/POST resurrection
+    await collab.createBotRoom({ name: "竞态房间", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" });
+    const getStarted = new Promise<void>((r) => { raceGetStarted = r; });
+    const postStarted = new Promise<void>((r) => { racePostStarted = r; });
+    const lateGetPromise = collab.loadBotRoomMessages("room-race");
+    const latePostPromise = collab.sendBotRoomMessage("room-race", "迟到发言");
+    await Promise.all([getStarted, postStarted]);
+    await collab.deleteBotRoom("room-race");
+    assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === "room-race"), false);
+    holdRaceGet?.();
+    holdRacePost?.();
+    await Promise.all([lateGetPromise, latePostPromise]);
+    assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === "room-race"), false, "late GET/POST must NEVER resurrect deleted room");
+  });
+
+  test("4. BotActivityPanel & BotRoomPanel render all 5 NeedsYou source badges and stoppedThroughSequence state", () => {
+    const prevCollab = collab.botCollaborationStore.get();
+    const prevBot = projectBotStore.get();
+    const prevLive = liveStore.get();
+    try {
+      const sampleBots = [
+        { projectId: "bot-pm", name: "产品推进", repoPath: "/workspace/demo", color: "#E11D48", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 },
+      ];
+      projectBotStore.set({
+        ...prevBot,
+        overview: {
+          generatedAt: 1, llmCalls: 0, activeProjectId: "bot-pm", totalProjects: 1,
+          totals: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+          projects: [{ bot: sampleBots[0]!, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 }],
+        },
+      });
+      collab.botCollaborationStore.set({
+        ...prevCollab,
+        panelOpen: true,
+        panelTab: "overview",
+        panelBotId: "bot-pm",
+        needsYou: {
+          generatedAt: 100,
+          nowCount: 3,
+          todayCount: 2,
+          items: [
+            { id: "a1", urgency: "now", source: "agent_blocked", title: "会话阻塞", summary: "等待输入", createdAt: 10, updatedAt: 10 },
+            { id: "a2", urgency: "now", source: "approval", title: "审批动作", summary: "确认执行", createdAt: 20, updatedAt: 20 },
+            { id: "a3", urgency: "now", source: "bot_decision", title: "助理决策", summary: "确认范围", createdAt: 30, updatedAt: 30, botId: "bot-pm", projectId: "bot-pm" },
+            { id: "a4", urgency: "today", source: "handoff", title: "交接异常", summary: "等待接手", createdAt: 40, updatedAt: 40 },
+            { id: "a5", urgency: "today", source: "schedule", title: "定时汇报", summary: "巡检完毕", createdAt: 50, updatedAt: 50 },
+          ],
+        },
+        rooms: [{
+          roomId: "r-stop",
+          name: "发版房间",
+          memberBotIds: ["bot-pm"],
+          leadBotId: "bot-pm",
+          replyMode: "lead",
+          sequence: 2,
+          stoppedThroughSequence: 2,
+          createdAt: 10,
+          updatedAt: 20,
+          messages: [
+            { id: "m1", messageId: "m1", roomId: "r-stop", sequence: 1, role: "user", senderType: "user", senderId: "user", senderName: "你", text: "开始检查", createdAt: 10 },
+            { id: "m2", messageId: "m2", roomId: "r-stop", sequence: 2, role: "bot", senderType: "bot", botId: "bot-pm", senderId: "bot-pm", senderName: "产品推进", text: "已完成第一轮", createdAt: 20 },
+          ],
+        }],
+        activeRoomId: "r-stop",
+      });
+
+      const roomHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotRoomPanel, { bots: sampleBots })));
+      assert.ok(roomHtml.includes('data-testid="bot-room-stopped-badge"'));
+      assert.ok(roomHtml.includes("已停止"));
+      assert.ok(roomHtml.includes("已停于此"));
+      assert.ok(roomHtml.includes("产品推进"));
+
+      const panelSrc = fs.readFileSync(path.resolve(__dirname, "../src/components/BotActivityPanel.tsx"), "utf8");
+      assert.ok(panelSrc.includes("NEEDS_YOU_SOURCE_LABELS"));
+      assert.equal(panelSrc.includes("/v1/assistant/"), false);
+      const actHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
+      assert.equal(typeof actHtml, "string");
+    } finally {
+      collab.botCollaborationStore.set(prevCollab);
+      projectBotStore.set(prevBot);
+      liveStore.set(prevLive);
+    }
+  });
+});

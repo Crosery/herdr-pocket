@@ -1,173 +1,232 @@
 /**
- * Multi-bot collaboration client: unified `needs-you` feed, multi-bot rooms,
+ * Multi-bot collaboration client: canonical 5-source `needs-you` feed, multi-bot rooms,
  * preset templates, Space/Host binding choices, and viewport-clamped popover geometry.
  * All internal API paths live exclusively in this module (never in JSX copy).
  */
-import type { Agent, BotRoleKind, BotTemplateId, Device, SpaceInfo } from "@herdr-pocket/protocol";
+import {
+  ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES as PROTOCOL_BOT_PRESET_TEMPLATES,
+  BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX, PROJECT_BOT_DEFAULT_COLORS,
+  type Agent, type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
+  type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type Device,
+  type NeedsYouItem as ProtocolNeedsYouItem, type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency, type SpaceInfo,
+} from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import { projectBotStore, type ExtendedProjectBotRecord } from "./projectBotClient";
 import { getActiveToken, restRequest } from "./relay";
 import { agentSpace, allAgents, createStore, liveStore, settingsStore } from "./store";
 
-export const NEEDS_YOU_API_PATH = "/v1/assistant/needs-you";
-export const BOT_ROOMS_API_PATH = "/v1/assistant/bot-rooms";
+export const NEEDS_YOU_API_PATH = ASSISTANT_NEEDS_YOU_PATH;
+export const BOT_ROOMS_API_PATH = BOT_ROOMS_API_PREFIX;
+export const BOT_HANDOFFS_API_PATH = BOT_HANDOFFS_API_PREFIX;
+/** Polling cadence while a multi-bot room has queued/running async handoff replies. */
+export const BOT_ROOM_POLL_INTERVAL_MS = 1_500;
+/** Upper bound on poll cycles per turn so stalled handoffs cannot poll indefinitely. */
+export const BOT_ROOM_POLL_MAX_CYCLES = 20;
+export { ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX };
+export type { BotHandoffRecord, BotRoleKind, BotRoomReplyMode, BotTemplateId, NeedsYouOverview, NeedsYouSource, NeedsYouUrgency };
+
 const BOT_COLLAB_API_TIMEOUT_MS = 12_000;
 const POPOVER_VIEWPORT_MARGIN_PX = 8;
 const POPOVER_ANCHOR_GAP_PX = 8;
+const TEMPLATE_COLORS: Record<BotTemplateId, string> = {
+  project_pm: PROJECT_BOT_DEFAULT_COLORS[0], code_reviewer: PROJECT_BOT_DEFAULT_COLORS[3],
+  deep_researcher: PROJECT_BOT_DEFAULT_COLORS[4], ops_watcher: PROJECT_BOT_DEFAULT_COLORS[2],
+};
 
-export type BotRoomReplyMode = "lead" | "all" | "mentions";
-
-export interface BotPresetTemplate { id: BotTemplateId; label: string; roleKind: BotRoleKind; specialty: string; color: string; soulSummary: string; }
-
-export const BOT_PRESET_TEMPLATES: readonly BotPresetTemplate[] = [
-  { id: "project_pm", label: "项目推进", roleKind: "project", specialty: "目标拆解、进度跟踪与关键节点拍板", color: "#E11D48", soulSummary: "围绕绑定的工作空间梳理目标与范围，持续跟踪阻塞并及时整理需要你确认的决策卡。" },
-  { id: "code_reviewer", label: "代码审查", roleKind: "reviewer", specialty: "改动评审、边界排查与回归检查", color: "#2563EB", soulSummary: "重点关注改动范围、边界条件、契约一致性与测试覆盖，用简洁直白的语言给出改进建议。" },
-  { id: "deep_researcher", label: "调研分析", roleKind: "specialist", specialty: "方案对比、资料归纳与风险评估", color: "#7C3AED", soulSummary: "针对技术选型与复杂问题收集事实依据，输出清晰利弊对比与条件推荐。" },
-  { id: "ops_watcher", label: "日常巡检", roleKind: "ops", specialty: "会话状态巡查、构建健康与卡点汇总", color: "#059669", soulSummary: "定期巡检空间内活跃会话、异常报错与待处理事项，第一时间整理今日要点与卡点。" },
-] as const;
-
-export const BOT_ROLE_KIND_LABELS: Record<string, string> = { project: "项目推进", pm: "项目推进", reviewer: "代码审查", specialist: "调研分析", researcher: "调研分析", ops: "日常巡检" };
+export interface BotPresetTemplate {
+  id: BotTemplateId; label: string; roleKind: BotRoleKind; description: string;
+  specialty: string; skills: readonly string[]; color: string; soulSummary: string;
+}
+export const BOT_PRESET_TEMPLATES: readonly BotPresetTemplate[] = PROTOCOL_BOT_PRESET_TEMPLATES.map((tpl) => ({
+  id: tpl.id, label: tpl.label, roleKind: tpl.roleKind, description: tpl.description,
+  specialty: tpl.specialty, skills: tpl.skills, color: TEMPLATE_COLORS[tpl.id], soulSummary: tpl.description,
+}));
+export const BOT_ROLE_KIND_LABELS: Record<string, string> = {
+  project: "项目推进", pm: "项目推进", reviewer: "代码审查", specialist: "调研分析", researcher: "调研分析", ops: "日常巡检",
+};
 export const BOT_REPLY_MODE_OPTIONS: ReadonlyArray<{ value: BotRoomReplyMode; label: string }> = [
-  { value: "lead", label: "主助理主导" },
-  { value: "all", label: "全员回复" },
-  { value: "mentions", label: "仅 @ 触发" },
+  { value: "lead", label: "主助理主导" }, { value: "all", label: "全员回复" }, { value: "mentions", label: "仅 @ 触发" },
 ];
+export const NEEDS_YOU_SOURCE_LABELS: Record<NeedsYouSource, string> = {
+  agent_blocked: "等待输入", approval: "待审批", bot_decision: "助理请示", handoff: "协作交接", schedule: "定时提醒",
+};
+export const NEEDS_YOU_DEFAULT_ACTIONS: Record<NeedsYouSource, string> = {
+  agent_blocked: "打开会话", approval: "查看审批", bot_decision: "去决定", handoff: "查看转交", schedule: "查看结果",
+};
 
-export interface NeedsYouItem {
-  id: string; source: "project_bot" | "agent" | "assistant"; urgency: "now" | "today";
-  title: string; summary: string; projectId?: string; itemId?: string; agentKey?: string;
-  deviceId?: string; botName?: string; botColor?: string; updatedAt: number;
+export interface NeedsYouItem extends ProtocolNeedsYouItem { projectId?: string; updatedAt: number; botName?: string; botColor?: string; }
+export interface NeedsYouSnapshot extends NeedsYouOverview { items: NeedsYouItem[]; }
+export interface BotRoomMessage extends Omit<ProtocolBotRoomMessage, "sequence"> {
+  id: string; sequence: number; senderType: "user" | "bot" | "system"; senderId: string; senderName: string; mentions?: string[];
 }
-export interface NeedsYouSnapshot { generatedAt: number; nowCount: number; todayCount: number; items: NeedsYouItem[]; }
-export interface BotRoomMessage {
-  id: string; roomId: string; senderType: "user" | "bot" | "system";
-  senderId: string; senderName: string; text: string; mentions?: string[]; createdAt: number;
-}
-export interface BotRoomRecord {
-  roomId: string; name: string; memberBotIds: string[]; leadBotId: string | null;
-  replyMode: BotRoomReplyMode; busy?: boolean; messages: BotRoomMessage[]; createdAt: number; updatedAt: number;
+export interface BotRoomRecord extends Omit<ProtocolBotRoomRecord, "leadBotId" | "sequence" | "stoppedThroughSequence"> {
+  leadBotId: string | null; sequence?: number; stoppedThroughSequence?: number; busy?: boolean;
+  hasMoreMessages?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number; messages: BotRoomMessage[];
 }
 export interface BotCollaborationState {
   needsYou: NeedsYouSnapshot | null; needsYouLoading: boolean; rooms: BotRoomRecord[];
-  roomsLoading: boolean; roomsSupported: boolean; activeRoomId: string | null;
+  roomsLoading: boolean; roomsSupported: boolean; activeRoomId: string | null; webActiveRoomId: string | null;
   panelOpen: boolean; panelBotId: string | null; panelTab: "overview" | "rooms"; error: string | null;
 }
 
 export const botCollaborationStore = createStore<BotCollaborationState>({
   needsYou: null, needsYouLoading: false, rooms: [], roomsLoading: false, roomsSupported: true,
-  activeRoomId: null, panelOpen: false, panelBotId: null, panelTab: "overview", error: null,
+  activeRoomId: null, webActiveRoomId: null, panelOpen: false, panelBotId: null, panelTab: "overview", error: null,
 });
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
+const deletedRoomIds = new Set<string>();
+const roomGenerations = new Map<string, number>();
+const pendingRoomTargets = new Map<string, { afterSeq: number; expectedReplies: number }>();
+const activeRoomSyncStops = new Map<string, () => void>();
+const roomGen = (id: string): number => roomGenerations.get(id) ?? 0;
+const bumpRoomGen = (id: string): number => { const n = roomGen(id) + 1; roomGenerations.set(id, n); return n; };
+const isStaleRoom = (id: string, gen: number): boolean => deletedRoomIds.has(id) || roomGen(id) !== gen;
+const asRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const finiteNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
-export function isValidBotReplyMode(v: unknown): v is BotRoomReplyMode {
-  return v === "lead" || v === "all" || v === "mentions";
+export function isValidBotReplyMode(v: unknown): v is BotRoomReplyMode { return v === "lead" || v === "all" || v === "mentions"; }
+export function normalizeNeedsYouSource(raw: unknown, fallback?: { botId?: string; agentKey?: string }): NeedsYouSource {
+  if (raw === "agent_blocked" || raw === "approval" || raw === "bot_decision" || raw === "handoff" || raw === "schedule") return raw;
+  if (raw === "agent" || raw === "blocked_agent") return "agent_blocked";
+  if (raw === "project_bot" || raw === "project_bot_item") return "bot_decision";
+  if (raw === "assistant" || raw === "pending_action") return "approval";
+  return fallback?.botId ? "bot_decision" : fallback?.agentKey ? "agent_blocked" : "approval";
+}
+export function isBotRoomStopped(room: { sequence?: number; stoppedThroughSequence?: number } | null | undefined): boolean {
+  if (!room) return false;
+  const seq = finiteNum(room.sequence) ?? 0;
+  const stopped = finiteNum(room.stoppedThroughSequence) ?? 0;
+  return stopped > 0 && stopped >= seq;
+}
+export function resolveBotRoomSenderName(
+  msg: Pick<BotRoomMessage, "role" | "botId" | "senderName">, bots?: ReadonlyArray<{ projectId: string; name: string }>,
+): string {
+  if (msg.role === "user") return msg.senderName && msg.senderName !== "协作助理" ? msg.senderName : "你";
+  if (msg.role === "system") return msg.senderName && msg.senderName !== "协作助理" ? msg.senderName : "系统";
+  if (msg.botId) {
+    const list = bots ?? (projectBotStore.get().overview?.projects ?? []).map((p) => p.bot);
+    const matched = list.find((b) => b.projectId === msg.botId);
+    if (matched?.name) return matched.name;
+  }
+  return msg.senderName || "协作助理";
+}
+/** Relay rejects client-supplied identity/sequence fields on room message POST. */
+export function buildBotRoomMessagePayload(text: string, requestId?: string): { text: string; requestId?: string } {
+  const cleanReq = nonEmpty(requestId);
+  return cleanReq ? { text, requestId: cleanReq } : { text };
 }
 
 export function computeAnchoredPopoverBox(
-  anchor: { left: number; top: number; bottom: number; width: number },
-  preferredWidth: number,
+  anchor: { left: number; top: number; bottom: number; width: number }, preferredWidth: number,
   viewportW = typeof window !== "undefined" ? window.innerWidth : 1280,
   viewportH = typeof window !== "undefined" ? window.innerHeight : 800,
 ): { left: number; bottom: number; maxWidth: number } {
   const maxWidth = Math.max(220, Math.min(preferredWidth, viewportW - POPOVER_VIEWPORT_MARGIN_PX * 2));
-  const clampedLeft = Math.max(
-    POPOVER_VIEWPORT_MARGIN_PX,
-    Math.min(anchor.left, viewportW - maxWidth - POPOVER_VIEWPORT_MARGIN_PX),
-  );
+  const clampedLeft = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(anchor.left, viewportW - maxWidth - POPOVER_VIEWPORT_MARGIN_PX));
   const bottomFromAnchor = viewportH - anchor.top + POPOVER_ANCHOR_GAP_PX;
-  const clampedBottom = Math.max(
-    POPOVER_VIEWPORT_MARGIN_PX,
-    Math.min(bottomFromAnchor, Math.max(POPOVER_VIEWPORT_MARGIN_PX, viewportH - 120)),
-  );
+  const clampedBottom = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(bottomFromAnchor, Math.max(POPOVER_VIEWPORT_MARGIN_PX, viewportH - 120)));
   return { left: Math.round(clampedLeft), bottom: Math.round(clampedBottom), maxWidth: Math.round(maxWidth) };
 }
 
 export function normalizeNeedsYouSnapshot(raw: unknown): NeedsYouSnapshot | null {
   const rec = asRecord(raw);
   if (!rec) return null;
-  const rawItems = Array.isArray(rec.items) ? rec.items : [];
   const items: NeedsYouItem[] = [];
-  for (const entry of rawItems) {
+  for (const entry of Array.isArray(rec.items) ? rec.items : []) {
     const obj = asRecord(entry);
     if (!obj) continue;
-    const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : "";
-    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    const id = nonEmpty(obj.id);
+    const title = nonEmpty(obj.title);
     if (!id && !title) continue;
-    const source = obj.source === "project_bot" || obj.source === "agent" || obj.source === "assistant"
-      ? obj.source
-      : typeof obj.projectId === "string" ? "project_bot" : typeof obj.agentKey === "string" ? "agent" : "assistant";
+    const botId = nonEmpty(obj.botId) || nonEmpty(obj.projectId) || undefined;
+    const agentKey = nonEmpty(obj.agentKey) || undefined;
+    const source = normalizeNeedsYouSource(obj.source ?? obj.kind, { botId, agentKey });
+    const createdAt = finiteNum(obj.createdAt) ?? finiteNum(obj.updatedAt) ?? finiteNum(obj.ts) ?? Date.now();
     items.push({
-      id: id || `${source}:${title}`,
-      source,
-      urgency: obj.urgency === "today" ? "today" : "now",
-      title: title || "待确认事项",
-      summary: typeof obj.summary === "string" ? obj.summary : "",
-      ...(typeof obj.projectId === "string" && obj.projectId.trim() ? { projectId: obj.projectId.trim() } : {}),
-      ...(typeof obj.itemId === "string" && obj.itemId.trim() ? { itemId: obj.itemId.trim() } : {}),
-      ...(typeof obj.agentKey === "string" && obj.agentKey.trim() ? { agentKey: obj.agentKey.trim() } : {}),
-      ...(typeof obj.deviceId === "string" && obj.deviceId.trim() ? { deviceId: obj.deviceId.trim() } : {}),
-      ...(typeof obj.botName === "string" && obj.botName.trim() ? { botName: obj.botName.trim() } : {}),
-      ...(typeof obj.botColor === "string" && obj.botColor.trim() ? { botColor: obj.botColor.trim() } : {}),
-      updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : Date.now(),
+      id: id || `${source}:${title}`, urgency: obj.urgency === "today" ? "today" : "now", source,
+      title: title || "待确认事项", summary: typeof obj.summary === "string" ? obj.summary : typeof obj.subtitle === "string" ? obj.subtitle : "",
+      createdAt, updatedAt: createdAt,
+      ...(nonEmpty(obj.deviceId) ? { deviceId: nonEmpty(obj.deviceId) } : {}),
+      ...(nonEmpty(obj.spaceId) ? { spaceId: nonEmpty(obj.spaceId) } : {}),
+      ...(nonEmpty(obj.spaceName) ? { spaceName: nonEmpty(obj.spaceName) } : {}),
+      ...(agentKey ? { agentKey } : {}), ...(botId ? { botId, projectId: botId } : {}),
+      ...(nonEmpty(obj.itemId) ? { itemId: nonEmpty(obj.itemId) } : {}),
+      ...(nonEmpty(obj.actionLabel) ? { actionLabel: nonEmpty(obj.actionLabel) } : {}),
+      ...(nonEmpty(obj.botName) ? { botName: nonEmpty(obj.botName) } : {}),
+      ...(nonEmpty(obj.botColor) ? { botColor: nonEmpty(obj.botColor) } : {}),
     });
   }
-  return {
-    generatedAt: typeof rec.generatedAt === "number" && Number.isFinite(rec.generatedAt) ? rec.generatedAt : Date.now(),
-    nowCount: typeof rec.nowCount === "number" && Number.isFinite(rec.nowCount) ? Math.max(0, Math.trunc(rec.nowCount)) : items.filter((it) => it.urgency === "now").length,
-    todayCount: typeof rec.todayCount === "number" && Number.isFinite(rec.todayCount) ? Math.max(0, Math.trunc(rec.todayCount)) : items.filter((it) => it.urgency === "today").length,
-    items,
-  };
+  const nowCount = finiteNum(rec.nowCount) ?? items.filter((it) => it.urgency === "now").length;
+  const todayCount = finiteNum(rec.todayCount) ?? items.filter((it) => it.urgency === "today").length;
+  return { generatedAt: finiteNum(rec.generatedAt) ?? Date.now(), nowCount: Math.max(0, Math.trunc(nowCount)), todayCount: Math.max(0, Math.trunc(todayCount)), items };
 }
 
-export function normalizeBotRoomMessage(raw: unknown, fallbackRoomId: string): BotRoomMessage | null {
+export function normalizeBotRoomMessage(
+  raw: unknown, fallbackRoomId: string, bots?: ReadonlyArray<{ projectId: string; name: string }>,
+): BotRoomMessage | null {
   const rec = asRecord(raw);
   if (!rec) return null;
   const text = typeof rec.text === "string" ? rec.text : "";
   if (!text.trim()) return null;
-  const senderType = rec.senderType === "user" || rec.senderType === "bot" || rec.senderType === "system"
-    ? rec.senderType
-    : rec.role === "user" ? "user" : "bot";
-  const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)
-    ? rec.createdAt
-    : typeof rec.ts === "number" && Number.isFinite(rec.ts) ? rec.ts : Date.now();
+  const role: "user" | "bot" | "system" =
+    rec.role === "user" || rec.role === "bot" || rec.role === "system" ? rec.role
+      : rec.senderType === "user" || rec.senderType === "bot" || rec.senderType === "system" ? rec.senderType : "bot";
+  const createdAt = finiteNum(rec.createdAt) ?? finiteNum(rec.ts) ?? Date.now();
+  const sequence = Math.max(0, Math.trunc(finiteNum(rec.sequence) ?? 0));
+  const roomId = nonEmpty(rec.roomId) || fallbackRoomId;
+  const messageId = nonEmpty(rec.messageId) || nonEmpty(rec.id) || `msg:${roomId}:${sequence || createdAt}`;
+  const rawSenderId = nonEmpty(rec.senderId);
+  const botId = nonEmpty(rec.botId) || (role === "bot" && rawSenderId && rawSenderId !== "bot" ? rawSenderId : "") || undefined;
+  const botList = bots ?? (projectBotStore.get().overview?.projects ?? []).map((p) => p.bot);
+  const resolvedBotName = botId ? botList.find((b) => b.projectId === botId)?.name : undefined;
+  const explicitName = nonEmpty(rec.senderName) || nonEmpty(rec.botName);
+  const senderName = explicitName || (role === "user" ? "你" : role === "system" ? "系统" : resolvedBotName || "协作助理");
   return {
-    id: typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `msg_${createdAt}_${Math.random().toString(36).slice(2, 7)}`,
-    roomId: typeof rec.roomId === "string" && rec.roomId.trim() ? rec.roomId.trim() : fallbackRoomId,
-    senderType,
-    senderId: typeof rec.senderId === "string" ? rec.senderId : senderType,
-    senderName: typeof rec.senderName === "string" && rec.senderName.trim() ? rec.senderName.trim() : senderType === "user" ? "我" : "协作助理",
-    text,
+    id: messageId, messageId, roomId, sequence, role, senderType: role, senderId: botId || rawSenderId || role, senderName, text, createdAt,
+    ...(botId ? { botId } : {}), ...(nonEmpty(rec.runId) ? { runId: nonEmpty(rec.runId) } : {}),
+    ...(nonEmpty(rec.incidentKey) ? { incidentKey: nonEmpty(rec.incidentKey) } : {}),
     ...(Array.isArray(rec.mentions) ? { mentions: rec.mentions.filter((x): x is string => typeof x === "string") } : {}),
-    createdAt,
   };
 }
 
-export function normalizeBotRoomRecord(raw: unknown): BotRoomRecord | null {
+export function normalizeBotRoomRecord(raw: unknown, bots?: ReadonlyArray<{ projectId: string; name: string }>): BotRoomRecord | null {
   const rec = asRecord(raw);
-  if (!rec || typeof rec.roomId !== "string" || !rec.roomId.trim()) return null;
-  const roomId = rec.roomId.trim();
-  const memberBotIds = Array.isArray(rec.memberBotIds)
-    ? rec.memberBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-    : [];
-  const leadBotId = typeof rec.leadBotId === "string" && rec.leadBotId.trim() ? rec.leadBotId.trim() : null;
-  const replyMode: BotRoomReplyMode = isValidBotReplyMode(rec.replyMode) ? rec.replyMode : "lead";
-  const messages = (Array.isArray(rec.messages) ? rec.messages : [])
-    .map((m) => normalizeBotRoomMessage(m, roomId))
-    .filter((m): m is BotRoomMessage => m !== null);
+  const roomId = nonEmpty(rec?.roomId);
+  if (!rec || !roomId) return null;
+  const memberBotIds = Array.isArray(rec.memberBotIds) ? rec.memberBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
+  const messages = (Array.isArray(rec.messages) ? rec.messages : []).map((m) => normalizeBotRoomMessage(m, roomId, bots)).filter((m): m is BotRoomMessage => m !== null);
+  const sequence = finiteNum(rec.sequence);
+  const stoppedThroughSequence = finiteNum(rec.stoppedThroughSequence);
   return {
-    roomId,
-    name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "协作房间",
-    memberBotIds,
-    leadBotId,
-    replyMode,
+    roomId, name: nonEmpty(rec.name) || "协作房间", memberBotIds, leadBotId: nonEmpty(rec.leadBotId) || null,
+    replyMode: isValidBotReplyMode(rec.replyMode) ? rec.replyMode : "lead",
+    ...(sequence !== undefined ? { sequence: Math.max(0, Math.trunc(sequence)) } : {}),
+    ...(stoppedThroughSequence !== undefined ? { stoppedThroughSequence: Math.max(0, Math.trunc(stoppedThroughSequence)) } : {}),
     ...(typeof rec.busy === "boolean" ? { busy: rec.busy } : {}),
-    messages,
-    createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : Date.now(),
-    updatedAt: typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : Date.now(),
+    messages, createdAt: finiteNum(rec.createdAt) ?? Date.now(), updatedAt: finiteNum(rec.updatedAt) ?? Date.now(),
   };
+}
+
+function mergeRoomMessages(existing: readonly BotRoomMessage[], incoming: readonly BotRoomMessage[]): BotRoomMessage[] {
+  const byId = new Map<string, BotRoomMessage>();
+  for (const m of existing) byId.set(m.messageId || m.id, m);
+  for (const m of incoming) byId.set(m.messageId || m.id, m);
+  const list = [...byId.values()];
+  return list.some((m) => m.sequence > 0)
+    ? list.sort((a, b) => ((a.sequence || Number.MAX_SAFE_INTEGER) - (b.sequence || Number.MAX_SAFE_INTEGER)) || a.createdAt - b.createdAt)
+    : list;
+}
+
+function mergeRoomMetadata(prev: BotRoomRecord | undefined, rawEntry: unknown): BotRoomRecord | null {
+  const parsed = normalizeBotRoomRecord(rawEntry);
+  if (!parsed || deletedRoomIds.has(parsed.roomId)) return null;
+  const hasExplicitMsgs = Array.isArray(asRecord(rawEntry)?.messages);
+  if (!prev) return parsed;
+  const messages = hasExplicitMsgs ? mergeRoomMessages(prev.messages, parsed.messages) : prev.messages;
+  const busy = parsed.busy !== undefined ? parsed.busy : isBotRoomStopped(parsed) ? false : prev.busy;
+  return { ...prev, ...parsed, messages, ...(busy !== undefined ? { busy } : {}) };
 }
 
 /** Graceful local fallback combining blocked agents + project bot `needs_you` items when relay is offline/404. */
@@ -176,197 +235,264 @@ export function buildLocalNeedsYouFallback(): NeedsYouSnapshot {
   for (const entry of projectBotStore.get().overview?.projects ?? []) {
     const pending = entry.latestNeedsYouItem;
     if (!pending) continue;
+    const bot = entry.bot as ExtendedProjectBotRecord;
+    const ts = pending.updatedAt || entry.latestUpdatedAt || Date.now();
     items.push({
-      id: `pb:${entry.bot.projectId}:${pending.itemId}`,
-      source: "project_bot",
-      urgency: "now",
-      title: pending.title || `${entry.bot.name} 有待确认事项`,
-      summary: pending.summary || "",
-      projectId: entry.bot.projectId,
-      itemId: pending.itemId,
-      botName: entry.bot.name,
-      botColor: entry.bot.color,
-      updatedAt: pending.updatedAt || entry.latestUpdatedAt || Date.now(),
+      id: `decision:${pending.itemId}`, urgency: "now", source: "bot_decision", title: pending.title || `${bot.name} 有待确认事项`,
+      summary: pending.summary || "", createdAt: ts, updatedAt: ts, botId: bot.projectId, projectId: bot.projectId, itemId: pending.itemId,
+      ...(bot.deviceId ? { deviceId: bot.deviceId } : {}), ...(bot.spaceId ? { spaceId: bot.spaceId } : {}),
+      ...(bot.spaceName ? { spaceName: bot.spaceName } : {}), ...(bot.boundAgentKey ? { agentKey: bot.boundAgentKey } : {}),
+      botName: bot.name, botColor: bot.color, actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.bot_decision,
     });
   }
   for (const agent of allAgents(liveStore.get().agents)) {
     if (agent.status !== "blocked") continue;
+    const ts = agent.statusSince || agent.updatedAt || Date.now();
+    const sp = agentSpace(agent);
     items.push({
-      id: `agent:${agent.key}`,
-      source: "agent",
-      urgency: "now",
-      title: agent.title || agent.localId || "等待处理的会话",
-      summary: agent.where || agent.cwd || "终端正在等待你的输入或确认",
-      agentKey: agent.key,
-      deviceId: agent.deviceId,
-      updatedAt: agent.statusSince || Date.now(),
+      id: `agent:${agent.key}`, urgency: "now", source: "agent_blocked", title: agent.title || agent.localId || "等待处理的会话",
+      summary: agent.where || agent.cwd || "终端正在等待你的输入或确认", createdAt: ts, updatedAt: ts,
+      agentKey: agent.key, deviceId: agent.deviceId, ...(sp ? { spaceName: sp } : {}), actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.agent_blocked,
     });
   }
-  items.sort((a, b) => b.updatedAt - a.updatedAt);
-  return {
-    generatedAt: Date.now(),
-    nowCount: items.filter((it) => it.urgency === "now").length,
-    todayCount: items.filter((it) => it.urgency === "today").length,
-    items,
-  };
+  items.sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt);
+  const nowCount = items.filter((it) => it.urgency === "now").length;
+  return { generatedAt: Date.now(), nowCount, todayCount: items.length - nowCount, items };
 }
 
 async function collabApi<T>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
   const server = settingsStore.get().server;
   if (!server) throw new Error("尚未连接中继服务");
-  const token = getActiveToken() ?? undefined;
   return restRequest<T>(server, path, {
     method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
-    token,
-    timeoutMs: init.timeoutMs ?? BOT_COLLAB_API_TIMEOUT_MS,
+    token: getActiveToken() ?? undefined, timeoutMs: init.timeoutMs ?? BOT_COLLAB_API_TIMEOUT_MS,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
 }
 
 export function openBotActivityPanel(botId?: string | null, tab: "overview" | "rooms" = "overview"): void {
-  botCollaborationStore.set((prev) => ({
-    ...prev,
-    panelOpen: true,
-    panelTab: tab,
-    panelBotId: botId !== undefined ? botId : prev.panelBotId ?? projectBotStore.get().overview?.activeProjectId ?? null,
-  }));
+  botCollaborationStore.set((prev) => ({ ...prev, panelOpen: true, panelTab: tab, panelBotId: botId !== undefined ? botId : prev.panelBotId ?? projectBotStore.get().overview?.activeProjectId ?? null }));
 }
-
-export function closeBotActivityPanel(): void {
-  botCollaborationStore.set((prev) => ({ ...prev, panelOpen: false }));
-}
-
-export function setBotActivityPanelTab(tab: "overview" | "rooms"): void {
-  botCollaborationStore.set((prev) => ({ ...prev, panelTab: tab }));
-}
+export function closeBotActivityPanel(): void { botCollaborationStore.set((prev) => ({ ...prev, panelOpen: false })); }
+export function setBotActivityPanelTab(tab: "overview" | "rooms"): void { botCollaborationStore.set((prev) => ({ ...prev, panelTab: tab })); }
+export function setWebActiveBotRoomId(roomId: string | null): void { botCollaborationStore.set((prev) => ({ ...prev, webActiveRoomId: roomId })); }
 
 export async function loadNeedsYouSnapshot(): Promise<NeedsYouSnapshot> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) {
-    const fallback = buildLocalNeedsYouFallback();
-    botCollaborationStore.set((prev) => ({ ...prev, needsYou: fallback, needsYouLoading: false }));
-    return fallback;
+    const fb = buildLocalNeedsYouFallback();
+    botCollaborationStore.set((prev) => ({ ...prev, needsYou: fb, needsYouLoading: false }));
+    return fb;
   }
   botCollaborationStore.set((prev) => ({ ...prev, needsYouLoading: true }));
   try {
-    const raw = await collabApi<unknown>(NEEDS_YOU_API_PATH, { method: "GET" });
-    const parsed = normalizeNeedsYouSnapshot(raw) ?? buildLocalNeedsYouFallback();
+    const parsed = normalizeNeedsYouSnapshot(await collabApi<unknown>(NEEDS_YOU_API_PATH, { method: "GET" })) ?? buildLocalNeedsYouFallback();
     botCollaborationStore.set((prev) => ({ ...prev, needsYou: parsed, needsYouLoading: false }));
     return parsed;
   } catch {
-    const fallback = buildLocalNeedsYouFallback();
-    botCollaborationStore.set((prev) => ({ ...prev, needsYou: fallback, needsYouLoading: false }));
-    return fallback;
+    const fb = buildLocalNeedsYouFallback();
+    botCollaborationStore.set((prev) => ({ ...prev, needsYou: fb, needsYouLoading: false }));
+    return fb;
   }
 }
 
 export async function loadBotRooms(): Promise<BotRoomRecord[]> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return botCollaborationStore.get().rooms;
+  const startGens = new Map(roomGenerations);
   botCollaborationStore.set((prev) => ({ ...prev, roomsLoading: true, error: null }));
   try {
     const raw = await collabApi<{ rooms?: unknown[] }>(BOT_ROOMS_API_PATH, { method: "GET" });
-    const rooms = Array.isArray(raw?.rooms) ? raw.rooms.map(normalizeBotRoomRecord).filter((r): r is BotRoomRecord => r !== null) : [];
+    const prevById = new Map(botCollaborationStore.get().rooms.map((r) => [r.roomId, r]));
+    const rooms = (Array.isArray(raw?.rooms) ? raw.rooms : []).map((entry) => {
+      const id = nonEmpty(asRecord(entry)?.roomId);
+      if (!id || deletedRoomIds.has(id)) return null;
+      if ((startGens.get(id) ?? 0) !== roomGen(id)) return prevById.get(id) ?? null;
+      return mergeRoomMetadata(prevById.get(id), entry);
+    }).filter((r): r is BotRoomRecord => r !== null);
     botCollaborationStore.set((prev) => ({
-      ...prev,
-      rooms,
-      roomsLoading: false,
-      roomsSupported: true,
+      ...prev, rooms, roomsLoading: false, roomsSupported: true,
       activeRoomId: prev.activeRoomId && rooms.some((r) => r.roomId === prev.activeRoomId) ? prev.activeRoomId : rooms[0]?.roomId ?? null,
     }));
     return rooms;
   } catch (err) {
     const msg = (err as Error)?.message || "";
     const isNotFound = /\b404\b|not[_\s-]?found|unsupported/i.test(msg);
-    botCollaborationStore.set((prev) => ({
-      ...prev,
-      roomsLoading: false,
-      roomsSupported: isNotFound ? false : prev.roomsSupported,
-      error: isNotFound ? null : msg || "加载协作房间失败",
-    }));
+    botCollaborationStore.set((prev) => ({ ...prev, roomsLoading: false, roomsSupported: isNotFound ? false : prev.roomsSupported, error: isNotFound ? null : msg || "加载协作房间失败" }));
     return botCollaborationStore.get().rooms;
   }
 }
 
-export async function createBotRoom(input: {
-  name: string;
-  memberBotIds: string[];
-  leadBotId: string | null;
-  replyMode: BotRoomReplyMode;
-}): Promise<BotRoomRecord> {
-  const res = await collabApi<{ room?: unknown }>(BOT_ROOMS_API_PATH, { method: "POST", body: input });
+export async function loadBotRoomMessages(
+  roomId: string, opts?: { afterSequence?: number; beforeSequence?: number },
+): Promise<BotRoomRecord | null> {
+  if (deletedRoomIds.has(roomId)) return null;
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
+  const capturedGen = roomGen(roomId);
+  const qs = new URLSearchParams();
+  if (typeof opts?.afterSequence === "number" && Number.isFinite(opts.afterSequence) && opts.afterSequence >= 0) qs.set("afterSequence", String(Math.trunc(opts.afterSequence)));
+  if (typeof opts?.beforeSequence === "number" && Number.isFinite(opts.beforeSequence) && opts.beforeSequence > 0) qs.set("beforeSequence", String(Math.trunc(opts.beforeSequence)));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  try {
+    const res = await collabApi<{ rooms?: unknown[]; room?: unknown; messages?: unknown[]; hasMore?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number }>(
+      `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages${suffix}`, { method: "GET" },
+    );
+    if (isStaleRoom(roomId, capturedGen)) return null;
+    const incomingMsgs = (Array.isArray(res?.messages) ? res.messages : []).map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
+    botCollaborationStore.set((prev) => {
+      if (isStaleRoom(roomId, capturedGen)) return prev;
+      const prevById = new Map(prev.rooms.map((r) => [r.roomId, r]));
+      const baseRooms = Array.isArray(res?.rooms)
+        ? res.rooms.map((e) => mergeRoomMetadata(prevById.get(nonEmpty(asRecord(e)?.roomId)), e)).filter((r): r is BotRoomRecord => r !== null)
+        : prev.rooms;
+      const existing = prevById.get(roomId);
+      const mergedMeta = res?.room ? mergeRoomMetadata(existing, res.room) : existing ?? null;
+      if (!mergedMeta) return { ...prev, rooms: baseRooms, roomsSupported: true };
+      const messages = Array.isArray(res?.messages) ? mergeRoomMessages(existing?.messages ?? [], incomingMsgs) : mergedMeta.messages;
+      const target = pendingRoomTargets.get(roomId);
+      const receivedReplies = target ? messages.filter((m) => m.role === "bot" && m.sequence > target.afterSeq).length : 0;
+      const resolvedDone = Boolean(target && receivedReplies >= target.expectedReplies) || isBotRoomStopped(mergedMeta);
+      if (resolvedDone) pendingRoomTargets.delete(roomId);
+      const isAfterOnly = opts?.afterSequence !== undefined && opts?.beforeSequence === undefined;
+      const hasMoreMessages = !isAfterOnly && typeof res?.hasMore === "boolean" ? res.hasMore : existing?.hasMoreMessages;
+      const nextBeforeSequence = !isAfterOnly && finiteNum(res?.nextBeforeSequence) !== undefined ? Math.trunc(res.nextBeforeSequence!) : !isAfterOnly && res?.hasMore === false ? undefined : existing?.nextBeforeSequence;
+      const nextAfterSequence = finiteNum(res?.nextAfterSequence) !== undefined ? Math.trunc(res.nextAfterSequence!) : existing?.nextAfterSequence;
+      const finalRoom: BotRoomRecord = {
+        ...mergedMeta, messages,
+        ...(hasMoreMessages !== undefined ? { hasMoreMessages } : {}),
+        ...(nextBeforeSequence !== undefined ? { nextBeforeSequence } : {}),
+        ...(nextAfterSequence !== undefined ? { nextAfterSequence } : {}),
+        ...(resolvedDone && asRecord(res?.room)?.busy === undefined ? { busy: false } : {}),
+      };
+      const nextRooms = baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? finalRoom : r)) : [finalRoom, ...baseRooms];
+      return { ...prev, rooms: nextRooms, roomsSupported: true };
+    });
+    return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
+  } catch { return deletedRoomIds.has(roomId) ? null : (botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null); }
+}
+export const loadBotRoomDetail = loadBotRoomMessages;
+
+export function startBotRoomMessageSync(roomId: string, opts?: { intervalMs?: number; maxCycles?: number }): () => void {
+  activeRoomSyncStops.get(roomId)?.();
+  let stopped = false, timer: ReturnType<typeof setTimeout> | null = null, cycles = 0;
+  const intervalMs = Math.max(20, opts?.intervalMs ?? BOT_ROOM_POLL_INTERVAL_MS), maxCycles = Math.max(1, opts?.maxCycles ?? BOT_ROOM_POLL_MAX_CYCLES), capturedGen = roomGen(roomId);
+  const stop = () => { stopped = true; if (timer) { clearTimeout(timer); timer = null; } if (activeRoomSyncStops.get(roomId) === stop) activeRoomSyncStops.delete(roomId); };
+  activeRoomSyncStops.set(roomId, stop);
+  const tick = async () => {
+    if (stopped || isStaleRoom(roomId, capturedGen)) { stop(); return; }
+    cycles += 1;
+    const cur = botCollaborationStore.get().rooms.find((r) => r.roomId === roomId);
+    const maxSeq = cur ? cur.messages.reduce((mx, m) => Math.max(mx, m.sequence || 0), cur.nextAfterSequence ?? 0) : 0;
+    const room = await loadBotRoomMessages(roomId, maxSeq > 0 ? { afterSequence: maxSeq } : undefined);
+    if (stopped || isStaleRoom(roomId, capturedGen) || !room || isBotRoomStopped(room) || room.busy === false || cycles >= maxCycles) { stop(); return; }
+    timer = setTimeout(() => { void tick(); }, intervalMs);
+  };
+  timer = setTimeout(() => { void tick(); }, intervalMs);
+  return stop;
+}
+
+export async function createBotRoom(input: { name: string; memberBotIds: string[]; leadBotId: string | null; replyMode: BotRoomReplyMode }): Promise<BotRoomRecord> {
+  const cleanLead = nonEmpty(input.leadBotId) || input.memberBotIds[0] || undefined;
+  const payload = { name: input.name.trim() || "多助理协作房间", memberBotIds: input.memberBotIds, ...(cleanLead ? { leadBotId: cleanLead } : {}), replyMode: input.replyMode };
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    const localRoom: BotRoomRecord = {
+      roomId: `room-${Date.now()}`, name: payload.name, memberBotIds: payload.memberBotIds, leadBotId: cleanLead ?? null,
+      replyMode: payload.replyMode, sequence: 0, stoppedThroughSequence: 0, messages: [], createdAt: Date.now(), updatedAt: Date.now(),
+    };
+    deletedRoomIds.delete(localRoom.roomId);
+    bumpRoomGen(localRoom.roomId);
+    botCollaborationStore.set((prev) => ({ ...prev, rooms: [localRoom, ...prev.rooms], activeRoomId: localRoom.roomId, error: null }));
+    return localRoom;
+  }
+  const res = await collabApi<{ room?: unknown }>(BOT_ROOMS_API_PATH, { method: "POST", body: payload });
   const room = normalizeBotRoomRecord(res?.room);
   if (!room) throw new Error("创建协作房间返回数据异常");
-  botCollaborationStore.set((prev) => ({
-    ...prev,
-    roomsSupported: true,
-    rooms: [room, ...prev.rooms.filter((r) => r.roomId !== room.roomId)],
-    activeRoomId: room.roomId,
-    error: null,
-  }));
+  deletedRoomIds.delete(room.roomId);
+  bumpRoomGen(room.roomId);
+  botCollaborationStore.set((prev) => ({ ...prev, roomsSupported: true, rooms: [room, ...prev.rooms.filter((r) => r.roomId !== room.roomId)], activeRoomId: room.roomId, error: null }));
   return room;
 }
 
 export async function deleteBotRoom(roomId: string): Promise<void> {
-  await collabApi<{ ok?: boolean }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}`, { method: "DELETE" });
+  deletedRoomIds.add(roomId);
+  bumpRoomGen(roomId);
+  pendingRoomTargets.delete(roomId);
+  activeRoomSyncStops.get(roomId)?.();
   botCollaborationStore.set((prev) => {
     const nextRooms = prev.rooms.filter((r) => r.roomId !== roomId);
-    return { ...prev, rooms: nextRooms, activeRoomId: prev.activeRoomId === roomId ? (nextRooms[0]?.roomId ?? null) : prev.activeRoomId };
+    return { ...prev, rooms: nextRooms, activeRoomId: prev.activeRoomId === roomId ? (nextRooms[0]?.roomId ?? null) : prev.activeRoomId, webActiveRoomId: prev.webActiveRoomId === roomId ? null : prev.webActiveRoomId };
   });
+  const server = settingsStore.get().server;
+  if (server && !isMockServer(server)) await collabApi<{ ok?: boolean }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}`, { method: "DELETE" });
 }
 
-export async function sendBotRoomMessage(roomId: string, text: string, mentions?: string[]): Promise<BotRoomRecord | null> {
-  const res = await collabApi<{ room?: unknown; message?: unknown; messages?: unknown[] }>(
-    `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages`,
-    { method: "POST", body: { text, ...(mentions && mentions.length > 0 ? { mentions } : {}) } },
-  );
-  const updatedRoom = normalizeBotRoomRecord(res?.room);
-  if (updatedRoom) {
-    botCollaborationStore.set((prev) => ({ ...prev, rooms: prev.rooms.map((r) => (r.roomId === roomId ? updatedRoom : r)) }));
-    return updatedRoom;
+export async function sendBotRoomMessage(
+  roomId: string, text: string, requestIdOrLegacy?: string | { requestId?: string } | readonly string[],
+): Promise<BotRoomRecord | null> {
+  if (deletedRoomIds.has(roomId)) return null;
+  const capturedGen = roomGen(roomId);
+  const requestId = typeof requestIdOrLegacy === "string"
+    ? requestIdOrLegacy : requestIdOrLegacy && typeof requestIdOrLegacy === "object" && "requestId" in requestIdOrLegacy ? requestIdOrLegacy.requestId : undefined;
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) {
+    const localMsg = normalizeBotRoomMessage({ role: "user", text, createdAt: Date.now() }, roomId);
+    if (localMsg && !isStaleRoom(roomId, capturedGen)) {
+      botCollaborationStore.set((prev) => ({ ...prev, rooms: prev.rooms.map((r) => (r.roomId === roomId ? { ...r, messages: [...r.messages, localMsg], updatedAt: Date.now() } : r)) }));
+    }
+    return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
   }
-  const rawList = Array.isArray(res?.messages) ? res.messages : res?.message ? [res.message] : [];
-  const appended = rawList.map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
-  if (appended.length > 0) {
-    botCollaborationStore.set((prev) => ({
+  const res = await collabApi<{ room?: unknown; message?: unknown; messages?: unknown[]; replies?: unknown[]; handoffs?: Array<{ status?: string }> }>(
+    `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages`, { method: "POST", body: buildBotRoomMessagePayload(text, requestId) },
+  );
+  if (isStaleRoom(roomId, capturedGen)) return null;
+  const extraRaw = [...(res?.message ? [res.message] : []), ...(Array.isArray(res?.replies) ? res.replies : []), ...(Array.isArray(res?.messages) ? res.messages : [])];
+  const extraMsgs = extraRaw.map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
+  const activeHandoffs = Array.isArray(res?.handoffs) ? res.handoffs.filter((h) => h?.status === "queued" || h?.status === "running").length : 0;
+  botCollaborationStore.set((prev) => {
+    if (isStaleRoom(roomId, capturedGen)) return prev;
+    return {
       ...prev,
       rooms: prev.rooms.map((r) => {
         if (r.roomId !== roomId) return r;
-        const ids = new Set(r.messages.map((m) => m.id));
-        return { ...r, updatedAt: Date.now(), messages: [...r.messages, ...appended.filter((m) => !ids.has(m.id))] };
+        const mergedMeta = res?.room ? (mergeRoomMetadata(r, res.room) ?? r) : r;
+        const messages = extraMsgs.length > 0 ? mergeRoomMessages(mergedMeta.messages, extraMsgs) : mergedMeta.messages;
+        const explicitBusy = asRecord(res?.room)?.busy;
+        const busy = typeof explicitBusy === "boolean" ? explicitBusy : activeHandoffs > 0 ? true : mergedMeta.busy;
+        const userSeq = extraMsgs.find((m) => m.role === "user")?.sequence ?? mergedMeta.sequence ?? 0;
+        if (activeHandoffs > 0) pendingRoomTargets.set(roomId, { afterSeq: userSeq, expectedReplies: activeHandoffs });
+        return { ...mergedMeta, messages, ...(busy !== undefined ? { busy } : {}), updatedAt: mergedMeta.updatedAt ?? Date.now() };
       }),
-    }));
-  }
+    };
+  });
   return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
 }
 
-export async function stopBotRoom(roomId: string): Promise<void> {
+export async function stopBotRoom(roomId: string): Promise<BotRoomRecord | null> {
+  if (deletedRoomIds.has(roomId)) return null;
+  const capturedGen = roomGen(roomId);
+  pendingRoomTargets.delete(roomId);
+  activeRoomSyncStops.get(roomId)?.();
+  const server = settingsStore.get().server;
+  if (!server || isMockServer(server)) return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
   const res = await collabApi<{ ok?: boolean; room?: unknown }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/stop`, { method: "POST", body: {} });
-  const updatedRoom = normalizeBotRoomRecord(res?.room);
+  if (isStaleRoom(roomId, capturedGen)) return null;
   botCollaborationStore.set((prev) => ({
     ...prev,
-    rooms: prev.rooms.map((r) => (r.roomId === roomId ? (updatedRoom ?? { ...r, busy: false, updatedAt: Date.now() }) : r)),
+    rooms: prev.rooms.map((r) => (r.roomId === roomId ? { ...(res?.room ? (mergeRoomMetadata(r, res.room) ?? r) : r), busy: false } : r)),
   }));
+  return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
 }
 
 export interface SpaceBindingChoice {
-  value: string;
-  label: string;
-  group: string;
-  badge?: string;
-  deviceId?: string;
-  spaceId?: string;
-  spaceName?: string;
-  repoPath: string;
-  boundAgentKey?: string;
+  value: string; label: string; group: string; badge?: string;
+  deviceId?: string; spaceId?: string; spaceName?: string; repoPath: string; boundAgentKey?: string;
 }
-
 export const CUSTOM_SPACE_BINDING_VALUE = "__custom__";
 
 export function buildSpaceBindingChoices(
-  devices: Readonly<Record<string, Device>>,
-  spacesByDevice: Readonly<Record<string, readonly SpaceInfo[]>>,
-  agentsByDevice: Readonly<Record<string, readonly Agent[]>>,
+  devices: Readonly<Record<string, Device>>, spacesByDevice: Readonly<Record<string, readonly SpaceInfo[]>>, agentsByDevice: Readonly<Record<string, readonly Agent[]>>,
 ): SpaceBindingChoice[] {
   const out: SpaceBindingChoice[] = [];
   const seen = new Set<string>();
@@ -381,10 +507,8 @@ export function buildSpaceBindingChoices(
       if (seen.has(val)) continue;
       seen.add(val);
       out.push({
-        value: val, label: sp.name || repoPath || "未命名空间", group,
-        badge: sp.terminals > 0 ? `${sp.terminals} 会话` : undefined,
-        deviceId: host.id, spaceId: sp.id, spaceName: sp.name, repoPath: repoPath || `/${sp.name || sp.id}`,
-        ...(matched ? { boundAgentKey: matched.key } : {}),
+        value: val, label: sp.name || repoPath || "未命名空间", group, badge: sp.terminals > 0 ? `${sp.terminals} 会话` : undefined,
+        deviceId: host.id, spaceId: sp.id, spaceName: sp.name, repoPath: repoPath || `/${sp.name || sp.id}`, ...(matched ? { boundAgentKey: matched.key } : {}),
       });
     }
     for (const a of hostAgents) {

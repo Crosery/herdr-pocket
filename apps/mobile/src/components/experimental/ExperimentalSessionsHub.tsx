@@ -23,8 +23,17 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
-import { buildLocalNeedsYouFallback, loadMobileBotRooms, loadMobileNeedsYou, useMobileBotCollaboration, type NeedsYouItem } from "../../lib/mobileBotCollaborationClient";
+import {
+  NEEDS_YOU_DEFAULT_ACTIONS,
+  NEEDS_YOU_SOURCE_LABELS,
+  buildLocalNeedsYouFallback,
+  loadMobileBotRooms,
+  loadMobileNeedsYou,
+  useMobileBotCollaboration,
+  type NeedsYouItem,
+} from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../../lib/mobileUiHelpers";
 import { call, pingNow } from "../../lib/relay";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
@@ -40,11 +49,11 @@ const noopSub = () => () => {};
 const minuteTick = () => Math.floor(Date.now() / 60_000);
 const subMinute = (cb: () => void) => { const t = setInterval(cb, 15_000); return () => clearInterval(t); };
 
-export interface DeleteSpacePayload { spaceId: string; spaceName: string }
+export type DeleteSpacePayload = MobileSpaceDeletePayload;
 export function buildSpaceDeleteParams(name: string, spaceId?: string | null): DeleteSpacePayload {
-  const cleanName = name.trim();
-  return { spaceId: (spaceId ?? "").trim() || cleanName, spaceName: cleanName };
+  return buildMobileSpaceDeletePayload(name, spaceId);
 }
+export const buildExperimentalSpaceDeletePayload = buildMobileSpaceDeletePayload;
 
 export function partitionSessionsTriage(agents: readonly Agent[], isOnline: (a: Agent) => boolean) {
   const needsYou: Agent[] = [];
@@ -155,10 +164,11 @@ export function ExperimentalSessionsHub() {
   const triage = useMemo(() => partitionSessionsTriage(scoped, isOnline), [scoped, isOnline]);
 
   const extraNeedsYou = useMemo<NeedsYouItem[]>(() => {
+    const blockedKeys = new Set(triage.needsYou.map((a) => a.key));
     const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems, projectOverview });
     const base = remoteNeedsYou && !remoteNeedsYou.fromFallback ? remoteNeedsYou.items : local.items;
-    return base.filter((item) => item.kind !== "blocked_agent");
-  }, [agentsByHost, devices, assistantItems, projectOverview, remoteNeedsYou]);
+    return base.filter((item) => !(item.source === "agent_blocked" && item.agentKey && blockedKeys.has(item.agentKey)));
+  }, [agentsByHost, devices, assistantItems, projectOverview, remoteNeedsYou, triage.needsYou]);
   const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
 
   const botsStripItems = useMemo(() => {
@@ -172,13 +182,13 @@ export function ExperimentalSessionsHub() {
 
   const groupedRest = useMemo(() => {
     if (grouping !== "space") return null;
-    const map = new Map<string, { foldKey: string; hostId: string; spaceName: string | null; spaceId?: string; items: Agent[] }>();
+    const map = new Map<string, { foldKey: string; hostId: string; spaceName: string | null; items: Agent[] }>();
     for (const a of triage.rest) {
       const sp = agentSpace(a) ?? NO_SPACE;
       const key = `space:${a.deviceId}:${sp}`;
       const existing = map.get(key);
       if (existing) existing.items.push(a);
-      else map.set(key, { foldKey: key, hostId: a.deviceId, spaceName: sp === NO_SPACE ? null : sp, spaceId: (a as Agent & { spaceId?: string }).spaceId, items: [a] });
+      else map.set(key, { foldKey: key, hostId: a.deviceId, spaceName: sp === NO_SPACE ? null : sp, items: [a] });
     }
     return [...map.values()].sort((x, y) => Number(x.spaceName === null) - Number(y.spaceName === null) || recentTs(y.items[0]!) - recentTs(x.items[0]!));
   }, [grouping, triage.rest]);
@@ -340,18 +350,33 @@ export function ExperimentalSessionsHub() {
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText, paddingHorizontal: 2 }}>需要你 · {totalNeedsYou}</Text>
                 <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
                   {triage.needsYou.map((a, idx) => renderSessionRow(a, idx > 0))}
-                  {extraNeedsYou.map((item, idx) => (
-                    <Pressable key={item.id} onPress={() => router.navigate("/(tabs)")} style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}>
-                      <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
-                        <MaterialCommunityIcons name="bell-alert-outline" size={18} color={p.accentText} />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12, color: p.accentText }}>{item.subtitle}</Text>
-                      </View>
-                      <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-                    </Pressable>
-                  ))}
+                  {extraNeedsYou.map((item, idx) => {
+                    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+                    const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
+                    const targetAgent = item.agentKey ? all.find((a) => a.key === item.agentKey) : undefined;
+                    return (
+                      <Pressable
+                        key={item.id}
+                        onPress={() => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)"))}
+                        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
+                      >
+                        <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
+                          <MaterialCommunityIcons name="bell-alert-outline" size={18} color={p.accentText} />
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface2 }}>
+                              <Text style={{ fontSize: 10, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
+                            </View>
+                            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
+                          </View>
+                          <Text numberOfLines={1} style={{ fontSize: 12, color: p.accentText }}>{item.summary || item.subtitle || actionLabel}</Text>
+                        </View>
+                        <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
+                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+                      </Pressable>
+                    );
+                  })}
                 </View>
               </View>
             ) : null}
@@ -382,7 +407,16 @@ export function ExperimentalSessionsHub() {
                             <MaterialCommunityIcons name={folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
                           </Pressable>
                           {g.spaceName && devices[g.hostId]?.online ? (
-                            <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${g.spaceName}`} onPress={() => setDeleteSpaceTarget({ host: g.hostId, spaceId: g.spaceId, name: g.spaceName!, count: g.items.length })} hitSlop={6} style={{ padding: 4 }}>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`关闭空间 ${g.spaceName}`}
+                              onPress={() => {
+                                const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", g.hostId]);
+                                setDeleteSpaceTarget({ host: g.hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.spaceName!), name: g.spaceName!, count: g.items.length });
+                              }}
+                              hitSlop={6}
+                              style={{ padding: 4 }}
+                            >
                               <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
                             </Pressable>
                           ) : null}

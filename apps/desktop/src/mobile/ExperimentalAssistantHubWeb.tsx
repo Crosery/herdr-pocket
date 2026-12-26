@@ -3,45 +3,44 @@
  * Mirrors Native `ExperimentalAssistantHub.tsx`:
  * - 3-part symmetrical header (Left `团队与对话` | Center Orb + Name + 1-line prioritized live status | Right `需要你` Bell)
  * - Compact `工作空间` live pill opening tabbed Workspace modal (`活跃会话 · 浏览器 · 桌面 · 文件`)
- * - Supports Multi-Bot Rooms strictly aligned with `{ roomId, name, memberBotIds, leadBotId, replyMode }` (`"lead" | "all" | "mentions"`).
+ * - Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ArrowUp, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Users } from "lucide-react";
-import { PROJECT_BOT_API_PREFIX, type Agent, type Device } from "@herdr-pocket/protocol";
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, ArrowUp, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
+import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
-import { PocketButton, PocketIconButton, PocketInput, PocketModal, fs, useToast } from "../components/PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, fs, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
+import {
+  NEEDS_YOU_DEFAULT_ACTIONS,
+  NEEDS_YOU_SOURCE_LABELS,
+  botCollaborationStore,
+  buildLocalNeedsYouFallback,
+  createBotRoom,
+  deleteBotRoom,
+  isBotRoomStopped,
+  loadBotRoomMessages,
+  loadBotRooms,
+  loadNeedsYouSnapshot,
+  resolveBotRoomSenderName,
+  sendBotRoomMessage,
+  setWebActiveBotRoomId,
+  startBotRoomMessageSync,
+  stopBotRoom,
+  type BotRoomRecord,
+  type NeedsYouItem,
+} from "../lib/botCollaborationClient";
 import { isMockServer } from "../lib/mock";
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
-import { getActiveToken, restRequest } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore } from "../lib/store";
 import { hasWorkingSubagents } from "../shell/agentInfo";
 import { AssistantView } from "../views/AssistantView";
 
 export type WebBotRoomReplyMode = "lead" | "all" | "mentions";
+export type WebBotRoomRecord = BotRoomRecord;
 
-export interface WebBotRoomRecord {
-  roomId: string;
-  name: string;
-  memberBotIds: string[];
-  leadBotId: string;
-  replyMode: WebBotRoomReplyMode;
-  unreadCount?: number;
-}
-
-interface WebBotRoomMessage {
-  id: string;
-  role: "user" | "bot" | "system";
-  botName?: string;
-  text: string;
-  ts: number;
-}
-
-const ASSISTANT_API_BASE = PROJECT_BOT_API_PREFIX.replace(/\/project-bots$/, "");
-const BOT_ROOMS_ENDPOINT = `${ASSISTANT_API_BASE}/bot-rooms`;
-
-const REPLY_MODES: ReadonlyArray<{ value: WebBotRoomReplyMode; label: string }> = [
+const REPLY_MODES: ReadonlyArray<{ value: BotRoomReplyMode & WebBotRoomReplyMode; label: string }> = [
   { value: "lead", label: "主理人回复" },
   { value: "mentions", label: "点名回复" },
   { value: "all", label: "全员回复" },
@@ -63,23 +62,6 @@ export function resolveWebAssistantStatusLine(input: {
   return "随时待命";
 }
 
-function normalizeWebRoom(raw: unknown): WebBotRoomRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  const roomId = typeof r.roomId === "string" ? r.roomId.trim() : "";
-  if (!roomId) return null;
-  const memberBotIds = Array.isArray(r.memberBotIds) ? r.memberBotIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
-  const replyMode: WebBotRoomReplyMode = r.replyMode === "all" || r.replyMode === "mentions" ? r.replyMode : "lead";
-  return {
-    roomId,
-    name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : "协作房间",
-    memberBotIds,
-    leadBotId: typeof r.leadBotId === "string" && r.leadBotId.trim() ? r.leadBotId.trim() : memberBotIds[0] ?? "",
-    replyMode,
-    ...(typeof r.unreadCount === "number" ? { unreadCount: r.unreadCount } : {}),
-  };
-}
-
 export function ExperimentalAssistantHubWeb({
   onOpenAgent,
   onOpenWorkbench,
@@ -97,10 +79,11 @@ export function ExperimentalAssistantHubWeb({
   const busyLabel = assistantStore.use((s) => s.busyLabel);
   const customName = assistantStore.use((s) => s.settings.customName);
   const projectOverview = projectBotStore.use((s) => s.overview);
+  const rooms = botCollaborationStore.use((s) => s.rooms);
+  const remoteNeedsYou = botCollaborationStore.use((s) => s.needsYou);
+  const activeRoomId = botCollaborationStore.use((s) => s.webActiveRoomId);
+  const setActiveRoomId = setWebActiveBotRoomId;
 
-  const [rooms, setRooms] = useState<WebBotRoomRecord[]>([]);
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
-  const [messagesByRoom, setMessagesByRoom] = useState<Record<string, WebBotRoomMessage[]>>({});
   const [sendingRoomId, setSendingRoomId] = useState<string | null>(null);
   const [roomDraft, setRoomDraft] = useState("");
   const [teamOpen, setTeamOpen] = useState(false);
@@ -114,33 +97,52 @@ export function ExperimentalAssistantHubWeb({
   const assistantName = customName?.trim() || "小羊";
   const online = link === "online" || Boolean(server && isMockServer(server));
 
-  const fetchRooms = useCallback(async () => {
-    if (!server || isMockServer(server)) return;
-    try {
-      const res = await restRequest<{ rooms?: unknown[] }>(server, BOT_ROOMS_ENDPOINT, {
-        method: "GET",
-        token: getActiveToken() ?? undefined,
-      });
-      if (Array.isArray(res?.rooms)) {
-        setRooms(res.rooms.map(normalizeWebRoom).filter((x): x is WebBotRoomRecord => x !== null));
-      }
-    } catch {
-      // graceful offline/404 fallback
-    }
-  }, [server]);
-
   useEffect(() => {
     void loadProjectBotOverview();
-    void fetchRooms();
-  }, [fetchRooms]);
+    void loadNeedsYouSnapshot();
+    void loadBotRooms();
+  }, [server, link]);
+
+  const activeRoom = activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null;
+  const activeMessages = activeRoom?.messages ?? [];
+  const activeRoomStopped = isBotRoomStopped(activeRoom);
+  const knownBots = useMemo(() => (projectOverview?.projects ?? []).map((p) => p.bot), [projectOverview]);
+
+  useEffect(() => {
+    if (activeRoom?.roomId) void loadBotRoomMessages(activeRoom.roomId);
+  }, [activeRoom?.roomId]);
+
+  useEffect(() => {
+    if (!activeRoom?.roomId || activeRoomStopped || (!activeRoom.busy && sendingRoomId !== activeRoom.roomId)) return undefined;
+    return startBotRoomMessageSync(activeRoom.roomId);
+  }, [activeRoom?.roomId, activeRoom?.busy, activeRoom?.sequence, activeRoomStopped, sendingRoomId]);
 
   const allLive = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell), [agentsMap]);
   const onlineHosts = useMemo<Device[]>(() => Object.values(devices).filter((d) => d.kind === "host" && d.online), [devices]);
   const blockedAgents = useMemo(() => allLive.filter((a) => devices[a.deviceId]?.online && a.status === "blocked"), [allLive, devices]);
   const workingAgents = useMemo(() => allLive.filter((a) => devices[a.deviceId]?.online && (a.status === "working" || hasWorkingSubagents(a))), [allLive, devices]);
   const pendingActions = useMemo(() => items.filter((it) => it.action?.state === "pending"), [items]);
-  const botNeedsCount = projectOverview?.totals.needs_you ?? 0;
-  const totalNeedsYou = blockedAgents.length + pendingActions.length + botNeedsCount;
+
+  const unifiedNeedsYou = useMemo<NeedsYouItem[]>(() => {
+    const base = remoteNeedsYou?.items ?? buildLocalNeedsYouFallback().items;
+    const map = new Map<string, NeedsYouItem>(base.map((it) => [it.id, it]));
+    for (const it of pendingActions) {
+      const aid = it.action?.id;
+      if (!aid) continue;
+      const key = `approval:${aid}`;
+      if (!map.has(key)) {
+        const ts = it.action?.createdAt ?? it.ts ?? Date.now();
+        map.set(key, {
+          id: key, urgency: "now", source: "approval",
+          title: it.action?.summary || "助理操作待确认", summary: it.text || "点按确认或取消执行",
+          createdAt: ts, updatedAt: ts, itemId: it.id, actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.approval,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt);
+  }, [pendingActions, remoteNeedsYou]);
+
+  const totalNeedsYou = Math.max(unifiedNeedsYou.length, blockedAgents.length + pendingActions.length + (projectOverview?.totals.needs_you ?? 0));
 
   const statusLine = useMemo(
     () =>
@@ -155,37 +157,17 @@ export function ExperimentalAssistantHubWeb({
     [blockedAgents, busy, busyLabel, online, pendingActions, workingAgents.length],
   );
 
-  const activeRoom = activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null;
-  const activeMessages = activeRoom ? (messagesByRoom[activeRoom.roomId] ?? []) : [];
-
   const handleCreateRoom = async () => {
     const memberBotIds = (projectOverview?.projects.map((p) => p.bot.projectId) ?? []).slice(0, 3);
-    const payload = {
-      name: newRoomName.trim() || "多助理协作室",
-      memberBotIds,
-      leadBotId: memberBotIds[0] ?? "",
-      replyMode: newRoomMode,
-    };
-    if (!server || isMockServer(server)) {
-      const localRoom: WebBotRoomRecord = { roomId: `room-${Date.now()}`, ...payload };
-      setRooms((prev) => [localRoom, ...prev]);
-      setActiveRoomId(localRoom.roomId);
-      setNewRoomName("");
-      setCreateRoomMode(false);
-      setTeamOpen(false);
-      return;
-    }
+    const leadBotId = memberBotIds[0] ?? null;
     try {
-      const res = await restRequest<{ room?: unknown }>(server, BOT_ROOMS_ENDPOINT, {
-        method: "POST",
-        token: getActiveToken() ?? undefined,
-        body: JSON.stringify(payload),
+      const created = await createBotRoom({
+        name: newRoomName.trim() || "多助理协作室",
+        memberBotIds,
+        leadBotId,
+        replyMode: newRoomMode,
       });
-      const created = normalizeWebRoom(res?.room);
-      if (created) {
-        setRooms((prev) => [created, ...prev.filter((r) => r.roomId !== created.roomId)]);
-        setActiveRoomId(created.roomId);
-      }
+      setActiveRoomId(created.roomId);
       setNewRoomName("");
       setCreateRoomMode(false);
       setTeamOpen(false);
@@ -198,27 +180,9 @@ export function ExperimentalAssistantHubWeb({
     if (!activeRoom || !roomDraft.trim()) return;
     const text = roomDraft.trim();
     setRoomDraft("");
-    const localMsg: WebBotRoomMessage = { id: `u-${Date.now()}`, role: "user", text, ts: Date.now() };
-    setMessagesByRoom((prev) => ({ ...prev, [activeRoom.roomId]: [...(prev[activeRoom.roomId] ?? []), localMsg] }));
-    if (!server || isMockServer(server)) return;
     setSendingRoomId(activeRoom.roomId);
     try {
-      const res = await restRequest<{ message?: { id?: string; text?: string; botName?: string; ts?: number }; messages?: Array<{ id?: string; text?: string; botName?: string; ts?: number }> }>(
-        server,
-        `${BOT_ROOMS_ENDPOINT}/${encodeURIComponent(activeRoom.roomId)}/messages`,
-        { method: "POST", token: getActiveToken() ?? undefined, body: JSON.stringify({ text }) },
-      );
-      const rawArr = Array.isArray(res?.messages) ? res.messages : res?.message ? [res.message] : [];
-      const replies: WebBotRoomMessage[] = rawArr.map((m, idx) => ({
-        id: m.id || `b-${Date.now()}-${idx}`,
-        role: "bot",
-        botName: m.botName,
-        text: m.text || "",
-        ts: m.ts || Date.now(),
-      }));
-      if (replies.length > 0) {
-        setMessagesByRoom((prev) => ({ ...prev, [activeRoom.roomId]: [...(prev[activeRoom.roomId] ?? []), ...replies] }));
-      }
+      await sendBotRoomMessage(activeRoom.roomId, text);
     } catch (err) {
       toast((err as Error).message || "发送房间消息失败", true);
     } finally {
@@ -227,13 +191,24 @@ export function ExperimentalAssistantHubWeb({
   };
 
   const handleStopRoom = async (roomId: string) => {
-    if (!server || isMockServer(server)) return;
-    await restRequest(server, `${BOT_ROOMS_ENDPOINT}/${encodeURIComponent(roomId)}/stop`, {
-      method: "POST",
-      token: getActiveToken() ?? undefined,
-      body: JSON.stringify({}),
-    }).catch(() => {});
-    setSendingRoomId(null);
+    try {
+      await stopBotRoom(roomId);
+      toast("已停止当前房间协作回复");
+    } catch (err) {
+      toast((err as Error).message || "停止失败", true);
+    } finally {
+      setSendingRoomId(null);
+    }
+  };
+
+  const handleDeleteRoom = async (roomId: string) => {
+    try {
+      await deleteBotRoom(roomId);
+      setActiveRoomId(null);
+      toast("已删除该协作房间");
+    } catch (err) {
+      toast((err as Error).message || "删除房间失败", true);
+    }
   };
 
   return (
@@ -285,19 +260,50 @@ export function ExperimentalAssistantHubWeb({
               <ArrowLeft size={14} />
               返回 {assistantName} 主对话
             </PocketButton>
+            <div className="row" style={{ gap: 6 }}>
+              {activeRoomStopped ? (
+                <span data-testid="experimental-web-room-stopped-badge">
+                  <PocketBadge tone="warn">
+                    已停止{activeRoom.stoppedThroughSequence ? ` #${activeRoom.stoppedThroughSequence}` : ""}
+                  </PocketBadge>
+                </span>
+              ) : (
+                <PocketButton size="sm" variant="soft" onClick={() => void handleStopRoom(activeRoom.roomId)}>
+                  <Square size={12} />
+                  停止
+                </PocketButton>
+              )}
+              <PocketIconButton size="sm" tooltip="删除房间" onClick={() => void handleDeleteRoom(activeRoom.roomId)}>
+                <Trash2 size={14} />
+              </PocketIconButton>
+            </div>
           </div>
           <div className="mp-scroll" style={{ paddingTop: 10 }}>
             <div className="stack" style={{ gap: 10 }}>
+              {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
+                <div style={{ display: "flex", justifyContent: "center" }}>
+                  <PocketButton size="sm" variant="ghost" onClick={() => void loadBotRoomMessages(activeRoom.roomId, { beforeSequence: activeRoom.nextBeforeSequence })}>
+                    加载更早消息
+                  </PocketButton>
+                </div>
+              ) : null}
               {activeMessages.length === 0 ? (
                 <div className="faint" style={{ textAlign: "center", padding: "24px 0", fontSize: 13 }}>
                   在「{activeRoom.name}」发送消息，团队助理会按设定模式协作回复。
                 </div>
-              ) : activeMessages.map((m) => (
-                <div key={m.id} className={`mp-exp-room-bubble${m.role === "user" ? " is-user" : ""}`}>
-                  {m.botName ? <div style={{ fontWeight: 700, fontSize: 11.5, color: "var(--accent-text)" }}>{m.botName}</div> : null}
-                  <div style={{ fontSize: 14, lineHeight: 1.5 }}>{m.text}</div>
-                </div>
-              ))}
+              ) : activeMessages.map((m) => {
+                const senderLabel = resolveBotRoomSenderName(m, knownBots);
+                const isStopBoundary = Boolean(activeRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeRoom.stoppedThroughSequence);
+                return (
+                  <div key={m.messageId || m.id} className={`mp-exp-room-bubble${m.role === "user" ? " is-user" : ""}`}>
+                    {m.role !== "user" ? (
+                      <div style={{ fontWeight: 700, fontSize: 11.5, color: m.role === "system" ? "var(--muted)" : "var(--accent-text)" }}>{senderLabel}</div>
+                    ) : null}
+                    <div style={{ fontSize: 14, lineHeight: 1.5 }}>{m.text}</div>
+                    {isStopBoundary ? <div style={{ fontSize: 11, color: "var(--muted)" }}>已停于此</div> : null}
+                  </div>
+                );
+              })}
             </div>
           </div>
           <div className="mp-exp-room-composer">
@@ -324,7 +330,6 @@ export function ExperimentalAssistantHubWeb({
         </div>
       )}
 
-      {/* Team & Multi-Bot Rooms Modal */}
       <PocketModal open={teamOpen} onOpenChange={(o) => { setTeamOpen(o); if (!o) setCreateRoomMode(false); }} title="团队与对话" subtitle="切换主助理、专职助理或多助理房间" width={400}>
         <div className="stack" style={{ gap: 8 }}>
           <button type="button" className={`mp-exp-modal-item${!activeRoom ? " active" : ""}`} onClick={() => { setActiveRoomId(null); setTeamOpen(false); }}>
@@ -366,34 +371,59 @@ export function ExperimentalAssistantHubWeb({
         </div>
       </PocketModal>
 
-      {/* Unified 需要你 Modal */}
-      <PocketModal open={needsOpen} onOpenChange={setNeedsOpen} title={`需要你 (${totalNeedsYou})`} subtitle="阻塞会话、操作确认与助理拍板" width={400}>
+      <PocketModal open={needsOpen} onOpenChange={setNeedsOpen} title={`需要你 (${totalNeedsYou})`} subtitle="等待输入、待审批、助理请示、协作交接与定时提醒" width={400}>
         <div className="stack" style={{ gap: 8 }}>
-          {totalNeedsYou === 0 ? (
+          {unifiedNeedsYou.length === 0 ? (
             <div className="faint" style={{ textAlign: "center", padding: "18px 0", fontSize: 13 }}>当前没有阻塞项，运行平稳。</div>
-          ) : null}
-          {blockedAgents.map((a) => (
-            <button key={a.key} type="button" className="mp-exp-modal-item" onClick={() => { setNeedsOpen(false); onOpenAgent(a.key, "chat"); }}>
-              <span className="grow">
-                <strong>{agentTitle(a)}</strong>
-                <span className="faint" style={{ display: "block", fontSize: 12 }}>{[devices[a.deviceId]?.name, agentSpace(a), relTime(a.statusSince ?? a.updatedAt)].filter(Boolean).join(" · ")}</span>
-              </span>
-              <ChevronRight size={15} className="faint" />
-            </button>
-          ))}
-          {pendingActions.map((it) => (
-            <div key={it.id} className="mp-exp-modal-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-              <strong>{it.action?.summary || "助理操作待确认"}</strong>
-              <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-                <PocketButton size="sm" variant="ghost" onClick={() => { if (it.action?.id) void decideAssistantAction(it.action.id, "cancel"); }}>取消</PocketButton>
-                <PocketButton size="sm" variant="primary" onClick={() => { if (it.action?.id) void decideAssistantAction(it.action.id, "confirm"); }}>允许</PocketButton>
-              </div>
-            </div>
-          ))}
+          ) : unifiedNeedsYou.map((item) => {
+            const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+            const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
+            const approvalActionId = item.source === "approval" && item.id.startsWith("approval:") ? item.id.slice("approval:".length) : undefined;
+            const matchingPending = approvalActionId ? pendingActions.find((it) => it.action?.id === approvalActionId) : undefined;
+            if (matchingPending?.action?.id) {
+              const aid = matchingPending.action.id;
+              return (
+                <div key={item.id} className="mp-exp-modal-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                  <div className="row" style={{ gap: 6 }}>
+                    <PocketBadge tone="warn">{sourceLabel}</PocketBadge>
+                    <strong className="truncate">{item.title}</strong>
+                  </div>
+                  {item.summary ? <span className="faint" style={{ fontSize: 12 }}>{item.summary}</span> : null}
+                  <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+                    <PocketButton size="sm" variant="ghost" onClick={() => void decideAssistantAction(aid, "cancel")}>取消</PocketButton>
+                    <PocketButton size="sm" variant="primary" onClick={() => void decideAssistantAction(aid, "confirm")}>允许</PocketButton>
+                  </div>
+                </div>
+              );
+            }
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="mp-exp-modal-item"
+                onClick={() => {
+                  setNeedsOpen(false);
+                  if (item.agentKey) onOpenAgent(item.agentKey, "chat");
+                  else if (item.botId) openProjectBotDrawer(item.botId);
+                }}
+              >
+                <span className="grow" style={{ minWidth: 0 }}>
+                  <span className="row" style={{ gap: 6 }}>
+                    <PocketBadge tone={item.urgency === "now" ? "warn" : "neutral"}>{sourceLabel}</PocketBadge>
+                    <strong className="truncate">{item.title}</strong>
+                  </span>
+                  <span className="faint truncate" style={{ display: "block", fontSize: 12 }}>
+                    {[item.spaceName, item.summary, relTime(item.createdAt)].filter(Boolean).join(" · ")}
+                  </span>
+                </span>
+                <span style={{ fontSize: 11.5, color: "var(--accent-text)", flexShrink: 0 }}>{actionLabel}</span>
+                <ChevronRight size={15} className="faint" />
+              </button>
+            );
+          })}
         </div>
       </PocketModal>
 
-      {/* Live Workspace Modal */}
       <PocketModal open={workspaceOpen} onOpenChange={setWorkspaceOpen} title="实时工作空间" subtitle={`${onlineHosts.length} 台电脑在线 · ${workingAgents.length} 个会话运行中`} width={420}>
         <div className="stack" style={{ gap: 10 }}>
           <div className="mp-seg" role="tablist" aria-label="工作空间视图">

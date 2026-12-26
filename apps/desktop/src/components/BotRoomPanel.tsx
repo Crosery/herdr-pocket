@@ -9,16 +9,16 @@ import {
   botCollaborationStore,
   createBotRoom,
   deleteBotRoom,
+  isBotRoomStopped,
+  loadBotRoomMessages,
+  resolveBotRoomSenderName,
   sendBotRoomMessage,
+  startBotRoomMessageSync,
   stopBotRoom,
   type BotRoomReplyMode,
 } from "../lib/botCollaborationClient";
 import type { ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, PocketSelect, fs, useToast, type SelectOption } from "./PocketUI";
-
-function extractMentionsFromText(text: string, bots: readonly ExtendedProjectBotRecord[]): string[] {
-  return bots.filter((b) => b.name && text.includes(`@${b.name}`)).map((b) => b.projectId);
-}
 
 export const BotRoomPanel = memo(function BotRoomPanel({
   bots,
@@ -51,6 +51,16 @@ export const BotRoomPanel = memo(function BotRoomPanel({
     () => rooms.find((r) => r.roomId === activeRoomId) ?? rooms[0] ?? null,
     [rooms, activeRoomId],
   );
+  const roomStopped = useMemo(() => isBotRoomStopped(activeRoom), [activeRoom]);
+
+  useEffect(() => {
+    if (activeRoom?.roomId) void loadBotRoomMessages(activeRoom.roomId);
+  }, [activeRoom?.roomId]);
+
+  useEffect(() => {
+    if (!activeRoom?.roomId || !activeRoom.busy || roomStopped) return undefined;
+    return startBotRoomMessageSync(activeRoom.roomId);
+  }, [activeRoom?.roomId, activeRoom?.busy, activeRoom?.sequence, roomStopped]);
 
   const leadOptions = useMemo<SelectOption[]>(
     () => [
@@ -89,7 +99,7 @@ export const BotRoomPanel = memo(function BotRoomPanel({
     const text = roomDraft.trim();
     setRoomBusy(true);
     try {
-      await sendBotRoomMessage(activeRoom.roomId, text, extractMentionsFromText(text, bots));
+      await sendBotRoomMessage(activeRoom.roomId, text);
       setRoomDraft("");
     } catch (err) {
       toast((err as Error).message || "发送房间消息失败", true);
@@ -200,10 +210,19 @@ export const BotRoomPanel = memo(function BotRoomPanel({
               <Users size={13.5} style={{ color: "var(--accent-text)" }} />
               <strong style={{ fontSize: fs(13), color: "var(--ink)" }}>{activeRoom.name}</strong>
               <PocketBadge tone="pink">{BOT_REPLY_MODE_OPTIONS.find((o) => o.value === activeRoom.replyMode)?.label ?? "主助理主导"}</PocketBadge>
+              {roomStopped ? (
+                <span data-testid="bot-room-stopped-badge">
+                  <PocketBadge tone="warn">
+                    已停止{activeRoom.stoppedThroughSequence ? ` (#${activeRoom.stoppedThroughSequence})` : ""}
+                  </PocketBadge>
+                </span>
+              ) : activeRoom.busy ? (
+                <PocketBadge tone="mint">协作中</PocketBadge>
+              ) : null}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <PocketButton size="sm" variant="soft" data-testid="bot-room-stop-btn" disabled={roomBusy} onClick={() => void handleStopRoom()}>
-                <Square size={11} /><span>停止</span>
+              <PocketButton size="sm" variant="soft" data-testid="bot-room-stop-btn" disabled={roomBusy || roomStopped} onClick={() => void handleStopRoom()}>
+                <Square size={11} /><span>{roomStopped ? "已停止" : "停止"}</span>
               </PocketButton>
               <PocketButton size="sm" variant="ghost" aria-label="删除协作房间" onClick={() => setConfirmDeleteRoomId((cur) => (cur === activeRoom.roomId ? null : activeRoom.roomId))}>
                 <Trash2 size={12.5} />
@@ -233,17 +252,35 @@ export const BotRoomPanel = memo(function BotRoomPanel({
             })}
           </div>
           <div className="bot-room-feed" data-testid="bot-room-messages">
+            {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
+              <div style={{ display: "flex", justifyContent: "center", paddingBottom: 4 }}>
+                <PocketButton size="sm" variant="ghost" onClick={() => void loadBotRoomMessages(activeRoom.roomId, { beforeSequence: activeRoom.nextBeforeSequence })}>
+                  加载更早消息
+                </PocketButton>
+              </div>
+            ) : null}
             {activeRoom.messages.length === 0 ? (
               <div style={{ fontSize: fs(12), color: "var(--muted)", padding: "10px 4px" }}>暂无消息，输入任务或点上方 @助理名 即可分配接力。</div>
-            ) : activeRoom.messages.map((m) => (
-              <div key={m.id} className={`bot-room-msg${m.senderType === "user" ? " is-user" : ""}`}>
-                <div className="bot-room-msg-head">
-                  <strong>{m.senderName}</strong>
-                  <span className="mono">{new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+            ) : activeRoom.messages.map((m) => {
+              const senderLabel = resolveBotRoomSenderName(m, bots);
+              const botMeta = m.botId ? bots.find((b) => b.projectId === m.botId) : undefined;
+              const isStopBoundary = Boolean(activeRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeRoom.stoppedThroughSequence);
+              return (
+                <div key={m.messageId || m.id} className={`bot-room-msg${m.role === "user" ? " is-user" : ""}`}>
+                  <div className="bot-room-msg-head">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      {botMeta ? <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 99, background: botMeta.color }} /> : null}
+                      <strong>{senderLabel}</strong>
+                    </span>
+                    <span className="mono">
+                      {new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      {isStopBoundary ? " · 已停于此" : ""}
+                    </span>
+                  </div>
+                  <div className="bot-room-msg-body">{m.text}</div>
                 </div>
-                <div className="bot-room-msg-body">{m.text}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
           <div className="bot-room-composer">
             <PocketInput value={roomDraft} placeholder="发送讨论内容，支持 @助理名 点名交接…" data-testid="bot-room-message-input" onChange={(e) => setRoomDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoomMessage(); } }} />

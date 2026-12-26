@@ -10,9 +10,9 @@ import { AlertCircle, ArrowUpRight, FolderGit2, Plus, RefreshCw, Settings, Termi
 import { PROJECT_BOT_DEFAULT_COLORS, type Agent, type BotRoleKind } from "@herdr-pocket/protocol";
 import { canUseChatUi } from "../shell/agentInfo";
 import {
-  BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, botCollaborationStore, buildSpaceBindingChoices,
-  closeBotActivityPanel, loadBotRooms, loadNeedsYouSnapshot, matchLiveAgentsForBot,
-  openBotActivityPanel, setBotActivityPanelTab,
+  BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS,
+  botCollaborationStore, buildSpaceBindingChoices, closeBotActivityPanel, loadBotRooms, loadNeedsYouSnapshot,
+  matchLiveAgentsForBot, openBotActivityPanel, setBotActivityPanelTab, type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import { listProjectItems, loadProjectBotOverview, openProjectBotDrawer, projectBotStore, updateProjectBot, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { agentSpace, liveStore } from "../lib/store";
@@ -134,13 +134,31 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
   }, [focusedBot, itemsByProject, focusedEntry]);
 
   const boundAgents = useMemo<Agent[]>(() => (focusedBot ? matchLiveAgentsForBot(focusedBot, agents) : []), [focusedBot, agents]);
-  const blockedAgentsInNeedsYou = useMemo(() => (needsYou?.items ?? []).filter((it) => it.source === "agent" && Boolean(it.agentKey)), [needsYou]);
+  const extraNeedsYouItems = useMemo<NeedsYouItem[]>(() => {
+    const shownProxyIds = new Set(botNeedsYouItems.map((it) => it.itemId));
+    return (needsYou?.items ?? []).filter(
+      (it) => !(it.source === "bot_decision" && it.itemId && shownProxyIds.has(it.itemId)),
+    );
+  }, [botNeedsYouItems, needsYou]);
+  const totalVisibleNeedsYou = botNeedsYouItems.length + extraNeedsYouItems.length;
 
   const jumpToAgent = (agent: Agent) => {
     setWorkbenchMode("work");
     const sp = agentSpace(agent);
     if (agent.deviceId && sp) setSelectedSpace(`${agent.deviceId}\u0000${sp}`);
     openAgentTab(agent.key, canUseChatUi(agent) ? "chat" : "term");
+    closeBotActivityPanel();
+  };
+
+  const handleNeedsYouAction = (item: NeedsYouItem) => {
+    const liveAgent = item.agentKey ? Object.values(agents).flat().find((a) => a.key === item.agentKey) : undefined;
+    if (liveAgent) { jumpToAgent(liveAgent); return; }
+    const targetBot = item.botId ? bots.find((b) => b.projectId === item.botId) : undefined;
+    if (targetBot) {
+      if (focusedBot?.projectId === targetBot.projectId) jumpToBoundSpace(targetBot);
+      else botCollaborationStore.set((prev) => ({ ...prev, panelBotId: targetBot.projectId }));
+      return;
+    }
     closeBotActivityPanel();
   };
 
@@ -257,21 +275,29 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
                 <span className="bot-activity-section-title">
                   <AlertCircle size={13.5} style={{ color: "var(--accent-text)" }} />
                   <span>需要你确认</span>
-                  <PocketBadge tone={botNeedsYouItems.length + blockedAgentsInNeedsYou.length > 0 ? "warn" : "neutral"}>{botNeedsYouItems.length + blockedAgentsInNeedsYou.length}</PocketBadge>
+                  <PocketBadge tone={totalVisibleNeedsYou > 0 ? "warn" : "neutral"}>{totalVisibleNeedsYou}</PocketBadge>
                 </span>
               </div>
               {focusedBot && botNeedsYouItems.length > 0
                 ? botNeedsYouItems.map((it) => <AssistantProjectProxyCard key={`${focusedBot.projectId}:${it.itemId}`} bot={focusedBot} item={it} onEnterProject={(b) => jumpToBoundSpace(b as ExtendedProjectBotRecord)} />)
-                : blockedAgentsInNeedsYou.length === 0 ? <div style={{ fontSize: fs(12), color: "var(--muted)" }}>当前没有等待你拍板的事项。</div> : null}
-              {blockedAgentsInNeedsYou.map((item) => {
-                const liveAgent = Object.values(agents).flat().find((a) => a.key === item.agentKey);
+                : extraNeedsYouItems.length === 0 ? <div style={{ fontSize: fs(12), color: "var(--muted)" }}>当前没有等待你拍板的事项。</div> : null}
+              {extraNeedsYouItems.map((item) => {
+                const matchedBot = item.botId ? bots.find((b) => b.projectId === item.botId) : undefined;
+                const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+                const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
+                const metaText = [matchedBot?.name || item.botName, item.spaceName, item.summary].filter(Boolean).join(" · ");
                 return (
-                  <div key={item.id} className="bot-activity-session-row">
-                    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
-                      <strong className="truncate" style={{ fontSize: fs(12.5), color: "var(--ink)" }}>{item.title}</strong>
-                      <span className="truncate" style={{ fontSize: fs(11.5), color: "var(--muted)" }}>{item.summary}</span>
+                  <div key={item.id} className="bot-activity-session-row" data-testid={`bot-needs-you-item-${item.source}`}>
+                    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <PocketBadge tone={item.urgency === "now" ? "warn" : "neutral"}>{sourceLabel}</PocketBadge>
+                        <strong className="truncate" style={{ fontSize: fs(12.5), color: "var(--ink)" }}>{item.title}</strong>
+                      </div>
+                      {metaText ? <span className="truncate" style={{ fontSize: fs(11.5), color: "var(--muted)" }}>{metaText}</span> : null}
                     </div>
-                    {liveAgent ? <PocketButton size="sm" variant="soft" onClick={() => jumpToAgent(liveAgent)}><ArrowUpRight size={12} /><span>处理会话</span></PocketButton> : null}
+                    <PocketButton size="sm" variant="soft" onClick={() => handleNeedsYouAction(item)}>
+                      <ArrowUpRight size={12} /><span>{actionLabel}</span>
+                    </PocketButton>
                   </div>
                 );
               })}
