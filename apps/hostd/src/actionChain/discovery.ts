@@ -545,23 +545,30 @@ export async function discoverHostActionChainModels(opts?: {
   return { models, hasProxy };
 }
 
-export function resolveLocalActionChainApiKey(
+interface LocalAuthOptions {
+  apiKey?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  loadLoginShellEnv?: boolean;
+}
+
+export function resolveLocalActionChainApiKey(backend: DecisionBackendConfig | null | undefined, opts?: LocalAuthOptions) {
+  return resolveLocalAuth(backend, opts);
+}
+
+function resolveLocalAuth(
   backend: DecisionBackendConfig | null | undefined,
-  opts?: {
-    apiKey?: string;
-    env?: NodeJS.ProcessEnv;
-    homeDir?: string;
-    loadLoginShellEnv?: boolean;
-  },
+  opts?: LocalAuthOptions,
+  effectiveEnv?: NodeJS.ProcessEnv,
 ): { apiKey: string; authMode: string } {
   if (opts?.apiKey?.trim()) {
     return { apiKey: opts.apiKey.trim(), authMode: "synced_key" };
   }
   const none = { apiKey: "", authMode: "none" };
   if (!backend || backend.localAuthSource?.startsWith("assistant:")) return none;
-  const env = buildEffectiveEnv(opts);
+  const env = effectiveEnv ?? buildEffectiveEnv(opts);
   const src = backend.localAuthSource?.trim();
-  if (!src || src.startsWith("env:")) return resolveDecisionEnvAuth(backend, env);
+  if (!src || src.startsWith("env:")) return resolveDecisionEnvAuth(backend, env, opts?.env);
   if (!src.startsWith("omp:") && !src.startsWith("pi:")) return none;
   const matched = scanHarnessProviders(opts?.homeDir ?? os.homedir(), env)
     .find(p => p.source + ":" + p.providerName === src);
@@ -577,13 +584,7 @@ export function resolveLocalActionChainApiKey(
 
 export async function probeHostActionChainBackend(
   rawBackend: DecisionBackendConfig,
-  opts?: {
-    apiKey?: string;
-    timeoutMs?: number;
-    env?: NodeJS.ProcessEnv;
-    homeDir?: string;
-    loadLoginShellEnv?: boolean;
-  },
+  opts?: LocalAuthOptions & { timeoutMs?: number },
 ): Promise<ActionChainProbeResult> {
   const started = performance.now();
   const clean = sanitizeDecisionBackendConfig(rawBackend, { strict: true });
@@ -607,12 +608,8 @@ export async function probeHostActionChainBackend(
   }
 
   const env = buildEffectiveEnv(opts);
-  const { apiKey, authMode } = resolveLocalActionChainApiKey(clean, {
-    apiKey: opts?.apiKey,
-    env,
-    homeDir: opts?.homeDir,
-    loadLoginShellEnv: opts?.loadLoginShellEnv,
-  });
+  // Use one snapshot for auth and transport, but never present it as caller-supplied.
+  const { apiKey, authMode } = resolveLocalAuth(clean, opts, env);
 
   let endpointUrl = "";
   let endpointHost = "";
