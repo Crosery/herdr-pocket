@@ -11,7 +11,7 @@ import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, Device } from "@herdr-pocket/protocol";
-import { ConnectionBanner, openAgent, SpaceBadge } from "../agents";
+import { ConnectionBanner, SpaceBadge } from "../agents";
 import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
@@ -23,6 +23,7 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -197,7 +198,7 @@ export function ExperimentalSessionsHub() {
   const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: null, statusFilter: null, isOnline });
 
   const openSession = useCallback((agent: Agent) => {
-    openAgent(agent.key, !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode);
+    openAgentGuarded(router, { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode });
   }, [defaultAgentMode]);
 
   const toggleFold = useCallback((key: string) => {

@@ -228,6 +228,7 @@ installMobileTsxHooks({
       export function ConnectionBanner() { return null; }
       export function SpaceBadge(props) { return createElement("SpaceBadge", props); }
       export function AgentRow(props) { return createElement("AgentRow", props); }
+      export function openAgent() {}
     `,
     Mascot: `import { createElement } from "react"; export function Mascot(props) { return createElement("Mascot", props); }`,
     Sidebar: `
