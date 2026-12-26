@@ -21,7 +21,7 @@ import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
-import { confirmPasteSubmitted, shouldVerifyPasteSubmit } from "./pasteEnterGuard.ts";
+import { runVerifiedHcPaste, type HcSendOptions } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
@@ -2354,7 +2354,7 @@ export class HcAdapter extends EventEmitter {
     };
   }
 
-  async send(address: string, text: string, enter = true, opts?: PasteOptions, inspected?: HcTerminal): Promise<void> {
+  async send(address: string, text: string, enter = true, opts?: HcSendOptions, inspected?: HcTerminal): Promise<void> {
     if (this.isShell(address)) {
       if (opts?.checkTarget) throw new Error("agent exited to shell");
       if (!opts?.harness) return this.sendShell(address, text, enter);
@@ -2367,32 +2367,26 @@ export class HcAdapter extends EventEmitter {
     const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
     const pasteOpts: PasteOptions = { ...opts };
     if (target && guarded) this.guardAgentPaste(address, target, pasteOpts, inspected ? opts?.harness : undefined);
-    if (enter && !opts?.checkTarget) {
-      // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
-      // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
-      const dismissed = await this.dismissSubscreens(address);
-      if (dismissed === "blocked") {
-        throw new Error("它开着一个面板，消息没送进去：先在终端里按 Esc 或 q 关掉再发");
-      }
+    if (enter && (opts?.dismissSubscreens || !opts?.checkTarget)) {
+      opts?.checkTarget?.();
+      const dismissGuard = opts?.dismissSubscreens && guarded ? async () => { await pasteOpts.verifyForeground?.(); pasteOpts.checkTarget?.(); } : undefined;
+      const dismissed = await this.dismissSubscreens(address, dismissGuard);
+      if (dismissed === "blocked") throw new Error("它开着一个面板，消息没送进去：先在终端里按 Esc 或 q 关掉再发");
+      opts?.checkTarget?.();
     }
     const t = this.terminals.get(address);
     const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : wrapped);
     if (harness) pasteOpts.harness = harness;
-    let pasted = false;
-    try { await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts); pasted = true; }
-    catch (err) { if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; }
-    if (pasted) {
-      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(pasteOpts.verifyForeground), isShell: this.isShell(address) })) {
-        await confirmPasteSubmitted({
-          text, harness,
-          canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); const st = cur ? HcAdapter.status(cur) : "unknown"; return Boolean(cur && cur.state === "live" && !this.isShell(address) && (st === "idle" || st === "done")); },
-          snapshot: async () => (await this.screens.snapshot(address, 0).catch(() => null))?.text ?? null,
-          sendEnter: async () => { const cur = this.terminals.get(address); await this.screens.input(address, "\r", cur?.cols, cur?.rows, false); },
-          detectInteraction: (s) => Boolean(detectScreenInteraction(s, { harness })), isApprovalOrQuestion: isInteractiveApprovalOrQuestion, endsInPanel,
-        });
-      }
-      return;
-    }
+    const rawSt = t ? HcAdapter.status(t) : "unknown";
+    if (await runVerifiedHcPaste({
+      text, enter, harness, opts, pasteOpts, inspected: Boolean(inspected),
+      initialRawStatus: rawSt, initialEffectiveStatus: opts?.getStatus?.() ?? rawSt,
+      getTerminal: () => { const cur = this.terminals.get(address); return { isLive: cur?.state === "live", isShell: this.isShell(address), rawStatus: cur ? HcAdapter.status(cur) : "unknown", cols: cur?.cols, rows: cur?.rows }; },
+      paste: (cols, rows) => this.screens.paste(address, text, cols, rows, enter, pasteOpts),
+      snapshot: async () => (await this.screens.snapshot(address, 0).catch(() => null))?.text ?? null,
+      sendRawEnter: (cols, rows) => this.screens.input(address, "\r", cols, rows, false),
+      detectInteraction: (s) => Boolean(detectScreenInteraction(s, { harness })), isApprovalOrQuestion: isInteractiveApprovalOrQuestion, endsInPanel,
+    })) return;
     if (this.isShell(address)) throw new Error("agent exited to shell");
     if (enter) {
       try { await run(this.hcBin, ["send", "--force", "--", address, text]); }
@@ -2406,7 +2400,7 @@ export class HcAdapter extends EventEmitter {
    * fast raw input before falling back to `hc keys`. Never sends anything into `"blocked"` /
    * approval prompts or working turns, and stops early when the screen stays unchanged.
    */
-  async dismissSubscreens(address: string): Promise<"viewer" | "pager" | "none" | "blocked"> {
+  async dismissSubscreens(address: string, guard?: () => Promise<void> | void): Promise<"viewer" | "pager" | "none" | "blocked"> {
     const t = this.terminals.get(address);
     const isShell = this.isShell(address);
     if (isShell) return "none";
@@ -2428,6 +2422,7 @@ export class HcAdapter extends EventEmitter {
       if (!det) return firstClosed ?? "none";
       if (!firstClosed) firstClosed = det.kind;
       const settleMs = isSwarmSubscreen(snap.text) ? 140 : 90;
+      if (guard) await guard();
 
       let sentRaw = false;
       if (t) {
@@ -2444,6 +2439,7 @@ export class HcAdapter extends EventEmitter {
         unchangedAttempts = 0;
         continue;
       }
+      if (guard) await guard();
       await run(this.hcBin, ["keys", address, det.dismissAlias]).catch(() => {});
       await new Promise((r) => setTimeout(r, Math.max(120, settleMs)));
       const afterKeys = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
