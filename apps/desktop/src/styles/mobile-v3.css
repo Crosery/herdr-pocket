@@ -71,7 +71,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: #3fb68b;
+  background: var(--mint-text);
   border: 1.5px solid var(--mp-surface);
 }
 
@@ -121,7 +121,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: #3fb68b;
+  background: var(--mint-text);
   flex-shrink: 0;
 }
 
@@ -276,7 +276,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
 }
 
 .mp-v3-host-ic-dot.online {
-  background: #3fb68b;
+  background: var(--mint-text);
 }
 
 .mp-v3-host-footer {
@@ -339,7 +339,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
 }
 
 .mp-v3-fpill .c-run {
-  color: #0169cc;
+  color: var(--primary);
   font-weight: 700;
 }
 
@@ -425,11 +425,11 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
 }
 
 .mp-v3-status-badge.is-working {
-  background: #0169cc;
+  background: var(--primary);
 }
 
 .mp-v3-status-badge.is-done {
-  background: #3fb68b;
+  background: var(--mint-text);
 }
 
 .mp-v3-task-title {
@@ -489,4 +489,448 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   border-radius: 18px;
   padding: 13px 14px;
   box-shadow: var(--mp-shadow);
+}
+
+/* ============================================================================
+ * Experimental Minimalist Mobile Web UI (3-tab floating pill, Sessions Hub,
+ * Calm Assistant Hub, Minimal Settings) — 100% Pocket CSS design tokens.
+ * ============================================================================ */
+
+html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
+  display: none;
+}
+
+.mp-exp-tabbar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
+  width: min(calc(100% - 32px), 328px);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow);
+  z-index: 30;
+}
+
+.mp-exp-tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  height: 48px;
+  border-radius: 999px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+
+.mp-exp-tab-btn:active {
+  transform: scale(0.96);
+}
+
+.mp-exp-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.mp-exp-tab-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mp-exp-tab-badge {
+  position: absolute;
+  top: -5px;
+  right: -12px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
+  border: 1.5px solid var(--surface);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mp-exp-tab-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 13px;
+}
+
+.mp-exp-hub {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mp-exp-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px) 16px 6px;
+}
+
+.mp-shell.has-top-banner .mp-exp-topbar {
+  padding-top: 10px;
+}
+
+.mp-exp-online-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--faint);
+  flex-shrink: 0;
+}
+
+.mp-exp-online-dot.is-online {
+  background: var(--mint-text);
+}
+
+.mp-exp-host-strip,
+.mp-exp-bot-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px 16px 6px;
+}
+
+.mp-exp-host-strip::-webkit-scrollbar,
+.mp-exp-bot-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.mp-exp-host-chip {
+  flex-shrink: 0;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mp-exp-host-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--primary);
+  color: var(--accent-text);
+}
+
+.mp-exp-host-chip-main,
+.mp-exp-host-chip-more {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+}
+
+.mp-exp-host-chip-more {
+  width: 24px;
+  height: 24px;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--muted);
+}
+
+.mp-exp-bot-chip {
+  appearance: none;
+  flex-shrink: 0;
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mp-exp-bot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.mp-exp-bot-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.mp-exp-queue-pill-wrap {
+  position: sticky;
+  top: 6px;
+  z-index: 12;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  margin-bottom: -28px;
+}
+
+.mp-exp-queue-pill {
+  pointer-events: auto;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--on-primary);
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+
+/* Calm Assistant Hub */
+.mp-exp-asst-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mp-exp-asst-header {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px) 14px 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--divider);
+}
+
+.mp-shell.has-top-banner .mp-exp-asst-header {
+  padding-top: 8px;
+}
+
+.mp-exp-asst-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+}
+
+.mp-exp-asst-center {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.mp-exp-asst-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mp-exp-bell-btn {
+  appearance: none;
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mp-exp-bell-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--primary);
+  border: 1.5px solid var(--surface);
+}
+
+.mp-exp-ws-pill {
+  appearance: none;
+  align-self: center;
+  height: 29px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mp-exp-asst-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mp-exp-asst-body .assistant-pane-header {
+  display: none;
+}
+
+.mp-exp-room-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mp-exp-room-bar {
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+}
+
+.mp-exp-room-bubble {
+  align-self: flex-start;
+  max-width: 84%;
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--ink);
+}
+
+.mp-exp-room-bubble.is-user {
+  align-self: flex-end;
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+}
+
+.mp-exp-room-composer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 82px);
+  background: var(--surface);
+  border-top: 1px solid var(--divider);
+}
+
+.mp-exp-modal-item {
+  appearance: none;
+  width: 100%;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mp-exp-modal-item.active {
+  background: var(--accent-soft);
+  border-color: var(--primary);
+}
+
+/* Minimal Settings */
+.mp-exp-settings-hero {
+  margin-top: 12px;
+  padding: 14px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow-sm);
+}
+
+.mp-exp-group {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+
+.mp-exp-row {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--divider);
+  background: transparent;
+  color: var(--ink);
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mp-exp-row:first-child {
+  border-top: 0;
+}
+
+.mp-exp-row:active {
+  background: var(--surface-2);
 }

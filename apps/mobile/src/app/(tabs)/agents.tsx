@@ -13,7 +13,7 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { PocketActionSheet, PocketDialog, PocketSearch, type SheetAction } from "../../components/pocket";
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
-import { AgentsHubV3 } from "../../components/AgentsHubV3";
+import { ExperimentalSessionsHub } from "../../components/experimental/ExperimentalSessionsHub";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../../components/MobileSmartSearchResults";
 import { buildAlmaSpacePills } from "../../lib/almaMobile";
@@ -132,7 +132,7 @@ function countsLine(c: Record<AgentStatus, number>): string {
 
 export default function AgentsHub() {
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  if (mobileUiV3) return <AgentsHubV3 />;
+  if (mobileUiV3) return <ExperimentalSessionsHub />;
   return <ClassicAgentsHub />;
 }
 
@@ -172,7 +172,7 @@ function ClassicAgentsHub() {
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [menu, setMenu] = useState<Agent | null>(null);
-  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; name: string; count: number } | null>(null);
+  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; spaceId?: string; name: string; count: number } | null>(null);
   const [deletingSpace, setDeletingSpace] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const qc = useQueryClient();
@@ -517,7 +517,7 @@ function ClassicAgentsHub() {
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`关闭空间 ${g.space}`}
-                    onPress={() => setDeleteSpaceTarget({ host: g.host, name: g.space!, count: g.total })}
+                    onPress={() => setDeleteSpaceTarget({ host: g.host, spaceId: (g.data[0] as (Agent & { spaceId?: string }) | undefined)?.spaceId, name: g.space!, count: g.total })}
                     hitSlop={6}
                     style={({ pressed }) => ({
                       width: 32,
@@ -897,7 +897,7 @@ function ClassicAgentsHub() {
               setToast("找不到在线电脑，无法关闭空间");
               return;
             }
-            setDeleteSpaceTarget({ host: targetHost, name, count: matchAgents.length });
+            setDeleteSpaceTarget({ host: targetHost, spaceId: (matchAgents[0] as (Agent & { spaceId?: string }) | undefined)?.spaceId, name, count: matchAgents.length });
           },
         }}
       />
@@ -922,7 +922,7 @@ function ClassicAgentsHub() {
               const tgt = deleteSpaceTarget;
               if (!tgt || deletingSpace) return;
               setDeletingSpace(true);
-              void call(tgt.host, "space.delete", { spaceName: tgt.name })
+              void call(tgt.host, "space.delete", { spaceId: tgt.spaceId || tgt.name, spaceName: tgt.name })
                 .then(() => {
                   if (activeSpace === tgt.name) setSpaceFilter(null);
                   setDeleteSpaceTarget(null);

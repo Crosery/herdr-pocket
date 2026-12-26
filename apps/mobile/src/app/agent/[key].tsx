@@ -1,7 +1,7 @@
 import { noticeIdentity } from "@herdr-pocket/protocol";
 import { noticeDestination } from "../../lib/noticeDestination";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
-import { Pressable, ScrollView, TextInput as RNTextInput, View } from "react-native";
+import { Pressable, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
@@ -11,19 +11,20 @@ import { useQuery } from "@tanstack/react-query";
 import { resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
+import { ExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
-import { PocketActionSheet, PocketButton, PocketSegmented, PocketSheet, PocketSpinner, type SheetAction } from "../../components/pocket";
-import { allAgents, useLive, useSettings } from "../../lib/store";
+import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
+import { useLive, useSettings } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
-import { agentSpace, agentTitle, basename, canUseMobileChatUi, money, relTime } from "../../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
 import {
   recordMobileAgentViewMode,
   recordMobileFocusPosition,
@@ -163,6 +164,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
+  const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
   const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
@@ -172,7 +174,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     (s) => s.state.agentViewModes?.[agent.key] ?? s.state.defaultAgentViewMode,
   );
   const [tab, setTabState] = useState<Tab>(() =>
-    resolveMobileAgentSurfaceMode(agent.key, chatAllowed, initialTab),
+    resolveMobileAgentSurfaceMode(agent.key, chatAllowed, initialTab ?? defaultAgentMode),
   );
   const setTab = useCallback(
     (next: Tab) => {
@@ -209,13 +211,11 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   );
   const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
   const [rewindRequest, setRewindRequest] = useState<{ eventId: string; seq: number } | null>(null);
-  const [v3MenuOpen, setV3MenuOpen] = useState(false);
-  const [v3SwitcherOpen, setV3SwitcherOpen] = useState(false);
   const [composerCommand, setComposerCommand] = useState<ComposerExternalCommand | null>(null);
   const triggerComposerCommand = useCallback((kind: ComposerExternalCommand["kind"]) => {
     setTab("chat");
     setComposerCommand((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
-  }, []);
+  }, [setTab]);
   const handleRewindToMessage = useCallback((eventId: string) => {
     setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
@@ -262,8 +262,6 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   }, [agent.key, agent.deviceId, agent.status, agent.turn, agent.where]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
-  const v3WorkspaceLabel = agent.where || basename(agent.cwd) || "";
-  const v3Subtitle = [v3HostName, v3WorkspaceLabel].filter(Boolean).join(" · ");
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
   const buttons: { value: Tab; label: string }[] = [
     ...(chatAllowed ? [{ value: "chat" as const, label: "对话" }] : []),
@@ -273,38 +271,6 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     { value: "info", label: "信息" },
   ];
 
-  const v3MenuActions: SheetAction[] = useMemo(() => {
-    const list: SheetAction[] = [
-      ...(chatAllowed
-        ? [{ key: "tab-chat", label: "对话", sub: tab === "chat" ? "当前视图" : "返回消息对话流", icon: "message-text-outline" as const, onPress: () => setTab("chat") }]
-        : []),
-      { key: "tab-term", label: "终端", sub: tab === "terminal" ? "当前视图" : "查看实时终端画面", icon: "console", onPress: () => setTab("terminal") },
-      { key: "tab-files", label: "文件", sub: tab === "files" ? "当前视图" : "浏览项目工作区文件", icon: "folder-outline", onPress: () => setTab("files") },
-      ...(showRuntimeTab
-        ? [{ key: "tab-subs", label: `实例 (${runtimeTotal})`, sub: "任务、进程、监听端口与子代理", icon: "source-branch" as const, onPress: () => setTab("subs") }]
-        : []),
-      { key: "tab-info", label: "信息", sub: "会话参数、目录与费用", icon: "information-outline", onPress: () => setTab("info") },
-      {
-        key: "portals",
-        label: portalItems.length > 0 ? `回传窗口 (${portalItems.length})` : "回传窗口",
-        sub: portalItems.length > 0 ? "查看电脑端实时回传应用" : "管理或预览回传窗口",
-        icon: "monitor-share",
-        onPress: () => {
-          setPortalFocus(null);
-          setPortalOpen(true);
-        },
-      },
-      ...(!agent.isShell
-        ? [
-            { key: "model", label: "切换模型", sub: agent.model || "选择当前会话模型", icon: "tune-variant" as const, onPress: () => triggerComposerCommand("model") },
-            { key: "thinking", label: "思考等级", sub: "调整推理深度", icon: "brain" as const, onPress: () => triggerComposerCommand("thinking") },
-            { key: "usage", label: "用量与上下文", sub: "查看上下文占用与缓存命中", icon: "gauge" as const, onPress: () => triggerComposerCommand("usage") },
-          ]
-        : []),
-    ];
-    return list;
-  }, [tab, showRuntimeTab, runtimeTotal, portalItems.length, agent.isShell, agent.model, triggerComposerCommand]);
-
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   // PocketStackHeader enforces minHeight: insets.top + 52 (which can exceed NativeStackView's initial 44pt estimate).
@@ -312,101 +278,30 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
 
   return (
     <PageBackground>
-      {/* Classic uses stack bar + slim context row; V3 renders a minimal single-row header. */}
+      {/* Classic uses stack bar + slim context row; Experimental renders compact 1-row chrome with 1-tap mode toggle. */}
       <Stack.Screen options={{ headerShown: !mobileUiV3, title: agentTitle(agent) }} />
       {mobileUiV3 ? (
-        <View
-          style={{
-            flexShrink: 0,
-            paddingTop: insets.top + 6,
-            paddingBottom: 8,
-            paddingLeft: padLeft,
-            paddingRight: padRight,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 10,
+        <ExperimentalSessionChrome
+          agent={agent}
+          tab={tab}
+          chatAllowed={chatAllowed}
+          padLeft={padLeft}
+          padRight={padRight}
+          topInset={insets.top}
+          hostName={v3HostName}
+          runtimeTotal={runtimeTotal}
+          portalCount={portalItems.length}
+          switcherCount={switcherAgents.length}
+          switcherA11y={`切换 Agent（共 ${switcherAgents.length} 个）`}
+          switcherIcon={<MaterialCommunityIcons name="layers-outline" size={14} color={p.muted} />}
+          menuIcon={<MaterialCommunityIcons name="dots-horizontal" size={19} color={p.ink} />}
+          onSelectTab={setTab}
+          onOpenPortals={() => {
+            setPortalFocus(null);
+            setPortalOpen(true);
           }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="返回"
-            onPress={() => {
-              if (router.canGoBack()) router.back();
-              else router.replace("/agents");
-            }}
-            style={({ pressed }) => ({
-              width: 38,
-              height: 38,
-              borderRadius: 19,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-            })}
-          >
-            <MaterialCommunityIcons name="chevron-left" size={22} color={p.ink} />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${agentTitle(agent)}，点按打开视图与会话菜单`}
-            onPress={() => setV3MenuOpen(true)}
-            style={{ flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center", gap: 1 }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, maxWidth: "100%" }}>
-              <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={18} />
-              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
-                {agentTitle(agent)}
-              </Text>
-            </View>
-            {v3Subtitle ? (
-              <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>
-                {v3Subtitle}
-              </Text>
-            ) : null}
-          </Pressable>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="会话菜单（终端、文件、模型、用量）"
-              onPress={() => setV3MenuOpen(true)}
-              style={({ pressed }) => ({
-                width: 38,
-                height: 38,
-                borderRadius: 19,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? p.surface3 : p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="dots-horizontal" size={20} color={p.ink} />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`切换 Agent（共 ${switcherAgents.length} 个）`}
-              onPress={() => setV3SwitcherOpen(true)}
-              style={({ pressed }) => ({
-                height: 36,
-                paddingHorizontal: 10,
-                borderRadius: radius.pill,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-                backgroundColor: pressed ? p.surface3 : p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="layers-outline" size={15} color={p.muted} />
-              <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.ink, lineHeight: 16 }}>
-                {switcherCount}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+          onTriggerComposerCommand={triggerComposerCommand}
+        />
       ) : null}
       <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
         {mobileUiV3 ? (
@@ -555,21 +450,6 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           />
         ) : null}
       </PocketKeyboardAvoidingView>
-      {v3MenuOpen ? (
-        <PocketActionSheet
-          visible
-          onDismiss={() => setV3MenuOpen(false)}
-          title={agentTitle(agent)}
-          sub={v3Subtitle || undefined}
-          actions={v3MenuActions}
-        />
-      ) : null}
-      {v3SwitcherOpen ? (
-        <V3SessionSwitcherSheet
-          currentAgentKey={agent.key}
-          onDismiss={() => setV3SwitcherOpen(false)}
-        />
-      ) : null}
       {portalOpen ? (
         <MobilePortalModal
           visible
@@ -601,75 +481,6 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
         />
       ) : null}
     </PageBackground>
-  );
-}
-
-/** Mounted ONLY while the V3 session switcher sheet is open, isolating `useLive.agents` from MainDetail. */
-function V3SessionSwitcherSheet({
-  currentAgentKey,
-  onDismiss,
-}: {
-  currentAgentKey: string;
-  onDismiss: () => void;
-}) {
-  const p = usePalette();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const switcherAgents = useMemo(() => {
-    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === currentAgentKey);
-    return list.sort((a, b) => Number(b.key === currentAgentKey) - Number(a.key === currentAgentKey) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  }, [agentsByHost, currentAgentKey]);
-
-  return (
-    <PocketSheet
-      visible
-      onDismiss={onDismiss}
-      title={`切换会话 (${switcherAgents.length})`}
-      sub="点按快速切到其他运行中的 Agent"
-      scroll={false}
-    >
-      <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
-        {switcherAgents.map((a) => {
-          const active = a.key === currentAgentKey;
-          const eff = effectiveAgentStatus(a);
-          const dotColor = eff === "blocked" ? p.almaDotBlocked : eff === "working" ? p.almaDotWorking : p.faint;
-          const hostName = devices[a.deviceId]?.name ?? a.deviceId;
-          return (
-            <Pressable
-              key={a.key}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              onPress={() => {
-                onDismiss();
-                if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
-              }}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-                borderRadius: radius.md,
-                backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                borderWidth: 1,
-                borderColor: active ? p.primary : p.divider,
-              })}
-            >
-              <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
-                  {agentTitle(a)}
-                </Text>
-                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                  {[hostName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
-                </Text>
-              </View>
-              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />
-            </Pressable>
-          );
-        })}
-      </ScrollView>
-    </PocketSheet>
   );
 }
 

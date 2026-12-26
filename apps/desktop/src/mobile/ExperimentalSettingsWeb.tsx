@@ -1,0 +1,366 @@
+/**
+ * Clever Minimal Settings Screen for Experimental H5 / HarmonyOS Mobile UI (`mobileUiV3`).
+ * Mirrors Native `ExperimentalSettingsScreen.tsx`:
+ * - Promoted Top Hero Card: `默认会话视图` (`对话视图` | `终端视图`) persisted in `settingsStore.defaultAgentMode`.
+ * - Exactly 4 clean inset-grouped sections (`电脑与连接`, `外观与提醒`, `对话与助理`, `关于与诊断`),
+ *   1-tap switch back to Classic UI, progressive disclosure on notifications & voice, zero native OS controls, zero emojis.
+ */
+import { useState } from "react";
+import { Bell, ChevronLeft, ChevronRight, Info, Laptop, Link2, LogOut, Mic, Palette, QrCode, Sliders, Sparkles, Users, Wifi } from "lucide-react";
+import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
+import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
+import { ActiveAgentIconThemeRow, ActiveThemeRow } from "../components/ThemeStorePanel";
+import { VoiceInputSetup } from "../components/VoiceInput";
+import { appVersion, isH5Web } from "../lib/bridge";
+import { signOut } from "../lib/relay";
+import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
+import { getThemePack, themeStore } from "../lib/themes";
+import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
+import { classifyServerMode } from "../shell/ShellSidebar";
+import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
+import { ExperimentalPane } from "../views/settings/ExperimentalPane";
+import { LogsPane } from "../views/settings/LogsPane";
+import { UpdatesPane } from "../views/settings/Panes";
+import { PluginsPane } from "../views/settings/PluginsPane";
+import { QuotasPane } from "../views/settings/QuotasPane";
+
+export const EXPERIMENTAL_WEB_SETTINGS_SECTIONS = [
+  { id: "computers", title: "电脑与连接", rows: ["paired_hosts"] },
+  { id: "appearance_alerts", title: "外观与提醒", rows: ["appearance_theme", "notifications", "voice_dictation"] },
+  { id: "chat_assistant", title: "对话与助理", rows: ["assistant_team", "display_typography", "experimental_ui"] },
+  { id: "about_diagnostics", title: "关于与诊断", rows: ["diagnostics", "about_updates"] },
+] as const;
+
+type SubSheet = "hosts" | "appearance" | "alerts" | "voice" | "assistant" | "display" | "labs" | "diagnostics" | "about" | null;
+
+const THEME_LABEL: Record<ThemeChoice, string> = { system: "跟随系统", light: "浅色", dark: "深色" };
+const SCALES = [
+  { value: 0.85, label: "小" },
+  { value: 1, label: "标准" },
+  { value: 1.15, label: "大" },
+  { value: 1.3, label: "特大" },
+] as const;
+const LINK_LABELS: Record<string, string> = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "重连中", unauthorized: "授权失效" };
+
+export function ExperimentalSettingsWeb({
+  onPairPhone,
+  onConnectRelay,
+  onSubPaneChange,
+}: {
+  onPairPhone: () => void;
+  onConnectRelay: () => void;
+  onSubPaneChange?: (open: boolean) => void;
+}) {
+  const server = settingsStore.use((s) => s.server);
+  const theme = settingsStore.use((s) => s.theme);
+  const textScale = settingsStore.use((s) => s.textScale);
+  const showShells = settingsStore.use((s) => s.showShells);
+  const notifications = settingsStore.use((s) => s.notifications);
+  const alertSound = settingsStore.use((s) => s.alertSound);
+  const denoise = settingsStore.use((s) => s.denoise);
+  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
+  const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
+  const link = liveStore.use((s) => s.link);
+  const rttMs = liveStore.use((s) => s.rttMs);
+  const devices = liveStore.use((s) => s.devices);
+  const direct = liveStore.use((s) => s.direct);
+  const themeState = themeStore.use((s) => s);
+  const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
+
+  const [sub, setSubState] = useState<SubSheet>(null);
+  const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
+  const [teamModalTab, setTeamModalTab] = useState<"assistant" | "plugins" | "quotas">("assistant");
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+
+  const openSub = (next: SubSheet) => {
+    setSubState(next);
+    onSubPaneChange?.(next !== null);
+  };
+
+  const hosts = Object.values(devices)
+    .filter((d) => d.kind === "host")
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  const onlineHostsCount = hosts.filter((h) => h.online).length;
+  const directCount = Object.keys(direct).length;
+  const serverMode = classifyServerMode(server);
+  const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
+  const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
+
+  if (sub === "assistant" || sub === "labs" || sub === "diagnostics" || sub === "about") {
+    const title =
+      sub === "assistant" ? "助理与团队" : sub === "labs" ? "实验选项" : sub === "diagnostics" ? "连接诊断与日志" : "关于与更新";
+    return (
+      <div className="mp-detail-root">
+        <div className="mp-detail-header">
+          <div className="mp-detail-top">
+            <PocketIconButton size="sm" tooltip="返回设置" onClick={() => openSub(null)}>
+              <ChevronLeft size={18} />
+            </PocketIconButton>
+            <div className="grow truncate" style={{ fontWeight: 800, fontSize: fs(16) }}>{title}</div>
+          </div>
+        </div>
+        <div className="mp-scroll">
+          {sub === "assistant" ? (
+            <div className="stack" style={{ gap: 12 }}>
+              <div className="mp-seg" role="tablist" aria-label="助理与团队分区">
+                {(
+                  [
+                    { id: "assistant", label: "助理" },
+                    { id: "plugins", label: "扩展" },
+                    { id: "quotas", label: "额度" },
+                  ] as const
+                ).map((t) => (
+                  <button key={t.id} type="button" role="tab" aria-selected={teamModalTab === t.id} className={`mp-seg-btn${teamModalTab === t.id ? " active" : ""}`} onClick={() => setTeamModalTab(t.id)}>
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              {teamModalTab === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
+              {teamModalTab === "plugins" ? <PluginsPane embedded initialTab="all" /> : null}
+              {teamModalTab === "quotas" ? <QuotasPane /> : null}
+            </div>
+          ) : null}
+          {sub === "labs" ? <ExperimentalPane /> : null}
+          {sub === "diagnostics" ? <LogsPane /> : null}
+          {sub === "about" ? <UpdatesPane /> : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mp-scroll" data-testid="experimental-settings-web">
+      <h1 className="mp-page-title" style={{ fontWeight: 800 }}>设置</h1>
+      <div className="mp-page-sub">简洁视图 · 随时可切回经典界面</div>
+
+      {/* Promoted Top Hero Card: 默认会话视图 (对话视图 | 终端视图) */}
+      <div className="mp-exp-settings-hero" data-testid="experimental-default-mode-hero">
+        <div className="between" style={{ marginBottom: 8 }}>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: fs(15), color: "var(--ink)" }}>默认会话视图</div>
+            <div className="faint" style={{ fontSize: 12 }}>打开会话时默认展示对话流或终端画面</div>
+          </div>
+        </div>
+        <div className="mp-seg" role="tablist" aria-label="默认会话视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={defaultAgentMode === "chat"}
+            className={`mp-seg-btn${defaultAgentMode === "chat" ? " active" : ""}`}
+            onClick={() => updateSettings({ defaultAgentMode: "chat" })}
+          >
+            对话视图
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={defaultAgentMode === "term"}
+            className={`mp-seg-btn${defaultAgentMode === "term" ? " active" : ""}`}
+            onClick={() => updateSettings({ defaultAgentMode: "term" })}
+          >
+            终端视图
+          </button>
+        </div>
+      </div>
+
+      {/* Section 1: 电脑与连接 */}
+      <div className="mp-section-head"><span>电脑与连接</span></div>
+      <div className="mp-exp-group">
+        <button type="button" className="mp-exp-row" onClick={() => openSub("hosts")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Laptop size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>已配对电脑</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>{onlineHostsCount} 台在线</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+      </div>
+
+      {/* Section 2: 外观与提醒 */}
+      <div className="mp-section-head"><span>外观与提醒</span></div>
+      <div className="mp-exp-group">
+        <button type="button" className="mp-exp-row" onClick={() => openSub("appearance")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Palette size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>外观与主题</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>{THEME_LABEL[theme]} · {activeThemeLabel}</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+        <button type="button" className="mp-exp-row" onClick={() => openSub("alerts")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Bell size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>通知与提醒</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>{notifications ? "已开启" : "已关闭"}</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+        <button type="button" className="mp-exp-row" onClick={() => openSub("voice")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Mic size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>语音与听写</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>{denoise ? "降噪已开启" : "已关闭"}</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+      </div>
+
+      {/* Section 3: 对话与助理 */}
+      <div className="mp-section-head"><span>对话与助理</span></div>
+      <div className="mp-exp-group">
+        <button type="button" className="mp-exp-row" onClick={() => openSub("assistant")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Users size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>助理与团队</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>模型 · 扩展 · 额度</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+        <button type="button" className="mp-exp-row" onClick={() => openSub("display")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Sliders size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>显示与排版</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>{scaleLabel}字号</span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+        <div className="mp-exp-row" data-testid="setting-mobile-ui-v3">
+          <button type="button" className="row grow" style={{ gap: 10, minWidth: 0, border: 0, background: "transparent", padding: 0, textAlign: "left", cursor: "pointer", color: "inherit" }} onClick={() => openSub("labs")}>
+            <Sparkles size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow" style={{ minWidth: 0 }}>
+              <span style={{ display: "block", fontWeight: 700, fontSize: fs(14) }}>实验性界面</span>
+              <span className="faint" style={{ display: "block", fontSize: 12 }}>关闭即刻切回经典界面</span>
+            </span>
+          </button>
+          <PocketSwitch checked={mobileUiV3} onCheckedChange={(v) => updateSettings({ mobileUiV3: v })} label="实验性界面" />
+        </div>
+      </div>
+
+      {/* Section 4: 关于与诊断 */}
+      <div className="mp-section-head"><span>关于与诊断</span></div>
+      <div className="mp-exp-group">
+        <button type="button" className="mp-exp-row" onClick={() => openSub("diagnostics")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Wifi size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>连接诊断</span>
+          </span>
+          <span className="row" style={{ gap: 4, flexShrink: 0 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>
+              {serverMode.label} · {link === "online" && typeof rttMs === "number" ? `${rttMs} ms` : LINK_LABELS[link] ?? link}
+              {directCount > 0 ? ` · ${directCount} 直连` : ""}
+            </span>
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+        <button type="button" className="mp-exp-row" onClick={() => openSub("about")}>
+          <span className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Info size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+            <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>关于与更新</span>
+          </span>
+          <span className="row" style={{ gap: 6, flexShrink: 0 }}>
+            {hasUpdate ? <span className="mp-exp-bot-badge">有新版本</span> : <span className="faint num" style={{ fontSize: 12.5 }}>v{appVersion()} · 协议 v{PROTOCOL_VERSION}</span>}
+            <ChevronRight size={15} className="faint" />
+          </span>
+        </button>
+      </div>
+
+      {/* Modal: 已配对电脑 */}
+      <PocketModal open={sub === "hosts"} onOpenChange={(o) => !o && openSub(null)} title="已配对电脑" subtitle={`${onlineHostsCount}/${hosts.length} 台在线`} width={400}>
+        <div className="stack" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <PocketButton size="sm" variant="soft" onClick={() => { openSub(null); onPairPhone(); }}><QrCode size={14} />配对设备</PocketButton>
+            <PocketButton size="sm" variant="ghost" onClick={() => { openSub(null); onConnectRelay(); }}><Link2 size={14} />切换服务器</PocketButton>
+          </div>
+          {hosts.map((h) => (
+            <div key={h.id} className="mp-exp-modal-item">
+              <span className={`mp-exp-online-dot${h.online ? " is-online" : ""}`} />
+              <span className="grow"><strong>{h.name}</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>{h.online ? "在线" : "离线"}{direct[h.id] ? " · 直连" : ""}</span></span>
+            </div>
+          ))}
+          <PocketButton variant="danger" onClick={() => { openSub(null); setConfirmSignOut(true); }}><LogOut size={14} />退出当前连接</PocketButton>
+        </div>
+      </PocketModal>
+
+      {/* Modal: 外观与主题 (unified ONCE) */}
+      <PocketModal open={sub === "appearance"} onOpenChange={(o) => !o && openSub(null)} title="外观与主题" width={400}>
+        <div className="stack" style={{ gap: 12 }}>
+          <div className="mp-seg" role="tablist" aria-label="明暗模式">
+            {(["system", "light", "dark"] as const).map((t) => (
+              <button key={t} type="button" role="tab" aria-selected={theme === t} className={`mp-seg-btn${theme === t ? " active" : ""}`} onClick={() => updateSettings({ theme: t })}>
+                {THEME_LABEL[t]}
+              </button>
+            ))}
+          </div>
+          <ActiveThemeRow compact onOpenMarketplace={() => { setTeamModalTab("plugins"); openSub("assistant"); }} />
+          <ActiveAgentIconThemeRow compact onOpenMarketplace={() => { setTeamModalTab("plugins"); openSub("assistant"); }} />
+        </div>
+      </PocketModal>
+
+      {/* Modal: 通知与提醒 (Progressive Disclosure) */}
+      <PocketModal open={sub === "alerts"} onOpenChange={(o) => !o && openSub(null)} title="通知与提醒" width={380}>
+        <div className="stack" style={{ gap: 12 }}>
+          <div className="between">
+            <div><div style={{ fontWeight: 700, fontSize: 14 }}>开启通知提醒</div><div className="faint" style={{ fontSize: 12 }}>关闭后隐藏所有提示音与子提醒项</div></div>
+            <PocketSwitch checked={notifications} onCheckedChange={(v) => updateSettings({ notifications: v })} label="开启通知提醒" />
+          </div>
+          {notifications ? (
+            <div className="between" style={{ paddingTop: 10, borderTop: "1px solid var(--divider)" }}>
+              <div><div style={{ fontWeight: 700, fontSize: 14 }}>提示音反馈</div><div className="faint" style={{ fontSize: 12 }}>会话等待确认或长任务完成时轻音提示</div></div>
+              <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="提示音反馈" />
+            </div>
+          ) : null}
+        </div>
+      </PocketModal>
+
+      {/* Modal: 语音与听写 (Progressive Disclosure) */}
+      <PocketModal open={sub === "voice"} onOpenChange={(o) => !o && openSub(null)} title="语音与听写" width={420}>
+        <div className="stack" style={{ gap: 12 }}>
+          <div className="between">
+            <div><div style={{ fontWeight: 700, fontSize: 14 }}>通话降噪与语音增强</div><div className="faint" style={{ fontSize: 12 }}>关闭后隐藏声纹与试听参数</div></div>
+            <PocketSwitch checked={denoise} onCheckedChange={(v) => updateSettings({ denoise: v })} label="通话降噪" />
+          </div>
+          {denoise ? <VoiceInputSetup audioOnly /> : null}
+        </div>
+      </PocketModal>
+
+      {/* Modal: 显示与排版 (Mobile-only typography & shell list toggle) */}
+      <PocketModal open={sub === "display"} onOpenChange={(o) => !o && openSub(null)} title="显示与排版" width={380}>
+        <div className="stack" style={{ gap: 14 }}>
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 8 }}>文字大小</div>
+            <div className="mp-seg" role="tablist" aria-label="文字大小">
+              {SCALES.map((sc) => (
+                <button key={sc.value} type="button" role="tab" aria-selected={Math.abs(textScale - sc.value) < 0.04} className={`mp-seg-btn${Math.abs(textScale - sc.value) < 0.04 ? " active" : ""}`} onClick={() => updateSettings({ textScale: sc.value })}>
+                  {sc.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="between" style={{ paddingTop: 8, borderTop: "1px solid var(--divider)" }}>
+            <div><div style={{ fontWeight: 700, fontSize: 14 }}>显示普通终端</div><div className="faint" style={{ fontSize: 12 }}>在会话列表中包含纯 Shell 终端</div></div>
+            <PocketSwitch checked={showShells} onCheckedChange={(v) => updateSettings({ showShells: v })} label="显示普通终端" />
+          </div>
+        </div>
+      </PocketModal>
+
+      <PocketModal open={confirmSignOut} onOpenChange={setConfirmSignOut} title="退出当前连接？" subtitle="退出后需要重新扫码或配对接入。" width={360}>
+        <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+          <PocketButton variant="ghost" onClick={() => setConfirmSignOut(false)}>取消</PocketButton>
+          <PocketButton variant="danger" onClick={() => { setConfirmSignOut(false); void signOut(); }}>确认退出</PocketButton>
+        </div>
+      </PocketModal>
+    </div>
+  );
+}

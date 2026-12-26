@@ -110,6 +110,8 @@ export interface AppSettings {
   tutorialStatus: TutorialStatus;
   /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, assistant pulse). */
   mobileUiV3: boolean;
+  /** Default view when opening a coding session on mobile (`"chat"` or `"term"`). */
+  defaultAgentMode?: "chat" | "term";
 }
 
 export type SidebarAgentGrouping = "status" | "space" | "recent";
@@ -236,6 +238,7 @@ function writePrefsNow(s: AppSettings): void {
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
     mobileUiV3: s.mobileUiV3,
+    defaultAgentMode: s.defaultAgentMode ?? "chat",
   });
   try {
     if (typeof window !== "undefined") {
@@ -381,7 +384,21 @@ function readLegacySidebarGrouping(): SidebarAgentGrouping {
   return "status";
 }
 
+function readUrlMobileUiV3Override(): boolean | null {
+  try {
+    const search = typeof window !== "undefined" ? window.location?.search : "";
+    if (!search || !search.includes("mobileUiV3=")) return null;
+    const raw = new URLSearchParams(search).get("mobileUiV3");
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // ignore invalid URL search environments
+  }
+  return null;
+}
+
 const saved = loadPrefs();
+const urlMobileUiV3 = readUrlMobileUiV3Override();
 const savedLastServer = typeof saved.lastServer === "string" && saved.lastServer.trim() ? saved.lastServer : null;
 const savedFoldedGroups: string[] = Array.isArray(saved.foldedGroups)
   ? saved.foldedGroups.filter((g): g is string => typeof g === "string")
@@ -457,7 +474,8 @@ export const settingsStore = createStore<AppSettings>({
         ? "done"
         : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
-  mobileUiV3: typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false,
+  mobileUiV3: urlMobileUiV3 ?? (typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false),
+  defaultAgentMode: saved.defaultAgentMode === "term" ? "term" : "chat",
 });
 
 export function applyStatusIndicatorSkinAttribute(skin: StatusIndicatorSkin): void {

@@ -4,6 +4,7 @@ import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } fr
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
+import { ExperimentalTabBar } from "../../components/experimental/ExperimentalTabBar";
 import { useSettings, useLive } from "../../lib/store";
 import {
   clearMobilePendingRemoteFocus,
@@ -111,9 +112,8 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
 }
 
 /**
- * Opaque safe-area backdrop tray for the V3 floating capsule tab bar.
- * Extends solidly down to `bottom: 0` across `insets.bottom` and the horizontal
- * capsule margins so scrolled list items never bleed beneath or beside the pill.
+ * Translucent floating 3-tab pill host for the experimental Mobile UI (`会话 | 助理 | 设置`).
+ * Keeps only a subtle non-interactive safe-area cushion at `bottom: 0` (no opaque box around the pill).
  */
 function V3TabBarWithBackdrop(props: BottomTabBarProps) {
   const p = usePalette();
@@ -124,20 +124,21 @@ function V3TabBarWithBackdrop(props: BottomTabBarProps) {
   return (
     <View
       pointerEvents="box-none"
-      style={{
-        position: "absolute",
-        left: 0,
-        right: 0,
-        bottom: 0,
-        paddingTop: 6,
-        paddingBottom: v3Bar.bottomOffset,
-        paddingHorizontal: 14,
-        backgroundColor: p.page,
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: p.divider,
-      }}
+      style={{ position: "absolute", left: 0, right: 0, bottom: 0 }}
     >
-      <BottomTabBar {...props} />
+      <View
+        pointerEvents="none"
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: insets.bottom > 0 ? Math.round(insets.bottom * 0.5) : 0,
+          backgroundColor: p.page,
+          opacity: 0.72,
+        }}
+      />
+      <ExperimentalTabBar {...props} bottomOffset={v3Bar.bottomOffset} barHeight={v3Bar.barHeight} />
     </View>
   );
 }
