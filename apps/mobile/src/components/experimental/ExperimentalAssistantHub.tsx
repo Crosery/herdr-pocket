@@ -4,7 +4,7 @@
  * - Compact `工作空间` live pill below header opening tabbed Workspace sheet (`活跃会话 · 浏览器 · 桌面 · 文件`).
  * - Zero detached project-manager banner inside chat stream; supports Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`).
  */
-import { useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { ActivityIndicator, Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -202,11 +202,33 @@ export function ExperimentalAssistantHub({
     }
   };
 
+  const roomDraftVersionRef = useRef(0);
+  const activeRoomIdRef = useRef<string | null>(activeRoom?.roomId ?? null);
+  if (activeRoomIdRef.current !== (activeRoom?.roomId ?? null)) {
+    activeRoomIdRef.current = activeRoom?.roomId ?? null;
+    roomDraftVersionRef.current += 1;
+  }
+
+  const handleRoomDraftChange = (next: string) => {
+    roomDraftVersionRef.current += 1;
+    setRoomDraft(next);
+  };
+
   const handleSendRoom = async () => {
     if (!activeRoom || !roomDraft.trim()) return;
+    const targetRoomId = activeRoom.roomId;
     const text = roomDraft.trim();
+    const sendVersion = ++roomDraftVersionRef.current;
     setRoomDraft("");
-    try { await sendMobileBotRoomMessage(activeRoom.roomId, text); } catch (err) { onError((err as Error).message || "发送失败"); }
+    try {
+      await sendMobileBotRoomMessage(targetRoomId, text);
+    } catch (err) {
+      if (activeRoomIdRef.current === targetRoomId && roomDraftVersionRef.current === sendVersion) {
+        roomDraftVersionRef.current += 1;
+        setRoomDraft(text);
+      }
+      onError((err as Error).message || "发送失败");
+    }
   };
 
   const openAgentRoute = (agent: Agent, tab: "chat" | "files" = "chat") => {
@@ -295,13 +317,13 @@ export function ExperimentalAssistantHub({
             })}
           </ScrollView>
           <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: v3Bar.composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
-            <TextInput value={roomDraft} onChangeText={setRoomDraft} placeholder={`在「${activeRoom.name}」发消息…`} placeholderTextColor={p.faint} style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 14.5, paddingVertical: 6 }} />
+            <TextInput testID="experimental-room-input" value={roomDraft} onChangeText={handleRoomDraftChange} placeholder={`在「${activeRoom.name}」发消息…`} placeholderTextColor={p.faint} style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 14.5, paddingVertical: 6 }} />
             {sendingRoomId === activeRoom.roomId ? (
-              <Pressable accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId)} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
+              <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message || "停止失败"))} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
                 <MaterialCommunityIcons name="stop" size={16} color={p.error} />
               </Pressable>
             ) : (
-              <Pressable accessibilityRole="button" accessibilityLabel="发送到协作房间" disabled={!roomDraft.trim()} onPress={() => void handleSendRoom()} style={[styles.sendCircle, { backgroundColor: roomDraft.trim() ? p.primary : p.surface3 }]}>
+              <Pressable testID="experimental-room-send-btn" accessibilityRole="button" accessibilityLabel="发送到协作房间" disabled={!roomDraft.trim()} onPress={() => void handleSendRoom()} style={[styles.sendCircle, { backgroundColor: roomDraft.trim() ? p.primary : p.surface3 }]}>
                 <MaterialCommunityIcons name="arrow-up" size={18} color={roomDraft.trim() ? p.onPrimary : p.faint} />
               </Pressable>
             )}

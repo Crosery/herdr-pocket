@@ -121,6 +121,8 @@ const botStoreMod = await import("../src/lib/mobileProjectBotClient.ts");
 const collab = await import("../src/lib/mobileBotCollaborationClient.ts");
 const spaceDeleteMod = await import("../src/lib/mobileSpaceDelete.ts");
 const sessionsHubMod = await import("../src/components/experimental/ExperimentalSessionsHub.tsx");
+const assistantHubMod = await import("../src/components/experimental/ExperimentalAssistantHub.tsx");
+const { makePalette } = await import("../src/theme/tokens.ts");
 
 const FORBIDDEN_POST_KEYS = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"] as const;
 
@@ -457,5 +459,311 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
 
     assert.equal(relayCalls.length, 1);
     assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceId: "a1", spaceName: "notes" } });
+  });
+
+  test("4. Mobile room 503 resilience (DELETE/POST/stop), monotonic out-of-order guards, and ExperimentalAssistantHub versioned draft restoration", async () => {
+    collab.useMobileBotCollaboration.getState().reset();
+    const rooms = new Map<string, ProtocolBotRoomRecord & { busy?: boolean }>();
+    const msgsMap = new Map<string, ProtocolBotRoomMessage[]>();
+    let failMethod: "DELETE" | "POST_MSG" | "POST_STOP" | null = null;
+    let failStatus = 503;
+    const gates = {
+      holdGet: null as (() => void) | null,
+      onGetHeld: null as (() => void) | null,
+      holdList: null as (() => void) | null,
+      onListHeld: null as (() => void) | null,
+      holdStop: null as (() => void) | null,
+      onStopHeld: null as (() => void) | null,
+      holdPost: null as (() => void) | null,
+      onPostHeld: null as (() => void) | null,
+      releaseFailPost: null as (() => void) | null,
+      onFailPostEntered: null as (() => void) | null,
+    };
+    let getPollCount = 0;
+    let postMsgCount = 0;
+
+    const mockFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const p = url.pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : {};
+
+      if (p === BOT_ROOMS_API_PREFIX && method === "GET") {
+        const snap = [...rooms.values()].map((r) => ({ ...r }));
+        if (gates.onListHeld) {
+          const mark = gates.onListHeld;
+          gates.onListHeld = null;
+          mark();
+          await new Promise<void>((r) => { gates.holdList = r; });
+        }
+        return new Response(JSON.stringify({ rooms: snap }), { status: 200 });
+      }
+      if (p === BOT_ROOMS_API_PREFIX && method === "POST") {
+        const roomId = `mr-${rooms.size + 1}`;
+        const rec: ProtocolBotRoomRecord & { busy?: boolean } = {
+          roomId, name: String(body.name || "移动室"), memberBotIds: body.memberBotIds ?? ["bot-pm"],
+          leadBotId: body.leadBotId ?? "bot-pm", replyMode: body.replyMode ?? "lead",
+          sequence: 0, stoppedThroughSequence: 0, busy: false, createdAt: 100, updatedAt: 100,
+        };
+        rooms.set(roomId, rec);
+        msgsMap.set(roomId, []);
+        return new Response(JSON.stringify({ room: { ...rec } }), { status: 201 });
+      }
+      const msgMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/messages$/);
+      if (msgMatch && method === "GET") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        getPollCount += 1;
+        const roomSnap = rooms.get(id) ? { ...rooms.get(id)! } : undefined;
+        const msgSnap = [...(msgsMap.get(id) ?? [])];
+        if (gates.onGetHeld) {
+          const mark = gates.onGetHeld;
+          gates.onGetHeld = null;
+          mark();
+          await new Promise<void>((r) => { gates.holdGet = r; });
+        }
+        if (!roomSnap) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+        return new Response(JSON.stringify({ room: roomSnap, messages: msgSnap, hasMore: false }), { status: 200 });
+      }
+      if (msgMatch && method === "POST") {
+        postMsgCount += 1;
+        const id = decodeURIComponent(msgMatch[1]!);
+        if (failMethod === "POST_MSG") return new Response(JSON.stringify({ error: { message: "网关临时不可用" } }), { status: failStatus });
+        const room = rooms.get(id)!;
+        const seq = room.sequence + 1;
+        room.sequence = seq;
+        room.busy = true;
+        room.updatedAt = 200 + seq;
+        const userMessage: ProtocolBotRoomMessage = { messageId: `mu-${seq}`, roomId: id, sequence: seq, role: "user", text: String(body.text), createdAt: 200 + seq };
+        msgsMap.get(id)!.push(userMessage);
+        const roomSnap = { ...room };
+        if (gates.onPostHeld) {
+          const mark = gates.onPostHeld;
+          gates.onPostHeld = null;
+          mark();
+          await new Promise<void>((r) => { gates.holdPost = r; });
+        }
+        return new Response(JSON.stringify({
+          room: roomSnap,
+          message: userMessage,
+          handoffs: [{ runId: `run-${seq}`, status: "running", fromBotId: "@viewer", toBotId: "bot-pm", kind: "question", text: userMessage.text, roomId: id, sequence: seq, depth: 1, createdAt: 200, updatedAt: 200 }],
+          deduplicated: false,
+        }), { status: 201 });
+      }
+      const stopMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/stop$/);
+      if (stopMatch && method === "POST") {
+        const id = decodeURIComponent(stopMatch[1]!);
+        if (failMethod === "POST_STOP") return new Response(JSON.stringify({ error: { message: "停止失败 503" } }), { status: failStatus });
+        const room = rooms.get(id)!;
+        room.stoppedThroughSequence = room.sequence;
+        room.busy = false;
+        room.updatedAt += 10;
+        const snap = { ...room };
+        if (gates.onStopHeld) {
+          const mark = gates.onStopHeld;
+          gates.onStopHeld = null;
+          mark();
+          await new Promise<void>((r) => { gates.holdStop = r; });
+        }
+        return new Response(JSON.stringify({ room: snap }), { status: 200 });
+      }
+      const delMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)$/);
+      if (delMatch && method === "DELETE") {
+        const id = decodeURIComponent(delMatch[1]!);
+        if (failMethod === "DELETE") return new Response(JSON.stringify({ error: { message: "删除网关失败" } }), { status: failStatus });
+        if (!rooms.has(id)) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+        rooms.delete(id);
+        msgsMap.delete(id);
+        return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }) as typeof fetch;
+
+    const opts = { server: "https://pocket.example.com", token: "tok", fetchImpl: mockFetch };
+    const created = await collab.createMobileBotRoom({ name: "移动守护室", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" }, opts);
+    const id = created.roomId;
+    rooms.get(id)!.sequence = 1;
+    msgsMap.get(id)!.push({ messageId: "orig-1", roomId: id, sequence: 1, role: "user", text: "原有内容", createdAt: 101 });
+    await collab.loadMobileBotRoomMessages(id, opts);
+
+    // (1) POST 503 rolls back ONLY the failed optimistic bubble, leaving relay/mobile 1/1 & sendingRoomId=null
+    failMethod = "POST_MSG";
+    await assert.rejects(() => collab.sendMobileBotRoomMessage(id, "发送应失败", opts));
+    failMethod = null;
+    await collab.loadMobileBotRoomMessages(id, opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom[id]?.length, 1, "failed POST 503 must roll back optimistic bubble");
+    assert.equal(collab.useMobileBotCollaboration.getState().sendingRoomId, null);
+
+    // (2) DELETE 503/403 keeps room & messages intact without writing tombstone
+    failMethod = "DELETE";
+    failStatus = 503;
+    await assert.rejects(() => collab.deleteMobileBotRoom(id, opts));
+    failStatus = 403;
+    await assert.rejects(() => collab.deleteMobileBotRoom(id, opts));
+    failMethod = null;
+    failStatus = 503;
+    await collab.loadMobileBotRooms(opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === id), true, "failed DELETE 503/403 must keep room intact");
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom[id]?.length, 1);
+
+    // (3) Out-of-order GETs: stale seq=1/busy=false cannot regress seq=2/busy=true
+    const staleIdleHeld = new Promise<void>((r) => { gates.onGetHeld = r; });
+    const staleIdlePromise = collab.loadMobileBotRoomMessages(id, opts);
+    await staleIdleHeld;
+    rooms.get(id)!.sequence = 2;
+    rooms.get(id)!.busy = true;
+    msgsMap.get(id)!.push({ messageId: "m-2", roomId: id, sequence: 2, role: "user", text: "移动端新轮", createdAt: 102 });
+    await collab.loadMobileBotRoomMessages(id, opts);
+    gates.holdGet?.();
+    await staleIdlePromise;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.sequence, 2);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, true);
+
+    // (4) POST /stop 503 rejects, preserves busy=true, and keeps polling alive
+    const stopPoll = collab.startMobileBotRoomMessageSync(id, { ...opts, intervalMs: 25, maxCycles: 10 });
+    failMethod = "POST_STOP";
+    await assert.rejects(() => collab.stopMobileBotRoom(id, opts));
+    failMethod = null;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, true);
+    const pollsBefore = getPollCount;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(getPollCount > pollsBefore, "mobile POST /stop 503 must NOT cancel active room sync");
+    stopPoll();
+
+    // (5) Out-of-order same-seq busy GET after stop, late stop ACK after busy send, and late send ACK after stop
+    const staleBusyHeld = new Promise<void>((r) => { gates.onGetHeld = r; });
+    const staleBusyPromise = collab.loadMobileBotRoomMessages(id, opts);
+    await staleBusyHeld;
+    await collab.stopMobileBotRoom(id, opts);
+    gates.holdGet?.();
+    await staleBusyPromise;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, false);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.stoppedThroughSequence, 2);
+
+    const lateStopHeld = new Promise<void>((r) => { gates.onStopHeld = r; });
+    const lateStopPromise = collab.stopMobileBotRoom(id, opts);
+    await lateStopHeld;
+    await collab.sendMobileBotRoomMessage(id, "启动新轮", opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, true);
+    gates.holdStop?.();
+    await lateStopPromise;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, true, "late stop ACK must not clobber newer busy send");
+
+    const latePostHeld = new Promise<void>((r) => { gates.onPostHeld = r; });
+    const latePostPromise = collab.sendMobileBotRoomMessage(id, "迟到发言", opts);
+    await latePostHeld;
+    await collab.stopMobileBotRoom(id, opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, false);
+    gates.holdPost?.();
+    await latePostPromise;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === id)?.busy, false, "late send ACK must not clobber newer stop");
+
+    // (6) Stale GET /bot-rooms preserves room created after list request started
+    const staleListHeld = new Promise<void>((r) => { gates.onListHeld = r; });
+    const staleListPromise = collab.loadMobileBotRooms(opts);
+    await staleListHeld;
+    const secondRoom = await collab.createMobileBotRoom({ name: "并发新房", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" }, opts);
+    gates.holdList?.();
+    await staleListPromise;
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === secondRoom.roomId), true);
+
+    // (7) Real compiled ExperimentalAssistantHub interactive draft restoration (room identity + post-send edit version, never auto-resend) & composer stop error catch
+    const prevGlobalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      storeMod.useSettings.setState({ server: "https://pocket.example.com" });
+      collab.useMobileBotCollaboration.getState().setActiveRoomId(id);
+      const errors: string[] = [];
+      const hubProps = {
+        palette: makePalette(false),
+        assistantName: "小羊",
+        online: true,
+        busy: false,
+        busyLabel: null,
+        renderCompanion: () => null,
+        renderChatBody: () => null,
+        renderComposer: () => null,
+        onOpenPicker: () => {},
+        onError: (msg: string) => { errors.push(msg); },
+        onSendFollowUp: async () => true,
+      };
+
+      // Case 7a: POST 503 with no post-send input in same room -> restores draft & does NOT auto-resend
+      host.reset();
+      failMethod = "POST_MSG";
+      const postBefore7a = postMsgCount;
+      let tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      let input = findNodes(tree, (n) => n.tag === "TextInput" && n.props.testID === "experimental-room-input")[0]!;
+      assert.ok(input, "expected room TextInput");
+      (input.props.onChangeText as (t: string) => void)("应保留的草稿");
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      const sendBtn = findNodes(tree, (n) => n.tag === "Pressable" && n.props.testID === "experimental-room-send-btn")[0]!;
+      assert.ok(sendBtn, "expected room send Pressable");
+      (sendBtn.props.onPress as () => void)();
+      await new Promise((r) => setTimeout(r, 25));
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      input = findNodes(tree, (n) => n.tag === "TextInput" && n.props.testID === "experimental-room-input")[0]!;
+      assert.equal(input.props.value, "应保留的草稿", "failed POST 503 must restore draft when user has not edited in the same room");
+      assert.equal(postMsgCount - postBefore7a, 1, "must NEVER auto-resend failed room message");
+      assert.equal(errors.length, 1);
+
+      // Case 7b: user types new text while POST is failing -> must NOT overwrite user's new draft
+      const blockedFailFetch = (async (u: string | URL, init?: RequestInit) => {
+        if (String(u).endsWith("/messages") && (init?.method ?? "GET").toUpperCase() === "POST") {
+          const mark = gates.onFailPostEntered;
+          gates.onFailPostEntered = null;
+          mark?.();
+          await new Promise<void>((r) => { gates.releaseFailPost = r; });
+          return new Response(JSON.stringify({ error: { message: "503" } }), { status: 503 });
+        }
+        return mockFetch(u, init);
+      }) as typeof fetch;
+      globalThis.fetch = blockedFailFetch;
+      (input.props.onChangeText as (t: string) => void)("旧草稿");
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      let entered7b = new Promise<void>((r) => { gates.onFailPostEntered = r; });
+      (findNodes(tree, (n) => n.tag === "Pressable" && n.props.testID === "experimental-room-send-btn")[0]!.props.onPress as () => void)();
+      await entered7b;
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      (findNodes(tree, (n) => n.tag === "TextInput" && n.props.testID === "experimental-room-input")[0]!.props.onChangeText as (t: string) => void)("新输入内容");
+      gates.releaseFailPost?.();
+      await new Promise((r) => setTimeout(r, 25));
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      assert.equal(
+        findNodes(tree, (n) => n.tag === "TextInput" && n.props.testID === "experimental-room-input")[0]!.props.value,
+        "新输入内容",
+        "must NOT overwrite new user input after failed send",
+      );
+
+      // Case 7c: user switches room while POST is failing -> must NOT leak old room draft into new room
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      entered7b = new Promise<void>((r) => { gates.onFailPostEntered = r; });
+      (findNodes(tree, (n) => n.tag === "Pressable" && n.props.testID === "experimental-room-send-btn")[0]!.props.onPress as () => void)();
+      await entered7b;
+      collab.useMobileBotCollaboration.getState().setActiveRoomId(secondRoom.roomId);
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      gates.releaseFailPost?.();
+      await new Promise((r) => setTimeout(r, 25));
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      assert.equal(
+        findNodes(tree, (n) => n.tag === "TextInput" && n.props.testID === "experimental-room-input")[0]!.props.value,
+        "",
+        "must NOT restore failed draft after switching to another room",
+      );
+
+      // Case 7d: composer stop button catches POST /stop 503 into onError without unhandled rejection
+      globalThis.fetch = mockFetch;
+      failMethod = "POST_STOP";
+      collab.useMobileBotCollaboration.setState({ sendingRoomId: secondRoom.roomId });
+      tree = host.render(assistantHubMod.ExperimentalAssistantHub as unknown as (p: Record<string, unknown>) => unknown, hubProps);
+      const compStopBtn = findNodes(tree, (n) => n.tag === "Pressable" && n.props.testID === "experimental-room-composer-stop-btn")[0]!;
+      assert.ok(compStopBtn, "expected composer stop button when sendingRoomId matches activeRoom");
+      const errBeforeStop = errors.length;
+      (compStopBtn.props.onPress as () => void)();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(errors.length, errBeforeStop + 1, "composer stop button must catch 503 rejection into onError");
+      failMethod = null;
+    } finally {
+      globalThis.fetch = prevGlobalFetch;
+    }
   });
 });
