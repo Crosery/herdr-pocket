@@ -24,10 +24,13 @@ import {
   collectPeerModels,
   fetchAgentModelsWithFallback,
   getInitialAgentModelsSeed,
+  invalidateModelCatalogCache,
   modelCatalogBinding,
   patchCachedAgentModelMeta,
   updateAgentRoleModel,
 } from "../lib/modelCatalogClient";
+import { areEquivalentModelIds, formatModelSwitchReason, getRememberedModelEffort } from "../lib/modelSwitchStatus";
+import { readCoalescer } from "../lib/relay";
 import { isImeComposingKeyEvent, useImeKeyGuard } from "../lib/composerKeys";
 import { overlayStore } from "./PocketUI";
 
@@ -373,6 +376,7 @@ export function ModelSwitchDropdown({
   const [ompTab, setOmpTab] = useState<"session" | "roles">(initialOmpTab);
   const [editingRole, setEditingRole] = useState<OmpModelRole | null>(null);
   const [roleNotice, setRoleNotice] = useState<string | null>(null);
+  const [fetchRev, setFetchRev] = useState(0);
   const [coords, setCoords] = useState<PopCoords>({
     left: 24,
     bottom: 84,
@@ -398,6 +402,7 @@ export function ModelSwitchDropdown({
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
 
+  // Reset search/tab/role state ONLY when opening, switching agent, or switching mode — never on background model updates.
   useEffect(() => {
     if (!open) return;
     setViewMode(mode);
@@ -407,42 +412,61 @@ export function ModelSwitchDropdown({
     setRoleNotice(null);
     setOmpTab(initialOmpTab);
     setEditingRole(null);
-    const peers = collectPeerModels(agent);
-    const seeded = getInitialAgentModelsSeed(agent, peers, { hasReasoningEvents });
-    setDataState({ key: binding, res: seeded });
-
-    let alive = true;
-    setLoading(true);
-    fetchAgentModelsWithFallback(agent, peers, {
-      hasReasoningEvents,
-      onUpdate: (updated) => {
-        if (!alive) return;
-        setDataState({ key: binding, res: updated });
-        onLoaded?.(updated);
-      },
-    })
-      .then((res) => {
-        if (!alive) return;
-        setError(null);
-        setDataState({ key: binding, res });
-        onLoaded?.(res);
-      })
-      .catch(() => {
-        if (alive) setError(null);
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
     const raf = requestAnimationFrame(() => {
       if (mode === "model" && (!isOmp || initialOmpTab === "session")) {
         inputRef.current?.focus();
       }
     });
-    return () => {
-      alive = false;
-      cancelAnimationFrame(raf);
-    };
-  }, [open, binding, agent.deviceId, agent.key, agent.harness, agent.model, agent.sessionKey, mode, hasReasoningEvents, initialOmpTab, isOmp]);
+    return () => cancelAnimationFrame(raf);
+  }, [open, agent.key, mode, initialOmpTab, isOmp]);
+
+  // Refresh catalog cleanly on open, binding change, or explicit retry without wiping active search input.
+  useEffect(() => {
+    if (!open) return;
+    const peers = collectPeerModels(agent);
+    const seeded = getInitialAgentModelsSeed(agent, peers, { hasReasoningEvents });
+    setDataState((prev) => (prev?.key === binding ? prev : { key: binding, res: seeded }));
+    readCoalescer.clearMethod(agent.deviceId, "agent.models");
+
+    let alive = true;
+    let sawRpcError = false;
+    setLoading(true);
+    fetchAgentModelsWithFallback(agent, peers, {
+      force: fetchRev > 0,
+      hasReasoningEvents,
+      onUpdate: (updated) => {
+        if (!alive) return;
+        setError(null);
+        setDataState({ key: binding, res: updated });
+        onLoaded?.(updated);
+      },
+      onRpcError: (err) => {
+        if (!alive) return;
+        sawRpcError = true;
+        setError(formatModelSwitchReason((err as Error)?.message) || "拉取模型列表失败");
+      },
+    })
+      .then((res) => {
+        if (!alive) return;
+        if (!sawRpcError) setError(null);
+        setDataState({ key: binding, res });
+        onLoaded?.(res);
+      })
+      .catch((err) => {
+        if (alive) setError(formatModelSwitchReason((err as Error)?.message) || "拉取模型列表失败");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => { alive = false; };
+  }, [open, binding, agent.deviceId, agent.key, agent.harness, agent.sessionKey, hasReasoningEvents, fetchRev]);
+
+  const retryCatalogFetch = () => {
+    invalidateModelCatalogCache(agent.key);
+    readCoalescer.clearMethod(agent.deviceId, "agent.models");
+    setError(null);
+    setFetchRev((n) => n + 1);
+  };
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -462,7 +486,7 @@ export function ModelSwitchDropdown({
       const width = Math.min(targetWidth, Math.max(200, window.innerWidth - 24));
       const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
       const bottom = window.innerHeight - rect.top + 6;
-      const maxHeight = Math.max(200, Math.min(380, rect.top - 18));
+      const maxHeight = Math.max(120, Math.min(380, rect.top - 18));
       setCoords({ left, bottom, width, maxHeight });
     };
     measure();
@@ -539,7 +563,7 @@ export function ModelSwitchDropdown({
       return resolveThinkingLevelsForModel(
         {
           ...data,
-          currentThinking: currentModel === data.currentModel ? currentThinkingHint || data.currentThinking : data.currentThinking,
+          currentThinking: areEquivalentModelIds(currentModel, data.currentModel) ? currentThinkingHint || data.currentThinking : data.currentThinking,
           harness: data.harness || agent.harness,
           models: Array.isArray(data.models) ? data.models : [],
           hasReasoningEvents,
@@ -555,7 +579,10 @@ export function ModelSwitchDropdown({
       : (
           clampThinkingLevel(
             thinkingLevels,
-            currentThinkingHint || (data?.currentModel === currentModel ? data?.currentThinking : undefined) || inferred.currentThinking,
+            currentThinkingHint ||
+              (areEquivalentModelIds(data?.currentModel, currentModel) ? data?.currentThinking : undefined) ||
+              getRememberedModelEffort(currentModel, thinkingLevels) ||
+              inferred.currentThinking,
           ) ?? ""
         ).toLowerCase();
 
@@ -614,14 +641,7 @@ export function ModelSwitchDropdown({
     const clean = id.trim();
     if (!clean) return;
     const curRaw = (resolvedLookupModel || currentModel || "").trim();
-    if (
-      curRaw &&
-      (clean.toLowerCase() === curRaw.toLowerCase() ||
-        (thinkingLevels.length > 0 &&
-          stripModelEffortSuffix(clean).toLowerCase() === stripModelEffortSuffix(curRaw).toLowerCase() &&
-          !clean.startsWith("@")))
-    ) {
-      // Strict idempotent no-op when re-selecting the active model
+    if (curRaw && !clean.startsWith("@") && (clean.toLowerCase() === curRaw.toLowerCase() || (thinkingLevels.length > 0 && areEquivalentModelIds(clean, curRaw)))) {
       onOpenChange(false);
       return;
     }
@@ -692,7 +712,12 @@ export function ModelSwitchDropdown({
         {data && data.canSwitch === false ? (
           <div className="model-pop-note">{data.reason || "当前会话不支持切换思考等级"}</div>
         ) : null}
-        {error ? <div className="model-pop-note">{error}</div> : null}
+        {error ? (
+          <div className="model-pop-error" role="alert">
+            <span className="truncate">{error}</span>
+            <button type="button" className="model-pop-retry-btn" data-testid="model-pop-retry-btn" onMouseDown={(e) => e.preventDefault()} onClick={retryCatalogFetch}>重试</button>
+          </div>
+        ) : null}
         {loading && !data && thinkingLevels.length === 0 ? (
           <div className="usage-empty">正在读取思考等级…</div>
         ) : thinkingLevels.length === 0 ? (
@@ -734,66 +759,22 @@ export function ModelSwitchDropdown({
       }}
     >
       {isOmp ? (
-        <div
-          style={{
-            padding: "6px 8px",
-            borderBottom: "1px solid var(--divider)",
-            background: "var(--surface-2)",
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-          }}
-        >
+        <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--divider)", background: "var(--surface-2)", display: "flex", alignItems: "center", gap: 6 }}>
           <div className="segmented" role="tablist" aria-label="OMP 模型模式" style={{ width: "100%", display: "flex" }}>
             <button
-              type="button"
-              role="tab"
-              aria-selected={ompTab === "session"}
-              className={ompTab === "session" ? "active" : ""}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                padding: "4px 8px",
-                fontSize: "calc(11.5px * var(--ts, 1))",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-              }}
+              type="button" role="tab" aria-selected={ompTab === "session"} className={ompTab === "session" ? "active" : ""}
+              style={{ flex: 1, minWidth: 0, padding: "4px 8px", fontSize: "calc(11.5px * var(--ts, 1))", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5 }}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setOmpTab("session");
-                setEditingRole(null);
-                setQuery("");
-                setActiveIdx(0);
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }}
+              onClick={() => { setOmpTab("session"); setEditingRole(null); setQuery(""); setActiveIdx(0); requestAnimationFrame(() => inputRef.current?.focus()); }}
             >
               <ModelBrandIcon model={resolvedLookupModel} provider={agent.harness} size={13} />
               <span className="truncate">会话模型 (/switch)</span>
             </button>
             <button
-              type="button"
-              role="tab"
-              aria-selected={ompTab === "roles"}
-              className={ompTab === "roles" ? "active" : ""}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                padding: "4px 8px",
-                fontSize: "calc(11.5px * var(--ts, 1))",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-              }}
+              type="button" role="tab" aria-selected={ompTab === "roles"} className={ompTab === "roles" ? "active" : ""}
+              style={{ flex: 1, minWidth: 0, padding: "4px 8px", fontSize: "calc(11.5px * var(--ts, 1))", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5 }}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setOmpTab("roles");
-                setEditingRole(null);
-                setQuery("");
-                setActiveIdx(0);
-              }}
+              onClick={() => { setOmpTab("roles"); setEditingRole(null); setQuery(""); setActiveIdx(0); }}
             >
               <SlidersHorizontal size={12} />
               <span className="truncate">角色模型 (/model)</span>
@@ -803,40 +784,15 @@ export function ModelSwitchDropdown({
       ) : null}
 
       {isOmp && ompTab === "roles" && editingRole !== null ? (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            padding: "6px 10px",
-            borderBottom: "1px solid var(--divider)",
-            background: "var(--surface)",
-          }}
-        >
+        <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", borderBottom: "1px solid var(--divider)", background: "var(--surface)" }}>
           <button
-            type="button"
-            className="model-effort-chip"
-            style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
+            type="button" className="model-effort-chip" style={{ display: "inline-flex", alignItems: "center", gap: 3, flexShrink: 0 }}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setEditingRole(null);
-              setQuery("");
-              setActiveIdx(0);
-            }}
+            onClick={() => { setEditingRole(null); setQuery(""); setActiveIdx(0); }}
           >
-            <ChevronLeft size={12} />
-            <span>返回</span>
+            <ChevronLeft size={12} /><span>返回</span>
           </button>
-          <span
-            className="truncate"
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontSize: "calc(11.5px * var(--ts, 1))",
-              fontWeight: 700,
-              color: "var(--accent-text)",
-            }}
-          >
+          <span className="truncate" style={{ flex: 1, minWidth: 0, fontSize: "calc(11.5px * var(--ts, 1))", fontWeight: 700, color: "var(--accent-text)" }}>
             设置 {editingRole} ({OMP_ROLE_DESCRIPTIONS[editingRole]})
           </span>
         </div>
@@ -901,10 +857,7 @@ export function ModelSwitchDropdown({
           <div className="model-effort-pills">
             {OMP_QUICK_ROLE_CHIPS.map((slot) => {
               const assigned = data?.modelRoles?.[slot];
-              const assignedClean = assigned ? stripModelEffortSuffix(assigned).toLowerCase() : "";
-              const isRoleActive = Boolean(
-                assignedClean && resolvedLookupModel && assignedClean === resolvedLookupModel.toLowerCase(),
-              );
+              const isRoleActive = Boolean(assigned && resolvedLookupModel && areEquivalentModelIds(assigned, resolvedLookupModel));
               return (
                 <button
                   key={slot}
@@ -928,7 +881,12 @@ export function ModelSwitchDropdown({
       {roleNotice && ompTab === "roles" && !editingRole ? (
         <div className="model-pop-note">{roleNotice}</div>
       ) : null}
-      {error ? <div className="model-pop-note">{error}</div> : null}
+      {error ? (
+        <div className="model-pop-error" role="alert">
+          <span className="truncate">{error}</span>
+          <button type="button" className="model-pop-retry-btn" data-testid="model-pop-retry-btn" onMouseDown={(e) => e.preventDefault()} onClick={retryCatalogFetch}>重试</button>
+        </div>
+      ) : null}
 
       <div
         ref={listRef}
@@ -1036,11 +994,8 @@ export function ModelSwitchDropdown({
             }
             const m = entry.model;
             const isCurrent = editingRole
-              ? Boolean(
-                  roleTargetModel &&
-                    m.id.toLowerCase() === stripModelEffortSuffix(roleTargetModel).toLowerCase(),
-                )
-              : Boolean(resolvedLookupModel && m.id.toLowerCase() === resolvedLookupModel.toLowerCase());
+              ? areEquivalentModelIds(m.id, roleTargetModel)
+              : areEquivalentModelIds(m.id, resolvedLookupModel);
             const ctxText = fmtContext(m.contextWindow);
             return (
               <button

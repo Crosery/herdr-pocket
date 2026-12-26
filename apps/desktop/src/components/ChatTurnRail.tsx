@@ -35,6 +35,10 @@ const SCROLL_EDGE_EPSILON_PX = 2;
 const JUMP_TOP_INSET_PX = 16;
 /** Acceptable landing delta (px) before running a post-layout settle pass for content-visibility:auto. */
 const JUMP_SETTLE_TOLERANCE_PX = 24;
+/** Idle window (ms) after the last scroll event used as scrollend fallback before post-layout settle. */
+const JUMP_SCROLL_IDLE_SETTLE_MS = 140;
+/** Safety upper bound (ms) to release scroll-settle listeners if no scroll event fires. */
+const JUMP_SCROLL_MAX_WAIT_MS = 750;
 
 function collapsePreview(raw: string, maxChars: number, fallback: string): string {
   const cleaned = raw
@@ -261,21 +265,21 @@ export const ChatTurnRail = memo(function ChatTurnRail({
       setActiveId(id);
 
       let canceled = false;
-      let raf1 = 0;
-      let raf2 = 0;
+      let idleTimer: number | null = null;
+      let maxTimer: number | null = null;
+      const clearTimers = () => {
+        if (idleTimer !== null) { window.clearTimeout(idleTimer); idleTimer = null; }
+        if (maxTimer !== null) { window.clearTimeout(maxTimer); maxTimer = null; }
+      };
       const cancel = () => {
         canceled = true;
-        if (raf1) cancelAnimationFrame(raf1);
-        if (raf2) cancelAnimationFrame(raf2);
+        clearTimers();
+        scroller.removeEventListener("scroll", onScrollProgress);
+        scroller.removeEventListener("scrollend", onScrollSettled);
         scroller.removeEventListener("wheel", cancel);
         scroller.removeEventListener("pointerdown", cancel);
         scroller.removeEventListener("touchstart", cancel);
       };
-      jumpCancelRef.current = cancel;
-      scroller.addEventListener("wheel", cancel, { passive: true, once: true });
-      scroller.addEventListener("pointerdown", cancel, { passive: true, once: true });
-      scroller.addEventListener("touchstart", cancel, { passive: true, once: true });
-
       const scrollToExact = (behavior: ScrollBehavior) => {
         const target = scroller.querySelector<HTMLElement>(selector);
         if (!target) return;
@@ -284,28 +288,34 @@ export const ChatTurnRail = memo(function ChatTurnRail({
         const nextTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - JUMP_TOP_INSET_PX);
         scroller.scrollTo({ top: nextTop, behavior });
       };
-
-      scrollToExact("smooth");
-
-      // Second layout-settle pass for rows previously collapsed under `content-visibility: auto`.
-      raf1 = requestAnimationFrame(() => {
+      const onScrollSettled = () => {
         if (canceled) return;
-        raf2 = requestAnimationFrame(() => {
-          if (canceled) return;
-          const target = scroller.querySelector<HTMLElement>(selector);
-          if (!target) {
-            cancel();
-            return;
-          }
+        const target = scroller.querySelector<HTMLElement>(selector);
+        if (target) {
           const delta = Math.abs(
             target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - JUMP_TOP_INSET_PX,
           );
           if (delta > JUMP_SETTLE_TOLERANCE_PX) {
             scrollToExact("auto");
           }
-          cancel();
-        });
-      });
+        }
+        cancel();
+      };
+      const onScrollProgress = () => {
+        if (canceled) return;
+        if (idleTimer !== null) window.clearTimeout(idleTimer);
+        idleTimer = window.setTimeout(onScrollSettled, JUMP_SCROLL_IDLE_SETTLE_MS);
+      };
+      jumpCancelRef.current = cancel;
+      scroller.addEventListener("scroll", onScrollProgress, { passive: true });
+      scroller.addEventListener("scrollend", onScrollSettled, { once: true });
+      scroller.addEventListener("wheel", cancel, { passive: true, once: true });
+      scroller.addEventListener("pointerdown", cancel, { passive: true, once: true });
+      scroller.addEventListener("touchstart", cancel, { passive: true, once: true });
+
+      scrollToExact("smooth");
+      idleTimer = window.setTimeout(onScrollSettled, JUMP_SCROLL_IDLE_SETTLE_MS);
+      maxTimer = window.setTimeout(onScrollSettled, JUMP_SCROLL_MAX_WAIT_MS);
     },
     [onBeforeJump, scrollRef],
   );

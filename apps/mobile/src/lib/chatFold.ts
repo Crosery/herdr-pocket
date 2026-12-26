@@ -116,6 +116,20 @@ export function systemSummary(text: string): string {
 const MODEL_SWITCH_COALESCE_MS = 15_000;
 const DEDUP_WHITESPACE_RE = /[\s\u200B-\u200D\uFEFF]+/g;
 
+const IMAGE_PLACEHOLDER_LINE_RE = /^\[Image #\d+\]$/i;
+const IMAGE_PATH_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
+function isAttachmentLineCompatible(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aPh = IMAGE_PLACEHOLDER_LINE_RE.test(a.trim());
+  const bPh = IMAGE_PLACEHOLDER_LINE_RE.test(b.trim());
+  if (aPh && bPh) return true;
+  if (aPh) return IMAGE_PATH_EXT_RE.test(b.trim());
+  if (bPh) return IMAGE_PATH_EXT_RE.test(a.trim());
+  return false;
+}
+function isPlaceholderRichAttachments(lines: readonly string[]): boolean {
+  return lines.some((l) => IMAGE_PLACEHOLDER_LINE_RE.test(l.trim()));
+}
 function normalizeAssistantDedupText(text: string): string {
   return text.replace(DEDUP_WHITESPACE_RE, "");
 }
@@ -770,23 +784,17 @@ function foldEventsInternal(
               break;
             }
           }
-          if (
-            prevUserRow &&
-            (Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevUserRow.pos === e.pos))
-          ) {
+          if (prevUserRow && (Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevUserRow.pos === e.pos))) {
             const prevSplit = splitFiles(unwrapPastedContent(prevUserRow.text).text);
             const nextSplit = splitFiles(unwrapPastedContent(sanitizedUserText).text);
-            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
-            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(sanitizedUserText).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
-            const sameAtts =
-              prevSplit.count === nextSplit.count &&
-              (prevSplit.lines.length === 0 ||
-                nextSplit.lines.length === 0 ||
-                (prevSplit.lines.length === nextSplit.lines.length &&
-                  prevSplit.lines.every((l, idx) => l === nextSplit.lines[idx])));
+            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(DEDUP_WHITESPACE_RE, "");
+            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(sanitizedUserText).text.trim())).replace(DEDUP_WHITESPACE_RE, "");
+            const sameAtts = prevSplit.count === nextSplit.count && (
+              prevSplit.lines.length === 0 || nextSplit.lines.length === 0 ||
+              (prevSplit.lines.length === nextSplit.lines.length && prevSplit.lines.every((l, idx) => isAttachmentLineCompatible(l, nextSplit.lines[idx]!)))
+            );
             if (prevCore === nextCore && sameAtts) {
-              // Coalesce duplicate user_message echoes emitted with different ids (PC parity).
-              if (nextSplit.lines.length > prevSplit.lines.length) {
+              if (nextSplit.lines.length > prevSplit.lines.length || (isPlaceholderRichAttachments(prevSplit.lines) && !isPlaceholderRichAttachments(nextSplit.lines))) {
                 prevUserRow.text = sanitizedUserText;
               }
               if (e.pos && !prevUserRow.pos) prevUserRow.pos = e.pos;
@@ -811,6 +819,11 @@ function foldEventsInternal(
         const answer = stripMobileInternalAssistantMetaTags(splitRes.answer);
         const unclosedThinking = splitRes.unclosedThinking;
         if (thoughts.length === 0 && !answer.trim()) break;
+        const wasPrevStreamingAsst =
+          thoughts.length === 0 &&
+          activeStreamingRowIdx >= 0 &&
+          activeStreamingRowIdx === rows.length - 1 &&
+          rows[activeStreamingRowIdx]?.type === "assistant";
         clearPriorStreaming();
         finalizeOpenTools();
         for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
@@ -829,32 +842,42 @@ function foldEventsInternal(
         if (answer.trim()) {
           pendingCommandLabel = null;
           const prevAsst = rows[rows.length - 1];
-          if (
-            prevAsst?.type === "assistant" &&
-            !e.partial &&
-            !prevAsst.partial &&
-            prevAsst.id !== e.id &&
-            Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= MODEL_SWITCH_COALESCE_MS &&
-            normalizeAssistantDedupText(prevAsst.text) === normalizeAssistantDedupText(answer)
-          ) {
-            if (e.model && !prevAsst.model) prevAsst.model = e.model;
-            if (collectBarrierIds && lastBarrierEventIdx >= 0 && lastBarrierRawRowCount === rows.length) {
-              if (i < events.length - 1) {
-                lastBarrierEventIdx = i;
-                lastBarrierCallIdCount = seenCallIdsList.length;
-                lastBarrierResultIdCount = seenResultIdsList.length;
-                lastBarrierAssistantTs = prevAsst.ts || 0;
-                lastBarrierAssistantId = prevAsst.id;
-                lastBarrierAssistantNormText = normalizeAssistantDedupText(prevAsst.text);
-              } else {
-                lastBarrierEventIdx = -1;
-                lastBarrierRawRowCount = 0;
-                lastBarrierAssistantTs = 0;
-                lastBarrierAssistantId = "";
-                lastBarrierAssistantNormText = "";
+          if (prevAsst?.type === "assistant" && !e.partial && prevAsst.id !== e.id) {
+            const prevNorm = normalizeAssistantDedupText(prevAsst.text);
+            const nextNorm = normalizeAssistantDedupText(answer);
+            const isPartialToFinalUpgrade = Boolean(
+              (wasPrevStreamingAsst || prevAsst.partial) &&
+                ((Boolean(e.pos) && prevAsst.pos === e.pos) || nextNorm === prevNorm || (prevNorm.length > 0 && nextNorm.startsWith(prevNorm))),
+            );
+            const isIdenticalFinalDup = !wasPrevStreamingAsst && !prevAsst.partial && prevNorm === nextNorm;
+            if (isPartialToFinalUpgrade || isIdenticalFinalDup) {
+              if (isPartialToFinalUpgrade) {
+                prevAsst.id = e.id;
+                prevAsst.text = answer;
+                prevAsst.ts = e.ts;
+                prevAsst.partial = e.partial;
+                delete prevAsst.streaming;
+                if (e.pos) prevAsst.pos = e.pos;
               }
+              if (e.model && !prevAsst.model) prevAsst.model = e.model;
+              if (collectBarrierIds && lastBarrierEventIdx >= 0 && lastBarrierRawRowCount === rows.length) {
+                if (i < events.length - 1) {
+                  lastBarrierEventIdx = i;
+                  lastBarrierCallIdCount = seenCallIdsList.length;
+                  lastBarrierResultIdCount = seenResultIdsList.length;
+                  lastBarrierAssistantTs = prevAsst.ts || 0;
+                  lastBarrierAssistantId = prevAsst.id;
+                  lastBarrierAssistantNormText = normalizeAssistantDedupText(prevAsst.text);
+                } else {
+                  lastBarrierEventIdx = -1;
+                  lastBarrierRawRowCount = 0;
+                  lastBarrierAssistantTs = 0;
+                  lastBarrierAssistantId = "";
+                  lastBarrierAssistantNormText = "";
+                }
+              }
+              break;
             }
-            break;
           }
           rows.push({
             type: "assistant",
@@ -883,20 +906,25 @@ function foldEventsInternal(
       }
       case "reasoning":
         if (e.text.trim()) {
+          const wasPrevStreamingThink =
+            activeStreamingRowIdx >= 0 &&
+            activeStreamingRowIdx === rows.length - 1 &&
+            rows[activeStreamingRowIdx]?.type === "thinking";
           clearPriorStreaming();
           finalizeOpenTools();
           const prevThink = rows[rows.length - 1];
-          if (
-            prevThink?.type === "thinking" &&
-            !e.partial &&
-            !prevThink.streaming &&
-            prevThink.id !== e.id &&
-            typeof e.ts === "number" &&
-            typeof prevThink.ts === "number" &&
-            Math.abs(e.ts - prevThink.ts) <= 15_000 &&
-            prevThink.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === e.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
-          ) {
-            break;
+          if (prevThink?.type === "thinking" && !e.partial && prevThink.id !== e.id) {
+            const prevNorm = prevThink.text.replace(DEDUP_WHITESPACE_RE, "");
+            const nextNorm = e.text.replace(DEDUP_WHITESPACE_RE, "");
+            const isPartialUpgrade = Boolean((wasPrevStreamingThink || prevThink.streaming) && ((Boolean(e.pos) && prevThink.pos === e.pos) || nextNorm === prevNorm || (prevNorm.length > 0 && nextNorm.startsWith(prevNorm))));
+            if (isPartialUpgrade) {
+              prevThink.id = e.id;
+              prevThink.text = e.text;
+              delete prevThink.streaming;
+              if (e.pos) prevThink.pos = e.pos;
+              break;
+            }
+            if (!wasPrevStreamingThink && !prevThink.streaming && prevNorm === nextNorm) break;
           }
           rows.push({
             type: "thinking",
@@ -1650,8 +1678,24 @@ function isMonotonicConvEvents(list: readonly ConvEvent[]): boolean {
   return true;
 }
 
+let lastCombineCache: { older: ConvEvent[]; dedupOlder: ConvEvent[]; liveHead: ConvEvent; liveLen: number } | null = null;
 export function combineOlderAndLiveEvents(older: ConvEvent[], liveEvents: ConvEvent[]): ConvEvent[] {
   if (older.length === 0) return liveEvents;
+  if (liveEvents.length === 0) return older;
+  if (
+    lastCombineCache &&
+    lastCombineCache.older === older &&
+    lastCombineCache.liveHead === liveEvents[0] &&
+    liveEvents.length >= lastCombineCache.liveLen &&
+    lastCombineCache.dedupOlder.length > 0 &&
+    compareConvEvents(lastCombineCache.dedupOlder[lastCombineCache.dedupOlder.length - 1]!, liveEvents[0]!) < 0
+  ) {
+    const tailMonotonic = liveEvents.length < 2 || compareConvEvents(liveEvents[liveEvents.length - 2]!, liveEvents[liveEvents.length - 1]!) <= 0;
+    if (tailMonotonic) {
+      lastCombineCache = { older, dedupOlder: lastCombineCache.dedupOlder, liveHead: liveEvents[0]!, liveLen: liveEvents.length };
+      return [...lastCombineCache.dedupOlder, ...liveEvents];
+    }
+  }
   const seenIds = new Set<string>();
   const seenSem = new Set<string>();
   for (let i = 0; i < liveEvents.length; i += 1) {
@@ -1672,7 +1716,11 @@ export function combineOlderAndLiveEvents(older: ConvEvent[], liveEvents: ConvEv
   }
   if (dedupOlder.length === 0) return liveEvents;
   const combined = [...dedupOlder, ...liveEvents];
-  return isMonotonicConvEvents(combined) ? combined : combined.sort(compareConvEvents);
+  const sorted = isMonotonicConvEvents(combined) ? combined : combined.sort(compareConvEvents);
+  if (sorted === combined && compareConvEvents(dedupOlder[dedupOlder.length - 1]!, liveEvents[0]!) < 0) {
+    lastCombineCache = { older, dedupOlder, liveHead: liveEvents[0]!, liveLen: liveEvents.length };
+  }
+  return sorted;
 }
 
 /** Determines the next older pagination cursor and stops cleanly on empty or non-advancing pages. */
@@ -2411,28 +2459,11 @@ export function summarizeMobileCategoryCounts(items: readonly Extract<Row, { typ
   return parts.join(" · ");
 }
 
-const MOBILE_FILE_INPUT_KEYS = [
-  "file_path",
-  "path",
-  "Path",
-  "TargetFile",
-  "AbsolutePath",
-  "file",
-  "SearchPath",
-  "SearchDirectory",
-] as const;
-
-const MOBILE_PARTIAL_FILE_KEY_RE =
-  /"(?:file_path|path|Path|TargetFile|AbsolutePath|file|SearchPath|SearchDirectory)"\s*:\s*"((?:\\.|[^"])*)/i;
-
+const MOBILE_FILE_INPUT_KEYS = ["file_path", "path", "Path", "TargetFile", "AbsolutePath", "file", "SearchPath", "SearchDirectory"] as const;
+const MOBILE_PARTIAL_FILE_KEY_RE = /"(?:file_path|path|Path|TargetFile|AbsolutePath|file|SearchPath|SearchDirectory)"\s*:\s*"((?:\\.|[^"])*)/i;
 function cleanMobilePathStr(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^[<("'`]+|[>)"'`]+$/g, "")
-    .replace(/[\\/]+$/, "");
+  return raw.trim().replace(/^[<("'`]+|[>)"'`]+$/g, "").replace(/[\\/]+$/, "");
 }
-
-/** Extracts full file path from a tool call input object or JSON string (PC parity). */
 export function toolInputFilePath(input: unknown): string | null {
   if (input == null) return null;
   if (typeof input === "string") {
@@ -2441,15 +2472,10 @@ export function toolInputFilePath(input: unknown): string | null {
     if (t.startsWith("{") || t.startsWith("[")) {
       try {
         const parsed = JSON.parse(t) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return toolInputFilePath(parsed);
-        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return toolInputFilePath(parsed);
       } catch {
         const m = MOBILE_PARTIAL_FILE_KEY_RE.exec(t);
-        if (m?.[1]) {
-          const clean = cleanMobilePathStr(cleanStepOneLine(m[1]).replace(/^["']+|["']+$/g, ""));
-          return clean || null;
-        }
+        if (m?.[1]) return cleanMobilePathStr(cleanStepOneLine(m[1]).replace(/^["']+|["']+$/g, "")) || null;
       }
     }
     return null;
@@ -2465,42 +2491,23 @@ export function toolInputFilePath(input: unknown): string | null {
   }
   return null;
 }
-
-export interface MobileEditDiffLine {
-  kind: "del" | "add";
-  text: string;
-}
-
-export interface MobileParsedTodoEntry {
-  text: string;
-  done: boolean;
-  active: boolean;
-}
-
+export interface MobileEditDiffLine { kind: "del" | "add"; text: string; }
+export interface MobileParsedTodoEntry { text: string; done: boolean; active: boolean; }
 function parseMobileToolInputObject(input: unknown): Record<string, unknown> | null {
   let cur: unknown = input;
   for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
     const t = cur.trim();
     if (!t || (t[0] !== "{" && t[0] !== '"')) return null;
-    try {
-      cur = JSON.parse(t) as unknown;
-    } catch {
-      return null;
-    }
+    try { cur = JSON.parse(t) as unknown; } catch { return null; }
   }
   return cur && typeof cur === "object" && !Array.isArray(cur) ? (cur as Record<string, unknown>) : null;
 }
-
 function parseMobileToolInputArray(val: unknown): unknown[] | null {
   let cur: unknown = val;
   for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
     const t = cur.trim();
     if (!t || (t[0] !== "[" && t[0] !== '"')) return null;
-    try {
-      cur = JSON.parse(t) as unknown;
-    } catch {
-      return null;
-    }
+    try { cur = JSON.parse(t) as unknown; } catch { return null; }
   }
   return Array.isArray(cur) ? cur : null;
 }
@@ -2632,6 +2639,7 @@ function cleanStepOneLine(raw: string): string {
   return raw.replace(/\\"/g, '"').replace(/\\n/g, " ").replace(/\\\\/g, "\\").replace(/\s+/g, " ").trim();
 }
 
+const TOOL_SUMMARY_KEYS = ["CommandLine", "command", "cmd", "script", "Path", "file_path", "TargetFile", "DirectoryPath", "path", "Pattern", "pattern", "Query", "query", "Url", "url", "toolSummary", "description", "Summary", "Prompt", "prompt", "Recipient"] as const;
 /** One-line human summary of a tool input (also unwraps JSON string payloads and streaming partials). */
 export function toolSummary(input: unknown): string {
   if (input == null) return "";
@@ -2641,9 +2649,7 @@ export function toolSummary(input: unknown): string {
     if (t.startsWith("{") || t.startsWith("[")) {
       try {
         const parsed = JSON.parse(t) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return toolSummary(parsed);
-        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return toolSummary(parsed);
       } catch {
         const m = MOBILE_PARTIAL_JSON_KEY_RE.exec(t);
         if (m?.[1]) {
@@ -2657,32 +2663,8 @@ export function toolSummary(input: unknown): string {
   }
   if (typeof input !== "object") return String(input);
   const o = input as Record<string, unknown>;
-  if ("questions" in o || ("question" in o && ("options" in o || "choices" in o))) {
-    return summarizeAskQuestionInput(o, 110);
-  }
-  for (const k of [
-    "CommandLine",
-    "command",
-    "cmd",
-    "script",
-    "Path",
-    "file_path",
-    "TargetFile",
-    "DirectoryPath",
-    "path",
-    "Pattern",
-    "pattern",
-    "Query",
-    "query",
-    "Url",
-    "url",
-    "toolSummary",
-    "description",
-    "Summary",
-    "Prompt",
-    "prompt",
-    "Recipient",
-  ]) {
+  if ("questions" in o || ("question" in o && ("options" in o || "choices" in o))) return summarizeAskQuestionInput(o, 110);
+  for (const k of TOOL_SUMMARY_KEYS) {
     const v = o[k];
     if (typeof v === "string" && v.trim()) {
       const clean = cleanStepOneLine(v);

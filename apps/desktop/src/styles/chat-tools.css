@@ -89,12 +89,14 @@
 .t3-chat-column > .chat-cmd-card:not(:nth-last-child(-n+48)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
+  contain-intrinsic-width: auto none;
   contain: layout style;
 }
 
 .t3-chat-column > .t3-inline-thought:not(:nth-last-child(-n+48)),
 .t3-chat-column > .act-group:not(:nth-last-child(-n+48)) {
   contain-intrinsic-size: auto 28px;
+  contain-intrinsic-width: auto none;
 }
 
 .chat-jump-bottom {
@@ -687,6 +689,7 @@
 .chat-scroll.agent-chat {
   overflow-anchor: none;
   overscroll-behavior-y: contain;
+  min-height: 0;
 }
 
 .chat-top-status {
@@ -2310,6 +2313,7 @@
   max-width: clamp(46rem, 66cqi, 64rem);
   max-width: round(nearest, clamp(46rem, 66cqi, 64rem), 2px);
   margin: 0 auto;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2505,11 +2509,36 @@
 }
 
 .composer-model-combo .composer-effort-btn.is-persistent {
-  color: #6d28d9;
+  color: var(--primary);
 }
 
 :root[data-theme="dark"] .composer-model-combo .composer-effort-btn.is-persistent {
-  color: #c4b5fd;
+  color: var(--accent-text);
+}
+
+.composer-model-btn.is-switching {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.composer-switch-status-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.composer-switch-status-badge.is-error {
+  border-color: color-mix(in srgb, var(--blush-text, var(--accent-text)) 42%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-2));
+  color: var(--blush-text, var(--accent-text));
 }
 
 .composer-model-combo .composer-effort-btn:hover,
@@ -2839,12 +2868,48 @@
 .model-pop.is-effort-slider {
   border-radius: 22px;
   padding: 12px;
-  overflow: visible;
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-shadow: var(--shadow-lg, var(--shadow));
 }
 
 :root[data-theme="dark"] .model-pop.is-effort-slider {
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-lg, var(--shadow));
+}
+
+.model-pop-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.model-pop-retry-btn {
+  appearance: none;
+  flex: none;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  color: var(--accent-text);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.model-pop-retry-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.model-pop-retry-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
 }
 
 .model-pop-effort-bar {
@@ -2888,20 +2953,20 @@
   font-size: calc(16px * var(--ts, 1));
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: #0070f3;
+  color: var(--accent-text);
   line-height: 1.2;
 }
 
 :root[data-theme="dark"] .effort-slider-title {
-  color: #38bdf8;
+  color: var(--accent-text);
 }
 
 .effort-slider-title.is-persistent {
-  color: #5b21b6;
+  color: var(--primary);
 }
 
 :root[data-theme="dark"] .effort-slider-title.is-persistent {
-  color: #d8b4fe;
+  color: var(--accent-text);
 }
 
 .effort-slider-sub {
@@ -2929,19 +2994,19 @@
 .effort-slider-compact-v {
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 700;
-  color: #0070f3;
+  color: var(--accent-text);
 }
 
 :root[data-theme="dark"] .effort-slider-compact-v {
-  color: #38bdf8;
+  color: var(--accent-text);
 }
 
 .effort-slider-compact-v.is-persistent {
-  color: #6d28d9;
+  color: var(--primary);
 }
 
 :root[data-theme="dark"] .effort-slider-compact-v.is-persistent {
-  color: #d8b4fe;
+  color: var(--accent-text);
 }
 
 .effort-slider-controls {
@@ -2980,7 +3045,7 @@
   bottom: 0;
   max-width: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #0a84ff, #2563eb);
+  background: linear-gradient(90deg, var(--primary), var(--accent-text));
   transition: width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
 }
@@ -3009,7 +3074,7 @@
 }
 
 .effort-slider-dot.is-passed {
-  background: rgba(255, 255, 255, 0.55);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
 }
 
 .effort-slider-dot.is-current {
@@ -3023,8 +3088,8 @@
   width: 26px;
   height: 26px;
   border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm), 0 0 0 1px var(--line-pink);
   transform: translate(-50%, -50%);
   transition: left 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.18s ease;
   pointer-events: none;
@@ -3058,13 +3123,13 @@
 }
 
 .effort-persistent-orb:hover {
-  color: #6d28d9;
-  border-color: rgba(124, 58, 237, 0.45);
-  box-shadow: 0 2px 10px rgba(109, 40, 217, 0.18);
+  color: var(--accent-text);
+  border-color: var(--line-pink);
+  box-shadow: var(--ring-focus);
   transform: scale(1.04);
 }
 
-/* Cosmic violet particle nebula when `持续 (persistent)` is active:
+/* Cosmic particle nebula when `持续 (persistent)` is active:
    compositor-only transform/opacity sheen on ::before (zero non-composited background-position repaints). */
 @keyframes effortCosmicShift {
   0%, 100% { transform: translate3d(-50%, 0, 0); opacity: 0.72; }
@@ -3077,9 +3142,15 @@
 }
 
 .effort-slider-track.is-cosmic {
-  background: linear-gradient(100deg, #271058, #5b21b6 42%, #7c3aed 68%, #3b1778 100%);
+  background: linear-gradient(
+    100deg,
+    color-mix(in srgb, var(--primary) 62%, var(--ink)),
+    var(--primary) 42%,
+    var(--accent-text) 68%,
+    color-mix(in srgb, var(--primary) 72%, var(--ink)) 100%
+  );
   contain: layout paint style;
-  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.14), 0 4px 14px rgba(91, 33, 182, 0.32);
+  box-shadow: inset 0 1px 2px color-mix(in srgb, var(--surface) 24%, transparent), var(--shadow-sm);
 }
 
 .effort-slider-track.is-cosmic::before {
@@ -3091,8 +3162,8 @@
   background: linear-gradient(
     100deg,
     transparent 0%,
-    rgba(167, 139, 250, 0.28) 38%,
-    rgba(124, 58, 237, 0.22) 62%,
+    color-mix(in srgb, var(--accent-soft) 52%, transparent) 38%,
+    color-mix(in srgb, var(--line-pink) 42%, transparent) 62%,
     transparent 100%
   );
   animation: effortCosmicShift 6s ease-in-out infinite;
@@ -3109,16 +3180,16 @@
 .effort-cosmic-star {
   position: absolute;
   border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 0 4px rgba(255, 255, 255, 0.85);
+  background: var(--surface);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--surface) 85%, transparent);
   contain: layout paint style;
   animation: effortStarTwinkle 2.8s ease-in-out infinite;
 }
 
 .effort-slider-thumb.is-cosmic-thumb {
   left: calc(100% - 16px);
-  color: #5b21b6;
-  box-shadow: 0 2px 10px rgba(30, 11, 74, 0.38);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm);
 }
 
 .effort-slider-card.is-compact .effort-slider-thumb.is-cosmic-thumb {
@@ -4805,16 +4876,19 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
   overflow-wrap: anywhere;
 }
 
-.peer-body .md-body {
+.peer-body .md-body,
+.peer-body .md-root {
   white-space: normal;
   font-size: inherit;
 }
 
-.peer-body .md-body > :first-child {
+.peer-body .md-body > :first-child,
+.peer-body .md-root > :first-child {
   margin-top: 0;
 }
 
-.peer-body .md-body > :last-child {
+.peer-body .md-body > :last-child,
+.peer-body .md-root > :last-child {
   margin-bottom: 0;
 }
 

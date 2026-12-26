@@ -7,6 +7,8 @@ export const CHAT_LAYOUT_GAP_THRESHOLD_PX = 120;
 export const CHAT_LAYOUT_MIN_VIEWPORT_PX = 240;
 export const CHAT_STICK_BOTTOM_THRESHOLD_PX = 72;
 export const CHAT_USER_SCROLL_UP_SLOP_PX = 2;
+/** Subpixel rounding epsilon for HiDPI displays (suppresses 0.25-0.5px DPR noise while keeping >=1px upward scroll detection). */
+export const CHAT_SUBPIXEL_SCROLL_EPSILON_PX = 0.5;
 export const CHAT_USER_WHEEL_UP_GRACE_MS = 250;
 export const CHAT_SMOOTH_SCROLL_SETTLE_MS = 600;
 export const CHAT_LAYOUT_GAP_SETTLE_DELAY_MS = 120;
@@ -142,6 +144,8 @@ export interface ChatPinnedScrollReconcileInput {
   hasSelectionInside: boolean;
   userScrollingUp?: boolean;
   smoothScrollInFlight?: boolean;
+  /** True when the scroll offset delta came from a programmatic pin/layout write rather than user input. */
+  programmaticScroll?: boolean;
   source: "resize" | "scroll";
 }
 
@@ -167,7 +171,7 @@ export function reconcilePinnedChatScroll(
   const nearBottom = distanceFromBottom < CHAT_STICK_BOTTOM_THRESHOLD_PX;
   // Clamp prevScrollTop to maxScrollTop so settling back from elastic overscroll does not look like upward scroll.
   const effectivePrevScrollTop = Math.min(input.prevScrollTop, maxScrollTop);
-  const scrolledUp = input.scrollTop < effectivePrevScrollTop;
+  const scrolledUp = !input.programmaticScroll && input.scrollTop < effectivePrevScrollTop - CHAT_SUBPIXEL_SCROLL_EPSILON_PX;
   const scrolledDown = input.scrollTop > input.prevScrollTop + CHAT_USER_SCROLL_UP_SLOP_PX;
   const userIntendsUp = Boolean(input.userScrollingUp) || scrolledUp;
 

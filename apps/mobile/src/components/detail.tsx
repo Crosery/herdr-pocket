@@ -27,8 +27,6 @@ import {
 } from "../lib/mobileSessionEventsCache";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
-  OMP_MODEL_ROLES,
-  OMP_QUICK_ROLE_CHIPS,
   PUT_LIMITS,
   applyTerminalModelFallback,
   buildChoiceSelectKeys,
@@ -93,7 +91,7 @@ import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, isMobileModelSwitchTimeoutError, reconc
 import { addAttachments, canPickFiles, canPickImages, isImageAttachment, pickFiles, pickImages, releaseStagedAttachments, type Attachment } from "../lib/attach";
 import { formatBtwDuration, formatMobileBtwTranscript, stripMobileAnsiTail } from "../lib/mobileBtwFormat";
 import { TERM_FONT_SIZE_DEFAULT, clampTermFontSize, computePinchTermFontSize } from "../lib/terminalZoom";
-import { clearMobileDraft, getMobileDraft, hydrateMobileDrafts, onDraftsHydrated, setMobileDraftPictures, setMobileDraftText } from "../lib/drafts";
+import { clearMobileDraft, flushMobileDraftsNow, getMobileDraft, hydrateMobileDrafts, onDraftsHydrated, setMobileDraftPictures, setMobileDraftText } from "../lib/drafts";
 import {
   cancelMobilePendingSwitch,
   enqueueMobilePrompt,
@@ -142,6 +140,7 @@ import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { MobileAttachPickerSheet, MobileAttachmentPreviewStrip, MobileQueuedAttachmentsSummary } from "./MobileComposerAttachments";
+import { MobileModelPickerSheet } from "./MobileModelPickerSheet";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { MobileTerminalModelButton } from "./MobileTerminalModelButton";
 import { shouldShowModelPicker, shouldShowTerminalModelButton } from "../lib/terminalModeUi";
@@ -149,12 +148,23 @@ import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import {
   type MobileModelSwitchGuard,
-  isEquivalentMobileModel,
   preserveMobileProviderQualifiedModel,
   reconcileMobilePostSwitchModel,
   reconcileMobileGuardOnAgentUpdate,
   mergeFetchedModelDataWithGuard,
 } from "../lib/mobileModelSelection";
+import {
+  buildModelCatalogCacheKey,
+  classifyModelSwitchError,
+  classifyModelSwitchResponse,
+  getCachedAgentModels,
+  getRememberedModelEffort,
+  invalidateCachedAgentModels,
+  rememberModelEffort,
+  setCachedAgentModels,
+  type AgentSetModelResponseLike,
+  type ModelSwitchOutcome,
+} from "../lib/modelSwitchStatus";
 import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad, MOBILE_ACTION_SIZE, quotaResetLabel } from "../lib/layoutMetrics";
 import {
   computeAgentComposerRowFit,
@@ -1915,13 +1925,16 @@ export function Composer({
   const [quotaTab, setQuotaTab] = useState<string>("");
   const [modelOpen, setModelOpen] = useState<false | "model" | "thinking">(false);
   const [modelLoading, setModelLoading] = useState(false);
+  const [modelSwitching, setModelSwitching] = useState(false);
   const [modelData, setModelData] = useState<AgentModelsResult | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [switchOutcome, setSwitchOutcome] = useState<ModelSwitchOutcome | null>(null);
   const [modelFilter, setModelFilter] = useState("");
   const [modelSwitchGuard, setModelSwitchGuard] = useState<MobileModelSwitchGuard | null>(null);
   const modelSwitchGuardRef = useRef<MobileModelSwitchGuard | null>(null);
   modelSwitchGuardRef.current = modelSwitchGuard;
   const modelSwitchSeqRef = useRef(0);
+  const lastSwitchAttemptRef = useRef<{ modelId?: string; thinkingLevel?: string } | null>(null);
   const [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher());
   const activeSwitchGuard = modelSwitchGuard?.key === agent.key ? modelSwitchGuard : null;
   const modelOverride = activeSwitchGuard?.currentModel;
@@ -1938,6 +1951,7 @@ export function Composer({
 
   useEffect(() => {
     return () => {
+      void flushMobileDraftsNow();
       Object.values(btwCancelRef.current).forEach((cancel) => cancel());
       btwCancelRef.current = {};
     };
@@ -1958,25 +1972,34 @@ export function Composer({
     setUsageError(null);
     setQuotaTab("");
     return () => {
+      void flushMobileDraftsNow();
       unsub();
     };
   }, [agent.key]);
 
-  // Rebinding the same pane must discard its picker before paint without
-  // resetting the user's draft. Block callbacks still owned by the old binding.
-  const [modelBinding, setModelBinding] = useState(() => ({ key: agent.key, session: agent.sessionKey, pid: agent.programPid }));
-  if (modelBinding.key !== agent.key || modelBinding.session !== agent.sessionKey || modelBinding.pid !== agent.programPid) {
-    setModelBinding({ key: agent.key, session: agent.sessionKey, pid: agent.programPid });
-    setModelOpen(false);
-    setModelData(null);
-    setModelError(null);
-    setModelLoading(false);
-    setModelFilter("");
-    setModelSwitchGuard(null);
-    setOmpTab("session");
-    setEditingRole(null);
-  }
-  useEffect(() => () => { modelSwitchSeqRef.current += 1; modelSwitchRefresher.clear(); }, [modelBinding, modelSwitchRefresher]);
+  // Rebinding the same pane resets its picker & stale callbacks via effect (zero render-body setState).
+  const prevModelBindingRef = useRef({ key: agent.key, session: agent.sessionKey, pid: agent.programPid });
+  useEffect(() => {
+    const prev = prevModelBindingRef.current;
+    if (prev.key !== agent.key || prev.session !== agent.sessionKey || prev.pid !== agent.programPid) {
+      prevModelBindingRef.current = { key: agent.key, session: agent.sessionKey, pid: agent.programPid };
+      setModelOpen(false);
+      setModelData(null);
+      setModelError(null);
+      setSwitchOutcome(null);
+      setModelLoading(false);
+      setModelSwitching(false);
+      setModelFilter("");
+      setModelSwitchGuard(null);
+      setOmpTab("session");
+      setEditingRole(null);
+      lastSwitchAttemptRef.current = null;
+    }
+    return () => {
+      modelSwitchSeqRef.current += 1;
+      modelSwitchRefresher.clear();
+    };
+  }, [agent.key, agent.sessionKey, agent.programPid, modelSwitchRefresher]);
 
   const { key: modelKey, model: reportedModel, thinkingLevel: reportedEffort, harness: modelHarness } = agent;
   useEffect(() => {
@@ -2158,17 +2181,21 @@ export function Composer({
       (curModel ? isNonReasoningModelName(curModel) : false);
     const missingModel = !curModel;
     const missingThinking = !base.currentThinking?.trim() && !curNonReasoning;
+    const cacheKey = buildModelCatalogCacheKey(agent.key, agent.sessionKey, agent.programPid);
     if ((missingModel || missingThinking) && (agent.source === "hc" || agent.source === "herdr") && !agent.isShell) {
       const termRes = await call(agent.deviceId, "terminal.read", { agent: agent.key, lines: 24 }).catch(() => null);
       const screenText = termRes?.text || termRes?.ansi || "";
       if (screenText.trim()) {
-        return applyTerminalModelFallback(base, harness, screenText, {
+        const enriched = applyTerminalModelFallback(base, harness, screenText, {
           model: agent.model,
           thinkingLevel: agent.thinkingLevel,
           hasReasoningEvents: effectiveHasReasoning,
         });
+        setCachedAgentModels(cacheKey, enriched);
+        return enriched;
       }
     }
+    setCachedAgentModels(cacheKey, base);
     return base;
   }, [agent, peerModels, effectiveHasReasoning, isCodex]);
 
@@ -2398,14 +2425,21 @@ export function Composer({
   );
 
   const openModelPicker = useCallback(
-    (panelMode: "model" | "thinking" = "model", nextOmpTab: "session" | "roles" = "session") => {
+    (panelMode: "model" | "thinking" = "model", nextOmpTab: "session" | "roles" = "session", forceRefresh = false) => {
       setModelOpen(panelMode);
       setOmpTab(nextOmpTab);
       setEditingRole(null);
       setModelFilter("");
-      setModelLoading(true);
       setModelError(null);
       const reqAgentKey = agent.key;
+      const cacheKey = buildModelCatalogCacheKey(agent.key, agent.sessionKey, agent.programPid);
+      const cached = !forceRefresh ? getCachedAgentModels(cacheKey) : null;
+      if (cached) {
+        commitFetchedModelData(cached, reqAgentKey);
+        setModelLoading(false);
+        return;
+      }
+      setModelLoading(true);
       const seq = modelSwitchSeqRef.current;
       void loadModelsWithTerminalFallback()
         .then((res) => {
@@ -2413,11 +2447,16 @@ export function Composer({
           setModelError(null);
           commitFetchedModelData(res, reqAgentKey);
         })
+        .catch((err) => {
+          if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== seq) return;
+          const failure = classifyModelSwitchError(err, "读取模型列表失败");
+          setModelError(failure.errorTitle || "读取模型列表失败");
+        })
         .finally(() => {
           if (draftKeyRef.current === reqAgentKey) setModelLoading(false);
         });
     },
-    [agent.key, commitFetchedModelData, loadModelsWithTerminalFallback],
+    [agent.key, agent.programPid, agent.sessionKey, commitFetchedModelData, loadModelsWithTerminalFallback],
   );
 
   const lastComposerCommandSeqRef = useRef(0);
@@ -2434,6 +2473,7 @@ export function Composer({
   }, [composerCommand, openModelPicker, openUsageCard]);
 
   function applyModelOrThinking(opts: { modelId?: string; thinkingLevel?: string }) {
+    if (modelSwitching) return;
     const cleanModel = opts.modelId?.trim();
     const cleanThinking = opts.thinkingLevel?.trim().toLowerCase();
     if (!cleanModel && !cleanThinking) return;
@@ -2454,7 +2494,6 @@ export function Composer({
         ? stripModelEffortSuffix(modelData?.modelRoles?.[cleanModel.slice(1).toLowerCase()] ?? "") || cleanModel
         : stripModelEffortSuffix(cleanModel)
       : undefined;
-    setModelOpen(false);
     const desc = [cleanModel, cleanThinking ? `思考 ${formatEffortLabel(cleanThinking)}` : undefined].filter(Boolean).join(" · ");
     const plan = buildHarnessSwitchCommands(agent.harness, { modelId: cleanModel, thinkingLevel: cleanThinking });
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
@@ -2466,6 +2505,7 @@ export function Composer({
         .find((ev) => Array.isArray(ev) && ev.length > 0);
     const busy = isMobileAgentEffectivelyWorking(agent, liveEvents);
     if (busy || (isCodex && (cleanThinking || pendingSwitch))) {
+      setModelOpen(false);
       const queued = scheduleMobilePendingSwitch(agent, {
         ...(cleanModel ? { modelId: cleanModel } : {}),
         ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
@@ -2476,47 +2516,78 @@ export function Composer({
       return;
     }
     cancelMobilePendingSwitch(agent.key);
+    lastSwitchAttemptRef.current = {
+      ...(cleanModel ? { modelId: cleanModel } : {}),
+      ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
+    };
     const reqAgentKey = agent.key;
     const switchSeq = ++modelSwitchSeqRef.current; modelSwitchRefresher.clear();
     const samePrevGuard = prevGuard?.key === reqAgentKey ? prevGuard : null;
-    const optimisticGuard: MobileModelSwitchGuard = {
+    const baseGuard: MobileModelSwitchGuard = {
       key: reqAgentKey,
       baseModel: agent.model || previousModel,
       baseThinking: agent.thinkingLevel || previousThinking,
       requestedModel: resolvedRequestedModel ?? samePrevGuard?.requestedModel,
       requestedThinking: cleanThinking ?? (resolvedRequestedModel ? undefined : samePrevGuard?.requestedThinking),
-      currentModel: resolvedRequestedModel ?? samePrevGuard?.currentModel,
-      currentThinking: cleanThinking ?? (resolvedRequestedModel ? undefined : samePrevGuard?.currentThinking),
+      createdAt: Date.now(),
     };
-    // A CLI picker can remain open, reject a choice or repaint late. Keep the
-    // previous observed model visible until this exact request is confirmed.
+    setModelSwitching(true);
+    setModelError(null);
+    invalidateCachedAgentModels(reqAgentKey);
+    // Honest verification: never overwrite unconfirmed model with fake optimistic requestedModel.
     void call(agent.deviceId, "agent.setModel", {
       agent: agent.key, target: codexSwitchTarget(agent),
       ...(cleanModel ? { modelId: cleanModel } : {}), ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
-    }, AGENT_SET_MODEL_RPC_TIMEOUT_MS).then((res) => {
+    }, AGENT_SET_MODEL_RPC_TIMEOUT_MS).then((rawRes) => {
         if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-        if (!isModelSwitchConfirmed({ modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking }, res)) {
+        const res = rawRes as AgentSetModelResponseLike;
+        const switchReq = { modelId: resolvedRequestedModel ?? (isCodex ? previousModel : undefined), thinkingLevel: cleanThinking };
+        const outcome = classifyModelSwitchResponse(switchReq, res, { desc, isCodex });
+        setSwitchOutcome(outcome);
+        if (!isModelSwitchConfirmed(switchReq, res) && !outcome.shouldOverwriteObservedModel) {
           const isCur = () => draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq;
-          setToast("已提交，等待终端确认");
-          modelSwitchRefresher.schedule(() => void loadModelsRef.current().then((d) => { if (isCur()) commitFetchedModelDataRef.current(d, reqAgentKey); }), isCur);
+          if (outcome.status === "dispatched_unconfirmed") {
+            setModelOpen(false);
+            setModelError(null);
+            setToast(outcome.toastMessage);
+            modelSwitchRefresher.schedule(() => void loadModelsRef.current().then((d) => { if (isCur()) commitFetchedModelDataRef.current(d, reqAgentKey); }), isCur);
+          } else {
+            setModelError(outcome.errorTitle || outcome.reason || "切换失败");
+            setToast(outcome.toastMessage);
+          }
           return;
         }
         const reconciled = reconcileMobilePostSwitchModel({
-          observedModel: res.currentModel, observedThinking: res.currentThinking,
-          requestedModel: resolvedRequestedModel ?? optimisticGuard.currentModel, requestedThinking: cleanThinking,
-          previousModel, previousThinking,
+          observedModel: outcome.appliedModel ?? res.currentModel,
+          observedThinking: outcome.appliedEffort ?? res.currentThinking,
+          requestedModel: outcome.status === "fallback" ? outcome.appliedModel : (resolvedRequestedModel ?? samePrevGuard?.currentModel),
+          requestedThinking: outcome.status === "fallback" ? outcome.appliedEffort : cleanThinking,
+          previousModel,
+          previousThinking,
         });
         const confirmedModel = !reconciled.isStaleModel && reconciled.currentModel
-          ? preserveMobileProviderQualifiedModel(reconciled.currentModel, resolvedRequestedModel ?? optimisticGuard.currentModel)
-          : optimisticGuard.currentModel;
-        const confirmedThinking = !reconciled.isStaleThinking && reconciled.currentThinking ? reconciled.currentThinking : optimisticGuard.currentThinking;
-        setModelSwitchGuard({ ...optimisticGuard, currentModel: confirmedModel, currentThinking: confirmedThinking });
+          ? preserveMobileProviderQualifiedModel(reconciled.currentModel, outcome.appliedModel ?? resolvedRequestedModel)
+          : outcome.appliedModel;
+        const confirmedThinking = !reconciled.isStaleThinking && reconciled.currentThinking
+          ? reconciled.currentThinking
+          : outcome.appliedEffort;
+        if (confirmedModel || confirmedThinking) {
+          setModelSwitchGuard({ ...baseGuard, currentModel: confirmedModel, currentThinking: confirmedThinking });
+          rememberModelEffort(confirmedModel ?? previousModel, confirmedThinking);
+        }
         setModelData((cur) => cur ? {
-          ...cur, ...(confirmedModel ? { currentModel: confirmedModel } : {}),
+          ...cur,
+          ...(confirmedModel ? { currentModel: confirmedModel } : {}),
           ...(confirmedThinking ? { currentThinking: confirmedThinking } : resolvedRequestedModel ? { currentThinking: undefined } : {}),
           ...(res.modelRoles ? { modelRoles: res.modelRoles } : {}),
         } : cur);
-        setToast(isCodex && cleanThinking && !cleanModel ? `已切换到${formatEffortLabel(cleanThinking)}` : (!isCodex && res.note) || `已切换：${desc}`);
+        if (outcome.status === "confirmed") {
+          setModelError(null);
+          setModelOpen(false);
+        } else {
+          setModelError(outcome.errorTitle ?? null);
+        }
+        setToast(outcome.toastMessage);
         refreshSoon();
       })
       .catch(async (e: unknown) => {
@@ -2531,11 +2602,25 @@ export function Composer({
           if (!isCur()) return;
           if (rec.outcome === "confirmed") {
             commitFetchedModelDataRef.current(rec.observed, reqAgentKey);
-            setModelSwitchGuard({ ...optimisticGuard, currentModel: rec.observed.currentModel ?? optimisticGuard.currentModel, currentThinking: rec.observed.currentThinking ?? optimisticGuard.currentThinking });
+            setModelSwitchGuard({ ...baseGuard, currentModel: rec.observed.currentModel, currentThinking: rec.observed.currentThinking });
+            rememberModelEffort(rec.observed.currentModel ?? previousModel, rec.observed.currentThinking);
+            setSwitchOutcome(classifyModelSwitchResponse(
+              { modelId: resolvedRequestedModel, thinkingLevel: cleanThinking },
+              { status: "confirmed", appliedModel: rec.observed.currentModel, appliedEffort: rec.observed.currentThinking },
+              { desc, isCodex },
+            ));
+            setModelError(null);
+            setModelOpen(false);
             setToast(`已切换：${desc}`);
             refreshSoon();
           } else {
+            setSwitchOutcome(classifyModelSwitchResponse(
+              { modelId: resolvedRequestedModel, thinkingLevel: cleanThinking },
+              { status: "dispatched_unconfirmed", reason: rec.notice },
+              { desc, isCodex },
+            ));
             modelSwitchRefresher.schedule(() => void loadModelsRef.current().then((d) => { if (isCur()) commitFetchedModelDataRef.current(d, reqAgentKey); }), isCur);
+            setModelOpen(false);
             setToast(rec.notice);
           }
           return;
@@ -2544,23 +2629,41 @@ export function Composer({
           try {
             for (const cmd of plan.commands) await call(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
             if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
+            setSwitchOutcome(classifyModelSwitchResponse(
+              { modelId: resolvedRequestedModel, thinkingLevel: cleanThinking },
+              { status: "dispatched_unconfirmed", reason: `已下发切换指令：${desc}` },
+              { desc, isCodex },
+            ));
+            setModelOpen(false);
             setToast(`已下发切换指令：${desc}`); refreshSoon();
           } catch (fallbackErr) {
             if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-            setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast((fallbackErr as Error).message || "切换失败");
+            const failOutcome = classifyModelSwitchError(fallbackErr);
+            setSwitchOutcome(failOutcome);
+            setModelError(failOutcome.errorTitle || "切换失败");
+            setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast(failOutcome.toastMessage);
           }
         } else {
           if (draftKeyRef.current !== reqAgentKey || modelSwitchSeqRef.current !== switchSeq) return;
-          setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast(err?.message || "切换失败");
+          const failOutcome = classifyModelSwitchError(e);
+          setSwitchOutcome(failOutcome);
+          setModelError(failOutcome.errorTitle || "切换失败");
+          setModelSwitchGuard(prevGuard); setModelData(prevModelData); setToast(failOutcome.toastMessage);
+        }
+      })
+      .finally(() => {
+        if (draftKeyRef.current === reqAgentKey && modelSwitchSeqRef.current === switchSeq) {
+          setModelSwitching(false);
         }
       });
   }
 
   function applyRoleModelChoice(slot: OmpModelRole, modelId: string) {
+    if (modelSwitching) return;
     const clean = modelId.trim();
     if (!clean || (modelData ?? fallbackModelData).modelRoles?.[slot] === clean) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
-    setEditingRole(null); setModelFilter("");
+    setEditingRole(null); setModelFilter(""); setModelSwitching(true); setModelError(null);
     void call(agent.deviceId, "agent.setModel", { agent: agent.key, roleSlot: slot, modelId: clean }, AGENT_SET_MODEL_RPC_TIMEOUT_MS)
       .then((res) => {
         if (res.modelRoles) {
@@ -2569,19 +2672,29 @@ export function Composer({
             return { ...base, modelRoles: res.modelRoles };
           });
         }
+        invalidateCachedAgentModels(agent.key);
         setToast(res.note || `已更新 ${slot} 角色 -> ${clean}`);
       })
       .catch((e: unknown) => {
-        const err = e as { message?: string };
-        setToast(err?.message || `更新角色 ${slot} 失败`);
-      });
+        const failOutcome = classifyModelSwitchError(e, `更新角色 ${slot} 失败`);
+        setModelError(failOutcome.errorTitle || `更新角色 ${slot} 失败`);
+        setToast(failOutcome.toastMessage);
+      })
+      .finally(() => setModelSwitching(false));
   }
 
   function applyModelChoice(modelId: string) {
-    applyModelOrThinking({ modelId });
+    const activeCatalog = modelData ?? fallbackModelData;
+    const targetLevels = resolveThinkingLevelsForModel(
+      { ...activeCatalog, harness: activeCatalog.harness || agent.harness, hasReasoningEvents: effectiveHasReasoning },
+      modelId,
+    );
+    const remembered = getRememberedModelEffort(modelId, targetLevels);
+    applyModelOrThinking({ modelId, ...(remembered ? { thinkingLevel: remembered } : {}) });
   }
 
   function applyThinkingChoice(thinkingLevel: string) {
+    rememberModelEffort(effectiveCurrentModel, thinkingLevel);
     const effortModel = effectiveModelOpt?.effortModelMap?.[thinkingLevel.toLowerCase()];
     applyModelOrThinking({
       ...(effortModel ? { modelId: effortModel } : {}),
@@ -2882,7 +2995,7 @@ export function Composer({
       setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
       return true;
     }
-    const turns = extractRewindTurns(cachedEvs ?? liveSessionEvents ?? []);
+    const turns = extractRewindTurns(cachedEvs ?? getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS);
     const matched = resolveRewindTurnTarget(turns, quickRewind.args);
     setText("");
     setRewindSelectedId(matched.turn?.eventId ?? null);
@@ -3210,18 +3323,42 @@ export function Composer({
     }
   }
 
+  // Decouple Composer from raw 60Hz liveSessionEvents chunks: only re-render when derived summary fields change.
   const subscribeSessionEvents = useCallback(
     (cb: () => void) => subscribeMobileSessionEvents(agent.key, cb),
     [agent.key],
   );
-  const liveSessionEvents = useSyncExternalStore(
-    subscribeSessionEvents,
-    () => getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS,
-  );
-  const openQuestionCall = useMemo(
-    () => (online && agent.status === "working" && !agent.interaction ? findOpenMobileQuestionToolCall(liveSessionEvents) : null),
-    [agent.interaction, agent.status, liveSessionEvents, online],
-  );
+  const liveSummaryCacheRef = useRef<{
+    openQuestionCallId: string | null;
+    workingEffective: boolean;
+    turnTelemetryKey: string;
+    telemetry: ReturnType<typeof computeTurnTelemetry>;
+    rewindEventCount: number;
+  } | null>(null);
+  const getComposerLiveSummary = useCallback(() => {
+    const evs = getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS;
+    const workingEffective = isMobileAgentEffectivelyWorking(agent, evs);
+    const openCall = online && workingEffective && !agent.interaction ? findOpenMobileQuestionToolCall(evs) : null;
+    const openQuestionCallId = openCall?.callId ?? null;
+    const telemetry = computeTurnTelemetry(evs, usageData, agent);
+    const turnTelemetryKey = `${telemetry.usedPct ?? ""}|${telemetry.contextLimit ?? ""}|${telemetry.contextTokens ?? ""}|${telemetry.cacheHitPct ?? ""}|${telemetry.tps ?? ""}|${telemetry.ttftMs ?? ""}`;
+    const rewindEventCount = rewindOpen ? evs.length : 0;
+    const prev = liveSummaryCacheRef.current;
+    if (
+      prev &&
+      prev.openQuestionCallId === openQuestionCallId &&
+      prev.workingEffective === workingEffective &&
+      prev.turnTelemetryKey === turnTelemetryKey &&
+      prev.rewindEventCount === rewindEventCount
+    ) {
+      return prev;
+    }
+    const next = { openQuestionCallId, workingEffective, turnTelemetryKey, telemetry, rewindEventCount };
+    liveSummaryCacheRef.current = next;
+    return next;
+  }, [agent, online, rewindOpen, usageData]);
+  const liveSummary = useSyncExternalStore(subscribeSessionEvents, getComposerLiveSummary);
+  const { openQuestionCallId, workingEffective, telemetry, rewindEventCount } = liveSummary;
   const showWaitingCard =
     online &&
     (Boolean(agent.errored) ||
@@ -3229,7 +3366,7 @@ export function Composer({
       agent.interaction?.kind === "question" ||
       agent.interaction?.kind === "permission" ||
       agent.interaction?.kind === "auth" ||
-      (agent.status === "working" && Boolean(openQuestionCall)));
+      (workingEffective && Boolean(openQuestionCallId)));
 
   /** After an error (a dropped connection, a model that failed): ask it to carry on. */
   async function retry() {
@@ -3295,8 +3432,8 @@ export function Composer({
   const agyVersion = cmdQ.data?.agyVersion;
   const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness, agyVersion), [agent.harness, agyVersion]);
   const mobileRewindChronTurns = useMemo(
-    () => (rewindOpen ? extractRewindTurns(liveSessionEvents ?? []) : []),
-    [liveSessionEvents, rewindOpen],
+    () => (rewindOpen ? extractRewindTurns(getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS) : []),
+    [agent.key, rewindEventCount, rewindOpen],
   );
   const {
     visible: mobileRewindTurns, selected: selectedRewindTurn, priorCount: mobileRewindPriorCount,
@@ -3386,8 +3523,8 @@ export function Composer({
     }
   }, [agent.deviceId, agent.key, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
-  const stopOnly = online && agent.status === "working" && !text.trim() && !pictures.length;
-  const stopBesideSend = online && agent.status === "working" && Boolean(text.trim() || pictures.length);
+  const stopOnly = online && workingEffective && !text.trim() && !pictures.length;
+  const stopBesideSend = online && workingEffective && Boolean(text.trim() || pictures.length);
   const metrics = computeComposerBarMetrics(width, textScale, stopBesideSend);
   const effectiveEffortText = effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考";
   const hasModelControl = !agent.isShell && (agent.source === "hc" || agent.source === "herdr");
@@ -3412,10 +3549,6 @@ export function Composer({
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
 
-  const telemetry = useMemo(
-    () => computeTurnTelemetry(liveSessionEvents, usageData, agent),
-    [liveSessionEvents, usageData, agent],
-  );
   const { usedPct, contextLimit, contextTokens, cacheHitPct, tps, ttftMs } = telemetry;
   const contextLabel = usedPct !== null ? `${Math.round(usedPct)}%` : contextTokens ? contextTokenLabel(contextTokens) : "CTX";
   const speed = tps === null ? "— tok/s" : formatOutputRate(tps);
@@ -3982,7 +4115,7 @@ export function Composer({
       {showWaitingCard ? (
         <WaitingCard
           agent={agent}
-          events={liveSessionEvents}
+          events={getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS}
           busy={sending}
           onKey={(k) => press(k)}
           onPickChoice={(choice, all, multiSelect) => {
@@ -4068,7 +4201,7 @@ export function Composer({
             </Text>
             {pendingSwitch.failure || pendingSwitch.label}
           </Text>
-          {pendingSwitch.failure && pendingSwitch.target && matchesSwitchTarget(pendingSwitch.target, agent) ? (
+          {pendingSwitch.failure && (!pendingSwitch.target || matchesSwitchTarget(pendingSwitch.target, agent)) ? (
             <Pressable accessibilityRole="button" accessibilityLabel={`重试切换为${pendingSwitch.label}`}
               hitSlop={8} onPress={() => applyModelOrThinking(pendingSwitch)}>
               <MaterialCommunityIcons name="refresh" size={18} color={p.accentText} />
@@ -4586,7 +4719,7 @@ export function Composer({
                       return;
                     }
                     if (/^\/rewind$/i.test(cmd.name) && pictures.length === 0) {
-                      if (isMobileAgentEffectivelyWorking(agent, liveSessionEvents, Date.now())) {
+                      if (isMobileAgentEffectivelyWorking(agent, getMobileSessionEvents(agent.key), Date.now())) {
                         setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
                         return;
                       }
@@ -4662,637 +4795,40 @@ export function Composer({
           </ScrollView>
         </View>
       ) : null}
-      {shouldShowModelPicker(agent.isShell, modelOpen) ? (() => {
-        const activeModelData = modelData ?? fallbackModelData;
-        const currentThinking = effectiveCurrentThinking;
-        const thinkingLevels = effectiveThinkingLevels;
-
-        if (modelOpen === "thinking") {
-          return (
-            <View
-              accessibilityLabel="切换思考等级下拉列表"
-              style={{
-                marginLeft: padLeft,
-                marginRight: padRight,
-                marginBottom: space.xs,
-                borderRadius: radius.card,
-                backgroundColor: p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-                maxHeight: popupMaxHeight,
-                overflow: "hidden",
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.sm, height: 36, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface2, gap: 6 }}>
-                <MaterialCommunityIcons name="brain" size={15} color={p.accentText} />
-                <Text style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>切换思考等级</Text>
-                <Pressable accessibilityRole="button" accessibilityLabel="关闭思考等级列表" onPress={() => setModelOpen(false)} hitSlop={8} style={{ padding: 4 }}>
-                  <MaterialCommunityIcons name="close" size={15} color={p.muted} />
-                </Pressable>
-              </View>
-              <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ padding: space.xs, gap: 2 }}>
-                {modelLoading && !modelData && thinkingLevels.length === 0 ? (
-                  <View style={{ paddingVertical: 14, alignItems: "center" }}><PocketSpinner size={18} /></View>
-                ) : thinkingLevels.length === 0 ? (
-                  <Text style={{ textAlign: "center", paddingVertical: 14, fontSize: 12.5, color: p.faint }}>当前模型不支持思考等级切换</Text>
-                ) : (
-                  thinkingLevels.map((lvl) => {
-                    const active = currentThinking === lvl.toLowerCase();
-                    return (
-                      <Pressable
-                        key={lvl}
-                        accessibilityRole="button"
-                        accessibilityLabel={formatEffortLabel(lvl)}
-                        accessibilityState={{ selected: active }}
-                        disabled={activeModelData.canSwitch === false}
-                        onPress={() => applyThinkingChoice(lvl)}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          paddingHorizontal: space.sm,
-                          paddingVertical: 8,
-                          borderRadius: radius.sm,
-                          backgroundColor: pressed ? p.surface3 : active ? p.accentContainer : "transparent",
-                        })}
-                      >
-                        <MaterialCommunityIcons name="brain" size={14} color={active ? p.accentText : p.muted} />
-                        <Text style={{ flex: 1, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 13, color: active ? p.accentText : p.ink }}>
-                          {formatEffortLabel(lvl)}
-                        </Text>
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.muted }}>{lvl}</Text>
-                        {active ? <MaterialCommunityIcons name="check" size={14} color={p.accentText} /> : null}
-                      </Pressable>
-                    );
-                  })
-                )}
-              </ScrollView>
-            </View>
-          );
-        }
-
-        const OMP_ROLE_LABELS: Record<OmpModelRole, string> = {
-          default: "主模型",
-          smol: "轻量快速",
-          slow: "深度慢想",
-          plan: "架构规划",
-          commit: "提交摘要",
-        };
-        const q = modelFilter.trim().toLowerCase();
-        const filteredModels = activeModelData.models.filter(
-          (m) => !q || m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q) || (m.provider?.toLowerCase().includes(q) ?? false),
-        );
-        const trimmedFilter = modelFilter.trim();
-        const exactMatch = trimmedFilter ? filteredModels.some((m) => m.id.toLowerCase() === trimmedFilter.toLowerCase()) : false;
-        const canCustom = Boolean(trimmedFilter && !exactMatch && activeModelData.canSwitch !== false);
-        const showRoleOverview = isOmp && ompTab === "roles" && editingRole === null;
-        const roleTargetModel = editingRole ? activeModelData.modelRoles?.[editingRole] : undefined;
-        // When the soft keyboard is open during model filtering/selection, collapse the pinned top chrome
-        // to a single compact 34px filter bar and scroll OMP tabs + thinking/role chips with the list so
-        // model options always retain usable height even on compact screens.
-        const compactKeyboardPicker = keyboardOpen && !showRoleOverview;
-        const showThinkingStrip = ompTab === "session" && thinkingLevels.length > 0 && activeModelData.canSwitch !== false;
-        const showOmpRoleChipsStrip = isOmp && ompTab === "session" && activeModelData.canSwitch !== false;
-        const renderOmpTabsRow = (compactMode: boolean) => (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: space.xs,
-              paddingVertical: compactMode ? 4 : 6,
-              borderBottomWidth: 1,
-              borderBottomColor: p.divider,
-              backgroundColor: p.surface2,
-              gap: 6,
-              flexShrink: 0,
-            }}
-          >
-            <View
-              style={{
-                flex: 1,
-                minWidth: 0,
-                flexDirection: "row",
-                backgroundColor: p.surface3,
-                borderRadius: radius.pill,
-                padding: 2,
-                borderWidth: 1,
-                borderColor: p.divider,
-              }}
-            >
-              <Pressable
-                accessibilityRole="tab"
-                accessibilityState={{ selected: ompTab === "session" }}
-                onPress={() => {
-                  setOmpTab("session");
-                  setEditingRole(null);
-                  setModelFilter("");
-                }}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  paddingVertical: compactMode ? 3 : 5,
-                  paddingHorizontal: 8,
-                  borderRadius: radius.pill,
-                  alignItems: "center",
-                  backgroundColor: ompTab === "session" ? p.surface : "transparent",
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flexShrink: 1,
-                    fontFamily: fonts.bodyBold,
-                    fontSize: compactMode ? 11 : 11.5,
-                    color: ompTab === "session" ? p.accentText : p.muted,
-                  }}
-                >
-                  会话模型 (/switch)
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="tab"
-                accessibilityState={{ selected: ompTab === "roles" }}
-                onPress={() => {
-                  setOmpTab("roles");
-                  setEditingRole(null);
-                  setModelFilter("");
-                }}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  paddingVertical: compactMode ? 3 : 5,
-                  paddingHorizontal: 8,
-                  borderRadius: radius.pill,
-                  alignItems: "center",
-                  backgroundColor: ompTab === "roles" ? p.surface : "transparent",
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flexShrink: 1,
-                    fontFamily: fonts.bodyBold,
-                    fontSize: compactMode ? 11 : 11.5,
-                    color: ompTab === "roles" ? p.accentText : p.muted,
-                  }}
-                >
-                  角色模型 (/model)
-                </Text>
-              </Pressable>
-            </View>
-            {!compactMode ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="关闭模型列表"
-                onPress={() => setModelOpen(false)}
-                hitSlop={8}
-                style={{ padding: 4 }}
-              >
-                <MaterialCommunityIcons name="close" size={15} color={p.muted} />
-              </Pressable>
-            ) : null}
-          </View>
-        );
-        const renderScrollablePickerControls = () => (
-          <>
-            {compactKeyboardPicker && isOmp && editingRole === null ? renderOmpTabsRow(true) : null}
-            {compactKeyboardPicker && (showThinkingStrip || showOmpRoleChipsStrip) ? (
-              <ScrollView
-                horizontal
-                nestedScrollEnabled
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="always"
-                contentContainerStyle={{ paddingHorizontal: space.sm, paddingVertical: 4, gap: 6, alignItems: "center" }}
-                style={{ borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface }}
-              >
-                {showThinkingStrip ? (
-                  <>
-                    <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: p.faint }}>思考</Text>
-                    {thinkingLevels.map((lvl) => {
-                      const active = currentThinking === lvl.toLowerCase();
-                      return (
-                        <Pressable
-                          key={`kb-th-${lvl}`}
-                          onPress={() => applyThinkingChoice(lvl)}
-                          style={{
-                            height: 22,
-                            paddingHorizontal: 8,
-                            borderRadius: 11,
-                            justifyContent: "center",
-                            borderWidth: 1,
-                            borderColor: active ? p.primary : p.divider,
-                            backgroundColor: active ? p.accentContainer : p.surface2,
-                          }}
-                        >
-                          <Text style={{ fontSize: 10.5, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, color: active ? p.accentText : p.muted }}>
-                            {formatEffortLabel(lvl)}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </>
-                ) : null}
-                {showThinkingStrip && showOmpRoleChipsStrip ? (
-                  <View style={{ width: 1, height: 14, backgroundColor: p.divider }} />
-                ) : null}
-                {showOmpRoleChipsStrip ? (
-                  <>
-                    <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: p.faint }}>角色</Text>
-                    {OMP_QUICK_ROLE_CHIPS.map((slot) => {
-                      const assigned = activeModelData.modelRoles?.[slot];
-                      const assignedClean = assigned ? stripModelEffortSuffix(assigned) : "";
-                      const active = Boolean(
-                        assignedClean && resolvedLookupModel && isEquivalentMobileModel(assignedClean, resolvedLookupModel),
-                      );
-                      return (
-                        <Pressable
-                          key={`kb-role-${slot}`}
-                          onPress={() => applyModelChoice(`@${slot}`)}
-                          style={{
-                            height: 22,
-                            paddingHorizontal: 8,
-                            borderRadius: 11,
-                            justifyContent: "center",
-                            borderWidth: 1,
-                            borderColor: active ? p.primary : p.divider,
-                            backgroundColor: active ? p.accentContainer : p.surface2,
-                          }}
-                        >
-                          <Text style={{ fontSize: 10.5, fontFamily: fonts.monoBold, color: active ? p.accentText : p.muted }}>
-                            {`@${slot}`}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </>
-                ) : null}
-              </ScrollView>
-            ) : null}
-            {!compactKeyboardPicker && showThinkingStrip ? (
-              <ScrollView
-                horizontal
-                nestedScrollEnabled
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="always"
-                contentContainerStyle={{ paddingHorizontal: space.sm, paddingVertical: 6, gap: 6, alignItems: "center" }}
-                style={{ borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface }}
-              >
-                <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.faint }}>思考</Text>
-                {thinkingLevels.map((lvl) => {
-                  const active = currentThinking === lvl.toLowerCase();
-                  return (
-                    <Pressable
-                      key={lvl}
-                      onPress={() => applyThinkingChoice(lvl)}
-                      style={{
-                        height: 24,
-                        paddingHorizontal: 9,
-                        borderRadius: 12,
-                        justifyContent: "center",
-                        borderWidth: 1,
-                        borderColor: active ? p.primary : p.divider,
-                        backgroundColor: active ? p.accentContainer : p.surface2,
-                      }}
-                    >
-                      <Text style={{ fontSize: 11, fontFamily: active ? fonts.bodyBold : fonts.bodySemi, color: active ? p.accentText : p.muted }}>
-                        {formatEffortLabel(lvl)}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            ) : null}
-            {!compactKeyboardPicker && showOmpRoleChipsStrip ? (
-              <ScrollView
-                horizontal
-                nestedScrollEnabled
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="always"
-                contentContainerStyle={{ paddingHorizontal: space.sm, paddingVertical: 6, gap: 6, alignItems: "center" }}
-                style={{ borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface }}
-              >
-                <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.faint }}>角色</Text>
-                {OMP_QUICK_ROLE_CHIPS.map((slot) => {
-                  const assigned = activeModelData.modelRoles?.[slot];
-                  const assignedClean = assigned ? stripModelEffortSuffix(assigned) : "";
-                  const active = Boolean(
-                    assignedClean && resolvedLookupModel && isEquivalentMobileModel(assignedClean, resolvedLookupModel),
-                  );
-                  return (
-                    <Pressable
-                      key={slot}
-                      onPress={() => applyModelChoice(`@${slot}`)}
-                      style={{
-                        height: 24,
-                        paddingHorizontal: 9,
-                        borderRadius: 12,
-                        justifyContent: "center",
-                        borderWidth: 1,
-                        borderColor: active ? p.primary : p.divider,
-                        backgroundColor: active ? p.accentContainer : p.surface2,
-                      }}
-                    >
-                      <Text style={{ fontSize: 11, fontFamily: fonts.monoBold, color: active ? p.accentText : p.muted }}>
-                        {`@${slot}`}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-            ) : null}
-            {!activeModelData.canSwitch ? (
-              <View style={{ paddingHorizontal: space.sm, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface2 }}>
-                <Text style={{ fontSize: 11.5, color: p.error }}>{activeModelData.reason || "当前会话不支持切换模型"}</Text>
-              </View>
-            ) : null}
-            {modelError ? (
-              <View style={{ paddingHorizontal: space.sm, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface2 }}>
-                <Text style={{ fontSize: 11.5, color: p.error }}>{modelError}</Text>
-              </View>
-            ) : null}
-          </>
-        );
-        return (
-          <View
-            accessibilityLabel={isOmp && ompTab === "roles" ? "OMP 角色模型下拉列表" : "切换模型下拉列表"}
-            style={{
-              marginLeft: padLeft,
-              marginRight: padRight,
-              marginBottom: space.xs,
-              borderRadius: radius.card,
-              backgroundColor: p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-              maxHeight: popupMaxHeight,
-              overflow: "hidden",
-            }}
-          >
-            {isOmp && !compactKeyboardPicker ? renderOmpTabsRow(false) : null}
-            {isOmp && ompTab === "roles" && editingRole !== null && !compactKeyboardPicker ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  paddingHorizontal: space.sm,
-                  paddingVertical: 6,
-                  borderBottomWidth: 1,
-                  borderBottomColor: p.divider,
-                  backgroundColor: p.surface,
-                  gap: 8,
-                  flexShrink: 0,
-                }}
-              >
-                <Pressable
-                  onPress={() => {
-                    setEditingRole(null);
-                    setModelFilter("");
-                  }}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 3,
-                    paddingHorizontal: 8,
-                    paddingVertical: 3,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.surface2,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <MaterialCommunityIcons name="chevron-left" size={14} color={p.ink} />
-                  <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.ink }}>返回</Text>
-                </Pressable>
-                <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>
-                  {`设置 ${editingRole} (${OMP_ROLE_LABELS[editingRole]})`}
-                </Text>
-              </View>
-            ) : null}
-            {!showRoleOverview ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  paddingHorizontal: space.sm,
-                  height: compactKeyboardPicker ? 34 : 36,
-                  borderBottomWidth: 1,
-                  borderBottomColor: p.divider,
-                  backgroundColor: p.surface2,
-                  gap: 6,
-                  flexShrink: 0,
-                }}
-              >
-                {compactKeyboardPicker && isOmp && ompTab === "roles" && editingRole !== null ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="返回角色列表"
-                    onPress={() => {
-                      setEditingRole(null);
-                      setModelFilter("");
-                    }}
-                    hitSlop={6}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 2,
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                      borderRadius: radius.pill,
-                      backgroundColor: p.surface,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    }}
-                  >
-                    <MaterialCommunityIcons name="chevron-left" size={14} color={p.ink} />
-                    <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.ink }}>{editingRole}</Text>
-                  </Pressable>
-                ) : (
-                  <MaterialCommunityIcons name="magnify" size={15} color={p.faint} />
-                )}
-                <RNTextInput
-                  value={modelFilter}
-                  onChangeText={setModelFilter}
-                  placeholder={editingRole ? `筛选或输入 ${editingRole} 角色模型 ID…` : "筛选或输入模型 ID…"}
-                  placeholderTextColor={p.faint}
-                  editable={activeModelData.canSwitch !== false}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  returnKeyType="go"
-                  onSubmitEditing={() => {
-                    if (activeModelData.canSwitch === false) return;
-                    const targetId = filteredModels.length > 0 ? filteredModels[0]!.id : trimmedFilter;
-                    if (!targetId) return;
-                    if (editingRole) applyRoleModelChoice(editingRole, targetId);
-                    else applyModelChoice(targetId);
-                  }}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    fontFamily: fonts.mono,
-                    fontSize: 12.5,
-                    color: p.ink,
-                    paddingVertical: 4,
-                  }}
-                  accessibilityLabel={editingRole ? `筛选或输入 ${editingRole} 角色模型 ID` : "筛选或输入模型 ID"}
-                />
-                {!isOmp || compactKeyboardPicker ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="关闭模型列表"
-                    onPress={() => setModelOpen(false)}
-                    hitSlop={8}
-                    style={{ padding: 4 }}
-                  >
-                    <MaterialCommunityIcons name="close" size={15} color={p.muted} />
-                  </Pressable>
-                ) : null}
-              </View>
-            ) : null}
-            <ScrollView
-              nestedScrollEnabled
-              keyboardShouldPersistTaps="always"
-              style={{ flexShrink: 1 }}
-              contentContainerStyle={{ paddingBottom: space.xs }}
-            >
-              {!(compactKeyboardPicker && trimmedFilter.length > 0) ? renderScrollablePickerControls() : null}
-              <View style={{ padding: space.xs, gap: 2 }}>
-                {showRoleOverview ? (
-                  OMP_MODEL_ROLES.map((slot) => {
-                    const assigned = activeModelData.modelRoles?.[slot];
-                    return (
-                      <Pressable
-                        key={slot}
-                        disabled={activeModelData.canSwitch === false}
-                        onPress={() => {
-                          setEditingRole(slot);
-                          setModelFilter("");
-                        }}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          paddingHorizontal: space.sm,
-                          paddingVertical: 8,
-                          borderRadius: radius.sm,
-                          backgroundColor: pressed ? p.surface3 : "transparent",
-                          opacity: activeModelData.canSwitch === false ? 0.5 : 1,
-                        })}
-                      >
-                        <MaterialCommunityIcons name="tune-variant" size={14} color={p.accentText} />
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>
-                            {`${slot} (${OMP_ROLE_LABELS[slot]})`}
-                          </Text>
-                          <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, color: assigned ? p.accentText : p.faint }}>
-                            {assigned || "还没选，点此选择"}
-                          </Text>
-                        </View>
-                        <Text style={{ fontSize: 10.5, color: p.muted }}>分配</Text>
-                        <MaterialCommunityIcons name="chevron-right" size={14} color={p.muted} />
-                      </Pressable>
-                    );
-                  })
-                ) : modelLoading && !modelData && filteredModels.length === 0 ? (
-                  <View style={{ paddingVertical: 14, alignItems: "center" }}>
-                    <PocketSpinner size={18} />
-                  </View>
-                ) : filteredModels.length === 0 && !canCustom ? (
-                  <Text style={{ textAlign: "center", paddingVertical: 14, fontSize: 12.5, color: p.faint }}>没有找到匹配的模型</Text>
-                ) : (
-                  <>
-                    {filteredModels.map((m) => {
-                      const active = editingRole
-                        ? Boolean(roleTargetModel && isEquivalentMobileModel(m.id, roleTargetModel))
-                        : Boolean(
-                            (effectiveModelOpt && m.id.toLowerCase() === effectiveModelOpt.id.toLowerCase()) ||
-                              (resolvedLookupModel && isEquivalentMobileModel(m.id, resolvedLookupModel, isCodex)),
-                          );
-                      const ctxHint = m.contextWindow && Number.isFinite(m.contextWindow)
-                        ? m.contextWindow >= 1_000_000
-                          ? `${(m.contextWindow / 1_000_000).toFixed(m.contextWindow % 1_000_000 === 0 ? 0 : 1)}M`
-                          : `${Math.round(m.contextWindow / 1_000)}k`
-                        : null;
-                      return (
-                        <Pressable
-                          key={m.id}
-                          accessibilityRole="button"
-                          accessibilityLabel={m.id}
-                          accessibilityState={{ selected: active }}
-                          disabled={activeModelData.canSwitch === false}
-                          onPress={() => {
-                            if (editingRole) applyRoleModelChoice(editingRole, m.id);
-                            else applyModelChoice(m.id);
-                          }}
-                          style={({ pressed }) => ({
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 8,
-                            paddingHorizontal: space.sm,
-                            paddingVertical: 7,
-                            borderRadius: radius.sm,
-                            backgroundColor: pressed ? p.surface3 : active ? p.accentContainer : "transparent",
-                            opacity: activeModelData.canSwitch === false ? 0.5 : 1,
-                          })}
-                        >
-                          <ModelBrandIcon
-                            model={m.id}
-                            provider={m.provider}
-                            label={m.label}
-                            size={14}
-                            color={active ? p.accentText : p.muted}
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              flex: 1,
-                              minWidth: 0,
-                              fontFamily: active ? fonts.monoBold : fonts.mono,
-                              fontSize: 12.5,
-                              color: active ? p.accentText : p.ink,
-                            }}
-                          >
-                            {m.id}
-                          </Text>
-                          {ctxHint ? (
-                            <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: p.muted }}>{ctxHint}</Text>
-                          ) : null}
-                          <Text style={{ fontSize: 10.5, color: p.muted }}>
-                            {m.source === "current" ? "当前" : m.source === "recent" ? "常用" : "目录"}
-                          </Text>
-                          {active ? <MaterialCommunityIcons name="check" size={14} color={p.accentText} /> : null}
-                        </Pressable>
-                      );
-                    })}
-                    {canCustom ? (
-                      <Pressable
-                        disabled={activeModelData.canSwitch === false}
-                        onPress={() => {
-                          if (editingRole) applyRoleModelChoice(editingRole, trimmedFilter);
-                          else applyModelChoice(trimmedFilter);
-                        }}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          paddingHorizontal: space.sm,
-                          paddingVertical: 7,
-                          borderRadius: radius.sm,
-                          backgroundColor: pressed ? p.surface3 : "transparent",
-                        })}
-                      >
-                        <ModelBrandIcon model={trimmedFilter} size={14} color={p.accentText} />
-                        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.monoBold, fontSize: 12.5, color: p.accentText }}>
-                          {editingRole ? `设为 ${editingRole}: ${trimmedFilter}` : `切换到 ${trimmedFilter}`}
-                        </Text>
-                        <Text style={{ fontSize: 10.5, color: p.muted }}>自定义</Text>
-                      </Pressable>
-                    ) : null}
-                  </>
-                )}
-              </View>
-            </ScrollView>
-          </View>
-        );
-      })() : null}
+      {shouldShowModelPicker(agent.isShell, modelOpen) ? (
+        <MobileModelPickerSheet
+          visible
+          initialFocus={modelOpen === "thinking" ? "thinking" : "model"}
+          harness={agent.harness}
+          isOmp={isOmp}
+          isCodex={isCodex}
+          activeModelData={modelData ?? fallbackModelData}
+          effectiveCurrentModel={effectiveCurrentModel}
+          resolvedLookupModel={resolvedLookupModel}
+          effectiveModelOptionId={effectiveModelOpt?.id}
+          effectiveCurrentThinking={effectiveCurrentThinking}
+          thinkingLevels={effectiveThinkingLevels}
+          modelLoading={modelLoading}
+          modelSwitching={modelSwitching}
+          modelError={modelError}
+          switchOutcome={switchOutcome}
+          modelFilter={modelFilter}
+          ompTab={ompTab}
+          editingRole={editingRole}
+          onFilterChange={setModelFilter}
+          onOmpTabChange={setOmpTab}
+          onEditingRoleChange={setEditingRole}
+          onSelectModel={applyModelChoice}
+          onSelectThinking={applyThinkingChoice}
+          onSelectRoleModel={applyRoleModelChoice}
+          onRetry={() => {
+            if (lastSwitchAttemptRef.current) applyModelOrThinking(lastSwitchAttemptRef.current);
+            else openModelPicker(modelOpen === "thinking" ? "thinking" : "model", ompTab, true);
+          }}
+          onRefresh={() => openModelPicker(modelOpen === "thinking" ? "thinking" : "model", ompTab, true)}
+          onDismiss={() => setModelOpen(false)}
+        />
+      ) : null}
       {mode === "chat" && inlineQuota ? (
         <View
           style={{
@@ -5321,7 +4857,12 @@ export function Composer({
           (isBtwDraft
             ? /^\/btw\s+\S/i.test(text.trim())
             : Boolean(text.trim() || pictures.length));
-        const showV3Stop = online && agent.status === "working" && !text.trim() && !pictures.length;
+        const showV3Stop = online && workingEffective && !text.trim() && !pictures.length;
+        const v3ModelShort = effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() || effectiveCurrentModel : "模型";
+        const v3ModelEffortLabel = hasThinkingControl && effectiveCurrentThinking
+          ? `${v3ModelShort} · ${effectiveEffortText}`
+          : v3ModelShort;
+        const v3TypingYield = text.trim().length > 0;
         const v3PlusActions: SheetAction[] = [
           {
             key: "image",
@@ -5443,7 +4984,7 @@ export function Composer({
                   v3InputFocusedRef.current = false;
                 }}
                 blurOnSubmit={false}
-                placeholder={!online ? "这台电脑离线了" : agent.status === "working" ? "正在忙，随心输入排队…" : "随心输入"}
+                placeholder={!online ? "这台电脑离线了" : workingEffective ? "正在忙，随心输入排队…" : "随心输入"}
                 placeholderTextColor={p.faint}
                 editable={online}
                 multiline
@@ -5463,24 +5004,43 @@ export function Composer({
                 }}
                 accessibilityLabel="发送给 agent 的内容"
               />
-              {/* Stable right-hand action slot wrapper so clearing text or flipping stop/send never mutates RNTextInput's sibling tree or collapses keyboard focus. */}
+              {/* Stable right-hand action slot wrapper: priority-yielding Model·Effort pill + in-place Send/Stop (no misleading mic redirect). */}
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                {!text.trim() && !pictures.length ? (
+                {hasModelControl ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="打开小羊语音助理"
-                    onPress={() => router.push("/(tabs)")}
+                    accessibilityLabel={effectiveCurrentModel ? `模型与思考强度：${v3ModelEffortLabel}，点按切换` : "切换模型与思考强度"}
+                    disabled={!online}
+                    onPress={() => openModelPicker("model")}
                     style={({ pressed }) => ({
-                      width: 38,
                       height: 38,
+                      ...(v3TypingYield
+                        ? { width: 38, paddingHorizontal: 0, justifyContent: "center" as const }
+                        : { maxWidth: width < 380 ? 124 : 156, paddingHorizontal: 10 }),
                       borderRadius: 19,
                       flexShrink: 0,
+                      flexDirection: "row",
                       alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: pressed ? p.surface3 : p.surface2,
+                      gap: 5,
+                      backgroundColor: pressed ? p.surface3 : modelOpen ? p.accentContainer : p.surface2,
+                      borderWidth: 1,
+                      borderColor: modelOpen ? p.primary : p.divider,
+                      opacity: online ? 1 : 0.45,
                     })}
                   >
-                    <MaterialCommunityIcons name="microphone-outline" size={20} color={p.ink} />
+                    <ModelBrandIcon model={effectiveCurrentModel} provider={agent.harness} size={15} color={modelOpen ? p.accentText : p.ink} />
+                    {!v3TypingYield ? (
+                      <>
+                        <Text
+                          numberOfLines={1}
+                          ellipsizeMode="middle"
+                          style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: modelOpen ? p.accentText : p.ink }}
+                        >
+                          {v3ModelEffortLabel}
+                        </Text>
+                        <MaterialCommunityIcons name="chevron-down" size={13} color={p.muted} style={{ flexShrink: 0 }} />
+                      </>
+                    ) : null}
                   </Pressable>
                 ) : null}
                 {showV3Stop ? (
@@ -5508,7 +5068,7 @@ export function Composer({
                     accessibilityLabel={
                       isBtwDraft
                         ? "发送旁路提问（不打断主线）"
-                        : agent.status === "working"
+                        : workingEffective
                           ? "发送（运行中将自动排队）"
                           : "发送"
                     }
@@ -5582,7 +5142,7 @@ export function Composer({
           onFocus={bumpKeyboardShowSeq}
           blurOnSubmit={false}
           submitBehavior={mode === "terminal" ? "submit" : undefined}
-          placeholder={!online ? "这台电脑离线了" : mode === "chat" ? (agent.status === "working" ? "正在忙，发送会加入排队…" : agent.isShell ? "输入终端命令（如 ls、git status）…" : "回它一句（输入 / 调用命令）…") : "输入到终端，发送时带回车"}
+          placeholder={!online ? "这台电脑离线了" : mode === "chat" ? (workingEffective ? "正在忙，发送会加入排队…" : agent.isShell ? "输入终端命令（如 ls、git status）…" : "回它一句（输入 / 调用命令）…") : "输入到终端，发送时带回车"}
           placeholderTextColor={p.faint}
           editable={online}
           multiline={mode === "chat"}
@@ -5801,7 +5361,7 @@ export function Composer({
                     a11y={
                       isBtwDraft
                         ? "发送旁路提问（不打断主线）"
-                        : agent.status === "working"
+                        : workingEffective
                           ? "发送（运行中将自动排队）"
                           : "发送"
                     }

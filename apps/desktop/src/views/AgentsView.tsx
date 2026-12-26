@@ -6,132 +6,22 @@ import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
-import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
-  Bot,
-  Brain,
-  ChevronDown,
-  ChevronRight,
-  Folder,
-  FolderGit2,
-  FolderOpen,
-  FolderTree,
-  Gauge,
-  GitBranch,
-  Laptop,
-  Menu,
-  Paperclip,
-  Pencil,
-  Plus,
-  Radio,
-  RefreshCw,
-  ScreenShare,
-  Search,
-  Send,
-  Square,
-  Terminal,
-  Trash2,
-  X,
-  Zap,
-} from "lucide-react";
-import {
-  PUT_LIMITS,
-  agentProgram,
-  createUsageRequests,
-  mergeLiteUsageReport,
-  applyRows,
-  buildHarnessSwitchCommands,
-  formatEffortLabel,
-  isModelSelectionCurrent,
-  isModelSwitchConfirmed,
-  codexSwitchTarget,
-  matchesSwitchTarget,
-  shouldQueueChatPrompt,
-  normalizeSwitchHarness,
-  parseModelSwitchText,
-  pickInlineQuotaSummary,
-  resolveEffectiveModelId,
-  sameMessage,
-  sanitizePlausibleModelId,
-  stripModelEffortSuffix,
-  textWithFiles,
-  type Agent,
-  type AgentModelsResult,
-  type AgentStatus,
-  type AgentUsageReport,
-  type ConvEvent,
-  type Device,
-  type LaunchOption,
-  type OmpModelRole,
-  type SlashCommandItem,
-  type SpaceInfo,
-  type SubSession,
-} from "@herdr-pocket/protocol";
-import {
-  EmptyState,
-  PocketBadge,
-  PocketButton,
-  PocketCard,
-  PocketErrorBoundary,
-  PocketIconButton,
-  PocketTooltip,
-  PocketInput,
-  PocketModal,
-  PocketSelect,
-  PocketSwitch,
-  fs,
-  overlayStore,
-  useToast,
-} from "../components/PocketUI";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
+import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
+import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
-import {
-  POCKET_SELECT_SUBAGENT_EVENT,
-  setSwarmMessageSignals,
-  setSwarmSubsSnapshot,
-  type PocketSelectSubagentDetail,
-} from "../components/harnesses/swarmSubsStore";
-import {
-  AUTO_RESUME_MAX_RETRIES,
-  AUTO_RESUME_PROMPT,
-  autoResumeStore,
-  computeAutoResumeDelayMs,
-  detectAutoResumeCandidate,
-  setAgentAutoResumeEnabled,
-} from "../lib/autoResume";
+import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
+import { AUTO_RESUME_MAX_RETRIES, AUTO_RESUME_PROMPT, autoResumeStore, computeAutoResumeDelayMs, detectAutoResumeCandidate, setAgentAutoResumeEnabled } from "../lib/autoResume";
 import { useClientConfig } from "../lib/config";
-import {
-  POCKET_PEER_CARD_TOGGLE_EVENT,
-  PeerReturn,
-  type PocketPeerCardToggleDetail,
-} from "../components/PeerMessageRow";
+import { POCKET_PEER_CARD_TOGGLE_EVENT, PeerReturn, type PocketPeerCardToggleDetail } from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
 import { getAgentUsageSnapshot, setAgentUsageSnapshot, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
-import {
-  ChatRuntimePinBar,
-  extractClientFallbackTodoList,
-  type ChatRuntimePinBarState,
-} from "../components/ChatRuntimePinBar";
+import { ChatRuntimePinBar, extractClientFallbackTodoList, type ChatRuntimePinBarState } from "../components/ChatRuntimePinBar";
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
-import {
-  clearClientFallbackTodoList,
-  publishClientFallbackTodoList,
-  syncClientFallbackTodoScope,
-} from "../lib/floatingDock";
-import {
-  ChatInlineImageThumb,
-  ChatInlineVideoCard,
-  ChatTimelineRows,
-  CommandResultCard,
-  InlineImageStrip,
-  InlineVideoStrip,
-  clockStr,
-  collectDesktopLiveArrivalItems,
-} from "../components/ChatTimeline";
+import { clearClientFallbackTodoList, publishClientFallbackTodoList, syncClientFallbackTodoScope } from "../lib/floatingDock";
+import { ChatInlineImageThumb, ChatInlineVideoCard, ChatTimelineRows, CommandResultCard, InlineImageStrip, InlineVideoStrip, clockStr, collectDesktopLiveArrivalItems } from "../components/ChatTimeline";
 import { createLiveArrivalTracker, updateLiveArrivalTracker } from "../lib/smoothStream";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
@@ -332,6 +222,14 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import {
+  formatModelSwitchReason,
+  getRememberedModelEffort,
+  rememberModelEffort,
+  resolveModelSwitchOutcome,
+  type ModelSwitchRpcResponse,
+  type ModelSwitchStatusCode,
+} from "../lib/modelSwitchStatus";
 import { AGENT_SET_MODEL_RPC_TIMEOUT_MS, COLD_START_AUTO_RETRY_BANNER_TEXT, computeColdStartEventsRetryDelayMs, createPostSwitchModelRefresher, isModelSwitchTimeoutError, isTransientColdStartEventsError, reconcileModelSwitchAfterTimeout } from "../lib/postSwitchModelRefresh";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
@@ -346,7 +244,7 @@ import { RichMarkdown, parseChoices } from "../lib/markdown";
 import { getInstalledPluginCommands, pluginStore } from "../lib/extensions";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
-import { pingRelay, rpcCall, subscribeStream } from "../lib/relay";
+import { pingRelay, readCoalescer, rpcCall, subscribeStream } from "../lib/relay";
 import {
   AGENT_SEEN_ACK_DELAY_MS,
   acknowledgeAgentAndSpaceSiblings,
@@ -1155,6 +1053,27 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const switchingModelRef = useRef(false);
+  const [modelSwitchBadge, setModelSwitchBadge] = useState<{ status: ModelSwitchStatusCode; label: string } | null>(null);
+  const modelSwitchBadgeTimerRef = useRef<number | null>(null);
+  const showModelSwitchBadge = useCallback((status: ModelSwitchStatusCode, label: string) => {
+    setModelSwitchBadge({ status, label });
+    if (modelSwitchBadgeTimerRef.current !== null) window.clearTimeout(modelSwitchBadgeTimerRef.current);
+    modelSwitchBadgeTimerRef.current = window.setTimeout(() => {
+      modelSwitchBadgeTimerRef.current = null;
+      setModelSwitchBadge(null);
+    }, 6_000);
+  }, []);
+  useEffect(() => {
+    setModelSwitchBadge(null);
+    return () => {
+      if (modelSwitchBadgeTimerRef.current !== null) {
+        window.clearTimeout(modelSwitchBadgeTimerRef.current);
+        modelSwitchBadgeTimerRef.current = null;
+      }
+    };
+  }, [agent.key]);
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [portalOrigin, setPortalOrigin] = useState<"launcher" | "pip" | null>(null);
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
@@ -1672,7 +1591,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setOlderCursor(verdict.olderCursor);
       }
       if (opts?.merger) {
-        opts.merger.onInitialPage(filteredEvents, { replace: verdict.action === "replace" });
+        opts.merger.onInitialPage(filteredEvents, {
+          replace: verdict.action === "replace",
+          sessionKey: verdict.nextOwner.sessionKey,
+          clearBoundaryTs: clearBoundaryTsRef.current,
+        });
       } else if (verdict.action === "replace") {
         activeMergerRef.current?.reset();
         const nextEvents = filteredEvents.length ? mergeConvEvents([], filteredEvents) : [];
@@ -3059,7 +2982,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     cachedSegmentsRef.current = segs;
     return segs;
-  }, [activeMode, dedupedCaptured, foldedRows, liveArrivalScopeKey, reconciled.unmatched]);
+  }, [activeMode, dedupedCaptured, foldedRows, hostClockOffsetMs, liveArrivalScopeKey, reconciled.claimedRowIds, reconciled.unmatched]);
+  const chatTurnRailItems = useMemo(
+    () => (turnRailEnabled && !activeSub && !isPlainShellChat ? extractChatTurnRailItems(foldedRows) : []),
+    [activeSub, foldedRows, isPlainShellChat, turnRailEnabled],
+  );
   const lastRowsSegIdx = useMemo(() => {
     for (let i = timelineSegments.length - 1; i >= 0; i -= 1) {
       if (timelineSegments[i]?.kind === "rows") return i;
@@ -3385,6 +3312,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!atBottom && isChatVisible && chatColumnRef.current) rememberChatTailSizes(chatColumnRef.current);
   }, [atBottom, firstChatRow, isChatVisible, liveArrivalScopeKey]);
 
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const programmaticScrollCountRef = useRef<number>(0);
+  const markProgrammaticScroll = useCallback(() => {
+    programmaticScrollCountRef.current += 1;
+    programmaticScrollUntilRef.current = Date.now() + 80;
+  }, []);
+
   // React commits, image decode and content-visibility remeasurement can all move a row.
   // Correct only displacement above the reader; keep unprocessed wheel movement intact.
   const syncReadingPosition = useCallback((el: HTMLElement, refresh = false) => {
@@ -3394,18 +3328,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     const anchor = readingAnchorRef.current;
-    prevScrollTopRef.current += restoreReadingAnchor(el, column, anchor);
+    const restored = restoreReadingAnchor(el, column, anchor);
+    if (restored !== 0) markProgrammaticScroll();
+    prevScrollTopRef.current += restored;
     if (refresh || !anchor || !column.contains(anchor.row)) {
       readingAnchorRef.current = captureReadingAnchor(el, column, anchor);
     }
-  }, [hasChatSelectionInside]);
+  }, [hasChatSelectionInside, markProgrammaticScroll]);
 
   const clampAndPinBottom = useCallback((el: HTMLDivElement, allowNonZero = true) => {
     readingAnchorRef.current = null;
     const target = allowNonZero ? computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight) : 0;
+    markProgrammaticScroll();
     el.scrollTop = target;
     prevScrollTopRef.current = el.scrollTop;
-  }, []);
+  }, [markProgrammaticScroll]);
 
   const peerExpandAnchorRef = useRef<{ rowId: string; locked: boolean } | null>(null);
 
@@ -3571,19 +3508,26 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       scrollEl.scrollHeight,
       scrollEl.clientHeight,
     );
-    if (
-      (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) ||
-      (gap?.anomaly === "overscroll_bottom_void" &&
-        (effectiveStick || actualOverscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX))
-    ) {
+    if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick) {
       clampAndPinBottom(scrollEl, true);
+    } else if (gap?.anomaly === "overscroll_bottom_void") {
+      if (effectiveStick) {
+        clampAndPinBottom(scrollEl, true);
+      } else if (actualOverscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX) {
+        // Clamp genuine elastic overscroll past maxScrollTop without yanking an unstuck reader back to bottom.
+        markProgrammaticScroll();
+        scrollEl.scrollTop = computeClampedBottomScrollTop(scrollEl.scrollHeight, scrollEl.clientHeight);
+        prevScrollTopRef.current = scrollEl.scrollTop;
+      }
     }
-  }, [activeMode, clampAndPinBottom, hasChatSelectionInside]);
+  }, [activeMode, clampAndPinBottom, hasChatSelectionInside, markProgrammaticScroll]);
   const measureAndReportChatLayoutGapRef = useRef(measureAndReportChatLayoutGap);
   measureAndReportChatLayoutGapRef.current = measureAndReportChatLayoutGap;
 
   useEffect(() => {
-    const tail = captured.length ? `cap:${captured[captured.length - 1]!.id}` : foldedRows.length ? `row:${foldedRows[foldedRows.length - 1]!.id}` : null;
+    const latestRowId = foldedRows.length ? foldedRows[foldedRows.length - 1]!.id : "";
+    const latestCapId = captured.length ? captured[captured.length - 1]!.id : "";
+    const tail = latestRowId || latestCapId ? `${latestRowId}|${latestCapId}` : null;
     if (!tail) {
       lastTrackedRowIdRef.current = null;
       return;
@@ -3612,6 +3556,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const hasAnyRows = hasAnyRenderedRows;
     if ((justEnteredChat || justBecameVisible) && initialPositionedRef.current && !stickRef.current) {
       const maxTop = computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight);
+      markProgrammaticScroll();
       el.scrollTop = Math.min(maxTop, prevScrollTopRef.current);
       prevScrollTopRef.current = el.scrollTop;
     } else if (!initialPositionedRef.current && hasAnyRows) {
@@ -3704,11 +3649,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const top = el.scrollTop;
     const prevTop = prevScrollTopRef.current;
     prevScrollTopRef.current = top;
+    const isProgrammaticScroll =
+      Date.now() < programmaticScrollUntilRef.current && !userInput && Date.now() >= userWheelUpUntilRef.current;
     if (peerExpandAnchorRef.current?.locked) {
-      stickRef.current = false;
-      syncReadingPosition(el, true);
-      setAtBottom(false);
-      return;
+      if (userInput && Math.abs(top - prevTop) > CHAT_USER_SCROLL_UP_SLOP_PX) {
+        peerExpandAnchorRef.current = null;
+      } else {
+        stickRef.current = false;
+        syncReadingPosition(el, true);
+        setAtBottom(false);
+        return;
+      }
     }
     const verdict = reconcilePinnedChatScroll({
       prevStickToBottom: stickRef.current,
@@ -3720,6 +3671,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       hasSelectionInside: hasChatSelectionInside(el),
       userScrollingUp: Date.now() < userWheelUpUntilRef.current,
       smoothScrollInFlight: Date.now() < smoothScrollUntilRef.current,
+      programmaticScroll: isProgrammaticScroll,
       source: "scroll",
     });
     if (verdict.shouldPinToBottom) {
@@ -3780,6 +3732,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         hasSelectionInside: hasChatSelectionInside(el),
         userScrollingUp: Date.now() < userWheelUpUntilRef.current,
         smoothScrollInFlight: Date.now() < smoothScrollUntilRef.current,
+        programmaticScroll: Date.now() < programmaticScrollUntilRef.current && Date.now() >= userWheelUpUntilRef.current,
         source: "resize",
       });
       if (verdict.nextStickToBottom !== stickRef.current) {
@@ -3946,6 +3899,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const runModelOrThinkingSwitch = useCallback(
     async (opts: { modelId?: string; thinkingLevel?: string }) => {
+      if (switchingModelRef.current) return;
       if (!pendingSwitch && isModelSelectionCurrent(opts, {
         currentModel: effectiveModel,
         currentThinking: modelMeta.currentThinking || agent.thinkingLevel,
@@ -3954,15 +3908,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         currentModel: pendingSwitch.modelId, currentThinking: pendingSwitch.thinkingLevel,
       })) return;
       const modelId = opts.modelId?.trim() || undefined;
-      const thinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
+      let thinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
       if (!modelId && !thinkingLevel) return;
 
-      const labelDesc = modelId && thinkingLevel
-        ? `${modelId} · ${formatEffortLabel(thinkingLevel)}`
-        : modelId
-          ? modelId
-          : `思考等级 ${formatEffortLabel(thinkingLevel)}`;
+      if (thinkingLevel) {
+        rememberModelEffort(modelId ?? effectiveModel, thinkingLevel);
+      } else if (modelId) {
+        const targetLevels = resolveThinkingLevelsForModel(
+          { harness: agent.harness, models: modelMeta.models ?? [], currentModel: modelId, modelRoles: modelMeta.modelRoles, hasReasoningEvents },
+          modelId,
+        );
+        const remembered = getRememberedModelEffort(modelId, targetLevels);
+        if (remembered) thinkingLevel = remembered;
+      }
 
+      const labelDesc = modelId && thinkingLevel ? `${modelId} · ${formatEffortLabel(thinkingLevel)}` : modelId || `思考等级 ${formatEffortLabel(thinkingLevel)}`;
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
       const codex = normalizeSwitchHarness(agent.harness) === "codex";
       if (isTurnBusy) {
@@ -3980,30 +3940,53 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setAtBottom(true);
       cancelPendingModelSwitch(agent.key);
       logAction("model", "model.switch", { harness: agent.harness, hasModel: Boolean(modelId), hasThinking: Boolean(thinkingLevel) });
-      const seq = ++modelSwitchSeq.current; modelSwitchRefresher.clear();
+      const seq = ++modelSwitchSeq.current;
+      modelSwitchRefresher.clear();
+      switchingModelRef.current = true;
+      setSwitchingModel(true);
       setSending(true);
+      const refreshModelsFresh = () => {
+        readCoalescer.clearMethod(agent.deviceId, "agent.models");
+        modelMetaRefreshRef.current();
+      };
       try {
-        const res = await rpcCall(agent.deviceId, "agent.setModel", {
+        const res = (await rpcCall(agent.deviceId, "agent.setModel", {
           agent: agent.key, target: codexSwitchTarget(agent),
           ...(modelId ? { modelId } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
-        }, AGENT_SET_MODEL_RPC_TIMEOUT_MS);
+        }, AGENT_SET_MODEL_RPC_TIMEOUT_MS)) as ModelSwitchRpcResponse;
         if (seq !== modelSwitchSeq.current) return;
-        if (!isModelSwitchConfirmed({ modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel }, res)) {
-          modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
-          toast("已提交，等待终端确认");
+        const switchReq = { modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel };
+        const outcome = resolveModelSwitchOutcome(switchReq, res, labelDesc);
+        showModelSwitchBadge(outcome.status, outcome.badgeLabel);
+        if (!isModelSwitchConfirmed(switchReq, res) && !outcome.shouldApplyOverride) {
+          if (outcome.shouldScheduleRefresh) {
+            modelSwitchRefresher.schedule(refreshModelsFresh, () => seq === modelSwitchSeq.current);
+          } else {
+            clearModelMetaOverride();
+          }
+          toast(outcome.toastText, outcome.isError);
           return;
         }
-        if (res.currentModel || res.currentThinking) {
-          applyModelMetaOverride({ ...(res.currentModel ? { currentModel: res.currentModel } : {}), ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}) });
+        if (outcome.shouldApplyOverride) {
+          if (outcome.appliedModel || outcome.appliedEffort) {
+            applyModelMetaOverride({
+              ...(outcome.appliedModel ? { currentModel: outcome.appliedModel } : {}),
+              ...(outcome.appliedEffort ? { currentThinking: outcome.appliedEffort } : {}),
+            });
+          } else {
+            clearModelMetaOverride();
+          }
+          if (outcome.appliedEffort) rememberModelEffort(outcome.appliedModel ?? modelId ?? effectiveModel, outcome.appliedEffort);
+          refreshModelsFresh();
         } else {
           clearModelMetaOverride();
         }
-        modelMeta.refresh();
-        toast(codex ? `已切换：${labelDesc}` : res.note || `已切换：${labelDesc}`);
+        toast(outcome.toastText, outcome.isError);
       } catch (e) {
         if (seq !== modelSwitchSeq.current) return;
         const err = e as { code?: string; message?: string };
         if (isModelSwitchTimeoutError(e)) {
+          readCoalescer.clearMethod(agent.deviceId, "agent.models");
           const rec = await reconcileModelSwitchAfterTimeout({
             requested: { modelId: modelId ?? (codex ? modelMeta.currentModel : undefined), thinkingLevel },
             fetchModels: () => rpcCall(agent.deviceId, "agent.models", { agent: agent.key }),
@@ -4011,10 +3994,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           if (seq !== modelSwitchSeq.current) return;
           if (rec.outcome === "confirmed") {
             applyModelMetaOverride({ ...(rec.observed.currentModel ? { currentModel: rec.observed.currentModel } : {}), ...(rec.observed.currentThinking ? { currentThinking: rec.observed.currentThinking } : {}) });
-            modelMeta.refresh();
-            toast(`已切换：${labelDesc}`);
+            refreshModelsFresh();
+            showModelSwitchBadge("confirmed", "已确认");
+            toast(`已确认切换：${labelDesc}`);
           } else {
-            modelSwitchRefresher.schedule(() => modelMetaRefreshRef.current(), () => seq === modelSwitchSeq.current);
+            modelSwitchRefresher.schedule(refreshModelsFresh, () => seq === modelSwitchSeq.current);
+            showModelSwitchBadge("dispatched_unconfirmed", "已发送 · 待终端确认");
             toast(rec.notice);
           }
           return;
@@ -4024,12 +4009,29 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             for (const cmd of plan.commands) {
               await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true, ...(!isPlainShellChat ? { requireAgent: true } : {}) });
             }
-            clearModelMetaOverride(); modelMeta.refresh(); toast(`已发送切换指令：${labelDesc}`);
-          } catch (fallbackErr) { clearModelMetaOverride(); toast((fallbackErr as Error).message || "切换失败", true); }
-        } else { clearModelMetaOverride(); toast(err?.message || "切换失败", true); }
-      } finally { if (seq === modelSwitchSeq.current) setSending(false); }
+            clearModelMetaOverride();
+            modelSwitchRefresher.schedule(refreshModelsFresh, () => seq === modelSwitchSeq.current);
+            showModelSwitchBadge("dispatched_unconfirmed", "已发送 · 待终端确认");
+            toast("已发送 · 待终端确认");
+          } catch (fallbackErr) {
+            clearModelMetaOverride();
+            showModelSwitchBadge("failed", "切换失败");
+            toast(formatModelSwitchReason((fallbackErr as Error).message) || "切换失败", true);
+          }
+        } else {
+          clearModelMetaOverride();
+          showModelSwitchBadge("failed", "切换失败");
+          toast(formatModelSwitchReason(err?.message) || "切换失败", true);
+        }
+      } finally {
+        if (seq === modelSwitchSeq.current) {
+          switchingModelRef.current = false;
+          setSwitchingModel(false);
+          setSending(false);
+        }
+      }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, hasReasoningEvents, isPlainShellChat, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, showModelSwitchBadge, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -6220,36 +6222,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         </div>
       ) : null}
       <PeerReturn agentKey={agent.key} />
-      <div
-        className={`chat-scroll-wrap${
-          turnRailEnabled && !activeSub && !isPlainShellChat && extractChatTurnRailItems(foldedRows).length >= 2
-            ? " has-turn-rail"
-            : ""
-        }`}
-      >
+      <div className={`chat-scroll-wrap${chatTurnRailItems.length >= 2 ? " has-turn-rail" : ""}`}>
         {turnRailEnabled && !activeSub && !isPlainShellChat ? (
-          <ChatTurnRail
-            rows={foldedRows}
-            scrollRef={chatScrollRef}
-            onBeforeJump={() => {
-              stickRef.current = false;
-              setAtBottom(false);
-            }}
-          />
+          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} onBeforeJump={() => { stickRef.current = false; setAtBottom(false); }} />
         ) : null}
         <div
           ref={chatScrollRef}
           className="chat-scroll agent-chat"
           onScroll={onChatScroll}
-          onPointerDown={() => {
-            chatPointerDownRef.current = true;
-          }}
+          onPointerDown={() => { chatPointerDownRef.current = true; }}
           onMouseDown={(e) => {
             const el = chatScrollRef.current;
             // Clicking or dragging near the right-edge native scrollbar immediately yields auto-pin.
             if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
               const rect = el.getBoundingClientRect();
               if (e.clientX >= rect.right - 20) {
+                peerExpandAnchorRef.current = null;
                 stickRef.current = false;
                 smoothScrollUntilRef.current = 0;
                 historyInputRef.current = true;
@@ -6265,10 +6253,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               peerExpandAnchorRef.current = null;
               const el = chatScrollRef.current;
               if (el && el.scrollTop < prevScrollTopRef.current - CHAT_USER_SCROLL_UP_SLOP_PX) {
-                stickRef.current = false;
-                smoothScrollUntilRef.current = 0;
-                syncReadingPosition(el, true);
-                setAtBottom(false);
+                stickRef.current = false; smoothScrollUntilRef.current = 0; syncReadingPosition(el, true); setAtBottom(false);
               }
             }
           }}
@@ -6277,40 +6262,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             peerExpandAnchorRef.current = null;
             const el = chatScrollRef.current;
             if (el && el.scrollTop < prevScrollTopRef.current - CHAT_USER_SCROLL_UP_SLOP_PX) {
-              stickRef.current = false;
-              smoothScrollUntilRef.current = 0;
-              syncReadingPosition(el, true);
-              setAtBottom(false);
+              stickRef.current = false; smoothScrollUntilRef.current = 0; syncReadingPosition(el, true); setAtBottom(false);
             }
           }}
           onKeyDown={(e) => {
             const upwardKey = ["ArrowUp", "PageUp", "Home"].includes(e.key);
             historyInputRef.current = upwardKey;
-            if (["ArrowDown", "PageDown", "End", "ArrowUp", "PageUp", "Home"].includes(e.key)) {
-              peerExpandAnchorRef.current = null;
-            }
+            if (["ArrowDown", "PageDown", "End", "ArrowUp", "PageUp", "Home"].includes(e.key)) peerExpandAnchorRef.current = null;
             if (upwardKey) {
               const el = chatScrollRef.current;
               if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
-                stickRef.current = false;
-                smoothScrollUntilRef.current = 0;
+                stickRef.current = false; smoothScrollUntilRef.current = 0;
                 userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
-                syncReadingPosition(el, true);
-                setAtBottom(false);
+                syncReadingPosition(el, true); setAtBottom(false);
               }
             }
           }}
           onWheel={(e) => {
             historyInputRef.current = e.deltaY < 0;
-            if (e.deltaY > 0) peerExpandAnchorRef.current = null;
+            if (e.deltaY > 0 || (e.deltaY < 0 && Math.abs(e.deltaY) >= 16)) peerExpandAnchorRef.current = null;
             const el = chatScrollRef.current;
             if (e.deltaY < 0) {
               userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
               smoothScrollUntilRef.current = 0;
               if (el && el.scrollHeight > el.clientHeight + CHAT_USER_SCROLL_UP_SLOP_PX) {
-                stickRef.current = false;
-                syncReadingPosition(el, true);
-                setAtBottom(false);
+                stickRef.current = false; syncReadingPosition(el, true); setAtBottom(false);
               }
             } else if (e.deltaY > 0) {
               userWheelUpUntilRef.current = 0;
@@ -6362,6 +6338,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
                       isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
+                      agentErrored={Boolean(!activeSub && agent.errored)}
                       isVisible={isChatVisible}
                       isTailSegment={segIdx === lastRowsSegIdx}
                       activeQuestionCallId={questionDeck?.callId ?? null}
@@ -6800,17 +6777,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         {!isPlainShellChat ? (
           <ChatRuntimePinBar
             agent={agent}
-            visible={visible}
+            visible={visible && activeMode === "chat"}
             fallbackTodoList={fallbackTodoList}
             onStateChange={handlePinBarStateChange}
             onOpenInspector={(tab) => {
-              if (typeof window !== "undefined") {
-                window.dispatchEvent(
-                  new CustomEvent("pocket:open-runtime-inspector", {
-                    detail: { agentKey: agent.key, tab },
-                  }),
-                );
-              }
+              if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("pocket:open-runtime-inspector", { detail: { agentKey: agent.key, tab } }));
             }}
           />
         ) : null}
@@ -6974,7 +6945,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               <span className="composer-switch-target truncate" title={pendingSwitch.failure || pendingSwitch.label}>
                 {pendingSwitch.failure || pendingSwitch.label}
               </span>
-              {pendingSwitch.failure && pendingSwitch.target && matchesSwitchTarget(pendingSwitch.target, agent) ? (
+              {pendingSwitch.failure && (!pendingSwitch.target || matchesSwitchTarget(pendingSwitch.target, agent)) ? (
                 <button type="button" className="composer-queue-ic" aria-label={`重试切换为${pendingSwitch.label}`}
                   title={`重试切换为${pendingSwitch.label}`} onClick={() => void runModelOrThinkingSwitch(pendingSwitch)}>
                   <RefreshCw size={12} />
@@ -7502,27 +7473,27 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       <button
                         ref={modelBtnRef}
                         type="button"
+                        disabled={switchingModel}
+                        aria-busy={switchingModel || undefined}
                         aria-haspopup="listbox"
                         aria-expanded={modelMenuMode === "model"}
-                        className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}`}
+                        className={`composer-model-btn has-hint${modelMenuMode === "model" ? " open" : ""}${switchingModel ? " is-switching" : ""}`}
                         aria-label={effectiveModel || "切换模型"}
                         onClick={() => {
+                          if (switchingModel) return;
+                          readCoalescer.clearMethod(agent.deviceId, "agent.models");
                           setSlashDismissedFor(text);
                           setModelMenuOmpTab("session");
                           setModelMenuMode((v) => (v === "model" ? null : "model"));
                         }}
                       >
-                        <ModelBrandIcon model={effectiveModel} provider={agent.harness} size={13} />
+                        {switchingModel ? <RefreshCw size={12} className="spin" aria-hidden="true" /> : <ModelBrandIcon model={effectiveModel} provider={agent.harness} size={13} />}
                         <span className="composer-model-label truncate mono">
-                          {(() => {
+                          {switchingModel ? "切换中…" : (() => {
                             const raw = (effectiveModel || "").trim();
                             if (!raw) return "切换模型";
                             const leaf = raw.split("/").pop() || raw;
-                            return leaf
-                              .replace(/^gpt-/i, "")
-                              .replace(/^gemini-/i, "")
-                              .replace(/^claude-/i, "")
-                              .replace(/-xhigh$|-high$|-low$|-medium$|-minimal$|-persistent$/i, "");
+                            return leaf.replace(/^gpt-/i, "").replace(/^gemini-/i, "").replace(/^claude-/i, "").replace(/-xhigh$|-high$|-low$|-medium$|-minimal$|-persistent$/i, "");
                           })()}
                         </span>
                         {effectiveThinkingLevels.length === 0 ? <ChevronDown size={11} /> : null}
@@ -7538,24 +7509,36 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         <button
                           ref={effortBtnRef}
                           type="button"
+                          disabled={switchingModel}
+                          aria-busy={switchingModel || undefined}
                           aria-haspopup="listbox"
                           aria-expanded={modelMenuMode === "thinking"}
-                          className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}`}
+                          className={`composer-model-btn composer-effort-btn has-hint${modelMenuMode === "thinking" ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}${switchingModel ? " is-switching" : ""}`}
                           title={displayThinking ? `思考等级：${formatEffortLabel(displayThinking)}（点击切换 · ${shortcutText("openThinkingPicker")}）` : `切换思考等级（${shortcutText("openThinkingPicker")}）`}
                           onClick={() => {
+                            if (switchingModel) return;
+                            readCoalescer.clearMethod(agent.deviceId, "agent.models");
                             setSlashDismissedFor(text);
                             setModelMenuMode((v) => (v === "thinking" ? null : "thinking"));
                           }}
                         >
-                          <span className="composer-effort-label truncate">
-                            {displayThinking ? formatEffortLabel(displayThinking, true) : "思考"}
-                          </span>
+                          <span className="composer-effort-label truncate">{displayThinking ? formatEffortLabel(displayThinking, true) : "思考"}</span>
                           <ChevronDown size={10.5} />
                           {focused ? <SpatialHint shortcut="openThinkingPicker" corner="top" /> : null}
                         </button>
                       );
                     })() : null}
                   </div>
+                  {modelSwitchBadge ? (
+                    <span
+                      className={`composer-switch-status-badge${modelSwitchBadge.status === "rejected" || modelSwitchBadge.status === "failed" || modelSwitchBadge.status === "fallback" ? " is-error" : ""}`}
+                      data-testid="composer-model-switch-badge"
+                      data-switch-status={modelSwitchBadge.status}
+                      role="status"
+                    >
+                      {modelSwitchBadge.label}
+                    </span>
+                  ) : null}
                   {!activeSub ? (
                     <button
                       type="button"

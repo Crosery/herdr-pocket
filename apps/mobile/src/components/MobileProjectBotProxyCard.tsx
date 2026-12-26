@@ -3,6 +3,7 @@
  * Strictly receives `palette` from parent and uses pure RN primitives (NEVER imports `../theme/theme` or `./pocket`).
  */
 import { memo, useEffect, useMemo, useState } from "react";
+import * as RN from "react-native";
 import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -91,12 +92,12 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
     }
     if (!validation.ok) {
       setReplyOpen(true);
-      setErrorMsg(validation.errorMessage || "请先补齐 6 要素与不做范围");
+      setErrorMsg(validation.errorMessage || "请先补齐需求要素与不做范围");
       return;
     }
     setBusyAction(mode);
     try {
-      const text = mode === "accept_all" ? "手机端全采纳当前 6 要素对齐，按方案推进。" : trimmedReply || "已补充并确认 6 要素边界。";
+      const text = mode === "accept_all" ? "手机端全采纳当前方案对齐，按计划推进。" : trimmedReply || "已补充并确认需求边界。";
       if (onReplySubmit) {
         const next = await onReplySubmit({ projectId: bot.projectId, itemId: item.itemId, mode, text, alignment: effectiveAlignment });
         setStatus(next?.status ?? "working");
@@ -203,7 +204,7 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
         <View style={{ gap: space.sm }}>
           <View style={{ borderRadius: radius.sm, backgroundColor: p.surface2, padding: space.sm, gap: 4 }}>
             <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.ink }}>
-              6 要素对齐：{validation.completedCount}/{validation.totalCount}
+              需求对齐：{validation.completedCount}/{validation.totalCount}
             </Text>
             {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
               <Text key={field} style={{ fontSize: 11.5, color: field === "outOfScope" ? p.primary : p.muted }}>
@@ -422,6 +423,19 @@ export const MobileProjectOverviewStrip = memo(function MobileProjectOverviewStr
 }) {
   const overview = useMobileProjectBots((s) => s.overview);
   const [expanded, setExpanded] = useState(false);
+
+  // Auto-collapse expanded project list when the soft keyboard opens so the chat stays readable.
+  useEffect(() => {
+    const kb = (RN as { Keyboard?: { addListener?: (ev: string, cb: () => void) => { remove?: () => void } } }).Keyboard;
+    if (!kb || typeof kb.addListener !== "function") return;
+    const onShow = () => setExpanded(false);
+    const s1 = kb.addListener("keyboardWillShow", onShow);
+    const s2 = kb.addListener("keyboardDidShow", onShow);
+    return () => {
+      s1?.remove?.();
+      s2?.remove?.();
+    };
+  }, []);
 
   const inlineIds = useMemo(() => {
     const ids = new Set<string>();

@@ -50,9 +50,9 @@ import { classifyMobileThumbnailFailure } from "../lib/chunkedBinaryFetch";
 import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { classifyMobileAttachmentLines, isPseudoMediaPath } from "../lib/videoAttachments";
-import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
+import { followSends, forget, forgetAllForAgent, useCapturedCommands, useUploadProgress } from "../lib/outbox";
 import { isMobileSlashText } from "../lib/mobileChatDedup";
-import { clearMobileQueueForAgent, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
+import { clearMobileQueueForAgent, isMobileAgentEffectivelyWorking, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
 import {
   getMobileSessionReset,
   subscribeMobileSessionReset,
@@ -392,9 +392,10 @@ function makeThinkingMdStyles(p: Palette, scale: number) {
 }
 
 /** Small tappable chip that expands into a monospace, height-capped, scrollable block. */
-const FoldChip = memo(function FoldChip({ label, icon, body, align = "center", a11y }: { label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
+const FoldChip = memo(function FoldChip({ resetKey, label, icon, body, align = "center", a11y }: { resetKey?: string; label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
   const p = usePalette();
   const [open, setOpen] = useState(false);
+  useEffect(() => { setOpen(false); }, [resetKey]);
   return (
     <View style={{ alignItems: open ? "stretch" : align, gap: space.xs }}>
       <Pressable
@@ -614,9 +615,10 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
 });
 
 /** Compact 1-line collapsible TodoWrite progress bar (default collapsed so chat stays scannable; expands smoothly on tap). */
-const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }: { items: MobileParsedTodoEntry[] }) {
+const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items, resetKey }: { items: MobileParsedTodoEntry[]; resetKey?: string }) {
   const p = usePalette();
   const [expanded, setExpanded] = useState(false);
+  useEffect(() => { setExpanded(false); }, [resetKey]);
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
   const allDone = doneCount === items.length;
@@ -781,6 +783,16 @@ const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: bo
   return <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{label}</Text>;
 });
 
+/** Isolated leaf reading ephemeral uploadProgress without triggering persisted `usePending` writes. */
+const PendingSendMark = memo(function PendingSendMark({ send, agentKey }: { send: PendingSend; agentKey: string }) {
+  const liveProgress = useUploadProgress((s) => (send.state === "sending" ? s.byId[send.id] : undefined));
+  const merged = useMemo(
+    () => (liveProgress && !send.uploadProgress ? { ...send, uploadProgress: liveProgress } : send),
+    [liveProgress, send],
+  );
+  return <SendMark send={merged} agentKey={agentKey} time={clock(send.ts)} />;
+});
+
 /** `send`: sent from this phone and not in the conversation yet; its state shows under the bubble. */
 const UserBubble = memo(function UserBubble({
   rowId,
@@ -807,6 +819,15 @@ const UserBubble = memo(function UserBubble({
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recycleId = rowId ?? send?.id;
+  useEffect(() => {
+    setExpanded(false);
+    setCopied(false);
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+  }, [recycleId]);
+  useEffect(() => () => {
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+  }, []);
 
   // Picture/video paths sent with a message (and Claude Code's [Image #n] marks) fold cleanly.
   const shown = useMemo(() => splitPictures(text), [text]);
@@ -859,92 +880,30 @@ const UserBubble = memo(function UserBubble({
       ) : null}
       {classified.videos.length > 0 || classified.audios.length > 0 ? (
         <View style={{ alignItems: "flex-end", gap: space.xs, maxWidth: "100%" }}>
-          {classified.videos.map((v) => (
+          {[
+            ...classified.videos.map((v) => ({ kind: "video" as const, ...v })),
+            ...classified.audios.map((a) => ({ kind: "audio" as const, ...a })),
+          ].map((m) => (
             <Pressable
-              key={`video:${v.path}`}
+              key={`${m.kind}:${m.path}`}
               accessibilityRole="button"
-              accessibilityLabel={`预览视频 ${v.name}`}
-              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(v.path))}
+              accessibilityLabel={`${m.kind === "video" ? "预览视频" : "播放音频"} ${m.name}`}
+              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(m.path))}
               style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: space.sm,
-                maxWidth: "100%",
-                paddingVertical: space.sm,
-                paddingHorizontal: space.md,
-                borderRadius: radius.card,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: 1,
-                borderColor: p.divider,
+                flexDirection: "row", alignItems: "center", gap: space.sm, maxWidth: "100%",
+                paddingVertical: space.sm, paddingHorizontal: space.md, borderRadius: radius.card,
+                backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider,
               })}
             >
-              <View
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.accentContainer,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <MaterialCommunityIcons name="play-circle-outline" size={22} color={p.accentText} />
+              <View style={{ width: 38, height: 38, borderRadius: radius.sm, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
+                <MaterialCommunityIcons name={m.kind === "video" ? "play-circle-outline" : "music-note-outline"} size={22} color={p.accentText} />
               </View>
               <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>
-                  {v.name}
-                </Text>
+                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>{m.name}</Text>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <MaterialCommunityIcons name="video-outline" size={12} color={p.accentText} />
-                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
-                    {v.ext}
-                  </Text>
-                  <Text style={{ color: p.muted, fontSize: 11 }}>点按预览视频</Text>
-                </View>
-              </View>
-            </Pressable>
-          ))}
-          {classified.audios.map((a) => (
-            <Pressable
-              key={`audio:${a.path}`}
-              accessibilityRole="button"
-              accessibilityLabel={`播放音频 ${a.name}`}
-              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(a.path))}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: space.sm,
-                maxWidth: "100%",
-                paddingVertical: space.sm,
-                paddingHorizontal: space.md,
-                borderRadius: radius.card,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: 1,
-                borderColor: p.divider,
-              })}
-            >
-              <View
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: radius.sm,
-                  backgroundColor: p.accentContainer,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <MaterialCommunityIcons name="music-note-outline" size={22} color={p.accentText} />
-              </View>
-              <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>
-                  {a.name}
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <MaterialCommunityIcons name="waveform" size={12} color={p.accentText} />
-                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
-                    {a.ext}
-                  </Text>
-                  <Text style={{ color: p.muted, fontSize: 11 }}>点按播放音频</Text>
+                  <MaterialCommunityIcons name={m.kind === "video" ? "video-outline" : "waveform"} size={12} color={p.accentText} />
+                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>{m.ext}</Text>
+                  <Text style={{ color: p.muted, fontSize: 11 }}>{m.kind === "video" ? "点按预览视频" : "点按播放音频"}</Text>
                 </View>
               </View>
             </Pressable>
@@ -1027,7 +986,7 @@ const UserBubble = memo(function UserBubble({
       {send?.attachments?.length ? <MobilePendingFileChips attachments={send.attachments} /> : null}
       {injected ? <FoldChip label="附加内容" icon="paperclip" body={injected} align="flex-end" a11y="这条消息的附加内容" /> : null}
       {send && agentKey ? (
-        <SendMark send={send} agentKey={agentKey} time={clock(send.ts)} />
+        <PendingSendMark send={send} agentKey={agentKey} />
       ) : badge ? (
         <Text style={{ color: p.accentText, fontSize: 11 }}>{badge}</Text>
       ) : ts ? (
@@ -1136,7 +1095,10 @@ function useMobileStreamInstant(): boolean {
   return instant;
 }
 
-/** Isolated uncapped-Hz leaf for streaming assistant replies with memoized stable Markdown prefix. */
+/** Coalescing window (ms) for Fabric Markdown AST updates while streaming to prevent 60-120Hz remount freezes. */
+const STREAM_TAIL_COMMIT_INTERVAL_MS = 64;
+
+/** Isolated leaf for streaming assistant replies with memoized stable Markdown prefix and throttled tail commits. */
 const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody({
   text,
   streaming,
@@ -1160,9 +1122,11 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    commitIntervalMs: STREAM_TAIL_COMMIT_INTERVAL_MS,
     streamKey,
   });
-  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+  const splitCacheRef = useRef<{ key?: string; text: string; splitIndex: number; stable: string; tail: string }>({
+    key: streamKey,
     text: "",
     splitIndex: 0,
     stable: "",
@@ -1171,9 +1135,10 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
 
   const split = useMemo(() => {
     const prev = splitCacheRef.current;
-    if (prev.text === displayedText) return prev;
+    if (prev.key === streamKey && prev.text === displayedText) return prev;
     let next: { splitIndex: number; stable: string; tail: string };
     if (
+      prev.key === streamKey &&
       prev.splitIndex > 0 &&
       displayedText.length > prev.splitIndex &&
       displayedText.charCodeAt(prev.splitIndex) === 10 &&
@@ -1192,10 +1157,10 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
     } else {
       next = splitStableMarkdownPrefix(displayedText, 0);
     }
-    const cached = { text: displayedText, ...next };
+    const cached = { key: streamKey, text: displayedText, ...next };
     splitCacheRef.current = cached;
     return cached;
-  }, [displayedText]);
+  }, [displayedText, streamKey]);
 
   const stableMd = useMemo(() => (split.stable ? fixCjkEmphasis(split.stable) : ""), [split.stable]);
   const tailMd = useMemo(() => fixCjkEmphasis(split.tail), [split.tail]);
@@ -1207,7 +1172,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
       style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}
     >
       {stableMd ? <Md style={styles} onLinkPress={onLinkPress}>{stableMd}</Md> : null}
-      <Md style={styles} onLinkPress={onLinkPress}>{tailMd}</Md>
+      <Md style={styles} onLinkPress={onLinkPress} streaming={showCaret || streaming}>{tailMd}</Md>
     </View>
   );
 });
@@ -1237,6 +1202,14 @@ const AssistantBlock = memo(function AssistantBlock({
   const [copied, setCopied] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setCopied(false);
+    setSelectOpen(false);
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+  }, [streamKey]);
+  useEffect(() => () => {
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+  }, []);
   const explicitPartial = Boolean(streaming);
   const activeStreaming = explicitPartial || Boolean(liveTail);
   const useLiveStream = Boolean(freshLive) || activeStreaming;
@@ -1361,10 +1334,12 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    commitIntervalMs: STREAM_TAIL_COMMIT_INTERVAL_MS,
     streamKey,
   });
   const normalizedText = useMemo(() => normalizeReasoningText(displayedText), [displayedText]);
-  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+  const splitCacheRef = useRef<{ key?: string; text: string; splitIndex: number; stable: string; tail: string }>({
+    key: streamKey,
     text: "",
     splitIndex: 0,
     stable: "",
@@ -1374,9 +1349,10 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   const split = useMemo(() => {
     if (!showCaret) return null;
     const prev = splitCacheRef.current;
-    if (prev.text === normalizedText) return prev;
+    if (prev.key === streamKey && prev.text === normalizedText) return prev;
     let next: { splitIndex: number; stable: string; tail: string };
     if (
+      prev.key === streamKey &&
       prev.splitIndex > 0 &&
       normalizedText.length > prev.splitIndex &&
       normalizedText.charCodeAt(prev.splitIndex) === 10 &&
@@ -1395,10 +1371,10 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
     } else {
       next = splitStableMarkdownPrefix(normalizedText, 0);
     }
-    const cached = { text: normalizedText, ...next };
+    const cached = { key: streamKey, text: normalizedText, ...next };
     splitCacheRef.current = cached;
     return cached;
-  }, [normalizedText, showCaret]);
+  }, [normalizedText, showCaret, streamKey]);
 
   return (
     <View
@@ -1416,7 +1392,7 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
       {split ? (
         <>
           {split.stable ? <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{split.stable}</Md> : null}
-          <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{split.tail}</Md>
+          <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress} streaming={showCaret}>{split.tail}</Md>
         </>
       ) : (
         <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{normalizedText}</Md>
@@ -1446,10 +1422,18 @@ const ThinkingPill = memo(function ThinkingPill({
   }));
   const userToggledRef = useRef(false);
   const initialOpenRef = useRef(toggleState.open);
+  const prevStreamKeyRef = useRef(streamKey);
   useEffect(() => {
+    if (prevStreamKeyRef.current !== streamKey) {
+      prevStreamKeyRef.current = streamKey;
+      userToggledRef.current = false;
+      initialOpenRef.current = Boolean(defaultOpen);
+      setToggleState({ open: Boolean(defaultOpen), userToggled: false });
+      return;
+    }
     if (userToggledRef.current) return;
     setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
-  }, [defaultOpen]);
+  }, [defaultOpen, streamKey]);
   const handleToggle = useCallback(() => {
     userToggledRef.current = true;
     setToggleState((prev) => toggleCollapsibleOpen(prev));
@@ -1512,9 +1496,10 @@ const ThinkingPill = memo(function ThinkingPill({
   );
 });
 
-function ToolSection({ title, body, error }: { title: string; body: string; error?: boolean }) {
+function ToolSection({ resetKey, title, body, error }: { resetKey?: string; title: string; body: string; error?: boolean }) {
   const p = usePalette();
   const [full, setFull] = useState(false);
+  useEffect(() => { setFull(false); }, [resetKey]);
   const clipped = !full && body.length > IO_PREVIEW_LIMIT;
   const shown = clipped
     ? `${body.slice(0, IO_PREVIEW_LIMIT)}\n…（已截断，共 ${body.length.toLocaleString()} 字符）`
@@ -1548,6 +1533,10 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
   const p = usePalette();
   const [open, setOpen] = useState(false);
   const [showOtherOptions, setShowOtherOptions] = useState(false);
+  useEffect(() => {
+    setOpen(false);
+    setShowOtherOptions(false);
+  }, [c.id]);
   const failed = result?.is_error;
   const pending = !result && !orphaned;
   const meta = friendlyToolMeta(c.name, p);
@@ -1674,7 +1663,7 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
           </Pressable>
         ) : null}
       </View>
-      {todoItems.length > 0 ? <MobileTodoChecklistCard items={todoItems} /> : null}
+      {todoItems.length > 0 ? <MobileTodoChecklistCard resetKey={c.id} items={todoItems} /> : null}
       {questionAnswers.length > 0 ? (
         <View style={{ marginLeft: 28, marginTop: 2, marginBottom: 4, gap: 4 }}>
           {questionAnswers.map((ans, ai) => {
@@ -1806,9 +1795,9 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
       {child && subs ? <SubLink s={child} onPress={() => subs.open(child)} /> : null}
       {open ? (
         <View style={{ marginLeft: 14, paddingLeft: 11, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor, gap: space.sm }}>
-          {input ? <ToolSection title="输入" body={input} /> : null}
+          {input ? <ToolSection resetKey={`${c.id}:in`} title="输入" body={input} /> : null}
           {result ? (
-            <ToolSection title={failed ? "输出（出错）" : "输出"} body={output || "（没有输出）"} error={failed} />
+            <ToolSection resetKey={`${c.id}:out`} title={failed ? "输出（出错）" : "输出"} body={output || "（没有输出）"} error={failed} />
           ) : orphaned ? (
             <Text style={{ color: p.faint, fontSize: 12 }}>这一轮已结束，未收到该工具的返回结果</Text>
           ) : (
@@ -1822,6 +1811,7 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
 
 /** A run of tool calls on one compact borderless step line using the same grouping as desktop. */
 const ToolGroup = memo(function ToolGroup({
+  groupId,
   items: tools,
   thoughts,
   notes,
@@ -1832,6 +1822,7 @@ const ToolGroup = memo(function ToolGroup({
   hasFollowingAssistant,
   categorySummary,
 }: {
+  groupId?: string;
   items: Extract<Row, { type: "tool" }>[];
   thoughts?: string[];
   notes?: Array<{ summary: string; text: string }>;
@@ -1849,11 +1840,19 @@ const ToolGroup = memo(function ToolGroup({
   }));
   const [showAllSteps, setShowAllSteps] = useState(false);
   const userToggledRef = useRef(false);
+  const prevGroupIdRef = useRef(groupId);
   const autoOpenTarget = Boolean(defaultOpen && !hasFollowingAssistant);
   useEffect(() => {
+    if (prevGroupIdRef.current !== groupId) {
+      prevGroupIdRef.current = groupId;
+      userToggledRef.current = false;
+      setShowAllSteps(false);
+      setToggleState({ open: autoOpenTarget, userToggled: false });
+      return;
+    }
     if (userToggledRef.current) return;
     setToggleState((prev) => syncCollapsibleDefaultOpen(prev, autoOpenTarget));
-  }, [autoOpenTarget]);
+  }, [autoOpenTarget, groupId]);
   const open = toggleState.open;
   const subs = useContext(SubCtx);
   const failed = tools.filter((t) => t.result?.is_error).length;
@@ -1973,7 +1972,7 @@ const ToolGroup = memo(function ToolGroup({
           {thoughtText}
         </Text>
       ) : null}
-      {latestTodoItems.length > 0 ? <MobileTodoChecklistCard items={latestTodoItems} /> : null}
+      {latestTodoItems.length > 0 ? <MobileTodoChecklistCard resetKey={groupId} items={latestTodoItems} /> : null}
       {!open && subs ? children.map((s) => <SubLink key={s.key} s={s} onPress={() => subs.open(s)} />) : null}
       {open ? (
         <View style={{ marginLeft: 14, paddingLeft: 10, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor, gap: 2 }}>
@@ -2216,7 +2215,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
         </View>
       );
     case "peer":
-      return <PeerMessageRow key={`${item.session}:${item.id}`} row={item} />;
+      return <PeerMessageRow row={item} />;
     case "user":
       // Row text stays as the transcript has it (send matching needs the paste boundaries); show it without paste tags.
       return <UserBubble rowId={item.eventId ?? item.id} text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
@@ -2227,6 +2226,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "tools":
       return (
         <ToolGroup
+          groupId={item.id}
           items={item.items}
           thoughts={item.thoughts}
           notes={item.notes}
@@ -2273,7 +2273,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "model_switch":
       return <ModelSwitchBanner label={item.label} ts={item.ts} />;
     case "system":
-      return <FoldChip label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />;
+      return <FoldChip resetKey={item.id} label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />;
   }
 };
 
@@ -2507,67 +2507,51 @@ function SessionChatView({
   const exitedToShell = !isDormantAgent && Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const sessionClearedAt = agent.sessionClearedAt;
   const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
-  const initialSessionTrack = createInitialMobileSessionState({
-    agentKey: agent.key,
-    agentSessionKey: agent.sessionKey,
-    program,
-    exitedToShell,
-    sub,
-    sessionClearedAt,
+  // Lazy mount-only initialization: never mutate global SWR LRU or call setState inside render body.
+  const [mountSnapshot] = useState(() => {
+    const track = createInitialMobileSessionState({
+      agentKey: agent.key,
+      agentSessionKey: agent.sessionKey,
+      program,
+      exitedToShell,
+      sub,
+      sessionClearedAt,
+    });
+    const swr =
+      !track.sessionEnded && !track.sessionCleared
+        ? getCachedMobileSessionEvents(agent.key, sub, track.sessionState.session)
+        : null;
+    return { track, swr };
   });
-  const initialSwrEntry =
-    !initialSessionTrack.sessionEnded && !initialSessionTrack.sessionCleared
-      ? getCachedMobileSessionEvents(agent.key, sub, initialSessionTrack.sessionState.session)
-      : null;
   const [older, setOlder] = useState<ConvEvent[]>([]);
   const [olderCursor, setOlderCursor] = useState<string | null | undefined>(() =>
-    initialSwrEntry ? (initialSwrEntry.more ? initialSwrEntry.olderCursor : null) : undefined,
+    mountSnapshot.swr ? (mountSnapshot.swr.more ? mountSnapshot.swr.olderCursor : null) : undefined,
   );
   const failedOlderCursorRef = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [sessionEnded, setSessionEnded] = useState(() => initialSessionTrack.sessionEnded);
-  const [sessionCleared, setSessionCleared] = useState(() => initialSessionTrack.sessionCleared);
-  const [sessionState, setSessionState] = useState<MobileSessionState>(() => initialSessionTrack.sessionState);
+  const [sessionEndedState, setSessionEnded] = useState(() => mountSnapshot.track.sessionEnded);
+  const [sessionClearedState, setSessionCleared] = useState(() => mountSnapshot.track.sessionCleared);
+  const [sessionState, setSessionState] = useState<MobileSessionState>(() => mountSnapshot.track.sessionState);
   const transition = resolveMobileSessionTransition(
     sessionState,
-    sessionEnded,
+    sessionEndedState,
     { agentKey: agent.key, agentSessionKey: agent.sessionKey, program, exitedToShell, sub, sessionClearedAt },
-    sessionCleared,
+    sessionClearedState,
   );
-  let session = transition.session;
-  if (transition.stateChanged) setSessionState(transition.nextState);
-  if (transition.endedChanged) setSessionEnded(transition.nextEnded);
-  if (transition.clearedChanged) setSessionCleared(transition.nextCleared);
-  const sessionClearedRef = useRef(transition.nextCleared);
-  sessionClearedRef.current = transition.nextCleared;
-  const [clearedNotice, setClearedNotice] = useState<MobileSessionResetNotice | null>(() =>
-    !sub ? (getMobileSessionReset(agent.key) ?? null) : null,
-  );
-  const lastClearedAtRef = useRef<number | undefined>(initialSessionTrack.sessionState.clearedAt);
+  const sessionEnded = transition.nextEnded;
+  const sessionCleared = transition.nextCleared;
+  const session = transition.session;
+  useEffect(() => {
+    if (transition.stateChanged) setSessionState(transition.nextState);
+    if (transition.endedChanged) setSessionEnded(transition.nextEnded);
+    if (transition.clearedChanged) setSessionCleared(transition.nextCleared);
+  }, [transition.stateChanged, transition.nextState, transition.endedChanged, transition.nextEnded, transition.clearedChanged, transition.nextCleared]);
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
-  const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
   const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
-  useEffect(() => {
-    if (!isDormantAgent) {
-      wakeSentForRef.current = null;
-      return;
-    }
-    if (!active || sub || !linkOnline || !hostOnline) return;
-    if (wakeSentForRef.current === agent.key) return;
-    wakeSentForRef.current = agent.key;
-    void (call as (to: string, method: string, params: Record<string, unknown>) => Promise<unknown>)(
-      agent.deviceId,
-      "session.wake",
-      { agent: agent.key, reason: "activate" },
-    ).catch(() => {
-      wakeSentForRef.current = null;
-    });
-  }, [active, agent.deviceId, agent.key, hostOnline, isDormantAgent, linkOnline, sub]);
-
   const [hydratedSwr, setHydratedSwr] = useState<{ fromSwr: boolean; count: number }>(() => ({
-    fromSwr: Boolean(initialSwrEntry && initialSwrEntry.events.length > 0),
-    count: initialSwrEntry?.events.length ?? 0,
+    fromSwr: Boolean(mountSnapshot.swr && mountSnapshot.swr.events.length > 0),
+    count: mountSnapshot.swr?.events.length ?? 0,
   }));
   const canFetchSession = Boolean(sub || session || (!exitedToShell && !sessionCleared && !agent.isShell));
   const initialFetchPlan = resolveMobileInitialFetchPlan({
@@ -2575,6 +2559,8 @@ function SessionChatView({
     cachedCount: hydratedSwr.count,
     sessionSwitched: false,
   });
+  const [liveEvents, setLiveEvents] = useState<ConvEvent[]>(() => mountSnapshot.swr?.events ?? []);
+  const liveEventsRef = useRef<ConvEvent[]>(liveEvents);
   const q = useQuery({
     queryKey: ["session.events", agent.key, sub ?? null, session ?? null],
     queryFn: () => call(agent.deviceId, "session.events", { agent: agent.key, sub, limit: initialFetchPlan.initialLimit }),
@@ -2583,11 +2569,6 @@ function SessionChatView({
     retryDelay: (attemptIndex) => computeMobileEventsRetryDelayMs(attemptIndex),
     refetchInterval: !active || !canFetchSession || (!linkOnline && streamState !== "live") ? false : streamState === "live" && !!session ? 30_000 : 3000,
   });
-  const [liveEvents, setLiveEvents] = useState<ConvEvent[]>(() => initialSwrEntry?.events ?? []);
-  const liveEventsRef = useRef<ConvEvent[]>(liveEvents);
-  useEffect(() => {
-    liveEventsRef.current = liveEvents;
-  }, [liveEvents]);
   const qSync = resolveMobileQuerySessionSync({
     agentKey: agent.key,
     sub,
@@ -2596,25 +2577,71 @@ function SessionChatView({
     shellExited: transition.shellExited,
     queryData: q.data,
   });
+  useEffect(() => {
+    liveEventsRef.current = liveEvents;
+  }, [liveEvents]);
+  const sessionClearedRef = useRef(sessionCleared);
+  sessionClearedRef.current = sessionCleared;
+  const [clearedNotice, setClearedNotice] = useState<MobileSessionResetNotice | null>(() =>
+    !sub ? (getMobileSessionReset(agent.key) ?? null) : null,
+  );
+  const clearBoundaryRef = useRef<{ ts: number; isHostTs: boolean }>({
+    ts: (!sub ? (getMobileSessionReset(agent.key)?.boundaryTs ?? sessionClearedAt) : 0) ?? 0,
+    isHostTs: Boolean(!sub && sessionClearedAt),
+  });
+  const lastClearedAtRef = useRef<number | undefined>(mountSnapshot.track.sessionState.clearedAt);
+  const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
+  useEffect(() => {
+    if (!isDormantAgent) { wakeSentForRef.current = null; return; }
+    if (!active || sub || !linkOnline || !hostOnline || wakeSentForRef.current === agent.key) return;
+    wakeSentForRef.current = agent.key;
+    void (call as (to: string, method: string, params: Record<string, unknown>) => Promise<unknown>)(
+      agent.deviceId, "session.wake", { agent: agent.key, reason: "activate" },
+    ).catch(() => { wakeSentForRef.current = null; });
+  }, [active, agent.deviceId, agent.key, hostOnline, isDormantAgent, linkOnline, sub]);
   const { resSessionKey, sessionSwitchedByPage, effectiveSession, effectivePageData, conv } = qSync;
-  const [synced, setSynced] = useState<{ conv: string; page: typeof q.data }>({ conv, page: undefined });
-  if (sessionSwitchedByPage || synced.conv !== conv || synced.page !== effectivePageData) {
-    const fresh = sessionSwitchedByPage || synced.conv !== conv;
+  const prevSyncedRef = useRef<{
+    conv: string;
+    page: typeof q.data;
+    agentKey: string;
+    sub: string | null;
+    session: string | null;
+  }>({
+    conv,
+    page: undefined,
+    agentKey: agent.key,
+    sub: sub ?? null,
+    session: effectiveSession ?? null,
+  });
+  useEffect(() => {
+    const prev = prevSyncedRef.current;
+    if (!sessionSwitchedByPage && prev.conv === conv && prev.page === effectivePageData) return;
+    const nextSub = sub ?? null;
+    const nextSession = effectiveSession ?? null;
+    const isInitialSessionBind =
+      prev.agentKey === agent.key &&
+      prev.sub === nextSub &&
+      prev.session === null &&
+      nextSession !== null;
+    const isTrueSwitch =
+      prev.agentKey !== agent.key ||
+      prev.sub !== nextSub ||
+      (prev.session !== null && nextSession !== null && prev.session !== nextSession) ||
+      (prev.session !== null && nextSession === null);
+    prevSyncedRef.current = { conv, page: effectivePageData, agentKey: agent.key, sub: nextSub, session: nextSession };
+
     if (sessionSwitchedByPage) {
-      session = resSessionKey;
-      setSessionState((prev) => ({
+      setSessionState((cur) => ({
         agentKey: agent.key,
-        propSession: prev.agentKey === agent.key ? prev.propSession : agent.sessionKey,
+        propSession: cur.agentKey === agent.key ? cur.propSession : agent.sessionKey,
         session: resSessionKey,
-        program: prev.program,
-        ...(prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
+        program: cur.program,
+        ...(cur.clearedAt !== undefined ? { clearedAt: cur.clearedAt } : {}),
       }));
     }
-    setSynced({ conv, page: effectivePageData });
-    let swrHit = null;
-    let next = liveEvents;
-    if (fresh) {
-      swrHit =
+    const page = qSync.pageEvents;
+    if (isTrueSwitch && !isInitialSessionBind) {
+      const swrHit =
         !transition.shellExited && !sessionCleared
           ? getCachedMobileSessionEvents(agent.key, sub, effectiveSession)
           : null;
@@ -2622,27 +2649,36 @@ function SessionChatView({
         fromSwr: Boolean(swrHit && swrHit.events.length > 0),
         count: swrHit?.events.length ?? 0,
       });
-      next = swrHit && swrHit.events.length > 0 ? swrHit.events : liveEvents.length ? [] : liveEvents;
       setOlder([]);
       setOlderCursor(swrHit ? (swrHit.more ? swrHit.olderCursor : null) : undefined);
       failedOlderCursorRef.current = null;
       setStreamState("connecting");
-    }
-    const page = qSync.pageEvents;
-    if (page !== undefined) {
-      const verdict = reconcileMobileSessionPage(next, page, {
-        nextMore: effectivePageData?.more,
-        forceReplace: fresh && !swrHit,
+      setLiveEvents((prevEvs) => {
+        const base = swrHit && swrHit.events.length > 0 ? swrHit.events : prevEvs.length ? [] : prevEvs;
+        if (page === undefined) return base;
+        const verdict = reconcileMobileSessionPage(base, page, {
+          nextMore: effectivePageData?.more,
+          forceReplace: !swrHit,
+        });
+        return verdict.events;
       });
-      if (verdict.resetOlder) {
-        setOlder([]);
-        setOlderCursor(undefined);
-        failedOlderCursorRef.current = null;
-      }
-      next = verdict.events;
+      return;
     }
-    if (next !== liveEvents) setLiveEvents(next);
-  }
+    if (page !== undefined) {
+      setLiveEvents((prevEvs) => {
+        const verdict = reconcileMobileSessionPage(prevEvs, page, {
+          nextMore: effectivePageData?.more,
+          forceReplace: false,
+        });
+        if (verdict.resetOlder) {
+          setOlder([]);
+          setOlderCursor(undefined);
+          failedOlderCursorRef.current = null;
+        }
+        return verdict.events;
+      });
+    }
+  }, [agent.key, agent.sessionKey, conv, effectivePageData, effectiveSession, qSync.pageEvents, resSessionKey, sessionCleared, sessionSwitchedByPage, sub, transition.shellExited]);
   const sessionGuardRef = useRef<{ agentKey: string; sub: string | null; session: string | null }>({
     agentKey: agent.key,
     sub: sub ?? null,
@@ -2654,15 +2690,19 @@ function SessionChatView({
     session: effectiveSession ?? null,
   };
   useEffect(() => {
-    setClearedNotice(!sub ? (getMobileSessionReset(agent.key) ?? null) : null);
+    const existing = !sub ? (getMobileSessionReset(agent.key) ?? null) : null;
+    setClearedNotice(existing);
     lastClearedAtRef.current = agent.sessionClearedAt;
+    clearBoundaryRef.current = {
+      ts: (!sub ? (existing?.boundaryTs ?? agent.sessionClearedAt) : 0) ?? 0,
+      isHostTs: Boolean(!sub && agent.sessionClearedAt && !existing),
+    };
   }, [agent.key, sub]);
   useEffect(() => {
     if (sub) return;
-    if (typeof sessionClearedAt !== "number" || sessionClearedAt <= 0 || sessionClearedAt === lastClearedAtRef.current) {
-      return;
-    }
+    if (typeof sessionClearedAt !== "number" || sessionClearedAt <= 0 || sessionClearedAt === lastClearedAtRef.current) return;
     lastClearedAtRef.current = sessionClearedAt;
+    clearBoundaryRef.current = { ts: sessionClearedAt, isHostTs: true };
     setHydratedSwr({ fromSwr: false, count: 0 });
     invalidateMobileSessionCache(agent.key);
     setLiveEvents([]);
@@ -2685,6 +2725,7 @@ function SessionChatView({
     if (sub) return;
     return subscribeMobileSessionReset(agent.key, (notice) => {
       lastClearedAtRef.current = notice.boundaryTs;
+      clearBoundaryRef.current = { ts: notice.boundaryTs, isHostTs: false };
       setHydratedSwr({ fromSwr: false, count: 0 });
       invalidateMobileSessionCache(agent.key);
       setLiveEvents([]);
@@ -2759,18 +2800,30 @@ function SessionChatView({
             ? sample
             : Math.round(hostClockOffsetMsRef.current * 0.7 + sample * 0.3);
       }
-      if (event?.kind === "session" && event.event) {
+      if ((event?.kind === "session" || event?.kind === "session_event") && event.event) {
         lastLiveStreamEventAtRef.current = Date.now();
         const e = event.event as ConvEvent;
+        const boundary = clearBoundaryRef.current;
+        if (!sub && boundary.ts > 0 && typeof e.ts === "number" && e.ts > 0) {
+          const offset = hostClockOffsetMsRef.current ?? 0;
+          const stalePreClear = boundary.isHostTs ? e.ts < boundary.ts : e.ts + offset < boundary.ts - 2_000;
+          if (stalePreClear) {
+            setStreamState("live");
+            return;
+          }
+        }
         if (!pageSettled) {
           buffered.push(e);
-          if (hasPageDataRef.current) {
-            flushBuffer();
-          }
+          if (hasPageDataRef.current) flushBuffer();
         } else {
-          // M1: coalesce rapid streaming SSE frames into a 16ms frame batch.
           liveBatch.push(e);
-          if (!liveFlushTimer) liveFlushTimer = setTimeout(flushLiveBatch, 16);
+          if (!liveFlushTimer) {
+            // Coalesce high-frequency streaming partials at 64ms while keeping discrete finalized events snappy at 16ms.
+            const isPartialChunk = Boolean((e as { partial?: boolean }).partial);
+            liveFlushTimer = isPartialChunk
+              ? setTimeout(flushLiveBatch, STREAM_TAIL_COMMIT_INTERVAL_MS)
+              : setTimeout(flushLiveBatch, 16);
+          }
         }
         setStreamState("live");
       } else if (event?.kind === "session_cleared" && !sub) {
@@ -2781,6 +2834,7 @@ function SessionChatView({
         buffered = [];
         liveBatch = [];
         const bTs = typeof event.boundaryTs === "number" && event.boundaryTs > 0 ? event.boundaryTs : Date.now();
+        clearBoundaryRef.current = { ts: bTs, isHostTs: typeof event.boundaryTs === "number" && event.boundaryTs > 0 };
         triggerMobileSessionReset(agent.key, {
           command: event.command || "/clear",
           boundaryTs: bTs,
@@ -2796,8 +2850,9 @@ function SessionChatView({
         buffered = [];
         liveBatch = [];
         const nextEvents = Array.isArray(event.events) ? mergeEvents([], event.events as ConvEvent[]) : [];
-        const isClear = event.reason === "clear";
+        const isClear = event.reason === "clear" || event.reason === "reset";
         const bTs = typeof event.boundaryTs === "number" && event.boundaryTs > 0 ? event.boundaryTs : (event.at || Date.now());
+        if (isClear) clearBoundaryRef.current = { ts: bTs, isHostTs: true };
         const nextReplaceCursor = isClear
           ? null
           : event.more === true
@@ -3006,34 +3061,33 @@ function SessionChatView({
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
   const eventsRef = useRef(events);
   eventsRef.current = events;
+  const swrWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const swrPendingWriteRef = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!sub) {
-      recordMobileSessionEvents(agent.key, events);
-    }
+    if (!sub) recordMobileSessionEvents(agent.key, events);
     if (events.length > 0 && !sessionEnded && !sessionCleared && !transition.shellExited) {
       const resolvedCursor =
-        olderCursor !== undefined
-          ? olderCursor
-          : q.data?.more
-            ? q.data.nextBefore ?? events[0]?.pos ?? null
-            : null;
+        olderCursor !== undefined ? olderCursor : q.data?.more ? q.data.nextBefore ?? events[0]?.pos ?? null : null;
       const hasMore = olderCursor === undefined ? Boolean(q.data?.more) : olderCursor !== null;
-      setCachedMobileSessionEvents(agent.key, sub, effectiveSession ?? null, events, resolvedCursor, {
-        more: hasMore,
-      });
+      const commitSwr = () => {
+        swrPendingWriteRef.current = null;
+        setCachedMobileSessionEvents(agent.key, sub, effectiveSession ?? null, events, resolvedCursor, { more: hasMore });
+      };
+      swrPendingWriteRef.current = commitSwr;
+      if (swrWriteTimerRef.current !== null) clearTimeout(swrWriteTimerRef.current);
+      swrWriteTimerRef.current = setTimeout(() => {
+        swrWriteTimerRef.current = null;
+        commitSwr();
+      }, MOBILE_SWR_WRITE_DEBOUNCE_MS);
     }
-  }, [
-    agent.key,
-    sub,
-    effectiveSession,
-    events,
-    olderCursor,
-    q.data?.more,
-    q.data?.nextBefore,
-    sessionEnded,
-    sessionCleared,
-    transition.shellExited,
-  ]);
+  }, [agent.key, sub, effectiveSession, events, olderCursor, q.data?.more, q.data?.nextBefore, sessionEnded, sessionCleared, transition.shellExited]);
+  useEffect(() => () => {
+    if (swrWriteTimerRef.current !== null) {
+      clearTimeout(swrWriteTimerRef.current);
+      swrWriteTimerRef.current = null;
+    }
+    swrPendingWriteRef.current?.();
+  }, [agent.key, sub, effectiveSession]);
 
   // Messages sent from this phone show at once and give way to the session's own copy (lib/outbox).
   const sendsAll = usePending((s) => (sub ? undefined : s.byAgent[agent.key]));
@@ -3149,7 +3203,7 @@ function SessionChatView({
       }),
     [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice, hostClockOffsetMs],
   );
-  const working = !sub && agent.status === "working";
+  const working = !sub && isMobileAgentEffectivelyWorking(agent, events);
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
   const initialPageSettled = q.data !== undefined || hydratedSwr.fromSwr || Boolean(clearedNotice) || !canFetchSession;
   const freshLiveIds = useMemo(() => {
@@ -3225,14 +3279,27 @@ function SessionChatView({
    */
   const stick = useRef(true);
   const dragging = useRef(false);
+  const scrollingToBottomRef = useRef(false);
+  const scrollToBottomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const beginAnimatedScrollToBottom = useCallback(() => {
+    stick.current = true;
+    dragging.current = false;
+    toTopUntil.current = 0;
+    scrollingToBottomRef.current = true;
+    if (scrollToBottomTimerRef.current !== null) clearTimeout(scrollToBottomTimerRef.current);
+    scrollToBottomTimerRef.current = setTimeout(() => {
+      scrollToBottomTimerRef.current = null;
+      scrollingToBottomRef.current = false;
+    }, SCROLL_TO_BOTTOM_GUARD_MS);
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
+  }, []);
   const { keyboardOpen } = useKeyboardState();
   const prevKbOpenRef = useRef(keyboardOpen);
   useEffect(() => {
     const opened = keyboardOpen && !prevKbOpenRef.current;
     prevKbOpenRef.current = keyboardOpen;
-    if (!opened || !active) return;
-    if (!stick.current && view.current.y >= 120) return;
-    stick.current = true;
+    if (!opened || !active || !stick.current) return;
     dragging.current = false;
     toTopUntil.current = 0;
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
@@ -3251,20 +3318,27 @@ function SessionChatView({
     seenSend.current = latestSend;
     if (!added) return;
     const wasAtBottom = stick.current && view.current.y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
-    stick.current = true;
-    dragging.current = false;
-    toTopUntil.current = 0;
     if (!wasAtBottom) {
-      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      beginAnimatedScrollToBottom();
+    } else {
+      stick.current = true;
+      dragging.current = false;
+      toTopUntil.current = 0;
+      setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
     }
-    setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
-  }, [latestSend, sendsAll]);
+  }, [beginAnimatedScrollToBottom, latestSend, sendsAll]);
   const measureEdges = useCallback(() => {
     const { y, h, content } = view.current;
     const bottom = y < 48;
     const top = content <= 0 || h <= 0 || y + h >= content - 48;
     const nextCanScroll = h > 0 && content > h + MOBILE_SCROLL_OVERFLOW_EPSILON_PX;
-    if (dragging.current) stick.current = bottom;
+    if (scrollingToBottomRef.current && y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX) {
+      scrollingToBottomRef.current = false;
+      if (scrollToBottomTimerRef.current !== null) {
+        clearTimeout(scrollToBottomTimerRef.current);
+        scrollToBottomTimerRef.current = null;
+      }
+    }
     setEdges((e) => {
       const prevCanScroll = e.viewportHeight > 0 && e.contentHeight > e.viewportHeight + MOBILE_SCROLL_OVERFLOW_EPSILON_PX;
       if (e.bottom === bottom && e.top === top && prevCanScroll === nextCanScroll) return e;
@@ -3315,6 +3389,7 @@ function SessionChatView({
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       onScroll(e);
       dragging.current = false;
+      if (!scrollingToBottomRef.current) stick.current = view.current.y < 48;
     },
     [onScroll],
   );
@@ -3324,7 +3399,7 @@ function SessionChatView({
    */
   const settle = useCallback(() => {
     if (Date.now() < toTopUntil.current) listRef.current?.scrollToEnd({ animated: false });
-    else if (stick.current && !dragging.current && view.current.y > 0) {
+    else if (stick.current && !dragging.current && !scrollingToBottomRef.current && view.current.y > 0) {
       listRef.current?.scrollToOffset({ offset: 0, animated: false });
       setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
       return;
@@ -3346,7 +3421,9 @@ function SessionChatView({
   const [anchorId, setAnchorId] = useState<string | null>(null);
   const anchorTarget = atBottom ? null : (anchorId ?? rows[0]?.id ?? null);
   const { unread, resolvedAnchorId } = resolveUnreadAnchor(rows, anchorTarget);
-  if (resolvedAnchorId !== anchorId) setAnchorId(resolvedAnchorId);
+  useEffect(() => {
+    if (resolvedAnchorId !== anchorId) setAnchorId(resolvedAnchorId);
+  }, [anchorId, resolvedAnchorId]);
   // Away from the newest message, rows that arrive wait below until the reader comes back (the jump button
   // counts them): FlashList keeps row sizes by position, so a row inserted under a reader would shift the
   // rows on screen for a frame or two. Rows already shown still grow in place, and keepReading holds the view.
@@ -3358,6 +3435,10 @@ function SessionChatView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (scrollToBottomTimerRef.current !== null) {
+        clearTimeout(scrollToBottomTimerRef.current);
+        scrollToBottomTimerRef.current = null;
+      }
       for (const timerId of jumpTimersRef.current) clearTimeout(timerId);
       jumpTimersRef.current = [];
     };
@@ -3505,38 +3586,26 @@ function SessionChatView({
     queryData: q.data,
     canFetchSession,
   });
-  const handleRetryEvents = useCallback(() => {
-    void q.refetch();
-  }, [q]);
-  const onListContentSizeChange = useCallback((_: number, height: number) => {
-    view.current.content = height;
-    settle();
-  }, [settle]);
-  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => {
-    view.current.h = e.nativeEvent.layout.height;
-    settle();
-  }, [settle]);
+  const handleRetryEvents = useCallback(() => { void q.refetch(); }, [q]);
+  const onListContentSizeChange = useCallback((_: number, height: number) => { view.current.content = height; settle(); }, [settle]);
+  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => { view.current.h = e.nativeEvent.layout.height; settle(); }, [settle]);
   const onListScrollBeginDrag = useCallback(() => {
-    toTopUntil.current = 0;
+    toTopUntil.current = 0; stick.current = false; scrollingToBottomRef.current = false;
+    if (scrollToBottomTimerRef.current !== null) { clearTimeout(scrollToBottomTimerRef.current); scrollToBottomTimerRef.current = null; }
     dragging.current = true;
   }, []);
-  const onListMomentumBegin = useCallback(() => {
-    dragging.current = true;
-  }, []);
+  const onListMomentumBegin = useCallback(() => { dragging.current = true; }, []);
   const hasNonPendingRows = useMemo(() => rows.some((row) => row.type !== "pending"), [rows]);
   const listFooterElement = useMemo(
-    () =>
-      more ? (
-        <View style={{ alignItems: "center", paddingVertical: space.md, minHeight: 40 }}>
-          {loadingOlder ? <PocketSpinner size={16} /> : null}
-        </View>
-      ) : hasNonPendingRows ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
-          <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-          <Text style={{ color: p.faint, fontSize: 11.5 }}>对话开头</Text>
-          <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-        </View>
-      ) : null,
+    () => more ? (
+      <View style={{ alignItems: "center", paddingVertical: space.md, minHeight: 40 }}>{loadingOlder ? <PocketSpinner size={16} /> : null}</View>
+    ) : hasNonPendingRows ? (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+        <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+        <Text style={{ color: p.faint, fontSize: 11.5 }}>对话开头</Text>
+        <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+      </View>
+    ) : null,
     [hasNonPendingRows, loadingOlder, more, p.divider, p.faint],
   );
 
@@ -3630,11 +3699,7 @@ function SessionChatView({
               icon="arrow-collapse-down"
               label={unread ? `到最新，${unread} 条新消息` : "到最新"}
               badge={unread}
-              onPress={() => {
-                stick.current = true;
-                dragging.current = false;
-                listRef.current?.scrollToOffset({ offset: 0, animated: true });
-              }}
+              onPress={beginAnimatedScrollToBottom}
             />
           ) : null}
         </View>
@@ -3666,6 +3731,8 @@ function SessionChatView({
 }
 
 const JUMP_CAP = 5000;
+const MOBILE_SWR_WRITE_DEBOUNCE_MS = 600;
+const SCROLL_TO_BOTTOM_GUARD_MS = 600;
 /** Named TTL / grace boundaries mirroring `mobileChatDedup.ts` for precision one-shot followSends deadlines. */
 const FOLLOW_DEADLINE_MARGIN_MS = 100;
 const FOLLOW_MAX_TIMER_DELAY_MS = 2 * 3_600_000;
@@ -3686,68 +3753,44 @@ const MOBILE_WARM_FOLD_CACHE_MAX = 16;
 const EMPTY_SUB_CALL_MAP = new Map<string, SubSession>();
 const CHAT_LIST_CONTENT_STYLE = { paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xxl } as const;
 const warmMobileFoldCache = new Map<string, MobileIncrementalFoldCache>();
-function extractListRowKey(r: ListRow): string {
-  return r.id;
-}
+function extractListRowKey(r: ListRow): string { return r.id; }
 function getWarmMobileFoldCache(key: string): MobileIncrementalFoldCache | null {
   const hit = warmMobileFoldCache.get(key);
   if (!hit) return null;
-  warmMobileFoldCache.delete(key);
-  warmMobileFoldCache.set(key, hit);
+  warmMobileFoldCache.delete(key); warmMobileFoldCache.set(key, hit);
   return hit;
 }
 function setWarmMobileFoldCache(key: string, cache: MobileIncrementalFoldCache): void {
-  warmMobileFoldCache.delete(key);
-  warmMobileFoldCache.set(key, cache);
+  warmMobileFoldCache.delete(key); warmMobileFoldCache.set(key, cache);
   if (warmMobileFoldCache.size > MOBILE_WARM_FOLD_CACHE_MAX) {
     const oldest = warmMobileFoldCache.keys().next().value;
     if (oldest !== undefined) warmMobileFoldCache.delete(oldest);
   }
 }
-const MOBILE_FOLD_OPTS: FoldEventsOptions = {
-  isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions),
-};
+const MOBILE_FOLD_OPTS: FoldEventsOptions = { isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions) };
 
-function computeNextPendingFollowDeadlineMs(
-  sendsAll: readonly PendingSend[] | undefined,
-  awaiting: boolean,
-  agentStatus: Agent["status"],
-  nowMs: number,
-): number | null {
+function computeNextPendingFollowDeadlineMs(sendsAll: readonly PendingSend[] | undefined, awaiting: boolean, agentStatus: Agent["status"], nowMs: number): number | null {
   if (!sendsAll?.length) return null;
   let earliest = Infinity;
-  const consider = (ts: number) => {
-    if (ts > nowMs && ts < earliest) earliest = ts;
-  };
+  const consider = (ts: number) => { if (ts > nowMs && ts < earliest) earliest = ts; };
   let latestNonFailedTs = 0;
   for (let i = 0; i < sendsAll.length; i += 1) {
     const x = sendsAll[i]!;
     if (x.state !== "failed" && x.ts > latestNonFailedTs) latestNonFailedTs = x.ts;
-    if (x.echo) {
-      consider(x.ts + FOLLOW_ECHO_KEEP_MS);
-      continue;
-    }
+    if (x.echo) { consider(x.ts + FOLLOW_ECHO_KEEP_MS); continue; }
     const sinceSent = x.sentAt ?? x.ts;
     if (x.state === "queued") {
       if (x.waiting && agentStatus !== "working") consider(sinceSent + FOLLOW_WAIT_GRACE_MS);
       consider(x.ts + FOLLOW_QUEUED_TTL_MS);
     } else if (x.state === "sent") {
-      if (isMobileSlashText(x.text)) {
-        consider(sinceSent + FOLLOW_SLASH_SENT_TTL_MS);
-      } else {
-        if (!x.waiting) consider(sinceSent + FOLLOW_SHORT_GRACE_MS);
-        consider(sinceSent + FOLLOW_SENT_TTL_MS);
-      }
+      if (isMobileSlashText(x.text)) consider(sinceSent + FOLLOW_SLASH_SENT_TTL_MS);
+      else { if (!x.waiting) consider(sinceSent + FOLLOW_SHORT_GRACE_MS); consider(sinceSent + FOLLOW_SENT_TTL_MS); }
     } else if (x.state === "uncertain") {
       if (isMobileSlashText(x.text)) consider(x.ts + FOLLOW_SHORT_GRACE_MS);
       consider(x.ts + FOLLOW_FAILED_TTL_MS);
-    } else if (x.state === "failed") {
-      consider(x.ts + FOLLOW_FAILED_TTL_MS);
-    }
+    } else if (x.state === "failed") consider(x.ts + FOLLOW_FAILED_TTL_MS);
   }
-  if (awaiting && latestNonFailedTs > 0) {
-    consider(latestNonFailedTs + (agentStatus === "blocked" ? FOLLOW_SHORT_GRACE_MS : FOLLOW_AWAIT_MS));
-  }
+  if (awaiting && latestNonFailedTs > 0) consider(latestNonFailedTs + (agentStatus === "blocked" ? FOLLOW_SHORT_GRACE_MS : FOLLOW_AWAIT_MS));
   return Number.isFinite(earliest) ? earliest : null;
 }
 
@@ -3763,23 +3806,13 @@ const WorkingElapsedText = memo(function WorkingElapsedText({ since }: { since?:
   const p = usePalette();
   const [label, setLabel] = useState(() => (since ? workedFor(Date.now() - since) : "刚开始"));
   useEffect(() => {
-    if (!since) {
-      setLabel("刚开始");
-      return;
-    }
-    const update = () => {
-      const next = workedFor(Date.now() - since);
-      setLabel((prev) => (prev === next ? prev : next));
-    };
+    if (!since) { setLabel("刚开始"); return; }
+    const update = () => { const next = workedFor(Date.now() - since); setLabel((prev) => (prev === next ? prev : next)); };
     update();
     const t = setInterval(update, WORKING_ELAPSED_TICK_MS);
     return () => clearInterval(t);
   }, [since]);
-  return (
-    <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-      正在思考 · {label}
-    </Text>
-  );
+  return <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>正在思考 · {label}</Text>;
 });
 
 /** Flat one-line working status without a surrounding card. */
