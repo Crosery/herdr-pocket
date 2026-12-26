@@ -4415,20 +4415,20 @@ export class Host {
     let last: string[] | null = null;
     let lastText: string | undefined;
     let seq = 0;
-    return ({ lines, text, cols, rows: height }) => {
+    return ({ lines, text, cols, rows: height, cursor }) => {
       if (!rows) {
         const same = last && text === lastText && last.length === lines.length && lines.every((l, i) => l === last![i]);
         if (same) return;
         last = lines;
         lastText = text;
-        const screen = { ansi: lines.join("\n"), text: text ?? "", ...(cols ? { cols, rows: height } : {}) };
+        const screen = { ansi: lines.join("\n"), text: text ?? "", ...(cols ? { cols, rows: height } : {}), ...(cursor ? { cursor } : {}) };
         this.sendStream(id, { kind: "terminal", screen, at: Date.now() });
         return;
       }
       const change = rowsChange(last, lines);
       if (!change) return;
       last = lines;
-      const event: TerminalRowsEvent = { kind: "terminal_rows", seq: ++seq, cols, rows: height, ...change, at: Date.now() };
+      const event: TerminalRowsEvent = { kind: "terminal_rows", seq: ++seq, cols, rows: height, ...(cursor ? { cursor } : {}), ...change, at: Date.now() };
       this.sendStream(id, event);
     };
   }

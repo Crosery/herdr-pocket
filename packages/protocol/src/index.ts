@@ -5868,9 +5868,8 @@ export interface RowsChange {
 }
 
 /**
- * A terminal paint as SGR-colored lines (history first, like the `ansi` of
- * `terminal.read` split at "\n"), relative to the previous event of the same
- * stream. The first event carries `lines`. Apply with `applyRows`.
+ * A terminal paint as SGR-colored lines (history first, like `terminal.read`
+ * `ansi` split at "\n"), relative to the previous event. Apply with `applyRows`.
  */
 export interface TerminalRowsEvent extends RowsChange {
   kind: "terminal_rows";
@@ -5879,6 +5878,7 @@ export interface TerminalRowsEvent extends RowsChange {
   /** Terminal size in cells; 0 when the source does not say (the herdr terminal app). */
   cols: number;
   rows: number;
+  cursor?: { x: number; y: number; visible: boolean };
   at: number;
 }
 
