@@ -6,7 +6,7 @@ import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
@@ -620,6 +620,18 @@ const BACKGROUND_BIND_INTERVAL_MS = 12_000;
 const ON_DEMAND_BIND_RPC_TIMEOUT_MS = 8_000;
 const ON_DEMAND_BIND_RETRY_DELAYS_MS = [1_200, 2_400, 4_000, 6_000] as const;
 
+const SESSION_EVENTS_GONE_RE = /(?:\bHTTP\s+(?:404|410)\b|:\s*(?:404|410)(?:\s|$)|\b(?:404\s+not\s+found|410\s+gone|not_found|session_not_found)\b)/i;
+export function isSessionEventsGoneError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "string") return SESSION_EVENTS_GONE_RE.test(err);
+  if (typeof err !== "object") return false;
+  const r = err as { code?: unknown; status?: unknown; httpStatus?: unknown; message?: unknown; error?: unknown };
+  const st = typeof r.httpStatus === "number" ? r.httpStatus : typeof r.status === "number" ? r.status : 0;
+  if (st === 404 || st === 410) return true;
+  const code = typeof r.code === "string" ? r.code.trim().toLowerCase() : "";
+  return code === "not_found" || code === "session_not_found" || code === "gone" || SESSION_EVENTS_GONE_RE.test(typeof r.message === "string" ? r.message : typeof r.error === "string" ? r.error : "");
+}
+
 const termToChatPrefetcher = createSessionPrefetcher(
   (deviceId, agentKey, limit) => rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
   { concurrency: 2, ttlMs: 15_000, limit: 160 },
@@ -853,6 +865,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const coldRetryGenRef = useRef(0);
   const clearColdRetryTimer = useCallback((invalidateInFlight = true) => { if (invalidateInFlight) coldRetryGenRef.current += 1; if (coldRetryTimerRef.current !== null) { window.clearTimeout(coldRetryTimerRef.current); coldRetryTimerRef.current = null; } setColdAutoRetrying(false); }, []);
   const eventsRetryGuardRef = useRef(createSessionEventsRetryGuard());
+  const goneSessionRef = useRef<string | null>(null);
   const activeSubKeyRef = useRef<string | undefined>(undefined);
   const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
   useEffect(() => {
@@ -1380,6 +1393,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setEventsState({ sessionKey: eventsOwnerRef.current.sessionKey ?? null, events: [] });
       setOlderCursor(null); setLoadingOlder(false); setLoadOlderError(false); setHasLoadedOlder(false);
       setSessionEventsError(null); setSubEventsError(null); clearColdRetryTimer();
+      goneSessionRef.current = null;
       eventsRetryGuardRef.current.invalidate(); setRetryingEvents(false);
       setChoiceLines([]); setSubs([]); setSubTrail([]); setActiveChildSubs([]); setSubEvents([]);
       if (opts?.clearAgentTransientState) {
@@ -1508,31 +1522,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           .then((res) => {
             if (replaceEpoch !== sessionEpochRef.current) return;
             const verdict = reconcileSessionEventsBatch({
-              kind: "initial",
-              prevEvents: [],
-              owner: eventsOwnerRef.current,
-              track: sessionTrackRef.current,
-              requestAgentKey: targetAgentKey,
-              requestSessionKey: nextSessionKey,
-              responseSessionKey: res.sessionKey,
-              responseEvents: res.events,
-              more: res.more,
-              nextBefore: res.nextBefore,
+              kind: "initial", prevEvents: [], owner: eventsOwnerRef.current, track: sessionTrackRef.current,
+              requestAgentKey: targetAgentKey, requestSessionKey: nextSessionKey,
+              responseSessionKey: res.sessionKey, responseEvents: res.events, more: res.more, nextBefore: res.nextBefore,
             });
             if (verdict.action === "discard") return;
             eventsOwnerRef.current = verdict.nextOwner;
-            if (verdict.olderCursor !== undefined) {
-              setOlderCursor(verdict.olderCursor);
-            }
+            if (verdict.olderCursor !== undefined) setOlderCursor(verdict.olderCursor);
             const filtered = filterByClearBoundary(res.events);
             if (filtered.length > 0) {
-              setEventsState((prev) => ({
-                sessionKey: verdict.nextOwner.sessionKey,
-                events: mergeConvEvents(prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [], filtered),
-              }));
+              setEventsState((prev) => ({ sessionKey: verdict.nextOwner.sessionKey, events: mergeConvEvents(prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [], filtered) }));
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            if (replaceEpoch !== sessionEpochRef.current || activeAgentKeyRef.current !== targetAgentKey) return;
+            if (isSessionEventsGoneError(err)) { goneSessionRef.current = `${targetAgentKey}\0${nextSessionKey}`; invalidateCachedSession(targetAgentKey, nextSessionKey); }
+            if (eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err));
+          });
       }
     },
     [agent.deviceId, filterByClearBoundary, resetSessionViewState],
@@ -1577,6 +1583,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
       const filteredEvents = verdict.sessionChanged ? res.events : filterByClearBoundary(res.events);
       const responseCooldown = filteredEvents.length === 0 ? extractResponseCooldownFailure(res) : null;
+      if (!responseCooldown) goneSessionRef.current = null;
       setSessionEventsError(responseCooldown && eventsLenRef.current === 0 ? responseCooldown : null);
       if (kind === "initial") {
         hydratedFromSwrRef.current = false;
@@ -1616,6 +1623,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     },
     [filterByClearBoundary, resetSessionViewState],
   );
+
+  const handleSessionEventsFailure = useCallback((err: unknown, targetAgentKey: string, targetSessionKey: string | null | undefined, reqEpoch: number) => {
+    if (reqEpoch !== sessionEpochRef.current || activeAgentKeyRef.current !== targetAgentKey) return false;
+    const gone = isSessionEventsGoneError(err);
+    if (gone) {
+      if (targetSessionKey) { goneSessionRef.current = `${targetAgentKey}\0${targetSessionKey}`; invalidateCachedSession(targetAgentKey, targetSessionKey); }
+      else invalidateCachedSession(targetAgentKey);
+      if (hydratedFromSwrRef.current) {
+        hydratedFromSwrRef.current = false; eventsLenRef.current = 0;
+        setEventsState({ sessionKey: targetSessionKey ?? null, events: [] }); setOlderCursor(null);
+      }
+    }
+    if (eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err));
+    return gone;
+  }, []);
 
   // Dormant sessions preserve their full history natively and auto-wake seamlessly when opened or messaged.
   // Force Chat UI on first open of a dormant non-shell agent so conversation history + editable composer are
@@ -1868,7 +1890,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         .catch((err) => {
           if (!alive || coldGen !== coldRetryGenRef.current) return;
           merger.onInitialReady();
-          if (initialEpoch !== sessionEpochRef.current || eventsLenRef.current > 0) { clearColdRetryTimer(); setChatInitialLoading(false); return; }
+          if (initialEpoch !== sessionEpochRef.current) { clearColdRetryTimer(); setChatInitialLoading(false); return; }
+          if (isSessionEventsGoneError(err)) { handleSessionEventsFailure(err, agent.key, agent.sessionKey, initialEpoch); clearColdRetryTimer(); setChatInitialLoading(false); return; }
+          if (eventsLenRef.current > 0) { clearColdRetryTimer(); setChatInitialLoading(false); return; }
           setChatInitialLoading(false);
           const nextDelay = isTransientColdStartEventsError(err) ? computeColdStartEventsRetryDelayMs(attempt) : null;
           if (nextDelay !== null) {
@@ -1878,8 +1902,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               if (alive && coldGen === coldRetryGenRef.current && initialEpoch === sessionEpochRef.current && eventsLenRef.current === 0) fetchInitialEvents(attempt + 1);
             }, nextDelay);
           } else {
-            clearColdRetryTimer();
-            setSessionEventsError(parseSessionEventsError(err));
+            clearColdRetryTimer(); setSessionEventsError(parseSessionEventsError(err));
           }
         });
     };
@@ -1961,14 +1984,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           if (reopened || openedDifferentSession) {
             const reopenEpoch = sessionEpochRef.current;
             void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 120 })
-              .then((res) => {
-                if (alive) {
-                  applySessionEventsResponse("reopened", agent.key, agent.sessionKey, res, {
-                    reqEpoch: reopenEpoch,
-                  });
-                }
-              })
-              .catch(() => {});
+              .then((res) => { if (alive) applySessionEventsResponse("reopened", agent.key, agent.sessionKey, res, { reqEpoch: reopenEpoch }); })
+              .catch((err) => { if (alive) handleSessionEventsFailure(err, agent.key, agent.sessionKey, reopenEpoch); });
           }
         } else {
           streamLiveRef.current = false;
@@ -1976,30 +1993,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
     );
 
-    return () => {
-      alive = false; clearColdRetryTimer();
-      if (activeMergerRef.current === merger) activeMergerRef.current = null;
-      merger.dispose(); unsubSession();
-    };
-  }, [
-    agent.deviceId,
-    agent.isShell,
-    agent.key,
-    agent.sessionClearedAt,
-    agent.sessionKey,
-    applySessionEventsResponse,
-    bindAttemptNonce,
-    exitedToShell,
-    filterByClearBoundary,
-    handleSessionReplace,
-    hostHasUniflo,
-    hostSources,
-    performCleanSessionReset,
-    program,
-    resetSessionViewState,
-    sessionStreamNonce,
-    sessionStreamPaused,
-  ]);
+    return () => { alive = false; clearColdRetryTimer(); if (activeMergerRef.current === merger) activeMergerRef.current = null; merger.dispose(); unsubSession(); };
+  }, [agent.deviceId, agent.isShell, agent.key, agent.sessionClearedAt, agent.sessionKey, applySessionEventsResponse, bindAttemptNonce, exitedToShell, filterByClearBoundary, handleSessionEventsFailure, handleSessionReplace, hostHasUniflo, hostSources, performCleanSessionReset, program, resetSessionViewState, sessionStreamNonce, sessionStreamPaused]);
 
   // Only run periodic session/children fallback polling while this pane is actually visible
   // so hidden kept-alive tabs hold zero active intervals.
@@ -2046,17 +2041,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             });
           }
         })
-        .catch((err) => {
-          if (alive && pollEpoch === sessionEpochRef.current && eventsLenRef.current === 0) {
-            setSessionEventsError(parseSessionEventsError(err));
-          }
-        });
+        .catch((err) => { if (alive) handleSessionEventsFailure(err, agent.key, agent.sessionKey, pollEpoch); });
     }, 3_000);
-    return () => {
-      alive = false;
-      window.clearInterval(pollTimer);
-    };
-  }, [agent.deviceId, agent.key, agent.sessionKey, agent.status, applySessionEventsResponse, sessionStreamPaused, visible]);
+    return () => { alive = false; window.clearInterval(pollTimer); };
+  }, [agent.deviceId, agent.key, agent.sessionKey, agent.status, applySessionEventsResponse, handleSessionEventsFailure, sessionStreamPaused, visible]);
 
   // Sync ChatUI when `/clear` or `/new` runs from Terminal or Mobile and hostd bumps `agent.sessionClearedAt`.
   useEffect(() => {
@@ -2099,7 +2087,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSwarmMessageSignals(agent.key, eventsState.events);
     }
     if (!ownerSession || eventsState.events.length === 0) return;
-    if (eventsState.sessionKey !== ownerSession) return;
+    if (eventsState.sessionKey !== ownerSession || goneSessionRef.current === `${agent.key}\0${ownerSession}`) return;
     setCachedSessionEvents(agent.key, ownerSession, eventsState.events, olderCursor);
   }, [agent.key, agent.sessionKey, eventsState, olderCursor]);
 
@@ -2365,14 +2353,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!streamLiveRef.current && !streamHibernated && activeMode !== "chat" && agent.sessionKey) {
       const recoveryEpoch = sessionEpochRef.current;
       void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 80 })
-        .then((res) => {
-          if (alive) {
-            applySessionEventsResponse("recovery", agent.key, agent.sessionKey, res, {
-              reqEpoch: recoveryEpoch,
-            });
-          }
-        })
-        .catch(() => {});
+        .then((res) => { if (alive) applySessionEventsResponse("recovery", agent.key, agent.sessionKey, res, { reqEpoch: recoveryEpoch }); })
+        .catch((err) => { if (alive) handleSessionEventsFailure(err, agent.key, agent.sessionKey, recoveryEpoch); });
     }
     if (hasSubsRef.current) {
       void rpcCall(agent.deviceId, "session.children", { agent: agent.key })
@@ -2456,28 +2438,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const reqSessionKey = agent.sessionKey ?? eventsOwnerRef.current.sessionKey ?? null;
     const catchupEpoch = sessionEpochRef.current;
     void rpcCall(agent.deviceId, "session.events", { agent: reqAgentKey, limit: 80 })
-      .then((res) => {
-        if (!mountedRef.current || activeAgentKeyRef.current !== reqAgentKey) return;
-        applySessionEventsResponse("reopened", reqAgentKey, reqSessionKey, res, {
-          reqEpoch: catchupEpoch,
-        });
-      })
-      .catch(() => {
-        if (lastChatCatchupByAgentRef.current.get(reqAgentKey) === nowMs) {
-          lastChatCatchupByAgentRef.current.delete(reqAgentKey);
-        }
+      .then((res) => { if (mountedRef.current && activeAgentKeyRef.current === reqAgentKey) applySessionEventsResponse("reopened", reqAgentKey, reqSessionKey, res, { reqEpoch: catchupEpoch }); })
+      .catch((err) => {
+        if (lastChatCatchupByAgentRef.current.get(reqAgentKey) === nowMs) lastChatCatchupByAgentRef.current.delete(reqAgentKey);
+        if (mountedRef.current) handleSessionEventsFailure(err, reqAgentKey, reqSessionKey, catchupEpoch);
       });
-  }, [
-    activeMode,
-    agent.deviceId,
-    agent.isShell,
-    agent.key,
-    agent.sessionKey,
-    applySessionEventsResponse,
-    chatVisited,
-    streamHibernated,
-    visible,
-  ]);
+  }, [activeMode, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, applySessionEventsResponse, chatVisited, handleSessionEventsFailure, streamHibernated, visible]);
 
   useEffect(() => {
     setAgyVersion(undefined);
@@ -3456,13 +3422,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
       }
     } catch (e) {
-      if (
-        reqEpoch === sessionEpochRef.current &&
-        sessionTrackRef.current.agentKey === reqAgentKey &&
-        (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)
-      ) {
-        setLoadOlderError(true);
-        toast((e as Error).message, true);
+      if (reqEpoch === sessionEpochRef.current && sessionTrackRef.current.agentKey === reqAgentKey && (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)) {
+        if (isSessionEventsGoneError(e) && reqSessionKey) { goneSessionRef.current = `${reqAgentKey}\0${reqSessionKey}`; invalidateCachedSession(reqAgentKey, reqSessionKey); }
+        setLoadOlderError(true); toast((e as Error).message, true);
       }
     } finally {
       if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
@@ -5706,15 +5668,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
       return;
     }
-    if (!agent.sessionKey) { setBindFailed(false); setBindAttemptNonce((n) => n + 1); return; }
+    if (!agent.sessionKey) { setBindFailed(false); setSessionEventsError(null); setBindAttemptNonce((n) => n + 1); return; }
     const token = eventsRetryGuardRef.current.begin(targetAgentKey, undefined);
-    const retryEpoch = sessionEpochRef.current; const targetSessionKey = agent.sessionKey;
+    const retryEpoch = sessionEpochRef.current; const targetSessionKey = agent.sessionKey; goneSessionRef.current = null;
     setRetryingEvents(true);
     void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, limit: INITIAL_EVENTS_FETCH_LIMIT })
       .then((res) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) applySessionEventsResponse("initial", targetAgentKey, targetSessionKey, res, { forceReplace: eventsLenRef.current === 0, reqEpoch: retryEpoch }); })
-      .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current) && retryEpoch === sessionEpochRef.current && eventsLenRef.current === 0) setSessionEventsError(parseSessionEventsError(err)); })
+      .catch((err) => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrent(token, activeAgentKeyRef.current, activeSubKeyRef.current)) handleSessionEventsFailure(err, targetAgentKey, targetSessionKey, retryEpoch); })
       .finally(() => { if (mountedRef.current && eventsRetryGuardRef.current.isCurrentSeq(token.seq)) setRetryingEvents(false); });
-  }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, clearColdRetryTimer, retryingEvents]);
+  }, [activeSub, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, clearColdRetryTimer, handleSessionEventsFailure, retryingEvents]);
   const handleRetrySessionBind = useCallback(() => {
     const nextAttempt = bindAttemptNonce + 1;
     trackSessionBindRetry({ harness: agent.harness, status: agent.status, source: agent.source, attempt: nextAttempt });
@@ -6322,7 +6284,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               <PocketButton size="sm" variant="soft" disabled={retryingEvents} data-testid="chat-cold-retry-now-btn" onClick={handleRetrySessionEvents}>{retryingEvents ? "正在重试…" : "立即重试"}</PocketButton>
             </div>
           ) : showEmptyState ? (
-            <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
+            emptyNoticeKind === "events_error" || emptyNoticeKind === "uniflo_cooldown" ? (
+              <div className={`chat-empty-recovery-card${emptyNoticeKind === "uniflo_cooldown" ? " is-cooldown" : " is-error"}`} role={emptyNoticeKind === "uniflo_cooldown" ? "status" : "alert"} aria-live="polite" data-testid="chat-empty-notice" data-empty-kind={emptyNoticeKind}>
+                <div className="chat-empty-recovery-head">
+                  <span className="chat-empty-recovery-icon" aria-hidden="true">{emptyNoticeKind === "uniflo_cooldown" ? <Clock size={15} /> : <AlertCircle size={15} />}</span>
+                  <span className="chat-empty-recovery-title">{emptyNotice.title}</span>
+                </div>
+                {emptyNotice.detail ? <p className="chat-empty-recovery-detail" data-testid="chat-empty-detail">{emptyNotice.detail}</p> : null}
+                <div className="chat-empty-recovery-actions">
+                  <PocketButton size="sm" variant="soft" disabled={retryingEvents} data-testid="agent-chat-load-retry" onClick={handleRetrySessionEvents}><RefreshCw size={13} aria-hidden="true" /><span>{retryingEvents ? "正在重试…" : (emptyNotice.retryLabel ?? "重试加载")}</span></PocketButton>
+                  {emptyNotice.showTerminalAction ? <PocketButton size="sm" variant="ghost" data-testid="chat-empty-terminal-btn" onClick={() => selectMode("term")}><Terminal size={13} aria-hidden="true" /><span>查看终端</span></PocketButton> : null}
+                </div>
+              </div>
+            ) : (
+              <ChatEmptyStateNotice descriptor={emptyNotice} loadingRevealed={chatInitialLoadingRevealed} loadingOlder={loadingOlder} retryingEvents={retryingEvents} retryBindLabel={emptyNoticeKind === "session_unbound" ? "重试关联" : undefined} onRetryEvents={handleRetrySessionEvents} onRetryBind={handleRetrySessionBind} onSwitchToTerminal={() => selectMode("term")} />
+            )
           ) : (
             <>
               {isPlainShellChat && shellChat ? (

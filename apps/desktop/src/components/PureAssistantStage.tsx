@@ -37,6 +37,7 @@ import {
 } from "../lib/assistant";
 import { getTotalTeaUnread, setTeaSideTab, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
+import { computeStageAnchorFit } from "../lib/assistantStageState";
 import { subscribeConnectorReady } from "../lib/connectorSetupClient";
 import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import {
@@ -89,7 +90,6 @@ import {
 import { liveStore, settingsStore } from "../lib/store";
 import { acknowledgeAgentAttention, attentionStore, isRuntimeAgentAttentionDismissed } from "../lib/attentionCenter";
 import type { AssistantTab } from "../views/settings/AssistantSettings";
-import { assistantDriverStore } from "../lib/assistantDriver";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
 import {
@@ -847,8 +847,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
   const [teaStageOpen, setTeaStageOpen] = useState(false);
-  const [activeSheet] = useState<null>(null);
-  void activeSheet;
+  const [activeSheet] = useState<null>(null); void activeSheet;
   type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
   const [profileOpen, setProfileOpen] = useState(false);
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
@@ -1360,6 +1359,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
                     ? "bot-side"
                     : "card"
             : "none";
+  const anchorFit = computeStageAnchorFit(bodyWidth, railMode);
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser
@@ -1375,7 +1375,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip}
         teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
-      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} ref={body}>
+      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <main
           className="v3-asst-center"

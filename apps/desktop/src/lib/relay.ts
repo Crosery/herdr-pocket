@@ -77,15 +77,13 @@ import {
   resetUiStateSyncSession,
   setUiStateSyncTransport,
 } from "./uiStateSync";
-import { findAgent, liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
+import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
 import {
   appVersion,
   clearSession,
   defaultDeviceName,
   detectPlatform,
   getLocalPairCode,
-  isAgentAlertRecentlyNotified,
-  markAgentAlertNotified,
   relayHttpRequestNative,
   saveSession,
   type LocalPairError,
@@ -93,14 +91,22 @@ import {
   type NativeRelayHttpResponse,
 } from "./bridge";
 import {
-  LONG_TASK_ALERT_THRESHOLD_MS,
   getCachedSoundCatalog,
-  isSubagentLikeAgent,
   logNotifySound,
   notifyWithSelectedSound,
-  relayNoticeSoundCategory,
   resolveSoundIdForCategory,
 } from "./alertSound";
+import {
+  adjudicateRelayNotice,
+  clearSoundEventGateScope,
+  finalizeSoundEventPlayed,
+  normalizeSoundGateScope,
+  releaseSoundEventReservation,
+  resolveCurrentSoundGateScope,
+  type NoticeCompletionMember,
+  type SoundGateNoticeLike,
+} from "./soundEventGate";
+export type { NoticeCompletionMember };
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
@@ -152,132 +158,67 @@ function savePersistedSeenNotices(ids: ReadonlySet<string>, lastTs: number): voi
   }
 }
 
-export interface RelayNoticePayload {
-  id: string;
-  ts?: number;
-  kind?: string;
-  title: string;
-  body: string;
-  verdict?: string;
-  agent?: string;
-  urgent?: boolean;
-  elapsedMs?: number;
-}
+export type RelayNoticePayload = SoundGateNoticeLike;
 
 /**
- * Routes a relay `/v1/notify` notice through the unified single sound gate and focus
- * suppression rules so relay notices share cooldown with local attention alerts, respect
- * `alertChimeOnlyLongTasks` for routine completions, and allow urgent notices to preempt
- * lower-priority cooldown windows once.
+ * Routes a relay `/v1/notify` notice through the unified single sound event gate so exact
+ * identities (`targetIdentity`), completion durations, subagent/focus suppressions, and
+ * aggregated `completionMembers` are adjudicated once across Relay and local attention paths.
  */
 export async function dispatchRelayNoticeNotification(
   notice: RelayNoticePayload,
-  opts?: { windowFocused?: boolean; now?: number },
+  opts?: { windowFocused?: boolean; now?: number; scope?: string },
 ): Promise<boolean> {
   const curSettings = settingsStore.get();
-  const soundCat = relayNoticeSoundCategory(notice);
-  const isUrgent = Boolean(notice.urgent);
-  const elapsedMs =
-    typeof notice.elapsedMs === "number" && Number.isFinite(notice.elapsedMs)
-      ? Math.max(0, notice.elapsedMs)
-      : undefined;
-  const soundId = resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), curSettings);
-
-  if (!curSettings.notifications) {
-    logNotifySound({
-      source: "relay",
-      category: soundCat,
-      soundId,
-      suppressedReason: "notifications_disabled",
-      elapsedMs,
-      agentKey: notice.agent,
-    });
-    return false;
-  }
-
-  const targetAgent = notice.agent ? findAgent(notice.agent) : undefined;
-  if (
-    soundCat === "done" &&
-    !isUrgent &&
-    isSubagentLikeAgent(targetAgent ?? (notice.agent ? { key: notice.agent } : undefined))
-  ) {
-    logNotifySound({
-      source: "relay",
-      category: soundCat,
-      soundId,
-      suppressedReason: "subagent",
-      elapsedMs,
-      agentKey: notice.agent,
-    });
-    return false;
-  }
-
-  if (
-    soundCat === "done" &&
-    !isUrgent &&
-    curSettings.alertChimeOnlyLongTasks &&
-    elapsedMs !== undefined &&
-    elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS
-  ) {
-    logNotifySound({
-      source: "relay",
-      category: soundCat,
-      soundId,
-      suppressedReason: "short_task",
-      elapsedMs,
-      agentKey: notice.agent,
-    });
-    return false;
-  }
-
-  const alreadyHandledLocally =
-    Boolean(notice.agent) && isAgentAlertRecentlyNotified(notice.agent!, soundCat);
-  if (alreadyHandledLocally) {
-    logNotifySound({
-      source: "relay",
-      category: soundCat,
-      soundId,
-      suppressedReason: "deduped",
-      elapsedMs,
-      agentKey: notice.agent,
-    });
-    return false;
-  }
-
   const winActive =
     typeof opts?.windowFocused === "boolean"
       ? opts.windowFocused
       : typeof document !== "undefined" &&
         document.visibilityState === "visible" &&
         document.hasFocus();
+  const verdict = adjudicateRelayNotice(notice, {
+    settings: curSettings,
+    windowFocused: winActive,
+    now: opts?.now,
+    scope: opts?.scope,
+  });
+  const soundId = resolveSoundIdForCategory(verdict.soundCategory, getCachedSoundCatalog(), curSettings);
 
-  if (winActive && curSettings.notifySuppressWhenFocused) {
-    if (notice.agent) markAgentAlertNotified(notice.agent, soundCat);
+  if (!verdict.allowed) {
     logNotifySound({
       source: "relay",
-      category: soundCat,
+      category: verdict.soundCategory,
       soundId,
-      suppressedReason: "focused",
-      elapsedMs,
+      suppressedReason: verdict.suppressedReason ?? "deduped",
+      elapsedMs: verdict.elapsedMs,
       agentKey: notice.agent,
     });
     return false;
   }
 
-  if (notice.agent) markAgentAlertNotified(notice.agent, soundCat);
-  await notifyWithSelectedSound(notice.title, notice.body, {
-    category: soundCat,
-    playSound: curSettings.alertSound,
-    forceForeground: !curSettings.notifySuppressWhenFocused,
-    dedupKey: `relay:${notice.id}`,
-    source: "relay",
-    windowFocused: winActive,
-    urgent: isUrgent,
-    elapsedMs,
-    agentKey: notice.agent,
-    now: opts?.now,
-  });
-  return true;
+  try {
+    await notifyWithSelectedSound(notice.title, notice.body, {
+      category: verdict.soundCategory,
+      playSound: curSettings.alertSound,
+      forceForeground: !curSettings.notifySuppressWhenFocused,
+      dedupKey: `relay:${resolveCurrentSoundGateScope(opts?.scope)}:${notice.id}`,
+      source: "relay",
+      windowFocused: winActive,
+      urgent: verdict.isUrgent,
+      elapsedMs: verdict.elapsedMs,
+      agentKey: notice.agent,
+      targetIdentity: verdict.targetIdentity,
+      eventReservation: verdict.reservation,
+      verifiedEligible: verdict.verifiedEligible,
+      scope: opts?.scope,
+      now: opts?.now,
+    });
+    finalizeSoundEventPlayed(verdict.reservation);
+    return true;
+  } catch (err) {
+    releaseSoundEventReservation(verdict.reservation);
+    throw err;
+  }
 }
 
 function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"]): boolean {
@@ -2916,7 +2857,11 @@ export function getActiveToken(server?: string | null): string | null {
 }
 
 export function startRelayLink(server: string, token: string): void {
+  const prevServer = currentServer;
   stopRelayLink();
+  if (prevServer && prevServer !== server) {
+    clearSoundEventGateScope(normalizeSoundGateScope(prevServer, settingsStore.get().deviceId));
+  }
   currentToken = token;
   currentServer = server;
   if (isMockServer(server)) {
@@ -3311,6 +3256,7 @@ export async function signOut(): Promise<void> {
   const deviceId = settingsStore.get().deviceId;
   const token = currentToken;
   stopRelayLink();
+  clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
   if (server && !isMockServer(server) && token && deviceId) {
     void revokeDevice(server, token, deviceId).catch(() => {});

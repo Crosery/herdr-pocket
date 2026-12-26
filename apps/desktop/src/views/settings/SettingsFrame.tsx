@@ -5,6 +5,7 @@ import {
   AppWindow,
   Bell,
   Blocks,
+  ChevronLeft,
   Cpu,
   FileDown,
   FlaskConical,
@@ -65,31 +66,36 @@ type Item = { id: FrameSection; title: string; subtitle: string; keys: string; i
 
 const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
   {
-    label: "基础",
+    label: "体验",
     items: [
       { id: "look", title: "外观", subtitle: "主题、图标、状态样式、字号与布局", keys: `主题 浅色 暗色 图标 文件图标 状态 样式 指示器 皮肤 字号 字体 终端 侧边栏 小窗 轮次刻度 空间组合 免确认 空闲关闭 theme icon status indicator skin font ${lookSettings(["macos", "windows", "linux"].includes(detectPlatform()))}`, icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
+      { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
+    ],
+  },
+  {
+    label: "设备与连接",
+    items: [
       { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "重启 自动恢复 自动继续 中断 运行中会话 恢复范围 主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能 工作区导入 蜂群 dsh", icon: Server },
       { id: "quotas", title: "订阅与额度", subtitle: "多设备 OAuth 订阅、实时额度、余额与低额度预警", keys: "订阅 额度 用量 余额 预警 配额 quota usage oauth claude codex copilot agy kimi minimax openrouter deepseek gemini", icon: Gauge },
-      { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
-      { id: "updates", title: "更新", subtitle: "桌面端与本机工具版本检查", keys: "版本 镜像 组件 升级 update", icon: RefreshCw },
+      { id: "browser", title: "浏览器与文件", subtitle: "内置浏览器主页、Cookie 导入与文件树选项", keys: "主页 Cookie 隐藏文件 browser", icon: AppWindow },
       { id: "privacy", title: "隐私", subtitle: "系统权限与本地数据边界", keys: "权限 脱敏 隐私 privacy", icon: Shield },
     ],
   },
   {
-    label: "小羊与扩展",
+    label: "助理与扩展",
     items: [
-      { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
       { id: "assistant", title: "小羊助理", subtitle: "模型、服务商、提示词与记忆", keys: "文字模型 服务商 扫描 音色 提示词 记忆 记忆网 联想 assistant model provider memory mesh", icon: Sparkles },
+      { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
       { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "插件中心 扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 行动链 action-chain 快决策 决策模型 基准 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
     ],
   },
   {
-    label: "系统",
+    label: "维护",
     items: [
-      { id: "browser", title: "浏览器与文件", subtitle: "内置浏览器主页、Cookie 导入与文件树选项", keys: "主页 Cookie 隐藏文件 browser", icon: AppWindow },
       { id: "performance", title: "性能与资源", subtitle: "内存占用、帧率与省电策略", keys: "省电 内存 CPU 缓存 perf", icon: Cpu },
       { id: "logs", title: "日志与诊断", subtitle: "客户端与中继运行日志排查", keys: "导出 服务器日志 诊断 log", icon: ScrollText },
+      { id: "updates", title: "更新", subtitle: "桌面端与本机工具版本检查", keys: "版本 镜像 组件 升级 update", icon: RefreshCw },
       { id: "experimental", title: "实验性功能", subtitle: "动态形象工坊与伙伴", keys: "实验 hrp 协作 自动 skill 跨会话 蜂群 swarm dsh-tui space group 空间组合 动态形象 工坊 头像 伙伴 茶会 茶话会 teahouse 加密 群聊 experimental", icon: FlaskConical },
       { id: "about", title: "关于", subtitle: "版本信息、设置文件位置与新手引导", keys: "版本 设置文件 新手引导 about", icon: Info },
     ],
@@ -119,6 +125,8 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   // Kept while the frame is closed, so 小羊助理 reopens on the same sub-tab.
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [navQuery, setNavQuery] = useState("");
+  const [narrowView, setNarrowView] = useState<"detail" | "nav">("detail");
+  const [headerActionsEl, setHeaderActionsEl] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (section !== "assistant" || !subTab) return;
@@ -140,7 +148,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   // Quietly pre-warm extension marketplace status (CEF, OpenCU, catalog) on Settings open so
   // clicking `扩展市场` renders instantaneously with zero badge pop-in or layout flash.
   useEffect(() => {
-    if (!open) { setNavQuery(""); return; }
+    if (!open) { setNavQuery(""); setNarrowView("detail"); return; }
     void prewarmPluginsPaneStatus();
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
@@ -155,6 +163,9 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
       if (detail.seedQuery) {
         setNavQuery(detail.seedQuery);
       }
+      if (typeof window !== "undefined" && window.innerWidth <= 680) {
+        setNarrowView("nav");
+      }
       requestAnimationFrame(() => {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -166,6 +177,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
 
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
+    if (section) setNarrowView("detail");
     // Opened elsewhere (palette, a link in a page): keep keyboard focus on the selected item.
     const nav = navRef.current;
     if (nav && nav.contains(document.activeElement)) nav.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
@@ -187,6 +199,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   }, [navQuery, section]);
 
   const navigate = (id: FrameSection, focus: boolean) => {
+    setNarrowView("detail");
     if (id === section) revealSetting(focus);
     else focusResult.current = focus;
     openSettingsFrame(id);
@@ -280,7 +293,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
           subTab === "all"
             ? (subTab as MarketplaceTab)
             : "all";
-        return <PluginsPane initialTab={validTab} hidePageTitle />;
+        return <PluginsPane initialTab={validTab} hidePageTitle headerActionsContainer={headerActionsEl} />;
       }
       case "browser":
         return <BrowserPane />;
@@ -328,10 +341,10 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
           data-modal-suspended={suspended ? "true" : undefined}
         />
         <Dialog.Content
-          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${section === "plugins" ? " is-plugins-wide" : ""}${suspended ? " pk-modal-suspended" : ""}`}
+          className={`settings-frame${section === "assistant" && assistantTab === "memories" ? " is-memory-wide" : ""}${section === "plugins" ? " is-plugins-wide" : ""}${section === "quotas" || section === "logs" ? " is-wide-pane" : ""}${suspended ? " pk-modal-suspended" : ""}`}
           data-tour="settings-frame"
+          data-narrow-view={narrowView}
           data-modal-suspended={suspended ? "true" : undefined}
-          aria-describedby={undefined}
           onPointerDownOutside={(e) => {
             if (isModalSuspended(modalId) || (e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
               e.preventDefault();
@@ -360,16 +373,26 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
           onOpenAutoFocus={(e) => {
             // Start on the selected section, not on the first control of the page.
             e.preventDefault();
-            navRef.current?.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
+            if (typeof window !== "undefined" && window.innerWidth <= 680 && narrowView === "detail") {
+              bodyRef.current?.focus();
+            } else {
+              navRef.current?.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
+            }
           }}
           onCloseAutoFocus={(e) => {
             if (restoreSavedFocus()) {
               e.preventDefault();
             }
           }}
+          aria-describedby={undefined}
         >
           <nav className="sf-nav" ref={navRef} aria-label="设置分类" onKeyDown={onNavKey}>
-            <Dialog.Title className="sf-title">设置</Dialog.Title>
+            <div className="sf-nav-head">
+              <Dialog.Title className="sf-title">设置</Dialog.Title>
+              <Dialog.Close className="sf-nav-close" aria-label="关闭设置">
+                <X size={15} />
+              </Dialog.Close>
+            </div>
             <div className="sf-search-wrap">
               <Search size={12} className="sf-search-ic" aria-hidden />
               <input
@@ -384,9 +407,8 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
             </div>
             <div className="sf-nav-list">
               {filteredGroups.length ? (
-                filteredGroups.map((g, gi) => (
-                  <div key={g.label} className="sf-nav-group">
-                    {gi > 0 ? <div className="sf-nav-sep" role="separator" /> : null}
+                filteredGroups.map((g) => (
+                  <div key={g.label} className="sf-nav-group" data-nav-group={g.label}>
                     <div className="sf-nav-group-label">{g.label}</div>
                     {g.items.map(navButton)}
                   </div>
@@ -422,17 +444,35 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
               </button>
             </div>
           </nav>
-          <div className="sf-main" style={{ flexDirection: "column" }}>
+          <div className="sf-main">
             <div className="sf-main-head">
               <div className="sf-main-head-left">
+                <button
+                  type="button"
+                  className="sf-narrow-back"
+                  data-testid="sf-narrow-back-btn"
+                  aria-label="返回设置分类"
+                  onClick={() => {
+                    setNarrowView("nav");
+                    requestAnimationFrame(() => {
+                      navRef.current?.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
+                    });
+                  }}
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                  <span>分类</span>
+                </button>
                 <span className="sf-main-head-title">{title}</span>
               </div>
-              <Dialog.Close className="sf-close" aria-label="关闭设置" style={{ position: "static" }}>
-                <X size={15} />
-              </Dialog.Close>
+              <div className="sf-main-head-right">
+                <div className="sf-main-head-actions" ref={setHeaderActionsEl} />
+                <Dialog.Close className="sf-close" aria-label="关闭设置">
+                  <X size={15} />
+                </Dialog.Close>
+              </div>
             </div>
-            <div className="sf-body tinted" ref={bodyRef} role="region" aria-label={title} tabIndex={-1} style={{ minHeight: 0 }}>
-              <div className="sf-page" style={section === "plugins" ? undefined : { paddingTop: 16 }}>
+            <div className="sf-body tinted" ref={bodyRef} role="region" aria-label={title} tabIndex={-1}>
+              <div key={section ?? "empty"} className="sf-page sf-page-enter">
                 {pane}
               </div>
             </div>

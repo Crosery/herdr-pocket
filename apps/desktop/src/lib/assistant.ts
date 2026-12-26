@@ -1,7 +1,6 @@
 import { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS, createAcpCatalogClient, type AcpHarnessesResult } from "./acpCatalogClient";
 import { applyConnectorReadyToItems, pruneConnectorReadyByActiveKinds, publishConnectorReadyEvent, resetConnectorReadyClientState } from "./connectorSetupClient";
-import * as protocolModule from "@herdr-pocket/protocol";
-import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ACTION_CHAIN_PLUGIN_ID, ALL_ASSISTANT_PLUGIN_IDS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
+import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, readPluginSetupCard as readProtocolPluginSetupCard, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type PluginSetupCard, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import { registerGlobalAppearanceSyncPublisher, type GlobalAppearanceSyncEmitOptions, type GlobalAppearanceSyncPatch } from "./appearanceSyncBus";
 import { hasAssistantAvatarOption, setAssistantAvatarId, setAssistantCustomName, setLiveAvatarDiyEnabled, setLiveAvatarRig } from "./assistantAvatarStore";
@@ -13,28 +12,9 @@ import { addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard,
 import { isMockServer, mockApi } from "./mock";
 
 export type DesktopAssistantPluginMap = Record<CoreAssistantPluginId, boolean> & Partial<Record<SdkAssistantPluginId, boolean>>;
-export type PluginSetupCard = { kind: "plugin_setup"; pluginId: string; title: string; summary: string; mayIncurCost: boolean; verificationLevel: "unverified" | "static_config" | "local_ready" | "live_verified"; goal: "configure" | "configure_and_enable" } & ({ action: "sealed_secret"; requiresSealedSecret: true } | { action: "review" | "local_runtime" | "open_details"; requiresSealedSecret: false });
-export type AssistantItemWithPluginSetupCard = AssistantItem & { setupCard?: PluginSetupCard };
-const PLUGIN_SETUP_CARD_FIELDS = ["kind", "pluginId", "title", "summary", "verificationLevel", "goal", "action", "requiresSealedSecret", "mayIncurCost"] as const;
-const PLUGIN_SETUP_LOCAL_RUNTIME_IDS = new Set<string>(["computer-use", "ai-browser"]);
-const PLUGIN_SETUP_CARD_IDS = new Set<string>([...ALL_ASSISTANT_PLUGIN_IDS, "computer-use", "ai-browser", ACTION_CHAIN_PLUGIN_ID]);
-const PROTOCOL_READ_PLUGIN_SETUP_CARD = (protocolModule as { readPluginSetupCard?: (item: { role?: unknown; setupCard?: unknown } | null | undefined) => PluginSetupCard | undefined }).readPluginSetupCard;
-
-export function readPluginSetupCard(item: { role?: unknown; setupCard?: unknown } | null | undefined): PluginSetupCard | undefined {
-  if (typeof PROTOCOL_READ_PLUGIN_SETUP_CARD === "function") return PROTOCOL_READ_PLUGIN_SETUP_CARD(item);
-  if (item?.role !== "assistant") return undefined;
-  const raw = item.setupCard;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) return undefined;
-  const rec = raw as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  if (keys.length !== PLUGIN_SETUP_CARD_FIELDS.length || !keys.every((k) => (PLUGIN_SETUP_CARD_FIELDS as readonly string[]).includes(k))) return undefined;
-  const { kind, pluginId, title, summary, verificationLevel, goal, action, requiresSealedSecret, mayIncurCost } = rec;
-  if (kind !== "plugin_setup" || typeof pluginId !== "string" || !PLUGIN_SETUP_CARD_IDS.has(pluginId) || typeof title !== "string" || !title.trim() || typeof summary !== "string" || !summary.trim() || /[\u0000-\u001f\u007f]|:\/\//.test(title + summary) || typeof mayIncurCost !== "boolean" || (goal !== "configure" && goal !== "configure_and_enable") || (verificationLevel !== "unverified" && verificationLevel !== "static_config" && verificationLevel !== "local_ready" && verificationLevel !== "live_verified")) return undefined;
-  const base = { kind: "plugin_setup", pluginId, title, summary, verificationLevel, goal, mayIncurCost } as const;
-  if (action === "sealed_secret" && requiresSealedSecret === true && getOfficialAssistantPluginMeta(pluginId)?.configFields?.some((f) => f.type === "secret")) return { ...base, action: "sealed_secret", requiresSealedSecret: true };
-  if (requiresSealedSecret === false && (action === "review" || action === "open_details" || (action === "local_runtime" && PLUGIN_SETUP_LOCAL_RUNTIME_IDS.has(pluginId)))) return { ...base, action, requiresSealedSecret: false };
-  return undefined;
-}
+export type { PluginSetupCard };
+export type AssistantItemWithPluginSetupCard = AssistantItem;
+export const readPluginSetupCard = readProtocolPluginSetupCard;
 
 export function isSamePluginSetupCard(a: PluginSetupCard | undefined, b: PluginSetupCard | undefined): boolean {
   if (a === b) return true;
@@ -45,7 +25,7 @@ export function isSamePluginSetupCard(a: PluginSetupCard | undefined, b: PluginS
 export function normalizeAssistantItemSetupCard(item: AssistantItem): AssistantItem {
   if (!("setupCard" in item)) return item;
   const valid = readPluginSetupCard(item);
-  const rest: AssistantItemWithPluginSetupCard = { ...(item as AssistantItemWithPluginSetupCard) };
+  const rest: AssistantItem = { ...item };
   if (valid) rest.setupCard = valid;
   else delete rest.setupCard;
   return rest;
@@ -752,7 +732,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       ready: s.ready,
       voice: s.voice,
       model: s.model ?? null,
-      reminders: s.reminders,
+      reminders: Array.isArray(s.reminders) ? s.reminders : prev.reminders,
       settings: nextSettings,
       settingsHydrated: true,
       memorySummary: s.memorySummary ?? prev.memorySummary,
