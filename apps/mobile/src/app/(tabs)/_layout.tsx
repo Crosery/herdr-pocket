@@ -188,6 +188,10 @@ function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protoc
   return n;
 }
 
+const selectClassicBlockedAgents = (s: { agents: Record<string, import("@herdr-pocket/protocol").Agent[]> }) => countBlockedAgents(s.agents);
+const selectClassicOnlineHosts = (s: { devices: Record<string, import("@herdr-pocket/protocol").Device> }) => countOnlineHosts(s.devices);
+const selectClassicPendingAssistant = (s: { items: readonly import("@herdr-pocket/protocol").AssistantItem[]; unread: number }) => countPendingAssistantBadge(s.items, s.unread);
+const NOOP_ZERO_SELECTOR = () => 0;
 const renderTabButton = (props: BottomTabBarButtonProps) => <TabButton {...props} />;
 
 export default function TabsLayout() {
@@ -196,12 +200,12 @@ export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const needsYou = useLive((s) => countBlockedAgents(s.agents));
-  const onlineHostsCount = useLive((s) => countOnlineHosts(s.devices));
+  const needsYou = useLive(mobileUiV3 ? NOOP_ZERO_SELECTOR : selectClassicBlockedAgents);
+  const onlineHostsCount = useLive(mobileUiV3 ? NOOP_ZERO_SELECTOR : selectClassicOnlineHosts);
   const hasSnapshot = useLive((s) => s.hasSnapshot);
   const pendingRemoteFocus = useSyncedUiState((s) => s.pendingRemoteFocus);
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
-  const pendingActions = useAssistant((s) => countPendingAssistantBadge(s.items, s.unread));
+  const pendingActions = useAssistant(mobileUiV3 ? NOOP_ZERO_SELECTOR : selectClassicPendingAssistant);
 
   useEffect(() => {
     if (!server || !hasSnapshot || !pendingRemoteFocus) return;

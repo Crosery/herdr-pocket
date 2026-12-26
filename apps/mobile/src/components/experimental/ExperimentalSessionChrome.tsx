@@ -3,7 +3,7 @@
  * - 1-row compact header: Back + `新回复` quick-jump pill | Tappable Title + Host/Status (opens quick switcher) |
  *   1-tap `对话 / 终端` header toggle + `⋯` Workspace Drawer (`文件 / Git / 信息 / 远程桌面 / 结束`).
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
@@ -13,6 +13,7 @@ import { PocketDialog, PocketSheet } from "../pocket";
 import { Row, RowDivider } from "../rows";
 import { HarnessAvatar } from "../ui";
 import { agentTitle, basename } from "../../lib/format";
+import { parseNextReplySummary, selectNextReplySummary } from "../../lib/mobileRenderStability";
 import { call } from "../../lib/relay";
 import { allAgents, useLive } from "../../lib/store";
 import { usePalette } from "../../theme/theme";
@@ -46,7 +47,78 @@ export function pickNextReplyAgent(
   return bestBlocked ?? bestDone;
 }
 
-export function ExperimentalSessionChrome({
+/** Sheet-isolated Quick Session Switcher: subscribes to full `agents`/`devices` & sorts ONLY while open. */
+function ExperimentalSessionSwitcherSheet({
+  currentAgentKey,
+  onDismiss,
+}: {
+  currentAgentKey: string;
+  onDismiss: () => void;
+}) {
+  const p = usePalette();
+  const agentsByHost = useLive((s) => s.agents);
+  const devices = useLive((s) => s.devices);
+  const switcherList = useMemo(() => {
+    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === currentAgentKey);
+    return list.sort(
+      (a, b) => Number(b.key === currentAgentKey) - Number(a.key === currentAgentKey) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
+    );
+  }, [agentsByHost, currentAgentKey]);
+
+  return (
+    <PocketSheet
+      visible
+      onDismiss={onDismiss}
+      title={`快速切换会话 (${switcherList.length})`}
+      sub="点击切到其他会话"
+      scroll={false}
+    >
+      <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
+        {switcherList.map((a) => {
+          const active = a.key === currentAgentKey;
+          const eff = effectiveAgentStatus(a);
+          const dotColor = eff === "blocked" ? p.almaDotBlocked : eff === "working" ? p.almaDotWorking : p.faint;
+          const dName = devices[a.deviceId]?.name ?? a.deviceId;
+          return (
+            <Pressable
+              key={a.key}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                onDismiss();
+                if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                borderRadius: radius.md,
+                backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                borderWidth: 1,
+                borderColor: active ? p.primary : p.divider,
+              })}
+            >
+              <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
+                  {agentTitle(a)}
+                </Text>
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                  {[dName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
+                </Text>
+              </View>
+              <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </PocketSheet>
+  );
+}
+
+export const ExperimentalSessionChrome = memo(function ExperimentalSessionChrome({
   agent,
   tab,
   chatAllowed,
@@ -84,29 +156,21 @@ export function ExperimentalSessionChrome({
   onTriggerComposerCommand: (kind: "model" | "thinking" | "usage") => void;
 }) {
   const p = usePalette();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
+  const online = useLive(useCallback((s) => s.devices[agent.deviceId]?.online ?? false, [agent.deviceId]));
+  const nextReplyEncoded = useLive(
+    useCallback((s) => selectNextReplySummary(s.agents, s.devices, agent.key, agentTitle), [agent.key]),
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [ending, setEnding] = useState(false);
   const [endError, setEndError] = useState<string | null>(null);
 
-  const nextReply = useMemo(
-    () => pickNextReplyAgent(agentsByHost, devices, agent.key),
-    [agentsByHost, devices, agent.key],
-  );
-  const online = devices[agent.deviceId]?.online ?? false;
+  const nextReply = useMemo(() => parseNextReplySummary(nextReplyEncoded), [nextReplyEncoded]);
   const workspaceLabel = agent.where || basename(agent.cwd) || "";
   const subtitle = [hostName, online ? agentStatusLabel(agent) : "离线", workspaceLabel].filter(Boolean).join(" · ");
   const isTerminal = tab === "terminal";
-
-  const switcherList = useMemo(() => {
-    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === agent.key);
-    return list.sort(
-      (a, b) => Number(b.key === agent.key) - Number(a.key === agent.key) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
-    );
-  }, [agentsByHost, agent.key]);
+  const closeSwitcher = useCallback(() => setSwitcherOpen(false), []);
 
   const navigateBack = () => {
     if (onBack) {
@@ -173,7 +237,7 @@ export function ExperimentalSessionChrome({
           <Pressable
             testID="experimental-next-reply-pill"
             accessibilityRole="button"
-            accessibilityLabel={`跳转到新回复：${agentTitle(nextReply)}`}
+            accessibilityLabel={`跳转到新回复：${nextReply.title}`}
             onPress={() =>
               router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(nextReply.key) } })
             }
@@ -378,56 +442,10 @@ export function ExperimentalSessionChrome({
         </View>
       </PocketSheet>
 
-      {/* Quick Session Switcher PocketSheet */}
-      <PocketSheet
-        visible={switcherOpen}
-        onDismiss={() => setSwitcherOpen(false)}
-        title={`快速切换会话 (${switcherList.length})`}
-        sub="点击切到其他会话"
-        scroll={false}
-      >
-        <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
-          {switcherList.map((a) => {
-            const active = a.key === agent.key;
-            const eff = effectiveAgentStatus(a);
-            const dotColor = eff === "blocked" ? p.almaDotBlocked : eff === "working" ? p.almaDotWorking : p.faint;
-            const dName = devices[a.deviceId]?.name ?? a.deviceId;
-            return (
-              <Pressable
-                key={a.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  setSwitcherOpen(false);
-                  if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
-                  borderRadius: radius.md,
-                  backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                  borderWidth: 1,
-                  borderColor: active ? p.primary : p.divider,
-                })}
-              >
-                <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
-                    {agentTitle(a)}
-                  </Text>
-                  <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                    {[dName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
-                  </Text>
-                </View>
-                <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </PocketSheet>
+      {/* Quick Session Switcher PocketSheet — mounted ONLY while open */}
+      {switcherOpen ? (
+        <ExperimentalSessionSwitcherSheet currentAgentKey={agent.key} onDismiss={closeSwitcher} />
+      ) : null}
 
       <PocketDialog
         visible={confirmEndOpen}
@@ -445,4 +463,4 @@ export function ExperimentalSessionChrome({
       </PocketDialog>
     </>
   );
-}
+});

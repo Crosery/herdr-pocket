@@ -247,7 +247,7 @@ export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set
   "sessions.usage",
   "agent.usage",
   "agent.runtime",
-  "host.quotas",
+  "host.metrics", "host.quotas",
   "host.usage",
   "agent.models",
   "agent.commands",

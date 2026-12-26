@@ -61,6 +61,7 @@ export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
   await clearAssistant();
   useAssistantDraft.getState().clearDraft();
 }
+const prefillAssistantReply = (prompt: string) => { useAssistantDraft.getState().setDraft(prompt); };
 import {
   ASSISTANT_SEGMENTS,
   computeAlmaWelcomeLayout,
@@ -415,13 +416,15 @@ export default function AssistantScreen() {
     });
   }, []);
 
-  async function call_() {
-    setCallOpen(true);
-    const err = await startCall();
-    if (err) setToast(err);
-  }
+  const handleStartCall = useCallback(() => { setCallOpen(true); void startCall().then((err) => { if (err) setToast(err); }); }, []);
+  const openPicker = useCallback(() => setPickerOpen(true), []);
+  const openReminders = useCallback(() => setShowReminders(true), []);
+  const openRoutines = useCallback(() => setSegment("routines"), []);
+  const expandCall = useCallback(() => setCallOpen(true), []);
+  const pickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
 
   const online = link === "online" || isMockServer(server);
+  const voiceAvailable = voice || isMockServer(server);
   const statusHint = inCall
     ? "通话中"
     : busy
@@ -449,32 +452,14 @@ export default function AssistantScreen() {
       }),
     [busy, busyLabel, convoSlice.hasError, convoSlice.lastConversationRole, convoSlice.lastConversationText, convoSlice.lastNoticeText, error, inCall, needsYouCount],
   );
+  const renderV3Companion = useCallback(() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />, [busy, currentMood, inCall]);
+  const renderV3ChatBody = useCallback(() => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}><AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voiceAvailable} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={pickSuggestion} onOpenPicker={openPicker} onOpenTask={openReminders} onPrefillReply={prefillAssistantReply} onError={setToast} /></PocketKeyboardAvoidingView>, [assistantName, busy, busyLabel, currentMood, focused, items, loaded, openPicker, openReminders, padLeft, padRight, pickSuggestion, sendScrollSeq, server, voiceAvailable]);
+  const renderV3Composer = useCallback(() => <>{inCall && !callOpen ? <CallBar name={assistantName} onExpand={expandCall} /> : null}<AssistantComposerSlot companionName={assistantName} onSend={send} onStop={handleStopTurn} onCall={handleStartCall} onError={setToast} busy={busy} sending={sending} voice={voiceAvailable} inCall={inCall} /></>, [assistantName, busy, callOpen, expandCall, handleStartCall, handleStopTurn, inCall, send, sending, voiceAvailable]);
 
   if (mobileUiV3) {
     return (
       <PageBackground>
-        <ExperimentalAssistantHub
-          palette={p}
-          assistantName={assistantName}
-          online={online}
-          busy={busy}
-          busyLabel={busyLabel}
-          onOpenPicker={() => setPickerOpen(true)}
-          onError={setToast}
-          onSendFollowUp={(t) => send(t)}
-          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />}
-          renderChatBody={() => (
-            <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>
-              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
-            </PocketKeyboardAvoidingView>
-          )}
-          renderComposer={() => (
-            <>
-              {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
-              <AssistantComposerSlot companionName={assistantName} onSend={send} onStop={handleStopTurn} onCall={() => void call_()} onError={setToast} busy={busy} sending={sending} voice={voice || isMockServer(server)} inCall={inCall} />
-            </>
-          )}
-        />
+        <ExperimentalAssistantHub palette={p} assistantName={assistantName} online={online} busy={busy} busyLabel={busyLabel} onOpenPicker={openPicker} onError={setToast} onSendFollowUp={send} renderCompanion={renderV3Companion} renderChatBody={renderV3ChatBody} renderComposer={renderV3Composer} />
         {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
         {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
         <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={v3Bar.composerBottomMargin} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
@@ -511,7 +496,7 @@ export default function AssistantScreen() {
             lastConversationText={convoSlice.lastConversationText}
             lastNoticeText={convoSlice.lastNoticeText}
             statusHint={statusHint}
-            onPress={() => setPickerOpen(true)}
+            onPress={openPicker}
           />
 
           {/* Right balanced actions: Assistant Plugins shortcut + Memory Mesh shortcut + Reminders bell */}
@@ -715,7 +700,7 @@ export default function AssistantScreen() {
           bottomPad={scrollBottomPad}
           refreshing={refreshing}
           onRefresh={onRefreshDigest}
-          onOpenRemindersSheet={() => setShowReminders(true)}
+          onOpenRemindersSheet={openReminders}
           onError={setToast}
         />
       ) : segment === "teahouse" && teaHouseEnabled ? (
@@ -739,28 +724,28 @@ export default function AssistantScreen() {
           loaded={loaded}
           busy={busy}
           busyLabel={busyLabel}
-          voice={voice || isMockServer(server)}
+          voice={voiceAvailable}
           companionName={assistantName}
           mood={currentMood}
           padLeft={padLeft}
           padRight={padRight}
-          onPickSuggestion={(s) => void send(s)}
-          onOpenPicker={() => setPickerOpen(true)}
-          onOpenTask={() => setSegment("routines")}
-          onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)}
+          onPickSuggestion={pickSuggestion}
+          onOpenPicker={openPicker}
+          onOpenTask={openRoutines}
+          onPrefillReply={prefillAssistantReply}
           onError={setToast}
         />
 
-        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
+        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={expandCall} /> : null}
         <AssistantComposerSlot
           companionName={assistantName}
           onSend={send}
           onStop={handleStopTurn}
-          onCall={() => void call_()}
+          onCall={handleStartCall}
           onError={setToast}
           busy={busy}
           sending={sending}
-          voice={voice || isMockServer(server)}
+          voice={voiceAvailable}
           inCall={inCall}
         />
       </PocketKeyboardAvoidingView>
@@ -2954,7 +2939,7 @@ const Bubble = memo(function Bubble({
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
       {pluginSetupCard ? <MobilePluginSetupCard card={pluginSetupCard} palette={p} onOpenDetails={(pluginId) => router.push(`/assistant-config/plugins?tab=plugins&plugin=${encodeURIComponent(pluginId)}` as Href)} /> : null}
       {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
-      {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
+      {Boolean(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length || item.incidentKey) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}
       {isTurnActive ? (

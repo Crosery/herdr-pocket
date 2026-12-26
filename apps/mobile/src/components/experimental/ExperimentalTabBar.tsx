@@ -3,12 +3,19 @@
  * Uses `computeV3TabBarMetrics(insets.bottom)`, Pocket palette tokens (zero hardcoded hex),
  * zero emojis, and displays the unified `需要你` badge count on `会话`.
  */
+import { memo } from "react";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
 import { CuteIcon, type CuteIconName } from "../icons";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
+import {
+  combineExperimentalNeedsYouCount,
+  selectOnlineBlockedAgentsCount,
+  selectPendingAssistantActionsCount,
+  selectProjectBotNeedsYouCount,
+} from "../../lib/mobileRenderStability";
 import { useAssistant } from "../../lib/assistant";
 import {
   computeNeedsYouBadgeCount,
@@ -95,18 +102,26 @@ function isTabBarHiddenByDescriptor(props: BottomTabBarProps): boolean {
   return flat?.display === "none";
 }
 
-export function ExperimentalTabBar(
+const selectBlockedAgentsCount = (s: { agents: Record<string, Agent[]>; devices: Record<string, Device> }) =>
+  selectOnlineBlockedAgentsCount(s.agents, s.devices);
+const selectPendingActionsCount = (s: { items: readonly AssistantItem[] }) =>
+  selectPendingAssistantActionsCount(s.items);
+const selectProjectNeedsYouCount = (s: { overview: ProjectBotOverviewSnapshot | null }) =>
+  selectProjectBotNeedsYouCount(s.overview);
+const selectRemoteNeedsYouTotal = (s: { needsYou: { total?: number } | null }) =>
+  s.needsYou?.total ?? null;
+
+export const ExperimentalTabBar = memo(function ExperimentalTabBar(
   props: BottomTabBarProps & { bottomOffset?: number; barHeight?: number },
 ) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { keyboardOpen } = useKeyboardState();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const assistantItems = useAssistant((s) => s.items);
+  const blockedAgentsCount = useLive(selectBlockedAgentsCount);
+  const pendingActionsCount = useAssistant(selectPendingActionsCount);
   const assistantUnread = useAssistant((s) => s.unread);
-  const projectOverview = useMobileProjectBots((s) => s.overview);
-  const remoteNeedsYouTotal = useMobileBotCollaboration((s) => s.needsYou?.total ?? null);
+  const projectNeedsYouCount = useMobileProjectBots(selectProjectNeedsYouCount);
+  const remoteNeedsYouTotal = useMobileBotCollaboration(selectRemoteNeedsYouTotal);
 
   if (Platform.OS === "android" && keyboardOpen) return null;
   if (isTabBarHiddenByDescriptor(props)) return null;
@@ -115,11 +130,10 @@ export function ExperimentalTabBar(
   const bottomOffset = props.bottomOffset ?? metrics.bottomOffset;
   const barHeight = props.barHeight ?? metrics.barHeight;
 
-  const needsYouCount = computeExperimentalNeedsYouBadge({
-    agentsByHost,
-    devices,
-    assistantItems,
-    projectOverview,
+  const needsYouCount = combineExperimentalNeedsYouCount({
+    blockedAgentsCount,
+    pendingActionsCount,
+    projectNeedsYouCount,
     remoteTotal: remoteNeedsYouTotal,
   });
 
@@ -267,4 +281,4 @@ export function ExperimentalTabBar(
       </View>
     </View>
   );
-}
+});

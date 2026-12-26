@@ -3,14 +3,14 @@
  * attention-first triage (`需要你` pinned top + floating `QueuePill`), inline host actions,
  * optional `协作助理` horizontal strip, persisted grouping/folding, and `space.delete` (`spaceId` + `spaceName`).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
 import { Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import type { Agent, AssistantItem, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, SpaceBadge } from "../agents";
 import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
@@ -24,6 +24,13 @@ import { useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import {
+  NOOP_EMPTY_STRING_SELECTOR,
+  sameExperimentalSessionRowProps,
+  selectPendingApprovalItemsSignature,
+  type ExperimentalSessionRowComparableProps,
+} from "../../lib/mobileRenderStability";
+import { prefetchMobileSessionEvents } from "../../lib/mobileSessionEventsCache";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -49,6 +56,50 @@ const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
 const noopSub = () => () => {};
 const minuteTick = () => Math.floor(Date.now() / 60_000);
 const subMinute = (cb: () => void) => { const t = setInterval(cb, 15_000); return () => clearInterval(t); };
+const EMPTY_ASSISTANT_ITEMS: readonly AssistantItem[] = [];
+const selectPendingApprovalSig = (s: { items: readonly AssistantItem[] }) => selectPendingApprovalItemsSignature(s.items);
+
+const ExperimentalSessionRow = memo(function ExperimentalSessionRow({
+  agent,
+  online,
+  hostName,
+  showDivider,
+  onOpen,
+}: ExperimentalSessionRowComparableProps & { onOpen: (agent: Agent) => void }) {
+  const p = usePalette();
+  const statusKey = resolveMobileAgentStatusKey(agent, online);
+  const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
+  const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
+  const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
+  const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
+  const handlePress = useCallback(() => onOpen(agent), [agent, onOpen]);
+  const handlePressIn = useCallback(() => {
+    if (online && !agent.isShell) {
+      void prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey);
+    }
+  }, [agent.deviceId, agent.isShell, agent.key, agent.sessionKey, online]);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
+      onPressIn={online && !agent.isShell ? handlePressIn : undefined}
+      onPress={handlePress}
+      style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
+    >
+      <View style={{ position: "relative" }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={36} />
+        <View style={[styles.dot, { backgroundColor: stStyle.dot, borderColor: p.surface }]} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
+          <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(recentTs(agent))}</Text>
+        </View>
+        <Text numberOfLines={1} style={{ fontSize: 12.5, color: statusKey === "blocked" ? p.accentText : p.muted }}>{subtitle}</Text>
+      </View>
+    </Pressable>
+  );
+}, sameExperimentalSessionRowProps);
 
 export type DeleteSpacePayload = MobileSpaceDeletePayload;
 export function buildSpaceDeleteParams(name: string, spaceId?: string | null): DeleteSpacePayload {
@@ -117,12 +168,13 @@ export function ExperimentalSessionsHub() {
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   const setSettings = useSettings((s) => s.set);
-  const assistantItems = useAssistant((s) => s.items);
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const rooms = useMobileBotCollaboration((s) => s.rooms);
   const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
+  const needsFallback = !(remoteNeedsYou && !remoteNeedsYou.fromFallback);
+  const pendingApprovalSig = useAssistant(needsFallback ? selectPendingApprovalSig : NOOP_EMPTY_STRING_SELECTOR);
   const qc = useQueryClient();
-  useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
+  const minuteBucket = useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const [searching, setSearching] = useState(false);
@@ -166,10 +218,16 @@ export function ExperimentalSessionsHub() {
 
   const extraNeedsYou = useMemo<NeedsYouItem[]>(() => {
     const blockedKeys = new Set(triage.needsYou.map((a) => a.key));
-    const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems, projectOverview });
-    const base = remoteNeedsYou && !remoteNeedsYou.fromFallback ? remoteNeedsYou.items : local.items;
+    const base = remoteNeedsYou && !remoteNeedsYou.fromFallback
+      ? remoteNeedsYou.items
+      : buildLocalNeedsYouFallback({
+          agentsByHost,
+          devices,
+          assistantItems: pendingApprovalSig ? useAssistant.getState().items : EMPTY_ASSISTANT_ITEMS,
+          projectOverview,
+        }).items;
     return base.filter((item) => !(item.source === "agent_blocked" && item.agentKey && blockedKeys.has(item.agentKey)));
-  }, [agentsByHost, devices, assistantItems, projectOverview, remoteNeedsYou, triage.needsYou]);
+  }, [agentsByHost, devices, pendingApprovalSig, projectOverview, remoteNeedsYou, triage.needsYou]);
   const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
 
   const botsStripItems = useMemo(() => {
@@ -220,35 +278,17 @@ export function ExperimentalSessionsHub() {
   const padRight = horizontalPad(space.lg, insets.right);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
 
-  const renderSessionRow = (agent: Agent, showDivider: boolean) => {
-    const statusKey = resolveMobileAgentStatusKey(agent, isOnline(agent));
-    const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
-    const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
-    const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
-    const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
-    const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
-    return (
-      <Pressable
-        key={agent.key}
-        accessibilityRole="button"
-        accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
-        onPress={() => openSession(agent)}
-        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
-      >
-        <View style={{ position: "relative" }}>
-          <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={36} />
-          <View style={[styles.dot, { backgroundColor: stStyle.dot, borderColor: p.surface }]} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
-            <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(recentTs(agent))}</Text>
-          </View>
-          <Text numberOfLines={1} style={{ fontSize: 12.5, color: statusKey === "blocked" ? p.accentText : p.muted }}>{subtitle}</Text>
-        </View>
-      </Pressable>
-    );
-  };
+  const renderSessionRow = (agent: Agent, showDivider: boolean) => (
+    <ExperimentalSessionRow
+      key={agent.key}
+      agent={agent}
+      online={isOnline(agent)}
+      hostName={!hostFilter && hosts.length > 1 ? (devices[agent.deviceId]?.name ?? null) : null}
+      showDivider={showDivider}
+      minuteBucket={minuteBucket}
+      onOpen={openSession}
+    />
+  );
 
   return (
     <PageBackground>

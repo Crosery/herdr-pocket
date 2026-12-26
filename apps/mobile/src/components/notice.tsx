@@ -35,6 +35,7 @@ import {
   sanitizeMobileInlineText,
   splitMobileProseWithAnchors,
 } from "../lib/assistantInlineProse";
+import { NOOP_EMPTY_STRING_SELECTOR, collectAnchorAgentKeys, selectLiveAgentTitleSig } from "../lib/mobileRenderStability";
 import * as storeMod from "../lib/store";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { usePalette } from "../theme/theme";
@@ -146,27 +147,15 @@ const liveStoreHook = (
   }
 ).useLive;
 
-function useMobileLiveAgentTitleSig(
-  anchors?: readonly AssistantInlineAnchor[],
-  fallbackAgentKey?: string,
-): string {
+function useMobileLiveAgentTitleSig(anchors?: readonly AssistantInlineAnchor[], fallbackAgentKey?: string): string {
+  const targetKeys = useMemo(() => collectAnchorAgentKeys(anchors, fallbackAgentKey), [anchors, fallbackAgentKey]);
+  const selector = useCallback(
+    (s: { agents?: Record<string, readonly MobileAgentLike[]> }) =>
+      selectLiveAgentTitleSig(s?.agents, targetKeys, extractMobileAgentTitle),
+    [targetKeys],
+  );
   if (typeof liveStoreHook !== "function") return "";
-  return liveStoreHook((s) => {
-    const agentsByHost = s?.agents;
-    if (!agentsByHost) return "";
-    const keys = new Set<string>(fallbackAgentKey ? [fallbackAgentKey] : []);
-    for (const a of anchors ?? []) if (a.targetKind === "agent" && a.targetId) keys.add(a.targetId);
-    if (keys.size === 0) return "";
-    let sig = "";
-    for (const list of Object.values(agentsByHost)) {
-      for (const a of list) {
-        if (!keys.has(a.key)) continue;
-        const title = extractMobileAgentTitle(a);
-        if (title) sig += `${a.key}=${title}|`;
-      }
-    }
-    return sig;
-  });
+  return liveStoreHook(targetKeys.length === 0 ? NOOP_EMPTY_STRING_SELECTOR : selector);
 }
 
 function resolveMobileLiveAgentTitle(
