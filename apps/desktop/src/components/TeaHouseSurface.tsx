@@ -2862,7 +2862,7 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
   const showEnablePrompt = !showConfirm && Boolean(inviteEnablePromptUrl);
   const creator = confirmInvite?.preview.creator;
   const specs = creator?.specialties ?? [];
-  const bioLine = creator?.bio || creator?.statusText || "好友私聊与群聊仅双方本地密文可读；向小羊/助理咨询仅提交你主动发送的脱敏摘录给模型";
+  const bioLine = creator?.bio || creator?.statusText || "确认后可在伙伴空间即时互通：好友私聊与群聊仅双方本地密文可读；向小羊/助理咨询仅提交你主动发送的脱敏摘录给模型";
   const currentServerUrl = settingsStore.use((s) => s.server);
   const crossRelayHost = useMemo(() => {
     const remote = confirmInvite?.preview.homeRelayUrl;

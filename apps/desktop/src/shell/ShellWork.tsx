@@ -592,7 +592,7 @@ async function saveDirtyEntriesBeforeClose(entries: readonly DirtyFilePaneEntry[
 
 export function TabCloseConfirmModal() {
   const confirm = closeConfirmStore.use((s) => s);
-  const devices = liveStore.use((s) => s.devices);
+  const guardedIdleTarget = liveStore.use((s) => (confirm ? getSingleGuardedIdleCloseTarget(confirm, s.devices) : null));
   const [savingAndClosing, setSavingAndClosing] = useState(false);
   const [rememberSkipIdle, setRememberSkipIdle] = useState(false);
   useEffect(() => { setRememberSkipIdle(false); }, [confirm]);
@@ -604,7 +604,6 @@ export function TabCloseConfirmModal() {
   const isMixed = protectedCount > 0 && dirtyList.length > 0;
   const hideOnlyMode = confirm.kind === "tabs" && confirm.closeMode === "hideOnly";
   const canSaveAllDirty = dirtyList.length > 0 && dirtyList.every((entry) => typeof entry.saveEdit === "function");
-  const guardedIdleTarget = getSingleGuardedIdleCloseTarget(confirm, devices);
   const { title, subtitle, hideLabel } = buildTabCloseConfirmCopy(confirm);
   const modalWidth = isMixed && canSaveAllDirty ? TAB_CLOSE_MODAL_MIXED_WIDTH_PX : TAB_CLOSE_MODAL_WIDTH_PX;
 

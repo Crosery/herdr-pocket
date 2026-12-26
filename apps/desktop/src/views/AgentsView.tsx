@@ -2438,7 +2438,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const reqSessionKey = agent.sessionKey ?? eventsOwnerRef.current.sessionKey ?? null;
     const catchupEpoch = sessionEpochRef.current;
     void rpcCall(agent.deviceId, "session.events", { agent: reqAgentKey, limit: 80 })
-      .then((res) => { if (mountedRef.current && activeAgentKeyRef.current === reqAgentKey) applySessionEventsResponse("reopened", reqAgentKey, reqSessionKey, res, { reqEpoch: catchupEpoch }); })
+      .then((res) => { if (!mountedRef.current || activeAgentKeyRef.current !== reqAgentKey) return; applySessionEventsResponse("reopened", reqAgentKey, reqSessionKey, res, { reqEpoch: catchupEpoch }); })
       .catch((err) => {
         if (lastChatCatchupByAgentRef.current.get(reqAgentKey) === nowMs) lastChatCatchupByAgentRef.current.delete(reqAgentKey);
         if (mountedRef.current) handleSessionEventsFailure(err, reqAgentKey, reqSessionKey, catchupEpoch);
@@ -3423,7 +3423,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     } catch (e) {
       if (reqEpoch === sessionEpochRef.current && sessionTrackRef.current.agentKey === reqAgentKey && (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)) {
-        if (isSessionEventsGoneError(e) && reqSessionKey) { goneSessionRef.current = `${reqAgentKey}\0${reqSessionKey}`; invalidateCachedSession(reqAgentKey, reqSessionKey); }
+        if (typeof isSessionEventsGoneError === "function" && isSessionEventsGoneError(e) && reqSessionKey && typeof goneSessionRef !== "undefined" && typeof invalidateCachedSession === "function") { goneSessionRef.current = `${reqAgentKey}\0${reqSessionKey}`; invalidateCachedSession(reqAgentKey, reqSessionKey); }
         setLoadOlderError(true); toast((e as Error).message, true);
       }
     } finally {

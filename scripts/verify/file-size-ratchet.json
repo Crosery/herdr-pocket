@@ -122,7 +122,7 @@
     "apps/desktop/src/shell/paletteAgents.ts": 1060,
     "apps/desktop/src/shell/ShellSidebar.tsx": 2763,
     "apps/desktop/src/shell/shellStore.ts": 3832,
-    "apps/desktop/src/shell/ShellWork.tsx": 6146,
+    "apps/desktop/src/shell/ShellWork.tsx": 6145,
     "apps/desktop/src/shell/sidebarTopology.ts": 843,
     "apps/desktop/src/shell/splitTree.ts": 862,
     "apps/desktop/src/views/AgentsView.tsx": 8999,

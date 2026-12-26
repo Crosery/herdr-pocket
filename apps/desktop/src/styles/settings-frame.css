@@ -238,6 +238,11 @@
   }
 }
 
+html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .settings-frame .sf-page.sf-page-enter {
+  animation: none !important;
+}
+
 /* Content-only canvas widths: outer .settings-frame stays fixed across all sections (0px jump). */
 .settings-frame.is-plugins-wide .sf-page {
   max-width: 1152px;
