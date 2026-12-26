@@ -9,6 +9,11 @@ import type {
   PluginModelUsageRecord,
 } from "@herdr-pocket/protocol";
 import { fetchPluginModels, getPluginModels, resetPluginLearning } from "../lib/pluginModelClient";
+import {
+  PLUGIN_DEFAULT_MODEL_HINT,
+  buildPluginFetchModelsPayload,
+  type AssistantPluginConfigWithReuse,
+} from "../lib/pluginZeroBurdenHelper";
 import { PocketButton, PocketInput, PocketSelect, useToast, type SelectOption } from "./PocketUI";
 
 /** Debounce interval (ms) before automatically fetching models when credentials are present. */
@@ -28,6 +33,8 @@ export interface PluginDynamicModelFieldProps {
   draftSecrets: Record<string, string>;
   savedConfig?: AssistantPluginConfigView;
   serverConnected: boolean;
+  autoReusing?: boolean;
+  effectiveProviderLabel?: string | null;
   onChange: (nextModel: string) => void;
 }
 
@@ -45,7 +52,7 @@ function formatSec(ms: number): string {
 }
 
 export function PluginDynamicModelField({
-  entry, field, value, draftValues, draftSecrets, savedConfig, serverConnected, onChange,
+  entry, field, value, draftValues, draftSecrets, savedConfig, serverConnected, autoReusing = false, effectiveProviderLabel = null, onChange,
 }: PluginDynamicModelFieldProps) {
   const toast = useToast();
   const [catalog, setCatalog] = useState<PluginModelCatalogSnapshot | null>(null);
@@ -69,13 +76,16 @@ export function PluginDynamicModelField({
   const hasSavedKey = savedConfig?.secrets?.apiKey?.set === true;
   const hasCreds = Boolean(baseUrl && (draftApiKey || hasSavedKey));
 
-  const buildDraftPayload = useCallback(() => {
-    const values: Record<string, string | number | boolean> = {};
-    for (const [k, v] of Object.entries(draftValues)) if (v !== undefined && v !== "") values[k] = v;
-    const secrets: Record<string, string> = {};
-    for (const [k, v] of Object.entries(draftSecrets)) if (typeof v === "string" && v.trim()) secrets[k] = v.trim();
-    return { values, ...(Object.keys(secrets).length > 0 ? { secrets } : {}), force: true };
-  }, [draftSecrets, draftValues]);
+  const buildDraftPayload = useCallback(
+    () =>
+      buildPluginFetchModelsPayload(
+        entry.configFields,
+        savedConfig as AssistantPluginConfigWithReuse | undefined,
+        draftValues,
+        draftSecrets,
+      ),
+    [draftSecrets, draftValues, entry.configFields, savedConfig],
+  );
 
   // Reset local state and hydrate cached catalog + learned profiles on mount / plugin switch.
   useEffect(() => {
@@ -229,6 +239,8 @@ export function PluginDynamicModelField({
   const hasModelList = allModels.length > 0;
   const showSelect = hasModelList && !customMode;
   const addedCount = catalog && Array.isArray(catalog.addedIds) ? catalog.addedIds.length : 0;
+  const trimmedValue = value.trim();
+  const isDefaultInherited = !trimmedValue || (autoReusing && !customMode && trimmedValue === String(field.defaultValue ?? "").trim());
 
   return (
     <div className="sdk-setting-row sdk-dyn-model-row" data-testid={`plugin-dynamic-model-field-${entry.id}`}>
@@ -245,6 +257,49 @@ export function PluginDynamicModelField({
             <span>{fetching ? "拉取中…" : "拉取模型"}</span>
           </PocketButton>
         </div>
+      </div>
+
+      <div
+        data-testid={`plugin-model-default-hint-${entry.id}`}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          fontSize: "calc(11.5px * var(--ts, 1))",
+          color: isDefaultInherited ? "var(--mint-text)" : "var(--muted)",
+        }}
+      >
+        <span>
+          {isDefaultInherited
+            ? `${PLUGIN_DEFAULT_MODEL_HINT}${effectiveProviderLabel ? `（${effectiveProviderLabel}）` : ""}`
+            : `已指定自定义模型：${trimmedValue}`}
+        </span>
+        {isDefaultInherited ? (
+          !hasModelList && !customMode ? (
+            <button
+              type="button"
+              className="sdk-dyn-model-link"
+              data-testid={`plugin-model-pick-custom-${entry.id}`}
+              onClick={() => setCustomMode(true)}
+            >
+              自定义模型
+            </button>
+          ) : null
+        ) : (
+          <button
+            type="button"
+            className="sdk-dyn-model-link"
+            data-testid={`plugin-model-reset-default-${entry.id}`}
+            onClick={() => {
+              setCustomMode(false);
+              onChange("");
+            }}
+          >
+            恢复默认复用
+          </button>
+        )}
       </div>
 
       {showSelect ? (

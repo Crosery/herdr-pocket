@@ -5,13 +5,16 @@
  * - Exactly 4 clean inset-grouped sections (`电脑与连接`, `外观与提醒`, `对话与助理`, `关于与诊断`),
  *   1-tap switch back to Classic UI, progressive disclosure on notifications & voice, zero native OS controls, zero emojis.
  */
-import { useState } from "react";
-import { Bell, ChevronLeft, ChevronRight, Info, Laptop, Link2, LogOut, Mic, Palette, QrCode, Sliders, Sparkles, Users, Wifi } from "lucide-react";
-import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
-import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
+import { useEffect, useState } from "react";
+import { Bell, Blocks, ChevronLeft, ChevronRight, Globe, Info, Laptop, Link2, LogOut, Mic, Monitor, Palette, QrCode, Sliders, Sparkles, Users, Wifi } from "lucide-react";
+import { PROTOCOL_VERSION, getOfficialAssistantPluginMeta } from "@herdr-pocket/protocol";
+import { PocketBadge, PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
 import { ActiveAgentIconThemeRow, ActiveThemeRow } from "../components/ThemeStorePanel";
 import { VoiceInputSetup } from "../components/VoiceInput";
+import { assistantConfigStore, assistantStore, loadAssistantSettings, resolveAssistantPlugins, updateAssistantSettings } from "../lib/assistant";
 import { appVersion, isH5Web } from "../lib/bridge";
+import { clientConfigStore, setConfig } from "../lib/config";
+import { computeAssistantPrimaryModelSignature, findPendingPluginRepairCta, type AssistantPluginConfigWithReuse } from "../lib/pluginZeroBurdenHelper";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
 import { getThemePack, themeStore } from "../lib/themes";
@@ -31,7 +34,7 @@ export const EXPERIMENTAL_WEB_SETTINGS_SECTIONS = [
   { id: "about_diagnostics", title: "关于与诊断", rows: ["diagnostics", "about_updates"] },
 ] as const;
 
-type SubSheet = "hosts" | "appearance" | "alerts" | "voice" | "assistant" | "display" | "labs" | "diagnostics" | "about" | null;
+type SubSheet = "hosts" | "appearance" | "alerts" | "voice" | "assistant" | "assistant-detail" | "display" | "labs" | "diagnostics" | "about" | null;
 
 const THEME_LABEL: Record<ThemeChoice, string> = { system: "跟随系统", light: "浅色", dark: "深色" };
 const SCALES = [
@@ -65,12 +68,21 @@ export function ExperimentalSettingsWeb({
   const devices = liveStore.use((s) => s.devices);
   const direct = liveStore.use((s) => s.direct);
   const themeState = themeStore.use((s) => s);
+  const clientConfig = clientConfigStore.use((s) => s.config);
+  const assistantSettings = assistantStore.use((s) => s.settings);
+  const assistantModel = assistantStore.use((s) => s.model);
+  const assistantConfig = assistantConfigStore.use((s) => s.config);
+  const assistantModelSig = computeAssistantPrimaryModelSignature(assistantModel, assistantConfig);
   const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
 
   const [sub, setSubState] = useState<SubSheet>(null);
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [teamModalTab, setTeamModalTab] = useState<"assistant" | "plugins" | "quotas">("assistant");
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+
+  useEffect(() => {
+    if (sub === "assistant" && server) void loadAssistantSettings().catch(() => undefined);
+  }, [assistantModelSig, server, sub]);
 
   const openSub = (next: SubSheet) => {
     setSubState(next);
@@ -85,10 +97,23 @@ export function ExperimentalSettingsWeb({
   const serverMode = classifyServerMode(server);
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
+  const resolvedPlugins = resolveAssistantPlugins(assistantSettings.plugins);
+  const openCuEnabled = Boolean(clientConfig.plugins?.computerUse);
+  const aiBrowserEnabled = Boolean(clientConfig.plugins?.aiBrowser) || resolvedPlugins.browser === true;
+  const enabledPluginCount = Object.values(resolvedPlugins).filter(Boolean).length;
+  const pendingRepairCta = findPendingPluginRepairCta(
+    assistantSettings.pluginConfigs as Record<string, AssistantPluginConfigWithReuse | undefined> | undefined,
+    (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
+  );
 
-  if (sub === "assistant" || sub === "labs" || sub === "diagnostics" || sub === "about") {
+  const openAssistantDetail = (tab: "assistant" | "plugins" | "quotas") => {
+    setTeamModalTab(tab);
+    openSub("assistant-detail");
+  };
+
+  if (sub === "assistant-detail" || sub === "labs" || sub === "diagnostics" || sub === "about") {
     const title =
-      sub === "assistant" ? "助理与团队" : sub === "labs" ? "实验选项" : sub === "diagnostics" ? "连接诊断与日志" : "关于与更新";
+      sub === "assistant-detail" ? "助理与团队" : sub === "labs" ? "实验选项" : sub === "diagnostics" ? "连接诊断与日志" : "关于与更新";
     return (
       <div className="mp-detail-root">
         <div className="mp-detail-header">
@@ -100,7 +125,7 @@ export function ExperimentalSettingsWeb({
           </div>
         </div>
         <div className="mp-scroll">
-          {sub === "assistant" ? (
+          {sub === "assistant-detail" ? (
             <div className="stack" style={{ gap: 12 }}>
               <div className="mp-seg" role="tablist" aria-label="助理与团队分区">
                 {(
@@ -303,8 +328,109 @@ export function ExperimentalSettingsWeb({
               </button>
             ))}
           </div>
-          <ActiveThemeRow compact onOpenMarketplace={() => { setTeamModalTab("plugins"); openSub("assistant"); }} />
-          <ActiveAgentIconThemeRow compact onOpenMarketplace={() => { setTeamModalTab("plugins"); openSub("assistant"); }} />
+          <ActiveThemeRow compact onOpenMarketplace={() => openAssistantDetail("plugins")} />
+          <ActiveAgentIconThemeRow compact onOpenMarketplace={() => openAssistantDetail("plugins")} />
+        </div>
+      </PocketModal>
+
+      {/* Modal: 助理与团队 (1-Tap 核心能力 + quick links) */}
+      <PocketModal open={sub === "assistant"} onOpenChange={(o) => !o && openSub(null)} title="助理与团队" width={420}>
+        <div className="stack" style={{ gap: 12 }} data-testid="experimental-web-assistant-modal">
+          <div
+            data-testid="experimental-web-core-capabilities"
+            className="stack"
+            style={{ gap: 10, padding: 12, borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--divider)" }}
+          >
+            <div style={{ fontWeight: 700, fontSize: 12.5, color: "var(--muted)" }}>核心能力</div>
+
+            <div className="between" style={{ gap: 10 }}>
+              <div className="row" style={{ gap: 8, minWidth: 0 }}>
+                <Monitor size={16} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>桌面操控（OpenCU）</span>
+                    <span data-testid="experimental-web-status-opencu">
+                      <PocketBadge tone={openCuEnabled ? "mint" : "neutral"}>
+                        {openCuEnabled ? "已就绪" : "未开启"}
+                      </PocketBadge>
+                    </span>
+                  </div>
+                  <div className="faint" style={{ fontSize: 12 }}>一键开关跨端桌面操控能力</div>
+                </div>
+              </div>
+              <PocketSwitch
+                checked={openCuEnabled}
+                label="桌面操控（OpenCU）"
+                data-testid="experimental-web-toggle-opencu"
+                onCheckedChange={(v) => void setConfig("plugins.computerUse", v).catch(() => undefined)}
+              />
+            </div>
+
+            <div className="between" style={{ gap: 10, paddingTop: 10, borderTop: "1px solid var(--divider)" }}>
+              <div className="row" style={{ gap: 8, minWidth: 0 }}>
+                <Globe size={16} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>AI 浏览器</span>
+                    <span data-testid="experimental-web-status-aibrowser">
+                      <PocketBadge tone={aiBrowserEnabled ? "mint" : "neutral"}>
+                        {aiBrowserEnabled ? "已开启" : "未开启"}
+                      </PocketBadge>
+                    </span>
+                  </div>
+                  <div className="faint" style={{ fontSize: 12 }}>内置浏览器自动化与网页阅读</div>
+                </div>
+              </div>
+              <PocketSwitch
+                checked={aiBrowserEnabled}
+                label="AI 浏览器"
+                data-testid="experimental-web-toggle-aibrowser"
+                onCheckedChange={(v) => {
+                  void setConfig("plugins.aiBrowser", v).catch(() => undefined);
+                  void updateAssistantSettings({ plugins: { ...resolvedPlugins, browser: v } }).catch(() => undefined);
+                }}
+              />
+            </div>
+
+            <button
+              type="button"
+              className="mp-exp-row"
+              data-testid="experimental-web-jump-plugins"
+              style={{ padding: "10px 0 0", borderTop: "1px solid var(--divider)" }}
+              onClick={() => openAssistantDetail("plugins")}
+            >
+              <span className="row" style={{ gap: 8, minWidth: 0 }}>
+                <Blocks size={16} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                <span style={{ minWidth: 0, textAlign: "left" }}>
+                  <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>扩展能力</span>
+                    <span data-testid="experimental-web-status-plugins">
+                      <PocketBadge tone="mint">自动复用模型</PocketBadge>
+                    </span>
+                  </span>
+                  <span className="faint" style={{ display: "block", fontSize: 12 }}>
+                    {pendingRepairCta ? `${pendingRepairCta.label} · 已开启 ${enabledPluginCount} 项` : enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项 · 开箱即用` : "已自动复用小羊模型 · 开箱即用"}
+                  </span>
+                </span>
+              </span>
+              <ChevronRight size={15} className="faint" />
+            </button>
+          </div>
+
+          <div className="mp-exp-group">
+            <button type="button" className="mp-exp-row" onClick={() => openAssistantDetail("assistant")}>
+              <span style={{ fontWeight: 700, fontSize: 13.5 }}>模型、提示词与记忆</span>
+              <ChevronRight size={15} className="faint" />
+            </button>
+            <button type="button" className="mp-exp-row" onClick={() => openAssistantDetail("plugins")}>
+              <span style={{ fontWeight: 700, fontSize: 13.5 }}>扩展市场与插件</span>
+              <ChevronRight size={15} className="faint" />
+            </button>
+            <button type="button" className="mp-exp-row" onClick={() => openAssistantDetail("quotas")}>
+              <span style={{ fontWeight: 700, fontSize: 13.5 }}>额度与用量</span>
+              <ChevronRight size={15} className="faint" />
+            </button>
+          </div>
         </div>
       </PocketModal>
 

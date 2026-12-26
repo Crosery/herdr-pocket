@@ -13,6 +13,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   BUILTIN_AGENT_ICON_THEMES,
   PROTOCOL_VERSION,
+  getOfficialAssistantPluginMeta,
   isPrereleaseVersion,
   normalizeAgentIconThemeId,
   normalizeStatusIndicatorSkin,
@@ -27,8 +28,9 @@ import { Row, RowDivider, Toggle } from "../rows";
 import { StatusIndicatorSkinPickerSheet } from "../StatusIndicatorGlyph";
 import { Card, HarnessAvatar, PageBackground, PageTitle, SectionHeader } from "../ui";
 import { alertsInBackground, alertsSupported, askNotificationPermission, useAlerts } from "../../lib/alerts";
-import { loadAssistant, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, useAssistant } from "../../lib/assistant";
+import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
 import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
+import { findPendingPluginRepairCta, type MobilePluginConfigWithReuse } from "../../lib/mobilePluginZeroBurdenHelper";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
@@ -102,8 +104,13 @@ export function ExperimentalSettingsScreen() {
   const direct = useLive((x) => x.direct);
   const askFirst = useAssistant((x) => x.confirm);
   const teaHouseEnabled = useAssistant((x) => x.teaHouseEnabled);
+  const assistantModel = useAssistant((x) => x.model);
+  const assistantPlugins = useAssistant((x) => x.plugins);
+  const pluginConfigs = useAssistant((x) => x.pluginConfigs) as Record<string, MobilePluginConfigWithReuse | undefined>;
   const activeThemeId = useExtensions((x) => x.activeThemeId);
   const installedThemes = useExtensions((x) => x.installedThemes);
+  const extPlugins = useExtensions((x) => x.plugins);
+  const setPocketPluginEnabled = useExtensions((x) => x.setPocketPluginEnabled);
   const setActiveTheme = useExtensions((x) => x.setActiveTheme);
   const alerts = useAlerts();
   const release = useNewRelease();
@@ -119,6 +126,9 @@ export function ExperimentalSettingsScreen() {
   const [confirmRePair, setConfirmRePair] = useState(false);
 
   useEffect(() => { if (!useAssistant.getState().loaded) void loadAssistant(); }, []);
+  useEffect(() => {
+    if (openSheet === "assistant" || assistantModel) void loadAssistantSettings().catch(() => undefined);
+  }, [assistantModel, openSheet]);
 
   const hosts = useMemo(
     () => Object.values(devices).filter((d) => d.kind === "host").sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
@@ -135,6 +145,27 @@ export function ExperimentalSettingsScreen() {
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const voiceMasterOn = voiceDenoise || voiceFilter;
+  const openCuEnabled = extPlugins?.computerUse === true;
+  const aiBrowserEnabled = extPlugins?.aiBrowser === true || assistantPlugins?.browser === true;
+  const enabledPluginCount = Object.values(assistantPlugins ?? {}).filter(Boolean).length;
+  const pendingRepairCta = useMemo(
+    () => findPendingPluginRepairCta(pluginConfigs, (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh),
+    [pluginConfigs],
+  );
+
+  const statusChip = (label: string, active: boolean, testID?: string) => (
+    <View
+      testID={testID}
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: radius.pill,
+        backgroundColor: active ? p.mintContainer : p.surface2,
+      }}
+    >
+      <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: active ? p.mint : p.muted }}>{label}</Text>
+    </View>
+  );
 
   const valuePill = (text: string, accent = false) => (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -302,6 +333,66 @@ export function ExperimentalSettingsScreen() {
 
       <PocketSheet visible={openSheet === "assistant"} onDismiss={() => setOpenSheet(null)} title="助理与团队">
         <View style={{ gap: 2 }}>
+          <View
+            testID="experimental-settings-core-capabilities"
+            style={{
+              marginBottom: space.sm,
+              padding: space.sm,
+              borderRadius: radius.md,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              gap: 2,
+            }}
+          >
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted, paddingHorizontal: space.xs, paddingBottom: space.xs }}>
+              核心能力
+            </Text>
+            <Row
+              icon="monitor"
+              title="桌面操控（OpenCU）"
+              sub={openCuEnabled ? (onlineHostsCount > 0 ? `${onlineHostsCount} 台在线主机可用` : "已开启，点此管理主机") : "一键开启跨端桌面操控"}
+              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}
+              right={(
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  {statusChip(openCuEnabled ? "已就绪" : "未开启", openCuEnabled, "experimental-cap-status-opencu")}
+                  <Toggle label="桌面操控（OpenCU）" value={openCuEnabled} onChange={(v) => setPocketPluginEnabled("computer-use", v)} />
+                </View>
+              )}
+            />
+            <RowDivider />
+            <Row
+              icon="web"
+              title="AI 浏览器"
+              sub={aiBrowserEnabled ? "助理与智能体可直接操控页面" : "开启后可自动浏览与采集网页"}
+              right={(
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  {statusChip(aiBrowserEnabled ? "已开启" : "未开启", aiBrowserEnabled, "experimental-cap-status-aibrowser")}
+                  <Toggle
+                    label="AI 浏览器"
+                    value={aiBrowserEnabled}
+                    onChange={(v) => {
+                      setPocketPluginEnabled("ai-browser", v);
+                      void updateAssistantPlugins({ plugins: { ...assistantPlugins, browser: v } }).catch(() => undefined);
+                    }}
+                  />
+                </View>
+              )}
+            />
+            <RowDivider />
+            <Row
+              icon="puzzle-outline"
+              title="扩展能力"
+              sub={pendingRepairCta ? `${pendingRepairCta.label} · 已开启 ${enabledPluginCount} 项` : enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项 · 开箱即用` : "自动复用小羊模型 · 开箱即用"}
+              right={(
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {statusChip(enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项` : "自动复用模型", true, "experimental-cap-status-plugins")}
+                  <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+                </View>
+              )}
+              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}
+            />
+          </View>
           <Row icon="face-woman-outline" title="名称与形象" sub={assistantName} onPress={() => { setOpenSheet(null); setCompanionOpen(true); }} />
           <RowDivider />
           <Row icon="comment-question-outline" title="动手前先问我" sub={askFirst === "always" ? "执行操作前先等待确认" : "直接执行并回报结果"} right={<Toggle label="动手前先问我" value={askFirst === "always"} disabled={askFirst === null} onChange={(v) => void setAssistantConfirm(v ? "always" : "never")} />} />
