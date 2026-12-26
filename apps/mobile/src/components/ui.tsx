@@ -7,15 +7,12 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle, Defs, Ellipse, G, LinearGradient as SvgLinearGradient, Path, Stop, SvgXml } from "react-native-svg";
 import Animated, { cancelAnimation, Easing, FadeInDown, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withSequence, withTiming, type SharedValue } from "react-native-reanimated";
-import {
-  resolveBuiltinAgentIconSpec,
-  type AgentStatus,
-  type ModelBrandIconSpec,
-} from "@herdr-pocket/protocol";
+import { resolveBuiltinAgentIconSpec, type AgentStatus, type ModelBrandIconSpec } from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
 import { fonts, motion, radius, space, statusColors, statusLabel } from "../theme/tokens";
 import { harnessLook } from "../lib/harness";
 import { useRemoteIcon } from "../lib/harnessRemote";
+import { goBackFromStackHeader } from "../lib/mobileNavGuard";
 import { useSettings } from "../lib/store";
 import { Mascot, type MascotMood } from "./Mascot";
 import { CuteIcon, type CuteIconName } from "./icons";
@@ -748,7 +745,7 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
     customLeft !== undefined ? (
       customLeft
     ) : canGoBack ? (
-      <IconTile icon="back" tone="plain" size={40} onPress={() => navigation.goBack()} a11y="返回" />
+      <IconTile icon="back" tone="plain" size={40} onPress={() => goBackFromStackHeader(navigation)} a11y="返回" />
     ) : null;
 
   const titleText = typeof options.headerTitle === "string" ? options.headerTitle : (options.title ?? "");

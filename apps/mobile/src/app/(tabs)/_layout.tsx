@@ -13,6 +13,7 @@ import {
 import { useAssistant } from "../../lib/assistant";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useKeyboardState } from "../../lib/useKeyboardState";
+import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { MobileWalkthroughOverlay } from "../../components/MobileWalkthroughOverlay";
 import { MobileAssistantOnboardingModal } from "../../components/MobileAssistantOnboardingModal";
@@ -208,7 +209,7 @@ export default function TabsLayout() {
     } else if (pendingRemoteFocus.selectedAgentKey) {
       const exists = hasAgentKey(useLive.getState().agents, pendingRemoteFocus.selectedAgentKey);
       if (exists) {
-        router.push({ pathname: "/agent/[key]", params: { key: pendingRemoteFocus.selectedAgentKey } });
+        openAgentGuarded(router, { key: pendingRemoteFocus.selectedAgentKey });
       } else {
         router.navigate("/(tabs)/agents");
       }
