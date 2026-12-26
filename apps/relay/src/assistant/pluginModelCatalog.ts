@@ -35,6 +35,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { resolveContextConfig, trimBaseUrl } from "./pluginCredentialScope.ts";
+import { CLOUD_MEDIA_PLUGINS, MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
 import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
 import { redactPluginSecrets, type AssistantPluginRuntime, type PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
 import { assertPublicHttpUrl, type LookupFn } from "./plugins.ts";
@@ -395,6 +396,54 @@ export class PluginModelCatalogService {
       clearTimeout(timer);
       this.activeControllers.delete(ctrl);
     }
+  }
+
+  private probeTarget(pluginId: string) {
+    const def = getSdkAssistantPlugin(pluginId);
+    if (!def || !CLOUD_MEDIA_PLUGINS.some(id => id === pluginId) ||
+        (this.pluginRuntime && this.pluginRuntime.getPlugin(pluginId) !== def)) return;
+    const creds = this.resolveEffectiveCreds(pluginId);
+    const { baseUrl, provider, apiKey } = creds;
+    if (!["openai_compat", "gemini"].includes(provider) || apiKey.length < MIN_REDACT_SECRET_LEN) return;
+    const selected = this.getPluginConfig(pluginId).values.model ??
+      def.manifest.configFields?.find(field => field.key === "model")?.defaultValue;
+    if (typeof selected !== "string" || !selected || sanitizeSafePluginModelId(selected) !== selected) return;
+    let url: URL;
+    try { url = new URL(baseUrl); } catch { return; }
+    if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(baseUrl) ||
+        trimBaseUrl(url.href) !== baseUrl || baseUrl.includes(apiKey) || baseUrl.includes(encodeURIComponent(apiKey))) return;
+    const suffix = provider === "gemini" && !baseUrl.endsWith("/v1beta") ? "/v1beta/models" : "/models";
+    return { creds, selected, endpoint: baseUrl + suffix };
+  }
+
+  canProbeConfiguredModel(pluginId: string): boolean {
+    return !!this.probeTarget(pluginId);
+  }
+
+  /**
+   * A user-approved, single, uncached GET. No learning, cache mutation, logging, draft,
+   * redirect, fallback endpoint, or generation. A listing does not prove model execution.
+   */
+  async probeConfiguredModel(pluginId: string, reauthorize: () => void): Promise<boolean> {
+    const target = this.probeTarget(pluginId);
+    if (!target || this.stopped) return false;
+    const { creds, selected, endpoint } = target;
+    const check = () => { reauthorize(); creds.check(); };
+    check();
+    const headers: Record<string, string> = creds.provider === "gemini"
+      ? { "x-goog-api-key": creds.apiKey }
+      : { Authorization: `Bearer ${creds.apiKey}` };
+    const { status, bodyText } = await this.requestModelsJson(endpoint, headers, [creds.apiKey], check);
+    check();
+    if (status < HTTP_OK_MIN || status >= HTTP_OK_MAX ||
+        bodyText.includes(creds.apiKey) || bodyText.includes(encodeURIComponent(creds.apiKey))) return false;
+    const payload = JSON.parse(bodyText) as { data?: unknown; models?: unknown; error?: unknown } | null;
+    const models = payload?.data ?? payload?.models;
+    if (!Array.isArray(models) || payload?.error) return false;
+    return models.some(row => {
+      const name = typeof row === "string" ? row : row?.id ?? row?.name;
+      return name === selected || (creds.provider === "gemini" && name === "models/" + selected);
+    });
   }
 
   async fetchModelsWithMeta(

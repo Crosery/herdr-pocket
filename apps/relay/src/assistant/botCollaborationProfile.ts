@@ -1,6 +1,6 @@
 import {
   BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS, PROJECT_ID_RE,
-  type BotCollaborationFields,
+  isBotAvatarId, type BotCollaborationFields,
 } from "@herdr-pocket/protocol";
 
 export class ProjectBotStoreError extends Error {
@@ -35,14 +35,30 @@ export function botIds(value: unknown): string[] {
   return [...new Set(value.map(botId))];
 }
 
-const PROFILE_KEYS = ["templateId", "deviceId", "spaceId", "spaceName", "boundAgentKey", "roleKind", "skills", "specialty", "handoffGrants"] as const;
-export function profilePatch(raw: Record<string, unknown>): BotCollaborationFields {
+const PROFILE_KEYS = ["avatarId", "templateId", "deviceId", "spaceId", "spaceName", "boundAgentKey", "roleKind", "skills", "specialty", "handoffGrants"] as const;
+function profileFields(raw: Record<string, unknown>): BotCollaborationFields {
   return Object.fromEntries(PROFILE_KEYS.filter(k => raw[k] !== undefined).map(k => [k, raw[k]]));
+}
+
+export function profilePatch(raw: Record<string, unknown>): BotCollaborationFields {
+  if (Object.hasOwn(raw, "avatarUrl") || Object.hasOwn(raw, "avatarAssetId")) invalid("请选择内置头像");
+  return profileFields(raw);
+}
+
+/** Unknown legacy fields are not image sources and must not escape in read models. */
+export function storedProfile(raw: BotCollaborationFields): BotCollaborationFields {
+  const out = profileFields({ ...raw });
+  if (!isBotAvatarId(out.avatarId)) delete out.avatarId;
+  return out;
 }
 
 /** Explicit values override preset defaults. Never accept caller-supplied system fields. */
 export function mergeBotProfile(id: string, patch: BotCollaborationFields, previous: BotCollaborationFields = {}): BotCollaborationFields {
-  const out = profilePatch({ ...previous });
+  const out = storedProfile(previous);
+  if (patch.avatarId !== undefined) {
+    if (!isBotAvatarId(patch.avatarId)) invalid("请选择内置头像");
+    out.avatarId = patch.avatarId;
+  }
   if (patch.templateId !== undefined) {
     const preset = BOT_PRESET_TEMPLATES.find(p => p.id === patch.templateId);
     if (!preset) invalid("未知的角色模板");

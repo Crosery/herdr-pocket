@@ -3,7 +3,8 @@ import type { RpcError, RpcErrorCode, RpcMethod } from "./index.ts";
 // A paste, assisted task or private message may contain arbitrary user content.
 // Never build a diagnostic payload from its args, result, or an upstream error.
 const PRIVATE_RPC = new Set<string>([
-  "agent.peerMessage", "agent.operatorMessage", "cu.act", "actionChain.run", "actionChain.probe",
+  "workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle",
+  "agent.peerMessage", "agent.operatorMessage", "cu.act", "cu.status", "actionChain.run", "actionChain.probe",
 ] satisfies RpcMethod[]);
 
 export function privateRpcPayload(method: string): boolean {

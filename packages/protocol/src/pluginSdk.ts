@@ -9,6 +9,8 @@ import {
   type PluginDynamicModelsSpec,
 } from "./pluginModelCatalog.ts";
 export * from "./pluginModelCatalog.ts";
+import type { AssistantPluginInheritanceView, PluginVerification } from "./pluginSetup.ts";
+export type { AssistantPluginInheritanceView } from "./pluginSetup.ts";
 
 export const PLUGIN_SDK_VERSION = 1 as const;
 
@@ -116,13 +118,7 @@ export interface AssistantPluginFetchResponse {
   bytes: () => Promise<Uint8Array>;
 }
 
-/** Safe UI metadata only. The relay resolves inherited credentials at call time. */
-export interface AssistantPluginInheritanceView {
-  inheritedFromAssistant?: boolean;
-  effectiveProviderLabel?: string;
-}
-
-export interface AssistantPluginHealth extends AssistantPluginInheritanceView {
+export interface AssistantPluginHealth extends AssistantPluginInheritanceView, PluginVerification {
   repairAction?: "configure_plugin" | "enable_dependency" | "enable_opencu" | "install_opencu";
   dependencyId?: string;
   ok: boolean;

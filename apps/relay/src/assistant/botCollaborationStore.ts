@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { PROJECT_BOT_LIMITS, type BotHandoffRecord, type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type ProjectItemRecord } from "@herdr-pocket/protocol";
+import {
+  PROJECT_BOT_LIMITS, type BotHandoffRecord, type BotRoomDetail, type BotRoomKind,
+  type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type ProjectItemRecord,
+} from "@herdr-pocket/protocol";
 import { conflict, missing } from "./botCollaborationProfile.ts";
+import {
+  directReceipt, installRoomSchema, readRoom, DIRECT_ROOM, PUBLIC_HANDOFF, ROOM_OWNER,
+  ROOM_QUERY, VISIBLE_HANDOFF, VISIBLE_ROOM,
+} from "./botCollaborationRooms.ts";
 
 export interface BotExecution {
   runId: string;
@@ -19,21 +26,6 @@ export interface BotExecution {
 
 function decode<T>(row: unknown): T {
   return JSON.parse((row as { data: string }).data) as T;
-}
-
-// Keep the list and detail snapshots identical without doing two more reads per room.
-const ROOM_QUERY = `SELECT r.*,
-  (SELECT json_group_array(m.bot_id ORDER BY m.rowid) FROM bot_room_members m WHERE m.room_id=r.room_id) AS members,
-  EXISTS(SELECT 1 FROM bot_handoffs h WHERE h.room_id=r.room_id AND h.status IN ('queued','running')) AS busy
-  FROM bot_rooms r`;
-
-function readRoom(r: Record<string, unknown>): BotRoomRecord {
-  return {
-    roomId: String(r.room_id), name: String(r.name), replyMode: r.mode as BotRoomRecord["replyMode"], leadBotId: String(r.lead),
-    memberBotIds: JSON.parse(String(r.members)), busy: Boolean(r.busy),
-    sequence: Number(r.sequence), stoppedThroughSequence: Number(r.stopped),
-    createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
-  };
 }
 
 export class BotCollaborationStore {
@@ -80,6 +72,7 @@ export class BotCollaborationStore {
         CREATE UNIQUE INDEX IF NOT EXISTS bot_execution_claim ON bot_executions(item_id)
           WHERE status IN ('queued','running');
       `);
+      installRoomSchema(db);
     });
   }
 
@@ -124,14 +117,33 @@ export class BotCollaborationStore {
     });
   }
 
+  openDirectRoom(botId: string, byteBudget: number): BotRoomDetail {
+    return this.atomic(() => {
+      const bot = this.db.prepare("SELECT name,generation FROM project_bots WHERE project_id=?").get(botId);
+      if (!bot?.generation) missing("项目成员不存在");
+      const current = this.db.prepare(`SELECT room_id FROM bot_rooms WHERE kind='direct'
+        AND owner_scope=${ROOM_OWNER} AND direct_bot_id=? AND bot_generation=?`).get(botId, bot.generation);
+      const id = current ? String(current.room_id) : randomUUID();
+      if (!current) {
+        const now = this.now();
+        this.db.prepare(`INSERT INTO bot_rooms(room_id,name,lead,mode,created_at,updated_at,kind,owner_scope,direct_bot_id,bot_generation)
+          VALUES(?,?,?,'lead',?,?,'direct',${ROOM_OWNER},?,?)`).run(id, String(bot.name), botId, now, now, botId, bot.generation);
+        this.db.prepare("INSERT INTO bot_room_members(room_id,bot_id) VALUES(?,?)").run(id, botId);
+      }
+      const { room, ...page } = this.messagePage(id, {}, byteBudget);
+      return { ...room, ...page };
+    });
+  }
+
   room(id: string): BotRoomRecord {
-    const row = this.db.prepare(ROOM_QUERY + " WHERE r.room_id=?").get(id);
+    const row = this.db.prepare(ROOM_QUERY + " WHERE r.room_id=? AND " + VISIBLE_ROOM).get(id);
     if (!row) missing("房间不存在");
     return readRoom(row);
   }
 
-  listRooms(): BotRoomRecord[] {
-    return this.db.prepare(ROOM_QUERY + " ORDER BY r.updated_at DESC,r.rowid DESC").all().map(readRoom);
+  listRooms(kind: BotRoomKind | "all" = "group"): BotRoomRecord[] {
+    const filter = kind === "all" ? VISIBLE_ROOM : kind === "direct" ? DIRECT_ROOM : "r.kind='group'";
+    return this.db.prepare(ROOM_QUERY + " WHERE " + filter + " ORDER BY r.updated_at DESC,r.rowid DESC").all().map(readRoom);
   }
 
   messagePage(roomId: string, cursor: { before?: number; after?: number }, byteBudget: number): BotRoomMessagePage {
@@ -166,12 +178,14 @@ export class BotCollaborationStore {
   }
 
   findMessage(roomId: string, requestId: string): BotRoomMessage | undefined {
+    this.room(roomId);
     const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND request_id=?").get(roomId, requestId);
     return row && decode<BotRoomMessage>(row);
   }
 
   nextSequence(roomId: string): number {
-    const row = this.db.prepare("UPDATE bot_rooms SET sequence=sequence+1,updated_at=? WHERE room_id=? RETURNING sequence").get(this.now(), roomId);
+    const row = this.db.prepare(`UPDATE bot_rooms AS r SET sequence=sequence+1,updated_at=?
+      WHERE room_id=? AND ${VISIBLE_ROOM} RETURNING sequence`).get(this.now(), roomId);
     if (!row) missing("房间不存在");
     return Number(row.sequence);
   }
@@ -185,7 +199,9 @@ export class BotCollaborationStore {
 
   stopRoom(roomId: string): BotRoomRecord {
     return this.atomic(() => {
-      this.db.prepare("UPDATE bot_rooms SET stopped=sequence,updated_at=? WHERE room_id=?").run(this.now(), roomId);
+      this.room(roomId);
+      this.db.prepare("UPDATE bot_rooms SET stopped=sequence,updated_at=?,run_revision=run_revision+(stopped<sequence) WHERE room_id=?")
+        .run(this.now(), roomId);
       const rows = this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? AND status IN ('queued','running')").all(roomId);
       for (const row of rows) this.updateHandoff({ ...decode<BotHandoffRecord>(row), status: "stopped" });
       return this.room(roomId);
@@ -203,7 +219,8 @@ export class BotCollaborationStore {
   }
 
   removeBot(id: string): void {
-    for (const row of this.db.prepare("SELECT room_id FROM bot_room_members WHERE bot_id=?").all(id)) {
+    for (const row of this.db.prepare(`SELECT r.room_id FROM bot_room_members m JOIN bot_rooms r ON r.room_id=m.room_id
+        WHERE m.bot_id=? AND ${VISIBLE_ROOM}`).all(id)) {
       const room = this.stopRoom(String(row.room_id));
       const next = room.memberBotIds.find(member => member !== id);
       if (!next) this.deleteRoom(room.roomId);
@@ -212,7 +229,7 @@ export class BotCollaborationStore {
         if (room.leadBotId === id) this.db.prepare("UPDATE bot_rooms SET lead=? WHERE room_id=?").run(next, room.roomId);
       }
     }
-    this.db.prepare("DELETE FROM bot_handoffs WHERE sender=? OR target=?").run(id, id);
+    this.db.prepare("DELETE FROM bot_handoffs AS h WHERE (sender=? OR target=?) AND " + PUBLIC_HANDOFF).run(id, id);
     this.db.prepare("DELETE FROM bot_executions WHERE project_id=?").run(id);
     // A replacement with the same public id must never inherit incoming grants.
     for (const row of this.db.prepare("SELECT project_id,collaboration_json FROM project_bots WHERE project_id<>?").all(id)) {
@@ -231,31 +248,60 @@ export class BotCollaborationStore {
   }
 
   handoff(id: string, byRequest = false): BotHandoffRecord | undefined {
-    const row = this.db.prepare(byRequest ? "SELECT data FROM bot_handoffs WHERE request_id=?" : "SELECT data FROM bot_handoffs WHERE run_id=?").get(id);
+    const key = byRequest ? "request_id" : "run_id";
+    const row = this.db.prepare(`SELECT data FROM bot_handoffs h WHERE h.${key}=? AND ${VISIBLE_HANDOFF}`).get(id);
     return row && decode<BotHandoffRecord>(row);
   }
 
   listHandoffs(roomId?: string, sequence?: number): BotHandoffRecord[] {
-    const rows = roomId === undefined ? this.db.prepare("SELECT data FROM bot_handoffs ORDER BY rowid DESC").all()
+    if (roomId !== undefined) this.room(roomId);
+    const rows = roomId === undefined ? this.db.prepare("SELECT data FROM bot_handoffs h WHERE " + PUBLIC_HANDOFF + " ORDER BY rowid DESC").all()
       : sequence === undefined ? this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? ORDER BY rowid DESC").all(roomId)
       : this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? AND sequence=? ORDER BY rowid").all(roomId, sequence);
     return rows.map(decode<BotHandoffRecord>);
   }
 
   failedHandoffs(): BotHandoffRecord[] {
-    return this.db.prepare("SELECT data FROM bot_handoffs WHERE status='failed'").all().map(decode<BotHandoffRecord>);
+    return this.db.prepare("SELECT data FROM bot_handoffs h WHERE status='failed' AND " + PUBLIC_HANDOFF).all().map(decode<BotHandoffRecord>);
   }
 
   activeHandoffs(): BotHandoffRecord[] {
-    return this.db.prepare("SELECT data FROM bot_handoffs WHERE status IN ('queued','running')").all().map(decode<BotHandoffRecord>);
+    return this.db.prepare("SELECT data FROM bot_handoffs h WHERE status IN ('queued','running') AND " + VISIBLE_HANDOFF).all().map(decode<BotHandoffRecord>);
+  }
+
+  activeRunId(roomId: string): string | undefined {
+    return this.db.prepare(`SELECT h.run_id FROM bot_handoffs h WHERE h.room_id=?
+      AND h.status IN ('queued','running') AND ${VISIBLE_HANDOFF}`).get(roomId)?.run_id as string | undefined;
+  }
+
+  /** Most recent complete pairs first; a direct handoff contains the full (never excerpted) question. */
+  *directHistory(run: BotHandoffRecord) {
+    if (!run.roomId || this.room(run.roomId).directBotId !== run.toBotId) conflict("直聊目标已变更");
+    const rows = this.db.prepare(`SELECT h.data FROM bot_handoffs h WHERE h.room_id=? AND h.target=?
+      AND h.sequence<? AND h.status='answered' ORDER BY h.sequence DESC LIMIT ?`)
+      .iterate(run.roomId, run.toBotId, run.sequence, Math.floor(PROJECT_BOT_LIMITS.maxHandoverMessages / 2));
+    for (const row of rows) {
+      const turn = decode<BotHandoffRecord>(row);
+      if (turn.answer) yield { question: turn.text, answer: turn.answer };
+    }
   }
 
   updateHandoff(run: BotHandoffRecord): BotHandoffRecord {
-    const next = { ...run, updatedAt: this.now() };
-    const written = this.db.prepare("UPDATE bot_handoffs SET status=?,data=? WHERE run_id=? AND status IN ('queued','running')")
-      .run(next.status, JSON.stringify(next), run.runId);
-    if (!written.changes) conflict("转交已结束");
-    return next;
+    return this.atomic(() => {
+      const next = { ...run, updatedAt: this.now() };
+      const room = run.roomId ? this.room(run.roomId) : undefined;
+      const written = this.db.prepare(`UPDATE bot_handoffs SET status=?,data=?
+        WHERE run_id=? AND room_id IS ? AND sequence=? AND sender=? AND target=? AND status IN ('queued','running')`)
+        .run(next.status, JSON.stringify(next), run.runId, run.roomId ?? null, run.sequence, run.fromBotId, run.toBotId);
+      if (!written.changes) conflict("转交已结束");
+      if (room?.kind === "direct") {
+        const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND sequence=?").get(room.roomId, run.sequence);
+        if (!row || room.directBotId !== run.toBotId) conflict("直聊目标已变更");
+        const receipt = directReceipt(next, decode<BotRoomMessage>(row));
+        if (receipt) this.appendMessage(receipt);
+      }
+      return next;
+    });
   }
 
   activeExecutions(): BotExecution[] {

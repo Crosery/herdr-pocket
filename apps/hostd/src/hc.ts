@@ -2135,7 +2135,7 @@ export class HcAdapter extends EventEmitter {
       !exitedToShell && !waitingForAgent(t) && (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
         ? t.foreground.pid
         : undefined;
-    const agent: Agent & { exitedToShell?: boolean } = {
+    return {
       key: `${deviceId}/hc:${t.address}`,
       ...(programPid !== undefined ? { programPid } : {}),
       deviceId,
@@ -2156,12 +2156,12 @@ export class HcAdapter extends EventEmitter {
       ...(exitedToShell ? { exitedToShell: true } : {}),
       updatedAt: t.status_ms ?? t.created_ms ?? Date.now(),
     };
-    return agent;
   }
 
   /** Lists all terminals including `finished` ones (does not mutate live `this.terminals`). */
-  async listAll(): Promise<HcTerminal[]> {
+  async listAll(requireVerified = false): Promise<HcTerminal[]> {
     const r = await this.oneShot("terminal.list", { all: true });
+    if (requireVerified && (r?.error || !Array.isArray(r?.result?.terminals))) throw new Error("无法确认终端列表");
     return Array.isArray(r?.result?.terminals) ? (r.result.terminals as HcTerminal[]) : [];
   }
 
@@ -2177,11 +2177,11 @@ export class HcAdapter extends EventEmitter {
    * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>,
-    opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal } }): Promise<string> {
+    opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal }; generation?: string }): Promise<string> {
     const program = argv.length ? launcherName(argv[0]!) : undefined;
     if (argv.length) await ensureWorkspaceTrustForCommand(cwd, argv, env);
     const launcher = opts?.returnToShell ? program : undefined;
-    const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
+    const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL, opts?.generation) : argv;
     let effectiveEnv = env;
     if (
       process.platform !== "win32" &&

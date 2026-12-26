@@ -42,7 +42,7 @@ import {
   normalizeTeaRelayBaseUrl,
   parseLiveAvatarRigConfig,
   sanitizeDecisionBackendConfig, sanitizeViewerActivityFrame,
-  privateRpcPayload, safePrivateRpcError,
+  hostCapabilities, privateRpcPayload, safePrivateRpcError,
   ActionChainValidationError,
   type DecisionBackendConfig,
   pairLink,
@@ -92,7 +92,6 @@ import {
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
   type AssistantMemoryValidity,
-  type AssistantPluginConfigPatch,
   type AssistantPluginId,
   type LogLevel,
   type PasskeyAssertionPayload,
@@ -151,6 +150,7 @@ import {
 import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
 import { PluginCapabilityLearner } from "./assistant/pluginCapabilityLearner.ts";
 import { PluginModelCatalogService } from "./assistant/pluginModelCatalog.ts";
+import { handlePluginSetupRoutes } from "./assistant/pluginSetupRoutes.ts";
 import { handlePluginModelRoutes } from "./assistant/pluginModelRoutes.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
@@ -366,8 +366,9 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
-const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
+const MUTATING = new Set(["workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle", "agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
+const OWNER_OPERATIONS = new Set<RpcMethod>(["workspace.discoverImportable", "workspace.importSpaces", "workspace.undoImport", "terminal.closeIfIdle"]);
+const VIEWER_ONLY_RPC = new Set([...OWNER_OPERATIONS, "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
   "agent.create": 100_000,
@@ -2976,50 +2977,24 @@ export class Relay {
       return;
     }
     if (await handlePluginModelRoutes({ req, res, path, catalogService: this.pluginModelCatalog, capabilityLearner: this.pluginCapabilityLearner, readJson, sendJson, sendError })) return;
-    if (await this.assistant.handleProjectBotHttp({ req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError,
-      authorized: () => { const current = this.authenticate(req, new URL(req.url ?? path, "http://relay")); return current === "admin" || current?.kind === "viewer"; },
+    const authenticate = () => this.authenticate(req, new URL(req.url ?? path, "http://relay"));
+    const authorized = () => {
+      const current = authenticate();
+      return auth === "admin" ? current === "admin" : !!current && current !== "admin" && current.kind === "viewer" && current.id === auth.id;
+    };
+    if (await this.assistant.handleProjectBotHttp({
+      req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError, authorized,
     })) return;
-    if (path === "/v1/assistant/plugins/configs" && req.method === "GET") {
-      const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
-      const configs = this.config.getPluginConfigViews();
-      const health: Record<string, Awaited<ReturnType<AssistantPluginRuntime["healthCheck"]>>> = {};
-      for (const def of this.assistantPluginRuntime.listPlugins()) health[def.manifest.id] = await this.assistantPluginRuntime.healthCheck(def.manifest.id, enabledPlugins);
-      sendJson(res, 200, { configs, health }); return;
-    }
-    const pluginCfgMatch = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/(config|test)$/.exec(path);
-    if (pluginCfgMatch && req.method === "POST") {
-      const pluginId = pluginCfgMatch[1]!; const action = pluginCfgMatch[2]!;
-      const body = ((await readJson(req, 64 * 1024)) ?? {}) as Record<string, unknown>;
-      const actorName = auth === "admin" ? "admin" : auth.name;
-      const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
-      if (action === "config") {
-        try {
-          const patch: AssistantPluginConfigPatch = {
-            ...(body.values && typeof body.values === "object" && !Array.isArray(body.values) ? { values: body.values as AssistantPluginConfigPatch["values"] } : {}),
-            ...(body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets) ? { secrets: body.secrets as AssistantPluginConfigPatch["secrets"] } : {}),
-          };
-          const savedView = this.config.savePluginConfig(pluginId, patch, actorName);
-          const health = await this.assistantPluginRuntime.healthCheck(pluginId, enabledPlugins);
-          this.pluginModelCatalog.triggerBackgroundRefresh(pluginId, true);
-          this.events.record({ kind: "config", level: "info", msg: `${actorName}: updated plugin ${pluginId} params` });
-          this.toViewers({ type: "assistant_settings", settings: this.assistant.settings() });
-          sendJson(res, 200, { config: { ...savedView, health }, health });
-        } catch (err) {
-          if (err instanceof ConfigError) sendError(res, err.status, err.code, err.message);
-          else sendError(res, 500, "internal", (err as Error).message);
-        }
-        return;
-      }
-      if (action === "test") {
-        const draftValues = body.values && typeof body.values === "object" && !Array.isArray(body.values) ? (body.values as Record<string, string | number | boolean>) : undefined;
-        const draftSecrets = body.secrets && typeof body.secrets === "object" && !Array.isArray(body.secrets)
-          ? Object.fromEntries(Object.entries(body.secrets as Record<string, unknown>).filter(([, v]) => typeof v === "string" && v.trim().length > 0) as Array<[string, string]>)
-          : undefined;
-        const health = await this.assistantPluginRuntime.healthCheck(pluginId, enabledPlugins, draftValues || draftSecrets ? { values: draftValues ?? {}, secrets: draftSecrets ?? {} } : undefined);
-        sendJson(res, 200, health);
-        return;
-      }
-    }
+    if (await handlePluginSetupRoutes({
+      req, res, path, auth, authenticate, config: this.config, store: this.store, runtime: this.assistantPluginRuntime, assistant: this.assistant,
+      devices: () => this.devices(), catalogService: this.pluginModelCatalog, readComputerUse: deviceId => this.callHost(deviceId, "cu.status", {}),
+      onConfigSaved: id => {
+        this.pluginModelCatalog.triggerBackgroundRefresh(id, true);
+        this.events.record({ kind: "config", level: "info", msg: `updated plugin ${id} params` });
+        this.toViewers({ type: "assistant_settings", settings: this.assistant.settings() });
+      },
+      readJson, sendJson, sendError,
+    })) return;
     if (req.method === "POST" && path === "/v1/assistant/stop") {
       const result = this.assistant.stopActiveTurn();
       sendJson(res, 200, { ok: true, ...result });
@@ -3040,6 +3015,7 @@ export class Relay {
       }
       if (req.method === "POST" || req.method === "PUT") {
         const body = (await readJson(req)) ?? {};
+        if (!authorized()) { sendError(res, 403, "forbidden", "设备权限已失效"); return; }
         const hasConfirm = Object.hasOwn(body, "confirm");
         const hasBusyMessageMode = Object.hasOwn(body, "busyMessageMode");
         const hasPlugins = Object.hasOwn(body, "plugins");
@@ -3881,6 +3857,10 @@ export class Relay {
         const abortErr = new Error("Aborted");
         abortErr.name = "AbortError";
         reject(abortErr);
+        return;
+      }
+      if (OWNER_OPERATIONS.has(method)) {
+        reject(new HostCallError({ code: "forbidden", message: "仅已配对的操控端可以执行此操作" }));
         return;
       }
       const target = this.hostConns.get(to);
@@ -6133,7 +6113,10 @@ export class Relay {
         conn.device.sources = Array.isArray(frame.sources) ? frame.sources.slice(0, 8) : undefined;
         conn.device.version = str(frame.appVersion, 32);
         conn.device.appBuild = str(frame.appBuild, 32);
-        if (conn.device.kind === "host") conn.device.tools = publicVersions(frame.tools);
+        if (conn.device.kind === "host") {
+          conn.device.tools = publicVersions(frame.tools);
+          conn.device.capabilities = hostCapabilities(frame.capabilities);
+        }
         this.store.touch(conn.device.id, conn.device.platform);
         const versionLabel = conn.device.appBuild
           ? `${conn.device.version ?? "?"} (${conn.device.appBuild})`
@@ -6373,7 +6356,7 @@ export class Relay {
       return;
     }
     if (VIEWER_ONLY_RPC.has(frame.method) && caller?.device?.kind !== "viewer") {
-      fail({ code: "forbidden", message: "仅人类操控端 (viewer) 允许执行该 Computer Use 控制操作" });
+      fail({ code: "forbidden", message: OWNER_OPERATIONS.has(frame.method) ? "仅已配对的操控端可以执行此操作" : "仅人类操控端 (viewer) 允许执行该 Computer Use 控制操作" });
       return;
     }
     if (frame.to === caller.device.id) {
@@ -6392,6 +6375,10 @@ export class Relay {
     }
     if (target.device.kind !== "host") {
       fail({ code: "forbidden", message: "只能调用电脑端（host）" });
+      return;
+    }
+    if (frame.method === "terminal.closeIfIdle" && target.device.capabilities?.guardedIdleClose !== true) {
+      this.send(caller, { type: "rpc_result", id: safeFrameId(frame.id), result: { outcome: "unsupported" } });
       return;
     }
     const id = this.nextRpcId();
@@ -6530,6 +6517,7 @@ export class Relay {
       version: live?.device.version ?? d.version,
       ...(appBuild ? { appBuild } : {}),
       ...(live?.device.tools ? { tools: live.device.tools } : {}),
+      capabilities: live?.device.kind === "host" ? live.device.capabilities : undefined,
       lastSeenAt: live ? Date.now() : d.lastSeenAt,
     };
   }
