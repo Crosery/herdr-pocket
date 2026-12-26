@@ -157,7 +157,8 @@ export function ExperimentalSessionsHubWeb({
     const isWorking = online && (agent.status === "working" || hasWorkingSubagents(agent));
     const badgeCls = !online ? "" : isBlocked ? " is-blocked" : isWorking ? " is-working" : agent.status === "done" ? " is-done" : "";
     const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
-    const sub = [agentSpace(agent), hostName, agent.preview?.trim() || STATUS_LABEL[agent.status]].filter(Boolean).join(" · ");
+    const statusWord = agent.status !== "working" && agent.status !== "blocked" && hasWorkingSubagents(agent) ? "后台运行中" : STATUS_LABEL[agent.status];
+    const sub = [agentSpace(agent), hostName, agent.preview?.trim() || statusWord].filter(Boolean).join(" · ");
     return (
       <button
         key={agent.key}

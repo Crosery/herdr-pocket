@@ -224,12 +224,14 @@ export function ExperimentalSessionsHub() {
     const statusKey = resolveMobileAgentStatusKey(agent, isOnline(agent));
     const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
     const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
-    const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || agentStatusLabel(agent)].filter(Boolean).join(" · ");
+    const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
+    const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
+    const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
     return (
       <Pressable
         key={agent.key}
         accessibilityRole="button"
-        accessibilityLabel={`${agentTitle(agent)}，${agentStatusLabel(agent)}`}
+        accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
         onPress={() => openSession(agent)}
         style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
       >

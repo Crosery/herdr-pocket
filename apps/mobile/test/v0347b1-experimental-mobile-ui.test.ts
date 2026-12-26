@@ -563,6 +563,23 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
       assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceId: "sp-42", spaceName: "notes" } });
     }
 
+    // Idle parent with active subagents in 运行中 shows "后台运行中" rather than "空闲"
+    storeMod.useSettings.setState({ mobileUiV3: true });
+    storeMod.useLive.setState({
+      devices: { h1: makeDevice("h1", true, "Dev Mac") },
+      agents: {
+        h1: [
+          makeAgent({ key: "h1/sub-work", deviceId: "h1", status: "idle", subagentsWorking: 2, title: "子代理协作会话", preview: "", updatedAt: 9_500 }),
+        ],
+      },
+    });
+    host.reset();
+    const subWorkTree = host.render(RenderSessionsHub, {});
+    const subWorkText = collectText(subWorkTree);
+    assert.ok(subWorkText.includes("运行中 · 1"), "idle agent with subagentsWorking>0 belongs in 运行中");
+    assert.ok(subWorkText.includes("后台运行中"), "idle agent with subagentsWorking>0 must display 后台运行中 subtitle");
+    assert.equal(subWorkText.includes("空闲"), false, "must not display 空闲 when subagents are actively working");
+
     // Classic agents.tsx also resolves authoritative spaceId and never fabricates spaceId from display name
     storeMod.useSettings.setState({ mobileUiV3: false });
     const RenderClassicAgents = agentsTabMod.default as unknown as (props: Record<string, unknown>) => unknown;

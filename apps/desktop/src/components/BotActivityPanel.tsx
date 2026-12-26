@@ -207,8 +207,8 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
       <div className="bot-activity-root" data-testid="bot-activity-panel">
         <div className="bot-activity-tabs">
           <div className="v3-mode-switch" role="tablist" aria-label="协作视图切换">
-            <button type="button" role="tab" aria-selected={tab === "overview"} data-testid="bot-panel-tab-overview" className={`v3-mode-btn${tab === "overview" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("overview")}><span>助理动态</span></button>
-            <button type="button" role="tab" aria-selected={tab === "rooms"} data-testid="bot-panel-tab-rooms" className={`v3-mode-btn${tab === "rooms" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("rooms")}><span>协作房间 ({roomsCount})</span></button>
+            <button type="button" role="tab" aria-selected={tab === "overview"} data-testid="bot-panel-tab-overview" className={`v3-mode-btn v3-pane-mode-text${tab === "overview" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("overview")}><span>助理动态</span></button>
+            <button type="button" role="tab" aria-selected={tab === "rooms"} data-testid="bot-panel-tab-rooms" className={`v3-mode-btn v3-pane-mode-text${tab === "rooms" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("rooms")}><span>协作房间 ({roomsCount})</span></button>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <PocketButton size="sm" variant="soft" data-testid="bot-panel-manage-btn" onClick={() => { closeBotActivityPanel(); openProjectBotDrawer(focusedBot?.projectId ?? null); }}>

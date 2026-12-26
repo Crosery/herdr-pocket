@@ -335,6 +335,58 @@ export async function createProjectBot(input: {
   soulSummary?: string;
   advisorEnabled?: boolean;
 } & ProjectBotExtendedFields): Promise<ExtendedProjectBotRecord> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const now = Date.now();
+    const existing = projectBotStore.get().overview?.projects ?? [];
+    const rawSlug = (input.projectId?.trim() || input.name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || `bot-${now}`);
+    const projectId = existing.some((p) => p.bot.projectId === rawSlug) ? `${rawSlug}-${now.toString(36).slice(-4)}` : rawSlug;
+    const bot: ExtendedProjectBotRecord = {
+      projectId,
+      name: input.name.trim() || projectId,
+      repoPath: input.repoPath.trim(),
+      color: input.color?.trim() || PROJECT_BOT_DEFAULT_COLORS[existing.length % PROJECT_BOT_DEFAULT_COLORS.length] || PROJECT_BOT_DEFAULT_COLORS[0],
+      soulSummary: input.soulSummary?.trim() || "",
+      memorySummary: "",
+      secretGrants: [],
+      advisorEnabled: input.advisorEnabled !== false,
+      createdAt: now,
+      updatedAt: now,
+      ...(input.deviceId?.trim() ? { deviceId: input.deviceId.trim() } : {}),
+      ...(input.spaceId?.trim() ? { spaceId: input.spaceId.trim() } : {}),
+      ...(input.spaceName?.trim() ? { spaceName: input.spaceName.trim() } : {}),
+      ...(normalizeBotRoleKind(input.roleKind) ? { roleKind: normalizeBotRoleKind(input.roleKind) } : {}),
+      ...(input.specialty?.trim() ? { specialty: input.specialty.trim() } : {}),
+      ...(Array.isArray(input.skills) ? { skills: input.skills.filter((x): x is string => typeof x === "string") } : {}),
+      ...(Array.isArray(input.handoffGrants) ? { handoffGrants: input.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
+      ...(input.boundAgentKey?.trim() ? { boundAgentKey: input.boundAgentKey.trim() } : {}),
+      ...(normalizeBotTemplateId(input.templateId) ? { templateId: normalizeBotTemplateId(input.templateId) } : {}),
+    };
+    projectBotStore.set((prev) => {
+      const prevProjects = prev.overview?.projects ?? [];
+      const nextEntry: ProjectBotOverviewEntry = {
+        bot,
+        counts: createEmptyProjectStatusCounts(),
+        totalItems: 0,
+        latestUpdatedAt: now,
+      };
+      const nextProjects = [nextEntry, ...prevProjects.filter((p) => p.bot.projectId !== bot.projectId)];
+      return {
+        ...prev,
+        overview: {
+          generatedAt: now,
+          llmCalls: 0,
+          activeProjectId: prev.overview?.activeProjectId ?? bot.projectId,
+          totalProjects: nextProjects.length,
+          totals: prev.overview?.totals ?? createEmptyProjectStatusCounts(),
+          projects: nextProjects,
+        },
+        drawerProjectId: bot.projectId,
+        error: null,
+      };
+    });
+    return bot;
+  }
   const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: input });
   const bot = normalizeProjectBotRecord(res?.bot);
   if (!bot) throw new Error("创建协作助理返回数据异常");
@@ -346,6 +398,41 @@ export async function updateProjectBot(
   projectId: string,
   patch: Partial<Pick<ProjectBotRecord, "name" | "repoPath" | "color" | "soulSummary" | "memorySummary" | "advisorEnabled"> & ProjectBotExtendedFields> & { setActive?: boolean },
 ): Promise<{ bot: ExtendedProjectBotRecord; activeProjectId: string | null }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const existingEntry = projectBotStore.get().overview?.projects.find((p) => p.bot.projectId === projectId);
+    if (!existingEntry) throw new Error("未找到对应协作助理");
+    const now = Date.now();
+    const nextBot: ExtendedProjectBotRecord = {
+      ...existingEntry.bot,
+      ...(patch.name !== undefined ? { name: patch.name.trim() || existingEntry.bot.name } : {}),
+      ...(patch.repoPath !== undefined ? { repoPath: patch.repoPath.trim() } : {}),
+      ...(patch.color !== undefined ? { color: patch.color.trim() || existingEntry.bot.color } : {}),
+      ...(patch.soulSummary !== undefined ? { soulSummary: patch.soulSummary } : {}),
+      ...(patch.memorySummary !== undefined ? { memorySummary: patch.memorySummary } : {}),
+      ...(patch.advisorEnabled !== undefined ? { advisorEnabled: patch.advisorEnabled } : {}),
+      ...(patch.deviceId !== undefined ? { deviceId: patch.deviceId } : {}),
+      ...(patch.spaceId !== undefined ? { spaceId: patch.spaceId } : {}),
+      ...(patch.spaceName !== undefined ? { spaceName: patch.spaceName } : {}),
+      ...(patch.roleKind !== undefined ? { roleKind: normalizeBotRoleKind(patch.roleKind) } : {}),
+      ...(patch.specialty !== undefined ? { specialty: patch.specialty } : {}),
+      ...(patch.boundAgentKey !== undefined ? { boundAgentKey: patch.boundAgentKey } : {}),
+      updatedAt: now,
+    };
+    const nextActiveId = patch.setActive ? projectId : projectBotStore.get().overview?.activeProjectId ?? null;
+    projectBotStore.set((prev) => {
+      if (!prev.overview) return prev;
+      return {
+        ...prev,
+        overview: {
+          ...prev.overview,
+          activeProjectId: nextActiveId,
+          projects: prev.overview.projects.map((p) => (p.bot.projectId === projectId ? { ...p, bot: nextBot, latestUpdatedAt: now } : p)),
+        },
+      };
+    });
+    return { bot: nextBot, activeProjectId: nextActiveId };
+  }
   const res = await projectBotApi<{ bot?: unknown; activeProjectId?: string | null }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`,
     { method: "PATCH", body: patch },
@@ -357,7 +444,10 @@ export async function updateProjectBot(
 }
 
 export async function deleteProjectBot(projectId: string): Promise<void> {
-  await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+  const server = settingsStore.get().server;
+  if (!server || !isMockServer(server)) {
+    await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+  }
   projectBotStore.set((prev) => {
     const nextMap = { ...prev.itemsByProject };
     delete nextMap[projectId];
