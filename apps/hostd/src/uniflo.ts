@@ -2,8 +2,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import {
   BoundedUnifloSemaphore, destroyLoopbackAgentSocketsForBase, getUnifloJson, httpGetText, httpOpenStream,
-  LOOPBACK_BACKGROUND_HTTP_AGENT, LOOPBACK_HTTP_AGENT, shouldUseKeepAliveHttp,
+  LOOPBACK_BACKGROUND_HTTP_AGENT, LOOPBACK_HTTP_AGENT, parseStreamRecord, shouldUseKeepAliveHttp,
 } from "./unifloTransport.ts";
+import { consumeLiveStream, parseLiveFrame, type LiveMessage } from "./unifloStream.ts";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
@@ -33,7 +34,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
 import { MissingSessionRevisions, SessionLineage, type LineageGrant, SupersededSessionRead, matchExactSessionStarts, strictlyIncreasingStarts } from "./sessionReadPolicy.ts";
-import { type EventsPageResult, isTerminalNotFoundUnifloError, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
+import { measureHostStage } from "./hostStages.ts";
+import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
 import { cleanTitle, run } from "./util.ts";
 export { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS } from "./unifloEventsResilience.ts";
 
@@ -2094,21 +2096,34 @@ export class UnifloAdapter {
     return key === eventSession || this.named.get(key)?.key === eventSession;
   }
 
+  private indexedSession(key: string): UnifloSession | undefined {
+    return this.sessions.find(s => s.key === key) ?? this.subSessionsByKey.get(key) ?? this.named.get(key)
+      ?? [...this.named.values()].find(s => s.key === key);
+  }
+
+  discovery(agent: Agent, pid?: number): (() => void) | null {
+    const observe = this.missing.discovery(agent, pid, this.sessions);
+    return observe && (() => observe(this.sessions));
+  }
+
   /** A terminal miss invalidates both history and head. A normal live edit, by
    * contrast, only invalidates the head; immutable cursors must keep working. */
-  discardMissingSession(key: string): void {
-    if (!key || this.missing.has(key)) return;
-    const prior = this.sessions.find(s => s.key === key) ?? this.subSessionsByKey.get(key) ?? this.named.get(key)
-      ?? [...this.named.values()].find(s => s.key === key);
-    this.missing.forget(key, prior);
+  discardMissingSession(key: string, owner?: Agent, pid = owner?.programPid, status: 404 | 410 = 404): void {
+    if (!key) return;
+    if (this.missing.has(key)) {
+      if (owner) this.missing.bind(key, owner, pid);
+      return;
+    }
+    const prior = this.indexedSession(key);
+    const aliases = new Set([key]);
+    for (const [alias, session] of this.named) if (session.key === key) aliases.add(alias);
+    this.missing.forget(key, status, prior, this.latestWatermarkBySession.get(key)?.ts, aliases);
+    if (owner) this.missing.bind(key, owner, pid);
     this.sessions = this.sessions.filter(s => s.key !== key);
     if (prior?.parent && prior.key === key) this.recordChildSession({ ...prior, parent: undefined });
     this.known.delete(key);
     this.childrenInflight.delete(key);
-    this.lineage.observe(key);
     this.ancestry.clear();
-    const aliases = new Set([key]);
-    for (const [alias, session] of this.named) if (session.key === key) aliases.add(alias);
     for (const id of aliases) {
       this.named.delete(id);
       this.namedWait.delete(id);
@@ -2120,6 +2135,7 @@ export class UnifloAdapter {
    * writes without blacklisting the underlying session for another terminal. */
   resetSessionEvents(id: string): void {
     if (!id) return;
+    this.lineage.revoke(id);
     this.invalidateSessionEventsCache(id);
     this.eventsResilience.evictSession(id);
     for (const failure of this.eventsFailureState.keys()) if (failure.startsWith(id + "\0")) this.eventsFailureState.delete(failure);
@@ -2175,23 +2191,12 @@ export class UnifloAdapter {
           this.liveBackoff = LIVE_RECONNECT_INITIAL_MS;
         }
         if (!ok || !body) throw new Error(`uniflo /v1/stream: ${status}`);
-        const text = new TextDecoder();
-        let buf = "";
-        for await (const chunk of body) {
-          // JSON escapes a carriage return inside a string, so a raw one only ends a line.
-          buf += text.decode(chunk, { stream: true }).replace(/\r/g, "");
-          // H4: cursor-based scanner eliminates O(K^2) buf.slice() copying on multi-event chunks.
-          let cursor = 0;
-          let sep = buf.indexOf("\n\n", cursor);
-          while (sep >= 0) {
-            this.onLiveFrame(buf.slice(cursor, sep));
-            cursor = sep + 2;
-            sep = buf.indexOf("\n\n", cursor);
-          }
-          if (cursor > 0) {
-            buf = cursor >= buf.length ? "" : buf.slice(cursor);
-          }
-        }
+        await consumeLiveStream(body, signal, parseStreamRecord, frame => {
+          // An oversized record has no trusted cursor. Recover from a fresh
+          // page, not a reconnect that could replay that same record forever.
+          if (!frame) this.lastStreamSeq = 0;
+          measureHostStage("streamApply", () => this.onLiveFrame(frame ?? { data: { type: "lagged" } }));
+        });
       } catch {
         /* down, refused or stopped */
       } finally {
@@ -2224,29 +2229,11 @@ export class UnifloAdapter {
     }
   }
 
-  private onLiveFrame(frame: string): void {
-    let data = "";
-    let frameIdSeq: number | undefined;
-    for (const line of frame.split("\n")) {
-      if (line.startsWith("data:")) {
-        data += (data ? "\n" : "") + line.slice(line[5] === " " ? 6 : 5);
-      } else if (line.startsWith("id:")) {
-        const rawId = line.slice(line[3] === " " ? 4 : 3).trim();
-        if (/^\d+$/.test(rawId)) {
-          const parsedId = Number(rawId);
-          if (Number.isSafeInteger(parsedId) && parsedId >= 0) frameIdSeq = parsedId;
-        }
-      }
-    }
-    if (!data) return;
-    let j: { type?: string; seq?: unknown; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
-    try {
-      const parsed = JSON.parse(data) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      j = parsed as typeof j;
-    } catch {
-      return;
-    }
+  private onLiveFrame(frame: string | LiveMessage): void {
+    const parsed = typeof frame === "string" ? parseLiveFrame(frame) : frame;
+    if (!parsed) return;
+    const { frameIdSeq } = parsed;
+    const j = parsed.data as { type?: string; seq?: unknown; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
     const jsonSeq = typeof j.seq === "number" && Number.isSafeInteger(j.seq) && j.seq >= 0 ? j.seq : undefined;
     const seq = jsonSeq ?? frameIdSeq;
     if (seq !== undefined) {
@@ -2284,9 +2271,9 @@ export class UnifloAdapter {
       this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
+      if (!this.missing.acceptEvent(eventSession, j.event)) return;
       // cleanEvent drops usage from both live and HTTP chat pages.
       if (j.event.kind !== "usage") {
-        this.missing.restore(eventSession);
         this.invalidateSessionEventsCache(eventSession);
         this.recordSessionWatermark(eventSession, j.event);
       }
@@ -2807,6 +2794,11 @@ export class UnifloAdapter {
 
   /** Exact key lookup first, falling back to short-ID prefix match (never crossing `:` subagent boundaries). */
   private findSessionExactOrShort(key: string): UnifloSession | undefined {
+    const candidate = this.lookupExactOrShort(key);
+    return candidate && this.missing.permitsResolution(key.trim(), candidate) ? candidate : undefined;
+  }
+
+  private lookupExactOrShort(key: string): UnifloSession | undefined {
     const trimmed = key.trim();
     if (!trimmed) return undefined;
     const exactSession = this.sessions.find((x) => x.key === trimmed);
@@ -2849,7 +2841,7 @@ export class UnifloAdapter {
   }
 
   private namedSession(key: string): UnifloSession | undefined {
-    if (this.missing.has(key)) return undefined;
+    if (this.missing.has(key)) return this.findSessionExactOrShort(key);
     // `claude attach <id>` names a short prefix of the id.
     const colon = key.indexOf(":");
     const short = colon >= 0 ? key.length - colon - 1 < 32 : key.length < 32;
@@ -3083,7 +3075,7 @@ export class UnifloAdapter {
     for (const k of this.named.keys()) if (!wanted.has(k)) this.named.delete(k);
     for (const a of agents) {
       if (isShellOrExited(a)) continue;
-      const key = hints.get(a.key);
+      const key = hints.get(a.key) ?? this.missing.removedHint(a, pids.get(a.key), clearedSessions?.get(a.key)?.at);
       if (!key) continue;
       const s = this.namedSession(key);
       const pid = pids.get(a.key);
@@ -3500,13 +3492,18 @@ export class UnifloAdapter {
     const list = (await this.get(`/v1/sessions?${query}`)) as UnifloSession[];
     const wantKids = /(^|\s)parent:/.test(q ?? "");
     return list
-      .filter((s) => wantKids || !s.parent)
+      .filter((s) => (wantKids || !s.parent) && this.missing.accept(s))
       .slice(0, limit)
       .map(toInfo);
   }
 
   async info(key: string): Promise<SessionInfo> {
-    return toInfo((await this.get(`/v1/sessions/${encodeURIComponent(key)}`)) as UnifloSession);
+    const session = await this.get("/v1/sessions/" + encodeURIComponent(key)) as UnifloSession;
+    if (session.key === key) this.missing.accept(session);
+    else this.missing.permitsResolution(key, session);
+    const error = this.missing.error(key);
+    if (error) throw error;
+    return toInfo(session);
   }
 
   /**
@@ -3528,6 +3525,7 @@ export class UnifloAdapter {
     try {
       const exact = (await this.get(`/v1/sessions/${encodeURIComponent(trimmed)}`)) as UnifloSession | undefined;
       if (exact && typeof exact.key === "string") {
+        if (!this.missing.accept(exact) || !this.missing.permitsResolution(trimmed, exact)) return null;
         this.named.set(trimmed, exact);
         if (exact.key !== trimmed) this.named.set(exact.key, exact);
         return exact;
@@ -3550,6 +3548,7 @@ export class UnifloAdapter {
       const matches = Array.isArray(list) ? list.filter(hit) : [];
       const found = matches.find((x) => x.key === trimmed) ?? (matches.length === 1 ? matches[0] : undefined);
       if (found) {
+        if (!this.missing.accept(found) || !this.missing.permitsResolution(trimmed, found)) return null;
         this.named.set(trimmed, found);
         if (found.key !== trimmed) this.named.set(found.key, found);
         return found;
@@ -4000,12 +3999,13 @@ export class UnifloAdapter {
    * partial local index may not prove membership, but it can disprove it. */
   allowsListedChild(parent: string, child: { key: string; parent?: string }): boolean {
     const known = this.parentBySession.get(child.key);
-    return child.key !== parent && !this.missing.has(child.key) && (!child.parent || child.parent === parent) &&
+    return child.key !== parent && !this.missing.has(parent) && !this.missing.has(child.key) && (!child.parent || child.parent === parent) &&
       (known ? known === parent : !this.sessions.some(s => s.key === child.key && !s.parent));
   }
 
   /** Direct children of a session, newest first (single-flight deduplicated per parentKey). */
   async children(parentKey: string): Promise<SubSession[]> {
+    if (this.missing.has(parentKey)) return [];
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
       rows.filter(s => this.allowsListedChild(parentKey, s)).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
       path => this.get(path), async () => {
@@ -4044,7 +4044,8 @@ export class UnifloAdapter {
     const id = JSON.stringify([key, root]);
     let read = this.ancestry.get(id);
     if (!read) {
-      read = this.checkAncestry(key, root).finally(() => {
+      read = this.lineage.verify(key, root, id => this.missing.has(id), id => this.parentBySession.get(id),
+        id => this.get("/v1/sessions/" + encodeURIComponent(id))).finally(() => {
         if (this.ancestry.get(id) === read) this.ancestry.delete(id);
       });
       this.ancestry.set(id, read);
@@ -4053,30 +4054,6 @@ export class UnifloAdapter {
     if (!proof?.()) return false;
     grant?.(proof);
     return true;
-  }
-
-  private async checkAncestry(key: string, root: string): Promise<LineageGrant | null> {
-    const seen = new Set<string>();
-    const links: LineageGrant[] = [];
-    let cur = key;
-    for (let i = 0; cur && i < 9; i++) {
-      if (cur === root) return () => links.every(valid => valid());
-      if (seen.has(cur) || this.missing.has(cur)) return null;
-      seen.add(cur);
-      const confirm = this.lineage.watch(cur);
-      const s = (await this.get(`/v1/sessions/${encodeURIComponent(cur)}`)) as UnifloSession;
-      if (s.key && s.key !== cur) return null;
-      const local = this.parentBySession.get(cur);
-      if (!s.parent || (local && local !== s.parent)) {
-        this.lineage.observe(cur);
-        return null;
-      }
-      const valid = confirm(s.parent);
-      if (!valid) return null;
-      links.push(valid);
-      cur = s.parent;
-    }
-    return null;
   }
 
   /**
@@ -4109,6 +4086,8 @@ export class UnifloAdapter {
     before?: string,
     opts?: { bypassCache?: boolean; priority?: "interactive" | "background" },
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
+    const missing = this.missing.error(sessionKey);
+    if (missing) throw missing;
     const requested = Math.min(Math.max(limit, 1), 300);
     let clampedLimit = requested;
     const cacheable = !before;
@@ -4188,15 +4167,18 @@ export class UnifloAdapter {
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
+      const ticket = this.missing.watch(sessionKey, this.indexedSession(sessionKey));
       let r: { events?: unknown; next_before?: unknown };
       try {
         r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
       } catch (err) {
-        if (isTerminalNotFoundUnifloError(err)) {
-          if (!current() || !currentHead()) throw new SupersededSessionRead();
-          this.discardMissingSession(sessionKey);
+        const status = terminalMissingStatus(err);
+        if (status) {
+          if (!current() || !currentHead() || !ticket.valid(this.indexedSession(sessionKey))) throw new SupersededSessionRead();
+          this.discardMissingSession(sessionKey, undefined, undefined, status);
+          const gone = this.missing.error(sessionKey);
           if (priority === "background") this.onMissingBackgroundSession?.(sessionKey);
-          throw err;
+          throw gone ?? err;
         }
         if (!current()) throw err;
         this.recordEventsFailure(failureKey, err);
@@ -4207,17 +4189,18 @@ export class UnifloAdapter {
           return stale;
         }
         throw err;
-      }
-      if (current()) {
-        this.eventsFailureState.delete(failureKey);
-        this.missing.restore(sessionKey);
-      }
+      } finally { ticket.done(); }
       let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
       // Reject foreign rows before command coalescing, transcript hydration,
       // watermark updates and cache insertion, not just at the stream boundary.
       if (events.some(e => e.session && !this.belongsToSession(sessionKey, e.session))) {
         events = events.filter(e => this.belongsToSession(sessionKey, e.session));
         if (!events.length) throw new SupersededSessionRead();
+      }
+      if (current()) {
+        ticket.success();
+        this.eventsFailureState.delete(failureKey);
+        this.missing.restore(sessionKey);
       }
       if (
         sessionKey.startsWith("antigravity:") &&
