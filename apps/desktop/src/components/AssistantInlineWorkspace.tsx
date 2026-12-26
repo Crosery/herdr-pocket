@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowLeft, Bell, Blocks, Calendar, Check, ChevronRight, Clock, Copy, Cpu, ExternalLink, Globe,
-  Inbox, KeyRound, Laptop, Layers, Loader2, Lock, Mail, MessageSquare, MoreHorizontal, Phone, Plus, QrCode,
-  RefreshCw, Rss, ShieldCheck, Sparkles, Trash2, Users, Webhook, X,
+  Activity, ArrowLeft, Bell, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
+  Inbox, KeyRound, Laptop, Loader2, MessageSquare, Phone, Plus, QrCode,
+  RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
@@ -11,8 +11,8 @@ import {
   COMMON_ACP_HARNESS_CATALOG, OFFICIAL_ASSISTANT_PLUGIN_CATALOG, QR_COMPLETE_AUTO_RETURN_MS,
   clampAcpModelEffort, filterAndWindowAcpModels, formatAcpHarnessLabel, formatEffortLabel,
   isSocialProvisionCompleteStatus, mergeAcpHarnessModelChoices, resolveAcpModelThinkingLevels,
-  type AcpFallbackCandidate, type AcpHarnessInfoView, type AcpModelOptionView, type AssistantAcpConfig,
-  type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantSubAssistantConfig,
+  type AcpHarnessInfoView, type AcpModelOptionView,
+  type AssistantConnectorConfig, type AssistantExecutionMode,
   type Device, type SideAssistantAuditEntry,
 } from "@herdr-pocket/protocol";
 import {
@@ -28,12 +28,11 @@ import {
   testAssistantConnector, useTeaHouseEnabled, type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "../lib/assistant";
 import { getTotalTeaUnread, setTeaSideTab, teaHouseStore } from "../lib/teaHouse";
+import { openBotActivityPanel } from "../lib/botCollaborationClient";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
 import { liveStore, settingsStore, updateSettings } from "../lib/store";
-import { rpcCall } from "../lib/relay";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
-import { useLocalHostDeviceId } from "../lib/fonts";
 import { voiceCallStore } from "../lib/voiceCall";
 import { openSettingsFrame, openTasksTab } from "../shell/shellStore";
 import { deleteTaskCard, taskBoardStore } from "../lib/taskBoardStore";
@@ -50,12 +49,14 @@ import {
   PocketSwitch,
   useToast,
 } from "./PocketUI";
-import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
 import { BotSidePanel } from "./BotSidePanel";
 import { BotTeamRosterSection } from "./BotTeamRosterSection";
+import { CompanionUtilityRows, createDeviceChecks } from "./CompanionUtilityRows";
 import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
 import { botSideSurfaceStore, computeBotRailFit, goBackBotSideSurface } from "../lib/botLifecycle";
 import { prefersReducedMotion } from "../lib/pipMotion";
+
+export { createDeviceChecks };
 
 function LabeledCheckRow({
   checked,
@@ -171,129 +172,6 @@ export function useAssistantDisplayName() {
   return resolveAssistantDisplayName(customName, name);
 }
 
-type SocialAccountKind = "feishu" | "wechat" | "wecom" | "dingtalk" | "slack" | "telegram" | "qq" | "discord" | "email" | "webhook";
-
-const SOCIAL_ACCOUNT_PRESETS: ReadonlyArray<{
-  kind: SocialAccountKind;
-  label: string;
-  shortLabel: string;
-  placeholder: string;
-  hint: string;
-}> = [
-  { kind: "feishu", label: "飞书", shortLabel: "飞书", placeholder: "机器人 Webhook 或回调地址", hint: "接收群消息并替你汇总、回复或派发提醒" },
-  { kind: "wechat", label: "微信 / 企业微信", shortLabel: "微信", placeholder: "企业微信机器人 Webhook 或桥接地址", hint: "接入工作群消息或私信摘要" },
-  { kind: "slack", label: "Slack", shortLabel: "Slack", placeholder: "Incoming Webhook 或 Bot 回调地址", hint: "连接频道提醒与直接对话" },
-  { kind: "telegram", label: "Telegram", shortLabel: "Telegram", placeholder: "Bot Token 桥接或 Webhook 地址", hint: "通过 Bot 随时收发消息" },
-  { kind: "qq", label: "QQ", shortLabel: "QQ", placeholder: "OneBot / 群消息桥接地址", hint: "接收群聊与私信动态" },
-  { kind: "discord", label: "Discord", shortLabel: "Discord", placeholder: "Discord Webhook 地址", hint: "同步频道消息与通知" },
-  { kind: "email", label: "电子邮件", shortLabel: "邮件", placeholder: "转发邮箱或入站桥接地址", hint: "汇总重要邮件并提醒回复" },
-  { kind: "webhook", label: "自定义通知", shortLabel: "自定义", placeholder: "https://...", hint: "对接内部系统或自建通知网关" },
-];
-
-const BUILTIN_ACP_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
-  COMMON_ACP_HARNESS_CATALOG.map((h) => ({ value: h.id, label: h.label }));
-
-const EFFORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: "", label: "使用默认值" },
-  { value: "low", label: "低（快速省流）" },
-  { value: "medium", label: "中（均衡）" },
-  { value: "high", label: "高（深度推理）" },
-  { value: "xhigh", label: "超高（极深推理）" },
-];
-
-// Status reads never open a browser, capture a frame or start a desktop session.
-// Cap fan-out to two hosts so a large fleet cannot starve chat traffic.
-const PROBE_HOST_CONCURRENCY = 2;
-async function readDeviceStatus(id: string) {
-  const [desktop, browser] = await Promise.all([
-    rpcCall(id, "cu.status", { includeDevices: false }).catch(() => null),
-    rpcCall(id, "browser.status", {}).catch(() => null),
-  ]);
-  return {
-    desktop: !desktop ? "未知" : !desktop.enabled ? "未开启" : !desktop.supported || !desktop.installed || desktop.desktopReady === false
-      ? "未就绪" : desktop.desktopReady === true ? "就绪" : "未知",
-    browser: !browser ? "未知" : !browser.enabled ? "未开启" : browser.backend === "desktop" || browser.backend === "cdp" ? "就绪" : "未就绪",
-  };
-}
-
-// One cache per pairing and online session, retained across drawer switches only.
-export function createDeviceChecks(probe = readDeviceStatus) {
-  const cache = new Map<string, ReturnType<typeof probe>>();
-  return {
-    read(id: string) {
-      const existing = cache.get(id);
-      if (existing) return existing;
-      const request = probe(id);
-      cache.set(id, request);
-      return request;
-    },
-    invalidate(id: string) { cache.delete(id); },
-    retain(online: ReadonlySet<string>) {
-      for (const id of cache.keys()) if (!online.has(id)) cache.delete(id);
-    },
-  };
-}
-
-const DotDevices = memo(function DotDevices({ checks }: { checks: ReturnType<typeof createDeviceChecks> }) {
-  const devices = liveStore.use(s => s.devices);
-  const online = liveStore.use(s => s.link === "online");
-  const localId = useLocalHostDeviceId();
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
-  const [statuses, setStatuses] = useState(new Map<string, Awaited<ReturnType<typeof readDeviceStatus>>>());
-  const hosts = useMemo(() => Object.values(devices).filter(d => d.kind === "host").sort((a, b) =>
-    Number(b.id === localId) - Number(a.id === localId) || Number(b.online) - Number(a.online)), [devices, localId]);
-  // Device snapshots also change on heartbeat. Only probe when online membership changes.
-  const members = JSON.stringify(online ? hosts.filter(h => h.online).map(h => h.id).sort() : []);
-  useEffect(() => {
-    let disposed = false;
-    const queue: string[] = JSON.parse(members);
-    setStatuses(new Map());
-    async function worker() {
-      while (!disposed && queue.length) {
-        const id = queue.pop()!;
-        const result = await checks.read(id);
-        if (!disposed) setStatuses(prev => new Map(prev).set(id, result));
-      }
-    }
-    for (let i = 0; i < PROBE_HOST_CONCURRENCY; i++) void worker();
-    return () => { disposed = true; };
-  }, [members, checks, revision]);
-
-  return (
-    <div className="v3-dot-device-section">
-      <h3>设备</h3>
-      <div className="v3-dot-devices">
-        {!hosts.length && <span className="faint">暂无已配对的电脑</span>}
-        {hosts.map(host => {
-          const status = statuses.get(host.id);
-          const ready = online && host.online;
-          return (
-            <div key={host.id} className="v3-dot-device" data-device-id={host.id}>
-              <Laptop size={15} aria-hidden="true" />
-              <div className="v3-dot-device-info">
-                <div><strong title={host.name}>{host.name}</strong>{host.id === localId && <span>此电脑</span>}</div>
-                <span>{!online ? "未连接" : !host.online ? "离线" : !status ? "在线 · 检测中…" :
-                  `在线 · 桌面${status.desktop} · 浏览器${status.browser}`}</span>
-              </div>
-              <PocketIconButton size="sm" tooltip={`${host.name} 的更多选项`} aria-expanded={expanded === host.id}
-                onClick={() => setExpanded(prev => prev === host.id ? null : host.id)}>
-                <MoreHorizontal size={15} />
-              </PocketIconButton>
-              {expanded === host.id && (
-                <div className="v3-dot-device-actions">
-                  <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("machines")}>设备管理</PocketButton>
-                  {ready && <PocketButton size="sm" variant="ghost" disabled={!status} onClick={() => { checks.invalidate(host.id); setRevision(n => n + 1); }}>重新检测</PocketButton>}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-});
-
 export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard({
   visible = true, stageWidth = Infinity, onSelectSpace, onOpenBrowserHub, onClose, onCall, onExpandTeaHouse,
 }: {
@@ -379,7 +257,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : inBotSide ? "协作助理侧栏" : "助理资料与设备"}
+      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : inBotSide ? "协作助理侧栏" : "助理协作与资料"}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Escape" && inBotSide) {
@@ -409,64 +287,84 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
         <BotSidePanel mode={activeSideTab} canWide={botRailFit.canWide} onCloseCard={onClose} />
       ) : (
         <>
-          <div className="v3-dot-card-head">
-            <AssistantAvatarChooser variant="header" assistantName={name} busy={busy} />
-            <div className="v3-dot-card-title"><strong title={name}>{name}</strong><span>{status}</span></div>
-            <PocketIconButton size="sm" tooltip="收起资料卡片" onClick={onClose}><X size={14} /></PocketIconButton>
-          </div>
-          <div className="v3-dot-quick-grid">
-            <PocketButton size="sm" variant="soft" data-testid="dot-quick-call" onClick={onCall}>
-              <Phone size={14} /><span>{callActive ? "挂断" : "呼叫"}</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="soft" data-testid="dot-quick-memories" onClick={() => onSelectSpace("memories")}>
-              <Sparkles size={14} /><span>{count == null ? "记忆" : `记忆 · ${count}`}</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="soft" data-testid="dot-subscriptions-btn" title={connected || "查看消息订阅"} onClick={() => onSelectSpace("subscriptions")}>
-              <Inbox size={14} /><span>消息订阅</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="soft" data-testid="dot-connectors-btn" onClick={() => onSelectSpace("social")}>
-              <MessageSquare size={14} /><span>{socialCount > 0 ? `连接 · ${socialCount}` : "连接"}</span>
-            </PocketButton>
-          </div>
-          <div className="v3-dot-notify-row">
-            <span className="v3-dot-notify-label"><Bell size={15} /><span>桌面通知</span></span>
+          <BotTeamRosterSection
+            onCloseCard={onClose}
+            onManageTeam={() => openBotActivityPanel("overview")}
+          />
+          {callActive ? (
             <button
               type="button"
-              className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
-              data-testid="dot-desktop-notify-toggle"
-              aria-pressed={notifyEnabled}
-              onClick={() => void toggleDesktopNotify()}
+              className="v3-dot-ability-row is-active-call"
+              data-testid="dot-quick-call"
+              onClick={onCall}
             >
-              {notifyEnabled ? "已启用" : "启用"}
+              <Phone size={14} aria-hidden="true" />
+              <span className="v3-dot-ability-label truncate">正在通话 · 点击挂断</span>
             </button>
-          </div>
-          <BotTeamRosterSection />
-          <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
-            <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
-          </PocketButton>
-          {teaHouseEnabled ? (
-            <PocketButton
-              variant="ghost"
-              data-testid="dot-teahouse-row"
-              onClick={() => setTeaSideTab("teahouse")}
-            >
-              <Users size={15} />
-              <span>伙伴</span>
-              {teaUnread > 0 ? <em className="tea-tab-dot num">{teaUnread}</em> : null}
-              <ChevronRight size={14} />
-            </PocketButton>
           ) : null}
-          <PocketButton
-            variant="ghost"
-            data-testid="dot-plugins-row"
-            onClick={() => onSelectSpace("plugins")}
-          >
-            <Blocks size={15} />
-            <span>助理插件</span>
-            <em className="v3-dot-row-badge num">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</em>
-            <ChevronRight size={14} />
-          </PocketButton>
-          <DotDevices checks={checks} />
+          <CompanionUtilityRows
+            assistantName={name}
+            statusText={status}
+            busy={busy}
+            teaHouseEnabled={teaHouseEnabled}
+            teaUnread={teaUnread}
+            enabledPluginCount={enabledPluginCount}
+            checks={checks}
+            onOpenBrowserHub={onOpenBrowserHub}
+            onOpenTeaHouse={() => setTeaSideTab("teahouse")}
+            onOpenPlugins={() => onSelectSpace("plugins")}
+            quickBarSlot={
+              <>
+                <button
+                  type="button"
+                  className="v3-dot-utility-item"
+                  data-testid="dot-quick-memories"
+                  title={count == null ? "查看记忆" : `查看记忆（${count} 条）`}
+                  onClick={() => onSelectSpace("memories")}
+                >
+                  <Sparkles size={13.5} aria-hidden="true" />
+                  <span className="truncate">{count == null ? "记忆" : `记忆 · ${count}`}</span>
+                </button>
+                <button
+                  type="button"
+                  className="v3-dot-utility-item"
+                  data-testid="dot-subscriptions-btn"
+                  title={connected ? `消息订阅 · ${connected}` : "查看消息订阅"}
+                  onClick={() => onSelectSpace("subscriptions")}
+                >
+                  <Inbox size={13.5} aria-hidden="true" />
+                  <span className="truncate">消息订阅</span>
+                </button>
+                <button
+                  type="button"
+                  className="v3-dot-utility-item"
+                  data-testid="dot-connectors-btn"
+                  title={socialCount > 0 ? `已接入 ${socialCount} 个连接` : "管理外部连接"}
+                  onClick={() => onSelectSpace("social")}
+                >
+                  <MessageSquare size={13.5} aria-hidden="true" />
+                  <span className="truncate">{socialCount > 0 ? `连接 · ${socialCount}` : "连接"}</span>
+                </button>
+              </>
+            }
+            notifySlot={
+              <div className="v3-dot-notify-row">
+                <span className="v3-dot-notify-label">
+                  <Bell size={15} aria-hidden="true" />
+                  <span>桌面通知</span>
+                </span>
+                <button
+                  type="button"
+                  className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
+                  data-testid="dot-desktop-notify-toggle"
+                  aria-pressed={notifyEnabled}
+                  onClick={() => void toggleDesktopNotify()}
+                >
+                  {notifyEnabled ? "已启用" : "未开启"}
+                </button>
+              </div>
+            }
+          />
         </>
       )}
     </aside>
@@ -2408,6 +2306,16 @@ export function AssistantAutomationSpace() {
     </div>
   );
 }
+
+const BUILTIN_ACP_HARNESS_OPTIONS: ReadonlyArray<{ value: string; label: string }> =
+  COMMON_ACP_HARNESS_CATALOG.map((h) => ({ value: h.id, label: h.label }));
+const EFFORT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "", label: "使用默认值" },
+  { value: "low", label: "低（快速省流）" },
+  { value: "medium", label: "中（均衡）" },
+  { value: "high", label: "高（深度推理）" },
+  { value: "xhigh", label: "超高（极深推理）" },
+];
 
 export function AssistantInlineConfigSpace({ subTab, onSubTab }: {
   subTab: AssistantTab;

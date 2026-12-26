@@ -732,7 +732,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       ready: s.ready,
       voice: s.voice,
       model: s.model ?? null,
-      reminders: s.reminders,
+      reminders: Array.isArray(s.reminders) ? s.reminders : prev.reminders,
       settings: nextSettings,
       settingsHydrated: true,
       memorySummary: s.memorySummary ?? prev.memorySummary,

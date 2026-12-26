@@ -3,8 +3,8 @@ import { createPortal } from "react-dom";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Brain, CalendarPlus, Check, CheckCircle2,
-  ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, FileCode2, FileText, Flag, Folder, Hand,
-  Image as ImageIcon, Mic, MicOff, Minimize2, Moon, PauseCircle, Phone, PhoneOff, Plus, Settings, Sparkles, Upload, X,
+  ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, Flag, Hand,
+  Image as ImageIcon, Moon, PauseCircle, Phone, Plus, Settings, Sparkles, Upload, X,
 } from "lucide-react";
 import {
   COMMON_ACP_HARNESS_CATALOG,
@@ -28,10 +28,11 @@ import {
   type AssistantItem,
   type ModelRef,
   type Notice,
+  type Reminder,
 } from "@herdr-pocket/protocol";
 import { AssistantUnifiedModelPopover } from "../components/AssistantUnifiedModelPopover";
 import { EffortSliderControl } from "../components/ModelSwitchDropdown";
-import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, overlayStore, useToast } from "../components/PocketUI";
+import { PocketBadge, PocketButton, PocketCard, PocketIconButton, fs, overlayStore, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
@@ -39,18 +40,47 @@ import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
 import { AssistantPluginSetupCard, readPluginSetupCard } from "../components/AssistantPluginSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
 import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
+import {
+  AssistantRemindersModal,
+  AssistantReplyErrorRecoveryBar,
+  AssistantStartFooter,
+  AssistantStartHeader,
+  CallMiniBar,
+  CallOverlay as BaseCallOverlay,
+  useCallClock,
+} from "../components/AssistantStart";
 import { AssistantTeamHeaderButton } from "../components/BotActivityPanel";
 import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
-import { computeAnchoredPopoverBox } from "../lib/botCollaborationClient";
+import {
+  NEEDS_YOU_SOURCE_LABELS,
+  botCollaborationStore,
+  computeAnchoredPopoverBox,
+  openBotActivityPanel,
+} from "../lib/botCollaborationClient";
+import { openBotDirectSideSurface } from "../lib/botLifecycle";
+import {
+  applyStartSuggestionDraft,
+  formatCallDuration,
+  formatCallMiniSub,
+  formatCallOverlayStatus,
+  getAssistantReplyErrorRecoveryCopy,
+  resolveAssistantStageState,
+  resolveCallStartedAt,
+  shouldAnimateFirstSendTransition,
+  type CallStateView,
+  type StartNeedsYouHint,
+} from "../lib/assistantStageState";
+import { prefersReducedMotion } from "../lib/pipMotion";
+import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
 import { buildAssistantActivityGroupRow, findLatestPendingAssistantItemId, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
 import { DropRail } from "../components/DropRail";
-import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
+import { VendorIcon } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
-import { assetUrl, copyToClipboard } from "../lib/bridge";
+import { copyToClipboard } from "../lib/bridge";
 import { getActiveToken } from "../lib/relay";
 import { normalizeReasoningText, splitStableMarkdownPrefix, useSmoothStreamText } from "../lib/smoothStream";
 import {
@@ -81,9 +111,9 @@ import {
   appendAgentDriverNotice, assistantDriverStore, resolveEffectiveDriverAgent,
   sendViaAgentDriver, setAssistantDriverMode, stopAgentDriverTurn,
 } from "../lib/assistantDriver";
-import { createTaskFromAssistant, parseAssistantQuickTaskCommand } from "../lib/taskBoardStore";
+import { createTaskFromAssistant, parseAssistantQuickTaskCommand, taskBoardStore } from "../lib/taskBoardStore";
 import { RichMarkdown } from "../lib/markdown";
-import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore, type VoiceCallState } from "../lib/voiceCall";
+import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { useComposerInput } from "../lib/composerKeys";
 import { isMockServer } from "../lib/mock";
 import { allAgents, liveStore, settingsStore } from "../lib/store";
@@ -91,35 +121,29 @@ import "../styles/assistant-call.css";
 import "../styles/assistant-memory.css";
 import "../styles/compact-trace.css";
 
-const SUGGESTIONS = [
-  "看看现在有哪些任务在跑",
-  "帮我熟悉一下我的电脑环境",
-  "今天有哪些待办需要跟进",
-];
+export {
+  CallMiniBar,
+  formatCallDuration,
+  formatCallMiniSub,
+  formatCallOverlayStatus,
+  getAssistantReplyErrorRecoveryCopy,
+  resolveCallStartedAt,
+  type CallStateView,
+};
 
-export type CallStateView = VoiceCallState & { startedAt?: number | null };
-
-let fallbackCallStartedAt: number | null = null;
-
-/** Resolve call answer timestamp from VoiceCallState (or track ready-state start locally across drawer toggles). */
-export function resolveCallStartedAt(state: { status: VoiceCallState["status"]; startedAt?: number | null }, now = Date.now()): number | null {
-  if (typeof state.startedAt === "number" && Number.isFinite(state.startedAt)) {
-    fallbackCallStartedAt = state.startedAt;
-    return state.startedAt;
-  }
-  if (state.status === "ready") {
-    if (fallbackCallStartedAt === null) fallbackCallStartedAt = now;
-    return fallbackCallStartedAt;
-  }
-  if (state.status === "idle") {
-    fallbackCallStartedAt = null;
-  }
-  return null;
+export function CallOverlay(props: {
+  onMinimize: () => void;
+  callState?: CallStateView;
+  duration?: string;
+}) {
+  return (
+    <BaseCallOverlay
+      {...props}
+      onToggleMute={(nextMuted) => setVoiceMuted(nextMuted)}
+      onHangup={() => hangupVoiceCall()}
+    />
+  );
 }
-
-voiceCallStore.subscribe(() => {
-  resolveCallStartedAt(voiceCallStore.get() as CallStateView);
-});
 
 /** Visual tone, pulse animation, and semantic icon for proactive wake/reminder notice pills. */
 export function noticeBadgeVisual(n: Pick<Notice, "kind" | "verdict">): {
@@ -148,70 +172,12 @@ export function noticeBadgeVisual(n: Pick<Notice, "kind" | "verdict">): {
   }
 }
 
-/** Format elapsed call time as mm:ss once the call is active. */
-export function formatCallDuration(startedAt: number | null | undefined, now = Date.now()): string {
-  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return "";
-  const totalSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
-  const secs = String(totalSeconds % 60).padStart(2, "0");
-  return `${mins}:${secs}`;
-}
-
-export function formatCallMiniSub(state: Pick<CallStateView, "status" | "muted">, duration: string): string {
-  if (state.status === "connecting") return "正在接通…";
-  const label = state.muted ? "已静音" : "点此回到通话";
-  return duration ? `${duration} · ${label}` : label;
-}
-
-export function formatCallOverlayStatus(state: Pick<VoiceCallState, "status" | "task" | "assistant" | "muted">): string {
-  if (state.status === "connecting") return "正在接通小羊…";
-  const task = state.task?.trim();
-  if (task) return `正在处理：${task}`;
-  if (state.assistant === "speaking") return "小羊正在说…";
-  if (state.assistant === "thinking") return "小羊在想…";
-  if (state.muted) return "麦克风已静音";
-  return "我在听，直接说话就行";
-}
-
-function useCallClock(status: VoiceCallState["status"], startedAtRaw: number | null | undefined, enabled = true): string {
-  const startedAt = enabled ? resolveCallStartedAt({ status, startedAt: startedAtRaw }) : null;
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!enabled || startedAt === null) return;
-    setNow(Date.now());
-    return subscribeSecondTick((ts) => setNow(ts));
-  }, [enabled, startedAt]);
-
-  return enabled ? formatCallDuration(startedAt, now) : "";
-}
-
-export function getAssistantReplyErrorRecoveryCopy(executionMode?: AssistantExecutionMode): {
-  prompt: string;
-  primaryLabel: string;
-  secondaryLabel: string;
-  isAcp: boolean;
-} {
-  if (executionMode === "acp") {
-    return {
-      prompt: "当前电脑智能体未能完成回复，可重试或切换智能体/模型：",
-      primaryLabel: "切换智能体或模型",
-      secondaryLabel: "助理设置",
-      isAcp: true,
-    };
-  }
-  return {
-    prompt: "当前模型未能响应，可直接改用电脑里已安装的编程助手回复：",
-    primaryLabel: "快速切换电脑助手",
-    secondaryLabel: "检查模型设置",
-    isAcp: false,
-  };
-}
-
 function fmtClock(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
+
+const EMPTY_REMINDERS: Reminder[] = [];
 
 export function AssistantView({
   onOpenAgent,
@@ -250,7 +216,12 @@ export function AssistantView({
   const ready = assistantStore.use((s) => s.ready);
   const voice = assistantStore.use((s) => s.voice);
   const loaded = assistantStore.use((s) => s.loaded);
-  const reminders = assistantStore.use((s) => s.reminders);
+  const assistantError = assistantStore.use((s) => s.error);
+  const rawReminders = assistantStore.use((s) => s.reminders);
+  const reminders = Array.isArray(rawReminders) ? rawReminders : EMPTY_REMINDERS;
+  const needsYouSnapshot = botCollaborationStore.use((s) => s.needsYou);
+  const projectBotCount = projectBotStore.use((s) => s.overview?.projects.length ?? 0);
+  const openTasksCount = taskBoardStore.use((s) => s.tasks.filter((t) => t.status !== "done").length);
   const memorySummary = assistantStore.use((s) => s.memorySummary);
   const memoryNodeCount = assistantMemoryStore.use((s) =>
     s.stats ? s.stats.totalNodes : s.loaded ? s.nodes.length : null,
@@ -786,6 +757,8 @@ export function AssistantView({
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
+  const [retryingLoad, setRetryingLoad] = useState(false);
+  const [firstMsgEntering, setFirstMsgEntering] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -798,6 +771,9 @@ export function AssistantView({
   const dragDepthRef = useRef(0);
   const composerEditSeqRef = useRef(0);
   const composerSelectionEpochRef = useRef(0);
+  const pendingFirstSendFlipTopRef = useRef<number | null>(null);
+  const canSendStageRef = useRef(true);
+  const isStartLayoutRef = useRef(false);
   const pendingSelectionRestoreRef = useRef<ComposerSelectionSnapshot | null>(null);
   const composerApiRef = useRef<ReturnType<typeof useComposerInput> | null>(null);
   const mountedRef = useRef(true);
@@ -1494,6 +1470,7 @@ export function AssistantView({
   }, [server, resetSeq]);
 
   const send = async (raw: string) => {
+    if (!canSendStageRef.current) return;
     const activeAttachments = attachmentsRef.current;
     const submission = buildAssistantMultimodalSubmission(raw, activeAttachments);
     const t = submission.text.trim();
@@ -1502,6 +1479,9 @@ export function AssistantView({
     const mySendSeq = ++sendSeqRef.current;
     sendLockRef.current = true;
     setSending(true);
+    if (isStartLayoutRef.current && composerWrapRef.current) {
+      pendingFirstSendFlipTopRef.current = composerWrapRef.current.getBoundingClientRect().top;
+    }
     scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
     scrollIntentRef.current.scrollbarDragging = false;
     pinnedToBottomRef.current = true;
@@ -1637,7 +1617,141 @@ export function AssistantView({
 
   const customAssistantName = assistantAvatarStore.use((s) => s.customName);
   const assistantName = resolveAssistantDisplayName(customAssistantName, assistantCfg?.name);
-  const isEmptyWelcome = loaded && items.length === 0 && !busy;
+  const stageState = useMemo(
+    () =>
+      resolveAssistantStageState({
+        items,
+        busy,
+        loaded,
+        ready,
+        error: assistantError,
+        link,
+        server,
+        isMock: isMockServer(server),
+        driverMode,
+        hasEffectiveDriverAgent: Boolean(effectiveDriverAgent),
+        hasPrimaryModel: Boolean(primaryModel),
+        isAcpExecution,
+        hasReadyLocalHarness: Boolean(firstReadyZeroStateHarness),
+      }),
+    [
+      assistantError,
+      busy,
+      driverMode,
+      effectiveDriverAgent,
+      firstReadyZeroStateHarness,
+      isAcpExecution,
+      items,
+      link,
+      loaded,
+      primaryModel,
+      ready,
+      server,
+    ],
+  );
+  const isStartLayout = stageState.isStartLayout;
+  canSendStageRef.current = stageState.canSend;
+  isStartLayoutRef.current = isStartLayout;
+
+  const prevStartLayoutRef = useRef(isStartLayout);
+  useLayoutEffect(() => {
+    const fromStart = prevStartLayoutRef.current;
+    prevStartLayoutRef.current = isStartLayout;
+    const fromTop = pendingFirstSendFlipTopRef.current;
+    pendingFirstSendFlipTopRef.current = null;
+    if (fromStart === isStartLayout || !fromStart || isStartLayout) return;
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const shouldAnimate = shouldAnimateFirstSendTransition({
+      fromStart,
+      toStart: isStartLayout,
+      userInitiatedSend: fromTop !== null,
+      reducedMotion: prefersReducedMotion(),
+      documentVisible: typeof document === "undefined" || document.visibilityState === "visible",
+      appFocused: !root || root.getAttribute("data-app-focused") !== "false",
+      calmOrLowPower: Boolean(
+        root &&
+          (root.hasAttribute("data-calm") ||
+            root.hasAttribute("data-blurred") ||
+            root.hasAttribute("data-idle") ||
+            root.hasAttribute("data-user-idle")),
+      ),
+    });
+    if (!shouldAnimate || fromTop === null || !composerWrapRef.current) return;
+    const toTop = composerWrapRef.current.getBoundingClientRect().top;
+    const deltaY = fromTop - toTop;
+    if (Math.abs(deltaY) > 2 && typeof composerWrapRef.current.animate === "function") {
+      composerWrapRef.current.animate(
+        [
+          { transform: `translate3d(0, ${Math.round(deltaY)}px, 0)` },
+          { transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: 220, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+      );
+    }
+    setFirstMsgEntering(true);
+    const timer = window.setTimeout(() => setFirstMsgEntering(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [isStartLayout]);
+
+  const startNeedsYouHint = useMemo<StartNeedsYouHint | null>(() => {
+    const rawItems = needsYouSnapshot?.items ?? [];
+    const chosen = rawItems.find((it) => it.urgency === "now") ?? rawItems[0];
+    if (!chosen || !chosen.title?.trim()) return null;
+    return {
+      id: chosen.id,
+      source: chosen.source,
+      sourceLabel: NEEDS_YOU_SOURCE_LABELS[chosen.source] ?? "待确认",
+      title: chosen.title.trim(),
+      summary: chosen.summary,
+      actionLabel: chosen.actionLabel || "去处理",
+      agentKey: chosen.agentKey,
+      botId: chosen.botId ?? chosen.projectId,
+    };
+  }, [needsYouSnapshot]);
+
+  const hasPriorContext = Boolean(
+    (memoryCount !== null && memoryCount > 0) ||
+      reminders.length > 0 ||
+      openTasksCount > 0 ||
+      onlineAgents.length > 0 ||
+      projectBotCount > 0,
+  );
+
+  const handleRetryLoad = useCallback(() => {
+    setRetryingLoad(true);
+    void loadAssistant({ force: true }).finally(() => {
+      if (mountedRef.current) setRetryingLoad(false);
+    });
+  }, []);
+
+  const handleSelectStartSuggestion = useCallback((suggestionDraft: string) => {
+    const cur = composerApiRef.current?.readValue() ?? "";
+    const { nextDraft, applied } = applyStartSuggestionDraft(cur, suggestionDraft);
+    if (applied) {
+      composerEditSeqRef.current += 1;
+      composerSelectionEpochRef.current += 1;
+      setText(nextDraft);
+      composerApiRef.current?.applyValue(nextDraft, nextDraft.length, true);
+    } else {
+      composerApiRef.current?.textareaRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const handleOpenNeedsYouHint = useCallback(
+    (hint: StartNeedsYouHint) => {
+      if (hint.agentKey) {
+        onOpenAgent(hint.agentKey);
+      } else if (hint.botId) {
+        openBotDirectSideSurface(hint.botId, "chat");
+      } else if (hint.source === "schedule") {
+        openTasksTab();
+      } else {
+        openBotActivityPanel("overview");
+      }
+    },
+    [onOpenAgent],
+  );
+
   const welcomeGreetingBubble =
     blockedCount > 0
       ? `有 ${blockedCount} 个在等你点头呢`
@@ -1753,7 +1867,7 @@ export function AssistantView({
         <AssistantAvatarChooser variant="stage" assistantName={assistantName} busy={busy} mood={liveMood}
           expression={liveExpression} onToggleProfile={onToggleProfile} profileOpen={profileOpen} />
       ) : fullStage ? (
-        !isEmptyWelcome ? (
+        !isStartLayout ? (
           <div className="asst-dot-top-bar" data-testid="assistant-dot-top-hero">
             <div className="asst-dot-top-spacer" aria-hidden="true" />
             <div className="asst-dot-mascot-anchor-host" data-anchor="asst-dot-mascot-anchor">
@@ -1866,9 +1980,14 @@ export function AssistantView({
         </div>
       )}
 
-      <div className="asst-stage-lower" data-testid="assistant-stage-lower">
+      <div
+        className="asst-stage-lower"
+        data-stage-layout={isStartLayout ? "start" : "thread"}
+        data-stage-state={stageState.kind}
+        data-testid="assistant-stage-lower"
+      >
       <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
-      {loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
+      {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
             <div className="between wrap" style={{ gap: 8 }}>
@@ -1881,83 +2000,52 @@ export function AssistantView({
           </PocketCard>
         </div>
       ) : null}
+      {!isStartLayout && stageState.canRetryLoad ? (
+        <div className="assistant-pane-notice" data-testid="assistant-thread-load-error-retry">
+          <PocketCard soft>
+            <div className="between wrap" style={{ gap: 8 }}>
+              <div className="faint">{assistantActionError(new Error(stageState.statusLine || ""), "同步历史记录失败，既有消息已保留。")}</div>
+              <PocketButton size="sm" variant="soft" disabled={retryingLoad} onClick={handleRetryLoad}>
+                <span>{retryingLoad ? "正在重试…" : "重试"}</span>
+              </PocketButton>
+            </div>
+          </PocketCard>
+        </div>
+      ) : null}
 
-      {/* Conversation history */}
+      {/* Conversation history or centered start upper composition */}
       <div
         ref={listRef}
-        className={`chat-scroll asst-chat-scroll${isEmptyWelcome ? " is-welcome" : ""}`}
+        className={`chat-scroll asst-chat-scroll${isStartLayout ? " is-welcome is-start-upper" : ""}`}
         onScroll={handleThreadScroll}
         onWheel={handleThreadWheel}
       >
-        <div ref={columnRef} className={`asst-chat-column${isEmptyWelcome ? " is-welcome" : ""}`}>
-          {isEmptyWelcome ? (
-            <div className="asst-dot-welcome" data-testid="assistant-dot-welcome">
-              {!onToggleProfile && <div className="asst-dot-welcome-mascot-wrap">
-                <AssistantAvatarChooser
-                  variant="welcome"
-                  assistantName={assistantName}
-                  busy={busy}
-                  mood={liveMood}
-                  expression={liveExpression}
-                  greetingBubble={welcomeGreetingBubble}
-                />
-              </div>}
-              <h1 className="asst-dot-welcome-title">{onToggleProfile ? "今天想一起做点什么？" : `认识一下你的${assistantName}`}</h1>
-              <p className="asst-dot-welcome-sub">
-                聊一聊，或把文件和图片拖进来。
-              </p>
-              {!primaryModel && !isAcpExecution && firstReadyZeroStateHarness ? (
-                <div className="v3-zero-ready-strip" data-testid="assistant-zero-state-ready-banner">
-                  <span className="v3-zero-ready-dot" aria-hidden="true" />
-                  <VendorIcon harness={firstReadyZeroStateHarness.id} isShell={false} size={14} />
-                  <span className="v3-zero-ready-copy">
-                    已检测到本机 <strong>{firstReadyZeroStateHarness.label}</strong>
-                    {readyZeroStateHarnesses.length > 1 ? ` 等 ${readyZeroStateHarnesses.length} 款智能体` : ""}
-                    ，无需填密钥，直接发消息即可对话
-                  </span>
-                  <button
-                    type="button"
-                    className="v3-zero-ready-action"
-                    data-testid="zero-state-switch-engine-btn"
-                    onClick={() => setDriverMenuMode("model")}
-                  >
-                    <span>切换</span>
-                    <ChevronDown size={11} />
-                  </button>
-                </div>
-              ) : null}
-              <div className="asst-dot-suggestions">
-                {SUGGESTIONS.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    className="asst-dot-suggestion-pill"
-                    onClick={() => void send(s)}
-                  >
-                    <span>{s}</span>
-                  </button>
-                ))}
-                {assistantCfg && !assistantCfg.onboardingCompleted && onOpenOnboarding ? (
-                  <button
-                    type="button"
-                    className="asst-dot-suggestion-pill is-highlight"
-                    data-testid="welcome-open-onboarding-pill"
-                    onClick={onOpenOnboarding}
-                  >
-                    <span>使用引导 · 免填密钥选定首选智能体</span>
-                  </button>
-                ) : null}
-                {onOpenSources && blockedCount > 0 ? (
-                  <button
-                    type="button"
-                    className="asst-dot-suggestion-pill is-highlight"
-                    onClick={onOpenSources}
-                  >
-                    <span>查看 {blockedCount} 个待确认 Agent</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
+        <div ref={columnRef} className={`asst-chat-column${isStartLayout ? " is-welcome" : ""}${firstMsgEntering ? " is-first-msg-entering" : ""}`}>
+          {isStartLayout ? (
+            <AssistantStartHeader
+              stageState={stageState}
+              assistantName={assistantName}
+              isFullDotStage={Boolean(onToggleProfile)}
+              retryingLoad={retryingLoad}
+              welcomeMascotSlot={
+                !onToggleProfile && (
+                  <div className="asst-dot-welcome-mascot-wrap">
+                    <AssistantAvatarChooser
+                      variant="welcome"
+                      assistantName={assistantName}
+                      busy={busy}
+                      mood={liveMood}
+                      expression={liveExpression}
+                      greetingBubble={welcomeGreetingBubble}
+                    />
+                  </div>
+                )
+              }
+              onRetryLoad={handleRetryLoad}
+              onPickEngine={() => setDriverMenuMode("model")}
+              onOpenSettings={() => (onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant"))}
+              onOpenOnboarding={onOpenOnboarding}
+            />
           ) : (
             <>
               <AssistantMessages
@@ -1971,50 +2059,20 @@ export function AssistantView({
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
                 }}
               />
-              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (() => {
-                const recovery = getAssistantReplyErrorRecoveryCopy(assistantCfg?.executionMode);
-                return (
-                  <div
-                    className="asst-error-recovery-bar"
-                    data-testid="assistant-reply-error-recovery"
-                    data-execution-mode={recovery.isAcp ? "acp" : "model"}
-                  >
-                    <span className="faint">{recovery.prompt}</span>
-                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        onClick={() => {
-                          if (recovery.isAcp) {
-                            setDriverMenuMode("model");
-                          } else if (onOpenOnboarding) {
-                            onOpenOnboarding();
-                          } else if (onOpenConfig) {
-                            onOpenConfig();
-                          } else {
-                            openSettingsFrame("assistant", "reply");
-                          }
-                        }}
-                      >
-                        <Sparkles size={12} />
-                        <span>{recovery.primaryLabel}</span>
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        onClick={() =>
-                          onOpenConfig
-                            ? onOpenConfig()
-                            : openSettingsFrame("assistant", recovery.isAcp ? "reply" : "models")
-                        }
-                      >
-                        <Settings size={12} />
-                        <span>{recovery.secondaryLabel}</span>
-                      </PocketButton>
-                    </div>
-                  </div>
-                );
-              })() : null}
+              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
+                <AssistantReplyErrorRecoveryBar
+                  executionMode={assistantCfg?.executionMode}
+                  onPrimary={(isAcp) => {
+                    if (isAcp) setDriverMenuMode("model");
+                    else if (onOpenOnboarding) onOpenOnboarding();
+                    else if (onOpenConfig) onOpenConfig();
+                    else openSettingsFrame("assistant", "reply");
+                  }}
+                  onSecondary={(isAcp) =>
+                    onOpenConfig ? onOpenConfig() : openSettingsFrame("assistant", isAcp ? "reply" : "models")
+                  }
+                />
+              ) : null}
             </>
           )}
           {shouldRenderStandaloneThinkingOrb(items, busy) ? (
@@ -2029,7 +2087,7 @@ export function AssistantView({
         </div>
       </div>
 
-      {showJumpToLatest && !isEmptyWelcome ? (
+      {showJumpToLatest && !isStartLayout ? (
         <div className="asst-jump-latest-wrap">
           <button
             type="button"
@@ -2053,8 +2111,8 @@ export function AssistantView({
         />
       ) : null}
 
-      {/* Floating composer with unified ChatUI DropRail & real multimodal image upload */}
-      <div className="asst-composer-wrap" ref={composerWrapRef}>
+      {/* Single mounted composer entity across all stage states (zero unmount/remount on handshake or first send) */}
+      <div className="asst-composer-wrap" data-composer-layout={isStartLayout ? "start" : "thread"} ref={composerWrapRef}>
         <div className="composer-card is-dot-pill">
           <DropRail
             items={stagedDropRailItems}
@@ -2335,7 +2393,7 @@ export function AssistantView({
                     </svg>
                   </button>
                 </>
-              ) : !canSendNow && (voice || isMockServer(server)) && !inCall ? (
+              ) : !canSendNow && stageState.canSend && (voice || isMockServer(server)) && !inCall ? (
                 <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
@@ -2344,8 +2402,9 @@ export function AssistantView({
                   size="sm"
                   className="composer-send is-dot-action"
                   data-testid="assistant-send-btn"
-                  disabled={!canSendNow || sending}
+                  disabled={!canSendNow || sending || !stageState.canSend}
                   aria-label="发送"
+                  title={!stageState.canSend ? (stageState.statusLine || "当前暂不可发送") : "发送"}
                   onClick={() => void send(composer.readValue())}
                 >
                   <ArrowUp size={15} />
@@ -2355,6 +2414,24 @@ export function AssistantView({
           </div>
         </div>
       </div>
+      {isStartLayout ? (
+        <AssistantStartFooter
+          stageState={stageState}
+          hasPriorContext={hasPriorContext}
+          needsYouItem={startNeedsYouHint}
+          readyLocalHarness={
+            firstReadyZeroStateHarness
+              ? { id: firstReadyZeroStateHarness.id, label: firstReadyZeroStateHarness.label }
+              : null
+          }
+          showZeroStateHarnessHint={!primaryModel && !isAcpExecution && Boolean(firstReadyZeroStateHarness)}
+          showOnboardingLink={Boolean(assistantCfg && !assistantCfg.onboardingCompleted && onOpenOnboarding)}
+          onSelectSuggestion={handleSelectStartSuggestion}
+          onOpenNeedsYou={handleOpenNeedsYouHint}
+          onPickEngine={() => setDriverMenuMode("model")}
+          onOpenOnboarding={onOpenOnboarding}
+        />
+      ) : null}
       </div>
 
       {/* Scoped Call View */}
@@ -2362,31 +2439,14 @@ export function AssistantView({
         <CallOverlay onMinimize={() => setCallExpanded(false)} duration={callDuration} />
       ) : null}
 
-      <PocketModal open={showReminders} onOpenChange={setShowReminders} title="提醒事项" width={460}>
-        <div className="stack">
-          {reminders.length === 0 ? (
-            <div className="muted">目前没有待触发的提醒。</div>
-          ) : (
-            reminders.map((r) => (
-              <PocketCard key={r.id} soft>
-                <div className="between">
-                  <div className="grow">
-                    <div style={{ fontWeight: 700 }}>{r.text}</div>
-                    <div className="faint">{r.dueAt ? `预计 ${new Date(r.dueAt).toLocaleString("zh-CN")}` : "状态满足时提醒"}</div>
-                  </div>
-                  <PocketIconButton
-                    size="sm"
-                    tooltip="删除提醒"
-                    onClick={() => void deleteAssistantReminder(r.id).catch((e) => toast(assistantActionError(e, "删除提醒失败"), true))}
-                  >
-                    <X size={14} />
-                  </PocketIconButton>
-                </div>
-              </PocketCard>
-            ))
-          )}
-        </div>
-      </PocketModal>
+      <AssistantRemindersModal
+        open={showReminders}
+        onOpenChange={setShowReminders}
+        reminders={reminders}
+        onDeleteReminder={(id) =>
+          void deleteAssistantReminder(id).catch((e) => toast(assistantActionError(e, "删除提醒失败"), true))
+        }
+      />
     </div>
   );
 }
@@ -3004,186 +3064,3 @@ const AssistantBubble = memo(function AssistantBubble({
     </div>
   );
 });
-
-export function CallMiniBar({
-  callState: propState,
-  duration,
-  onExpand,
-  onToggleMute,
-  onHangup,
-}: {
-  callState?: CallStateView;
-  duration: string;
-  onExpand: () => void;
-  onToggleMute: () => void;
-  onHangup: () => void;
-}) {
-  const storeStatus = voiceCallStore.use((s) => s.status);
-  const storeMuted = voiceCallStore.use((s) => s.muted);
-  const storeAssistant = voiceCallStore.use((s) => s.assistant);
-  const storeTask = voiceCallStore.use((s) => s.task);
-  const storeMicLevel = voiceCallStore.use((s) => s.micLevel);
-  const storeOutLevel = voiceCallStore.use((s) => s.outLevel);
-
-  const status = propState ? propState.status : storeStatus;
-  const muted = propState ? propState.muted : storeMuted;
-  const assistant = propState ? propState.assistant : storeAssistant;
-  const task = propState ? propState.task : storeTask;
-  const micLevel = propState ? propState.micLevel : storeMicLevel;
-  const outLevel = propState ? propState.outLevel : storeOutLevel;
-
-  const subText = formatCallMiniSub({ status, muted }, duration);
-  const taskText = task?.trim() || "";
-  const speaking = assistant === "speaking" || outLevel > 0.08;
-  const listeningActive = !muted && micLevel > 0.08;
-  const waveMode =
-    status === "connecting"
-      ? "connecting"
-      : muted && !speaking
-        ? "muted"
-        : speaking
-          ? "speaking"
-          : status === "ready" && listeningActive
-            ? "active"
-            : "idle";
-  const mood = resolveCallMascotMood({ status, assistant, muted });
-
-  return (
-    <div className="call-mini-bar" onClick={onExpand}>
-      <div className="call-mini-head">
-        <div className="call-mini-ident">
-          <XiaoyangOrb mood={mood} size={32} />
-          <div className="call-mini-meta">
-            <div className="call-mini-title-row">
-              <span className="call-mini-title">和小羊通话中</span>
-              <span className={`call-mini-wave ${waveMode}`} aria-hidden="true">
-                <span />
-                <span />
-                <span />
-              </span>
-            </div>
-            <div className="call-mini-sub num" title={subText}>
-              {subText}
-            </div>
-          </div>
-        </div>
-        <div className="call-mini-actions" onClick={(e) => e.stopPropagation()}>
-          <PocketIconButton
-            size="sm"
-            active={muted}
-            onClick={onToggleMute}
-            tooltip={muted ? "取消静音" : "静音"}
-          >
-            {muted ? <MicOff size={15} /> : <Mic size={15} />}
-          </PocketIconButton>
-          <PocketButton
-            size="sm"
-            variant="danger"
-            className="call-mini-hangup"
-            aria-label="挂断"
-            title="挂断"
-            onClick={onHangup}
-          >
-            <PhoneOff size={14} />
-            <span className="call-mini-hangup-label">挂断</span>
-          </PocketButton>
-        </div>
-      </div>
-      {taskText ? (
-        <div className="call-mini-task">
-          <span className="status-dot breathe call-mini-task-dot" aria-hidden="true" />
-          <span className="call-mini-task-text" title={task ?? taskText}>
-            {taskText}
-          </span>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-export function CallOverlay({
-  onMinimize,
-  callState: propState,
-  duration: propDuration,
-}: {
-  onMinimize: () => void;
-  callState?: CallStateView;
-  duration?: string;
-}) {
-  const storeState = voiceCallStore.use((v) => v) as CallStateView;
-  const s = propState ?? storeState;
-  const liveDuration = useCallClock(s.status, s.startedAt, propDuration === undefined);
-  const duration = propDuration ?? liveDuration;
-  const mood = resolveCallMascotMood(s);
-  const statusText = formatCallOverlayStatus(s);
-  const micPct = Math.max(0, Math.min(100, Math.round(s.micLevel * 100)));
-  const outPct = Math.max(0, Math.min(100, Math.round(s.outLevel * 100)));
-
-  return (
-    <div className="call-overlay">
-      <div className="between call-overlay-head">
-        <PocketIconButton className="call-overlay-minimize" onClick={onMinimize} tooltip="收起继续看消息">
-          <Minimize2 size={17} />
-        </PocketIconButton>
-        <div className="call-overlay-heading">
-          <span className="call-overlay-title">和小羊通话</span>
-          {s.status === "ready" && duration ? <span className="call-overlay-clock num">{duration}</span> : null}
-        </div>
-        <div className="call-overlay-head-spacer" aria-hidden="true" />
-      </div>
-
-      <div className="call-overlay-stage">
-        <div className="call-overlay-orb">
-          <XiaoyangOrb mood={mood} size={136} />
-        </div>
-        <div className="call-overlay-status-wrap">
-          <h3 className="cute-font call-overlay-status" title={statusText}>
-            {statusText}
-          </h3>
-          <div className="call-overlay-meters">
-            <div className="call-overlay-meter">
-              <span className="faint">麦克风</span>
-              <div className="call-overlay-meter-track">
-                <div className="call-overlay-meter-fill mic" style={{ width: `${micPct}%` }} />
-              </div>
-            </div>
-            <div className="call-overlay-meter">
-              <span className="faint">声音</span>
-              <div className="call-overlay-meter-track">
-                <div className="call-overlay-meter-fill out" style={{ width: `${outPct}%` }} />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {s.lines.length > 0 ? (
-          <div className="stack call-overlay-captions">
-            {s.lines.slice(-6).map((l) => (
-              <div
-                key={l.id}
-                className={`call-overlay-caption ${l.role === "user" ? "user" : "assistant"}${l.final ? "" : " interim"}`}
-              >
-                {l.text}
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="row call-overlay-controls">
-        <PocketIconButton
-          className="call-overlay-mute"
-          active={s.muted}
-          onClick={() => setVoiceMuted(!s.muted)}
-          tooltip={s.muted ? "取消静音" : "静音"}
-        >
-          {s.muted ? <MicOff size={18} /> : <Mic size={18} />}
-        </PocketIconButton>
-        <PocketButton className="call-overlay-hangup" variant="danger" size="lg" onClick={() => hangupVoiceCall()}>
-          <PhoneOff size={17} />
-          <span>挂断</span>
-        </PocketButton>
-      </div>
-    </div>
-  );
-}
