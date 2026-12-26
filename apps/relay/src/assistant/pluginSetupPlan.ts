@@ -5,6 +5,8 @@ import {
   type PluginSetupPrepareRequest, type PluginSetupStep,
 } from "@herdr-pocket/protocol";
 import { ConfigError } from "./configstore.ts";
+import { LOCAL_SDK_FEATURES } from "./pluginCredentialScope.ts";
+import type { PluginChatIntent } from "./pluginChatIntent.ts";
 import { CLOUD_MEDIA_PLUGINS } from "./pluginInheritance.ts";
 import { CATALOG_PROOF_SUMMARY, observeSetup, setupBinding, type PluginSetupContext } from "./pluginSetupState.ts";
 import { stalePluginPlan, type SetupOperation } from "./pluginSetupStore.ts";
@@ -47,8 +49,15 @@ function stepsFor(ctx: PluginSetupContext, state: PluginSetupDiagnosis, request:
 export async function preparePluginSetup(
   ctx: PluginSetupContext, pluginId: string, request: PluginSetupPrepareRequest,
 ): Promise<PluginSetupPlan> {
+  return prepare(ctx, pluginId, request, false);
+}
+
+async function prepare(ctx: PluginSetupContext, pluginId: string, request: PluginSetupPrepareRequest, preferAssistant: boolean) {
   const { diagnosis, binding } = await observeSetup(ctx, pluginId, request.deviceId);
-  const steps = stepsFor(ctx, diagnosis, request);
+  const restore = preferAssistant && !diagnosis.enabled && ctx.config.preferAssistantModel(pluginId, ctx.actor, false);
+  const steps: PluginSetupStep[] = restore
+    ? [{ id: randomUUID(), kind: "inherit_assistant", title: "保留原模型，改回复用小羊服务", safeAuto: true }]
+    : stepsFor(ctx, diagnosis, request);
   const plan: PluginSetupPlan = {
     planId: randomUUID(), planRev: ctx.store.pluginSetup.revision(), expiresAt: Date.now() + PLUGIN_SETUP_REVIEW_MS,
     steps, diagnosis, canAutoApply: diagnosis.readiness === "ready" && steps.every(step => step.safeAuto),
@@ -68,13 +77,66 @@ function validateSelection(steps: PluginSetupStep[], confirmed: string[]) {
   }
 }
 
-function operation(ctx: PluginSetupContext, pluginId: string, request: PluginSetupApplyRequest, mode: "test" | "apply"): SetupOperation {
+function operation(ctx: PluginSetupContext, pluginId: string, request: PluginSetupApplyRequest, mode: "test" | "apply" | "chat"): SetupOperation {
   const { planId, planRev, requestId, confirmStepIds, deviceId } = request;
   const key = ctx.config.hmacAnchor(JSON.stringify(["plugin-setup/request", ctx.scope, requestId]));
   const signature = ctx.config.hmacAnchor(JSON.stringify([
     "plugin-setup/apply", key, mode, pluginId, planId, planRev, deviceId, [...confirmStepIds].sort(),
   ]));
   return { planId, key, signature };
+}
+
+function enableOne(ctx: PluginSetupContext, pluginId: string, afterCommit: (notify: () => void) => void) {
+  if (!getOfficialAssistantPluginMeta(pluginId)?.isSdkPlugin) throw stalePluginPlan();
+  const saved = ctx.assistant.updateSettings({ plugins: { [pluginId]: true } }, ctx.actor, afterCommit);
+  if (normalizePlugins(saved.plugins)[pluginId as AssistantPluginId] !== true) throw stalePluginPlan();
+}
+
+/** A direct instruction is not a viewer confirmation. Only the current trusted turn can request
+ * one offline change. In particular do not turn a list of model-provided flags into confirmStepIds. */
+export async function runDirectSetup(ctx: PluginSetupContext, intent: PluginChatIntent, allowChange: boolean) {
+  const { pluginId, goal } = intent;
+  const plan = await prepare(ctx, pluginId, { goal }, intent.preferAssistant);
+  const { diagnosis, steps, planId, planRev } = plan;
+  const linkedCloud = diagnosis.optionalEnhancements.some(dep => dep.mayIncurCost &&
+    normalizePlugins(ctx.assistant.settings().plugins)[dep.dependencyId as AssistantPluginId]);
+  const step = steps.length === 1 ? steps[0] : undefined;
+  const restore = intent.preferAssistant && !diagnosis.canReuseAssistant && step?.kind === "inherit_assistant";
+  const local = goal === "configure_and_enable" && step?.kind === "enable_plugin" && !step.mayIncurCost &&
+    LOCAL_SDK_FEATURES.has(pluginId) && !linkedCloud && diagnosis.readiness === "ready" &&
+    diagnosis.verificationLevel === "local_ready" && !diagnosis.needsHumanSecret && !diagnosis.needsLocalRuntime;
+  if (!allowChange || intent.reviewOnly || !step || diagnosis.enabled || !(restore || local)) {
+    return { diagnosis, linkedCloud, changed: false };
+  }
+  const journal = ctx.store.pluginSetup;
+  const prepared = journal.get(planId);
+  const op = operation(ctx, pluginId, { planId, planRev, requestId: randomUUID(), confirmStepIds: [] }, "chat");
+  const result = await journal.once(op, async () => journal.commit(op, afterCommit => {
+    ctx.reauthorize();
+    if (prepared.scope !== ctx.scope || journal.get(planId) !== prepared || prepared.plan !== plan ||
+        planRev !== journal.revision() || prepared.binding !== setupBinding(ctx, pluginId) ||
+        ctx.assistant.settings().confirm !== "never") throw stalePluginPlan();
+    if (restore) {
+      if (!ctx.config.preferAssistantModel(pluginId, ctx.actor, true) ||
+          !ctx.config.getPluginConfigView(pluginId).inheritedFromAssistant) throw stalePluginPlan();
+    } else {
+      enableOne(ctx, pluginId, afterCommit);
+    }
+    // The transaction records the actual write, not a live verification or an invented probe.
+    return {
+      pluginId, ok: true, changed: true, enabled: !restore, appliedStepIds: [step.id],
+      diagnosis: restore
+        ? { ...diagnosis, needsHumanSecret: false, configSource: "assistant", canReuseAssistant: true,
+            missingRequired: [], verificationLevel: "unverified", summary: "已切换服务，待复核" }
+        : { ...diagnosis, enabled: true },
+      summary: restore ? "已切换服务" : "已启用本地插件",
+    };
+  }));
+  const current = await observeSetup(ctx, pluginId);
+  if (current.diagnosis.readiness !== "ready" ||
+      (restore ? !current.diagnosis.canReuseAssistant || current.diagnosis.enabled :
+        !current.diagnosis.enabled || current.diagnosis.verificationLevel !== "local_ready")) throw stalePluginPlan();
+  return { diagnosis: current.diagnosis, linkedCloud, changed: result.changed };
 }
 
 /** Only run the stored plan. The client cannot supply steps, an endpoint, a config patch or a secret. */
@@ -138,9 +200,7 @@ export async function applyPluginSetup(
       const ok = diagnosis.readiness === "ready";
       let changed = false;
       if (ok && enable) {
-        if (!getOfficialAssistantPluginMeta(pluginId)?.isSdkPlugin) throw stalePluginPlan();
-        const saved = ctx.assistant.updateSettings({ plugins: { [pluginId]: true } }, ctx.actor, afterCommit);
-        if (normalizePlugins(saved.plugins)[pluginId as AssistantPluginId] !== true) throw stalePluginPlan();
+        enableOne(ctx, pluginId, afterCommit);
         diagnosis.enabled = true;
         changed = true;
         appliedStepIds.push(enable.id);

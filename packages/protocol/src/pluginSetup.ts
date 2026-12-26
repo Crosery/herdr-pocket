@@ -1,4 +1,7 @@
-/** Setup is a typed settings flow, not a tool/RPC or a general-purpose patch. */
+import { ACTION_CHAIN_PLUGIN_ID } from "./actionChainPlugin.ts";
+import { ALL_ASSISTANT_PLUGIN_IDS, getOfficialAssistantPluginMeta } from "./pluginSdk.ts";
+
+/** Setup is a typed settings flow, not a general-purpose patch. */
 export type PluginVerificationLevel = "unverified" | "static_config" | "local_ready" | "live_verified";
 
 export interface PluginOptionalEnhancement {
@@ -41,6 +44,51 @@ export interface PluginSetupDiagnosis {
 }
 
 export type PluginSetupGoal = "configure" | "configure_and_enable";
+
+/** Navigation metadata only. Never carry a secret, a plan id, a URL or permission to execute. */
+export type PluginSetupCard = {
+  kind: "plugin_setup";
+  pluginId: string;
+  title: string;
+  summary: string;
+  mayIncurCost: boolean;
+  verificationLevel: PluginVerificationLevel;
+  goal: PluginSetupGoal;
+} & (
+  | { action: "sealed_secret"; requiresSealedSecret: true }
+  | { action: "review" | "local_runtime" | "open_details"; requiresSealedSecret: false }
+);
+
+export const PLUGIN_SETUP_LOCAL_RUNTIME_IDS = ["computer-use", "ai-browser"] as const;
+export const PLUGIN_SETUP_CARD_IDS = [...ALL_ASSISTANT_PLUGIN_IDS, ...PLUGIN_SETUP_LOCAL_RUNTIME_IDS, ACTION_CHAIN_PLUGIN_ID] as const;
+const CARD_FIELDS = [
+  "kind", "pluginId", "title", "summary", "verificationLevel", "goal", "action", "requiresSealedSecret", "mayIncurCost",
+] as const satisfies readonly (keyof PluginSetupCard)[];
+
+/** Validate on receipt, including local snapshots. Never retain arbitrary payload or permission
+ * fields from a card. Model output, even valid-looking JSON in message text, is not a card. */
+export function readPluginSetupCard(item: { role?: unknown; setupCard?: unknown } | null | undefined): PluginSetupCard | undefined {
+  if (item?.role !== "assistant") return;
+  const raw = item.setupCard;
+  if (!objectWithKeys(raw, CARD_FIELDS) || Object.keys(raw).length !== CARD_FIELDS.length) return;
+  const { kind, pluginId, title, summary, verificationLevel, goal, action, requiresSealedSecret, mayIncurCost } = raw;
+  if (kind !== "plugin_setup" || typeof pluginId !== "string" || !PLUGIN_SETUP_CARD_IDS.some(id => id === pluginId) ||
+      typeof title !== "string" || !title.trim() || typeof summary !== "string" || !summary.trim() ||
+      /[\u0000-\u001f\u007f]|:\/\//.test(title + summary) || typeof mayIncurCost !== "boolean" ||
+      (goal !== "configure" && goal !== "configure_and_enable") ||
+      (verificationLevel !== "unverified" && verificationLevel !== "static_config" &&
+        verificationLevel !== "local_ready" && verificationLevel !== "live_verified")) return;
+  const safe = { kind, pluginId, title, summary, verificationLevel, goal, mayIncurCost } as const;
+  if (action === "sealed_secret" && requiresSealedSecret === true &&
+      getOfficialAssistantPluginMeta(pluginId)?.configFields?.some(field => field.type === "secret")) {
+    return { ...safe, action, requiresSealedSecret };
+  }
+  if (requiresSealedSecret === false && (action === "review" || action === "open_details" ||
+      (action === "local_runtime" && PLUGIN_SETUP_LOCAL_RUNTIME_IDS.some(id => id === pluginId)))) {
+    return { ...safe, action, requiresSealedSecret };
+  }
+}
+
 export interface PluginSetupDiagnoseRequest { deviceId?: string }
 export interface PluginSetupPrepareRequest extends PluginSetupDiagnoseRequest {
   goal: PluginSetupGoal;
@@ -97,7 +145,7 @@ function token(value: unknown): value is string {
     && /^[A-Za-z0-9][A-Za-z0-9:._-]*$/.test(value);
 }
 
-function objectWithKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
+function objectWithKeys(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
     && Object.getPrototypeOf(value) === Object.prototype
     && Object.keys(value).every(key => keys.includes(key));

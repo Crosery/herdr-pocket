@@ -65,6 +65,7 @@ export * from "./assistantTriage.ts";
  */
 
 import type { TerminalChoiceOption } from "./askQuestion.ts";
+export { collapsedQuestionPrompt, isQuestionCountPrompt } from "./terminalQuestionMenu.ts";
 import { getWasmChaChaKernel } from "./chachaWasm.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { isPathLikeSlashToken, type SlashCommandEffect, type SlashCommandItem } from "./slash.ts";
@@ -3646,30 +3647,7 @@ export {
   type ResolveModelBrandOptions,
 } from "./modelIcons.ts";
 
-export {
-  buildChoiceSelectKeys,
-  choicesMatchAgentStepList,
-  extractAskQuestionAnswers,
-  isAskQuestionResultOutput,
-  isQuestionToolName,
-  normalizeChoiceLabel,
-  parseAskQuestionInput,
-  parseTerminalChoices,
-  shouldMarkAskCallSubmitted,
-  shouldSuppressAskFallback,
-  summarizeAskQuestionAnswer,
-  summarizeAskQuestionInput,
-  terminalScreenShowsInteractivePrompt,
-  type AskDeckActionKind,
-  type AskFallbackGuardParams,
-  type AskSubmissionDeckLike,
-  type ParsedAskAnswerItem,
-  type ParsedAskQuestionPayload,
-  type ParsedQuestionItem,
-  type ParsedQuestionOption,
-  type SelectableChoiceLike,
-  type TerminalChoiceOption,
-} from "./askQuestion.ts";
+export * from "./askQuestion.ts";
 
 export {
   ALL_BUILTIN_SLASH_COMMANDS,
@@ -5236,6 +5214,7 @@ export interface AssistantItem {
   streaming?: boolean;
   action?: AssistantAction;
   connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
+  setupCard?: import("./pluginSetup.ts").PluginSetupCard;
   notice?: Notice;
   error?: boolean;
 }

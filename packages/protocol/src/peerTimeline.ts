@@ -55,7 +55,11 @@ export interface ParsedPeerProtocolEnvelope {
  */
 export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelope | null {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.replace(/\r\n?/g, "\n").trim();
+  let trimmed = raw.replace(/\r\n?/g, "\n").trim();
+  const opening = "<USER_REQUEST>", closing = "</USER_REQUEST>";
+  if (trimmed.startsWith(opening) && trimmed.endsWith(closing)) {
+    trimmed = trimmed.slice(opening.length, -closing.length).trim();
+  }
   if (!trimmed.startsWith('{"type":"peer_') || !trimmed.endsWith("}")) return null;
   let obj: Record<string, unknown>;
   try {
@@ -66,8 +70,18 @@ export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelo
     return null;
   }
   const keys = Object.keys(obj);
+  // JSON.parse keeps only the last duplicate. Both wire shapes are flat objects of five strings.
+  // Count structural colons, not those in escaped text or a sender's terminal address.
+  if (keys.length !== 5 || keys.some(key => typeof obj[key] !== "string")) return null;
+  let fields = 0, quoted = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (quoted && ch === "\\") i++;
+    else if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === ":") fields++;
+  }
+  if (fields !== keys.length) return null;
   if (obj.type === "peer_message") {
-    if (keys.length !== 5) return null;
     const { id, from, text, replyVia } = obj;
     if (
       typeof id !== "string" ||
@@ -82,7 +96,6 @@ export function parsePeerProtocolEnvelope(raw: string): ParsedPeerProtocolEnvelo
     return { kind: "peer_message", id, from, text };
   }
   if (obj.type === "peer_reply") {
-    if (keys.length !== 5) return null;
     const { replyTo, from, text, note } = obj;
     if (
       typeof replyTo !== "string" ||

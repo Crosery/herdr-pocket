@@ -107,6 +107,7 @@ import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
 import {
   authenticateRequest,
+  sameViewer,
   canMutateTeaFederationConfig,
   readHttpBody as readBody,
   readHttpJson as readJson,
@@ -151,6 +152,7 @@ import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginR
 import { PluginCapabilityLearner } from "./assistant/pluginCapabilityLearner.ts";
 import { PluginModelCatalogService } from "./assistant/pluginModelCatalog.ts";
 import { handlePluginSetupRoutes } from "./assistant/pluginSetupRoutes.ts";
+import { registerPluginChat } from "./assistant/pluginChatSetup.ts";
 import { handlePluginModelRoutes } from "./assistant/pluginModelRoutes.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
@@ -2855,11 +2857,15 @@ export class Relay {
   }
 
   private async handleAssistant(req: IncomingMessage, res: ServerResponse, path: string, auth: Device | "admin"): Promise<void> {
+    const authenticate = () => this.authenticate(req, new URL(req.url ?? path, "http://relay"));
+    const authorized = () => sameViewer(auth, authenticate());
+    const recheckViewer = () => { if (!authorized()) throw new ConfigError(401, "unauthorized", "设备权限已失效"); };
+    const setup = { config: this.config, store: this.store, assistant: this.assistant, runtime: this.assistantPluginRuntime, catalogService: this.pluginModelCatalog };
     if (req.method === "GET" && path === "/v1/assistant") { sendJson(res, 200, this.assistant.state()); return; }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
       await handleAssistantMessagesHttp({
         req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
-        recheckViewer: () => {},
+        recheckViewer, onDirectItem: (body, item) => registerPluginChat(setup, req, auth, body, item),
         resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
       });
       return;
@@ -2867,10 +2873,7 @@ export class Relay {
     if (path === "/v1/assistant/queue") {
       await handleAssistantQueueHttp({
         req, res, auth, assistant: this.assistant, readJson, sendJson,
-        recheckViewer: () => {
-          const cur = this.authenticate(req, new URL(req.url ?? path, "http://relay"));
-          if (!cur || (cur !== "admin" && cur.kind !== "viewer")) throw new ConfigError(401, "unauthorized", "设备权限已失效");
-        },
+        recheckViewer,
         resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
       });
       return;
@@ -2977,17 +2980,12 @@ export class Relay {
       return;
     }
     if (await handlePluginModelRoutes({ req, res, path, catalogService: this.pluginModelCatalog, capabilityLearner: this.pluginCapabilityLearner, readJson, sendJson, sendError })) return;
-    const authenticate = () => this.authenticate(req, new URL(req.url ?? path, "http://relay"));
-    const authorized = () => {
-      const current = authenticate();
-      return auth === "admin" ? current === "admin" : !!current && current !== "admin" && current.kind === "viewer" && current.id === auth.id;
-    };
     if (await this.assistant.handleProjectBotHttp({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError, authorized,
     })) return;
     if (await handlePluginSetupRoutes({
-      req, res, path, auth, authenticate, config: this.config, store: this.store, runtime: this.assistantPluginRuntime, assistant: this.assistant,
-      devices: () => this.devices(), catalogService: this.pluginModelCatalog, readComputerUse: deviceId => this.callHost(deviceId, "cu.status", {}),
+      req, res, path, auth, authenticate, ...setup,
+      devices: () => this.devices(), readComputerUse: deviceId => this.callHost(deviceId, "cu.status", {}),
       onConfigSaved: id => {
         this.pluginModelCatalog.triggerBackgroundRefresh(id, true);
         this.events.record({ kind: "config", level: "info", msg: `updated plugin ${id} params` });

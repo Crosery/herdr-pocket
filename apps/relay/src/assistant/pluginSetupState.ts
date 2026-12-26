@@ -1,6 +1,6 @@
 /** Only the reviewed registry can grant a setup action. Never resolve a pack by display name. */
 import {
-  ACTION_CHAIN_PLUGIN_ID, PLUGIN_SDK_VERSION, getOfficialAssistantPluginMeta,
+  ACTION_CHAIN_PLUGIN_ID, PLUGIN_SDK_VERSION, PLUGIN_SETUP_LOCAL_RUNTIME_IDS, getOfficialAssistantPluginMeta,
   type AssistantPluginId, type ComputerUseStatus, type Device, type PluginSetupDiagnosis,
 } from "@herdr-pocket/protocol";
 import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
@@ -28,7 +28,7 @@ export interface PluginSetupContext {
 }
 
 const SETUP_POLICY_VERSION = 1;
-const localIds = new Set(["computer-use", "ai-browser"]);
+const localIds = new Set<string>(PLUGIN_SETUP_LOCAL_RUNTIME_IDS);
 
 /** Fail closed on unreviewed IDs, code replacement, graph cycles and unknown versions. */
 function checkedCatalog(ctx: PluginSetupContext, id: string, path = new Set<string>()): string[] {

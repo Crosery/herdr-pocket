@@ -112,9 +112,11 @@ import {
 import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
 import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts";
+import { accumulateTurnUsage, usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
+import { chatPluginTool, takePluginChat, type PluginChatTurn } from "./pluginChatSetup.ts";
+import { isPluginChatTool, matchesPluginRequest, sanitizePluginCall, SETUP_PLUGIN } from "./pluginChatIntent.ts";
 import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import {
-  buildLlmUsage,
   formatPromptCacheKey,
   sortToolsDeterministically,
   type ContentBlock,
@@ -301,7 +303,7 @@ import {
   CALENDAR_TRIGGER_TOOLS,
   describeRelayToolRunningTitle,
   READ_ONLY_TOOLS,
-  selectToolsForTurn,
+  selectToolsForTurn, toolsForPluginChat,
   WAKE_TOOLS,
 } from "./toolRegistry.ts";
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
@@ -495,6 +497,7 @@ export interface Asker {
 
 /** One run of the model: what it is for and what it really did. */
 interface Turn {
+  pluginChat?: PluginChatTurn;
   outreach?: WakeOutreach;
   replyTurnId?: string;
   ownerDelivery?: OwnerDeliveryIntent;
@@ -621,33 +624,6 @@ interface TurnMetrics {
   configuredEffort?: string;
   effectiveEffort?: string;
   usage?: LlmUsage;
-}
-
-function accumulateTurnUsage(prev: LlmUsage | undefined, next: LlmUsage | undefined): LlmUsage | undefined {
-  if (!next) return prev;
-  if (!prev) return { ...next };
-  return buildLlmUsage({
-    inputTokens: prev.inputTokens + next.inputTokens,
-    cachedTokens: prev.cachedTokens + next.cachedTokens,
-    cacheCreationTokens: prev.cacheCreationTokens + next.cacheCreationTokens,
-    outputTokens: prev.outputTokens + next.outputTokens,
-  });
-}
-
-function usageTelemetryData(usage: LlmUsage | undefined): Record<string, number> {
-  if (!usage) return {};
-  return {
-    inputTokens: usage.inputTokens,
-    cachedTokens: usage.cachedTokens,
-    cacheCreationTokens: usage.cacheCreationTokens,
-    outputTokens: usage.outputTokens,
-    cacheHitPct: usage.cacheHitPct,
-  };
-}
-
-function usageLogSuffix(usage: LlmUsage | undefined): string {
-  if (!usage) return "";
-  return ` in=${usage.inputTokens} cached=${usage.cachedTokens} (${usage.cacheHitPct}%)`;
 }
 
 /** Max characters forwarded from compacted owner messages into SideAssistant memory distillation during handoff. */
@@ -3443,6 +3419,9 @@ export class Assistant {
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
     const asked = internalWakePrompt ?? (resumeEntry?.text?.trim() || latestUser?.text?.trim() || (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : ""));
     const turnSourceDevice = internalWakePrompt ? undefined : latestUser?.sourceDevice;
+    const pluginChat = !isSyntheticWake && !mailboxEntryId ? takePluginChat(latestUser, controller.signal, () =>
+      !this.closed && this.clearSeq === turnClearSeq && this.activeForegroundTurn === turnHandle &&
+      this.items.findLast(item => item.role === "user") === latestUser) : undefined;
     try {
       const bgReply = isSyntheticWake ? null : this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
       if (bgReply !== null) return;
@@ -3453,6 +3432,7 @@ export class Assistant {
           : this.messagesFromThread();
       const run = await this.run(runMessages, {
         occasion: "text",
+        pluginChat,
         ownerDelivery: !isSyntheticWake && latestUser?.origin?.channel === "app" &&
           latestUser.origin.direction === "inbound" && latestUser.origin.chatType === "dm" ? ownerDeliveryIntent(asked) : undefined,
         reportBusy: true,
@@ -3465,7 +3445,7 @@ export class Assistant {
           excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
           at: this.now(),
         },
-        onDraft: (text, steps, meta) => {
+        onDraft: pluginChat?.intent ? undefined : (text, steps, meta) => {
           if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
           this.put({
             id: draftId,
@@ -3508,6 +3488,7 @@ export class Assistant {
         role: "assistant",
         text: said,
         steps: run.steps,
+        ...(pluginChat?.receipt?.setupCard ? { setupCard: pluginChat.receipt.setupCard } : {}),
         ...(run.attachments?.length ? { attachments: run.attachments } : {}),
         ...(run.thinking ? { thinking: run.thinking } : {}),
         thinkingStreaming: false,
@@ -3925,6 +3906,7 @@ export class Assistant {
     messages: Msg[],
     opts: {
       occasion: Occasion;
+      pluginChat?: PluginChatTurn;
       outreach?: WakeOutreach;
       ownerDelivery?: OwnerDeliveryIntent;
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
@@ -4134,6 +4116,7 @@ export class Assistant {
     const liveSourceDevice = refreshLiveAssistantSourceDevice(opts.sourceDevice, this.host.devices());
     const senderDeviceContext = formatAssistantSourceDeviceContext(liveSourceDevice);
     const turn: Turn = {
+      pluginChat: opts.pluginChat,
       outreach: opts.occasion === "woken" ? opts.outreach ?? new WakeOutreach() : undefined,
       replyTurnId: opts.draftItemId ?? newId("reply"),
       ownerDelivery: opts.ownerDelivery,
@@ -4226,7 +4209,7 @@ export class Assistant {
         unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
       });
-      return sortToolsDeterministically(tiered);
+      return sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat));
     };
     const tools = resolveCurrentTools();
     let rounds = resolveTurnRoundBudget({
@@ -4864,9 +4847,21 @@ export class Assistant {
       }
       turn.outreach?.nextRound();
       currentRound = round;
-      const res = await answer();
+      const modelAnswer = await answer();
+      const res = { ...modelAnswer, content: modelAnswer.content.map(sanitizePluginCall) };
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
+      if (turn.pluginChat?.intent) {
+        const request = turn.pluginChat.intent;
+        if (!matchesPluginRequest(calls, request)) return finish("这次操作和你指定的插件不一致，没有改动。");
+        if (!calls.length) {
+          // The current user asked for this exact operation. Don't substitute an unverified model claim.
+          const checked = await this.tool(SETUP_PLUGIN, { pluginId: request.pluginId }, turn);
+          used.push(SETUP_PLUGIN);
+          if (checked.step) steps.push(checked.step);
+          return finish(turn.pluginChat.receipt?.summary ?? "未能核实插件状态。");
+        }
+      }
       if (!calls.length) {
         if (
           round < rounds - 1 &&
@@ -5041,6 +5036,7 @@ export class Assistant {
           }
         }
       }
+      if (turn.pluginChat?.intent && turn.pluginChat.receipt) return finish(turn.pluginChat.receipt.summary);
       const roundSig = calls
         .map((c) => `${c.name}:${JSON.stringify(c.input ?? {})}`)
         .join("|");
@@ -5464,6 +5460,8 @@ export class Assistant {
     input: Record<string, unknown>,
     turn: Turn,
   ): Promise<{ out: string; step?: string; images?: Array<{ mimeType: string; data: string }> }> {
+    if (isPluginChatTool(name)) return chatPluginTool(name, input,
+      turn.occasion === "text" && !turn.isBackgroundTask && !turn.origin ? turn.pluginChat : undefined);
     if (
       !turn.isBackgroundTask &&
       this.busy &&
