@@ -28,6 +28,7 @@ import {
   type ConvEvent,
 } from "@herdr-pocket/protocol";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
+import { hasPendingMobileQueueWork } from "./mobileRenderStability.ts";
 import type { Attachment } from "./attach";
 import { markMobilePendingDelivery } from "./mobileChatDedup";
 import { forgetAllForAgent, sendOut, useCapturedCommands, type SendResult } from "./outbox";
@@ -699,9 +700,8 @@ export function runDrainTick(): void {
   const now = Date.now();
   const qState = useMobileQueue.getState();
   const live = useLive.getState();
-  if (live.link === "idle" && Object.keys(live.agents).length === 0) {
-    clearAllMobileSessionEvents();
-  }
+  if (live.link === "idle" && Object.keys(live.agents).length === 0) clearAllMobileSessionEvents();
+  if (!hasPendingMobileQueueWork({ dispatchStateSize: dispatchState.size, byAgent: qState.byAgent, pendingSwitchByAgent: qState.pendingSwitchByAgent })) return;
   const all = Object.values(live.agents).flat();
   const byKey = new Map(all.map((a) => [a.key, a]));
 

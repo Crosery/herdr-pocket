@@ -11,7 +11,7 @@ import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, Device } from "@herdr-pocket/protocol";
-import { ConnectionBanner, SpaceBadge } from "../agents";
+import { ConnectionBanner, openAgent, SpaceBadge } from "../agents";
 import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
@@ -197,8 +197,7 @@ export function ExperimentalSessionsHub() {
   const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: null, statusFilter: null, isOnline });
 
   const openSession = useCallback((agent: Agent) => {
-    Keyboard.dismiss();
-    router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode } });
+    openAgent(agent.key, !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode);
   }, [defaultAgentMode]);
 
   const toggleFold = useCallback((key: string) => {

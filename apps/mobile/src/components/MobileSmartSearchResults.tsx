@@ -36,6 +36,7 @@ import {
 } from "../lib/mobileSmartSearch";
 import { agentSpace, agentTitle, relTime } from "../lib/format";
 import { harnessLook } from "../lib/harness";
+import { shouldBuildSmartSearchIndex } from "../lib/mobileRenderStability";
 import { call } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
@@ -44,6 +45,13 @@ import { StatusIndicatorGlyph, type StatusIndicatorGlyphState } from "./StatusIn
 import { EmptyState, HarnessAvatar } from "./ui";
 
 const EMPTY_REMOTE_HITS: readonly RemotePaletteContentHitLike[] = [];
+const EMPTY_AGENT_LOOKUP = new Map<string, Agent>();
+const EMPTY_DEVICE_NAMES: Record<string, string | undefined> = {};
+const EMPTY_SMART_SEARCH_INDEX = {
+  agentByKey: EMPTY_AGENT_LOOKUP,
+  agentBySessionKey: EMPTY_AGENT_LOOKUP,
+  deviceNameById: EMPTY_DEVICE_NAMES,
+};
 const SEARCH_ROW_MIN_HEIGHT = 54;
 const SEARCH_SECTION_GAP = 14;
 const SEARCH_HIGHLIGHT_RADIUS = 3;
@@ -85,8 +93,10 @@ export function useMobileSmartSearch({
 }: UseMobileSmartSearchParams): UseMobileSmartSearchReturn {
   const qc = useQueryClient();
   const trimmed = query.trim();
+  const indexActive = shouldBuildSmartSearchIndex(trimmed);
 
   const { agentByKey, agentBySessionKey, deviceNameById } = useMemo(() => {
+    if (!indexActive) return EMPTY_SMART_SEARCH_INDEX;
     const byKey = new Map<string, Agent>();
     const bySess = new Map<string, Agent>();
     for (let i = 0; i < agents.length; i++) {
@@ -99,7 +109,7 @@ export function useMobileSmartSearch({
       if (d?.name) names[id] = d.name;
     }
     return { agentByKey: byKey, agentBySessionKey: bySess, deviceNameById: names };
-  }, [agents, devices]);
+  }, [agents, devices, indexActive]);
 
   // Stage 1: Synchronous (<2ms, 0 RPC) cached conversation + agent.preview search
   const cachedHits = useMemo<MobileMessageSearchHit[]>(() => {

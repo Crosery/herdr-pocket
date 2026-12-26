@@ -9,7 +9,7 @@
  * - Never freezes on user idle; pauses cleanly on app background or OS reduced-motion.
  * - Visual picker renders ONLY the 4 live glyphs per card with ZERO visible scheme names.
  */
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import { AccessibilityInfo, Animated, AppState, Easing, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
@@ -20,6 +20,7 @@ import {
   type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
 import { pushGlobalAppearanceSettings } from "../lib/assistant";
+import { createSharedMotionStateController } from "../lib/mobileRenderStability";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -38,32 +39,36 @@ const SECTOR_SPIN_MS = 2200;
 const ARC_SPIN_MS = 900;
 const SPARK_HALF_MS = 900;
 
-function useWorkingMotionEnabled(active: boolean): boolean {
-  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
-
-  useEffect(() => {
-    if (!active) return;
+const sharedWorkingMotion = createSharedMotionStateController({
+  getInitialAppActive: () => AppState.currentState === "active",
+  subscribeAppActive: (onChange) => {
     const appSub = AppState.addEventListener("change", (next) => {
-      setAppActive(next === "active");
+      onChange(next === "active");
     });
-    let mounted = true;
+    return () => appSub.remove();
+  },
+  readReduceMotion: () =>
     AccessibilityInfo.isReduceMotionEnabled()
-      .then((val) => {
-        if (mounted) setReducedMotion(Boolean(val));
-      })
-      .catch(() => undefined);
+      .then((val) => Boolean(val))
+      .catch(() => false),
+  subscribeReduceMotion: (onChange) => {
     const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
-      setReducedMotion(Boolean(val));
+      onChange(Boolean(val));
     });
-    return () => {
-      mounted = false;
-      appSub.remove();
-      motionSub.remove();
-    };
-  }, [active]);
+    return () => motionSub.remove();
+  },
+});
 
-  return active && appActive && !reducedMotion;
+const noopMotionSubscribe = () => () => {};
+const getDisabledMotionSnapshot = () => false;
+
+function useWorkingMotionEnabled(active: boolean): boolean {
+  const getSnapshot = active ? sharedWorkingMotion.getSnapshot : getDisabledMotionSnapshot;
+  return useSyncExternalStore(
+    active ? sharedWorkingMotion.subscribe : noopMotionSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
 }
 
 const CheckPathSvg = memo(function CheckPathSvg({ size, color, strokeWidth = 2.1 }: { size: number; color: string; strokeWidth?: number }) {

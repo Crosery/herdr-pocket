@@ -62,6 +62,7 @@ export function ExperimentalSessionChrome({
   menuIcon,
   onSelectTab,
   onOpenPortals,
+  onBack,
   onTriggerComposerCommand,
 }: {
   agent: Agent;
@@ -79,6 +80,7 @@ export function ExperimentalSessionChrome({
   menuIcon?: ReactNode;
   onSelectTab: (next: SessionDetailTab) => void;
   onOpenPortals: () => void;
+  onBack?: () => void;
   onTriggerComposerCommand: (kind: "model" | "thinking" | "usage") => void;
 }) {
   const p = usePalette();
@@ -106,6 +108,15 @@ export function ExperimentalSessionChrome({
     );
   }, [agentsByHost, agent.key]);
 
+  const navigateBack = () => {
+    if (onBack) {
+      onBack();
+      return;
+    }
+    if (router.canGoBack()) router.back();
+    else router.replace("/agents");
+  };
+
   const handleEndSession = async () => {
     if (ending) return;
     setEnding(true);
@@ -113,8 +124,7 @@ export function ExperimentalSessionChrome({
     try {
       await call(agent.deviceId, "terminal.kill", { agent: agent.key });
       setConfirmEndOpen(false);
-      if (router.canGoBack()) router.back();
-      else router.replace("/agents");
+      navigateBack();
     } catch (err) {
       setEndError((err as Error).message || "结束会话失败");
     } finally {
@@ -144,10 +154,7 @@ export function ExperimentalSessionChrome({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回"
-          onPress={() => {
-            if (router.canGoBack()) router.back();
-            else router.replace("/agents");
-          }}
+          onPress={navigateBack}
           style={({ pressed }) => ({
             width: 36,
             height: 36,

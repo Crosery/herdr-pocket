@@ -14,6 +14,7 @@ import type { Agent, Device } from "@herdr-pocket/protocol";
 import { decideAction, useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -209,10 +210,9 @@ export function ExperimentalAssistantHub({
   };
 
   const openAgentRoute = (agent: Agent, tab: "chat" | "files" = "chat") => {
-    Keyboard.dismiss();
     setWorkspaceOpen(false);
     setNeedsSheetOpen(false);
-    router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab } });
+    openAgentGuarded(router, { key: agent.key, tab });
   };
 
   return (
@@ -408,7 +408,7 @@ export function ExperimentalAssistantHub({
                       </Pressable>
                     </View>
                   ) : item.agentKey ? (
-                    <Pressable onPress={() => { setNeedsSheetOpen(false); router.push({ pathname: "/agent/[key]", params: { key: item.agentKey!, tab: "chat" } }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
+                    <Pressable onPress={() => { setNeedsSheetOpen(false); openAgentGuarded(router, { key: item.agentKey!, tab: "chat" }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
                       <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>{actionLabel}</Text>
                     </Pressable>
                   ) : (

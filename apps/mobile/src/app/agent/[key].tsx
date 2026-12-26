@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } 
 import { Pressable, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
+import { router, Stack, useLocalSearchParams, useNavigation, type ErrorBoundaryProps } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -34,6 +34,7 @@ import {
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
+import { goBackFromAgentDetail, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
@@ -88,10 +89,7 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
               </PocketButton>
               <PocketButton
                 variant="soft"
-                onPress={() => {
-                  if (router.canGoBack()) router.back();
-                  else router.replace("/");
-                }}
+                onPress={() => goBackFromAgentDetail(router, "/")}
               >
                 返回
               </PocketButton>
@@ -163,6 +161,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
+  const navigation = useNavigation();
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
@@ -188,6 +187,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   );
   useEffect(() => {
     recordMobileFocusPosition({ workbenchMode: "work", selectedAgentKey: agent.key });
+    return () => releaseAgentOpenGuard();
   }, [agent.key]);
   useEffect(() => {
     if (!syncedAgentMode) return;
@@ -216,9 +216,13 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     setTab("chat");
     setComposerCommand((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
   }, [setTab]);
+  const openTerminalTab = useCallback(() => setTab("terminal"), [setTab]);
   const handleRewindToMessage = useCallback((eventId: string) => {
     setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
+  const handleBack = useCallback(() => {
+    goBackFromAgentDetail(router, "/agents", navigation);
+  }, [navigation]);
   const { items: portalItems, refresh: refreshPortals } = useAgentPortals(agent.deviceId, agent.key);
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalFocus, setPortalFocus] = useState<PortalItem | null>(null);
@@ -300,6 +304,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             setPortalFocus(null);
             setPortalOpen(true);
           }}
+          onBack={handleBack}
           onTriggerComposerCommand={triggerComposerCommand}
         />
       ) : null}
@@ -401,7 +406,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                 active={tab === "chat"}
                 bottomInset={0}
                 childCount={subs}
-                onSwitchToTerminal={() => setTab("terminal")}
+                onSwitchToTerminal={openTerminalTab}
                 onOpenFile={handleOpenFile}
                 onRewindToMessage={handleRewindToMessage}
               />
@@ -444,7 +449,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             agent={agent}
             bottomInset={insets.bottom}
             mode={tab}
-            onOpenTerminal={() => setTab("terminal")}
+            onOpenTerminal={openTerminalTab}
             rewindRequest={rewindRequest}
             composerCommand={composerCommand}
           />

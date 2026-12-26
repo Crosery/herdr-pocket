@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { TextInput, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
@@ -11,11 +11,11 @@ import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { PocketButton } from "./pocket";
 
-export function PeerMessageRow({ row }: { row: PeerRow }) {
+export const PeerMessageRow = memo(function PeerMessageRow({ row }: { row: PeerRow }) {
   const p = usePalette();
-  const agents = useLive((s) => s.agents);
-  const target = resolvePeerAgent(row.peer.sender, agents);
-  const label = peerLabel(row.peer, agents);
+  const targetKey = useLive((s) => resolvePeerAgent(row.peer.sender, s.agents)?.key ?? null);
+  const label = useLive((s) => peerLabel(row.peer, s.agents));
+  const target = targetKey !== null;
   const latest = row.messages.at(-1)!;
   const more = row.messages.length > 1 || latest.text.length > 60 || latest.text.includes("\n");
   const defaultExpanded = row.messages.length === 1 && latest.text.length <= 480 && latest.text.split("\n").length <= 8;
@@ -79,8 +79,9 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
           onLongPress={() => { if (target && current()) setReply(!reply); }}
           style={{ width: MOBILE_ACTION_SIZE, flexGrow: 1, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: MOBILE_ACTION_SIZE }}
           onPress={() => {
-            if (target && current())
-              router.push({ pathname: "/agent/[key]", params: { key: target.key, tab: "chat" } });
+            const live = target ? current() : undefined;
+            if (live)
+              router.push({ pathname: "/agent/[key]", params: { key: live.key, tab: "chat" } });
           }}
         >
           <MaterialCommunityIcons name="robot-outline" color={p.muted} size={15} />
@@ -156,4 +157,4 @@ export function PeerMessageRow({ row }: { row: PeerRow }) {
       )}
     </View>
   );
-}
+});
