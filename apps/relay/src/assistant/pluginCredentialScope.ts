@@ -1,5 +1,5 @@
 import {
-  getOfficialAssistantPluginMeta, type AssistantPluginConfigPatch, type AssistantPluginDefinition,
+  getOfficialAssistantPluginMeta, type AssistantPluginConfigPatch, type AssistantPluginDefinition, type AssistantPluginConfigView,
   type AssistantPluginHealth, type PluginConfigField,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
@@ -50,13 +50,48 @@ export function resolveContextConfig(
   return { ...saved, values, secrets: { ...(inherit ? saved.secrets : {}), ...draft?.secrets } };
 }
 
+/** Audited offline implementations, not a default for future SDK packs. A linked cloud
+ * enhancement still requires separate review before enabling a pack through chat. */
+export const LOCAL_SDK_FEATURES: ReadonlySet<string> = new Set([
+  "sticker-studio", "diagram-craft", "doc-digest", "translate-pro",
+]);
+
+export function publicPluginView(
+  pluginId: string,
+  raw: Pick<PluginRuntimeConfigSlice, "values" | "secrets">,
+  effective: PluginRuntimeConfigSlice,
+  updatedAt?: number,
+): AssistantPluginConfigView {
+  const values: AssistantPluginConfigView["values"] = {};
+  const secrets: AssistantPluginConfigView["secrets"] = {};
+  for (const field of getOfficialAssistantPluginMeta(pluginId)?.configFields ?? []) {
+    if (field.type === "secret") {
+      const opened = raw.secrets[field.key];
+      secrets[field.key] = opened
+        ? { set: true, hint: opened.length > 4 ? opened.slice(-4) : null }
+        : { set: false, hint: null };
+    } else if (Object.hasOwn(raw.values, field.key)) {
+      values[field.key] = raw.values[field.key]!;
+    } else if (field.defaultValue !== undefined) {
+      values[field.key] = field.defaultValue;
+    }
+  }
+  return {
+    values, secrets,
+    ...(effective.inheritedFromAssistant ? {
+      inheritedFromAssistant: true, effectiveProviderLabel: effective.effectiveProviderLabel,
+    } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
 export function healthDetails(
   config: PluginRuntimeConfigSlice, def: AssistantPluginDefinition, enabled: Partial<Record<string, boolean>>,
   result: AssistantPluginHealth,
 ): Partial<AssistantPluginHealth> {
   const meta = ASSISTANT_SDK_PLUGINS.includes(def) ? getOfficialAssistantPluginMeta(def.manifest.id) : undefined;
   const local = meta && result.ok && result.state === "ready" &&
-    (meta.supportsLocalFallback || ["diagram-craft", "doc-digest", "translate-pro"].includes(meta.id));
+    LOCAL_SDK_FEATURES.has(meta.id);
   const details: Partial<AssistantPluginHealth> = {
     verificationLevel: local ? "local_ready" : "static_config",
   };

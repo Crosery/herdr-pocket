@@ -61,7 +61,7 @@ import type { Store } from "../store.ts";
 import { isBlockedIp } from "./plugins.ts";
 import type { LlmTarget } from "./llm.ts";
 import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
-import { exposesPluginSecret, trimBaseUrl } from "./pluginCredentialScope.ts";
+import { exposesPluginSecret, publicPluginView, trimBaseUrl } from "./pluginCredentialScope.ts";
 import {
   assistantDecision, CLOUD_MEDIA_PLUGINS, decisionBinding, pluginBinding,
   resolveMediaConfig, trustedAssistantTarget, type AssistantDecisionAccess,
@@ -419,6 +419,7 @@ function isValidConnectorSecretRecord(raw: unknown): raw is ConnectorSecretRecor
 type SavedConnectorSecrets = Record<string, { sealed: Sealed; updatedAt: number; updatedBy: string }>;
 
 interface SavedPluginConfigEntry {
+  preferAssistant?: true; // a subsequent manual save drops the preference, not the preserved model
   values: Record<string, string | number | boolean>;
   secrets: Record<string, Sealed>;
   updatedAt: number;
@@ -1276,39 +1277,31 @@ export class ConfigStore {
 
   getEffectivePluginConfig(pluginId: string): PluginRuntimeConfigSlice {
     const raw = this.getPluginConfigRaw(pluginId);
-    if (!CLOUD_MEDIA_PLUGINS.some(id => id === pluginId) || raw.secrets.apiKey || raw.values.baseUrl || raw.values.model) return raw;
-    // An unreadable explicit seal must not silently switch billing to the assistant.
-    if (this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY)?.[pluginId]?.secrets.apiKey) return raw;
+    if (!CLOUD_MEDIA_PLUGINS.some(id => id === pluginId) || raw.secrets.apiKey || raw.values.baseUrl) return raw;
+    const entry = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY)?.[pluginId];
+    // Even an unreadable seal is an explicit tenant boundary.
+    if (entry?.secrets.apiKey || (raw.values.model && !entry?.preferAssistant)) return raw;
+    if (entry?.preferAssistant) delete raw.values.model;
     return resolveMediaConfig(pluginId, raw, this.currentPluginProvider());
   }
 
-  getPluginConfigView(pluginId: string): AssistantPluginConfigView {
+  /** Only a disabled, model-only draft can fall back. No credentials, URLs or user values are rewritten. */
+  preferAssistantModel(pluginId: string, by: string, commit: boolean): boolean {
+    if (!CLOUD_MEDIA_PLUGINS.some(id => id === pluginId)) return false;
     const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
     const entry = saved[pluginId];
-    const meta = getOfficialAssistantPluginMeta(pluginId);
-    const values: Record<string, string | number | boolean> = {};
-    const secrets: Record<string, { set: boolean; hint: string | null }> = {};
+    if (!entry?.values.model || entry.preferAssistant || Object.keys(entry.secrets).length ||
+        Object.keys(entry.values).some(key => key !== "model")) return false;
+    if (!resolveMediaConfig(pluginId, { values: {}, secrets: {} }, this.currentPluginProvider()).inheritedFromAssistant) return false;
+    if (commit) this.store.putSetting(PLUGIN_CONFIGS_KEY, {
+      ...saved, [pluginId]: { ...entry, preferAssistant: true, updatedAt: Date.now(), updatedBy: by },
+    });
+    return true;
+  }
 
-    for (const field of meta?.configFields ?? []) {
-      if (field.type === "secret") {
-        const opened = entry?.secrets?.[field.key] ? this.sealer.open(entry.secrets[field.key]) : undefined;
-        secrets[field.key] = opened
-          ? { set: true, hint: opened.length > 4 ? opened.slice(-4) : null }
-          : { set: false, hint: null };
-      } else if (entry?.values && Object.hasOwn(entry.values, field.key)) {
-        values[field.key] = entry.values[field.key]!;
-      } else if (field.defaultValue !== undefined) {
-        values[field.key] = field.defaultValue;
-      }
-    }
-    const effective = this.getEffectivePluginConfig(pluginId);
-    return {
-      values, secrets,
-      ...(effective.inheritedFromAssistant ? {
-        inheritedFromAssistant: true, effectiveProviderLabel: effective.effectiveProviderLabel,
-      } : {}),
-      ...(entry?.updatedAt ? { updatedAt: entry.updatedAt } : {}),
-    };
+  getPluginConfigView(pluginId: string): AssistantPluginConfigView {
+    const entry = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY)?.[pluginId];
+    return publicPluginView(pluginId, this.getPluginConfigRaw(pluginId), this.getEffectivePluginConfig(pluginId), entry?.updatedAt);
   }
 
   getPluginConfigViews(): Record<string, AssistantPluginConfigView> {

@@ -23,6 +23,7 @@ import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
 import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";
+import { CHAT_PLUGIN_IDS, DIAGNOSE_PLUGIN, SETUP_PLUGIN, type PluginChatIntent } from "./pluginChatIntent.ts";
 import { herdrCommandList, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -54,6 +55,7 @@ export const WAKE_TOOLS = new Set([
 ]);
 
 export const READ_ONLY_TOOLS = new Set([
+  DIAGNOSE_PLUGIN,
   "list_agents", "list_devices", "read_agent", "list_files", "read_file",
   "list_launchers", "list_agent_models", "list_spaces", "search_sessions",
   "list_sessions", "read_session", "usage", "quotas", "alerts", "costs",
@@ -228,6 +230,21 @@ const SOURCE_KINDS = ["chat", "voice", "agent_turn", "calendar_task", "notice", 
 const TASK_STATUSES = ["todo", "doing", "review", "done"] as const;
 const TASK_PRIORITIES = ["p0", "p1", "p2"] as const;
 const TASK_EXECUTORS = ["human", "assistant"] as const;
+
+/** These are not sticky builtins: only a verified foreground message gets them.
+ * Explicit setup requests have no browser, shell, media generation or delegation tools. */
+export function toolsForPluginChat(tools: ToolDef[], chat?: { intent?: PluginChatIntent }): ToolDef[] {
+  if (!chat) return tools;
+  const diagnose: ToolDef = {
+    name: DIAGNOSE_PLUGIN, description: "只读检查插件就绪程度和缺项。省略 pluginId 可列出官方插件，不联网。",
+    input_schema: { ...OBJ({ pluginId: E(CHAT_PLUGIN_IDS) }), additionalProperties: false },
+  };
+  if (!chat.intent) return [...tools, diagnose];
+  return [diagnose, {
+    name: SETUP_PLUGIN, description: "按用户本次直接要求办理指定插件。只传插件 ID，其他步骤由服务端核验或出确认卡。",
+    input_schema: { ...OBJ({ pluginId: E([chat.intent.pluginId]) }, ["pluginId"]), additionalProperties: false },
+  }];
+}
 
 /** Builds the complete built-in tool schema array, splicing in the `computer_act` definition from `assistant.ts`. */
 export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
@@ -630,6 +647,8 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
 }
 
 export function describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
+  if (name === DIAGNOSE_PLUGIN) return "检查插件配置";
+  if (name === SETUP_PLUGIN) return "核对插件设置";
   const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";
   if (name === "browser_act") {
     const op = typeof input.op === "string" ? input.op.trim().toLowerCase() : "";

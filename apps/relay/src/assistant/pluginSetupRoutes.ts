@@ -1,10 +1,10 @@
-/** Viewer settings routes. There is intentionally no assistant tool or chat entry point. */
+/** Interactive viewer settings routes. In-chat tools never receive the viewer's plan or its authority. */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   parsePluginSetupApplyRequest, parsePluginSetupDiagnoseRequest, parsePluginSetupPrepareRequest,
   type AssistantPluginConfigPatch, type AssistantPluginHealth, type Device, type RpcErrorCode,
 } from "@herdr-pocket/protocol";
-import { DEFAULT_MAX_HTTP_JSON_BODY, extractBearerToken } from "../httpAuth.ts";
+import { DEFAULT_MAX_HTTP_JSON_BODY, extractBearerToken, sameViewer } from "../httpAuth.ts";
 import { ConfigError } from "./configstore.ts";
 import { normalizePlugins } from "./plugins.ts";
 import { applyPluginSetup, preparePluginSetup } from "./pluginSetupPlan.ts";
@@ -25,11 +25,7 @@ interface PluginSetupRoutes extends Omit<PluginSetupContext, "scope" | "actor" |
 const PLUGIN_ACTION = /^\/v1\/assistant\/plugins\/([a-z][a-z0-9-]{1,47})\/(config|test|setup\/(?:diagnose|prepare|apply))$/;
 
 function recheck(deps: PluginSetupRoutes) {
-  const { auth } = deps;
-  const current = deps.authenticate();
-  if (current === "admin" && auth === "admin") return;
-  if (current && current !== "admin" && auth !== "admin" && auth.kind === "viewer" &&
-      current.kind === "viewer" && current.id === auth.id && current.createdAt === auth.createdAt) return;
+  if (sameViewer(deps.auth, deps.authenticate())) return;
   throw new ConfigError(401, "unauthorized", "设备权限已失效");
 }
 

@@ -699,6 +699,12 @@ export class Store {
     return row ? this.toDevice(row) : null;
   }
 
+  /** Recheck a viewer during a deferred foreground action without retaining the bearer. */
+  matchesViewerSession(id: string, createdAt: number, digest: string): boolean {
+    const row = this.getRow(id);
+    return row?.kind === "viewer" && row.created_at === createdAt && row.token_hash === digest;
+  }
+
   getDevice(id: string): Device | null {
     const row = this.getRow(id);
     return row ? this.toDevice(row) : null;

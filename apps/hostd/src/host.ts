@@ -1,3 +1,4 @@
+import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
 import { WorkspaceImports } from "./workspaceImport.ts";
 import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
@@ -76,7 +77,6 @@ import {
   extractTerminalQueuedMessages,
   getRewindCapabilityInfo,
   isAntigravityHarness,
-  isQuestionToolName,
   isQuotaOrRateLimitErrorText,
   isKnownAgentHarness,
   parseAgentKey,
@@ -84,7 +84,6 @@ import {
   rowsChange,
   sanitizePlausibleModelId,
   sanitizeSwarmRosterName,
-  summarizeAskQuestionInput,
   type Agent,
   normalizeSwitchHarness,
   parseTerminalModelAndThinking,
@@ -843,7 +842,7 @@ export class Host {
   /** Screen-verified active inline quota / rate-limit / credits error bound to its CAS raw state signature. */
   private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineQuotaError }>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
-  private liveQuestionToolByAgent = new Map<string, { callId: string; detectedAt: number; prompt?: string }>();
+  private readonly liveQuestionToolByAgent = new LiveQuestions();
   /** Tracks last observed raw `hc` status transition per agent so agents that transition to `idle` get scanned for Ask menus. */
   private lastRawStatusByAgent = new Map<string, { status: AgentStatus; changedAt: number; transitioned?: boolean }>();
   /** Prevents repeated immediate scans on already-settled idle signatures while allowing cold-start rescan until composer settles. */
@@ -2050,9 +2049,6 @@ export class Host {
       for (const k of [...this.inlineQuotaErrorByAgent.keys()]) {
         if (!liveKeys.has(k)) this.inlineQuotaErrorByAgent.delete(k);
       }
-      for (const k of [...this.liveQuestionToolByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.liveQuestionToolByAgent.delete(k);
-      }
       for (const k of [...this.lastRawStatusByAgent.keys()]) {
         if (!liveKeys.has(k)) this.lastRawStatusByAgent.delete(k);
       }
@@ -2073,7 +2069,6 @@ export class Host {
         if (!liveKeys.has(k)) this.agentPortsByKey.delete(k);
       }
     }
-    const LIVE_QUESTION_TOOL_TTL_MS = 15_000;
     const normalized = unifloEnriched.map((a) => {
       let next = a;
       if (next.source === "herdr") {
@@ -2084,25 +2079,7 @@ export class Host {
         } else {
           this.herdrSeenDoneKeys.delete(next.key);
         }
-        const liveQ = this.liveQuestionToolByAgent.get(next.key);
-        if (liveQ) {
-          if (now - liveQ.detectedAt > LIVE_QUESTION_TOOL_TTL_MS || (next.status !== "working" && next.status !== "blocked")) {
-            this.liveQuestionToolByAgent.delete(next.key);
-          } else if (next.status === "working") {
-            next = {
-              ...next,
-              status: "blocked",
-              statusKind: "question",
-              ...(liveQ.prompt && !next.statusNote ? { statusNote: liveQ.prompt } : {}),
-              interaction: {
-                kind: "question",
-                ...(liveQ.prompt ? { prompt: liveQ.prompt } : {}),
-                source: "structured_tool",
-              },
-            };
-          }
-        }
-        return next;
+        return this.liveQuestionToolByAgent.project(next, now) ?? next;
       }
       if (next.source !== "hc") {
         this.liveQuestionToolByAgent.delete(next.key);
@@ -2177,59 +2154,14 @@ export class Host {
         this.falseWorkingByAgent.delete(next.key);
       }
 
-      // Priority 1: Screen-verified active interaction strictly overrides demotion and promotes working/idle Ask menus.
-      const activeInter = this.activeInteractionByAgent.get(next.key);
-      if (activeInter) {
-        if (activeInter.rawSig === rawSig) {
-          this.falseReviewBlockedByAgent.delete(next.key);
-          this.falseWorkingByAgent.delete(next.key);
-          const effectiveKind: Agent["statusKind"] =
-            next.statusKind === "auth" || next.statusKind === "permission"
-              ? next.statusKind
-              : activeInter.interaction.kind;
-          const effectiveInteraction: AgentInteraction =
-            effectiveKind && effectiveKind !== activeInter.interaction.kind
-              ? { ...activeInter.interaction, kind: effectiveKind }
-              : activeInter.interaction;
-          next = {
-            ...next,
-            status: "blocked",
-            statusKind: effectiveKind,
-            ...(effectiveInteraction.prompt && !next.statusNote ? { statusNote: effectiveInteraction.prompt } : {}),
-            interaction: effectiveInteraction,
-          };
-          return next;
-        }
-        this.activeInteractionByAgent.delete(next.key);
-      }
-
-      // Priority 2: Fresh structured question tool call from Uniflo while screen scan catches up.
-      const liveQ = this.liveQuestionToolByAgent.get(next.key);
-      if (liveQ) {
-        if (now - liveQ.detectedAt > LIVE_QUESTION_TOOL_TTL_MS || (next.status !== "working" && next.status !== "blocked")) {
-          this.liveQuestionToolByAgent.delete(next.key);
-        } else if (
-          next.status === "working" ||
-          (next.status === "blocked" &&
-            !next.interaction &&
-            next.statusKind !== "permission" &&
-            next.statusKind !== "auth")
-        ) {
-          this.falseReviewBlockedByAgent.delete(next.key);
-          this.falseWorkingByAgent.delete(next.key);
-          next = {
-            ...next,
-            status: "blocked",
-            statusKind: "question",
-            ...(liveQ.prompt && !next.statusNote ? { statusNote: liveQ.prompt } : {}),
-            interaction: {
-              kind: "question",
-              ...(liveQ.prompt ? { prompt: liveQ.prompt } : {}),
-              source: "structured_tool",
-            },
-          };
-          return next;
-        }
+      // Screen menus outrank structured fallbacks, but a folded count is not an actionable menu.
+      const active = this.activeInteractionByAgent.get(next.key);
+      if (active && active.rawSig !== rawSig) this.activeInteractionByAgent.delete(next.key);
+      const projected = this.liveQuestionToolByAgent.project(next, now, active?.rawSig === rawSig ? active.interaction : undefined);
+      if (projected) {
+        this.falseReviewBlockedByAgent.delete(next.key);
+        this.falseWorkingByAgent.delete(next.key);
+        return projected;
       }
 
       // Priority 3: Screen-verified false-block / false-working demotion bound to CAS raw signature.
@@ -2269,6 +2201,7 @@ export class Host {
     });
     const enriched = this.waits.decorate(normalized);
     const liveKeys = new Set(enriched.map(a => a.key));
+    this.liveQuestionToolByAgent.prune(liveKeys);
     if (this.quietRestoredByAddr.size > 0) {
       const liveHcAddrs = new Set(enriched.filter((a) => a.source === "hc").map((a) => a.localId));
       for (const addr of [...this.quietRestoredByAddr.keys()]) {
@@ -2497,38 +2430,18 @@ export class Host {
         }
       }
     }
-    if (ev.kind === "tool_call") {
-      this.portal.inspectToolCallForPortal(agent, ev.name, ev.input);
-      if (agent.sessionKey === sessionKey && isQuestionToolName(ev.name)) {
-        const callId = ev.call_id || ev.id;
-        const prompt = summarizeAskQuestionInput(ev.input, 96);
-        this.liveQuestionToolByAgent.set(agent.key, {
-          callId,
-          detectedAt: Date.now(),
-          ...(prompt ? { prompt } : {}),
-        });
-        this.publish();
-        void this.refreshScreenQueues();
+    if (ev.kind === "tool_call") this.portal.inspectToolCallForPortal(agent, ev.name, ev.input);
+    const rawSig = this.liveQuestionToolByAgent.get(agent.key)?.async &&
+      (ev.kind === "user_message" || ev.kind === "tool_result") ? this.rawHcSig(agent.localId, agent) : undefined;
+    if (this.liveQuestionToolByAgent.observe(agent, sessionKey, ev, rawSig)) {
+      if (ev.kind !== "tool_call" && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) {
+        this.activeInteractionByAgent.delete(agent.key);
       }
-      return;
+      this.publish();
+      void this.refreshScreenQueues();
     }
-    if (ev.kind === "tool_result" && agent.sessionKey === sessionKey) {
-      const live = this.liveQuestionToolByAgent.get(agent.key);
-      if (live && (!ev.call_id || live.callId === ev.call_id || isQuestionToolName(ev.name))) {
-        this.liveQuestionToolByAgent.delete(agent.key);
-        this.publish();
-        void this.refreshScreenQueues();
-      }
-      return;
-    }
-    if (ev.kind === "turn_end" && agent.sessionKey === sessionKey) {
-      if (this.liveQuestionToolByAgent.delete(agent.key)) {
-        this.publish();
-      }
-      if (agent.status === "working" && agent.harness.toLowerCase() === "antigravity") {
-        this.scheduleInteractionRescan(300);
-      }
-    }
+    if (ev.kind === "turn_end" && agent.sessionKey === sessionKey &&
+        agent.status === "working" && agent.harness.toLowerCase() === "antigravity") this.scheduleInteractionRescan(300);
   }
 
   private scheduleInteractionRescan(delayMs = 300): void {
@@ -5135,9 +5048,8 @@ export class Host {
           }
 
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
-          const detected = rawErrored
-            ? null
-            : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind });
+          const detected = this.liveQuestionToolByAgent.screen(a, beforeRawSig, rawErrored
+            ? null : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind }));
           const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
           if (rawStatus === "idle" || rawStatus === "done") {
             this.scannedIdleSigByAgent.set(a.key, {
@@ -5171,7 +5083,9 @@ export class Host {
             }
           } else {
             if (this.activeInteractionByAgent.delete(a.key)) changed = true;
-            if (this.liveQuestionToolByAgent.has(a.key) && hasIdleComposerScreen(text, rawHarness)) {
+            const pending = this.liveQuestionToolByAgent.get(a.key);
+            if (pending && (!pending.async || (rawStatus !== "working" && rawStatus !== "blocked")) &&
+                !scanStaleByForeground && hasIdleComposerScreen(text, rawHarness)) {
               this.liveQuestionToolByAgent.delete(a.key);
               changed = true;
             }
