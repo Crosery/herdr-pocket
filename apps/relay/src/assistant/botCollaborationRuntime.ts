@@ -2,17 +2,18 @@ import { randomUUID } from "node:crypto";
 import {
   BOT_ANSWER_PREFIX, BOT_HANDOFF_MAX_DEPTH, BOT_MENTION_CONTEXT_AFTER, BOT_MENTION_CONTEXT_BEFORE, PROJECT_BOT_LIMITS,
   extractBotMentions, sliceMentionContext,
-  type BotHandoffRecord, type BotHandoffRequest, type BotRoomRecord,
+  type BotHandoffRecord, type BotHandoffRequest, type BotRoomBusyResponse, type BotRoomDetail, type BotRoomRecord,
   type NeedsYouItem, type NeedsYouOverview, type ProjectBotRecord,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
 import type { BotCollaborationStore } from "./botCollaborationStore.ts";
-import { botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
+import { ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
 import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
+import { directQuestion, directRequestId, type DirectTurn } from "./roomContext.ts";
+import { USER_ORIGIN } from "./botCollaborationRooms.ts";
 
-const USER_ORIGIN = "@viewer"; // Not a legal project id. Only authenticated room posts can use this origin.
-// Use the existing project request envelope for full room transcripts; only an excerpt leaves the room.
+// Groups use excerpts; a direct room validates the complete question before reserving a turn.
 export const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
 const MAX_REQUEST_TEXT = BOT_MENTION_CONTEXT_BEFORE + BOT_MENTION_CONTEXT_AFTER;
 type RoomInput = Pick<BotRoomRecord, "name" | "memberBotIds"> & Partial<Pick<BotRoomRecord, "leadBotId" | "replyMode">>;
@@ -88,6 +89,8 @@ export class BotCollaborationRuntime {
   private readonly services: CollaborationServices;
   private readonly now: () => number;
   private readonly jobs = new Map<string, string>();
+  // Live authorization is intentionally process-local. Recovery never replays an interrupted request.
+  private readonly directAccess = new Map<string, DirectTurn>();
   private closed = false;
 
   constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number) {
@@ -95,19 +98,30 @@ export class BotCollaborationRuntime {
     this.store = projects.collaboration;
     this.services = services;
     this.now = now;
-    this.bridge = new BotExecutionBridge(projects, services, now, job => this.finish(String(job.meta?.runId), resultOf(job)));
+    this.bridge = new BotExecutionBridge(projects, services, now,
+      job => this.finish(String(job.meta?.runId), resultOf(job)), runId => this.directTurn(runId));
     this.recover();
   }
 
   private recover(): void {
     this.store.atomic(() => {
       for (const run of this.store.activeHandoffs()) {
-        this.store.updateHandoff({ ...run, status: "failed", error: "转交被中断，未自动重试" });
+        const direct = run.roomId && this.store.room(run.roomId).kind === "direct";
+        this.store.updateHandoff({ ...run, status: direct ? "unverified" : "failed", error: "转交被中断，未自动重试" });
       }
     });
   }
 
   buildNeedsYouOverview(): NeedsYouOverview { return buildNeedsYouOverview(this.projects, this.services, this.now()); }
+
+  openDirectRoom(id: string): BotRoomDetail {
+    return this.store.openDirectRoom(botId(id), MAX_PROJECT_BOT_BODY_BYTES);
+  }
+
+  private directTurn(runId: string): DirectTurn | undefined {
+    const turn = this.directAccess.get(runId);
+    try { return turn?.authorized() === true ? turn : undefined; } catch { return; }
+  }
 
   createRoom(input: RoomInput): BotRoomRecord {
     const memberBotIds = botIds(input.memberBotIds);
@@ -139,7 +153,7 @@ export class BotCollaborationRuntime {
     while (parentId) {
       const parent = this.store.handoff(parentId);
       if (!parent || parent.toBotId !== sender || parent.roomId !== request.roomId) forbidden("转交来源与上下文不符");
-      if (parent.status === "stopped" || parent.status === "failed" || (room && parent.sequence <= room.stoppedThroughSequence)) {
+      if (parent.status === "stopped" || parent.status === "failed" || parent.status === "unverified" || (room && parent.sequence <= room.stoppedThroughSequence)) {
         conflict("前序转交已停止或失败");
       }
       if (visited.has(parent.fromBotId)) conflict("禁止循环转交");
@@ -152,11 +166,11 @@ export class BotCollaborationRuntime {
     return depth;
   }
 
-  private enqueue(req: BotHandoffRequest, sequence: number, depth: number): BotHandoffRecord {
+  private enqueue(req: BotHandoffRequest, sequence: number, depth: number, directRunId?: string): BotHandoffRecord {
     if (this.closed) conflict("服务正在停止");
-    botTask(this.bot(req.toBotId), { kind: req.kind, text: req.text });
+    if (!directRunId) botTask(this.bot(req.toBotId), { kind: req.kind, text: req.text });
     const now = this.now();
-    const run: BotHandoffRecord = { ...req, runId: randomUUID(), status: "queued", sequence, depth, createdAt: now, updatedAt: now };
+    const run: BotHandoffRecord = { ...req, runId: directRunId ?? randomUUID(), status: "queued", sequence, depth, createdAt: now, updatedAt: now };
     this.store.insertHandoff(run);
     return run;
   }
@@ -172,6 +186,7 @@ export class BotCollaborationRuntime {
     }
     const result = this.store.atomic(() => {
       const room = req.roomId ? this.store.room(req.roomId) : undefined;
+      if (room?.kind === "direct") forbidden("直聊不支持成员转交");
       this.authorize(req.fromBotId, req.toBotId, room);
       if (req.itemId) this.projects.getItemScoped(req.fromBotId, req.itemId);
       const previous = req.requestId && this.store.handoff(req.requestId, true);
@@ -187,15 +202,30 @@ export class BotCollaborationRuntime {
     return result.previous ?? this.launch(result.created!);
   }
 
-  postRoomMessage(roomId: string, rawText: string, rawRequestId?: string) {
-    const text = required(rawText, MAX_PROJECT_BOT_BODY_BYTES);
-    const requestId = rawRequestId === undefined ? undefined : required(rawRequestId);
+  postRoomMessage(roomId: string, rawText: string, rawRequestId?: string, authorized: () => boolean = () => true) {
     const result = this.store.atomic(() => {
       const room = this.store.room(roomId);
+      const direct = room.kind === "direct";
+      if (direct && !authorized()) forbidden("直聊授权已失效");
+      const text = direct ? directQuestion(rawText) : required(rawText, MAX_PROJECT_BOT_BODY_BYTES);
+      const requestId = direct ? directRequestId(rawRequestId) : rawRequestId === undefined ? undefined : required(rawRequestId);
       const existing = requestId && this.store.findMessage(roomId, requestId);
       if (existing) {
         if (existing.text !== text) conflict("请求标识已被其他消息使用");
         return { message: existing, handoffs: this.store.listHandoffs(roomId, existing.sequence), duplicate: true };
+      }
+      if (direct) {
+        const activeRunId = this.store.activeRunId(roomId);
+        if (activeRunId) {
+          throw new ProjectBotStoreError(409, "conflict", "上一条仍在处理",
+            { error: "busy", activeRunId } satisfies BotRoomBusyResponse);
+        }
+        // A room-local idempotency key must not be reused as a global handoff key.
+        const runId = randomUUID();
+        const message = this.store.appendMessage({ roomId, role: "user", text, requestId, runId, runStatus: "sent" }, requestId);
+        const run = this.enqueue({ roomId, fromBotId: USER_ORIGIN, toBotId: room.leadBotId, kind: "question", text },
+          message.sequence, 1, runId);
+        return { message, handoffs: [run], duplicate: false, authorized };
       }
       const members = room.memberBotIds.map(id => this.bot(id));
       const mentions = new Map<string, number>();
@@ -214,16 +244,17 @@ export class BotCollaborationRuntime {
       });
       return { message, handoffs, duplicate: false };
     });
-    const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run));
+    const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run, result.authorized));
     return { message: result.message, handoffs, room: this.store.room(roomId), deduplicated: result.duplicate };
   }
 
-  private launch(run: BotHandoffRecord): BotHandoffRecord {
+  private launch(run: BotHandoffRecord, authorized?: () => boolean): BotHandoffRecord {
     try {
+      if (authorized) this.directAccess.set(run.runId, { authorized });
       const bot = this.bot(run.toBotId);
       const job = this.bridge.engine.spawn({
         kind: "bot_peer", title: bot.name, meta: { runId: run.runId },
-        task: botTask(bot, { kind: run.kind, text: run.text }),
+        task: authorized ? run.text : botTask(bot, { kind: run.kind, text: run.text }),
       });
       this.jobs.set(run.runId, job.jobId);
       return this.store.updateHandoff({ ...run, status: job.status === "queued" ? "queued" : "running" });
@@ -237,24 +268,29 @@ export class BotCollaborationRuntime {
     this.jobs.delete(runId);
     if (this.closed || !this.store.open) return;
     const published = this.store.atomic(() => {
+      const turn = this.directTurn(runId);
+      this.directAccess.delete(runId);
       const run = this.store.handoff(runId);
       if (!run || (run.status !== "running" && run.status !== "queued")) return;
       const room = run.roomId ? this.store.room(run.roomId) : undefined;
-      if ((room && (run.sequence <= room.stoppedThroughSequence || !room.memberBotIds.includes(run.toBotId)))
+      if ((room?.kind === "direct" && (!turn || room.directBotId !== run.toBotId))
+        || (room && (run.sequence <= room.stoppedThroughSequence || !room.memberBotIds.includes(run.toBotId)))
         || (run.fromBotId !== USER_ORIGIN && !this.projects.getBot(run.fromBotId)?.handoffGrants?.includes(run.toBotId))) {
         this.store.updateHandoff({ ...run, status: "stopped" });
         return;
       }
-      if (!result.answer) {
+      const answer = room?.kind === "direct" && result.answer ? turn?.answer : result.answer;
+      if (!answer || Buffer.byteLength(answer) > MAX_PROJECT_BOT_BODY_BYTES) {
         this.store.updateHandoff({ ...run, status: "failed", error: result.error });
         return;
       }
       const incidentKey = BOT_ANSWER_PREFIX + run.toBotId + ":" + runId;
-      this.store.updateHandoff({ ...run, status: "answered", incidentKey, answer: result.answer });
+      this.store.updateHandoff({ ...run, status: "answered", incidentKey, answer });
+      if (room?.kind === "direct") return; // The terminal transition committed its linked receipt.
       if (room) {
-        this.store.appendMessage({ roomId: room.roomId, role: "bot", botId: run.toBotId, runId, text: result.answer, incidentKey });
+        this.store.appendMessage({ roomId: room.roomId, role: "bot", botId: run.toBotId, runId, text: answer, incidentKey });
       } else {
-        return { id: runId, ts: this.now(), role: "assistant" as const, text: result.answer, incidentKey };
+        return { id: runId, ts: this.now(), role: "assistant" as const, text: answer, incidentKey };
       }
     });
     if (published) this.services.publishAnswer?.(published);
@@ -265,6 +301,7 @@ export class BotCollaborationRuntime {
       const run = this.store.handoff(runId);
       if (run && (run.status === "queued" || run.status === "running")) continue;
       this.jobs.delete(runId);
+      this.directAccess.delete(runId);
       this.bridge.engine.cancel(jobId);
     }
   }
@@ -305,5 +342,6 @@ export class BotCollaborationRuntime {
     this.bridge.close();
     if (this.store.open) this.recover();
     this.jobs.clear();
+    this.directAccess.clear();
   }
 }

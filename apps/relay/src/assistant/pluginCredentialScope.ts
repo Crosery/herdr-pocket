@@ -1,14 +1,38 @@
-import type { AssistantPluginDefinition, AssistantPluginHealth } from "@herdr-pocket/protocol";
+import {
+  getOfficialAssistantPluginMeta, type AssistantPluginConfigPatch, type AssistantPluginDefinition,
+  type AssistantPluginHealth, type PluginConfigField,
+} from "@herdr-pocket/protocol";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import { CLOUD_MEDIA_PLUGINS, MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
 
 // A scoped endpoint, not merely origin: many gateways partition tenants by path.
 export const trimBaseUrl = (raw: unknown): string => typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
 
+/** Config values are public. Refuse a misplaced key before saving, masking or starting catalog sync. */
+export function exposesPluginSecret(
+  fields: readonly PluginConfigField[], saved: PluginRuntimeConfigSlice, patch: AssistantPluginConfigPatch,
+): boolean {
+  if (fields.some(field => field.type === "secret" && patch.values?.[field.key])) return true;
+  const values = { ...saved.values, ...patch.values };
+  if (typeof values.baseUrl === "string" && /[?#]/.test(values.baseUrl)) return true;
+  const candidates = [...Object.values(saved.secrets), ...Object.values(patch.secrets ?? {})];
+  return candidates.some(value => {
+    if (typeof value !== "string" || !value.trim()) return false;
+    const secret = value.trim();
+    if (secret.length < MIN_REDACT_SECRET_LEN) return Object.values(values).includes(secret);
+    const encoded = encodeURIComponent(secret);
+    return Object.values(values).some(field => typeof field === "string" &&
+      (field.includes(secret) || field.includes(encoded)));
+  });
+}
+
 export function resolveContextConfig(
   def: AssistantPluginDefinition | undefined, saved: PluginRuntimeConfigSlice, draft?: PluginRuntimeConfigSlice,
 ): PluginRuntimeConfigSlice {
-  if (saved.inheritedFromAssistant && (!def || !ASSISTANT_SDK_PLUGINS.includes(def))) {
+  // A package borrowing an official ID cannot read that capability's saved or draft secrets.
+  if ((saved.inheritedFromAssistant || (def && getOfficialAssistantPluginMeta(def.manifest.id))) &&
+      (!def || !ASSISTANT_SDK_PLUGINS.includes(def))) {
     return { values: {}, secrets: {} };
   }
   const values = { ...saved.values, ...draft?.values };
@@ -30,11 +54,33 @@ export function healthDetails(
   config: PluginRuntimeConfigSlice, def: AssistantPluginDefinition, enabled: Partial<Record<string, boolean>>,
   result: AssistantPluginHealth,
 ): Partial<AssistantPluginHealth> {
+  const meta = ASSISTANT_SDK_PLUGINS.includes(def) ? getOfficialAssistantPluginMeta(def.manifest.id) : undefined;
+  const local = meta && result.ok && result.state === "ready" &&
+    (meta.supportsLocalFallback || ["diagram-craft", "doc-digest", "translate-pro"].includes(meta.id));
+  const details: Partial<AssistantPluginHealth> = {
+    verificationLevel: local ? "local_ready" : "static_config",
+  };
   const dependencyId = def.manifest.requires?.find(id => !enabled[id]);
-  if (dependencyId) return { repairAction: "enable_dependency", dependencyId };
-  if (result.state === "needs_config") return { repairAction: "configure_plugin" };
-  if (config.inheritedFromAssistant) return { inheritedFromAssistant: true, effectiveProviderLabel: config.effectiveProviderLabel };
-  return {};
+  if (dependencyId) {
+    // Older clients still use this navigation hint. It is never an enable instruction.
+    details.repairAction = "enable_dependency";
+    details.dependencyId = dependencyId;
+  } else if (result.state === "needs_config") {
+    details.repairAction = "configure_plugin";
+  }
+  const optional = meta?.supportsLocalFallback && meta.requires?.[0];
+  const enhancement = optional && getOfficialAssistantPluginMeta(optional);
+  if (enhancement) {
+    details.optionalEnhancement = {
+      dependencyId: enhancement.id, label: enhancement.nameZh,
+      mayIncurCost: CLOUD_MEDIA_PLUGINS.some(id => id === enhancement.id),
+    };
+  }
+  if (config.inheritedFromAssistant) {
+    details.inheritedFromAssistant = true;
+    details.effectiveProviderLabel = config.effectiveProviderLabel;
+  }
+  return details;
 }
 
 /** A single SDK invocation can include several requests (upload/poll/download). Re-check before each. */

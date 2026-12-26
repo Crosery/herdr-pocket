@@ -61,6 +61,7 @@ import type { Store } from "../store.ts";
 import { isBlockedIp } from "./plugins.ts";
 import type { LlmTarget } from "./llm.ts";
 import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import { exposesPluginSecret, trimBaseUrl } from "./pluginCredentialScope.ts";
 import {
   assistantDecision, CLOUD_MEDIA_PLUGINS, decisionBinding, pluginBinding,
   resolveMediaConfig, trustedAssistantTarget, type AssistantDecisionAccess,
@@ -1256,10 +1257,7 @@ export class ConfigStore {
   // Sealed Assistant SDK v1 Plugin Configs (secrets sealed at rest via AES-256-GCM)
   // ---------------------------------------------------------------------------
 
-  getPluginConfigRaw(pluginId: string): {
-    values: Record<string, string | number | boolean>;
-    secrets: Record<string, string>;
-  } {
+  getPluginConfigRaw(pluginId: string): Pick<PluginRuntimeConfigSlice, "values" | "secrets"> {
     const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
     const entry = saved[pluginId];
     if (!entry) return { values: {}, secrets: {} };
@@ -1268,10 +1266,12 @@ export class ConfigStore {
       const opened = this.sealer.open(sealed);
       if (opened) secrets[k] = opened;
     }
-    return {
-      values: { ...(entry.values ?? {}) },
-      secrets,
-    };
+    return { values: { ...(entry.values ?? {}) }, secrets };
+  }
+
+  /** Process-only binding; setup never receives plain credentials or provider addresses. */
+  pluginSetupScope(pluginId: string): string {
+    return this.hmacAnchor(JSON.stringify(["plugin-setup/provider", pluginId, this.getEffectivePluginConfig(pluginId)]));
   }
 
   getEffectivePluginConfig(pluginId: string): PluginRuntimeConfigSlice {
@@ -1293,7 +1293,7 @@ export class ConfigStore {
       if (field.type === "secret") {
         const opened = entry?.secrets?.[field.key] ? this.sealer.open(entry.secrets[field.key]) : undefined;
         secrets[field.key] = opened
-          ? { set: true, hint: opened.length >= 4 ? opened.slice(-4) : null }
+          ? { set: true, hint: opened.length > 4 ? opened.slice(-4) : null }
           : { set: false, hint: null };
       } else if (entry?.values && Object.hasOwn(entry.values, field.key)) {
         values[field.key] = entry.values[field.key]!;
@@ -1332,6 +1332,9 @@ export class ConfigStore {
       throw new ConfigError(404, "not_found", `未找到支持参数保存的插件：${pluginId}`);
     }
     const fields = meta.configFields ?? [];
+    if (exposesPluginSecret(fields, this.getEffectivePluginConfig(pluginId), patch)) {
+      throw new ConfigError(400, "bad_request", "密钥请使用独立密钥框，服务地址不得携带查询参数或片段");
+    }
     const fieldByKey = new Map(fields.map((f) => [f.key, f] as const));
     const saved = { ...(this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {}) };
     const prev = saved[pluginId];
@@ -1378,16 +1381,11 @@ export class ConfigStore {
             host.endsWith(".arpa") ||
             (isIP(host) !== 0 && isBlockedIp(host))
           ) {
-            throw new ConfigError(400, "bad_request", `${field.label}不允许使用内网、回环或保留地址（${host}）`);
+            throw new ConfigError(400, "bad_request", `${field.label}不允许使用内网、回环或保留地址`);
           }
           // A service path can identify a different tenant on the same origin.
-          const prevRawUrl =
-            typeof prev?.values?.[key] === "string"
-              ? String(prev.values[key])
-              : typeof field.defaultValue === "string"
-                ? field.defaultValue
-                : "";
-          if (prevRawUrl.replace(/\/+$/, "") !== trimmed) {
+          const prevRawUrl = prev?.values?.[key] ?? field.defaultValue;
+          if (trimBaseUrl(prevRawUrl) !== trimmed) {
             for (const sf of fields) if (sf.type === "secret") delete nextSecrets[sf.key];
           }
           // Respect the existing storage limit without silently changing the key destination.

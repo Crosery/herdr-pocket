@@ -1,3 +1,7 @@
+import type { SpaceInfo } from "./workspaceImport.ts";
+export * from "./workspaceImport.ts";
+export * from "./guardedIdleClose.ts";
+export * from "./pluginSetup.ts";
 import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitch.ts";
 export * from "./modelSwitch.ts";
 export * from "./botCollaboration.ts";
@@ -94,6 +98,7 @@ export interface Device {
   version?: string;
   /** Native app build identifier (e.g. iOS CFBundleVersion / Android versionCode), distinguishing builds with the same version. */
   appBuild?: string;
+  capabilities?: import("./guardedIdleClose.ts").HostCapabilities;
   /** Live version inventory only. Query host.info for update policy and handoff receipts. */
   tools?: Omit<HostTools, "guard">;
   /** True when the browser/viewer has registered a hardware Passkey or persistent key anchor. */
@@ -291,22 +296,6 @@ export function agentProgram(a: Pick<Agent, "isShell" | "programPid" | "exitedTo
  */
 export function isOtherProgram(prev: string | null | undefined, next: string | null | undefined): boolean {
   return Boolean(prev && next && prev !== next);
-}
-
-/** A space in the desktop herdr app on one computer. */
-export interface SpaceInfo {
-  id: string;
-  name: string;
-  /** Folder its terminals started in. */
-  folder?: string;
-  tabs: number;
-  terminals: number;
-  /** Desktop Herdr App accent color token (e.g. `ansi1`..`ansi6` or hex), from `shared.json`. */
-  color?: string;
-  /** Whether this space is the active space in desktop Herdr App. */
-  active?: boolean;
-  /** Whether this space backs a git worktree in Herdr App. */
-  isWorktree?: boolean;
 }
 
 /** A program the phone may start on a computer (picked by id, never a command line). */
@@ -1538,6 +1527,9 @@ export interface RpcMethods {
     result: TerminalSendResult;
   };
   /** Best-effort workspace folder trust pre-seeding before local fast-create launches a CLI directly in `hc`. */
+  "workspace.discoverImportable": import("./workspaceImport.ts").DiscoverImportableRpc;
+  "workspace.importSpaces": import("./workspaceImport.ts").ImportSpacesRpc;
+  "workspace.undoImport": import("./workspaceImport.ts").UndoImportRpc;
   "workspace.preTrust": { params: { folder: string; launcher: string }; result: { ok: true } };
   /** Press keys: enter, esc, up, down, tab, ctrl+c, y, n ... */
   "terminal.keys": { params: { agent: string; keys: string[] }; result: { ok: true } };
@@ -1701,6 +1693,7 @@ export interface RpcMethods {
   /** Press the stop key (like `hc interrupt`); `report` says what happened. */
   "terminal.interrupt": { params: { agent: string }; result: { ok: true; report?: string } };
   /** End the terminal and its sub-agents. */
+  "terminal.closeIfIdle": import("./guardedIdleClose.ts").GuardedIdleCloseRpc;
   "terminal.kill": { params: { agent: string }; result: { ok: true } };
   /** Spaces, tabs and terminals as the desktop herdr window shows them. */
   "herdr.layout": { params: Record<string, never>; result: { spaces: LayoutSpace[] } };
@@ -6066,7 +6059,7 @@ export type StreamEvent =
 /** Client (host or viewer) -> relay. */
 export type ClientFrame =
   /** First frame from a host or viewer: what it can do and which build it runs. */
-  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; appBuild?: string; tools?: Device["tools"] }
+  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; appBuild?: string; tools?: Device["tools"]; capabilities?: Device["capabilities"] }
   /** Host publishes its whole agent list (replaces the previous one). */
   | { type: "agents"; agents: Agent[] }
   /** Call a method on a host. `to` is the target deviceId. */

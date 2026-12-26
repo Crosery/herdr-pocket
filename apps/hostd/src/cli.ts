@@ -127,6 +127,8 @@ import {
   syncHrpSkill,
   uninstallHrpSkill,
 } from "./hrpSkill.ts";
+import { selfHintFromEnv } from "./sessionBinding.ts";
+import { PEERS_INTENT, renderPeerSummary, renderWhere } from "./peerDiscovery.ts";
 import {
   filterAndMergeDualLogs,
   formatDualLogsAi,
@@ -216,6 +218,7 @@ const SPATIAL_INTENT_SPECS = [
     summary: "Bare <device>/<agent> reads terminal tail (--lines 80); <thread-pointer> or --view thread reads completed conversation (<=30,000 UTF-8 bytes) without contacting or waking the peer.",
     aliases: [],
   },
+  PEERS_INTENT,
 ] as const;
 
 const COMMAND_CATALOG: readonly CommandMeta[] = [
@@ -244,6 +247,7 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     defaultScope: "caller-bound-tab",
     example: "hrp where",
   },
+  { ...PEERS_INTENT, group: "manage" },
   {
     id: "split",
     group: "manage",
@@ -482,6 +486,17 @@ async function main(): Promise<void> {
       return tasksCommand(rest, leadingFlags);
     case "item":
       return itemGovernanceCommand(rest, leadingFlags);
+    case "peers": {
+      const { flags, rest: args } = extractOutputFlags(rest, leadingFlags);
+      const ctx = resolveOutputContext(flags);
+      if (hasHelpFlag(args)) return helpCommand(["peers"], flags);
+      if (args.length) failCtx(ctx, "peers", "usage", PEERS_INTENT.usage, EXIT_USAGE);
+      const data = await callLocalPeerControl(ctx, "peers", "peers", {});
+      if (ctx.mode === "json") return printJsonEnvelope("peers", data);
+      const text = renderPeerSummary(data);
+      if (text) process.stdout.write(text);
+      return;
+    }
     case "where":
       return peerCommand("where", rest, leadingFlags);
     case "whoami":
@@ -695,6 +710,11 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
   const ctx = resolveOutputContext(flags);
   const topic = rest[0]?.trim().toLowerCase();
 
+  if (topic === "peers") {
+    if (ctx.mode === "json") return printJsonEnvelope("peers help", PEERS_INTENT);
+    console.log(PEERS_INTENT.usage, "—", PEERS_INTENT.summary);
+    return;
+  }
   if (topic === "where" || topic === "whoami") {
     printWhereHelp(ctx);
     return;
@@ -1580,24 +1600,6 @@ const PEER_POLL_MS = 500;
 const DEFAULT_TERMINAL_READ_LINES = 80;
 const HOST_CAPABILITIES_PROBE_TIMEOUT_MS = 800;
 
-function selfHintFromEnv() {
-  const env = process.env;
-  return {
-    terminal:
-      env.HERDR_POCKET_AGENT_KEY ||
-      env.HERDR_AGENT_KEY ||
-      env.HERDR_POCKET_TERMINAL ||
-      env.HC_TERMINAL_ID ||
-      env.HC_TERMINAL ||
-      env.HERDR_TERMINAL_ID ||
-      env.HERDR_TERMINAL,
-    pane: env.HERDR_PANE,
-    session: env.HERDR_POCKET_SESSION_KEY || env.UNIFLO_SESSION_KEY,
-    pid: process.ppid,
-    cwd: process.cwd(),
-  };
-}
-
 function exitCodeForSpatialError(code: string | undefined): number {
   if (
     code === SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH ||
@@ -2300,25 +2302,7 @@ async function peerCommand(
       printJsonEnvelope("where", jsonData);
       return;
     }
-    const layout = data.layout as SpatialTabLayout | null | undefined;
-    const peers = Array.isArray(data.peers) ? (data.peers as Array<Record<string, unknown>>) : [];
-    const lines: string[] = [];
-    if (layout) {
-      lines.push(layout.summary);
-      lines.push(layout.ascii);
-    } else {
-      const s = data.self as Record<string, unknown>;
-      lines.push(`self: ${String(s?.target ?? "-")} (${String(s?.harness ?? "-")}) | layout: unavailable`);
-    }
-    if (peers.length > 0) {
-      lines.push("");
-      lines.push("peers:");
-      for (const p of peers) {
-        const ptr = typeof p.threadPointer === "string" ? ` thread=${p.threadPointer}` : "";
-        lines.push(`  - ${String(p.target)} (${String(p.harness ?? "-")})${ptr}`);
-      }
-    }
-    process.stdout.write(`${lines.join("\n")}\n`);
+    process.stdout.write(renderWhere(data));
     return;
   }
 
@@ -2404,9 +2388,11 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
   if (first === "send") {
     const sendArgs = argv.slice(1);
     const hint = selfHintFromEnv();
-    const hasPeerSelf = Boolean(hint.terminal || hint.session || hint.pane);
+    const hasPeerSelf = Boolean(hint.terminal || hint.session || hint.pane || hint.nativeSession || hint.generation || hint.remote);
     if (hasRawSendFlag(sendArgs)) return talk("send", sendArgs, leadingFlags);
-    if (hasPeerSelf && !hasHelpFlag(sendArgs)) {
+    // Native/managed discovery must go through host identity checks. Literal
+    // input into a shell still requires an explicit --raw from such callers.
+    if (hasPeerSelf && !hint.remote && !hint.nativeSession && !hint.generation && !hasHelpFlag(sendArgs)) {
       const shell = await boundShellTarget(sendArgs);
       if (shell) return talk("send", sendArgs, leadingFlags, shell);
     }

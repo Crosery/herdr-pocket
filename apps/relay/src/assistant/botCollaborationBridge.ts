@@ -6,6 +6,7 @@ import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
 import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS, type SubagentRunnerFn } from "./subagentEngine.ts";
+import { bindDirectContext, type DirectTurn } from "./roomContext.ts";
 
 export interface CollaborationServices {
   host?: Pick<AssistantHost, "agents" | "devices" | "call">;
@@ -25,7 +26,8 @@ export function botTask(bot: ProjectBotRecord, request: Record<string, unknown>)
 }
 
 export function resultOf(job: AssistantSubagentJob): { answer?: string; error?: string } {
-  const answer = (job.output || job.summary)?.trim();
+  // Summary-only runners are supported, but diagnostics must never replace an explicit empty output.
+  const answer = (job.output ?? job.summary)?.trim();
   if (job.status === "completed" && answer) return { answer };
   return { error: job.status === "blocked" ? "后台任务遇阻，请检查可用模型或任务要求" : "后台任务未能返回结果" };
 }
@@ -39,7 +41,8 @@ export class BotExecutionBridge {
   private closed = false;
   private readonly receipts = new Map<string, Promise<void>>();
 
-  constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number, onPeer: (job: AssistantSubagentJob) => void) {
+  constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number,
+    onPeer: (job: AssistantSubagentJob) => void, directTurn: (runId: string) => DirectTurn | undefined) {
     this.projects = projects;
     this.services = services;
     this.now = now;
@@ -49,20 +52,31 @@ export class BotExecutionBridge {
         // A queued job may have waited past revocation or stop; re-check before invoking the model.
         const db = this.projects.collaboration;
         const runId = String(job.meta?.runId);
-        db.atomic(() => {
+        const live = db.atomic(() => {
           if (this.closed || signal.aborted) conflict("任务已中止");
           if (job.kind === "bot_peer") {
             const run = db.handoff(runId);
             if (!run || !["queued", "running"].includes(run.status)) conflict("转交已结束");
-            if (run.roomId && db.room(run.roomId).stoppedThroughSequence >= run.sequence) conflict("房间已暂停");
+            const room = run.roomId ? db.room(run.roomId) : undefined;
+            if (room && room.stoppedThroughSequence >= run.sequence) conflict("房间已暂停");
+            const turn = room?.kind === "direct" ? directTurn(runId) : undefined;
+            if (room?.kind === "direct") {
+              if (!turn || room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
+              const bot = this.projects.getBot(run.toBotId);
+              if (!bot) conflict("直聊成员已变更");
+              bindDirectContext(job, bot, run.text, db.directHistory(run));
+            }
             if (run.status === "queued") db.updateHandoff({ ...run, status: "running" });
+            return turn;
           } else {
             const run = db.execution(String(job.meta?.itemId));
             if (!run || run.runId !== runId || !["queued", "running"].includes(run.status)) conflict("任务已结束");
             if (run.status === "queued") db.updateExecution({ ...run, status: "running" });
           }
         });
-        return raceWithAbortSignal(services.runner!(job, signal, progress), signal);
+        const result = await raceWithAbortSignal(services.runner!(job, signal, progress), signal);
+        if (live && !signal.aborted && result.status !== "blocked") live.answer = (result.output ?? result.summary)?.trim();
+        return result;
       }),
       onDeliver: ({ job }) => {
         if (this.closed) return;

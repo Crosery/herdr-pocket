@@ -113,6 +113,21 @@ export interface ProjectBotRecord extends BotCollaborationFields {
   updatedAt: number;
 }
 
+export interface CreateProjectBotRequest extends BotCollaborationFields {
+  projectId?: string;
+  name: string;
+  repoPath: string;
+  color?: string;
+  soulSummary?: string;
+  memorySummary?: string;
+  secretGrants?: string[];
+  advisorEnabled?: boolean;
+}
+
+export interface UpdateProjectBotRequest extends Partial<CreateProjectBotRequest> {
+  setActive?: boolean;
+}
+
 export interface ProjectHandoverMessage {
   id: string;
   role: "user" | "assistant" | "system";

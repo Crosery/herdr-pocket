@@ -13,12 +13,12 @@ import {
   PROJECT_BOT_DEFAULT_COLORS, PROJECT_BOT_LIMITS, PROJECT_HEX_COLOR_RE, PROJECT_ID_RE,
   PROJECT_ITEM_ID_RE, RESERVED_PROJECT_IDS,
   createEmptyProjectStatusCounts, isValidProjectItemCardKind, isValidProjectItemStatus,
-  type AdvisorRecommendationTable, type ProjectAlignmentSpec, type ProjectBotOverviewEntry,
+  type AdvisorRecommendationTable, type CreateProjectBotRequest, type UpdateProjectBotRequest, type ProjectAlignmentSpec, type ProjectBotOverviewEntry,
   type ProjectBotOverviewSnapshot, type ProjectBotRecord, type ProjectHandoverMessage,
   type ProjectItemCardKind, type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import { BotCollaborationStore } from "./botCollaborationStore.ts";
-import { ProjectBotStoreError, mergeBotProfile } from "./botCollaborationProfile.ts";
+import { ProjectBotStoreError, mergeBotProfile, storedProfile } from "./botCollaborationProfile.ts";
 export { ProjectBotStoreError } from "./botCollaborationProfile.ts";
 import type { BotCollaborationFields } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
@@ -44,14 +44,8 @@ interface ItemDbRow {
   premise_attack_count: number; same_error_failure_count: number; review_rounds: number; created_at: number; updated_at: number;
 }
 
-export interface CreateProjectBotInput extends BotCollaborationFields {
-  projectId?: string; name: string; repoPath: string; color?: string; soulSummary?: string;
-  memorySummary?: string; secretGrants?: string[]; advisorEnabled?: boolean;
-}
-export interface UpdateProjectBotPatch extends BotCollaborationFields {
-  name?: string; repoPath?: string; color?: string; soulSummary?: string; memorySummary?: string;
-  secretGrants?: string[]; advisorEnabled?: boolean; setActive?: boolean;
-}
+export type CreateProjectBotInput = CreateProjectBotRequest;
+export type UpdateProjectBotPatch = Omit<UpdateProjectBotRequest, "projectId">;
 export interface CreateProjectItemInput {
   itemId?: string; title: string; summary?: string; status?: ProjectItemStatus; cardKind?: ProjectItemCardKind;
   alignment?: Partial<ProjectAlignmentSpec>; advisorTable?: AdvisorRecommendationTable;
@@ -473,7 +467,7 @@ export class ProjectBotStore {
 
   private toBot(r: BotDbRow): ProjectBotRecord {
     return {
-      ...parseJsonSafe<BotCollaborationFields>(r.collaboration_json, {}),
+      ...storedProfile(parseJsonSafe<BotCollaborationFields>(r.collaboration_json, {})),
       projectId: r.project_id, name: r.name, repoPath: r.repo_path, color: r.color,
       soulSummary: r.soul_summary, memorySummary: r.memory_summary,
       secretGrants: sanitizeSecretGrants(parseJsonSafe<string[]>(r.secret_grants_json, [])),

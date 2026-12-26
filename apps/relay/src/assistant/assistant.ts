@@ -58,7 +58,6 @@ import {
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
   type DecisionBackendConfig,
-  type LiveAvatarRigConfigV1,
   type AcpPromptStreamEvent,
   ALL_ASSISTANT_PLUGIN_IDS,
   type Agent,
@@ -83,7 +82,6 @@ import {
   type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryValidity,
-  type AssistantPluginId,
   type AssistantSettings,
   type AssistantSourceDevice,
   type AssistantState,
@@ -2191,38 +2189,29 @@ export class Assistant {
   }
 
   updateSettings(
-    patch: {
-      confirm?: AssistantConfirm;
-      busyMessageMode?: AssistantBusyMessageMode;
-      plugins?: Partial<Record<AssistantPluginId, boolean>>;
-      webhooks?: unknown;
-      avatarId?: string;
-      customName?: string;
-      statusIndicatorSkin?: StatusIndicatorSkin;
-      agentIconTheme?: string;
-      liveAvatarDiyEnabled?: boolean;
-      liveAvatarRig?: LiveAvatarRigConfigV1 | null;
-      teaHouseEnabled?: boolean;
-      actionChainEnabled?: boolean;
-      actionChainBackend?: DecisionBackendConfig | null;
-      actionChainApiKey?: string | null;
-    },
+    patch: Partial<Pick<AssistantSettings,
+      "confirm" | "busyMessageMode" | "plugins" | "avatarId" | "customName" |
+      "statusIndicatorSkin" | "agentIconTheme" | "liveAvatarDiyEnabled" | "liveAvatarRig" |
+      "teaHouseEnabled" | "actionChainEnabled" | "actionChainBackend"
+    >> & { webhooks?: unknown; actionChainApiKey?: string | null },
     by: string,
+    afterCommit: (publish: () => void) => void = publish => publish(),
   ): AssistantSettings {
+    const event = (msg: string) => afterCommit(() => this.event({ kind: "settings", msg }));
     let behaviorChanged = false;
     let appearanceChanged = false;
     if (patch.confirm === "always" || patch.confirm === "never") {
       const before = this.confirmMode();
       this.store.putSetting(SETTING_CONFIRM, patch.confirm);
       if (before !== patch.confirm) {
-        this.event({ kind: "settings", msg: `ask before acting: ${before} -> ${patch.confirm} (by ${by})` });
+        event(`ask before acting: ${before} -> ${patch.confirm} (by ${by})`);
         behaviorChanged = true;
       }
     }
     if (patch.busyMessageMode === "steer" || patch.busyMessageMode === "queue") {
       const before = this.busyMessageMode();
       this.store.putSetting(SETTING_BUSY_MESSAGE_MODE, patch.busyMessageMode);
-      if (before !== patch.busyMessageMode) { this.event({ kind: "settings", msg: `busyMessageMode: ${before} -> ${patch.busyMessageMode} (by ${by})` }); appearanceChanged = true; }
+      if (before !== patch.busyMessageMode) { event(`busyMessageMode: ${before} -> ${patch.busyMessageMode} (by ${by})`); appearanceChanged = true; }
     }
     if (patch.plugins && typeof patch.plugins === "object") {
       const cur = this.pluginMap();
@@ -2232,7 +2221,7 @@ export class Assistant {
         .filter((k) => Boolean(cur[k]) !== Boolean(next[k]))
         .map((k) => `${k}:${next[k] ? "on" : "off"}`);
       if (diff.length) {
-        this.event({ kind: "settings", msg: `plugins changed ${diff.join(",")} (by ${by})` });
+        event(`plugins changed ${diff.join(",")} (by ${by})`);
         behaviorChanged = true;
       }
     }
@@ -2240,7 +2229,7 @@ export class Assistant {
       const prev = this.storedWebhooks();
       const next = normalizeWebhooks(patch.webhooks, prev);
       this.store.putSetting(SETTING_WEBHOOKS, next);
-      this.event({ kind: "settings", msg: `webhooks updated (${next.length} tools, by ${by})` });
+      event(`webhooks updated (${next.length} tools, by ${by})`);
       behaviorChanged = true;
     }
     if (patch.avatarId !== undefined) {
@@ -2249,7 +2238,7 @@ export class Assistant {
         const before = normalizeSyncedAvatarId(this.store.getSetting(SETTING_AVATAR_ID));
         this.store.putSetting(SETTING_AVATAR_ID, nextAvatar);
         if (before !== nextAvatar) {
-          this.event({ kind: "settings", msg: `avatarId changed ${before ?? "(default)"} -> ${nextAvatar} (by ${by})` });
+          event(`avatarId changed ${before ?? "(default)"} -> ${nextAvatar} (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2260,7 +2249,7 @@ export class Assistant {
         const before = normalizeSyncedAssistantCustomName(this.store.getSetting(SETTING_CUSTOM_NAME));
         this.store.putSetting(SETTING_CUSTOM_NAME, nextName);
         if (before !== nextName) {
-          this.event({ kind: "settings", msg: `customName updated (by ${by})` });
+          event(`customName updated (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2275,7 +2264,7 @@ export class Assistant {
             : undefined;
         this.store.putSetting(SETTING_STATUS_INDICATOR_SKIN, nextSkin);
         if (before !== nextSkin) {
-          this.event({ kind: "settings", msg: `statusIndicatorSkin changed ${before ?? "(default)"} -> ${nextSkin} (by ${by})` });
+          event(`statusIndicatorSkin changed ${before ?? "(default)"} -> ${nextSkin} (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2286,7 +2275,7 @@ export class Assistant {
         const before = normalizeSyncedAgentIconThemeId(this.store.getSetting(SETTING_AGENT_ICON_THEME));
         this.store.putSetting(SETTING_AGENT_ICON_THEME, nextTheme);
         if (before !== nextTheme) {
-          this.event({ kind: "settings", msg: `agentIconTheme changed ${before ?? "(default)"} -> ${nextTheme} (by ${by})` });
+          event(`agentIconTheme changed ${before ?? "(default)"} -> ${nextTheme} (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2295,10 +2284,7 @@ export class Assistant {
       const before = this.store.getSetting(SETTING_LIVE_AVATAR_DIY_ENABLED) === true;
       this.store.putSetting(SETTING_LIVE_AVATAR_DIY_ENABLED, patch.liveAvatarDiyEnabled);
       if (before !== patch.liveAvatarDiyEnabled) {
-        this.event({
-          kind: "settings",
-          msg: `liveAvatarDiyEnabled changed ${before} -> ${patch.liveAvatarDiyEnabled} (by ${by})`,
-        });
+        event(`liveAvatarDiyEnabled changed ${before} -> ${patch.liveAvatarDiyEnabled} (by ${by})`);
         appearanceChanged = true;
       }
     }
@@ -2310,10 +2296,7 @@ export class Assistant {
         const nextJson = JSON.stringify(nextRig);
         this.store.putSetting(SETTING_LIVE_AVATAR_RIG, nextRig);
         if (beforeJson !== nextJson) {
-          this.event({
-            kind: "settings",
-            msg: `liveAvatarRig updated -> ${nextRig ? nextRig.id : "null"} (by ${by})`,
-          });
+          event(`liveAvatarRig updated -> ${nextRig ? nextRig.id : "null"} (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2324,7 +2307,7 @@ export class Assistant {
         const before = normalizeTeaHouseEnabled(this.store.getSetting(SETTING_TEA_HOUSE_ENABLED));
         this.store.putSetting(SETTING_TEA_HOUSE_ENABLED, nextTea);
         if (before !== nextTea) {
-          this.event({ kind: "settings", msg: `teaHouseEnabled changed ${before ?? false} -> ${nextTea} (by ${by})` });
+          event(`teaHouseEnabled changed ${before ?? false} -> ${nextTea} (by ${by})`);
           appearanceChanged = true;
         }
       }
@@ -2333,10 +2316,7 @@ export class Assistant {
       const before = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
       this.store.putSetting(SETTING_ACTION_CHAIN_ENABLED, patch.actionChainEnabled);
       if (before !== patch.actionChainEnabled) {
-        this.event({
-          kind: "settings",
-          msg: `actionChainEnabled changed ${before ? "on" : "off"} -> ${patch.actionChainEnabled ? "on" : "off"} (by ${by})`,
-        });
+        event(`actionChainEnabled changed ${before ? "on" : "off"} -> ${patch.actionChainEnabled ? "on" : "off"} (by ${by})`);
         appearanceChanged = true;
       }
     }
@@ -2346,28 +2326,22 @@ export class Assistant {
         patch.actionChainBackend === null ? null : sanitizeDecisionBackendConfig(patch.actionChainBackend);
       this.store.putSetting(SETTING_ACTION_CHAIN_BACKEND, nextBackend);
       if (JSON.stringify(before) !== JSON.stringify(nextBackend)) {
-        this.event({
-          kind: "settings",
-          msg: `actionChainBackend updated (${nextBackend?.provider ?? "none"}, by ${by})`,
-        });
+        event(`actionChainBackend updated (${nextBackend?.provider ?? "none"}, by ${by})`);
         appearanceChanged = true;
       }
     }
     if (patch.actionChainApiKey !== undefined && this.opts.actionChainSecrets) {
       const nextRaw = patch.actionChainApiKey === null ? null : patch.actionChainApiKey.trim() || null;
       this.opts.actionChainSecrets.setKey(nextRaw);
-      this.event({
-        kind: "settings",
-        msg: `actionChainApiKey ${nextRaw ? "updated" : "cleared"} (by ${by})`,
-      });
+      event(`actionChainApiKey ${nextRaw ? "updated" : "cleared"} (by ${by})`);
       appearanceChanged = true;
     }
     const nextSettings = this.settings();
     if (behaviorChanged) {
-      this.host.toViewers({ type: "assistant_reset" });
+      afterCommit(() => this.host.toViewers({ type: "assistant_reset" }));
     }
     if (appearanceChanged || behaviorChanged) {
-      this.host.toViewers({ type: "assistant_settings", settings: nextSettings, by });
+      afterCommit(() => this.host.toViewers({ type: "assistant_settings", settings: nextSettings, by }));
     }
     return nextSettings;
   }

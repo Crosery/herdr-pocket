@@ -413,66 +413,40 @@ function countBlocksInSubtree(node: HerdrDocNode): number {
 export function findBoundTabInHerdrDoc(doc: HerdrDoc, selfLocalId: string): BoundTabLocation | null {
   if (!doc || !Array.isArray(doc.spaces) || !selfLocalId) return null;
 
-  const findInNode = (
-    node: HerdrDocNode,
-    ancHidden: boolean,
-    ancStackInactive: boolean,
-    ancStackId?: string,
-  ): { paneId: string; visibility: Exclude<SelfVisibilityKind, "unmapped">; stackId?: string } | null => {
-    const hidden = ancHidden || node.hidden === true;
-    if (node.type === "block") {
-      if (nodeTerminalId(node) === selfLocalId) {
-        const visibility: Exclude<SelfVisibilityKind, "unmapped"> = hidden
-          ? "hidden"
-          : ancStackInactive
-            ? "stack-inactive"
-            : "visible";
-        return { paneId: node.id, visibility, ...(ancStackId ? { stackId: ancStackId } : {}) };
-      }
-      return null;
-    }
-
-    const children = node.children ?? [];
-    if (node.type === "stack") {
-      const nonHidden = children.filter((c) => c.hidden !== true);
-      const activeChild = (node.active ? nonHidden.find((c) => c.id === node.active) : undefined) ?? nonHidden[0];
-      for (const child of children) {
-        const isInactive = child !== activeChild;
-        const hit = findInNode(child, hidden, ancStackInactive || isInactive, ancStackId ?? node.id);
-        if (hit) return hit;
-      }
-      return null;
-    }
-
-    for (const child of children) {
-      const hit = findInNode(child, hidden, ancStackInactive, ancStackId);
-      if (hit) return hit;
-    }
-    return null;
-  };
-
-  for (let si = 0; si < doc.spaces.length; si += 1) {
-    const space = doc.spaces[si]!;
-    if (!space || space.machine) continue;
-    const tabs = Array.isArray(space.tabs) ? space.tabs : [];
-    for (let ti = 0; ti < tabs.length; ti += 1) {
-      const tab = tabs[ti]!;
+  let match: BoundTabLocation | null = null;
+  for (const [spaceIndex, space] of doc.spaces.entries()) {
+    if (!space || space.machine || !Array.isArray(space.tabs)) continue;
+    for (const [tabIndex, tab] of space.tabs.entries()) {
       if (!tab?.root) continue;
-      const hit = findInNode(tab.root, false, false);
-      if (hit) {
-        return {
-          spaceIndex: si,
-          tabIndex: ti,
-          space,
-          tab,
-          selfPaneId: hit.paneId,
-          selfVisibility: hit.visibility,
-          ...(hit.stackId ? { selfStackId: hit.stackId } : {}),
-        };
-      }
+      const visit = (
+        node: HerdrDocNode,
+        ancestorHidden = false,
+        ancestorInactive = false,
+        stackId?: string,
+      ): boolean => {
+        const hidden = ancestorHidden || node.hidden === true;
+        if (node.type === "block") {
+          if (nodeTerminalId(node) !== selfLocalId) return true;
+          // A legacy duplicate or an in-flight move is not an invitation to
+          // select the first tab (or the focused one). Wait for a unique owner.
+          if (match) return false;
+          match = {
+            spaceIndex, tabIndex, space, tab, selfPaneId: node.id,
+            selfVisibility: hidden ? "hidden" : ancestorInactive ? "stack-inactive" : "visible",
+            ...(stackId ? { selfStackId: stackId } : {}),
+          };
+          return true;
+        }
+        const children = node.children ?? [];
+        if (node.type !== "stack") return children.every(child => visit(child, hidden, ancestorInactive, stackId));
+        const visible = children.filter(child => child.hidden !== true);
+        const active = (node.active && visible.find(child => child.id === node.active)) || visible[0];
+        return children.every(child => visit(child, hidden, ancestorInactive || child !== active, stackId ?? node.id));
+      };
+      if (!visit(tab.root)) return null;
     }
   }
-  return null;
+  return match;
 }
 
 /** Formats a normalized area fraction cleanly (e.g. `1/2`, `1/3`, `1/5`, `1/6`, or `25%`). */

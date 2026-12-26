@@ -892,35 +892,37 @@ export class HerdrApp {
     }
   }
 
+  /** Successful metadata writes invalidate both cached and late-arriving window inventories. */
+  invalidateSpaces(): void {
+    this.lsCache = null;
+    this.lsFailUntil = 0;
+    this.lsLastErr = null;
+    this.lsInflight = null;
+  }
+
   /** The window's spaces, tabs and terminals; throws when the window is not open. */
   async ls(fresh = false): Promise<AppLs> {
     // An idle-only installer must not reuse a cached "no window" after the app has opened.
     if (fresh) return this.readWindow();
     const now = Date.now();
-    if (this.lsCache && now - this.lsCache.at < HERDR_APP_LS_CACHE_TTL_MS) {
-      return this.lsCache.data;
-    }
-    if (now < this.lsFailUntil && this.lsLastErr !== null) {
-      throw this.lsLastErr;
-    }
-    if (this.lsInflight) {
-      return this.lsInflight;
-    }
+    if (this.lsCache && now - this.lsCache.at < HERDR_APP_LS_CACHE_TTL_MS) return this.lsCache.data;
+    if (now < this.lsFailUntil && this.lsLastErr !== null) throw this.lsLastErr;
+    if (this.lsInflight) return this.lsInflight;
     const p = this.readWindow()
       .then((ls) => {
+        if (this.lsInflight !== p) return ls;
         this.lsCache = { at: Date.now(), data: ls };
         this.lsFailUntil = 0;
         this.lsLastErr = null;
         return ls;
       })
       .catch((err: unknown) => {
+        if (this.lsInflight !== p) throw err;
         this.lsFailUntil = Date.now() + HERDR_APP_LS_FAIL_BACKOFF_MS;
         this.lsLastErr = err;
         throw err;
       })
-      .finally(() => {
-        this.lsInflight = null;
-      });
+      .finally(() => { if (this.lsInflight === p) this.lsInflight = null; });
     this.lsInflight = p;
     return p;
   }
@@ -1094,6 +1096,7 @@ export class HerdrApp {
     task?: string;
     model?: string;
     effort?: string;
+    generation?: string;
   }): Promise<{
     space: string;
     tab: string;
@@ -1104,8 +1107,7 @@ export class HerdrApp {
     return this.open({ ...o, argv, task: task && argv.length ? task : undefined });
   }
 
-  /** New tab in `space`, or a new space, running `argv` (empty: a shell). Callers decide what may run. */
-  async open(o: { space?: string; spaceName?: string; tabName?: string; folder?: string; argv: string[]; task?: string }): Promise<{
+  async open(o: { space?: string; spaceName?: string; tabName?: string; folder?: string; argv: string[]; task?: string; generation?: string }): Promise<{
     space: string;
     tab: string;
     terminal: string;
@@ -1113,7 +1115,7 @@ export class HerdrApp {
     const args: Record<string, unknown> = {};
     if (o.argv.length) {
       if (o.folder) await ensureWorkspaceTrustForCommand(o.folder, o.argv);
-      const launch = interactiveAgentPtyArgv(o.argv);
+      const launch = interactiveAgentPtyArgv(o.argv, process.platform, undefined, o.generation);
       args.argv = this.execWrapper ? [this.execWrapper, ...launch] : launch;
     }
     if (o.task) args.task = o.task;
@@ -1130,9 +1132,7 @@ export class HerdrApp {
       if (o.tabName?.trim()) args.tab = o.tabName.trim();
     }
     const out = await doCommand(this.bin, cmd, args);
-    this.lsCache = null;
-    this.lsFailUntil = 0;
-    this.lsLastErr = null;
+    this.invalidateSpaces();
     const r = parseDoResult(out);
     if (!r.terminal) throw new Error(`桌面 herdr 没有返回新终端：${out.trim().slice(0, 200)}`);
     return r;
@@ -1141,9 +1141,7 @@ export class HerdrApp {
   /** Runs one checked command (see `herdrCommandArgs`) and returns what the app answered. */
   async command(command: HerdrCommand, args: Record<string, unknown>): Promise<unknown> {
     const raw = await doCommand(this.bin, command, args);
-    this.lsCache = null;
-    this.lsFailUntil = 0;
-    this.lsLastErr = null;
+    this.invalidateSpaces();
     return parseDo(raw);
   }
 
@@ -1382,7 +1380,7 @@ export class HerdrApp {
       throw new CloseTargetError("not_found", "找不到要关闭的空间，请刷新后重试");
     }
     await finishTerminals(hc, doomed);
-    this.lsCache = null;
+    this.invalidateSpaces();
     return { closedTerminals: doomed.size, ...(id ? { spaceId: id } : {}) };
   }
 
@@ -1558,7 +1556,7 @@ export class HerdrApp {
 
     const doomed = terminalCloseTargets(hc, localId, latestSpaces);
     await finishTerminals(hc, doomed);
-    this.lsCache = null;
+    this.invalidateSpaces();
     return { closedTab, closedTerminals: doomed.size };
   }
 }

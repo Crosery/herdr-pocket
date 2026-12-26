@@ -915,45 +915,37 @@ export class AssistantPluginRuntime {
     draftOverride?: PluginRuntimeConfigSlice,
   ): Promise<AssistantPluginHealth> {
     const def = this.definitions.get(pluginId);
-    if (!def) {
-      return { ok: false, state: "error", message: `未找到插件：${pluginId}` };
-    }
+    if (!def) return { ok: false, state: "error", verificationLevel: "unverified", message: "未找到插件" };
     const secrets = this.collectAllSecrets(draftOverride);
-    const ctx = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
-
-    // Enforce static SSRF & syntax validation on every declared URL configField before reporting ready
-    // (live DNS-resolved SSRF checks continue to run in `fetchSafe` before every outbound request).
+    const { getConfig, getSecret, isPluginEnabled } = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
+    const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
+    // A static check is not an execution context; never grant tool, file or network access here.
+    const ctx = {
+      pluginId, getConfig, getSecret, isPluginEnabled,
+      fetchSafe: async (): Promise<never> => { throw new Error("参数检查不访问网络"); },
+    };
     for (const field of def.manifest.configFields ?? []) {
       if (field.type !== "url") continue;
-      const rawVal = ctx.getConfig(field.key);
-      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") continue;
+      const rawVal = getConfig(field.key);
+      if (!String(rawVal ?? "").trim()) continue;
       try {
         this.validateConfigUrlStatic(String(rawVal));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+      } catch {
         return {
-          ok: false,
-          state: "error", repairAction: "configure_plugin",
-          message: redactPluginSecrets(`${field.label}校验失败：${msg}`, secrets),
+          ok: false, state: "error", verificationLevel: "static_config",
+          repairAction: "configure_plugin", message: field.label + "无效或不允许访问",
         };
       }
     }
-
-    const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
     try {
       const res: AssistantPluginHealth = await def.healthCheck?.(ctx) ?? { ok: true, state: "ready", message: "已就绪" };
       inheritedGuard(pluginId, config, () => this.getPluginConfigFn(pluginId))?.check();
-      return {
-        ok: res.ok, state: res.state, ...healthDetails(config, def, enabledPlugins, res),
-        message: redactPluginSecrets(res.message, secrets),
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        state: "error",
-        message: redactPluginSecrets(msg, secrets),
-      };
+      const evidence = healthDetails(config, def, enabledPlugins, res);
+      const message = res.ok && evidence.verificationLevel === "static_config"
+        ? "参数已检查，尚未联网验证" : redactPluginSecrets(res.message, secrets);
+      return { ok: res.ok, state: res.state, ...evidence, message };
+    } catch {
+      return { ok: false, state: "error", verificationLevel: "unverified", message: "检查未完成，请重新检查当前配置" };
     }
   }
 

@@ -1,3 +1,6 @@
+import { callSummary } from "./rpcSummary.ts";
+import { WorkspaceImports } from "./workspaceImport.ts";
+import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
 import {
   AcpAssistantRunner,
   evaluateAssistantToolPermission,
@@ -32,10 +35,13 @@ export function shouldRescanStartupIdleAgent(opts: {
   return false;
 }
 import {
+  canSyncSkillSettings,
   ensureExperimentalHrpCollabSkill,
   getHrpSkillStatusReport,
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
+import { SessionBindings } from "./sessionBinding.ts";
+import { assertStillBound, discoverTabPeers } from "./peerDiscovery.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { AssistantServiceManager, AssistantWorkspaceError, handleAssistantServiceRpc } from "./assistantWorkspace.ts";
 import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
@@ -161,7 +167,7 @@ import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnap
 import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
-import { matchesPty, waitingForAgent } from "./agentPty.ts";
+import { interactiveAgentPtyArgv, matchesPty, waitingForAgent } from "./agentPty.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
 import { emitHostFileReadDiagnostic, emitHostFileTicketDiagnostic } from "./fileTransferDiagnostics.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
@@ -190,7 +196,6 @@ import {
   decidePeerDeliveryMode,
   detectBarePeerSlashCommand,
   getHarnessPeerSteerCapability,
-  identifySelf,
   peerRef,
   sameRef,
   type PeerSteerMode,
@@ -210,7 +215,6 @@ import {
   findBoundTabInHerdrDoc,
   formatBudgetedThreadEvents,
   freshNodeId,
-  inspectHerdrDocSpatialLayout,
   inspectHerdrTabLayout,
   isThreadPointer,
   parseGridSpec,
@@ -289,6 +293,7 @@ export const HOSTD_VERSION = VERSION;
 
 /** Calls that change something here: logged when they work too. */
 const MUTATING = new Set([
+  "terminal.closeIfIdle", "workspace.importSpaces", "workspace.undoImport",
   "agent.peerMessage", "agent.operatorMessage", "terminal.send", "session.wake", "terminal.keys",
   "terminal.put", "terminal.putBegin", "terminal.putFinish", "terminal.putAbort", "agent.create",
   "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill",
@@ -487,40 +492,6 @@ export function classifyRpcHandlerError(e: unknown): RpcError {
 
 const UNSAFE_LAUNCHER_ID_RE = /[\x00-\x1f\x7f;|&$`<>(){}\\'"\r\n]/;
 
-/** What a call was about, short: never more than 200 characters of anyone's message. */
-function callSummary(params: unknown, result?: unknown): Record<string, unknown> | undefined {
-  const out: Record<string, unknown> = {};
-  if (params && typeof params === "object") {
-    const p = params as Record<string, unknown>;
-    for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "model", "effort", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
-    if (typeof p.text === "string") out.text = clipChars(p.text, 200);
-    if (typeof p.task === "string") out.task = clipChars(p.task, 200);
-    if (Array.isArray(p.keys)) out.keys = p.keys.slice(0, 16).join(" ");
-    // Pictures: how many, never their contents.
-    if (Array.isArray(p.files)) out.files = p.files.length;
-    if (p.args && typeof p.args === "object") out.args = clipChars(JSON.stringify(p.args), 200);
-  }
-  if (result && typeof result === "object") {
-    const r = result as Record<string, unknown>;
-    for (const k of [
-      "agent",
-      "terminal",
-      "position",
-      "waiting",
-      "agentStatus",
-      "task",
-      "taskNote",
-      "requestedModel",
-      "resolvedModel",
-      "requestedEffort",
-      "resolvedEffort",
-      "modelApplied",
-      "modelNote",
-    ]) if (r[k] !== undefined && typeof r[k] !== "object") out[`result.${k}`] = r[k];
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
 type Handler<M extends RpcMethod> = (params: RpcMethods[M]["params"], from: string) => Promise<RpcMethods[M]["result"]>;
 
 const TOOL_VERSION_TIMEOUT_MS = 5_000; // Bound each local CLI probe independently of the release server.
@@ -545,6 +516,8 @@ interface ToolProbes extends UpstreamDeps {
 }
 
 export interface HostOptions {
+  /** Absent unless the terminal owner implements an atomic conditional close. */
+  guardedIdleClose?: GuardedTerminalBackend;
   config: HostConfig;
   /** Optional isolated release sources and version readers for embedded connections. */
   reconnectProbe?: ToolProbes;
@@ -905,6 +878,10 @@ export class Host {
   private dismissedDefaultHomeSpace = false;
   private peerTimeline = new PeerTimeline();
   private peerInbox = new PeerInbox();
+  private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS);
+  private get hrpEnabled(): boolean {
+    return canSyncSkillSettings(this.settings) && this.settings.config.experimental?.hrpAutoCollab !== false;
+  }
   private peerSentTargetById = new Map<string, string>();
   private spatialReceipts = new Map<
     string,
@@ -1417,7 +1394,11 @@ export class Host {
       refreshLiveTerminals: () => this.hc.list(),
       listAllTerminals: () => this.hc.listAll(),
       setKeep: (addr, enabled) => this.hc.setKeep(addr, enabled),
-      sendToTerminal: (addr, cmd) => this.hc.sendShell(addr, cmd),
+      sendToTerminal: (addr, cmd) => {
+        const term = this.hc.terminals.get(addr);
+        const shell = term ? HcAdapter.harness(term).toLowerCase() : "";
+        return this.hc.sendShell(addr, this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term));
+      },
       sendContinuePrompt: (addr, text, harness, { target, checkTarget, verifyForeground }) =>
         this.hc.send(addr, text, true, { harness, checkTarget, verifyForeground }, target),
       closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
@@ -1428,7 +1409,7 @@ export class Host {
       respawnTerminal: async (o) => {
         const receipt: { terminal?: HcTerminal } = {};
         const spawned = await this.newTerminal(
-          () => this.app.open({ space: o.space, folder: o.folder, argv: o.argv }),
+          generation => this.app.open({ space: o.space, folder: o.folder, argv: o.argv, generation }),
           o.argv,
           o.folder,
           { space: o.space, spaceName: o.spaceName, tabName: o.tabName },
@@ -1607,7 +1588,7 @@ export class Host {
     const errors = next.problems.filter((p) => p.level === "error");
     if (errors.length) this.note("warn", "config", `config.json has problems: ${errors.map((p) => `${p.key || "file"}: ${p.message}`).join("; ")}`);
     // Desktop, viewer RPCs and external editors can all bypass the CLI config handler.
-    if (syncKeys.length && (!process.env.NODE_TEST_CONTEXT || process.env.HRP_SKILL_HOME)) {
+    if (!this.opts.readOnly && syncKeys.length && (!process.env.NODE_TEST_CONTEXT || process.env.HRP_SKILL_HOME)) {
       maybeSyncInstalledSkillForPluginKeys(syncKeys, next.path, (msg) => this.note("info", "hrp-skill", msg));
     }
     if (this.toolUpdater && (keys.includes("update.autoInstall") || keys.includes("update.autoCheck"))) {
@@ -1659,7 +1640,7 @@ export class Host {
         void this.acpRunner.discoverAcpHarnesses({ cwd: this.ensureAssistantHome() }).catch(() => {});
       }
       try {
-        ensureExperimentalHrpCollabSkill();
+        if (!this.opts.readOnly && this.hrpEnabled) ensureExperimentalHrpCollabSkill({ configPath: this.settings.path });
       } catch (err) {
         this.note("warn", "hrp-skill", `experimental hrp auto-collab sync skipped: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1823,6 +1804,7 @@ export class Host {
       version: PROTOCOL_VERSION,
       platform: platform(),
       sources: this.sources,
+      capabilities: { guardedIdleClose: this.idleClose.supported(), workspaceImport: !this.opts.readOnly && this.sources.includes("hc") },
       appVersion: HOSTD_VERSION,
       tools: this.tools(),
     });
@@ -2320,6 +2302,7 @@ export class Host {
       return sub ? { ...next, subscreen: sub } : next;
     });
     this.snapshotBudget.apply(projected, a => this.runtimeView(a));
+    if (this.hrpEnabled) this.sessionBindings.observe(projected, this.hc.terminals);
     this.selfByKey = new Map(projected.map(a => [a.key, a]));
     this.selfByLocal.clear();
     for (const a of projected) this.selfByLocal.set(a.localId, this.selfByLocal.has(a.localId) ? null : a);
@@ -3239,54 +3222,15 @@ export class Host {
     this.spatialReceipts.set(key, entry);
   }
 
-  private async locateSelf(hint: SelfHint, writing = false): Promise<Agent> {
-    const unbound = (reason: string): never => {
-      throw new SpatialControlError(
-        SPATIAL_ERROR_CODES.UNBOUND_INSTANCE,
-        `UNBOUND_INSTANCE: ${reason}. This terminal is not uniquely bound to a live Pocket instance; nothing changed.`,
-        { changed: false, next: ["hrp agents list --json"] },
-      );
-    };
-    if (hint.terminal) {
-      let exact = this.selfByKey.get(hint.terminal) ?? this.selfByLocal.get(hint.terminal);
-      if (!exact && this.selfByKey.size === 0 && this.selfByLocal.size === 0) {
-        const matches = this.agents.filter((a) => a.key === hint.terminal || a.localId === hint.terminal);
-        if (matches.length === ONE_PANE) exact = matches[0];
-      }
-      if (!exact || (hint.session && exact.sessionKey && hint.session !== exact.sessionKey)) {
-        return unbound("instance marker does not match an active local agent");
-      }
-      return exact;
+  private async locateSelf(hint: SelfHint, writing = false, ticketed = false): Promise<Agent> {
+    if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) {
+      await this.refreshHcAgentsOnce();
     }
-    if (hint.pane) {
-      const pane = this.herdr.agents.find((a) => a.pane_id === hint.pane);
-      if (!pane) return unbound("unknown pane");
-      return this.resolve(pane.terminal_id);
-    }
-    if (hint.session) {
-      try {
-        return identifySelf(this.agents, { session: hint.session });
-      } catch (e) {
-        return unbound((e as Error).message);
-      }
-    }
-    if (hint.pid) {
-      const rows = await this.processReads.get("processes", defaultListProcessParents);
-      const seen = new Set<number>();
-      let pid: number | undefined = hint.pid;
-      while (pid && pid > 1 && !seen.has(pid)) {
-        seen.add(pid);
-        const exact = this.agents.filter((a) => a.programPid === pid);
-        if (exact.length === ONE_PANE) return exact[0]!;
-        pid = rows.get(pid)?.ppid;
-      }
-    }
-    if (writing) return unbound("writing requires an instance marker, session, or process ancestry");
-    try {
-      return identifySelf(this.agents, { cwd: hint.cwd });
-    } catch (e) {
-      return unbound((e as Error).message);
-    }
+    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents() : this.readProcessTable()) : undefined;
+    return this.sessionBindings.locate({
+      hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
+      paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,
+    });
   }
 
   private async handleReadThreadControl(req: {
@@ -3470,8 +3414,9 @@ export class Host {
     },
   ) {
     const requestId = req.requestId?.trim() || undefined;
+    const caller = peerRef(self);
     const fingerprint = JSON.stringify({
-      action,
+      caller, action,
       panes: req.panes ?? null,
       harness: req.harness ?? null,
       grid: req.grid ?? null,
@@ -3491,6 +3436,7 @@ export class Host {
     }
 
     const docEntry = await this.readHerdrDocWithVersion();
+    assertStillBound(caller, this.agents);
     if (!docEntry) {
       throw new SpatialControlError(
         SPATIAL_ERROR_CODES.UNBOUND_INSTANCE,
@@ -3668,11 +3614,14 @@ export class Host {
 
       const remaining = deltaToCreate - createdTerminals.length;
       for (let i = 0; i < remaining; i += 1) {
+        assertStillBound(caller, this.agents, createdTerminals);
         this.assertPtyCapacity();
         this.creatingPtys += 1;
         let terminalId: string;
         try {
-          terminalId = await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv, { returnToShell: true });
+          const generation = this.sessionBindings.begin(this.hrpEnabled, resolvedHarness.argv);
+          terminalId = await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv, { returnToShell: true, generation });
+          this.sessionBindings.attach(terminalId, generation);
         } finally {
           this.creatingPtys = Math.max(0, this.creatingPtys - 1);
         }
@@ -3764,6 +3713,7 @@ export class Host {
       });
       const nextDoc: HerdrDoc = { ...curDoc, spaces: nextSpaces };
 
+      assertStillBound(caller, this.agents, createdTerminals);
       const cas = await this.hc.docSetCas("herdr-app", nextDoc, curVersion);
       if (cas.ok) {
         if (typeof this.hc.list === "function") {
@@ -3908,53 +3858,18 @@ export class Host {
     if (req.action === "read_thread") {
       return this.handleReadThreadControl(req);
     }
-    const writing = req.action !== "where" && !(req.dryRun === true && (req.action === "split" || req.action === "rebalance"));
-    const self = await this.locateSelf(req.hint, writing);
+    if (req.action === "peers" && !this.hrpEnabled) return { peers: [] };
+    const discovering = req.action === "where" || req.action === "peers";
+    const writing = !discovering && !(req.dryRun === true && (req.action === "split" || req.action === "rebalance"));
+    const self = await this.locateSelf(req.hint, writing, req.action === "reply" || req.action === "status");
     const from = peerRef(self);
-
-    if (req.action === "where") {
-      const docEntry = await this.readHerdrDocWithVersion();
-      const agentByLocalId = this.buildLocalAgentByLocalMap();
-      const layout = docEntry
-        ? inspectHerdrDocSpatialLayout(docEntry.doc, {
-            deviceId: this.deviceId,
-            revision: docEntry.version,
-            selfLocalId: self.localId,
-            selfAgentKey: self.key,
-            agentByLocalId,
-          })
-        : null;
-      const paneIdByLocal = new Map<string, string>();
-      if (layout) {
-        for (const p of layout.panes) {
-          if (p.terminalId) paneIdByLocal.set(p.terminalId, p.paneId);
-        }
-        if (layout.selfPaneId) paneIdByLocal.set(self.localId, layout.selfPaneId);
-      }
-      const sameTabTerminals = new Set((layout?.panes ?? []).map((p) => p.terminalId).filter((x): x is string => Boolean(x)));
-      const space = self.where?.split(" / ")[0];
-      const peers = this.agents.filter(
-        (a) =>
-          a.key !== self.key &&
-          !a.isShell &&
-          (sameTabTerminals.has(a.localId) ||
-            (space && space === a.where?.split(" / ")[0]) ||
-            (self.cwd && a.cwd === self.cwd)),
-      );
-      const describe = (a: Agent) => ({
-        target: a.key,
-        device: a.deviceId,
-        space: a.where?.split(" / ")[0],
-        pane: paneIdByLocal.get(a.localId) ?? this.herdr.find(a.localId)?.pane_id ?? (a.source === "hc" ? a.localId : undefined),
-        localId: a.localId,
-        harness: a.harness,
-        cwd: a.cwd,
-        sessionKey: a.sessionKey,
-        ...(a.sessionKey
-          ? { threadPointer: encodeThreadPointer({ deviceId: a.deviceId, agentKey: a.key, sessionKey: a.sessionKey }) }
-          : {}),
+    if (discovering) {
+      const document = await this.readHerdrDocWithVersion();
+      assertStillBound(from, this.agents);
+      return discoverTabPeers({
+        self, document, agents: this.agents, fallbackPane: this.herdr.find(self.localId)?.pane_id,
+        brief: req.action === "peers", enabled: this.hrpEnabled,
       });
-      return { self: describe(self), peers: peers.map(describe), layout };
     }
 
     if (req.action === "split" || req.action === "rebalance") {
@@ -5650,6 +5565,53 @@ export class Host {
     return out;
   }
 
+  private requireOwner(from: string, write = true): void {
+    if (write) this.writable();
+    const viewer = this.devices.get(from);
+    if (this.stopped || (this.opts.allow?.length && !this.opts.allow.includes(from)) ||
+        (from !== this.deviceId && (!this.connected || viewer?.kind !== "viewer" || !viewer.online))) {
+      throw new RpcFailure("forbidden", "需要来自已配对操控端的有效授权");
+    }
+  }
+
+  private readonly workspaceImports = new WorkspaceImports({
+    scope: (from, write) => {
+      this.requireOwner(from, write);
+      return JSON.stringify([this.deviceId, from, this.devices.get(from)?.createdAt]);
+    },
+    policy: () => ({ privateDirs: this.privateDirs, filesDir: this.filesDir }),
+    core: () => this.sources.includes("hc") ? this.hc : undefined,
+    invalidate: () => { this.appSpacesReads.clear(); this.app.invalidateSpaces(); },
+  });
+
+  private readonly idleClose = new GuardedIdleClose({
+    backend: () => this.opts.readOnly || !this.sources.includes("hc") ? undefined : this.opts.guardedIdleClose,
+    authorize: from => this.requireOwner(from),
+    live: key => {
+      const matches = this.agents.filter(a => a.key === key && a.deviceId === this.deviceId);
+      const agent = matches.length === 1 ? matches[0] : undefined;
+      const terminal = agent && this.hc.terminals.get(agent.localId);
+      if (!terminal || !agent) return;
+      const clear = this.sessionClearedByAgent.get(key);
+      if (clear && clear.at !== agent.sessionClearedAt) return;
+      const busy = this.sendQueues.has(key) || this.activeInteractionByAgent.has(key) || this.subscreenByAgent.has(key) ||
+        this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) ||
+        [...this.hc.terminals.values()].some(t => t.parent === agent.localId && t.state !== "finished");
+      return { agent, terminal, busy, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
+    },
+    closed: (key, snapshot) => {
+      const term = this.hc.terminals.get(snapshot.localId);
+      if (term?.created_ms !== snapshot.createdAt || term.foreground?.pid !== snapshot.programPid ||
+          this.agents.some(a => a.key === key && (a.sessionKey !== snapshot.sessionKey || (a.sessionClearedAt ?? 0) !== snapshot.clearBoundaryTs))) return;
+      this.hc.terminals.delete(snapshot.localId);
+      this.appSpacesReads.clear();
+      this.sessionRestorer.forgetTerminal(snapshot.localId);
+      this.lastTerminalResizeSeq.delete(key);
+      this.closeStreamsForAgent(key, "终端已被关闭");
+      this.publish();
+    },
+  });
+
   private writable(): void {
     if (this.opts.readOnly) throw new RpcFailure("forbidden", "这台电脑开了只读模式");
   }
@@ -5733,7 +5695,7 @@ export class Host {
    * Windows or a server) one of hc's own, outside any space. `direct` says which it was.
    */
   private async newTerminal(
-    viaApp: () => Promise<{ space: string; tab: string; terminal: string }>,
+    viaApp: (generation?: string) => Promise<{ space: string; tab: string; terminal: string }>,
     argv: string[],
     folder: string | undefined,
     docFallbackOpts?: { space?: string; spaceName?: string; tabName?: string },
@@ -5742,12 +5704,14 @@ export class Host {
     this.assertPtyCapacity();
     this.creatingPtys += 1;
     try {
+      const generation = this.sessionBindings.begin(this.hrpEnabled, argv);
       let closedWindowFallback = false;
       if (Date.now() < this.herdrWindowClosedUntil) {
         closedWindowFallback = true;
       } else {
         try {
-          const res = await viaApp();
+          const res = await viaApp(generation);
+          this.sessionBindings.attach(res.terminal, generation);
           this.herdrWindowClosedUntil = 0;
           return { ...res, direct: false };
         } catch (e) {
@@ -5764,7 +5728,7 @@ export class Host {
       try {
         const resolvedCwd = folder ?? checkFolder("~");
         const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
-        const spawnPromise = this.hc.spawnTerminal(argv, resolvedCwd, portalEnv, { returnToShell: true, receipt });
+        const spawnPromise = this.hc.spawnTerminal(argv, resolvedCwd, portalEnv, { returnToShell: true, receipt, generation });
         const docPromise = closedWindowFallback
           ? this.hc
               .docGet("herdr-app")
@@ -5772,6 +5736,7 @@ export class Host {
               .then((doc) => doc ?? this.app.readHerdrDocFromDisk())
           : Promise.resolve(null);
         const [terminal, rawDoc] = await Promise.all([spawnPromise, docPromise]);
+        this.sessionBindings.attach(terminal, generation, receipt?.terminal);
         const val = rawDoc?.value;
         const closedDoc =
           rawDoc &&
@@ -6829,7 +6794,7 @@ export class Host {
                   (folder && s.folder && s.folder.replace(/[\\/]+$/, "").toLowerCase() === (shortHome(folder) ?? folder).replace(/[\\/]+$/, "").toLowerCase()),
               );
               await this.newTerminal(
-                () => this.app.open({ space: matchedSpace?.id, folder, argv }),
+                generation => this.app.open({ space: matchedSpace?.id, folder, argv, generation }),
                 withProgramPath(argv),
                 folder,
                 { space: matchedSpace?.id, spaceName: matchedSpace?.name ?? (wsName || undefined) },
@@ -6858,6 +6823,9 @@ export class Host {
         spaces: listed.spaces,
       };
     },
+    "workspace.discoverImportable": (p, from) => this.workspaceImports.discover(p, from),
+    "workspace.importSpaces": (p, from) => this.workspaceImports.commit(p, from),
+    "workspace.undoImport": (p, from) => this.workspaceImports.undo(p, from),
     "workspace.preTrust": async (p) => {
       this.writable();
       const rawFolder = typeof p.folder === "string" ? p.folder.trim() : "";
@@ -6963,8 +6931,9 @@ export class Host {
       const spawnStartedAt = Date.now();
       const passTaskAtLaunch = launcher.takesTask && !modelPlan.needsPostStartSwitch;
       const r = await this.newTerminal(
-        () =>
+        generation =>
           this.app.create({
+            generation,
             space: str(p.space, 100),
             spaceName: str(p.spaceName, 60),
             tabName: str(p.tabName, 60),
@@ -8101,6 +8070,7 @@ export class Host {
       }
       return { ok: true as const, report: await this.hc.interrupt(a.localId) };
     },
+    "terminal.closeIfIdle": (p, from) => this.idleClose.run(p, from),
     "terminal.kill": async (p) => {
       this.writable();
       const a = this.resolve(p.agent);
@@ -8249,7 +8219,13 @@ export class Host {
       }
       let result: unknown;
       try {
+        const argv = checked.command === "pane.split" && Array.isArray(checked.args.argv) ? checked.args.argv : [];
+        const generation = this.sessionBindings.begin(this.hrpEnabled, argv);
+        if (generation) checked.args.argv = interactiveAgentPtyArgv(argv, process.platform, undefined, generation);
         result = await this.app.command(checked.command, checked.args);
+        if (generation && result && typeof result === "object" && "terminal" in result && typeof result.terminal === "string") {
+          this.sessionBindings.attach(result.terminal, generation);
+        }
       } catch (e) {
         if (checked.command === "space.rename" && isHerdrWindowClosedError(e)) {
           try {
@@ -8383,7 +8359,7 @@ export class Host {
         throw new RpcFailure("unsupported", (e as Error).message);
       }
       const space = typeof p.space === "string" && p.space ? p.space.slice(0, 100) : undefined;
-      const r = await this.newTerminal(() => this.app.open({ space, folder, argv }), withProgramPath(argv), folder, { space });
+      const r = await this.newTerminal(generation => this.app.open({ space, folder, argv, generation }), withProgramPath(argv), folder, { space });
       await Promise.all([this.hc.list(), this.refreshNames()]);
       return { agent: agentKey(this.deviceId, "hc", r.terminal), space: r.space, terminal: r.terminal };
     },
