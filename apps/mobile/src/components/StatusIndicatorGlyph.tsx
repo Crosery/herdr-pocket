@@ -63,9 +63,11 @@ const noopMotionSubscribe = () => () => {};
 const getDisabledMotionSnapshot = () => false;
 
 function useWorkingMotionEnabled(active: boolean): boolean {
+  const getSnapshot = active ? sharedWorkingMotion.getSnapshot : getDisabledMotionSnapshot;
   return useSyncExternalStore(
     active ? sharedWorkingMotion.subscribe : noopMotionSubscribe,
-    active ? sharedWorkingMotion.getSnapshot : getDisabledMotionSnapshot,
+    getSnapshot,
+    getSnapshot,
   );
 }
 

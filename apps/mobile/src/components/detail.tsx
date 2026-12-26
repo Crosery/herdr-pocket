@@ -581,7 +581,16 @@ const TermRows = memo(function TermRows({
 
 type LiveState = "connecting" | "live" | "stale" | "error";
 
-export const TerminalView = memo(function TerminalView({ agent, active }: { agent: Agent; active: boolean }) {
+const MemoTerminalView = memo(
+  TerminalViewBase,
+  (prev, next) => prev.active === next.active && sameTerminalViewAgentFields(prev.agent, next.agent),
+);
+
+export function TerminalView(props: { agent: Agent; active: boolean }) {
+  return <MemoTerminalView {...props} />;
+}
+
+function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
@@ -937,7 +946,7 @@ export const TerminalView = memo(function TerminalView({ agent, active }: { agen
       ) : null}
     </View>
   );
-}, (prev, next) => prev.active === next.active && sameTerminalViewAgentFields(prev.agent, next.agent));
+}
 
 // ---------------------------------------------------------------------------
 // Waiting card (docked above the composer when the agent is blocked)
