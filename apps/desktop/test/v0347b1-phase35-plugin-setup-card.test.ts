@@ -305,25 +305,30 @@ async function startPluginSetupServer(
   };
 }
 
-function makeCard(overrides: Partial<PluginSetupCard> = {}): PluginSetupCard {
+type CardOverrides = Omit<Partial<PluginSetupCard>, "action" | "requiresSealedSecret"> & {
+  action?: PluginSetupCard["action"];
+};
+
+function makeCard(overrides: CardOverrides = {}): PluginSetupCard {
   const action = overrides.action ?? "review";
-  return {
-    kind: "plugin_setup",
-    pluginId: overrides.pluginId ?? "image-gen",
+  const base = {
+    kind: "plugin_setup" as const,
+    pluginId: overrides.pluginId ?? (action === "local_runtime" ? "computer-use" : "image-gen"),
     title: overrides.title ?? "AI 生图扩展设置",
     summary: overrides.summary ?? "可复用小羊当前模型，查看步骤后即可完成启用。",
-    action,
-    requiresSealedSecret: overrides.requiresSealedSecret ?? action === "sealed_secret",
     mayIncurCost: overrides.mayIncurCost ?? false,
     verificationLevel: overrides.verificationLevel ?? "unverified",
     goal: overrides.goal ?? "configure_and_enable",
   };
+  return action === "sealed_secret"
+    ? { ...base, action: "sealed_secret", requiresSealedSecret: true }
+    : { ...base, action, requiresSealedSecret: false };
 }
 
 describe("v0.3.47-beta.1 Phase 3.5 Track D (Desktop): PluginSetupCard & SdkPluginCenterSection", () => {
   test("1. DTO invariants, equality, and desktop assistantStore preservation/updates", () => {
-    const sealedCard = makeCard({ action: "sealed_secret", requiresSealedSecret: true, mayIncurCost: true });
-    const reviewCard = makeCard({ action: "review", requiresSealedSecret: false });
+    const sealedCard = makeCard({ action: "sealed_secret", mayIncurCost: true });
+    const reviewCard = makeCard({ action: "review" });
 
     const assistantItem = {
       id: "asst-card-1",
@@ -343,17 +348,23 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Desktop): PluginSetupCard & SdkPlugi
     const normalizedUser = normalizeAssistantItemSetupCard(userWithCard) as AssistantItem & { setupCard?: unknown };
     assert.equal("setupCard" in normalizedUser, false);
 
-    // Violated requiresSealedSecret invariant is rejected so item.text acts as fallback
-    const badSealed = {
-      ...assistantItem,
+    // Violated requiresSealedSecret invariant or extra payload keys (e.g. planId) are strictly rejected & stripped
+    const badSealed: { role?: unknown; setupCard?: unknown } = {
+      role: "assistant",
       setupCard: { ...sealedCard, requiresSealedSecret: false },
     };
     assert.equal(readPluginSetupCard(badSealed), undefined);
-    const badReview = {
-      ...assistantItem,
+    const badReview: { role?: unknown; setupCard?: unknown } = {
+      role: "assistant",
       setupCard: { ...reviewCard, requiresSealedSecret: true },
     };
     assert.equal(readPluginSetupCard(badReview), undefined);
+    const extraKeyItem = {
+      ...assistantItem,
+      setupCard: { ...reviewCard, planId: "untrusted-plan" },
+    } as unknown as AssistantItem;
+    assert.equal(readPluginSetupCard(extraKeyItem), undefined);
+    assert.equal("setupCard" in normalizeAssistantItemSetupCard(extraKeyItem), false);
 
     // Store preservation across applyAssistantState & live update via upsertAssistantItem
     const prevServer = settingsStore.get().server;
@@ -394,7 +405,6 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Desktop): PluginSetupCard & SdkPlugi
       for (const action of actions) {
         const card = makeCard({
           action,
-          requiresSealedSecret: action === "sealed_secret",
           mayIncurCost: action === "sealed_secret",
           verificationLevel: action === "local_runtime" ? "local_ready" : "unverified",
         });
@@ -437,7 +447,6 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Desktop): PluginSetupCard & SdkPlugi
       const card = makeCard({
         pluginId: "image-gen",
         action: "sealed_secret",
-        requiresSealedSecret: true,
         mayIncurCost: true,
         verificationLevel: "unverified",
       });

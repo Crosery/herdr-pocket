@@ -219,19 +219,24 @@ async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 2_
   }
 }
 
-function makeCard(overrides: Partial<PluginSetupCard> = {}): PluginSetupCard {
+type CardOverrides = Omit<Partial<PluginSetupCard>, "action" | "requiresSealedSecret"> & {
+  action?: PluginSetupCard["action"];
+};
+
+function makeCard(overrides: CardOverrides = {}): PluginSetupCard {
   const action = overrides.action ?? "review";
-  return {
-    kind: "plugin_setup",
-    pluginId: overrides.pluginId ?? "image-gen",
+  const base = {
+    kind: "plugin_setup" as const,
+    pluginId: overrides.pluginId ?? (action === "local_runtime" ? "computer-use" : "image-gen"),
     title: overrides.title ?? "AI 生图扩展设置",
     summary: overrides.summary ?? "点击查看设置步骤，按需确认后即可启用。",
-    action,
-    requiresSealedSecret: overrides.requiresSealedSecret ?? action === "sealed_secret",
     mayIncurCost: overrides.mayIncurCost ?? false,
     verificationLevel: overrides.verificationLevel ?? "unverified",
     goal: overrides.goal ?? "configure_and_enable",
   };
+  return action === "sealed_secret"
+    ? { ...base, action: "sealed_secret", requiresSealedSecret: true }
+    : { ...base, action, requiresSealedSecret: false };
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -240,8 +245,8 @@ async function flushMicrotasks(): Promise<void> {
 
 describe("v0.3.47-beta.1 Phase 3.5 Track D (Mobile): MobilePluginSetupCard & Client", () => {
   test("1. isSameAssistantItem, upsertItem, applyState, and warm snapshot preserve setupCard accurately", async () => {
-    const cardA = makeCard({ action: "sealed_secret", requiresSealedSecret: true, mayIncurCost: true });
-    const cardB = makeCard({ action: "sealed_secret", requiresSealedSecret: true, verificationLevel: "static_config" });
+    const cardA = makeCard({ action: "sealed_secret", mayIncurCost: true });
+    const cardB = makeCard({ action: "sealed_secret", verificationLevel: "static_config" });
 
     const itemA = {
       id: "mob-asst-1",
@@ -258,11 +263,17 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Mobile): MobilePluginSetupCard & Cli
     assert.equal(assistantMod.isSameAssistantItem(itemA, itemDiffCard), false);
     assert.equal(assistantMod.isSameAssistantItem(itemA, itemNoCard), false);
 
-    // User role or invariant violation must be stripped
+    // User role, invariant violation, or extra untrusted keys must be rejected & stripped
     const userBad = { ...itemA, id: "mob-user-1", role: "user" as const };
     assert.equal(clientMod.readMobilePluginSetupCard(userBad), undefined);
-    const badInvariant = { ...itemA, setupCard: { ...cardA, requiresSealedSecret: false } };
+    const badInvariant: { role?: unknown; setupCard?: unknown } = {
+      role: "assistant",
+      setupCard: { ...cardA, requiresSealedSecret: false },
+    };
     assert.equal(clientMod.readMobilePluginSetupCard(badInvariant), undefined);
+    const extraKeyBad = { ...itemA, setupCard: { ...cardA, planId: "evil-plan" } } as unknown as AssistantItem;
+    assert.equal(clientMod.readMobilePluginSetupCard(extraKeyBad), undefined);
+    assert.equal("setupCard" in clientMod.normalizeAssistantItemSetupCard(extraKeyBad), false);
 
     const prevServer = useSettings.getState().server;
     useSettings.setState({ server: "https://pocket.example.com" });
@@ -549,7 +560,7 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Mobile): MobilePluginSetupCard & Cli
         for (const action of ["sealed_secret", "review", "local_runtime", "open_details"] as const) {
           host.reset();
           const tree = host.render(MobilePluginSetupCard, {
-            card: makeCard({ action, requiresSealedSecret: action === "sealed_secret", mayIncurCost: action === "sealed_secret" }),
+            card: makeCard({ action, mayIncurCost: action === "sealed_secret" }),
             palette,
             serverConnected: true,
             apiOptions: { serverOverride: srv.baseUrl, tokenOverride: "tok-test" },
@@ -567,7 +578,7 @@ describe("v0.3.47-beta.1 Phase 3.5 Track D (Mobile): MobilePluginSetupCard & Cli
       host.reset();
       host.setDark(false);
       const sealedProps = {
-        card: makeCard({ action: "sealed_secret", requiresSealedSecret: true, mayIncurCost: true, verificationLevel: "unverified" }),
+        card: makeCard({ action: "sealed_secret", mayIncurCost: true, verificationLevel: "unverified" }),
         palette: makePalette(false),
         serverConnected: true,
         apiOptions: { serverOverride: srv.baseUrl, tokenOverride: "tok-test" },
