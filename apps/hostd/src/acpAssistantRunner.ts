@@ -976,7 +976,7 @@ function prepareIsolatedProbeArgs(
   const args = [...baseArgs];
   if (!builtin && config.id === "antigravity") args.push("--gemini-dir", join(cwdOverride, "agy-home"), "--app-data-dir", "antigravity-cli");
   if (!builtin && config.id === "omp") args.push("--session-dir", cwdOverride);
-  return { args, cwdOverride, cleanup: () => { try { rmSync(cwdOverride, { recursive: true, force: true, maxRetries: 15, retryDelay: 25 }); } catch {} } };
+  return { args, cwdOverride, cleanup: () => rmSync(cwdOverride, { recursive: true, force: true }) };
 }
 
 /**

@@ -732,24 +732,21 @@ function probeClaudeLiveModels() {
       cleanupTempDir(work);
       return resolve([]);
     }
-    let closed = false, resolved = false, locked = false, result = [], buf = "", closeGrace = null;
+    let resolved = false, locked = false, result = [], buf = "", closeGrace = null;
+    const cleanupProbeDir = () => { if (work) try { rmSync(work, { recursive: true, force: true, maxRetries: 15, retryDelay: 25 }); } catch {} };
     const finalize = () => {
       if (resolved) return;
-      resolved = true;
-      clearTimeout(timer);
-      if (closeGrace) clearTimeout(closeGrace);
-      cleanupTempDir(work);
-      resolve(result);
+      resolved = true; clearTimeout(timer); if (closeGrace) clearTimeout(closeGrace);
+      cleanupProbeDir(); resolve(result);
     };
     const finish = (models) => {
-      if (!locked) { locked = true; result = models; }
-      clearTimeout(timer);
-      if (closed) return finalize();
-      killChildTree(child);
-      if (!closeGrace) closeGrace = setTimeout(finalize, 1500);
+      if (locked || resolved) return;
+      locked = true; result = models; clearTimeout(timer);
+      if (!child.pid) return finalize();
+      closeGrace = setTimeout(finalize, 1500); killChildTree(child);
     };
-    child.once("close", () => { closed = true; if (!locked) { locked = true; result = []; } finalize(); });
-    child.once("error", () => { closed = true; finish([]); });
+    child.once("close", () => { if (!resolved) finalize(); else cleanupProbeDir(); });
+    child.on("error", () => finish([]));
     const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
     child.stdout.setEncoding("utf8");
     child.stderr.resume();
@@ -1257,7 +1254,7 @@ function writeTempImages(images) {
 
 function cleanupTempDir(dir) {
   if (!dir) return;
-  try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 25 }); } catch {}
+  try { rmSync(dir, { recursive: true, force: true }); } catch {}
 }
 
 function runPromptTurn(reqId, params) {
