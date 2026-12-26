@@ -86,8 +86,9 @@ async function candidates(source: WorkspaceSource, doc: HerdrDoc | undefined, po
     byName.set(label(docSpaceDisplayName(space)), space.id);
     const path = localPath(space.folder);
     if (!path) continue;
-    byPath.set(path, space.id);
-    if (folded.has(label(path))) {
+    const key = access.localKey(path);
+    byPath.set(key ?? path, space.id);
+    if (key && folded.has(label(key))) {
       const match = await access.folder(path).catch(() => null);
       if (match?.identity) byIdentity.set(match.identity, space.id);
     }

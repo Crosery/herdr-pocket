@@ -732,16 +732,24 @@ function probeClaudeLiveModels() {
       cleanupTempDir(work);
       return resolve([]);
     }
-    let settled = false;
-    let buf = "";
-    const finish = (models) => {
-      if (settled) return;
-      settled = true;
+    let closed = false, resolved = false, locked = false, result = [], buf = "", closeGrace = null;
+    const finalize = () => {
+      if (resolved) return;
+      resolved = true;
       clearTimeout(timer);
-      killChildTree(child);
+      if (closeGrace) clearTimeout(closeGrace);
       cleanupTempDir(work);
-      resolve(models);
+      resolve(result);
     };
+    const finish = (models) => {
+      if (!locked) { locked = true; result = models; }
+      clearTimeout(timer);
+      if (closed) return finalize();
+      killChildTree(child);
+      if (!closeGrace) closeGrace = setTimeout(finalize, 1500);
+    };
+    child.once("close", () => { closed = true; if (!locked) { locked = true; result = []; } finalize(); });
+    child.once("error", () => { closed = true; finish([]); });
     const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
     child.stdout.setEncoding("utf8");
     child.stderr.resume();
@@ -754,20 +762,12 @@ function probeClaudeLiveModels() {
         if (!line.startsWith("{") || !line.includes("control_response")) continue;
         try {
           const msg = JSON.parse(line);
-          if (
-            msg.type === "control_response" &&
-            msg.response &&
-            msg.response.subtype === "success" &&
-            msg.response.response &&
-            Array.isArray(msg.response.response.models)
-          ) {
+          if (msg.type === "control_response" && msg.response?.subtype === "success" && Array.isArray(msg.response.response?.models)) {
             return finish(parseClaudeControlModels(msg.response.response.models));
           }
         } catch {}
       }
     });
-    child.once("error", () => finish([]));
-    child.once("close", () => finish([]));
     child.stdin.on("error", () => {});
     try {
       // Newer adapters reply to initialize; older ones only handle list_models.
@@ -1257,7 +1257,7 @@ function writeTempImages(images) {
 
 function cleanupTempDir(dir) {
   if (!dir) return;
-  try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 25 }); } catch {}
 }
 
 function runPromptTurn(reqId, params) {

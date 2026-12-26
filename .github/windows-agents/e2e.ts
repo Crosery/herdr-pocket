@@ -222,6 +222,25 @@ async function main(): Promise<void> {
 
   const made = await rpc("agent.create", { launcher: "claude", folder: project, task: "first task from the phone" }, 120_000);
   started.push(made.terminal);
+  if (made.task !== "typed") {
+    const diagList = spawnSync("hc", ["connect"], {
+      input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "terminal.list", params: {} })}\n`,
+      encoding: "utf8", windowsHide: true, timeout: 15_000,
+    });
+    let diagTerm: any;
+    for (const line of (diagList.stdout || "").split("\n")) {
+      try { const m = JSON.parse(line); if (m.id === 1) diagTerm = (m.result?.terminals ?? []).find((t: any) => t.address === made.terminal); } catch {}
+    }
+    const baseName = (s?: string) => (typeof s === "string" ? s.split(/[\\/]/).pop() ?? "" : "");
+    const rawScreen = await screen(made.agent).catch(() => "");
+    console.error(`# agent.create diag ${made.terminal}: ${JSON.stringify({
+      ownerBin: baseName(diagTerm?.argv?.[0]),
+      fgBin: baseName(diagTerm?.foreground?.argv?.[0]),
+      samePid: Boolean(diagTerm?.pid && diagTerm?.foreground?.pid === diagTerm.pid),
+      hasFakeReady: rawScreen.includes("fake agent ready"),
+      hasParserError: /ParserError|CommandNotFoundException|not recognized/i.test(rawScreen),
+    })}`);
+  }
   check(made.task === "typed", "agent.create starts claude.cmd in the chosen folder and types the first task", JSON.stringify(made));
   await until(
     "the new agent runs in that folder and got the task",

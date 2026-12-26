@@ -9,6 +9,9 @@ const posixPrefix = HRP_OWNER_ENV + "=$$ " + HRP_INSTANCE_ENV + "=";
 const windowsPrefix = "$env:" + HRP_OWNER_ENV + "=$PID; $env:" + HRP_INSTANCE_ENV + "='";
 const windowsStart = "'; try { ";
 const windowsSuffix = " } finally { Remove-Item Env:" + HRP_INSTANCE_ENV + ",Env:" + HRP_OWNER_ENV + " -ErrorAction SilentlyContinue }";
+const cmdPrefix = "set " + HRP_OWNER_ENV + "=&set " + HRP_INSTANCE_ENV + "=";
+const cmdStart = "&";
+const cmdSuffix = "&set " + HRP_INSTANCE_ENV + "=&set " + HRP_OWNER_ENV + "=";
 
 export function isLaunchGeneration(value: string): boolean {
   return valid.test(value);
@@ -34,6 +37,25 @@ export function unwrapLaunchGeneration(command: string, windows = false): { comm
   const generation = command.slice(prefix.length, end);
   if (end < 0 || !isLaunchGeneration(generation)) return { command };
   return { command: command.slice(end + separator.length, windows ? -windowsSuffix.length : undefined), generation };
+}
+
+/** Scope the launch generation inside cmd /D /V:OFF /K without nested shells, call, or trailing spaces before &. */
+export function withCmdLaunchGeneration(command: string, generation: string): string {
+  if (!isLaunchGeneration(generation)) throw new Error("Invalid launch instance");
+  if (!command || command !== command.trim()) throw new Error("Invalid cmd launch command");
+  return cmdPrefix + generation + cmdStart + command + cmdSuffix;
+}
+
+/** Strictly unpack a cmd /K generation wrapper only when its re-encoded form matches verbatim. */
+export function unwrapCmdLaunchGeneration(command: string): { command: string; generation?: string } {
+  if (!command.startsWith(cmdPrefix) || !command.endsWith(cmdSuffix)) return { command };
+  const end = command.indexOf(cmdStart, cmdPrefix.length);
+  const generation = command.slice(cmdPrefix.length, end);
+  if (end < 0 || !isLaunchGeneration(generation)) return { command };
+  const inner = command.slice(end + cmdStart.length, -cmdSuffix.length);
+  if (!inner || inner !== inner.trim()) return { command };
+  if (withCmdLaunchGeneration(inner, generation) !== command) return { command };
+  return { command: inner, generation };
 }
 
 /** Scope a validated resume command (which may start with cd) to the new child. */

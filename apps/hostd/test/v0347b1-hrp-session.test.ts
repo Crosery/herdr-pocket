@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Agent, HerdrDoc, HerdrDocNode } from "@herdr-pocket/protocol";
 import { seeded } from "../../../tests/_seed.ts";
-import { interactiveAgentPtyArgv, ptyLauncher, ptyLaunchGeneration } from "../src/agentPty.ts";
+import { interactiveAgentPtyArgv, ptyLauncher, ptyLaunchGeneration, waitingForAgent } from "../src/agentPty.ts";
 import { SessionBindings, selfHintFromEnv } from "../src/sessionBinding.ts";
 import { HRP_INSTANCE_ENV, inPlaceLaunch } from "../src/hrpLaunch.ts";
 import { HerdrApp, NoDesktopApp } from "../src/create.ts";
@@ -340,4 +340,51 @@ test("a contradictory marker is not bypassed by the pure peer identity helper", 
   assert.throws(() => identifySelf(agents, { terminal: caller.key, session: child.sessionKey }));
   assert.throws(() => identifySelf(agents, { terminal: caller.key, nativeSession: child.sessionKey }));
   assert.equal(identifySelf(agents, { nativeSession: child.sessionKey }), child);
+});
+
+test("Windows cmd /K generation wrapper preserves native cmd path, rejects forged strings, and never delivers tasks to intermediate shims", () => {
+  const generation = randomUUID();
+  const simple = interactiveAgentPtyArgv([String.raw`C:\Users\demo\.local\bin\claude.cmd`], "win32", String.raw`C:\Windows\System32\cmd.exe`, generation);
+  assert.equal(simple[0], String.raw`C:\Windows\System32\cmd.exe`);
+  assert.deepEqual(simple.slice(1, 4), ["/D", "/V:OFF", "/K"]);
+  assert.equal(simple.length, 5);
+  const cmdStr = simple[4]!;
+  assert.equal(cmdStr, `set HERDR_POCKET_PTY_PID=&set HERDR_POCKET_INSTANCE=${generation}&C:\\Users\\demo\\.local\\bin\\claude.cmd&set HERDR_POCKET_INSTANCE=&set HERDR_POCKET_PTY_PID=`);
+  assert.doesNotMatch(cmdStr, /\s&|call\b|%PID%|powershell/i);
+  assert.equal(ptyLauncher({ address: "t2", argv: simple }), "claude");
+  assert.equal(ptyLaunchGeneration({ address: "t2", argv: simple }), generation);
+  // Portal wrapper offset preserves launcher + generation
+  const portalWrapped = ["herdr-pocket-exec", ...simple];
+  assert.equal(ptyLauncher({ address: "t2", argv: portalWrapped }), "claude");
+  assert.equal(ptyLaunchGeneration({ address: "t2", argv: portalWrapped }), generation);
+  // Complex path with spaces still falls back cleanly to PowerShell wrapper
+  const spaced = interactiveAgentPtyArgv([String.raw`C:\Program Files\Claude\claude.cmd`], "win32", "cmd.exe", generation);
+  assert.equal(spaced[0], "powershell.exe");
+  assert.equal(ptyLauncher({ address: "t2", argv: spaced }), "claude");
+  assert.equal(ptyLaunchGeneration({ address: "t2", argv: spaced }), generation);
+  // Legacy unwrapped cmd /K keeps launcher detection with no forged generation
+  const legacy = [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", "claude.cmd"];
+  assert.equal(ptyLauncher({ address: "t2", argv: legacy }), "claude");
+  assert.equal(ptyLaunchGeneration({ address: "t2", argv: legacy }), undefined);
+  // Forged / tampered cmd /K strings are strictly rejected
+  for (const forged of [
+    [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", cmdStr + " "],
+    [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", cmdStr.replace("claude.cmd", "claude.cmd & echo evil")],
+    [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", cmdStr.replace(generation, "not-a-uuid")],
+    [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", cmdStr, "extra"],
+    [String.raw`C:\Windows\System32\cmd.exe`, "/D", "/V:OFF", "/K", `set HERDR_POCKET_PTY_PID=&set HERDR_POCKET_INSTANCE=${generation}&claude.cmd`],
+  ]) {
+    assert.equal(ptyLauncher({ address: "t2", argv: forged }), undefined);
+    assert.equal(ptyLaunchGeneration({ address: "t2", argv: forged }), undefined);
+  }
+  // Intermediate cmd.exe shim foreground must remain waitingForAgent=true (never accepts first task)
+  assert.equal(waitingForAgent({
+    address: "t2", pid: 41, created_ms: 11, argv: simple, state: "live",
+    foreground: { pid: 99, argv: [String.raw`C:\Windows\System32\cmd.exe`, "/c", "claude.cmd"] },
+  }), true);
+  // Direct node.exe child foreground unblocks waitingForAgent
+  assert.equal(waitingForAgent({
+    address: "t2", pid: 41, created_ms: 11, argv: simple, state: "live",
+    foreground: { pid: 100, argv: ["node.exe", "fake-agent.mjs"] },
+  }), false);
 });

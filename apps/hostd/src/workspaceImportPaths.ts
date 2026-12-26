@@ -134,5 +134,9 @@ export async function importPathAccess(policy: ImportPathPolicy) {
     const path = clean(value, false);
     return isAbsolute(path) ? path : join(parent, path);
   }
-  return { folder, archive, reference };
+  function localKey(value: string): string | null {
+    try { return normalize(value).path; } catch { return null; }
+  }
+
+  return { folder, archive, reference, localKey };
 }

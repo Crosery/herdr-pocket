@@ -14,7 +14,7 @@ export function deferred<T>() {
 }
 
 export function ownerHost(t: TestContext, options: Partial<HostOptions> = {}) {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "pocket-owner-")));
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "pocket-owner-")));
   const before = process.env.HERDR_POCKET_HOME;
   process.env.HERDR_POCKET_HOME = join(base, "private");
   const deviceId = randomUUID();
