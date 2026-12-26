@@ -9,7 +9,9 @@ import {
 import {
   PLUGIN_CUSTOM_SECTION_TITLE,
   resolvePluginAutoReuseState,
-  resolvePluginRepairActionCta,
+  resolvePluginHardBlockRepairCta,
+  resolvePluginOptionalEnhancement,
+  resolvePluginVerificationStatus,
   type AssistantPluginConfigWithReuse,
   type AssistantPluginHealthWithReuse,
   type PluginRepairActionCta,
@@ -76,6 +78,35 @@ export function SdkPluginSettingsForm({
     [activeHealth, draft.secrets, draft.values, fields, savedCfg],
   );
 
+  const verificationStatus = useMemo(
+    () =>
+      resolvePluginVerificationStatus({
+        health: activeHealth,
+        inheritedFromAssistant: savedCfg?.inheritedFromAssistant,
+        autoReusing: autoReuse.autoReusing,
+        hasExplicitConfig: autoReuse.hasCustomOverride,
+      }),
+    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, savedCfg?.inheritedFromAssistant],
+  );
+
+  const optionalEnhancement = useMemo(
+    () =>
+      resolvePluginOptionalEnhancement(
+        activeHealth,
+        (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
+      ),
+    [activeHealth],
+  );
+
+  const hardRepairCta = useMemo(
+    () =>
+      resolvePluginHardBlockRepairCta(
+        activeHealth,
+        (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
+      ),
+    [activeHealth],
+  );
+
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(autoReuse.expanded);
 
   useEffect(() => {
@@ -90,34 +121,34 @@ export function SdkPluginSettingsForm({
   const basicFields = useMemo(() => fields.filter((f) => !advancedSet.has(f.key)), [advancedSet, fields]);
   const advancedFields = useMemo(() => fields.filter((f) => advancedSet.has(f.key)), [advancedSet, fields]);
 
-  const repairCta = useMemo(
-    () =>
-      resolvePluginRepairActionCta(
-        activeHealth,
-        (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
-      ),
-    [activeHealth],
-  );
-
   const handleRepairClick = () => {
-    if (!repairCta) return;
+    if (!hardRepairCta) return;
     if (onRepairAction) {
-      onRepairAction(repairCta);
+      onRepairAction(hardRepairCta);
       return;
     }
-    if (repairCta.action === "configure_plugin") {
+    if (hardRepairCta.action === "configure_plugin") {
       setAdvancedOpen(true);
       return;
     }
-    if (repairCta.action === "enable_dependency" && repairCta.dependencyId) {
+    if (hardRepairCta.action === "enable_dependency" && hardRepairCta.dependencyId) {
       if (onTogglePlugin) {
-        void onTogglePlugin(repairCta.dependencyId as AssistantPluginId, true);
+        void onTogglePlugin(hardRepairCta.dependencyId as AssistantPluginId, true);
       } else {
-        onNavigatePlugin?.(repairCta.dependencyId as AssistantPluginId);
+        onNavigatePlugin?.(hardRepairCta.dependencyId as AssistantPluginId);
       }
       return;
     }
     toast("请在扩展市场打开「跨端桌面操控 (OpenCU)」完成开启或运行时安装");
+  };
+
+  const handleOptionalEnable = () => {
+    if (!optionalEnhancement) return;
+    if (onTogglePlugin) {
+      void onTogglePlugin(optionalEnhancement.dependencyId as AssistantPluginId, true);
+    } else {
+      onNavigatePlugin?.(optionalEnhancement.dependencyId as AssistantPluginId);
+    }
   };
 
   const renderField = (field: PluginConfigField) => {
@@ -222,7 +253,14 @@ export function SdkPluginSettingsForm({
 
   return (
     <div className="sdk-detail-section">
-      <h2 className="sdk-detail-sec-title">参数设置</h2>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <h2 className="sdk-detail-sec-title">参数设置</h2>
+        {verificationStatus ? (
+          <span data-testid={`sdk-plugin-verification-badge-${entry.id}`}>
+            <PocketBadge tone={verificationStatus.tone}>{verificationStatus.label}</PocketBadge>
+          </span>
+        ) : null}
+      </div>
 
       {autoReuse.autoReusing && activeHealth?.state !== "error" ? (
         <div
@@ -243,7 +281,7 @@ export function SdkPluginSettingsForm({
             <span>{autoReuse.badgeLabel}</span>
           </div>
           <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
-            直接开启即可使用；如需接入独立接口、自定义模型或单独密钥，可展开下方可选项。
+            默认复用小羊主模型，点击「测试连接」可做真实联网验证；如需独立接口或密钥，可展开下方可选项。
           </span>
         </div>
       ) : null}
@@ -285,11 +323,50 @@ export function SdkPluginSettingsForm({
           }`}
           data-testid={`sdk-plugin-test-result-${entry.id}`}
         >
-          {testResult.message}
+          <span>{testResult.message}</span>
         </div>
       ) : null}
 
-      {repairCta ? (
+      {optionalEnhancement ? (
+        <div
+          data-testid={`sdk-plugin-optional-enhancement-${entry.id}`}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            padding: "9px 11px",
+            borderRadius: 9,
+            background: "var(--surface-2)",
+            border: "1px solid var(--divider)",
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <PocketBadge tone="sky">{optionalEnhancement.statusLabel}</PocketBadge>
+              <span style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--ink)", fontWeight: 600 }}>
+                {optionalEnhancement.calloutText}
+              </span>
+            </div>
+            {optionalEnhancement.costNotice ? (
+              <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>
+                {optionalEnhancement.costNotice}
+              </span>
+            ) : null}
+          </div>
+          <PocketButton
+            size="sm"
+            variant="ghost"
+            data-testid={`sdk-plugin-optional-enable-btn-${entry.id}`}
+            onClick={handleOptionalEnable}
+          >
+            按需开启「{optionalEnhancement.label}」
+          </PocketButton>
+        </div>
+      ) : null}
+
+      {hardRepairCta ? (
         <div
           data-testid={`sdk-plugin-repair-bar-${entry.id}`}
           style={{
@@ -314,7 +391,7 @@ export function SdkPluginSettingsForm({
             data-testid={`sdk-plugin-repair-btn-${entry.id}`}
             onClick={handleRepairClick}
           >
-            {repairCta.label}
+            {hardRepairCta.label}
           </PocketButton>
         </div>
       ) : null}

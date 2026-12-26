@@ -63,7 +63,9 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { AssistantTeamHeaderButton, BotActivityPanel } = await import("../src/components/BotActivityPanel.tsx");
 const { BotRoomPanel } = await import("../src/components/BotRoomPanel.tsx");
-const { SidebarBotsBlock } = await import("../src/shell/SidebarBotsBlock.tsx");
+const { BotSidePanel } = await import("../src/components/BotSidePanel.tsx");
+const { BotTeamRosterSection } = await import("../src/components/BotTeamRosterSection.tsx");
+const { botSideSurfaceStore, openBotDirectSideSurface, openBotRoomSideSurface, resetBotSideSurface } = await import("../src/lib/botLifecycle.ts");
 const { QuotaAlertDock } = await import("../src/components/QuotaAlertDock.tsx");
 const { setHostQuotasSnapshot, quotaAlertCenterStore } = await import("../src/lib/hostQuotasStore.ts");
 const { shellStore } = await import("../src/shell/shellStore.ts");
@@ -428,7 +430,7 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
     assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === "room-race"), false, "late GET/POST must NEVER resurrect deleted room");
   });
 
-  test("4. BotActivityPanel, BotRoomPanel & SidebarBotsBlock render all 5 NeedsYou source badges, room controls, and zero forbidden wording", () => {
+  test("4. BotActivityPanel, BotRoomPanel, BotTeamRosterSection & BotSidePanel render all 5 NeedsYou source badges, room controls, and zero forbidden wording", () => {
     const prevCollab = collab.botCollaborationStore.get();
     const prevBot = projectBotStore.get();
     const prevLive = liveStore.get();
@@ -607,20 +609,33 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
       const actClosedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
       assert.equal(actClosedHtml.includes('data-testid="bot-activity-panel"'), false);
 
-      // 5. Render SidebarBotsBlock (expanded + collapsed) and AssistantTeamHeaderButton
-      const sidebarExpandedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(SidebarBotsBlock, { collapsed: false })));
-      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bots-block"'));
-      assert.ok(sidebarExpandedHtml.includes("协作助理"));
-      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bots-total-needs-you"'));
-      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-item-bot-pm"'));
-      assert.ok(sidebarExpandedHtml.includes("产品推进"));
-      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-needs-you-bot-pm"'));
-      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-rooms-btn"'));
-      assert.ok(sidebarExpandedHtml.includes("协作房间（1）"));
+      // 5. Render right-rail BotTeamRosterSection, BotSidePanel (1v1 + room), and AssistantTeamHeaderButton
+      const rosterHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotTeamRosterSection)));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-roster"'));
+      assert.ok(rosterHtml.includes("协作小队"));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-item-bot-pm"'));
+      assert.ok(rosterHtml.includes("产品推进"));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-needs-bot-pm"'));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-rooms-entry"'));
+      assert.ok(rosterHtml.includes("协作房间 (1)"));
 
-      const sidebarCollapsedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(SidebarBotsBlock, { collapsed: true })));
-      assert.ok(sidebarCollapsedHtml.includes('data-testid="sidebar-bots-rail-btn"'));
-      assert.ok(sidebarCollapsedHtml.includes("v3-sidebar-bots-rail-dot"));
+      openBotDirectSideSurface("bot-pm", "chat");
+      const botSideDirectHtml = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(BotSidePanel, { mode: "bot", canWide: true, onCloseCard: () => {} })),
+      );
+      assert.ok(botSideDirectHtml.includes('data-testid="bot-side-panel"'));
+      assert.ok(botSideDirectHtml.includes('data-testid="bot-side-back-btn"'));
+      assert.ok(botSideDirectHtml.includes('data-testid="bot-side-avatar-btn"'));
+      assert.ok(botSideDirectHtml.includes("一键进空间"));
+
+      openBotRoomSideSurface("r-stop");
+      const botSideRoomHtml = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(BotSidePanel, { mode: "room", canWide: true, onCloseCard: () => {} })),
+      );
+      assert.ok(botSideRoomHtml.includes('data-testid="bot-room-side-head"'));
+      assert.ok(botSideRoomHtml.includes("发版房间"));
+      resetBotSideSurface();
+      assert.equal(botSideSurfaceStore.get().tab, "assistant");
 
       const headerBtnHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(AssistantTeamHeaderButton, { compact: true })));
       assert.ok(headerBtnHtml.includes('data-testid="assistant-team-shortcut"'));
@@ -632,8 +647,9 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
         ["BotActivityPanel(rooms)", actRoomsHtml],
         ["BotRoomPanel(stopped)", roomHtml],
         ["BotRoomPanel(busy)", busyRoomHtml],
-        ["SidebarBotsBlock(expanded)", sidebarExpandedHtml],
-        ["SidebarBotsBlock(collapsed)", sidebarCollapsedHtml],
+        ["BotTeamRosterSection", rosterHtml],
+        ["BotSidePanel(direct)", botSideDirectHtml],
+        ["BotSidePanel(room)", botSideRoomHtml],
         ["AssistantTeamHeaderButton", headerBtnHtml],
       ] as const) {
         assert.equal(html.includes("/v1/assistant/"), false, `${label}: must not expose raw /v1/assistant/ path`);
@@ -917,10 +933,24 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
       const splitHtml = renderToStaticMarkup(React.createElement(QuotaAlertDock, { variant: "desktop" }));
       assert.match(splitHtml, /class="pk-quota-alert-dock is-work is-split"/);
 
+      // Task board tab must NEVER receive is-split
+      shellStore.set((s) => ({
+        ...s,
+        active: "tab-tasks",
+        tabs: [
+          ...s.tabs,
+          { id: "tab-tasks", kind: "tasks", title: "任务" },
+        ],
+      }));
+      const tasksHtml = renderToStaticMarkup(React.createElement(QuotaAlertDock, { variant: "desktop" }));
+      assert.match(tasksHtml, /class="pk-quota-alert-dock is-work"/);
+      assert.equal(tasksHtml.includes("is-split"), false);
+
       const appCss = fs.readFileSync(fileURLToPath(new URL("../src/styles/app.css", import.meta.url)), "utf8");
       const dockCss = appCss.slice(appCss.indexOf(".pk-quota-alert-dock"), appCss.indexOf(".empty-state", appCss.indexOf(".pk-quota-alert-dock")));
+      assert.match(dockCss, /\.pk-quota-alert-dock\.is-work\s*\{[^}]*top:\s*48px;/);
       assert.match(dockCss, /\.pk-quota-alert-dock\.is-work\.is-split\s*\{[^}]*top:\s*88px;/);
-      assert.match(dockCss, /@media\s*\(min-width:\s*841px\)\s*and\s*\(max-width:\s*1180px\)\s*\{[\s\S]*\.pk-quota-alert-dock\.is-work\s*\{[^}]*top:\s*88px;/);
+      assert.doesNotMatch(dockCss, /@media\s*\(min-width:\s*841px\)\s*and\s*\(max-width:\s*1180px\)/);
       assert.equal(/\bbottom\s*:/.test(dockCss), false);
       assert.equal(dockCss.includes(":has("), false);
     } finally {

@@ -33,6 +33,7 @@ import {
   selectAutoResumingKey,
 } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
+import { TabCloseGuardedRow } from "./TabCloseGuardedRow";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
@@ -103,7 +104,7 @@ import {
 } from "../lib/optimisticAgents";
 import { portalStore, selectPortalItem } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
-import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
+import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle, updateSettings } from "../lib/store";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import {
@@ -133,47 +134,13 @@ import {
   shouldSkipTabStripFlip,
 } from "./tabStripMotion";
 import {
-  TAB_CLOSE_MODAL_MIXED_WIDTH_PX,
-  TAB_CLOSE_MODAL_WIDTH_PX,
-  buildTabCloseConfirmCopy,
-  classifyProtectedAgentCloseStatus,
-  clipCloseConfirmTitleName,
-  collectPaneCloseGuards,
-  collectProtectedCloseAgents,
-  collectTabCloseGuards,
-  countAgentPanesOutsideTabs,
-  isBareShellAgentTarget,
-  isBusyAgentStatus,
-  isLiveTerminalAgent,
-  shouldConfirmClosingAgentTab,
-  type AgentCloseStatusCategory,
-  type CloseConfirmMode,
-  type CloseConfirmState,
-  type CollectedCloseGuards,
-  type TabCloseConfirmCopy,
+  TAB_CLOSE_MODAL_MIXED_WIDTH_PX, TAB_CLOSE_MODAL_WIDTH_PX, attemptGuardedIdleClose, buildTabCloseConfirmCopy,
+  collectPaneCloseGuards, collectTabCloseGuards, countAgentPanesOutsideTabs, createGuardedIdleCloseOperationId,
+  getSingleGuardedIdleCloseTarget, isEligibleForGuardedIdleClose, isLiveTerminalAgent,
+  type CloseConfirmMode, type CloseConfirmState,
 } from "./tabCloseGuard";
-export {
-  TAB_FLIP_MAX_ANIMATED_TABS,
-  detectTailAppendedTabId,
-  isSingleInPlaceTabIdSwap,
-  shouldSkipTabStripFlip,
-  buildTabCloseConfirmCopy,
-  classifyProtectedAgentCloseStatus,
-  clipCloseConfirmTitleName,
-  collectPaneCloseGuards,
-  collectProtectedCloseAgents,
-  collectTabCloseGuards,
-  countAgentPanesOutsideTabs,
-  isBareShellAgentTarget,
-  isBusyAgentStatus,
-  isLiveTerminalAgent,
-  shouldConfirmClosingAgentTab,
-  type AgentCloseStatusCategory,
-  type CloseConfirmMode,
-  type CloseConfirmState,
-  type CollectedCloseGuards,
-  type TabCloseConfirmCopy,
-};
+export * from "./tabCloseGuard";
+export { TAB_FLIP_MAX_ANIMATED_TABS, detectTailAppendedTabId, isSingleInPlaceTabIdSwap, shouldSkipTabStripFlip };
 import {
   clearLocalEphemeralAgentViewMode,
   localEphemeralAgentModesStore,
@@ -362,6 +329,7 @@ export function closeDeletedFileTabsInShell(
 }
 
 export const closeConfirmStore = createStore<CloseConfirmState>(null);
+const inFlightGuardedIdleClose = new Set<string>();
 let reportCloseError: (message: string) => void = () => {};
 
 function countAgentPanesOutside(excluded: { tabIds?: ReadonlySet<string>; tabId?: string; paneId?: string }, agentKey: string): number {
@@ -474,6 +442,33 @@ function executeClosePane(tabId: string, paneId: string, mode: CloseConfirmMode)
   }
 }
 
+function finishGuardedIdleClosedAgent(agent: Agent): void {
+  clearOptimisticAgent(agent.key); removeAgentFromLiveStore(agent); clearAgentOverlays(agent.key); refreshHostSpaces(agent.deviceId);
+}
+
+function isSameGuardedAgentInstance(original: Agent, latest: Agent | undefined): boolean {
+  if (!latest) return true;
+  return latest.key === original.key && latest.sessionKey === original.sessionKey && latest.sessionClearedAt === original.sessionClearedAt;
+}
+
+function tryGuardedIdleCloseAgent(agent: Agent, onClosed: () => void, onFallback: (latestAgent: Agent) => void): boolean {
+  if (!settingsStore.get().closeIdleAgentWithoutConfirm) return false;
+  if (!isEligibleForGuardedIdleClose(agent, { device: liveStore.get().devices[agent.deviceId], hasDirtyFiles: false })) return false;
+  if (inFlightGuardedIdleClose.has(agent.key)) return true;
+  inFlightGuardedIdleClose.add(agent.key);
+  const operationId = createGuardedIdleCloseOperationId(agent.key);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  void attemptGuardedIdleClose(agent, { operationId, callRpc: (devId, method, params) => rpcCall(devId, method as any, params as any) })
+    .then((decision) => {
+      const latest = findAgent(agent.key);
+      if (!isSameGuardedAgentInstance(agent, latest)) return;
+      if (decision === "closed") { onClosed(); finishGuardedIdleClosedAgent(agent); return; }
+      onFallback(latest ?? agent);
+    })
+    .finally(() => { inFlightGuardedIdleClose.delete(agent.key); });
+  return true;
+}
+
 /**
  * Closes one or more tabs with unified live-agent & dirty-file protection:
  * - Clean file/diff/web/missing/`uniflo` history/shared-agent tabs and idle bare shells close immediately.
@@ -488,13 +483,26 @@ export function requestCloseShellTabs(tabs: ShellTab[]): void {
     dirtyFilesByPaneId: dirtyFilePanesStore.get(),
   });
   if (protectedAgents.length > 0 || dirtyFiles.length > 0) {
-    closeConfirmStore.set({
-      kind: "tabs",
-      tabs,
-      protectedAgents,
-      dirtyFiles,
-      closeMode: "killLive",
-    });
+    if (tabs.length === 1 && protectedAgents.length === 1 && dirtyFiles.length === 0) {
+      const targetTab = tabs[0]!;
+      const targetAgent = protectedAgents[0]!;
+      const dispatched = tryGuardedIdleCloseAgent(
+        targetAgent,
+        () => {
+          const liveTab = shellStore.get().tabs.find((t) => t.id === targetTab.id);
+          if (liveTab && tabLeaves(liveTab).some((l) => l.content.kind === "agent" && l.content.agentKey === targetAgent.key)) {
+            executeCloseTabs([liveTab], "hideOnly");
+          }
+        },
+        (latestAgent) => {
+          const liveTab = shellStore.get().tabs.find((t) => t.id === targetTab.id);
+          if (!liveTab || !tabLeaves(liveTab).some((l) => l.content.kind === "agent" && l.content.agentKey === targetAgent.key)) return;
+          closeConfirmStore.set({ kind: "tabs", tabs: [liveTab], protectedAgents: [latestAgent], dirtyFiles: [], closeMode: "killLive" });
+        },
+      );
+      if (dispatched) return;
+    }
+    closeConfirmStore.set({ kind: "tabs", tabs, protectedAgents, dirtyFiles, closeMode: "killLive" });
     return;
   }
   executeCloseTabs(tabs, "killLive");
@@ -542,11 +550,26 @@ export function requestClosePane(tabId: string, paneId: string): void {
     allTabs: shellStore.get().tabs, findAgentByKey: findAgent, dirtyFilesByPaneId: dirtyFilePanesStore.get(),
   });
   if (dirtyFile || protectedAgent) {
-    closeConfirmStore.set({
-      kind: "pane", tabId, paneId,
-      ...(protectedAgent ? { protectedAgent } : {}),
-      ...(dirtyFile ? { dirtyFile } : {}),
-    });
+    if (!dirtyFile && protectedAgent) {
+      const dispatched = tryGuardedIdleCloseAgent(
+        protectedAgent,
+        () => {
+          const liveTab = shellStore.get().tabs.find((t) => t.id === tabId);
+          const leaf = liveTab ? tabLeaves(liveTab).find((l) => l.id === paneId) : undefined;
+          if (leaf && leaf.content.kind === "agent" && leaf.content.agentKey === protectedAgent.key) {
+            executeClosePane(tabId, paneId, "hideOnly");
+          }
+        },
+        (latestAgent) => {
+          const liveTab = shellStore.get().tabs.find((t) => t.id === tabId);
+          const leaf = liveTab ? tabLeaves(liveTab).find((l) => l.id === paneId) : undefined;
+          if (!leaf || leaf.content.kind !== "agent" || leaf.content.agentKey !== protectedAgent.key) return;
+          closeConfirmStore.set({ kind: "pane", tabId, paneId, protectedAgent: latestAgent });
+        },
+      );
+      if (dispatched) return;
+    }
+    closeConfirmStore.set({ kind: "pane", tabId, paneId, ...(protectedAgent ? { protectedAgent } : {}), ...(dirtyFile ? { dirtyFile } : {}) });
     return;
   }
   executeClosePane(tabId, paneId, "killLive");
@@ -569,52 +592,36 @@ async function saveDirtyEntriesBeforeClose(entries: readonly DirtyFilePaneEntry[
 
 export function TabCloseConfirmModal() {
   const confirm = closeConfirmStore.use((s) => s);
+  const devices = liveStore.use((s) => s.devices);
   const [savingAndClosing, setSavingAndClosing] = useState(false);
+  const [rememberSkipIdle, setRememberSkipIdle] = useState(false);
+  useEffect(() => { setRememberSkipIdle(false); }, [confirm]);
   if (!confirm) return null;
 
-  const dirtyList =
-    confirm.kind === "pane"
-      ? confirm.dirtyFile
-        ? [confirm.dirtyFile]
-        : []
-      : confirm.dirtyFiles;
-  const protectedCount =
-    confirm.kind === "pane"
-      ? confirm.protectedAgent
-        ? 1
-        : 0
-      : confirm.protectedAgents.length;
+  const dirtyList = confirm.kind === "pane" ? (confirm.dirtyFile ? [confirm.dirtyFile] : []) : confirm.dirtyFiles;
+  const protectedCount = confirm.kind === "pane" ? (confirm.protectedAgent ? 1 : 0) : confirm.protectedAgents.length;
   const isDirtyOnly = protectedCount === 0 && dirtyList.length > 0;
   const isMixed = protectedCount > 0 && dirtyList.length > 0;
   const hideOnlyMode = confirm.kind === "tabs" && confirm.closeMode === "hideOnly";
-  const canSaveAllDirty =
-    dirtyList.length > 0 && dirtyList.every((entry) => typeof entry.saveEdit === "function");
+  const canSaveAllDirty = dirtyList.length > 0 && dirtyList.every((entry) => typeof entry.saveEdit === "function");
+  const guardedIdleTarget = getSingleGuardedIdleCloseTarget(confirm, devices);
   const { title, subtitle, hideLabel } = buildTabCloseConfirmCopy(confirm);
-  const modalWidth =
-    isMixed && canSaveAllDirty ? TAB_CLOSE_MODAL_MIXED_WIDTH_PX : TAB_CLOSE_MODAL_WIDTH_PX;
+  const modalWidth = isMixed && canSaveAllDirty ? TAB_CLOSE_MODAL_MIXED_WIDTH_PX : TAB_CLOSE_MODAL_WIDTH_PX;
 
   return (
     <PocketModal
       open
-      onOpenChange={(open) => {
-        if (!open && !savingAndClosing) closeConfirmStore.set(null);
-      }}
+      onOpenChange={(open) => { if (!open && !savingAndClosing) closeConfirmStore.set(null); }}
       title={title}
       subtitle={subtitle}
       width={modalWidth}
       className="tab-close-confirm-modal"
     >
-      <div
-        className="row wrap"
-        data-testid="tab-close-confirm-actions"
-        style={{ justifyContent: "flex-end", gap: 8 }}
-      >
-        <PocketButton
-          variant="ghost"
-          data-testid="tab-close-cancel"
-          disabled={savingAndClosing}
-          onClick={() => closeConfirmStore.set(null)}
-        >
+      {guardedIdleTarget ? (
+        <TabCloseGuardedRow checked={rememberSkipIdle} onCheckedChange={setRememberSkipIdle} disabled={savingAndClosing} />
+      ) : null}
+      <div className="row wrap" data-testid="tab-close-confirm-actions" style={{ justifyContent: "flex-end", gap: 8 }}>
+        <PocketButton variant="ghost" data-testid="tab-close-cancel" disabled={savingAndClosing} onClick={() => closeConfirmStore.set(null)}>
           取消
         </PocketButton>
         {isDirtyOnly ? (
@@ -646,37 +653,19 @@ export function TabCloseConfirmModal() {
                 onClick={async () => {
                   const pending = closeConfirmStore.get();
                   if (!pending) return;
-                  const entries =
-                    pending.kind === "pane"
-                      ? pending.dirtyFile
-                        ? [pending.dirtyFile]
-                        : []
-                      : pending.dirtyFiles;
+                  const entries = pending.kind === "pane" ? (pending.dirtyFile ? [pending.dirtyFile] : []) : pending.dirtyFiles;
                   setSavingAndClosing(true);
                   try {
                     const ok = await saveDirtyEntriesBeforeClose(entries);
                     closeConfirmStore.set(null);
                     if (ok) {
-                      if (pending.kind === "pane") {
-                        executeClosePane(pending.tabId, pending.paneId, "killLive");
-                      } else {
-                        executeCloseTabs(pending.tabs, pending.closeMode ?? "killLive");
-                      }
+                      if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "killLive");
+                      else executeCloseTabs(pending.tabs, pending.closeMode ?? "killLive");
                     }
-                  } finally {
-                    setSavingAndClosing(false);
-                  }
+                  } finally { setSavingAndClosing(false); }
                 }}
               >
-                {savingAndClosing
-                  ? "保存中…"
-                  : hideOnlyMode
-                    ? dirtyList.length > 1
-                      ? "全部保存并收起"
-                      : "保存并收起"
-                    : dirtyList.length > 1
-                      ? "全部保存并关闭"
-                      : "保存并关闭"}
+                {savingAndClosing ? "保存中…" : hideOnlyMode ? (dirtyList.length > 1 ? "全部保存并收起" : "保存并收起") : (dirtyList.length > 1 ? "全部保存并关闭" : "保存并关闭")}
               </PocketButton>
             ) : null}
           </>
@@ -694,12 +683,8 @@ export function TabCloseConfirmModal() {
                   try {
                     const ok = await saveDirtyEntriesBeforeClose(pending.dirtyFiles);
                     closeConfirmStore.set(null);
-                    if (ok) {
-                      executeCloseTabs(pending.tabs, "hideOnly");
-                    }
-                  } finally {
-                    setSavingAndClosing(false);
-                  }
+                    if (ok) executeCloseTabs(pending.tabs, "hideOnly");
+                  } finally { setSavingAndClosing(false); }
                 }}
               >
                 {savingAndClosing ? "保存中…" : "保存文件并收起"}
@@ -727,6 +712,7 @@ export function TabCloseConfirmModal() {
                 const pending = closeConfirmStore.get();
                 closeConfirmStore.set(null);
                 if (!pending) return;
+                if (guardedIdleTarget && rememberSkipIdle) updateSettings({ closeIdleAgentWithoutConfirm: true });
                 if (pending.kind === "pane") executeClosePane(pending.tabId, pending.paneId, "killLive");
                 else executeCloseTabs(pending.tabs, "killLive");
               }}

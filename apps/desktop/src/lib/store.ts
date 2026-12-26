@@ -112,6 +112,8 @@ export interface AppSettings {
   mobileUiV3: boolean;
   /** Default view when opening a coding session on mobile (`"chat"` or `"term"`). */
   defaultAgentMode?: "chat" | "term";
+  /** Opt-in: close explicitly idle/done live agents via hostd `terminal.closeIfIdle` without modal confirmation (default false). */
+  closeIdleAgentWithoutConfirm?: boolean;
 }
 
 export type SidebarAgentGrouping = "status" | "space" | "recent";
@@ -239,6 +241,7 @@ function writePrefsNow(s: AppSettings): void {
     tutorialStatus: s.tutorialStatus,
     mobileUiV3: s.mobileUiV3,
     defaultAgentMode: s.defaultAgentMode ?? "chat",
+    closeIdleAgentWithoutConfirm: Boolean(s.closeIdleAgentWithoutConfirm),
   });
   try {
     if (typeof window !== "undefined") {
@@ -423,6 +426,7 @@ export const settingsStore = createStore<AppSettings>({
       ? saved.portalDisplayMode
       : "collapsed",
   showShells: typeof saved.showShells === "boolean" ? saved.showShells : false,
+  closeIdleAgentWithoutConfirm: typeof saved.closeIdleAgentWithoutConfirm === "boolean" ? saved.closeIdleAgentWithoutConfirm : false,
   notifications: typeof saved.notifications === "boolean" ? saved.notifications : true,
   denoise: typeof saved.denoise === "boolean" ? saved.denoise : true,
   hostFilter: typeof saved.hostFilter === "string" ? saved.hostFilter : null,

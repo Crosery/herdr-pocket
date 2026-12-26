@@ -11,7 +11,9 @@ import {
 import {
   MOBILE_PLUGIN_CUSTOM_SECTION_TITLE,
   resolvePluginAutoReuseState,
-  resolvePluginRepairActionCta,
+  resolvePluginHardBlockRepairCta,
+  resolvePluginOptionalEnhancement,
+  resolvePluginVerificationStatus,
   type MobilePluginConfigWithReuse,
   type MobilePluginHealthWithReuse,
 } from "../lib/mobilePluginZeroBurdenHelper";
@@ -81,6 +83,35 @@ export function MobileSdkPluginSettingsForm({
     [activeHealth, draft.secrets, draft.values, fields, savedCfg],
   );
 
+  const verificationStatus = useMemo(
+    () =>
+      resolvePluginVerificationStatus({
+        health: activeHealth,
+        inheritedFromAssistant: savedCfg?.inheritedFromAssistant,
+        autoReusing: autoReuse.autoReusing,
+        hasExplicitConfig: autoReuse.hasCustomOverride,
+      }),
+    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, savedCfg?.inheritedFromAssistant],
+  );
+
+  const optionalEnhancement = useMemo(
+    () =>
+      resolvePluginOptionalEnhancement(
+        activeHealth,
+        (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
+      ),
+    [activeHealth],
+  );
+
+  const hardRepairCta = useMemo(
+    () =>
+      resolvePluginHardBlockRepairCta(
+        activeHealth,
+        (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
+      ),
+    [activeHealth],
+  );
+
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(autoReuse.expanded);
 
   useEffect(() => {
@@ -94,26 +125,31 @@ export function MobileSdkPluginSettingsForm({
   const advancedSet = useMemo(() => new Set(autoReuse.advancedFieldKeys), [autoReuse.advancedFieldKeys]);
   const basicFields = useMemo(() => fields.filter((f) => !advancedSet.has(f.key)), [advancedSet, fields]);
   const advancedFields = useMemo(() => fields.filter((f) => advancedSet.has(f.key)), [advancedSet, fields]);
-  const repairCta = useMemo(
-    () => resolvePluginRepairActionCta(activeHealth, (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh),
-    [activeHealth],
-  );
 
   const handleRepairPress = () => {
-    if (!repairCta) return;
-    if (repairCta.action === "configure_plugin") {
+    if (!hardRepairCta) return;
+    if (hardRepairCta.action === "configure_plugin") {
       setAdvancedOpen(true);
       return;
     }
-    if (repairCta.action === "enable_dependency" && repairCta.dependencyId) {
+    if (hardRepairCta.action === "enable_dependency" && hardRepairCta.dependencyId) {
       if (onTogglePlugin) {
-        void onTogglePlugin(repairCta.dependencyId as AssistantPluginId, true);
+        void onTogglePlugin(hardRepairCta.dependencyId as AssistantPluginId, true);
       } else {
-        onNavigatePlugin?.(repairCta.dependencyId as AssistantPluginId);
+        onNavigatePlugin?.(hardRepairCta.dependencyId as AssistantPluginId);
       }
       return;
     }
     onToast?.("请前往扩展市场打开「跨端桌面操控 (OpenCU)」完成开启或安装");
+  };
+
+  const handleOptionalEnablePress = () => {
+    if (!optionalEnhancement) return;
+    if (onTogglePlugin) {
+      void onTogglePlugin(optionalEnhancement.dependencyId as AssistantPluginId, true);
+    } else {
+      onNavigatePlugin?.(optionalEnhancement.dependencyId as AssistantPluginId);
+    }
   };
 
   const renderField = (field: PluginConfigField, idx: number) => {
@@ -218,7 +254,17 @@ export function MobileSdkPluginSettingsForm({
       testID={`mobile-sdk-form-${entry.id}`}
       style={{ borderRadius: 14, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, padding: 16, gap: 14 }}
     >
-      <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>参数设置</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>参数设置</Text>
+        {verificationStatus ? (
+          <Text
+            testID={`mobile-sdk-verification-badge-${entry.id}`}
+            style={{ fontSize: 11.5, fontWeight: "600", color: p.accentText }}
+          >
+            {verificationStatus.label}
+          </Text>
+        ) : null}
+      </View>
 
       {autoReuse.autoReusing && activeHealth?.state !== "error" ? (
         <View
@@ -238,7 +284,7 @@ export function MobileSdkPluginSettingsForm({
             <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.accentText }}>{autoReuse.badgeLabel}</Text>
           </View>
           <Text style={{ fontSize: 11.5, lineHeight: 16, color: p.muted }}>
-            直接开启即可使用；如需指定独立接口或密钥，可展开下方可选项。
+            默认复用小羊主模型，可点「测试连接」验证联网连通；如需独立接口或密钥，可展开下方可选项。
           </Text>
         </View>
       ) : null}
@@ -273,7 +319,50 @@ export function MobileSdkPluginSettingsForm({
 
       {health?.message ? <Text style={{ fontSize: 12.5, color: p.accentText }}>{health.message}</Text> : null}
 
-      {repairCta ? (
+      {optionalEnhancement ? (
+        <View
+          testID={`mobile-sdk-optional-enhancement-${entry.id}`}
+          style={{
+            gap: 8,
+            paddingHorizontal: 11,
+            paddingVertical: 9,
+            borderRadius: 10,
+            backgroundColor: p.surface2,
+            borderWidth: 1,
+            borderColor: p.divider,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.accentText }}>
+                {optionalEnhancement.statusLabel}
+              </Text>
+              <Text style={{ fontSize: 12, color: p.ink }}>{optionalEnhancement.calloutText}</Text>
+              {optionalEnhancement.costNotice ? (
+                <Text style={{ fontSize: 11, color: p.muted }}>{optionalEnhancement.costNotice}</Text>
+              ) : null}
+            </View>
+            <Pressable
+              testID={
+                optionalEnhancement.fromLegacyRepairAction
+                  ? `mobile-sdk-repair-btn-${entry.id}`
+                  : `mobile-sdk-optional-enable-btn-${entry.id}`
+              }
+              accessibilityRole="button"
+              onPress={handleOptionalEnablePress}
+              style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: p.accentContainer ?? p.surface }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "700", color: p.accentText }}>
+                {optionalEnhancement.fromLegacyRepairAction
+                  ? `一键启用「${optionalEnhancement.label}」`
+                  : `按需开启「${optionalEnhancement.label}」`}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {hardRepairCta ? (
         <View
           testID={`mobile-sdk-repair-bar-${entry.id}`}
           style={{
@@ -298,7 +387,7 @@ export function MobileSdkPluginSettingsForm({
             onPress={handleRepairPress}
             style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: p.accentContainer ?? p.surface }}
           >
-            <Text style={{ fontSize: 12, fontWeight: "700", color: p.accentText }}>{repairCta.label}</Text>
+            <Text style={{ fontSize: 12, fontWeight: "700", color: p.accentText }}>{hardRepairCta.label}</Text>
           </Pressable>
         </View>
       ) : null}

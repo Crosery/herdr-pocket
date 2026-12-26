@@ -1,63 +1,19 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  ArrowLeft,
-  Bell,
-  Blocks,
-  Calendar,
-  Check,
-  ChevronRight,
-  Clock,
-  Copy,
-  Cpu,
-  ExternalLink,
-  Globe,
-  Inbox,
-  KeyRound,
-  Lock,
-  Mail,
-  MoreHorizontal,
-  Phone,
-  Laptop,
-  Layers,
-  Loader2,
-  MessageSquare,
-  Plus,
-  QrCode,
-  RefreshCw,
-  Rss,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-  Users,
-  Webhook,
-  X,
+  Activity, ArrowLeft, Bell, Blocks, Calendar, Check, ChevronRight, Clock, Copy, Cpu, ExternalLink, Globe,
+  Inbox, KeyRound, Laptop, Layers, Loader2, Lock, Mail, MessageSquare, MoreHorizontal, Phone, Plus, QrCode,
+  RefreshCw, Rss, ShieldCheck, Sparkles, Trash2, Users, Webhook, X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
 import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
 import {
-  ACP_INLINE_INITIAL_VISIBLE_MODELS,
-  ACP_INLINE_SEARCH_THRESHOLD,
-  ACP_PICKER_PAGE_INCREMENT,
-  COMMON_ACP_HARNESS_CATALOG,
-  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  QR_COMPLETE_AUTO_RETURN_MS,
-  clampAcpModelEffort,
-  filterAndWindowAcpModels,
-  formatAcpHarnessLabel,
-  formatEffortLabel,
-  isSocialProvisionCompleteStatus,
-  mergeAcpHarnessModelChoices,
-  resolveAcpModelThinkingLevels,
-  type AcpFallbackCandidate,
-  type AcpHarnessInfoView,
-  type AcpModelOptionView,
-  type AssistantAcpConfig,
-  type AssistantConnectorConfig,
-  type AssistantExecutionMode,
-  type AssistantSubAssistantConfig,
-  type Device,
-  type SideAssistantAuditEntry,
+  ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
+  COMMON_ACP_HARNESS_CATALOG, OFFICIAL_ASSISTANT_PLUGIN_CATALOG, QR_COMPLETE_AUTO_RETURN_MS,
+  clampAcpModelEffort, filterAndWindowAcpModels, formatAcpHarnessLabel, formatEffortLabel,
+  isSocialProvisionCompleteStatus, mergeAcpHarnessModelChoices, resolveAcpModelThinkingLevels,
+  type AcpFallbackCandidate, type AcpHarnessInfoView, type AcpModelOptionView, type AssistantAcpConfig,
+  type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantSubAssistantConfig,
+  type Device, type SideAssistantAuditEntry,
 } from "@herdr-pocket/protocol";
 import {
   AcpHarnessGridPicker,
@@ -65,30 +21,11 @@ import {
   AssistantReplyEnginePanel,
 } from "./AcpHarnessGridPicker";
 import {
-  PRESET_AUTOMATIONS,
-  activePresetTask,
-  applyAssistantOnboarding,
-  assistantActionError,
-  assistantMemoryStore,
-  deleteAssistantReminder,
-  assistantConfigStore,
-  assistantStore,
-  cancelSocialProvision,
-  completeDemoSocialProvision,
-  connectFeishuManual,
-  connectSocialManual,
-  fetchAcpHarnesses,
-  fetchAcpModels,
-  fetchSideAssistantAudit,
-  loadAssistantConfig,
-  pollSocialProvision,
-  resolveAssistantPlugins,
-  saveAssistantConfig,
-  startSocialProvision,
-  testAssistantConnector,
-  useTeaHouseEnabled,
-  type SocialProvisionAttemptView,
-  type SocialQrPlatform,
+  PRESET_AUTOMATIONS, activePresetTask, applyAssistantOnboarding, assistantActionError, assistantMemoryStore,
+  deleteAssistantReminder, assistantConfigStore, assistantStore, cancelSocialProvision, completeDemoSocialProvision,
+  connectFeishuManual, connectSocialManual, fetchAcpHarnesses, fetchAcpModels, fetchSideAssistantAudit,
+  loadAssistantConfig, pollSocialProvision, resolveAssistantPlugins, saveAssistantConfig, startSocialProvision,
+  testAssistantConnector, useTeaHouseEnabled, type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "../lib/assistant";
 import { getTotalTeaUnread, setTeaSideTab, teaHouseStore } from "../lib/teaHouse";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
@@ -114,7 +51,11 @@ import {
   useToast,
 } from "./PocketUI";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
+import { BotSidePanel } from "./BotSidePanel";
+import { BotTeamRosterSection } from "./BotTeamRosterSection";
 import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
+import { botSideSurfaceStore, computeBotRailFit, goBackBotSideSurface } from "../lib/botLifecycle";
+import { prefersReducedMotion } from "../lib/pipMotion";
 
 function LabeledCheckRow({
   checked,
@@ -162,7 +103,7 @@ export type AssistantSpaceId =
   | "connectors"
   | "onboarding";
 
-export function useMotionPresence(open: boolean, exitMs = 220): {
+export function useMotionPresence(open: boolean, exitMs = 280): {
   mounted: boolean;
   phase: "entering" | "open" | "closing";
 } {
@@ -170,9 +111,14 @@ export function useMotionPresence(open: boolean, exitMs = 220): {
   const [phase, setPhase] = useState<"entering" | "open" | "closing">(open ? "open" : "entering");
   const mountedRef = useRef(open);
   useEffect(() => {
+    const reduced = prefersReducedMotion();
     if (open) {
       mountedRef.current = true;
       setMounted(true);
+      if (reduced) {
+        setPhase("open");
+        return;
+      }
       setPhase("entering");
       let raf2 = 0;
       const raf1 = requestAnimationFrame(() => {
@@ -184,6 +130,12 @@ export function useMotionPresence(open: boolean, exitMs = 220): {
       };
     }
     if (!mountedRef.current) return;
+    if (reduced || exitMs <= 0) {
+      mountedRef.current = false;
+      setPhase("closing");
+      setMounted(false);
+      return;
+    }
     setPhase("closing");
     const timer = window.setTimeout(() => {
       mountedRef.current = false;
@@ -343,9 +295,10 @@ const DotDevices = memo(function DotDevices({ checks }: { checks: ReturnType<typ
 });
 
 export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard({
-  visible = true, onSelectSpace, onOpenBrowserHub, onClose, onCall, onExpandTeaHouse,
+  visible = true, stageWidth = Infinity, onSelectSpace, onOpenBrowserHub, onClose, onCall, onExpandTeaHouse,
 }: {
   visible?: boolean;
+  stageWidth?: number;
   onSelectSpace: (space: AssistantSpaceId) => void;
   onOpenBrowserHub: () => void;
   onClose: () => void;
@@ -361,6 +314,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const teaSideThreadRoomId = teaHouseStore.use(s => s.sideThreadRoomId);
   const teaVaultLocked = teaHouseStore.use(s => s.vaultLocked);
   const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
+  const botSideTab = botSideSurfaceStore.use(s => s.tab);
+  const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
   const socialCount = (connectors ?? []).filter(c => c.enabled).length;
@@ -383,14 +338,18 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const notifyEnabled = settingsStore.use(s => s.notifications);
   const devices = liveStore.use(s => s.devices);
   const checks = useMemo(() => createDeviceChecks(), [server, viewerId, online]);
-  const { mounted, phase } = useMotionPresence(visible, 210);
+  const { mounted, phase } = useMotionPresence(visible, 280);
   useEffect(() => {
     checks.retain(new Set(Object.values(devices).filter(d => d.kind === "host" && d.online).map(d => d.id)));
   }, [checks, devices]);
   if (!mounted) return null;
-  const activeSideTab = teaHouseEnabled ? teaSideTab : "assistant";
+  const activeSideTab: "assistant" | "bot" | "room" | "teahouse" =
+    teaHouseEnabled && teaSideTab === "teahouse" ? "teahouse" : botSideTab === "bot" || botSideTab === "room" ? botSideTab : "assistant";
   const inTeaThread = activeSideTab === "teahouse" && !teaVaultLocked && Boolean(teaSideThreadRoomId);
   const inTeaWide = activeSideTab === "teahouse" && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
+  const botRailFit = computeBotRailFit(stageWidth);
+  const inBotSide = activeSideTab === "bot" || activeSideTab === "room";
+  const inBotWide = inBotSide && botSideWide && botRailFit.canWide;
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
   const count = stats ?? summary;
@@ -410,6 +369,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
     activeSideTab === "teahouse" ? "is-tea-side" : "",
     inTeaWide ? "is-tea-wide" : "",
     inTeaThread ? "is-tea-thread" : "",
+    inBotSide ? "is-bot-side" : "",
+    inBotWide ? "is-bot-wide" : "",
   ].filter(Boolean).join(" ");
   return (
     <aside
@@ -418,7 +379,14 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : "助理资料与设备"}
+      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : inBotSide ? "协作助理侧栏" : "助理资料与设备"}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === "Escape" && inBotSide) {
+          e.stopPropagation();
+          goBackBotSideSurface();
+        }
+      }}
     >
       {activeSideTab === "teahouse" ? (
         <>
@@ -437,6 +405,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
           </div>
           <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
         </>
+      ) : inBotSide ? (
+        <BotSidePanel mode={activeSideTab} canWide={botRailFit.canWide} onCloseCard={onClose} />
       ) : (
         <>
           <div className="v3-dot-card-head">
@@ -470,6 +440,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               {notifyEnabled ? "已启用" : "启用"}
             </button>
           </div>
+          <BotTeamRosterSection />
           <PocketButton variant="ghost" data-testid="dot-browser-row" onClick={onOpenBrowserHub}>
             <Globe size={15} /><span>{name}的浏览器</span><ChevronRight size={14} />
           </PocketButton>

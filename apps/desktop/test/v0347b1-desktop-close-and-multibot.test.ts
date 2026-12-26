@@ -98,7 +98,8 @@ const { ProjectBotDrawer, ProjectOverviewStrip } = await import("../src/componen
 const { AssistantUnifiedModelPopover } = await import("../src/components/AssistantUnifiedModelPopover.tsx");
 const { AssistantTurnProgressPreview, AssistantView } = await import("../src/views/AssistantView.tsx");
 const { RichMarkdown } = await import("../src/lib/markdown.tsx");
-const { SidebarBotsBlock } = await import("../src/shell/SidebarBotsBlock.tsx");
+const { BotTeamRosterSection } = await import("../src/components/BotTeamRosterSection.tsx");
+const { AssistantDotCompanionCard } = await import("../src/components/AssistantInlineWorkspace.tsx");
 const { ShellSidebar } = await import("../src/shell/ShellSidebar.tsx");
 const { closeDeletedFileTabsInShell, requestClosePane, ShellMain } = await import("../src/shell/ShellWork.tsx");
 const {
@@ -284,7 +285,7 @@ describe("v0.3.47-beta.1 Part 1: Pane close clipping, split guards, hostd kill &
     }
   });
 
-  test("ShellSidebar mounts SidebarBotsBlock in expanded & collapsed modes, closeTabsForSpace clears target space only, and ProjectBotDrawer + BotActivityPanel mount live modals", () => {
+  test("ShellSidebar omits SidebarBotsBlock in expanded & collapsed modes (migrated to right dock BotTeamRosterSection), closeTabsForSpace clears target space only, and ProjectBotDrawer + BotActivityPanel mount live modals", () => {
     const prevShell = shellStore.get();
     const prevBot = projectBotStore.get();
     const prevCollab = botCollaborationStore.get();
@@ -325,9 +326,8 @@ describe("v0.3.47-beta.1 Part 1: Pane close clipping, split guards, hostd kill &
           }),
         ),
       );
-      assert.ok(expandedSidebarHtml.includes('data-testid="sidebar-bots-block"'), "ShellSidebar must mount SidebarBotsBlock");
-      assert.ok(expandedSidebarHtml.includes("侧栏助理"));
-      assert.ok(expandedSidebarHtml.includes('data-testid="sidebar-bots-new-btn"'));
+      assert.equal(expandedSidebarHtml.includes('data-testid="sidebar-bots-block"'), false, "ShellSidebar must NOT mount SidebarBotsBlock");
+      assert.equal(expandedSidebarHtml.includes('data-testid="sidebar-bots-new-btn"'), false, "ShellSidebar must NOT mount sidebar bot stubs");
 
       const collapsedSidebarHtml = renderToStaticMarkup(
         React.createElement(
@@ -343,8 +343,26 @@ describe("v0.3.47-beta.1 Part 1: Pane close clipping, split guards, hostd kill &
           }),
         ),
       );
-      assert.ok(collapsedSidebarHtml.includes('data-testid="sidebar-bots-block"'));
-      assert.ok(collapsedSidebarHtml.includes('data-testid="sidebar-bots-rail-btn"'));
+      assert.equal(collapsedSidebarHtml.includes('data-testid="sidebar-bots-block"'), false, "collapsed ShellSidebar must NOT mount SidebarBotsBlock");
+      assert.equal(collapsedSidebarHtml.includes('data-testid="sidebar-bots-rail-btn"'), false);
+
+      // Verify right floating dock mounts BotTeamRosterSection instead
+      const dockCardHtml = renderToStaticMarkup(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(AssistantDotCompanionCard, {
+            visible: true,
+            onSelectSpace: () => {},
+            onOpenBrowserHub: () => {},
+            onClose: () => {},
+            onCall: () => {},
+          }),
+        ),
+      );
+      assert.ok(dockCardHtml.includes('data-testid="bot-team-roster"'), "AssistantDotCompanionCard must mount BotTeamRosterSection");
+      assert.ok(dockCardHtml.includes("侧栏助理"));
+      assert.ok(dockCardHtml.includes('data-testid="bot-team-add-toggle-btn"'));
 
       // Verify closeTabsForSpace closes target space tabs & resets selectedSpace while preserving unrelated spaces
       const prevLiveForSpace = liveStore.get();
@@ -478,10 +496,10 @@ describe("v0.3.47-beta.1 Part 2: Multi-bot UX, zero empty strip, exact room cont
         assert.equal(htmlSeeded.includes(forbidden), false, `rendered ProjectOverviewStrip must not include "${forbidden}"`);
       }
 
-      const sidebarHtml = renderToStaticMarkup(React.createElement(SidebarBotsBlock, { collapsed: false }));
-      assert.ok(sidebarHtml.includes('data-testid="sidebar-bots-block"'));
-      assert.ok(sidebarHtml.includes("网关推进"));
-      assert.ok(sidebarHtml.includes('data-testid="sidebar-bot-needs-you-bot-alpha"'));
+      const rosterHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotTeamRosterSection)));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-roster"'));
+      assert.ok(rosterHtml.includes("网关推进"));
+      assert.ok(rosterHtml.includes('data-testid="bot-team-needs-bot-alpha"'));
     } finally {
       projectBotStore.set(prevBotState);
     }

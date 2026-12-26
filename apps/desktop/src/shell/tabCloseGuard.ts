@@ -1,7 +1,149 @@
-import type { Agent } from "@herdr-pocket/protocol";
+import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { agentTitle } from "../lib/store";
 import type { DirtyFilePaneEntry } from "../views/WorkbenchView";
 import { tabLeaves, type ShellTab } from "./shellStore";
+
+export interface DeviceWithGuardCapabilities {
+  capabilities?: {
+    guardedIdleClose?: boolean;
+    workspaceImport?: boolean;
+  };
+}
+
+export type GuardedIdleCloseRpcOutcome =
+  | "closed"
+  | "notEligible"
+  | "staleTarget"
+  | "unsupported"
+  | "unknownOutcome";
+
+export interface GuardedIdleCloseRpcParams {
+  agent: string;
+  operationId: string;
+  expectedStatus: "idle" | "done";
+  expectedSessionKey?: string;
+  expectedClearBoundaryTs?: number;
+}
+
+export interface GuardedIdleCloseRpcResult {
+  outcome?: GuardedIdleCloseRpcOutcome | string;
+  currentStatus?: AgentStatus;
+  reason?: string;
+}
+
+export type GuardedIdleCloseDecision = "closed" | "fallback_confirm";
+
+export type GuardedIdleCloseRpcCaller = (
+  deviceId: string,
+  method: string,
+  params: GuardedIdleCloseRpcParams,
+) => Promise<unknown>;
+
+let guardedIdleCloseOpSeq = 0;
+
+export function createGuardedIdleCloseOperationId(agentKey: string): string {
+  guardedIdleCloseOpSeq += 1;
+  const suffix = agentKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(-24) || "agent";
+  return `gic-${Date.now().toString(36)}-${guardedIdleCloseOpSeq}-${suffix}`;
+}
+
+/**
+ * True ONLY when the host explicitly advertises `capabilities.guardedIdleClose === true`.
+ * Older hosts and hosts without safe guarded termination return `false`.
+ */
+export function hostSupportsGuardedIdleClose(device: Device | undefined | null): boolean {
+  return Boolean(
+    (device as (Device & DeviceWithGuardCapabilities) | null | undefined)?.capabilities?.guardedIdleClose === true,
+  );
+}
+
+/**
+ * Strict eligibility predicate for capability-negotiated guarded idle close.
+ * Returns `true` ONLY when ALL conditions hold:
+ * 1. Live non-bare-shell Agent (`isLiveTerminalAgent && !isBareShellAgentTarget`)
+ * 2. Status is STRICTLY `"idle"` or `"done"` (NEVER `"unknown"`, `"working"`, or `"blocked"`)
+ * 3. Zero active working subagents (`(agent.subagentsWorking ?? 0) === 0`)
+ * 4. Zero unsaved dirty files (`!opts.hasDirtyFiles`)
+ * 5. Target host explicitly supports `capabilities.guardedIdleClose === true`
+ */
+export function isEligibleForGuardedIdleClose(
+  agent: Agent | undefined | null,
+  opts: { device?: Device | null; hasDirtyFiles?: boolean },
+): agent is Agent & { status: "idle" | "done" } {
+  if (!isLiveTerminalAgent(agent) || isBareShellAgentTarget(agent)) return false;
+  if (agent.status !== "idle" && agent.status !== "done") return false;
+  if ((agent.subagentsWorking ?? 0) !== 0) return false;
+  if (opts.hasDirtyFiles) return false;
+  return hostSupportsGuardedIdleClose(opts.device);
+}
+
+/**
+ * Calls hostd `terminal.closeIfIdle` and returns `"closed"` ONLY when the host
+ * explicitly confirms `{ outcome: "closed" }`.
+ * Any other outcome (`notEligible`, `staleTarget`, `unsupported`, `unknownOutcome`,
+ * malformed payloads) or thrown error returns `"fallback_confirm"` and NEVER falls back
+ * to bare `terminal.kill`.
+ */
+export async function attemptGuardedIdleClose(
+  agent: Agent,
+  opts: {
+    callRpc: GuardedIdleCloseRpcCaller;
+    operationId?: string;
+  },
+): Promise<GuardedIdleCloseDecision> {
+  if (!isLiveTerminalAgent(agent) || isBareShellAgentTarget(agent)) {
+    return "fallback_confirm";
+  }
+  if (agent.status !== "idle" && agent.status !== "done") {
+    return "fallback_confirm";
+  }
+  if ((agent.subagentsWorking ?? 0) !== 0) {
+    return "fallback_confirm";
+  }
+  const params: GuardedIdleCloseRpcParams = {
+    agent: agent.key,
+    operationId: opts.operationId ?? createGuardedIdleCloseOperationId(agent.key),
+    expectedStatus: agent.status,
+    ...(typeof agent.sessionKey === "string" && agent.sessionKey.length > 0
+      ? { expectedSessionKey: agent.sessionKey }
+      : {}),
+    ...(typeof agent.sessionClearedAt === "number"
+      ? { expectedClearBoundaryTs: agent.sessionClearedAt }
+      : {}),
+  };
+  try {
+    const raw = await opts.callRpc(agent.deviceId, "terminal.closeIfIdle", params);
+    if (raw && typeof raw === "object" && (raw as GuardedIdleCloseRpcResult).outcome === "closed") {
+      return "closed";
+    }
+    return "fallback_confirm";
+  } catch {
+    return "fallback_confirm";
+  }
+}
+
+/**
+ * Returns the single eligible idle/done live Agent when `confirm` represents a single-target
+ * close confirmation on a host with `capabilities.guardedIdleClose === true` and 0 dirty files.
+ */
+export function getSingleGuardedIdleCloseTarget(
+  confirm: CloseConfirmState,
+  devices: Readonly<Record<string, Device | undefined>>,
+): (Agent & { status: "idle" | "done" }) | null {
+  if (!confirm) return null;
+  if (confirm.kind === "pane") {
+    if (!confirm.protectedAgent || confirm.dirtyFile) return null;
+    const device = devices[confirm.protectedAgent.deviceId];
+    return isEligibleForGuardedIdleClose(confirm.protectedAgent, { device, hasDirtyFiles: false })
+      ? confirm.protectedAgent
+      : null;
+  }
+  if (confirm.closeMode === "hideOnly") return null;
+  if (confirm.protectedAgents.length !== 1 || confirm.dirtyFiles.length !== 0) return null;
+  const candidate = confirm.protectedAgents[0]!;
+  const device = devices[candidate.deviceId];
+  return isEligibleForGuardedIdleClose(candidate, { device, hasDirtyFiles: false }) ? candidate : null;
+}
 
 /** Maximum displayed name length in single-target close confirmation headings. */
 export const CLOSE_CONFIRM_SINGLE_TITLE_MAX_CHARS = 48;

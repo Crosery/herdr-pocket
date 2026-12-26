@@ -1,34 +1,8 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  ArrowUpRight,
-  Blocks,
-  Calendar,
-  ChevronRight,
-  Clock,
-  Database,
-  FolderSearch,
-  GitBranch,
-  Globe,
-  Inbox,
-  KeyRound,
-  Loader2,
-  MessageSquare,
-  Monitor,
-  MoreHorizontal,
-  PanelRight,
-  Phone,
-  Plus,
-  Radio,
-  RefreshCw,
-  Rss,
-  Search,
-  X,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
-  Trash2,
-  Webhook,
+  ArrowLeft, ArrowUpRight, Blocks, Calendar, ChevronRight, Clock, Database, FolderSearch, GitBranch,
+  Globe, Inbox, KeyRound, Loader2, MessageSquare, Monitor, MoreHorizontal, PanelRight, Phone, Plus,
+  Radio, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles, Terminal, Trash2, Webhook, X,
 } from "lucide-react";
 import {
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
@@ -62,6 +36,7 @@ import {
   type AssistantWebSearchView,
 } from "../lib/assistant";
 import { getTotalTeaUnread, setTeaSideTab, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
 import { subscribeConnectorReady } from "../lib/connectorSetupClient";
 import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import {
@@ -866,6 +841,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const teaSideSubView = teaHouseStore.use((s) => s.sideSubView);
   const teaSideExpanded = teaHouseStore.use((s) => s.sideExpanded);
   const teaVaultLocked = teaHouseStore.use((s) => s.vaultLocked);
+  const botSideTab = botSideSurfaceStore.use((s) => s.tab);
+  const botSideWide = botSideSurfaceStore.use((s) => s.wide);
+  const botOpenReqSeq = botSideSurfaceStore.use((s) => s.openRequestSeq);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
   const [teaStageOpen, setTeaStageOpen] = useState(false);
@@ -1120,20 +1098,31 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   );
   const lastBrowserRef = useRef<AssistantInlineBrowserTarget | null>(null);
   if (inlineBrowser) lastBrowserRef.current = inlineBrowser;
-  const browserPresence = useMotionPresence(Boolean(inlineBrowser), 220);
+  const browserPresence = useMotionPresence(Boolean(inlineBrowser), 280);
   const renderedBrowser = inlineBrowser ?? (browserPresence.mounted ? lastBrowserRef.current : null);
   const lastDrawerRef = useRef<DrawerId>("abilities");
   if (drawer) lastDrawerRef.current = drawer;
-  const drawerPresence = useMotionPresence(Boolean(drawer), 210);
+  const drawerPresence = useMotionPresence(Boolean(drawer), 280);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
   const teaSideActive = teaHouseEnabled && teaSideTab === "teahouse";
   const teaSideWide = teaSideActive && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
   const teaCardExclusive = teaSideActive && bodyWidth < (teaSideWide ? 1100 : 860);
+  const botRailFit = computeBotRailFit(bodyWidth);
+  const botSideActive = !teaSideActive && (botSideTab === "bot" || botSideTab === "room");
+  const botSideWideActive = botSideActive && botSideWide && botRailFit.canWide;
+  const botCardExclusive = botSideActive && botRailFit.botSideExclusive;
   const exclusive = renderedBrowser
     ? browserExclusive
     : renderedDrawer
       ? fit.drawerExclusive
-      : showCard && (fit.profileExclusive || teaCardExclusive);
+      : showCard && (fit.profileExclusive || teaCardExclusive || botCardExclusive);
+  useEffect(() => {
+    if (botOpenReqSeq <= 0) return;
+    if (inlineBrowser) closeAssistantInlineBrowser();
+    setTeaStageOpen(false);
+    setActiveSpace("chat");
+    setProfileOpen(true);
+  }, [botOpenReqSeq]);
   const pushCurrentFrame = useCallback(() => {
     if (activeSpace === "chat" && !profileOpen) return;
     setNavStack((prev) => {
@@ -1365,7 +1354,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
               ? "tea-side-wide"
               : teaSideActive
                 ? "tea-side"
-                : "card"
+                : botSideWideActive
+                  ? "bot-side-wide"
+                  : botSideActive
+                    ? "bot-side"
+                    : "card"
             : "none";
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
@@ -1513,7 +1506,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             </div>
           </aside>
         ) : null}
-        <AssistantDotCompanionCard visible={showCard} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
+        <AssistantDotCompanionCard visible={showCard} stageWidth={bodyWidth} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
           onClose={toggleCard} onCall={onCall} onExpandTeaHouse={expandTeaToFull} />
         {renderedDrawer && (
           <AssistantDrawer
