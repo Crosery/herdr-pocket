@@ -215,10 +215,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const triggerComposerCommand = useCallback((kind: ComposerExternalCommand["kind"]) => {
     setTab("chat");
     setComposerCommand((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
-  }, []);
-  const handleRewindToMessage = useCallback((eventId: string) => {
-    setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
-  }, []);
+  }, [setTab]);
+  const openTerminalTab = useCallback(() => setTab("terminal"), [setTab]);
+  const handleRewindToMessage = useCallback((eventId: string) => { setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 })); }, []);
   const { items: portalItems, refresh: refreshPortals } = useAgentPortals(agent.deviceId, agent.key);
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalFocus, setPortalFocus] = useState<PortalItem | null>(null);
@@ -506,7 +505,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                 active={tab === "chat"}
                 bottomInset={0}
                 childCount={subs}
-                onSwitchToTerminal={() => setTab("terminal")}
+                onSwitchToTerminal={openTerminalTab}
                 onOpenFile={handleOpenFile}
                 onRewindToMessage={handleRewindToMessage}
               />
@@ -549,7 +548,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             agent={agent}
             bottomInset={insets.bottom}
             mode={tab}
-            onOpenTerminal={() => setTab("terminal")}
+            onOpenTerminal={openTerminalTab}
             rewindRequest={rewindRequest}
             composerCommand={composerCommand}
           />

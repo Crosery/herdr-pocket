@@ -43,9 +43,15 @@ export function useSidebar() {
   const panelW = Math.min(340, Math.round(width * 0.86));
   const x = useRef(new Animated.Value(-panelW)).current;
   const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const openRef = useRef(false);
   const animate = (to: boolean) => {
+    openRef.current = to;
+    if (to) setMounted(true);
     setOpen(to);
-    Animated.timing(x, { toValue: to ? 0 : -panelW, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    Animated.timing(x, { toValue: to ? 0 : -panelW, duration: 220, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
+      if (finished && !openRef.current) setMounted(false);
+    });
   };
   const settle = (dx: number, vx: number, fromOpen: boolean) => {
     const pos = (fromOpen ? 0 : -panelW) + dx;
@@ -56,6 +62,7 @@ export function useSidebar() {
     () =>
       PanResponder.create({
         onMoveShouldSetPanResponder: (_e, g) => g.dx > 8 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
+        onPanResponderGrant: () => setMounted(true),
         onPanResponderMove: (_e, g) => x.setValue(Math.min(0, -panelW + Math.max(0, g.dx))),
         onPanResponderRelease: (_e, g) => settle(g.dx, g.vx, false),
         onPanResponderTerminate: () => animate(false),
@@ -84,7 +91,7 @@ export function useSidebar() {
     return () => sub.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-  return { open, show: () => animate(true), hide: () => animate(false), x, panelW, edge, panel };
+  return { open, mounted, show: () => animate(true), hide: () => animate(false), x, panelW, edge, panel };
 }
 
 function Section({ title, right, children }: { title: string; right?: ReactNode; children: ReactNode }) {
@@ -178,6 +185,13 @@ function Fold({ title, count, children, initial = false }: { title: string; coun
 */
 
 export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: SidebarData }) {
+  if (!s.open && !s.mounted) {
+    return <View {...s.edge.panHandlers} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 22 }} />;
+  }
+  return <SidebarContent s={s} d={d} />;
+}
+
+function SidebarContent({ s, d }: { s: ReturnType<typeof useSidebar>; d: SidebarData }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const [drawerQuery, setDrawerQuery] = useState("");

@@ -1,6 +1,7 @@
 import { PeerMessageRow } from "./PeerMessageRow";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
+import { sameChatViewAgentFields } from "../lib/mobileRenderStability";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import * as ReactNative from "react-native";
 import {
@@ -2282,17 +2283,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
 // Chat view
 // ---------------------------------------------------------------------------
 
-export function ChatView({
-  agent,
-  active,
-  bottomInset,
-  sub,
-  childCount,
-  trail = [],
-  onSwitchToTerminal,
-  onOpenFile,
-  onRewindToMessage,
-}: {
+type ChatViewProps = {
   agent: Agent;
   active: boolean;
   bottomInset: number;
@@ -2304,7 +2295,33 @@ export function ChatView({
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
   onRewindToMessage?: (eventId: string) => void;
-}) {
+};
+
+function sameChatViewProps(prev: ChatViewProps, next: ChatViewProps): boolean {
+  return (
+    prev.active === next.active &&
+    prev.bottomInset === next.bottomInset &&
+    prev.sub === next.sub &&
+    prev.childCount === next.childCount &&
+    prev.trail === next.trail &&
+    prev.onSwitchToTerminal === next.onSwitchToTerminal &&
+    prev.onOpenFile === next.onOpenFile &&
+    prev.onRewindToMessage === next.onRewindToMessage &&
+    sameChatViewAgentFields(prev.agent, next.agent)
+  );
+}
+
+export const ChatView = memo(function ChatView({
+  agent,
+  active,
+  bottomInset,
+  sub,
+  childCount,
+  trail = [],
+  onSwitchToTerminal,
+  onOpenFile,
+  onRewindToMessage,
+}: ChatViewProps) {
   if (agent.isShell && !agent.sessionKey && !sub) {
     return <ShellChatView agent={agent} active={active} bottomInset={bottomInset} />;
   }
@@ -2321,7 +2338,7 @@ export function ChatView({
       onRewindToMessage={onRewindToMessage}
     />
   );
-}
+}, sameChatViewProps);
 
 function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: boolean; bottomInset: number }) {
   const p = usePalette();

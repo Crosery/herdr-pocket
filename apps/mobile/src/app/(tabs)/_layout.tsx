@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { Redirect, Tabs, useRouter } from "expo-router";
 import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
@@ -186,6 +186,9 @@ function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protoc
   return n;
 }
 
+const renderTabButton = (props: BottomTabBarButtonProps) => <TabButton {...props} />;
+const renderV3TabBar = (props: BottomTabBarProps) => <V3TabBarWithBackdrop {...props} />;
+
 export default function TabsLayout() {
   const router = useRouter();
   const p = usePalette();
@@ -216,47 +219,56 @@ export default function TabsLayout() {
     clearMobilePendingRemoteFocus();
   }, [hasSnapshot, pendingRemoteFocus, router, server]);
 
-  if (!server) return <Redirect href="/connect" />;
-
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
-  const tabBarStyle = mobileUiV3
-    ? {
-        height: v3Bar.barHeight,
-        paddingBottom: 6,
-        paddingTop: 5,
-        paddingHorizontal: 0,
-        borderRadius: 30,
-        borderTopWidth: 1,
-        borderWidth: 1,
-        borderColor: p.divider,
-        borderTopColor: p.divider,
-        backgroundColor: p.surface,
-        shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0.35 : 0.12,
-        shadowRadius: 14,
-        shadowOffset: { width: 0, height: 6 },
-        elevation: 6,
-      }
-    : {
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: p.divider,
-        backgroundColor: p.surface,
-        elevation: 0,
-      };
+  const tabBarStyle = useMemo(
+    () =>
+      mobileUiV3
+        ? {
+            height: v3Bar.barHeight,
+            paddingBottom: 6,
+            paddingTop: 5,
+            paddingHorizontal: 0,
+            borderRadius: 30,
+            borderTopWidth: 1,
+            borderWidth: 1,
+            borderColor: p.divider,
+            borderTopColor: p.divider,
+            backgroundColor: p.surface,
+            shadowColor: p.shadow,
+            shadowOpacity: p.dark ? 0.35 : 0.12,
+            shadowRadius: 14,
+            shadowOffset: { width: 0, height: 6 },
+            elevation: 6,
+          }
+        : {
+            borderTopWidth: StyleSheet.hairlineWidth,
+            borderTopColor: p.divider,
+            backgroundColor: p.surface,
+            elevation: 0,
+          },
+    [mobileUiV3, p.dark, p.divider, p.shadow, p.surface, v3Bar.barHeight],
+  );
+
+  const screenOptions = useMemo(
+    () => ({
+      headerShown: false,
+      tabBarHideOnKeyboard: Platform.OS === "android",
+      tabBarButton: renderTabButton,
+      tabBarActiveTintColor: p.accentText,
+      tabBarInactiveTintColor: p.faint,
+      tabBarLabelStyle: { fontFamily: fonts.bodyBold, fontSize: 11, marginTop: 2 },
+      tabBarStyle,
+    }),
+    [p.accentText, p.faint, tabBarStyle],
+  );
+
+  if (!server) return <Redirect href="/connect" />;
 
   return (
     <>
       <Tabs
-        tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : undefined}
-        screenOptions={{
-          headerShown: false,
-          tabBarHideOnKeyboard: Platform.OS === "android",
-          tabBarButton: (props) => <TabButton {...props} />,
-          tabBarActiveTintColor: p.accentText,
-          tabBarInactiveTintColor: p.faint,
-          tabBarLabelStyle: { fontFamily: fonts.bodyBold, fontSize: 11, marginTop: 2 },
-          tabBarStyle,
-        }}
+        tabBar={mobileUiV3 ? renderV3TabBar : undefined}
+        screenOptions={screenOptions}
       >
         <Tabs.Screen
           name="index"

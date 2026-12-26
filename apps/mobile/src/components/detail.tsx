@@ -25,6 +25,7 @@ import {
   scheduleAfterMobileInteractions,
   type MobileInteractionRunner,
 } from "../lib/mobileSessionEventsCache";
+import { sameComposerAgentFields, sameTerminalViewAgentFields } from "../lib/mobileRenderStability";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
   OMP_MODEL_ROLES,
@@ -580,7 +581,7 @@ const TermRows = memo(function TermRows({
 
 type LiveState = "connecting" | "live" | "stale" | "error";
 
-export function TerminalView({ agent, active }: { agent: Agent; active: boolean }) {
+export const TerminalView = memo(function TerminalView({ agent, active }: { agent: Agent; active: boolean }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
@@ -936,7 +937,7 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
       ) : null}
     </View>
   );
-}
+}, (prev, next) => prev.active === next.active && sameTerminalViewAgentFields(prev.agent, next.agent));
 
 // ---------------------------------------------------------------------------
 // Waiting card (docked above the composer when the agent is blocked)
@@ -1683,7 +1684,7 @@ export interface ComposerExternalCommand {
  * `chat`: a message box (keys behind a toggle). `terminal`: the key bar only, so the screen gets the room;
  * the keyboard button types straight into the terminal (older hosts: a one-line box).
  */
-export function Composer({
+export const Composer = memo(function Composer({
   agent,
   bottomInset,
   mode,
@@ -1989,31 +1990,29 @@ export function Composer({
   const online = useLive((s) => s.devices[agent.deviceId]?.online ?? false);
   const isOmp = !agent.isShell && normalizeSwitchHarness(agent.harness) === "omp";
   const isCodex = normalizeSwitchHarness(agent.harness) === "codex";
-  const effectiveHasReasoning = useMemo(() => {
-    if (hasReasoningEvents !== undefined) return hasReasoningEvents;
-    const queries = qc.getQueriesData<{ events?: Array<{ kind?: string }> }>({
-      queryKey: ["session.events", agent.key],
-    });
-    return queries.some(([, data]) => Array.isArray(data?.events) && data.events.some((e) => e.kind === "reasoning"));
-  }, [hasReasoningEvents, qc, agent.key, modelOpen]);
-  const latestTranscriptModel = useMemo(() => {
+  const { effectiveHasReasoning, latestTranscriptModel } = useMemo(() => {
     const queries = qc.getQueriesData<{
       events?: Array<{ kind?: string; partial?: boolean; truncated?: boolean; model?: string }>;
-    }>({
-      queryKey: ["session.events", agent.key],
-    });
+    }>({ queryKey: ["session.events", agent.key] });
+    const checkReasoning = hasReasoningEvents === undefined;
+    let hasReasoning = hasReasoningEvents ?? false;
+    let transcriptModel: string | undefined;
     for (const [, data] of queries) {
       const evs = data?.events;
       if (!Array.isArray(evs)) continue;
       for (let i = evs.length - 1; i >= 0; i -= 1) {
         const ev = evs[i];
-        if (!ev || ev.kind !== "assistant_message" || ev.partial || ev.truncated) continue;
-        const safe = sanitizePlausibleModelId(ev.model);
-        if (safe) return safe;
+        if (!ev) continue;
+        if (checkReasoning && !hasReasoning && ev.kind === "reasoning") hasReasoning = true;
+        if (!transcriptModel && ev.kind === "assistant_message" && !ev.partial && !ev.truncated) {
+          transcriptModel = sanitizePlausibleModelId(ev.model);
+        }
+        if ((!checkReasoning || hasReasoning) && transcriptModel) break;
       }
+      if ((!checkReasoning || hasReasoning) && transcriptModel) break;
     }
-    return undefined;
-  }, [qc, agent.key, agent.model, modelOpen]);
+    return { effectiveHasReasoning: hasReasoning, latestTranscriptModel: transcriptModel };
+  }, [hasReasoningEvents, qc, agent.key, agent.model, modelOpen]);
   // Read peer models lazily when the model sheet opens (never subscribe Composer to the entire useLive.agents map).
   const peerModels = useMemo(() => {
     if (!modelOpen) return [];
@@ -6036,14 +6035,16 @@ export function Composer({
         </View>
       </PocketSheet>
       ) : null}
-      <MobileAttachPickerSheet
-        visible={attachSheetOpen}
-        count={pictures.length}
-        disabled={!online || picking}
-        onDismiss={() => setAttachSheetOpen(false)}
-        onPickImages={attach}
-        onPickFiles={attachFiles}
-      />
+      {attachSheetOpen ? (
+        <MobileAttachPickerSheet
+          visible
+          count={pictures.length}
+          disabled={!online || picking}
+          onDismiss={() => setAttachSheetOpen(false)}
+          onPickImages={attach}
+          onPickFiles={attachFiles}
+        />
+      ) : null}
       {previewGallery !== null ? (
         <MobileLightboxModal
           visible
@@ -6056,7 +6057,15 @@ export function Composer({
       <PocketToast visible={!!toast} message={toast} tone="info" bottom={140} onDismiss={() => setToast(null)} />
     </View>
   );
-}
+}, (prev, next) => (
+  prev.bottomInset === next.bottomInset &&
+  prev.mode === next.mode &&
+  prev.onOpenTerminal === next.onOpenTerminal &&
+  prev.hasReasoningEvents === next.hasReasoningEvents &&
+  prev.rewindRequest === next.rewindRequest &&
+  prev.composerCommand === next.composerCommand &&
+  sameComposerAgentFields(prev.agent, next.agent)
+));
 
 // ---------------------------------------------------------------------------
 // Info

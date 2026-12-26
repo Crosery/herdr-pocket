@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -17,6 +17,7 @@ import { buildAlmaSpacePills } from "../lib/almaMobile";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
+import { sameAgentRowFields } from "../lib/mobileRenderStability";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../lib/mobileUiHelpers";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
@@ -36,13 +37,146 @@ const PLATFORM_ICON: Record<string, "apple" | "linux" | "microsoft-windows" | "l
   win32: "microsoft-windows",
 };
 
+type V3TaskRowProps = {
+  agent: Agent;
+  online: boolean;
+  hostName?: string;
+  showSpaceName: boolean;
+  firstInGroup: boolean;
+  lastInGroup: boolean;
+  cardRadius: number;
+  borderWidth: number;
+  onLongPress: (agent: Agent) => void;
+};
+
+function sameV3TaskRowProps(a: V3TaskRowProps, b: V3TaskRowProps): boolean {
+  return (
+    a.online === b.online &&
+    a.hostName === b.hostName &&
+    a.showSpaceName === b.showSpaceName &&
+    a.firstInGroup === b.firstInGroup &&
+    a.lastInGroup === b.lastInGroup &&
+    a.cardRadius === b.cardRadius &&
+    a.borderWidth === b.borderWidth &&
+    a.onLongPress === b.onLongPress &&
+    sameAgentRowFields(a.agent, b.agent)
+  );
+}
+
+const V3TaskRow = memo(function V3TaskRow({
+  agent,
+  online,
+  hostName,
+  showSpaceName,
+  firstInGroup,
+  lastInGroup,
+  cardRadius,
+  borderWidth,
+  onLongPress,
+}: V3TaskRowProps) {
+  const p = usePalette();
+  const statusKey = resolveMobileAgentStatusKey(agent, online);
+  const baseStyle = resolveMobileAgentStatusStyle(statusKey, p);
+  const rawStatusText = online ? agentStatusLabel(agent) : "离线";
+  const statusText = statusKey === "working" && rawStatusText === "工作中" ? "运行中" : rawStatusText;
+  const isWorkingStatus = statusKey === "working";
+  const isDoneStatus = statusKey === "done";
+  const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
+  const workingBg = p.dark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.10)";
+  const workingBorder = p.dark ? "rgba(96, 165, 250, 0.30)" : "rgba(37, 99, 235, 0.24)";
+  const doneEmerald = p.dark ? "#34D399" : "#16A34A";
+  const doneBg = p.dark ? "rgba(52, 211, 153, 0.14)" : "rgba(22, 163, 74, 0.10)";
+  const doneBorder = p.dark ? "rgba(52, 211, 153, 0.30)" : "rgba(22, 163, 74, 0.24)";
+  const statusStyle = isWorkingStatus
+    ? { ...baseStyle, dot: workingCobalt, fg: workingCobalt, bg: workingBg, border: workingBorder }
+    : isDoneStatus
+      ? { ...baseStyle, dot: doneEmerald, fg: doneEmerald, bg: doneBg, border: doneBorder }
+      : baseStyle;
+  const originParts = [hostName ?? null, showSpaceName ? agentSpace(agent) : null].filter(Boolean);
+  const originText = originParts.length > 0 ? originParts.join(" · ") : (agent.where || agent.harness || "");
+  const primaryPort = agent.listeningPorts?.length ? `:${agent.listeningPorts[0]!.port}` : null;
+  const subagentBadge = agent.subagents
+    ? agent.subagentsWorking
+      ? `${agent.subagentsWorking}/${agent.subagents}`
+      : `${agent.subagents}子`
+    : null;
+
+  return (
+    <Pressable
+      onPressIn={online && !agent.isShell ? () => { void prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey); } : undefined}
+      onPress={() => {
+        Keyboard.dismiss();
+        router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
+      }}
+      onLongPress={() => onLongPress(agent)}
+      style={({ pressed }) => ({
+        flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 11,
+        backgroundColor: pressed ? p.surface2 : p.surface,
+        borderLeftWidth: borderWidth, borderRightWidth: borderWidth,
+        borderTopWidth: firstInGroup ? borderWidth : StyleSheet.hairlineWidth,
+        borderBottomWidth: lastInGroup ? borderWidth : 0,
+        borderColor: p.divider,
+        borderTopLeftRadius: firstInGroup ? cardRadius : 0, borderTopRightRadius: firstInGroup ? cardRadius : 0,
+        borderBottomLeftRadius: lastInGroup ? cardRadius : 0, borderBottomRightRadius: lastInGroup ? cardRadius : 0,
+        marginBottom: lastInGroup ? space.md : 0,
+      })}
+    >
+      <View style={{ position: "relative", flexShrink: 0 }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
+        {isDoneStatus ? (
+          <View style={{ position: "absolute", right: -3, bottom: -3, width: 14, height: 14, borderRadius: 7, backgroundColor: statusStyle.dot, borderWidth: 1.5, borderColor: p.surface, alignItems: "center", justifyContent: "center" }}>
+            <MaterialCommunityIcons name="check" size={9} color="#FFFFFF" />
+          </View>
+        ) : (
+          <View style={{ position: "absolute", right: -2, bottom: -2, width: 11, height: 11, borderRadius: 6, backgroundColor: statusStyle.dot, borderWidth: 2, borderColor: p.surface }} />
+        )}
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: online ? p.ink : p.muted }}>{agentTitle(agent)}</Text>
+          <Text numberOfLines={1} style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{relTime(agent.statusSince ?? agent.updatedAt)}</Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, fontFamily: fonts.body, color: p.muted }}>{originText}</Text>
+          <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: statusStyle.bg, borderWidth: 1, borderColor: statusStyle.border }}>
+              <StatusIndicatorGlyph state={statusStyle.tone} compact size={13} />
+              <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>{statusText}</Text>
+            </View>
+            {primaryPort ? (
+              <View style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
+                <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.mono, color: p.muted }}>{primaryPort}</Text>
+              </View>
+            ) : null}
+            {subagentBadge ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: agent.subagentsWorking ? p.skyContainer : p.surface2, borderWidth: 1, borderColor: p.divider }}>
+                <MaterialCommunityIcons name="source-branch" size={10.5} color={agent.subagentsWorking ? p.sky : p.muted} />
+                <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.mono, color: agent.subagentsWorking ? p.sky : p.muted }}>{subagentBadge}</Text>
+              </View>
+            ) : null}
+          </View>
+        </View>
+      </View>
+    </Pressable>
+  );
+}, sameV3TaskRowProps);
+
+type V3ListRow =
+  | { kind: "search"; key: string }
+  | { kind: "controls"; key: string }
+  | { kind: "empty"; key: string }
+  | { kind: "sec_header"; key: string; secKey: string; title: string; count: number; isFolded: boolean }
+  | { kind: "space_header"; key: string; label: string; deviceId: string; hostName?: string; hostOnline: boolean }
+  | { kind: "agent"; key: string; agent: Agent; online: boolean; hostName?: string; showSpaceName: boolean; firstInGroup: boolean; lastInGroup: boolean; cardRadius: number; borderWidth: number };
+
+const v3RowKey = (item: V3ListRow) => item.key;
+
 export function AgentsHubV3() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { host } = useLocalSearchParams<{ host?: string }>();
   const agentsByHost = useLive((s) => s.agents);
   const devices = useLive((s) => s.devices);
-  const direct = useLive((s) => s.direct);
   const link = useLive((s) => s.link);
   const showShellsDefault = useSettings((s) => s.showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
@@ -198,186 +332,66 @@ export function AgentsHubV3() {
   const padRight = horizontalPad(space.lg, insets.right);
   const v3TabBar = computeV3TabBarMetrics(insets.bottom);
 
-  const renderTaskRow = (agent: Agent, idx: number, showSpaceName: boolean) => {
-    const online = isOnline(agent);
-    const statusKey = resolveMobileAgentStatusKey(agent, online);
-    const baseStyle = resolveMobileAgentStatusStyle(statusKey, p);
-    const rawStatusText = online ? agentStatusLabel(agent) : "离线";
-    const statusText = statusKey === "working" && rawStatusText === "工作中" ? "运行中" : rawStatusText;
-    const isWorkingStatus = statusKey === "working";
-    const isDoneStatus = statusKey === "done";
-    const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
-    const workingBg = p.dark ? "rgba(96, 165, 250, 0.16)" : "rgba(37, 99, 235, 0.10)";
-    const workingBorder = p.dark ? "rgba(96, 165, 250, 0.30)" : "rgba(37, 99, 235, 0.24)";
-    const doneEmerald = p.dark ? "#34D399" : "#16A34A";
-    const doneBg = p.dark ? "rgba(52, 211, 153, 0.14)" : "rgba(22, 163, 74, 0.10)";
-    const doneBorder = p.dark ? "rgba(52, 211, 153, 0.30)" : "rgba(22, 163, 74, 0.24)";
-    const statusStyle = isWorkingStatus
-      ? { ...baseStyle, dot: workingCobalt, fg: workingCobalt, bg: workingBg, border: workingBorder }
-      : isDoneStatus
-        ? { ...baseStyle, dot: doneEmerald, fg: doneEmerald, bg: doneBg, border: doneBorder }
-        : baseStyle;
-    const originParts = [
-      !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null,
-      showSpaceName ? agentSpace(agent) : null,
-    ].filter(Boolean);
-    const originText = originParts.length > 0 ? originParts.join(" · ") : (agent.where || agent.harness || "");
-    const primaryPort = agent.listeningPorts?.length ? `:${agent.listeningPorts[0]!.port}` : null;
-    const subagentBadge = agent.subagents
-      ? agent.subagentsWorking
-        ? `${agent.subagentsWorking}/${agent.subagents}`
-        : `${agent.subagents}子`
-      : null;
-
-    return (
-      <Pressable
-        key={agent.key}
-        onPressIn={
-          online && !agent.isShell
-            ? () => {
-                void prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey);
-              }
-            : undefined
+  const openMenu = useCallback((agent: Agent) => setMenu(agent), []);
+  const multiHost = !hostFilter && hosts.length > 1;
+  const v3Rows = useMemo<V3ListRow[]>(() => {
+    if (q) return [{ kind: "search", key: "v3-search" }];
+    const out: V3ListRow[] = [{ kind: "controls", key: "v3-controls" }];
+    if (visibleAgents.length === 0) {
+      out.push({ kind: "empty", key: "v3-empty" });
+      return out;
+    }
+    if (viewMode === "active") {
+      for (const sec of almaSections) {
+        const isFolded = Boolean(folded[sec.key]) && !q && !statusFilter;
+        out.push({ kind: "sec_header", key: `sec:${sec.key}`, secKey: sec.key, title: sec.title, count: sec.list.length, isFolded });
+        if (!isFolded) {
+          for (let i = 0; i < sec.list.length; i += 1) {
+            const a = sec.list[i]!;
+            out.push({
+              kind: "agent",
+              key: `a:${a.key}`,
+              agent: a,
+              online: isOnline(a),
+              hostName: multiHost ? devices[a.deviceId]?.name : undefined,
+              showSpaceName: true,
+              firstInGroup: i === 0,
+              lastInGroup: i === sec.list.length - 1,
+              cardRadius: 14,
+              borderWidth: StyleSheet.hairlineWidth,
+            });
+          }
         }
-        onPress={() => {
-          Keyboard.dismiss();
-          router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
-        }}
-        onLongPress={() => setMenu(agent)}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 11,
-          paddingHorizontal: 13,
-          paddingVertical: 11,
-          borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-          borderTopColor: p.divider,
-          backgroundColor: pressed ? p.surface2 : "transparent",
-        })}
-      >
-        <View style={{ position: "relative", flexShrink: 0 }}>
-          <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-          {isDoneStatus ? (
-            <View
-              style={{
-                position: "absolute",
-                right: -3,
-                bottom: -3,
-                width: 14,
-                height: 14,
-                borderRadius: 7,
-                backgroundColor: statusStyle.dot,
-                borderWidth: 1.5,
-                borderColor: p.surface,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <MaterialCommunityIcons name="check" size={9} color="#FFFFFF" />
-            </View>
-          ) : (
-            <View
-              style={{
-                position: "absolute",
-                right: -2,
-                bottom: -2,
-                width: 11,
-                height: 11,
-                borderRadius: 6,
-                backgroundColor: statusStyle.dot,
-                borderWidth: 2,
-                borderColor: p.surface,
-              }}
-            />
-          )}
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
-          {/* Row 1: crisp agent title + compact relative timestamp */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: online ? p.ink : p.muted }}>
-              {agentTitle(agent)}
-            </Text>
-            <Text numberOfLines={1} style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-              {relTime(agent.statusSince ?? agent.updatedAt)}
-            </Text>
-          </View>
-          {/* Row 2: muted host · space on left + compact semantic pill cluster on right */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, fontFamily: fonts.body, color: p.muted }}>
-              {originText}
-            </Text>
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                  borderRadius: radius.pill,
-                  backgroundColor: statusStyle.bg,
-                  borderWidth: 1,
-                  borderColor: statusStyle.border,
-                }}
-              >
-                <StatusIndicatorGlyph state={statusStyle.tone} compact size={13} />
-                <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>
-                  {statusText}
-                </Text>
-              </View>
-              {primaryPort ? (
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    borderRadius: radius.pill,
-                    backgroundColor: p.surface2,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.mono, color: p.muted }}>
-                    {primaryPort}
-                  </Text>
-                </View>
-              ) : null}
-              {subagentBadge ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 3,
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    borderRadius: radius.pill,
-                    backgroundColor: agent.subagentsWorking ? p.skyContainer : p.surface2,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <MaterialCommunityIcons
-                    name="source-branch"
-                    size={10.5}
-                    color={agent.subagentsWorking ? p.sky : p.muted}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 10.5,
-                      fontFamily: fonts.mono,
-                      color: agent.subagentsWorking ? p.sky : p.muted,
-                    }}
-                  >
-                    {subagentBadge}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          </View>
-        </View>
-      </Pressable>
-    );
-  };
+      }
+      return out;
+    }
+    for (const g of spaceGroups) {
+      out.push({
+        kind: "space_header",
+        key: `sp:${g.key}`,
+        label: g.label,
+        deviceId: g.deviceId,
+        hostName: multiHost ? devices[g.deviceId]?.name : undefined,
+        hostOnline: Boolean(devices[g.deviceId]?.online),
+      });
+      for (let i = 0; i < g.list.length; i += 1) {
+        const a = g.list[i]!;
+        out.push({
+          kind: "agent",
+          key: `sp-a:${a.key}`,
+          agent: a,
+          online: isOnline(a),
+          hostName: multiHost ? devices[a.deviceId]?.name : undefined,
+          showSpaceName: false,
+          firstInGroup: i === 0,
+          lastInGroup: i === g.list.length - 1,
+          cardRadius: 18,
+          borderWidth: 1,
+        });
+      }
+    }
+    return out;
+  }, [almaSections, devices, folded, isOnline, multiHost, q, spaceGroups, statusFilter, viewMode, visibleAgents.length]);
 
   const menuSpace = menu ? agentSpace(menu) : null;
   const menuOnline = menu ? isOnline(menu) : false;
@@ -513,8 +527,12 @@ export function AgentsHubV3() {
       ) : null}
 
       <FlatList
-        data={[1]}
-        keyExtractor={() => "v3-body"}
+        data={v3Rows}
+        keyExtractor={v3RowKey}
+        initialNumToRender={14}
+        maxToRenderPerBatch={10}
+        windowSize={5}
+        removeClippedSubviews={false}
         keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
         contentContainerStyle={{
@@ -522,364 +540,198 @@ export function AgentsHubV3() {
           paddingRight: padRight,
           paddingTop: space.xs,
           paddingBottom: v3TabBar.scrollBottomPadding,
-          gap: space.md,
         }}
-        renderItem={() =>
-          q ? (
-            <MobileSmartSearchResults
-              scrollable={false}
-              results={smartSearch.results}
-              deepLoading={smartSearch.deepLoading}
-              deepError={smartSearch.deepError}
-              agentByKey={smartSearch.agentByKey}
-              agentBySessionKey={smartSearch.agentBySessionKey}
-              multiHost={!hostFilter && hosts.length > 1}
-              onSelectSpace={(spaceName, deviceId) => {
-                Keyboard.dismiss();
-                if (hostFilter && hostFilter !== deviceId) setSettings({ hostFilter: deviceId });
-                setSpaceFilter(spaceName);
-                setQuery("");
-                setSearching(false);
-              }}
-              onOpenAgent={(agent) => {
-                Keyboard.dismiss();
-                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
-              }}
-              onOpenMessageAgent={(agent) => {
-                Keyboard.dismiss();
-                router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: "chat" } });
-              }}
-              onArchivedHit={(hit) => {
-                Keyboard.dismiss();
-                setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
-              }}
-            />
-          ) : (
-            <View style={{ gap: space.md }}>
-            {/* Compact monochrome status filter strip + view toggle (no clunky horizontal space swipe bar) */}
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-              <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                {(
-                  [
-                    { key: null, label: "全部", count: 0, dot: null },
-                    { key: "blocked" as const, label: "需要你", count: counts.blocked, dot: p.almaDotBlocked },
-                    { key: "working" as const, label: "进行中", count: counts.working, dot: p.almaDotWorking },
-                    { key: "done" as const, label: "已完成", count: counts.done, dot: p.muted },
-                  ] as const
-                ).map((item) => {
-                  const on = item.key === null ? statusFilter === null && !activeSpace : statusFilter === item.key;
-                  if (item.key !== null && item.count === 0 && !on) return null;
-                  return (
-                    <Pressable
-                      key={item.label}
-                      onPress={() => {
-                        if (item.key === null) {
-                          setStatusFilter(null);
-                          setSpaceFilter(null);
-                        } else {
-                          setStatusFilter(on ? null : item.key);
-                        }
-                      }}
-                      style={{
-                        flexShrink: 0,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        height: 30,
-                        paddingHorizontal: 11,
-                        borderRadius: radius.pill,
-                        backgroundColor: on ? p.primary : p.surface2,
-                        borderWidth: on ? 0 : StyleSheet.hairlineWidth,
-                        borderColor: p.divider,
-                      }}
-                    >
-                      {item.dot ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: on ? p.onPrimary : item.dot }} /> : null}
-                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
-                        {item.label}
-                      </Text>
-                      {item.count > 0 ? (
-                        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: on ? p.onPrimary : p.muted }}>{item.count}</Text>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-                {activeSpace ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`清除空间筛选 ${activeSpace}`}
-                    onPress={() => setSpaceFilter(null)}
-                    style={{
-                      flexShrink: 0,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      height: 30,
-                      paddingHorizontal: 10,
-                      borderRadius: radius.pill,
-                      backgroundColor: p.primary,
-                    }}
-                  >
-                    <Text numberOfLines={1} style={{ maxWidth: 120, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
-                      {activeSpace}
-                    </Text>
-                    <MaterialCommunityIcons name="close" size={13} color={p.onPrimary} />
-                  </Pressable>
-                ) : null}
-              </View>
-
-              <Pressable
-                onPress={() => setViewMode((m) => (m === "active" ? "space" : "active"))}
-                style={{
-                  flexShrink: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  minHeight: 30,
-                  paddingHorizontal: 10,
-                  borderRadius: radius.pill,
-                  backgroundColor: p.surface,
-                  borderWidth: 1,
-                  borderColor: p.divider,
+        renderItem={({ item }) => {
+          if (item.kind === "search") {
+            return (
+              <MobileSmartSearchResults
+                scrollable={false}
+                results={smartSearch.results}
+                deepLoading={smartSearch.deepLoading}
+                deepError={smartSearch.deepError}
+                agentByKey={smartSearch.agentByKey}
+                agentBySessionKey={smartSearch.agentBySessionKey}
+                multiHost={multiHost}
+                onSelectSpace={(spaceName, deviceId) => {
+                  Keyboard.dismiss();
+                  if (hostFilter && hostFilter !== deviceId) setSettings({ hostFilter: deviceId });
+                  setSpaceFilter(spaceName);
+                  setQuery("");
+                  setSearching(false);
                 }}
-              >
-                <MaterialCommunityIcons
-                  name={viewMode === "active" ? "folder-outline" : "format-list-bulleted"}
-                  size={14}
-                  color={p.muted}
-                />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.muted }}>
-                  {viewMode === "active" ? "按空间" : "按状态"}
-                </Text>
-              </Pressable>
-            </View>
-
-            {visibleAgents.length === 0 ? (
-              link !== "online" ? (
-                <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 agent 会出现在这里。" />
-              ) : hosts.length === 0 ? (
-                <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页扫码配对。" />
-              ) : (
-                <EmptyState
-                  mood="sleepy"
-                  title={statusFilter || q ? "这里空空的" : "还没有 agent"}
-                  body={statusFilter || q ? "换个筛选条件试试。" : "点右上角的“+”开一个。"}
-                />
-              )
-            ) : viewMode === "active" ? (
-              <View style={{ gap: space.md }}>
-                {almaSections.map((sec) => {
-                  const isFolded = Boolean(folded[sec.key]) && !q && !statusFilter;
-                  return (
-                    <View key={sec.key} style={{ gap: 4 }}>
+                onOpenAgent={(agent) => {
+                  Keyboard.dismiss();
+                  router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
+                }}
+                onOpenMessageAgent={(agent) => {
+                  Keyboard.dismiss();
+                  router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: "chat" } });
+                }}
+                onArchivedHit={(hit) => {
+                  Keyboard.dismiss();
+                  setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
+                }}
+              />
+            );
+          }
+          if (item.kind === "controls") {
+            return (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0, marginBottom: space.md }}>
+                <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {(
+                    [
+                      { key: null, label: "全部", count: 0, dot: null },
+                      { key: "blocked" as const, label: "需要你", count: counts.blocked, dot: p.almaDotBlocked },
+                      { key: "working" as const, label: "进行中", count: counts.working, dot: p.almaDotWorking },
+                      { key: "done" as const, label: "已完成", count: counts.done, dot: p.muted },
+                    ] as const
+                  ).map((chip) => {
+                    const on = chip.key === null ? statusFilter === null && !activeSpace : statusFilter === chip.key;
+                    if (chip.key !== null && chip.count === 0 && !on) return null;
+                    return (
                       <Pressable
-                        accessibilityRole="button"
-                        accessibilityState={{ expanded: !isFolded }}
-                        onPress={() => setFolded((prev) => ({ ...prev, [sec.key]: !prev[sec.key] }))}
+                        key={chip.label}
+                        onPress={() => {
+                          if (chip.key === null) {
+                            setStatusFilter(null);
+                            setSpaceFilter(null);
+                          } else {
+                            setStatusFilter(on ? null : chip.key);
+                          }
+                        }}
                         style={{
+                          flexShrink: 0,
                           flexDirection: "row",
                           alignItems: "center",
-                          justifyContent: "space-between",
-                          paddingHorizontal: 2,
-                          paddingVertical: 4,
+                          gap: 5,
+                          height: 30,
+                          paddingHorizontal: 11,
+                          borderRadius: radius.pill,
+                          backgroundColor: on ? p.primary : p.surface2,
+                          borderWidth: on ? 0 : StyleSheet.hairlineWidth,
+                          borderColor: p.divider,
                         }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>{sec.title}</Text>
-                          <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{sec.list.length}</Text>
-                        </View>
-                        <MaterialCommunityIcons
-                          name={isFolded ? "chevron-right" : "chevron-down"}
-                          size={16}
-                          color={p.faint}
-                        />
-                      </Pressable>
-                      {!isFolded ? (
-                        <View style={{ backgroundColor: p.surface, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
-                          {sec.list.map((a, idx) => renderTaskRow(a, idx, true))}
-                        </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-            ) : (
-              <View style={{ gap: space.md }}>
-                {spaceGroups.map((g) => (
-                  <View key={g.key} style={{ gap: 6 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0, overflow: "hidden" }}>
-                        {g.label !== "未分空间" ? <SpaceBadge name={g.label} size={22} /> : <MaterialCommunityIcons name="console" size={18} color={p.muted} />}
-                        <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
-                          {g.label}
+                        {chip.dot ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: on ? p.onPrimary : chip.dot }} /> : null}
+                        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
+                          {chip.label}
                         </Text>
-                        {!hostFilter && hosts.length > 1 ? (
-                          <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 11.5, color: p.faint }}>
-                            {devices[g.deviceId]?.name}
-                          </Text>
+                        {chip.count > 0 ? (
+                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: on ? p.onPrimary : p.muted }}>{chip.count}</Text>
                         ) : null}
-                      </View>
-                      {g.label !== "未分空间" && devices[g.deviceId]?.online ? (
-                        <View style={{ flexShrink: 0 }}>
-                          <IconTile icon="plus" tone="soft" size={30} iconSize={15} onPress={() => setCreate({ host: g.deviceId, spaceName: g.label })} a11y={`在 ${g.label} 新建`} />
-                        </View>
-                      ) : null}
-                    </View>
-                    <View style={{ backgroundColor: p.surface, borderRadius: 18, borderWidth: 1, borderColor: p.divider, overflow: "hidden" }}>
-                      {g.list.map((a, idx) => renderTaskRow(a, idx, false))}
-                    </View>
-                  </View>
-                ))}
+                      </Pressable>
+                    );
+                  })}
+                  {activeSpace ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`清除空间筛选 ${activeSpace}`}
+                      onPress={() => setSpaceFilter(null)}
+                      style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4, height: 30, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: p.primary }}
+                    >
+                      <Text numberOfLines={1} style={{ maxWidth: 120, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
+                        {activeSpace}
+                      </Text>
+                      <MaterialCommunityIcons name="close" size={13} color={p.onPrimary} />
+                    </Pressable>
+                  ) : null}
+                </View>
+                <Pressable
+                  onPress={() => setViewMode((m) => (m === "active" ? "space" : "active"))}
+                  style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4, minHeight: 30, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }}
+                >
+                  <MaterialCommunityIcons name={viewMode === "active" ? "folder-outline" : "format-list-bulleted"} size={14} color={p.muted} />
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.muted }}>
+                    {viewMode === "active" ? "按空间" : "按状态"}
+                  </Text>
+                </Pressable>
               </View>
-            )}
-          </View>
-          )
-        }
-      />
-
-      {/* Grounded Host Switcher Modal (swipe-down PocketSheet) */}
-      <PocketSheet
-        visible={hostSheetOpen}
-        onDismiss={() => setHostSheetOpen(false)}
-        title="切换电脑与空间"
-        sub={`${onlineHostCount} / ${hosts.length} 台电脑在线 · 向下滑动关闭`}
-        maxHeight="82%"
-        footer={
-          <PocketButton
-            variant="ghost"
-            icon="qrcode-scan"
-            block
-            onPress={() => {
-              setHostSheetOpen(false);
-              router.navigate("/devices");
-            }}
-          >
-            管理设备与扫码配对
-          </PocketButton>
-        }
-      >
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>电脑</Text>
-          <Pressable
-            onPress={() => {
-              setSettings({ hostFilter: null });
-              setHostSheetOpen(false);
-            }}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              padding: 10,
-              borderRadius: 14,
-              backgroundColor: !hostFilter ? p.accentContainer : p.surface,
-              borderWidth: 1,
-              borderColor: !hostFilter ? p.accentBorder : p.divider,
-            }}
-          >
-            <View style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: !hostFilter ? p.surface : p.surface2, alignItems: "center", justifyContent: "center" }}>
-              <MaterialCommunityIcons name="layers-outline" size={18} color={!hostFilter ? p.accentText : p.ink} />
-            </View>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>全部电脑</Text>
-              <Text style={{ fontSize: 11.5, color: p.muted }}>{onlineHostCount} / {hosts.length} 台在线</Text>
-            </View>
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.muted }}>{all.length}</Text>
-            {!hostFilter ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
-          </Pressable>
-
-          {hosts.map((h: Device) => {
-            const selected = hostFilter === h.id;
-            const blockedN = hostBlockedCounts[h.id] ?? 0;
-            const isDirect = Boolean(direct[h.id]);
-            const icon = PLATFORM_ICON[h.platform ?? ""] ?? "laptop";
+            );
+          }
+          if (item.kind === "empty") {
+            return link !== "online" ? (
+              <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 agent 会出现在这里。" />
+            ) : hosts.length === 0 ? (
+              <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页扫码配对。" />
+            ) : (
+              <EmptyState mood="sleepy" title={statusFilter || q ? "这里空空的" : "还没有 agent"} body={statusFilter || q ? "换个筛选条件试试。" : "点右上角的“+”开一个。"} />
+            );
+          }
+          if (item.kind === "sec_header") {
             return (
               <Pressable
-                key={h.id}
-                onPress={() => {
-                  setSettings({ hostFilter: selected ? null : h.id });
-                  setHostSheetOpen(false);
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: 10,
-                  borderRadius: 14,
-                  backgroundColor: selected ? p.accentContainer : p.surface,
-                  borderWidth: 1,
-                  borderColor: selected ? p.accentBorder : p.divider,
-                }}
+                accessibilityRole="button"
+                accessibilityState={{ expanded: !item.isFolded }}
+                onPress={() => setFolded((prev) => ({ ...prev, [item.secKey]: !prev[item.secKey] }))}
+                style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2, paddingVertical: 4, marginBottom: item.isFolded ? space.md : 4 }}
               >
-                <View style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: selected ? p.surface : p.surface2, alignItems: "center", justifyContent: "center" }}>
-                  <MaterialCommunityIcons name={icon} size={18} color={selected ? p.accentText : p.ink} />
-                  <View style={{ position: "absolute", right: -2, bottom: -2, width: 9, height: 9, borderRadius: 5, backgroundColor: h.online ? p.ink : p.faint, borderWidth: 2, borderColor: p.surface }} />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>{item.title}</Text>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{item.count}</Text>
                 </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{h.name}</Text>
-                  <Text style={{ fontSize: 11.5, color: p.muted }}>
-                    {h.online ? (isDirect ? "在线 · 局域网直连" : "在线 · 中转") : "离线"}
-                  </Text>
-                </View>
-                {blockedN > 0 ? (
-                  <View style={{ backgroundColor: p.errorContainer, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 2 }}>
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.error }}>{blockedN} 待批准</Text>
-                  </View>
-                ) : null}
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.muted }}>{hostCounts[h.id] ?? 0}</Text>
-                {selected ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
+                <MaterialCommunityIcons name={item.isFolded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
               </Pressable>
             );
-          })}
-        </View>
-
-        {spacePills.length > 0 ? (
-          <View style={{ gap: 6 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>按空间筛选</Text>
-              {activeSpace ? (
-                <Pressable
-                  onPress={() => {
-                    setSpaceFilter(null);
-                    setHostSheetOpen(false);
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>全部空间</Text>
-                </Pressable>
-              ) : null}
-            </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {spacePills.map((sp) => {
-                const on = activeSpace === sp.name;
-                return (
-                  <Pressable
-                    key={`sheet-sp:${sp.name}`}
-                    onPress={() => {
-                      setSpaceFilter((cur) => (cur === sp.name ? null : sp.name));
-                      setHostSheetOpen(false);
-                    }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      paddingHorizontal: 11,
-                      paddingVertical: 7,
-                      borderRadius: radius.pill,
-                      backgroundColor: on ? p.primary : p.surface,
-                      borderWidth: 1,
-                      borderColor: on ? p.primary : p.divider,
-                    }}
-                  >
-                    <SpaceBadge name={sp.name} size={18} />
-                    <Text numberOfLines={1} style={{ maxWidth: 140, fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
-                      {sp.name}
+          }
+          if (item.kind === "space_header") {
+            return (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 2, marginBottom: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0, overflow: "hidden" }}>
+                  {item.label !== "未分空间" ? <SpaceBadge name={item.label} size={22} /> : <MaterialCommunityIcons name="console" size={18} color={p.muted} />}
+                  <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+                    {item.label}
+                  </Text>
+                  {item.hostName ? (
+                    <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 11.5, color: p.faint }}>
+                      {item.hostName}
                     </Text>
-                    <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: on ? p.onPrimary : p.faint }}>{sp.count}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
-      </PocketSheet>
+                  ) : null}
+                </View>
+                {item.label !== "未分空间" && item.hostOnline ? (
+                  <View style={{ flexShrink: 0 }}>
+                    <IconTile icon="plus" tone="soft" size={30} iconSize={15} onPress={() => setCreate({ host: item.deviceId, spaceName: item.label })} a11y={`在 ${item.label} 新建`} />
+                  </View>
+                ) : null}
+              </View>
+            );
+          }
+          return (
+            <V3TaskRow
+              agent={item.agent}
+              online={item.online}
+              hostName={item.hostName}
+              showSpaceName={item.showSpaceName}
+              firstInGroup={item.firstInGroup}
+              lastInGroup={item.lastInGroup}
+              cardRadius={item.cardRadius}
+              borderWidth={item.borderWidth}
+              onLongPress={openMenu}
+            />
+          );
+        }}
+      />
+
+      {hostSheetOpen ? (
+        <V3HostSwitcherSheet
+          hosts={hosts}
+          onlineHostCount={onlineHostCount}
+          allCount={all.length}
+          hostFilter={hostFilter}
+          hostCounts={hostCounts}
+          hostBlockedCounts={hostBlockedCounts}
+          spacePills={spacePills}
+          activeSpace={activeSpace}
+          onDismiss={() => setHostSheetOpen(false)}
+          onSelectHost={(nextHost) => {
+            setSettings({ hostFilter: nextHost });
+            setHostSheetOpen(false);
+          }}
+          onSelectSpace={(nextSpace) => {
+            setSpaceFilter(nextSpace);
+            setHostSheetOpen(false);
+          }}
+        />
+      ) : null}
 
       {menu ? (
         <PocketActionSheet
@@ -894,5 +746,97 @@ export function AgentsHubV3() {
       {create ? <CreateAgentSheet visible onDismiss={() => setCreate(null)} target={create} hosts={hosts} /> : null}
       <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={v3TabBar.composerBottomMargin} />
     </PageBackground>
+  );
+}
+
+/** Mounted ONLY while the host/space switcher sheet is open, isolating `useLive.direct` from AgentsHubV3. */
+function V3HostSwitcherSheet({
+  hosts, onlineHostCount, allCount, hostFilter, hostCounts, hostBlockedCounts,
+  spacePills, activeSpace, onDismiss, onSelectHost, onSelectSpace,
+}: {
+  hosts: Device[]; onlineHostCount: number; allCount: number; hostFilter: string | null;
+  hostCounts: Record<string, number>; hostBlockedCounts: Record<string, number>;
+  spacePills: ReturnType<typeof buildAlmaSpacePills>; activeSpace: string | null;
+  onDismiss: () => void; onSelectHost: (hostId: string | null) => void; onSelectSpace: (spaceName: string | null) => void;
+}) {
+  const p = usePalette();
+  const direct = useLive((s) => s.direct);
+  return (
+    <PocketSheet
+      visible
+      onDismiss={onDismiss}
+      title="切换电脑与空间"
+      sub={`${onlineHostCount} / ${hosts.length} 台电脑在线 · 向下滑动关闭`}
+      maxHeight="82%"
+      footer={
+        <PocketButton variant="ghost" icon="qrcode-scan" block onPress={() => { onDismiss(); router.navigate("/devices"); }}>
+          管理设备与扫码配对
+        </PocketButton>
+      }
+    >
+      <View style={{ gap: 6 }}>
+        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>电脑</Text>
+        <Pressable onPress={() => onSelectHost(null)} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 10, borderRadius: 14, backgroundColor: !hostFilter ? p.accentContainer : p.surface, borderWidth: 1, borderColor: !hostFilter ? p.accentBorder : p.divider }}>
+          <View style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: !hostFilter ? p.surface : p.surface2, alignItems: "center", justifyContent: "center" }}>
+            <MaterialCommunityIcons name="layers-outline" size={18} color={!hostFilter ? p.accentText : p.ink} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>全部电脑</Text>
+            <Text style={{ fontSize: 11.5, color: p.muted }}>{onlineHostCount} / {hosts.length} 台在线</Text>
+          </View>
+          <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.muted }}>{allCount}</Text>
+          {!hostFilter ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
+        </Pressable>
+        {hosts.map((h: Device) => {
+          const selected = hostFilter === h.id;
+          const blockedN = hostBlockedCounts[h.id] ?? 0;
+          const isDirect = Boolean(direct[h.id]);
+          const icon = PLATFORM_ICON[h.platform ?? ""] ?? "laptop";
+          return (
+            <Pressable key={h.id} onPress={() => onSelectHost(selected ? null : h.id)} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 10, borderRadius: 14, backgroundColor: selected ? p.accentContainer : p.surface, borderWidth: 1, borderColor: selected ? p.accentBorder : p.divider }}>
+              <View style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: selected ? p.surface : p.surface2, alignItems: "center", justifyContent: "center" }}>
+                <MaterialCommunityIcons name={icon} size={18} color={selected ? p.accentText : p.ink} />
+                <View style={{ position: "absolute", right: -2, bottom: -2, width: 9, height: 9, borderRadius: 5, backgroundColor: h.online ? p.ink : p.faint, borderWidth: 2, borderColor: p.surface }} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{h.name}</Text>
+                <Text style={{ fontSize: 11.5, color: p.muted }}>{h.online ? (isDirect ? "在线 · 局域网直连" : "在线 · 中转") : "离线"}</Text>
+              </View>
+              {blockedN > 0 ? (
+                <View style={{ backgroundColor: p.errorContainer, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 2 }}>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.error }}>{blockedN} 待批准</Text>
+                </View>
+              ) : null}
+              <Text style={{ fontFamily: fonts.monoBold, fontSize: 12.5, color: p.muted }}>{hostCounts[h.id] ?? 0}</Text>
+              {selected ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
+            </Pressable>
+          );
+        })}
+      </View>
+      {spacePills.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>按空间筛选</Text>
+            {activeSpace ? (
+              <Pressable onPress={() => onSelectSpace(null)}>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>全部空间</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {spacePills.map((sp) => {
+              const on = activeSpace === sp.name;
+              return (
+                <Pressable key={`sheet-sp:${sp.name}`} onPress={() => onSelectSpace(on ? null : sp.name)} style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 11, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: on ? p.primary : p.surface, borderWidth: 1, borderColor: on ? p.primary : p.divider }}>
+                  <SpaceBadge name={sp.name} size={18} />
+                  <Text numberOfLines={1} style={{ maxWidth: 140, fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>{sp.name}</Text>
+                  <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: on ? p.onPrimary : p.faint }}>{sp.count}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+    </PocketSheet>
   );
 }

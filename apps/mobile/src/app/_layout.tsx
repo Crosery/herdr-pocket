@@ -1,5 +1,5 @@
 import "../lib/cryptoPolyfill";
-import { memo, useEffect } from "react";
+import { memo, useEffect, useMemo, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
 import * as Linking from "expo-linking";
 import { router, Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
@@ -151,23 +151,27 @@ const AppToastHost = memo(function AppToastHost() {
   );
 });
 
+const renderStackHeader = (props: ComponentProps<typeof PocketStackHeader>) => <PocketStackHeader {...props} />;
+
 function Navigator() {
   const p = usePalette();
+  const stackScreenOptions = useMemo(
+    () => ({
+      headerShadowVisible: false,
+      headerTransparent: false,
+      header: renderStackHeader,
+      contentStyle: { backgroundColor: p.page },
+      // iOS takes the status bar from each screen, not from <StatusBar>: without this a page
+      // follows the system appearance instead of the app's own theme.
+      ...(Platform.OS === "ios" ? { statusBarStyle: p.dark ? ("light" as const) : ("dark" as const) } : null),
+    }),
+    [p.dark, p.page],
+  );
   return (
     <>
       <RootServices />
       <StatusBar style={p.dark ? "light" : "dark"} />
-      <Stack
-        screenOptions={{
-          headerShadowVisible: false,
-          headerTransparent: false,
-          header: (props) => <PocketStackHeader {...props} />,
-          contentStyle: { backgroundColor: p.page },
-          // iOS takes the status bar from each screen, not from <StatusBar>: without this a page
-          // follows the system appearance instead of the app's own theme.
-          ...(Platform.OS === "ios" ? { statusBarStyle: p.dark ? "light" : "dark" } : null),
-        }}
-      >
+      <Stack screenOptions={stackScreenOptions}>
         {/* Paused while an agent or another screen covers it: snapshots render it later, its animations stop. */}
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} activityEnabled={1} />
         <Stack.Screen name="connect" options={{ headerShown: false, gestureEnabled: false }} />
