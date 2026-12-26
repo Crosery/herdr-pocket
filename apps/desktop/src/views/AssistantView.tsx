@@ -36,6 +36,7 @@ import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
+import { AssistantPluginSetupCard, readPluginSetupCard } from "../components/AssistantPluginSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
 import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
 import { AssistantTeamHeaderButton } from "../components/BotActivityPanel";
@@ -43,14 +44,7 @@ import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
 import { computeAnchoredPopoverBox } from "../lib/botCollaborationClient";
 import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
-import {
-  buildAssistantActivityGroupRow,
-  findLatestPendingAssistantItemId,
-  formatLiveElapsedDuration,
-  hasInterleavedThinkingTraceSteps,
-  normalizeLiveFooterLabel,
-  resolveIsAssistantTurnActive,
-} from "../lib/assistantExecProgress";
+import { buildAssistantActivityGroupRow, findLatestPendingAssistantItemId, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
 import { DropRail } from "../components/DropRail";
@@ -2903,7 +2897,8 @@ const AssistantBubble = memo(function AssistantBubble({
     [isUser, item.origin],
   );
   const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
-  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || (!hasProgress && !item.connectorSetupCard);
+  const pluginSetupCard = !isUser ? readPluginSetupCard(item) : undefined;
+  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || (!hasProgress && !item.connectorSetupCard && !pluginSetupCard);
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
       {!isUser ? (
@@ -2941,6 +2936,7 @@ const AssistantBubble = memo(function AssistantBubble({
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
       ) : null}
       {!isUser && item.connectorSetupCard ? <ConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={onOpenConfig} /> : null}
+      {pluginSetupCard ? <AssistantPluginSetupCard card={pluginSetupCard} onOpenDetails={() => openSettingsFrame("plugins", "plugins")} /> : null}
       {!isUser && item.incidentKey ? <AssistantInlineProjectProxyReceipt incidentKey={item.incidentKey} /> : null}
       {!isUser && (item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <AssistantInlineExtras

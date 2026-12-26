@@ -28,18 +28,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import {
-  groupQuietBackgroundNotices,
-  parseTeaInviteLink,
-  stripRedundantChannelPrefix,
-  type Agent,
-  type AssistantAction,
-  type AssistantItem,
-  type AssistantItemAttachment,
-  type AssistantTraceStep,
-  type Device,
-  type QuietNoticeGroupEntry,
-} from "@herdr-pocket/protocol";
+import { groupQuietBackgroundNotices, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantAction, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
@@ -53,6 +42,7 @@ import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
+import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../components/MobilePluginSetupCard";
 import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
 import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
@@ -2901,7 +2891,8 @@ const Bubble = memo(function Bubble({
   const hasSteps = Boolean(
     item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0,
   );
-  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard);
+  const pluginSetupCard = readMobilePluginSetupCard(item);
+  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard && !pluginSetupCard);
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
 
   return (
@@ -2961,6 +2952,7 @@ const Bubble = memo(function Bubble({
         />
       ) : null}
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
+      {pluginSetupCard ? <MobilePluginSetupCard card={pluginSetupCard} palette={p} onOpenDetails={(pluginId) => router.push(`/assistant-config/plugins?tab=plugins&plugin=${encodeURIComponent(pluginId)}` as Href)} /> : null}
       {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />

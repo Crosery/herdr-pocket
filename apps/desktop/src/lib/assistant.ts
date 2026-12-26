@@ -1,79 +1,51 @@
-import {
-  ACP_CLIENT_EMPTY_RETRY_MS,
-  ACP_CLIENT_FASTSCAN_SWR_FRESH_MS,
-  ACP_CLIENT_SWR_FRESH_MS,
-  createAcpCatalogClient,
-  type AcpHarnessesResult,
-} from "./acpCatalogClient";
-import {
-  applyConnectorReadyToItems,
-  pruneConnectorReadyByActiveKinds,
-  publishConnectorReadyEvent,
-  resetConnectorReadyClientState,
-} from "./connectorSetupClient";
-import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch,
-  type AssistantSourceDeviceHint,
-  type AssistantSubAssistantConfig,
-  type SideAssistantAuditEntry,
-  type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView,
-  type SocialProvisionStatus,
-  type SocialQrPlatform,
-  type UserLifecycleState,
-  type AssistantMemoryConsolidationResult,
-  type AssistantMemoryCreateInput,
-  type AssistantMemoryEdge,
-  type AssistantMemoryEdgeInput,
-  type AssistantMemoryListResponse,
-  type AssistantMemoryMeshStats,
-  type AssistantMemoryNode,
-  type AssistantMemoryPatchInput,
-  type AssistantMemoryResetResult,
-  type AssistantMemorySearchHit,
-  type AssistantMemorySearchResponse,
-  type AssistantMemoryTier,
-  type AssistantPluginConfigPatch,
-  type AssistantPluginConfigView,
-  type AssistantPluginHealth,
-  type AssistantPluginId,
-  type CoreAssistantPluginId,
-  type SdkAssistantPluginId,
-  type AssistantSettings,
-  type AssistantState,
-  type LiveAvatarRigConfigV1,
-  type ModelTestResult,
-  type PromptId,
-  type PromptView,
-  type ProviderPatch,
-  type Reminder,
-  type ServerFrame,
-  type VoiceCatalogResponse,
-  type WorkspaceTaskRecurrence,
-} from "@herdr-pocket/protocol";
+import { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS, createAcpCatalogClient, type AcpHarnessesResult } from "./acpCatalogClient";
+import { applyConnectorReadyToItems, pruneConnectorReadyByActiveKinds, publishConnectorReadyEvent, resetConnectorReadyClientState } from "./connectorSetupClient";
+import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
-import {
-  registerGlobalAppearanceSyncPublisher,
-  type GlobalAppearanceSyncEmitOptions,
-  type GlobalAppearanceSyncPatch,
-} from "./appearanceSyncBus";
-import {
-  hasAssistantAvatarOption,
-  setAssistantAvatarId,
-  setAssistantCustomName,
-  setLiveAvatarDiyEnabled,
-  setLiveAvatarRig,
-} from "./assistantAvatarStore";
+import { registerGlobalAppearanceSyncPublisher, type GlobalAppearanceSyncEmitOptions, type GlobalAppearanceSyncPatch } from "./appearanceSyncBus";
+import { hasAssistantAvatarOption, setAssistantAvatarId, setAssistantCustomName, setLiveAvatarDiyEnabled, setLiveAvatarRig } from "./assistantAvatarStore";
 import { clearAssistantAttachmentBlobCache } from "./assistantAttachments";
 import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
-import {
-  addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard, formatDateKey, syncTaskBoard, taskBoardStore, updateTaskCard,
-  type TaskCard,
-} from "./taskBoardStore";
+import { addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard, formatDateKey, syncTaskBoard, taskBoardStore, updateTaskCard, type TaskCard } from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
 
-export type DesktopAssistantPluginMap = Record<CoreAssistantPluginId, boolean> &
-  Partial<Record<SdkAssistantPluginId, boolean>>;
+export type DesktopAssistantPluginMap = Record<CoreAssistantPluginId, boolean> & Partial<Record<SdkAssistantPluginId, boolean>>;
+export interface PluginSetupCard { kind: "plugin_setup"; pluginId: string; title: string; summary: string; action: "sealed_secret" | "review" | "local_runtime" | "open_details"; requiresSealedSecret: boolean; mayIncurCost: boolean; verificationLevel: "unverified" | "static_config" | "local_ready" | "live_verified"; goal: "configure" | "configure_and_enable"; }
+export type AssistantItemWithPluginSetupCard = AssistantItem & { setupCard?: PluginSetupCard };
+const PLUGIN_SETUP_CARD_ACTIONS = new Set<PluginSetupCard["action"]>(["sealed_secret", "review", "local_runtime", "open_details"]);
+const PLUGIN_SETUP_CARD_LEVELS = new Set<PluginSetupCard["verificationLevel"]>(["unverified", "static_config", "local_ready", "live_verified"]);
+const PLUGIN_SETUP_CARD_GOALS = new Set<PluginSetupCard["goal"]>(["configure", "configure_and_enable"]);
+
+export function readPluginSetupCard(item: AssistantItem | null | undefined): PluginSetupCard | undefined {
+  if (!item || item.role !== "assistant") return undefined;
+  const raw = (item as AssistantItemWithPluginSetupCard).setupCard;
+  if (!raw || typeof raw !== "object" || raw.kind !== "plugin_setup") return undefined;
+  const pluginId = typeof raw.pluginId === "string" ? raw.pluginId.trim() : "";
+  const title = typeof raw.title === "string" ? raw.title.trim() : "";
+  if (!pluginId || !title || typeof raw.summary !== "string") return undefined;
+  if (!PLUGIN_SETUP_CARD_ACTIONS.has(raw.action) || !PLUGIN_SETUP_CARD_LEVELS.has(raw.verificationLevel) || !PLUGIN_SETUP_CARD_GOALS.has(raw.goal)) return undefined;
+  if (typeof raw.requiresSealedSecret !== "boolean" || raw.requiresSealedSecret !== (raw.action === "sealed_secret")) return undefined;
+  return { kind: "plugin_setup", pluginId, title, summary: raw.summary, action: raw.action, requiresSealedSecret: raw.requiresSealedSecret, mayIncurCost: raw.mayIncurCost === true, verificationLevel: raw.verificationLevel, goal: raw.goal };
+}
+
+export function isSamePluginSetupCard(a: PluginSetupCard | undefined, b: PluginSetupCard | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.kind === b.kind && a.pluginId === b.pluginId && a.title === b.title && a.summary === b.summary && a.action === b.action && a.requiresSealedSecret === b.requiresSealedSecret && a.mayIncurCost === b.mayIncurCost && a.verificationLevel === b.verificationLevel && a.goal === b.goal;
+}
+
+export function normalizeAssistantItemSetupCard(item: AssistantItem): AssistantItem {
+  if (!("setupCard" in item)) return item;
+  const valid = readPluginSetupCard(item);
+  const raw = (item as AssistantItemWithPluginSetupCard).setupCard;
+  if (valid && raw && isSamePluginSetupCard(valid, raw)) return item;
+  const rest = { ...(item as AssistantItemWithPluginSetupCard) };
+  if (valid) rest.setupCard = valid;
+  else delete rest.setupCard;
+  return rest;
+}
 
 function buildDesktopAssistantPluginMap(
   core: Record<CoreAssistantPluginId, boolean>,
@@ -703,7 +675,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   }
 
   assistantStore.set((prev) => {
-    const serverItems = byTime(s.items);
+    const serverItems = byTime(s.items.map(normalizeAssistantItemSetupCard));
     const serverIds = new Set(serverItems.map((it) => it.id));
 
     // Reconcile any pending optimistic send whose NEW canonical ID is already present in this snapshot.
@@ -787,7 +759,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   });
 }
 
-export function upsertAssistantItem(item: AssistantItem): void {
+export function upsertAssistantItem(rawItem: AssistantItem): void {
+  const item = normalizeAssistantItemSetupCard(rawItem);
   const activeServer = settingsStore.get().server;
   const epochNow = threadResetEpoch;
   if (!isOptimisticUserItem(item)) itemMutationSeqById.set(item.id, ++liveMutationSeq);
@@ -1217,18 +1190,19 @@ export async function sendToAssistant(text: string, opts?: SendToAssistantOption
     if (stoppedWhileInFlight && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
       optimisticBusyTurn = null;
     }
-    itemMutationSeqById.set(r.item.id, ++liveMutationSeq);
+    const canonicalItem = normalizeAssistantItemSetupCard(r.item);
+    itemMutationSeqById.set(canonicalItem.id, ++liveMutationSeq);
     assistantStore.set((prev) => {
-      const hasCanonical = prev.items.some((x) => x.id === r.item.id);
+      const hasCanonical = prev.items.some((x) => x.id === canonicalItem.id);
       const filtered = prev.items.filter((x) => x.id !== optId);
       const next = hasCanonical
-        ? filtered.map((x) => (x.id === r.item.id ? r.item : x))
-        : [...filtered, r.item];
+        ? filtered.map((x) => (x.id === canonicalItem.id ? canonicalItem : x))
+        : [...filtered, canonicalItem];
       if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
         optimisticBusyTurn = null;
       }
       const capped = capAssistantItems(next);
-      const unreadPatch = reconcileDesktopUnread(prev, capped, r.item, !hasCanonical);
+      const unreadPatch = reconcileDesktopUnread(prev, capped, canonicalItem, !hasCanonical);
       if (stoppedWhileInFlight) {
         // Explicit Stop ran while this POST was in flight: reconcile the item without
         // ever flipping `busy` back to `true` from the superseded turn.

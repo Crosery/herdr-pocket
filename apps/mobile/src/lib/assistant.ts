@@ -15,31 +15,9 @@ import * as ReactNative from "react-native";
 import { create } from "zustand";
 
 const { Platform } = ReactNative;
-import {
-  ALL_ASSISTANT_PLUGIN_IDS,
-  SDK_ASSISTANT_PLUGIN_IDS,
-  SOCIAL_QR_PLATFORMS,
-  getOfficialAssistantPluginMeta,
-  isLiveAvatarId,
-  isSameUnreadNoticeIds,
-  normalizeAssistantViewerPlatform,
-  normalizeLiveAvatarRigConfig,
-  normalizeStatusIndicatorSkin,
-  normalizeSyncedAgentIconThemeId,
-  normalizeSyncedAssistantCustomName,
-  normalizeSyncedAvatarId,
-  normalizeTeaHouseEnabled,
-  reconcileAssistantUnreadIds,
-  sanitizeDecisionBackendConfig,
-  type AssistantConfigView,
-  type AssistantConfirm,
-  type AssistantConnectorConfig,
-  type AssistantConnectorTestResult,
-  type AssistantImageUploadInput,
-  type AssistantItem,
-  type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin,
-} from "@herdr-pocket/protocol";
+import { ALL_ASSISTANT_PLUGIN_IDS, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, getOfficialAssistantPluginMeta, isLiveAvatarId, isSameUnreadNoticeIds, normalizeAssistantViewerPlatform, normalizeLiveAvatarRigConfig, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeDecisionBackendConfig, type AssistantConfigView, type AssistantConfirm, type AssistantConnectorConfig, type AssistantConnectorTestResult, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin } from "@herdr-pocket/protocol";
 import { applyMobileConnectorReadyToItems, pruneMobileConnectorReadyByActiveKinds, publishMobileConnectorReadyEvent, resetMobileConnectorReadyState } from "./connectorSetupClient";
+import { normalizeAssistantItemSetupCard, readMobilePluginSetupCard } from "./mobilePluginSetupClient";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
 import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
 import type { Attachment } from "./attach";
@@ -405,7 +383,7 @@ function equalOptionalJson<T>(a: T | undefined, b: T | undefined): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
+export function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
   if (a === b) return true;
   return (
     a.id === b.id &&
@@ -425,7 +403,8 @@ function isSameAssistantItem(a: AssistantItem, b: AssistantItem): boolean {
     equalOptionalJson(a.notice, b.notice) &&
     equalOptionalJson(a.sourceDevice, b.sourceDevice) &&
     equalOptionalJson(a.attachments, b.attachments) &&
-    equalOptionalJson(a.connectorSetupCard, b.connectorSetupCard)
+    equalOptionalJson(a.connectorSetupCard, b.connectorSetupCard) &&
+    equalOptionalJson(readMobilePluginSetupCard(a), readMobilePluginSetupCard(b))
   );
 }
 
@@ -697,6 +676,7 @@ export async function hydrateWarmAssistantSnapshot(): Promise<boolean> {
     const valid = parsed
       .filter(isValidWarmAssistantItem)
       .filter((it) => !isOptimisticAssistantItem(it))
+      .map(normalizeAssistantItemSetupCard)
       .slice(-WARM_SNAPSHOT_MAX_ITEMS);
     if (valid.length === 0) return false;
     useAssistant.setState((prev) => {
@@ -1075,7 +1055,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       prevById.set(it.id, it);
     }
 
-    const serverItems = byTime(s.items);
+    const serverItems = byTime(s.items.map(normalizeAssistantItemSetupCard));
     const serverIds = new Set(serverItems.map((it) => it.id));
 
     for (const srv of serverItems) {
@@ -1198,7 +1178,8 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   });
 }
 
-export function upsertItem(item: AssistantItem): void {
+export function upsertItem(rawItem: AssistantItem): void {
+  const item = normalizeAssistantItemSetupCard(rawItem);
   const activeServer = useSettings.getState().server;
   const epochNow = threadResetEpoch;
   if (!isOptimisticAssistantItem(item)) {
@@ -1580,22 +1561,23 @@ export async function sendToAssistant(text: string, opts?: SendMobileAssistantOp
     if (threadResetEpoch !== sendEpoch || useSettings.getState().server !== server) {
       return;
     }
-    itemMutationSeqById.set(r.item.id, ++liveMutationSeq);
-    bindCanonicalRenderKey(r.item.id, optId);
+    const canonicalItem = normalizeAssistantItemSetupCard(r.item);
+    itemMutationSeqById.set(canonicalItem.id, ++liveMutationSeq);
+    bindCanonicalRenderKey(canonicalItem.id, optId);
     let reconciledItems: AssistantItem[] | null = null;
     useAssistant.setState((prev) => {
-      const hasCanonical = prev.items.some((x) => x.id === r.item.id);
+      const hasCanonical = prev.items.some((x) => x.id === canonicalItem.id);
       const filtered = prev.items.filter((x) => x.id !== optId);
       const next = hasCanonical
-        ? filtered.map((x) => (x.id === r.item.id ? (isSameAssistantItem(x, r.item) ? x : r.item) : x))
-        : [...filtered, r.item];
+        ? filtered.map((x) => (x.id === canonicalItem.id ? (isSameAssistantItem(x, canonicalItem) ? x : canonicalItem) : x))
+        : [...filtered, canonicalItem];
       if (!prev.ready && optimisticBusyLatch?.ownerOptId === optId) {
         optimisticBusyLatch = null;
       }
       const capped = capAssistantItems(next);
       const sameArr = capped.length === prev.items.length && capped.every((it, idx) => it === prev.items[idx]);
       reconciledItems = sameArr ? prev.items : capped;
-      return { items: reconciledItems, ...computeEffectiveBusyState(server, sendEpoch, prev.ready), ...reconcileMobileUnread(prev, reconciledItems, r.item, !hasCanonical) };
+      return { items: reconciledItems, ...computeEffectiveBusyState(server, sendEpoch, prev.ready), ...reconcileMobileUnread(prev, reconciledItems, canonicalItem, !hasCanonical) };
     });
     if (reconciledItems !== null) {
       scheduleWarmSnapshotSave(server, reconciledItems);
