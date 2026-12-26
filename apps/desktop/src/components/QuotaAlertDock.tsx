@@ -8,7 +8,7 @@ import {
 } from "../lib/hostQuotasStore";
 import { fmtPctClean } from "../lib/turnTelemetry";
 import { teaHouseStore } from "../lib/teaHouse";
-import { openSettingsFrame, shellStore } from "../shell/shellStore";
+import { openSettingsFrame, shellStore, tabLeaves, type ShellTab } from "../shell/shellStore";
 
 /** Maximum individual quota alerts previewed inline in a multi-alert pill summary. */
 const MAX_COALESCED_ALERT_ROWS = 2;
@@ -151,12 +151,35 @@ function readWindowFocused(): boolean {
  *   `QUOTA_BANNER_AUTO_DISMISS_MS` ONLY while the window is visible, focused, and not hovered.
  *   Severe `"exhausted"` alerts stay visible until explicitly inspected or dismissed.
  */
+/**
+ * Pure guard deciding whether the active work tab is a real split-pane workspace
+ * (strictly excluding single-pane tabs and task-board tabs so the quota capsule
+ * never drops onto the calendar toolbar).
+ */
+export function isSplitWorkPaneActive(s: {
+  workbenchMode?: string;
+  tabs?: readonly ShellTab[];
+  selectedSpace?: string | null;
+  activeBySpace?: Record<string, string | null>;
+  active?: string | null;
+}): boolean {
+  if (s.workbenchMode !== "work" || !Array.isArray(s.tabs)) return false;
+  const activeId = s.selectedSpace ? (s.activeBySpace?.[s.selectedSpace] ?? s.active) : s.active;
+  const activeTab = (activeId ? s.tabs.find((t) => t.id === activeId) : null) ?? s.tabs[0] ?? null;
+  if (!activeTab || activeTab.kind === "tasks") return false;
+  const leaves = tabLeaves(activeTab);
+  if (leaves.length <= 1) return false;
+  if (leaves.every((leaf) => leaf.content.kind === "tasks")) return false;
+  return true;
+}
+
 export const QuotaAlertDock = memo(function QuotaAlertDock({
   variant = "desktop",
   onOpenQuotas,
 }: QuotaAlertDockProps) {
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  const isSplitWorkPane = shellStore.use(isSplitWorkPaneActive);
   const settingsOpen = shellStore.use((s) => s.settings);
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
@@ -260,7 +283,9 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
       ? "is-mobile"
       : workbenchMode === "assistant"
         ? "is-assistant"
-        : "is-work";
+        : isSplitWorkPane
+          ? "is-work is-split"
+          : "is-work";
 
   return (
     <div

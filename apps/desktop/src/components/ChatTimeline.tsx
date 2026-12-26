@@ -103,6 +103,7 @@ import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
+import { closeStreamingMarkdown } from "../lib/streamingMarkdownHelper";
 import { CompactTraceViewport } from "./CompactTraceViewport";
 import { sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
@@ -1496,11 +1497,11 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
         <div className="chat-stream-md">
           {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
           <div className="chat-stream-tail">
-            <RichMarkdown text={split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
+            <RichMarkdown text={showCaret ? closeStreamingMarkdown(split.tail) : split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
           </div>
         </div>
       ) : (
-        <RichMarkdown text={normalizedText} streaming={showCaret} onOpenFile={onOpenFile} />
+        <RichMarkdown text={showCaret ? closeStreamingMarkdown(normalizedText) : normalizedText} streaming={showCaret} onOpenFile={onOpenFile} />
       )}
       {showCaret ? <span className="chat-stream-caret" aria-hidden="true" /> : null}
     </div>
@@ -1545,6 +1546,7 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
 const ThinkingRowItem = memo(function ThinkingRowItem({
   row,
   isLive = false,
+  turnActive = true,
   animateFromStart = false,
   isVisible = true,
   streamKey,
@@ -1553,13 +1555,14 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
+  turnActive?: boolean;
   animateFromStart?: boolean;
   isVisible?: boolean;
   streamKey?: string;
   agentKey?: string;
   onOpenFile?: (target: string) => void;
 }) {
-  const streaming = Boolean(row.streaming || isLive);
+  const streaming = Boolean(turnActive && (row.streaming || isLive));
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
     const saved = readThinkingToggleChoice(agentKey, row.id);
     if (saved !== undefined) return { open: saved, userToggled: true };
@@ -1761,6 +1764,7 @@ const ToolStepItem = memo(function ToolStepItem({
   deviceId,
   cwd,
   activeQuestionCallId,
+  turnActive = true,
   onOpenSub,
   onOpenSubAside,
   onOpenFile,
@@ -1773,6 +1777,7 @@ const ToolStepItem = memo(function ToolStepItem({
   deviceId?: string;
   cwd?: string;
   activeQuestionCallId?: string | null;
+  turnActive?: boolean;
   onOpenSub?: (sub: SubSession) => void;
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
@@ -1781,6 +1786,7 @@ const ToolStepItem = memo(function ToolStepItem({
 }) {
   const [open, setOpen] = useState(false);
   const [showOtherOptions, setShowOtherOptions] = useState(false);
+  const stepRunning = Boolean(step.running && turnActive);
 
   const formattedInput = useMemo(() => (open ? prettyMaybeJson(step.input) : ""), [open, step.input]);
   const formattedOutput = useMemo(() => (open && step.result ? prettyMaybeJson(step.result.output) : ""), [open, step.result]);
@@ -1825,7 +1831,7 @@ const ToolStepItem = memo(function ToolStepItem({
           onClick={() => setOpen((v) => !v)}
         >
           <span className={`t3-work-ic ${step.category}`}>
-            {step.running ? <span className="act-spin" aria-label="运行中" /> : <CategoryIcon cat={step.category} />}
+            {stepRunning ? <span className="act-spin" aria-label="运行中" /> : <CategoryIcon cat={step.category} />}
           </span>
           <span className="t3-step-name" title={step.name}>{friendlyStepLabel(step.name)}</span>
           {previewText ? <span className="t3-work-preview mono truncate" title={previewText}>{previewText}</span> : <span className="t3-work-preview" />}
@@ -1971,7 +1977,7 @@ const ToolStepItem = memo(function ToolStepItem({
           {step.result ? (
             <IoBlock title={step.isError ? "输出（出错）" : "输出"} content={formattedOutput || "（无输出）"} error={step.isError} />
           ) : (
-            <div className="faint">正在执行，结果到达后将自动更新…</div>
+            <div className="faint">{stepRunning ? "正在执行，结果到达后将自动更新…" : "该步骤已中断或未返回输出"}</div>
           )}
         </div>
       ) : null}
@@ -1983,6 +1989,7 @@ const ToolStepItem = memo(function ToolStepItem({
 const ActivityGroupItem = memo(function ActivityGroupItem({
   row,
   isWorking = false,
+  turnActive = true,
   isVisible = true,
   scopeKey,
   freshLiveIds,
@@ -1997,6 +2004,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
 }: {
   row: Extract<ChatRow, { kind: "activity_group" }>;
   isWorking?: boolean;
+  turnActive?: boolean;
   isVisible?: boolean;
   scopeKey?: string;
   freshLiveIds?: ReadonlySet<string>;
@@ -2010,30 +2018,25 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   onOpenFile?: (target: string) => void;
 }) {
   const traceStyle = useCompactTraceStyle();
+  const groupStreamingThinking = Boolean(
+    turnActive && (row.streamingThinking || (isWorking && !row.activeStep && row.entries.length > 0 && row.entries[row.entries.length - 1]?.kind === "thinking")),
+  );
+  const groupActive = Boolean(turnActive && (row.running || groupStreamingThinking));
   const hasPromotedOpenThought = row.entries.some(
     (en) => en.kind === "thinking" && readThinkingToggleChoice(agentKey, en.id) === true,
   );
-  const [open, setOpen] = useState(() => Boolean(row.defaultOpen || hasPromotedOpenThought));
+  const [open, setOpen] = useState(() => Boolean(groupActive || row.defaultOpen || hasPromotedOpenThought));
   const userToggledRef = useRef(hasPromotedOpenThought);
   useEffect(() => {
     if (userToggledRef.current) return;
-    if (row.defaultOpen) {
-      setOpen(true);
-      return;
-    }
-    if (row.hasFollowingAssistant && !row.running) {
-      setOpen(false);
-    } else {
-      setOpen(Boolean(row.defaultOpen));
-    }
-  }, [row.defaultOpen, row.hasFollowingAssistant, row.running]);
+    setOpen(Boolean(groupActive || row.defaultOpen));
+  }, [groupActive, row.defaultOpen]);
   const [showAll, setShowAll] = useState(false);
 
   const visibleEntries = useMemo(() => {
     if (!open) return [];
     const list = row.entries ?? [];
-    if (showAll || list.length <= STEP_WINDOW) return list;
-    return list.slice(-STEP_WINDOW);
+    return showAll || list.length <= STEP_WINDOW ? list : list.slice(-STEP_WINDOW);
   }, [open, row.entries, showAll]);
 
   const hiddenCount = open && !showAll && (row.entries?.length ?? 0) > STEP_WINDOW ? (row.entries?.length ?? 0) - STEP_WINDOW : 0;
@@ -2051,14 +2054,6 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
     }
     return [];
   }, [row.tools]);
-  const groupStreamingThinking = Boolean(
-    row.streamingThinking ||
-      (isWorking &&
-        !row.activeStep &&
-        row.entries.length > 0 &&
-        row.entries[row.entries.length - 1]?.kind === "thinking"),
-  );
-  const groupActive = Boolean(row.running || groupStreamingThinking);
   const lastEntryId = row.entries.length > 0 ? row.entries[row.entries.length - 1]!.id : null;
   const livePreview = row.activeStep
     ? row.activeStep.summary
@@ -2113,9 +2108,10 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         groupActive={groupActive}
         isVisible={isVisible}
         onOpenFile={onOpenFile}
-        renderThinkingBody={(text) => (
+        renderThinkingBody={(text, isStreaming) => (
           <RichMarkdown
-            text={normalizeReasoningText(text)}
+            text={isStreaming ? closeStreamingMarkdown(normalizeReasoningText(text)) : normalizeReasoningText(text)}
+            streaming={isStreaming}
             onOpenFile={onOpenFile}
           />
         )}
@@ -2203,9 +2199,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           {visibleEntries.length > 0 ? (
             visibleEntries.map((entry) => {
               if (entry.kind === "thinking") {
-                const entryStreaming = Boolean(
-                  entry.streaming || (groupStreamingThinking && entry.id === lastEntryId),
-                );
+                const entryStreaming = Boolean(groupActive && (entry.streaming || (groupStreamingThinking && entry.id === lastEntryId)));
                 return (
                   <InlineThinkingEntry
                     key={entry.id}
@@ -2223,10 +2217,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
               if (entry.kind === "note") {
                 return (
                   <details key={entry.id} className="t3-inline-thought">
-                    <summary>
-                      <Info size={12} />
-                      <span>{entry.summary}</span>
-                    </summary>
+                    <summary><Info size={12} /><span>{entry.summary}</span></summary>
                     <div className="t3-thought-detail">{entry.text}</div>
                   </details>
                 );
@@ -2240,6 +2231,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                   deviceId={deviceId}
                   cwd={cwd}
                   activeQuestionCallId={activeQuestionCallId}
+                  turnActive={turnActive}
                   onOpenSub={onOpenSub}
                   onOpenSubAside={onOpenSubAside}
                   onOpenFile={onOpenFile}
@@ -2252,7 +2244,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                 <InlineThinkingEntry
                   key={i}
                   text={t}
-                  streaming={groupStreamingThinking && i === row.thoughts.length - 1}
+                  streaming={groupActive && groupStreamingThinking && i === row.thoughts.length - 1}
                   labelSuffix={row.thoughts.length > 1 ? ` #${i + 1}` : undefined}
                   onOpenFile={onOpenFile}
                 />
@@ -2266,6 +2258,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                   deviceId={deviceId}
                   cwd={cwd}
                   activeQuestionCallId={activeQuestionCallId}
+                  turnActive={turnActive}
                   onOpenSub={onOpenSub}
                   onOpenSubAside={onOpenSubAside}
                   onOpenFile={onOpenFile}
@@ -2610,39 +2603,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
     [displayedText, showCaret, streaming],
   );
 
-  if (parsedInline.hasInlineImages) {
-    return (
-      <div
-        className={`t3-assistant-body${showCaret ? " is-streaming" : ""}`}
-        data-streaming={showCaret ? "true" : undefined}
-      >
-        <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
-          {parsedInline.segments.map((seg, idx) =>
-            seg.kind === "text" ? (
-              <RichMarkdown
-                key={`t-${idx}`}
-                text={seg.text}
-                streaming={showCaret && idx === parsedInline.segments.length - 1}
-                onOpenFile={onOpenFile}
-              />
-            ) : (
-              <InlineImageStrip
-                key={`img-${idx}`}
-                inline
-                fallbackPath={seg.replacedLine}
-                targets={seg.targets}
-                agentKey={agentKey}
-                deviceId={deviceId}
-                cwd={cwd}
-                onOpenFile={onOpenFile}
-              />
-            ),
-          )}
-        </div>
-        {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
-      </div>
-    );
-  }
+  const tailText = showCaret ? closeStreamingMarkdown(split.tail) : split.tail;
 
   return (
     <div
@@ -2650,9 +2611,24 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
       data-streaming={showCaret ? "true" : undefined}
     >
       <div className="chat-stream-md">
-        {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
+        {!parsedInline.hasInlineImages && split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
         <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
-          <RichMarkdown text={split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
+          {parsedInline.hasInlineImages ? (
+            parsedInline.segments.map((seg, idx) =>
+              seg.kind === "text" ? (
+                <RichMarkdown
+                  key={`t-${idx}`}
+                  text={showCaret && idx === parsedInline.segments.length - 1 ? closeStreamingMarkdown(seg.text) : seg.text}
+                  streaming={showCaret && idx === parsedInline.segments.length - 1}
+                  onOpenFile={onOpenFile}
+                />
+              ) : (
+                <InlineImageStrip key={`img-${idx}`} inline fallbackPath={seg.replacedLine} targets={seg.targets} agentKey={agentKey} deviceId={deviceId} cwd={cwd} onOpenFile={onOpenFile} />
+              ),
+            )
+          ) : (
+            <RichMarkdown text={tailText} streaming={showCaret} onOpenFile={onOpenFile} />
+          )}
         </div>
       </div>
       {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
@@ -2663,6 +2639,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
 const AssistantRowItem = memo(function AssistantRowItem({
   row,
   isLiveTail = false,
+  turnActive = true,
   animateFromStart = false,
   isVisible = true,
   streamKey,
@@ -2673,6 +2650,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
 }: {
   row: Extract<ChatRow, { kind: "assistant" }>;
   isLiveTail?: boolean;
+  turnActive?: boolean;
   animateFromStart?: boolean;
   isVisible?: boolean;
   streamKey?: string;
@@ -2683,9 +2661,11 @@ const AssistantRowItem = memo(function AssistantRowItem({
 }) {
   const [copied, setCopied] = useState(false);
   const explicitlyFinalized = row.partial === false;
-  const explicitPartial = Boolean(row.streaming || row.partial === true);
-  const activeStreaming = !explicitlyFinalized && (explicitPartial || isLiveTail);
-  const useLiveStream = Boolean(animateFromStart) || activeStreaming;
+  const explicitPartial = Boolean(turnActive && (row.streaming || row.partial === true));
+  const activeStreaming = Boolean(turnActive && !explicitlyFinalized && (explicitPartial || isLiveTail));
+  const wasLiveRef = useRef(false);
+  if (animateFromStart || activeStreaming) wasLiveRef.current = true;
+  const useLiveStream = wasLiveRef.current;
   const parsedInline = useMemo(
     () =>
       useLiveStream
@@ -2721,16 +2701,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
               seg.kind === "text" ? (
                 <RichMarkdown key={`t-${idx}`} text={seg.text} onOpenFile={onOpenFile} />
               ) : (
-                <InlineImageStrip
-                  key={`img-${idx}`}
-                  inline
-                  fallbackPath={seg.replacedLine}
-                  targets={seg.targets}
-                  agentKey={agentKey}
-                  deviceId={deviceId}
-                  cwd={cwd}
-                  onOpenFile={onOpenFile}
-                />
+                <InlineImageStrip key={`img-${idx}`} inline fallbackPath={seg.replacedLine} targets={seg.targets} agentKey={agentKey} deviceId={deviceId} cwd={cwd} onOpenFile={onOpenFile} />
               ),
             )
           ) : (
@@ -2925,6 +2896,7 @@ interface ChatTimelineRowsProps {
   rows: ChatRow[];
   subs: SubSession[];
   isWorking?: boolean;
+  agentErrored?: boolean;
   isVisible?: boolean;
   isTailSegment?: boolean;
   activeQuestionCallId?: string | null;
@@ -2970,6 +2942,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
   isWorking = false,
+  agentErrored = false,
   isVisible = true,
   isTailSegment = true,
   activeQuestionCallId = null,
@@ -3008,9 +2981,10 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
     });
   }, [agentKey, freshLiveIds, isVisible, isWorking, rows, sessionScopeKey]);
 
+  const effectiveWorking = Boolean(isWorking && !agentErrored);
   const lastContentIdx = findLastContentRowIndex(rows);
   let liveTailIdx = -1;
-  if (isWorking && isTailSegment && lastContentIdx >= 0) {
+  if (effectiveWorking && isTailSegment && lastContentIdx >= 0) {
     const k = rows[lastContentIdx]!.kind;
     if (k === "thinking" || k === "assistant" || k === "activity_group") {
       liveTailIdx = lastContentIdx;
@@ -3049,12 +3023,13 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               />
             );
           case "assistant": {
-            const liveInProgress = Boolean(isWorking || row.streaming || row.partial === true) && row.partial !== false;
+            const liveInProgress = Boolean(effectiveWorking && (row.streaming || row.partial === true || isTail)) && row.partial !== false;
             return (
               <AssistantRowItem
                 key={row.id}
                 row={row}
                 isLiveTail={isTail}
+                turnActive={effectiveWorking}
                 animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
                 streamKey={rowStreamKey}
@@ -3075,6 +3050,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 deviceId={deviceId}
                 cwd={cwd}
                 activeQuestionCallId={activeQuestionCallId}
+                turnActive={effectiveWorking}
                 onOpenSub={onOpenSub}
                 onOpenSubAside={onOpenSubAside}
                 onOpenFile={onOpenFile}
@@ -3088,9 +3064,10 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isWorking={isTail && isVisible}
+                turnActive={effectiveWorking}
                 isVisible={isVisible}
                 scopeKey={scopePrefix}
-                freshLiveIds={canAnimateTail && isWorking ? effectiveFreshIds : undefined}
+                freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
                 activeQuestionCallId={activeQuestionCallId}
                 subsByCall={subsByCall}
                 agentKey={agentKey}
@@ -3102,12 +3079,13 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               />
             );
           case "thinking": {
-            const liveInProgress = Boolean(isWorking || row.streaming);
+            const liveInProgress = Boolean(effectiveWorking && (isTail || row.streaming));
             return (
               <ThinkingRowItem
                 key={row.id}
                 row={row}
                 isLive={isTail}
+                turnActive={effectiveWorking}
                 animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
                 streamKey={rowStreamKey}

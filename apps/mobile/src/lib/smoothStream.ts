@@ -17,6 +17,8 @@ export interface SmoothStreamOptions {
   allowDrainAfterStop?: boolean;
   /** Stable per-message key (`scopeKey:rowId`) so `animateFromStart` runs at most once across remounts/recycles. */
   streamKey?: string;
+  /** Minimum ms between React commits while streaming (0 = every rAF frame; e.g. 64 avoids Fabric tree remount churn). */
+  commitIntervalMs?: number;
 }
 
 export interface SmoothStreamState {
@@ -938,13 +940,14 @@ export function useSmoothStreamText(
   const hardInstant = Boolean(opts?.instant) || !canRaf;
   const allowDrain = Boolean(opts?.allowDrainAfterStop);
   const shouldAnimate = !hardInstant && (streaming || allowDrain);
+  const streamKey = opts?.streamKey;
 
   const stateRef = useRef<SmoothStreamState | null>(null);
+  const prevStreamKeyRef = useRef<string | undefined>(streamKey);
+  const rafIdRef = useRef<number | null>(null);
+  const lastCommitMsRef = useRef<number>(0);
   if (stateRef.current === null) {
-    const startFromZero =
-      Boolean(opts?.animateFromStart) &&
-      shouldAnimate &&
-      claimInitialStreamAnimation(opts?.streamKey);
+    const startFromZero = Boolean(opts?.animateFromStart) && shouldAnimate && claimInitialStreamAnimation(streamKey);
     stateRef.current = createSmoothStreamState(startFromZero ? 0 : targetText.length);
   }
   const initialLen = stateRef.current.displayedLen;
@@ -953,27 +956,31 @@ export function useSmoothStreamText(
   const streamingRef = useRef<boolean>(streaming);
   const allowDrainRef = useRef<boolean>(allowDrain);
   const optsRef = useRef<SmoothStreamOptions | undefined>(opts);
-  const rafIdRef = useRef<number | null>(null);
   const lastRenderedLenRef = useRef<number>(initialLen);
   const [, setDisplayedLen] = useState<number>(() => initialLen);
+
+  // Reset per-message state cleanly when a FlashList v2 cell is recycled for a new message.
+  if (streamKey !== prevStreamKeyRef.current) {
+    prevStreamKeyRef.current = streamKey;
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    const startFromZero = Boolean(opts?.animateFromStart) && shouldAnimate && claimInitialStreamAnimation(streamKey);
+    stateRef.current = createSmoothStreamState(startFromZero ? 0 : targetText.length);
+    prevTargetRef.current = targetText;
+    lastRenderedLenRef.current = stateRef.current.displayedLen;
+    lastCommitMsRef.current = 0;
+  }
 
   targetTextRef.current = targetText;
   streamingRef.current = streaming;
   allowDrainRef.current = allowDrain;
   optsRef.current = opts;
 
-  const compatible = isStreamingPrefixCompatible(
-    prevTargetRef.current,
-    targetText,
-    stateRef.current.displayedLen,
-  );
-
+  const compatible = isStreamingPrefixCompatible(prevTargetRef.current, targetText, stateRef.current.displayedLen);
   if (!shouldAnimate || !compatible || targetText.length < stateRef.current.displayedLen) {
-    stateRef.current = {
-      displayedLen: targetText.length,
-      carry: 0,
-      lastFrameMs: null,
-    };
+    stateRef.current = { displayedLen: targetText.length, carry: 0, lastFrameMs: null };
   }
   prevTargetRef.current = targetText;
 
@@ -982,19 +989,13 @@ export function useSmoothStreamText(
   const displayedText = effectiveLen >= targetText.length ? targetText : targetText.slice(0, effectiveLen);
   const isAnimating = shouldAnimate && effectiveLen < targetText.length;
 
-  // Effect A: Own unmount cancellation ONLY so `streaming: true -> false` with `allowDrainAfterStop: true`
-  // NEVER cancels an active draining rAF loop mid-reveal.
-  useEffect(() => {
-    return () => {
-      if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
-    };
+  useEffect(() => () => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
   }, []);
 
-  // Effect B: Cancel & snap to full text ONLY when animation is disabled (`!shouldAnimate`, i.e.
-  // `!streaming && !allowDrain` or `instant` / no rAF).
   useEffect(() => {
     if (shouldAnimate) return;
     if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
@@ -1003,17 +1004,11 @@ export function useSmoothStreamText(
     }
     const fullLen = targetTextRef.current.length;
     if (stateRef.current && stateRef.current.displayedLen !== fullLen) {
-      stateRef.current = {
-        displayedLen: fullLen,
-        carry: 0,
-        lastFrameMs: null,
-      };
+      stateRef.current = { displayedLen: fullLen, carry: 0, lastFrameMs: null };
       setDisplayedLen(fullLen);
     }
   }, [shouldAnimate]);
 
-  // Effect C: Lazily start the rAF loop whenever `displayedLen < targetText.length` while
-  // animating or draining (`allowDrainAfterStop`), without interrupting an already-running loop.
   useEffect(() => {
     if (!shouldAnimate || !canRaf) return;
     if (!stateRef.current || stateRef.current.displayedLen >= targetText.length) return;
@@ -1022,16 +1017,10 @@ export function useSmoothStreamText(
     const tick = (nowMs: number) => {
       rafIdRef.current = null;
       const curTarget = targetTextRef.current;
-      const curStreaming = streamingRef.current;
-      const curAllowDrain = allowDrainRef.current;
       const curOpts = optsRef.current;
 
-      if ((!curStreaming && !curAllowDrain) || Boolean(curOpts?.instant) || !stateRef.current) {
-        stateRef.current = {
-          displayedLen: curTarget.length,
-          carry: 0,
-          lastFrameMs: null,
-        };
+      if ((!streamingRef.current && !allowDrainRef.current) || Boolean(curOpts?.instant) || !stateRef.current) {
+        stateRef.current = { displayedLen: curTarget.length, carry: 0, lastFrameMs: null };
         if (lastRenderedLenRef.current !== curTarget.length) {
           lastRenderedLenRef.current = curTarget.length;
           setDisplayedLen(curTarget.length);
@@ -1041,22 +1030,19 @@ export function useSmoothStreamText(
 
       const res = stepSmoothStream(stateRef.current, curTarget, nowMs, curOpts);
       stateRef.current = res.state;
-      if (res.state.displayedLen !== lastRenderedLenRef.current) {
+      const minInterval = curOpts?.commitIntervalMs ?? 0;
+      const shouldCommit = !res.active || minInterval <= 0 || lastCommitMsRef.current === 0 || nowMs - lastCommitMsRef.current >= minInterval;
+      if (shouldCommit && res.state.displayedLen !== lastRenderedLenRef.current) {
+        lastCommitMsRef.current = nowMs;
         lastRenderedLenRef.current = res.state.displayedLen;
         setDisplayedLen(res.state.displayedLen);
       }
-      if (res.active) {
-        rafIdRef.current = requestAnimationFrame(tick);
-      } else {
-        stateRef.current = {
-          ...res.state,
-          lastFrameMs: null,
-        };
-      }
+      if (res.active) rafIdRef.current = requestAnimationFrame(tick);
+      else stateRef.current = { ...res.state, lastFrameMs: null };
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
-  }, [allowDrain, canRaf, shouldAnimate, streaming, targetText]);
+  }, [allowDrain, canRaf, shouldAnimate, streaming, streamKey, targetText]);
 
   return { displayedText, isAnimating };
 }

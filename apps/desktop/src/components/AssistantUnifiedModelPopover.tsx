@@ -1,34 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Cpu, MoreHorizontal, RefreshCw, Search, SlidersHorizontal, Terminal, X } from "lucide-react";
 import {
-  Check,
-  Cpu,
-  MoreHorizontal,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Terminal,
-  X,
-} from "lucide-react";
-import {
-  ACP_PICKER_INITIAL_VISIBLE_MODELS,
-  ACP_PICKER_PAGE_INCREMENT,
-  ACP_PICKER_SEARCH_MAX_RESULTS,
-  COMMON_ACP_HARNESS_CATALOG,
-  clampThinkingLevel,
-  filterAndWindowAcpModels,
-  formatAcpHarnessLabel,
-  formatAcpProbeStatus,
-  formatEffortLabel,
-  formatUserModelDisplayName,
-  mergeAcpHarnessModelChoices,
-  resolveAcpModelThinkingLevels,
-  resolveHttpModelThinkingLevels,
-  type AcpHarnessInfoView,
-  type AcpModelOptionView,
-  type Agent,
-  type AssistantConfigView,
-  type Device,
-  type ModelRef,
+  ACP_PICKER_INITIAL_VISIBLE_MODELS, ACP_PICKER_PAGE_INCREMENT, ACP_PICKER_SEARCH_MAX_RESULTS,
+  COMMON_ACP_HARNESS_CATALOG, clampThinkingLevel, filterAndWindowAcpModels, formatAcpHarnessLabel,
+  formatAcpProbeStatus, formatEffortLabel, formatUserModelDisplayName, mergeAcpHarnessModelChoices,
+  resolveAcpModelThinkingLevels, resolveHttpModelThinkingLevels,
+  type AcpHarnessInfoView, type Agent, type AssistantConfigView, type Device, type ModelRef,
 } from "@herdr-pocket/protocol";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -297,7 +274,7 @@ export function AssistantUnifiedModelPopover({
         : "";
 
   const effectiveEffortValue = useMemo(
-    () => (effortLevels.length > 0 ? clampThinkingLevel(effortLevels, currentPaneRawEffort || "medium") || effortLevels[0]! : ""),
+    () => (effortLevels.length > 0 && currentPaneRawEffort ? clampThinkingLevel(effortLevels, currentPaneRawEffort) || "" : ""),
     [currentPaneRawEffort, effortLevels],
   );
 
@@ -830,11 +807,7 @@ export function AssistantUnifiedModelPopover({
           <div className="v3-ump-effort-slider-wrap">
             <EffortSliderControl
               compact
-              allowReselect={
-                pane === "api-models"
-                  ? !isViewingActiveHttpModel || !currentPaneRawEffort
-                  : !isViewingActiveHarness || !currentPaneRawEffort
-              }
+              allowReselect={pane === "api-models" ? !isViewingActiveHttpModel || !currentPaneRawEffort : !isViewingActiveHarness || !currentPaneRawEffort}
               levels={effortLevels}
               currentLevel={effectiveEffortValue}
               stopTestIdPrefix="ump-effort"
@@ -859,13 +832,19 @@ export function AssistantUnifiedModelPopover({
           </span>
         )}
 
-        {!embedded && onOpenSettings ? (
+        {showEffortSlider ? (
           <button
             type="button"
-            className="v3-ump-settings-btn"
-            title="打开助理设置"
-            onClick={onOpenSettings}
+            className={`asst-effort-default-btn${!currentPaneRawEffort ? " is-active" : ""}`}
+            data-testid="ump-default-thinking-btn"
+            title={currentPaneRawEffort ? "清除固定思考强度，恢复模型默认" : "当前跟随模型默认思考强度"}
+            onClick={() => handleEffortSelect("")}
           >
+            默认
+          </button>
+        ) : null}
+        {!embedded && onOpenSettings ? (
+          <button type="button" className="v3-ump-settings-btn" title="打开助理设置" onClick={onOpenSettings}>
             <SlidersHorizontal size={12.5} />
             <span>设置</span>
           </button>

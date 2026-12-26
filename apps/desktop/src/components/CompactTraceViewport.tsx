@@ -547,21 +547,29 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     syncScrollMasks(true);
   }, [syncScrollMasks]);
 
+  const isSinglePureThinkingEarly =
+    row.tools.length === 0 &&
+    classified.length === 1 &&
+    classified[0]?.kind === "thinking";
+  const traceViewportOpen = isSinglePureThinkingEarly ? singleDetailOpen : open;
+
   const lastEntryFingerprint = useMemo(() => {
     const last = classified[classified.length - 1];
-    return `${classified.length}:${last?.id ?? ""}:${last?.summary.length ?? 0}`;
-  }, [classified]);
+    const lastRaw = last ? entryById.get(last.id) : undefined;
+    const bodyLen = lastRaw?.kind === "thinking" ? lastRaw.text.length : 0;
+    return `${classified.length}:${last?.id ?? ""}:${last?.summary.length ?? 0}:${bodyLen}`;
+  }, [classified, entryById]);
 
   const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
   useIsomorphicLayoutEffect(() => {
-    if (mode !== "deepseek" || !open) return;
+    if (mode !== "deepseek" || !traceViewportOpen) return;
     snapToBottomIfFollowing();
     scheduleSnapToBottom();
-  }, [lastEntryFingerprint, mode, open, scheduleSnapToBottom, snapToBottomIfFollowing]);
+  }, [lastEntryFingerprint, mode, scheduleSnapToBottom, snapToBottomIfFollowing, traceViewportOpen]);
 
   useEffect(() => {
-    if (mode !== "deepseek" || !open) return;
+    if (mode !== "deepseek" || !traceViewportOpen) return;
     let alive = true;
     const settleAfterCss = () => {
       if (!alive) return;
@@ -585,7 +593,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       alive = false;
       ro.disconnect();
     };
-  }, [mode, open, scheduleSnapToBottom]);
+  }, [mode, scheduleSnapToBottom, traceViewportOpen]);
 
   const jumpToBottom = useCallback(() => {
     const el = viewportRef.current;
@@ -788,11 +796,15 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     const singleSummary = singleItem.summary.trim();
     const singleHasBody = Boolean(singleRawEntry && singleRawEntry.kind === "thinking" && singleRawEntry.text.trim());
     const singleExpandable = Boolean(singleHasBody || singleSummary || groupActive);
+    const hasMeasuredSpan = row.endTs > 0 && row.ts > 0 && row.endTs > row.ts;
+    const isAsstSubSec = row.id.startsWith("asst-trace-") && row.endTs > 0 && row.ts > 0 && row.endTs === row.ts;
     const singleDurationLabel = groupActive
       ? formatCompactDuration(Math.max(1, elapsedSec))
       : settledSeconds >= 1
         ? `用时 ${formatCompactDuration(settledSeconds)}`
-        : "用时 <1 秒";
+        : hasMeasuredSpan || isAsstSubSec
+          ? "用时 <1 秒"
+          : "";
 
     return (
       <div
@@ -816,50 +828,28 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               setSingleDetailOpen((v) => !v);
             }}
           >
-            <span className="ctv-ds-head-ic is-thinking" aria-hidden="true">
-              <Brain size={14} />
-            </span>
-            <TraceShimmerText active={groupActive} className="ctv-ds-head-lead is-thinking">
-              {groupActive ? "思考中…" : "思考过程"}
-            </TraceShimmerText>
-            {singleSummary ? (
-              <TraceShimmerText
-                active={groupActive}
-                className="ctv-ds-head-snippet"
-                title={singleSummary}
-              >
-                {singleSummary}
-              </TraceShimmerText>
+            <span className="ctv-ds-head-ic is-thinking" aria-hidden="true"><Brain size={14} /></span>
+            <TraceShimmerText active={groupActive} className="ctv-ds-head-lead is-thinking">{groupActive ? "思考中…" : "思考过程"}</TraceShimmerText>
+            {singleSummary ? <TraceShimmerText active={groupActive} className="ctv-ds-head-snippet" title={singleSummary}>{singleSummary}</TraceShimmerText> : null}
+            {singleDurationLabel ? (
+              <span className={`ctv-ds-settled-meta is-duration${groupActive ? " is-live-meta" : ""}`} data-testid="compact-trace-deepseek-footer" data-phase={dsFooter.phaseKind}>
+                {singleDurationLabel}
+              </span>
             ) : null}
-            <span
-              className={`ctv-ds-settled-meta is-duration${groupActive ? " is-live-meta" : ""}`}
-              data-testid="compact-trace-deepseek-footer"
-              data-phase={dsFooter.phaseKind}
-            >
-              {singleDurationLabel}
-            </span>
             {groupActive ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
-            {singleExpandable ? (
-              <ChevronRight
-                size={13}
-                className={`ctv-ds-head-chev is-trailing${singleDetailOpen ? " is-open" : ""}`}
-                aria-hidden="true"
-              />
-            ) : null}
+            {singleExpandable ? <ChevronRight size={13} className={`ctv-ds-head-chev is-trailing${singleDetailOpen ? " is-open" : ""}`} aria-hidden="true" /> : null}
           </button>
         </div>
         {singleDetailOpen && singleExpandable ? (
           <div
+            ref={viewportRef}
             className="ctv-ds-single-thought"
             data-testid="compact-trace-deepseek-viewport"
             style={{ maxHeight: `${COMPACT_TRACE_VIEWPORT_MAX_HEIGHT_PX}px`, overflowY: "auto" }}
+            onScroll={handleViewportScroll}
           >
             {singleHasBody && singleRawEntry ? (
-              <InlineEntryDetail
-                entry={singleRawEntry}
-                onOpenFile={onOpenFile}
-                renderThinkingBody={renderThinkingBody}
-              />
+              <InlineEntryDetail entry={singleRawEntry} onOpenFile={onOpenFile} renderThinkingBody={renderThinkingBody} />
             ) : (
               <div className="ctv-ds-detail is-thinking" data-testid="compact-trace-expanded-detail">
                 <div className="ctv-ds-thinking-body">{singleSummary || "正在持续推理中…"}</div>

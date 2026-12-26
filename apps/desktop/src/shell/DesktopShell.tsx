@@ -129,8 +129,8 @@ import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
-import { ProjectBotDrawer } from "../components/ProjectBotDrawer";
-import { PROJECT_BOT_ENTER_EVENT } from "../lib/projectBotClient";
+import { PROJECT_BOT_ENTER_EVENT, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
+import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import { clearPendingRemoteFocus, consumeRemoteChangedAgentModeKeys, resolveSyncedAgentPaneMode, syncedUiStateStore } from "../lib/uiStateSync";
 import {
@@ -2484,20 +2484,21 @@ export const DesktopShell = memo(function DesktopShell({
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   useEffect(() => {
     const onEnterProject = (ev: Event) => {
-      const bot = (ev as CustomEvent<{ repoPath?: string; name?: string }>).detail;
+      const bot = (ev as CustomEvent<ExtendedProjectBotRecord>).detail;
       shellStore.set({ workbenchMode: "work" });
-      const targetPath = bot?.repoPath?.trim().toLowerCase().replace(/[\\/]+$/, "");
-      if (targetPath) {
-        const hit = allAgents(liveStore.get().agents).find((a) => {
-          const cwd = (a.cwd || "").trim().toLowerCase().replace(/[\\/]+$/, "");
-          return cwd === targetPath || cwd.startsWith(`${targetPath}/`) || cwd.startsWith(`${targetPath}\\`);
-        });
-        if (hit) openAgentTab(hit.key, canUseChatUi(hit) ? "chat" : "term");
+      if (!bot) return;
+      if (bot.deviceId && bot.spaceName) setSelectedSpace(`${bot.deviceId}\u0000${bot.spaceName}`);
+      const hits = matchLiveAgentsForBot(bot, liveStore.get().agents);
+      if (hits[0]) {
+        const hs = agentSpace(hits[0]); if (hits[0].deviceId && hs) setSelectedSpace(`${hits[0].deviceId}\u0000${hs}`);
+        openAgentTab(hits[0].key, canUseChatUi(hits[0]) ? "chat" : "term");
+      } else {
+        toast(`「${bot.name || "该空间"}」暂无运行中的会话，已切换到工作台`);
       }
     };
     window.addEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
     return () => window.removeEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
-  }, []);
+  }, [toast]);
 
   return (
     <div
@@ -2545,7 +2546,6 @@ export const DesktopShell = memo(function DesktopShell({
       <AiBrowserPluginNotice />
       <QuotaAlertDock variant="desktop" />
       <SessionRecoveryModal />
-      <ProjectBotDrawer />
       <ModifierChordHud />
       <PocketDroplet />
       {helpOpen ? <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /> : null}

@@ -28,16 +28,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import {
-  parseTeaInviteLink,
-  stripRedundantChannelPrefix,
-  type Agent,
-  type AssistantAction,
-  type AssistantItem,
-  type AssistantItemAttachment,
-  type AssistantTraceStep,
-  type Device,
-} from "@herdr-pocket/protocol";
+import { groupQuietBackgroundNotices, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantAction, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
@@ -51,7 +42,10 @@ import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
+import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../components/MobilePluginSetupCard";
 import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
+import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
+import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -300,7 +294,7 @@ export default function AssistantScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const focused = useIsFocused();
-  const list = useRef<FlatList<AssistantItem>>(null);
+  const list = useRef<FlatList<QuietNoticeGroupEntry<AssistantItem>>>(null);
   const atBottomRef = useRef(true);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
   const prevScreenKbOpen = useRef(screenKeyboardOpen);
@@ -455,6 +449,38 @@ export default function AssistantScreen() {
       }),
     [busy, busyLabel, convoSlice.hasError, convoSlice.lastConversationRole, convoSlice.lastConversationText, convoSlice.lastNoticeText, error, inCall, needsYouCount],
   );
+
+  if (mobileUiV3) {
+    return (
+      <PageBackground>
+        <ExperimentalAssistantHub
+          palette={p}
+          assistantName={assistantName}
+          online={online}
+          busy={busy}
+          busyLabel={busyLabel}
+          onOpenPicker={() => setPickerOpen(true)}
+          onError={setToast}
+          onSendFollowUp={(t) => send(t)}
+          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />}
+          renderChatBody={() => (
+            <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>
+              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
+            </PocketKeyboardAvoidingView>
+          )}
+          renderComposer={() => (
+            <>
+              {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
+              <AssistantComposerSlot companionName={assistantName} onSend={send} onStop={handleStopTurn} onCall={() => void call_()} onError={setToast} busy={busy} sending={sending} voice={voice || isMockServer(server)} inCall={inCall} />
+            </>
+          )}
+        />
+        {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
+        {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
+        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={v3Bar.composerBottomMargin} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
+      </PageBackground>
+    );
+  }
 
   return (
     <PageBackground>
@@ -701,7 +727,7 @@ export default function AssistantScreen() {
         />
       ) : null}
 
-      <PocketKeyboardAvoidingView style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
+      <PocketKeyboardAvoidingView enabled={segment === "chat"} style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
         <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />
         <AssistantChatBody
           listRef={list}
@@ -855,7 +881,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply,
   onError,
 }: {
-  listRef: React.RefObject<FlatList<AssistantItem> | null>;
+  listRef: React.RefObject<FlatList<QuietNoticeGroupEntry<AssistantItem>> | null>;
   atBottomRef: React.MutableRefObject<boolean>;
   scopeKey: string;
   chatVisible: boolean;
@@ -912,7 +938,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
   }, [busy, items]);
 
-  const data = useMemo(() => [...items].reverse(), [items]);
+  const data = useMemo(() => [...groupQuietBackgroundNotices(items)].reverse(), [items]);
   const contentStyle = useMemo(
     () => ({
       paddingLeft: padLeft,
@@ -1042,10 +1068,19 @@ const AssistantChatBody = memo(function AssistantChatBody({
     [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
   );
   const renderItem = useCallback(
-    ({ item }: { item: AssistantItem }) => renderSingleItem(item),
-    [renderSingleItem],
+    ({ item }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
+      item.kind === "quiet_group" ? (
+        <MobileQuietBackgroundNoticeGroup items={item.items} palette={p} renderItem={renderSingleItem} />
+      ) : (
+        renderSingleItem(item.item)
+      ),
+    [p, renderSingleItem],
   );
-  const keyExtractor = useCallback((item: AssistantItem) => getAssistantItemRenderKey(item), []);
+  const keyExtractor = useCallback(
+    (item: QuietNoticeGroupEntry<AssistantItem>) =>
+      item.kind === "quiet_group" ? item.key : getAssistantItemRenderKey(item.item),
+    [],
+  );
   const headerNode = useMemo(
     () => (showStandaloneThinking ? <Thinking label={busyLabel} name={companionName} /> : undefined),
     [busyLabel, companionName, showStandaloneThinking],
@@ -1434,68 +1469,19 @@ function AlmaTodayView({
             <View style={{ gap: 6 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 2 }}>
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>需要你</Text>
-                <View
-                  style={{
-                    minWidth: 20,
-                    height: 20,
-                    borderRadius: 10,
-                    paddingHorizontal: 6,
-                    backgroundColor: p.almaDotBlocked,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: "#FFFFFF" }}>
-                    {digest.counts.needsYou}
-                  </Text>
+                <View style={{ minWidth: 20, height: 20, borderRadius: 10, paddingHorizontal: 6, backgroundColor: p.almaDotBlocked, alignItems: "center", justifyContent: "center" }}>
+                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: "#FFFFFF" }}>{digest.counts.needsYou}</Text>
                 </View>
               </View>
-              <View
-                style={{
-                  backgroundColor: p.surface,
-                  borderRadius: radius.md,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
-                }}
-              >
+              <View style={{ backgroundColor: p.surface, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
                 {digest.pendingActions.map((item, idx) => (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="button"
-                    onPress={onJumpChat}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 11,
-                      paddingHorizontal: 13,
-                      paddingVertical: 12,
-                      borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-                      borderTopColor: p.divider,
-                      backgroundColor: pressed ? p.surface2 : "transparent",
-                    })}
-                  >
-                    <View
-                      style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 17,
-                        backgroundColor: p.surface2,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: p.divider,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
+                  <Pressable key={item.id} accessibilityRole="button" onPress={onJumpChat} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
+                    <View style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, alignItems: "center", justifyContent: "center" }}>
                       <MaterialCommunityIcons name="hand-back-right-outline" size={17} color={p.almaDotBlocked} />
                     </View>
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                        {item.action?.summary || "等待确认的操作"}
-                      </Text>
-                      <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                        {item.action?.deviceName ? `${item.action.deviceName} · ` : ""}点按回对话确认执行
-                      </Text>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{item.action?.summary || "等待确认的操作"}</Text>
+                      <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{item.action?.deviceName ? `${item.action.deviceName} · ` : ""}点按回对话确认执行</Text>
                     </View>
                     <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
                       <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.almaBlockedText }}>去确认</Text>
@@ -1507,29 +1493,11 @@ function AlmaTodayView({
                   const rowIdx = idx + digest.pendingActions.length;
                   const meta = [agentSpace(agent), devices[agent.deviceId]?.name].filter(Boolean).join(" · ");
                   return (
-                    <Pressable
-                      key={agent.key}
-                      accessibilityRole="button"
-                      onPress={() => openAgent(agent.key)}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 11,
-                        paddingHorizontal: 13,
-                        paddingVertical: 12,
-                        borderTopWidth: rowIdx === 0 ? 0 : StyleSheet.hairlineWidth,
-                        borderTopColor: p.divider,
-                        backgroundColor: pressed ? p.surface2 : "transparent",
-                      })}
-                    >
+                    <Pressable key={agent.key} accessibilityRole="button" onPress={() => openAgent(agent.key)} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: rowIdx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
                       <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                          {agentTitle(agent)}
-                        </Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                          {meta || agent.harness}
-                        </Text>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
+                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{meta || agent.harness}</Text>
                       </View>
                       <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
                         <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.almaDotBlocked }} />
@@ -1550,47 +1518,19 @@ function AlmaTodayView({
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>进行中</Text>
                 <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{digest.workingAgents.length}</Text>
               </View>
-              <View
-                style={{
-                  backgroundColor: p.surface,
-                  borderRadius: radius.md,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: p.divider,
-                  overflow: "hidden",
-                }}
-              >
+              <View style={{ backgroundColor: p.surface, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, overflow: "hidden" }}>
                 {digest.workingAgents.map((agent, idx) => {
                   const meta = [agentSpace(agent), devices[agent.deviceId]?.name].filter(Boolean).join(" · ");
                   return (
-                    <Pressable
-                      key={agent.key}
-                      accessibilityRole="button"
-                      onPress={() => openAgent(agent.key)}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 11,
-                        paddingHorizontal: 13,
-                        paddingVertical: 12,
-                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-                        borderTopColor: p.divider,
-                        backgroundColor: pressed ? p.surface2 : "transparent",
-                      })}
-                    >
+                    <Pressable key={agent.key} accessibilityRole="button" onPress={() => openAgent(agent.key)} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 12, borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth, borderTopColor: p.divider, backgroundColor: pressed ? p.surface2 : "transparent" })}>
                       <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
-                          {agentTitle(agent)}
-                        </Text>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>
-                          {meta || agent.harness}
-                        </Text>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
+                        <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.muted }}>{meta || agent.harness}</Text>
                       </View>
                       <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
                         <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.almaDotWorking }} />
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-                          {relTime(agent.statusSince ?? agent.updatedAt, now)}
-                        </Text>
+                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{relTime(agent.statusSince ?? agent.updatedAt, now)}</Text>
                         <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
                       </View>
                     </Pressable>
@@ -2870,7 +2810,7 @@ const Bubble = memo(function Bubble({
     return next;
   }, [p, scale]);
   const canSmoothStream = item.role === "assistant" && !item.error && !item.action && item.via !== "voice";
-  const rawMarkdown = item.text || "…";
+  const rawMarkdown = item.text || "";
   const { displayedText, isAnimating } = useSmoothStreamText(rawMarkdown, streaming && canSmoothStream, {
     animateFromStart: freshLive && canSmoothStream,
     allowDrainAfterStop: canSmoothStream,
@@ -2878,10 +2818,21 @@ const Bubble = memo(function Bubble({
     streamKey,
   });
   const activeStream = canSmoothStream && (streaming || isAnimating);
-  const mdSplit = useMemo(
-    () => (activeStream ? splitStableMarkdownPrefix(displayedText) : null),
-    [activeStream, displayedText],
-  );
+  const stableOffsetRef = useRef(0);
+  const prevStreamKeyRef = useRef(streamKey);
+  const mdSplit = useMemo(() => {
+    if (!activeStream) {
+      stableOffsetRef.current = 0;
+      return null;
+    }
+    if (prevStreamKeyRef.current !== streamKey || displayedText.length < stableOffsetRef.current) {
+      prevStreamKeyRef.current = streamKey;
+      stableOffsetRef.current = 0;
+    }
+    const res = splitStableMarkdownPrefix(displayedText, stableOffsetRef.current);
+    if (res.splitIndex > stableOffsetRef.current) stableOffsetRef.current = res.splitIndex;
+    return res;
+  }, [activeStream, displayedText, streamKey]);
   const [copied, setCopied] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2940,7 +2891,8 @@ const Bubble = memo(function Bubble({
   const hasSteps = Boolean(
     item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0,
   );
-  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard);
+  const pluginSetupCard = readMobilePluginSetupCard(item);
+  const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard && !pluginSetupCard);
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
 
   return (
@@ -2980,8 +2932,10 @@ const Bubble = memo(function Bubble({
               <StableAssistantMdBlock text={mdSplit.stable} styles={styles} />
               {mdSplit.tail ? <Md style={styles}>{mdSplit.tail}</Md> : null}
             </>
-          ) : (
+          ) : displayedText ? (
             <Md style={styles}>{displayedText}</Md>
+          ) : (
+            <Text style={{ color: p.faint, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>…</Text>
           )}
         </View>
       ) : null}
@@ -2998,6 +2952,7 @@ const Bubble = memo(function Bubble({
         />
       ) : null}
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
+      {pluginSetupCard ? <MobilePluginSetupCard card={pluginSetupCard} palette={p} onOpenDetails={(pluginId) => router.push(`/assistant-config/plugins?tab=plugins&plugin=${encodeURIComponent(pluginId)}` as Href)} /> : null}
       {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />

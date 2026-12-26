@@ -273,13 +273,13 @@ function MessageList({
           return (
             <div key={m.msgId} className="tea-whisper-row" data-testid="tea-assistant-consult-row">
               <div className="tea-whisper-card">
-                <div className="tea-whisper-hd">
+                <div className="tea-whisper-hd" style={{ flexWrap: "wrap" }}>
                   <Sparkles size={12} aria-hidden="true" />
-                  <span>{senderLabel} · 助理协作记录</span>
-                  <span>·</span>
-                  <span className="num">{formatTeaClock(m.createdAt)}</span>
+                  <span>{senderLabel} · 向小羊/助理咨询</span>
+                  <span>·</span><span className="num">{formatTeaClock(m.createdAt)}</span>
                 </div>
                 <div className="tea-whisper-body">{m.text}</div>
+                <div style={{ fontSize: 10.5, color: "var(--tea-faint)", lineHeight: 1.45 }} data-testid="tea-consult-privacy-note">仅将你主动勾选/发送的脱敏摘录提交给模型，不属于双方私聊/群聊的加密通道。</div>
               </div>
             </div>
           );
@@ -1825,7 +1825,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
       <div className={`tea-rail${editingSelfActive ? " is-editing-self" : ""}`}>
         <div className="tea-hd">
           <span className="tea-title">伙伴</span>
-          <span className="tea-hd-sub">好友与助理协作圈</span>
+          <span className="tea-hd-sub">好友密文直连 · 助理脱敏咨询</span>
         </div>
 
         <div className={`tea-self-card-wrap${editingSelfActive ? " is-editing" : ""}`}>
@@ -2417,7 +2417,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
               {selfName} 邀请你加入伙伴
             </div>
             <div style={{ fontSize: 12, color: "var(--tea-muted)" }}>
-              确认后，你们和各自的助理都可以在伙伴空间即时互通
+              好友私聊与群聊仅双方本地密文可读；向小羊或助理咨询时，仅将你主动勾选/发送的脱敏摘录提交给模型
             </div>
             <div className={`tea-invite-url${state.inviteError && !state.activeInvite ? " is-error" : ""}`}>
               <span className="truncate" data-testid="tea-invite-url-text">
@@ -2648,14 +2648,14 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         open={state.e2eeModalOpen}
         onOpenChange={setTeaE2eeModalOpen}
         title="同步与安全设置"
-        subtitle="设备间默认自动加密同步，此处可手动备份密钥或紧急重置"
+        subtitle="好友私聊/群聊采用加密传输与本地密文存储；向助理咨询仅提交脱敏摘录，不走双方加密通道"
         width={436}
       >
         <div className="stack" data-testid="tea-e2ee-modal">
-          <div style={{ fontSize: 12.5, color: "var(--tea-muted)", lineHeight: 1.6 }}>
+          <div style={{ fontSize: 12.5, color: "var(--tea-muted)", lineHeight: 1.6 }} data-testid="tea-privacy-boundary-copy">
             {state.vaultLocked
-              ? "在原设备的伙伴设置里点「复制同步密钥」，粘贴到下方即可解锁并同步好友与聊天记录。"
-              : "在另一台设备打开伙伴时，粘贴这串同步密钥即可无缝同步好友与消息，私密内容默认仅在你的设备本地可读。"}
+              ? "在原设备的伙伴设置里点「复制同步密钥」，粘贴到下方即可解锁好友与群聊本地密文记录；向小羊/助理咨询时仅将你主动发送的脱敏摘录提交给模型，不属于双方加密通道。"
+              : "好友私聊与群聊采用加密传输与本地密文存储；向小羊/助理咨询时，仅将你主动勾选/发送的脱敏摘录提交给模型，不属于双方加密通道。粘贴同步密钥可在其他设备同步记录。"}
           </div>
 
           <div className="tea-fp-box" data-testid="tea-vault-sync-section">
@@ -2862,7 +2862,7 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
   const showEnablePrompt = !showConfirm && Boolean(inviteEnablePromptUrl);
   const creator = confirmInvite?.preview.creator;
   const specs = creator?.specialties ?? [];
-  const bioLine = creator?.bio || creator?.statusText || "确认后，你们和各自的助理都可以在伙伴空间即时互通";
+  const bioLine = creator?.bio || creator?.statusText || "确认后可在伙伴空间即时互通：好友私聊与群聊仅双方本地密文可读；向小羊/助理咨询仅提交你主动发送的脱敏摘录给模型";
   const currentServerUrl = settingsStore.use((s) => s.server);
   const crossRelayHost = useMemo(() => {
     const remote = confirmInvite?.preview.homeRelayUrl;

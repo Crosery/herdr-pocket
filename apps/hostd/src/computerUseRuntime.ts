@@ -1,5 +1,5 @@
 /**
- * Cross-platform OpenCU (`Daily-AC/opencu`, v0.9.2, MIT) runtime discovery,
+ * Cross-platform OpenCU (`Daily-AC/opencu`, v0.9.5, MIT) runtime discovery,
  * resilient multi-threaded on-demand installer, ADB device probing, and diagnostics.
  *
  * Herdr Pocket integration wrapper (AGPL-3.0-only); OpenCU itself is downloaded
@@ -41,8 +41,7 @@ import type {
   RpcResult,
 } from "@herdr-pocket/protocol";
 import {
-  OPENCU_ALLOWED_METADATA_HOSTS,
-  OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS,
+  OPENCU_ALLOWED_METADATA_HOSTS, OPENCU_ALLOWED_RELEASE_DOWNLOAD_HOSTS, OPENCU_DEFAULT_INSTALL_VERSION,
   OPENCU_PURE_SWIFT_MIN_VERSION,
   OPENCU_SWAP_DEFERRED_ERROR_CODE,
   assertAllowedUpstreamUrl,
@@ -61,6 +60,7 @@ import {
 } from "./openCuUpdater.ts";
 import { detectActivePortalSession, type OsCaptureDeps } from "./portal/osCapture.ts";
 
+/** Legacy Node launch and attribution contract; not the installation default. */
 export const OPENCU_VERSION = "0.9.2";
 export const OPENCU_NPM_PACKAGE = "@z10/opencu";
 
@@ -71,6 +71,7 @@ export const OPENCU_UPSTREAM: ComputerUseUpstreamInfo = {
   license: "MIT",
   version: OPENCU_VERSION,
 };
+export const OPENCU_CURRENT_UPSTREAM = { ...OPENCU_UPSTREAM, version: OPENCU_DEFAULT_INSTALL_VERSION };
 
 export interface OpenCuInstallation {
   installed: boolean;
@@ -495,7 +496,6 @@ export function inspectOpenCuRoot(
   const androidReady = isRuntimeFile(androidLauncher) && isRuntimeFile(androidJar);
   const licensePath = join(rootDir, "LICENSE");
   const hasLicense = existsSync(licensePath);
-
   const version = manifestOverride?.version || versionMarker || manifestMeta.version || pkg?.version || OPENCU_VERSION;
   const launch = resolveOpenCuLaunchStrategy({
     rootDir, platform, arch, version, env, launchEnv, checkExec, pkgName: pkg?.name,
@@ -736,7 +736,7 @@ function httpRequestOnce(
           method: opts.method,
           agent,
           headers: {
-            "User-Agent": `herdr-pocket-hostd/opencu-installer (${OPENCU_VERSION})`,
+            "User-Agent": `herdr-pocket-hostd/opencu-installer (${OPENCU_DEFAULT_INSTALL_VERSION})`,
             Connection: "keep-alive",
             ...(opts.headers ?? {}),
           },

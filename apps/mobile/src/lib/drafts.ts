@@ -2,15 +2,22 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { Attachment } from "./attach";
 
 const DRAFT_KEY = "herdr-pocket-mobile-drafts-v1";
+/** Coalesces rapid typing so AsyncStorage never serializes the full draft table on every keystroke. */
+export const DRAFT_FLUSH_DEBOUNCE_MS = 350;
 const textMap = new Map<string, string>();
 const picturesMap = new Map<string, Attachment[]>();
 const touchedBeforeHydrate = new Set<string>();
 let dirtyBeforeHydrate = false;
 let hydrated = false;
 let hydratePromise: Promise<void> | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
 const listeners = new Set<() => void>();
 
-function flushTextStorage(): Promise<void> {
+function flushTextStorageNow(): Promise<void> {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
   if (!hydrated) {
     dirtyBeforeHydrate = true;
     void hydrateMobileDrafts();
@@ -19,6 +26,27 @@ function flushTextStorage(): Promise<void> {
   const entries = [...textMap.entries()].filter(([, v]) => v.length > 0).slice(-200);
   const obj = Object.fromEntries(entries);
   return AsyncStorage.setItem(DRAFT_KEY, JSON.stringify(obj)).catch(() => {});
+}
+
+function scheduleFlushTextStorage(): void {
+  if (!hydrated) {
+    dirtyBeforeHydrate = true;
+    void hydrateMobileDrafts();
+    return;
+  }
+  if (flushTimer !== null) clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushTextStorageNow();
+  }, DRAFT_FLUSH_DEBOUNCE_MS);
+  if (typeof flushTimer === "object" && flushTimer !== null && "unref" in flushTimer) {
+    (flushTimer as { unref: () => void }).unref();
+  }
+}
+
+/** Immediately flushes any pending debounced draft write (call on send, clear, or app background). */
+export function flushMobileDraftsNow(): Promise<void> {
+  return flushTextStorageNow();
 }
 
 export function hydrateMobileDrafts(): Promise<void> {
@@ -46,7 +74,7 @@ export function hydrateMobileDrafts(): Promise<void> {
       const needsFlush = dirtyBeforeHydrate;
       dirtyBeforeHydrate = false;
       if (needsFlush) {
-        await flushTextStorage();
+        await flushTextStorageNow();
       }
       for (const fn of listeners) fn();
     });
@@ -70,7 +98,7 @@ export function setMobileDraftText(agentKey: string, text: string): void {
   if (!hydrated) touchedBeforeHydrate.add(agentKey);
   if (!text) textMap.delete(agentKey);
   else textMap.set(agentKey, text);
-  void flushTextStorage();
+  scheduleFlushTextStorage();
 }
 
 export function setMobileDraftPictures(agentKey: string, pictures: Attachment[]): void {
@@ -84,5 +112,5 @@ export function clearMobileDraft(agentKey: string): void {
   if (!hydrated) touchedBeforeHydrate.add(agentKey);
   textMap.delete(agentKey);
   picturesMap.delete(agentKey);
-  void flushTextStorage();
+  void flushMobileDraftsNow();
 }

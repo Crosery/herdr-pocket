@@ -27,12 +27,59 @@ import {
   type ProjectItemReply,
   type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
+import { isOfficialBotAvatarId, normalizeBotAvatarId } from "./botAvatars";
 import { isMockServer } from "./mock";
 import { getActiveToken, restRequest } from "./relay";
 import { createStore, settingsStore } from "./store";
 
 const PROJECT_BOT_API_TIMEOUT_MS = 12_000;
 export const PROJECT_BOT_ENTER_EVENT = "pocket:enter-project-bot";
+
+export interface ProjectBotExtendedFields {
+  deviceId?: string;
+  spaceId?: string;
+  spaceName?: string;
+  roleKind?: ProjectBotRecord["roleKind"];
+  specialty?: string;
+  skills?: string[];
+  handoffGrants?: string[];
+  boundAgentKey?: string;
+  templateId?: ProjectBotRecord["templateId"];
+  avatarId?: string;
+}
+
+const VALID_BOT_ROLE_KINDS = new Set<NonNullable<ProjectBotRecord["roleKind"]>>([
+  "project",
+  "specialist",
+  "reviewer",
+  "ops",
+]);
+
+const VALID_BOT_TEMPLATE_IDS = new Set<NonNullable<ProjectBotRecord["templateId"]>>([
+  "project_pm",
+  "code_reviewer",
+  "deep_researcher",
+  "ops_watcher",
+]);
+
+export function normalizeBotRoleKind(raw: unknown): ProjectBotRecord["roleKind"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "pm") return "project";
+  return VALID_BOT_ROLE_KINDS.has(trimmed as NonNullable<ProjectBotRecord["roleKind"]>)
+    ? (trimmed as NonNullable<ProjectBotRecord["roleKind"]>)
+    : undefined;
+}
+
+export function normalizeBotTemplateId(raw: unknown): ProjectBotRecord["templateId"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return VALID_BOT_TEMPLATE_IDS.has(trimmed as NonNullable<ProjectBotRecord["templateId"]>)
+    ? (trimmed as NonNullable<ProjectBotRecord["templateId"]>)
+    : undefined;
+}
+
+export type ExtendedProjectBotRecord = ProjectBotRecord & ProjectBotExtendedFields;
 
 export interface ProjectBotClientState {
   overview: ProjectBotOverviewSnapshot | null;
@@ -88,7 +135,7 @@ export function normalizeAdvisorTable(raw: unknown): AdvisorRecommendationTable 
   };
 }
 
-export function normalizeProjectBotRecord(raw: unknown): ProjectBotRecord | null {
+export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecord | null {
   const rec = asRecord(raw);
   if (!rec || typeof rec.projectId !== "string" || !rec.projectId.trim()) return null;
   return {
@@ -102,6 +149,16 @@ export function normalizeProjectBotRecord(raw: unknown): ProjectBotRecord | null
     advisorEnabled: rec.advisorEnabled !== false,
     createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
     updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+    ...(typeof rec.deviceId === "string" && rec.deviceId.trim() ? { deviceId: rec.deviceId.trim() } : {}),
+    ...(typeof rec.spaceId === "string" && rec.spaceId.trim() ? { spaceId: rec.spaceId.trim() } : {}),
+    ...(typeof rec.spaceName === "string" && rec.spaceName.trim() ? { spaceName: rec.spaceName.trim() } : {}),
+    ...(normalizeBotRoleKind(rec.roleKind) ? { roleKind: normalizeBotRoleKind(rec.roleKind) } : {}),
+    ...(typeof rec.specialty === "string" && rec.specialty.trim() ? { specialty: rec.specialty.trim() } : {}),
+    ...(Array.isArray(rec.skills) ? { skills: rec.skills.filter((x): x is string => typeof x === "string") } : {}),
+    ...(Array.isArray(rec.handoffGrants) ? { handoffGrants: rec.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
+    ...(typeof rec.boundAgentKey === "string" && rec.boundAgentKey.trim() ? { boundAgentKey: rec.boundAgentKey.trim() } : {}),
+    ...(normalizeBotTemplateId(rec.templateId) ? { templateId: normalizeBotTemplateId(rec.templateId) } : {}),
+    ...(isOfficialBotAvatarId(rec.avatarId) ? { avatarId: rec.avatarId.trim() } : {}),
   };
 }
 
@@ -214,6 +271,18 @@ export function closeProjectBotDrawer(): void {
   projectBotStore.set((prev) => ({ ...prev, drawerOpen: false }));
 }
 
+export function resetProjectBotSession(): void {
+  inFlightItemHydrations.clear();
+  projectBotStore.set({
+    overview: null,
+    itemsByProject: {},
+    loading: false,
+    drawerOpen: false,
+    drawerProjectId: null,
+    error: null,
+  });
+}
+
 export function requestEnterProjectWorkspace(bot: ProjectBotRecord): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<ProjectBotRecord>(PROJECT_BOT_ENTER_EVENT, { detail: bot }));
@@ -274,35 +343,152 @@ export async function fetchProjectItem(projectId: string, itemId: string): Promi
 }
 
 export async function createProjectBot(input: {
-  projectId?: string; name: string; repoPath: string; color?: string; soulSummary?: string; advisorEnabled?: boolean;
-}): Promise<ProjectBotRecord> {
-  const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: input });
+  projectId?: string;
+  name: string;
+  repoPath: string;
+  color?: string;
+  soulSummary?: string;
+  advisorEnabled?: boolean;
+} & ProjectBotExtendedFields): Promise<ExtendedProjectBotRecord> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const now = Date.now();
+    const existing = projectBotStore.get().overview?.projects ?? [];
+    const rawSlug = (input.projectId?.trim() || input.name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || `bot-${now}`);
+    const projectId = existing.some((p) => p.bot.projectId === rawSlug) ? `${rawSlug}-${now.toString(36).slice(-4)}` : rawSlug;
+    const bot: ExtendedProjectBotRecord = {
+      projectId,
+      name: input.name.trim() || projectId,
+      repoPath: input.repoPath.trim(),
+      color: input.color?.trim() || PROJECT_BOT_DEFAULT_COLORS[existing.length % PROJECT_BOT_DEFAULT_COLORS.length] || PROJECT_BOT_DEFAULT_COLORS[0],
+      soulSummary: input.soulSummary?.trim() || "",
+      memorySummary: "",
+      secretGrants: [],
+      advisorEnabled: input.advisorEnabled !== false,
+      createdAt: now,
+      updatedAt: now,
+      ...(input.deviceId?.trim() ? { deviceId: input.deviceId.trim() } : {}),
+      ...(input.spaceId?.trim() ? { spaceId: input.spaceId.trim() } : {}),
+      ...(input.spaceName?.trim() ? { spaceName: input.spaceName.trim() } : {}),
+      ...(normalizeBotRoleKind(input.roleKind) ? { roleKind: normalizeBotRoleKind(input.roleKind) } : {}),
+      ...(input.specialty?.trim() ? { specialty: input.specialty.trim() } : {}),
+      ...(Array.isArray(input.skills) ? { skills: input.skills.filter((x): x is string => typeof x === "string") } : {}),
+      ...(Array.isArray(input.handoffGrants) ? { handoffGrants: input.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
+      ...(input.boundAgentKey?.trim() ? { boundAgentKey: input.boundAgentKey.trim() } : {}),
+      ...(normalizeBotTemplateId(input.templateId) ? { templateId: normalizeBotTemplateId(input.templateId) } : {}),
+      ...(isOfficialBotAvatarId(input.avatarId) ? { avatarId: input.avatarId.trim() } : {}),
+    };
+    projectBotStore.set((prev) => {
+      const prevProjects = prev.overview?.projects ?? [];
+      const nextEntry: ProjectBotOverviewEntry = {
+        bot,
+        counts: createEmptyProjectStatusCounts(),
+        totalItems: 0,
+        latestUpdatedAt: now,
+      };
+      const nextProjects = [nextEntry, ...prevProjects.filter((p) => p.bot.projectId !== bot.projectId)];
+      return {
+        ...prev,
+        overview: {
+          generatedAt: now,
+          llmCalls: 0,
+          activeProjectId: prev.overview?.activeProjectId ?? bot.projectId,
+          totalProjects: nextProjects.length,
+          totals: prev.overview?.totals ?? createEmptyProjectStatusCounts(),
+          projects: nextProjects,
+        },
+        drawerProjectId: bot.projectId,
+        error: null,
+      };
+    });
+    return bot;
+  }
+  const safeAvatarId = normalizeBotAvatarId(input.avatarId);
+  const { avatarId: _ignoredAvatarId, ...restInput } = input;
+  const payload = safeAvatarId ? { ...restInput, avatarId: safeAvatarId } : restInput;
+  const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: payload });
   const bot = normalizeProjectBotRecord(res?.bot);
-  if (!bot) throw new Error("创建项目经理返回数据异常");
+  if (!bot) throw new Error("创建协作助理返回数据异常");
   await loadProjectBotOverview();
   return bot;
 }
 
 export async function updateProjectBot(
   projectId: string,
-  patch: Partial<Pick<ProjectBotRecord, "name" | "repoPath" | "color" | "soulSummary" | "memorySummary" | "advisorEnabled">> & { setActive?: boolean },
-): Promise<{ bot: ProjectBotRecord; activeProjectId: string | null }> {
+  patch: Partial<Pick<ProjectBotRecord, "name" | "repoPath" | "color" | "soulSummary" | "memorySummary" | "advisorEnabled"> & ProjectBotExtendedFields> & { setActive?: boolean },
+): Promise<{ bot: ExtendedProjectBotRecord; activeProjectId: string | null }> {
+  const server = settingsStore.get().server;
+  if (server && isMockServer(server)) {
+    const existingEntry = projectBotStore.get().overview?.projects.find((p) => p.bot.projectId === projectId);
+    if (!existingEntry) throw new Error("未找到对应协作助理");
+    const now = Date.now();
+    const nextBot: ExtendedProjectBotRecord = {
+      ...existingEntry.bot,
+      ...(patch.name !== undefined ? { name: patch.name.trim() || existingEntry.bot.name } : {}),
+      ...(patch.repoPath !== undefined ? { repoPath: patch.repoPath.trim() } : {}),
+      ...(patch.color !== undefined ? { color: patch.color.trim() || existingEntry.bot.color } : {}),
+      ...(patch.soulSummary !== undefined ? { soulSummary: patch.soulSummary } : {}),
+      ...(patch.memorySummary !== undefined ? { memorySummary: patch.memorySummary } : {}),
+      ...(patch.advisorEnabled !== undefined ? { advisorEnabled: patch.advisorEnabled } : {}),
+      ...(patch.deviceId !== undefined ? { deviceId: patch.deviceId } : {}),
+      ...(patch.spaceId !== undefined ? { spaceId: patch.spaceId } : {}),
+      ...(patch.spaceName !== undefined ? { spaceName: patch.spaceName } : {}),
+      ...(patch.roleKind !== undefined ? { roleKind: normalizeBotRoleKind(patch.roleKind) } : {}),
+      ...(patch.specialty !== undefined ? { specialty: patch.specialty } : {}),
+      ...(patch.boundAgentKey !== undefined ? { boundAgentKey: patch.boundAgentKey } : {}),
+      ...(patch.avatarId !== undefined && isOfficialBotAvatarId(patch.avatarId) ? { avatarId: patch.avatarId.trim() } : {}),
+      updatedAt: now,
+    };
+    const nextActiveId = patch.setActive ? projectId : projectBotStore.get().overview?.activeProjectId ?? null;
+    projectBotStore.set((prev) => {
+      if (!prev.overview) return prev;
+      return {
+        ...prev,
+        overview: {
+          ...prev.overview,
+          activeProjectId: nextActiveId,
+          projects: prev.overview.projects.map((p) => (p.bot.projectId === projectId ? { ...p, bot: nextBot, latestUpdatedAt: now } : p)),
+        },
+      };
+    });
+    return { bot: nextBot, activeProjectId: nextActiveId };
+  }
+  const safePatchAvatar = patch.avatarId !== undefined ? normalizeBotAvatarId(patch.avatarId) : undefined;
+  const { avatarId: _ignoredPatchAvatar, ...restPatch } = patch;
+  const sanitizedPatch = safePatchAvatar ? { ...restPatch, avatarId: safePatchAvatar } : restPatch;
   const res = await projectBotApi<{ bot?: unknown; activeProjectId?: string | null }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`,
-    { method: "PATCH", body: patch },
+    { method: "PATCH", body: sanitizedPatch },
   );
   const bot = normalizeProjectBotRecord(res?.bot);
-  if (!bot) throw new Error("更新项目经理返回数据异常");
+  if (!bot) throw new Error("更新协作助理返回数据异常");
   await loadProjectBotOverview();
   return { bot, activeProjectId: typeof res?.activeProjectId === "string" ? res.activeProjectId : null };
 }
 
 export async function deleteProjectBot(projectId: string): Promise<void> {
-  await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+  const server = settingsStore.get().server;
+  if (!server || !isMockServer(server)) {
+    await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+  }
   projectBotStore.set((prev) => {
     const nextMap = { ...prev.itemsByProject };
     delete nextMap[projectId];
-    return { ...prev, itemsByProject: nextMap };
+    const nextProjects = prev.overview ? prev.overview.projects.filter((p) => p.bot.projectId !== projectId) : [];
+    const nextOverview = prev.overview
+      ? {
+          ...prev.overview,
+          activeProjectId: prev.overview.activeProjectId === projectId ? null : prev.overview.activeProjectId,
+          projects: nextProjects,
+          totalProjects: nextProjects.length,
+        }
+      : prev.overview;
+    return {
+      ...prev,
+      overview: nextOverview,
+      itemsByProject: nextMap,
+      drawerProjectId: prev.drawerProjectId === projectId ? null : prev.drawerProjectId,
+    };
   });
   await loadProjectBotOverview();
 }

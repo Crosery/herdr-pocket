@@ -1,3 +1,12 @@
+import type { SpaceInfo } from "./workspaceImport.ts";
+export * from "./workspaceImport.ts";
+export * from "./guardedIdleClose.ts";
+export * from "./pluginSetup.ts";
+import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitch.ts";
+export * from "./modelSwitch.ts";
+export * from "./botCollaboration.ts";
+export * from "./chatLedger.ts";
+export * from "./streamingMarkdown.ts";
 import type { PeerDelivery } from "./peerTimeline.ts";
 export * from "./peerTimeline.ts";
 import type { DirectEndpoint, DirectTransportRouteKind, DirectUdpPunchOffer, DirectUdpPunchParams, DirectUdpPunchResult } from "./directP2p.ts";
@@ -56,6 +65,7 @@ export * from "./assistantTriage.ts";
  */
 
 import type { TerminalChoiceOption } from "./askQuestion.ts";
+export { collapsedQuestionPrompt, isQuestionCountPrompt } from "./terminalQuestionMenu.ts";
 import { getWasmChaChaKernel } from "./chachaWasm.ts";
 import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 import { isPathLikeSlashToken, type SlashCommandEffect, type SlashCommandItem } from "./slash.ts";
@@ -89,6 +99,7 @@ export interface Device {
   version?: string;
   /** Native app build identifier (e.g. iOS CFBundleVersion / Android versionCode), distinguishing builds with the same version. */
   appBuild?: string;
+  capabilities?: import("./guardedIdleClose.ts").HostCapabilities;
   /** Live version inventory only. Query host.info for update policy and handoff receipts. */
   tools?: Omit<HostTools, "guard">;
   /** True when the browser/viewer has registered a hardware Passkey or persistent key anchor. */
@@ -286,22 +297,6 @@ export function agentProgram(a: Pick<Agent, "isShell" | "programPid" | "exitedTo
  */
 export function isOtherProgram(prev: string | null | undefined, next: string | null | undefined): boolean {
   return Boolean(prev && next && prev !== next);
-}
-
-/** A space in the desktop herdr app on one computer. */
-export interface SpaceInfo {
-  id: string;
-  name: string;
-  /** Folder its terminals started in. */
-  folder?: string;
-  tabs: number;
-  terminals: number;
-  /** Desktop Herdr App accent color token (e.g. `ansi1`..`ansi6` or hex), from `shared.json`. */
-  color?: string;
-  /** Whether this space is the active space in desktop Herdr App. */
-  active?: boolean;
-  /** Whether this space backs a git worktree in Herdr App. */
-  isWorktree?: boolean;
 }
 
 /** A program the phone may start on a computer (picked by id, never a command line). */
@@ -1533,6 +1528,9 @@ export interface RpcMethods {
     result: TerminalSendResult;
   };
   /** Best-effort workspace folder trust pre-seeding before local fast-create launches a CLI directly in `hc`. */
+  "workspace.discoverImportable": import("./workspaceImport.ts").DiscoverImportableRpc;
+  "workspace.importSpaces": import("./workspaceImport.ts").ImportSpacesRpc;
+  "workspace.undoImport": import("./workspaceImport.ts").UndoImportRpc;
   "workspace.preTrust": { params: { folder: string; launcher: string }; result: { ok: true } };
   /** Press keys: enter, esc, up, down, tab, ctrl+c, y, n ... */
   "terminal.keys": { params: { agent: string; keys: string[] }; result: { ok: true } };
@@ -1642,6 +1640,7 @@ export interface RpcMethods {
       resolvedEffort?: string;
       modelApplied?: "argv" | "switched" | "unsupported" | "failed";
       modelNote?: string;
+      modelOutcome?: ModelSwitchOutcome;
     };
   };
   "host.info": {
@@ -1695,6 +1694,7 @@ export interface RpcMethods {
   /** Press the stop key (like `hc interrupt`); `report` says what happened. */
   "terminal.interrupt": { params: { agent: string }; result: { ok: true; report?: string } };
   /** End the terminal and its sub-agents. */
+  "terminal.closeIfIdle": import("./guardedIdleClose.ts").GuardedIdleCloseRpc;
   "terminal.kill": { params: { agent: string }; result: { ok: true } };
   /** Spaces, tabs and terminals as the desktop herdr window shows them. */
   "herdr.layout": { params: Record<string, never>; result: { spaces: LayoutSpace[] } };
@@ -1934,6 +1934,8 @@ export interface RpcMethods {
     result: {
       launcher: string;
       models: AgentModelOption[];
+      pending?: boolean;
+      stale?: boolean;
       supportsLaunchModel: boolean;
       supportsLaunchEffort: boolean;
     };
@@ -1941,7 +1943,7 @@ export interface RpcMethods {
   /** Switch an agent's active model, thinking/reasoning effort level, or OMP role slot cleanly per harness. */
   "agent.setModel": {
     params: { agent: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget };
-    result: { ok: true; application?: "observed" | "submitted" | "configured"; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
+    result: ModelSwitchReceipt & { ok: true; application?: "observed" | "submitted" | "configured"; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
   };
   /** Sidechannel / bypass quick question against an agent's recent context without interrupting its turn. */
   "agent.btw": {
@@ -2404,28 +2406,13 @@ export interface RpcMethods {
   };
   /** Optional Computer Use (powered by Daily-AC/opencu, MIT) runtime status & sessions. */
   "cu.status": {
-    params: Record<string, never> | { includeDevices?: boolean };
-    result: {
-      enabled: boolean;
-      installed: boolean;
-      desktopReady?: boolean;
-      androidReady?: boolean;
-      runtimeMode?: ComputerUseRuntimeMode;
-      platform: ComputerUsePlatform;
-      arch: string;
-      supported: boolean;
-      backgroundControlSupported: boolean;
-      agentDesktopSupported: boolean;
-      androidAdbAvailable: boolean;
-      version?: string;
-      latestVersion?: string; updateAvailable?: boolean; autoUpdateEnabled?: boolean;
-      installPath?: string;
-      source?: "managed" | "system" | "none";
-      upstream: ComputerUseUpstreamInfo;
-      sessions: ComputerUseSessionSummary[];
-      devices?: ComputerUseDeviceSummary[];
-      note?: string;
-    };
+    params: { includeDevices?: boolean; forceRefresh?: boolean };
+    result: import("./computerUseStatus.ts").ComputerUseStatus;
+  };
+  /** Explicit viewer action only. Applies to every app and session of this OS user. */
+  "cu.setWindowMoveConsent": {
+    params: { actor: "user"; windowMoveConsentAlways: boolean };
+    result: { ok: true; windowMoveConsentAlways: boolean };
   };
   /** Run diagnostics (permissions, OS support, virtual desktop setup, ADB devices) for Computer Use. */
   "cu.doctor": {
@@ -2571,6 +2558,8 @@ export interface RpcMethods {
     result: {
       harness: string;
       models: AcpModelOptionView[];
+      stale?: boolean;
+      pending?: boolean;
       error?: string;
     };
   };
@@ -2607,6 +2596,8 @@ export interface RpcMethods {
       permission?: { toolCallId: string; kind?: string; title?: string; status?: string };
       usedHarness?: string;
       usedModel?: string;
+      usedEffort?: string;
+      selectionWarning?: string;
       fellBack?: boolean;
       fallbackReason?: string;
       /** True when hostd rotated an oversized or handoff-requested ACP session into a fresh session/new. */
@@ -3562,30 +3553,6 @@ export interface HostQuotasResult {
   sources: string[];
 }
 
-export interface AgentModelOption {
-  id: string;
-  label: string;
-  provider?: string;
-  contextWindow?: number;
-  reasoning?: boolean;
-  thinkingLevels?: string[];
-  effortModelMap?: Partial<Record<AgentThinkingLevel, string>>;
-  source: "current" | "recent" | "catalog";
-}
-
-export interface AgentModelsResult {
-  harness: string;
-  currentModel?: string;
-  currentThinking?: string;
-  thinkingLevels?: string[];
-  canSwitchThinking?: boolean;
-  thinkingLabel?: string;
-  canSwitch: boolean;
-  reason?: string;
-  modelRoles?: Record<string, string>;
-  models: AgentModelOption[];
-}
-
 export interface HarnessSwitchPlan {
   commands: string[];
   keys?: string[][];
@@ -3680,30 +3647,7 @@ export {
   type ResolveModelBrandOptions,
 } from "./modelIcons.ts";
 
-export {
-  buildChoiceSelectKeys,
-  choicesMatchAgentStepList,
-  extractAskQuestionAnswers,
-  isAskQuestionResultOutput,
-  isQuestionToolName,
-  normalizeChoiceLabel,
-  parseAskQuestionInput,
-  parseTerminalChoices,
-  shouldMarkAskCallSubmitted,
-  shouldSuppressAskFallback,
-  summarizeAskQuestionAnswer,
-  summarizeAskQuestionInput,
-  terminalScreenShowsInteractivePrompt,
-  type AskDeckActionKind,
-  type AskFallbackGuardParams,
-  type AskSubmissionDeckLike,
-  type ParsedAskAnswerItem,
-  type ParsedAskQuestionPayload,
-  type ParsedQuestionItem,
-  type ParsedQuestionOption,
-  type SelectableChoiceLike,
-  type TerminalChoiceOption,
-} from "./askQuestion.ts";
+export * from "./askQuestion.ts";
 
 export {
   ALL_BUILTIN_SLASH_COMMANDS,
@@ -4167,6 +4111,9 @@ export interface AssistantSettings {
   teaHouseEnabled?: boolean;
   /** Opt-in experimental fast Action-Chain decision plugin toggle (default: `false`). */
   actionChainEnabled?: boolean;
+  /** Display-only: inherited credentials must never be returned or persisted by the viewer. */
+  actionChainInheritedFromAssistant?: boolean;
+  actionChainEffectiveProviderLabel?: string;
   /** Optional synced decision backend parameters when `actionChainEnabled` is active (never stores raw keys). */
   actionChainBackend?: DecisionBackendConfig | null;
   /** True when the relay holds an AES-GCM sealed API key for the action-chain decision backend (plaintext is never returned). */
@@ -4923,26 +4870,11 @@ export type { AssistantAction, AssistantActionState, AssistantDeltaServerFrame }
 
 export type NoticeKind = "blocked" | "done" | "reminder";
 
-/** Detect a replaced prompt without placing its text, choice labels or session key in a deep link.
- * FNV-1a is a change detector only. The viewer still uses its normal authenticated connection. */
-export function noticeIdentity(a: Partial<Pick<Agent,
-  "sessionKey" | "turn" | "programPid" | "sessionClearedAt" | "status" | "statusSince" | "interaction" | "statusKind"
->>) {
-  if (!a.sessionKey && !a.programPid) return undefined;
-  const prompt = a.interaction;
-  const data = JSON.stringify([
-    a.sessionKey, a.programPid, a.sessionClearedAt, a.turn, a.status, a.statusSince, a.statusKind,
-    prompt?.kind, prompt?.prompt, prompt?.multiSelect, prompt?.choices?.map(c => [c.key, c.label]),
-  ]);
-  let hash = 0xcbf29ce484222325n;
-  for (let i = 0; i < data.length; i++) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
-  }
-  return hash.toString(36);
-}
+import type { NoticeCompletionEvidence } from "./noticeCompletion.ts";
+export * from "./noticeCompletion.ts";
 
 /** Something worth telling the person without being asked. */
-export interface Notice {
+export interface Notice extends NoticeCompletionEvidence {
   /** The instance and turn that triggered this notification. */
   targetIdentity?: string;
   id: string;
@@ -5267,6 +5199,7 @@ export interface AssistantItem {
   streaming?: boolean;
   action?: AssistantAction;
   connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
+  setupCard?: import("./pluginSetup.ts").PluginSetupCard;
   notice?: Notice;
   error?: boolean;
 }
@@ -6090,7 +6023,7 @@ export type StreamEvent =
 /** Client (host or viewer) -> relay. */
 export type ClientFrame =
   /** First frame from a host or viewer: what it can do and which build it runs. */
-  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; appBuild?: string; tools?: Device["tools"] }
+  | { type: "hello"; version: number; platform?: string; sources?: AgentSource[]; appVersion?: string; appBuild?: string; tools?: Device["tools"]; capabilities?: Device["capabilities"] }
   /** Host publishes its whole agent list (replaces the previous one). */
   | { type: "agents"; agents: Agent[] }
   /** Call a method on a host. `to` is the target deviceId. */
@@ -9423,47 +9356,6 @@ export function ownsSwitchReceipt(sw: {target?: ModelSwitchTarget; modelId?: str
     (matchesSwitchTarget(sw.target, agent) || (sw.modelId && sameModelId(sw.modelId, agent.model))));
 }
 
-/** Re-read after ambiguity, but do not re-send the write or let unrelated old state count as its receipt. */
-export async function runQueuedCodexSwitch(
-  sw: PendingSwitchState & {agentKey: string; modelId?: string; thinkingLevel?: string},
-  write: (params: RpcParams<"agent.setModel">) => Promise<RpcResult<"agent.setModel">>,
-  refresh: () => Promise<unknown>,
-): Promise<string | undefined> {
-  const {agentKey:agent, modelId, thinkingLevel, target} = sw;
-  let failure = "切换未确认";
-  try {
-    const result = await write({ agent, modelId, thinkingLevel, target });
-    if (isModelSwitchConfirmed({modelId: modelId ?? target?.model, thinkingLevel}, result)) return;
-  } catch (error) {
-    failure = (error as Error)?.message || "切换失败";
-  }
-  await refresh().catch(() => undefined);
-  return failure;
-}
-
-/** Legacy hosts may require a slash command. Never send it on an ambiguous RPC failure. */
-export async function runQueuedHarnessSwitch(
-  sw: { agentKey: string; harness: string; modelId?: string; thinkingLevel?: string },
-  write: (params: RpcParams<"agent.setModel">) => Promise<RpcResult<"agent.setModel">>,
-  send: (text: string) => Promise<unknown>,
-  read: () => Promise<Pick<AgentModelsResult, "currentModel" | "currentThinking">>,
-): Promise<string | undefined> {
-  const { agentKey: agent, modelId, thinkingLevel } = sw;
-  try {
-    const result = await write({ agent, modelId, thinkingLevel });
-    if (isModelSwitchConfirmed(sw, result)) return;
-  } catch (error) {
-    if ((error as { code?: string })?.code !== "unsupported") return (error as Error)?.message || "切换失败";
-    const { commands } = buildHarnessSwitchCommands(sw.harness, { modelId, thinkingLevel });
-    if (!commands.length) return (error as Error)?.message || "不支持切换";
-    try {
-      for (const cmd of commands) await send(cmd);
-    } catch (err) { return (err as Error)?.message || "切换失败"; }
-  }
-  const sample = await read().catch(() => undefined);
-  if (!sample || !isModelSelectionCurrent(sw, sample)) return "已提交，等待终端确认";
-}
-
 /** Coalesce queued changes without carrying an opt-in mode over to a different model. */
 export function mergeQueuedModelSwitch(
   prev: { modelId?: string; thinkingLevel?: string } | undefined,
@@ -9482,30 +9374,6 @@ export function mergeQueuedModelSwitch(
   const label = !combined && patch.label?.trim() ||
     [stripModelEffortSuffix(modelId), effort && `思考 ${effort}`].filter(Boolean).join(" · ") || "模型配置";
   return { modelId, thinkingLevel, label };
-}
-
-/** Compare only the dimensions selected by the user, preserving provider, variant and role. */
-export function isModelSelectionCurrent(
-  request: { modelId?: string; thinkingLevel?: string },
-  current: { currentModel?: string; currentThinking?: string },
-): boolean {
-  const model = request.modelId?.trim();
-  if (model?.startsWith("@")) return false;
-  // Hyphen suffixes (e.g. carbon-high) can name a variant, not a separate effort.
-  const explicit = (id?: string) => id && stripModelEffortSuffix(id) !== id.trim() ? extractModelExplicitEffort(id) : undefined;
-  const effort = request.thinkingLevel?.trim().toLowerCase() || explicit(model);
-  if (!model && !effort) return false;
-  if (model && (!current.currentModel || !sameModelId(model, current.currentModel))) return false;
-  const actual = current.currentThinking?.trim().toLowerCase() || explicit(current.currentModel);
-  return !effort || effort === actual;
-}
-
-/** A picker submission can precede the terminal repaint. Never echo the request as evidence. */
-export function isModelSwitchConfirmed(
-  request: Pick<RpcMethods["agent.setModel"]["params"], "modelId" | "thinkingLevel">,
-  result: Pick<RpcResult<"agent.setModel">, "application" | "currentModel" | "currentThinking">,
-): boolean {
-  return result.application === "observed" && isModelSelectionCurrent(request, result);
 }
 
 function splitModelSelector(raw: string): { model?: string; thinking?: string } {
@@ -9712,7 +9580,11 @@ export * from "./teaCrypto.ts";
 export * from "./teaDeviceGrant.ts";
 export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
-export * from "./onboardingRecommend.ts"; export * from "./pluginSdk.ts";
+export * from "./onboardingRecommend.ts";
+export * from "./pluginSdk.ts";
+export type { ComputerUseStatus } from "./computerUseStatus.ts";
+export { privateRpcPayload, safePrivateRpcError } from "./rpcPrivacy.ts";
+export { openCuRecoveryHint, openCuNeedsFreshObservation } from "./openCuRecovery.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";

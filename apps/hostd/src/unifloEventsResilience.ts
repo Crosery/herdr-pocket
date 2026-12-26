@@ -28,19 +28,42 @@ export interface CachedEventsPageEntry {
 
 const TRANSIENT_ERROR_RE =
   /\b(?:timed?\s*out|timeout|aborterror|econnreset|econnrefused|epipe|etimedout|eai_again|socket\s+hang\s+up|fetch\s+failed|und_err_|uniflo\s+events\s+cooldown)\b|(?::\s*5\d\d(?:\s|$)|\bHTTP\s+5\d\d\b)/i;
-const TERMINAL_NOT_FOUND_RE = /(?::\s*(?:404|410)(?:\s|$)|\bHTTP\s+(?:404|410)\b)/i;
+const TERMINAL_NOT_FOUND_RE = /(?::\s*(404|410)(?:\s|$)|\bHTTP\s+(404|410)\b)/i;
+
+function statusFromMessage(message: unknown): 404 | 410 | undefined {
+  const match = typeof message === "string" && TERMINAL_NOT_FOUND_RE.exec(message);
+  if (match) return (match[1] ?? match[2]) === "410" ? 410 : 404;
+}
+
+/** Do not log or retain a URL, cursor or response body. A recovered revision
+ * revokes the error too, including the microtasks between transport and RPC. */
+export class SessionRevisionMissing extends Error {
+  readonly status: 404 | 410;
+  readonly current: () => boolean;
+  constructor(status: 404 | 410, current: () => boolean) {
+    super("uniflo events: " + status);
+    this.status = status;
+    this.current = current;
+  }
+}
+
+export function terminalMissingStatus(err: unknown): 404 | 410 | undefined {
+  const seen = new Set<object>();
+  while (err && typeof err === "object" && !seen.has(err)) {
+    if (err instanceof SessionRevisionMissing && !err.current()) return;
+    const rec = err as { status?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.status === "number") return rec.status === 404 || rec.status === 410 ? rec.status : undefined;
+    const status = statusFromMessage(rec.message);
+    if (status) return status;
+    seen.add(err);
+    err = rec.cause;
+  }
+  return statusFromMessage(err);
+}
 
 /** True when an upstream Uniflo error indicates a permanently missing/deleted session (HTTP 404/410). */
 export function isTerminalNotFoundUnifloError(err: unknown): boolean {
-  if (!err) return false;
-  if (typeof err === "object") {
-    const rec = err as { status?: unknown; message?: unknown; cause?: unknown };
-    if (rec.status === 404 || rec.status === 410) return true;
-    if (typeof rec.message === "string" && TERMINAL_NOT_FOUND_RE.test(rec.message)) return true;
-    if (rec.cause && rec.cause !== err && isTerminalNotFoundUnifloError(rec.cause)) return true;
-    return false;
-  }
-  return typeof err === "string" && TERMINAL_NOT_FOUND_RE.test(err);
+  return terminalMissingStatus(err) !== undefined;
 }
 
 /**

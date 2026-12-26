@@ -69,8 +69,25 @@ export function dueTime(dueAt: number, now: number): { rel: string; abs: string 
   return { rel: `${Math.round(mins / (24 * 60))} 天后`, abs };
 }
 
+const ACTION_REQUIRED_TITLE_PREFIX_RE = /^\s*action\s+required\s*[|｜:：]\s*/i;
+
+/** Gently strips transient Codex terminal prefixes (`Action Required | ` / `Action Required: `) without hiding blocked status. */
+export function stripActionRequiredPrefix(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(ACTION_REQUIRED_TITLE_PREFIX_RE, "").trim();
+  return stripped || undefined;
+}
+
 export function agentTitle(a: Agent): string {
-  return unwrapEnvelopeTitle(a.title) || unwrapEnvelopeTitle(a.preview) || basename(a.cwd) || a.localId;
+  const title = unwrapEnvelopeTitle(a.title);
+  const cleanTitle = stripActionRequiredPrefix(title);
+  if (cleanTitle) return cleanTitle;
+  const preview = unwrapEnvelopeTitle(a.preview);
+  const cleanPreview = stripActionRequiredPrefix(preview);
+  if (cleanPreview) return cleanPreview;
+  return basename(a.cwd) || title || preview || a.localId;
 }
 
 export function agentSubtitle(a: Agent): string {

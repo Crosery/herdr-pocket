@@ -43,6 +43,7 @@ import { armWatchdog, blocksAutomaticUpgrade, confirmWatchdog, HostBusyError, pr
 import { binaryVersion, stageTool, secureUrl, type StageId } from "./stageTool.ts";
 import { inspectAppBundles, replaceAppBundles, stageDesktop } from "./stageDesktop.ts";
 import type { downloadWithResilience } from "./computerUseRuntime.ts";
+import { tryJoinUpdate } from "./toolUpdateAdmission.ts";
 import { defaultHcBin } from "./platform.ts";
 import { herdrAppPlaces, herdrAppVersion, releasesUrl } from "./upstream.ts";
 
@@ -430,6 +431,7 @@ export class ToolUpdateManager {
   private startupHandoff?: string;
   private draining?: Promise<void>;
   private activeJob: {
+    allowBusy: boolean;
     mode?: GuardedUpdateMode;
     snapshot: ToolUpdateJobSnapshot;
     donePromise: Promise<ToolUpdateJobSnapshot>;
@@ -565,6 +567,7 @@ export class ToolUpdateManager {
 
   async startOrJoinUpdate(
     opts: { targets?: HostToolId[]; waitMs?: number; mode?: GuardedUpdateMode; force?: boolean } = {},
+    contention: "reject" | "defer" = "reject",
   ): Promise<ToolUpdateJobSnapshot> {
     const now = this.deps.now ?? Date.now;
     const tools = this.deps.getTools();
@@ -578,39 +581,30 @@ export class ToolUpdateManager {
     if (opts.mode === "automatic" && dedupTargets.some((id) => !this.deps.automaticEnabled?.(id))) {
       throw new Error("这台电脑未开启自动安装");
     }
-    const active = this.activeJob;
-    if (active?.snapshot.running) {
-      if (active.mode !== opts.mode) throw new Error("正在执行另一种更新模式，请稍后重试");
-      const snap = active.snapshot;
-      // The fleet dispatcher can request hostd after its initial wait for other tools expires.
-      // Merge explicit requests into the same bounded queue; never admit a new target after hostd starts.
-      const additions = opts.targets?.length ? dedupTargets.filter((id) => !snap.targets.includes(id)) : [];
-      if (additions.length) {
-        if (snap.current === "hostd" || snap.completed.some((item) => item.id === "hostd")) {
-          throw new Error("hostd 正在升级，重连后请重试其他组件");
-        }
-        const pos = snap.targets.indexOf("hostd");
-        snap.targets.splice(pos < 0 ? snap.targets.length : pos, 0, ...additions.filter((id) => id !== "hostd"));
-        if (additions.includes("hostd")) {
-          snap.handoffId = randomUUID();
-          snap.targets.push("hostd");
-        }
-      }
-      return this.waitForJob(active, opts.waitMs ?? 2000);
-    }
-    if (this.handoffPending()) throw new Error("hostd 正在重启或验证回滚，请在核验完成后重试");
-    if (dedupTargets.length === 0) {
+    // RPC conflicts are terminal for this request, not a ticket to poll or an automatic retry.
+    // Internal schedulers keep strict admission so a refused write can never count as scheduled.
+    const notStarted = (reason?: string): ToolUpdateJobSnapshot => {
+      if (reason && contention === "reject") throw new Error(reason);
+      const at = now();
       return {
-        jobId: `tu-${randomUUID().slice(0, 8)}`,
+        jobId: `tu-idle-${randomUUID()}`,
         running: false,
-        targets: [],
-        completed: [],
+        targets: dedupTargets,
+        completed: reason ? dedupTargets.map((id) => ({ id, ok: false, status: "deferred", message: reason })) : [],
         tools: { ...tools, guard: this.guardState() },
         hostVersion: this.deps.hostVersion ?? VERSION,
-        startedAt: now(),
-        finishedAt: now(),
+        startedAt: at,
+        finishedAt: at,
       };
+    };
+    const allowBusy = opts.force === true && !opts.mode;
+    const active = this.activeJob;
+    if (active?.snapshot.running) {
+      const reason = tryJoinUpdate(active, { mode: opts.mode, allowBusy }, dedupTargets);
+      return reason ? notStarted(reason) : this.waitForJob(active, opts.waitMs ?? 2000);
     }
+    if (this.handoffPending()) return notStarted("hostd 正在重启或验证回滚，请在核验完成后重试");
+    if (dedupTargets.length === 0) return notStarted();
 
     // Move hostd last because updating hostd restarts this daemon process.
     dedupTargets.sort((a, b) => (a === "hostd" ? 1 : b === "hostd" ? -1 : 0));
@@ -627,9 +621,8 @@ export class ToolUpdateManager {
       startedAt: now(),
     };
 
-    const allowBusy = opts.force === true && !opts.mode;
     const donePromise = Promise.resolve().then(() => this.runJob(snap, opts.mode, allowBusy));
-    this.activeJob = { snapshot: snap, donePromise, mode: opts.mode };
+    this.activeJob = { snapshot: snap, donePromise, mode: opts.mode, allowBusy };
     return this.waitForJob(this.activeJob, opts.waitMs ?? 15_000);
   }
 

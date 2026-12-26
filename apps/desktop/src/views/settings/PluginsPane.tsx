@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,11 +26,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Stethoscope,
   Terminal,
   Trash2,
   Webhook,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -66,7 +65,8 @@ import {
   FileIconThemeStorePanel,
   ThemeStorePanel,
 } from "../../components/ThemeStorePanel";
-import { setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
+import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
+import { quotaAlertPrefsStore, setQuotaAlertsEnabled } from "../../lib/hostQuotasStore";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
 
 import { resolveInkSceneArt } from "../../lib/assistantAvatarStore";
@@ -85,7 +85,6 @@ import {
 } from "../../lib/assistant";
 import {
   BUILT_IN_XIAOYANG_IDS,
-  COMPUTER_USE_CLI_SNIPPETS,
   OPENCU_UPSTREAM,
   buildActionChainMarketplaceItem,
   buildComputerUseFallbackItem,
@@ -114,7 +113,15 @@ import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconT
 import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
-import { formatOpenCuCardMeta, resolveLiveOpenCuVersion } from "./openCuUiHelper";
+import { OpenCuZeroBurdenPanel } from "../../components/OpenCuZeroBurdenPanel";
+import {
+  createCuStatusRefreshCoalescer,
+  dispatchSetWindowMoveConsent,
+  formatOpenCuCardMeta,
+  resolveLiveOpenCuVersion,
+  type OpenCuRepairIntent,
+  type OpenCuStatusLike,
+} from "./openCuUiHelper";
 import {
   SdkPluginCenterSection,
   SdkPluginDetailView,
@@ -134,82 +141,45 @@ const TAG_STYLE: CSSProperties = {
 };
 
 const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
-  globe: Globe,
-  monitor: Monitor,
-  terminal: Terminal,
-  database: Database,
-  "folder-search": FolderSearch,
-  "book-open": BookOpen,
-  webhook: Webhook,
-  bell: Bell,
-  code: Code,
-  "shield-alert": ShieldAlert,
-  "file-text": FileText,
-  sparkles: Sparkles,
-  blocks: Blocks,
+  globe: Globe, monitor: Monitor, terminal: Terminal, database: Database,
+  "folder-search": FolderSearch, "book-open": BookOpen, webhook: Webhook, bell: Bell,
+  code: Code, "shield-alert": ShieldAlert, "file-text": FileText, sparkles: Sparkles, blocks: Blocks,
 };
 
-/** Built-in Agent & Harness workflow plugins configurable locally on desktop/mobile. */
-const AGENT_WORKFLOW_PLUGINS_KEY = "herdr-pocket-workflow-plugins-v1";
-const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
-  id: string;
-  title: string;
-  about: string;
-  icon: typeof Globe;
-  defaultOn: boolean;
-}> = [
-  {
-    id: "hrp-task-bridge",
-    title: "HRP 任务协同桥接",
-    about: "任务一键派发与快捷入单",
-    icon: Sparkles,
-    defaultOn: true,
-  },
-  {
-    id: "auto-resume-guard",
-    title: "临时错误自动续跑",
-    about: "限流断网自动续跑，鉴权即停",
-    icon: RefreshCw,
-    defaultOn: true,
-  },
-  {
-    id: "sleeping-click-to-resume",
-    title: "点击休眠会话自动唤醒",
-    about: "点开休眠会话即自动唤醒",
-    icon: RefreshCw,
-    defaultOn: true,
-  },
-  {
-    id: "swarm-hive-orchestrator",
-    title: "Antigravity 工蜂群协同",
-    about: "侧栏工蜂树与拓扑视图",
-    icon: Blocks,
-    defaultOn: true,
-  },
-  {
-    id: "quota-spend-sentinel",
-    title: "多机额度与 API 花费哨兵",
-    about: "统计多机订阅额度与花费",
-    icon: ShieldCheck,
-    defaultOn: true,
-  },
+export type AgentWorkflowBinding =
+  | { kind: "client-config"; key: "experimental.hrpAutoCollab" | "experimental.swarmHiveView" | "experimental.dshTuiAdapter" }
+  | { kind: "auto-resume-default" }
+  | { kind: "auto-wake-sleeping" }
+  | { kind: "quota-alerts" }
+  | { kind: "builtin-readonly"; targetSection: "machines" | "quotas" | "look"; actionLabel: string };
+
+export interface AgentWorkflowPluginSpec {
+  id: string; title: string; about: string; icon: typeof Globe;
+  binding: AgentWorkflowBinding; targetSection?: "machines" | "quotas" | "look";
+}
+
+/** Built-in Agent & Harness workflow packs backed strictly by real runtime config/store consumers. */
+export const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<AgentWorkflowPluginSpec> = [
+  { id: "hrp-task-bridge", title: "HRP 自动跨会话协作", about: "跨会话技能同步与任务派发", icon: Sparkles, binding: { kind: "client-config", key: "experimental.hrpAutoCollab" }, targetSection: "machines" },
+  { id: "auto-resume-guard", title: "临时错误自动续跑", about: "限流断网自动续跑，鉴权即停", icon: RefreshCw, binding: { kind: "auto-resume-default" } },
+  { id: "sleeping-click-to-resume", title: "点击休眠会话自动唤醒", about: "点开休眠会话即自动唤醒", icon: RefreshCw, binding: { kind: "auto-wake-sleeping" } },
+  { id: "swarm-hive-orchestrator", title: "Antigravity 工蜂群协同", about: "侧栏工蜂树与拓扑视图", icon: Blocks, binding: { kind: "client-config", key: "experimental.swarmHiveView" }, targetSection: "machines" },
+  { id: "quota-spend-sentinel", title: "多机额度与 API 花费哨兵", about: "监控多机订阅额度与预警", icon: ShieldCheck, binding: { kind: "quota-alerts" }, targetSection: "quotas" },
 ];
 
-function loadWorkflowPluginPrefs(): Record<string, boolean> {
-  const defaults: Record<string, boolean> = {};
-  for (const p of AGENT_WORKFLOW_PLUGINS) defaults[p.id] = p.defaultOn;
-  if (typeof localStorage === "undefined") return defaults;
-  try {
-    const raw = localStorage.getItem(AGENT_WORKFLOW_PLUGINS_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    for (const p of AGENT_WORKFLOW_PLUGINS) {
-      if (typeof parsed[p.id] === "boolean") defaults[p.id] = parsed[p.id] as boolean;
-    }
-  } catch {
-    // ignore
-  }
-  return defaults;
+export function resolveAgentWorkflowCardState(
+  spec: Pick<AgentWorkflowPluginSpec, "binding">,
+  state: { hrpAutoCollab: boolean; swarmHiveView: boolean; dshTuiAdapter: boolean; autoResumeDefault: boolean; autoWakeSleeping: boolean; quotaAlertsEnabled: boolean },
+): { interactive: boolean; enabled: boolean; statusLabel: string } {
+  const b = spec.binding;
+  if (b.kind === "builtin-readonly") return { interactive: false, enabled: true, statusLabel: "内置能力" };
+  const enabled =
+    b.kind === "client-config"
+      ? (b.key === "experimental.hrpAutoCollab" ? state.hrpAutoCollab : b.key === "experimental.swarmHiveView" ? state.swarmHiveView : state.dshTuiAdapter)
+      : b.kind === "auto-resume-default" ? state.autoResumeDefault
+      : b.kind === "auto-wake-sleeping" ? state.autoWakeSleeping
+      : state.quotaAlertsEnabled;
+  return { interactive: true, enabled, statusLabel: enabled ? "已启用" : "已停用" };
 }
 
 const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
@@ -302,6 +272,7 @@ function persistCuStatusMap(map: ReadonlyMap<string, RpcResult<"cu.status">>): v
 
 let cachedCefStatus: CefRuntimeInstallStatus | null = loadPersistedCefStatus();
 const cachedCuStatusByHost = loadPersistedCuStatusMap();
+const desktopCuFollowUpCoalescer = createCuStatusRefreshCoalescer<RpcResult<"cu.status"> & OpenCuStatusLike>();
 let prewarmInflight: Promise<void> | null = null;
 
 function readCachedCefStatus(): CefRuntimeInstallStatus | null {
@@ -442,11 +413,13 @@ export function PluginsPane({
   hidePageTitle = false,
   initialTab = "all",
   initialExpandedId = null,
+  headerActionsContainer = null,
 }: {
   embedded?: boolean;
   hidePageTitle?: boolean;
   initialTab?: MarketplaceTab;
   initialExpandedId?: string | null;
+  headerActionsContainer?: HTMLElement | null;
 } = {}) {
   const toast = useToast();
   const cfg = useClientConfig();
@@ -481,10 +454,13 @@ export function PluginsPane({
   const [cuStatusError, setCuStatusError] = useState<string | null>(null);
   const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
   const [cuSetupNote, setCuSetupNote] = useState<string | null>(null);
-  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
+  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | "consent" | null>(null);
+  const [windowMoveConsentFallbackByHost, setWindowMoveConsentFallbackByHost] = useState<Record<string, boolean>>({});
+  const [windowMoveConsentNotice, setWindowMoveConsentNotice] = useState<string | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const lastOpenedTriggerKeyRef = useRef<string | null>(null);
+  const savedScrollTopRef = useRef<number | null>(null); const prevDetailRef = useRef<string | null>(null);
   const webhookSectionRef = useRef<HTMLDivElement>(null);
   const webhookFormRef = useRef<HTMLDivElement>(null);
   const cuStatusSeqRef = useRef(0);
@@ -499,23 +475,48 @@ export function PluginsPane({
   const [hrpSkillBusy, setHrpSkillBusy] = useState(false);
   const [actionChainModalOpen, setActionChainModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
-  const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
+  const autoResumeDefault = autoResumeStore.use((s) => s.defaultEnabled);
+  const autoWakeSleeping = autoResumeStore.use((s) => s.autoWakeSleepingOnOpen);
+  const quotaAlertsEnabled = quotaAlertPrefsStore.use((s) => s.alertsEnabled);
+  const workflowRuntimeState = useMemo(
+    () => ({
+      hrpAutoCollab: cfg.experimental?.hrpAutoCollab !== false,
+      swarmHiveView: cfg.experimental?.swarmHiveView !== false,
+      dshTuiAdapter: cfg.experimental?.dshTuiAdapter !== false,
+      autoResumeDefault,
+      autoWakeSleeping,
+      quotaAlertsEnabled,
+    }),
+    [autoResumeDefault, autoWakeSleeping, cfg.experimental?.dshTuiAdapter, cfg.experimental?.hrpAutoCollab, cfg.experimental?.swarmHiveView, quotaAlertsEnabled],
+  );
 
-  const toggleWorkflowPlugin = (id: string, next: boolean) => {
-    if (id === "auto-resume-guard") setDefaultAutoResumeEnabled(next);
-    if (id === "sleeping-click-to-resume") setAutoWakeSleepingOnOpen(next);
-    setWorkflowPluginState((prev) => {
-      const updated = { ...prev, [id]: next };
-      if (typeof localStorage !== "undefined") {
-        try {
-          localStorage.setItem(AGENT_WORKFLOW_PLUGINS_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
+  const toggleWorkflowPlugin = useCallback(
+    async (item: AgentWorkflowPluginSpec, next: boolean) => {
+      try {
+        switch (item.binding.kind) {
+          case "client-config":
+            await setConfig(item.binding.key, next);
+            break;
+          case "auto-resume-default":
+            setDefaultAutoResumeEnabled(next);
+            break;
+          case "auto-wake-sleeping":
+            setAutoWakeSleepingOnOpen(next);
+            break;
+          case "quota-alerts":
+            setQuotaAlertsEnabled(next);
+            break;
+          case "builtin-readonly":
+            openSettingsFrame(item.binding.targetSection);
+            return;
         }
+        toast(`${item.title}已${next ? "启用" : "停用"}`);
+      } catch (err) {
+        toast((err as Error).message || "更新开关失败", true);
       }
-      return updated;
-    });
-  };
+    },
+    [toast],
+  );
 
   const markPluginBusy = useCallback((id: string, on: boolean) => {
     if (on) busyIdsRef.current.add(id);
@@ -552,14 +553,17 @@ export function PluginsPane({
       }
       if (!silent) setCuBusy("status");
       try {
-        const res = await rpcCall(hostId, "cu.status", { includeDevices: true }, 12_000);
+        const params = (!silent ? { includeDevices: true, forceRefresh: true } : { includeDevices: true }) as {
+          includeDevices?: boolean;
+        };
+        const res = (await rpcCall(hostId, "cu.status", params, 12_000)) as (RpcResult<"cu.status"> & OpenCuStatusLike) | null;
         if (cuStatusSeqRef.current !== seq) return;
         if (!res || typeof res !== "object" || typeof res.platform !== "string") {
           setCuStatus(null);
           setCuStatusError("当前主机尚未升级到支持 OpenCU 的版本");
           return;
         }
-        const normalized: RpcResult<"cu.status"> = {
+        const normalized: RpcResult<"cu.status"> & OpenCuStatusLike = {
           ...res,
           sessions: Array.isArray(res.sessions) ? res.sessions : [],
           devices: Array.isArray(res.devices) ? res.devices : undefined,
@@ -567,6 +571,37 @@ export function PluginsPane({
         writeCachedCuStatus(hostId, normalized);
         setCuStatus((prev) => (isSameSerializedStatus(prev, normalized) ? prev : normalized));
         setCuStatusError(null);
+        if (normalized.refreshing === true) {
+          void desktopCuFollowUpCoalescer
+            .runForceRefresh(hostId, async () => {
+              const rawCall = rpcCall as unknown as (
+                to: string,
+                method: string,
+                p: Record<string, unknown>,
+                timeoutMs?: number,
+              ) => Promise<unknown>;
+              const fresh = (await rawCall(hostId, "cu.status", { includeDevices: true, forceRefresh: true }, 12_000)) as
+                | (RpcResult<"cu.status"> & OpenCuStatusLike)
+                | null;
+              if (!fresh || typeof fresh !== "object" || typeof fresh.platform !== "string") return null;
+              return {
+                ...fresh,
+                sessions: Array.isArray(fresh.sessions) ? fresh.sessions : [],
+                devices: Array.isArray(fresh.devices) ? fresh.devices : undefined,
+              };
+            })
+            .then((fresh) => {
+              if (cuStatusSeqRef.current !== seq) return;
+              if (fresh) {
+                writeCachedCuStatus(hostId, fresh);
+                setCuStatus((prev) => (isSameSerializedStatus(prev, fresh) ? prev : fresh));
+              } else {
+                setCuStatus((prev) =>
+                  prev && (prev as OpenCuStatusLike).refreshing ? ({ ...prev, refreshing: false } as RpcResult<"cu.status">) : prev,
+                );
+              }
+            });
+        }
       } catch (e) {
         if (cuStatusSeqRef.current !== seq) return;
         setCuStatus(null);
@@ -802,12 +837,13 @@ export function PluginsPane({
   const filteredWorkflowPlugins = useMemo(
     () =>
       AGENT_WORKFLOW_PLUGINS.filter((item) => {
-        if (tab === "installed" && (workflowPluginState[item.id] ?? item.defaultOn) !== true) {
+        const resolved = resolveAgentWorkflowCardState(item, workflowRuntimeState);
+        if (tab === "installed" && !resolved.enabled) {
           return false;
         }
         return matchesQuery(`${item.id} ${item.title} ${item.about} 智能体协同 智能体专用`);
       }),
-    [queryWords, tab, workflowPluginState],
+    [queryWords, tab, workflowRuntimeState],
   );
 
   const { sharedCapabilityPlugins, notificationPlugins, extraAssistantStorePlugins, extraAgentStorePlugins } = useMemo(() => {
@@ -1215,6 +1251,71 @@ export function PluginsPane({
     }
   };
 
+  const handleEnableAndReadyOpenCu = async () => {
+    if (!targetCuHostId || !targetCuHostOnline) {
+      toast("请先连接在线主机再开启桌面操控", true);
+      return;
+    }
+    const isEnabled = isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse;
+    if (!isEnabled) {
+      await handleToggleCuHostEnabled(true);
+    }
+    if (!cuStatus?.installed) {
+      await handleInstallOpenCuRuntime(false);
+      return;
+    }
+    const doc = await rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS).catch(() => null);
+    if (doc) {
+      setCuDoctor(doc);
+      if (!isRemoteCuHost && hasPendingCuSetup(doc)) {
+        await handleSetupOpenCu("all", true);
+        return;
+      }
+    }
+    await refreshCuStatus(targetCuHostId, true);
+  };
+
+  const handleRepairOpenCu = async (intent: OpenCuRepairIntent) => {
+    if (intent === "install" || intent === "update") {
+      await handleInstallOpenCuRuntime(true);
+    } else if (intent === "setup") {
+      await handleSetupOpenCu("all", true);
+    } else {
+      await handleDoctorOpenCu();
+      await refreshCuStatus(targetCuHostId, true);
+    }
+  };
+
+  const handleToggleWindowMoveConsent = async (next: boolean) => {
+    setCuBusy("consent");
+    try {
+      const rawCall = rpcCall as unknown as (
+        to: string,
+        method: string,
+        params: Record<string, unknown>,
+        timeoutMs?: number,
+      ) => Promise<unknown>;
+      const res = await dispatchSetWindowMoveConsent({
+        hostId: targetCuHostId,
+        hostOnline: targetCuHostOnline,
+        windowMoveConsentAlways: next,
+        callRpc: rawCall,
+      });
+      setWindowMoveConsentNotice(res.notice);
+      toast(res.notice, !res.ok && res.supported);
+      if (res.ok && typeof res.windowMoveConsentAlways === "boolean" && targetCuHostId) {
+        const confirmed = res.windowMoveConsentAlways;
+        setWindowMoveConsentFallbackByHost((prev) => ({ ...prev, [targetCuHostId]: confirmed }));
+        setCuStatus((prev) =>
+          prev ? ({ ...prev, windowMoveConsentAlways: confirmed } as RpcResult<"cu.status">) : prev,
+        );
+        void refreshCuStatus(targetCuHostId, true);
+      }
+    } finally {
+      setCuBusy(null);
+    }
+  };
+
   const cuNeedsSetup = useMemo(() => hasPendingCuSetup(cuDoctor), [cuDoctor]);
 
   // Automatically inspect OpenCU permissions when opening the modal on an installed host.
@@ -1409,24 +1510,26 @@ export function PluginsPane({
     () => (activeSdkPluginId ? getOfficialAssistantPluginMeta(activeSdkPluginId) ?? null : null),
     [activeSdkPluginId],
   );
+  const captureListScroll = useCallback(() => {
+    const scroller = rootRef.current?.closest?.(".sf-body");
+    if (scroller) savedScrollTopRef.current = scroller.scrollTop;
+  }, []);
   const openSdkPluginDetail = useCallback(
     (id: AssistantPluginId) => {
+      if (!activeSdkPluginId) captureListScroll();
       lastOpenedTriggerKeyRef.current = `sdk:${id}`;
       sdkController.resetDraft(id);
       setActiveSdkPluginId(id);
     },
-    [sdkController],
+    [activeSdkPluginId, captureListScroll, sdkController],
   );
   const openPackDetail = useCallback((item: PluginMarketplaceItem) => {
+    captureListScroll();
     lastOpenedTriggerKeyRef.current = `ext:${item.id}`;
-    if (isActionChainPlugin(item)) {
-      setActionChainModalOpen(true);
-    } else if (isComputerUsePlugin(item)) {
-      setCuModalOpen(true);
-    } else if (isAiBrowserPlugin(item)) {
-      setCliModalOpen(true);
-    }
-  }, []);
+    if (isActionChainPlugin(item)) setActionChainModalOpen(true);
+    else if (isComputerUsePlugin(item)) setCuModalOpen(true);
+    else if (isAiBrowserPlugin(item)) setCliModalOpen(true);
+  }, [captureListScroll]);
   const openWebhookTemplate = useCallback(
     (item: PluginMarketplaceItem) => {
       if (!server) {
@@ -1469,19 +1572,24 @@ export function PluginsPane({
     setCliModalOpen(false);
     setActionChainModalOpen(false);
     setActiveSdkPluginId(null);
-    if (restoreFocus && lastOpenedTriggerKeyRef.current) {
-      const targetKey = lastOpenedTriggerKeyRef.current;
-      requestAnimationFrame(() => {
-        const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
-        if (!triggers) return;
-        for (const el of triggers) {
-          if (el.dataset.cardTrigger === targetKey) {
-            el.focus();
-            break;
-          }
+    const savedScroll = savedScrollTopRef.current;
+    const targetKey = restoreFocus ? lastOpenedTriggerKeyRef.current : null;
+    requestAnimationFrame(() => {
+      const scroller = rootRef.current?.closest?.(".sf-body");
+      if (scroller && typeof savedScroll === "number") {
+        scroller.scrollTop = savedScroll;
+        savedScrollTopRef.current = null;
+      }
+      if (!targetKey) return;
+      const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
+      if (!triggers) return;
+      for (const el of triggers) {
+        if (el.dataset.cardTrigger === targetKey) {
+          el.focus({ preventScroll: true });
+          break;
         }
-      });
-    }
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -1493,9 +1601,15 @@ export function PluginsPane({
   }, [initialExpandedId]);
 
   useEffect(() => {
+    const prev = prevDetailRef.current;
+    prevDetailRef.current = activeDetail;
     const scroller = rootRef.current?.closest?.(".sf-body");
-    if (scroller && typeof scroller.scrollTo === "function") {
+    if (!scroller || typeof scroller.scrollTo !== "function") return;
+    if (activeDetail) {
       scroller.scrollTo({ top: 0 });
+    } else if (prev && typeof savedScrollTopRef.current === "number") {
+      const y = savedScrollTopRef.current;
+      requestAnimationFrame(() => { scroller.scrollTop = y; savedScrollTopRef.current = null; });
     }
   }, [activeDetail, activeSdkPluginId]);
 
@@ -1533,7 +1647,7 @@ export function PluginsPane({
     if (cfg.plugins.computerUse) installedPackIds.add("computer-use");
     if (actionChainState.installed) installedPackIds.add(ACTION_CHAIN_PLUGIN_ID);
     const enabledWorkflows = AGENT_WORKFLOW_PLUGINS.filter(
-      (item) => (workflowPluginState[item.id] ?? item.defaultOn) === true,
+      (item) => resolveAgentWorkflowCardState(item, workflowRuntimeState).enabled,
     ).length;
     const installedThemes = availableThemes(ts).length;
     const installedAgentIcons = availableAgentIconThemes(agentIconState).length;
@@ -1555,7 +1669,7 @@ export function PluginsPane({
     plugins,
     ps.installed,
     ts,
-    workflowPluginState,
+    workflowRuntimeState,
   ]);
 
   const renderDetailBar = () => (
@@ -1806,6 +1920,21 @@ export function PluginsPane({
     </div>
   );
 
+  const dockHeaderInFrame = Boolean(hidePageTitle && headerActionsContainer && typeof document !== "undefined");
+  const marketplaceHeaderNode = (
+    <header className={`mkt-page-header${dockHeaderInFrame ? " is-in-frame-head" : ""}`} data-testid="marketplace-header">
+      {!embedded && !hidePageTitle ? <div className="mkt-page-header-copy"><h2 className="mkt-page-title">扩展市场</h2></div> : null}
+      <div className="mkt-page-header-actions">
+        <button type="button" className="mkt-header-outline-btn" data-testid="marketplace-add-source-btn" onClick={() => setTab("sources")}>
+          <Plus size={13.5} aria-hidden="true" /><span>添加扩展源</span>
+        </button>
+        <button type="button" className={`mkt-header-icon-btn${loadingCatalog ? " is-spinning" : ""}`} data-testid="marketplace-refresh-btn" title="刷新扩展目录" aria-label="刷新扩展目录" disabled={loadingCatalog} onClick={() => void refreshAllThemeSources()}>
+          <RefreshCw size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+  );
+
   return (
     <div ref={rootRef} className={embedded ? "ext-mkt" : "pane ext-mkt"}>
       {activeDetail === "sdk-plugin" && activeSdkPlugin ? (
@@ -1823,57 +1952,12 @@ export function PluginsPane({
       ) : null}
       {!activeDetail ? (
         <div className="mkt-list-shell">
-          <header className="mkt-page-header" data-testid="marketplace-header">
-            {!embedded && !hidePageTitle ? (
-              <div className="mkt-page-header-copy">
-                <h2 className="mkt-page-title">扩展市场</h2>
-              </div>
-            ) : null}
-            <div className="mkt-page-header-actions">
-              <button
-                type="button"
-                className="mkt-header-outline-btn"
-                data-testid="marketplace-add-source-btn"
-                onClick={() => setTab("sources")}
-              >
-                <Plus size={13.5} aria-hidden="true" />
-                <span>添加扩展源</span>
-              </button>
-              <button
-                type="button"
-                className={`mkt-header-icon-btn${loadingCatalog ? " is-spinning" : ""}`}
-                data-testid="marketplace-refresh-btn"
-                title="刷新扩展目录"
-                aria-label="刷新扩展目录"
-                disabled={loadingCatalog}
-                onClick={() => void refreshAllThemeSources()}
-              >
-                <RefreshCw size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </header>
+          {dockHeaderInFrame && headerActionsContainer ? createPortal(marketplaceHeaderNode, headerActionsContainer) : marketplaceHeaderNode}
 
           <div className="ext-mkt-head" data-testid="marketplace-toolbar">
             <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
-              {(
-                [
-                  ["all", "全部"],
-                  ["themes", "主题"],
-                  ["icon-themes", "图标主题"],
-                  ["plugins", "插件"],
-                  ["installed", "已安装"],
-                  ["sources", "扩展源"],
-                ] as const
-              ).map(([v, label]) => (
-                <button
-                  key={v}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === v}
-                  className={tab === v ? "active" : ""}
-                  data-count={v === "installed" ? String(installedTabCount) : undefined}
-                  onClick={() => setTab(v)}
-                >
+              {([["all", "全部"], ["themes", "主题"], ["icon-themes", "图标主题"], ["plugins", "插件"], ["installed", "已安装"], ["sources", "扩展源"]] as const).map(([v, label]) => (
+                <button key={v} type="button" role="tab" aria-selected={tab === v} className={tab === v ? "active" : ""} data-count={v === "installed" ? String(installedTabCount) : undefined} onClick={() => setTab(v)}>
                   {label}
                 </button>
               ))}
@@ -1909,7 +1993,7 @@ export function PluginsPane({
             <div className="mkt-audience-bar" data-testid="marketplace-audience-filter" role="group" aria-label="按使用对象筛选插件">
               {(
                 [
-                  ["all", "全部插件", audienceCounts.all, LayoutGrid],
+                  ["all", "不限对象", audienceCounts.all, LayoutGrid],
                   ["assistant", "小羊专属", audienceCounts.assistant, Sparkles],
                   ["shared", "智能体与小羊通用", audienceCounts.shared, Layers],
                   ["agent", "智能体协同", audienceCounts.agent, ShieldCheck],
@@ -2070,54 +2154,45 @@ export function PluginsPane({
                       ? renderGalleryPackCardNodes(extraAgentStorePlugins, { label: "协同守护", Icon: ShieldCheck })
                       : null}
                     {filteredWorkflowPlugins.map((item) => {
-                      const checked = workflowPluginState[item.id] ?? item.defaultOn;
-                      const onToggle = (next: boolean) => {
-                        toggleWorkflowPlugin(item.id, next);
-                        toast(`${item.title}已${next ? "启用" : "停用"}`);
+                      const state = resolveAgentWorkflowCardState(item, workflowRuntimeState);
+                      const checked = state.enabled;
+                      const readonlyBinding = item.binding.kind === "builtin-readonly" ? item.binding : null;
+                      const onToggle = (next: boolean) => { void toggleWorkflowPlugin(item, next); };
+                      const onCardTitleClick = () => {
+                        if (readonlyBinding) openSettingsFrame(readonlyBinding.targetSection);
+                        else onToggle(!checked);
                       };
                       return (
-                        <article
-                          key={item.id}
-                          role="listitem"
-                          className={`mkt-card${checked ? " is-installed" : ""}`}
-                          data-testid={`agent-workflow-card-${item.id}`}
-                        >
-                          <PluginCoverArt
-                            pluginId={item.id}
-                            category="workflow"
-                            badgeLabel={checked ? "已启用" : null}
-                            badgeTone="active"
-                          />
+                        <article key={item.id} role="listitem" className={`mkt-card${checked ? " is-installed" : ""}`} data-testid={`agent-workflow-card-${item.id}`}>
+                          <PluginCoverArt pluginId={item.id} category="workflow" badgeLabel={readonlyBinding ? "内置能力" : checked ? "已启用" : null} badgeTone="active" />
                           <div className="mkt-card-body">
                             <div className="mkt-card-title-row">
                               <h4 className="mkt-card-title">
-                                <button
-                                  type="button"
-                                  className="mkt-card-open-hit"
-                                  onClick={() => onToggle(!checked)}
-                                >
-                                  {item.title}
-                                </button>
+                                <button type="button" className="mkt-card-open-hit" onClick={onCardTitleClick}>{item.title}</button>
                               </h4>
                               <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                             </div>
-                            <div className="mkt-card-meta">官方</div>
-                            <p className="mkt-card-desc" title={item.about}>
-                              {item.about}
-                            </p>
+                            <div className="mkt-card-meta">{readonlyBinding ? "官方 · 内置能力" : "官方"}</div>
+                            <p className="mkt-card-desc" title={item.about}>{item.about}</p>
                             <div className="mkt-card-foot">
                               {hasSearchQuery ? (
-                                <span className="mkt-cat-chip">
-                                  <ShieldCheck size={11} aria-hidden="true" />
-                                  <span className="truncate">协同守护</span>
-                                </span>
+                                <span className="mkt-cat-chip"><ShieldCheck size={11} aria-hidden="true" /><span className="truncate">协同守护</span></span>
                               ) : null}
                               <div className="mkt-card-actions">
-                                <PocketSwitch
-                                  checked={checked}
-                                  label={item.title}
-                                  onCheckedChange={onToggle}
-                                />
+                                {readonlyBinding ? (
+                                  <button type="button" className="mkt-card-btn is-compact" data-testid={`agent-workflow-goto-${item.id}`} onClick={() => openSettingsFrame(readonlyBinding.targetSection)}>
+                                    {readonlyBinding.actionLabel}
+                                  </button>
+                                ) : (
+                                  <>
+                                    {item.targetSection ? (
+                                      <button type="button" className="mkt-card-btn is-compact" data-testid={`agent-workflow-goto-${item.id}`} onClick={() => openSettingsFrame(item.targetSection!)}>
+                                        前往
+                                      </button>
+                                    ) : null}
+                                    <PocketSwitch checked={checked} label={item.title} data-testid={`agent-workflow-switch-${item.id}`} onCheckedChange={onToggle} />
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2340,297 +2415,50 @@ export function PluginsPane({
               上游仓库
             </PocketButton>
           </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <PocketCard>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>主机运行时状态</span>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {hostDevices.length > 1 ? (
-                    <PocketSelect
-                      size="sm"
-                      ariaLabel="选择 OpenCU 目标主机"
-                      value={targetCuHostId}
-                      options={hostDevices.map((d) => ({
-                        value: d.id,
-                        label: d.name || d.id,
-                        badge: d.id === localHostId ? "本机" : d.online ? "在线" : "离线",
-                      }))}
-                      onValueChange={(id) => {
-                        setSelectedCuHostId(id);
-                        setCuDoctor(null);
-                      }}
-                    />
-                  ) : targetCuHost ? (
-                    <PocketBadge tone={targetCuHostOnline ? "mint" : "neutral"}>
-                      {targetCuHost.name || targetCuHost.id}{targetCuHostOnline ? " · 在线" : " · 离线"}
-                    </PocketBadge>
-                  ) : (
-                    <PocketBadge tone="neutral">未连接主机</PocketBadge>
-                  )}
-                  <PocketSwitch
-                    checked={isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse}
-                    disabled={busyIds.has("computer-use") || cuBusy !== null || (isRemoteCuHost && !targetCuHostOnline)}
-                    label="启用跨端桌面操控 (OpenCU)"
-                    onCheckedChange={(v) => void handleToggleCuHostEnabled(v)}
-                  />
-                </div>
-              </div>
-
-              {cuStatus ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)" }}>
-                  <div data-testid="opencu-runtime-badges" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <PocketBadge tone={cuStatus.installed ? "mint" : "neutral"}>
-                      {cuStatus.installed ? `已安装 v${resolveLiveOpenCuVersion(cuStatus, OPENCU_UPSTREAM.version)}` : "运行时未安装"}
-                    </PocketBadge>
-                    {cuStatus.runtimeMode === "pure-swift" ? <PocketBadge tone="mint">原生 Swift 引擎</PocketBadge> : null}
-                    {cuStatus.autoUpdateEnabled !== false && cuStatus.source !== "system" ? <PocketBadge tone="sky">自动跟随上游最新</PocketBadge> : null}
-                    {cuStatus.updateAvailable && cuStatus.latestVersion ? (
-                      <PocketBadge tone="warn">可更新至 v{cuStatus.latestVersion.replace(/^v+/i, "")}</PocketBadge>
-                    ) : null}
-                    <PocketBadge tone="neutral">{cuStatus.platform}/{cuStatus.arch}</PocketBadge>
-                    {cuStatus.backgroundControlSupported ? <PocketBadge tone="sky">后台控制</PocketBadge> : null}
-                    {cuStatus.agentDesktopSupported ? <PocketBadge tone="sky">虚拟桌面</PocketBadge> : null}
-                    {cuStatus.androidAdbAvailable ? <PocketBadge tone="sky">Android ADB</PocketBadge> : null}
-                    {Array.isArray(cuStatus.sessions) && cuStatus.sessions.length > 0 ? <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge> : null}
-                  </div>
-                  {cuStatus.installPath ? (
-                    <div className="mono truncate" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }} title={cuStatus.installPath}>
-                      {cuStatus.installPath}
-                    </div>
-                  ) : null}
-                  {cuStatus.note ? <div>{cuStatus.note}</div> : null}
-                </div>
-              ) : (
-                <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--faint)" }}>
-                  {!targetCuHostOnline ? "请先连接在线主机，再查看或安装 OpenCU 外部运行时。" : cuStatusError ? `状态查询提示：${cuStatusError}` : "正在检查主机 OpenCU 运行时状态…"}
-                </div>
-              )}
-
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <PocketButton
-                  size="sm"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void handleInstallOpenCuRuntime(Boolean(cuStatus?.installed))}
-                >
-                  <Download size={13} />
-                  {cuBusy === "install"
-                    ? "安装中…"
-                    : cuStatus?.updateAvailable && cuStatus?.latestVersion
-                      ? `一键更新至 v${cuStatus.latestVersion.replace(/^v+/i, "")}`
-                      : cuStatus?.installed
-                        ? "更新 OpenCU 运行时"
-                        : "安装 OpenCU 运行时"}
-                </PocketButton>
-                {cuStatus?.installed ? (
-                  <PocketButton
-                    size="sm"
-                    variant={cuNeedsSetup ? "primary" : "soft"}
-                    disabled={cuBusy !== null || !targetCuHostOnline}
-                    onClick={() => void handleSetupOpenCu("all", true)}
-                  >
-                    <Wrench size={13} />
-                    {cuBusy === "setup" ? "启动授权中…" : "权限授权 / Setup"}
-                  </PocketButton>
-                ) : null}
-                <PocketButton
-                  size="sm"
-                  variant="soft"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void handleDoctorOpenCu()}
-                >
-                  <Stethoscope size={13} />
-                  {cuBusy === "doctor" ? "诊断中…" : "环境诊断"}
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void refreshCuStatus(targetCuHostId, false)}
-                >
-                  <RefreshCw size={13} />
-                  刷新状态
-                </PocketButton>
-              </div>
-            </div>
-          </PocketCard>
-
-          {cuStatus?.installed && (cuStatus.platform === "macos" || cuStatus.platform === "windows" || cuNeedsSetup) ? (
-            <PocketCard soft>
-              <div data-testid="opencu-setup-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                    {cuNeedsSetup ? <ShieldAlert size={14} style={{ color: "var(--accent-text)" }} /> : <ShieldCheck size={14} style={{ color: "var(--mint-text)" }} />}
-                    权限授权与初始化 (Setup)
-                  </span>
-                  <PocketBadge tone={cuNeedsSetup ? "warn" : "mint"}>
-                    {cuNeedsSetup ? "等待系统授权 · 自动检测中" : "权限已就绪"}
-                  </PocketBadge>
-                </div>
-                <div style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
-                  {cuSetupNote ||
-                    (cuStatus.platform === "macos"
-                      ? "请在系统设置中为 OpenCU.app 开启「辅助功能」和「屏幕录制」，点击下方按钮即可打开授权。"
-                      : cuStatus.platform === "windows"
-                        ? "如需使用 Windows 独立虚拟桌面隔离操控，点击下方按钮执行一次性 Agent Desktop UAC 初始化向导。"
-                        : "请结合下方环境诊断结果完成系统权限设置。")}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <PocketButton
-                    size="sm"
-                    variant={cuNeedsSetup ? "primary" : "soft"}
-                    disabled={cuBusy !== null || !targetCuHostOnline}
-                    onClick={() => void handleSetupOpenCu("all", true)}
-                  >
-                    <Wrench size={12.5} />
-                    {cuBusy === "setup" ? "正在启动…" : "一键运行 Setup 并打开授权"}
-                  </PocketButton>
-                  {cuStatus.platform === "macos" ? (
-                    <>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("accessibility", true)}
-                      >
-                        打开辅助功能设置
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("screen_recording", true)}
-                      >
-                        打开屏幕录制设置
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("reveal_app", true)}
-                      >
-                        <FolderSearch size={12.5} />
-                        Finder 定位 OpenCU.app
-                      </PocketButton>
-                    </>
-                  ) : null}
-                  {cuStatus.platform === "windows" ? (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      disabled={cuBusy !== null || !targetCuHostOnline}
-                      onClick={() => void handleSetupOpenCu("agent_desktop", true)}
-                    >
-                      初始化 Agent Desktop
-                    </PocketButton>
-                  ) : null}
-                </div>
-              </div>
-            </PocketCard>
-          ) : null}
-
-          {cuDoctor ? (
-            <PocketCard>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                    环境诊断结果
-                  </span>
-                  <PocketBadge tone={cuDoctor.ok ? "mint" : "warn"}>
-                    {cuDoctor.ok ? "全部通过" : "存在待处理项"}
-                  </PocketBadge>
-                </div>
-                {(Array.isArray(cuDoctor.checks) ? cuDoctor.checks : []).map((chk) => (
-                  <div
-                    key={chk.id}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 3,
-                      padding: "7px 9px",
-                      borderRadius: 8,
-                      background: "var(--surface-2)",
-                      border: "1px solid var(--divider)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                        {chk.label}
-                      </span>
-                      <PocketBadge tone={chk.status === "ok" ? "mint" : chk.status === "warn" ? "warn" : "blush"}>
-                        {chk.status === "ok" ? "正常" : chk.status === "warn" ? "提示" : "需修复"}
-                      </PocketBadge>
-                    </div>
-                    <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>{chk.detail}</span>
-                    {chk.fix ? (
-                      <code className="mono" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--accent-text)", overflowWrap: "anywhere" }}>
-                        {chk.fix}
-                      </code>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            </PocketCard>
-          ) : null}
-
-          <details className="mkt-detail-fold" data-testid="opencu-cli-snippets-details">
-            <summary className="mkt-detail-fold-summary">命令行参考</summary>
-            <div className="mkt-detail-fold-body">
-              {COMPUTER_USE_CLI_SNIPPETS.map((snippet) => {
-                const copied = copiedSnippetId === snippet.id;
-                return (
-                  <div
-                    key={snippet.id}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      background: "var(--surface-2)",
-                      border: "1px solid var(--divider)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                        {snippet.label}
-                      </span>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
-                      >
-                        {copied ? <Check size={12} /> : <Copy size={12} />}
-                        {copied ? "已复制" : "复制"}
-                      </PocketButton>
-                    </div>
-                    <code
-                      className="mono"
-                      style={{
-                        fontSize: "calc(11.5px * var(--ts, 1))",
-                        color: "var(--ink)",
-                        background: "var(--surface)",
-                        border: "1px solid var(--divider)",
-                        borderRadius: 6,
-                        padding: "5px 8px",
-                        overflowWrap: "anywhere",
-                      }}
-                    >
-                      {snippet.command}
-                    </code>
-                    <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>{snippet.note}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </details>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => closeDetailView(true)}>
-              返回扩展市场
-            </PocketButton>
-          </div>
-        </div>
+          <OpenCuZeroBurdenPanel
+            hostDevices={hostDevices.map((d) => ({
+              id: d.id,
+              name: d.name || d.id,
+              online: Boolean(d.online),
+              isLocal: d.id === localHostId,
+            }))}
+            targetHostId={targetCuHostId}
+            targetHostName={targetCuHost?.name || targetCuHostId}
+            targetHostOnline={targetCuHostOnline}
+            checked={isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse}
+            toggleDisabled={busyIds.has("computer-use") || cuBusy !== null || (isRemoteCuHost && !targetCuHostOnline)}
+            cuStatus={cuStatus as OpenCuStatusLike | null}
+            cuStatusError={cuStatusError}
+            cuDoctor={cuDoctor}
+            doctorChecks={cuDoctor && Array.isArray(cuDoctor.checks) ? cuDoctor.checks : []}
+            activeSessionCount={cuStatus && Array.isArray(cuStatus.sessions) ? cuStatus.sessions.length : 0}
+            cuNeedsSetup={cuNeedsSetup}
+            cuSetupNote={cuSetupNote}
+            cuBusy={cuBusy}
+            windowMoveConsentFallback={
+              targetCuHostId && typeof windowMoveConsentFallbackByHost[targetCuHostId] === "boolean"
+                ? windowMoveConsentFallbackByHost[targetCuHostId]
+                : undefined
+            }
+            windowMoveConsentNotice={windowMoveConsentNotice}
+            copiedSnippetId={copiedSnippetId}
+            setupCardTestId="opencu-setup-card"
+            onSelectHost={(id) => {
+              setSelectedCuHostId(id);
+              setCuDoctor(null);
+              setWindowMoveConsentNotice(null);
+            }}
+            onToggleEnabled={(v) => void handleToggleCuHostEnabled(v)}
+            onEnableAndReady={() => void handleEnableAndReadyOpenCu()}
+            onRepair={(intent) => void handleRepairOpenCu(intent)}
+            onInstallOrUpdate={() => void handleInstallOpenCuRuntime(Boolean(cuStatus?.installed))}
+            onSetup={(action, openSettings) => void handleSetupOpenCu(action, openSettings)}
+            onDoctor={() => void handleDoctorOpenCu()}
+            onRefreshStatus={() => void refreshCuStatus(targetCuHostId, false)}
+            onToggleWindowMoveConsent={(next) => void handleToggleWindowMoveConsent(next)}
+            onCopySnippet={(id, command) => void handleCopySnippet(id, command)}
+            onBack={() => closeDetailView(true)}
+          />
         </div>
       ) : null}
 

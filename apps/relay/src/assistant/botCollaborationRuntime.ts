@@ -1,0 +1,347 @@
+import { randomUUID } from "node:crypto";
+import {
+  BOT_ANSWER_PREFIX, BOT_HANDOFF_MAX_DEPTH, BOT_MENTION_CONTEXT_AFTER, BOT_MENTION_CONTEXT_BEFORE, PROJECT_BOT_LIMITS,
+  extractBotMentions, sliceMentionContext,
+  type BotHandoffRecord, type BotHandoffRequest, type BotRoomBusyResponse, type BotRoomDetail, type BotRoomRecord,
+  type NeedsYouItem, type NeedsYouOverview, type ProjectBotRecord,
+} from "@herdr-pocket/protocol";
+import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
+import type { ProjectBotStore } from "./projectBotStore.ts";
+import type { BotCollaborationStore } from "./botCollaborationStore.ts";
+import { ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
+import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
+import { directQuestion, directRequestId, type DirectTurn } from "./roomContext.ts";
+import { USER_ORIGIN } from "./botCollaborationRooms.ts";
+
+// Groups use excerpts; a direct room validates the complete question before reserving a turn.
+export const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
+const MAX_REQUEST_TEXT = BOT_MENTION_CONTEXT_BEFORE + BOT_MENTION_CONTEXT_AFTER;
+type RoomInput = Pick<BotRoomRecord, "name" | "memberBotIds"> & Partial<Pick<BotRoomRecord, "leadBotId" | "replyMode">>;
+
+function scope(bot?: ProjectBotRecord) {
+  return { botId: bot?.projectId, deviceId: bot?.deviceId, spaceId: bot?.spaceId, spaceName: bot?.spaceName, agentKey: bot?.boundAgentKey };
+}
+
+/** No inference, timers, network calls or writes on the overview read path. */
+export function buildNeedsYouOverview(projects: ProjectBotStore, services: CollaborationServices, generatedAt: number): NeedsYouOverview {
+  const items: NeedsYouItem[] = [];
+  const bots = new Map(projects.listBots().map(bot => [bot.projectId, bot]));
+  const online = new Set(services.host?.devices().filter(d => d.kind === "host" && d.online).map(d => d.id));
+  const seenAgents = new Set<string>();
+  for (const a of services.host?.agents() ?? []) {
+    if (!online.has(a.deviceId) || a.isShell || a.dormant || a.exitedToShell || seenAgents.has(a.key)) continue;
+    if (a.status !== "blocked" && !a.interaction && !a.statusKind && !a.errored) continue;
+    seenAgents.add(a.key);
+    const bound = [...bots.values()].find(b => b.boundAgentKey === a.key && (!b.deviceId || b.deviceId === a.deviceId));
+    items.push({
+      ...scope(bound), id: "agent:" + a.key, urgency: "now", source: "agent_blocked", deviceId: a.deviceId,
+      title: a.title || a.name || a.harness, summary: a.interaction?.prompt || a.statusNote || "会话需要你处理",
+      createdAt: a.statusSince ?? a.updatedAt, agentKey: a.key, actionLabel: "打开会话",
+    });
+  }
+  const seenTasks = new Set<string>();
+  const seenApprovals = new Set<string>();
+  for (const item of [...(services.items?.() ?? [])].reverse()) {
+    const { action, notice } = item;
+    if (action && !seenApprovals.has(action.id)) {
+      seenApprovals.add(action.id);
+      const expires = action.expiresAt ?? action.createdAt + ASSISTANT_ACTION_TTL_MS;
+      if (action.state === "pending" && generatedAt < expires) items.push({
+        id: "approval:" + action.id, urgency: "now", source: "approval", itemId: item.id,
+        title: action.agentTitle || "等待你的批准", summary: action.summary || item.text, createdAt: action.createdAt,
+        agentKey: action.agent, deviceId: action.device, actionLabel: "查看审批",
+      });
+    }
+    if (notice?.kind !== "reminder" || !notice.taskId || seenTasks.has(notice.taskId)) continue;
+    seenTasks.add(notice.taskId);
+    // Successful non-quiet scheduled findings carry verdict "ok"; they belong in today, not in urgent.
+    if (item.acknowledged || notice.acknowledged || notice.triageTier === 0 || notice.verdict === "running") continue;
+    items.push({
+      id: "schedule:" + notice.taskId, source: "schedule", itemId: item.id,
+      urgency: notice.urgent || notice.triageTier === 2 || notice.verdict === "decide" ? "now" : "today",
+      title: notice.title, summary: notice.body, createdAt: notice.ts, agentKey: notice.agent, actionLabel: "查看结果",
+    });
+  }
+  for (const item of projects.collaboration.pendingDecisions()) {
+    const bot = bots.get(item.projectId);
+    if (bot) items.push({
+      ...scope(bot), id: "decision:" + item.itemId, source: "bot_decision", urgency: "now",
+      title: item.title, summary: item.summary, itemId: item.itemId, createdAt: item.createdAt, actionLabel: "去决定",
+    });
+  }
+  for (const run of projects.collaboration.failedHandoffs()) {
+    const bot = bots.get(run.toBotId);
+    if (bot) items.push({
+      ...scope(bot), id: "handoff:" + run.runId, source: "handoff", urgency: "today",
+      title: "转交遇阻 · " + bot.name, summary: run.error || "未收到答复", createdAt: run.updatedAt,
+      itemId: run.itemId, actionLabel: "查看转交",
+    });
+  }
+  items.sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  const nowCount = items.filter(item => item.urgency === "now").length;
+  return { generatedAt, items, nowCount, todayCount: items.length - nowCount };
+}
+
+export class BotCollaborationRuntime {
+  readonly store: BotCollaborationStore;
+  readonly bridge: BotExecutionBridge;
+  private readonly projects: ProjectBotStore;
+  private readonly services: CollaborationServices;
+  private readonly now: () => number;
+  private readonly jobs = new Map<string, string>();
+  // Live authorization is intentionally process-local. Recovery never replays an interrupted request.
+  private readonly directAccess = new Map<string, DirectTurn>();
+  private closed = false;
+
+  constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number) {
+    this.projects = projects;
+    this.store = projects.collaboration;
+    this.services = services;
+    this.now = now;
+    this.bridge = new BotExecutionBridge(projects, services, now,
+      job => this.finish(String(job.meta?.runId), resultOf(job)), runId => this.directTurn(runId));
+    this.recover();
+  }
+
+  private recover(): void {
+    this.store.atomic(() => {
+      for (const run of this.store.activeHandoffs()) {
+        const direct = run.roomId && this.store.room(run.roomId).kind === "direct";
+        this.store.updateHandoff({ ...run, status: direct ? "unverified" : "failed", error: "转交被中断，未自动重试" });
+      }
+    });
+  }
+
+  buildNeedsYouOverview(): NeedsYouOverview { return buildNeedsYouOverview(this.projects, this.services, this.now()); }
+
+  openDirectRoom(id: string): BotRoomDetail {
+    return this.store.openDirectRoom(botId(id), MAX_PROJECT_BOT_BODY_BYTES);
+  }
+
+  private directTurn(runId: string): DirectTurn | undefined {
+    const turn = this.directAccess.get(runId);
+    try { return turn?.authorized() === true ? turn : undefined; } catch { return; }
+  }
+
+  createRoom(input: RoomInput): BotRoomRecord {
+    const memberBotIds = botIds(input.memberBotIds);
+    if (!memberBotIds.length) invalid("请至少选择一位成员");
+    const leadBotId = input.leadBotId == null ? memberBotIds[0]! : botId(input.leadBotId);
+    if (!memberBotIds.includes(leadBotId)) forbidden("主持人必须是房间成员");
+    const replyMode = input.replyMode ?? "lead";
+    if (!["lead", "all", "mentions"].includes(replyMode)) invalid("无效的回复方式");
+    return this.store.createRoom({ name: required(input.name, PROJECT_BOT_LIMITS.maxNameChars), memberBotIds, leadBotId, replyMode });
+  }
+
+  private bot(id: string): ProjectBotRecord {
+    return this.projects.getBot(botId(id)) ?? missing("项目成员不存在");
+  }
+
+  private authorize(from: string, to: string, room?: BotRoomRecord): void {
+    if (from === to) conflict("不能循环转交");
+    const source = this.bot(from);
+    this.bot(to);
+    if (!source.handoffGrants?.includes(to)) forbidden("未获转交授权");
+    if (room && (!room.memberBotIds.includes(from) || !room.memberBotIds.includes(to))) forbidden("禁止向房间外转交");
+  }
+
+  private depthOf(request: BotHandoffRequest, room?: BotRoomRecord): number {
+    const visited = new Set([request.toBotId, request.fromBotId]);
+    let parentId = request.parentRunId;
+    let sender = request.fromBotId;
+    let depth = 1;
+    while (parentId) {
+      const parent = this.store.handoff(parentId);
+      if (!parent || parent.toBotId !== sender || parent.roomId !== request.roomId) forbidden("转交来源与上下文不符");
+      if (parent.status === "stopped" || parent.status === "failed" || parent.status === "unverified" || (room && parent.sequence <= room.stoppedThroughSequence)) {
+        conflict("前序转交已停止或失败");
+      }
+      if (visited.has(parent.fromBotId)) conflict("禁止循环转交");
+      if (++depth > BOT_HANDOFF_MAX_DEPTH) conflict("已达转交层数上限");
+      visited.add(parent.fromBotId);
+      sender = parent.fromBotId;
+      parentId = parent.parentRunId;
+    }
+    if (request.depth !== undefined && request.depth !== depth) invalid("转交层数不符");
+    return depth;
+  }
+
+  private enqueue(req: BotHandoffRequest, sequence: number, depth: number, directRunId?: string): BotHandoffRecord {
+    if (this.closed) conflict("服务正在停止");
+    if (!directRunId) botTask(this.bot(req.toBotId), { kind: req.kind, text: req.text });
+    const now = this.now();
+    const run: BotHandoffRecord = { ...req, runId: directRunId ?? randomUUID(), status: "queued", sequence, depth, createdAt: now, updatedAt: now };
+    this.store.insertHandoff(run);
+    return run;
+  }
+
+  dispatchBotHandoff(input: BotHandoffRequest): BotHandoffRecord {
+    const { kind } = input;
+    if (kind !== "question" && kind !== "handoff") invalid("无效的转交方式");
+    const req: BotHandoffRequest = {
+      kind, fromBotId: botId(input.fromBotId), toBotId: botId(input.toBotId), text: required(input.text, MAX_REQUEST_TEXT),
+    };
+    for (const key of ["roomId", "parentRunId", "itemId", "requestId"] as const) {
+      if (input[key] !== undefined) req[key] = required(input[key]);
+    }
+    const result = this.store.atomic(() => {
+      const room = req.roomId ? this.store.room(req.roomId) : undefined;
+      if (room?.kind === "direct") forbidden("直聊不支持成员转交");
+      this.authorize(req.fromBotId, req.toBotId, room);
+      if (req.itemId) this.projects.getItemScoped(req.fromBotId, req.itemId);
+      const previous = req.requestId && this.store.handoff(req.requestId, true);
+      if (previous) {
+        for (const key of ["fromBotId", "toBotId", "kind", "text", "roomId", "itemId", "parentRunId"] as const) {
+          if (previous[key] !== req[key]) conflict("请求标识已被其他转交使用");
+        }
+        return { previous };
+      }
+      const depth = this.depthOf({ ...req, depth: input.depth }, room);
+      return { created: this.enqueue(req, req.roomId ? this.store.nextSequence(req.roomId) : 0, depth) };
+    });
+    return result.previous ?? this.launch(result.created!);
+  }
+
+  postRoomMessage(roomId: string, rawText: string, rawRequestId?: string, authorized: () => boolean = () => true) {
+    const result = this.store.atomic(() => {
+      const room = this.store.room(roomId);
+      const direct = room.kind === "direct";
+      if (direct && !authorized()) forbidden("直聊授权已失效");
+      const text = direct ? directQuestion(rawText) : required(rawText, MAX_PROJECT_BOT_BODY_BYTES);
+      const requestId = direct ? directRequestId(rawRequestId) : rawRequestId === undefined ? undefined : required(rawRequestId);
+      const existing = requestId && this.store.findMessage(roomId, requestId);
+      if (existing) {
+        if (existing.text !== text) conflict("请求标识已被其他消息使用");
+        return { message: existing, handoffs: this.store.listHandoffs(roomId, existing.sequence), duplicate: true };
+      }
+      if (direct) {
+        const activeRunId = this.store.activeRunId(roomId);
+        if (activeRunId) {
+          throw new ProjectBotStoreError(409, "conflict", "上一条仍在处理",
+            { error: "busy", activeRunId } satisfies BotRoomBusyResponse);
+        }
+        // A room-local idempotency key must not be reused as a global handoff key.
+        const runId = randomUUID();
+        const message = this.store.appendMessage({ roomId, role: "user", text, requestId, runId, runStatus: "sent" }, requestId);
+        const run = this.enqueue({ roomId, fromBotId: USER_ORIGIN, toBotId: room.leadBotId, kind: "question", text },
+          message.sequence, 1, runId);
+        return { message, handoffs: [run], duplicate: false, authorized };
+      }
+      const members = room.memberBotIds.map(id => this.bot(id));
+      const mentions = new Map<string, number>();
+      for (const { projectId, index } of extractBotMentions(text, members)) {
+        if (!mentions.has(projectId)) mentions.set(projectId, index);
+      }
+      const targets = room.replyMode === "all" ? room.memberBotIds
+        : mentions.size ? [...mentions.keys()] : room.replyMode === "lead" ? [room.leadBotId] : [];
+      const message = this.store.appendMessage({
+        roomId, role: "user", text, ...(mentions.size ? { mentions: [...mentions.keys()] } : {}),
+      }, requestId);
+      const handoffs = targets.map(toBotId => {
+        const index = mentions.get(toBotId);
+        const excerpt = index === undefined ? text.slice(0, MAX_REQUEST_TEXT) : sliceMentionContext(text, index);
+        return this.enqueue({ roomId, fromBotId: USER_ORIGIN, toBotId, kind: "question", text: excerpt }, message.sequence, 1);
+      });
+      return { message, handoffs, duplicate: false };
+    });
+    const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run, result.authorized));
+    return { message: result.message, handoffs, room: this.store.room(roomId), deduplicated: result.duplicate };
+  }
+
+  private launch(run: BotHandoffRecord, authorized?: () => boolean): BotHandoffRecord {
+    try {
+      if (authorized) this.directAccess.set(run.runId, { authorized });
+      const bot = this.bot(run.toBotId);
+      const job = this.bridge.engine.spawn({
+        kind: "bot_peer", title: bot.name, meta: { runId: run.runId },
+        task: authorized ? run.text : botTask(bot, { kind: run.kind, text: run.text }),
+      });
+      this.jobs.set(run.runId, job.jobId);
+      return this.store.updateHandoff({ ...run, status: job.status === "queued" ? "queued" : "running" });
+    } catch {
+      this.finish(run.runId, { error: "转交任务未能启动" });
+      return this.store.handoff(run.runId)!;
+    }
+  }
+
+  private finish(runId: string, result: { answer?: string; error?: string }): void {
+    this.jobs.delete(runId);
+    if (this.closed || !this.store.open) return;
+    const published = this.store.atomic(() => {
+      const turn = this.directTurn(runId);
+      this.directAccess.delete(runId);
+      const run = this.store.handoff(runId);
+      if (!run || (run.status !== "running" && run.status !== "queued")) return;
+      const room = run.roomId ? this.store.room(run.roomId) : undefined;
+      if ((room?.kind === "direct" && (!turn || room.directBotId !== run.toBotId))
+        || (room && (run.sequence <= room.stoppedThroughSequence || !room.memberBotIds.includes(run.toBotId)))
+        || (run.fromBotId !== USER_ORIGIN && !this.projects.getBot(run.fromBotId)?.handoffGrants?.includes(run.toBotId))) {
+        this.store.updateHandoff({ ...run, status: "stopped" });
+        return;
+      }
+      const answer = room?.kind === "direct" && result.answer ? turn?.answer : result.answer;
+      if (!answer || Buffer.byteLength(answer) > MAX_PROJECT_BOT_BODY_BYTES) {
+        this.store.updateHandoff({ ...run, status: "failed", error: result.error });
+        return;
+      }
+      const incidentKey = BOT_ANSWER_PREFIX + run.toBotId + ":" + runId;
+      this.store.updateHandoff({ ...run, status: "answered", incidentKey, answer });
+      if (room?.kind === "direct") return; // The terminal transition committed its linked receipt.
+      if (room) {
+        this.store.appendMessage({ roomId: room.roomId, role: "bot", botId: run.toBotId, runId, text: answer, incidentKey });
+      } else {
+        return { id: runId, ts: this.now(), role: "assistant" as const, text: answer, incidentKey };
+      }
+    });
+    if (published) this.services.publishAnswer?.(published);
+  }
+
+  private cancelFenced(): void {
+    for (const [runId, jobId] of this.jobs) {
+      const run = this.store.handoff(runId);
+      if (run && (run.status === "queued" || run.status === "running")) continue;
+      this.jobs.delete(runId);
+      this.directAccess.delete(runId);
+      this.bridge.engine.cancel(jobId);
+    }
+  }
+
+  updateGrants(projectId: string): void {
+    const grants = this.bot(projectId).handoffGrants;
+    for (const run of this.store.activeHandoffs()) {
+      if (run.fromBotId === projectId && !grants?.includes(run.toBotId)) this.store.updateHandoff({ ...run, status: "stopped" });
+    }
+  }
+
+  cancelRevoked(): void { this.cancelFenced(); }
+
+  stopRoom(roomId: string): BotRoomRecord {
+    const room = this.store.stopRoom(roomId);
+    this.cancelFenced();
+    return room;
+  }
+
+  deleteRoom(roomId: string): void {
+    this.store.deleteRoom(roomId);
+    this.cancelFenced();
+  }
+
+  deleteBot(projectId: string): boolean {
+    const active = this.store.activeExecutions().filter(run => run.projectId === projectId);
+    const removed = this.projects.deleteBot(projectId);
+    if (removed) {
+      for (const run of active) if (run.jobId) this.bridge.engine.cancel(run.jobId);
+      this.cancelFenced();
+    }
+    return removed;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.bridge.close();
+    if (this.store.open) this.recover();
+    this.jobs.clear();
+    this.directAccess.clear();
+  }
+}

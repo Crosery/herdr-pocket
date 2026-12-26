@@ -1,0 +1,465 @@
+/**
+ * Pure state machine & layout helpers for the assistant stage, start composition,
+ * identity anchor collision guard, and companion team preview.
+ * Strictly zero DOM/network side effects so every transition is deterministically testable.
+ */
+import { readPluginSetupCard, type AssistantExecutionMode, type AssistantItem } from "@herdr-pocket/protocol";
+import { voiceCallStore, type VoiceCallState } from "./voiceCall";
+
+export type CallStateView = VoiceCallState & { startedAt?: number | null };
+
+let fallbackCallStartedAt: number | null = null;
+
+/** Resolve call answer timestamp from VoiceCallState (or track ready-state start locally across drawer toggles). */
+export function resolveCallStartedAt(
+  state: { status: VoiceCallState["status"]; startedAt?: number | null },
+  now = Date.now(),
+): number | null {
+  if (typeof state.startedAt === "number" && Number.isFinite(state.startedAt)) {
+    fallbackCallStartedAt = state.startedAt;
+    return state.startedAt;
+  }
+  if (state.status === "ready") {
+    if (fallbackCallStartedAt === null) fallbackCallStartedAt = now;
+    return fallbackCallStartedAt;
+  }
+  if (state.status === "idle") {
+    fallbackCallStartedAt = null;
+  }
+  return null;
+}
+
+voiceCallStore.subscribe(() => {
+  resolveCallStartedAt(voiceCallStore.get() as CallStateView);
+});
+
+/** Format elapsed call time as mm:ss once the call is active. */
+export function formatCallDuration(startedAt: number | null | undefined, now = Date.now()): string {
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return "";
+  const totalSeconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
+  const secs = String(totalSeconds % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+export function formatCallMiniSub(
+  state: Pick<CallStateView, "status" | "muted">,
+  duration: string,
+): string {
+  if (state.status === "connecting") return "正在接通…";
+  const label = state.muted ? "已静音" : "点此回到通话";
+  return duration ? `${duration} · ${label}` : label;
+}
+
+export function formatCallOverlayStatus(
+  state: Pick<VoiceCallState, "status" | "task" | "assistant" | "muted">,
+): string {
+  if (state.status === "connecting") return "正在接通小羊…";
+  const task = state.task?.trim();
+  if (task) return `正在处理：${task}`;
+  if (state.assistant === "speaking") return "小羊正在说…";
+  if (state.assistant === "thinking") return "小羊在想…";
+  if (state.muted) return "麦克风已静音";
+  return "我在听，直接说话就行";
+}
+
+export function getAssistantReplyErrorRecoveryCopy(executionMode?: AssistantExecutionMode): {
+  prompt: string;
+  primaryLabel: string;
+  secondaryLabel: string;
+  isAcp: boolean;
+} {
+  if (executionMode === "acp") {
+    return {
+      prompt: "当前电脑智能体未能完成回复，可重试或切换智能体/模型：",
+      primaryLabel: "切换智能体或模型",
+      secondaryLabel: "助理设置",
+      isAcp: true,
+    };
+  }
+  return {
+    prompt: "当前模型未能响应，可直接改用电脑里已安装的编程助手回复：",
+    primaryLabel: "快速切换电脑助手",
+    secondaryLabel: "检查模型设置",
+    isAcp: false,
+  };
+}
+
+export type AssistantStageKind =
+  | "connecting_empty"
+  | "load_error_empty"
+  | "ready_empty"
+  | "no_model_empty"
+  | "active_thread";
+
+export interface AssistantStageStateInput {
+  items: readonly AssistantItem[];
+  busy: boolean;
+  loaded: boolean;
+  ready: boolean;
+  error?: string | null;
+  link: string;
+  server?: string | null;
+  isMock: boolean;
+  driverMode: "model" | "agent";
+  hasEffectiveDriverAgent: boolean;
+  hasPrimaryModel: boolean;
+  isAcpExecution: boolean;
+  hasReadyLocalHarness: boolean;
+}
+
+export interface AssistantStageViewModel {
+  kind: AssistantStageKind;
+  isStartLayout: boolean;
+  canSend: boolean;
+  canRetryLoad: boolean;
+  hasVisibleMessages: boolean;
+  statusLine: string | null;
+}
+
+const PLACEHOLDER_ONLY_TEXT_RE = /^(?:…+|\.{3})$/;
+
+/**
+ * Determines whether a single assistant timeline item contains user-visible content.
+ * Whitespace or placeholder-only assistant projections do NOT count as visible messages,
+ * whereas attachments, action cards, connector/plugin setup cards, notices, tool/thinking
+ * traces, errors, or genuinely streaming/pending turns DO count as visible messages.
+ */
+export function isVisibleAssistantItem(item: AssistantItem | null | undefined): boolean {
+  if (!item) return false;
+  if (item.streaming === true || item.thinkingStreaming === true) return true;
+  if (item.error === true) return true;
+  if (Array.isArray(item.attachments) && item.attachments.length > 0) return true;
+  if (item.action) return true;
+  if (item.notice) return true;
+  if (item.connectorSetupCard) return true;
+  if (item.setupCard || readPluginSetupCard(item)) return true;
+  if (Array.isArray(item.traceSteps) && item.traceSteps.length > 0) return true;
+  if (Array.isArray(item.steps) && item.steps.length > 0) return true;
+  if (typeof item.thinking === "string" && item.thinking.trim().length > 0) return true;
+  if (
+    (Array.isArray(item.anchors) && item.anchors.length > 0) ||
+    (Array.isArray(item.collapsibleDetails) && item.collapsibleDetails.length > 0) ||
+    (Array.isArray(item.actions) && item.actions.length > 0)
+  ) {
+    return true;
+  }
+  const cleanText = typeof item.text === "string" ? item.text.trim() : "";
+  if (!cleanText) return false;
+  if (item.role !== "user" && PLACEHOLDER_ONLY_TEXT_RE.test(cleanText)) {
+    return false;
+  }
+  return true;
+}
+
+export function hasVisibleAssistantMessages(items: readonly AssistantItem[]): boolean {
+  for (const item of items) {
+    if (isVisibleAssistantItem(item)) return true;
+  }
+  return false;
+}
+
+export function resolveAssistantStageState(input: AssistantStageStateInput): AssistantStageViewModel {
+  const hasVisibleMessages = hasVisibleAssistantMessages(input.items);
+  const isAgentMode = input.driverMode === "agent";
+  const hasServer = Boolean(input.server?.trim());
+  const linkDeliverable = input.isMock || input.link === "online";
+  const cleanError = typeof input.error === "string" ? input.error.trim() : "";
+  const hasUsableEngine = isAgentMode
+    ? input.hasEffectiveDriverAgent
+    : input.isMock ||
+      input.ready ||
+      input.hasPrimaryModel ||
+      input.isAcpExecution ||
+      input.hasReadyLocalHarness;
+
+  if (hasVisibleMessages || input.busy) {
+    return {
+      kind: "active_thread",
+      isStartLayout: false,
+      canSend: isAgentMode ? input.hasEffectiveDriverAgent : linkDeliverable && hasUsableEngine,
+      canRetryLoad: Boolean(cleanError),
+      hasVisibleMessages,
+      statusLine: cleanError || null,
+    };
+  }
+
+  if (cleanError) {
+    return {
+      kind: "load_error_empty",
+      isStartLayout: true,
+      canSend: false,
+      canRetryLoad: true,
+      hasVisibleMessages: false,
+      statusLine: cleanError,
+    };
+  }
+
+  if (!hasServer || !linkDeliverable || !input.loaded) {
+    let statusLine = "正在同步对话记录，内容会先保留在输入框里";
+    if (!hasServer) {
+      statusLine = "尚未连接中继，内容会先保留在输入框里";
+    } else if (!linkDeliverable && input.link === "offline") {
+      statusLine = "当前已离线，连接恢复后即可发送";
+    } else if (!linkDeliverable) {
+      statusLine = "正在连接中继，内容会先保留在输入框里";
+    }
+    return {
+      kind: "connecting_empty",
+      isStartLayout: true,
+      canSend: false,
+      canRetryLoad: false,
+      hasVisibleMessages: false,
+      statusLine,
+    };
+  }
+
+  if (!hasUsableEngine) {
+    return {
+      kind: "no_model_empty",
+      isStartLayout: true,
+      canSend: false,
+      canRetryLoad: false,
+      hasVisibleMessages: false,
+      statusLine: isAgentMode
+        ? "当前没有选中的在线会话，请选择其他能力或进入设置"
+        : "还没有可用的回复模型，可选择已发现的能力或进入设置",
+    };
+  }
+
+  return {
+    kind: "ready_empty",
+    isStartLayout: true,
+    canSend: true,
+    canRetryLoad: false,
+    hasVisibleMessages: false,
+    statusLine: null,
+  };
+}
+
+export type StageRailMode =
+  | "none"
+  | "card"
+  | "bot-side"
+  | "bot-side-wide"
+  | "tea-side"
+  | "tea-side-wide"
+  | "drawer"
+  | "browser";
+
+export type StageAnchorFit = "full" | "compact" | "compact-safe";
+
+const ANCHOR_FULL_HALF_WIDTH_PX = 128;
+const ANCHOR_COMPACT_HALF_WIDTH_PX = 20;
+const ANCHOR_FULL_CLEARANCE_PX = 12;
+const ANCHOR_COMPACT_CLEARANCE_PX = 8;
+
+export function resolveStageRailReservedPx(stageWidth: number, railMode: StageRailMode): number {
+  switch (railMode) {
+    case "card":
+      return 292;
+    case "bot-side":
+    case "tea-side":
+      return 424;
+    case "drawer":
+      return 516;
+    case "bot-side-wide":
+    case "tea-side-wide":
+      return 596;
+    case "browser": {
+      if (!Number.isFinite(stageWidth)) return 520;
+      return Math.max(436, Math.min(716, Math.round(stageWidth * 0.5 - 56)));
+    }
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Ensures the stationary top identity anchor never collides with an open right card/drawer:
+ * 1. `"full"`: avatar + nickname + arrow centered on full stage width.
+ * 2. `"compact"`: collapses nickname to 36px avatar-only pill while remaining centered on full stage.
+ * 3. `"compact-safe"`: avatar-only pill kept clear of wide right panels when full-stage center enters the rail.
+ */
+export function computeStageAnchorFit(stageWidth: number, railMode: StageRailMode): StageAnchorFit {
+  if (railMode === "none" || !Number.isFinite(stageWidth)) return "full";
+  const reserved = resolveStageRailReservedPx(stageWidth, railMode);
+  if (reserved <= 0) return "full";
+  const centerX = stageWidth / 2;
+  const railLeft = stageWidth - reserved;
+  if (centerX + ANCHOR_FULL_HALF_WIDTH_PX <= railLeft - ANCHOR_FULL_CLEARANCE_PX) {
+    return "full";
+  }
+  if (centerX + ANCHOR_COMPACT_HALF_WIDTH_PX <= railLeft - ANCHOR_COMPACT_CLEARANCE_PX) {
+    return "compact";
+  }
+  return "compact-safe";
+}
+
+export interface StartSuggestionItem {
+  id: "todos" | "resume" | "files";
+  label: string;
+  draft: string;
+}
+
+export interface StartNeedsYouHint {
+  id: string;
+  source: string;
+  sourceLabel: string;
+  title: string;
+  summary?: string;
+  actionLabel: string;
+  agentKey?: string;
+  botId?: string;
+}
+
+export type StartGuidanceModel =
+  | { kind: "needs_you"; item: StartNeedsYouHint }
+  | { kind: "suggestions"; items: readonly StartSuggestionItem[] };
+
+const SUGGESTION_TODOS: StartSuggestionItem = {
+  id: "todos",
+  label: "看看待办",
+  draft: "帮我看看今天有哪些待办需要跟进",
+};
+
+const SUGGESTION_RESUME: StartSuggestionItem = {
+  id: "resume",
+  label: "接着上次",
+  draft: "接着上次的进展继续往下处理",
+};
+
+const SUGGESTION_FILES: StartSuggestionItem = {
+  id: "files",
+  label: "整理文件",
+  draft: "帮我整理一下当前目录里的文件",
+};
+
+/**
+ * Resolves the guidance strip under the start composer:
+ * - If a real pending needs-you item exists, replaces the entire suggestion set (never stacked).
+ * - Otherwise returns at most 3 lightweight suggestions, omitting「接着上次」when no prior context exists.
+ */
+export function resolveStartGuidance(input: {
+  hasPriorContext: boolean;
+  needsYouItem?: StartNeedsYouHint | null;
+}): StartGuidanceModel {
+  if (input.needsYouItem && input.needsYouItem.title.trim()) {
+    return { kind: "needs_you", item: input.needsYouItem };
+  }
+  const items: StartSuggestionItem[] = input.hasPriorContext
+    ? [SUGGESTION_TODOS, SUGGESTION_RESUME, SUGGESTION_FILES]
+    : [SUGGESTION_TODOS, SUGGESTION_FILES];
+  return { kind: "suggestions", items };
+}
+
+/**
+ * Suggestion click rule: fills editable draft ONLY when the user has not already typed text;
+ * never overwrites an existing draft and never triggers direct send.
+ */
+export function applyStartSuggestionDraft(
+  currentDraft: string,
+  suggestionDraft: string,
+): { nextDraft: string; applied: boolean } {
+  if (currentDraft.trim().length > 0) {
+    return { nextDraft: currentDraft, applied: false };
+  }
+  return { nextDraft: suggestionDraft, applied: true };
+}
+
+export interface FirstSendTransitionEnv {
+  fromStart: boolean;
+  toStart: boolean;
+  userInitiatedSend: boolean;
+  reducedMotion: boolean;
+  documentVisible: boolean;
+  appFocused: boolean;
+  calmOrLowPower: boolean;
+}
+
+/**
+ * One-shot FLIP transition plays ONLY when transitioning from start stage to active thread
+ * immediately after an accepted user send, and NEVER on initial history hydration, resize,
+ * foreground resume, reduced motion, unfocused window, or low-power/calm mode.
+ */
+export function shouldAnimateFirstSendTransition(env: FirstSendTransitionEnv): boolean {
+  return (
+    env.fromStart &&
+    !env.toStart &&
+    env.userInitiatedSend &&
+    !env.reducedMotion &&
+    env.documentVisible &&
+    env.appFocused &&
+    !env.calmOrLowPower
+  );
+}
+
+export type CompanionMemberStatus = "needs_you" | "working" | "idle";
+
+export interface CompanionTeamSortableEntry {
+  projectId: string;
+  name: string;
+  needsCount: number;
+  workingCount: number;
+  directBusy: boolean;
+  latestUpdatedAt: number;
+  taskLine: string;
+}
+
+export interface CompanionTeamPreviewEntry<T extends CompanionTeamSortableEntry> {
+  entry: T;
+  status: CompanionMemberStatus;
+  statusLabel: string;
+}
+
+const STATUS_SORT_WEIGHT: Record<CompanionMemberStatus, number> = {
+  needs_you: 2,
+  working: 1,
+  idle: 0,
+};
+
+export const COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT = 3;
+
+export function selectCompanionTeamPreview<T extends CompanionTeamSortableEntry>(
+  entries: readonly T[],
+  maxPreview: number = COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT,
+): {
+  visible: CompanionTeamPreviewEntry<T>[];
+  all: CompanionTeamPreviewEntry<T>[];
+  totalCount: number;
+  overflowCount: number;
+} {
+  const decorated = entries.map((entry, index) => {
+    const status: CompanionMemberStatus =
+      entry.needsCount > 0
+        ? "needs_you"
+        : entry.directBusy || entry.workingCount > 0
+          ? "working"
+          : "idle";
+    const statusLabel =
+      status === "needs_you" ? "需回复" : status === "working" ? "进行中" : "空闲";
+    return { entry, status, statusLabel, index };
+  });
+
+  decorated.sort((a, b) => {
+    const weightDiff = STATUS_SORT_WEIGHT[b.status] - STATUS_SORT_WEIGHT[a.status];
+    if (weightDiff !== 0) return weightDiff;
+    const timeDiff = (b.entry.latestUpdatedAt || 0) - (a.entry.latestUpdatedAt || 0);
+    if (timeDiff !== 0) return timeDiff;
+    return a.index - b.index;
+  });
+
+  const all: CompanionTeamPreviewEntry<T>[] = decorated.map(({ entry, status, statusLabel }) => ({
+    entry,
+    status,
+    statusLabel,
+  }));
+  const limit = Number.isFinite(maxPreview) ? Math.max(0, Math.floor(maxPreview)) : all.length;
+  const visible = all.slice(0, limit);
+  return {
+    visible,
+    all,
+    totalCount: all.length,
+    overflowCount: Math.max(0, all.length - visible.length),
+  };
+}

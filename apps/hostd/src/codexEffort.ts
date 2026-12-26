@@ -1,4 +1,4 @@
-import { parseTerminalModelAndThinking, sameModelId, type Agent } from "@herdr-pocket/protocol";
+import { parseModelSwitchTerminalVerdict, parseTerminalModelAndThinking, sameModelId, type Agent } from "@herdr-pocket/protocol";
 import { setTimeout as wait } from "node:timers/promises";
 import { switchLoadedCodexEffort } from "./codexThread.ts";
 import type { ScreenSnapshot } from "./hcscreen.ts";
@@ -37,8 +37,10 @@ function hasRealSgrDimPlaceholder(ansiLine: string): boolean {
       const end = ansiLine.indexOf("m", i + 2);
       if (end > i) {
         const body = ansiLine.slice(i + 2, end);
-        if (/^[0-9;]*$/.test(body)) {
-          const codes = body === "" ? [0] : body.split(";").map((part) => (part === "" ? 0 : Number(part)));
+        if (/^[0-9;:]*$/.test(body)) {
+          // Colon-form extended colors are a single SGR operand; their channels
+          // cannot enable dim. Only semicolon form consumes following operands.
+          const codes = body === "" ? [0] : body.split(";").map(part => part.includes(":") ? NaN : Number(part));
           for (let k = 0; k < codes.length; k++) {
             const c = codes[k]!;
             if (c === 0 || c === 22) {
@@ -141,6 +143,26 @@ function composer(screen: string) {
   };
 }
 
+/** Derive the input column from the visible prompt, not a fixed cursor
+ * coordinate. Empty rows may have lost the trailing prompt separator. */
+export function assertCodexComposer(snapshot: ScreenSnapshot | null, expected = "") {
+  const screen = snapshot?.text ?? "";
+  const input = composer(screen);
+  const line = screen.split(/\r?\n/)[input.row] ?? "";
+  const prefix = /^ *[›»❯] */u.exec(line)?.[0];
+  const column = prefix?.endsWith(" ") ? prefix.length : (prefix?.length ?? 0) + 1;
+  const cursor = snapshot?.cursor;
+  const hint = snapshot?.ansi.split("\n")[input.row] ?? "";
+  const valid = expected
+    ? !input.prompt.includes("\n") && input.prompt.replace(/^[›»❯] +/u, "") === expected
+    : input.empty && (input.prompt.length === 1 || hasRealSgrDimPlaceholder(hint));
+  if (!prefix || !cursor?.visible || cursor.y !== input.row || cursor.x !== column + expected.length ||
+      !valid || endsInPanel(screen) || hasActiveInterruptHint(screen, input.row)) {
+    throw new Error(expected ? "终端输入已变化，未按回车" : "请先处理终端草稿或等待空闲，再重试");
+  }
+  return input;
+}
+
 export async function switchCodexEffort(
   agent: Agent,
   effort: string,
@@ -168,22 +190,7 @@ export async function switchCodexEffort(
   // current selection even when multiple providers have the same display name.
   const snapshot = await io.snapshot();
   const screen = snapshot?.text ?? "";
-  const before = composer(screen);
-  // A draft can be byte-identical to the placeholder. Only the terminal paints a dim hint.
-  const hint = snapshot?.ansi.split("\n")[before.row] ?? "";
-  const cursor = snapshot?.cursor;
-  if (
-    !cursor?.visible ||
-    before.row < 0 ||
-    cursor.y !== before.row ||
-    cursor.x !== 2 ||
-    !before.empty ||
-    (before.prompt.length > 1 && !hasRealSgrDimPlaceholder(hint)) ||
-    endsInPanel(screen) ||
-    hasActiveInterruptHint(screen, before.row)
-  ) {
-    throw new Error("请先处理终端草稿或等待空闲，再重试");
-  }
+  const before = assertCodexComposer(snapshot);
   const displayed = before.footer.currentModel;
   if (displayed && !sameModelId(displayed, agent.model) && !agent.model.endsWith(`/${displayed}`)) {
     throw new Error("当前模型已更换，请刷新");
@@ -191,24 +198,18 @@ export async function switchCodexEffort(
   io.checkTarget();
   const command = `/model --reasoning=${effort}`;
   await io.send(command, async () => {
-    const current = await io.snapshot();
-    const input = composer(current?.text ?? "");
-    if (
-      !current?.cursor?.visible ||
-      input.row < 0 ||
-      current.cursor.y !== input.row ||
-      current.cursor.x !== command.length + 2 ||
-      input.prompt !== `${before.prompt[0]} ${command}` ||
-      endsInPanel(current.text) ||
-      hasActiveInterruptHint(current.text, input.row)
-    ) {
-      throw new Error("终端输入已变化，未按回车");
-    }
+    const current = assertCodexComposer(await io.snapshot(), command);
+    if (current.prompt[0] !== before.prompt[0]) throw new Error("终端输入已变化，未按回车");
+    io.checkTarget();
   });
   const until = performance.now() + CONFIRM_DEADLINE_MS;
   do {
     io.checkTarget();
-    const after = composer(await io.read());
+    const afterText = await io.read();
+    const outcome = parseModelSwitchTerminalVerdict(screen, afterText, agent.model, effort, agent.harness);
+    if (outcome.status === "rejected") throw new Error("当前 Codex 模型不可用或不支持此档位");
+    if (outcome.status === "fallback") throw new Error(outcome.reason);
+    const after = composer(afterText);
     if (after.last !== before.last || after.count !== before.count) {
       if (/^■ /.test(after.last)) throw new Error("当前 Codex 模型不可用或不支持此档位");
       const ack = /^• Model changed to (\S+) (\S+) for this session only$/.exec(after.last);

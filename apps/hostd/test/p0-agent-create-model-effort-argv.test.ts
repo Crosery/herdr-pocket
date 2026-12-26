@@ -498,30 +498,38 @@ test("non-blocking ACP disk cache discovery & harness.models RPC return cached m
   assert.ok(res.models.some((m) => m.id === "gemini-helium"));
 
   // Host harness.models RPC validates input and rejects bad_request / not_found
+  const prevPocketHome = process.env.HERDR_POCKET_HOME;
+  process.env.HERDR_POCKET_HOME = fakePocketHome;
   const host = new Host({
     config: { server: "http://127.0.0.1:9", token: "t", deviceId: "dev-m", name: "mac-m" },
     log: () => {},
   });
-  (host as any).launchersCache = {
-    at: Date.now(),
-    list: Promise.resolve([
-      { id: "antigravity", label: "Antigravity", takesTask: false, supportsLaunchModel: true, supportsLaunchEffort: true },
-    ]),
-  };
-  await assert.rejects(
-    () => (host as any).handlers["harness.models"]({ launcher: "--bad" }, "viewer"),
-    (e: any) => e?.code === "bad_request",
-  );
-  await assert.rejects(
-    () => (host as any).handlers["harness.models"]({ launcher: "claude" }, "viewer"),
-    (e: any) => e?.code === "not_found",
-  );
-  const rpcModels = await (host as any).handlers["harness.models"]({ launcher: "agy" }, "viewer");
-  assert.equal(rpcModels.launcher, "antigravity");
-  assert.equal(rpcModels.supportsLaunchModel, true);
-  assert.equal(rpcModels.supportsLaunchEffort, true);
-  assert.ok(rpcModels.models.length > 0);
-  host.stop();
+  try {
+    (host as any).launchersCache = {
+      at: Date.now(),
+      list: Promise.resolve([
+        { id: "antigravity", label: "Antigravity", takesTask: false, supportsLaunchModel: true, supportsLaunchEffort: true },
+      ]),
+    };
+    await assert.rejects(
+      () => (host as any).handlers["harness.models"]({ launcher: "--bad" }, "viewer"),
+      (e: any) => e?.code === "bad_request",
+    );
+    await assert.rejects(
+      () => (host as any).handlers["harness.models"]({ launcher: "claude" }, "viewer"),
+      (e: any) => e?.code === "not_found",
+    );
+    const rpcModels = await (host as any).handlers["harness.models"]({ launcher: "agy" }, "viewer");
+    assert.equal(rpcModels.launcher, "antigravity");
+    assert.equal(rpcModels.supportsLaunchModel, true);
+    assert.equal(rpcModels.supportsLaunchEffort, true);
+    assert.ok(rpcModels.models.length > 0);
+    assert.ok(rpcModels.models.some((m: { id: string }) => m.id === "gemini-helium"));
+  } finally {
+    host.stop();
+    if (prevPocketHome === undefined) delete process.env.HERDR_POCKET_HOME;
+    else process.env.HERDR_POCKET_HOME = prevPocketHome;
+  }
 });
 
 test("Host agent.create validates model/effort BEFORE createWorktreeFolder so invalid inputs create 0 git branches or worktrees", async () => {

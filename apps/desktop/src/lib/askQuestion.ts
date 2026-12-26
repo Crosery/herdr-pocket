@@ -3,6 +3,8 @@ import {
   choicesMatchAgentStepList,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
@@ -24,6 +26,8 @@ export {
   buildChoiceSelectKeys,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
@@ -36,6 +40,9 @@ export {
   type ParsedAskAnswerItem,
   type ParsedQuestionItem,
 };
+
+/** Alias preserved for call sites checking protocol question tools (sync + async). */
+export const isSupportedQuestionToolName = isQuestionToolName;
 
 export interface DeckChoiceEntry extends ChoiceOption {
   title: string;
@@ -57,11 +64,44 @@ export interface AskQuestionDeckState {
   fromStructuredTool: boolean;
   /** True when `entries` come from live terminal/hostd parsed choices (cursor position is synced). */
   terminalMenuSynced: boolean;
+  /**
+   * True when an async question (`request_user_input_async`) is rendered via structured fallback
+   * while the terminal has not expanded its interactive menu yet — replies must be sent as normal
+   * chat messages rather than raw arrow/Enter keys that would leak into the chat input box.
+   */
+  asyncMessageReply?: boolean;
+}
+
+/**
+ * Resolves the safe chat-message reply text when the user picks an option on a collapsed
+ * async question card (`asyncMessageReply && !terminalMenuSynced`).
+ * Returns `null` when the live terminal menu is synced (or for sync questions) so callers
+ * proceed with normal terminal keyboard navigation.
+ */
+export function resolveAsyncQuestionOptionReply(deck: AskQuestionDeckState, targetKey: string): string | null {
+  if (!deck.asyncMessageReply || deck.terminalMenuSynced) return null;
+  const entry = deck.entries.find((e) => e.key === targetKey);
+  if (!entry) return null;
+  const text = entry.title.trim();
+  return text || null;
+}
+
+/**
+ * Resolves the safe chat-message reply text when the user submits a custom write-in answer
+ * on a collapsed async question card (`asyncMessageReply && !terminalMenuSynced`).
+ * Returns `null` when the live terminal menu is synced (or for sync questions) so callers
+ * proceed with normal terminal keyboard submission.
+ */
+export function resolveAsyncQuestionWriteInReply(deck: AskQuestionDeckState, customAnswer: string): string | null {
+  if (!deck.asyncMessageReply || deck.terminalMenuSynced) return null;
+  const text = customAnswer.trim();
+  return text || null;
 }
 
 export interface OpenQuestionToolCall {
   callId: string;
   questions: ParsedQuestionItem[];
+  isAsync?: boolean;
 }
 
 const OPTION_LINE_RE = /^\s*(?:[❯›>▶➜→●▸]\s*)?(?:(\d{1,2})[.)]|(?:\[[ xX✓✔]\]|[●◉○◯]))\s+(.+?)\s*$/;
@@ -111,47 +151,80 @@ export function extractTerminalChoicePrompt(choiceLines: string[]): string | und
  *
  * Critically:
  * 1. Scans ALL `tool_result` events first so chronological `tool_call -> tool_result` pairs are
- *    properly recognized as answered (never stuck open after completion!).
- * 2. Any subsequent `user_message`, `assistant_message`, `reasoning`, or non-question `tool_call`
- *    closes any earlier open question call so a completed ask can never linger as a zombie overlay.
+ *    properly recognized as answered (never stuck open after completion!), while exempting
+ *    non-answer acceptance receipts (`{"accepted":true}`) emitted by `request_user_input_async`.
+ * 2. For synchronous question tools, any subsequent `user_message`, `assistant_message`, `reasoning`,
+ *    or non-question `tool_call` closes the ask. For `request_user_input_async`, the model legitimately
+ *    keeps thinking/replying/running tools while the prompt awaits user input, so only `user_message`
+ *    or a real non-receipt `tool_result` closes it.
  */
 export function findOpenQuestionToolCallWithId(events: ConvEvent[]): OpenQuestionToolCall | null {
   if (!events.length) return null;
+  const asyncCallIds = new Set<string>();
+  for (const ev of events) {
+    if (ev.kind === "tool_call" && ev.call_id && isAsyncQuestionToolName(ev.name)) {
+      asyncCallIds.add(ev.call_id);
+    }
+  }
+
   const answeredCallIds = new Set<string>();
   for (const ev of events) {
     if (ev.kind === "tool_result" && ev.call_id) {
+      const isAsyncResult = asyncCallIds.has(ev.call_id) || isAsyncQuestionToolName(ev.name);
+      if (isAsyncResult && !ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) {
+        continue;
+      }
       answeredCallIds.add(ev.call_id);
     }
   }
 
   let open: OpenQuestionToolCall | null = null;
   for (const ev of events) {
-    if (ev.kind === "tool_call" && isQuestionToolName(ev.name)) {
+    if (ev.kind === "tool_call" && isSupportedQuestionToolName(ev.name)) {
       if (ev.call_id && answeredCallIds.has(ev.call_id)) {
         open = null;
         continue;
       }
       const parsed = parseAskQuestionInput(ev.input);
       if (parsed.questions.length > 0) {
-        open = { callId: ev.call_id || ev.id, questions: parsed.questions };
+        const isAsync = isAsyncQuestionToolName(ev.name);
+        open = {
+          callId: ev.call_id || ev.id,
+          questions: parsed.questions,
+          ...(isAsync ? { isAsync: true } : {}),
+        };
       }
     } else if (ev.kind === "tool_result") {
-      if (
-        open &&
-        ((ev.call_id && ev.call_id === open.callId) ||
-          (ev.name && isQuestionToolName(ev.name)) ||
-          isAskQuestionResultOutput(ev.output, open.questions))
-      ) {
-        open = null;
+      if (open) {
+        const matchesCallId = Boolean(ev.call_id && ev.call_id === open.callId);
+        const matchesToolName = Boolean(ev.name && isSupportedQuestionToolName(ev.name));
+        const matchesAsyncReceipt =
+          Boolean(open.isAsync) &&
+          !ev.is_error &&
+          (matchesCallId || (Boolean(ev.name) && isAsyncQuestionToolName(ev.name))) &&
+          isAsyncQuestionAcceptedOutput(ev.output);
+        if (matchesAsyncReceipt) {
+          continue;
+        }
+        if (
+          matchesCallId ||
+          matchesToolName ||
+          isAskQuestionResultOutput(ev.output, open.questions)
+        ) {
+          open = null;
+        }
       }
+    } else if (ev.kind === "user_message") {
+      open = null;
     } else if (
-      ev.kind === "user_message" ||
       ev.kind === "assistant_message" ||
       ev.kind === "reasoning" ||
-      (ev.kind === "tool_call" && !isQuestionToolName(ev.name))
+      (ev.kind === "tool_call" && !isSupportedQuestionToolName(ev.name))
     ) {
-      // The model already resumed thinking, replying, calling another tool, or the user moved on.
-      open = null;
+      if (!open?.isAsync) {
+        // The model already resumed thinking, replying, or calling another tool after a sync ask.
+        open = null;
+      }
     }
   }
 
@@ -223,13 +296,15 @@ export function buildAskQuestionDeck(params: {
 
   // If neither live terminal nor hostd interaction provides choices, fall back to the open structured tool call
   // ONLY when lifecycle & live-screen guards confirm the menu hasn't already been submitted or closed.
+  // For async questions (`request_user_input_async`), the model keeps running commands in the terminal while
+  // waiting for user input, so active working terminal scrollback (`choiceLines`) must NOT falsely suppress the card.
   if (effectiveChoices.length === 0) {
     if (
       shouldSuppressAskFallback({
         callId,
         agentStatus,
         hasQuestionInteraction,
-        choiceLines,
+        choiceLines: openCall?.isAsync ? [] : choiceLines,
         submittedCallId,
         seenLiveMenuCallId,
       })
@@ -257,6 +332,7 @@ export function buildAskQuestionDeck(params: {
       entries,
       fromStructuredTool: true,
       terminalMenuSynced: false,
+      ...(openCall?.isAsync ? { asyncMessageReply: true } : {}),
     };
   }
 

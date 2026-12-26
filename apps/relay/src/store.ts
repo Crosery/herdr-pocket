@@ -13,6 +13,7 @@ import {
   type StoredActionItemShape,
 } from "./assistant/actionStore.ts";
 import { Sealer } from "./assistant/configstore.ts";
+import { PluginSetupStore } from "./assistant/pluginSetupStore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
@@ -99,6 +100,7 @@ export interface PasskeyAuthRecord {
 
 export class Store {
   private db: DatabaseSync;
+  readonly pluginSetup: PluginSetupStore;
   private fallbackSealer?: Sealer;
   private readonly deviceByIdStmt: ReturnType<DatabaseSync["prepare"]>;
   private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
@@ -169,6 +171,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_trouble ON events (id, ts, level) WHERE level IN ('warn', 'error');
     `);
     this.ensureDeviceIdentityColumns();
+    this.pluginSetup = new PluginSetupStore(this.db);
     this.deviceByIdStmt = this.db.prepare("SELECT * FROM devices WHERE id = ?");
   }
 
@@ -204,23 +207,19 @@ export class Store {
   }
 
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new MemoryMeshStore(this.db, activeSealer, opts);
+    return new MemoryMeshStore(this.db, sealer ?? this.defaultSealer(), opts);
   }
 
   turnMailbox(sealer?: Sealer, opts?: TurnMailboxOptions): TurnMailbox {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new TurnMailbox(this.db, activeSealer, opts);
+    return new TurnMailbox(this.db, sealer ?? this.defaultSealer(), opts);
   }
 
   eventHooks(sealer?: Sealer, opts?: EventHooksStoreOptions): EventHooksStore {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new EventHooksStore(this.db, activeSealer, opts);
+    return new EventHooksStore(this.db, sealer ?? this.defaultSealer(), opts);
   }
 
   structuredMemory(sealer?: Sealer, opts?: StructuredMemoryStoreOptions): StructuredMemoryStore {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new StructuredMemoryStore(this.db, activeSealer, opts);
+    return new StructuredMemoryStore(this.db, sealer ?? this.defaultSealer(), opts);
   }
 
   safetyApprovals(opts?: SafetyApprovalStoreOptions): SafetyApprovalStore {
@@ -228,13 +227,11 @@ export class Store {
   }
 
   runtimeVault(sealer?: Sealer): RuntimeVaultInjector {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new RuntimeVaultInjector({ sealer: activeSealer, db: this.db });
+    return new RuntimeVaultInjector({ sealer: sealer ?? this.defaultSealer(), db: this.db });
   }
 
   tea(sealer?: Sealer): TeaStore {
-    const activeSealer = sealer ?? (this.fallbackSealer ??= new Sealer(null));
-    return new TeaStore(this.db, activeSealer);
+    return new TeaStore(this.db, sealer ?? this.defaultSealer());
   }
 
   // Settings changed at run time (e.g. from the app): one JSON value per key.
@@ -700,6 +697,12 @@ export class Store {
       | DeviceRow
       | undefined;
     return row ? this.toDevice(row) : null;
+  }
+
+  /** Recheck a viewer during a deferred foreground action without retaining the bearer. */
+  matchesViewerSession(id: string, createdAt: number, digest: string): boolean {
+    const row = this.getRow(id);
+    return row?.kind === "viewer" && row.created_at === createdAt && row.token_hash === digest;
   }
 
   getDevice(id: string): Device | null {

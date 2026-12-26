@@ -1578,6 +1578,15 @@ export function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
   return out;
 }
 
+const APPROVAL_TOOL_NAME_RE = /(?:^|[_-])(?:approve|approval|confirm|permission|request_approval|ask_permission)(?:$|[_-])/i;
+function isUnfoldableInteractiveTool(name: string | undefined): boolean {
+  if (!name) return false;
+  return isQuestionToolName(name) || APPROVAL_TOOL_NAME_RE.test(name.trim());
+}
+function stripWsNorm(s: string): string {
+  return s.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+}
+
 function finalizeRowsPass(rows: ChatRow[], initialSawAssistantAfter = false): boolean {
   let sawAssistantAfter = initialSawAssistantAfter;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -1737,15 +1746,12 @@ function foldConvEventsInternal(
     } else {
       rows.push({
         kind: "activity_group",
-        id: `grp-${firstId}`,
+        id: `group:${firstId}`,
         ts: first.ts,
         endTs: Math.max(first.ts, last.ts),
         pos: first.pos,
         ...(last.pos ?? first.pos ? { endPos: last.pos ?? first.pos } : {}),
-        tools,
-        thoughts,
-        notes,
-        entries,
+        tools, thoughts, notes, entries,
         ...(mode === "expanded" ? { defaultOpen: true } : {}),
         ...buildGroupMeta(tools, thoughts, notes, streamingThinking),
       });
@@ -2021,6 +2027,12 @@ function foldConvEventsInternal(
         const answer = stripInternalAssistantMetaTags(splitRes.answer);
         const unclosedThinking = splitRes.unclosedThinking;
         if (thoughts.length === 0 && !answer.trim()) break;
+        const prevRowBeforeClear = rows.length > 0 ? rows[rows.length - 1] : priorAssistant;
+        const prevAsstWasPartial = Boolean(
+          thoughts.length === 0 &&
+          prevRowBeforeClear?.kind === "assistant" &&
+          (prevRowBeforeClear.partial || prevRowBeforeClear.streaming),
+        );
         clearPriorStreaming();
         finalizeOpenSteps();
         for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
@@ -2028,104 +2040,87 @@ function foldConvEventsInternal(
           const tid = `${e.id}:think:${tIdx}`;
           const isStreamingThought = Boolean(e.partial && unclosedThinking && tIdx === thoughts.length - 1);
           if (mode === "compact") {
-            pending.push({
-              kind: "thinking",
-              id: tid,
-              text: thought,
-              ts: e.ts,
-              pos: e.pos,
-              ...(isStreamingThought ? { streaming: true } : {}),
-            });
+            pending.push({ kind: "thinking", id: tid, text: thought, ts: e.ts, pos: e.pos, ...(isStreamingThought ? { streaming: true } : {}) });
             if (isStreamingThought) pendingHasStreamingThinking = true;
           } else {
             flushPending();
-            rows.push({
-              kind: "thinking",
-              id: tid,
-              text: thought,
-              ts: e.ts,
-              pos: e.pos,
-              defaultOpen: mode === "expanded",
-              ...(isStreamingThought ? { streaming: true } : {}),
-            });
+            rows.push({ kind: "thinking", id: tid, text: thought, ts: e.ts, pos: e.pos, defaultOpen: mode === "expanded", ...(isStreamingThought ? { streaming: true } : {}) });
             if (isStreamingThought) activeStreamingRowIdx = rows.length - 1;
           }
         }
         if (!answer.trim()) break;
         flushPending();
         const prevAsst = rows.length > 0 ? rows[rows.length - 1] : priorAssistant;
-        if (
-          prevAsst?.kind === "assistant" &&
-          !e.partial &&
-          !prevAsst.partial &&
-          prevAsst.id !== e.id &&
-          Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= 15_000 &&
-          prevAsst.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === answer.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
-        ) {
-          if (e.model && !prevAsst.model) {
-            if (rows.length > 0) {
-              prevAsst.model = e.model;
-              if (rows.length === lastBarrierRowCount) {
-                // Post-barrier event mutated the barrier row's model: invalidate barrier so rewind stays exact.
-                lastBarrierEventIdx = -1;
-                lastBarrierRowCount = 0;
-                lastBarrierCallIdCount = 0;
-                lastBarrierResultIdCount = 0;
-              }
-            } else {
-              // Avoid mutating the frozen prefix barrier row; caller will fall back to full fold.
-              mutatedPriorAssistant = true;
+        if (prevAsst?.kind === "assistant" && prevAsst.id !== e.id) {
+          const prevNorm = stripWsNorm(prevAsst.text);
+          const nextNorm = stripWsNorm(answer);
+          if (prevAsstWasPartial && rows.length > 0 && (nextNorm === prevNorm || nextNorm.startsWith(prevNorm) || prevNorm.startsWith(nextNorm))) {
+            prevAsst.text = !e.partial || nextNorm.length >= prevNorm.length ? answer : prevAsst.text;
+            prevAsst.ts = Math.max(prevAsst.ts, e.ts);
+            if (e.pos) prevAsst.pos = e.pos;
+            prevAsst.partial = e.partial;
+            if (e.partial) { prevAsst.streaming = true; activeStreamingRowIdx = rows.length - 1; }
+            else delete prevAsst.streaming;
+            if (e.model) prevAsst.model = e.model;
+            if (!e.partial && i < events.length - 1) {
+              lastBarrierEventIdx = i; lastBarrierRowCount = rows.length;
+              lastBarrierCallIdCount = seenCallIdsList.length; lastBarrierResultIdCount = seenResultIdsList.length;
             }
+            break;
           }
-          break;
+          if (!e.partial && !prevAsst.partial && prevNorm === nextNorm) {
+            if (e.model && !prevAsst.model) {
+              if (rows.length > 0) {
+                prevAsst.model = e.model;
+                if (rows.length === lastBarrierRowCount) {
+                  lastBarrierEventIdx = -1; lastBarrierRowCount = 0; lastBarrierCallIdCount = 0; lastBarrierResultIdCount = 0;
+                }
+              } else {
+                mutatedPriorAssistant = true;
+              }
+            }
+            break;
+          }
         }
-        rows.push({
-          kind: "assistant",
-          id: e.id,
-          text: answer,
-          ts: e.ts,
-          pos: e.pos,
-          partial: e.partial,
-          ...(e.partial ? { streaming: true } : {}),
-          ...(e.model ? { model: e.model } : {}),
-        });
+        rows.push({ kind: "assistant", id: e.id, text: answer, ts: e.ts, pos: e.pos, partial: e.partial, ...(e.partial ? { streaming: true } : {}), ...(e.model ? { model: e.model } : {}) });
         if (e.partial) activeStreamingRowIdx = rows.length - 1;
-        // Only promote a finalized non-tail assistant message as the incremental barrier so streaming
-        // updates to `events[events.length - 1]` (or `partial: true`) keep reusing the prior prefix cache.
         if (!e.partial && i < events.length - 1) {
-          lastBarrierEventIdx = i;
-          lastBarrierRowCount = rows.length;
-          lastBarrierCallIdCount = seenCallIdsList.length;
-          lastBarrierResultIdCount = seenResultIdsList.length;
+          lastBarrierEventIdx = i; lastBarrierRowCount = rows.length;
+          lastBarrierCallIdCount = seenCallIdsList.length; lastBarrierResultIdCount = seenResultIdsList.length;
         }
         break;
       }
       case "reasoning": {
         if (!e.text.trim()) break;
         const text = e.text.trim();
+        const prevThink = mode === "compact" ? pending[pending.length - 1] : rows[rows.length - 1];
+        const prevThinkWasStreaming = Boolean(prevThink?.kind === "thinking" && prevThink.streaming);
         clearPriorStreaming();
         finalizeOpenSteps();
+        if (prevThink?.kind === "thinking" && prevThink.id !== e.id) {
+          const prevNorm = stripWsNorm(prevThink.text);
+          const nextNorm = stripWsNorm(text);
+          const isPartialUpgrade = prevThinkWasStreaming && (nextNorm === prevNorm || nextNorm.startsWith(prevNorm) || prevNorm.startsWith(nextNorm));
+          if (isPartialUpgrade || (!prevThinkWasStreaming && !e.partial && prevNorm === nextNorm)) {
+            prevThink.text = !e.partial || nextNorm.length >= prevNorm.length ? text : prevThink.text;
+            prevThink.ts = Math.max(prevThink.ts, e.ts);
+            if (e.pos) prevThink.pos = e.pos;
+            if (e.partial) {
+              prevThink.streaming = true;
+              if (mode === "compact") pendingHasStreamingThinking = true;
+              else activeStreamingRowIdx = rows.length - 1;
+            } else {
+              delete prevThink.streaming;
+            }
+            break;
+          }
+        }
         if (mode === "compact") {
-          pending.push({
-            kind: "thinking",
-            id: e.id,
-            text,
-            ts: e.ts,
-            pos: e.pos,
-            ...(e.partial ? { streaming: true } : {}),
-          });
+          pending.push({ kind: "thinking", id: e.id, text, ts: e.ts, pos: e.pos, ...(e.partial ? { streaming: true } : {}) });
           if (e.partial) pendingHasStreamingThinking = true;
         } else {
           flushPending();
-          rows.push({
-            kind: "thinking",
-            id: e.id,
-            text,
-            ts: e.ts,
-            pos: e.pos,
-            defaultOpen: mode === "expanded",
-            ...(e.partial ? { streaming: true } : {}),
-          });
+          rows.push({ kind: "thinking", id: e.id, text, ts: e.ts, pos: e.pos, defaultOpen: mode === "expanded", ...(e.partial ? { streaming: true } : {}) });
           if (e.partial) activeStreamingRowIdx = rows.length - 1;
         }
         break;
@@ -2218,7 +2213,12 @@ function foldConvEventsInternal(
         if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
         openSteps.add(step);
         if (isQuestionToolName(step.name)) openQuestions++;
-        pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+        if (isUnfoldableInteractiveTool(step.name)) {
+          flushPending();
+          rows.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+        } else {
+          pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+        }
         break;
       }
       case "tool_result": {
@@ -2283,7 +2283,12 @@ function foldConvEventsInternal(
             isError: Boolean(e.is_error),
           };
           lastCompletedByCallId.set(e.call_id, step);
-          pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+          if (isUnfoldableInteractiveTool(step.name)) {
+            flushPending();
+            rows.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+          } else {
+            pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
+          }
         }
         sawResultSinceLastCall = true;
         break;
@@ -2534,20 +2539,12 @@ export function foldConvEventsIncremental(
   const full = foldConvEventsInternal(events, mode, false);
   const prefixEventCount = full.lastBarrierEventIdx >= 0 ? full.lastBarrierEventIdx + 1 : 0;
   const cache: IncrementalFoldCache = {
-    mode,
-    prefixEventCount,
+    mode, prefixEventCount,
     prefixEvents: prefixEventCount > 0 ? events.slice(0, prefixEventCount) : [],
     prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierRowCount) : [],
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
     prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
-    allEvents: events.slice(),
-    allRows: full.rows,
-    allResultIds: full.allResultIds,
-    hasAssistantRow: full.hasAssistantRow,
+    allEvents: events.slice(), allRows: full.rows, allResultIds: full.allResultIds, hasAssistantRow: full.hasAssistantRow,
   };
-  return {
-    rows: full.rows,
-    cache,
-    reusedPrefixRows: 0,
-  };
+  return { rows: full.rows, cache, reusedPrefixRows: 0 };
 }

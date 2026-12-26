@@ -1,7 +1,10 @@
+import { clipInteractionPrompt, extractMenuPrompt } from "./questionMenu.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   SHELL_HARNESSES,
+  collapsedQuestionPrompt,
+  isQuestionCountPrompt,
   inferHarnessFromArgv,
   isKnownAgentHarness,
   normalizeStatus,
@@ -95,7 +98,7 @@ export function isInteractiveApprovalOrQuestion(screen: string): boolean {
     .map((l) => l.trim())
     .filter(Boolean)
     .slice(-INTERACTIVE_APPROVAL_TAIL_LINES);
-  return filterScannablePromptLines(tail).some((line) =>
+  return !!collapsedQuestionPrompt(tail) || filterScannablePromptLines(tail).some((line) =>
     matchesStrictInteractivePromptLine(line, INTERACTIVE_APPROVAL_BASE_RE),
   );
 }
@@ -203,10 +206,6 @@ const QUESTION_TAIL_KIND_RE =
 const OPEN_WH_QUESTION_RE = /^\s*[?？☐◆●•▸▶\s]*(?:which|what|where|when|who|how)\b/i;
 const PERMISSION_CHOICE_LABEL_RE =
   /\b(?:yes,?\s*(?:and\s+)?(?:allow|don't ask|proceed)|allow\s+(?:once|always|this|execution)|approve\s+(?:once|always|plan|this)|trust\s+(?:this\s+|the\s+|parent\s+|current\s+)?(?:folder|directory|workspace|files)(?:\s+only)?)\b|允许(?:一次|本次|始终)|始终允许|授权|信任(?:此|该|当前|父)?(?:目录|文件夹|工作区)/i;
-const MENU_CHROME_LINE_RE =
-  /^(?:[─━═┄┈\-_=│┃┌┐└┘├┤┬┴┼╭╮╰╯\s]+|question\s+\d+\s*(?:of|\/)\s*\d+)$/i;
-const MENU_HINT_LINE_RE =
-  /\b(?:enter\s+to\s+(?:select|confirm|submit)|esc\s+to\s+(?:cancel|dismiss|reject|back)|use\s+arrow|space\s+to\s+toggle|tab\s+to\s+|shift\+tab\s+to\s+cycle|\?\s+for\s+shortcuts)\b|↑\/↓|←\/→/i;
 const IDLE_PROMPT_GLYPH_RE = /^[❯›>▌]\s*$/;
 const COMPOSER_BORDER_LINE_RE = /^[╭╰┌└─━═┄┈-][─━═┄┈-]{6,}[╮╯┐┘─━═┄┈-]?$/;
 const QUESTION_HEADER_LINE_RE = /^[?？☐]\s+\S/;
@@ -219,13 +218,6 @@ function parseFiniteSeen(labels?: Record<string, unknown>): number | null {
   if (typeof raw !== "string" || raw.trim() === "") return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
-}
-
-function clipInteractionPrompt(raw: string, max = 160): string | undefined {
-  const clean = raw.replace(/\s+/g, " ").trim();
-  if (!clean) return undefined;
-  const chars = [...clean];
-  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
 }
 
 function hasComposerBelow(afterLines: readonly string[]): boolean {
@@ -248,36 +240,6 @@ function hasComposerBelow(afterLines: readonly string[]): boolean {
     }
   }
   return false;
-}
-
-function extractMenuPrompt(lines: readonly string[], firstChoiceIdx: number): string | undefined {
-  let questionFallback: string | undefined;
-  let plainFallback: string | undefined;
-  let commandFallback: string | undefined;
-  const start = Math.max(0, firstChoiceIdx - 14);
-  for (let i = firstChoiceIdx - 1; i >= start; i -= 1) {
-    const line = lines[i]!.trim();
-    if (!line) continue;
-    if (/^[┌╭]/.test(line)) break;
-    if (MENU_CHROME_LINE_RE.test(line) || MENU_HINT_LINE_RE.test(line)) continue;
-    if (/^[?？]\s+\S/.test(line)) {
-      return clipInteractionPrompt(line.replace(/^[?？]\s+/, ""));
-    }
-    const cleaned = line.replace(/^[☐◆●•▸▶]\s+/, "").trim();
-    if (!cleaned) continue;
-    if (
-      !questionFallback &&
-      (matchesStrictInteractivePromptLine(cleaned, PERMISSION_MENU_PROMPT_BASE_RE) || AUTH_MODAL_RE.test(cleaned) || /[?？]\s*$/.test(cleaned))
-    ) {
-      questionFallback = cleaned;
-    } else if (/^\$\s+\S/.test(cleaned)) {
-      if (!commandFallback) commandFallback = cleaned;
-    } else if (!plainFallback) {
-      plainFallback = cleaned;
-    }
-  }
-  const chosen = questionFallback ?? plainFallback ?? commandFallback;
-  return chosen ? clipInteractionPrompt(chosen) : undefined;
 }
 
 /** Structured inline quota / rate-limit / credit exhaustion error detected on a live terminal screen. */
@@ -870,7 +832,10 @@ export function detectScreenInteraction(
 
   // An active framed chat composer (`─── / > ... / ───`) with no choice menu replacing it
   // vetoes non-modal tail heuristics so Swarm/Agent/cron footers below it never false-trigger.
-  if (findFramedComposerRange(tail)) return null;
+  const count = collapsedQuestionPrompt(tail);
+  const folded: AgentInteraction | null = count && opts?.rawStatusKind !== "auth"
+    ? { kind: "question", prompt: count, source: "terminal" } : null;
+  if (findFramedComposerRange(tail)) return folded;
 
   // Priority 2: Auth / OAuth / API-key gate modal.
   const authTailStart = Math.max(0, tail.length - AUTH_PROMPT_TAIL_LINES);
@@ -924,7 +889,7 @@ export function detectScreenInteraction(
     }
   }
 
-  return null;
+  return folded;
 }
 
 /**
@@ -939,6 +904,7 @@ export function hasIdleComposerScreen(screen: string, harness: string): boolean 
     .filter(Boolean);
   if (nonEmpty.length === 0) return false;
   const tail24 = nonEmpty.slice(-24);
+  if (collapsedQuestionPrompt(tail24)) return false;
   const h = harness.toLowerCase();
   let promptIdx = -1;
   if (h === "antigravity") {
@@ -2083,6 +2049,8 @@ export class HcAdapter extends EventEmitter {
   static statusKind(t: HcTerminal): Agent["statusKind"] {
     if (HcAdapter.status(t) !== "blocked") return undefined;
     const raw = t.status?.kind?.toLowerCase();
+    // The generic action-required signal sometimes labels a folded question count "permission".
+    if (raw !== "auth" && isQuestionCountPrompt(t.status?.msg)) return "question";
     return raw === "permission" || raw === "question" || raw === "auth" ? raw : undefined;
   }
 
@@ -2135,7 +2103,7 @@ export class HcAdapter extends EventEmitter {
       !exitedToShell && !waitingForAgent(t) && (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
         ? t.foreground.pid
         : undefined;
-    const agent: Agent & { exitedToShell?: boolean } = {
+    return {
       key: `${deviceId}/hc:${t.address}`,
       ...(programPid !== undefined ? { programPid } : {}),
       deviceId,
@@ -2156,12 +2124,12 @@ export class HcAdapter extends EventEmitter {
       ...(exitedToShell ? { exitedToShell: true } : {}),
       updatedAt: t.status_ms ?? t.created_ms ?? Date.now(),
     };
-    return agent;
   }
 
   /** Lists all terminals including `finished` ones (does not mutate live `this.terminals`). */
-  async listAll(): Promise<HcTerminal[]> {
+  async listAll(requireVerified = false): Promise<HcTerminal[]> {
     const r = await this.oneShot("terminal.list", { all: true });
+    if (requireVerified && (r?.error || !Array.isArray(r?.result?.terminals))) throw new Error("无法确认终端列表");
     return Array.isArray(r?.result?.terminals) ? (r.result.terminals as HcTerminal[]) : [];
   }
 
@@ -2177,11 +2145,11 @@ export class HcAdapter extends EventEmitter {
    * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>,
-    opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal } }): Promise<string> {
+    opts?: { returnToShell?: boolean; receipt?: { terminal?: HcTerminal }; generation?: string }): Promise<string> {
     const program = argv.length ? launcherName(argv[0]!) : undefined;
     if (argv.length) await ensureWorkspaceTrustForCommand(cwd, argv, env);
     const launcher = opts?.returnToShell ? program : undefined;
-    const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL) : argv;
+    const launch = launcher ? interactiveAgentPtyArgv(argv, process.platform, env?.SHELL, opts?.generation) : argv;
     let effectiveEnv = env;
     if (
       process.platform !== "win32" &&
@@ -2414,7 +2382,7 @@ export class HcAdapter extends EventEmitter {
     try { await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts); pasted = true; }
     catch (err) { if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; }
     if (pasted) {
-      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(opts?.verifyForeground), isShell: this.isShell(address) })) {
+      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(pasteOpts.verifyForeground), isShell: this.isShell(address) })) {
         await confirmPasteSubmitted({
           text, harness,
           canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); const st = cur ? HcAdapter.status(cur) : "unknown"; return Boolean(cur && cur.state === "live" && !this.isShell(address) && (st === "idle" || st === "done")); },

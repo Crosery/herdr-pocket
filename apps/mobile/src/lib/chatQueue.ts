@@ -89,6 +89,8 @@ interface MobileQueueState {
 
 const DRAIN_COOLDOWN_MS = 2500;
 const STEER_SETTLE_MS = 180;
+/** Matches direct `agent.setModel` RPC timeout so queued switches never time out prematurely. */
+const QUEUED_SET_MODEL_TIMEOUT_MS = 30_000;
 
 let idSeq = 0;
 const nextId = () => `mq-${Date.now()}-${++idSeq}`;
@@ -376,21 +378,7 @@ export function enqueueMobilePrompt(
   return item;
 }
 
-const SHELL_HARNESS_NAMES = new Set([
-  "sh",
-  "bash",
-  "zsh",
-  "fish",
-  "dash",
-  "ksh",
-  "csh",
-  "tcsh",
-  "ash",
-  "pwsh",
-  "powershell",
-  "cmd",
-  "shell",
-]);
+const SHELL_HARNESS_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "pwsh", "powershell", "cmd", "shell"]);
 
 function normalizeHarnessKey(harness?: string): string {
   const raw = harness?.trim();
@@ -482,7 +470,7 @@ async function deliverMobilePendingSwitch(
     store.setPendingSwitch(active);
     const live = resolveLiveAgent();
     const failure = !live || !matchesSwitchRecipient(sw.target, live) || !matchesSwitchTarget(sw.target, live) || live.deviceId !== sw.deviceId ? "会话已更换" :
-      await runQueuedCodexSwitch(sw, params => call(sw.deviceId, "agent.setModel", params),
+      await runQueuedCodexSwitch(sw, params => call(sw.deviceId, "agent.setModel", params, QUEUED_SET_MODEL_TIMEOUT_MS),
         () => call(sw.deviceId, "agent.models", { agent: sw.agentKey }));
     if (useMobileQueue.getState().pendingSwitchByAgent[sw.agentKey] !== active) return;
     if (!ownsSwitchReceipt(sw, resolveLiveAgent())) store.setPendingSwitch({ ...sw, failure: "会话已更换" });
@@ -494,11 +482,8 @@ async function deliverMobilePendingSwitch(
   const store = useMobileQueue.getState();
   const tracked = store.pendingSwitchByAgent[key] === sw;
   if (!tracked && store.pendingSwitchByAgent[key]) return;
-  const update = (item: MobilePendingSwitch) => {
-    store.setPendingSwitch(item);
-  };
   const active = { ...sw, applying: true };
-  if (tracked) update(active);
+  if (tracked) store.setPendingSwitch(active);
   const recipient = resolveLiveAgent();
   const checkRecipient = () => {
     const live = resolveLiveAgent();
@@ -512,13 +497,13 @@ async function deliverMobilePendingSwitch(
   try {
     checkRecipient();
     failure = await runQueuedHarnessSwitch(sw,
-      params => call(sw.deviceId, "agent.setModel", params),
+      params => call(sw.deviceId, "agent.setModel", params, QUEUED_SET_MODEL_TIMEOUT_MS),
       async text => { checkRecipient(); await call(sw.deviceId, "terminal.send", { agent: key, text, enter: true }); },
       async () => { checkRecipient(); return call(sw.deviceId, "agent.models", { agent: key }); });
     checkRecipient();
   } catch (error) { failure = (error as Error)?.message || "切换失败"; }
   if (tracked && useMobileQueue.getState().pendingSwitchByAgent[key] === active) {
-    if (failure) update({ ...sw, failure });
+    if (failure) store.setPendingSwitch({ ...sw, failure });
     else store.clearPendingSwitch(key);
   }
 }

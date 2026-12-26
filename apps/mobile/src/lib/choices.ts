@@ -1,6 +1,8 @@
 import {
   choicesMatchAgentStepList,
   isAskQuestionResultOutput,
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
@@ -13,7 +15,15 @@ import {
   type TerminalChoiceOption,
 } from "@herdr-pocket/protocol";
 
-export { shouldMarkAskCallSubmitted };
+export {
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
+  isQuestionToolName,
+  shouldMarkAskCallSubmitted,
+};
+
+/** Alias preserved for call sites checking protocol question tools (sync + async). */
+export const isSupportedQuestionToolName = isQuestionToolName;
 
 /**
  * Interactive choice options parsed off the bottom of an agent's terminal screen
@@ -42,12 +52,49 @@ export interface MobileQuestionState {
   multiSelect: boolean;
   isSubmitStep?: boolean;
   fromStructuredTool?: boolean;
+  /** True when `entries` come from live terminal/hostd parsed choices (cursor position is synced). */
+  terminalMenuSynced?: boolean;
+  /**
+   * True when an async question (`request_user_input_async`) is rendered via structured fallback
+   * while the terminal has not expanded its interactive menu yet — replies must be sent as normal
+   * chat messages rather than raw arrow/Enter keys that would leak into the chat input box.
+   */
+  asyncMessageReply?: boolean;
   entries: MobileQuestionEntry[];
+}
+
+/**
+ * Resolves the safe chat-message reply text when the user picks an option on a collapsed
+ * mobile async question card (`asyncMessageReply && !terminalMenuSynced`).
+ */
+export function resolveMobileAsyncQuestionOptionReply(
+  state: MobileQuestionState | null | undefined,
+  targetKey: string,
+): string | null {
+  if (!state?.asyncMessageReply || state.terminalMenuSynced) return null;
+  const entry = state.entries.find((e) => e.key === targetKey);
+  if (!entry) return null;
+  const text = entry.title.trim();
+  return text || null;
+}
+
+/**
+ * Resolves the safe chat-message reply text when the user submits a custom write-in answer
+ * on a collapsed mobile async question card (`asyncMessageReply && !terminalMenuSynced`).
+ */
+export function resolveMobileAsyncQuestionWriteInReply(
+  state: MobileQuestionState | null | undefined,
+  customAnswer: string,
+): string | null {
+  if (!state?.asyncMessageReply || state.terminalMenuSynced) return null;
+  const text = customAnswer.trim();
+  return text || null;
 }
 
 export interface OpenMobileQuestionToolCall {
   callId: string;
   questions: ParsedQuestionItem[];
+  isAsync?: boolean;
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
@@ -105,43 +152,75 @@ export function extractTerminalPrompt(lines: readonly string[]): string | undefi
 
 /**
  * Returns the latest unanswered structured question tool call from conversation events.
+ * Exempts non-answer acceptance receipts (`{"accepted":true}`) from `request_user_input_async`
+ * and keeps async calls open while the model continues thinking, replying, or running other tools.
  */
 export function findOpenMobileQuestionToolCall(events: readonly ConvEvent[]): OpenMobileQuestionToolCall | null {
   if (!events.length) return null;
+  const asyncCallIds = new Set<string>();
+  for (const ev of events) {
+    if (ev.kind === "tool_call" && ev.call_id && isAsyncQuestionToolName(ev.name)) {
+      asyncCallIds.add(ev.call_id);
+    }
+  }
+
   const answeredCallIds = new Set<string>();
   for (const ev of events) {
     if (ev.kind === "tool_result" && ev.call_id) {
+      const isAsyncResult = asyncCallIds.has(ev.call_id) || isAsyncQuestionToolName(ev.name);
+      if (isAsyncResult && !ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) {
+        continue;
+      }
       answeredCallIds.add(ev.call_id);
     }
   }
 
   let open: OpenMobileQuestionToolCall | null = null;
   for (const ev of events) {
-    if (ev.kind === "tool_call" && isQuestionToolName(ev.name)) {
+    if (ev.kind === "tool_call" && isSupportedQuestionToolName(ev.name)) {
       if (ev.call_id && answeredCallIds.has(ev.call_id)) {
         open = null;
         continue;
       }
       const parsed = parseAskQuestionInput(ev.input);
       if (parsed.questions.length > 0) {
-        open = { callId: ev.call_id || ev.id, questions: parsed.questions };
+        const isAsync = isAsyncQuestionToolName(ev.name);
+        open = {
+          callId: ev.call_id || ev.id,
+          questions: parsed.questions,
+          ...(isAsync ? { isAsync: true } : {}),
+        };
       }
     } else if (ev.kind === "tool_result") {
-      if (
-        open &&
-        ((ev.call_id && ev.call_id === open.callId) ||
-          (ev.name && isQuestionToolName(ev.name)) ||
-          isAskQuestionResultOutput(ev.output, open.questions))
-      ) {
-        open = null;
+      if (open) {
+        const matchesCallId = Boolean(ev.call_id && ev.call_id === open.callId);
+        const matchesToolName = Boolean(ev.name && isSupportedQuestionToolName(ev.name));
+        const matchesAsyncReceipt =
+          Boolean(open.isAsync) &&
+          !ev.is_error &&
+          (matchesCallId || (Boolean(ev.name) && isAsyncQuestionToolName(ev.name))) &&
+          isAsyncQuestionAcceptedOutput(ev.output);
+        if (matchesAsyncReceipt) {
+          continue;
+        }
+        if (
+          matchesCallId ||
+          matchesToolName ||
+          isAskQuestionResultOutput(ev.output, open.questions)
+        ) {
+          open = null;
+        }
       }
+    } else if (ev.kind === "user_message") {
+      open = null;
     } else if (
-      ev.kind === "user_message" ||
       ev.kind === "assistant_message" ||
       ev.kind === "reasoning" ||
-      (ev.kind === "tool_call" && !isQuestionToolName(ev.name))
+      (ev.kind === "tool_call" && !isSupportedQuestionToolName(ev.name))
     ) {
-      open = null;
+      if (!open?.isAsync) {
+        open = null;
+      }
     }
   }
   return open;
@@ -156,10 +235,11 @@ export function buildMobileAskState(params: {
   events: readonly ConvEvent[];
   tailLines: readonly string[];
   liveChoices: readonly Choice[];
+  dismissedCallId?: string | null;
   submittedCallId?: string | null;
   seenLiveMenuCallId?: string | null;
 }): MobileQuestionState | null {
-  const { agent, events, tailLines, liveChoices, submittedCallId, seenLiveMenuCallId } = params;
+  const { agent, events, tailLines, liveChoices, dismissedCallId, submittedCallId, seenLiveMenuCallId } = params;
   const openCall = findOpenMobileQuestionToolCall(events);
   const openQuestions = openCall?.questions ?? [];
   const callId = openCall?.callId;
@@ -179,6 +259,11 @@ export function buildMobileAskState(params: {
       ? []
       : rawEffectiveChoices;
 
+  if (dismissedCallId && liveChoices.length === 0) {
+    if (callId && dismissedCallId === callId) return null;
+    if (!callId && dismissedCallId === "__dismissed__") return null;
+  }
+
   const statusAllows =
     agent.status === "blocked" ||
     hasInteractiveChoices ||
@@ -196,7 +281,7 @@ export function buildMobileAskState(params: {
         callId,
         agentStatus: agent.status,
         hasQuestionInteraction,
-        choiceLines: tailLines,
+        choiceLines: openCall?.isAsync ? [] : tailLines,
         submittedCallId,
         seenLiveMenuCallId,
       })
@@ -222,6 +307,8 @@ export function buildMobileAskState(params: {
       currentQuestionIndex: 0,
       multiSelect: Boolean(fallbackQ.multiSelect ?? (hasQuestionInteraction && interaction?.multiSelect)),
       fromStructuredTool: true,
+      terminalMenuSynced: false,
+      ...(openCall?.isAsync ? { asyncMessageReply: true } : {}),
       entries,
     };
   }
@@ -317,6 +404,7 @@ export function buildMobileAskState(params: {
           effectiveChoices.some((c) => c.checked !== undefined)),
     ),
     ...(isSubmitStep ? { isSubmitStep: true } : {}),
+    terminalMenuSynced: true,
     entries,
   };
 }
