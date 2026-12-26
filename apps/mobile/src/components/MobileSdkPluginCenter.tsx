@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -15,7 +15,13 @@ import {
   type OfficialAssistantPluginCatalogEntry,
 } from "@herdr-pocket/protocol";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MOBILE_COVER_DETAIL_HEIGHT, MobilePluginCoverArt, type MobileCoverBadgeTone } from "./MobilePluginCoverArt";
-import { MobilePluginDynamicModelField } from "./MobilePluginDynamicModelField";
+import { MobileSdkPluginSettingsForm } from "./MobileSdkPluginSettingsForm";
+import {
+  buildPluginTestDraftPayload,
+  resolvePluginAutoReuseState,
+  type MobilePluginConfigWithReuse,
+  type MobilePluginHealthWithReuse,
+} from "../lib/mobilePluginZeroBurdenHelper";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
   image: "image-outline",
@@ -88,6 +94,8 @@ export interface MobileSdkPluginCenterProps {
     pluginId: string,
     draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
   ) => Promise<AssistantPluginHealth>;
+  assistantModelSig?: string;
+  onRefreshPluginConfigs?: () => Promise<Record<string, AssistantPluginConfigView> | void> | void;
   onToast?: (msg: string) => void;
   ui?: MobileSdkPluginCenterUi;
 }
@@ -194,6 +202,8 @@ export interface MobileSdkPluginDetailPageProps {
     pluginId: string,
     draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
   ) => Promise<AssistantPluginHealth>;
+  assistantModelSig?: string;
+  onRefreshPluginConfigs?: () => Promise<Record<string, AssistantPluginConfigView> | void> | void;
   onToast?: (msg: string) => void;
   ui?: MobileSdkPluginCenterUi;
 }
@@ -210,6 +220,8 @@ export function MobileSdkPluginDetailPage({
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
+  assistantModelSig,
+  onRefreshPluginConfigs,
   onToast,
   ui,
 }: MobileSdkPluginDetailPageProps) {
@@ -217,21 +229,34 @@ export function MobileSdkPluginDetailPage({
   const [savingCfgId, setSavingCfgId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [healthById, setHealthById] = useState<Record<string, AssistantPluginHealth>>({});
+  const [refreshedConfigs, setRefreshedConfigs] = useState<Record<string, AssistantPluginConfigView>>({});
+
+  useEffect(() => {
+    if (!onRefreshPluginConfigs) return;
+    let alive = true;
+    void Promise.resolve(onRefreshPluginConfigs())
+      .then((next) => {
+        if (alive && next && typeof next === "object") setRefreshedConfigs(next);
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [assistantModelSig, entry.id, onRefreshPluginConfigs]);
 
   const enabled = plugins[entry.id] === true;
-  const savedCfg = pluginConfigs?.[entry.id];
-  const mergedCfg: AssistantPluginConfigView | undefined = savedCfg
-    ? { ...savedCfg, ...(healthById[entry.id] ? { health: healthById[entry.id] } : {}) }
+  const savedCfg = (refreshedConfigs[entry.id] ?? pluginConfigs?.[entry.id]) as MobilePluginConfigWithReuse | undefined;
+  const mergedCfg: MobilePluginConfigWithReuse | undefined = savedCfg
+    ? { ...savedCfg, ...(healthById[entry.id] ? { health: healthById[entry.id] as MobilePluginHealthWithReuse } : {}) }
     : healthById[entry.id]
-      ? { values: {}, secrets: {}, health: healthById[entry.id] }
+      ? { values: {}, secrets: {}, health: healthById[entry.id] as MobilePluginHealthWithReuse }
       : undefined;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
+  const autoReuse = resolvePluginAutoReuseState(mergedCfg, entry.configFields);
+  const showDetailReuseBadge = autoReuse.autoReusing && mergedCfg?.health?.state !== "error";
   const detailCoverBadge = resolveSdkCoverBadge(enabled, readiness);
   const iconColors = iconTintColors(entry.audience, p);
   const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
   const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
   const draft = drafts[entry.id] ?? makeInitialDraft(entry, savedCfg);
-  const healthMsg = healthById[entry.id]?.message;
   const audienceShort = entry.audience === "shared" ? "通用 · 助理与智能体" : "小羊专属";
 
   const setFieldVal = (key: string, val: string | number | boolean) => {
@@ -303,19 +328,12 @@ export function MobileSdkPluginDetailPage({
 
   const handleTest = async () => {
     if (!onTestPluginConfig) return;
-    const values: Record<string, string | number | boolean> = {};
-    const secrets: Record<string, string> = {};
-    for (const f of entry.configFields ?? []) {
-      if (f.type === "secret") {
-        const raw = (draft.secrets[f.key] ?? "").trim();
-        if (raw) secrets[f.key] = raw;
-      } else if (draft.values[f.key] !== undefined && draft.values[f.key] !== "") {
-        values[f.key] = draft.values[f.key]!;
-      }
-    }
+    const draftPayload = buildPluginTestDraftPayload(entry.configFields, savedCfg, drafts[entry.id]);
     setTestingId(entry.id);
     try {
-      const res = await onTestPluginConfig(entry.id, { values, secrets });
+      const res = draftPayload
+        ? await onTestPluginConfig(entry.id, draftPayload)
+        : await onTestPluginConfig(entry.id);
       setHealthById((prev) => ({ ...prev, [entry.id]: res }));
       onToast?.(`${entry.nameZh}：${res.message}`);
     } catch (e) {
@@ -414,6 +432,14 @@ export function MobileSdkPluginDetailPage({
                     {readiness.label}
                   </Text>
                 </View>
+                {showDetailReuseBadge ? (
+                  <View
+                    testID={`mobile-sdk-detail-auto-reuse-${entry.id}`}
+                    style={{ alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: p.accentContainer ?? p.surface2 }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: p.accentText }}>{autoReuse.badgeLabel}</Text>
+                  </View>
+                ) : null}
               </View>
             </View>
             {ui?.renderToggle ? (
@@ -492,180 +518,26 @@ export function MobileSdkPluginDetailPage({
 
       {/* Parameter Settings Form */}
       {hasFields ? (
-        <View
-          testID={`mobile-sdk-form-${entry.id}`}
-          style={{
-            borderRadius: 14,
-            backgroundColor: p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            padding: 16,
-            gap: 14,
-          }}
-        >
-          <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>参数设置</Text>
-          {(entry.configFields ?? []).map((field, idx) => {
-            const sepStyle = idx > 0 ? { borderTopWidth: 1, borderTopColor: p.divider, paddingTop: 12 } : {};
-            if (field.type === "select" && field.options) {
-              const curVal = String(draft.values[field.key] ?? field.defaultValue ?? "");
-              return (
-                <View key={field.key} style={{ gap: 8, ...sepStyle }}>
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, rowGap: 6 }}>
-                    {field.options.map((opt) => {
-                      const selected = curVal === opt.value;
-                      return (
-                        <Pressable
-                          key={opt.value}
-                          onPress={() => setFieldVal(field.key, opt.value)}
-                          style={{
-                            paddingVertical: 5,
-                            borderBottomWidth: 2,
-                            borderBottomColor: selected ? p.ink : "transparent",
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: selected ? "700" : "500",
-                              color: selected ? p.ink : p.muted,
-                            }}
-                          >
-                            {opt.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
-              );
-            }
-            if (field.type === "boolean") {
-              const checked = draft.values[field.key] === true;
-              return (
-                <View
-                  key={field.key}
-                  style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", ...sepStyle }}
-                >
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                  {ui?.renderToggle ? (
-                    ui.renderToggle({
-                      value: checked,
-                      label: field.label,
-                      onChange: (v) => setFieldVal(field.key, v),
-                    })
-                  ) : (
-                    <Pressable onPress={() => setFieldVal(field.key, !checked)}>
-                      <Text style={{ fontSize: 13, color: p.accentText }}>{checked ? "开启" : "关闭"}</Text>
-                    </Pressable>
-                  )}
-                </View>
-              );
-            }
-            if (field.dynamicModels) {
-              return (
-                <View key={field.key} style={sepStyle}>
-                  <MobilePluginDynamicModelField
-                    palette={p} entry={entry} field={field} value={String(draft.values[field.key] ?? "")}
-                    draftValues={draft.values} draftSecrets={draft.secrets} savedConfig={savedCfg}
-                    onChange={(nextVal) => setFieldVal(field.key, nextVal)} onToast={onToast} renderInput={ui?.renderInput}
-                  />
-                </View>
-              );
-            }
-            const isSecret = field.type === "secret";
-            const secretView = isSecret ? savedCfg?.secrets?.[field.key] : undefined;
-            const inputVal = isSecret
-              ? (draft.secrets[field.key] ?? "")
-              : String(draft.values[field.key] ?? "");
-            return (
-              <View key={field.key} style={{ gap: 6, ...sepStyle }}>
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>{field.label}</Text>
-                  {secretView?.set ? (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                      <Text style={{ fontSize: 11.5, color: statusInkColor("mint", p), fontWeight: "600" }}>
-                        {`已封存${secretView.hint ? ` · ••••${secretView.hint}` : ""}`}
-                      </Text>
-                      {onSavePluginConfig ? (
-                        <Pressable
-                          testID={`mobile-sdk-clear-secret-${entry.id}-${field.key}`}
-                          onPress={() => void handleClearSecret(field.key)}
-                        >
-                          <Text style={{ fontSize: 11.5, color: p.muted, fontWeight: "600" }}>清除密钥</Text>
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  ) : null}
-                </View>
-                {ui?.renderInput ? (
-                  ui.renderInput({
-                    value: inputVal,
-                    placeholder: isSecret && secretView?.set ? "留空保持已封存密钥" : field.placeholder,
-                    secureTextEntry: isSecret,
-                    onChangeText: (v) => (isSecret ? setSecretVal(field.key, v) : setFieldVal(field.key, v)),
-                  })
-                ) : (
-                  <View
-                    style={{
-                      paddingHorizontal: 12,
-                      paddingVertical: 10,
-                      borderRadius: 10,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    }}
-                  >
-                    <Text style={{ fontSize: 13.5, color: inputVal ? p.ink : p.muted }}>
-                      {inputVal || field.placeholder || ""}
-                    </Text>
-                  </View>
-                )}
-              </View>
-            );
-          })}
-
-          {healthMsg ? (
-            <Text style={{ fontSize: 12.5, color: p.accentText }}>{healthMsg}</Text>
-          ) : null}
-
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 10, paddingTop: 4 }}>
-            {onTestPluginConfig ? (
-              <Pressable
-                testID={`mobile-sdk-test-btn-${entry.id}`}
-                onPress={() => void handleTest()}
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 9,
-                  borderRadius: 10,
-                  backgroundColor: p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                }}
-              >
-                <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>
-                  {testingId === entry.id ? "测试中…" : "测试连接"}
-                </Text>
-              </Pressable>
-            ) : null}
-            {onSavePluginConfig ? (
-              <Pressable
-                testID={`mobile-sdk-save-btn-${entry.id}`}
-                onPress={() => void handleSave()}
-                style={{
-                  paddingHorizontal: 16,
-                  paddingVertical: 9,
-                  borderRadius: 10,
-                  backgroundColor: p.primary,
-                }}
-              >
-                <Text style={{ fontSize: 13, fontWeight: "700", color: p.onPrimary }}>
-                  {savingCfgId === entry.id ? "保存中…" : "保存参数"}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
+        <MobileSdkPluginSettingsForm
+          palette={p}
+          entry={entry}
+          savedCfg={savedCfg}
+          health={healthById[entry.id] as MobilePluginHealthWithReuse | undefined}
+          draft={draft}
+          saving={savingCfgId === entry.id}
+          testing={testingId === entry.id}
+          hasSaveHandler={Boolean(onSavePluginConfig)}
+          hasTestHandler={Boolean(onTestPluginConfig)}
+          onSetField={setFieldVal}
+          onSetSecret={setSecretVal}
+          onClearSecret={(key) => void handleClearSecret(key)}
+          onSave={() => void handleSave()}
+          onTest={() => void handleTest()}
+          onTogglePlugin={onTogglePlugin}
+          onNavigatePlugin={onNavigatePlugin}
+          onToast={onToast}
+          ui={ui}
+        />
       ) : null}
 
       {/* Structured Metadata Info Box */}
@@ -769,10 +641,16 @@ export function MobileSdkPluginCenter({
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
+  assistantModelSig,
+  onRefreshPluginConfigs,
   onToast,
   ui,
 }: MobileSdkPluginCenterProps) {
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (onRefreshPluginConfigs) void Promise.resolve(onRefreshPluginConfigs()).catch(() => undefined);
+  }, [assistantModelSig, onRefreshPluginConfigs]);
 
   const filtered = useMemo(() => {
     return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
@@ -802,6 +680,8 @@ export function MobileSdkPluginCenter({
             onTogglePlugin={onTogglePlugin}
             onSavePluginConfig={onSavePluginConfig}
             onTestPluginConfig={onTestPluginConfig}
+            assistantModelSig={assistantModelSig}
+            onRefreshPluginConfigs={onRefreshPluginConfigs}
             onToast={onToast}
             ui={ui}
           />
@@ -825,8 +705,10 @@ export function MobileSdkPluginCenter({
       <View testID={testID} style={{ gap: 12 }}>
         {filtered.map((entry) => {
           const enabled = plugins[entry.id] === true;
-          const savedCfg = pluginConfigs?.[entry.id];
+          const savedCfg = pluginConfigs?.[entry.id] as MobilePluginConfigWithReuse | undefined;
           const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+          const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
+          const showGalleryReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
           const coverBadge = resolveSdkCoverBadge(enabled, readiness);
           const metaLine = galleryMetaLine(entry, enabled, readiness, plugins);
           const actionLabel = galleryActionLabel(enabled, readiness);
@@ -870,6 +752,16 @@ export function MobileSdkPluginCenter({
                   <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
                     {metaLine}
                   </Text>
+                  {showGalleryReuse ? (
+                    <View
+                      testID={`mobile-sdk-auto-reuse-badge-${entry.id}`}
+                      style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: p.accentContainer ?? p.surface2, marginTop: 2 }}
+                    >
+                      <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}>
+                        {autoReuse.badgeLabel}
+                      </Text>
+                    </View>
+                  ) : null}
                   <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, minHeight: 36, color: p.muted, marginTop: 2 }}>
                     {entry.summaryZh}
                   </Text>
@@ -951,8 +843,10 @@ export function MobileSdkPluginCenter({
             >
               {items.map((entry, idx) => {
                 const enabled = plugins[entry.id] === true;
-                const savedCfg = pluginConfigs?.[entry.id];
+                const savedCfg = pluginConfigs?.[entry.id] as MobilePluginConfigWithReuse | undefined;
                 const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+                const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
+                const showCatalogReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
                 const iconColors = iconTintColors(entry.audience, p);
                 const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
                 const depA11y = (entry.requires ?? [])
@@ -1000,6 +894,14 @@ export function MobileSdkPluginCenter({
                           <Text style={{ fontSize: 11.5, fontWeight: "600", color: statusInkColor(readiness.tone, p) }}>
                             {readiness.label}
                           </Text>
+                          {showCatalogReuse ? (
+                            <Text
+                              testID={`mobile-sdk-auto-reuse-badge-${entry.id}`}
+                              style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}
+                            >
+                              {autoReuse.badgeLabel}
+                            </Text>
+                          ) : null}
                         </View>
                         <Text numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 17, color: p.muted }}>
                           {entry.summaryZh}

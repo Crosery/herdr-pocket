@@ -7,8 +7,8 @@ import {
   KeyRound,
   Play,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Wifi,
   XCircle,
@@ -39,7 +39,12 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { assetUrl } from "../../lib/bridge";
+import { assistantStore } from "../../lib/assistant";
 import { CAPABILITY_PLUGIN_AVATAR_ASSETS } from "../../lib/extensions";
+import {
+  PLUGIN_CUSTOM_SECTION_TITLE,
+  resolveActionChainAutoReuseState,
+} from "../../lib/pluginZeroBurdenHelper";
 import {
   runActionChainLiveSelfTest,
   type ActionChainSelfTestReport,
@@ -61,6 +66,8 @@ export interface ActionChainPluginModalProps {
   savedBackend: DecisionBackendConfig | null | undefined;
   hasApiKey?: boolean;
   keyPreview?: string;
+  actionChainInheritedFromAssistant?: boolean;
+  actionChainEffectiveProviderLabel?: string;
   onInstall: () => Promise<void>;
   onToggleEnabled: (next: boolean) => Promise<void>;
   onUninstall: () => Promise<void>;
@@ -82,6 +89,8 @@ export function ActionChainPluginPanel({
   savedBackend,
   hasApiKey = false,
   keyPreview,
+  actionChainInheritedFromAssistant,
+  actionChainEffectiveProviderLabel,
   onInstall,
   onToggleEnabled,
   onUninstall,
@@ -104,6 +113,21 @@ export function ActionChainPluginPanel({
   const [probeResult, setProbeResult] = useState<ActionChainProbeResult | null>(null);
   const [selfTestBusy, setSelfTestBusy] = useState(false);
   const [selfTestReport, setSelfTestReport] = useState<ActionChainSelfTestReport | null>(null);
+  const storeSettings = assistantStore.use((s) => s.settings) as {
+    actionChainInheritedFromAssistant?: boolean;
+    actionChainEffectiveProviderLabel?: string;
+  };
+  const autoReuse = useMemo(
+    () =>
+      resolveActionChainAutoReuseState({
+        savedBackend, hasApiKey, draftBaseUrl: baseUrl, draftApiKeyEnv: apiKeyEnv, draftApiKey: apiKeyDraft,
+        actionChainInheritedFromAssistant: actionChainInheritedFromAssistant ?? storeSettings.actionChainInheritedFromAssistant,
+        actionChainEffectiveProviderLabel: actionChainEffectiveProviderLabel ?? storeSettings.actionChainEffectiveProviderLabel,
+      }),
+    [apiKeyDraft, apiKeyEnv, baseUrl, actionChainEffectiveProviderLabel, actionChainInheritedFromAssistant, hasApiKey, savedBackend, storeSettings.actionChainEffectiveProviderLabel, storeSettings.actionChainInheritedFromAssistant],
+  );
+  const [customExpanded, setCustomExpanded] = useState<boolean>(autoReuse.expanded);
+  useEffect(() => { if (autoReuse.hasCustomOverride) setCustomExpanded(true); }, [autoReuse.hasCustomOverride]);
 
   useEffect(() => {
     setProvider(initialDraft.provider);
@@ -363,10 +387,37 @@ export function ActionChainPluginPanel({
             <SlidersHorizontal size={14} />
             <span>决策模型与协议设置</span>
           </div>
-          <PocketBadge tone={savedBackend ? "sky" : "neutral"}>
-            {savedBackend ? `已同步 · ${savedBackend.provider}` : "默认参数"}
-          </PocketBadge>
+          <span data-testid="action-chain-reuse-status-badge">
+            <PocketBadge tone={autoReuse.autoReusing ? "mint" : savedBackend ? "sky" : "neutral"}>
+              {autoReuse.autoReusing ? "默认复用小羊" : savedBackend ? `已同步 · ${savedBackend.provider}` : "默认参数"}
+            </PocketBadge>
+          </span>
         </div>
+
+        {autoReuse.autoReusing ? (
+          <div
+            data-testid="action-chain-auto-reuse-banner"
+            style={{ display: "flex", flexDirection: "column", gap: 4, padding: "9px 12px", borderRadius: 10, background: "var(--mint-soft)", color: "var(--mint-text)", border: "1px solid color-mix(in srgb, var(--mint-text) 20%, transparent)" }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 700 }}>
+              <Sparkles size={13} aria-hidden="true" />
+              <span>{autoReuse.badgeLabel}</span>
+            </div>
+            <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
+              未填写独立决策地址与密钥时默认复用小羊当前模型，开启后即可使用。
+            </span>
+          </div>
+        ) : null}
+
+        <details className="mkt-detail-fold" open={customExpanded} data-testid="action-chain-custom-disclosure">
+          <summary
+            className="mkt-detail-fold-summary"
+            data-testid="action-chain-custom-disclosure-summary"
+            onClick={(e) => { e.preventDefault(); setCustomExpanded((prev) => !prev); }}
+          >
+            {PLUGIN_CUSTOM_SECTION_TITLE}
+          </summary>
+          <div className="mkt-detail-fold-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
 
         <div
           className="ac-proto-bar"
@@ -590,6 +641,8 @@ export function ActionChainPluginPanel({
             </PocketButton>
           </div>
         </div>
+          </div>
+        </details>
       </PocketCard>
 
       {/* 4. Native desktop benchmark & non-intrusive self-test */}

@@ -5,7 +5,7 @@
  * render. Here one parser serves every message and one renderer serves every message with the same
  * look, so a message only pays for parsing its own text.
  */
-import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
@@ -16,6 +16,7 @@ import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../l
 import { isSafeMarkdownLink, parseClickableFileTarget, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { isMermaidFenceInfo } from "../lib/mermaidOffline";
+import { closeStreamingMarkdown } from "../lib/streamingMarkdownHelper";
 import { MobileMermaidBlock } from "./MobileMermaidBlock";
 import {
   createMdTableRules,
@@ -126,6 +127,7 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => setCopied(false), 1600);
   }, [raw]);
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
 
   return (
     <View
@@ -450,6 +452,12 @@ type MdImageInput = { src: string; alt: string };
 
 /** Keep host-specific file access outside the shared, cached Markdown renderer. */
 export const MdImageContext = createContext<((input: MdImageInput) => React.ReactNode) | null>(null);
+const MdStreamingContext = createContext<boolean>(false);
+
+function MdMermaidFence({ content }: { content: string }) {
+  const streaming = useContext(MdStreamingContext);
+  return <MobileMermaidBlock content={content} streaming={streaming} />;
+}
 
 function MdImage({ src, alt }: MdImageInput) {
   const renderImage = useContext(MdImageContext);
@@ -488,16 +496,12 @@ const RULES = {
   ),
   fence: (node: MdAstNode) => {
     const info = node.sourceInfo ?? node.info;
-    if (isMermaidFenceInfo(info)) {
-      return <MobileMermaidBlock key={node.key} content={node.content ?? ""} />;
-    }
+    if (isMermaidFenceInfo(info)) return <MdMermaidFence key={node.key} content={node.content ?? ""} />;
     return <CodeFenceBlock key={node.key} content={node.content ?? ""} info={info} />;
   },
   code_block: (node: MdAstNode) => {
     const info = node.sourceInfo ?? node.info;
-    if (isMermaidFenceInfo(info)) {
-      return <MobileMermaidBlock key={node.key} content={node.content ?? ""} />;
-    }
+    if (isMermaidFenceInfo(info)) return <MdMermaidFence key={node.key} content={node.content ?? ""} />;
     return <CodeFenceBlock key={node.key} content={node.content ?? ""} info={info} />;
   },
   blockquote: (
@@ -708,26 +712,24 @@ function normalizeTruncatedMarkers(raw: string): string {
  * Runs all Markdown preprocessors with lossless fast-path guards and bounded LRU memoization
  * (`MD_PREPARED_LRU_MAX = 384`) so repeated renders & FlashList recycles skip regex work.
  */
-export function prepareMobileMarkdownText(raw: string, dark: boolean): string {
+export function prepareMobileMarkdownText(raw: string, dark: boolean, skipCache = false): string {
   if (!raw) return raw;
-  const cacheKey = `${dark ? "1" : "0"}\u0000${raw}`;
-  const cached = lruGet(preparedMarkdownLru, cacheKey);
-  if (cached !== undefined) return cached;
+  const cacheKey = skipCache ? "" : `${dark ? "1" : "0"}\u0000${raw}`;
+  if (!skipCache) {
+    const cached = lruGet(preparedMarkdownLru, cacheKey);
+    if (cached !== undefined) return cached;
+  }
   let s = raw.includes("<truncated ") ? normalizeTruncatedMarkers(raw) : raw;
-  if (s.includes("<") || s.includes("&")) {
-    s = normalizeMarkdownHtml(s, { dark });
-  }
-  if (s.includes("*")) {
-    s = fixCjkEmphasis(s);
-  }
-  if (s.includes("://")) {
-    s = preprocessMarkdownFileLinks(s);
-  }
-  lruSet(preparedMarkdownLru, cacheKey, s, MD_PREPARED_LRU_MAX);
+  if (s.includes("<") || s.includes("&")) s = normalizeMarkdownHtml(s, { dark });
+  if (s.includes("*")) s = fixCjkEmphasis(s);
+  if (s.includes("://")) s = preprocessMarkdownFileLinks(s);
+  if (!skipCache) lruSet(preparedMarkdownLru, cacheKey, s, MD_PREPARED_LRU_MAX);
   return s;
 }
 
-function renderPreparedMarkdownCached(prepared: string, renderer: AstRenderer): React.ReactNode {
+function renderPreparedMarkdownCached(prepared: string, renderer: AstRenderer, skipCache = false): React.ReactNode {
+  const render = renderer.render as unknown as Parameters<typeof parser>[1];
+  if (skipCache) return parser(prepared, render, PARSER);
   let byText = renderedMarkdownByRenderer.get(renderer);
   if (!byText) {
     byText = new Map<string, React.ReactNode>();
@@ -735,7 +737,6 @@ function renderPreparedMarkdownCached(prepared: string, renderer: AstRenderer): 
   }
   const cached = lruGet(byText, prepared);
   if (cached !== undefined) return cached;
-  const render = renderer.render as unknown as Parameters<typeof parser>[1];
   const node = parser(prepared, render, PARSER);
   lruSet(byText, prepared, node, MD_RENDERED_LRU_MAX);
   return node;
@@ -746,44 +747,48 @@ export const Md = memo(function Md({
   children,
   style,
   onLinkPress,
+  streaming = false,
 }: {
   children: string;
   style: StyleMap;
   onLinkPress?: MdLinkPressHandler;
+  streaming?: boolean;
 }): React.ReactNode {
   const p = usePalette();
   const dark = p.dark;
-  const segments = useMemo(() => splitMarkdownDetailsBlocks(children), [children]);
+  const source = useMemo(() => (streaming ? closeStreamingMarkdown(children) : children), [children, streaming]);
+  const segments = useMemo(() => splitMarkdownDetailsBlocks(source), [source]);
   const renderer = useMemo(() => rendererFor(style, onLinkPress), [style, onLinkPress]);
 
   const singleRendered = useMemo(() => {
     if (segments.length !== 1 || segments[0]!.kind !== "markdown") return null;
-    const prepared = prepareMobileMarkdownText(children, dark);
-    return renderPreparedMarkdownCached(prepared, renderer);
-  }, [segments, children, dark, renderer]);
+    const prepared = prepareMobileMarkdownText(source, dark, streaming);
+    return renderPreparedMarkdownCached(prepared, renderer, streaming);
+  }, [segments, source, dark, renderer, streaming]);
 
-  if (segments.length === 1 && segments[0]!.kind === "markdown") {
-    return singleRendered;
-  }
+  const content =
+    segments.length === 1 && segments[0]!.kind === "markdown" ? (
+      singleRendered
+    ) : (
+      <View>
+        {segments.map((seg, idx) =>
+          seg.kind === "details" ? (
+            <DetailsDisclosureCard
+              key={`det-${idx}`}
+              summary={seg.summary}
+              body={seg.body}
+              defaultOpen={seg.defaultOpen}
+              style={style}
+              onLinkPress={onLinkPress}
+            />
+          ) : (
+            <View key={`md-${idx}`}>
+              {renderPreparedMarkdownCached(prepareMobileMarkdownText(seg.text, dark, streaming), renderer, streaming)}
+            </View>
+          ),
+        )}
+      </View>
+    );
 
-  return (
-    <View>
-      {segments.map((seg, idx) =>
-        seg.kind === "details" ? (
-          <DetailsDisclosureCard
-            key={`det-${idx}`}
-            summary={seg.summary}
-            body={seg.body}
-            defaultOpen={seg.defaultOpen}
-            style={style}
-            onLinkPress={onLinkPress}
-          />
-        ) : (
-          <View key={`md-${idx}`}>
-            {renderPreparedMarkdownCached(prepareMobileMarkdownText(seg.text, dark), renderer)}
-          </View>
-        ),
-      )}
-    </View>
-  );
+  return streaming ? <MdStreamingContext.Provider value={true}>{content}</MdStreamingContext.Provider> : content;
 });

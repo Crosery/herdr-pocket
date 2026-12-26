@@ -11,6 +11,11 @@ import type {
   PluginModelUsageRecord,
 } from "@herdr-pocket/protocol";
 import { fetchMobilePluginModels, getMobilePluginModels, resetMobilePluginLearning } from "../lib/mobilePluginModelsClient";
+import {
+  MOBILE_PLUGIN_DEFAULT_MODEL_HINT,
+  buildPluginFetchModelsPayload,
+  type MobilePluginConfigWithReuse,
+} from "../lib/mobilePluginZeroBurdenHelper";
 
 const MS_PER_SECOND = 1000;
 const WHOLE_SECOND_DISPLAY_THRESHOLD_SEC = 10;
@@ -32,6 +37,8 @@ export interface MobilePluginDynamicModelFieldProps {
   draftValues: Record<string, string | number | boolean>;
   draftSecrets: Record<string, string>;
   savedConfig?: AssistantPluginConfigView;
+  autoReusing?: boolean;
+  effectiveProviderLabel?: string | null;
   onChange: (nextModel: string) => void;
   onToast?: (msg: string) => void;
   renderInput?: (props: { value: string; onChangeText: (v: string) => void; placeholder?: string; secureTextEntry?: boolean }) => ReactNode;
@@ -45,7 +52,7 @@ const formatSec = (ms: number): string =>
       : `${(ms / MS_PER_SECOND).toFixed(1)}s`;
 
 export function MobilePluginDynamicModelField({
-  palette: p, entry, field, value, draftValues, draftSecrets, savedConfig, onChange, onToast, renderInput,
+  palette: p, entry, field, value, draftValues, draftSecrets, savedConfig, autoReusing = false, effectiveProviderLabel = null, onChange, onToast, renderInput,
 }: MobilePluginDynamicModelFieldProps) {
   const [catalog, setCatalog] = useState<PluginModelCatalogSnapshot | null>(null);
   const [profiles, setProfiles] = useState<PluginModelCapabilityProfile[]>([]);
@@ -93,11 +100,13 @@ export function MobilePluginDynamicModelField({
     const targetPluginId = entry.id;
     setFetching(true); setErrorMsg(null);
     try {
-      const values: Record<string, string | number | boolean> = {};
-      for (const [k, v] of Object.entries(draftValues)) if (v !== undefined && v !== "") values[k] = v;
-      const secrets: Record<string, string> = {};
-      for (const [k, v] of Object.entries(draftSecrets)) if (typeof v === "string" && v.trim()) secrets[k] = v.trim();
-      const res = await fetchMobilePluginModels(targetPluginId, { values, ...(Object.keys(secrets).length > 0 ? { secrets } : {}), force: true });
+      const payload = buildPluginFetchModelsPayload(
+        entry.configFields,
+        savedConfig as MobilePluginConfigWithReuse | undefined,
+        draftValues,
+        draftSecrets,
+      );
+      const res = await fetchMobilePluginModels(targetPluginId, payload);
       if (activePluginIdRef.current !== targetPluginId || requestSeqRef.current !== seq) return;
       const safeCat = res?.catalog && Array.isArray(res.catalog.models) ? res.catalog : null;
       setCatalog(safeCat); setProfiles(Array.isArray(res?.profiles) ? res.profiles : []); setUsage(Array.isArray(res?.usage) ? res.usage : []);
@@ -169,6 +178,8 @@ export function MobilePluginDynamicModelField({
     return rows;
   }, [safeProfiles, safeUsage, usageByModel]);
   const visibleLearned = showAllLearned ? learnedRows : learnedRows.slice(0, DEFAULT_VISIBLE_LEARNED_PROFILES);
+  const trimmedValue = value.trim();
+  const isDefaultInherited = !trimmedValue || (autoReusing && !customMode && trimmedValue === String(field.defaultValue ?? "").trim());
 
   return (
     <View testID={`mobile-plugin-dynamic-model-${entry.id}`} style={{ gap: 8 }}>
@@ -188,6 +199,35 @@ export function MobilePluginDynamicModelField({
             <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{fetching ? "拉取中…" : "拉取模型"}</Text>
           </Pressable>
         </View>
+      </View>
+
+      <View
+        testID={`mobile-plugin-model-default-hint-${entry.id}`}
+        style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}
+      >
+        <Text style={{ fontSize: 11.5, color: isDefaultInherited ? p.accentText : p.muted, fontWeight: isDefaultInherited ? "600" : "400" }}>
+          {isDefaultInherited
+            ? `${MOBILE_PLUGIN_DEFAULT_MODEL_HINT}${effectiveProviderLabel ? `（${effectiveProviderLabel}）` : ""}`
+            : `已指定自定义模型：${trimmedValue}`}
+        </Text>
+        {isDefaultInherited ? (
+          !hasModels && !customMode ? (
+            <Pressable testID={`mobile-plugin-model-pick-custom-${entry.id}`} accessibilityRole="button" onPress={() => setCustomMode(true)}>
+              <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.accentText }}>自定义模型</Text>
+            </Pressable>
+          ) : null
+        ) : (
+          <Pressable
+            testID={`mobile-plugin-model-reset-default-${entry.id}`}
+            accessibilityRole="button"
+            onPress={() => {
+              setCustomMode(false);
+              onChange("");
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.accentText }}>恢复默认复用</Text>
+          </Pressable>
+        )}
       </View>
 
       {hasModels && !customMode ? (

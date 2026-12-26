@@ -1,5 +1,6 @@
 import { loadavg } from "node:os";
 import { performance } from "node:perf_hooks";
+import { openHostStageWindow } from "./hostStages.ts";
 import {
   HOSTD_EVENT_LOOP_LAG_ERROR_MS,
   HOSTD_EVENT_LOOP_LAG_WARN_MS,
@@ -123,6 +124,7 @@ export function startHostEventLoopMonitor(opts: HostEventLoopMonitorOptions): Ho
   const readMem = opts.readMemory ?? (() => process.memoryUsage());
   const readLoad1m = opts.readLoad1m ?? (() => loadavg()[0] ?? 0);
 
+  const stageWindow = openHostStageWindow();
   let prevMono = monoNow();
   let prevWall = wallNow();
   let lastMemWarnWall = 0;
@@ -136,6 +138,7 @@ export function startHostEventLoopMonitor(opts: HostEventLoopMonitorOptions): Ho
     const wallDelta = curWall - prevWall;
     prevMono = curMono;
     prevWall = curWall;
+    const stages = stageWindow.drain();
 
     const sleepJump =
       Math.abs(wallDelta - monoDelta) >= HOSTD_SLEEP_JUMP_GUARD_MS ||
@@ -158,6 +161,7 @@ export function startHostEventLoopMonitor(opts: HostEventLoopMonitorOptions): Ho
       const level: LogLevel = lagMs >= errorLagMs ? "error" : "warn";
       opts.emit(level, "perf.host_lag", `hostd event loop blocked ${lagMs}ms`, {
         ...sample,
+        ...(stages && { stages }),
       });
     }
     if (sample.rssBytes >= rssWarnBytes && curWall - lastMemWarnWall >= HOSTD_MEM_WARN_COOLDOWN_MS) {
@@ -178,6 +182,7 @@ export function startHostEventLoopMonitor(opts: HostEventLoopMonitorOptions): Ho
     stop: () => {
       if (stopped) return;
       stopped = true;
+      stageWindow.stop();
       clearInterval(timer);
     },
     sampleNow,

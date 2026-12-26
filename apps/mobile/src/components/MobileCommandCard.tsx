@@ -6,7 +6,7 @@
  * toggle, and inline navigation controls (`↑` / `↓` / `确认` / `切到终端` / `关闭 Esc`) when
  * an interactive TUI panel is open.
  */
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import * as Clipboard from "expo-clipboard";
@@ -47,6 +47,28 @@ export const MobileCommandCard = memo(function MobileCommandCard({
   const [showRaw, setShowRaw] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sendingNav, setSendingNav] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Reset per-row state when FlashList v2 recycles this cell for another command row.
+  useEffect(() => {
+    setExpanded(false);
+    setShowRaw(false);
+    setCopiedKey(null);
+    setSendingNav(false);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  }, [row.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const parsed = useMemo(() => parseCommandCardOutput(row.command, row.text || ""), [row.command, row.text]);
   const lines = useMemo(() => (row.text ? row.text.split("\n") : []), [row.text]);
@@ -63,7 +85,9 @@ export const MobileCommandCard = memo(function MobileCommandCard({
     void Clipboard.setStringAsync(value);
     Haptics.selectionAsync().catch(() => {});
     setCopiedKey(key);
-    setTimeout(() => {
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedKey((cur) => (cur === key ? null : cur));
     }, COPY_FEEDBACK_RESET_MS);
   };

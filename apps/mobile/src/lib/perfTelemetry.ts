@@ -1,11 +1,24 @@
 import { AppState, Dimensions, PixelRatio, Platform } from "react-native";
 import { JS_LAG_FREEZE_THRESHOLD_MS, JS_LAG_SAMPLE_INTERVAL_MS } from "@herdr-pocket/protocol";
-import { applog } from "./applog";
+import { applog, DEFERRED_LOG_UPLOAD_MS } from "./applog";
 
 const STARTUP_DELAY_MS = 3500;
 const INTERVAL_MS = 30_000;
 const WINDOW_MS = 4000;
 const SLEEP_JUMP_GUARD_MS = 3_000;
+
+let activePerfRoute = "unknown";
+let sessionFreezeCount = 0;
+
+/** Records a safe, non-sensitive active screen/surface label for perf.freeze diagnostics. */
+export function setMobilePerfContext(route: string): void {
+  const clean = route.trim().replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 64);
+  if (clean) activePerfRoute = clean;
+}
+
+export function getMobilePerfContext(): { route: string; freezeCount: number } {
+  return { route: activePerfRoute, freezeCount: sessionFreezeCount };
+}
 
 export function makeMobileLagTracker(opts: {
   intervalMs?: number;
@@ -182,11 +195,22 @@ export function startMobilePerfTelemetry(): () => void {
   const lagTracker = makeMobileLagTracker({
     isActive: () => appState === "active",
     onFreeze: (blockMs) => {
-      applog("error", "perf.freeze", `mobile js thread blocked ${blockMs}ms`, {
-        source: "mobile_lag_tracker",
-        blockMs,
-        os: Platform.OS,
-      });
+      sessionFreezeCount += 1;
+      applog(
+        "error",
+        "perf.freeze",
+        `mobile js thread blocked ${blockMs}ms`,
+        {
+          source: "mobile_lag_tracker",
+          blockMs,
+          os: Platform.OS,
+          route: activePerfRoute,
+          freezeCount: sessionFreezeCount,
+          appState,
+          viewport: `${Math.round(win.width)}x${Math.round(win.height)}`,
+        },
+        { deferUploadMs: DEFERRED_LOG_UPLOAD_MS },
+      );
     },
   });
 

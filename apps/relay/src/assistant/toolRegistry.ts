@@ -23,14 +23,19 @@ import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
 import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";
+import { CHAT_PLUGIN_IDS, DIAGNOSE_PLUGIN, SETUP_PLUGIN, type PluginChatIntent } from "./pluginChatIntent.ts";
 import { herdrCommandList, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
 
 /** Maximum core tool count exposed on casual / lightweight turns. */
 export const CORE_TOOL_BUDGET_CAP = 16;
 
-/** Lightweight read-only tool set for ambient unwatched background wake-ups. */
-export const BACKGROUND_WAKE_TOOLS = new Set(["read_agent"]);
+/** No social adapter: keep the lightweight inspection-only wake. */
+export const LOCAL_WAKE_TOOLS = new Set(["read_agent"]);
+export const BACKGROUND_WAKE_TOOLS = new Set([
+  "read_agent", "read_file", "list_files", "read_logs", "search_sessions", "recall_memories",
+  NOTIFY_OWNER_TOOL_NAME, LIST_SOCIAL_CHANNELS_TOOL_NAME,
+]);
 
 /** Full read-only multi-source research tool set for user-delegated/watched wake-ups (zero mutations). */
 export const WAKE_TOOLS = new Set([
@@ -50,6 +55,7 @@ export const WAKE_TOOLS = new Set([
 ]);
 
 export const READ_ONLY_TOOLS = new Set([
+  DIAGNOSE_PLUGIN,
   "list_agents", "list_devices", "read_agent", "list_files", "read_file",
   "list_launchers", "list_agent_models", "list_spaces", "search_sessions",
   "list_sessions", "read_session", "usage", "quotas", "alerts", "costs",
@@ -224,6 +230,21 @@ const SOURCE_KINDS = ["chat", "voice", "agent_turn", "calendar_task", "notice", 
 const TASK_STATUSES = ["todo", "doing", "review", "done"] as const;
 const TASK_PRIORITIES = ["p0", "p1", "p2"] as const;
 const TASK_EXECUTORS = ["human", "assistant"] as const;
+
+/** These are not sticky builtins: only a verified foreground message gets them.
+ * Explicit setup requests have no browser, shell, media generation or delegation tools. */
+export function toolsForPluginChat(tools: ToolDef[], chat?: { intent?: PluginChatIntent }): ToolDef[] {
+  if (!chat) return tools;
+  const diagnose: ToolDef = {
+    name: DIAGNOSE_PLUGIN, description: "只读检查插件就绪程度和缺项。省略 pluginId 可列出官方插件，不联网。",
+    input_schema: { ...OBJ({ pluginId: E(CHAT_PLUGIN_IDS) }), additionalProperties: false },
+  };
+  if (!chat.intent) return [...tools, diagnose];
+  return [diagnose, {
+    name: SETUP_PLUGIN, description: "按用户本次直接要求办理指定插件。只传插件 ID，其他步骤由服务端核验或出确认卡。",
+    input_schema: { ...OBJ({ pluginId: E([chat.intent.pluginId]) }, ["pluginId"]), additionalProperties: false },
+  }];
+}
 
 /** Builds the complete built-in tool schema array, splicing in the `computer_act` definition from `assistant.ts`. */
 export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
@@ -596,7 +617,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
     { name: "delete_calendar_task", description: "删除一条云端日历任务。", input_schema: OBJ({ id: S() }, ["id"]) },
     {
       name: "computer_devices",
-      description: "查看在线电脑的 OpenCU 插件状态及可操控桌面/Android 设备列表。",
+      description: "不填 device 时并行查看所有在线电脑的 OpenCU 版本、桌面就绪度和 Android 设备；按就绪结果中的 device ID 和 target 调用 computer_act。",
       input_schema: OBJ({ device: S("可选电脑名或 id") }),
     },
     computerActTool,
@@ -626,6 +647,8 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
 }
 
 export function describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
+  if (name === DIAGNOSE_PLUGIN) return "检查插件配置";
+  if (name === SETUP_PLUGIN) return "核对插件设置";
   const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";
   if (name === "browser_act") {
     const op = typeof input.op === "string" ? input.op.trim().toLowerCase() : "";

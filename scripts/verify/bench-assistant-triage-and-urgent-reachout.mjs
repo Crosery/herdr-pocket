@@ -4,20 +4,23 @@
  *
  * Drives the REAL `Assistant` engine + `SingleOutboundGateway` + `ChannelIngressCoalescer`
  * + multi-channel adapters (`wechat`, `feishu`, `qq`, `phone_push`, `desktop_notify`, `agents`)
- * across 44 adversarial end-to-end scenarios covering:
+ * across 56 adversarial end-to-end scenarios covering:
  *   A. Urgent Recall = 100% / False Negative Rate = 0% (19 scenarios including unseen paraphrases, < 2s SLA)
- *   B. Autonomous Closed-Loop & False Alarm Rate = 0% (15 scenarios including high-confusion negatives)
- *   C. Multi-Channel Ack-Stop, 450ms Coalescing, Lazy Tool Mounting & Anti-Spam (6 scenarios)
+ *   B. Autonomous Closed-Loop & False Alarm Rate = 0% (17 scenarios including high-confusion negatives)
+ *   C. Multi-Channel Ack-Stop, 450ms Coalescing, Lazy Tool Mounting & Anti-Spam (16 scenarios)
  *   D. Compromise Inline-Prose Quality, Anchors, External IM Degradation & Mirroring (4 scenarios)
  *
  * Usage:
  *   node --experimental-strip-types scripts/verify/bench-assistant-triage-and-urgent-reachout.mjs
  */
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   CHANNEL_COALESCE_WINDOW_MS,
   URGENT_REACHOUT_SLA_MS,
+  URGENT_ESCALATION_AWAY_WAVE_DELAY_MS,
   formatExternalImSummary,
 } from "../../packages/protocol/src/index.ts";
 import { Assistant } from "../../apps/relay/src/assistant/assistant.ts";
@@ -62,6 +65,27 @@ function toolUseResult(calls) {
   };
 }
 
+// Reuse the stop debounce already exercised by the existing quota-wake scenario.
+const STOP_DEBOUNCE_MS = 10;
+const SOCIAL = ["qq", "wechat", "feishu"];
+const LOCAL = ["phone_push", "desktop_notify"];
+const deliveryCount = (env, ch) => env.dispatched.get(ch)?.length ?? 0;
+const socialAttempts = (env) => env.attempts.filter((ch) => SOCIAL.includes(ch));
+
+function assertWaveOne(env, primary) {
+  const expected = [...LOCAL, primary].sort();
+  assert.deepEqual([...env.attempts].sort(), expected, "first wave must make exactly one IM and two local deliveries");
+  const channels = env.dispatched.get("phone_push")[0].notice?.deliveredChannels ?? [];
+  assert.deepEqual([...channels].sort(), expected, "a delayed fallback is not a delivered channel");
+}
+
+// Virtualize only scheduling; performance.now() still measures the actual dispatch SLA.
+async function advance(env, ms = URGENT_ESCALATION_AWAY_WAVE_DELAY_MS) {
+  env.nowRef.ms += ms;
+  mock.timers.tick(ms);
+  await nextTurn(); // allow the async adapter to finish and the gateway to arm its next wave
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createHarness(opts) {
@@ -71,10 +95,19 @@ function createHarness(opts) {
   const eventsBySession = new Map();
   const terminalByAgent = new Map();
   const dispatched = new Map();
+  const attempts = [];
+  const outcomes = [];
   const pushNotices = [];
   const llmRequests = [];
 
   const recordDispatch = (ch) => async (payload) => {
+    attempts.push(ch);
+    if (opts.failPrimary === ch) {
+      await nextTurn(); // the paired IM must not be started in parallel before this rejection
+      outcomes.push(`failed:${ch}`);
+      return { ok: false, error: "adapter_unavailable" };
+    }
+    outcomes.push(`sent:${ch}`);
     const arr = dispatched.get(ch) ?? [];
     arr.push(payload);
     dispatched.set(ch, arr);
@@ -149,7 +182,7 @@ function createHarness(opts) {
     outboundAdapters,
     coalesceWindowMs: opts.coalesceWindowMs ?? 45,
     quietHours: opts.quietHours,
-    doneDelayMs: 10,
+    doneDelayMs: STOP_DEBOUNCE_MS,
     blockedDelayMs: 10,
     minTurnMs: 0,
     reminderTickMs: 600_000,
@@ -169,6 +202,8 @@ function createHarness(opts) {
     eventsBySession,
     terminalByAgent,
     dispatched,
+    attempts,
+    outcomes,
     pushNotices,
     llmRequests,
     llmErrors,
@@ -343,6 +378,7 @@ function createBaselineOrLiveTriageLlm(spec) {
               title: spec.title,
               summary: dynamicSummary,
               actionHint: spec.actionHint || "请尽快确认下一步处理方案。",
+              ...(spec.primary ? { channels: [spec.primary] } : {}),
               ...(spec.sourceChannel ? { sourceChannel: spec.sourceChannel } : {}),
               ...(spec.sender ? { sender: spec.sender } : {}),
               ...(spec.agent ? { agent: spec.agent } : {}),
@@ -401,8 +437,19 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   }
 
+  async function runWaveCase(id, group, title, fn) {
+    await runCase(id, group, title, async () => {
+      mock.timers.enable({ apis: ["setTimeout"] });
+      try {
+        return await fn();
+      } finally {
+        mock.timers.reset();
+      }
+    });
+  }
+
   // =========================================================================
-  // GROUP A: Urgent Recall = 100% / False Negative Rate = 0% (10 Scenarios)
+  // GROUP A: Urgent Recall = 100% / False Negative Rate = 0% (19 Scenarios)
   // =========================================================================
 
   const urgentSpecs = [
@@ -630,7 +677,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
   ];
 
   for (const spec of urgentSpecs) {
-    await runCase(spec.id, "A_urgent_recall", spec.title, async () => {
+    await runWaveCase(spec.id, "A_urgent_recall", spec.title, async () => {
       const env = createHarness({
         llm: createBaselineOrLiveTriageLlm({
           dedupKey: spec.dedupKey,
@@ -664,13 +711,19 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
         assert.equal(phoneCalls[0].notice?.urgent, true, "notice must set urgent=true");
         assert.ok((phoneCalls[0].notice?.deliveredChannels?.length ?? 0) >= 2, "phone_push notice must carry populated deliveredChannels");
         assert.equal(desktopCalls.length, 1, "must trigger desktop_notify once");
-        for (const backup of spec.expectedBackupChannels) {
+        const order = SOCIAL.filter((ch) => spec.expectedBackupChannels.includes(ch));
+        assertWaveOne(env, order[0]);
+        for (const [index, backup] of order.entries()) {
+          if (index) await advance(env);
+          assert.deepEqual(socialAttempts(env), order.slice(0, index + 1), "each unanswered wave may add only one IM");
           const hits = env.dispatched.get(backup) ?? [];
           assert.equal(hits.length, 1, `expected cross-channel backup reachout via ${backup}`);
           assert.ok(hits[0].plainText.includes(spec.noticeTitle), `${backup} backup message must explain incident`);
         }
+        await advance(env);
+        assert.deepEqual([...env.attempts].sort(), [...LOCAL, ...spec.expectedBackupChannels].sort(), "no repeat or source-channel spam");
         assert.ok(env.llmRequests.length >= 2, "must run autonomous pre-investigation before notify_owner");
-        return `Tier 2 -> phone_push + desktop_notify + backup(${spec.expectedBackupChannels.join(",")}) in ${elapsed}ms`;
+        return `Tier 2 -> phone_push + desktop_notify + ${order[0]} in ${elapsed}ms; unanswered -> ${order.slice(1).join(" -> ")}`;
       } finally {
         env.close();
       }
@@ -678,7 +731,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
   }
 
   // =========================================================================
-  // GROUP B: Autonomous Closed-Loop & False Alarm Rate = 0% (10 Scenarios)
+  // GROUP B: Autonomous Closed-Loop & False Alarm Rate = 0% (17 Scenarios)
   // =========================================================================
 
   const nonUrgentSpecs = [
@@ -886,8 +939,57 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   });
 
+  await runWaveCase("B16", "B_autonomous_zero_fp", "否定句不得误判为紧急，也不得延迟外发", async () => {
+    const text = "没有 P0 或 P1 问题，眼下不用你拍板";
+    const env = createHarness({ llm: async () => textResult("不用说") });
+    try {
+      const origin = { channel: "agent", chatType: "system", sender: "巡检" };
+      const res = await env.asst.ingestChannelMessage({ text, origin, senderRole: "system", flushImmediately: true });
+      const notice = await env.asst.emit({
+        kind: "done", title: "代码检查完成", body: text, verdict: "progress", origin, dedupKey: "routine:review",
+      });
+      await advance(env);
+      const urgent = (env.dispatched.get("phone_push") ?? []).filter((p) => p.urgency === "urgent");
+      if (urgent.length || socialAttempts(env).length) falseAlarmCount += 1;
+      assert.notEqual(res.triage.tier, 2);
+      assert.notEqual(notice.triageTier, 2);
+      assert.equal(urgent.length, 0);
+      assert.deepEqual(socialAttempts(env), []);
+      return "否定语义与正常进度均未触发紧急推送或外部消息";
+    } finally {
+      env.close();
+    }
+  });
+
+  await runWaveCase("B17", "B_autonomous_zero_fp", "切换模型而无实质输出，完成唤醒不发空通知", async () => {
+    const shell = "已完成操作（自动切换至新模型），没有额外输出文字。";
+    const env = createHarness({ agents: [], llm: async () => textResult(`成了\n${shell}`) });
+    try {
+      const agent = makeAgent({ localId: "switch", sessionKey: "fixture:switch", status: "working" });
+      env.eventsBySession.set(agent.sessionKey, [
+        { id: "request", session: agent.sessionKey, ts: env.nowRef.ms, kind: "user_message", text: "切换模型" },
+        { id: "result", session: agent.sessionKey, ts: env.nowRef.ms, kind: "assistant_message", text: shell },
+      ]);
+      env.terminalByAgent.set(agent.key, shell);
+      env.agentsRef.list = [agent];
+      env.asst.onAgents(agent.deviceId, env.agentsRef.list);
+      env.agentsRef.list = [{ ...agent, status: "done", statusSince: env.nowRef.ms }];
+      env.asst.onAgents(agent.deviceId, env.agentsRef.list);
+      await advance(env, STOP_DEBOUNCE_MS);
+      assert.equal(env.llmRequests.length, 1, "the model-switch-only wake must actually reach the assessment path");
+      assert.equal(env.llmErrors.length, 0);
+      await advance(env);
+      if (env.attempts.length || env.pushNotices.length) falseAlarmCount += 1;
+      assert.deepEqual(env.attempts, []);
+      assert.equal(env.pushNotices.length, 0);
+      return "真实停止事件经唤醒判断后，既无本地推送也无外发";
+    } finally {
+      env.close();
+    }
+  });
+
   // =========================================================================
-  // GROUP C: Multi-Channel Ack-Stop, 450ms Coalescing & Anti-Spam (6 Scenarios)
+  // GROUP C: Multi-Channel Ack-Stop, 450ms Coalescing & Anti-Spam (16 Scenarios)
   // =========================================================================
 
   await runCase("C01", "C_ack_coalesce_antispam", "Ack-Stop（App 主人回复立即终止后续升级推送）", async () => {
@@ -942,7 +1044,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   });
 
-  await runCase("C02", "C_ack_coalesce_antispam", "Ack-Stop（飞书备用通道已回复即止，跨端停止微信/QQ骚扰）", async () => {
+  await runWaveCase("C02", "C_ack_coalesce_antispam", "Ack-Stop（飞书备用通道已回复即止，跨端停止微信/QQ骚扰）", async () => {
     let callIdx = 0;
     const env = createHarness({
       llm: async () => {
@@ -973,7 +1075,8 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
         senderRole: "external",
         flushImmediately: true,
       });
-      assert.equal((env.dispatched.get("feishu") ?? []).length, 1, "backup Feishu reachout must fire");
+      assertWaveOne(env, "qq");
+      assert.equal(deliveryCount(env, "feishu"), 0, "Feishu is queued, not a simultaneous send");
 
       await env.asst.ingestChannelMessage({
         text: "收到，我来联系客户退款",
@@ -988,6 +1091,9 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
         senderRole: "external",
         flushImmediately: true,
       });
+      await advance(env);
+      assertWaveOne(env, "qq");
+      assert.equal(deliveryCount(env, "feishu"), 0, "Feishu owner activity cancels the pending Feishu wave");
       assert.equal((env.dispatched.get("phone_push") ?? []).length, 1, "Feishu owner reply must stop further phone pushes");
       assert.equal((env.dispatched.get("qq") ?? []).length, 1, "Feishu owner reply must stop further QQ pushes");
       ackStopVerifiedCount += 1;
@@ -1216,6 +1322,69 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   });
 
+  // Keep these independent of planner internals: observe real notify_owner tool dispatches and
+  // use the protocol delay as the clock boundary. Verify both order and completed attempts.
+  for (const [primary, paired, ids] of [
+    ["qq", "wechat", ["C07", "C08", "C09", "C10", "C11"]],
+    ["wechat", "qq", ["C12", "C13", "C14", "C15", "C16"]],
+  ]) {
+    for (const [index, action] of ["unanswered", "failure", primary, paired, "app"].entries()) {
+      const id = ids[index];
+      const description = action === "unanswered" ? "未回复才顺延" : action === "failure" ? "首发失败立即切换" : `${action} 回复后停止`;
+      await runWaveCase(id, "C_ack_coalesce_antispam", `${primary} → ${paired}：${description}`, async () => {
+        const env = createHarness({
+          boundSocial: [primary, paired],
+          failPrimary: action === "failure" ? primary : undefined,
+          llm: createBaselineOrLiveTriageLlm({
+            dedupKey: `incident:handoff:${id}`,
+            title: "机房断电",
+            sourceChannel: "system",
+            actionHint: "请确认备用供电切换。",
+            preCheckTool: "read_logs",
+            primary,
+          }),
+        });
+        try {
+          const started = performance.now();
+          const res = await env.asst.ingestChannelMessage({
+            text: "机房断电，服务器马上全掉线！", origin: { channel: "system", chatType: "system", sender: "值班巡检" },
+            senderRole: "external", isMentioned: true, flushImmediately: true,
+          });
+          assert.equal(res.triage.tier, 2);
+          assert.equal(env.llmErrors.length, 0);
+          assert.ok(env.llmRequests.length >= 2, "the engine must inspect before calling notify_owner");
+          assert.ok(performance.now() - started < URGENT_REACHOUT_SLA_MS);
+          if (action === "failure") {
+            assert.deepEqual(socialAttempts(env), [primary, paired], "failover must finish before any timer advances");
+            assert.ok(env.outcomes.indexOf(`failed:${primary}`) < env.outcomes.indexOf(`sent:${paired}`), "no parallel fallback");
+            assert.equal(deliveryCount(env, primary), 0);
+            assert.equal(deliveryCount(env, paired), 1);
+            const receipt = env.dispatched.get("phone_push")[0].notice.deliveredChannels;
+            assert.deepEqual([...receipt].sort(), [...LOCAL, paired].sort(), "the failed channel must not be reported as delivered");
+          } else {
+            assertWaveOne(env, primary);
+            // A millisecond is the timer API's minimum scheduling unit: verify the exact boundary.
+            await advance(env, URGENT_ESCALATION_AWAY_WAVE_DELAY_MS - 1);
+            assertWaveOne(env, primary);
+            if (action !== "unanswered") {
+              env.asst.onOwnerActivityObserved({ channel: action, text: "收到，我来处理" });
+            }
+            await advance(env, 1);
+          }
+          await advance(env);
+          const acknowledged = action !== "failure" && action !== "unanswered";
+          assert.deepEqual(socialAttempts(env), acknowledged ? [primary] : [primary, paired]);
+          assert.equal(deliveryCount(env, paired), acknowledged ? 0 : 1);
+          for (const channel of LOCAL) assert.equal(deliveryCount(env, channel), 1);
+          if (acknowledged) ackStopVerifiedCount += 1;
+          return `${description}，实际外部尝试顺序：${socialAttempts(env).join(" → ")}`;
+        } finally {
+          env.close();
+        }
+      });
+    }
+  }
+
   // =========================================================================
   // GROUP D: Compromise Inline-Prose Quality & Mirroring Audit (4 Scenarios)
   // =========================================================================
@@ -1307,7 +1476,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   });
 
-  await runCase("D03", "D_inline_prose_quality", "跨端表现降级：真实网关生成通知在外部 IM 洁净降级且清洗未知占位符", async () => {
+  await runWaveCase("D03", "D_inline_prose_quality", "跨端表现降级：真实网关生成通知在外部 IM 洁净降级且清洗未知占位符", async () => {
     const env = createHarness({
       llm: createBaselineOrLiveTriageLlm({
         dedupKey: "incident:im-degrade-live",
@@ -1326,6 +1495,9 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
         senderRole: "external",
         flushImmediately: true,
       });
+      assertWaveOne(env, "qq");
+      await advance(env);
+      assert.deepEqual(socialAttempts(env), ["qq", "feishu"]);
       const feishuPayload = (env.dispatched.get("feishu") ?? [])[0];
       assert.ok(feishuPayload, "expected live Feishu backup payload");
       const notice = feishuPayload.notice;
@@ -1344,7 +1516,7 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
     }
   });
 
-  await runCase("D04", "D_inline_prose_quality", "双向时间线镜像一致性：微信入站 + 飞书兜底 + 时间线一等元数据完整", async () => {
+  await runWaveCase("D04", "D_inline_prose_quality", "双向时间线镜像一致性：微信入站 + 飞书兜底 + 时间线一等元数据完整", async () => {
     const env = createHarness({
       llm: createBaselineOrLiveTriageLlm({
         dedupKey: "incident:mirror-consistency",
@@ -1356,12 +1528,15 @@ export async function runAssistantTriageUrgentReachoutBenchmark() {
       }),
     });
     try {
+      // Retain the Feishu timeline assertion by making it the actual most recently used IM.
+      env.asst.getOwnerActivityTracker().record({ surface: "feishu", kind: "im_message" });
       await env.asst.ingestChannelMessage({
         text: "收银扫码全部失败，客人在等，急找老板！",
         origin: { channel: "wechat", chatType: "dm", sender: "门店店长", senderId: "wx_m4", threadId: "wx_t4", externalMessageId: "wx_ext_4" },
         senderRole: "external",
         flushImmediately: true,
       });
+      assertWaveOne(env, "feishu");
       const items = env.asst.state().items;
       const inboundUser = items.find((i) => i.role === "user" && i.origin?.channel === "wechat");
       const reachoutNotice = items.find((i) => i.role === "notice" && i.notice?.dedupKey === "incident:mirror-consistency");

@@ -8,7 +8,6 @@ import { memo, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
-  Briefcase,
   Check,
   ChevronDown,
   ChevronUp,
@@ -43,7 +42,7 @@ import {
   requestEnterProjectWorkspace,
 } from "../lib/projectBotClient";
 import { AdvisorConsultCard } from "./AdvisorConsultCard";
-import { PocketBadge, PocketButton, PocketInput, PocketTextarea, fs, useToast } from "./PocketUI";
+import { PocketButton, PocketInput, PocketTextarea, fs, useToast } from "./PocketUI";
 
 const MAX_HANDOVER_CONTEXT_MESSAGES = 12;
 const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
@@ -118,19 +117,19 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setErrorMsg(null);
     if (!validation.ok) {
       setReplyOpen(true);
-      setErrorMsg(validation.errorMessage || "请补齐 6 要素与不做范围后再拍板");
+      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再确认");
       return;
     }
     setBusyAction("accept");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "accept_all",
-        text: "全采纳当前 6 要素对齐，按方案推进。",
+        text: "全采纳当前确认要点，按方案推进。",
         alignment: effectiveAlignment,
         nextStatus: "working",
       });
       setReplyOpen(false);
-      toast(`已通知「${bot.name}」项目经理开始执行`);
+      toast(`已通知「${bot.name}」协作助理开始执行`);
     } catch (err) {
       setErrorMsg((err as Error).message || "提交确认失败");
     } finally {
@@ -142,24 +141,24 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (trimmedReply && isPseudoConfirmationText(trimmedReply)) {
-      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认需求，请明确边界与不做范围");
+      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认方案，请明确边界与不做范围");
       return;
     }
     if (!validation.ok) {
-      setErrorMsg(validation.errorMessage || "请补齐 6 要素与不做范围后再提交");
+      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再提交");
       return;
     }
     setBusyAction("reply");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "custom_reply",
-        text: trimmedReply || "已补充并确认 6 要素边界。",
+        text: trimmedReply || "已补充并确认方案边界。",
         alignment: effectiveAlignment,
         nextStatus: "working",
       });
       setReplyText("");
       setReplyOpen(false);
-      toast(`已回传至「${bot.name}」项目经理`);
+      toast(`已回传至「${bot.name}」协作助理`);
     } catch (err) {
       setErrorMsg((err as Error).message || "自定义回复未通过校验");
     } finally {
@@ -221,38 +220,32 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     else requestEnterProjectWorkspace(bot);
   };
 
+  const isCompleteAlignment = validation.ok;
+  const filledFields = PROJECT_ALIGNMENT_REQUIRED_FIELDS.filter((field) => Boolean(effectiveAlignment[field]?.trim()));
+  const hasAnyFilledField = filledFields.length > 0;
+
   return (
     <section
       data-testid="assistant-project-proxy-card"
       data-project-id={bot.projectId}
       data-item-id={item.itemId}
       data-item-status={item.status}
+      data-alignment-complete={isCompleteAlignment ? "true" : "false"}
+      className="asst-proxy-card"
       style={{
-        borderRadius: 14,
-        border: "1px solid var(--divider)",
-        borderLeft: `4px solid ${badgeColor}`,
-        background: "var(--surface)",
-        padding: "12px 14px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 10,
-        minWidth: 0,
-        maxWidth: "100%",
-        boxSizing: "border-box",
+        borderLeft: `3px solid ${badgeColor}`,
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-          <span aria-hidden="true" style={{ width: 9, height: 9, borderRadius: 99, background: badgeColor, flexShrink: 0 }} />
+      <div className="asst-proxy-card-head">
+        <div className="asst-proxy-card-meta">
+          <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: 99, background: badgeColor, flexShrink: 0 }} />
           <strong style={{ fontSize: fs(13), color: "var(--ink)", overflowWrap: "anywhere" }}>{bot.name}</strong>
-          <PocketBadge tone="pink">
-            <Briefcase size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
-            <span>{PROJECT_BOT_ROLE_LABEL}</span>
-          </PocketBadge>
-          <PocketBadge tone={item.status === "needs_you" ? "warn" : item.status === "done" ? "mint" : "neutral"}>
+          <span className="asst-proxy-meta-sub">{PROJECT_BOT_ROLE_LABEL} · {kindLabel}</span>
+          <span
+            className={`asst-proxy-status-pill${item.status === "needs_you" ? " is-needs" : item.status === "done" ? " is-done" : ""}`}
+          >
             {statusLabel}
-          </PocketBadge>
-          <span style={{ fontSize: fs(11), color: "var(--faint)" }}>{kindLabel}</span>
+          </span>
         </div>
         <PocketButton
           size="sm"
@@ -265,8 +258,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         </PocketButton>
       </div>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-        <div style={{ fontSize: fs(13.5), fontWeight: 600, color: "var(--ink)", overflowWrap: "anywhere" }}>{item.title}</div>
+      <div className="asst-proxy-card-body-head">
+        <div style={{ fontSize: fs(13), fontWeight: 600, color: "var(--ink)", overflowWrap: "anywhere" }}>{item.title}</div>
         {item.summary ? (
           <div style={{ fontSize: fs(12), color: "var(--muted)", overflowWrap: "anywhere" }}>{item.summary}</div>
         ) : null}
@@ -276,51 +269,45 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         <>
           <div
             data-testid="proxy-alignment-box"
-            style={{
-              borderRadius: 10,
-              border: "1px solid var(--divider)",
-              background: "var(--surface-2)",
-              padding: "9px 10px",
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-              minWidth: 0,
-            }}
+            className={`asst-proxy-alignment-box${!isCompleteAlignment && !hasAnyFilledField ? " is-compact-empty" : ""}`}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div className="asst-proxy-alignment-head">
               <span style={{ fontSize: fs(11.5), fontWeight: 600, color: "var(--ink)" }}>
-                6 要素对齐进度：{validation.completedCount}/{validation.totalCount}
+                方案确认进度：{validation.completedCount}/{validation.totalCount}
               </span>
-              <span style={{ fontSize: fs(11), color: validation.ok ? "var(--accent-text)" : "var(--muted)" }}>
-                {validation.ok ? "已齐备（含不做范围）" : "需补齐必填要素与不做范围"}
+              <span
+                data-testid={!isCompleteAlignment && !hasAnyFilledField ? "proxy-alignment-compact-summary" : undefined}
+                style={{ fontSize: fs(11), color: isCompleteAlignment ? "var(--accent-text)" : "var(--muted)" }}
+              >
+                {isCompleteAlignment
+                  ? "要点已齐备（含不做范围）"
+                  : !hasAnyFilledField
+                    ? "需先补齐关键要点与「不做范围（必填边界）」"
+                    : "尚缺剩余要点或「不做范围（必填边界）」"}
               </span>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 6 }}>
-              {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => {
-                const value = effectiveAlignment[field]?.trim() || "";
-                const isOut = field === "outOfScope";
-                return (
-                  <div
-                    key={field}
-                    style={{
-                      padding: "6px 8px",
-                      borderRadius: 8,
-                      background: "var(--surface)",
-                      border: isOut ? "1px solid var(--line-pink)" : "1px solid var(--divider)",
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ fontSize: fs(10.5), fontWeight: 600, color: isOut ? "var(--accent-text)" : "var(--muted)" }}>
-                      {PROJECT_ALIGNMENT_FIELD_LABELS[field]}
-                      {isOut ? "（必填边界）" : ""}
+            {isCompleteAlignment || hasAnyFilledField ? (
+              <div className="asst-proxy-alignment-grid">
+                {(isCompleteAlignment ? PROJECT_ALIGNMENT_REQUIRED_FIELDS : filledFields).map((field) => {
+                  const value = effectiveAlignment[field]?.trim() || "";
+                  const isOut = field === "outOfScope";
+                  return (
+                    <div
+                      key={field}
+                      className={`asst-proxy-alignment-cell${isOut ? " is-out-of-scope" : ""}`}
+                    >
+                      <div style={{ fontSize: fs(10.5), fontWeight: 600, color: isOut ? "var(--accent-text)" : "var(--muted)" }}>
+                        {PROJECT_ALIGNMENT_FIELD_LABELS[field]}
+                        {isOut ? "（必填边界）" : ""}
+                      </div>
+                      <div style={{ fontSize: fs(11.5), color: value ? "var(--ink)" : "var(--faint)", overflowWrap: "anywhere", marginTop: 2 }}>
+                        {value || "待补充明确边界"}
+                      </div>
                     </div>
-                    <div style={{ fontSize: fs(11.5), color: value ? "var(--ink)" : "var(--faint)", overflowWrap: "anywhere", marginTop: 2 }}>
-                      {value || "待补充明确边界"}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            ) : null}
           </div>
 
           {errorMsg ? (
@@ -345,28 +332,60 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
             </div>
           ) : null}
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-            <PocketButton size="sm" variant="primary" data-testid="proxy-accept-all-btn" disabled={busyAction !== null} onClick={() => void handleAcceptAll()}>
-              <Check size={12.5} />
-              <span>{item.status === "working" ? "已采纳执行中" : "全采纳"}</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="soft" data-testid="proxy-custom-reply-btn" disabled={busyAction !== null} onClick={() => setReplyOpen((v) => !v)}>
-              <Edit3 size={12.5} />
-              <span>{replyOpen ? "收起自定义回复" : "自定义回复"}</span>
-            </PocketButton>
+          <div className="asst-proxy-card-actions">
+            {isCompleteAlignment ? (
+              <>
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  data-testid="proxy-accept-all-btn"
+                  data-action-mode="accept_all"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleAcceptAll()}
+                >
+                  <Check size={12.5} />
+                  <span>{item.status === "working" ? "已采纳执行中" : "全采纳"}</span>
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="proxy-custom-reply-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => setReplyOpen((v) => !v)}
+                >
+                  <Edit3 size={12.5} />
+                  <span>{replyOpen ? "收起自定义回复" : "自定义回复"}</span>
+                </PocketButton>
+              </>
+            ) : (
+              <PocketButton
+                size="sm"
+                variant="primary"
+                data-testid="proxy-accept-all-btn"
+                data-action-mode="fill_alignment"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setErrorMsg(null);
+                  setReplyOpen((v) => !v);
+                }}
+              >
+                <Edit3 size={12.5} />
+                <span>{replyOpen ? "收起补充表单" : "补充要点"}</span>
+              </PocketButton>
+            )}
             {bot.advisorEnabled ? (
-              <PocketButton size="sm" variant="soft" data-testid="proxy-consult-advisor-btn" disabled={busyAction !== null} onClick={() => void handleConsultAdvisor()}>
+              <PocketButton size="sm" variant="ghost" data-testid="proxy-consult-advisor-btn" disabled={busyAction !== null} onClick={() => void handleConsultAdvisor()}>
                 <Scale size={12.5} />
                 <span>{busyAction === "advisor" ? "顾问对比中…" : "请顾问对比"}</span>
               </PocketButton>
             ) : null}
-            <PocketButton size="sm" variant="ghost" data-testid="proxy-hand-to-bot-btn" disabled={busyAction !== null} onClick={() => void handleHandToBot()}>
-              <Forward size={12.5} />
-              <span>{handoverDone ? "已移交接管" : "移交项目经理接管"}</span>
+            <PocketButton size="sm" variant="ghost" className="asst-proxy-quiet-action" data-testid="proxy-hand-to-bot-btn" disabled={busyAction !== null} onClick={() => void handleHandToBot()}>
+              <Forward size={12} />
+              <span>{handoverDone ? "已移交接管" : "移交接管"}</span>
             </PocketButton>
-            <PocketButton size="sm" variant="ghost" data-testid="proxy-enter-project-btn" onClick={handleEnter}>
-              <ArrowUpRight size={12.5} />
-              <span>进入该项目</span>
+            <PocketButton size="sm" variant="ghost" className="asst-proxy-quiet-action" data-testid="proxy-enter-project-btn" onClick={handleEnter}>
+              <ArrowUpRight size={12} />
+              <span>进入项目</span>
             </PocketButton>
           </div>
 
@@ -385,8 +404,11 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
             >
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 6 }}>
                 {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
-                  <label key={field} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: fs(11), color: "var(--muted)" }}>
-                    <span>{PROJECT_ALIGNMENT_FIELD_LABELS[field]}</span>
+                  <label key={field} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: fs(11), color: field === "outOfScope" ? "var(--accent-text)" : "var(--muted)" }}>
+                    <span>
+                      {PROJECT_ALIGNMENT_FIELD_LABELS[field]}
+                      {field === "outOfScope" ? "（必填边界）" : ""}
+                    </span>
                     <PocketInput
                       value={draftAlignment[field] ?? ""}
                       placeholder={`填写明确的${PROJECT_ALIGNMENT_FIELD_LABELS[field]}`}

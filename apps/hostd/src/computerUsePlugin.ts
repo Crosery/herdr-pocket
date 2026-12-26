@@ -1,6 +1,6 @@
 /**
  * Resident loopback bridge (`~/.config/herdr-pocket/hostd-cu.json`, 0600, 24-byte Bearer)
- * and plugin facade for the optional `computer-use` plugin (`Daily-AC/opencu`, v0.9.2, MIT).
+ * and plugin facade for the optional `computer-use` plugin (`Daily-AC/opencu`, v0.9.5, MIT).
  *
  * Security invariant: the loopback HTTP bridge is the CLI/Agent channel and ALWAYS
  * forces `actor: "agent"`, refusing human-privileged operations (`takeover`, `resume`,
@@ -22,7 +22,7 @@ import {
   type McpNotificationEvent,
 } from "./computerUseEngine.ts";
 import {
-  OPENCU_UPSTREAM,
+  OPENCU_CURRENT_UPSTREAM,
   installOpenCuRuntime,
   listComputerUseDevices,
   resolveHostPlatform,
@@ -79,6 +79,7 @@ const HUMAN_ONLY_TOOLS = new Set([
   "cu.install",
   "cu.setup",
   "setup",
+  "cu.setwindowmoveconsent", "setwindowmoveconsent", "set_window_move_consent",
 ]);
 
 export const HOSTD_CU_BRIDGE_FILE = join(CONFIG_DIR, "hostd-cu.json");
@@ -449,7 +450,7 @@ export async function startResidentComputerUseBridge(
 
       if (req.method === "GET" && urlPath === "/v1/cu/status") {
         const includeDevices = query.get("includeDevices") === "1" || query.get("includeDevices") === "true";
-        const status = await engine.getStatus({ enabled, includeDevices });
+        const status = await engine.getStatus({ enabled, includeDevices, forceRefresh: query.get("forceRefresh") === "1" });
         sendJson(res, 200, status);
         return;
       }
@@ -677,7 +678,7 @@ export async function startResidentComputerUseBridge(
   mkdirSync(dirname(bridgePath), { recursive: true });
   writeFileSync(
     bridgePath,
-    JSON.stringify({ port, token, pid: process.pid, kind: "hostd", upstream: OPENCU_UPSTREAM }, null, 2),
+    JSON.stringify({ port, token, pid: process.pid, kind: "hostd", upstream: OPENCU_CURRENT_UPSTREAM }, null, 2),
     { encoding: "utf8", mode: 0o600 },
   );
   if (process.platform !== "win32") {
@@ -745,25 +746,20 @@ function getEngineForLocal(opts?: ComputerUsePluginOptions): ComputerUseEngine {
 }
 
 export async function getComputerUseStatus(
-  opts?: ComputerUsePluginOptions & { includeDevices?: boolean },
+  opts?: ComputerUsePluginOptions & { includeDevices?: boolean; forceRefresh?: boolean },
 ): Promise<RpcResult<"cu.status">> {
-  const enabled = isComputerUseEnabled(opts);
-  if (opts?.engine || opts?.inHostd) {
-    return getEngineForLocal(opts).getStatus({ enabled, includeDevices: opts?.includeDevices });
-  }
-
-  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
-  const bridge = readBridgeFile(bridgePath);
+  const bridge = !opts?.engine && !opts?.inHostd && readBridgeFile(opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE);
   if (bridge) {
+    const query = new URLSearchParams();
+    if (opts?.includeDevices) query.set("includeDevices", "1");
+    if (opts?.forceRefresh) query.set("forceRefresh", "1");
     try {
-      const qs = opts?.includeDevices ? "?includeDevices=1" : "";
-      return await fetchCuBridge<RpcResult<"cu.status">>(bridge, `/v1/cu/status${qs}`, undefined, 6_000);
-    } catch {
-      // Fall through cleanly if bridge is stale or stopped
-    }
+      return await fetchCuBridge<RpcResult<"cu.status">>(bridge, `/v1/cu/status${query.size ? `?${query}` : ""}`, undefined, 6_000);
+    } catch { /* Fall through if the resident host stopped. */ }
   }
-
-  return getEngineForLocal(opts).getStatus({ enabled, includeDevices: opts?.includeDevices });
+  return getEngineForLocal(opts).getStatus({
+    enabled: isComputerUseEnabled(opts), includeDevices: opts?.includeDevices, forceRefresh: opts?.forceRefresh,
+  });
 }
 
 export async function runComputerUseDoctorPlugin(

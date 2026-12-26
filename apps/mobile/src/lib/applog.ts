@@ -15,8 +15,9 @@ const MAX = 1000;
 const BATCH = 200;
 const EVERY_MS = 15_000;
 const URGENT_DEBOUNCE_MS = 250;
+/** Default defer window for post-freeze telemetry so unfreezing never triggers a second upload burst. */
+export const DEFERRED_LOG_UPLOAD_MS = 1_500;
 const IMMEDIATE_UPLOAD_KINDS = new Set([
-  "perf.freeze",
   "files.preview.error",
   "files.preview.stall",
   "files.upload.error",
@@ -28,6 +29,7 @@ let started = false;
 let uploading = false;
 let drainAgain = false;
 let urgentTimer: ReturnType<typeof setTimeout> | null = null;
+let deferredTimer: ReturnType<typeof setTimeout> | null = null;
 /** An older relay without /v1/logs: stop trying until the app restarts. */
 let unsupported = false;
 
@@ -47,6 +49,22 @@ function scheduleUrgentUpload(): void {
   }
 }
 
+function scheduleDeferredUpload(delayMs: number = DEFERRED_LOG_UPLOAD_MS): void {
+  if (unsupported) return;
+  if (uploading) {
+    drainAgain = true;
+    return;
+  }
+  if (urgentTimer !== null || deferredTimer !== null) return;
+  deferredTimer = setTimeout(() => {
+    deferredTimer = null;
+    void uploadAppLog();
+  }, Math.max(50, delayMs));
+  if (typeof deferredTimer === "object" && deferredTimer !== null && "unref" in deferredTimer) {
+    (deferredTimer as { unref: () => void }).unref();
+  }
+}
+
 
 function redact(s: string): string {
   return s
@@ -62,7 +80,13 @@ function redact(s: string): string {
 }
 
 /** One line for the relay's log. `kind`: link, rpc, stream, js, voice, update, pair, assistant… */
-export function applog(level: LogLevel, kind: string, msg: string, data?: Record<string, unknown>): void {
+export function applog(
+  level: LogLevel,
+  kind: string,
+  msg: string,
+  data?: Record<string, unknown>,
+  opts?: { deferUploadMs?: number },
+): void {
   let packed: Record<string, unknown> | undefined;
   if (data) {
     packed = {};
@@ -73,6 +97,10 @@ export function applog(level: LogLevel, kind: string, msg: string, data?: Record
   }
   ring.push({ ts: Date.now(), level, kind, msg: clip(redact(msg.replace(/\s+/g, " ").trim()), 500), data: packed });
   if (ring.length > MAX) ring.splice(0, ring.length - MAX);
+  if (typeof opts?.deferUploadMs === "number" && opts.deferUploadMs > 0) {
+    scheduleDeferredUpload(opts.deferUploadMs);
+    return;
+  }
   if (IMMEDIATE_UPLOAD_KINDS.has(kind) || level === "warn" || level === "error") {
     if (level === "error" || IMMEDIATE_UPLOAD_KINDS.has(kind)) void uploadAppLog();
     else scheduleUrgentUpload();
@@ -84,6 +112,10 @@ export function resetAppLogForTest(): void {
   if (urgentTimer !== null) {
     clearTimeout(urgentTimer);
     urgentTimer = null;
+  }
+  if (deferredTimer !== null) {
+    clearTimeout(deferredTimer);
+    deferredTimer = null;
   }
   uploading = false;
   drainAgain = false;
@@ -99,6 +131,10 @@ export async function uploadAppLog(): Promise<void> {
   if (urgentTimer !== null) {
     clearTimeout(urgentTimer);
     urgentTimer = null;
+  }
+  if (deferredTimer !== null) {
+    clearTimeout(deferredTimer);
+    deferredTimer = null;
   }
   if (unsupported || !ring.length) return;
   if (uploading) {

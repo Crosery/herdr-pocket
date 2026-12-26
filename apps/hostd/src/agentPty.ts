@@ -2,12 +2,13 @@ import { userInfo } from "node:os";
 import { posix, win32 } from "node:path";
 import { canonicalUnifloHarnessId, inferHarnessFromArgv, isKnownAgentHarness, SHELL_HARNESSES } from "@herdr-pocket/protocol";
 import { programName } from "./platform.ts";
+import { unwrapCmdLaunchGeneration, unwrapLaunchGeneration, withCmdLaunchGeneration, withLaunchGeneration } from "./hrpLaunch.ts";
 import type { HcTerminal } from "./hc.ts";
 
 // Keep this argv layout in sync with desktop's agent_pty.rs. The CLI has the
 // foreground process group. Only after it exits does the PTY owner become $0.
 const RUN_AND_RETURN = 'command "$@"; exec "$0" -i';
-const INTERACTIVE_RUN_AND_RETURN = `trap ':' INT; ${RUN_AND_RETURN}`;
+const TRAP_INTERRUPT = "trap ':' INT; ";
 export const LAUNCHER_LABEL = "pocket.launcher";
 /** Interpreters an agent program runs inside; their name says nothing about the agent. */
 export const RUNTIMES = new Set(["node", "bun", "deno", "python", "python3", "py", "cmd", "npx"]);
@@ -19,6 +20,8 @@ function loginShell(): string {
   try { return userInfo().shell || "/bin/sh"; } catch { return "/bin/sh"; }
 }
 
+const CMD_SAFE_WORD_RE = /^[\w.:/\\@=+-]+$/;
+
 /** Only for validated launcher/resume argv. An empty argv already means a shell. */
 export function agentPtyArgv(argv: string[], platform = process.platform, shell = loginShell()): string[] {
   if (!argv.length) return [];
@@ -29,7 +32,7 @@ export function agentPtyArgv(argv: string[], platform = process.platform, shell 
   // cmd /K has its own quoting and expansion rules. Restrict it to simple
   // words. Use PowerShell literals for paths with spaces and apostrophes.
   const owner = programName(win32.basename(shell)).toLowerCase();
-  if (owner === "cmd" && argv.every(arg => /^[\w.:/\\@=+-]+$/.test(arg))) {
+  if (owner === "cmd" && argv.every(arg => CMD_SAFE_WORD_RE.test(arg))) {
     return [shell, "/D", "/V:OFF", "/K", ...argv];
   }
   // A .cmd/.bat shim will parse its argument list a second time. Do not
@@ -46,10 +49,51 @@ export function agentPtyArgv(argv: string[], platform = process.platform, shell 
 /** Interactive dash abandons the rest of -c when its foreground job dies by
  * SIGINT. Catch (never ignore) INT in the owner so the child still receives
  * the default signal disposition and the owner continues to exec the shell. */
-export function interactiveAgentPtyArgv(argv: string[], platform = process.platform, shell = loginShell()): string[] {
+export function interactiveAgentPtyArgv(argv: string[], platform = process.platform, shell = loginShell(), generation?: string): string[] {
   const launch = agentPtyArgv(argv, platform, shell);
-  if (platform !== "win32" && launch.length) launch[2] = INTERACTIVE_RUN_AND_RETURN;
+  if (!launch.length) return launch;
+  if (platform !== "win32") {
+    launch[2] = TRAP_INTERRUPT + (generation ? withLaunchGeneration(RUN_AND_RETURN, generation) : RUN_AND_RETURN);
+  } else if (generation) {
+    if (launch[3] === "-Command") {
+      launch[4] = withLaunchGeneration(launch[4]!, generation, true);
+    } else if (launch[1] === "/D" && launch[2] === "/V:OFF" && launch[3] === "/K") {
+      const safeWords = launch.slice(4);
+      if (safeWords.length > 0 && safeWords.every(w => CMD_SAFE_WORD_RE.test(w))) {
+        return [launch[0]!, "/D", "/V:OFF", "/K", withCmdLaunchGeneration(safeWords.join(" "), generation)];
+      }
+    }
+  }
   return launch;
+}
+
+function launchParts(argv: string[]) {
+  const i = launcherName(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
+  const owner = launcherName(argv[i] ?? "").toLowerCase();
+  if (owner === "cmd" && argv[i + 1] === "/D" && argv[i + 2] === "/V:OFF" && argv[i + 3] === "/K") {
+    const raw = argv[i + 4] ?? "";
+    if (argv.length === i + 5) {
+      const unpacked = unwrapCmdLaunchGeneration(raw);
+      if (unpacked.generation) {
+        const words = unpacked.command.split(" ");
+        if (words.length > 0 && words.every(w => CMD_SAFE_WORD_RE.test(w)) &&
+            withCmdLaunchGeneration(words.join(" "), unpacked.generation) === raw) {
+          return { i, windows: false, cmd: true, command: words[0]!, generation: unpacked.generation };
+        }
+        return { i, windows: false, cmd: true, command: "" };
+      }
+    }
+    return { i, windows: false, cmd: true, command: CMD_SAFE_WORD_RE.test(raw) ? raw : "" };
+  }
+  const script = argv[i + 2] ?? "";
+  const windows = argv[i + 3] === "-Command";
+  const command = windows ? argv[i + 4] ?? "" : script.startsWith(TRAP_INTERRUPT) ? script.slice(TRAP_INTERRUPT.length) : script;
+  return { i, windows, cmd: false, ...unwrapLaunchGeneration(command, windows) };
+}
+
+/** A daemon reattaching to a retained PTY can recover its original launch locator. */
+export function ptyLaunchGeneration(t: HcTerminal): string | undefined {
+  return t.argv?.length && launcherFromArgv(t.argv) ? launchParts(t.argv).generation : undefined;
 }
 
 export function launcherName(command: string): string {
@@ -65,23 +109,21 @@ export function ptyLauncher(t: HcTerminal): string | undefined {
 
 function launcherFromArgv(argv: string[] | undefined): string | undefined {
   if (!argv?.length) return;
-  const i = launcherName(argv[0]!) === "herdr-pocket-exec" ? 1 : 0;
-  const command = argv[i + 2];
-  if (argv[i] === "/bin/sh" && argv[i + 1] === "-ic" &&
-    (command === RUN_AND_RETURN || command === INTERACTIVE_RUN_AND_RETURN) && argv[i + 4]) {
+  const { i, command, windows, cmd } = launchParts(argv);
+  if (argv[i] === "/bin/sh" && argv[i + 1] === "-ic" && !windows && !cmd && command === RUN_AND_RETURN && argv[i + 4]) {
     const program = launcherName(argv[i + 4]!);
     return canonicalUnifloHarnessId(program) ?? program;
   }
   // HerdrApp.open cannot attach labels. Recognize only our generated launch
   // forms, never an ordinary interactive PowerShell prompt hook.
-  const invocation = argv[i + 4];
+  const invocation = windows || cmd ? command : argv[i + 4];
   if (!invocation) return;
   const owner = launcherName(argv[i] ?? "").toLowerCase();
   let program: string | undefined;
-  if (owner === "cmd" && argv[i + 1] === "/D" && command === "/V:OFF" && argv[i + 3] === "/K") {
+  if (owner === "cmd" && cmd) {
     program = invocation;
   } else if ((owner === "pwsh" || owner === "powershell") && argv[i + 1] === "-NoLogo" &&
-      command === "-NoExit" && argv[i + 3] === "-Command") {
+      argv[i + 2] === "-NoExit" && windows) {
     program = /^& '((?:''|[^'])+)'(?: |$)/.exec(invocation)?.[1]?.replaceAll("''", "'");
   }
   if (program && isKnownAgentHarness(launcherName(program))) return canonicalUnifloHarnessId(launcherName(program));

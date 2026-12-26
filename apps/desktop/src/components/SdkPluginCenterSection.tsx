@@ -1,30 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import {
-  ArrowLeft,
-  ArrowRight,
-  BadgeCheck,
-  Blocks,
-  BookOpen,
-  CalendarClock,
-  ChevronRight,
-  Database,
-  FileText,
-  Film,
-  FolderSearch,
-  GitFork,
-  Globe,
-  Image as ImageIcon,
-  Languages,
-  Layers,
-  Link2,
-  Rss,
-  Smile,
-  Sparkles,
-  Terminal,
-  Volume2,
-  Webhook,
-  Zap,
-} from "lucide-react";
+import { ArrowLeft, ArrowRight, BadgeCheck, Blocks, ChevronRight, Link2 } from "lucide-react";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
@@ -37,39 +12,38 @@ import {
   type OfficialAssistantPluginCatalogEntry,
 } from "@herdr-pocket/protocol";
 import {
+  assistantConfigStore,
+  assistantStore,
   loadAssistantPluginConfigs,
+  loadAssistantSettings,
   saveAssistantPluginConfig,
   testAssistantPluginConfig,
   type DesktopAssistantPluginMap,
 } from "../lib/assistant";
+import { localHostIdStore } from "../lib/fonts";
+import { liveStore } from "../lib/store";
 import {
-  PocketButton,
-  PocketInput,
-  PocketSelect,
+  PocketBadge,
   PocketSwitch,
   useToast,
 } from "./PocketUI";
+import { PluginAutoSetupPanel } from "./PluginAutoSetupPanel";
 import { PluginCoverArt } from "./PluginCoverArt";
-import { PluginDynamicModelField } from "./PluginDynamicModelField";
-
-const SDK_ICON_MAP: Record<string, typeof Blocks> = {
-  image: ImageIcon,
-  film: Film,
-  smile: Smile,
-  "volume-2": Volume2,
-  "git-fork": GitFork,
-  "file-text": FileText,
-  languages: Languages,
-  rss: Rss,
-  "calendar-clock": CalendarClock,
-  terminal: Terminal,
-  database: Database,
-  globe: Globe,
-  "folder-search": FolderSearch,
-  "book-open": BookOpen,
-  webhook: Webhook,
-  blocks: Blocks,
-};
+import {
+  SDK_ICON_MAP,
+  SdkPluginCatalogRow,
+  SdkPluginGalleryCard,
+  SdkPluginMasterDetailRow,
+  readinessToneClass,
+} from "./SdkPluginCardView";
+import { SdkPluginSettingsForm } from "./SdkPluginSettingsForm";
+import {
+  buildPluginTestDraftPayload,
+  computeAssistantPrimaryModelSignature,
+  resolvePluginAutoReuseState,
+  type AssistantPluginConfigWithReuse,
+  type AssistantPluginHealthWithReuse,
+} from "../lib/pluginZeroBurdenHelper";
 
 export interface PluginFormDraft {
   values: Record<string, string | number | boolean>;
@@ -97,40 +71,6 @@ function groupLabelFor(groupId: string): string {
   return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
 }
 
-function galleryCategoryChipFor(entry: OfficialAssistantPluginCatalogEntry): {
-  label: string;
-  Icon: typeof Blocks;
-} {
-  if (entry.audience === "shared") return { label: "通用能力", Icon: Layers };
-  switch (entry.group) {
-    case "creative-media":
-      return { label: "创意媒体", Icon: Sparkles };
-    case "productivity-research":
-      return { label: "效率工具", Icon: BookOpen };
-    case "automation":
-      return { label: "自动化", Icon: Zap };
-    default:
-      return { label: "小羊能力", Icon: Blocks };
-  }
-}
-
-function galleryActionLabelFor(
-  enabled: boolean,
-  readinessState: string,
-): string {
-  if (!enabled) return "查看与启用";
-  if (readinessState === "needs_config") return "参数设置";
-  return "管理";
-}
-
-function readinessToneClass(tone: string): string {
-  if (tone === "mint") return "is-mint";
-  if (tone === "sky") return "is-sky";
-  if (tone === "warn") return "is-warn";
-  if (tone === "blush") return "is-blush";
-  return "is-neutral";
-}
-
 export interface SdkPluginConfigsController {
   effectiveConfigs: Record<string, AssistantPluginConfigView>;
   drafts: Record<string, PluginFormDraft>;
@@ -143,6 +83,7 @@ export interface SdkPluginConfigsController {
   handleSaveForm: (entry: OfficialAssistantPluginCatalogEntry) => Promise<void>;
   handleClearSecret: (entry: OfficialAssistantPluginCatalogEntry, fieldKey: string) => Promise<void>;
   handleTestConnection: (entry: OfficialAssistantPluginCatalogEntry) => Promise<void>;
+  refreshConfigs?: () => Promise<void>;
 }
 
 /** Shared state controller so PluginsPane catalog slices and full-pane detail subpage reuse 1 single-flight config fetch. */
@@ -156,26 +97,33 @@ export function useSdkPluginConfigsController(
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, AssistantPluginHealth>>({});
   const [loadedConfigs, setLoadedConfigs] = useState<Record<string, AssistantPluginConfigView>>({});
+  const refreshSeqRef = useRef(0);
+  const assistantModel = assistantStore.use((s) => s.model);
+  const assistantConfig = assistantConfigStore.use((s) => s.config);
+  const assistantModelSig = computeAssistantPrimaryModelSignature(assistantModel, assistantConfig);
+
+  const refreshConfigs = useCallback(async () => {
+    if (!serverConnected) return;
+    const seq = ++refreshSeqRef.current;
+    try {
+      const res = await loadAssistantPluginConfigs();
+      if (refreshSeqRef.current !== seq) return;
+      const merged: Record<string, AssistantPluginConfigView> = {};
+      const allIds = new Set([...Object.keys(res.configs), ...Object.keys(res.health)]);
+      for (const id of allIds) {
+        const base = res.configs[id] ?? { values: {}, secrets: {} };
+        merged[id] = { ...base, ...(res.health[id] ? { health: res.health[id] } : {}) };
+      }
+      setLoadedConfigs(merged);
+    } catch {
+      // ignore transient refresh failures
+    }
+  }, [serverConnected]);
 
   useEffect(() => {
     if (!serverConnected) return;
-    let alive = true;
-    void loadAssistantPluginConfigs()
-      .then((res) => {
-        if (!alive) return;
-        const merged: Record<string, AssistantPluginConfigView> = {};
-        const allIds = new Set([...Object.keys(res.configs), ...Object.keys(res.health)]);
-        for (const id of allIds) {
-          const base = res.configs[id] ?? { values: {}, secrets: {} };
-          merged[id] = { ...base, ...(res.health[id] ? { health: res.health[id] } : {}) };
-        }
-        setLoadedConfigs(merged);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [serverConnected]);
+    void refreshConfigs();
+  }, [assistantModelSig, refreshConfigs, serverConnected]);
 
   const effectiveConfigs = useMemo(() => {
     const out: Record<string, AssistantPluginConfigView> = { ...loadedConfigs };
@@ -310,21 +258,16 @@ export function useSdkPluginConfigsController(
 
   const handleTestConnection = useCallback(
     async (entry: OfficialAssistantPluginCatalogEntry) => {
-      const draft = drafts[entry.id] ?? buildInitialDraft(entry, effectiveConfigs[entry.id]);
-      const values: Record<string, string | number | boolean> = {};
-      const secrets: Record<string, string> = {};
-      for (const field of entry.configFields ?? []) {
-        if (field.type === "secret") {
-          const raw = (draft.secrets[field.key] ?? "").trim();
-          if (raw) secrets[field.key] = raw;
-        } else {
-          const raw = draft.values[field.key];
-          if (raw !== undefined && raw !== "") values[field.key] = raw;
-        }
-      }
+      const draftPayload = buildPluginTestDraftPayload(
+        entry.configFields,
+        effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined,
+        drafts[entry.id],
+      );
       setTestingId(entry.id);
       try {
-        const res = await testAssistantPluginConfig(entry.id, { values, secrets });
+        const res = draftPayload
+          ? await testAssistantPluginConfig(entry.id, draftPayload)
+          : await testAssistantPluginConfig(entry.id);
         setTestResults((prev) => ({ ...prev, [entry.id]: res }));
         toast(`${entry.nameZh}：${res.message}`, !res.ok);
       } catch (err) {
@@ -351,6 +294,7 @@ export function useSdkPluginConfigsController(
       handleSaveForm,
       handleClearSecret,
       handleTestConnection,
+      refreshConfigs,
     }),
     [
       busyPluginId,
@@ -359,6 +303,7 @@ export function useSdkPluginConfigsController(
       handleClearSecret,
       handleSaveForm,
       handleTestConnection,
+      refreshConfigs,
       resetDraft,
       testResults,
       testingId,
@@ -396,14 +341,29 @@ export function SdkPluginDetailView({
 }: SdkPluginDetailViewProps) {
   const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
   const enabled = plugins[entry.id] === true;
-  const savedCfg = controller.effectiveConfigs[entry.id];
+  const savedCfg = controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
   const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
   const draft = controller.drafts[entry.id] ?? buildInitialDraft(entry, savedCfg);
-  const testResult = controller.testResults[entry.id];
+  const testResult = controller.testResults[entry.id] as AssistantPluginHealthWithReuse | undefined;
+  const autoReuse = resolvePluginAutoReuseState(
+    { ...(savedCfg ?? {}), health: testResult ?? savedCfg?.health },
+    entry.configFields,
+  );
+  const showAutoReuseBadge = autoReuse.autoReusing && (testResult ?? savedCfg?.health)?.state !== "error";
   const audienceShort = entry.audience === "shared" ? "智能体与小羊通用" : "小羊专属";
   const groupName = groupLabelFor(entry.group);
   const depNames = (entry.requires ?? []).map((depId) => getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId);
+  const localHostId = localHostIdStore.use((s) => s);
+  const devices = liveStore.use((s) => s.devices);
+  const preferredDeviceId = useMemo(() => {
+    if (localHostId && devices[localHostId]?.online) return localHostId;
+    return Object.values(devices).find((d) => d.kind === "host" && d.online)?.id;
+  }, [devices, localHostId]);
+
+  useEffect(() => {
+    if (serverConnected) void controller.refreshConfigs?.();
+  }, [controller.refreshConfigs, entry.id, serverConnected]);
 
   return (
     <section
@@ -447,6 +407,11 @@ export function SdkPluginDetailView({
               <span className="mono">v{entry.version}</span>
               <span aria-hidden="true">·</span>
               <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>{readiness.label}</span>
+              {showAutoReuseBadge ? (
+                <span data-testid={`sdk-plugin-detail-auto-reuse-${entry.id}`}>
+                  <PocketBadge tone="mint">{autoReuse.badgeLabel}</PocketBadge>
+                </span>
+              ) : null}
             </div>
           </div>
         </div>
@@ -512,133 +477,42 @@ export function SdkPluginDetailView({
             </div>
           ) : null}
 
+          <PluginAutoSetupPanel
+            entry={entry}
+            enabled={enabled}
+            savedCfg={savedCfg}
+            activeHealth={testResult ?? savedCfg?.health}
+            serverConnected={serverConnected}
+            deviceId={preferredDeviceId}
+            onSaveSecret={async (fieldKey, secretValue) => {
+              await saveAssistantPluginConfig(entry.id, { secrets: { [fieldKey]: secretValue } });
+              await controller.refreshConfigs?.();
+            }}
+            onApplied={async (res) => {
+              await controller.refreshConfigs?.();
+              if (res.changed && res.enabled !== enabled) {
+                await loadAssistantSettings().catch(() => {});
+              }
+            }}
+          />
+
           {hasFields ? (
-            <div className="sdk-detail-section">
-              <h2 className="sdk-detail-sec-title">参数设置</h2>
-              <div className="sdk-setting-rows">
-                {(entry.configFields ?? []).map((field) => {
-                  if (field.type === "select" && field.options) {
-                    const val = String(
-                      draft.values[field.key] ?? field.defaultValue ?? field.options[0]?.value ?? "",
-                    );
-                    return (
-                      <div key={field.key} className="sdk-setting-row">
-                        <div className="sdk-setting-row-head">
-                          <span className="sdk-setting-label">{field.label}</span>
-                        </div>
-                        <PocketSelect
-                          size="sm"
-                          ariaLabel={field.label}
-                          value={val}
-                          options={field.options.map((opt) => ({ value: opt.value, label: opt.label }))}
-                          onValueChange={(nextVal) => controller.updateFieldValue(entry.id, field.key, nextVal)}
-                        />
-                      </div>
-                    );
-                  }
-                  if (field.type === "boolean") {
-                    const checked = draft.values[field.key] === true;
-                    return (
-                      <div key={field.key} className="sdk-setting-row is-inline">
-                        <span className="sdk-setting-label">{field.label}</span>
-                        <PocketSwitch
-                          checked={checked}
-                          label={field.label}
-                          onCheckedChange={(nextBool) => controller.updateFieldValue(entry.id, field.key, nextBool)}
-                        />
-                      </div>
-                    );
-                  }
-                  if (field.type === "secret") {
-                    const secretView = savedCfg?.secrets?.[field.key];
-                    return (
-                      <div key={field.key} className="sdk-setting-row">
-                        <div className="sdk-setting-row-head">
-                          <span className="sdk-setting-label">{field.label}</span>
-                          {secretView?.set ? (
-                            <span className="sdk-secret-inline">
-                              <span className="sdk-status-word is-accent">
-                                已封存{secretView.hint ? ` · ••••${secretView.hint}` : ""}
-                              </span>
-                              <button
-                                type="button"
-                                className="sdk-text-action"
-                                disabled={controller.busyPluginId === entry.id}
-                                data-testid={`sdk-plugin-clear-secret-${entry.id}-${field.key}`}
-                                onClick={() => void controller.handleClearSecret(entry, field.key)}
-                              >
-                                清除密钥
-                              </button>
-                            </span>
-                          ) : null}
-                        </div>
-                        <PocketInput
-                          type="password"
-                          autoComplete="off"
-                          className="sdk-detail-input"
-                          value={draft.secrets[field.key] ?? ""}
-                          placeholder={secretView?.set ? "留空保持已封存密钥不变" : field.placeholder || "输入密钥"}
-                          data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
-                          onChange={(e) => controller.updateSecretValue(entry.id, field.key, e.target.value)}
-                        />
-                      </div>
-                    );
-                  }
-                  if (field.dynamicModels) {
-                    return (
-                      <PluginDynamicModelField
-                        key={field.key} entry={entry} field={field} value={String(draft.values[field.key] ?? "")}
-                        draftValues={draft.values} draftSecrets={draft.secrets} savedConfig={savedCfg}
-                        serverConnected={serverConnected} onChange={(nextVal) => controller.updateFieldValue(entry.id, field.key, nextVal)}
-                      />
-                    );
-                  }
-                  return (
-                    <div key={field.key} className="sdk-setting-row">
-                      <div className="sdk-setting-row-head"><span className="sdk-setting-label">{field.label}</span></div>
-                      <PocketInput
-                        type={field.type === "number" ? "number" : "text"} className="sdk-detail-input"
-                        value={String(draft.values[field.key] ?? "")} placeholder={field.placeholder ?? ""}
-                        data-testid={`sdk-plugin-input-${entry.id}-${field.key}`}
-                        onChange={(e) => controller.updateFieldValue(entry.id, field.key, e.target.value)}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-
-              {testResult ? (
-                <div
-                  className={`sdk-plugin-test-banner ${
-                    testResult.ok ? "is-ok" : testResult.state === "needs_config" ? "is-warn" : "is-err"
-                  }`}
-                  data-testid={`sdk-plugin-test-result-${entry.id}`}
-                >
-                  {testResult.message}
-                </div>
-              ) : null}
-
-              <div className="sdk-detail-form-actions">
-                <PocketButton
-                  size="sm"
-                  variant="soft"
-                  disabled={controller.testingId === entry.id}
-                  data-testid={`sdk-plugin-test-btn-${entry.id}`}
-                  onClick={() => void controller.handleTestConnection(entry)}
-                >
-                  {controller.testingId === entry.id ? "测试中…" : "测试连接"}
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="primary"
-                  disabled={controller.busyPluginId === entry.id}
-                  data-testid={`sdk-plugin-save-btn-${entry.id}`}
-                  onClick={() => void controller.handleSaveForm(entry)}
-                >
-                  {controller.busyPluginId === entry.id ? "保存中…" : "保存参数"}
-                </PocketButton>
-              </div>
-            </div>
+            <SdkPluginSettingsForm
+              entry={entry}
+              savedCfg={savedCfg}
+              draft={draft}
+              testResult={testResult}
+              busy={controller.busyPluginId === entry.id}
+              testing={controller.testingId === entry.id}
+              serverConnected={serverConnected}
+              onUpdateField={(key, val) => controller.updateFieldValue(entry.id, key, val)}
+              onUpdateSecret={(key, val) => controller.updateSecretValue(entry.id, key, val)}
+              onClearSecret={(key) => void controller.handleClearSecret(entry, key)}
+              onSave={() => void controller.handleSaveForm(entry)}
+              onTest={() => void controller.handleTestConnection(entry)}
+              onTogglePlugin={onTogglePlugin}
+              onNavigatePlugin={onNavigatePlugin}
+            />
           ) : null}
 
           <details
@@ -807,6 +681,7 @@ export function SdkPluginCenterSection({
 
   const selectPlugin = (entry: OfficialAssistantPluginCatalogEntry) => {
     controller.resetDraft(entry.id);
+    if (serverConnected) void controller.refreshConfigs?.();
     if (onOpenPlugin) {
       onOpenPlugin(entry.id);
       return;
@@ -839,78 +714,19 @@ export function SdkPluginCenterSection({
       >
         <div className="mkt-gallery-grid sdk-catalog-grid" role="list">
           {leadingCards}
-          {filteredCatalog.map((entry) => {
-            const enabled = plugins[entry.id] === true;
-            const savedCfg = controller.effectiveConfigs[entry.id];
-            const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-            const { label: catLabel, Icon: CatIcon } = galleryCategoryChipFor(entry);
-            const actionLabel = galleryActionLabelFor(enabled, readiness.state);
-            const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
-            const coverBadgeTone = readiness.state === "needs_config" ? "warn" : "active";
-            const depLabels = (entry.requires ?? []).map(
-              (depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`,
-            );
-            const metaLine = depLabels.length > 0 ? `官方 · ${depLabels.join(" · ")}` : "官方";
-            const showCategoryChip = queryWords.length > 0;
-
-            return (
-              <article
-                key={entry.id}
-                ref={(node) => {
-                  rowRefs.current[entry.id] = node;
-                }}
-                role="listitem"
-                className={`mkt-card${enabled ? " is-installed" : ""}`}
-                data-testid={`sdk-plugin-card-${entry.id}`}
-                data-audience={entry.audience}
-                data-plugin-id={entry.id}
-              >
-                <PluginCoverArt
-                  pluginId={entry.id}
-                  category={entry.category}
-                  badgeLabel={coverBadge}
-                  badgeTone={coverBadgeTone}
-                />
-                <div className="mkt-card-body">
-                  <div className="mkt-card-title-row">
-                    <h4 className="mkt-card-title">
-                      <button
-                        type="button"
-                        className="mkt-card-open-hit"
-                        data-card-trigger={`sdk:${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        {entry.nameZh}
-                      </button>
-                    </h4>
-                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
-                  </div>
-                  <div className="mkt-card-meta">{metaLine}</div>
-                  <p className="mkt-card-desc" title={entry.summaryZh}>
-                    {entry.summaryZh}
-                  </p>
-                  <div className="mkt-card-foot">
-                    {showCategoryChip ? (
-                      <span className="mkt-cat-chip">
-                        <CatIcon size={11} aria-hidden="true" />
-                        <span className="truncate">{catLabel}</span>
-                      </span>
-                    ) : null}
-                    <div className="mkt-card-actions">
-                      <button
-                        type="button"
-                        className="mkt-card-btn"
-                        data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        {actionLabel}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+          {filteredCatalog.map((entry) => (
+            <SdkPluginGalleryCard
+              key={entry.id}
+              entry={entry}
+              plugins={plugins}
+              savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+              showCategoryChip={queryWords.length > 0}
+              onSelect={selectPlugin}
+              rowRef={(node) => {
+                rowRefs.current[entry.id] = node;
+              }}
+            />
+          ))}
           {trailingCards}
         </div>
       </div>
@@ -938,57 +754,19 @@ export function SdkPluginCenterSection({
                 {group.labelZh}（{group.items.length}）
               </div>
               <div className="sdk-md-group-rows">
-                {group.items.map((entry) => {
-                  const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
-                  const enabled = plugins[entry.id] === true;
-                  const savedCfg = controller.effectiveConfigs[entry.id];
-                  const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-                  const isActive = activeEntry?.id === entry.id;
-                  const depText = (entry.requires ?? [])
-                    .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
-                    .filter((depLabel) => !entry.summaryZh.includes(depLabel))
-                    .join(" · ");
-
-                  return (
-                    <div
-                      key={entry.id}
-                      ref={(node) => {
-                        rowRefs.current[entry.id] = node;
-                      }}
-                      role="option"
-                      aria-selected={isActive}
-                      className={`sdk-md-row${isActive ? " is-selected" : ""}`}
-                      data-testid={`sdk-plugin-card-${entry.id}`}
-                      data-audience={entry.audience}
-                    >
-                      <button
-                        type="button"
-                        className="sdk-md-row-trigger"
-                        data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        <span
-                          className={`sdk-plugin-icon-box is-sm${entry.audience === "shared" ? " is-shared" : " is-assistant"}`}
-                          aria-hidden="true"
-                        >
-                          <Icon size={15} />
-                        </span>
-                        <span className="sdk-md-row-body">
-                          <span className="sdk-md-row-line1">
-                            <span className="sdk-md-row-name">{entry.nameZh}</span>
-                            <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>
-                              {readiness.label}
-                            </span>
-                          </span>
-                          <span className="sdk-md-row-sub">
-                            {depText ? `${depText} · ${entry.summaryZh}` : entry.summaryZh}
-                          </span>
-                        </span>
-                        <ChevronRight size={14} className="sdk-row-chevron" aria-hidden="true" />
-                      </button>
-                    </div>
-                  );
-                })}
+                {group.items.map((entry) => (
+                  <SdkPluginMasterDetailRow
+                    key={entry.id}
+                    entry={entry}
+                    plugins={plugins}
+                    savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+                    isActive={activeEntry?.id === entry.id}
+                    onSelect={selectPlugin}
+                    rowRef={(node) => {
+                      rowRefs.current[entry.id] = node;
+                    }}
+                  />
+                ))}
               </div>
             </section>
           ))}
@@ -1041,72 +819,22 @@ export function SdkPluginCenterSection({
               </span>
             </div>
             <div className="sdk-catalog-grid">
-              {group.items.map((entry) => {
-                const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
-                const enabled = plugins[entry.id] === true;
-                const savedCfg = controller.effectiveConfigs[entry.id];
-                const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-                const isSelected = activeEntry?.id === entry.id;
-                const depNames = (entry.requires ?? [])
-                  .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
-                  .filter((depLabel) => !entry.summaryZh.includes(depLabel));
-
-                return (
-                  <article
-                    key={entry.id}
-                    ref={(node) => {
-                      rowRefs.current[entry.id] = node;
-                    }}
-                    className={`sdk-catalog-row${enabled ? " is-enabled" : ""}${isSelected ? " is-selected" : ""}`}
-                    data-testid={`sdk-plugin-card-${entry.id}`}
-                    data-audience={entry.audience}
-                  >
-                    <button
-                      type="button"
-                      className="sdk-catalog-row-main"
-                      data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                      onClick={() => selectPlugin(entry)}
-                    >
-                      <span
-                        className={`sdk-plugin-icon-box${entry.audience === "shared" ? " is-shared" : " is-assistant"}`}
-                        aria-hidden="true"
-                      >
-                        <Icon size={16} />
-                      </span>
-                      <span className="sdk-catalog-row-copy">
-                        <span className="sdk-catalog-row-line1">
-                          <span className="sdk-plugin-name">{entry.nameZh}</span>
-                          <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>
-                            {readiness.label}
-                          </span>
-                          {depNames.length > 0 ? (
-                            <span className="sdk-dep-inline">· {depNames.join(" · ")}</span>
-                          ) : null}
-                        </span>
-                        <span className="sdk-catalog-row-sub">{entry.summaryZh}</span>
-                      </span>
-                    </button>
-
-                    <div className="sdk-catalog-row-trail">
-                      <PocketSwitch
-                        checked={enabled}
-                        disabled={!serverConnected || savingKey === entry.id}
-                        label={entry.nameZh}
-                        data-testid={`sdk-plugin-switch-${entry.id}`}
-                        onCheckedChange={(v) => void onTogglePlugin(entry.id, v)}
-                      />
-                      <button
-                        type="button"
-                        className="sdk-row-open-btn"
-                        aria-label={`打开 ${entry.nameZh} 详情与参数设置`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        <ChevronRight size={15} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
+              {group.items.map((entry) => (
+                <SdkPluginCatalogRow
+                  key={entry.id}
+                  entry={entry}
+                  plugins={plugins}
+                  savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+                  isSelected={activeEntry?.id === entry.id}
+                  serverConnected={serverConnected}
+                  savingKey={savingKey}
+                  onSelect={selectPlugin}
+                  onTogglePlugin={onTogglePlugin}
+                  rowRef={(node) => {
+                    rowRefs.current[entry.id] = node;
+                  }}
+                />
+              ))}
             </div>
           </section>
         ))}

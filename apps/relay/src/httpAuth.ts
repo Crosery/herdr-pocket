@@ -94,6 +94,14 @@ export function toLegacyAuth(ctx: AuthContext): Device | "admin" | null {
   return null;
 }
 
+/** A second auth check after awaiting a request body must bind the original principal. */
+export function sameViewer(auth: Device | "admin", current: Device | "admin" | null): boolean {
+  if (!current) return false;
+  if (auth === "admin" || current === "admin") return current === auth;
+  return auth.kind === "viewer" && current.kind === "viewer" &&
+    current.id === auth.id && current.createdAt === auth.createdAt;
+}
+
 /**
  * Authorizes mutation of global cross-Relay federation config (`PUT /v1/tea/federation/config`).
  * Permitted ONLY for Bearer-authenticated `admin` or the primary/first-paired viewer device.

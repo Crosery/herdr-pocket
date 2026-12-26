@@ -38,7 +38,8 @@ import {
 import { logger } from "./log";
 import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
 import { native } from "./native";
-import { getDirectLink, isDirectConnected, rpcCall } from "./relay";
+import { getDirectLink, isDirectConnected, readCoalescer, rpcCall } from "./relay";
+import { adaptSetModelResponseForQueue } from "./modelSwitchStatus";
 import { getCachedSessionEvents, listCachedSessionEvents } from "./sessionEventsCache";
 import { allAgents, createStore, liveStore } from "./store";
 import {
@@ -1423,8 +1424,9 @@ async function deliverPendingModelSwitch(
     update(active);
     const live = resolveLiveAgent();
     const failure = !live || !matchesSwitchRecipient(sw.target, live) || !matchesSwitchTarget(sw.target, live) || live.deviceId !== sw.deviceId ? "会话已更换" :
-      await runQueuedCodexSwitch(sw, params => rpcCall(sw.deviceId, "agent.setModel", params),
-        () => rpcCall(sw.deviceId, "agent.models", { agent:key }));
+      await runQueuedCodexSwitch(sw,
+        async params => adaptSetModelResponseForQueue(await rpcCall(sw.deviceId, "agent.setModel", params, 30_000)),
+        () => { readCoalescer.clearMethod(sw.deviceId, "agent.models"); return rpcCall(sw.deviceId, "agent.models", { agent: key }); });
     if (chatQueueStore.get().pendingSwitchByAgent[key] !== active) return;
     if (!ownsSwitchReceipt(sw, resolveLiveAgent())) update({ ...sw, failure: "会话已更换" });
     else if (failure) update({ ...sw, failure });
@@ -1453,9 +1455,9 @@ async function deliverPendingModelSwitch(
   try {
     checkRecipient();
     failure = await runQueuedHarnessSwitch(sw,
-      params => rpcCall(sw.deviceId, "agent.setModel", params),
+      async params => adaptSetModelResponseForQueue(await rpcCall(sw.deviceId, "agent.setModel", params, 30_000)),
       async text => { checkRecipient(); await rpcCall(sw.deviceId, "terminal.send", { agent: key, text, enter: true, requireAgent: true }); },
-      async () => { checkRecipient(); return rpcCall(sw.deviceId, "agent.models", { agent: key }); });
+      async () => { checkRecipient(); readCoalescer.clearMethod(sw.deviceId, "agent.models"); return rpcCall(sw.deviceId, "agent.models", { agent: key }); });
     checkRecipient();
   } catch (error) { failure = (error as Error)?.message || "切换失败"; }
   if (chatQueueStore.get().pendingSwitchByAgent[key] === active) {
@@ -1635,17 +1637,12 @@ export function useAgentChatQueue(agentKey: string): {
   captured: CapturedCommandEntry[];
   injectedTerminalTexts: Set<string>;
 } {
-  useEffect(() => {
-    ensureChatQueueWatcher();
-  }, []);
+  useEffect(() => { ensureChatQueueWatcher(); }, []);
   const queued = chatQueueStore.use((s) => s.queuedByAgent[agentKey] ?? EMPTY_QUEUED);
   const outgoing = chatQueueStore.use((s) => s.outgoingByAgent[agentKey] ?? EMPTY_OUTGOING);
   const pendingSwitch = chatQueueStore.use((s) => s.pendingSwitchByAgent[agentKey] ?? null);
   const captured = chatQueueStore.use((s) => s.capturedByAgent[agentKey] ?? EMPTY_CAPTURED);
   const injectedRecords = chatQueueStore.use((s) => s.injectedTerminalByAgent[agentKey] ?? EMPTY_INJECTED);
-  const injectedTerminalTexts = useMemo(
-    () => getFreshInjectedTerminalTexts(injectedRecords),
-    [injectedRecords],
-  );
+  const injectedTerminalTexts = useMemo(() => getFreshInjectedTerminalTexts(injectedRecords), [injectedRecords]);
   return { queued, outgoing, pendingSwitch, captured, injectedTerminalTexts };
 }

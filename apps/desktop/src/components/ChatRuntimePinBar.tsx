@@ -264,7 +264,7 @@ const PIN_DRAWER_PANE_CLEARANCE_PX = 14;
 const PIN_DRAWER_PORTAL_THRESHOLD_PX = 260;
 const PIN_DRAWER_GAP_ABOVE_BAR_PX = 6;
 const PIN_DRAWER_VIEWPORT_EDGE_PX = 12;
-const PIN_DRAWER_PORTAL_Z_INDEX = 52;
+const PIN_DRAWER_PORTAL_Z_INDEX = 35;
 
 const useIsomorphicLayoutEffect = typeof document !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -646,7 +646,7 @@ export function ChatRuntimePinBar({
     }
   };
 
-  const showDrawer = drawerPhase !== "closed";
+  const showDrawer = visible && drawerPhase !== "closed";
   const progressToneClass = allTodosDone ? " is-done" : isLiveRunning ? " is-live" : "";
   const progressIndeterminateClass = isIndeterminateProgress ? " is-indeterminate" : "";
   const drawerStyle: CSSProperties | undefined = drawerPortal

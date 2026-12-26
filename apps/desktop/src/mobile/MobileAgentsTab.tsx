@@ -18,7 +18,7 @@ import {
 import { canUseChatUi, hasWorkingSubagents, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { AgentRow, CreateAgentModal } from "../views/AgentsView";
-import { MobileAgentsTabV3 } from "./MobileAgentsTabV3";
+import { ExperimentalSessionsHubWeb } from "./ExperimentalSessionsHubWeb";
 import { MobileSidebarDrawer } from "./MobileSidebarDrawer";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 
@@ -47,10 +47,12 @@ export function MobileAgentsTab({
   onSelectAgent,
   onOpenDevices,
   onOpenSettings,
+  onOpenAssistant,
 }: {
   onSelectAgent: (key: string, tab?: "chat" | "term") => void;
   onOpenDevices: () => void;
   onOpenSettings: () => void;
+  onOpenAssistant?: () => void;
 }) {
   const toast = useToast();
   const agentsMap = liveStore.use((s) => s.agents);
@@ -253,7 +255,13 @@ export function MobileAgentsTab({
   };
 
   if (mobileUiV3) {
-    return <MobileAgentsTabV3 onSelectAgent={onSelectAgent} onOpenDevices={onOpenDevices} />;
+    return (
+      <ExperimentalSessionsHubWeb
+        onSelectAgent={onSelectAgent}
+        onOpenDevices={onOpenDevices}
+        onOpenAssistant={onOpenAssistant}
+      />
+    );
   }
 
   return (

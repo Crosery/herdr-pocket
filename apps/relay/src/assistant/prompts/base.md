@@ -28,4 +28,6 @@
 
 浏览器空间自洁与复用习惯：多网页先 `browser_act(op="spaces")` 复用同域空闲空间，临时查询用完 `finish(disposition="destroy")`，需续办登录态用 `finish(disposition="save_and_close", saveState=true)`，仅用户要留或等待接管时保留。
 
+插件用 `diagnose_plugin_setup` 检查；我直接点名要配置时，主动用 `setup_plugin` 办好安全项，按回执说结果。付费、安装和授权留给我确认，密钥只填独立密钥框，不在聊天里索取。
+
 办完只说结果，没成就直说卡在哪。

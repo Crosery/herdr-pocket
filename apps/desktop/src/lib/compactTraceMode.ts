@@ -585,59 +585,94 @@ function fileBasename(rawPath: string): string {
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
-function countStepLineDiff(step: ToolStep): { added: number; removed: number } {
-  const diff = extractInlineEditDiff(step);
-  if (diff.length > 0) {
-    let added = 0;
-    let removed = 0;
-    for (const line of diff) {
-      if (line.kind === "add") added += 1;
-      else if (line.kind === "del") removed += 1;
-    }
-    return { added, removed };
-  }
-  const raw =
-    typeof step.input === "string"
-      ? (() => {
-          try {
-            return JSON.parse(step.input) as Record<string, unknown>;
-          } catch {
-            return null;
-          }
-        })()
-      : step.input && typeof step.input === "object"
-        ? (step.input as Record<string, unknown>)
-        : null;
-  if (!raw) return { added: 0, removed: 0 };
+function countTextLines(val: unknown): number {
+  if (typeof val !== "string" || val.length === 0) return 0;
+  const trimmed = val.endsWith("\n") ? val.slice(0, -1) : val;
+  return trimmed.length === 0 ? 1 : trimmed.split(/\r?\n/).length;
+}
 
+function countUnifiedPatchLines(patch: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+  }
+  return { added, removed };
+}
+
+function parseRawObject(val: unknown): Record<string, unknown> | null {
+  let cur: unknown = val;
+  for (let depth = 0; depth < 2 && typeof cur === "string"; depth += 1) {
+    const t = cur.trim();
+    if (!t || (t[0] !== "{" && t[0] !== '"')) return null;
+    try { cur = JSON.parse(t); } catch { return null; }
+  }
+  return cur && typeof cur === "object" && !Array.isArray(cur) ? (cur as Record<string, unknown>) : null;
+}
+
+function countStepLineDiff(step: ToolStep): { added: number; removed: number } {
+  const raw = parseRawObject(step.input);
   let added = 0;
   let removed = 0;
   const countPair = (oldText: unknown, newText: unknown) => {
-    if (typeof oldText === "string" && oldText.length > 0) removed += oldText.split(/\r?\n/).length;
-    if (typeof newText === "string" && newText.length > 0) added += newText.split(/\r?\n/).length;
+    removed += countTextLines(oldText);
+    added += countTextLines(newText);
   };
-  if (typeof raw.Target === "string" || typeof raw.Replacement === "string") {
-    countPair(raw.Target, raw.Replacement);
-  }
-  if (Array.isArray(raw.Edits)) {
-    for (const item of raw.Edits) {
-      if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        countPair(rec.Target, rec.Replacement);
+  if (raw) {
+    if (typeof raw.old_string === "string" || typeof raw.new_string === "string") countPair(raw.old_string, raw.new_string);
+    if (typeof raw.TargetContent === "string" || typeof raw.ReplacementContent === "string") countPair(raw.TargetContent, raw.ReplacementContent);
+    if (typeof raw.Target === "string" || typeof raw.Replacement === "string") countPair(raw.Target, raw.Replacement);
+    if (typeof raw.old_text === "string" || typeof raw.new_text === "string") countPair(raw.old_text, raw.new_text);
+    if (typeof raw.oldText === "string" || typeof raw.newText === "string") countPair(raw.oldText, raw.newText);
+    for (const arr of [raw.edits, raw.Edits, raw.ReplacementChunks]) {
+      const list = Array.isArray(arr) ? arr : typeof arr === "string" ? (() => { try { const p = JSON.parse(arr); return Array.isArray(p) ? p : null; } catch { return null; } })() : null;
+      if (!list) continue;
+      for (const item of list) {
+        const rec = parseRawObject(item);
+        if (!rec) continue;
+        countPair(rec.old_string ?? rec.TargetContent ?? rec.Target ?? rec.old_text ?? rec.oldText, rec.new_string ?? rec.ReplacementContent ?? rec.Replacement ?? rec.new_text ?? rec.newText);
       }
     }
+    if (added === 0 && removed === 0) {
+      const patchText = typeof raw.patch === "string" ? raw.patch : typeof raw.diff === "string" ? raw.diff : typeof raw.input === "string" && /^\*\*\* (?:Begin|Update|Add) /m.test(raw.input) ? raw.input : null;
+      if (patchText) {
+        const p = countUnifiedPatchLines(patchText);
+        added += p.added;
+        removed += p.removed;
+      }
+    }
+    if (added === 0 && removed === 0) {
+      const writeBody = raw.Content ?? raw.content ?? raw.CodeContent ?? raw.file_text;
+      added += countTextLines(writeBody);
+    }
+  } else if (typeof step.input === "string" && /(?:^\*\*\* (?:Begin|Update|Add) |^@@ )/m.test(step.input)) {
+    const p = countUnifiedPatchLines(step.input);
+    added += p.added;
+    removed += p.removed;
   }
-  if (typeof raw.Content === "string" && raw.Content.length > 0 && added === 0 && removed === 0) {
-    added += raw.Content.split(/\r?\n/).length;
+  if (added > 0 || removed > 0) return { added, removed };
+  const diff = extractInlineEditDiff(step);
+  for (const line of diff) {
+    if (line.kind === "add") added += 1;
+    else if (line.kind === "del") removed += 1;
   }
   return { added, removed };
+}
+
+function extractPatchFilePath(input: unknown): string {
+  const raw = parseRawObject(input);
+  const text = typeof input === "string" ? input : typeof raw?.patch === "string" ? raw.patch : typeof raw?.diff === "string" ? raw.diff : typeof raw?.input === "string" ? raw.input : "";
+  if (!text) return "";
+  const m = /^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/m.exec(text) ?? /^\+\+\+\s+(?:b\/)?([^\s]+)$/m.exec(text);
+  return m?.[1]?.trim() ?? "";
 }
 
 export function extractT3FileDiffPills(tools: readonly ToolStep[]): T3FileDiffPill[] {
   const byPath = new Map<string, T3FileDiffPill>();
   for (const step of tools) {
     if (step.category !== "edit" && step.category !== "read") continue;
-    const rawPath = toolInputFilePath(step.input) || "";
+    const rawPath = toolInputFilePath(step.input) || (step.category === "edit" ? extractPatchFilePath(step.input) : "") || "";
     if (!rawPath) continue;
     const { added, removed } = step.category === "edit" ? countStepLineDiff(step) : { added: 0, removed: 0 };
     const existing = byPath.get(rawPath);

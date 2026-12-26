@@ -49,9 +49,31 @@ export const safeAsyncStorage: StateStorage = {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type MobilePortalControlMode = "trackpad" | "touch" | "view";
+export type DefaultAgentMode = "chat" | "terminal";
 
 export function normalizeMobilePortalControlMode(raw: unknown): MobilePortalControlMode {
   return raw === "touch" || raw === "view" ? raw : "trackpad";
+}
+
+export function normalizeDefaultAgentMode(raw: unknown): DefaultAgentMode {
+  return raw === "terminal" ? "terminal" : "chat";
+}
+
+export function normalizeAgentGrouping(raw: unknown): "space" | "status" {
+  return raw === "space" ? "space" : "status";
+}
+
+export function normalizeFoldedGroups(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim() && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export const VOICEPRINT_MODEL_VERSION = "eres2netv2-voxlock-v2";
@@ -108,6 +130,8 @@ interface SettingsState {
   foldedGroups: string[];
   /** Agent list layout: one group per computer space, or one per status. */
   agentGrouping: "space" | "status";
+  /** Default view when opening a coding session (`"chat"` or `"terminal"`). */
+  defaultAgentMode: DefaultAgentMode;
   /** Computer the last agent was created on; the create sheet opens there when nothing else is asked for. */
   lastCreateHost: string | null;
   /** Accessory key bar order/visibility (normalise with normalizeTermKeyLayout). */
@@ -181,6 +205,7 @@ export const useSettings = create<SettingsState>()(
       hostFilter: null,
       foldedGroups: [],
       agentGrouping: "status",
+      defaultAgentMode: "chat",
       lastCreateHost: null,
       termKeys: null,
       termInput: "pad",
@@ -241,6 +266,15 @@ export const useSettings = create<SettingsState>()(
           ...("portalControlMode" in patch
             ? { portalControlMode: normalizeMobilePortalControlMode(patch.portalControlMode) }
             : {}),
+          ...("defaultAgentMode" in patch
+            ? { defaultAgentMode: normalizeDefaultAgentMode(patch.defaultAgentMode) }
+            : {}),
+          ...("agentGrouping" in patch
+            ? { agentGrouping: normalizeAgentGrouping(patch.agentGrouping) }
+            : {}),
+          ...("foldedGroups" in patch
+            ? { foldedGroups: normalizeFoldedGroups(patch.foldedGroups) }
+            : {}),
           ...("termFontSize" in patch
             ? { termFontSize: patch.termFontSize === null ? null : clampTermFontSize(patch.termFontSize) }
             : {}),
@@ -279,6 +313,9 @@ export const useSettings = create<SettingsState>()(
           statusIndicatorSkin: normalizeStatusIndicatorSkin(rehydrated?.statusIndicatorSkin),
           agentIconTheme: normalizeAgentIconThemeId(rehydrated?.agentIconTheme),
           portalControlMode: normalizeMobilePortalControlMode(rehydrated?.portalControlMode),
+          defaultAgentMode: normalizeDefaultAgentMode(rehydrated?.defaultAgentMode),
+          agentGrouping: normalizeAgentGrouping(rehydrated?.agentGrouping),
+          foldedGroups: normalizeFoldedGroups(rehydrated?.foldedGroups),
           portalTrackpadHintSeen: rehydrated?.portalTrackpadHintSeen === true,
           termKittyKeys: rehydrated?.termKittyKeys === true,
           termFontSize:

@@ -36,7 +36,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
 import { timeZone, zonedParts } from "./timezone.ts";
-import { selectUrgentReachoutChannels } from "./triagePolicy.ts";
+import { isBoilerplate, planEscalationWaves, sendFirstAvailable, type EscalationWave, type EscalationOptions } from "./smartOutreachPolicy.ts";
+import { ReplyEscalation } from "./replyEscalation.ts";
 
 /** Structural group thread ID patterns across WeChat, Feishu, QQ, and generic IM channels. */
 export const GROUP_THREAD_ID_RE =
@@ -179,6 +180,8 @@ export type OutboundChannelAdapter = (payload: OutboundAdapterPayload) => Promis
 export type OutboundChannelAdapterMap = Partial<Record<AssistantReachoutChannel, OutboundChannelAdapter>>;
 
 export interface NotifyOwnerRequest {
+  /** Trusted API callers may explicitly list multiple targets. Model-facing callers must set this from owner intent. */
+  userExplicitDualChannel?: boolean;
   urgency: "normal" | "urgent";
   channels?: readonly AssistantReachoutChannel[];
   sourceChannel?: AssistantOriginChannel;
@@ -211,6 +214,9 @@ export interface NotifyOwnerRequest {
 }
 
 export interface ChannelReplyRequest {
+  ownerDirectedSplitMedia?: boolean;
+  turnId?: string;
+  userExplicitDualChannel?: boolean;
   targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk";
   chatType: "dm" | "group";
   threadId?: string;
@@ -306,11 +312,15 @@ interface ActiveIncidentRecord {
   acknowledgedBy?: string;
   noticeId?: string;
   superseded?: boolean;
+  stopped?: boolean;
   escalationTimer?: ReturnType<typeof setTimeout>;
   pendingWaves?: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }>;
 }
 
 export interface SingleOutboundGatewayDeps {
+  getOwnerActivity?: () => EscalationOptions["ownerActivity"];
+  activePocketDelayMs?: number;
+  awayWaveDelayMs?: number;
   adapters?: OutboundChannelAdapterMap;
   getBoundChannels?: () => AssistantReachoutChannel[];
   onMirrorTimelineItem?: (item: AssistantItem) => void;
@@ -411,6 +421,41 @@ export class SingleOutboundGateway {
   private readonly normalWindowTimestamps: number[] = [];
   private readonly urgentWindowTimestamps: number[] = [];
   private closed = false;
+  private readonly replies = new ReplyEscalation();
+
+  private plan(opts: EscalationOptions) {
+    const configuredChannels = this.deps.getBoundChannels?.() ?? [];
+    return planEscalationWaves({
+      ...opts, configuredChannels, boundChannels: this.availableChannels(configuredChannels), ownerActivity: this.deps.getOwnerActivity?.(),
+      activePocketDelayMs: this.deps.activePocketDelayMs, awayWaveDelayMs: this.deps.awayWaveDelayMs,
+    });
+  }
+
+  /** Publish the reservation before the first await so retries and owner replies see it. */
+  private reserve(notice: Notice, stateFingerprint: string, urgency: NotifyOwnerRequest["urgency"], latest?: ActiveIncidentRecord) {
+    const incidentKey = notice.incidentKey!;
+    const dedupKey = notice.dedupKey!;
+    for (const stale of [latest, this.incidents.get(incidentKey)]) {
+      if (!stale || stale.acknowledged) continue;
+      stale.superseded = true;
+      clearTimeout(stale.escalationTimer);
+    }
+    const rec: ActiveIncidentRecord = {
+      incidentKey, dedupKey, stateFingerprint, urgency, sourceChannel: notice.origin?.channel,
+      threadId: notice.origin?.threadId, title: notice.title, sender: notice.origin?.sender, agent: notice.agent,
+      keywords: extractIncidentKeywords([notice.title, notice.body, notice.origin?.sender, notice.agent]),
+      deliveredChannels: new Set(), createdAt: latest && !latest.acknowledged ? latest.createdAt : notice.ts,
+      updatedAt: this.now(), acknowledged: false, noticeId: notice.id,
+    };
+    this.rememberDedupFingerprint(dedupKey, stateFingerprint);
+    this.rememberIncident(rec);
+    this.persistLedger();
+    return rec;
+  }
+
+  private stopped(rec: ActiveIncidentRecord) {
+    return Boolean(this.closed || rec.stopped || rec.acknowledged || rec.superseded || this.incidents.get(rec.incidentKey) !== rec);
+  }
 
   constructor(deps: SingleOutboundGatewayDeps = {}) {
     this.deps = deps;
@@ -515,12 +560,12 @@ export class SingleOutboundGateway {
   }
 
   /** Returns all channels currently capable of outbound delivery (bound connectors + registered adapters). */
-  availableChannels(): AssistantReachoutChannel[] {
+  availableChannels(configured = this.deps.getBoundChannels?.() ?? []): AssistantReachoutChannel[] {
     const out = new Set<AssistantReachoutChannel>(DEFAULT_ADAPTER_CHANNELS);
     for (const ch of Object.keys(this.adapters) as AssistantReachoutChannel[]) {
       if (this.adapters[ch]) out.add(ch);
     }
-    for (const ch of this.deps.getBoundChannels?.() ?? []) {
+    for (const ch of configured) {
       out.add(ch);
     }
     return [...out];
@@ -561,6 +606,7 @@ export class SingleOutboundGateway {
       ? `${channelDisplayLabel(meta.channel)} · ${meta.actor}`
       : channelDisplayLabel(meta.channel);
 
+    this.replies.stop(key);
     let stoppedTimers = 0;
     let matched = false;
     for (const rec of this.incidents.values()) {
@@ -640,7 +686,15 @@ export class SingleOutboundGateway {
       if (res.acknowledged) acked.push(meta.incidentKey);
       return acked;
     }
+    // Silence all pending waves on owner activity; only acknowledge the matching incident(s).
+    this.replies.stop();
     const openIncidents = [...this.incidents.values()].filter((r) => !r.acknowledged);
+    for (const rec of openIncidents) {
+      rec.stopped = true;
+      clearTimeout(rec.escalationTimer);
+      rec.escalationTimer = undefined;
+      rec.pendingWaves = [];
+    }
     if (openIncidents.length === 0) return acked;
 
     const cleanText = (meta.text ?? "").trim();
@@ -689,7 +743,7 @@ export class SingleOutboundGateway {
     if (hasAckIntent) {
       const channelCandidates = openIncidents.filter(
         (rec) =>
-          meta.channel === "app" ||
+          openIncidents.length === 1 || meta.channel === "app" ||
           rec.sourceChannel === meta.channel ||
           rec.deliveredChannels.has(meta.channel as AssistantReachoutChannel),
       );
@@ -728,51 +782,17 @@ export class SingleOutboundGateway {
         `${urgency}\0${dedupKey}\0${normalizeFingerprintInput(cleanTitle)}\0${normalizeFingerprintInput(cleanSummary)}\0${normalizeFingerprintInput(cleanActionHint ?? "")}`,
       );
 
-    const bound = this.availableChannels();
-    const explicit = (req.channels ?? [])
-      .map((c) => normalizeReachoutChannel(c))
-      .filter((c): c is AssistantReachoutChannel => Boolean(c));
-
-    const normalizedFollowupWaves: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }> = [];
-    const rawWaves = [
-      ...(req.followupEscalation ? [req.followupEscalation] : []),
-      ...(req.followupWaves ?? []),
-    ];
-    for (const w of rawWaves) {
-      if (!w || typeof w.delayMs !== "number" || !Number.isFinite(w.delayMs) || w.delayMs <= 0) continue;
-      const waveChs = [
-        ...new Set(
-          (w.channels ?? [])
-            .map((c) => normalizeReachoutChannel(c))
-            .filter((c): c is AssistantReachoutChannel => Boolean(c)),
-        ),
-      ];
-      if (waveChs.length > 0) {
-        normalizedFollowupWaves.push({ delayMs: Math.round(w.delayMs), channels: waveChs });
-      }
-    }
-
-    const followupDeferredSet = new Set<AssistantReachoutChannel>(
-      normalizedFollowupWaves.flatMap((w) => w.channels).filter((ch) => !explicit.includes(ch)),
-    );
-
-    const rawTargetChannels: AssistantReachoutChannel[] =
-      urgency === "urgent"
-        ? selectUrgentReachoutChannels({
-            sourceChannel,
-            boundChannels: bound,
-            explicitChannels: explicit,
-            escalateBackup: req.escalateBackup !== false,
-          })
-        : explicit.length > 0
-          ? [...new Set(explicit)]
-          : ["phone_push", "desktop_notify"];
-
-    // Hold back channels explicitly staged for delayed follow-up waves so Ack-Stop can cancel Wave 2/3+.
-    const targetChannels: AssistantReachoutChannel[] =
-      followupDeferredSet.size > 0
-        ? rawTargetChannels.filter((ch) => !followupDeferredSet.has(ch))
-        : rawTargetChannels;
+    const explicitChannels = (req.channels ?? []).map(normalizeReachoutChannel)
+      .filter((ch): ch is AssistantReachoutChannel => Boolean(ch));
+    const custom = [...(req.followupEscalation ? [req.followupEscalation] : []), ...(req.followupWaves ?? [])]
+      .filter(w => Number.isFinite(w.delayMs) && w.delayMs > 0)
+      .flatMap(w => [...new Set(w.channels.map(normalizeReachoutChannel))].flatMap(ch =>
+        ch && !explicitChannels.includes(ch) ? [{ delayMs: w.delayMs, channels: [ch] }] : []));
+    const plan = this.plan({ urgency, sourceChannel, explicitChannels,
+      userExplicitDualChannel: req.userExplicitDualChannel ?? (explicitChannels.length > 1),
+      escalateBackup: !custom.length && req.escalateBackup !== false });
+    const targetChannels = plan.wave1Channels;
+    const waves = custom.length ? custom : plan.followupWaves;
 
     // 1. Ack-Stop gate (separated from dedupKey recurrence):
     // - If caller explicitly references an already-acked incidentKey -> always suppress.
@@ -826,7 +846,7 @@ export class SingleOutboundGateway {
 
     // 2. Deterministic fingerprint deduplication (zero magic cooldown window).
     const priorFingerprint = this.dedupFingerprints.get(dedupKey);
-    if (priorFingerprint && priorFingerprint === stateFingerprint) {
+    if (this.closed || (priorFingerprint && priorFingerprint === stateFingerprint)) {
       return this.recordSuppressed({
         kind: "notify_owner",
         status: "suppressed_dedup",
@@ -920,7 +940,9 @@ export class SingleOutboundGateway {
 
     // 5. Two-phase fan-out: dispatch external social channels first so `phone_push` and `desktop_notify`
     // receive the real populated `deliveredChannels` (never empty `[]`).
+    const incidentRec = this.reserve(baseNotice, stateFingerprint, urgency, latestRec);
     const { delivered, failed, finalNotice } = await this.dispatchFanOut(baseNotice, {
+      incidentRec, waves,
       targetChannels,
       urgency,
       tier,
@@ -940,54 +962,11 @@ export class SingleOutboundGateway {
       actions,
     });
 
-    // Always record fingerprint & incident state when delivered or mirrored to timeline.
-    this.rememberDedupFingerprint(dedupKey, stateFingerprint);
-    const incidentRec: ActiveIncidentRecord = {
-      incidentKey,
-      dedupKey,
-      stateFingerprint,
-      urgency,
-      sourceChannel,
-      threadId: req.threadId,
-      title: cleanTitle,
-      sender: req.sender,
-      agent: req.agent,
-      keywords: extractIncidentKeywords([cleanTitle, cleanSummary, req.sender, req.agent, sourceChannel ? channelDisplayLabel(sourceChannel) : undefined]),
-      deliveredChannels: new Set(delivered),
-      createdAt: latestRec && !latestRec.acknowledged ? latestRec.createdAt : nowMs,
-      updatedAt: nowMs,
-      acknowledged: false,
-      noticeId: finalNotice.id,
-    };
-    const existingSameKey = this.incidents.get(incidentKey);
-    for (const staleRec of [latestRec, existingSameKey]) {
-      if (!staleRec || staleRec.acknowledged) continue;
-      staleRec.superseded = true;
-      staleRec.pendingWaves = [];
-      if (staleRec.escalationTimer) {
-        clearTimeout(staleRec.escalationTimer);
-        staleRec.escalationTimer = undefined;
-      }
-    }
-    this.rememberIncident(incidentRec);
+    for (const channel of delivered) incidentRec.deliveredChannels.add(channel);
     this.persistLedger();
-
-    // Mirror unified notice onto Herdr Pocket timeline.
     this.deps.onEmitTimelineNotice?.(finalNotice);
-
-    // Optional delayed multi-wave escalation chain (strictly cancelled by Ack-Stop or close()!).
-    if (urgency === "urgent" && normalizedFollowupWaves.length > 0 && !this.closed) {
-      const stagedWaves = normalizedFollowupWaves
-        .map((w) => ({
-          delayMs: w.delayMs,
-          channels: w.channels.filter((ch) => !delivered.includes(ch)),
-        }))
-        .filter((w) => w.channels.length > 0);
-      if (stagedWaves.length > 0) {
-        incidentRec.pendingWaves = stagedWaves;
-        this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
-      }
-    }
+    incidentRec.pendingWaves = waves;
+    this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
 
     const status: OutboundDispatchStatus = delivered.length > 0 || this.deps.onEmitTimelineNotice ? "sent" : "failed";
     const audit = this.recordAudit({
@@ -1041,6 +1020,10 @@ export class SingleOutboundGateway {
         sourceChannel?: AssistantOriginChannel;
         targetChannels: AssistantReachoutChannel[];
         externalTargets: AssistantReachoutChannel[];
+        waves: EscalationWave[];
+        reservation?: ActiveIncidentRecord;
+        duplicate?: boolean;
+        committed?: boolean;
         localTargets: AssistantReachoutChannel[];
         sanitizedNotice: Notice;
         plainText: string;
@@ -1060,15 +1043,9 @@ export class SingleOutboundGateway {
         `${urgency}\0${dedupKey}\0${normalizeFingerprintInput(cleanTitle)}\0${normalizeFingerprintInput(cleanBody)}\0${normalizeFingerprintInput(cleanDetails ?? "")}`,
       );
 
-    const bound = this.availableChannels();
-    const targetChannels: AssistantReachoutChannel[] =
-      urgency === "urgent"
-        ? selectUrgentReachoutChannels({
-            sourceChannel,
-            boundChannels: bound,
-            escalateBackup: opts?.escalateBackup !== false,
-          })
-        : ["phone_push", "desktop_notify"];
+    const { wave1Channels: targetChannels, followupWaves: waves } = this.plan({
+      urgency, sourceChannel, escalateBackup: opts?.escalateBackup !== false && !isBoilerplate(cleanBody),
+    });
 
     const latestRec = this.latestIncidentForDedupKey(dedupKey);
     const explicitRec = notice.incidentKey ? this.incidents.get(notice.incidentKey) : undefined;
@@ -1149,6 +1126,12 @@ export class SingleOutboundGateway {
     }
 
     const sanitizedNotice: Notice = buildSanitizedNotice(incidentKey);
+    if (this.closed || (!opts?.bypassAckGate && this.dedupFingerprints.get(dedupKey) === stateFingerprint)) {
+      return { suppressed: true, sanitizedNotice, result: this.recordSuppressed({
+        kind: "proactive_notice", status: "suppressed_dedup", urgency, tier, dedupKey, incidentKey,
+        sourceChannel, requestedChannels: targetChannels, startedAt, reason: "identical proactive state already reserved",
+      }) };
+    }
     const plainText = this.formatReachoutExternalText(sanitizedNotice);
     const externalTargets = targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch));
     const localTargets = targetChannels.filter((ch) => LOCAL_NOTIFY_CHANNEL_SET.has(ch));
@@ -1163,7 +1146,7 @@ export class SingleOutboundGateway {
       stateFingerprint,
       sourceChannel,
       targetChannels,
-      externalTargets,
+      externalTargets, waves,
       localTargets,
       sanitizedNotice,
       plainText,
@@ -1178,44 +1161,41 @@ export class SingleOutboundGateway {
     externalDelivered: AssistantReachoutChannel[];
     failed: Array<{ channel: AssistantReachoutChannel; error: string }>;
   }> {
-    const externalDelivered: AssistantReachoutChannel[] = [];
-    const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
-    if (prepared.externalTargets.length === 0) return { externalDelivered, failed };
-    const extRes = await Promise.all(
-      prepared.externalTargets.map(async (ch) => {
-        const adapter = this.adapters[ch];
-        if (!adapter) return { ch, ok: false, error: "adapter_not_configured" };
-        try {
-          const res = await adapter({
-            channel: ch,
-            urgency: prepared.urgency,
-            tier: prepared.tier,
-            incidentKey: prepared.incidentKey,
-            dedupKey: prepared.dedupKey,
-            title: prepared.sanitizedNotice.title,
-            text: prepared.sanitizedNotice.body,
-            plainText: prepared.plainText,
-            sourceChannel: prepared.sourceChannel,
-            sender: prepared.sanitizedNotice.origin?.sender,
-            threadId: prepared.sanitizedNotice.origin?.threadId,
-            agent: prepared.sanitizedNotice.agent,
-            taskId: prepared.sanitizedNotice.taskId,
-            anchors: prepared.sanitizedNotice.anchors,
-            collapsibleDetails: prepared.sanitizedNotice.collapsibleDetails,
-            actions: prepared.sanitizedNotice.actions,
-            notice: prepared.sanitizedNotice,
-          });
-          return { ch, ok: res.ok, error: res.error };
-        } catch (err) {
-          return { ch, ok: false, error: (err as Error).message || "dispatch_error" };
-        }
-      }),
-    );
-    for (const r of extRes) {
-      if (r.ok) externalDelivered.push(r.ch);
-      else if (r.error && r.error !== "adapter_not_configured") failed.push({ channel: r.ch, error: r.error });
+    if (prepared.reservation) return { externalDelivered: [], failed: [] };
+    if (this.dedupFingerprints.get(prepared.dedupKey) === prepared.stateFingerprint ||
+        this.latestIncidentForDedupKey(prepared.dedupKey) !== prepared.latestRec) {
+      prepared.duplicate = true;
+      return { externalDelivered: [], failed: [] };
     }
-    return { externalDelivered, failed };
+    const rec = prepared.reservation = this.reserve(prepared.sanitizedNotice, prepared.stateFingerprint, prepared.urgency, prepared.latestRec);
+    return sendFirstAvailable(prepared.externalTargets, prepared.waves, () => this.stopped(rec), async ch => {
+      const adapter = this.adapters[ch];
+      if (!adapter) return { ch, ok: false, error: "adapter_not_configured" };
+      try {
+        const res = await adapter({
+          channel: ch,
+          urgency: prepared.urgency,
+          tier: prepared.tier,
+          incidentKey: prepared.incidentKey,
+          dedupKey: prepared.dedupKey,
+          title: prepared.sanitizedNotice.title,
+          text: prepared.sanitizedNotice.body,
+          plainText: prepared.plainText,
+          sourceChannel: prepared.sourceChannel,
+          sender: prepared.sanitizedNotice.origin?.sender,
+          threadId: prepared.sanitizedNotice.origin?.threadId,
+          agent: prepared.sanitizedNotice.agent,
+          taskId: prepared.sanitizedNotice.taskId,
+          anchors: prepared.sanitizedNotice.anchors,
+          collapsibleDetails: prepared.sanitizedNotice.collapsibleDetails,
+          actions: prepared.sanitizedNotice.actions,
+          notice: prepared.sanitizedNotice,
+        });
+        return { ch, ok: res.ok, error: res.error };
+      } catch (err) {
+        return { ch, ok: false, error: (err as Error).message || "dispatch_error" };
+      }
+    });
   }
 
   /**
@@ -1230,6 +1210,12 @@ export class SingleOutboundGateway {
       onBeforeLocalDeliver?: (finalNotice: Notice) => void;
     },
   ): OutboundDispatchResult {
+    if (prepared.committed || prepared.duplicate) return this.recordSuppressed({
+      kind: "proactive_notice", status: "suppressed_dedup", urgency: prepared.urgency, tier: prepared.tier,
+      incidentKey: prepared.incidentKey, dedupKey: prepared.dedupKey, requestedChannels: prepared.targetChannels,
+      startedAt: prepared.startedAt, reason: "proactive delivery already reserved",
+    });
+    prepared.committed = true;
     const externalDelivered = opts?.externalDelivered ?? [];
     const failed = opts?.failed ?? [];
     const plannedLocal = prepared.localTargets.filter((ch) => Boolean(this.adapters[ch]));
@@ -1242,30 +1228,11 @@ export class SingleOutboundGateway {
         : {}),
     };
 
-    this.rememberDedupFingerprint(prepared.dedupKey, prepared.stateFingerprint);
-    this.rememberIncident({
-      incidentKey: prepared.incidentKey,
-      dedupKey: prepared.dedupKey,
-      stateFingerprint: prepared.stateFingerprint,
-      urgency: prepared.urgency,
-      sourceChannel: prepared.sourceChannel,
-      threadId: prepared.sanitizedNotice.origin?.threadId,
-      title: prepared.sanitizedNotice.title,
-      sender: prepared.sanitizedNotice.origin?.sender,
-      agent: prepared.sanitizedNotice.agent,
-      keywords: extractIncidentKeywords([
-        prepared.sanitizedNotice.title,
-        prepared.sanitizedNotice.body,
-        prepared.sanitizedNotice.origin?.sender,
-        prepared.sanitizedNotice.agent,
-      ]),
-      deliveredChannels: new Set(delivered),
-      createdAt: prepared.latestRec && !prepared.latestRec.acknowledged ? prepared.latestRec.createdAt : prepared.nowMs,
-      updatedAt: prepared.nowMs,
-      acknowledged: false,
-      noticeId: finalNotice.id,
-    });
+    const rec = prepared.reservation ?? this.reserve(finalNotice, prepared.stateFingerprint, prepared.urgency, prepared.latestRec);
+    for (const ch of delivered) rec.deliveredChannels.add(ch);
     this.persistLedger();
+    rec.pendingWaves = prepared.waves;
+    this.scheduleNextEscalationWave(rec, finalNotice, prepared.plainText);
 
     opts?.onBeforeLocalDeliver?.(finalNotice);
 
@@ -1345,6 +1312,8 @@ export class SingleOutboundGateway {
   private async dispatchFanOut(
     baseNotice: Notice,
     params: {
+      incidentRec: ActiveIncidentRecord;
+      waves: EscalationWave[];
       targetChannels: readonly AssistantReachoutChannel[];
       urgency: "normal" | "urgent";
       tier: AssistantTriageTier;
@@ -1404,15 +1373,9 @@ export class SingleOutboundGateway {
     };
 
     // Phase 1: external channels (WeChat / Feishu / QQ / Agents)
-    const externalResults = await Promise.all(externalTargets.map((ch) => runChannel(ch, baseNotice)));
-    const externalDelivered: AssistantReachoutChannel[] = [];
-    const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
-    for (const r of externalResults) {
-      if (r.ok) externalDelivered.push(r.ch);
-      else if (r.error && r.error !== "adapter_not_configured") {
-        failed.push({ channel: r.ch, error: r.error });
-      }
-    }
+    const { externalDelivered, failed } = await sendFirstAvailable(
+      externalTargets, params.waves, () => this.stopped(params.incidentRec), ch => runChannel(ch, baseNotice),
+    );
 
     // Phase 2: local push & desktop notify receive real populated `deliveredChannels`
     const plannedLocal = localTargets.filter((ch) => Boolean(this.adapters[ch]));
@@ -1486,6 +1449,21 @@ export class SingleOutboundGateway {
       });
     }
 
+    const suppress = (reason: string) => this.recordSuppressed({
+      kind: "channel_reply", status: "suppressed_dedup", urgency: "normal", tier: 1,
+      dedupKey, incidentKey, sourceChannel: req.originChannel, requestedChannels: [req.targetChannel], startedAt, reason,
+    });
+    if (this.closed) return suppress("出站服务已关闭");
+    const topic = req.turnId ?? req.dedupKey ?? computeStateHash(`${normalizeFingerprintInput(effectiveText)}\0${mediaFingerprint}`);
+    return this.replies.send({ ...req, turnId: topic, chatType: effectiveChatType }, incidentKey, this.deps.awayWaveDelayMs,
+      () => this.deliverReply(req, effectiveText, mediaList, effectiveChatType, dedupKey, startedAt), suppress);
+  }
+
+  private async deliverReply(
+    req: ChannelReplyRequest, effectiveText: string, mediaList: ChannelReplyRequest["media"],
+    effectiveChatType: ChannelReplyRequest["chatType"], dedupKey: string, startedAt: number,
+  ): Promise<OutboundDispatchResult> {
+    const incidentKey = dedupKey;
     const adapter = this.adapters[req.targetChannel];
     const delivered: AssistantReachoutChannel[] = [];
     const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
@@ -1591,6 +1569,7 @@ export class SingleOutboundGateway {
 
   close(): void {
     this.closed = true;
+    this.replies.stop();
     for (const rec of this.incidents.values()) {
       if (rec.escalationTimer) {
         clearTimeout(rec.escalationTimer);
@@ -1608,7 +1587,7 @@ export class SingleOutboundGateway {
     plainText: string,
     actionHint?: string,
   ): void {
-    if (this.closed || rec.acknowledged || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
+    if (this.stopped(rec)) {
       rec.pendingWaves = [];
       return;
     }
@@ -1643,8 +1622,8 @@ export class SingleOutboundGateway {
       this.recordAudit({
         kind: "escalation_wave",
         status: "suppressed_acked",
-        urgency: "urgent",
-        tier: 2,
+        urgency: rec.urgency,
+        tier: rec.urgency === "urgent" ? 2 : 1,
         dedupKey: rec.dedupKey,
         incidentKey: rec.incidentKey,
         sourceChannel: rec.sourceChannel,
@@ -1660,7 +1639,7 @@ export class SingleOutboundGateway {
     const delivered: AssistantReachoutChannel[] = [];
     const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
     for (const ch of waveChannels) {
-      if (rec.acknowledged || rec.superseded || this.closed || this.incidents.get(rec.incidentKey) !== rec) {
+      if (this.stopped(rec)) {
         rec.pendingWaves = [];
         break;
       }
@@ -1669,8 +1648,8 @@ export class SingleOutboundGateway {
       try {
         const res = await adapter({
           channel: ch,
-          urgency: "urgent",
-          tier: 2,
+          urgency: rec.urgency,
+          tier: rec.urgency === "urgent" ? 2 : 1,
           incidentKey: rec.incidentKey,
           dedupKey: rec.dedupKey,
           title: notice.title,
@@ -1704,8 +1683,8 @@ export class SingleOutboundGateway {
     this.recordAudit({
       kind: "escalation_wave",
       status: delivered.length > 0 ? "sent" : "failed",
-      urgency: "urgent",
-      tier: 2,
+      urgency: rec.urgency,
+      tier: rec.urgency === "urgent" ? 2 : 1,
       dedupKey: rec.dedupKey,
       incidentKey: rec.incidentKey,
       sourceChannel: rec.sourceChannel,
@@ -1723,7 +1702,9 @@ export class SingleOutboundGateway {
       rec.pendingWaves &&
       rec.pendingWaves.length > 0
     ) {
-      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+      if (!delivered.length && !this.stopped(rec)) {
+        await this.runFollowupEscalationWave(rec, rec.pendingWaves.shift()!.channels, notice, plainText, actionHint);
+      } else this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
     } else {
       rec.pendingWaves = [];
     }

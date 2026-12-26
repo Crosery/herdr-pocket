@@ -14,6 +14,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { AssistantAttachmentError, type AssistantAttachmentStore } from "./attachments.ts";
 import { ConfigError } from "./configstore.ts";
+import { inlinePluginCredential } from "./pluginChatIntent.ts";
 import {
   MailboxError,
   createQueuedUserItem,
@@ -206,6 +207,7 @@ export interface QueueHttpDeps {
 
 export interface AssistantMessagesHttpDeps extends QueueHttpDeps {
   attachments: AssistantAttachmentStore;
+  onDirectItem?: (body: Record<string, unknown>, item: AssistantItem) => void;
 }
 
 function sendHttpError(
@@ -314,6 +316,10 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
     return;
   }
   const rawText = typeof body.text === "string" ? body.text.slice(0, ASSISTANT_QUEUE_LIMITS.maxTextChars).trim() : "";
+  if (inlinePluginCredential(rawText)) {
+    sendHttpError(sendJson, res, 400, "bad_request", "不要把密钥发到聊天里，请使用插件详情的独立密钥框。");
+    return;
+  }
   if (body.images !== undefined && !Array.isArray(body.images)) {
     sendHttpError(sendJson, res, 400, "bad_request", "images 需要是数组");
     return;
@@ -332,9 +338,10 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
   }
   let savedAttachments: AssistantItemAttachment[];
   try {
+    deps.recheckViewer();
     savedAttachments = attachments.saveImageBatch(rawImages);
   } catch (err) {
-    if (err instanceof AssistantAttachmentError) {
+    if (err instanceof AssistantAttachmentError || err instanceof ConfigError) {
       sendHttpError(sendJson, res, err.status, err.code, err.message);
       return;
     }
@@ -344,15 +351,9 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
   const sourceDevice = resolveSourceDevice(body.sourceDevice);
   try {
     const queueOpts = parseMessageQueueOptions(body);
-    sendJson(res, 200, {
-      item: assistant.say(
-        rawText,
-        asker,
-        sourceDevice,
-        savedAttachments.length > 0 ? savedAttachments : undefined,
-        queueOpts,
-      ),
-    });
+    const item = assistant.say(rawText, asker, sourceDevice, savedAttachments.length > 0 ? savedAttachments : undefined, queueOpts);
+    deps.onDirectItem?.(body, item);
+    sendJson(res, 200, { item });
   } catch (err) {
     if (err instanceof MailboxError) {
       sendHttpError(sendJson, res, err.status, err.code, err.message);

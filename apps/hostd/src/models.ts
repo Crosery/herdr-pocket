@@ -1,8 +1,8 @@
-import { execFile } from "node:child_process";
+import { checkModelComposer } from "./modelComposer.ts";
+import { configuredCodexCatalog, MAX_CATALOG_SCOPES, modelCatalogCache, readModelDocumentSync, type ModelCatalogCache } from "./modelCatalogCache.ts";
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -20,10 +20,10 @@ import {
 } from "./modelSwitchPlan.ts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   OMP_MODEL_ROLES,
   getBuiltinSlashCommands,
+  getCommonAcpHarnessEntry,
   isKnownAgentHarness,
   buildHarnessSwitchCommands,
   clampThinkingLevel,
@@ -48,37 +48,25 @@ import {
   type OmpModelRole,
 } from "@herdr-pocket/protocol";
 import {
-  findPrograms,
   LAUNCHERS,
   launcherLaunchCapabilities,
   normalizeLaunchEffortForCli,
-  SAFE_RESOLVED_MODEL_ID_RE,
   validateLaunchModelSpec,
 } from "./create.ts";
+import { hasClaudeContextVariant, isSafeLaunchModelId, stripModelContextTag } from "./launchModelId.ts";
 import { readAcpCatalogDiskCache, resolveAcpCatalogCachePath } from "./acpAssistantRunner.ts";
 import { endsInPanel } from "./hc.ts";
 import { harnessId, readCodexSessionTurn, readJsonlModelAndThinkingTail } from "./uniflo.ts";
 
-const execFileAsync = promisify(execFile);
-
-const CATALOG_CACHE_MS = 5 * 60_000;
-const CLI_FAIL_COOLDOWN_MS = 60_000;
 const BRAIN_DIR_CACHE_MS = 15_000;
-const OMP_CLI_TIMEOUT_MS = 4_000;
 /** Freshness window for SWR-cached `uniflo.recentModels()` lookups inside `getAgentModels`. */
 const RECENT_MODELS_SWR_TTL_MS = 60_000;
-/** Max wait budget on a cold `uniflo.recentModels()` query before serving fast local/catalog data while refreshing in the background. */
-const RECENT_MODELS_COLD_BUDGET_MS = 20;
 const MAX_MODELS = 500;
 const SESSION_TAIL_BYTES = 128 * 1024;
-const cliCatalogCache = new Map<string, { at: number; models: AgentModelOption[] }>();
-const cliCatalogInflight = new Map<string, Promise<AgentModelOption[]>>();
-const cliCatalogFailUntil = new Map<string, number>();
 const acpDiskCatalogCache = new Map<string, { fileKey: string; models: AgentModelOption[] }>();
 let recentModelsSwrCache = new WeakMap<ModelsUnifloLike, Map<string, { at: number; models: string[] }>>();
 let recentModelsSwrInflight = new WeakMap<ModelsUnifloLike, Map<string, Promise<string[]>>>();
 let brainDirCache: { root: string; at: number; dirs: string[] } | null = null;
-let ompRefreshInflight: Promise<AgentModelOption[]> | null = null;
 
 function normHarnessKey(raw: string): string {
   return normalizeSwitchHarness((harnessId(raw) ?? raw).trim());
@@ -382,7 +370,7 @@ export function readOmpModelsYml(homeDir = homedir()): AgentModelOption[] {
   const p = join(homeDir, ".omp", "agent", "models.yml");
   if (!existsSync(p)) return [];
   try {
-    return parseOmpModelsYml(readFileSync(p, "utf8"));
+    return parseOmpModelsYml(readModelDocumentSync(p));
   } catch {
     return [];
   }
@@ -509,161 +497,6 @@ export function parseOpencodeModelsText(raw: string): AgentModelOption[] {
   return out;
 }
 
-async function cachedCliCatalog(
-  key: string,
-  loader: () => Promise<AgentModelOption[]>,
-  opts?: { backgroundIfColdMs?: number },
-): Promise<AgentModelOption[]> {
-  const cached = cliCatalogCache.get(key);
-  if (cached && Date.now() - cached.at < CATALOG_CACHE_MS) return cached.models;
-  const failUntil = cliCatalogFailUntil.get(key) ?? 0;
-  if (Date.now() < failUntil) return cached?.models ?? [];
-
-  let p = cliCatalogInflight.get(key);
-  if (!p) {
-    p = loader()
-      .then((raw) => raw.slice(0, MAX_MODELS))
-      .catch(() => [] as AgentModelOption[])
-      .then((models) => {
-        if (models.length > 0) {
-          cliCatalogCache.set(key, { at: Date.now(), models });
-          cliCatalogFailUntil.delete(key);
-        } else {
-          cliCatalogFailUntil.set(key, Date.now() + CLI_FAIL_COOLDOWN_MS);
-        }
-        return models;
-      })
-      .finally(() => {
-        cliCatalogInflight.delete(key);
-      });
-    cliCatalogInflight.set(key, p);
-  }
-
-  // SWR: when a warm (expired) catalog is already cached, return it immediately while refreshing in the background.
-  if (cached && cached.models.length > 0 && (opts?.backgroundIfColdMs ?? 0) > 0) {
-    return cached.models;
-  }
-
-  const budgetMs = opts?.backgroundIfColdMs ?? 0;
-  if (budgetMs > 0) {
-    let timer: NodeJS.Timeout | undefined;
-    const raced = await Promise.race([
-      p,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), budgetMs);
-        timer.unref?.();
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    if (raced !== null) {
-      return raced.length ? raced : (cached?.models ?? []);
-    }
-    return cached?.models ?? [];
-  }
-
-  const models = await p;
-  return models.length ? models : (cached?.models ?? []);
-}
-
-async function loadOmpCliCatalogOnce(): Promise<AgentModelOption[]> {
-  const found = await findPrograms(["omp"]);
-  const bin = found.get("omp");
-  if (!bin) return [];
-  // Keep extensions enabled so custom providers appear; fall back to --no-extensions only on fast non-timeout errors.
-  try {
-    const { stdout } = await execFileAsync(bin, ["models", "--json"], {
-      timeout: OMP_CLI_TIMEOUT_MS,
-      maxBuffer: 6 * 1024 * 1024,
-    });
-    const parsed = parseOmpModelsJson(stdout);
-    if (parsed.length) return parsed;
-  } catch (err) {
-    const e = err as { killed?: boolean; signal?: string | null };
-    if (e?.killed || e?.signal) return [];
-  }
-  try {
-    const { stdout } = await execFileAsync(bin, ["models", "--json", "--no-extensions"], {
-      timeout: OMP_CLI_TIMEOUT_MS,
-      maxBuffer: 6 * 1024 * 1024,
-    });
-    return parseOmpModelsJson(stdout);
-  } catch {
-    return [];
-  }
-}
-
-function refreshOmpCatalogBackground(): Promise<AgentModelOption[]> {
-  if (ompRefreshInflight) return ompRefreshInflight;
-  ompRefreshInflight = loadOmpCliCatalogOnce()
-    .then((models) => {
-      if (models.length > 0) {
-        cliCatalogCache.set("omp", { at: Date.now(), models });
-      }
-      return models;
-    })
-    .catch(() => [])
-    .finally(() => {
-      ompRefreshInflight = null;
-    });
-  return ompRefreshInflight;
-}
-
-async function getOmpCatalog(): Promise<AgentModelOption[]> {
-  return cachedCliCatalog("omp", loadOmpCliCatalogOnce, { backgroundIfColdMs: 250 });
-}
-
-async function getPiCatalog(): Promise<AgentModelOption[]> {
-  const piList = await cachedCliCatalog(
-    "pi",
-    async () => {
-      const found = await findPrograms(["pi"]);
-      const bin = found.get("pi");
-      if (!bin) return [];
-      const { stdout } = await execFileAsync(bin, ["--list-models"], {
-        timeout: 10_000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      return parsePiModelsText(stdout);
-    },
-    { backgroundIfColdMs: 250 },
-  );
-  return piList.length ? piList : getOmpCatalog();
-}
-
-async function getAgyCatalog(): Promise<AgentModelOption[]> {
-  return cachedCliCatalog(
-    "antigravity",
-    async () => {
-      const found = await findPrograms(["agy"]);
-      const bin = found.get("agy");
-      if (!bin) return [];
-      const { stdout } = await execFileAsync(bin, ["models"], {
-        timeout: 8000,
-        maxBuffer: 1024 * 1024,
-      });
-      return parseAgyModelsText(stdout);
-    },
-    { backgroundIfColdMs: 250 },
-  );
-}
-
-async function getOpencodeCatalog(): Promise<AgentModelOption[]> {
-  return cachedCliCatalog(
-    "opencode",
-    async () => {
-      const found = await findPrograms(["opencode", "kilo"]);
-      const bin = found.get("opencode") ?? found.get("kilo");
-      if (!bin) return [];
-      const { stdout } = await execFileAsync(bin, ["models"], {
-        timeout: 10_000,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-      return parseOpencodeModelsText(stdout);
-    },
-    { backgroundIfColdMs: 250 },
-  );
-}
-
 function splitModelAndEffort(raw: string): { id: string; effort?: string } {
   const trimmed = raw.trim();
   const base = stripModelEffortSuffix(trimmed);
@@ -778,7 +611,7 @@ export function updateOmpRoleModel(
     return { [roleSlot]: cleanModel };
   }
 
-  const raw = readFileSync(ymlPath, "utf8");
+  const raw = readModelDocumentSync(ymlPath);
   if (!raw.trim()) {
     const eol = raw.includes("\r\n") ? "\r\n" : "\n";
     const content = `modelRoles:${eol}  ${roleSlot}: ${formatted}${eol}`;
@@ -896,7 +729,7 @@ export async function readOmpLocalConfig(homeDir = homedir()): Promise<OmpLocalC
 
   if (ymlKey !== "missing") {
     try {
-      const parsed = parseOmpConfigYmlRaw(readFileSync(ymlPath, "utf8"));
+      const parsed = parseOmpConfigYmlRaw(readModelDocumentSync(ymlPath));
       modelRoles = parsed.modelRoles;
       defaultModel = parsed.defaultModel;
       defaultThinking = parsed.defaultThinking;
@@ -945,6 +778,7 @@ export async function readOmpLocalConfig(homeDir = homedir()): Promise<OmpLocalC
 
 /** Reads only non-secret model ID and default thinking-level strings from local harness settings files. */
 const LOCAL_CONFIGURED_CACHE_MS = 15_000;
+const suppliedOmpCatalogs = new WeakMap<object, AgentModelOption[]>();
 const localConfiguredCache = new Map<
   string,
   {
@@ -986,9 +820,7 @@ function parseClaudeModelCapabilities(
     if (!trimmed) continue;
     const eq = trimmed.indexOf("=");
     if (eq > 0) {
-      const modelId = stripModelEffortSuffix(trimmed.slice(0, eq).trim())
-        .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
-        .toLowerCase();
+      const modelId = stripModelContextTag(stripModelEffortSuffix(trimmed.slice(0, eq).trim())).toLowerCase();
       const levels = parseFlags(trimmed.slice(eq + 1));
       if (modelId && levels) {
         map[modelId] = levels;
@@ -1000,9 +832,7 @@ function parseClaudeModelCapabilities(
     if (bareLevels) {
       for (const fm of fallbackModels) {
         if (typeof fm !== "string" || !fm.trim()) continue;
-        const modelId = stripModelEffortSuffix(fm.trim())
-          .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
-          .toLowerCase();
+        const modelId = stripModelContextTag(stripModelEffortSuffix(fm.trim())).toLowerCase();
         if (modelId && !map[modelId]) {
           map[modelId] = [...bareLevels];
         }
@@ -1016,7 +846,7 @@ function lookupClaudeCapability(
   caps: Record<string, string[]>,
   modelId: string,
 ): string[] | undefined {
-  const capKey = stripModelEffortSuffix(modelId).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
+  const capKey = stripModelContextTag(stripModelEffortSuffix(modelId)).toLowerCase();
   if (!capKey) return undefined;
   if (Object.hasOwn(caps, capKey)) return caps[capKey];
   const leaf = capKey.includes("/") ? capKey.slice(capKey.lastIndexOf("/") + 1) : capKey;
@@ -1035,24 +865,25 @@ function lookupClaudeCapability(
   return matched;
 }
 
-function readLocalConfiguredDetails(homeDir = homedir()): {
+function readLocalConfiguredDetails(homeDir = homedir(), inputStamp?: string, env?: NodeJS.ProcessEnv): {
   models: AgentModelOption[];
   thinkingByHarness: Record<string, string>;
   claudeCapabilities: Record<string, string[]>;
 } {
-  const cacheKey = resolve(homeDir);
+  const profile = env ?? (homeDir === homedir() ? process.env : undefined);
+  const claudeSettings = join(profile?.CLAUDE_CONFIG_DIR || join(homeDir, ".claude"), "settings.json");
+  const codexDir = profile?.CODEX_HOME || join(homeDir, ".codex");
+  const opencodeJson = profile?.OPENCODE_CONFIG || join(profile?.XDG_CONFIG_HOME || join(homeDir, ".config"), "opencode", "opencode.json");
+  const cacheKey = JSON.stringify([resolve(homeDir), codexDir, claudeSettings, opencodeJson, inputStamp]);
   const cached = localConfiguredCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < LOCAL_CONFIGURED_CACHE_MS) {
-    return cached.value;
-  }
+  if (cached && Date.now() - cached.at < LOCAL_CONFIGURED_CACHE_MS) return cached.value;
   const out: AgentModelOption[] = [];
   const thinkingByHarness: Record<string, string> = {};
   let claudeCapabilities: Record<string, string[]> = {};
 
-  const claudeSettings = join(homeDir, ".claude", "settings.json");
   if (existsSync(claudeSettings)) {
     try {
-      const json = JSON.parse(readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
+      const json = JSON.parse(readModelDocumentSync(claudeSettings)) as Record<string, unknown>;
       const env = (json.env && typeof json.env === "object" ? json.env : {}) as Record<string, unknown>;
       claudeCapabilities = parseClaudeModelCapabilities(env.CLAUDE_CODE_MODEL_CAPABILITIES, [
         json.model,
@@ -1106,10 +937,10 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   }
 
   const codexCatalogFiles: string[] = [];
-  const codexToml = join(homeDir, ".codex", "config.toml");
+  const codexToml = join(codexDir, "config.toml");
   if (existsSync(codexToml)) {
     try {
-      const raw = readFileSync(codexToml, "utf8");
+      const raw = readModelDocumentSync(codexToml);
       const m = /^\s*model\s*=\s*["']([^"'\n]+)["']/m.exec(raw);
       if (m?.[1]?.trim()) {
         out.push({ id: m[1].trim(), label: m[1].trim(), provider: "codex", source: "catalog" });
@@ -1118,23 +949,22 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
       if (e?.[1]?.trim()) {
         thinkingByHarness.codex = e[1].trim().toLowerCase();
       }
-      const cat = /^\s*model_catalog_json\s*=\s*["']([^"'\n]+)["']/m.exec(raw);
-      if (cat?.[1]?.trim()) {
-        const catPath = cat[1].trim().startsWith("~/") ? join(homeDir, cat[1].trim().slice(2)) : cat[1].trim();
-        codexCatalogFiles.push(catPath);
-      }
+      const catPath = configuredCodexCatalog(raw, homeDir, codexDir);
+      if (catPath) codexCatalogFiles.push(catPath);
     } catch {
       /* ignore */
     }
   }
-  codexCatalogFiles.push(join(homeDir, ".codex", "models_cache.json"));
+  const offlineCache = join(codexDir, "models_cache.json");
+  codexCatalogFiles.push(offlineCache);
   const seenCodexSlugs = new Set<string>();
   for (const catFile of codexCatalogFiles) {
     if (!existsSync(catFile)) continue;
     try {
-      const json = JSON.parse(readFileSync(catFile, "utf8")) as {
+      const json = JSON.parse(readModelDocumentSync(catFile)) as {
         models?: Array<{
           slug?: unknown;
+          visibility?: unknown;
           display_name?: unknown;
           default_reasoning_level?: unknown;
           supported_reasoning_levels?: Array<{ effort?: unknown }>;
@@ -1143,6 +973,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
       if (!Array.isArray(json?.models)) continue;
       for (const entry of json.models) {
         if (!entry || typeof entry !== "object") continue;
+        if ((catFile === offlineCache || entry.visibility !== undefined) && entry.visibility !== "list") continue;
         const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
         if (!slug) continue;
         const slugKey = slug.toLowerCase();
@@ -1158,8 +989,8 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
           id: slug,
           label,
           provider: "codex",
-          ...(levels.length > 0 ? { reasoning: true, thinkingLevels: [...new Set(levels)] } : {}),
-          source: "catalog",
+          ...(levels.length > 0 ? { reasoning: true, thinkingLevels: [...new Set(levels)], supportedEfforts: [...new Set(levels)] } : {}),
+          verified: false, source: "catalog",
         });
       }
     } catch {
@@ -1167,10 +998,9 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
     }
   }
 
-  const opencodeJson = join(homeDir, ".config", "opencode", "opencode.json");
   if (existsSync(opencodeJson)) {
     try {
-      const json = JSON.parse(readFileSync(opencodeJson, "utf8")) as Record<string, unknown>;
+      const json = JSON.parse(readModelDocumentSync(opencodeJson)) as Record<string, unknown>;
       if (typeof json.model === "string" && json.model.trim()) {
         out.push({ id: json.model.trim(), label: json.model.trim(), provider: "opencode", source: "catalog" });
       }
@@ -1182,7 +1012,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const geminiJson = join(homeDir, ".gemini", "settings.json");
   if (existsSync(geminiJson)) {
     try {
-      const json = JSON.parse(readFileSync(geminiJson, "utf8")) as Record<string, any>;
+      const json = JSON.parse(readModelDocumentSync(geminiJson)) as Record<string, any>;
       const modelName = typeof json?.model?.name === "string" ? json.model.name.trim() : typeof json?.model === "string" ? json.model.trim() : "";
       if (modelName) {
         out.push({ id: modelName, label: modelName, provider: "gemini", source: "catalog" });
@@ -1199,7 +1029,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const piSettings = join(homeDir, ".pi", "agent", "settings.json");
   if (existsSync(piSettings)) {
     try {
-      const json = JSON.parse(readFileSync(piSettings, "utf8")) as Record<string, unknown>;
+      const json = JSON.parse(readModelDocumentSync(piSettings)) as Record<string, unknown>;
       if (typeof json.defaultModel === "string" && json.defaultModel.trim()) {
         const prov = typeof json.defaultProvider === "string" && json.defaultProvider.trim() ? json.defaultProvider.trim() : "";
         const id = prov && !json.defaultModel.includes("/") ? `${prov}/${json.defaultModel.trim()}` : json.defaultModel.trim();
@@ -1216,7 +1046,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const hermesYaml = join(homeDir, ".hermes", "config.yaml");
   if (existsSync(hermesYaml)) {
     try {
-      const raw = readFileSync(hermesYaml, "utf8");
+      const raw = readModelDocumentSync(hermesYaml);
       const m = /^\s*default\s*:\s*["']?([^\s"'#]+)["']?/m.exec(raw);
       if (m?.[1]?.trim()) {
         out.push({ id: m[1].trim(), label: m[1].trim(), provider: "hermes", source: "catalog" });
@@ -1233,7 +1063,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const aiderConf = join(homeDir, ".aider.conf.yml");
   if (existsSync(aiderConf)) {
     try {
-      const raw = readFileSync(aiderConf, "utf8");
+      const raw = readModelDocumentSync(aiderConf);
       const m = /^\s*model\s*:\s*["']?([^\s"'#]+)["']?/m.exec(raw);
       if (m?.[1]?.trim()) {
         out.push({ id: m[1].trim(), label: m[1].trim(), provider: "aider", source: "catalog" });
@@ -1251,7 +1081,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const minimaxConf = join(homeDir, ".minimax", "config.yaml");
   if (existsSync(minimaxConf)) {
     try {
-      const raw = readFileSync(minimaxConf, "utf8");
+      const raw = readModelDocumentSync(minimaxConf);
       const m = /^\s*defaultModel\s*:\s*["']?([^\s"'#]+)["']?/m.exec(raw);
       if (m?.[1]?.trim()) {
         out.push({ id: m[1].trim(), label: m[1].trim(), provider: "minimax", reasoning: true, source: "catalog" });
@@ -1269,7 +1099,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   const mimoConf = join(homeDir, ".config", "mimocode", "mimocode.jsonc");
   if (existsSync(mimoConf)) {
     try {
-      const raw = readFileSync(mimoConf, "utf8");
+      const raw = readModelDocumentSync(mimoConf);
       const m = /"model"\s*:\s*"([^"\s]+)"/.exec(raw);
       if (m?.[1]?.trim()) {
         out.push({ id: m[1].trim(), label: m[1].trim(), provider: "xiaomi", reasoning: true, source: "catalog" });
@@ -1280,113 +1110,11 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   }
 
   const value = { models: out, thinkingByHarness, claudeCapabilities };
+  localConfiguredCache.delete(cacheKey);
   localConfiguredCache.set(cacheKey, { at: Date.now(), value });
+  if (localConfiguredCache.size > MAX_CATALOG_SCOPES) localConfiguredCache.delete(localConfiguredCache.keys().next().value!);
   return value;
 }
-
-const FALLBACK_PRESETS: Record<string, AgentModelOption[]> = {
-  claude: [
-    { id: "default", label: "Default", provider: "anthropic", source: "catalog" },
-    { id: "opus", label: "Opus", provider: "anthropic", source: "catalog" },
-    { id: "sonnet", label: "Sonnet", provider: "anthropic", source: "catalog" },
-    { id: "haiku", label: "Haiku", provider: "anthropic", source: "catalog" },
-    { id: "opusplan", label: "Opus Plan", provider: "anthropic", source: "catalog" },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", source: "catalog" },
-    { id: "claude-sonnet-5", label: "Claude Sonnet 5", provider: "anthropic", source: "catalog" },
-    { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", provider: "anthropic", source: "catalog" },
-  ],
-  codex: [
-    { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", provider: "openai", source: "catalog" },
-    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", provider: "openai", source: "catalog" },
-    { id: "gpt-6-astra", label: "GPT-6 Astra", provider: "openai", source: "catalog" },
-  ],
-  gemini: [
-    { id: "gemini-3.5-pro", label: "Gemini 3.5 Pro", provider: "google", source: "catalog" },
-    { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash High", provider: "google", source: "catalog" },
-  ],
-  antigravity: [
-    { id: "gemini-helium", label: "Gemini Helium", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "gemini-4-neon", label: "Gemini Neon", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "gemini-4-carbon", label: "Gemini Carbon", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
-    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", provider: "google", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
-    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
-    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", provider: "google", source: "catalog" },
-    { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", provider: "google", source: "catalog" },
-    { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", provider: "google", source: "catalog" },
-  ],
-  dsh: [
-    { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", source: "catalog" },
-    { id: "deepseek-reasoner", label: "DeepSeek Reasoner", provider: "deepseek", reasoning: true, source: "catalog" },
-  ],
-  minimax: [
-    { id: "minimax/MiniMax-M3.1-Flash-Preview", label: "MiniMax M3.1 Flash Preview", provider: "minimax", reasoning: true, source: "catalog" },
-    { id: "minimax/MiniMax-M3", label: "MiniMax M3", provider: "minimax", reasoning: true, source: "catalog" },
-    { id: "minimax/MiniMax-M2.5", label: "MiniMax M2.5", provider: "minimax", reasoning: true, source: "catalog" },
-  ],
-  mimocode: [
-    { id: "mimo-v2.6-pro", label: "MiMo v2.6 Pro", provider: "xiaomi", reasoning: true, source: "catalog" },
-    { id: "deepseek-v4.1-flash", label: "DeepSeek v4.1 Flash", provider: "deepseek", reasoning: true, source: "catalog" },
-  ],
-  kimi: [
-    { id: "kimi-for-coding", label: "Kimi for Coding", provider: "moonshot", reasoning: true, source: "catalog" },
-    { id: "kimi-k2-thinking", label: "Kimi K2 Thinking", provider: "moonshot", reasoning: true, source: "catalog" },
-  ],
-  grok: [
-    { id: "grok-4", label: "Grok 4", provider: "xai", reasoning: true, source: "catalog" },
-    { id: "grok-3", label: "Grok 3", provider: "xai", reasoning: true, source: "catalog" },
-  ],
-  qwen: [
-    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
-  ],
-  qoder: [
-    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
-  ],
-  zcode: [
-    { id: "glm-4.5", label: "GLM-4.5", provider: "zhipu", reasoning: true, source: "catalog" },
-  ],
-  codebuddy: [
-    { id: "deepseek-v4.1-flash", label: "DeepSeek-V4.1-Flash", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "minimax-m4", label: "MiniMax-M4", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "minimax-m4-highspeed", label: "MiniMax-M4-Highspeed", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "glm-5.4", label: "GLM-5.4", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.3", label: "GLM-5.3", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.3-flash", label: "GLM-5.3-Flash", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.2", label: "GLM-5.2", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "deepseek-v4-pro", label: "DeepSeek-V4-Pro", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "kimi-k3.1-pro", label: "Kimi-K3.1-Pro", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "kimi-k3-1", label: "Kimi-K3", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "kimi-k2.8-preview", label: "Kimi-K2.8-Preview", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "mimo-v2.6-pro", label: "Xiaomi MiMo-V2.6-Pro", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "step-5", label: "Step-5", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
-    { id: "space-bunny", label: "Space-Bunny", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "minimax-m3.1-flash", label: "MiniMax-M3.1-Flash", provider: "codebuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "hy4std", label: "Hy4", provider: "codebuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-    { id: "hy4flash-free", label: "Hy4 flash", provider: "codebuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-    { id: "hy4flash", label: "Hy4 flash", provider: "codebuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-  ],
-  workbuddy: [
-    { id: "custom-local:claude-opus-5-5", label: "Claude Opus 5.5", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "deepseek-v4.1-flash", label: "DeepSeek-V4.1-Flash", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "minimax-m4", label: "MiniMax-M4", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "minimax-m4-highspeed", label: "MiniMax-M4-Highspeed", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "glm-5.4", label: "GLM-5.4", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.3", label: "GLM-5.3", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.3-flash", label: "GLM-5.3-Flash", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "glm-5.2", label: "GLM-5.2", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "deepseek-v4-pro", label: "DeepSeek-V4-Pro", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "kimi-k3.1-pro", label: "Kimi-K3.1-Pro", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "kimi-k3-1", label: "Kimi-K3", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "kimi-k2.8-preview", label: "Kimi-K2.8-Preview", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "high", "max"], source: "catalog" },
-    { id: "mimo-v2.6-pro", label: "Xiaomi MiMo-V2.6-Pro", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"], source: "catalog" },
-    { id: "step-5", label: "Step-5", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high"], source: "catalog" },
-    { id: "space-bunny", label: "Space-Bunny", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "minimax-m3.1-flash", label: "MiniMax-M3.1-Flash", provider: "workbuddy", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh", "max"], source: "catalog" },
-    { id: "hy4std", label: "Hy4", provider: "workbuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-    { id: "hy4flash-free", label: "Hy4 flash", provider: "workbuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-    { id: "hy4flash", label: "Hy4 flash", provider: "workbuddy", reasoning: true, thinkingLevels: ["high"], source: "catalog" },
-  ],
-};
 
 export interface ModelsUnifloLike {
   recentModels(harness?: string): Promise<string[]>;
@@ -1394,9 +1122,6 @@ export interface ModelsUnifloLike {
 }
 
 export function clearModelsCacheForTest(): void {
-  cliCatalogCache.clear();
-  cliCatalogInflight.clear();
-  cliCatalogFailUntil.clear();
   acpDiskCatalogCache.clear();
   localConfiguredCache.clear();
   ompLocalConfigCache.clear();
@@ -1404,7 +1129,6 @@ export function clearModelsCacheForTest(): void {
   recentModelsSwrCache = new WeakMap();
   recentModelsSwrInflight = new WeakMap();
   brainDirCache = null;
-  ompRefreshInflight = null;
 }
 
 const LAUNCHER_SUMMARY_MAX_MODELS = 12;
@@ -1445,17 +1169,28 @@ export function readAcpDiskCatalogModelsSync(
     label: m.label || m.id,
     provider: key,
     ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
-    ...(m.thinkingLevels?.length ? { thinkingLevels: [...m.thinkingLevels] } : {}),
-    source: "catalog" as const,
+    ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels], supportedEfforts: [...m.thinkingLevels] } : {}),
+    verified: false, source: "catalog" as const,
   }));
   acpDiskCatalogCache.set(memoKey, { fileKey, models });
   return models;
 }
 
-/** Non-blocking synchronous model discovery across ACP disk cache, in-memory CLI cache, local configs, and fallback presets. */
+/** Both adapters expose a common, contract-tested native catalog. Local
+ * overrides (including custom aliases) are not portable across computers. */
+function nativeOfflineModels(harness: string): AgentModelOption[] {
+  if (harness !== "codebuddy" && harness !== "workbuddy") return [];
+  const shared = new Set(getCommonAcpHarnessEntry("codebuddy")?.seedModels.map(m => m.id));
+  return (getCommonAcpHarnessEntry(harness)?.seedModels ?? []).filter(m => shared.has(m.id)).map(m => ({
+    id: m.id, label: m.label ?? m.id, source: "catalog", provider: harness, verified: false,
+    ...(m.thinkingLevels ? { thinkingLevels: [...m.thinkingLevels] } : {}),
+  }));
+}
+
+/** Synchronous launcher hints from locally supplied catalogs only; never starts a process. */
 export function readCachedHarnessModelsSync(
   launcherId: string,
-  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number } = {},
+  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number; inputStamp?: string } = {},
 ): AgentModelOption[] {
   const hNorm = normHarnessKey(launcherId);
   if (!hNorm || hNorm === "shell") return [];
@@ -1473,7 +1208,7 @@ export function readCachedHarnessModelsSync(
       merged[existingIdx] = {
         ...cur,
         ...(cur.label === cur.id && opt.label && opt.label !== opt.id ? { label: opt.label } : {}),
-        ...(!cur.thinkingLevels?.length && opt.thinkingLevels?.length ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
+        ...(cur.thinkingLevels === undefined && opt.thinkingLevels ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
         ...(!cur.effortModelMap && opt.effortModelMap ? { effortModelMap: opt.effortModelMap } : {}),
         ...(cur.reasoning === undefined && opt.reasoning !== undefined ? { reasoning: opt.reasoning } : {}),
       };
@@ -1485,18 +1220,15 @@ export function readCachedHarnessModelsSync(
   };
 
   for (const m of readAcpDiskCatalogModelsSync(launcherId, opts.env)) push(m);
-  for (const m of cliCatalogCache.get(hNorm)?.models ?? []) push(m);
-  const localCfg = readLocalConfiguredDetails(opts.homeDir);
+  if (!merged.length) for (const m of nativeOfflineModels(hNorm)) push(m);
+  const home = opts.homeDir ?? opts.env?.HOME ?? opts.env?.USERPROFILE;
+  const localCfg = readLocalConfiguredDetails(home, opts.inputStamp, opts.env);
   for (const m of localCfg.models) {
     if (!m.provider || normHarnessKey(m.provider) === hNorm) push(m);
   }
   if (hNorm === "omp") {
-    for (const m of readOmpModelsYml(opts.homeDir)) push(m);
+    for (const m of readOmpModelsYml(home)) push(m);
   }
-  if (merged.length < 3) {
-    for (const preset of FALLBACK_PRESETS[hNorm] ?? []) push(preset);
-  }
-
   for (let i = 0; i < merged.length; i++) {
     const item = merged[i]!;
     if (item.thinkingLevels === undefined && item.reasoning !== false) {
@@ -1514,7 +1246,7 @@ export function readCachedHarnessModelsSync(
 /** Compact non-blocking cached model list attached to `LaunchOption.models` inside `installedLaunchers()`. */
 export function summarizeLauncherModelsSync(
   launcherId: string,
-  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number } = {},
+  opts: { homeDir?: string; env?: NodeJS.ProcessEnv; maxItems?: number; inputStamp?: string } = {},
 ): NonNullable<LaunchOption["models"]> {
   const hNorm = normHarnessKey(launcherId);
   if (!hNorm || hNorm === "shell") return [];
@@ -1560,48 +1292,6 @@ export function summarizeLauncherModelsSync(
   return out;
 }
 
-const HUMAN_MODEL_ALIASES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  antigravity: {
-    helium: "gemini-helium",
-    geminihelium: "gemini-helium",
-    neon: "gemini-4-neon",
-    geminineon: "gemini-4-neon",
-    gemini4neon: "gemini-4-neon",
-    carbon: "gemini-4-carbon",
-    geminicarbon: "gemini-4-carbon",
-    gemini4carbon: "gemini-4-carbon",
-    hydrogen: "gemini-4-hydrogen",
-    geminihydrogen: "gemini-4-hydrogen",
-    gemini4hydrogen: "gemini-4-hydrogen",
-    opus55: "claude-opus-5-5",
-    claudeopus55: "claude-opus-5-5",
-    sonnet55: "claude-sonnet-5-5",
-    claudesonnet55: "claude-sonnet-5-5",
-    orchestratorneon: "gemini-pro-orchestrator-neon",
-    orchestratorcarbon: "gemini-pro-orchestrator",
-    orchestrator: "gemini-pro-orchestrator",
-  },
-  claude: {
-    opus55: "claude-opus-5-5",
-    claudeopus55: "claude-opus-5-5",
-    opus46: "claude-opus-4-6",
-    claudeopus46: "claude-opus-4-6",
-    sonnet5: "claude-sonnet-5",
-    claudesonnet5: "claude-sonnet-5",
-    sonnet46: "claude-sonnet-4-6",
-    claudesonnet46: "claude-sonnet-4-6",
-    haiku55: "claude-haiku-5-5",
-    claudehaiku55: "claude-haiku-5-5",
-    haiku45: "claude-haiku-4-5",
-    claudehaiku45: "claude-haiku-4-5",
-  },
-  gemini: {
-    gemini35pro: "gemini-3.5-pro",
-    gemini38flash: "gemini-3.8-flash",
-    gemini25pro: "gemini-2.5-pro",
-  },
-};
-
 function normalizeHumanModelLabel(raw: string): string {
   return raw
     .trim()
@@ -1630,10 +1320,15 @@ export function resolveHumanModelAlias(
   const exactId = catalog.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
   if (exactId) return { modelId: exactId.id, matchedCatalog: true };
 
-  // 2. Fast structural catalog match (provider/leaf/speed tier)
+  // 2. A qualified ID or an explicit context tag is not a fuzzy label.
+  // Never turn a bare leaf into a guess between multiple providers either.
+  if (trimmed.includes("/") || trimmed.includes("[") || trimmed.includes("]")) return { modelId: trimmed, matchedCatalog: false };
   if (!/\s/.test(trimmed)) {
-    const structHit = findCatalogMatch(trimmed, catalog);
-    if (structHit) return { modelId: structHit.id, matchedCatalog: true };
+    const leaf = trimmed.toLowerCase();
+    const candidates = catalog.filter(m => m.id.toLowerCase().endsWith("/" + leaf));
+    if (candidates.length > 1) throw new Error("多个供应商提供此模型，请选择完整模型 ID");
+    if (candidates.length === 1) return { modelId: candidates[0]!.id, matchedCatalog: true };
+    if (hNorm === "claude" && hasClaudeContextVariant(leaf, catalog)) return { modelId: trimmed, matchedCatalog: false };
   }
 
   // 3. Exact normalized label or compact key match (prefer non-suffixed base model when multiple match)
@@ -1651,15 +1346,15 @@ export function resolveHumanModelAlias(
       compactModelKey(m.id) === compactQ,
   );
   if (labelHits.length > 0) {
+    const families = new Set(labelHits.map(m => isSuffixedId(m.id) ? AGY_EFFORT_SUFFIX_RE.exec(m.id)?.[1] : m.id));
+    if (families.size > 1) throw new Error("模型名称不唯一，请选择完整模型 ID");
     return { modelId: preferBase(labelHits)!.id, matchedCatalog: true };
   }
 
-  // 4. Known canonical human alias table (re-matched against catalog when present)
-  const aliasMap = HUMAN_MODEL_ALIASES[hNorm];
-  if (aliasMap && Object.hasOwn(aliasMap, compactQ)) {
-    const target = aliasMap[compactQ]!;
-    const catHit = catalog.find((m) => m.id.toLowerCase() === target.toLowerCase());
-    return { modelId: catHit?.id ?? target, matchedCatalog: true };
+  // 4. Preserve the launcher's documented family alias independently of
+  // provider version numbers. Version-specific names require a catalog hit.
+  if (hNorm === "antigravity" && compactQ === "geminihelium") {
+    return { modelId: "gemini-helium", matchedCatalog: true };
   }
 
   // 5. Trailing effort word inside human phrase (e.g. "Gemini Helium high" -> base "gemini-helium" + effort "high")
@@ -1738,7 +1433,7 @@ export function resolveLauncherModelSelection(opts: {
 
   if (requestedModel) {
     const aliasRes = resolveHumanModelAlias(launcherId, requestedModel, catalog);
-    if (!aliasRes.matchedCatalog && !SAFE_RESOLVED_MODEL_ID_RE.test(aliasRes.modelId)) {
+    if (!aliasRes.matchedCatalog && !isSafeLaunchModelId(launcherId, aliasRes.modelId)) {
       throw new Error(`无法识别模型名称「${requestedModel}」，请先查询可用模型列表确认准确 ID`);
     }
     resolvedModel = aliasRes.modelId;
@@ -1862,6 +1557,7 @@ export async function getHarnessModels(
   launcherId: string,
   opts: {
     refresh?: boolean;
+    discovery?: ModelCatalogCache;
     homeDir?: string;
     env?: NodeJS.ProcessEnv;
     uniflo?: ModelsUnifloLike;
@@ -1869,6 +1565,8 @@ export async function getHarnessModels(
   } = {},
 ): Promise<{
   launcher: string;
+  pending?: boolean;
+  stale?: boolean;
   models: AgentModelOption[];
   supportsLaunchModel: boolean;
   supportsLaunchEffort: boolean;
@@ -1891,26 +1589,16 @@ export async function getHarnessModels(
     };
   }
 
-  if (opts.refresh) {
-    cliCatalogCache.delete(hNorm);
-    cliCatalogFailUntil.delete(hNorm);
-    acpDiskCatalogCache.clear();
-  }
-
+  if (opts.refresh) acpDiskCatalogCache.clear();
+  const discovery = opts.discovery ?? (!opts.homeDir || opts.refresh ? modelCatalogCache : undefined);
+  const discovered = await discovery?.read({ harness: hNorm, env: opts.env, refresh: opts.refresh });
   const cachedSync = readCachedHarnessModelsSync(canonicalLauncher, {
     homeDir: opts.homeDir,
     env: opts.env,
-    maxItems: MAX_MODELS,
+    maxItems: MAX_MODELS, inputStamp: discovered?.inputStamp,
   });
 
-  let cliModels: AgentModelOption[] = [];
-  if (opts.refresh || cachedSync.length === 0) {
-    if (hNorm === "antigravity") cliModels = await getAgyCatalog().catch(() => []);
-    else if (hNorm === "omp") cliModels = await getOmpCatalog().catch(() => []);
-    else if (hNorm === "pi") cliModels = await getPiCatalog().catch(() => []);
-    else if (hNorm === "opencode") cliModels = await getOpencodeCatalog().catch(() => []);
-  }
-
+  const cliModels = discovered?.models ?? [];
   const uniflo = opts.unifloReady === false ? undefined : opts.uniflo;
   const hQuery = (harnessId(canonicalLauncher) ?? canonicalLauncher).trim();
   const recentIds = uniflo && hQuery ? await readRecentModelsSwr(uniflo, hQuery).catch(() => []) : [];
@@ -1927,7 +1615,7 @@ export async function getHarnessModels(
       merged[idx] = {
         ...cur,
         ...(cur.label === cur.id && opt.label && opt.label !== opt.id ? { label: opt.label } : {}),
-        ...(!cur.thinkingLevels?.length && opt.thinkingLevels?.length ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
+        ...(cur.thinkingLevels === undefined && opt.thinkingLevels ? { thinkingLevels: [...opt.thinkingLevels] } : {}),
         ...(!cur.effortModelMap && opt.effortModelMap ? { effortModelMap: opt.effortModelMap } : {}),
       };
       return;
@@ -1937,8 +1625,9 @@ export async function getHarnessModels(
     merged.push({ ...opt, id });
   };
 
+  for (const m of cliModels) if (m.verified) push(m);
   for (const m of cachedSync) push(m);
-  for (const m of cliModels) push(m);
+  for (const m of cliModels) if (!m.verified) push(m);
   for (const id of recentIds) push({ id, label: id, source: "recent" });
 
   for (let i = 0; i < merged.length; i++) {
@@ -1955,6 +1644,7 @@ export async function getHarnessModels(
 
   return {
     launcher: canonicalLauncher,
+    pending: discovered?.pending, stale: discovered?.stale || !!discovered?.error,
     models: merged,
     supportsLaunchModel: cap.supportsLaunchModel,
     supportsLaunchEffort: cap.supportsLaunchEffort,
@@ -1964,8 +1654,8 @@ export async function getHarnessModels(
 /**
  * Stale-while-revalidate wrapper around `uniflo.recentModels(harness)` so `agent.models`
  * never stalls for seconds on a 30-day SQLite scan. Fresh entries return immediately;
- * stale entries return cached data while refreshing in the background; cold queries wait
- * at most `RECENT_MODELS_COLD_BUDGET_MS` before returning `[]` and populating the cache asynchronously.
+ * stale entries refresh in the background. Cold queries include already-resolved
+ * in-memory data but never wait for I/O.
  */
 async function readRecentModelsSwr(uniflo: ModelsUnifloLike, harness?: string): Promise<string[]> {
   let cache = recentModelsSwrCache.get(uniflo);
@@ -2009,16 +1699,7 @@ async function readRecentModelsSwr(uniflo: ModelsUnifloLike, harness?: string): 
     return cached.models;
   }
 
-  let timer: NodeJS.Timeout | undefined;
-  const raced = await Promise.race([
-    p,
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), RECENT_MODELS_COLD_BUDGET_MS);
-      timer.unref?.();
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
-  return raced ?? [];
+  return Promise.race([p, new Promise<string[]>(resolve => setImmediate(() => resolve([])))]);
 }
 
 type SpeedTierCode = 0 | 1 | 2; // 0 = "", 1 = "fast", 2 = "ultrafast"
@@ -2568,6 +2249,8 @@ export async function getAgentModels(
   opts: {
     uniflo?: ModelsUnifloLike;
     unifloReady?: boolean;
+    discovery?: ModelCatalogCache;
+    env?: NodeJS.ProcessEnv;
     readCatalog?: () => Promise<AgentModelOption[]>;
     refreshOmpCatalog?: () => Promise<AgentModelOption[]>;
     readTerminalTail?: () => Promise<string>;
@@ -2590,14 +2273,20 @@ export async function getAgentModels(
   const hNorm = normHarnessKey(agent.harness);
   const hQuery = (harnessId(agent.harness) ?? agent.harness).trim();
   const uniflo = opts.unifloReady === false ? undefined : opts.uniflo;
-  const localCfg = readLocalConfiguredDetails(opts.homeDir);
+  // A caller supplying just a different home asks for local/offline data;
+  // never launch a binary from the daemon's PATH on behalf of that home.
+  const discovery = opts.discovery ?? (!opts.readCatalog && !opts.refreshOmpCatalog && (!opts.homeDir || opts.env)
+    ? modelCatalogCache : undefined);
+  const discovered = await discovery?.read({ harness: hNorm, cwd: agent.cwd, env: opts.env });
+  const home = opts.homeDir ?? opts.env?.HOME ?? opts.env?.USERPROFILE;
+  const localCfg = readLocalConfiguredDetails(home, discovered?.inputStamp, opts.env);
 
   const safeModelOverride = sanitizePlausibleModelId(opts.currentModelOverride);
   const safeAgentModel = sanitizePlausibleModelId(agent.model);
   const hasCompleteOverride = Boolean(safeModelOverride && opts.currentThinkingOverride?.trim());
 
   const sessionSourcePromise =
-    hasCompleteOverride
+    hasCompleteOverride || opts.discovery
       ? Promise.resolve(undefined)
       : opts.sessionSourcePath !== undefined
         ? Promise.resolve(opts.sessionSourcePath)
@@ -2608,49 +2297,43 @@ export async function getAgentModels(
   // Read local OMP config/models/agent.db first (<10ms) so configured OMP hosts never block 15-30s on CLI catalog.
   const [ompLocal, ymlCatalog] =
     hNorm === "omp"
-      ? await Promise.all([readOmpLocalConfig(opts.homeDir), Promise.resolve(readOmpModelsYml(opts.homeDir))])
+      ? await Promise.all([readOmpLocalConfig(home), Promise.resolve(readOmpModelsYml(home))])
       : [{ models: [], modelRoles: {} as Record<string, string> }, [] as AgentModelOption[]];
 
-  const loadOmpCatalogFast = async (): Promise<AgentModelOption[]> => {
-    const cached = cliCatalogCache.get("omp");
-    const hasLocalModels = ymlCatalog.length > 0 || ompLocal.models.length > 0;
-    const triggerRefresh = async (): Promise<AgentModelOption[]> => {
-      if (!opts.refreshOmpCatalog) return refreshOmpCatalogBackground();
-      const loaded = await opts.refreshOmpCatalog();
-      if (loaded.length > 0) cliCatalogCache.set("omp", { at: Date.now(), models: loaded });
-      return loaded;
-    };
-    if (hasLocalModels) {
-      if (!cached || Date.now() - cached.at >= CATALOG_CACHE_MS) {
-        void triggerRefresh().catch(() => []);
-      }
-      return cached?.models ?? [];
+  let fromOfflineCatalog = false;
+  const loadCatalog = async (): Promise<AgentModelOption[]> => {
+    if (opts.readCatalog) return opts.readCatalog().catch(() => []);
+    if (hNorm === "codebuddy" || hNorm === "workbuddy") {
+      const local = opts.discovery ? readAcpDiskCatalogModelsSync(hNorm, opts.env) : [];
+      return local.length ? local : nativeOfflineModels(hNorm);
     }
-    if (cached && Date.now() - cached.at < CATALOG_CACHE_MS) return cached.models;
-    if (!opts.refreshOmpCatalog) return getOmpCatalog();
-    const loaded = await triggerRefresh().catch(() => []);
-    return loaded.length ? loaded : (cached?.models ?? []);
+    if (discovered) {
+      if (discovered.models.length || !opts.discovery || !["antigravity", "omp", "opencode", "gemini", "pi"].includes(hNorm)) return discovered.models;
+      // A disposable profile may be signed out. Offer local, previously seen
+      // IDs as stale choices only, never as evidence of an applied selection.
+      const prior = readAcpDiskCatalogModelsSync(hNorm, opts.env);
+      fromOfflineCatalog = prior.length > 0;
+      return prior;
+    }
+    if (hNorm !== "omp") return [];
+    const prior = suppliedOmpCatalogs.get(localCfg) ?? [];
+    if (!opts.refreshOmpCatalog) return prior;
+    const loading = opts.refreshOmpCatalog().then(rows => {
+      suppliedOmpCatalogs.set(localCfg, rows);
+      return rows;
+    }).catch(() => prior);
+    return ymlCatalog.length || ompLocal.models.length ? prior : loading;
   };
 
   const [harnessRecent, allRecent, catalog, resolvedSourcePath] = await Promise.all([
     uniflo && hQuery ? readRecentModelsSwr(uniflo, hQuery).catch(() => []) : Promise.resolve([]),
-    uniflo ? readRecentModelsSwr(uniflo).catch(() => []) : Promise.resolve([]),
-    opts.readCatalog
-      ? opts.readCatalog().catch(() => [])
-      : hNorm === "omp"
-        ? loadOmpCatalogFast()
-        : hNorm === "pi"
-          ? getPiCatalog()
-          : hNorm === "antigravity"
-            ? getAgyCatalog()
-            : hNorm === "opencode"
-              ? getOpencodeCatalog()
-              : Promise.resolve([]),
+    uniflo && !opts.discovery ? readRecentModelsSwr(uniflo).catch(() => []) : Promise.resolve([]),
+    loadCatalog(),
     sessionSourcePromise,
   ]);
 
   const liveSession =
-    !hasCompleteOverride && (agent.sessionKey || resolvedSourcePath)
+    !opts.discovery && !hasCompleteOverride && (agent.sessionKey || resolvedSourcePath)
       ? await readSessionLiveModelAndThinking({
           sessionKey: agent.sessionKey,
           harness: agent.harness,
@@ -2659,7 +2342,7 @@ export async function getAgentModels(
         })
       : {};
 
-  const cachedOmpCatalog = hNorm === "omp" ? (catalog.length > 0 ? catalog : (cliCatalogCache.get("omp")?.models ?? [])) : [];
+  const cachedOmpCatalog = hNorm === "omp" ? catalog : [];
   const rawHadExplicitThinking = new Set(
     ymlCatalog.filter((y) => Boolean(y.thinkingLevels?.length)).map((y) => y.id.toLowerCase()),
   );
@@ -2744,7 +2427,7 @@ export async function getAgentModels(
     undefined;
 
   // Codex lists bare, scoped and speed variants with independent capability sets.
-  const matchAgentModel = (id: string) => hNorm === "codex"
+  const matchAgentModel = (id: string) => hNorm === "codex" || !!opts.discovery
     ? combinedCatalog[catIdx.get(id.toLowerCase()) ?? -1]
     : findCatalogMatch(id, combinedCatalog);
   const liveOpt = liveModel ? matchAgentModel(liveModel) : undefined;
@@ -2758,16 +2441,21 @@ export async function getAgentModels(
   );
   // Only prefer a live terminal statusbar read for Claude when no live override has been observed yet,
   // avoiding expensive `HcScreens.snapshot()` stalls on already-observed OMP/Antigravity/Codex/other harnesses.
+  let evidence: { currentModel?: string; currentThinking?: string } = {};
   const preferClaudeLiveScreen = hNorm === "claude" && !safeModelOverride;
   if (
     !agent.isShell &&
     opts.readTerminalTail &&
-    !hasObservedOverride &&
-    (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))
+    (opts.discovery || (!hasObservedOverride && (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))))
   ) {
     const screenText = await opts.readTerminalTail().catch(() => "");
     if (screenText && !endsInPanel(screenText)) {
-      const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, combinedCatalog);
+      const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, opts.discovery ? undefined : combinedCatalog);
+      if (opts.discovery && termParsed.currentModel) {
+        evidence = termParsed;
+        liveModel = termParsed.currentModel;
+        liveThinking = termParsed.currentThinking;
+      }
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen ||
           (hNorm === "codex" && !liveThinking && refinesCodexFamily(liveModel, termParsed.currentModel)))) {
         liveModel = termParsed.currentModel;
@@ -2779,7 +2467,7 @@ export async function getAgentModels(
   }
 
   const safeLiveModel = sanitizePlausibleModelId(liveModel);
-  opts.onObserved?.({ currentModel: safeLiveModel, currentThinking: liveThinking });
+  opts.onObserved?.(opts.discovery ? evidence : { currentModel: safeLiveModel, currentThinking: liveThinking });
   const currentModel = safeLiveModel || (hNorm === "omp" ? sanitizePlausibleModelId(ompLocal.defaultModel) : undefined) || undefined;
   const inferred = inferAgentModelAndThinking(agent.harness, currentModel, {
     hasReasoningEvents: opts.hasReasoningEvents,
@@ -2852,13 +2540,6 @@ export async function getAgentModels(
     push(item);
   }
 
-  if (merged.length < 5) {
-    const presets = FALLBACK_PRESETS[hNorm] ?? (merged.length === 0 ? FALLBACK_PRESETS.claude ?? [] : []);
-    for (const preset of presets) {
-      push(preset);
-    }
-  }
-
   if (merged.length < MAX_MODELS) {
     for (const id of allRecent) {
       push({ id, label: id, source: "recent" }, hNorm === "omp" || hNorm === "pi");
@@ -2925,14 +2606,17 @@ export async function getAgentModels(
     sortThinkingLevels(mergedThinkingLevels);
   }
   const thinkingLevels = mergedThinkingLevels.length > 0 ? mergedThinkingLevels : undefined;
+  const effortSupported = hNorm !== "opencode" && (hNorm !== "gemini" || /-(low|medium|high)$/i.test(finalModel ?? ""));
   if (hNorm === "codex" && merged[0]?.source === "current") merged[0].thinkingLevels = thinkingLevels;
   currentThinking = thinkingLevels ? clampThinkingLevel(thinkingLevels, currentThinking) : undefined;
 
   return {
     harness: agent.harness,
+    ...(discovered ? { catalogPending: discovered.pending, catalogStale: fromOfflineCatalog || discovered.stale || !!discovered.error } : {}),
+    ...(opts.discovery ? { stale: !evidence.currentModel, pending: !evidence.currentModel && canSwitch } : {}),
     ...(finalModel ? { currentModel: finalModel } : {}),
     ...(currentThinking ? { currentThinking } : {}),
-    ...(thinkingLevels?.length ? { thinkingLevels, canSwitchThinking: canSwitch, thinkingLabel: "思考等级" } : { canSwitchThinking: false }),
+    ...(thinkingLevels?.length ? { thinkingLevels, canSwitchThinking: canSwitch && effortSupported, thinkingLabel: "思考等级" } : { canSwitchThinking: false }),
     canSwitch,
     ...(reason ? { reason } : {}),
     ...(hNorm === "omp" && Object.keys(ompLocal.modelRoles).length > 0 ? { modelRoles: ompLocal.modelRoles } : {}),
@@ -2943,11 +2627,14 @@ export async function getAgentModels(
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface SwitchTransport {
+  guarded?: (line: string) => Promise<void>;
+  onSample?: (screen: string) => boolean;
   hc: {
-    send: (address: string, text: string, enter?: boolean) => Promise<void>;
+    send: (address: string, text: string, enter?: boolean, opts?: import("./hcscreen.ts").PasteOptions) => Promise<void>;
     input: (address: string, data: string) => Promise<void>;
     keys: (address: string, keys: string[]) => Promise<void>;
     snapshotText: (address: string, lines?: number) => Promise<string>;
+    snapshotWithMeta?: (address: string, lines?: number) => Promise<import("./hcscreen.ts").ScreenSnapshot | null>;
   };
   herdr?: {
     read?: (localId: string, lines: number) => Promise<{ text: string }>;
@@ -3010,6 +2697,9 @@ export async function setAgentModelAndThinking(
   if (modelId && (/\s/.test(modelId) || hNorm === "antigravity")) {
     activeCatalog = activeCatalog ?? readCachedHarnessModelsSync(hNorm, { homeDir: home });
     const aliasHit = resolveHumanModelAlias(hNorm, modelId, activeCatalog);
+    if (transport.guarded && !aliasHit.matchedCatalog && /\s/.test(modelId)) {
+      throw new Error("无法匹配模型名称，请选择完整模型 ID");
+    }
     if (aliasHit.matchedCatalog && aliasHit.modelId) {
       modelId = aliasHit.modelId;
       if (!thinkingLevel && aliasHit.extractedEffort) {
@@ -3023,8 +2713,9 @@ export async function setAgentModelAndThinking(
     modelId,
     agentModel: agent.model,
     thinkingLevel,
-    cachedCatalog: activeCatalog ?? (hNorm === "antigravity" ? cliCatalogCache.get("antigravity")?.models : undefined),
-    loadAgyCatalog: getAgyCatalog,
+    cachedCatalog: activeCatalog,
+    loadAgyCatalog: async () => transport.guarded
+      ? (await modelCatalogCache.read({ harness: hNorm, cwd: agent.cwd, waitForFresh: true })).models : [],
   });
   modelId = siblingResolved.modelId;
   if (siblingResolved.catalog?.length) activeCatalog = siblingResolved.catalog;
@@ -3037,7 +2728,7 @@ export async function setAgentModelAndThinking(
   });
   const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel: effectiveThinkingLevel });
   const getPickerAliases = (targetId: string | undefined, localCodex?: readonly AgentModelOption[]) =>
-    targetId
+    targetId && !targetId.includes("/")
       ? buildModelPickerAliases({
           harness: hNorm,
           modelId: targetId,
@@ -3054,7 +2745,12 @@ export async function setAgentModelAndThinking(
   };
   const sendLine = async (line: string) => {
     transport.assertForeground?.();
-    if (line.startsWith("/")) await clearPromptLine();
+    if (transport.guarded) return transport.guarded(line);
+    // Compatibility with legacy, write-only adapters. Never clear a visible
+    // composer; live host transports always go through the guarded path above.
+    const visible = await readPicker();
+    if (visible.trim() && !pickerRows(visible, "model").length) checkModelComposer(visible, agent.harness);
+    if (!visible.trim() && line.startsWith("/")) await clearPromptLine();
     transport.assertForeground?.();
     if (agent.source === "hc") await transport.hc.send(agent.localId, line, true);
     else if (transport.herdr) await transport.herdr.send(agent.localId, line, true);
@@ -3096,6 +2792,7 @@ export async function setAgentModelAndThinking(
     await sendLine(hNorm === "opencode" ? "/models" : "/model");
     if (hNorm === "opencode" && targetModelId) {
       const typeFilter = async (text: string) => {
+        transport.assertForeground?.();
         if (agent.source === "hc") await transport.hc.send(agent.localId, text, false);
         else if (transport.herdr) await transport.herdr.send(agent.localId, text, false);
       };
@@ -3104,7 +2801,7 @@ export async function setAgentModelAndThinking(
       await chooseVisible("model", targetModelId, readPicker, sendKeys, {
         aliases: modelAliases,
         preferSessionKey: false,
-        exactModel: hNorm === "codex",
+        exactModel: hNorm === "codex" || targetModelId?.includes("/"),
       });
     }
     if (hNorm === "codex" || hNorm === "dsh") {
@@ -3124,7 +2821,7 @@ export async function setAgentModelAndThinking(
   if (thinkingLevel && !["amp", "factory"].includes(hNorm) && !builtin.some(c => ["/effort", "/thinking", "/reasoning", "/reasoning-effort"].includes(c.name)) && hNorm !== "gemini")
     throw new Error("当前 Harness 未声明可设置的思考档位");
 
-  const beforeScreen = agent.source === "hc" ? await transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES).catch(() => "") : "";
+  const beforeScreen = transport.guarded ? await readPicker() : agent.source === "hc" ? await transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES).catch(() => "") : "";
   for (let i = 0; i < plan.commands.length; i++) {
     if (i > 0) await wait(INTER_COMMAND_DISPATCH_DELAY_MS);
     await sendLine(plan.commands[i]!);
@@ -3133,16 +2830,17 @@ export async function setAgentModelAndThinking(
     await wait(INTER_KEY_CHORD_DELAY_MS);
     await sendKeys(chord);
   }
-  if (agent.source === "hc" && (plan.commands.length > 0 || (plan.keys?.length ?? 0) > 0)) {
+  if ((transport.guarded || agent.source === "hc") && (plan.commands.length > 0 || (plan.keys?.length ?? 0) > 0)) {
     const poll = await pollPostSwitchScreen({
       beforeScreen,
-      readSnapshot: () => transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES),
+      readSnapshot: transport.guarded ? readPicker : () => transport.hc.snapshotText(agent.localId, POST_SWITCH_SNAPSHOT_LINES),
+      onSample: transport.onSample,
       endsInPanel: (screen) => endsInPanel(screen) || pickerRows(screen, "model").length > 0,
       isCommandErrorOutput,
     });
     if (poll.openedPanel) {
       if (modelId && !effectiveThinkingLevel && !beforeScreen.includes(poll.screen)) {
-        await chooseVisible("model", modelId, readPicker, sendKeys, { aliases: getPickerAliases(modelId) });
+        await chooseVisible("model", modelId, readPicker, sendKeys, { aliases: getPickerAliases(modelId), exactModel: modelId.includes("/") });
         const pickerThinking = thinkingLevel ?? AGY_EFFORT_SUFFIX_RE.exec(modelId)?.[2]?.toLowerCase();
         return {
           currentModel: modelId,
@@ -3154,14 +2852,15 @@ export async function setAgentModelAndThinking(
         throw new Error(`未能直接应用切换，${agent.harness} 弹出了选择面板（可能不支持该参数）`);
       }
     }
-    if (poll.errorLine) throw new Error(poll.errorLine || "切换模型或思考等级失败");
-    if (allowBlindLegacyEffortFallback && thinkingLevel && !beforeScreen.trim() && !poll.screen.trim()) {
+    if (poll.errorLine) throw new Error(transport.guarded ? "终端拒绝了模型或思考等级切换" : poll.errorLine);
+    if (!transport.guarded && allowBlindLegacyEffortFallback && thinkingLevel && !beforeScreen.trim() && !poll.screen.trim()) {
       await wait(INTER_COMMAND_DISPATCH_DELAY_MS);
       await sendLine(`/effort ${thinkingLevel}`);
     }
   }
 
   let resolvedModel = modelId ? (hNorm === "omp" ? stripModelEffortSuffix(modelId) : modelId) : undefined;
+  if (hNorm === "gemini" && modelId && thinkingLevel) resolvedModel = plan.commands[0]?.replace(/^\/model set /, "") ?? modelId;
   let resolvedThinking = thinkingLevel;
   if (hNorm === "omp" && modelId?.startsWith("@")) {
     const ompCfg = await readOmpLocalConfig(home);

@@ -99,8 +99,9 @@ export interface LiveLlmPlannerConfig {
 export function resolveLiveLlmPlannerConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): LiveLlmPlannerConfig | null {
-  const baseUrl = (env.ACTION_CHAIN_LLM_BASE_URL || env.OPENAI_BASE_URL || "").trim();
-  const apiKey = (env.ACTION_CHAIN_LLM_API_KEY || env.OPENAI_API_KEY || "").trim();
+  const scoped = Boolean(env.ACTION_CHAIN_LLM_BASE_URL || env.ACTION_CHAIN_LLM_API_KEY);
+  const baseUrl = (scoped ? env.ACTION_CHAIN_LLM_BASE_URL : env.OPENAI_BASE_URL)?.trim();
+  const apiKey = (scoped ? env.ACTION_CHAIN_LLM_API_KEY : env.OPENAI_API_KEY)?.trim();
   const model = (env.ACTION_CHAIN_LLM_MODEL || env.OPENAI_MODEL || "gpt-4o-mini").trim();
   if (!baseUrl || !apiKey) return null;
   const rawTimeout = Number(env.ACTION_CHAIN_LLM_TIMEOUT_MS);

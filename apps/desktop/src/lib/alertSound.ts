@@ -1,4 +1,3 @@
-import type { Agent } from "@herdr-pocket/protocol";
 import type { SelectOption } from "../components/PocketUI";
 import {
   isSystemNotificationRecentlyDeduped,
@@ -8,22 +7,33 @@ import {
 } from "./bridge";
 import { logger } from "./log";
 import { native, type SoundCatalog } from "./native";
-import { settingsStore, type AppSettings } from "./store";
+import {
+  LONG_TASK_ALERT_THRESHOLD_MS,
+  evaluateFinalSoundPolicy,
+  finalizeSoundEventPlayed,
+  isRememberedSubagentKey,
+  isSubagentLikeAgent,
+  normalizeTargetIdentity,
+  recordSoundEventSuppressed,
+  recordSoundEventUnknownDurationPending,
+  relayNoticeSoundCategory,
+  releaseSoundEventReservation,
+  reserveSoundEventsInFlight,
+  type AlertSoundCategory,
+  type AlertSoundSource,
+  type AlertSoundSuppressedReason,
+  type SoundEventReservation,
+} from "./soundEventGate";
+import { findAgent, settingsStore, type AppSettings } from "./store";
 
-export type AlertSoundCategory = "blocked" | "done" | "error";
-
-export type AlertSoundSource = "attention" | "relay" | "chime" | "test" | "preview" | "system";
-
-export type AlertSoundSuppressedReason =
-  | "notifications_disabled"
-  | "alert_sound_disabled"
-  | "silent_sound_id"
-  | "focused"
-  | "short_task"
-  | "subagent"
-  | "cooldown"
-  | "deduped"
-  | "catalog_unavailable";
+export {
+  LONG_TASK_ALERT_THRESHOLD_MS,
+  isSubagentLikeAgent,
+  relayNoticeSoundCategory,
+  type AlertSoundCategory,
+  type AlertSoundSource,
+  type AlertSoundSuppressedReason,
+};
 
 /**
  * Semantic alert priority ordering for unified sound cooldown preemption:
@@ -278,22 +288,11 @@ const PLATFORM_BADGE: Record<string, string> = {
 export const UNIFIED_SOUND_COOLDOWN_MS = 4_000;
 
 /**
- * Minimum background task duration required before completion alerts ring when
- * `alertChimeOnlyLongTasks` is enabled.
- */
-export const LONG_TASK_ALERT_THRESHOLD_MS = 45_000;
-
-/**
  * Short grace delay after WebAudio chime playback ends before suspending the shared
  * AudioContext so OS audio hardware (`coreaudiod`) returns to sleep promptly.
  */
 const WEBAUDIO_SUSPEND_GRACE_MS = 250;
 const WEBAUDIO_MIN_SUSPEND_DELAY_MS = 300;
-
-const SUBAGENT_LABEL_RE = /\b(?:subagent|sub-agent|swarm-worker)\b|^swarm-[a-z0-9][a-z0-9._-]*|子代理|子\s*Agent/i;
-const SUBAGENT_ROLE_RE = /\b(?:subagent|sub-agent|swarm-worker|worker|helper)\b/i;
-const SUBAGENT_SESSION_MARKER_RE = /(?:^|:)(?:subagent|sub)(?::|$)|^agy-swarm-/i;
-const SUBAGENT_PATH_RE = /(?:^|[\\/])(?:subagents|worktrees[\\/][^\\/]+[\\/]swarm-)/i;
 
 let gateGeneration = 0;
 let lastUnifiedSoundAt = 0;
@@ -308,63 +307,6 @@ let webCustomAudioName: string | null = null;
 let cachedCatalog: SoundCatalog | null = null;
 let catalogPromise: Promise<SoundCatalog> | null = null;
 let nativeCatalogLoaded = false;
-
-/**
- * Deterministic structural detector for subagent / swarm worker sessions whose routine
- * completions belong to their parent coordinator and must not spam user audio alerts.
- * Checks explicit structured fields (`isSubagent`, `parent`, `parentAgentKey`, `parentSessionKey`,
- * `role`) and explicit known subagent/swarm prefixes without guessing by colon count.
- */
-export function isSubagentLikeAgent(
-  agent:
-    | (Partial<Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where">> & {
-        isSubagent?: boolean;
-        parent?: string;
-        parentAgentKey?: string;
-        parentSessionKey?: string;
-        role?: string;
-      })
-    | null
-    | undefined,
-): boolean {
-  if (!agent) return false;
-  if (agent.isSubagent === true) return true;
-  for (const parentRef of [agent.parent, agent.parentAgentKey, agent.parentSessionKey]) {
-    if (typeof parentRef === "string" && parentRef.trim().length > 0) return true;
-  }
-  if (typeof agent.role === "string" && agent.role.trim() && SUBAGENT_ROLE_RE.test(agent.role.trim())) {
-    return true;
-  }
-
-  const sessionKey = typeof agent.sessionKey === "string" ? agent.sessionKey.trim() : "";
-  if (sessionKey) {
-    if (
-      SUBAGENT_SESSION_MARKER_RE.test(sessionKey) ||
-      SUBAGENT_LABEL_RE.test(sessionKey) ||
-      SUBAGENT_PATH_RE.test(sessionKey)
-    ) {
-      return true;
-    }
-  }
-
-  for (const field of [agent.localId, agent.name, agent.title, agent.where]) {
-    if (typeof field === "string" && field.trim() && SUBAGENT_LABEL_RE.test(field.trim())) {
-      return true;
-    }
-  }
-
-  if (typeof agent.key === "string" && agent.key.trim()) {
-    const slash = agent.key.indexOf("/");
-    const tail = slash >= 0 ? agent.key.slice(slash + 1) : agent.key;
-    if (SUBAGENT_LABEL_RE.test(tail)) return true;
-  }
-
-  if (typeof agent.cwd === "string" && agent.cwd.trim() && SUBAGENT_PATH_RE.test(agent.cwd)) {
-    return true;
-  }
-
-  return false;
-}
 
 /** Writes structured `notify.sound` diagnostics for every played or suppressed notification sound. */
 export function logNotifySound(entry: {
@@ -919,7 +861,11 @@ export function playAttentionChime(
     });
     return;
   }
-  if (kind === "done" && opts?.isSubagent) {
+  const chimeSubagent =
+    Boolean(opts?.isSubagent) ||
+    isRememberedSubagentKey(agentKey) ||
+    (agentKey ? isSubagentLikeAgent(findAgent(agentKey) ?? { key: agentKey }) : false);
+  if (kind === "done" && chimeSubagent) {
     logNotifySound({
       source,
       category: kind,
@@ -1039,30 +985,29 @@ export interface NotifyWithSoundOptions {
   bypassCooldown?: boolean;
   /** True for urgent / high-severity notices that may preempt a lower-priority cooldown once. */
   urgent?: boolean;
-  /** Elapsed task duration for structured telemetry. */
+  /** Elapsed task duration for structured telemetry and final-gate enforcement. */
   elapsedMs?: number;
-  /** Originating agent key for structured telemetry. */
+  /** Originating agent key for structured telemetry and event-identity gating. */
   agentKey?: string;
+  /** Explicit subagent flag for final-gate suppression on routine completions. */
+  isSubagent?: boolean;
+  /** Frozen event targetIdentity from the transition frame or Relay notice. */
+  targetIdentity?: string;
+  /** Active in-flight reservation claimed by the single event gate before any await. */
+  eventReservation?: SoundEventReservation | null;
+  /** True when an upstream single-gate adjudicator (e.g. batch completion) already verified eligibility. */
+  verifiedEligible?: boolean;
+  /** Optional scope override for multi-server isolation tests. */
+  scope?: string;
   /** Optional clock override (epoch ms) for deterministic tests. */
   now?: number;
-}
-
-/** Maps a relay assistant notice (`kind` + `verdict`) to the matching notification sound slot. */
-export function relayNoticeSoundCategory(notice: {
-  kind?: string;
-  verdict?: string;
-}): AlertSoundCategory {
-  if (notice.verdict === "failed") return "error";
-  if (notice.verdict === "ok") return "done";
-  if (notice.kind === "done" && notice.verdict !== "decide") return "done";
-  return "blocked";
 }
 
 /**
  * Coordinates an OS native system notification banner with the user's selected system or
  * built-in notification sound through the unified single sound gate (`UNIFIED_SOUND_COOLDOWN_MS`),
- * supporting higher-priority urgent preemption, monotonic generation refund safety, pre-gate
- * dedup verification, and structured `notify.sound` logging.
+ * enforcing final-gate suppression (short tasks, subagents, unknown-duration agent completions,
+ * focus suppression, and event-identity dedup) before any OS sound or banner can fire.
  */
 export async function notifyWithSelectedSound(
   title: string,
@@ -1077,19 +1022,40 @@ export async function notifyWithSelectedSound(
   const wantSound = opts?.playSound ?? settings.alertSound;
   const elapsedMs = opts?.elapsedMs;
   const agentKey = opts?.agentKey;
+  const targetIdentity = normalizeTargetIdentity(opts?.targetIdentity);
+  const now = opts?.now ?? Date.now();
+  const winFocused = isWindowActivelyFocused(opts?.windowFocused);
   const effectiveDedupKey = opts?.dedupKey ?? `${title}\0${body}`;
 
-  if (
-    !opts?.forceForeground &&
-    !opts?.skipDedup &&
-    settings.notifySuppressWhenFocused &&
-    isWindowActivelyFocused(opts?.windowFocused)
-  ) {
+  const policySuppressed = evaluateFinalSoundPolicy({
+    category,
+    source,
+    settings,
+    skipDedup: opts?.skipDedup,
+    forceForeground: opts?.forceForeground,
+    urgent: opts?.urgent,
+    isSubagent: opts?.isSubagent,
+    agentKey,
+    targetIdentity,
+    elapsedMs,
+    verifiedEligible: opts?.verifiedEligible,
+    windowFocused: winFocused,
+    scope: opts?.scope,
+  });
+  if (policySuppressed !== null) {
+    if (!opts?.eventReservation && (agentKey || targetIdentity)) {
+      const ref = { scope: opts?.scope, agentKey, category, targetIdentity, now };
+      if (policySuppressed === "unknown_duration") {
+        recordSoundEventUnknownDurationPending(ref, source);
+      } else {
+        recordSoundEventSuppressed(ref, source, policySuppressed);
+      }
+    }
     logNotifySound({
       source,
       category,
       soundId: resolveSoundIdForCategory(category, cachedCatalog, settings),
-      suppressedReason: "focused",
+      suppressedReason: policySuppressed,
       priority,
       elapsedMs,
       agentKey,
@@ -1097,11 +1063,32 @@ export async function notifyWithSelectedSound(
     return {
       ok: true,
       status: "sent",
-      backend: "focus-suppressed",
+      backend: policySuppressed === "focused" ? "focus-suppressed" : "suppressed",
       soundPlayed: false,
       deduped: true,
     };
   }
+
+  let localReservation: SoundEventReservation | null = null;
+  if (!opts?.skipDedup && !opts?.eventReservation && (agentKey || targetIdentity)) {
+    localReservation = reserveSoundEventsInFlight(
+      [{ agentKey, category, targetIdentity }],
+      { scope: opts?.scope, source, now },
+    );
+    if (!localReservation) {
+      logNotifySound({
+        source,
+        category,
+        soundId: resolveSoundIdForCategory(category, cachedCatalog, settings),
+        suppressedReason: "deduped",
+        priority,
+        elapsedMs,
+        agentKey,
+      });
+      return { ok: true, status: "sent", backend: "dedup", deduped: true, soundPlayed: false };
+    }
+  }
+  const activeReservation = opts?.eventReservation ?? localReservation;
 
   // Pre-gate dedup verification BEFORE claiming the unified sound gate so duplicate calls
   // can never momentarily occupy the gate and suppress a concurrent legitimate alert.
@@ -1109,6 +1096,7 @@ export async function notifyWithSelectedSound(
     !opts?.skipDedup &&
     (pendingDedupKeys.has(effectiveDedupKey) || isSystemNotificationRecentlyDeduped(effectiveDedupKey))
   ) {
+    releaseSoundEventReservation(localReservation);
     logNotifySound({
       source,
       category,
@@ -1142,7 +1130,6 @@ export async function notifyWithSelectedSound(
     } else {
       // Acquire the unified single sound gate synchronously before any await so concurrent
       // burst callers in the same tick cannot race past the cooldown window.
-      const now = opts?.now ?? Date.now();
       claim = tryAcquireUnifiedSoundGate(now, priority, bypassCooldown);
       if (!claim.allowed) {
         suppressedReason = "cooldown";
@@ -1197,6 +1184,7 @@ export async function notifyWithSelectedSound(
       if (allowAudioForThisCall) {
         refundUnifiedSoundGate(claim);
       }
+      finalizeSoundEventPlayed(activeReservation);
       logNotifySound({
         source,
         category,
@@ -1208,6 +1196,8 @@ export async function notifyWithSelectedSound(
       });
       return result;
     }
+
+    finalizeSoundEventPlayed(activeReservation);
 
     if (!allowAudioForThisCall) {
       logNotifySound({
@@ -1242,6 +1232,9 @@ export async function notifyWithSelectedSound(
     }
 
     return result;
+  } catch (err) {
+    releaseSoundEventReservation(activeReservation);
+    throw err;
   } finally {
     if (!opts?.skipDedup) {
       pendingDedupKeys.delete(effectiveDedupKey);

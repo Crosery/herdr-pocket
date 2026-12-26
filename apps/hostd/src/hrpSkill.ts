@@ -10,7 +10,8 @@
  *   operation controlled by the experimental auto-collaboration setting.
  */
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { inspectSkill, ownedSkill, removeSkill, stampSkill, syncSkill } from "./hrpSkillFiles.ts";
 import { homedir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
 import type {
@@ -20,7 +21,7 @@ import type {
   HrpSkillTargetReport,
 } from "@herdr-pocket/protocol";
 import { readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
+import { OPENCU_CURRENT_UPSTREAM } from "./computerUseRuntime.ts";
 
 export const HRP_SKILL_NAME = "hrp";
 
@@ -124,6 +125,10 @@ export function resolveIndexedPlugins(opts?: {
     aiBrowserEnabled = false;
     computerUseEnabled = false;
   }
+  return indexedPlugins(aiBrowserEnabled, computerUseEnabled);
+}
+
+function indexedPlugins(aiBrowserEnabled: boolean, computerUseEnabled: boolean): IndexedPluginSkillMeta[] {
   return [
     {
       id: "ai-browser",
@@ -143,7 +148,7 @@ export function resolveIndexedPlugins(opts?: {
       aliases: ["hrp cu", "herdr-pocket cu"],
       configKey: "plugins.computerUse",
       enabled: computerUseEnabled,
-      summary: `Cross-platform native OS & Android ADB automation powered by ${OPENCU_UPSTREAM.name} (${OPENCU_UPSTREAM.license})`,
+      summary: `Cross-platform native OS & Android ADB automation powered by ${OPENCU_CURRENT_UPSTREAM.name} (${OPENCU_CURRENT_UPSTREAM.license})`,
       referenceFile: "reference/plugin-computer-use.md",
       verbs: DEFAULT_COMPUTER_USE_VERBS,
     },
@@ -154,7 +159,13 @@ export function resolveIndexedPlugins(opts?: {
 const DISCOVERY_DESCRIPTION =
   "Use hrp for cross-pane or cross-device collaboration in Herdr Pocket. Use enabled AI Browser for web page actions and DOM checks, and OpenCU for native desktop apps or Android. Do NOT trigger for general coding, shell tasks, file edits or web search.";
 
+const PEER_DISCOVERY = "- For current-tab pointers only, use `hrp peers --ai` (silent when alone). Recheck `hrp where` after a layout or session change. A read pointer never authorizes delivery.";
+
 export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): string {
+  return stampSkill(renderIndexBody(plugins));
+}
+
+function renderIndexBody(plugins: readonly IndexedPluginSkillMeta[]): string {
   const pluginRows = plugins.map((p) => {
     const status = p.enabled ? "enabled" : "disabled";
     const intent =
@@ -181,6 +192,7 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
     "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
     "",
     "## Quick Spatial & Peer Routing",
+    PEER_DISCOVERY,
     "- Locate yourself or inspect this tab: use `hrp where`. Grow or rearrange it with `hrp split --panes N` or `hrp tab rebalance`. Inspect context with `hrp agents read <pointer>`. Reading does not contact the colleague.",
     "- Share blockers and verified results promptly with `hrp agents tell <target> <text>` (auto-steers busy peers, `--interrupt`/`--mode restart` interrupts first). Reply with `hrp agents reply <id> <text>`.",
     "- For recovery, verify the exact key and `isShell` or `exitedToShell` via `hrp --json agents list --all`. Use `hrp agents send --raw <key> 'codex resume <session-id>'` only for the intended shell and known session. Check the agent is back before using `tell`.",
@@ -208,6 +220,7 @@ function renderPlatformReferenceMd(): string {
     "Use `--ai` (default when piped) or `--json` for structured, low-token output.",
     "",
     "## Spatial Tab Location, Split & Rebalance (Bound Tab Only)",
+    PEER_DISCOVERY,
     "All three commands operate ONLY on your bound tab (never the desktop foreground tab) and fail closed with `UNBOUND_INSTANCE` if identity is ambiguous.",
     "- `hrp where` / `hrp where --json` — inspect your bound device/space/tab/pane, visible pane count, ASCII 2D grid, normalized rects, and peers (with opaque `threadPointer`s).",
     "- `hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS] [--dry-run] [--request-id ID]` — grow your bound tab to `TOTAL` equal-area `1/N` panes (`TOTAL` includes existing panes; new panes default to empty shells; `--harness` applies ONLY to newly created panes; never shrinks or closes existing panes).",
@@ -314,7 +327,7 @@ function renderComputerUsePluginReferenceMd(plugin: IndexedPluginSkillMeta): str
   return [
     "# Computer Use Plugin (`reference/plugin-computer-use.md`)",
     "",
-    `> Powered by **[${OPENCU_UPSTREAM.name}](${OPENCU_UPSTREAM.repoUrl})** (v${OPENCU_UPSTREAM.version}, **${OPENCU_UPSTREAM.license} License**, ${OPENCU_UPSTREAM.author})`,
+    `> Powered by **[${OPENCU_CURRENT_UPSTREAM.name}](${OPENCU_CURRENT_UPSTREAM.repoUrl})** (v${OPENCU_CURRENT_UPSTREAM.version}, **${OPENCU_CURRENT_UPSTREAM.license} License**, ${OPENCU_CURRENT_UPSTREAM.author})`,
     "",
     "Unified prefix: `hrp plugin computer-use <verb>` (core alias: `hrp cu`).",
     statusLine,
@@ -412,6 +425,7 @@ export function renderHrpSkillBundle(opts?: {
     }
   }
   references["reference/catalog.md"] = renderCatalogReferenceMd(plugins);
+  for (const [name, text] of Object.entries(references)) references[name] = stampSkill(text);
 
   const referenceFiles = Object.keys(references).sort();
   return {
@@ -490,85 +504,28 @@ export function parseSkillHarnesses(
   return out;
 }
 
-function isManagedRefFile(fileName: string): boolean {
-  return fileName === "platform.md" || fileName === "catalog.md" || /^plugin-[a-z0-9_-]+\.md$/i.test(fileName);
-}
-
-function isTargetBundleUpToDate(skillDir: string, bundle: HrpSkillBundle): boolean {
-  const skillMdPath = join(skillDir, "SKILL.md");
-  try {
-    if (!existsSync(skillMdPath) || readFileSync(skillMdPath, "utf8") !== bundle.skillMd) {
-      return false;
-    }
-    for (const [relPath, expected] of Object.entries(bundle.references)) {
-      const fullPath = join(skillDir, relPath);
-      if (!existsSync(fullPath) || readFileSync(fullPath, "utf8") !== expected) {
-        return false;
-      }
-    }
-    // Check if any stale managed reference file remains
-    const refDir = join(skillDir, "reference");
-    if (existsSync(refDir)) {
-      const expectedBasenames = new Set(bundle.referenceFiles.map((f) => f.replace(/^reference\//, "")));
-      for (const name of readdirSync(refDir)) {
-        if (isManagedRefFile(name) && !expectedBasenames.has(name)) {
-          return false;
-        }
-      }
-    }
-    return true;
-  } catch {
+// Migrate only a byte-exact pre-checksum bundle (including its plugin states).
+// Keeping the old frontmatter but changing the body is a user edit.
+function legacyDocument(name: string, content: string): boolean {
+  const previous = (text: string) => text.replace(PEER_DISCOVERY + "\n", "");
+  const normalized = content.replaceAll("\r\n", "\n");
+  if (name === "reference/platform.md") return normalized === previous(renderPlatformReferenceMd());
+  const states = [false, true];
+  const variants = [[], ...states.flatMap(browser => states.map(cu => indexedPlugins(browser, cu)))];
+  return variants.some(plugins => {
+    if (name === "SKILL.md") return normalized === previous(renderIndexBody(plugins));
+    if (name === "reference/catalog.md") return normalized === renderCatalogReferenceMd(plugins);
+    const plugin = plugins.find(p => p.referenceFile === name);
+    if (!plugin) return false;
+    if (plugin.id === "ai-browser") return normalized === renderBrowserPluginReferenceMd(plugin);
+    if (plugin.id === "computer-use") return normalized === renderComputerUsePluginReferenceMd(plugin);
     return false;
-  }
+  });
 }
 
-function writeBundleToSkillDir(skillDir: string, bundle: HrpSkillBundle): boolean {
-  let changed = false;
-  const skillMdPath = join(skillDir, "SKILL.md");
-  mkdirSync(skillDir, { recursive: true });
-  let curSkill: string | null = null;
-  try {
-    if (existsSync(skillMdPath)) curSkill = readFileSync(skillMdPath, "utf8");
-  } catch {
-    curSkill = null;
-  }
-  if (curSkill !== bundle.skillMd) {
-    writeFileSync(skillMdPath, bundle.skillMd, "utf8");
-    changed = true;
-  }
-
-  const refDir = join(skillDir, "reference");
-  mkdirSync(refDir, { recursive: true });
-  const expectedBasenames = new Set<string>();
-  for (const [relPath, content] of Object.entries(bundle.references)) {
-    const fullPath = join(skillDir, relPath);
-    expectedBasenames.add(relPath.replace(/^reference\//, ""));
-    let cur: string | null = null;
-    try {
-      if (existsSync(fullPath)) cur = readFileSync(fullPath, "utf8");
-    } catch {
-      cur = null;
-    }
-    if (cur !== content) {
-      mkdirSync(dirname(fullPath), { recursive: true });
-      writeFileSync(fullPath, content, "utf8");
-      changed = true;
-    }
-  }
-
-  // Remove stale managed reference files that are no longer part of the bundle
-  try {
-    for (const name of readdirSync(refDir)) {
-      if (isManagedRefFile(name) && !expectedBasenames.has(name)) {
-        unlinkSync(join(refDir, name));
-        changed = true;
-      }
-    }
-  } catch {
-    // ignore cleanup errors
-  }
-
-  return changed;
+function owned(name: string, content: string): boolean {
+  if (name === "SKILL.md" && !/^---\r?\nname: hrp\r?\n/.test(content)) return false;
+  return ownedSkill(content, () => legacyDocument(name, content));
 }
 
 export interface HrpSkillTargetStatus {
@@ -606,7 +563,8 @@ export function getHrpSkillStatus(opts?: {
     if (!existsSync(path)) {
       return { harness, path, installed: false, upToDate: false };
     }
-    const upToDate = isTargetBundleUpToDate(dirname(path), bundle);
+    let upToDate = false;
+    try { upToDate = inspectSkill(homeDir, dirname(path), bundle, owned) === "unchanged"; } catch { /* inaccessible */ }
     return { harness, path, installed: true, upToDate };
   });
   return {
@@ -629,22 +587,16 @@ export function installHrpSkill(opts?: {
   lines: number;
   referenceFiles: string[];
   indexedPlugins: Array<{ id: string; cliName: string; prefix: string; enabled: boolean }>;
-  targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" }>;
+  targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" | "skipped_custom" }>;
 } {
   const homeDir = resolveSkillHome(opts?.homeDir);
   const harnesses = parseSkillHarnesses(opts?.harness, { homeDir, mode: "install" });
   const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
-  const targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" }> = [];
+  const targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" | "skipped_custom" }> = [];
   for (const harness of harnesses) {
     const path = skillTargetPath(harness, homeDir);
-    const skillDir = dirname(path);
-    const existed = existsSync(path);
-    if (existed && isTargetBundleUpToDate(skillDir, bundle)) {
-      targets.push({ harness, path, status: "unchanged" });
-      continue;
-    }
-    writeBundleToSkillDir(skillDir, bundle);
-    targets.push({ harness, path, status: existed ? "updated" : "installed" });
+    const status = syncSkill(homeDir, dirname(path), bundle, owned, "install");
+    if (status !== "skipped") targets.push({ harness, path, status });
   }
   return {
     name: bundle.name,
@@ -679,17 +631,8 @@ export function syncHrpSkill(opts?: {
   const targets: Array<{ harness: HrpSkillHarness; path: string; status: "updated" | "unchanged" | "skipped" }> = [];
   for (const harness of harnesses) {
     const path = skillTargetPath(harness, homeDir);
-    if (!existsSync(path)) {
-      targets.push({ harness, path, status: "skipped" });
-      continue;
-    }
-    const skillDir = dirname(path);
-    if (isTargetBundleUpToDate(skillDir, bundle)) {
-      targets.push({ harness, path, status: "unchanged" });
-      continue;
-    }
-    writeBundleToSkillDir(skillDir, bundle);
-    targets.push({ harness, path, status: "updated" });
+    const status = syncSkill(homeDir, dirname(path), bundle, owned, "sync");
+    targets.push({ harness, path, status: status === "updated" || status === "unchanged" ? status : "skipped" });
   }
   return {
     name: bundle.name,
@@ -711,38 +654,8 @@ export function uninstallHrpSkill(opts?: {
   const targets: Array<{ harness: HrpSkillHarness; path: string; removed: boolean }> = [];
   for (const harness of harnesses) {
     const path = skillTargetPath(harness, homeDir);
-    const skillDir = dirname(path);
-    const refDir = join(skillDir, "reference");
-    let removedAny = false;
-
-    if (existsSync(path)) {
-      unlinkSync(path);
-      removedAny = true;
-    }
-
-    if (existsSync(refDir)) {
-      try {
-        for (const name of readdirSync(refDir)) {
-          if (isManagedRefFile(name)) {
-            unlinkSync(join(refDir, name));
-            removedAny = true;
-          }
-        }
-        if (readdirSync(refDir).length === 0) rmdirSync(refDir);
-      } catch {
-        // leave non-empty or busy directory intact
-      }
-    }
-
-    if (existsSync(skillDir)) {
-      try {
-        if (readdirSync(skillDir).length === 0) rmdirSync(skillDir);
-      } catch {
-        // leave directory if non-empty or busy
-      }
-    }
-
-    targets.push({ harness, path, removed: removedAny });
+    const { removed } = removeSkill(homeDir, dirname(path), owned);
+    targets.push({ harness, path, removed });
   }
   return {
     name: HRP_SKILL_NAME,
@@ -750,12 +663,6 @@ export function uninstallHrpSkill(opts?: {
     targets,
   };
 }
-
-/** Extra harness skill roots provisioned when `experimental.hrpAutoCollab` is enabled. */
-const EXTRA_AUTO_COLLAB_SKILL_DIRS: ReadonlyArray<{ id: string; rootRel: string; skillsRel: string }> = [
-  { id: "dsh", rootRel: ".dsh", skillsRel: join(".dsh", "skills", HRP_SKILL_NAME) },
-  { id: "omp", rootRel: ".omp", skillsRel: join(".omp", "agent", "skills", HRP_SKILL_NAME) },
-];
 
 export interface SkillHarnessSpec {
   id: string;
@@ -773,12 +680,9 @@ export const ALL_SKILL_HARNESS_SPECS: readonly SkillHarnessSpec[] = [
   { id: "omp", rootRel: ".omp", skillsSegments: [".omp", "agent", "skills", HRP_SKILL_NAME] },
 ];
 
-const MANAGED_HRP_SKILL_HEADER_RE =
-  /^---\r?\nname: hrp\r?\ndescription: [^\r\n]+\r?\n---\r?\n\r?\n# hrp — Dynamic Index Skill\r?\n/;
-
-/** Returns true only when `content` carries the exact generated Herdr Pocket `hrp` Skill header. */
+/** A generated header alone is not proof that the user left the file untouched. */
 export function isManagedHrpSkillContent(content: string): boolean {
-  return MANAGED_HRP_SKILL_HEADER_RE.test(content);
+  return owned("SKILL.md", content);
 }
 
 /** Resolves a harness root and `SKILL.md` path using either POSIX or Windows path conventions. */
@@ -907,13 +811,11 @@ export function getHrpSkillStatusReport(opts?: {
     let upToDate = false;
 
     try {
-      if (existsSync(path) && lstatSync(path).isFile()) {
-        const content = readFileSync(path, "utf8");
-        installed = true;
-        managed = isManagedHrpSkillContent(content);
-        custom = !managed;
-        upToDate = managed && isTargetBundleUpToDate(skillDir, bundle);
-      }
+      const status = inspectSkill(homeDir, skillDir, bundle, owned);
+      installed = status !== "skipped";
+      custom = status === "skipped_custom";
+      managed = installed && !custom;
+      upToDate = status === "unchanged";
     } catch {
       // Unreadable or non-file SKILL.md target is reported as not installed rather than crashing.
     }
@@ -1004,28 +906,8 @@ export function installHrpSkillForDetectedHarnesses(opts?: {
     const skillDir = join(homeDir, ...spec.skillsSegments);
     const path = join(skillDir, "SKILL.md");
     try {
-      const existed = existsSync(path);
-      if (existed) {
-        if (!lstatSync(path).isFile()) {
-          targets.push({ harness: spec.id, path, status: "error", error: "SKILL.md path is not a regular file" });
-          continue;
-        }
-        const current = readFileSync(path, "utf8");
-        if (!isManagedHrpSkillContent(current)) {
-          targets.push({ harness: spec.id, path, status: "skipped_custom" });
-          continue;
-        }
-        if (isTargetBundleUpToDate(skillDir, bundle)) {
-          targets.push({ harness: spec.id, path, status: "unchanged" });
-          continue;
-        }
-        writeBundleToSkillDir(skillDir, bundle);
-        targets.push({ harness: spec.id, path, status: "updated" });
-        continue;
-      }
-
-      writeBundleToSkillDir(skillDir, bundle);
-      targets.push({ harness: spec.id, path, status: "installed" });
+      const status = syncSkill(homeDir, skillDir, bundle, owned, "install");
+      if (status !== "skipped") targets.push({ harness: spec.id, path, status });
     } catch (err) {
       targets.push({
         harness: spec.id,
@@ -1080,39 +962,11 @@ export function uninstallManagedHrpSkills(opts?: {
   for (const spec of selected) {
     const skillDir = join(homeDir, ...spec.skillsSegments);
     const path = join(skillDir, "SKILL.md");
-    const refDir = join(skillDir, "reference");
-    let removed = false;
-    let skippedCustom = false;
-
     try {
-      if (existsSync(path) && lstatSync(path).isFile()) {
-        const content = readFileSync(path, "utf8");
-        if (!isManagedHrpSkillContent(content)) {
-          targets.push({ harness: spec.id, path, removed: false, skippedCustom: true });
-          continue;
-        }
-        unlinkSync(path);
-        removed = true;
-      }
-
-      if (existsSync(refDir)) {
-        for (const name of readdirSync(refDir)) {
-          if (isManagedRefFile(name)) {
-            unlinkSync(join(refDir, name));
-            removed = true;
-          }
-        }
-        if (readdirSync(refDir).length === 0) rmdirSync(refDir);
-      }
-
-      if (existsSync(skillDir) && readdirSync(skillDir).length === 0) {
-        rmdirSync(skillDir);
-      }
+      targets.push({ harness: spec.id, path, ...removeSkill(homeDir, skillDir, owned) });
     } catch {
-      // leave busy or inaccessible directory intact
+      targets.push({ harness: spec.id, path, removed: false, skippedCustom: false });
     }
-
-    targets.push({ harness: spec.id, path, removed, skippedCustom });
   }
 
   return {
@@ -1125,23 +979,16 @@ export function uninstallManagedHrpSkills(opts?: {
 
 /** Automatic sync owns generated indexes only. Explicit CLI installation stays separate. */
 function syncManagedTargets(homeDir: string, bundle: HrpSkillBundle, provision: boolean) {
-  const targets = [
-    ...parseSkillHarnesses(undefined, { homeDir, mode: provision ? "install" : "sync" })
-      .map((id) => ({ id, dir: skillDirPath(id, homeDir) })),
-    ...EXTRA_AUTO_COLLAB_SKILL_DIRS.filter((extra) => existsSync(join(homeDir, extra.rootRel)))
-      .map(({ id, skillsRel }) => ({ id, dir: join(homeDir, skillsRel) })),
-  ];
   const installedTargets: string[] = [];
   let updatedCount = 0;
-  for (const { id, dir } of targets) {
+  for (const spec of ALL_SKILL_HARNESS_SPECS) {
+    const { rootDir, skillDir } = resolveSkillHarnessPaths(spec, homeDir);
+    if (spec.id !== "agents" && !existsSync(rootDir)) continue;
     try {
-      const file = join(dir, "SKILL.md");
-      if (existsSync(file)) {
-        // An unrelated hand-written skill may use the same short name.
-        if (!isManagedHrpSkillContent(readFileSync(file, "utf8"))) continue;
-      } else if (!provision) continue;
-      if (!isTargetBundleUpToDate(dir, bundle) && writeBundleToSkillDir(dir, bundle)) updatedCount++;
-      installedTargets.push(id);
+      const status = syncSkill(homeDir, skillDir, bundle, owned, provision ? "install" : "refresh");
+      if (status === "skipped" || status === "skipped_custom") continue;
+      if (status !== "unchanged") updatedCount++;
+      installedTargets.push(spec.id);
     } catch {
       // One inaccessible harness must not prevent the others from seeing a plugin change.
     }

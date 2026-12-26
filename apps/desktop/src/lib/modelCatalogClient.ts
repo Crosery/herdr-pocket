@@ -25,6 +25,8 @@ import { liveStore } from "./store";
 const CACHE_TTL_MS = 60_000;
 const TRANSIENT_FALLBACK_TTL_MS = 10_000;
 const REMOTE_RACE_MS = 800;
+/** Bounded TTL for optimistic post-switch model override so reverting B -> A in terminal never sticks forever. */
+export const MODEL_OVERRIDE_TTL_MS = 12_000;
 
 interface CacheEntry {
   at: number;
@@ -45,7 +47,7 @@ const inflightRequests = new Map<string, Promise<AgentModelsResult>>();
 const MULTI_PROVIDER_HARNESSES = new Set(["omp", "pi", "opencode", "hermes", "aider", "goose"]);
 
 export interface ModelCatalogDeps {
-  rpcCall: (deviceId: string, agentKey: string) => Promise<AgentModelsResult>;
+  rpcCall: (deviceId: string, agentKey: string, opts?: { force?: boolean }) => Promise<AgentModelsResult>;
   isTauri: () => boolean;
   getLocalHostId: () => Promise<string | null>;
   invokeLocalAgentModels: (params: {
@@ -57,8 +59,9 @@ export interface ModelCatalogDeps {
 }
 
 const defaultDeps: ModelCatalogDeps = {
-  rpcCall: async (deviceId, agentKey) => {
-    const { rpcCall } = await import("./relay");
+  rpcCall: async (deviceId, agentKey, opts) => {
+    const { readCoalescer, rpcCall } = await import("./relay");
+    if (opts?.force) readCoalescer.clearMethod(deviceId, "agent.models");
     return rpcCall(deviceId, "agent.models", { agent: agentKey });
   },
   isTauri,
@@ -520,6 +523,7 @@ export async function fetchAgentModelsWithFallback(
     hasReasoningEvents?: boolean;
     remoteRaceMs?: number;
     onUpdate?: (res: AgentModelsResult) => void;
+    onRpcError?: (err: unknown) => void;
     deps?: Partial<ModelCatalogDeps>;
   } = {},
 ): Promise<AgentModelsResult> {
@@ -557,7 +561,7 @@ export async function fetchAgentModelsWithFallback(
       hasReasoningEvents: opts.hasReasoningEvents,
       thinkingLevel: agent.thinkingLevel,
     });
-    const rpcPromise = deps.rpcCall(agent.deviceId, agent.key);
+    const rpcPromise = deps.rpcCall(agent.deviceId, agent.key, { force: opts.force });
 
     if (!deps.isTauri()) {
       let base: AgentModelsResult;
@@ -569,7 +573,10 @@ export async function fetchAgentModelsWithFallback(
           opts.hasReasoningEvents,
         );
       } catch (err) {
-        if (!isUnsupportedRpcError(err)) usedTransientLocal = true;
+        if (!isUnsupportedRpcError(err)) {
+          usedTransientLocal = true;
+          opts.onRpcError?.(err);
+        }
         base = synth;
       }
       return enrichResultFromTerminalTail(base, agent, deps, opts.hasReasoningEvents);
@@ -599,7 +606,10 @@ export async function fetchAgentModelsWithFallback(
       try {
         rpcRes = normalizeAgentModelsResult(await rpcPromise, agent);
       } catch (err) {
-        if (!isUnsupportedRpcError(err)) usedTransientLocal = true;
+        if (!isUnsupportedRpcError(err)) {
+          usedTransientLocal = true;
+          opts.onRpcError?.(err);
+        }
       }
 
       if (rpcRes && rpcRes.models.length > 0) {
@@ -652,6 +662,7 @@ export async function fetchAgentModelsWithFallback(
 
     if (outcome.kind === "err" && !isUnsupportedRpcError(outcome.err)) {
       usedTransientLocal = true;
+      opts.onRpcError?.(outcome.err);
     }
 
     if (outcome.kind === "timeout") {
@@ -763,7 +774,9 @@ export function computeAutoAgentModelMeta(
       currentThinking?: string;
       fallbackThinkingCandidate?: string;
       modelRoles?: Record<string, string>;
+      expiresAt?: number;
     } | null;
+    now?: number;
     hasReasoningEvents?: boolean;
     thinkingLevel?: string;
     transcriptTurnModel?: string;
@@ -789,7 +802,11 @@ export function computeAutoAgentModelMeta(
   }
 
   const activeFetched = opts.fetched ? normalizeAgentModelsResult(opts.fetched, agent) : null;
-  const activeOverride = opts.override ?? null;
+  const nowMs = opts.now ?? Date.now();
+  const activeOverride =
+    opts.override && (opts.override.expiresAt === undefined || nowMs < opts.override.expiresAt)
+      ? opts.override
+      : null;
   const hasReasoningEvents = opts.hasReasoningEvents;
   const explicitThinkingLevel = opts.thinkingLevel?.trim() || agent.thinkingLevel?.trim() || undefined;
   const safeAgentModel = sanitizePlausibleModelId(agent.model);
@@ -909,6 +926,7 @@ export function useAutoAgentModelMeta(
     currentThinking?: string;
     fallbackThinkingCandidate?: string;
     modelRoles?: Record<string, string>;
+    expiresAt?: number;
   } | null>(null);
 
   const [rev, setRev] = useState(0);
@@ -916,14 +934,20 @@ export function useAutoAgentModelMeta(
   useEffect(() => {
     setOverride((prev) => {
       if (!prev || prev.key !== binding) return null;
+      if (prev.expiresAt !== undefined && Date.now() >= prev.expiresAt) return null;
       const modelChanged = Boolean(agent.model) && agent.model !== prev.baseModel;
       const thinkingChanged = Boolean(agent.thinkingLevel) && agent.thinkingLevel !== prev.baseThinking;
-      if (modelChanged || thinkingChanged) {
-        return null;
-      }
-      return prev;
+      return modelChanged || thinkingChanged ? null : prev;
     });
   }, [binding, agent.key, agent.model, agent.thinkingLevel]);
+
+  useEffect(() => {
+    if (!override?.expiresAt) return;
+    const remain = override.expiresAt - Date.now();
+    if (remain <= 0) { setOverride(null); return; }
+    const timer = setTimeout(() => { setOverride((prev) => (prev === override ? null : prev)); }, remain);
+    return () => clearTimeout(timer);
+  }, [override]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -947,19 +971,14 @@ export function useAutoAgentModelMeta(
     void fetchAgentModelsWithFallback(agent, peers, {
       force,
       hasReasoningEvents,
-      onUpdate: (res) => {
-        if (alive) setFetched({ key: binding, res });
-      },
-    }).then((res) => {
-      if (alive) setFetched({ key: binding, res });
-    });
-    return () => {
-      alive = false;
-    };
+      onUpdate: (res) => { if (alive) setFetched({ key: binding, res }); },
+    }).then((res) => { if (alive) setFetched({ key: binding, res }); });
+    return () => { alive = false; };
   }, [binding, agent.key, agent.deviceId, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.source, agent.isShell, enabled, hasReasoningEvents, rev]);
 
   const refresh = useCallback(() => {
     invalidateModelCatalogCache(agent.key);
+    setOverride((prev) => (prev?.key === binding ? null : prev));
     setRev((n) => n + 1);
   }, [agent.key, binding]);
 
@@ -968,28 +987,12 @@ export function useAutoAgentModelMeta(
       patchCachedAgentModelMeta(agent.key, patch, binding);
       setOverride((prev) => {
         const sameKey = prev?.key === binding;
-        const nextModel = patch.currentModel
-          ? stripModelEffortSuffix(patch.currentModel)
-          : sameKey
-            ? prev.currentModel
-            : undefined;
+        const nextModel = patch.currentModel ? stripModelEffortSuffix(patch.currentModel) : sameKey ? prev.currentModel : undefined;
         const explicitThinking = patch.currentThinking?.trim().toLowerCase() || undefined;
-        const nextThinking = explicitThinking
-          ? explicitThinking
-          : patch.currentModel
-            ? undefined
-            : sameKey
-              ? prev.currentThinking
-              : undefined;
-        const nextFallbackCandidate = explicitThinking
-          ? undefined
-          : patch.currentModel
-            ? sameKey
-              ? (prev.currentThinking ?? prev.fallbackThinkingCandidate)
-              : undefined
-            : sameKey
-              ? prev.fallbackThinkingCandidate
-              : undefined;
+        const nextThinking = explicitThinking ? explicitThinking : patch.currentModel ? undefined : sameKey ? prev.currentThinking : undefined;
+        const nextFallbackCandidate = explicitThinking ? undefined : patch.currentModel
+          ? sameKey ? (prev.currentThinking ?? prev.fallbackThinkingCandidate) : undefined
+          : sameKey ? prev.fallbackThinkingCandidate : undefined;
         return {
           key: binding,
           baseModel: agent.model,
@@ -997,11 +1000,8 @@ export function useAutoAgentModelMeta(
           currentModel: nextModel,
           currentThinking: nextThinking,
           fallbackThinkingCandidate: nextFallbackCandidate === "persistent" ? undefined : nextFallbackCandidate,
-          modelRoles: patch.modelRoles
-            ? { ...(sameKey ? prev.modelRoles : undefined), ...patch.modelRoles }
-            : sameKey
-              ? prev.modelRoles
-              : undefined,
+          modelRoles: patch.modelRoles ? { ...(sameKey ? prev.modelRoles : undefined), ...patch.modelRoles } : sameKey ? prev.modelRoles : undefined,
+          expiresAt: Date.now() + MODEL_OVERRIDE_TTL_MS,
         };
       });
     },

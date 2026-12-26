@@ -1,62 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { Terminal as XTerm, type IMarker } from "@xterm/xterm";
-import {
-  isInteractiveResizeActive,
-  isSplitMotionActive,
-  onInteractiveResizeSettled,
-  onSplitMotionSettled,
-  proposeGridFast,
-} from "../shell/splitMotion";
+import { isInteractiveResizeActive, isSplitMotionActive, onInteractiveResizeSettled, onSplitMotionSettled, proposeGridFast } from "../shell/splitMotion";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
-import {
-  LARGE_PUT_LIMITS,
-  PUT_LIMITS,
-  applyRows,
-  configKeySpec,
-  createRotatingUtf8StreamDecoder,
-  utf8Decode,
-  type Agent,
-  type TerminalDisplay,
-} from "@herdr-pocket/protocol";
+import { LARGE_PUT_LIMITS, PUT_LIMITS, applyRows, configKeySpec, createRotatingUtf8StreamDecoder, utf8Decode, type Agent, type TerminalDisplay } from "@herdr-pocket/protocol";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
-import {
-  computeExactTerminalGrid,
-  getCachedActiveTerminalPaneBox,
-  recordActiveTerminalPaneBox,
-  recordMeasuredTerminalCellCss,
-} from "../lib/terminalGrid";
-import {
-  COMPOSITION_FINALIZE_DELAY_MS,
-  attachTerminalImeBridge,
-  chunkTerminalInputPayload,
-  isImeKeyEvent,
-  patchXtermCompositionHelper,
-  shouldResetTerminalImeOnKeyDown,
-  type XtermCompositionHelperLike,
-} from "../lib/terminalIme";
-import {
-  computeVerticalCenterMarginPx,
-  createTerminalWheelController,
-  focusTerminalWithoutScroll,
-  isTerminalBareModifierKey,
-  isTerminalMouseReport,
-  isTerminalNonInputReport,
-  isTerminalRendererReady,
-  measureTerminalCellCss,
-  needsTerminalBottomSnap,
-  paintTerminalViewportImmediate,
-  reconcileTerminalBottomSticky,
-  resolveLiveResizeContentWidth,
-  snapTerminalViewportImmediate,
-  wakeTerminalRendererImmediate,
-} from "../lib/terminalScroll";
+import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
+import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
+import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import {
   shouldReportTerminalLayoutJump,
   trackTerminalImeEvent,
@@ -127,23 +84,10 @@ function releaseTermSearchClass(el: Element | null, token: symbol): void {
 }
 
 const TERM_SEARCH_TOGGLE_BASE: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  justifyContent: "center",
-  height: 22,
-  minWidth: 22,
-  padding: "0 4px",
-  borderRadius: 5,
-  border: "1px solid transparent",
-  background: "transparent",
-  color: "var(--muted)",
-  fontFamily: "var(--font-mono)",
-  fontSize: "calc(11px * var(--ts, 1))",
-  fontWeight: 600,
-  lineHeight: 1,
-  cursor: "pointer",
-  whiteSpace: "nowrap",
-  flex: "none",
+  display: "inline-flex", alignItems: "center", justifyContent: "center", height: 22, minWidth: 22, padding: "0 4px",
+  borderRadius: 5, border: "1px solid transparent", background: "transparent", color: "var(--muted)",
+  fontFamily: "var(--font-mono)", fontSize: "calc(11px * var(--ts, 1))", fontWeight: 600, lineHeight: 1,
+  cursor: "pointer", whiteSpace: "nowrap", flex: "none",
 };
 
 const TERM_SEARCH_TOGGLE_ACTIVE: CSSProperties = {
@@ -153,21 +97,8 @@ const TERM_SEARCH_TOGGLE_ACTIVE: CSSProperties = {
   color: "var(--accent, var(--accent-text))",
 };
 export { extractPromptCommandFromXterm };
-import {
-  endWorkspaceDrag,
-  hasPaneDrag,
-  hasPanelDrag,
-  hasTabDrag,
-  hasWorkspaceDrag,
-  readWorkspaceDrag,
-  resolveDropPath,
-} from "../lib/fileDrag";
-import {
-  collectDroppedFilesSafe,
-  readOsDraggedPaths,
-  shouldProbeNativeClipboardForPaste,
-  snapshotDroppedDataTransfer,
-} from "../lib/finderDrop";
+import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag, resolveDropPath } from "../lib/fileDrag";
+import { collectDroppedFilesSafe, readOsDraggedPaths, shouldProbeNativeClipboardForPaste, snapshotDroppedDataTransfer } from "../lib/finderDrop";
 import { clipboardAttachmentsToFiles, extractClipboardDataFiles } from "../lib/chatPasteBridge";
 import {
   buildTerminalFontFamily,
@@ -636,15 +567,80 @@ function hasDropFiles(dt: DataTransfer | null | undefined): boolean {
   return types.includes("Files") || types.includes("public.file-url");
 }
 
+type XtermRenderServiceLike = { _renderer?: { value?: { dimensions?: unknown } } | null; dimensions?: unknown };
+
+export function hasXtermRendererDims(term: unknown): boolean {
+  const core = (term as { _core?: { _renderService?: XtermRenderServiceLike } } | null | undefined)?._core;
+  const rs = core?._renderService;
+  if (!rs) return true;
+  if ("_renderer" in rs) return Boolean(rs._renderer?.value?.dimensions);
+  return true;
+}
+
+export function safeProposeDimensions(
+  fit: Pick<FitAddon, "proposeDimensions"> | null | undefined,
+  term: unknown,
+): { cols: number; rows: number } | undefined {
+  if (!fit || !hasXtermRendererDims(term)) return undefined;
+  try {
+    return fit.proposeDimensions();
+  } catch {
+    return undefined;
+  }
+}
+
+export function safeFitTerminal(fit: Pick<FitAddon, "fit"> | null | undefined, term: unknown): boolean {
+  if (!fit || !hasXtermRendererDims(term)) return false;
+  try {
+    fit.fit();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function safeResizeTerminal(term: Pick<XTerm, "resize"> | null | undefined, cols: number, rows: number): boolean {
+  if (!term || cols <= 0 || rows <= 0 || !hasXtermRendererDims(term)) return false;
+  try {
+    term.resize(cols, rows);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isBenignCanceledRejection(reason: unknown): boolean {
+  if (reason === "Canceled" || reason === "Cancelled") return true;
+  if (reason && typeof reason === "object") {
+    const r = reason as { name?: unknown; message?: unknown };
+    return r.name === "Canceled" || r.name === "Cancelled" || r.message === "Canceled" || r.message === "Cancelled";
+  }
+  return false;
+}
+
+let benignCanceledRejectionGuardInstalled = false;
+function ensureBenignCanceledRejectionGuard(): void {
+  if (benignCanceledRejectionGuardInstalled || typeof window === "undefined") return;
+  benignCanceledRejectionGuardInstalled = true;
+  window.addEventListener("unhandledrejection", (ev) => {
+    if (isBenignCanceledRejection(ev.reason)) ev.preventDefault();
+  });
+}
+
 function measureCellCss(hostEl: HTMLElement | null, term: XTerm): [number, number] {
-  return measureTerminalCellCss(hostEl, term);
+  if (!hasXtermRendererDims(term)) return [8, 16];
+  try {
+    return measureTerminalCellCss(hostEl, term);
+  } catch {
+    return [8, 16];
+  }
 }
 
 /** Centers residual vertical sub-row slack like herdr-app's terminal renderer without detaching overlays. */
 function centerScreenVerticalGap(hostEl: HTMLElement | null, term: XTerm): void {
   const screen = hostEl?.querySelector<HTMLElement>(".xterm-screen");
-  if (!hostEl || !screen || term.rows <= 0) return;
-  const [, cellH] = measureTerminalCellCss(hostEl, term);
+  if (!hostEl || !screen || term.rows <= 0 || !hasXtermRendererDims(term)) return;
+  const [, cellH] = measureCellCss(hostEl, term);
   const margin = computeVerticalCenterMarginPx(hostEl.clientHeight, screen.clientHeight, term.rows, cellH);
   const nextMargin = margin > 0 ? `${margin}px` : "";
   if (screen.style.marginTop !== nextMargin) {
@@ -662,6 +658,7 @@ export function TerminalSurface({
   focused?: boolean;
 }) {
   const toast = useToast();
+  ensureBenignCanceledRejectionGuard();
   const termCfg = useClientConfig().terminal;
   const themeChoice = settingsStore.use((s) => s.theme);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
@@ -1490,7 +1487,7 @@ export function TerminalSurface({
         return;
       }
       externalSizeOverrideRef.current = false;
-      fitRef.current?.fit();
+      safeFitTerminal(fitRef.current, term);
       if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
       refreshCachedCellSize(term);
       centerScreenVerticalGap(hostRef.current, term);
@@ -2161,9 +2158,9 @@ export function TerminalSurface({
       ) {
         return;
       }
-      const proposed = fitAddon.proposeDimensions();
+      const proposed = safeProposeDimensions(fitAddon, term);
       if (!proposed || proposed.cols !== term.cols || proposed.rows !== term.rows) {
-        fitAddon.fit();
+        safeFitTerminal(fitAddon, term);
       }
       if (w > 0 && h > 0) {
         lastFittedBox = { w, h };
@@ -3007,7 +3004,7 @@ export function TerminalSurface({
       const localConnId = localConnRef.current;
       if (localConnId) void localTermFocus(localConnId, true);
       if (!activeRef.current || !focusedRef.current) return;
-      const dims = fitAddon.proposeDimensions();
+      const dims = safeProposeDimensions(fitAddon, term);
       const pty = ptySizeRef.current;
       const diverged =
         externalSizeOverrideRef.current ||
@@ -4203,7 +4200,7 @@ export function TerminalSurface({
               if (evCols > 0 && evRows > 0 && (evCols !== term.cols || evRows !== term.rows)) {
                 ptySizeRef.current = { cols: evCols, rows: evRows };
                 ptySizeFromExternalRef.current = true;
-                term.resize(evCols, evRows);
+                safeResizeTerminal(term, evCols, evRows);
                 refreshCachedCellSize(term);
                 if (paneOwnsFocus() || windowOwnsActivePane()) {
                   reclaimAfterInitialRaw = true;
@@ -4223,7 +4220,7 @@ export function TerminalSurface({
               ptySizeFromExternalRef.current = true;
               lastResizeSigRef.current = "";
               externalSizeOverrideRef.current = true;
-              term.resize(evCols, evRows);
+              safeResizeTerminal(term, evCols, evRows);
               refreshCachedCellSize(term);
               scheduleOverlay();
             }
@@ -4464,7 +4461,7 @@ export function TerminalSurface({
             void native.localTermDetach(connId);
             return;
           }
-          const dims = fitAddon.proposeDimensions();
+          const dims = safeProposeDimensions(fitAddon, term);
           const wantCols = dims && dims.cols >= 20 ? dims.cols : reqCols;
           const wantRows = dims && dims.rows >= 5 ? dims.rows : reqRows;
           const ownsInitialSize = paneOwnsFocus() || windowOwnsActivePane();
@@ -4480,7 +4477,7 @@ export function TerminalSurface({
               // Parse pre-resolve history at `attRes` dimensions so wrapped lines & cursor-up rewrites stay aligned,
               // then reclaim the local pane's viewport dimensions once the snapshot commits.
               if (term.cols !== attRes.cols || term.rows !== attRes.rows) {
-                term.resize(attRes.cols, attRes.rows);
+                safeResizeTerminal(term, attRes.cols, attRes.rows);
                 if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
                 refreshCachedCellSize(term);
               }
@@ -4504,7 +4501,7 @@ export function TerminalSurface({
             } else if (ownsInitialSize) {
               ptySizeFromExternalRef.current = false;
               externalSizeOverrideRef.current = false;
-              fitAddon.fit();
+              safeFitTerminal(fitAddon, term);
               if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
               refreshCachedCellSize(term);
               centerScreenVerticalGap(hostEl, term);
@@ -4514,13 +4511,13 @@ export function TerminalSurface({
             } else {
               ptySizeFromExternalRef.current = true;
               externalSizeOverrideRef.current = true;
-              term.resize(attRes.cols, attRes.rows);
+              safeResizeTerminal(term, attRes.cols, attRes.rows);
               if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
               refreshCachedCellSize(term);
             }
           } else {
             if (term.cols !== wantCols || term.rows !== wantRows) {
-              fitAddon.fit();
+              safeFitTerminal(fitAddon, term);
               if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
               refreshCachedCellSize(term);
               centerScreenVerticalGap(hostEl, term);
@@ -4592,7 +4589,7 @@ export function TerminalSurface({
         splitter.reset();
         clearAllTerminalOverlays(false);
         term.reset();
-        fitAddon.fit();
+        safeFitTerminal(fitAddon, term);
         refreshCachedCellSize(term);
         centerScreenVerticalGap(hostEl, term);
         void connectLocal(0);
@@ -4638,7 +4635,7 @@ export function TerminalSurface({
             }
             flushPendingBytes();
             externalSizeOverrideRef.current = true;
-            term.resize(cols, rows);
+            if (hasXtermRendererDims(term)) term.resize(cols, rows);
             if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
             refreshCachedCellSize(term);
             scheduleOverlay();
@@ -4738,7 +4735,7 @@ export function TerminalSurface({
       const dimsChanged = grid.cols !== term.cols || grid.rows !== term.rows;
       if (dimsChanged) {
         const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-        term.resize(grid.cols, grid.rows);
+        safeResizeTerminal(term, grid.cols, grid.rows);
         if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
         lastResizeCostMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
         if (showHud && prevBox.w > 0 && prevBox.h > 0) {

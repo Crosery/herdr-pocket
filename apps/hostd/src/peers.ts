@@ -153,24 +153,33 @@ export function decidePeerDeliveryMode(opts: DecidePeerDeliveryModeOptions): Pee
 }
 
 export interface SelfHint {
+  /** Private control socket only. Environment-derived discovery hints, never authorization. */
+  generation?: string;
+  ptyOwner?: string;
+  remote?: boolean;
+  nativeSession?: string;
   terminal?: string;
   session?: string;
   cwd?: string;
   pid?: number;
   pane?: string;
 }
+/** Exact evidence must agree; process ancestry and generation receipts belong to the host. */
 export function identifySelf(agents: readonly Agent[], hint: SelfHint): Agent {
-  const found = agents.filter((a) =>
-    hint.terminal
-      ? a.key === hint.terminal || a.localId === hint.terminal
-      : hint.session
-        ? a.sessionKey === hint.session
-        : hint.pid
-          ? a.programPid === hint.pid
-          : !!hint.cwd && a.cwd === hint.cwd,
-  );
-  if (found.length !== 1) throw new Error(found.length ? "ambiguous agent identity" : "agent identity not found");
-  return found[0]!;
+  const only = (found: Agent[]) => {
+    if (found.length !== 1) throw new Error(found.length ? "ambiguous agent identity" : "agent identity not found");
+    return found[0]!;
+  };
+  if (hint.remote || hint.generation || hint.ptyOwner || hint.pane) throw new Error("host binding required");
+  let match = hint.terminal ? only(agents.filter(a => a.key === hint.terminal || a.localId === hint.terminal)) : undefined;
+  for (const key of [hint.session, hint.nativeSession]) {
+    if (!key) continue;
+    const session = only(agents.filter(a => a.sessionKey === key));
+    if (match && match !== session) throw new Error("conflicting instance markers");
+    match = session;
+  }
+  if (match) return match;
+  return only(agents.filter(a => hint.pid ? a.programPid === hint.pid : !!hint.cwd && a.cwd === hint.cwd));
 }
 export const peerRef = (a: Agent): PeerAgentRef => ({
   agent: a.key,

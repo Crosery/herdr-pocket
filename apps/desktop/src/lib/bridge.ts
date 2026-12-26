@@ -38,6 +38,8 @@ import {
 import { desktopSessionStore, type DesktopSessionStore } from "./sessionStore";
 import { clearVaultSession, readVaultSession, recognizeWebDevice, writeVaultSession } from "./h5Identity";
 import { logger } from "./log";
+import { isAgentAlertRecentlyNotified, markAgentAlertNotified, resetSoundEventGateForTest } from "./soundEventGate";
+export { isAgentAlertRecentlyNotified, markAgentAlertNotified };
 import { OPTIONAL_IMAGE_ATTR, resourceErrorLevel } from "./chatImages";
 import type { ElementGrabPayload } from "./browserAnnotations";
 
@@ -351,32 +353,11 @@ export interface SystemNotificationResult {
 }
 
 const RECENT_NOTIF_TTL_MS = 3500;
-const AGENT_ALERT_DEDUP_TTL_MS = 90_000;
 const recentNotifSentAt = new Map<string, number>();
-const recentAgentAlertAt = new Map<string, number>();
-
-export function markAgentAlertNotified(agentKey: string, category: string, now = Date.now()): void {
-  const key = `${agentKey}\0${category}`;
-  recentAgentAlertAt.set(key, now);
-  for (const [k, ts] of recentAgentAlertAt) {
-    if (now - ts > AGENT_ALERT_DEDUP_TTL_MS * 2) recentAgentAlertAt.delete(k);
-  }
-}
-
-export function isAgentAlertRecentlyNotified(
-  agentKey: string,
-  category: string,
-  windowMs = AGENT_ALERT_DEDUP_TTL_MS,
-  now = Date.now(),
-): boolean {
-  const key = `${agentKey}\0${category}`;
-  const prev = recentAgentAlertAt.get(key);
-  return prev !== undefined && now - prev < windowMs;
-}
 
 export function resetNotificationDedupForTest(): void {
   recentNotifSentAt.clear();
-  recentAgentAlertAt.clear();
+  resetSoundEventGateForTest();
 }
 
 /** Non-mutating peek for whether `key` is already inside the recent notification dedup window. */

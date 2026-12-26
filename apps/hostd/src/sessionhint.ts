@@ -18,52 +18,18 @@
  *   so it cannot pin the old session forever.
  */
 import { execFile } from "node:child_process";
-import { constants, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { constants, existsSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { cleanTitle } from "./util.ts";
 
-/** Parses the first JSON object in `s`, ignoring whatever follows it. */
-export function firstJsonObject(s: string): Record<string, unknown> | undefined {
-  try {
-    const parsed = JSON.parse(s) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
-  } catch {
-    /* fall through: trailing garbage */
-  }
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  const start = s.indexOf("{");
-  if (start < 0) return undefined;
-  for (let i = start; i < s.length; i++) {
-    const c = s[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inStr = false;
-      continue;
-    }
-    if (c === '"') inStr = true;
-    else if (c === "{") depth++;
-    else if (c === "}" && --depth === 0) {
-      try {
-        const parsed = JSON.parse(s.slice(start, i + 1)) as unknown;
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : undefined;
-      } catch {
-        return undefined;
-      }
-    }
-  }
-  return undefined;
-}
+import {
+  ID, firstJsonObject, readRegistrySync, readRegistry, boundedMap, readDescriptors, descriptorNumbers, ThreadNameIndex, LocalProbeQueue,
+  type RegistryEntry,
+} from "./sessionHintFiles.ts";
+export { firstJsonObject };
 
-const ID = /^[0-9A-Za-z][0-9A-Za-z_-]{7,}$/;
 const FLAGS = new Set(["--resume", "-r", "--session-id", "--session", "--continue-session"]);
 const CODEX_VALUE_FLAGS = new Set([
   "-c",
@@ -109,7 +75,6 @@ const DARWIN_LSOF_TIMEOUT_MS = 4_000;
 const DARWIN_LSOF_MAX_BUFFER = 8 * 1024 * 1024;
 const MAX_FD_SCAN = 2048;
 const MAX_LSOF_PATHS_PER_PID = 8_192;
-const MAX_CODEX_INDEX_BYTES = 4 * 1024 * 1024;
 /** Minimum cleaned thread-name length required before matching a Codex footer against `session_index.jsonl`. */
 const MIN_CODEX_THREAD_NAME_LEN = 6;
 /** Maximum same-name `session_index.jsonl` entries eligible for deterministic disambiguation. */
@@ -408,11 +373,9 @@ export function parseLsofFdOutput(stdout: string): Map<number, FdPathEntry[]> {
   return byPid;
 }
 
-function selectBestFdSession(
-  canon: FdSupportedHarness,
-  entries: ReadonlyArray<FdPathEntry>,
-  statFn: (path: string) => { mtimeMs: number },
-): string | undefined {
+type FdMatch = FdSessionMatch & FdPathEntry;
+
+function topFdMatches(canon: FdSupportedHarness, entries: readonly FdPathEntry[]): FdMatch[] | string | undefined {
   const matches: Array<FdSessionMatch & { target: string; fdNum: number }> = [];
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -439,6 +402,10 @@ function selectBestFdSession(
     return undefined;
   }
 
+  return topMatches;
+}
+
+function chooseFdTie(topMatches: FdMatch[], statFn: (path: string) => { mtimeMs: number }): string {
   let best = topMatches[0]!;
   let bestMtime = -1;
   let bestTs = extractFilenameTimestampMs(best.target);
@@ -526,11 +493,12 @@ export function extractSessionIdFromFdPath(
   return matchFdSessionPath(harness, targetPath)?.id;
 }
 
-interface ClaudePidCacheEntry {
-  mtimeMs: number;
-  size: number;
-  ino: number;
-  id: string;
+interface LocalOwner {
+  harness: FdSupportedHarness;
+  agentKey?: string;
+  processStartedAt?: number;
+  expiresAt?: number;
+  pending?: Promise<boolean>;
 }
 
 interface FdPidCacheEntry {
@@ -553,11 +521,16 @@ interface IgnoredArgvPin {
 
 export interface SessionHintKeyOptions {
   agentKey?: string;
+  processStartedAt?: number;
   ignoreArgvSessionPin?: boolean;
   screenSessionKey?: string;
 }
 
 export interface SessionHintsOptions {
+  /** Snapshot publishers opt into background disk probes and cache-only synchronous reads. */
+  onLocalHintsChanged?: () => void;
+  /** Optional OS boundary for an asynchronous descriptor scan. */
+  localDescriptors?: typeof readDescriptors;
   /** Override `process.platform` (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
   /** Override `/proc` root directory (defaults to `"/proc"`). */
@@ -1019,7 +992,12 @@ async function findCodexRolloutFiles(
 }
 
 export class SessionHints {
-  private cache = new Map<number, ClaudePidCacheEntry>();
+  private cache = new Map<number, RegistryEntry>();
+  private readonly owners = new Map<number, LocalOwner>();
+  private readonly localQueue?: LocalProbeQueue;
+  private readonly localDescriptors: typeof readDescriptors;
+  private readonly asyncStat: (path: string) => Promise<{ mtimeMs: number }>;
+  private readonly threadNames: ThreadNameIndex;
   private fdCache = new Map<number, FdPidCacheEntry>();
   private codexRolloutPathCache = new Map<string, string>();
   private darwinLsofInFlight: Promise<boolean> | null = null;
@@ -1047,6 +1025,10 @@ export class SessionHints {
   constructor(home?: string, opts?: SessionHintsOptions) {
     this.home = home ?? homedir();
     this.codexHome = (home === undefined && process.env.CODEX_HOME) || join(this.home, ".codex");
+    this.threadNames = new ThreadNameIndex(join(this.codexHome, "session_index.jsonl"), UUID_ONLY);
+    if (opts?.onLocalHintsChanged) this.localQueue = new LocalProbeQueue(opts.onLocalHintsChanged);
+    this.localDescriptors = opts?.localDescriptors ?? readDescriptors;
+    this.asyncStat = opts?.statSync ? async path => opts.statSync!(path) : path => stat(path);
     this.platform = opts?.platform ?? process.platform;
     this.procRoot = opts?.procRoot ?? "/proc";
     this.nowFn = opts?.now ?? Date.now;
@@ -1063,8 +1045,11 @@ export class SessionHints {
   /** Forces the next `claudeSession(pid)` and `fdSession(..., pid)` lookups to re-read from OS/disk. */
   invalidatePid(pid: number | undefined): void {
     if (pid) {
+      this.owners.delete(pid);
       this.cache.delete(pid);
       this.fdCache.delete(pid);
+      this.darwinLsofQueued.delete(pid);
+      this.darwinLsofQueuedForced.delete(pid);
       if (this.darwinLsofActive?.has(pid)) {
         this.darwinLsofInvalidated.add(pid);
       }
@@ -1080,8 +1065,7 @@ export class SessionHints {
     this.ignoredArgvByAgent.set(agentKey, { pid, argvId });
     if (pid) {
       this.ignoredArgvByPid.set(pid, argvId);
-      this.cache.delete(pid);
-      this.fdCache.delete(pid);
+      this.invalidatePid(pid);
     }
   }
 
@@ -1115,38 +1099,69 @@ export class SessionHints {
   /** Live Claude Code session id of process `pid`, from its registry file. */
   claudeSession(pid: number | undefined): string | undefined {
     if (!pid) return undefined;
-    const file = join(this.home, ".claude", "sessions", `${pid}.json`);
-    let mtimeMs: number;
-    let size: number;
-    let ino: number;
-    try {
-      const st = statSync(file);
-      mtimeMs = st.mtimeMs;
-      size = st.size;
-      ino = st.ino;
-    } catch {
-      this.cache.delete(pid);
-      return undefined;
+    if (this.localQueue) return this.cache.get(pid)?.value;
+    const entry = readRegistrySync(join(this.home, ".claude", "sessions", `${pid}.json`), pid, this.cache.get(pid));
+    if (entry) this.cache.set(pid, entry); else this.cache.delete(pid);
+    return entry?.value;
+  }
+
+  private async selectFd(canon: FdSupportedHarness, entries: readonly FdPathEntry[]): Promise<string | undefined> {
+    const hit = topFdMatches(canon, entries);
+    if (!Array.isArray(hit)) return hit;
+    const times = new Map<string, number>();
+    await boundedMap([...new Set(hit.map(m => m.target))], async path => {
+      const info = await this.asyncStat(path).catch(() => undefined);
+      times.set(path, info?.mtimeMs ?? -1);
+    });
+    return chooseFdTie(hit, path => ({ mtimeMs: times.get(path) ?? -1 }));
+  }
+
+  /** A replacement owner always gets a fresh token, even if the OS recycles a PID. */
+  refreshLocalHint(harness: string | undefined, pid: number | undefined, opts?: SessionHintKeyOptions): Promise<boolean> {
+    if (!this.localQueue || !pid || !Number.isInteger(pid) || pid <= 0) return Promise.resolve(false);
+    const canon = normalizeFdHarness(harness);
+    let owner = this.owners.get(pid);
+    if (owner && (owner.harness !== canon || (opts?.agentKey && owner.agentKey && owner.agentKey !== opts.agentKey)
+      || (opts?.processStartedAt && owner.processStartedAt && owner.processStartedAt !== opts.processStartedAt))) {
+      this.invalidatePid(pid);
+      owner = undefined;
     }
-    const hit = this.cache.get(pid);
-    if (hit && hit.mtimeMs === mtimeMs && hit.size === size && hit.ino === ino) return hit.id;
-    let id: string | undefined;
-    try {
-      const j = firstJsonObject(readFileSync(file, "utf8"));
-      // The file is keyed by pid, but pids get reused: trust it only for this process.
-      if (j && (j.pid === undefined || j.pid === pid) && typeof j.sessionId === "string" && ID.test(j.sessionId)) {
-        id = j.sessionId;
-      }
-    } catch {
-      id = undefined;
+    if (!canon) return Promise.resolve(false);
+    if (!owner) this.owners.set(pid, owner = { harness: canon });
+    if (opts?.agentKey) owner.agentKey = opts.agentKey;
+    if (opts?.processStartedAt) owner.processStartedAt = opts.processStartedAt;
+    if (this.platform !== "linux" && canon !== "claude") return Promise.resolve(false);
+    if (owner.pending) return owner.pending;
+    if (owner.expiresAt !== undefined && this.nowFn() < owner.expiresAt) return Promise.resolve(false);
+    const token = owner;
+    const flight = this.localQueue.enqueue(() => this.readLocal(pid, token)).finally(() => { token.pending = undefined; });
+    token.pending = flight;
+    return flight;
+  }
+
+  private async readLocal(pid: number, token: LocalOwner): Promise<boolean> {
+    const current = () => this.owners.get(pid) === token;
+    if (!current()) return false;
+    const canon = token.harness;
+    const previous = this.cache.get(pid)?.value ?? this.fdCache.get(pid)?.id;
+    const registry = canon === "claude"
+      ? await readRegistry(join(this.home, ".claude", "sessions", `${pid}.json`), pid, this.cache.get(pid)) : undefined;
+    if (!current()) return false;
+    let fd: string | undefined;
+    if (this.platform === "linux" && !registry) {
+      const entries = await this.localDescriptors(join(this.procRoot, String(pid), "fd"), MAX_FD_SCAN, current).catch(() => []);
+      if (!current()) return false;
+      fd = await this.selectFd(canon, entries);
     }
-    // EB-12: never cache parse failures / mid-write truncation so the next read recovers immediately.
-    if (id) {
-      this.cache.set(pid, { mtimeMs, size, ino, id });
-    } else {
-      this.cache.delete(pid);
+    if (!current()) return false;
+    if (registry) this.cache.set(pid, registry); else this.cache.delete(pid);
+    if (this.platform === "linux") {
+      if (fd) this.fdCache.set(pid, { harness: canon, id: fd, expiresAt: this.nowFn() + this.fdCacheTtlMs });
+      else this.fdCache.delete(pid);
     }
-    return id;
+    const next = registry?.value ?? this.fdCache.get(pid)?.id;
+    token.expiresAt = this.nowFn() + (registry || fd ? this.fdCacheTtlMs : this.fdMissTtlMs);
+    return next !== previous;
   }
 
   /**
@@ -1168,6 +1183,7 @@ export class SessionHints {
       return undefined;
     }
     if (this.platform !== "linux") return undefined;
+    if (this.localQueue) return cached?.harness === canon ? cached.id : undefined;
 
     if (cached && cached.harness === canon && nowMs < cached.expiresAt) {
       return cached.id;
@@ -1186,15 +1202,9 @@ export class SessionHints {
       return undefined;
     }
 
-    const fds = rawEntries
-      .filter((entry) => /^\d+$/.test(entry))
-      .map((entry) => ({ name: entry, num: Number.parseInt(entry, 10) }))
-      .sort((a, b) => a.num - b.num);
-
-    const limit = Math.min(fds.length, MAX_FD_SCAN);
+    const fds = descriptorNumbers(rawEntries, MAX_FD_SCAN);
     const entries: FdPathEntry[] = [];
-    for (let i = 0; i < limit; i++) {
-      const fd = fds[i]!;
+    for (const fd of fds) {
       let target: string;
       try {
         target = this.readlinkFn(join(fdDir, fd.name));
@@ -1203,7 +1213,8 @@ export class SessionHints {
       }
       entries.push({ target, fdNum: fd.num });
     }
-    const id = selectBestFdSession(canon, entries, this.fdStatFn);
+    const hit = topFdMatches(canon, entries);
+    const id = Array.isArray(hit) ? chooseFdTie(hit, this.fdStatFn) : hit;
 
     if (id) {
       if (this.fdCacheTtlMs > 0) {
@@ -1303,9 +1314,11 @@ export class SessionHints {
       const byPid = parseLsofFdOutput(stdout);
       const doneAt = this.nowFn();
       for (const [pid, canon] of batch) {
-        const prev = this.fdCache.get(pid);
+        if (this.darwinLsofInvalidated.has(pid)) continue;
         const entries = byPid.get(pid) ?? [];
-        const nextId = selectBestFdSession(canon, entries, this.fdStatFn);
+        const nextId = await this.selectFd(canon, entries);
+        if (this.darwinLsofInvalidated.has(pid) || (this.darwinLsofQueued.has(pid) && this.darwinLsofQueued.get(pid) !== canon)) continue;
+        const prev = this.fdCache.get(pid);
         const prevId = prev?.harness === canon ? prev.id : undefined;
         if (nextId !== prevId) changed = true;
         if (nextId) {
@@ -1327,6 +1340,7 @@ export class SessionHints {
     } catch {
       const doneAt = this.nowFn();
       for (const [pid, canon] of batch) {
+        if (this.darwinLsofInvalidated.has(pid)) continue;
         const prev = this.fdCache.get(pid);
         if (prev && prev.harness === canon && prev.id) {
           // Preserve warm SWR hit on transient lsof error, re-probe after miss backoff.
@@ -1351,35 +1365,6 @@ export class SessionHints {
       const oldest = this.codexRolloutPathCache.keys().next().value;
       if (oldest === undefined) break;
       this.codexRolloutPathCache.delete(oldest);
-    }
-  }
-
-  private async readCodexIndexIdsByThreadName(name: string): Promise<string[] | undefined> {
-    const file = await open(join(this.codexHome, "session_index.jsonl"), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => null);
-    if (!file) return undefined;
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || info.size > MAX_CODEX_INDEX_BYTES) return undefined;
-      const buffer = Buffer.alloc(info.size);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-      const names = new Map<string, string>();
-      for (const line of buffer.toString("utf8", 0, bytesRead).split("\n")) {
-        if (!line.trim()) continue;
-        let row: { id?: unknown; thread_name?: unknown };
-        try {
-          row = JSON.parse(line);
-        } catch {
-          return undefined; // A partial rewrite can hide a competing thread name. Retry when it settles.
-        }
-        if (typeof row?.id === "string" && UUID_ONLY.test(row.id) && typeof row.thread_name === "string") {
-          names.set(row.id, row.thread_name);
-        }
-      }
-      return [...names].filter(([, threadName]) => cleanTitle(threadName) === name).map(([id]) => id);
-    } catch {
-      return undefined;
-    } finally {
-      await file.close();
     }
   }
 
@@ -1550,7 +1535,7 @@ export class SessionHints {
     const name = parseCodexFooterThreadName(cwd, terminalTitle, screen, this.home);
     if (!name) return undefined;
 
-    const ids = await this.readCodexIndexIdsByThreadName(name);
+    const ids = await this.threadNames.ids(name);
     if (!ids || ids.length === 0) return undefined;
     if (ids.length === 1) {
       const soleId = ids[0]!;
@@ -1572,6 +1557,7 @@ export class SessionHints {
     pid: number | undefined,
     opts?: SessionHintKeyOptions,
   ): string | undefined {
+    if (this.localQueue && pid) void this.refreshLocalHint(harness, pid, opts);
     if (!harness) return undefined;
     const liveClaude = harness === "claude" ? this.claudeSession(pid) : undefined;
     if (liveClaude) return `${harness}:${liveClaude}`;
@@ -1586,6 +1572,9 @@ export class SessionHints {
 
   /** Drops entries of processes that are gone. */
   prune(live: Set<number>, liveAgentKeys?: Set<string>): void {
+    for (const pid of this.owners.keys()) if (!live.has(pid)) this.invalidatePid(pid);
+    for (const pid of this.darwinLsofActive?.keys() ?? []) if (!live.has(pid)) this.invalidatePid(pid);
+    for (const pid of this.darwinLsofQueued.keys()) if (!live.has(pid)) this.invalidatePid(pid);
     for (const pid of this.cache.keys()) if (!live.has(pid)) this.cache.delete(pid);
     for (const pid of this.fdCache.keys()) if (!live.has(pid)) this.fdCache.delete(pid);
     for (const pid of this.ignoredArgvByPid.keys()) if (!live.has(pid)) this.ignoredArgvByPid.delete(pid);

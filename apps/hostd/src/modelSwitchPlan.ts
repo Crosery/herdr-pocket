@@ -217,6 +217,7 @@ export async function pollPostSwitchScreen(opts: {
   readSnapshot: () => Promise<string>;
   endsInPanel: (screen: string) => boolean;
   isCommandErrorOutput: (text: string) => boolean;
+  onSample?: (screen: string) => boolean;
   intervalsMs?: readonly number[];
   waitFn?: (ms: number) => Promise<void>;
 }): Promise<PostSwitchPollResult> {
@@ -232,6 +233,7 @@ export async function pollPostSwitchScreen(opts: {
     const screen = await opts.readSnapshot().catch(() => "");
     lastScreen = screen;
     if (opts.endsInPanel(screen)) return { screen, openedPanel: true, probes };
+    if (opts.onSample?.(screen)) return { screen, openedPanel: false, probes };
     if (screen && screen !== opts.beforeScreen) {
       const added = extractAddedScreenLines(opts.beforeScreen, screen);
       if (added && opts.isCommandErrorOutput(added)) {

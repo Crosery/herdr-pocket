@@ -1,5 +1,5 @@
 /**
- * Stateful OpenCU (`Daily-AC/opencu`, v0.9.2, MIT) MCP session pool, real-time
+ * Stateful OpenCU (`Daily-AC/opencu`, v0.9.5, MIT) MCP session pool, real-time
  * cursor telemetry, hard human safety latch, and Android ADB media/input bridge.
  *
  * Key invariants:
@@ -32,6 +32,7 @@ import type {
   RpcMethods,
   RpcResult,
 } from "@herdr-pocket/protocol";
+import { openCuNeedsFreshObservation, openCuRecoveryHint } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import {
   OPENCU_UPSTREAM,
@@ -39,14 +40,15 @@ import {
   defaultRuntimeExec,
   discoverAdbBinary,
   discoverOpenCuRuntime,
-  getHostPlatformCapabilities,
-  listComputerUseDevices,
   resolveHostPlatform,
   type ComputerUseRuntimeDeps,
   type OpenCuInstallation,
   type RuntimeExecFn,
 } from "./computerUseRuntime.ts";
-import { computeOpenCuUpdateStatusFields, notifySharedOpenCuSessionsIdle } from "./openCuUpdater.ts";
+import { notifySharedOpenCuSessionsIdle } from "./openCuUpdater.ts";
+import { readComputerUseStatus } from "./openCuStatus.ts";
+import { APP_INPUT_TOOLS, normalizeOpenCuToolInvocation } from "./openCuInvocation.ts";
+export { normalizeOpenCuToolInvocation, type NormalizedOpenCuToolCall } from "./openCuInvocation.ts";
 import { detectActivePortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
@@ -54,7 +56,6 @@ export const DEFAULT_CU_IDLE_GC_MS = 10 * 60 * 1000;
 export const DEFAULT_CU_CLOSE_TIMEOUT_MS = 35_000;
 
 const STOP_ERROR_CODES = new Set(["STOPPED_BY_PERSON", "USER_STOPPED"]);
-const APP_INPUT_TOOLS = new Set(["press_key", "type_text", "paste", "click", "scroll", "set_value", "run_actions"]);
 // Let the browser commit the navigation before OpenCU returns the batch's final accessibility state.
 const NAVIGATION_SETTLE_MS = 1_200;
 const CHROMIUM_APP = /^(?:Google Chrome(?: Canary| Beta| Dev)?|Chrome|Chromium|Microsoft Edge|Edge|Arc|Brave(?: Browser)?|com\.google\.Chrome|org\.chromium\.Chromium|com\.microsoft\.edgemac|company\.thebrowser\.Browser|com\.brave\.Browser)(?:\.app)?$/i;
@@ -85,13 +86,6 @@ export const OPENCU_DESKTOP_TOOLS = [
   "set_value", "select_text", "perform_secondary_action", "run_actions", "agent_desktop",
 ] as const;
 
-export interface NormalizedOpenCuToolCall {
-  tool: string;
-  args: Record<string, unknown>;
-  /** When set, `act()` first ensures the target app is launched/observed before invoking `tool`. */
-  ensureAppStateFirst?: string;
-}
-
 interface OpenCuToolResult {
   content?: RpcResult<"cu.act">["content"];
   isError?: boolean;
@@ -117,105 +111,6 @@ function changedNavigationTarget(before: OpenCuToolResult, after: OpenCuToolResu
     const b = (after._meta?.[key] as { id?: unknown } | undefined)?.id;
     return a != null && b != null && String(a) !== String(b);
   });
-}
-
-function pickStringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
-  for (const k of keys) {
-    const v = args[k];
-    if (typeof v === "string" && v.trim()) return v.trim();
-  }
-  return undefined;
-}
-
-/**
- * Normalizes legacy or LLM-guessed OpenCU tool aliases (such as `launch_app`, `list_windows`,
- * `screenshot`, `ui_tree`, `type`, `hotkey`, `open_url`) onto the canonical `@z10/opencu` v0.9.2
- * MCP tool names (`list_apps`, `get_app_state`, `type_text`, `press_key`, `run_actions`, etc.).
- */
-export function normalizeOpenCuToolInvocation(
-  rawTool: string,
-  rawArgs: Record<string, unknown>,
-  platform: ComputerUsePlatform,
-): NormalizedOpenCuToolCall {
-  const tool = rawTool.trim();
-  const lower = tool.toLowerCase();
-  const args: Record<string, unknown> = { ...rawArgs };
-
-  if (platform === "android") {
-    return { tool, args };
-  }
-
-  const appName = pickStringArg(args, ["app", "name", "application", "appName", "bundle_id", "bundleId"]);
-  const cleanDesktopAppArgs = (extra?: Record<string, unknown>): Record<string, unknown> => {
-    const next: Record<string, unknown> = { ...args };
-    delete next.name;
-    delete next.application;
-    delete next.appName;
-    delete next.bundle_id;
-    delete next.bundleId;
-    if (appName) next.app = appName;
-    if (extra) Object.assign(next, extra);
-    return next;
-  };
-
-  if (lower === "list_windows" || lower === "get_windows") {
-    return { tool: "list_apps", args: {} };
-  }
-  if (lower === "launch_app" || lower === "open_app" || lower === "start_app") {
-    return { tool: "get_app_state", args: cleanDesktopAppArgs() };
-  }
-  if (lower === "ui_tree" || lower === "get_ui_tree" || lower === "inspect") {
-    return { tool: "get_app_state", args: cleanDesktopAppArgs() };
-  }
-  if (lower === "screenshot" || lower === "capture") {
-    return { tool: "get_app_state", args: cleanDesktopAppArgs({ includeScreenshot: true }) };
-  }
-  if (lower === "type") {
-    const text = pickStringArg(args, ["text", "value", "content"]);
-    const next = cleanDesktopAppArgs();
-    delete next.value;
-    delete next.content;
-    if (text !== undefined) next.text = text;
-    return { tool: "type_text", args: next };
-  }
-  if (lower === "hotkey" || lower === "shortcut") {
-    const rawKey = args.key ?? args.hotkey ?? (Array.isArray(args.keys) ? args.keys.join("+") : args.keys);
-    const next = cleanDesktopAppArgs();
-    delete next.hotkey;
-    delete next.keys;
-    if (typeof rawKey === "string" && rawKey.trim()) next.key = rawKey.trim();
-    return { tool: "press_key", args: next };
-  }
-  if (lower === "open_url") {
-    const url = pickStringArg(args, ["url", "href", "uri"]);
-    if (url && /^https?:\/\//i.test(url) && !/[\r\n\0]/.test(url) && URL.canParse(url)) {
-      const targetBrowser = appName || (platform === "macos" ? "Safari" : "Google Chrome");
-      const focusKey = platform === "macos" ? "super+l" : "ctrl+l";
-      return {
-        tool: "run_actions",
-        ensureAppStateFirst: targetBrowser,
-        args: {
-          app: targetBrowser,
-          actions: [
-            { method: "press_key", key: focusKey },
-            { method: "paste", text: url, format: "text" },
-            { method: "press_key", key: "Return" },
-          ],
-        },
-      };
-    }
-  }
-  if (APP_INPUT_TOOLS.has(lower)) {
-    const next = cleanDesktopAppArgs();
-    if (lower === "paste" && next.format === undefined) next.format = "text";
-    if (lower === "run_actions" && Array.isArray(next.actions)) {
-      next.actions = next.actions.map(action =>
-        action?.method === "paste" && action.format === undefined ? { ...action, format: "text" } : action,
-      );
-    }
-    return { tool: lower, args: next };
-  }
-  return { tool, args };
 }
 
 export const OPENCU_EMPTY_AX_VISUAL_HINT =
@@ -347,7 +242,10 @@ export function formatOpenCuDiagnosticHint(
   errorCode: string | undefined,
   errorMessage: string | undefined,
   platform: ComputerUsePlatform,
+  tool?: string,
 ): string | undefined {
+  const recovery = openCuRecoveryHint(errorCode, tool);
+  if (recovery) return recovery;
   const combined = `${errorCode ?? ""} ${errorMessage ?? ""}`;
   if (/unknown tool|tool\b.*\bnot found|工具不存在/i.test(combined)) {
     return `可用 OpenCU 工具：${OPENCU_DESKTOP_TOOLS.join(", ")}（打开应用请调用 get_app_state 并传 { app: "Google Chrome" }，截图传 includeScreenshot: true）`;
@@ -533,6 +431,8 @@ interface CuSession {
   cursor?: BrowserCursorOverlay;
   lastFrame?: ComputerUseFrameEvent;
   needsObservation: boolean;
+  /** A retired isolated desktop may not silently fall back to the physical desktop. */
+  restartDesktopRequired?: boolean;
   stoppedPermanent: boolean;
   closing: boolean;
   child: ChildProcess | null;
@@ -703,7 +603,7 @@ const OPENCU_AGENT_COLOR_PALETTE = [
 /**
  * Computes a dynamic per-agent `OPENCU_AGENT_NAME` and deterministic distinct
  * `OPENCU_AGENT_COLOR` so concurrent multi-agent sessions display distinct cursors
- * in OpenCU v0.9.2 overlays.
+ * in OpenCU v0.9.5 overlays.
  */
 export function resolveOpenCuAgentIdentity(
   agentKey: string | undefined,
@@ -1506,39 +1406,8 @@ export class ComputerUseEngine {
     return this.sessionsById.get(sessionId)?.lastFrame ?? null;
   }
 
-  async getStatus(opts?: { enabled: boolean; includeDevices?: boolean }): Promise<RpcResult<"cu.status">> {
-    const platform = this.opts.runtimeDeps?.platform ?? process.platform;
-    const arch = this.opts.runtimeDeps?.arch ?? process.arch;
-    const caps = getHostPlatformCapabilities(platform, arch);
-    const install = discoverOpenCuRuntime(this.opts.runtimeDeps, "launch");
-    const adbBin = discoverAdbBinary(this.opts.runtimeDeps);
-    let devices: RpcResult<"cu.status">["devices"];
-    if (opts?.includeDevices) {
-      const devRes = await listComputerUseDevices(this.opts.runtimeDeps);
-      devices = [devRes.host, ...devRes.android];
-    }
-    const updateFields = computeOpenCuUpdateStatusFields({
-      enabled: Boolean(opts?.enabled), installed: install.installed, version: install.version, source: install.source,
-    });
-    return {
-      enabled: Boolean(opts?.enabled),
-      installed: install.installed,
-      desktopReady: install.desktopReady,
-      androidReady: install.androidReady,
-      ...(install.runtimeMode ? { runtimeMode: install.runtimeMode } : {}),
-      platform: caps.platform, arch: caps.arch, supported: caps.supported,
-      backgroundControlSupported: caps.backgroundControlSupported,
-      agentDesktopSupported: caps.agentDesktopSupported,
-      androidAdbAvailable: Boolean(adbBin),
-      ...(install.version ? { version: install.version } : {}),
-      ...updateFields,
-      ...(install.installPath ? { installPath: install.installPath } : {}),
-      source: install.source,
-      upstream: this.opts.spawnOpenCu && !this.opts.runtimeDeps ? OPENCU_UPSTREAM : { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
-      sessions: this.listSessions(),
-      ...(devices ? { devices } : {}),
-      ...(caps.note ? { note: caps.note } : {}),
-    };
+  async getStatus(opts?: { enabled: boolean; includeDevices?: boolean; forceRefresh?: boolean }): Promise<RpcResult<"cu.status">> {
+    return readComputerUseStatus(this, opts, this.opts.runtimeDeps, Boolean(this.opts.spawnOpenCu && !this.opts.runtimeDeps));
   }
 
   private getOrCreateSession(params: {
@@ -1561,6 +1430,9 @@ export class ComputerUseEngine {
     const norm = this.normalizeTarget(params.target);
     const key = this.makeSessionKey(params.agentKey, norm.target);
     const existing = this.sessions.get(key);
+    if (existing && requestedId && !existing.stoppedPermanent) {
+      throw Object.assign(new Error("会话标识已失效，请核对当前设备和会话后重新读取应用状态。"), { code: "conflict" });
+    }
     if (existing) return existing;
 
     const sessionId = requestedId || `cu-${randomBytes(4).toString("hex")}`;
@@ -1886,6 +1758,29 @@ export class ComputerUseEngine {
     });
   }
 
+  /** Retire only the damaged MCP connection. Keep the session's owner, stop
+   * latch and queue. Never reconnect or replay an action as part of recovery. */
+  private recoverActionFailure(s: CuSession, code: string | undefined): void {
+    if (!openCuNeedsFreshObservation(code) || s.stoppedPermanent || s.closing) return;
+    s.needsObservation = true;
+    s.cursor = undefined;
+    forgetAppBinding(s);
+    if (code !== "OPAQUE_FOCUS_STOLE") return;
+    if (s.mode === "agent-desktop") s.restartDesktopRequired = true;
+    s.mode = s.platform === "macos" ? "background" : "foreground";
+    s.targetApp = s.displayId = s.windowId = undefined;
+    s.windowBounds = s.lastWindowBounds = s.displayBounds = undefined;
+    s.lastFrame = s.lastObservedImageDims = s.consentPending = undefined;
+    this.releaseLocksForSession(s.sessionId);
+    for (const [id, pending] of s.pendingCalls) {
+      clearTimeout(pending.timer);
+      s.pendingCalls.delete(id);
+      pending.reject(Object.assign(new Error("焦点保护中断了本次请求，请重新读取状态。"), { code: "OBSERVATION_REQUIRED" }));
+    }
+    this.closeChildCleanly(s);
+    this.teardownMacEventSock(s);
+  }
+
   private async ensureMcpConnected(s: CuSession): Promise<void> {
     if (s.stoppedPermanent || s.ownership === "stoppedByPerson") {
       const code = s.stopCode ?? "STOPPED_BY_PERSON";
@@ -1946,7 +1841,7 @@ export class ComputerUseEngine {
       const adbBin = discoverAdbBinary(this.opts.runtimeDeps);
       if (adbBin) baseEnv.ADB = adbBin;
       // Only pass `--elements` when the installed launcher explicitly declares support for it
-      // (upstream v0.9.2 `native-android/launcher.mjs` does not accept `--elements`).
+      // (upstream v0.9.5 `native-android/launcher.mjs` does not accept `--elements`).
       let supportsElementsFlag = false;
       if (installation.androidLauncher && existsSync(installation.androidLauncher)) {
         try {
@@ -2004,12 +1899,11 @@ export class ComputerUseEngine {
     };
 
     const failPending = (reason: string, code = "PROCESS_EXITED") => {
-      if (s.child === child) {
-        forgetAppBinding(s);
-        s.child = null;
-        s.mcpInitialized = false;
-        s.cachedTools = undefined;
-      }
+      if (s.child !== child) return; // A retired process may exit after a new connection is ready.
+      forgetAppBinding(s);
+      s.child = null;
+      s.mcpInitialized = false;
+      s.cachedTools = undefined;
       s.stdoutRl?.close();
       s.stdoutRl = null;
       s.needsObservation = true;
@@ -2189,6 +2083,7 @@ export class ComputerUseEngine {
     );
     if (consentFromNotif !== undefined) {
       s.consentPending = consentFromNotif ?? undefined;
+      if (s.consentPending) forgetAppBinding(s);
       this.emitChanged(s);
     }
   }
@@ -2662,6 +2557,13 @@ export class ComputerUseEngine {
         const blocked = makeOwnershipBlockedReply();
         if (blocked) return blocked;
       }
+      if (s.restartDesktopRequired && !isDesktopStart && !isControlLaneDesktop) {
+        return {
+          ok: false, isError: true, sessionId: s.sessionId, portalId: s.portalId, platform: s.platform,
+          mode: s.mode, ownership: s.ownership, tool, durationMs: Date.now() - t0,
+          errorCode: "OBSERVATION_REQUIRED", errorMessage: "焦点保护已关闭原虚拟桌面，请先确认焦点并重新启动 agent_desktop，再用 get_app_state 核实状态。",
+        };
+      }
       if (s.needsObservation && MUTATION_TOOLS.has(tool)) {
         return {
           ok: false,
@@ -2679,7 +2581,7 @@ export class ComputerUseEngine {
       }
 
       // Resolve after preceding calls have completed, before taking the same lock as an explicit app.
-      if (s.platform !== "android" && APP_INPUT_TOOLS.has(tool) && args.app === undefined && s.lastApp) {
+      if (s.platform !== "android" && APP_INPUT_TOOLS.has(tool) && args.app === undefined && s.lastApp && !s.consentPending) {
         args.app = s.lastApp;
       }
       const appArg = typeof args.app === "string" ? args.app.trim() : undefined;
@@ -2877,6 +2779,7 @@ export class ComputerUseEngine {
               }
             } else {
               forgetAppBinding(s);
+              s.restartDesktopRequired = false;
               s.mode = "agent-desktop";
               this.activeDesktopOwners.set(s.target, s.sessionId);
               const parsedDid = extractDisplayIdFromToolContent(content, meta);
@@ -3048,7 +2951,11 @@ export class ComputerUseEngine {
           };
         }
 
-        if (s.platform !== "android" && appArg && !isError && !outcomeUnknown && initialMode === s.mode &&
+        this.recoverActionFailure(s, detectedErr.code);
+        if (s.consentPending) forgetAppBinding(s);
+        const observed = !s.consentPending && !s.stoppedPermanent && !s.closing && initialMode === s.mode &&
+          (tool !== "get_app_state" || hasAppState(rawRes) || Boolean(screenshotBase64));
+        if (s.platform !== "android" && appArg && !isError && !outcomeUnknown && observed &&
             (MUTATION_TOOLS.has(tool) || tool === "get_app_state")) {
           const digest = CHROMIUM_APP.test(appArg) || normalized.ensureAppStateFirst ? browserStateDigest(rawRes) : undefined;
           if (normalized.ensureAppStateFirst && (!digest || !navigationBaseline || digest === navigationBaseline)) {
@@ -3105,7 +3012,7 @@ export class ComputerUseEngine {
           }
         } else if (OBSERVATION_TOOLS.has(tool)) {
           // Fresh get_app_state clears post-resume observation requirement!
-          if (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe") {
+          if (observed && (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe")) {
             s.needsObservation = false;
           }
           if (s.ownership === "agentWorking" && tool !== "agent_desktop") {
@@ -3135,7 +3042,7 @@ export class ComputerUseEngine {
         }
 
         const diagHint = isError
-          ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform) ??
+          ? formatOpenCuDiagnosticHint(detectedErr.code, detectedErr.message, s.platform, tool) ??
             (setValueFailed ? OPENCU_SET_VALUE_VISUAL_HINT : undefined)
           : undefined;
         const enrichedErrorMessage =
@@ -3170,6 +3077,7 @@ export class ComputerUseEngine {
         }
         const code = typeof (err as { code?: unknown })?.code === "string" ? String((err as { code: string }).code) : "RUNTIME_ERROR";
         const msg = err instanceof Error ? err.message : String(err);
+        this.recoverActionFailure(s, code);
         if (STOP_ERROR_CODES.has(code)) {
           this.latchPersonStop(s, code as "STOPPED_BY_PERSON" | "USER_STOPPED", msg);
         } else if (s.ownership === "agentWorking") {
@@ -3191,7 +3099,7 @@ export class ComputerUseEngine {
           tool,
           isError: true,
           errorCode: code,
-          errorMessage: msg,
+          errorMessage: openCuRecoveryHint(code, tool) ?? msg,
           durationMs: Date.now() - t0,
         };
       } finally {

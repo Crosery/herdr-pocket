@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Circle, Laptop, Link2, Sparkles, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Circle, FolderInput, Laptop, Link2, Sparkles, X } from "lucide-react";
 import { PocketButton, useToast } from "../components/PocketUI";
+import { WorkspaceImportModal } from "../components/WorkspaceImportModal";
+import { openWorkspaceImportModal } from "../lib/workspaceImportClient";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "../components/ConnectRelayPanel";
@@ -152,6 +154,13 @@ export function OnboardingView({
             </PocketButton>}
             <PocketButton variant="ghost" disabled={busyDemo} onClick={() => void enterDemo()}>
               <Sparkles size={15} />{busyDemo ? "正在进入…" : "体验演示"}
+            </PocketButton>
+            <PocketButton
+              variant="ghost"
+              data-testid="onboarding-workspace-import-btn"
+              onClick={() => openWorkspaceImportModal()}
+            >
+              <FolderInput size={15} />从本机已有工作区导入
             </PocketButton>
           </div>
           <details className="wf-preferences">
@@ -344,6 +353,7 @@ export function OnboardingView({
             {primary}
           </footer>}
         </div>
+        <WorkspaceImportModal />
       </div>
     );
   }
@@ -384,6 +394,7 @@ export function OnboardingView({
           </div>
         </footer>}
       </div>
+      <WorkspaceImportModal />
     </div>
   );
 }

@@ -186,7 +186,7 @@ export function AskQuestionDeck({
             className="ask-deck-writein-input"
             value={writeInText}
             onChange={(e) => setWriteInText(e.target.value)}
-            placeholder="输入你的自定义回答，按 Enter 直接发往终端…"
+            placeholder={deck.asyncMessageReply ? "输入你的自定义回答，按 Enter 直接回复…" : "输入你的自定义回答，按 Enter 直接发往终端…"}
             {...writeInIme.compositionProps}
             onKeyDown={(e) => {
               if (writeInIme.isBlocked(e)) return;
@@ -218,7 +218,7 @@ export function AskQuestionDeck({
         </div>
       ) : null}
 
-      {onSendRawKey ? (
+      {onSendRawKey && !(deck.asyncMessageReply && !deck.terminalMenuSynced) ? (
         <div className="ask-deck-foot">
           <div className="ask-deck-foot-left">
             {deck.totalQuestions > 1 ? (

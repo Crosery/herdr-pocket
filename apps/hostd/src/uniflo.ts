@@ -1,6 +1,10 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
-import http from "node:http";
+import {
+  BoundedUnifloSemaphore, destroyLoopbackAgentSocketsForBase, getUnifloJson, httpGetText, httpOpenStream,
+  LOOPBACK_BACKGROUND_HTTP_AGENT, LOOPBACK_HTTP_AGENT, parseStreamRecord, shouldUseKeepAliveHttp,
+} from "./unifloTransport.ts";
+import { consumeLiveStream, parseLiveFrame, type LiveMessage } from "./unifloStream.ts";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
@@ -29,7 +33,9 @@ import {
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
-import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
+import { MissingSessionRevisions, SessionLineage, type LineageGrant, SupersededSessionRead, matchExactSessionStarts, strictlyIncreasingStarts } from "./sessionReadPolicy.ts";
+import { measureHostStage } from "./hostStages.ts";
+import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
 import { cleanTitle, run } from "./util.ts";
 export { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS } from "./unifloEventsResilience.ts";
 
@@ -98,59 +104,6 @@ export const UNIFLO_INTERACTIVE_MAX_CONCURRENCY = 6;
 /** Maximum concurrent background Uniflo HTTP GET requests (named refresh, subagent rollups) to `:7311`. */
 export const UNIFLO_BACKGROUND_MAX_CONCURRENCY = 3;
 
-/** Bounded FIFO async semaphore preventing 56-agent bursts from head-of-line starving `:7311`. */
-class BoundedUnifloSemaphore {
-  private readonly limit: number;
-  private active = 0;
-  private readonly queue: Array<{ resolve: (release: () => void) => void; reject: (err: Error) => void; timer?: NodeJS.Timeout }> = [];
-
-  constructor(limit: number) {
-    this.limit = Math.max(1, Math.floor(limit));
-  }
-
-  get inFlight(): number {
-    return this.active;
-  }
-
-  acquire(timeoutMs: number): Promise<() => void> {
-    if (this.active < this.limit) {
-      this.active += 1;
-      return Promise.resolve(this.makeRelease());
-    }
-    return new Promise((resolve, reject) => {
-      const waiter: { resolve: (release: () => void) => void; reject: (err: Error) => void; timer?: NodeJS.Timeout } = {
-        resolve,
-        reject,
-      };
-      if (timeoutMs > 0) {
-        waiter.timer = setTimeout(() => {
-          const idx = this.queue.indexOf(waiter);
-          if (idx >= 0) this.queue.splice(idx, 1);
-          const err = new Error(`Uniflo concurrency wait timed out after ${timeoutMs}ms`);
-          err.name = "TimeoutError";
-          reject(err);
-        }, timeoutMs);
-        waiter.timer.unref?.();
-      }
-      this.queue.push(waiter);
-    });
-  }
-
-  private makeRelease(): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = this.queue.shift();
-      if (next) {
-        if (next.timer) clearTimeout(next.timer);
-        next.resolve(this.makeRelease());
-      } else {
-        this.active = Math.max(0, this.active - 1);
-      }
-    };
-  }
-}
 /** Consecutive 5xx / timeout failures on a session's `/events` endpoint before activating cooldown backoff. */
 export const EVENTS_FAILURE_COOLDOWN_THRESHOLD = 2;
 /** Base cooldown window (ms) after consecutive `/events` 5xx/timeout failures on the same sessionKey. */
@@ -159,235 +112,13 @@ export const EVENTS_FAILURE_COOLDOWN_BASE_MS = 3_000;
 export const EVENTS_FAILURE_COOLDOWN_MAX_MS = 30_000;
 /** Maximum distinct failing sessions tracked in the per-session `/events` failure backoff map. */
 const EVENTS_FAILURE_STATE_MAX = 256;
+/** One second before the first reconnect; cap retries at the same ceiling as failed event reads. */
+const LIVE_RECONNECT_INITIAL_MS = 1_000;
 
-function isEventsStormFailure(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: unknown; code?: unknown; message?: unknown };
-  if (e.name === "TimeoutError") return true;
-  if (e.code === "ECONNRESET" || e.code === "ECONNREFUSED" || e.code === "EPIPE" || e.code === "ETIMEDOUT") {
-    return true;
-  }
-  const msg = typeof e.message === "string" ? e.message : String(err);
-  if (/:\s*5\d\d(?:\b|$)/.test(msg)) return true;
-  if (/timed out|socket hang up|fetch failed/i.test(msg)) return true;
-  return false;
-}
-
-/** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
-const NATIVE_FETCH = globalThis.fetch;
-
-/**
- * Shared HTTP/1.1 keep-alive agent for local `http://` Uniflo traffic.
- * Avoids Node v26 undici loopback `fetch()` stalls (~449ms p50 -> ~0.5ms p50).
- * Node's `http.Agent.keepSocketAlive()` unrefs idle sockets automatically, and `UnifloAdapter.stop()`
- * destroys sockets matching the adapter's origin so test servers close immediately.
- */
-const LOOPBACK_HTTP_AGENT = new http.Agent({
-  keepAlive: true,
-  maxSockets: 16,
-  keepAliveMsecs: 30_000,
-});
-LOOPBACK_HTTP_AGENT.on("free", (socket) => {
-  socket.unref?.();
-});
-/** Separate bounded keep-alive pool so background scans never starve interactive history scroll-up. */
-const LOOPBACK_BACKGROUND_HTTP_AGENT = new http.Agent({
-  keepAlive: true,
-  maxSockets: 6,
-  keepAliveMsecs: 30_000,
-});
-LOOPBACK_BACKGROUND_HTTP_AGENT.on("free", (socket) => {
-  socket.unref?.();
-});
 /** Yield point during multi-step Antigravity full-transcript hydration so WS heartbeats keep firing. */
 const HYDRATION_YIELD_LINE_BYTES = 128 * 1024;
 /** Maximum cached immutable `before` pagination pages retained independently of live head SSE ticks. */
 const HISTORY_EVENTS_CACHE_MAX = 64;
-
-function shouldUseKeepAliveHttp(url: string): boolean {
-  return url.startsWith("http://") && globalThis.fetch === NATIVE_FETCH;
-}
-
-function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: string): void {
-  let prefix: string | null = null;
-  try {
-    const u = new URL(baseUrl);
-    if (u.protocol !== "http:") return;
-    const host = u.hostname.replace(/^\[|\]$/g, "");
-    const port = u.port || "80";
-    prefix = `${host}:${port}:`;
-  } catch {
-    return;
-  }
-  for (const bucket of [agent.freeSockets, agent.sockets]) {
-    for (const [name, sockets] of Object.entries(bucket)) {
-      if (!name.startsWith(prefix) || !sockets) continue;
-      for (const sock of [...sockets]) {
-        sock.destroy();
-      }
-    }
-  }
-}
-
-function httpGetText(
-  url: string,
-  opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal; priority?: "interactive" | "background" },
-  retried = false,
-): Promise<{ ok: boolean; status: number; body: string }> {
-  const agent = opts.priority === "background" ? LOOPBACK_BACKGROUND_HTTP_AGENT : LOOPBACK_HTTP_AGENT;
-  return new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      const err = new Error("This operation was aborted");
-      err.name = "AbortError";
-      reject(err);
-      return;
-    }
-    let settled = false;
-    let timer: NodeJS.Timeout | null = null;
-    const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (opts.signal) {
-        opts.signal.removeEventListener("abort", onAbort);
-      }
-    };
-    const finishResolve = (val: { ok: boolean; status: number; body: string }) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(val);
-    };
-    const finishReject = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    const req = http.request(
-      url,
-      {
-        method: "GET",
-        agent,
-        headers: opts.headers,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer | string) => {
-          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-        });
-        res.on("end", () => {
-          finishResolve({
-            ok: status >= 200 && status < 300,
-            status,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
-        });
-        res.on("error", (err) => {
-          finishReject(err);
-        });
-        res.on("close", () => {
-          if (!settled && !res.complete) {
-            const err = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
-            finishReject(err);
-          }
-        });
-      },
-    );
-    const onAbort = () => {
-      const err = new Error("This operation was aborted");
-      err.name = "AbortError";
-      req.destroy();
-      finishReject(err);
-    };
-    if (opts.signal) {
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (opts.timeoutMs && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        const err = new Error(`Request timed out after ${opts.timeoutMs}ms`);
-        err.name = "TimeoutError";
-        req.destroy();
-        finishReject(err);
-      }, opts.timeoutMs);
-      timer.unref?.();
-    }
-    req.on("error", (err: NodeJS.ErrnoException) => {
-      if (
-        !settled &&
-        !retried &&
-        req.reusedSocket &&
-        !opts.signal?.aborted &&
-        (err.code === "ECONNRESET" || err.code === "EPIPE" || err.code === "HPE_INVALID_EOF_STATE")
-      ) {
-        settled = true;
-        cleanup();
-        httpGetText(url, opts, true).then(resolve, reject);
-        return;
-      }
-      finishReject(err);
-    });
-    req.end();
-  });
-}
-
-function httpOpenStream(
-  url: string,
-  headers: Record<string, string>,
-  signal: AbortSignal,
-): Promise<{ ok: boolean; status: number; stream: AsyncIterable<Uint8Array>; close: () => void }> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      const err = new Error("This operation was aborted");
-      err.name = "AbortError";
-      reject(err);
-      return;
-    }
-    let settled = false;
-    let activeRes: http.IncomingMessage | null = null;
-    const req = http.request(url, { method: "GET", agent: false, headers }, (res) => {
-      activeRes = res;
-      const status = res.statusCode ?? 0;
-      if (settled) {
-        res.destroy();
-        return;
-      }
-      settled = true;
-      const close = () => {
-        signal.removeEventListener("abort", onAbort);
-        res.destroy();
-        req.destroy();
-      };
-      resolve({
-        ok: status >= 200 && status < 300,
-        status,
-        stream: res,
-        close,
-      });
-    });
-    const onAbort = () => {
-      req.destroy();
-      activeRes?.destroy();
-      if (!settled) {
-        settled = true;
-        const err = new Error("This operation was aborted");
-        err.name = "AbortError";
-        reject(err);
-      }
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    req.on("error", (err) => {
-      signal.removeEventListener("abort", onAbort);
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    });
-    req.end();
-  });
-}
 
 /** The parts of a session that change what agents show: a new one, its status, process or title. */
 const sessionSig = (s: UnifloSession): string => `${s.status}|${s.pid ?? ""}|${s.title ?? ""}|${s.parent ?? ""}`;
@@ -570,8 +301,7 @@ export function coalesceLocalCommandEvents(events: ConvEvent[]): ConvEvent[] {
     const next = i + 1 < events.length ? events[i + 1] : undefined;
     if (
       cur.kind === "system" &&
-      next?.kind === "system" &&
-      Math.abs((next.ts ?? 0) - (cur.ts ?? 0)) <= 15_000 &&
+      next?.kind === "system" && next.session === cur.session &&
       (next.subtype === "command_output" || next.subtype === "command_error")
     ) {
       const tag = parseSlashCommandTag(cur.text);
@@ -603,7 +333,7 @@ export function coalesceLocalCommandEvents(events: ConvEvent[]): ConvEvent[] {
     const prev = out[out.length - 1];
     if (
       cur.kind === "system" &&
-      prev?.kind === "system" &&
+      prev?.kind === "system" && prev.session === cur.session &&
       prev.subtype === cur.subtype &&
       prev.summary === cur.summary &&
       prev.text === cur.text
@@ -1963,7 +1693,11 @@ export class UnifloAdapter {
    */
   live = false;
   private liveAbort: AbortController | null = null;
-  private liveBackoff = 1000;
+  private liveBackoff = LIVE_RECONNECT_INITIAL_MS;
+  private missing = new MissingSessionRevisions(EVENTS_FAILURE_STATE_MAX);
+  private readonly ancestry = new Map<string, Promise<LineageGrant | null>>();
+  private readonly lineage = new SessionLineage(SUB_SESSIONS_GLOBAL_LIMIT);
+  onMissingBackgroundSession?: (key: string) => void;
   private liveListeners = new Map<string, Set<LiveListener>>();
   /** Every session of the last list (children too) -> the parts of it agents show (`sessionSig`). */
   private known = new Map<string, string>();
@@ -1972,6 +1706,8 @@ export class UnifloAdapter {
   private refreshing = false;
   private refreshInFlight: Promise<void> | null = null;
   private refreshAgain = false;
+  private bindingReady?: Promise<void>;
+  private releaseBindings?: () => void;
   /**
    * When true (enabled automatically by `start()` and by `Host`), `enrich()` stays pure in-memory
    * and schedules throttled async incremental tail reads instead of blocking the event loop with sync FS I/O.
@@ -2008,11 +1744,10 @@ export class UnifloAdapter {
       history?: { token: symbol; revision?: string };
     }
   >();
-  private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   /** Per-`sessionKey` head single-flight coordinator preventing concurrent limit-mismatch storms on failing sessions. */
   private eventsSessionInflight = new Map<
     string,
-    { limit: number; servedStale: boolean; promise: Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> }
+    { limit: number; dispatched: boolean; servedStale: boolean; promise: Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> }
   >();
   /** Bounded per-`sessionKey` consecutive 5xx/timeout failure cooldown backoff preventing retry storms. */
   private eventsFailureState = new Map<
@@ -2146,8 +1881,10 @@ export class UnifloAdapter {
     this.subSessionsTruncated = false;
     this.lastSubRefreshAt = 0;
     this.workerIdentities.clear();
+    this.missing.clear();
+    this.ancestry.clear();
+    this.lineage.clear();
     this.eventsCache.clear();
-    this.eventsInflight.clear();
     this.eventsSessionInflight.clear();
     this.eventsFailureState.clear();
     this.eventsResilience.clear();
@@ -2329,6 +2066,11 @@ export class UnifloAdapter {
     };
   }
 
+  /** The projected RPC head and raw page must advance through the same revisions. */
+  sessionRevision(key: string): number {
+    return Math.max(this.globalEventsEpoch, this.eventsEpoch.get(key) ?? this.evictedEventsEpochFloor);
+  }
+
   /** Invalidates any cached hot pages and in-flight writes for `sessionKey` (called on live SSE events). */
   invalidateSessionEventsCache(sessionKey: string): void {
     if (!sessionKey) return;
@@ -2345,11 +2087,65 @@ export class UnifloAdapter {
     for (const k of [...this.eventsCache.keys()]) {
       if (k.startsWith(prefix)) this.eventsCache.delete(k);
     }
-    for (const k of [...this.eventsInflight.keys()]) {
-      if (k.startsWith(prefix)) this.eventsInflight.delete(k);
-    }
     this.eventsSessionInflight.delete(sessionKey);
     this.eventsFailureState.delete(sessionKey);
+  }
+
+  /** Only a known alias may map two different keys. Prefixes alone can name siblings. */
+  belongsToSession(key: string, eventSession: string): boolean {
+    return key === eventSession || this.named.get(key)?.key === eventSession;
+  }
+
+  private indexedSession(key: string): UnifloSession | undefined {
+    return this.sessions.find(s => s.key === key) ?? this.subSessionsByKey.get(key) ?? this.named.get(key)
+      ?? [...this.named.values()].find(s => s.key === key);
+  }
+
+  discovery(agent: Agent, pid?: number): (() => void) | null {
+    const observe = this.missing.discovery(agent, pid, this.sessions);
+    return observe && (() => observe(this.sessions));
+  }
+
+  /** A terminal miss invalidates both history and head. A normal live edit, by
+   * contrast, only invalidates the head; immutable cursors must keep working. */
+  discardMissingSession(key: string, owner?: Agent, pid = owner?.programPid, status: 404 | 410 = 404): void {
+    if (!key) return;
+    if (this.missing.has(key)) {
+      if (owner) this.missing.bind(key, owner, pid);
+      return;
+    }
+    const prior = this.indexedSession(key);
+    const aliases = new Set([key]);
+    for (const [alias, session] of this.named) if (session.key === key) aliases.add(alias);
+    this.missing.forget(key, status, prior, this.latestWatermarkBySession.get(key)?.ts, aliases);
+    if (owner) this.missing.bind(key, owner, pid);
+    this.sessions = this.sessions.filter(s => s.key !== key);
+    if (prior?.parent && prior.key === key) this.recordChildSession({ ...prior, parent: undefined });
+    this.known.delete(key);
+    this.childrenInflight.delete(key);
+    this.ancestry.clear();
+    for (const id of aliases) {
+      this.named.delete(id);
+      this.namedWait.delete(id);
+      this.resetSessionEvents(id);
+    }
+  }
+
+  /** An explicit reset is not a 404: evict both directions and all in-flight
+   * writes without blacklisting the underlying session for another terminal. */
+  resetSessionEvents(id: string): void {
+    if (!id) return;
+    this.lineage.revoke(id);
+    this.invalidateSessionEventsCache(id);
+    this.eventsResilience.evictSession(id);
+    for (const failure of this.eventsFailureState.keys()) if (failure.startsWith(id + "\0")) this.eventsFailureState.delete(failure);
+    this.clearSessionWatermark(id);
+    this.sourcePathCache.delete(id);
+    this.recentCommandBySession.delete(id);
+    this.transcriptMetaCache.delete(id);
+    for (const cache of [this.historyEventsCache, this.historyEventsInflight]) {
+      for (const cursor of cache.keys()) if (cursor.startsWith(id + "\0")) cache.delete(cursor);
+    }
   }
 
   /** Calls `fn` with each new event of `sessionKey` while the live stream is up; returns the way to stop. */
@@ -2388,26 +2184,19 @@ export class UnifloAdapter {
           ok = res.ok;
           body = (res.body as unknown as AsyncIterable<Uint8Array> | null) ?? null;
         }
-        // An older Uniflo without the live stream: polling covers it; look again now and then.
-        if (status === 404) this.liveBackoff = 300_000;
-        if (!ok || !body) throw new Error(`uniflo /v1/stream: ${status}`);
-        const text = new TextDecoder();
-        let buf = "";
-        for await (const chunk of body) {
-          // JSON escapes a carriage return inside a string, so a raw one only ends a line.
-          buf += text.decode(chunk, { stream: true }).replace(/\r/g, "");
-          // H4: cursor-based scanner eliminates O(K^2) buf.slice() copying on multi-event chunks.
-          let cursor = 0;
-          let sep = buf.indexOf("\n\n", cursor);
-          while (sep >= 0) {
-            this.onLiveFrame(buf.slice(cursor, sep));
-            cursor = sep + 2;
-            sep = buf.indexOf("\n\n", cursor);
-          }
-          if (cursor > 0) {
-            buf = cursor >= buf.length ? "" : buf.slice(cursor);
-          }
+        // A cursor can be stale without the endpoint being unavailable. Drop
+        // just that cursor; other reads and reconnects keep their own budgets.
+        if ((status === 404 || status === 410) && this.lastStreamSeq > 0) {
+          this.lastStreamSeq = 0;
+          this.liveBackoff = LIVE_RECONNECT_INITIAL_MS;
         }
+        if (!ok || !body) throw new Error(`uniflo /v1/stream: ${status}`);
+        await consumeLiveStream(body, signal, parseStreamRecord, frame => {
+          // An oversized record has no trusted cursor. Recover from a fresh
+          // page, not a reconnect that could replay that same record forever.
+          if (!frame) this.lastStreamSeq = 0;
+          measureHostStage("streamApply", () => this.onLiveFrame(frame ?? { data: { type: "lagged" } }));
+        });
       } catch {
         /* down, refused or stopped */
       } finally {
@@ -2422,6 +2211,7 @@ export class UnifloAdapter {
       }
       if (signal.aborted) return;
       this.onStreamDisconnected?.();
+      if (signal.aborted) return;
       await new Promise<void>((done) => {
         // EB-21: always remove abort listener when timer completes to prevent MaxListeners leak across backoff cycles.
         const onAbort = () => {
@@ -2435,50 +2225,41 @@ export class UnifloAdapter {
         t.unref?.();
         signal.addEventListener("abort", onAbort, { once: true });
       });
-      this.liveBackoff = Math.min(this.liveBackoff * 2, 300_000);
+      this.liveBackoff = Math.min(this.liveBackoff * 2, EVENTS_FAILURE_COOLDOWN_MAX_MS);
     }
   }
 
-  private onLiveFrame(frame: string): void {
-    let data = "";
-    let frameIdSeq: number | undefined;
-    for (const line of frame.split("\n")) {
-      if (line.startsWith("data:")) {
-        data += (data ? "\n" : "") + line.slice(line[5] === " " ? 6 : 5);
-      } else if (line.startsWith("id:")) {
-        const rawId = line.slice(line[3] === " " ? 4 : 3).trim();
-        if (/^\d+$/.test(rawId)) {
-          const parsedId = Number(rawId);
-          if (Number.isSafeInteger(parsedId) && parsedId >= 0) frameIdSeq = parsedId;
-        }
-      }
-    }
-    if (!data) return;
-    let j: { type?: string; seq?: unknown; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
-    try {
-      const parsed = JSON.parse(data) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      j = parsed as typeof j;
-    } catch {
-      return;
-    }
+  private onLiveFrame(frame: string | LiveMessage): void {
+    const parsed = typeof frame === "string" ? parseLiveFrame(frame) : frame;
+    if (!parsed) return;
+    const { frameIdSeq } = parsed;
+    const j = parsed.data as { type?: string; seq?: unknown; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
     const jsonSeq = typeof j.seq === "number" && Number.isSafeInteger(j.seq) && j.seq >= 0 ? j.seq : undefined;
     const seq = jsonSeq ?? frameIdSeq;
     if (seq !== undefined) {
-      if (j.type === "hello" || seq > this.lastStreamSeq) {
-        this.lastStreamSeq = seq;
+      // Hello advertises the head BEFORE replaying since+1..head. Advancing
+      // directly to head here would discard the entire reconnect backlog.
+      if (j.type === "hello") {
+        if (!this.lastStreamSeq || seq < this.lastStreamSeq) this.lastStreamSeq = seq;
+      } else if (j.type === "event" || j.type === "session" || j.type === "lagged") {
+        if (seq <= this.lastStreamSeq && j.type !== "lagged") return;
+        this.lastStreamSeq = Math.max(this.lastStreamSeq, seq);
       }
     }
     if (j.type === "hello") {
       this.live = true;
-      this.liveBackoff = 1000;
+      this.liveBackoff = LIVE_RECONNECT_INITIAL_MS;
+      for (const key of this.liveListeners.keys()) this.invalidateSessionEventsCache(key);
       // Whatever came while the stream was down is read once from the page.
       this.wakeAll();
     } else if (j.type === "lagged") {
       // Broadcast ring buffer dropped frames: invalidate hot caches & refresh sessions/streams cleanly.
       this.globalEventsEpoch = ++this.nextEventsEpoch;
       this.eventsCache.clear();
-      this.eventsInflight.clear();
+      this.eventsResilience.clear();
+      this.recentCommandBySession.clear();
+      this.ancestry.clear();
+      this.lineage.clear();
       this.eventsSessionInflight.clear();
       this.eventsFailureState.clear();
       this.historyEventsCache.clear();
@@ -2490,6 +2271,7 @@ export class UnifloAdapter {
       this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
+      if (!this.missing.acceptEvent(eventSession, j.event)) return;
       // cleanEvent drops usage from both live and HTTP chat pages.
       if (j.event.kind !== "usage") {
         this.invalidateSessionEventsCache(eventSession);
@@ -2503,6 +2285,7 @@ export class UnifloAdapter {
       }
       for (const [aliasKey, resolved] of this.named.entries()) {
         if (aliasKey !== eventSession && resolved.key === eventSession) {
+          if (j.event.kind !== "usage") this.invalidateSessionEventsCache(aliasKey);
           const aliasSet = this.liveListeners.get(aliasKey);
           if (aliasSet) {
             for (const fn of aliasSet) targets.add(fn);
@@ -2530,7 +2313,10 @@ export class UnifloAdapter {
             kind === "reasoning" ||
             kind === "assistant_message"),
       );
-      if (!targets.size && !needsToolHook) return;
+      if (!targets.size && !needsToolHook) {
+        if (kind !== "usage") this.recentCommandBySession.delete(eventSession);
+        return;
+      }
       let e = sameAsPage(j.event) ? toConvEvent(j.event) : undefined;
       if (e === null) return; // a usage tick or an empty notice: nothing to show
       // Live SSE local-command coalescing: preserve real command name (e.g. "/cost") on `<local-command-stdout>` events.
@@ -2554,7 +2340,7 @@ export class UnifloAdapter {
           });
         } else if (e.subtype === "command_output" || e.subtype === "command_error") {
           const recent = this.recentCommandBySession.get(eventSession);
-          if (recent && Math.abs((e.ts ?? Date.now()) - recent.ts) <= 15_000) {
+          if (recent) {
             this.recentCommandBySession.delete(eventSession);
             const cleanBody = e.text.replace(ANSI_CLEAN_RE, "").trim();
             if (isDismissedCommandOutput(cleanBody)) return;
@@ -2570,6 +2356,9 @@ export class UnifloAdapter {
             };
           }
         }
+      }
+      if (!e || e.kind !== "system" || (e.subtype !== "model_switch" && !parseSlashCommandTag(e.text))) {
+        this.recentCommandBySession.delete(eventSession);
       }
       const hookEvent = e ?? (needsToolHook && this.onLiveToolCall ? toConvEvent(j.event) : null);
       if (
@@ -2696,6 +2485,10 @@ export class UnifloAdapter {
   private recordChildSession(s: UnifloSession, deferRecompute = false): boolean {
     const { key, parent } = s;
     const prevParent = this.parentBySession.get(key);
+    if (this.lineage.observe(key, parent)) {
+      this.ancestry.clear();
+      this.resetSessionEvents(key);
+    }
     if (!prevParent && !parent) return false;
     if (parent === key) return true; // Ignore a self-link but still notify about the incoming session.
     if (prevParent && prevParent !== parent) {
@@ -2731,6 +2524,8 @@ export class UnifloAdapter {
   }
 
   private applyLiveSession(s: UnifloSession): void {
+    if (!this.missing.accept(s)) return;
+    if (s.parent && this.sessions.some(x => x.key === s.key)) this.sessions = this.sessions.filter(x => x.key !== s.key);
     // H4: compare only the affected session and ancestor counters.
     this.known.set(s.key, sessionSig(s));
     let changed = this.recordChildSession(s);
@@ -2788,12 +2583,15 @@ export class UnifloAdapter {
       return this.refreshInFlight;
     }
     this.refreshing = true;
+    this.bindingReady = new Promise<void>(done => { this.releaseBindings = done; });
     this.lastRefresh = Date.now();
     let pass: Promise<void> | null = null;
     pass = (async () => {
       try {
         await this.refreshOnce();
       } finally {
+        this.releaseBindings?.();
+        this.bindingReady = this.releaseBindings = undefined;
         this.refreshing = false;
         if (this.refreshInFlight === pass) {
           this.refreshInFlight = null;
@@ -2808,6 +2606,13 @@ export class UnifloAdapter {
     return pass;
   }
 
+  /** Binders consume roots and child ownership. A slow out-of-list alias
+   * must not hold every foreground session read behind a background sweep. */
+  refreshForBinding(): Promise<void> {
+    const all = this.refresh();
+    return this.bindingReady ?? all;
+  }
+
   private async refreshOnce(): Promise<void> {
     try {
       const now = Date.now();
@@ -2820,18 +2625,21 @@ export class UnifloAdapter {
           ? (this.get(`/v1/sessions?limit=${SUB_SESSIONS_GLOBAL_LIMIT}&q=is:sub`) as Promise<UnifloSession[]>).catch(() => null)
           : Promise.resolve(null),
       ]);
-      const rootsList = Array.isArray(rawRoots) ? rawRoots : [];
+      const rootsList = Array.isArray(rawRoots) ? rawRoots.filter(s => this.missing.accept(s)) : [];
       const roots = rootsList.filter((s) => !s.parent).slice(0, 300);
       const previousRoots = this.sessions;
       let previousCounts = this.childCounts;
       this.sessions = roots;
 
       const nextKnown = new Map<string, string>();
-      for (const s of roots) nextKnown.set(s.key, sessionSig(s));
+      for (const s of roots) {
+        if (this.lineage.observe(s.key)) this.resetSessionEvents(s.key);
+        nextKnown.set(s.key, sessionSig(s));
+      }
 
       const subsSource =
         rawSubs !== null
-          ? (Array.isArray(rawSubs) ? rawSubs.filter((s) => Boolean(s.parent)) : [])
+          ? (Array.isArray(rawSubs) ? rawSubs.filter((s) => Boolean(s.parent) && this.missing.accept(s)) : [])
           : shouldRefreshSubs && rootsList.some((s) => Boolean(s.parent))
             ? rootsList.filter((s) => Boolean(s.parent))
             : null;
@@ -2843,12 +2651,19 @@ export class UnifloAdapter {
             ? Array.isArray(rawSubs) && rawSubs.length >= SUB_SESSIONS_GLOBAL_LIMIT
             : rootsList.length >= SUB_SESSIONS_GLOBAL_LIMIT;
         this.childCounts = new Map();
+        const priorParents = this.parentBySession;
         this.parentBySession = new Map();
         this.childByParent = new Map();
         this.subSessionsByKey = new Map();
         for (const s of subsSource) {
           this.recordChildSession(s, true);
           nextKnown.set(s.key, sessionSig(s));
+        }
+        // An incomplete global tail cannot disprove a parent by omission.
+        if (!this.subSessionsTruncated) {
+          for (const key of priorParents.keys()) {
+            if (!this.parentBySession.has(key) && this.lineage.observe(key)) this.resetSessionEvents(key);
+          }
         }
         this.rebuildChildCounts();
         this.subSessionsLoaded = true;
@@ -2875,6 +2690,7 @@ export class UnifloAdapter {
         }
       }
 
+      this.releaseBindings?.();
       // Named sessions outside the recent list go stale too: refresh concurrently at most once per minute.
       let namedChanged = false;
       if (this.named.size > 0 && now - this.lastNamedRefreshAt >= 60_000) {
@@ -2893,7 +2709,7 @@ export class UnifloAdapter {
         for (const res of results) {
           if (res.status !== "fulfilled") continue;
           const { key, old, s } = res.value;
-          if (!this.named.has(key)) continue;
+          if (this.named.get(key) !== old || !this.missing.accept(s)) continue;
           if (s.updated_at !== old.updated_at || s.title !== old.title || s.status !== old.status) namedChanged = true;
           this.named.set(key, s);
         }
@@ -2933,29 +2749,14 @@ export class UnifloAdapter {
     return { ok: res.ok, status: res.status, body };
   }
 
-  private async get(path: string, priority: "interactive" | "background" = "interactive"): Promise<any> {
+  private async get(path: string, priority: "interactive" | "background" = "interactive", signal?: AbortSignal): Promise<any> {
     const sem = priority === "background" ? this.backgroundSem : this.interactiveSem;
-    const totalTimeoutMs = this.requestTimeoutMs;
-    const startedAt = Date.now();
-    const release = await sem.acquire(totalTimeoutMs);
-    try {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const remainingTimeoutMs = totalTimeoutMs > 0 ? Math.max(1, totalTimeoutMs - elapsedMs) : totalTimeoutMs;
-      if (totalTimeoutMs > 0 && elapsedMs >= totalTimeoutMs) {
-        const err = new Error(`Request timed out after ${totalTimeoutMs}ms`);
-        err.name = "TimeoutError";
-        throw err;
-      }
-      const res = await this.requestText(this.base + path, {
-        headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-        timeoutMs: remainingTimeoutMs,
-        priority,
-      });
-      if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
-      return JSON.parse(res.body);
-    } finally {
-      release();
-    }
+    return getUnifloJson(this.base, path, sem, {
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
+      timeoutMs: this.requestTimeoutMs,
+      priority,
+      signal,
+    });
   }
 
   private setEventsFailureState(
@@ -2972,7 +2773,7 @@ export class UnifloAdapter {
   }
 
   private recordEventsFailure(sessionKey: string, err: unknown): void {
-    if (!isEventsStormFailure(err)) return;
+    if (!isTransientUnifloEventsError(err)) return;
     const prev = this.eventsFailureState.get(sessionKey);
     const consecutive = (prev?.consecutive ?? 0) + 1;
     let cooldownUntil = prev?.cooldownUntil ?? 0;
@@ -2993,6 +2794,11 @@ export class UnifloAdapter {
 
   /** Exact key lookup first, falling back to short-ID prefix match (never crossing `:` subagent boundaries). */
   private findSessionExactOrShort(key: string): UnifloSession | undefined {
+    const candidate = this.lookupExactOrShort(key);
+    return candidate && this.missing.permitsResolution(key.trim(), candidate) ? candidate : undefined;
+  }
+
+  private lookupExactOrShort(key: string): UnifloSession | undefined {
     const trimmed = key.trim();
     if (!trimmed) return undefined;
     const exactSession = this.sessions.find((x) => x.key === trimmed);
@@ -3035,6 +2841,7 @@ export class UnifloAdapter {
   }
 
   private namedSession(key: string): UnifloSession | undefined {
+    if (this.missing.has(key)) return this.findSessionExactOrShort(key);
     // `claude attach <id>` names a short prefix of the id.
     const colon = key.indexOf(":");
     const short = colon >= 0 ? key.length - colon - 1 < 32 : key.length < 32;
@@ -3076,7 +2883,7 @@ export class UnifloAdapter {
     };
     void lookup()
       .then((found) => {
-        if (!found) return;
+        if (!found || this.missing.has(key) || !this.missing.accept(found)) return;
         this.named.set(key, found);
         this.namedWait.delete(key);
         this.onChange();
@@ -3192,6 +2999,7 @@ export class UnifloAdapter {
     statusMsgs: Map<string, string> = new Map(),
     noNativeStatus?: Set<string>,
     clearedSessions?: Map<string, { at: number; prevSessionKey?: string }>,
+    previous?: ReadonlyMap<string, Agent>,
   ): Agent[] {
     if (!this.sessions.length && !hints.size) return agents;
     const isShellOrExited = (a: Agent): boolean =>
@@ -3267,7 +3075,7 @@ export class UnifloAdapter {
     for (const k of this.named.keys()) if (!wanted.has(k)) this.named.delete(k);
     for (const a of agents) {
       if (isShellOrExited(a)) continue;
-      const key = hints.get(a.key);
+      const key = hints.get(a.key) ?? this.missing.removedHint(a, pids.get(a.key), clearedSessions?.get(a.key)?.at);
       if (!key) continue;
       const s = this.namedSession(key);
       const pid = pids.get(a.key);
@@ -3281,7 +3089,7 @@ export class UnifloAdapter {
       if (!s || isBlockedByClear(a, s)) {
         // omp workers can share the root process and supply a lock for an unindexed child.
         // Claude's PID registry, by contrast, reports the new root before its first turn is indexed.
-        if (pidFallback && (s ? pidFallback.updated_at > s.updated_at : h === "omp")) {
+        if (pidFallback && (s ? pidFallback.updated_at > s.updated_at : h === "omp" || this.missing.has(key))) {
           matched.set(a.key, pidFallback);
           used.add(pidFallback.key);
         } else {
@@ -3407,6 +3215,20 @@ export class UnifloAdapter {
 
     const weekAgo = Date.now() - 7 * 86400_000;
 
+    // An explicit current binding reserves its key before matching siblings.
+    // A previous snapshot alone is weaker than a new exact title/start match.
+    const reserve = (a: Agent, prior: Agent | undefined) => {
+      if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key)) return;
+      if (!prior?.sessionKey || used.has(prior.sessionKey) || prior.cwd !== a.cwd) return;
+      if (prior !== a && (!a.programPid || prior.programPid !== a.programPid || prior.sessionClearedAt)) return;
+      const known = this.findSessionExactOrShort(prior.sessionKey);
+      if (!known || known.parent || used.has(known.key) || isBlockedByClear(a, known) ||
+        (known.pid && known.pid !== pids.get(a.key)) || harnessId(known.harness) !== harnessId(a.harness)) return;
+      matched.set(a.key, known);
+      used.add(known.key);
+    };
+    for (const a of agents) if (a.sessionKey) reserve(a, a);
+
     // Step 1.5a: Disambiguate by the harness's live status. An exact title can identify
     // an interactive resume before a new write; weaker snippets still need a time signal.
     const msgLeft = agents.filter(
@@ -3433,6 +3255,11 @@ export class UnifloAdapter {
       matched.set(a.key, cands[0]!);
       used.add(cands[0]!.key);
     }
+
+    matchExactSessionStarts(msgLeft, this.sessions, matched, used, effectiveBorn,
+      (a, s) => s.updated_at > weekAgo && fits(a, s));
+
+    if (previous) for (const a of msgLeft) if (!a.sessionKey) reserve(a, previous.get(a.key));
 
     // Step 1.5b: 1:1 creation-time window pairing for concurrent agents in the same (harness, cwd).
     const timeGroups = new Map<string, Agent[]>();
@@ -3474,7 +3301,7 @@ export class UnifloAdapter {
           if (cands.length === 1) {
             const s = cands[0]!;
             const rev = remAgents.filter((b) => !matched.has(b.key) && inWindow(b, s));
-            if (rev.length === 1 || remAgents.length === remSessions.length) {
+            if (rev.length === 1) {
               matched.set(a.key, s);
               used.add(s.key);
               progress = true;
@@ -3488,6 +3315,8 @@ export class UnifloAdapter {
       if (
         remAgents.length >= 2 &&
         remAgents.length === remSessions.length &&
+        strictlyIncreasingStarts(remAgents, effectiveBorn) &&
+        strictlyIncreasingStarts(remSessions, s => s.started_at) &&
         remAgents.every((a, idx) => inWindow(a, remSessions[idx]!))
       ) {
         const baseOffset = remSessions[0]!.started_at! - effectiveBorn(remAgents[0]!)!;
@@ -3663,13 +3492,18 @@ export class UnifloAdapter {
     const list = (await this.get(`/v1/sessions?${query}`)) as UnifloSession[];
     const wantKids = /(^|\s)parent:/.test(q ?? "");
     return list
-      .filter((s) => wantKids || !s.parent)
+      .filter((s) => (wantKids || !s.parent) && this.missing.accept(s))
       .slice(0, limit)
       .map(toInfo);
   }
 
   async info(key: string): Promise<SessionInfo> {
-    return toInfo((await this.get(`/v1/sessions/${encodeURIComponent(key)}`)) as UnifloSession);
+    const session = await this.get("/v1/sessions/" + encodeURIComponent(key)) as UnifloSession;
+    if (session.key === key) this.missing.accept(session);
+    else this.missing.permitsResolution(key, session);
+    const error = this.missing.error(key);
+    if (error) throw error;
+    return toInfo(session);
   }
 
   /**
@@ -3691,6 +3525,7 @@ export class UnifloAdapter {
     try {
       const exact = (await this.get(`/v1/sessions/${encodeURIComponent(trimmed)}`)) as UnifloSession | undefined;
       if (exact && typeof exact.key === "string") {
+        if (!this.missing.accept(exact) || !this.missing.permitsResolution(trimmed, exact)) return null;
         this.named.set(trimmed, exact);
         if (exact.key !== trimmed) this.named.set(exact.key, exact);
         return exact;
@@ -3713,6 +3548,7 @@ export class UnifloAdapter {
       const matches = Array.isArray(list) ? list.filter(hit) : [];
       const found = matches.find((x) => x.key === trimmed) ?? (matches.length === 1 ? matches[0] : undefined);
       if (found) {
+        if (!this.missing.accept(found) || !this.missing.permitsResolution(trimmed, found)) return null;
         this.named.set(trimmed, found);
         if (found.key !== trimmed) this.named.set(found.key, found);
         return found;
@@ -4159,10 +3995,19 @@ export class UnifloAdapter {
     };
   }
 
+  /** A cached listing can outlive the edge that authorized its worker. A
+   * partial local index may not prove membership, but it can disprove it. */
+  allowsListedChild(parent: string, child: { key: string; parent?: string }): boolean {
+    const known = this.parentBySession.get(child.key);
+    return child.key !== parent && !this.missing.has(parent) && !this.missing.has(child.key) && (!child.parent || child.parent === parent) &&
+      (known ? known === parent : !this.sessions.some(s => s.key === child.key && !s.parent));
+  }
+
   /** Direct children of a session, newest first (single-flight deduplicated per parentKey). */
   async children(parentKey: string): Promise<SubSession[]> {
+    if (this.missing.has(parentKey)) return [];
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
-      rows.filter(s => !s.parent || s.parent === parentKey).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
+      rows.filter(s => this.allowsListedChild(parentKey, s)).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
       path => this.get(path), async () => {
         if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) return;
         const source = await this.sessionSourcePath(parentKey);
@@ -4195,14 +4040,20 @@ export class UnifloAdapter {
   }
 
   /** True when `key` is `root` or a descendant of it (walks up at most 8 parents). */
-  async descends(key: string, root: string): Promise<boolean> {
-    let cur: string | undefined = key;
-    for (let i = 0; cur && i < 9; i++) {
-      if (cur === root) return true;
-      const s = (await this.get(`/v1/sessions/${encodeURIComponent(cur)}`)) as UnifloSession;
-      cur = s.parent;
+  async descends(key: string, root: string, grant?: (proof: LineageGrant) => void): Promise<boolean> {
+    const id = JSON.stringify([key, root]);
+    let read = this.ancestry.get(id);
+    if (!read) {
+      read = this.lineage.verify(key, root, id => this.missing.has(id), id => this.parentBySession.get(id),
+        id => this.get("/v1/sessions/" + encodeURIComponent(id))).finally(() => {
+        if (this.ancestry.get(id) === read) this.ancestry.delete(id);
+      });
+      this.ancestry.set(id, read);
     }
-    return false;
+    const proof = await read;
+    if (!proof?.()) return false;
+    grant?.(proof);
+    return true;
   }
 
   /**
@@ -4235,11 +4086,14 @@ export class UnifloAdapter {
     before?: string,
     opts?: { bypassCache?: boolean; priority?: "interactive" | "background" },
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
-    const clampedLimit = Math.min(Math.max(limit, 1), 300);
+    const missing = this.missing.error(sessionKey);
+    if (missing) throw missing;
+    const requested = Math.min(Math.max(limit, 1), 300);
+    let clampedLimit = requested;
     const cacheable = !before;
     const bypassCache = Boolean(opts?.bypassCache);
     const priority = opts?.priority ?? "interactive";
-    const cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
+    let cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
     const useHistoryCache = !cacheable && priority === "interactive";
     if (!cacheable) {
       if (useHistoryCache && !bypassCache) {
@@ -4279,23 +4133,11 @@ export class UnifloAdapter {
         if (entry.limit < clampedLimit && entry.result.more) continue;
         return sliceCachedEventsPage(entry.result, clampedLimit);
       }
-      const exactInflight = this.eventsInflight.get(cacheKey);
-      if (exactInflight) return exactInflight;
-      for (const [k, inflightPromise] of this.eventsInflight) {
-        if (!k.startsWith(prefix)) continue;
-        const tail = k.slice(prefix.length);
-        if (tail.includes("\0")) continue;
-        const inflightLimit = Number(tail);
-        if (Number.isFinite(inflightLimit) && inflightLimit >= clampedLimit) {
-          return inflightPromise.then((res) => sliceCachedEventsPage(res, clampedLimit));
-        }
-      }
     }
     if (cacheable) {
-      const inflight = this.eventsInflight.get(cacheKey);
-      if (inflight) return inflight;
       const sessionFlight = this.eventsSessionInflight.get(sessionKey);
       if (sessionFlight) {
+        if (!sessionFlight.dispatched) sessionFlight.limit = Math.max(sessionFlight.limit, clampedLimit);
         if (sessionFlight.limit >= clampedLimit) {
           return sessionFlight.promise.then((res) => sliceCachedEventsPage(res, clampedLimit));
         }
@@ -4308,7 +4150,9 @@ export class UnifloAdapter {
       }
     }
 
-    const failState = this.eventsFailureState.get(sessionKey);
+    // A bad deep cursor must not slow down the live tail or a different cursor.
+    const failureKey = before ? sessionKey + "\0" + before : sessionKey;
+    const failState = this.eventsFailureState.get(failureKey);
     if (failState && failState.cooldownUntil > Date.now()) {
       const cdErr = new Error(`uniflo events cooldown (${failState.consecutive} failures): ${failState.lastError}`);
       const stale = tryStaleFallback(cdErr);
@@ -4317,21 +4161,27 @@ export class UnifloAdapter {
     }
 
     const startEpoch = this.nextEventsEpoch;
+    let historyRead: Promise<EventsPageResult> | undefined;
+    const currentHead = () => startEpoch >= this.sessionRevision(sessionKey);
+    const current = () => cacheable ? currentHead() : this.historyEventsInflight.get(cacheKey) === historyRead;
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
+      const ticket = this.missing.watch(sessionKey, this.indexedSession(sessionKey));
       let r: { events?: unknown; next_before?: unknown };
       try {
         r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
       } catch (err) {
-        if (isTerminalNotFoundUnifloError(err)) {
-          const evictPrefix = `${sessionKey}\0`;
-          for (const k of [...this.eventsCache.keys()]) { if (k.startsWith(evictPrefix)) this.eventsCache.delete(k); }
-          this.eventsResilience.evictSession(sessionKey);
-          this.eventsFailureState.delete(sessionKey);
-          throw err;
+        const status = terminalMissingStatus(err);
+        if (status) {
+          if (!current() || !currentHead() || !ticket.valid(this.indexedSession(sessionKey))) throw new SupersededSessionRead();
+          this.discardMissingSession(sessionKey, undefined, undefined, status);
+          const gone = this.missing.error(sessionKey);
+          if (priority === "background") this.onMissingBackgroundSession?.(sessionKey);
+          throw gone ?? err;
         }
-        this.recordEventsFailure(sessionKey, err);
+        if (!current()) throw err;
+        this.recordEventsFailure(failureKey, err);
         const stale = tryStaleFallback(err);
         if (stale) {
           const activeFlight = this.eventsSessionInflight.get(sessionKey);
@@ -4339,9 +4189,19 @@ export class UnifloAdapter {
           return stale;
         }
         throw err;
-      }
-      this.eventsFailureState.delete(sessionKey);
+      } finally { ticket.done(); }
       let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
+      // Reject foreign rows before command coalescing, transcript hydration,
+      // watermark updates and cache insertion, not just at the stream boundary.
+      if (events.some(e => e.session && !this.belongsToSession(sessionKey, e.session))) {
+        events = events.filter(e => this.belongsToSession(sessionKey, e.session));
+        if (!events.length) throw new SupersededSessionRead();
+      }
+      if (current()) {
+        ticket.success();
+        this.eventsFailureState.delete(failureKey);
+        this.missing.restore(sessionKey);
+      }
       if (
         sessionKey.startsWith("antigravity:") &&
         events.some((e) => typeof e.text === "string" && ANTIGRAVITY_TRUNCATED_RE.test(e.text))
@@ -4355,7 +4215,7 @@ export class UnifloAdapter {
         nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
       };
       if (!cacheable) {
-        if (useHistoryCache && result.events.length > 0 && result.nextBefore !== before) {
+        if (current() && useHistoryCache && result.events.length > 0 && result.nextBefore !== before) {
           this.historyEventsCache.delete(cacheKey);
           this.historyEventsCache.set(cacheKey, result);
           while (this.historyEventsCache.size > HISTORY_EVENTS_CACHE_MAX) {
@@ -4414,20 +4274,23 @@ export class UnifloAdapter {
           this.historyEventsInflight.delete(cacheKey);
         }
       });
+      historyRead = p;
       this.historyEventsInflight.set(cacheKey, p);
       return p;
     }
 
-    const p = fetchPage().finally(() => {
-      if (this.eventsInflight.get(cacheKey) === p) {
-        this.eventsInflight.delete(cacheKey);
-      }
-      if (this.eventsSessionInflight.get(sessionKey)?.promise === p) {
-        this.eventsSessionInflight.delete(sessionKey);
-      }
+    // One microtask joins a 40-event stream tail and a concurrent wider viewer
+    // request. Keep the original epoch even if a live edit arrives in between.
+    const p = Promise.resolve().then(() => {
+      flight.dispatched = true;
+      clampedLimit = flight.limit;
+      cacheKey = `${sessionKey}\0${clampedLimit}`;
+      return fetchPage();
+    }).finally(() => {
+      if (this.eventsSessionInflight.get(sessionKey) === flight) this.eventsSessionInflight.delete(sessionKey);
     });
-    this.eventsInflight.set(cacheKey, p);
-    this.eventsSessionInflight.set(sessionKey, { limit: clampedLimit, servedStale: false, promise: p });
-    return p;
+    const flight = { limit: clampedLimit, servedStale: false, dispatched: false, promise: p };
+    this.eventsSessionInflight.set(sessionKey, flight);
+    return p.then(result => sliceCachedEventsPage(result, requested));
   }
 }

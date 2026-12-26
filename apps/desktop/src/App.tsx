@@ -10,23 +10,19 @@ import "./styles/mobile-parity.css";
 import { PairPhoneModal } from "./components/PairPhoneModal";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "./components/ConnectRelayPanel";
 import { AssistantOnboardingModal } from "./components/AssistantOnboardingModal";
+import { BotActivityPanel } from "./components/BotActivityPanel";
+import { ProjectBotDrawer } from "./components/ProjectBotDrawer";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
-import {
-  TutorialSandboxStage,
-  closeInteractiveTutorialReplay,
-  tutorialReplayStore,
-} from "./components/TutorialSandboxStage";
+import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
 import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
 import type { SettingsSection } from "./views/SettingsView";
 import {
-  assistantConfigStore,
-  assistantOnboardingModalStore,
-  assistantStore,
-  closeAssistantOnboardingModal,
-  shouldAutoOpenDesktopAssistantOnboarding,
+  assistantConfigStore, assistantOnboardingModalStore, assistantStore,
+  closeAssistantOnboardingModal, shouldAutoOpenDesktopAssistantOnboarding,
 } from "./lib/assistant";
+import { useBotCollaborationLifecycle } from "./lib/botLifecycle";
 import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
 import { initH5Pwa } from "./lib/pwa";
 import {
@@ -264,6 +260,7 @@ function PocketAppShell() {
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
 
   useEnergyAttributes();
+  useBotCollaborationLifecycle();
   const tier = useViewportTier();
   const mobileLayout = tier === "mobile";
   const rail = tier === "rail" || ((tier === "regular" || tier === "wide") && collapsedPref);
@@ -1259,6 +1256,8 @@ function PocketAppShell() {
           }
         }}
       />
+      <ProjectBotDrawer />
+      <BotActivityPanel />
       {activeTutorialMode ? (
         <TutorialSandboxStage
           mode={activeTutorialMode}

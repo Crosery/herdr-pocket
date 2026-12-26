@@ -1,5 +1,5 @@
 import { nextVisibleAttention } from "./interactionScope";
-import type { Agent, AgentStatus, SpaceInfo } from "@herdr-pocket/protocol";
+import { noticeIdentity, type Agent, type AgentStatus, type SpaceInfo } from "@herdr-pocket/protocol";
 import {
   LONG_TASK_ALERT_THRESHOLD_MS,
   getCachedSoundCatalog,
@@ -9,10 +9,18 @@ import {
   notifyWithSelectedSound,
   resolveSoundIdForCategory,
   type AlertSoundCategory,
-  type AlertSoundSuppressedReason,
 } from "./alertSound";
-export { isSubagentLikeAgent };
-import { isAgentAlertRecentlyNotified, markAgentAlertNotified } from "./bridge";
+import {
+  adjudicateAttentionAlertBatch,
+  classifyAttentionAlertSuppression,
+  forgetSubagentKey,
+  rememberSubagentKey,
+  resetSoundEventGateForTest,
+  resolveCompletedWorkElapsedMs,
+  updateAgentWorkSpan,
+  type AgentWorkSpan,
+} from "./soundEventGate";
+export { classifyAttentionAlertSuppression, isSubagentLikeAgent };
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
 import {
@@ -144,6 +152,7 @@ export interface AttentionTracker {
   prevErrored: Map<string, boolean>;
   prevInteractionKind: Map<string, NonNullable<Agent["interaction"]>["kind"] | undefined>;
   workStartedAt: Map<string, number>;
+  workSpans?: Map<string, AgentWorkSpan>;
   dismissedSigByKey: Map<string, string>;
   demoUntil: number;
 }
@@ -156,6 +165,7 @@ export function createAttentionTracker(): AttentionTracker {
     prevErrored: new Map(),
     prevInteractionKind: new Map(),
     workStartedAt: new Map(),
+    workSpans: new Map(),
     dismissedSigByKey: new Map(),
     demoUntil: 0,
   };
@@ -308,6 +318,16 @@ export interface AttentionSystemAlert {
   item: AttentionItem;
   category: AttentionCategory;
   elapsedMs: number;
+  durationKnown?: boolean;
+  targetIdentity?: string;
+  workStartedAt?: number;
+}
+
+export interface FocusedAttentionTransition {
+  agentKey: string;
+  category: AttentionCategory;
+  targetIdentity?: string;
+  workStartedAt?: number;
 }
 
 export interface ReconcileResult {
@@ -315,6 +335,7 @@ export interface ReconcileResult {
   newPeek: AttentionItem | null;
   chimes: Array<{ kind: "blocked" | "done"; elapsedMs: number }>;
   systemAlerts: AttentionSystemAlert[];
+  focusedTransitions?: FocusedAttentionTransition[];
 }
 
 function defaultSubtitleFor(
@@ -417,6 +438,7 @@ export function reconcileAttentionSnapshot(
   pruneExitedKeys(tracker.prevErrored, byKey);
   pruneExitedKeys(tracker.prevInteractionKind, byKey);
   pruneExitedKeys(tracker.workStartedAt, byKey);
+  pruneExitedKeys(tracker.workSpans, byKey);
   pruneDismissedKeys(tracker.dismissedSigByKey, byKey, opts?.loadedDeviceIds);
 
   const itemMap = new Map<string, AttentionItem>();
@@ -438,6 +460,7 @@ export function reconcileAttentionSnapshot(
 
   const chimes: Array<{ kind: "blocked" | "done"; elapsedMs: number }> = [];
   const systemAlerts: AttentionSystemAlert[] = [];
+  const focusedTransitions: FocusedAttentionTransition[] = [];
   let newPeek: AttentionItem | null = null;
   const firstSeed = !tracker.seeded;
   tracker.seeded = true;
@@ -456,15 +479,9 @@ export function reconcileAttentionSnapshot(
       newlySeededDevices.add(a.deviceId);
     }
 
-    if (a.status === "working") {
-      if (!tracker.workStartedAt.has(a.key)) {
-        tracker.workStartedAt.set(a.key, a.statusSince ?? now);
-      }
-    }
-    const workStart = tracker.workStartedAt.get(a.key);
-    if (a.status === "blocked" || a.status === "done" || a.status === "idle") {
-      tracker.workStartedAt.delete(a.key);
-    }
+    const workSpans = (tracker.workSpans ??= new Map());
+    const priorSpan = updateAgentWorkSpan(workSpans, tracker.workStartedAt, a.key, a, now);
+    const workStart = priorSpan?.hostStartMs ?? priorSpan?.localStartMs;
 
     const category = classifyAttentionCategory(a);
     let supersededDismissal = false;
@@ -514,6 +531,8 @@ export function reconcileAttentionSnapshot(
     const enteredError = Boolean(a.errored) && !prevErr;
     const finishedWork = a.status === "done" && prevSt === "working";
 
+    const frozenIdentity = noticeIdentity(a);
+
     if (category === "approval" || category === "question") {
       const item: AttentionItem = {
         id: `${a.key}:${category}`,
@@ -526,10 +545,14 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
-      if ((enteredBlocked || supersededDismissal) && !viewingNow) {
-        chimes.push({ kind: "blocked", elapsedMs: 0 });
-        systemAlerts.push({ item, category, elapsedMs: 0 });
-        newPeek = item;
+      if (enteredBlocked || supersededDismissal) {
+        if (!viewingNow) {
+          chimes.push({ kind: "blocked", elapsedMs: 0 });
+          systemAlerts.push({ item, category, elapsedMs: 0, targetIdentity: frozenIdentity });
+          newPeek = item;
+        } else {
+          focusedTransitions.push({ agentKey: a.key, category, targetIdentity: frozenIdentity });
+        }
       }
       continue;
     }
@@ -546,31 +569,45 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
-      if ((enteredError || supersededDismissal) && !viewingNow) {
-        chimes.push({ kind: "blocked", elapsedMs: 0 });
-        systemAlerts.push({ item, category: "error", elapsedMs: 0 });
-        if (!newPeek) newPeek = item;
+      if (enteredError || supersededDismissal) {
+        if (!viewingNow) {
+          chimes.push({ kind: "blocked", elapsedMs: 0 });
+          systemAlerts.push({ item, category: "error", elapsedMs: 0, targetIdentity: frozenIdentity });
+          if (!newPeek) newPeek = item;
+        } else {
+          focusedTransitions.push({ agentKey: a.key, category: "error", targetIdentity: frozenIdentity });
+        }
       }
       continue;
     }
 
-    if (category === "completed" && finishedWork && !viewingNow) {
-      const elapsedMs = workStart ? Math.max(0, now - workStart) : 0;
-      const item: AttentionItem = {
-        id: `${a.key}:completed:${now}`,
-        agentKey: a.key,
-        category: "completed",
-        title: spacedTitle(a),
-        subtitle: defaultSubtitleFor(a, "completed", elapsedMs),
-        ts: now,
-        spaceName: agentSpace(a),
-        deviceId: a.deviceId,
-      };
-      itemMap.set(a.key, item);
-      systemAlerts.push({ item, category: "completed", elapsedMs });
-      if (elapsedMs >= LONG_TASK_MS) {
-        chimes.push({ kind: "done", elapsedMs });
-        if (!newPeek) newPeek = item;
+    if (category === "completed" && finishedWork) {
+      const spanTiming = resolveCompletedWorkElapsedMs(priorSpan, a, now);
+      if (viewingNow) {
+        focusedTransitions.push({
+          agentKey: a.key,
+          category: "completed",
+          targetIdentity: frozenIdentity,
+          workStartedAt: spanTiming.workStartedAt ?? workStart,
+        });
+      } else {
+        const { elapsedMs, durationKnown } = spanTiming;
+        const item: AttentionItem = {
+          id: `${a.key}:completed:${now}`,
+          agentKey: a.key,
+          category: "completed",
+          title: spacedTitle(a),
+          subtitle: defaultSubtitleFor(a, "completed", elapsedMs),
+          ts: now,
+          spaceName: agentSpace(a),
+          deviceId: a.deviceId,
+        };
+        itemMap.set(a.key, item);
+        systemAlerts.push({ item, category: "completed", elapsedMs, durationKnown, targetIdentity: frozenIdentity, workStartedAt: spanTiming.workStartedAt });
+        if (durationKnown && elapsedMs >= LONG_TASK_MS) {
+          chimes.push({ kind: "done", elapsedMs });
+          if (!newPeek) newPeek = item;
+        }
       }
     }
   }
@@ -584,6 +621,7 @@ export function reconcileAttentionSnapshot(
   capTrackedMap(tracker.prevErrored);
   capTrackedMap(tracker.prevInteractionKind);
   capTrackedMap(tracker.workStartedAt);
+  capTrackedMap(tracker.workSpans);
   capTrackedMap(tracker.dismissedSigByKey);
 
   return {
@@ -591,6 +629,7 @@ export function reconcileAttentionSnapshot(
     newPeek,
     chimes,
     systemAlerts,
+    ...(focusedTransitions.length > 0 ? { focusedTransitions } : {}),
   };
 }
 
@@ -646,6 +685,7 @@ export function resetAttentionRuntimeForTest(opts?: { keepStorage?: boolean }): 
     windowFocused: typeof document === "undefined" ? true : document.hasFocus(),
     dismissSeq: 0,
   });
+  resetSoundEventGateForTest({ keepStorage: opts?.keepStorage });
 }
 
 function clearPeekTimer(): void {
@@ -672,56 +712,29 @@ function soundCategoryFor(category: AttentionCategory): AlertSoundCategory {
   return "blocked";
 }
 
-/**
- * Classifies whether a background attention alert should be silenced before emitting an OS
- * banner or sound (notifications disabled, subagent completion, short micro-task completion,
- * or foreground window focus suppression).
- */
-export function classifyAttentionAlertSuppression(
-  alert: Pick<AttentionSystemAlert, "category" | "elapsedMs">,
-  agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where"> | undefined,
-  settings: Pick<
-    ReturnType<typeof settingsStore.get>,
-    "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused"
-  >,
-  windowFocused: boolean,
-): AlertSoundSuppressedReason | null {
-  if (!settings.notifications) return "notifications_disabled";
-  if (alert.category === "completed" && isSubagentLikeAgent(agent)) return "subagent";
-  if (alert.category === "completed" && settings.alertChimeOnlyLongTasks && alert.elapsedMs < LONG_TASK_MS) {
-    return "short_task";
-  }
-  if (windowFocused && settings.notifySuppressWhenFocused) return "focused";
-  return null;
-}
-
 function syncAttentionFromRuntime(): void {
   const live = liveStore.get();
   const all = allAgents(live.agents);
-  if (!live.hasSnapshot) {
-    return;
-  }
-  if (!runtimeTracker.seeded && all.length === 0) {
-    return;
-  }
+  if (!live.hasSnapshot || (!runtimeTracker.seeded && all.length === 0)) return;
   const byKey = new Map(all.map((a) => [a.key, a] as const));
+  for (const a of all) {
+    if (isSubagentLikeAgent(a)) rememberSubagentKey(a.key);
+    else forgetSubagentKey(a.key);
+  }
   const focused = collectFocusedAgentKeys(shellStore.get(), byKey, live.spaces);
   const prevState = attentionStore.get();
   const settings = settingsStore.get();
   const notifOn = settings.notifications;
   const prevDismissedSize = runtimeTracker.dismissedSigByKey.size;
+  const now = Date.now();
 
   const loadedDeviceIds = new Set<string>();
   const offlineDeviceIds = new Set<string>();
   for (const [devId, dev] of Object.entries(live.devices)) {
-    if (dev.kind === "host" && dev.online === false) {
-      offlineDeviceIds.add(devId);
-    }
+    if (dev.kind === "host" && dev.online === false) offlineDeviceIds.add(devId);
   }
   for (const devId of Object.keys(live.agents)) {
-    if (!offlineDeviceIds.has(devId)) {
-      loadedDeviceIds.add(devId);
-    }
+    if (!offlineDeviceIds.has(devId)) loadedDeviceIds.add(devId);
   }
 
   const result = reconcileAttentionSnapshot(
@@ -730,81 +743,62 @@ function syncAttentionFromRuntime(): void {
     all,
     focused,
     prevState.windowFocused,
-    Date.now(),
+    now,
     { loadedDeviceIds, offlineDeviceIds },
   );
-
   if (runtimeTracker.dismissedSigByKey.size !== prevDismissedSize) {
     savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
   }
 
-  const eligibleAlerts: AttentionSystemAlert[] = [];
-  for (const alert of result.systemAlerts) {
-    const soundCat = soundCategoryFor(alert.category);
-    const agent = byKey.get(alert.item.agentKey);
-    const suppressed = classifyAttentionAlertSuppression(alert, agent, settings, prevState.windowFocused);
-    if (suppressed !== null) {
-      if (suppressed === "focused") {
-        markAgentAlertNotified(alert.item.agentKey, soundCat);
-      }
-      logNotifySound({
-        source: "attention",
-        category: soundCat,
-        soundId: resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), settings),
-        suppressedReason: suppressed,
-        elapsedMs: alert.elapsedMs,
-        agentKey: alert.item.agentKey,
-      });
-      continue;
-    }
-    if (isAgentAlertRecentlyNotified(alert.item.agentKey, soundCat)) {
-      logNotifySound({
-        source: "attention",
-        category: soundCat,
-        soundId: resolveSoundIdForCategory(soundCat, getCachedSoundCatalog(), settings),
-        suppressedReason: "deduped",
-        elapsedMs: alert.elapsedMs,
-        agentKey: alert.item.agentKey,
-      });
-      continue;
-    }
-    eligibleAlerts.push(alert);
+  const batch = adjudicateAttentionAlertBatch(result.systemAlerts, {
+    byKey,
+    focusedTransitions: result.focusedTransitions,
+    priorityOf: (c) => ATTENTION_CATEGORY_META[c].priority,
+    settings,
+    windowFocused: prevState.windowFocused,
+    now,
+  });
+  for (const s of batch.suppressed) {
+    logNotifySound({
+      source: "attention",
+      category: s.soundCat,
+      soundId: resolveSoundIdForCategory(s.soundCat, getCachedSoundCatalog(), settings),
+      suppressedReason: s.reason,
+      elapsedMs: s.alert.elapsedMs,
+      agentKey: s.alert.item.agentKey,
+    });
   }
 
-  if (eligibleAlerts.length > 0) {
-    eligibleAlerts.sort(
-      (a, b) =>
-        ATTENTION_CATEGORY_META[a.category].priority - ATTENTION_CATEGORY_META[b.category].priority ||
-        b.item.ts - a.item.ts,
-    );
-    const primary = eligibleAlerts[0]!;
+  if (batch.eligible.length > 0 && batch.reservation) {
+    const primary = batch.eligible[0]!;
     const primaryCat = soundCategoryFor(primary.category);
-    const burstContainsError = eligibleAlerts.some((a) => a.category === "error");
-    for (const alert of eligibleAlerts) {
-      markAgentAlertNotified(alert.item.agentKey, soundCategoryFor(alert.category));
-    }
+    const burstContainsError = batch.eligible.some((a) => a.category === "error");
     const primaryTag = ATTENTION_CATEGORY_META[primary.category].label;
-    const isBurst = eligibleAlerts.length > 1;
+    const isBurst = batch.eligible.length > 1;
     const title = isBurst
-      ? `${primary.item.title} 等 ${eligibleAlerts.length} 项 · ${primaryTag}`
+      ? `${primary.item.title} 等 ${batch.eligible.length} 项 · ${primaryTag}`
       : `${primary.item.title} · ${primaryTag}`;
     const body = isBurst
-      ? `${primary.item.subtitle}（另有 ${eligibleAlerts.length - 1} 个任务同步提醒）`
+      ? `${primary.item.subtitle}（另有 ${batch.eligible.length - 1} 个任务同步提醒）`
       : primary.item.subtitle;
     void notifyWithSelectedSound(title, body, {
       subtitle: primary.item.spaceName,
       category: primaryCat,
       playSound: settings.alertSound,
       forceForeground: !settings.notifySuppressWhenFocused,
-      dedupKey: isBurst ? `${primary.item.id}:burst:${eligibleAlerts.length}` : primary.item.id,
+      dedupKey: isBurst ? `${primary.item.id}:burst:${batch.eligible.length}` : primary.item.id,
       source: "attention",
       windowFocused: prevState.windowFocused,
       urgent: burstContainsError,
       elapsedMs: primary.elapsedMs,
       agentKey: primary.item.agentKey,
+      targetIdentity: primary.targetIdentity,
+      eventReservation: batch.reservation,
+      verifiedEligible: primaryCat === "done",
+      now,
     });
-    for (let i = 1; i < eligibleAlerts.length; i += 1) {
-      const absorbed = eligibleAlerts[i]!;
+    for (let i = 1; i < batch.eligible.length; i += 1) {
+      const absorbed = batch.eligible[i]!;
       const absorbedCat = soundCategoryFor(absorbed.category);
       logNotifySound({
         source: "attention",

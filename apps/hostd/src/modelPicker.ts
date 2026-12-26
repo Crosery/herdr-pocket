@@ -112,7 +112,7 @@ function matchesPickerRow(kind: PickerKind, rowLabel: string, wanted: string, al
       fullLow === tLow ||
       headLow === tLow ||
       firstTok === tLow ||
-      (tSlug && headSlug === tSlug) ||
+      (tSlug && headSlug === tSlug && (!exactModel || (!tLow.includes("/") && !headLow.includes("/")))) ||
       (!exactModel && tLeafSlug && headSlug === tLeafSlug)
     ) {
       return true;
@@ -151,6 +151,7 @@ export async function chooseVisible(
       const screen = await read();
       if (EXIT_ON_ESC_STARTUP_GATE_RE.test(screen)) {
         sawExitOnEscGate = true;
+        throw new Error("终端正在等待启动确认，未进入选择器");
       }
       const rows = pickerRows(screen, kind);
       if (rows.length > 0) {
@@ -244,30 +245,32 @@ export async function chooseOpenCodeModel(
 ): Promise<void> {
   const leaf = wanted.includes("/") ? wanted.slice(wanted.lastIndexOf("/") + 1).trim() : wanted.trim();
   if (!leaf) throw new Error("需要指定模型 ID");
-  const leafLow = leaf.toLowerCase();
+  const target = wanted.trim().toLowerCase();
   const until = performance.now() + DISPLAY_TIMEOUT_MS;
   let typed = false;
+  let mayDismiss = false;
   try {
     do {
       const screen = await read();
       // If the terminal rendered a numbered `Select Model` menu (e.g. older OpenCode or generic harness mock),
       // use exact numbered row navigation directly without typing into a filter box.
       if (pickerRows(screen, "model").length > 0) {
-        await chooseVisible("model", wanted, read, keys);
+        await chooseVisible("model", wanted, read, keys, { exactModel: true });
         return;
       }
       const lines = screen.split(/\r?\n/).map(stripAnsiAndBoxes);
       const dialogOpen = lines.some((l) => /connect\s+provider|favorite\s+ctrl\+f|select\s+model/i.test(l));
-      if (dialogOpen) {
+      mayDismiss = dialogOpen && !EXIT_ON_ESC_STARTUP_GATE_RE.test(screen);
+      if (mayDismiss) {
         if (!typed) {
           typed = true;
           await typeText(leaf);
         } else {
-          const hit = lines.some((l) => {
-            const t = l.trim().toLowerCase();
-            return t === leafLow || t.startsWith(`${leafLow} `) || t.endsWith(`/${leafLow}`);
+          const highlighted = lines.flatMap(l => {
+            const m = /^\s*[›»❯>▶]\s+(.+)$/u.exec(l);
+            return m ? [rowHeadText(m[1]!).toLowerCase()] : [];
           });
-          if (hit) {
+          if (highlighted.length === 1 && highlighted[0] === target) {
             await keys(["enter"]);
             return;
           }
@@ -277,7 +280,7 @@ export async function chooseOpenCodeModel(
     } while (performance.now() < until);
     throw new Error("未能在 OpenCode 模型选择器中核实目标模型；未确认选择，请在终端查看");
   } catch (err) {
-    await keys(["esc"]).catch(() => undefined);
+    if (mayDismiss) await keys(["esc"]).catch(() => undefined);
     throw err;
   }
 }

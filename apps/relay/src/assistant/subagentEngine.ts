@@ -26,7 +26,7 @@ const MIN_SUBAGENT_TIMEOUT_MS = 100;
 const MAX_TITLE_CHARS = 80;
 const MAX_KIND_CHARS = 48;
 const MAX_PHASE_CHARS = 64;
-const MAX_TASK_CHARS = 8_000;
+export const MAX_SUBAGENT_TASK_CHARS = 8_000;
 const MAX_SUMMARY_CHARS = 2_000;
 const MAX_OUTPUT_CHARS = 16_000;
 const MAX_ERROR_CHARS = 600;
@@ -175,7 +175,7 @@ export class AssistantSubagentEngine {
       throw new Error(`并行子任务排队数已达上限（最多排队 ${this.maxQueued} 个），请等待部分任务完成或取消后再派发`);
     }
 
-    const clampedTask = task.slice(0, MAX_TASK_CHARS);
+    const clampedTask = task.slice(0, MAX_SUBAGENT_TASK_CHARS);
     const title =
       typeof params.title === "string" && params.title.trim()
         ? clipText(params.title, MAX_TITLE_CHARS)

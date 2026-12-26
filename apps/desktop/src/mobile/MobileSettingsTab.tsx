@@ -23,6 +23,7 @@ import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane, type MarketplaceTab } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
+import { ExperimentalSettingsWeb } from "./ExperimentalSettingsWeb";
 
 type SubPane = "quotas" | "experimental" | "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
 
@@ -97,6 +98,16 @@ export function MobileSettingsTab({
     setSubPaneState(pane);
     onSubPaneChange?.(pane !== null);
   };
+
+  if (mobileUiV3) {
+    return (
+      <ExperimentalSettingsWeb
+        onPairPhone={onPairPhone}
+        onConnectRelay={onConnectRelay}
+        onSubPaneChange={onSubPaneChange}
+      />
+    );
+  }
 
   if (subPane) {
     const title =
@@ -191,7 +202,7 @@ export function MobileSettingsTab({
     );
   }
 
-  const dotColor = link === "online" ? "#3FB68B" : link === "connecting" ? "var(--mp-lavender)" : "var(--mp-error)";
+  const dotColor = link === "online" ? "var(--mint-text)" : link === "connecting" ? "var(--mp-lavender)" : "var(--mp-error)";
   const serverMode = classifyServerMode(server);
   const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
   const portalLabel = PORTAL_MODES.find((m) => m.value === portalDisplayMode)?.label ?? "默认收起";

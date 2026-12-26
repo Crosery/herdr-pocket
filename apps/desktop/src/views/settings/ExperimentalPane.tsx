@@ -29,28 +29,27 @@ import { SwarmHexIcon } from "../../components/harnesses/SwarmHiveVisuals";
 import { PaneTitle, SetHeading } from "./rows";
 
 /**
- * Experimental features pane (`experimental.*` + experimental plugins).
- * Keeps the primary list focused exclusively on real experimental capabilities:
- *   1. AI 浏览器 (AI Browser)
- *   2. 悬浮轮次刻度导航 (Turn Rail)
- *   3. OpenCU 跨端桌面操控 (Computer Use)
- *   4. 空间组合 (Space Groups — default OFF)
- * Graduated built-in capabilities stay tucked inside a collapsed disclosure at the bottom.
+ * Experimental features pane (`experimental.*` + experimental opt-in features).
+ * Keeps the primary section focused strictly on the 2 real experimental capabilities:
+ *   1. 动态形象工坊（实验性）
+ *   2. 伙伴（实验性）
+ * All 7 graduated built-in capabilities now live in formal Settings (`外观`, `电脑与中继`, `扩展市场`)
+ * and remain accessible inside a default-collapsed compatibility disclosure pointing to the exact same keys.
  */
 export function ExperimentalPane() {
   const toast = useToast();
   const cfg = useClientConfig();
   const inTauri = isTauri();
 
-  const aiBrowserOn = Boolean(cfg.plugins?.aiBrowser);
-  const openCuOn = Boolean(cfg.plugins?.computerUse);
-  const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
-  const spaceGroups = cfg.experimental?.spaceGroups !== false;
   const liveAvatarDiyEnabled = assistantAvatarStore.use((s) => s.liveAvatarDiyEnabled);
   const teaHouseOn = useTeaHouseEnabled();
   const [teaHouseBusy, setTeaHouseBusy] = useState(false);
 
-  // Graduated built-in capabilities (kept in collapsed disclosure for advanced overrides)
+  // Graduated capabilities (kept in collapsed compatibility disclosure sharing the exact same config keys)
+  const aiBrowserOn = Boolean(cfg.plugins?.aiBrowser);
+  const openCuOn = Boolean(cfg.plugins?.computerUse);
+  const chatTurnRail = cfg.experimental?.chatTurnRail !== false;
+  const spaceGroups = cfg.experimental?.spaceGroups !== false;
   const hrpAutoCollab = cfg.experimental?.hrpAutoCollab !== false;
   const swarmHiveView = cfg.experimental?.swarmHiveView !== false;
   const dshTuiAdapter = cfg.experimental?.dshTuiAdapter !== false;
@@ -160,183 +159,200 @@ export function ExperimentalPane() {
 
       <SetHeading>实验特性</SetHeading>
 
-      {/* 1. AI Browser */}
-      <div className="sf-net-card" data-testid="exp-card-ai-browser">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Globe size={15} />
-              <span>AI 浏览器</span>
-              <PocketBadge tone={aiBrowserOn ? "mint" : "neutral"}>
-                {aiBrowserOn ? "已开启" : "已关闭"}
-              </PocketBadge>
+      <div data-testid="exp-primary-cards">
+        {/* 1. Experimental 2.5D Dynamic Avatar DIY Studio (default OFF) */}
+        <div className="sf-net-card" data-testid="exp-card-live-avatar-diy">
+          <div className="sf-net-card-top">
+            <div className="sf-net-card-main">
+              <div className="sf-net-card-title">
+                <Wand2 size={15} />
+                <span>动态形象工坊（实验性）</span>
+                <PocketBadge tone={liveAvatarDiyEnabled ? "mint" : "neutral"}>
+                  {liveAvatarDiyEnabled ? "已开启" : "已关闭"}
+                </PocketBadge>
+              </div>
+              <div className="sf-net-card-meta">
+                开启后可在头像页创建并编辑纯白底 2.5D 动态形象。
+              </div>
             </div>
-            <div className="sf-net-card-meta">
-              受控本地浏览器与页面协作，启用后 AI 自动按需调用。
-            </div>
-          </div>
-          <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
-              <span>引擎与详情</span>
-              <ArrowRight size={12} />
-            </PocketButton>
             <PocketSwitch
-              checked={aiBrowserOn}
-              onCheckedChange={(v) => void handleToggleFlag("plugins.aiBrowser", v, "AI 浏览器")}
-              label="AI 浏览器"
-              data-testid="exp-ai-browser-switch"
+              checked={liveAvatarDiyEnabled}
+              onCheckedChange={(v) => {
+                setLiveAvatarDiyEnabled(v);
+                toast(v ? "已开启「动态形象工坊（实验性）」" : "已关闭「动态形象工坊（实验性）」");
+              }}
+              label="动态形象工坊（实验性）"
+              data-testid="exp-live-avatar-diy-switch"
+            />
+          </div>
+        </div>
+
+        {/* 2. Experimental Multi-Device Partner Space (default OFF) */}
+        <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house">
+          <div className="sf-net-card-top">
+            <div className="sf-net-card-main">
+              <div className="sf-net-card-title">
+                <Lock size={15} />
+                <span>伙伴（实验性）</span>
+                <PocketBadge tone={teaHouseOn ? "mint" : "neutral"}>
+                  {teaHouseOn ? "已开启" : "已关闭"}
+                </PocketBadge>
+              </div>
+              <div className="sf-net-card-meta">
+                好友与私人助理的多端即时互通与协作空间。
+              </div>
+            </div>
+            <PocketSwitch
+              checked={teaHouseOn}
+              disabled={teaHouseBusy}
+              onCheckedChange={(v) => void handleToggleTeaHouse(v)}
+              label="伙伴（实验性）"
+              data-testid="exp-tea-house-switch"
             />
           </div>
         </div>
       </div>
 
-      {/* 2. Turn navigation */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-turn-rail">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <FlaskConical size={15} />
-              <span>悬浮轮次刻度导航</span>
-              <PocketBadge tone={chatTurnRail ? "mint" : "neutral"}>
-                {chatTurnRail ? "已开启" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              对话右侧显示轮次刻度，悬停预览、点击直达。
-            </div>
-          </div>
-          <PocketSwitch
-            checked={chatTurnRail}
-            onCheckedChange={(v) => void handleToggleFlag("experimental.chatTurnRail", v, "悬浮轮次刻度导航")}
-            label="悬浮轮次刻度导航"
-            data-testid="exp-chat-turn-rail-switch"
-          />
-        </div>
-      </div>
-
-      {/* 3. OpenCU */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-opencu">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Monitor size={15} />
-              <span>OpenCU 跨端桌面操控</span>
-              <PocketBadge tone={openCuOn ? "mint" : "neutral"}>
-                {openCuOn ? "已开启" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              由开源 Daily-AC/opencu 驱动，支持桌面与 Android 操控、画中画监控及随时接管。
-            </div>
-          </div>
-          <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
-              <span>权限与安装</span>
-              <ArrowRight size={12} />
-            </PocketButton>
-            <PocketSwitch
-              checked={openCuOn}
-              onCheckedChange={(v) => void handleToggleFlag("plugins.computerUse", v, "OpenCU 跨端桌面操控")}
-              label="OpenCU 跨端桌面操控"
-              data-testid="exp-opencu-switch"
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* 4. Space Groups (default OFF) */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-space-groups">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <FolderKanban size={15} />
-              <span>空间组合</span>
-              <PocketBadge tone={spaceGroups ? "mint" : "neutral"}>
-                {spaceGroups ? "已开启" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              拖动或右键合并同项目空间，支持改名、堆叠徽章与一键解散。
-            </div>
-          </div>
-          <PocketSwitch
-            checked={spaceGroups}
-            onCheckedChange={(v) => void handleToggleFlag("experimental.spaceGroups", v, "空间组合")}
-            label="空间组合"
-            data-testid="exp-space-groups-switch"
-          />
-        </div>
-      </div>
-
-      {/* 5. Experimental 2.5D Dynamic Avatar DIY Studio (default OFF) */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-live-avatar-diy">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Wand2 size={15} />
-              <span>动态形象工坊（实验性）</span>
-              <PocketBadge tone={liveAvatarDiyEnabled ? "mint" : "neutral"}>
-                {liveAvatarDiyEnabled ? "已开启" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              开启后可在头像页创建并编辑纯白底 2.5D 动态形象。
-            </div>
-          </div>
-          <PocketSwitch
-            checked={liveAvatarDiyEnabled}
-            onCheckedChange={(v) => {
-              setLiveAvatarDiyEnabled(v);
-              toast(v ? "已开启「动态形象工坊（实验性）」" : "已关闭「动态形象工坊（实验性）」");
-            }}
-            label="动态形象工坊（实验性）"
-            data-testid="exp-live-avatar-diy-switch"
-          />
-        </div>
-      </div>
-
-      {/* 6. Tea Circle Experimental Multi-Device Social Space (default OFF) */}
-      <div className="sf-net-card" style={{ marginTop: 10 }} data-testid="exp-card-tea-house">
-        <div className="sf-net-card-top">
-          <div className="sf-net-card-main">
-            <div className="sf-net-card-title">
-              <Lock size={15} />
-              <span>伙伴（实验性）</span>
-              <PocketBadge tone={teaHouseOn ? "mint" : "neutral"}>
-                {teaHouseOn ? "已开启" : "已关闭"}
-              </PocketBadge>
-            </div>
-            <div className="sf-net-card-meta">
-              好友与私人助理的多端即时互通与协作空间。
-            </div>
-          </div>
-          <PocketSwitch
-            checked={teaHouseOn}
-            disabled={teaHouseBusy}
-            onCheckedChange={(v) => void handleToggleTeaHouse(v)}
-            label="伙伴（实验性）"
-            data-testid="exp-tea-house-switch"
-          />
-        </div>
-      </div>
-
-      {/* Graduated built-in capabilities tucked quietly out of sight by default */}
-      <details className="exp-graduated-fold" style={{ marginTop: 18 }}>
+      {/* Graduated capabilities tucked quietly out of sight by default (same real config keys) */}
+      <details className="exp-graduated-fold" data-testid="exp-graduated-fold" style={{ marginTop: 18 }}>
         <summary className="exp-graduated-summary">
           <ChevronRight size={13} className="exp-graduated-chev" />
-          <span>已转正的内置能力（默认已启用 · 3 项）</span>
+          <span>已转正的内置能力 · 已迁至正式设置（兼容开关）</span>
         </summary>
         <div className="exp-graduated-body">
-          <div className="sf-net-card">
+          {/* 1. AI Browser */}
+          <div className="sf-net-card" data-testid="exp-card-ai-browser">
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <Globe size={14} />
+                  <span>AI 浏览器</span>
+                  <PocketBadge tone={aiBrowserOn ? "mint" : "neutral"}>
+                    {aiBrowserOn ? "已开启" : "已关闭"}
+                  </PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">
+                  受控本地浏览器与页面协作，已迁至「扩展市场」。
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+                <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
+                  <span>扩展市场</span>
+                  <ArrowRight size={12} />
+                </PocketButton>
+                <PocketSwitch
+                  checked={aiBrowserOn}
+                  onCheckedChange={(v) => void handleToggleFlag("plugins.aiBrowser", v, "AI 浏览器")}
+                  label="AI 浏览器"
+                  data-testid="exp-ai-browser-switch"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 2. Turn navigation */}
+          <div className="sf-net-card" style={{ marginTop: 8 }} data-testid="exp-card-turn-rail">
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <FlaskConical size={14} />
+                  <span>悬浮轮次刻度导航</span>
+                  <PocketBadge tone={chatTurnRail ? "mint" : "neutral"}>
+                    {chatTurnRail ? "已内置" : "已关闭"}
+                  </PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">
+                  对话右侧显示轮次刻度，已迁至「外观」。
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+                <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("look")}>
+                  <span>外观</span>
+                  <ArrowRight size={12} />
+                </PocketButton>
+                <PocketSwitch
+                  checked={chatTurnRail}
+                  onCheckedChange={(v) => void handleToggleFlag("experimental.chatTurnRail", v, "悬浮轮次刻度导航")}
+                  label="悬浮轮次刻度导航"
+                  data-testid="exp-chat-turn-rail-switch"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 3. OpenCU */}
+          <div className="sf-net-card" style={{ marginTop: 8 }} data-testid="exp-card-opencu">
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <Monitor size={14} />
+                  <span>OpenCU 跨端桌面操控</span>
+                  <PocketBadge tone={openCuOn ? "mint" : "neutral"}>
+                    {openCuOn ? "已开启" : "已关闭"}
+                  </PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">
+                  由开源 Daily-AC/opencu 驱动，已迁至「扩展市场」。
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+                <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("plugins")}>
+                  <span>权限与安装</span>
+                  <ArrowRight size={12} />
+                </PocketButton>
+                <PocketSwitch
+                  checked={openCuOn}
+                  onCheckedChange={(v) => void handleToggleFlag("plugins.computerUse", v, "OpenCU 跨端桌面操控")}
+                  label="OpenCU 跨端桌面操控"
+                  data-testid="exp-opencu-switch"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 4. Space Groups */}
+          <div className="sf-net-card" style={{ marginTop: 8 }} data-testid="exp-card-space-groups">
+            <div className="sf-net-card-top">
+              <div className="sf-net-card-main">
+                <div className="sf-net-card-title">
+                  <FolderKanban size={14} />
+                  <span>空间组合</span>
+                  <PocketBadge tone={spaceGroups ? "mint" : "neutral"}>
+                    {spaceGroups ? "已内置" : "已关闭"}
+                  </PocketBadge>
+                </div>
+                <div className="sf-net-card-meta">
+                  拖动或右键合并同项目空间，已迁至「外观」。
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexShrink: 0 }}>
+                <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("look")}>
+                  <span>外观</span>
+                  <ArrowRight size={12} />
+                </PocketButton>
+                <PocketSwitch
+                  checked={spaceGroups}
+                  onCheckedChange={(v) => void handleToggleFlag("experimental.spaceGroups", v, "空间组合")}
+                  label="空间组合"
+                  data-testid="exp-space-groups-switch"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 5. HRP Auto Collab */}
+          <div className="sf-net-card" style={{ marginTop: 8 }}>
             <div className="sf-net-card-top">
               <div className="sf-net-card-main">
                 <div className="sf-net-card-title">
                   <Waypoints size={14} />
                   <span>HRP 自动跨会话协作</span>
-                  <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>{hrpAutoCollab ? "已内置" : "已关闭"}</PocketBadge>
+                  <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>
+                    {hrpAutoCollab ? "已内置" : "已关闭"}
+                  </PocketBadge>
                 </div>
                 <div className="sf-net-card-meta">
-                  自动同步协作技能到本机 AI 工具。
+                  自动同步协作技能到本机 AI 工具，已迁至「电脑与中继」。
                   {targets.length > 0 ? ` 已检测 ${targets.filter((t) => t.installed).length}/${targets.length} 个工具。` : ""}
                 </div>
               </div>
@@ -355,15 +371,18 @@ export function ExperimentalPane() {
             </div>
           </div>
 
+          {/* 6. Antigravity Swarm Hive */}
           <div className="sf-net-card" style={{ marginTop: 8 }}>
             <div className="sf-net-card-top">
               <div className="sf-net-card-main">
                 <div className="sf-net-card-title">
                   <SwarmHexIcon size={14} />
                   <span>Antigravity 工蜂群</span>
-                  <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>{swarmHiveView ? "已内置" : "已关闭"}</PocketBadge>
+                  <PocketBadge tone={swarmHiveView ? "mint" : "neutral"}>
+                    {swarmHiveView ? "已内置" : "已关闭"}
+                  </PocketBadge>
                 </div>
-                <div className="sf-net-card-meta">原生工蜂树与交互网状拓扑图。</div>
+                <div className="sf-net-card-meta">原生工蜂树与交互网状拓扑图，已迁至「电脑与中继」。</div>
               </div>
               <PocketSwitch
                 checked={swarmHiveView}
@@ -374,15 +393,18 @@ export function ExperimentalPane() {
             </div>
           </div>
 
+          {/* 7. DeepSeek Harness */}
           <div className="sf-net-card" style={{ marginTop: 8 }}>
             <div className="sf-net-card-top">
               <div className="sf-net-card-main">
                 <div className="sf-net-card-title">
                   <Sparkles size={14} />
                   <span>DeepSeek Harness（dsh-tui）适配</span>
-                  <PocketBadge tone={dshTuiAdapter ? "sky" : "neutral"}>{dshTuiAdapter ? "已内置" : "已关闭"}</PocketBadge>
+                  <PocketBadge tone={dshTuiAdapter ? "sky" : "neutral"}>
+                    {dshTuiAdapter ? "已内置" : "已关闭"}
+                  </PocketBadge>
                 </div>
-                <div className="sf-net-card-meta">识别 dsh / dsh-tui / dst 会话与编队。</div>
+                <div className="sf-net-card-meta">识别 dsh / dsh-tui / dst 会话与编队，已迁至「电脑与中继」。</div>
               </div>
               <PocketSwitch
                 checked={dshTuiAdapter}

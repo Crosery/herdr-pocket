@@ -9,6 +9,9 @@ import {
   type AgentModelsResult,
 } from "@herdr-pocket/protocol";
 
+/** Bounded TTL so a stale post-switch override can never lock out genuine terminal model updates. */
+export const MOBILE_MODEL_SWITCH_GUARD_TTL_MS = 45_000;
+
 export interface MobileModelSwitchGuard {
   key: string;
   baseModel?: string;
@@ -17,6 +20,15 @@ export interface MobileModelSwitchGuard {
   requestedThinking?: string;
   currentModel?: string;
   currentThinking?: string;
+  createdAt?: number;
+}
+
+export function isMobileSwitchGuardExpired(
+  guard: MobileModelSwitchGuard | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!guard || typeof guard.createdAt !== "number" || !Number.isFinite(guard.createdAt)) return false;
+  return nowMs - guard.createdAt > MOBILE_MODEL_SWITCH_GUARD_TTL_MS;
 }
 
 function mobileModelLeafId(id: string): string {
@@ -136,8 +148,9 @@ export function reconcileMobilePostSwitchModel(opts: {
 export function reconcileMobileGuardOnAgentUpdate(
   prev: MobileModelSwitchGuard | null,
   agent: Pick<Agent, "key" | "model" | "thinkingLevel" | "harness">,
+  nowMs = Date.now(),
 ): MobileModelSwitchGuard | null {
-  if (!prev || prev.key !== agent.key) return null;
+  if (!prev || prev.key !== agent.key || isMobileSwitchGuardExpired(prev, nowMs)) return null;
 
   let nextBaseModel = prev.baseModel;
   let nextRequestedModel = prev.requestedModel;
@@ -173,7 +186,7 @@ export function reconcileMobileGuardOnAgentUpdate(
         isSameMobileModelLeaf(incomingModel, prev.currentModel);
       if (bareMatchesQualifiedTarget) {
         // Host confirmed the leaf model without provider prefix: preserve provider-qualified override
-        // while advancing baseModel so a subsequent genuine terminal switch back is never ignored.
+        // while advancing baseModel and keeping the original createdAt TTL so it cannot lock forever.
         nextBaseModel = incomingModel;
         nextRequestedModel = undefined;
       } else {
@@ -228,6 +241,7 @@ export function reconcileMobileGuardOnAgentUpdate(
     requestedThinking: nextRequestedThinking,
     currentModel: nextCurrentModel,
     currentThinking: nextCurrentThinking,
+    ...(prev.createdAt !== undefined ? { createdAt: prev.createdAt } : {}),
   };
 }
 
@@ -237,7 +251,9 @@ export function mergeFetchedModelDataWithGuard(
   guard: MobileModelSwitchGuard | null,
   harness: string,
   hasReasoningEvents: boolean,
+  nowMs = Date.now(),
 ): AgentModelsResult {
+  const activeGuard = isMobileSwitchGuardExpired(guard, nowMs) ? null : guard;
   const rawModels = Array.isArray(res.models) ? res.models : [];
   const safeModels = rawModels.filter((m) => m && typeof m.id === "string" && isPlausibleModelId(m.id));
   const safeIncomingModel = sanitizePlausibleModelId(res.currentModel);
@@ -261,18 +277,18 @@ export function mergeFetchedModelDataWithGuard(
         ...(sanitizedRes.currentThinking ? {} : cur?.currentThinking ? { currentThinking: cur.currentThinking } : {}),
       };
     }
-    if (!guard) return sanitizedRes;
+    if (!activeGuard) return sanitizedRes;
     const staleModel =
-      guard.currentModel &&
-      !sameModelId(sanitizedRes.currentModel, guard.currentModel) &&
-      (!sanitizedRes.currentModel || sameModelId(sanitizedRes.currentModel, guard.baseModel));
-    if (staleModel && cur && sameModelId(cur.currentModel, guard.currentModel)) return cur;
+      activeGuard.currentModel &&
+      !sameModelId(sanitizedRes.currentModel, activeGuard.currentModel) &&
+      (!sanitizedRes.currentModel || sameModelId(sanitizedRes.currentModel, activeGuard.baseModel));
+    if (staleModel && cur && sameModelId(cur.currentModel, activeGuard.currentModel)) return cur;
     if (
-      guard.currentThinking &&
-      sameModelId(sanitizedRes.currentModel, guard.currentModel ?? guard.baseModel) &&
-      (!sanitizedRes.currentThinking || sanitizedRes.currentThinking === guard.baseThinking)
+      activeGuard.currentThinking &&
+      sameModelId(sanitizedRes.currentModel, activeGuard.currentModel ?? activeGuard.baseModel) &&
+      (!sanitizedRes.currentThinking || sanitizedRes.currentThinking === activeGuard.baseThinking)
     ) {
-      return { ...sanitizedRes, currentThinking: guard.currentThinking };
+      return { ...sanitizedRes, currentThinking: activeGuard.currentThinking };
     }
     return sanitizedRes;
   }
@@ -280,24 +296,24 @@ export function mergeFetchedModelDataWithGuard(
   let nextModel: string | undefined;
   let nextThinking: string | undefined = sanitizedRes.currentThinking;
 
-  if (guard) {
-    const targetModel = guard.requestedModel ?? guard.currentModel;
-    const targetThinking = guard.requestedThinking ?? guard.currentThinking;
+  if (activeGuard) {
+    const targetModel = activeGuard.requestedModel ?? activeGuard.currentModel;
+    const targetThinking = activeGuard.requestedThinking ?? activeGuard.currentThinking;
     const reconciled = reconcileMobilePostSwitchModel({
       observedModel: sanitizedRes.currentModel,
       observedThinking: sanitizedRes.currentThinking,
       requestedModel: targetModel,
       requestedThinking: targetThinking,
-      previousModel: guard.baseModel,
-      previousThinking: guard.baseThinking,
+      previousModel: activeGuard.baseModel,
+      previousThinking: activeGuard.baseThinking,
     });
     nextModel = reconciled.isStaleModel
-      ? (guard.currentModel ?? prevModel)
-      : preserveMobileProviderQualifiedModel(reconciled.currentModel, guard.currentModel ?? prevModel);
+      ? (activeGuard.currentModel ?? prevModel)
+      : preserveMobileProviderQualifiedModel(reconciled.currentModel, activeGuard.currentModel ?? prevModel);
     if (reconciled.isStaleThinking) {
-      nextThinking = guard.currentThinking;
-    } else if (!reconciled.currentThinking && guard.currentThinking) {
-      nextThinking = guard.currentThinking;
+      nextThinking = activeGuard.currentThinking;
+    } else if (!reconciled.currentThinking && activeGuard.currentThinking) {
+      nextThinking = activeGuard.currentThinking;
     } else {
       nextThinking = reconciled.currentThinking;
     }

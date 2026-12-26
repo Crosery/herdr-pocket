@@ -19,6 +19,7 @@ import type { Store } from "../store.ts";
 import type { Sealer } from "./configstore.ts";
 import { EventHooksStore } from "./eventHooks.ts";
 import type { Llm, ToolDef } from "./llm.ts";
+import { directSystem, subagentMessages } from "./roomContext.ts";
 import {
   RuntimeVaultInjector,
   SafetyApprovalStore,
@@ -227,16 +228,21 @@ export function createLlmSubagentRunner(
       };
     }
     reportProgress("thinking", SUBAGENT_PROGRESS_STARTED_PCT);
+    const direct = directSystem(job);
     const res = await llm({
-      system:
+      system: direct ??
         "你是 Herdr Pocket 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。",
-      messages: [{ role: "user", content: job.task }],
+      messages: subagentMessages(job),
       tools: [],
       toolChoice: "none",
       maxTokens: SUBAGENT_LLM_MAX_TOKENS,
       signal,
     });
     if (signal.aborted) throw new Error("cancelled");
+    if (direct && (res.stopReason === "max_tokens" || res.stopReason === "length" || res.stopReason === "tool_use"
+      || res.content.some(block => block.type === "tool_use" || block.type === "tool_result"))) {
+      return { status: "blocked", summary: "这次未收到完整的文字答复，请重新发送。", blockerReason: "incomplete_direct_answer" };
+    }
     const rawText = res.content
       .filter((b): b is { type: "text"; text: string } => b.type === "text")
       .map((b) => b.text)

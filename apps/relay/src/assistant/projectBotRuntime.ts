@@ -3,10 +3,11 @@
  * unbypassable 6-element alignment validation, idempotent Hand-to-Bot session handover,
  * and atomic TOCTOU-safe read-only Advisor consultations.
  */
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import {
-  PROJECT_BOT_LIMITS, formatProjectProxyMarker, isPseudoConfirmationText, isValidProjectItemStatus,
+  PROJECT_BOT_LIMITS, extractMentionedBotIds, formatProjectProxyMarker, isPseudoConfirmationText, isValidProjectItemStatus,
   validateProjectAlignmentSpec,
   type AdvisorRecommendationTable, type AdvisorRiskTier, type AdvisorTriggerKind,
   type ProjectAlignmentSpec, type ProjectAlignmentValidationResult, type ProjectBotOverviewSnapshot,
@@ -15,6 +16,9 @@ import {
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { MAX_AUTO_PREMISE_ATTACKS, consultAdvisorEngine, evaluateAdvisorTriggerPolicy } from "./advisorEngine.ts";
+import { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
+import type { CollaborationServices } from "./botCollaborationBridge.ts";
+import type { BotExecution } from "./botCollaborationStore.ts";
 import type { Llm } from "./llm.ts";
 import {
   ProjectBotStore, ProjectBotStoreError,
@@ -27,11 +31,11 @@ const HANDOVER_TITLE_MAX_CHARS = 48;
 const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
 
 export interface ReplyProjectItemInput {
-  actor?: string; mode?: ProjectItemReply["mode"]; text?: string;
+  requestId?: string; actor?: string; mode?: ProjectItemReply["mode"]; text?: string;
   alignment?: Partial<ProjectAlignmentSpec>; nextStatus?: ProjectItemStatus;
 }
 export interface ReplyProjectItemResult {
-  item: ProjectItemRecord; validation?: ProjectAlignmentValidationResult; peerBotsWoken: 0;
+  item: ProjectItemRecord; validation?: ProjectAlignmentValidationResult; peerBotsWoken: 0; execution?: BotExecution;
 }
 export interface HandToBotInput {
   title?: string; summary?: string; sourceSessionKey: string; sourceAgentKey?: string;
@@ -51,6 +55,7 @@ export interface MainAssistantProjectRouteResult {
   proxyMarker: string; codebaseIngestedIntoMain: false;
 }
 export interface ProjectBotRuntimeOptions {
+  collaboration?: CollaborationServices;
   store: Store | ProjectBotStore; now?: () => number; getAdvisorLlm?: () => Llm | undefined;
 }
 
@@ -91,6 +96,7 @@ function stripHandoverPrefix(raw: string): string {
 
 export class ProjectBotRuntime {
   readonly store: ProjectBotStore;
+  readonly collaboration: BotCollaborationRuntime;
   private readonly now: () => number;
   private readonly getAdvisorLlm?: () => Llm | undefined;
   private overviewLlmCalls = 0;
@@ -99,6 +105,7 @@ export class ProjectBotRuntime {
     this.now = opts.now ?? (() => Date.now());
     this.store = opts.store instanceof ProjectBotStore ? opts.store : new ProjectBotStore(opts.store, { now: this.now });
     this.getAdvisorLlm = opts.getAdvisorLlm;
+    this.collaboration = new BotCollaborationRuntime(this.store, opts.collaboration ?? {}, this.now);
   }
 
   getOverviewLlmCalls(): number { return this.overviewLlmCalls; }
@@ -106,10 +113,16 @@ export class ProjectBotRuntime {
   getBot(projectId: string): ProjectBotRecord | null { return this.store.getBot(projectId); }
   createBot(input: CreateProjectBotInput): ProjectBotRecord { return this.store.createBot(input); }
   updateBot(projectId: string, patch: UpdateProjectBotPatch): { bot: ProjectBotRecord; activeProjectId: string | null } {
-    return { bot: this.store.updateBot(projectId, patch), activeProjectId: this.store.getActiveProjectId() };
+    const bot = this.store.collaboration.atomic(() => {
+      const updated = this.store.updateBot(projectId, patch);
+      if (patch.handoffGrants !== undefined) this.collaboration.updateGrants(projectId);
+      return updated;
+    });
+    if (patch.handoffGrants !== undefined) this.collaboration.cancelRevoked();
+    return { bot, activeProjectId: this.store.getActiveProjectId() };
   }
   switchActiveProject(projectId: string | null): { activeProjectId: string | null; clearedGrantCount: number } { return this.store.switchActiveProject(projectId); }
-  deleteBot(projectId: string): boolean { return this.store.deleteBot(projectId); }
+  deleteBot(projectId: string): boolean { return this.collaboration.deleteBot(projectId); }
   /** Reads SQLite directly for 60-second cross-project overview with strictly 0 LLM invocations. */
   getOverviewSnapshot(): ProjectBotOverviewSnapshot { return this.store.getOverviewSnapshot(); }
   listItems(projectId: string, status?: ProjectItemStatus): ProjectItemRecord[] { return this.store.listItems(projectId, status); }
@@ -124,11 +137,15 @@ export class ProjectBotRuntime {
   replyToItem(projectId: string, itemId: string, input: ReplyProjectItemInput): ReplyProjectItemResult {
     const existing = this.store.getItemScoped(projectId, itemId);
     const mode: ProjectItemReply["mode"] = input.mode ?? "custom_reply";
-    const replyText = typeof input.text === "string" ? input.text.trim().slice(0, PROJECT_BOT_LIMITS.maxFieldChars) : "";
+    const replyText = typeof input.text === "string" ? input.text.trim() : "";
+    if (replyText.length > PROJECT_BOT_LIMITS.maxFieldChars ||
+      Object.values(input.alignment ?? {}).some(value => typeof value !== "string" || value.trim().length > PROJECT_BOT_LIMITS.maxFieldChars)) {
+      throw new ProjectBotStoreError(400, "bad_request", "回复或对齐内容过长或格式错误，未派发");
+    }
     const nextStatus: ProjectItemStatus =
       input.nextStatus && isValidProjectItemStatus(input.nextStatus)
         ? input.nextStatus
-        : existing.status === "needs_you" ? "working" : existing.status;
+        : mode === "accept_all" || existing.status === "needs_you" ? "working" : existing.status;
 
     if (nextStatus !== "canceled" && replyText && isPseudoConfirmationText(replyText)) {
       throw new ProjectBotStoreError(
@@ -157,10 +174,43 @@ export class ProjectBotRuntime {
       ...(input.alignment ? { alignment: input.alignment } : {}),
       createdAt: this.now(),
     };
-    const { item, peerBotsWoken } = this.store.saveItemMutation(projectId, itemId, {
-      status: nextStatus, alignment: mergedAlignment, appendReply: reply,
+    if (mode === "accept_all" && nextStatus !== "working") throw new ProjectBotStoreError(400, "bad_request", "采纳方案必须派发执行");
+    if (mode === "system") throw new ProjectBotStoreError(400, "bad_request", "请使用用户回复方式");
+    const launch = nextStatus === "working" && (mode === "accept_all" || input.nextStatus === "working" || existing.status !== "working");
+    if (launch && mode !== "accept_all" && !replyText && !input.alignment) {
+      throw new ProjectBotStoreError(400, "bad_request", "请明确回复或采纳方案");
+    }
+    if (launch && ["done", "canceled"].includes(existing.status)) throw new ProjectBotStoreError(409, "conflict", "事项已结束");
+    const { item, peerBotsWoken, run, duplicate } = this.store.collaboration.atomic(() => {
+      const previous = launch && input.requestId && this.store.collaboration.executionByRequest(itemId, input.requestId);
+      if (previous) {
+        const prior = existing.replies.find(r => r.id === previous.replyId);
+        if (!prior || prior.text !== reply.text || prior.mode !== mode || !isDeepStrictEqual(prior.alignment, reply.alignment)) {
+          throw new ProjectBotStoreError(409, "conflict", "请求标识已被其他派发使用");
+        }
+        return { item: existing, peerBotsWoken: 0 as const, run: previous, duplicate: true };
+      }
+      const saved = this.store.saveItemMutation(projectId, itemId, {
+        status: nextStatus, alignment: mergedAlignment, appendReply: reply,
+      });
+      const run = launch ? this.collaboration.bridge.reserve(saved.item, reply, input.requestId) : undefined;
+      return { ...saved, run, duplicate: false };
     });
-    return { item, ...(validation ? { validation } : {}), peerBotsWoken };
+    if (nextStatus !== "working") this.collaboration.bridge.stopItem(itemId);
+    const execution = duplicate ? run : run && this.collaboration.bridge.launch(run, item, reply);
+    if (execution?.status === "failed") throw new ProjectBotStoreError(409, "conflict", execution.error!, { execution });
+    return { item, ...(validation ? { validation } : {}), peerBotsWoken, execution };
+  }
+
+  /** An accepted host write is not a completed task. Never turn RPC failures into successful approvals. */
+  async replyWithReceipt(projectId: string, itemId: string, input: ReplyProjectItemInput): Promise<ReplyProjectItemResult> {
+    const result = this.replyToItem(projectId, itemId, input);
+    if (!result.execution?.agentKey) return result;
+    const execution = await this.collaboration.bridge.waitForHost(result.execution);
+    if (execution.status !== "sent") {
+      throw new ProjectBotStoreError(409, "conflict", execution.error ?? "未确认会话接收任务", { execution });
+    }
+    return { ...result, item: this.getItem(projectId, itemId), execution };
   }
 
   /** Losslessly & idempotently hands over a managed session into a project item, enforcing cross-project 403 isolation. */
@@ -206,6 +256,7 @@ export class ProjectBotRuntime {
     const bot = this.store.getBot(projectId);
     if (!bot) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
     if (!bot.advisorEnabled) throw new ProjectBotStoreError(400, "bad_request", `项目「${bot.name}」当前未启用只读顾问`);
+    const generation = this.store.collaboration.generation(projectId);
     const item = req.itemId ? this.store.getItemScoped(projectId, req.itemId) : undefined;
     const trigger: AdvisorTriggerKind = req.trigger ?? (req.options?.length ? "pm_tradeoff" : "direct_mention");
     const riskTier: AdvisorRiskTier = req.riskTier ?? "T2";
@@ -249,14 +300,20 @@ export class ProjectBotRuntime {
         llm: this.getAdvisorLlm?.(),
       });
     } catch (err) {
-      if (item && reservedPremiseCount !== undefined) this.store.releasePremiseAttack(projectId, item.itemId);
+      this.store.collaboration.atomic(() => {
+        if (item && reservedPremiseCount !== undefined && this.store.collaboration.generation(projectId) === generation) {
+          this.store.releasePremiseAttack(projectId, item.itemId);
+        }
+      });
       throw err;
     }
 
-    let updatedItem: ProjectItemRecord | undefined;
-    if (item) {
-      updatedItem = this.store.saveItemMutation(projectId, item.itemId, { advisorTable: result.table }).item;
-    }
+    const updatedItem = this.store.collaboration.atomic(() => {
+      if (this.store.collaboration.generation(projectId) !== generation) {
+        throw new ProjectBotStoreError(409, "conflict", "咨询期间原项目已移除，结果已丢弃");
+      }
+      return item && this.store.saveItemMutation(projectId, item.itemId, { advisorTable: result.table }).item;
+    });
     return { table: result.table, isolated: true, pollutedExecutionThread: false, readOnly: true, ...(updatedItem ? { item: updatedItem } : {}) };
   }
 
@@ -270,16 +327,28 @@ export class ProjectBotRuntime {
     const bots = this.store.listBots();
     if (bots.length === 0) return null;
     const lower = text.toLowerCase();
-    const matched = bots.find((bot) => {
-      const nameLower = bot.name.trim().toLowerCase();
-      const repoLeaf = basename(bot.repoPath.replace(/\/+$/, "")).toLowerCase();
-      return (
-        lower.includes(`项目:${nameLower}`) || lower.includes(`项目：${nameLower}`) ||
-        lower.includes(`@${nameLower}`) || lower.includes(`#${bot.projectId.toLowerCase()}`) ||
-        (lower.includes("项目经理") && (lower.includes(nameLower) || lower.includes(bot.projectId.toLowerCase()))) ||
-        (repoLeaf.length >= 3 && (lower.includes(`在 ${repoLeaf}`) || lower.includes(`给 ${repoLeaf}`) || lower.includes(`项目 ${repoLeaf}`)))
-      );
-    });
+    const direct = extractMentionedBotIds(text, bots);
+    const matches = new Set(direct);
+    const marked = /(?:项目[:：]\s*|#|(?:在|给|项目)\s+)/gu;
+    // Prefer complete explicit targets. A short prefix or a second project is never an implicit grant.
+    for (const marker of lower.matchAll(marked)) {
+      const rest = lower.slice(marker.index + marker[0].length);
+      for (const bot of bots) {
+        const label = marker[0] === "#" ? bot.projectId :
+          marker[0].startsWith("项目:") || marker[0].startsWith("项目：") ? bot.name :
+          basename(bot.repoPath.replace(/\/+$/, ""));
+        if (!label || !rest.startsWith(label.toLowerCase()) || /^[\p{L}\p{N}_-]/u.test(rest.slice(label.length))) continue;
+        matches.add(bot.projectId);
+      }
+    }
+    if (!matches.size && lower.includes("项目经理")) {
+      for (const bot of bots) {
+        if ([bot.name.toLowerCase(), bot.projectId].some(label =>
+          lower.includes(label + "项目经理") || lower.includes("项目经理 " + label + " ") || lower.endsWith("项目经理 " + label)
+        )) matches.add(bot.projectId);
+      }
+    }
+    const matched = matches.size === 1 ? bots.find(bot => matches.has(bot.projectId)) : undefined;
     if (!matched) return null;
     const item = this.store.createItem(matched.projectId, {
       title: text.replace(/\s+/g, " ").slice(0, ROUTING_TITLE_MAX_CHARS),

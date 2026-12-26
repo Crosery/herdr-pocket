@@ -23,7 +23,8 @@ import {
 } from "@herdr-pocket/protocol";
 import type { RankedUiCandidate } from "./candidateRanker.ts";
 
-const DEFAULT_GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
+import { resolveDecisionEnvAuth, resolveEndpointUrl } from "./decisionCredentials.ts";
+export { resolveEndpointUrl } from "./decisionCredentials.ts";
 const DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-2";
 const MAX_HTTP_ERROR_BODY_CHARS = 320;
 const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -287,31 +288,6 @@ export function buildParallelDecisionPrompt(req: DecisionRequest): {
   return { stateText: stateParts.join("\n"), questions };
 }
 
-export function resolveEndpointUrl(config: DecisionBackendConfig, env: NodeJS.ProcessEnv = process.env): string {
-  if (config.provider === "gemini_decisions") {
-    const raw = config.baseUrl?.trim() || env.GOOGLE_GEMINI_BASE_URL?.trim();
-    if (!raw) return DEFAULT_GEMINI_DECISIONS_URL;
-    const clean = raw.replace(/\/+$/, "");
-    if (/\/decisions$/i.test(clean)) return clean;
-    if (/\/v1beta$/i.test(clean)) return `${clean}/decisions`;
-    return `${clean}/v1beta/decisions`;
-  }
-  const raw = config.baseUrl?.trim();
-  if (!raw) {
-    throw new Error(`Decision backend "${config.provider}" requires baseUrl`);
-  }
-  const clean = raw.replace(/\/+$/, "");
-  if (config.provider === "openai_json") {
-    if (/\/chat\/completions$/i.test(clean)) return clean;
-    if (/\/v1$/i.test(clean)) return `${clean}/chat/completions`;
-    return `${clean}/v1/chat/completions`;
-  }
-  // systemone
-  if (/\/(?:systemone|decisions)$/i.test(clean)) return clean;
-  if (/\/v1$/i.test(clean)) return `${clean}/systemone`;
-  return `${clean}/v1/systemone`;
-}
-
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0" || h.endsWith(".local");
@@ -376,13 +352,7 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
     this.endpointUrl = resolveEndpointUrl(config, env);
     this.proxyUrl = resolveProxyUrlForTarget(new URL(this.endpointUrl), config, env);
     this.viaProxy = this.proxyUrl !== null;
-    const explicitKey = opts?.apiKey?.trim();
-    const envVarKey = config.apiKeyEnv ? (env[config.apiKeyEnv]?.trim() ?? "") : "";
-    const geminiFallbackKey =
-      config.provider === "gemini_decisions"
-        ? (env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim() || "")
-        : "";
-    this.apiKey = explicitKey || envVarKey || geminiFallbackKey;
+    this.apiKey = opts?.apiKey?.trim() || resolveDecisionEnvAuth(config, env).apiKey;
     this.httpAgent = new http.Agent({
       keepAlive: true,
       keepAliveMsecs: KEEPALIVE_MSECS,
@@ -464,10 +434,15 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
     const apiMs = performance.now() - started;
 
     if (status < 200 || status >= 300) {
-      throw new DecisionBackendHttpError(status, text);
+      // Authenticated upstream errors can echo credentials, prompts, and private window content.
+      throw new DecisionBackendHttpError(status, this.apiKey ? "authenticated request failed" : text);
     }
 
-    let parsed = JSON.parse(text) as RawDecisionPayload & {
+    const parse = (body: string) => {
+      try { return JSON.parse(body); }
+      catch { throw new DecisionBackendHttpError(status, "invalid response JSON"); }
+    };
+    let parsed = parse(text) as RawDecisionPayload & {
       choices?: Array<{ message?: { content?: string } }>;
     };
 
@@ -476,7 +451,7 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
       if (typeof content !== "string" || !content.trim()) {
         throw new DecisionBackendHttpError(status, "empty choices[0].message.content in openai_json response");
       }
-      parsed = JSON.parse(content) as RawDecisionPayload;
+      parsed = parse(content) as RawDecisionPayload;
     }
 
     const answers = parsed.answers ?? {};

@@ -50,7 +50,7 @@ export function cleanTitle(raw: string | null | undefined): string | undefined {
     .trim();
   const words = stripped.split(" ");
   while (words.length > 1 && words[0]!.length <= 2 && !/[A-Za-z0-9\u4e00-\u9fff]/.test(words[0]!)) words.shift();
-  const out = words.join(" ").trim();
+  const out = words.join(" ").trim().replace(/^Action Required\s*\|\s*(?=\S)/i, "");
   return out || undefined;
 }
 

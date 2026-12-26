@@ -6,20 +6,17 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ACTION_CHAIN_PLUGIN_ID,
-  BUILTIN_AGENT_ICON_THEMES,
-  DEFAULT_AGENT_ICON_PREVIEW_HARNESSES,
   PROTOCOL_VERSION,
   filterEligibleQuotaAlerts,
   isPrereleaseVersion,
-  normalizeAgentIconThemeId,
   normalizeStatusIndicatorSkin,
   resolveActionChainPluginState,
-  type PortalDisplayMode,
 } from "@herdr-pocket/protocol";
-import { Card, HarnessAvatar, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
+import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
 import { PocketDialog, PocketProgress, PocketSheet, PocketSpinner } from "../../components/pocket";
+import { ExperimentalSettingsScreen } from "../../components/experimental/ExperimentalSettingsScreen";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { MobileQuotasModal, useMobileMultiHostQuotas } from "../../components/MobileQuotasModal";
 import { StatusIndicatorSkinPickerSheet, StatusIndicatorSkinPreviewStrip } from "../../components/StatusIndicatorGlyph";
@@ -51,13 +48,18 @@ export { classifyMobileServerMode };
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "断开了，重连中", unauthorized: "授权失效" } as const;
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
 const CHAT_MODE_LABEL = { compact: "精简", standard: "标准", expanded: "全展示" } as const;
-const PORTAL_MODE_LABEL: Record<PortalDisplayMode, string> = { collapsed: "默认收起", fan: "叠牌露头", tile: "平铺展开", cascade: "纵向叠列" };
 const THEMES: { value: ThemeMode; label: string }[] = [
   { value: "system", label: "跟随系统" },
   { value: "light", label: "浅色" },
   { value: "dark", label: "深色" },
 ];
 export default function SettingsScreen() {
+  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
+  if (mobileUiV3) return <ExperimentalSettingsScreen />;
+  return <ClassicSettingsScreen />;
+}
+
+function ClassicSettingsScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   // Each setting is read where it is shown (ThemeChoice, TextScaleChoice, AlertsCard, ShellsRow), so
@@ -140,13 +142,13 @@ export default function SettingsScreen() {
       >
         <PageTitle sub={`让${assistantDisplayName}更合你心意`}>设置</PageTitle>
 
+        <SectionHeader title="服务器与配对" />
         {/* Crisp flat device & connection card (semantic mode, zero raw domain or heavy chrome). */}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${deviceName ?? "这台手机"}，${serverMode.label}，${statusLineParts.join("，")}，点按管理连接`}
           onPress={() => setConfirm(true)}
           style={({ pressed }) => ({
-            marginTop: space.lg,
             borderRadius: radius.card,
             borderWidth: 1,
             borderColor: p.divider,
@@ -231,8 +233,6 @@ export default function SettingsScreen() {
           <Divider />
           <ColorThemePickerRow />
           <Divider />
-          <AgentIconThemePickerRow />
-          <Divider />
           <StatusIndicatorSkinPickerRow />
           <Divider />
           <DisplaySettingsEntryRow />
@@ -315,11 +315,6 @@ export default function SettingsScreen() {
 
         <SectionHeader title="重启与会话恢复" />
         <RestartSettingsCard key={JSON.stringify([server, deviceId])} />
-
-        <SectionHeader title="服务器与配对" />
-        <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="server-network" title="更换服务器 / 重新配对" sub="换一台服务器，或者让这台手机重新授权" onPress={() => setConfirm(true)} />
-        </Card>
 
         <SectionHeader title="版本" />
         <Card style={{ paddingVertical: space.xs }}>
@@ -665,80 +660,6 @@ function ColorThemePickerRow() {
   );
 }
 
-function AgentIconThemePickerRow() {
-  const p = usePalette();
-  const [open, setOpen] = useState(false);
-  const activeId = normalizeAgentIconThemeId(useSettings((s) => s.agentIconTheme));
-  const set = useSettings((s) => s.set);
-  const activePack = BUILTIN_AGENT_ICON_THEMES.find((t) => t.id === activeId) ?? BUILTIN_AGENT_ICON_THEMES[0]!;
-
-  return (
-    <>
-      <Row
-        icon="robot-outline"
-        title="智能体图标主题"
-        sub={activePack.nameZh}
-        right={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            {DEFAULT_AGENT_ICON_PREVIEW_HARNESSES.slice(0, 4).map((h) => (
-              <HarnessAvatar key={h} harness={h} isShell={h === "shell"} size={18} themeId={activeId} />
-            ))}
-          </View>
-        }
-        onPress={() => setOpen(true)}
-      />
-      <PocketSheet visible={open} onDismiss={() => setOpen(false)} title="智能体图标主题">
-        <View style={{ gap: space.sm }}>
-          {BUILTIN_AGENT_ICON_THEMES.map((pack) => {
-            const selected = activeId === pack.id;
-            const previewIds = pack.previewHarnesses.length
-              ? pack.previewHarnesses.slice(0, 6)
-              : DEFAULT_AGENT_ICON_PREVIEW_HARNESSES;
-            return (
-              <Pressable
-                key={pack.id}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: selected }}
-                onPress={() => {
-                  set({ agentIconTheme: pack.id });
-                  void pushGlobalAppearanceSettings({ agentIconTheme: pack.id });
-                  setOpen(false);
-                }}
-                style={{
-                  borderRadius: radius.md,
-                  borderWidth: selected ? 1.5 : 1,
-                  borderColor: selected ? p.primary : p.divider,
-                  backgroundColor: selected ? p.accentContainer : p.surface2,
-                  paddingHorizontal: space.md,
-                  paddingVertical: space.sm,
-                  gap: 6,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                      {pack.nameZh}
-                    </Text>
-                    <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
-                      {pack.name} · {pack.descriptionZh}
-                    </Text>
-                  </View>
-                  {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  {previewIds.map((h) => (
-                    <HarnessAvatar key={h} harness={h} isShell={h === "shell"} size={22} themeId={pack.id} />
-                  ))}
-                </View>
-              </Pressable>
-            );
-          })}
-        </View>
-      </PocketSheet>
-    </>
-  );
-}
-
 function StatusIndicatorSkinPickerRow() {
   const [open, setOpen] = useState(false);
   const activeSkin = normalizeStatusIndicatorSkin(useSettings((s) => s.statusIndicatorSkin));
@@ -765,12 +686,10 @@ function StatusIndicatorSkinPickerRow() {
 function DisplaySettingsEntryRow() {
   const textScale = useSettings((x) => x.textScale);
   const chatDisplayMode = useSettings((x) => x.chatDisplayMode);
-  const portalDisplayMode = useSettings((x) => x.portalDisplayMode);
   const showShells = useSettings((x) => x.showShells);
   const summary = [
     `${SCALE_LABEL[textScale] ?? "标准"}字号`,
     CHAT_MODE_LABEL[chatDisplayMode],
-    `小窗${PORTAL_MODE_LABEL[portalDisplayMode]}`,
     showShells ? "含普通终端" : null,
   ]
     .filter(Boolean)

@@ -23,7 +23,7 @@ import {
   registerMobileSessionResetCleanup,
   triggerMobileSessionReset,
 } from "./sessionReset";
-import { findAgent, usePending, type PendingAttachmentMeta, type PendingSend } from "./store";
+import { findAgent, usePending, type PendingAttachmentMeta, type PendingSend, type PendingUploadProgress } from "./store";
 
 /** A send-queue event from the computer (`queue` on the terminal stream). */
 export interface QueueEvent {
@@ -60,6 +60,49 @@ export interface CapturedMobileCommand {
 }
 
 const EMPTY_CAPTURED_MOBILE: CapturedMobileCommand[] = [];
+
+/**
+ * Ephemeral, non-persisted upload progress store keyed by pending message id.
+ * Isolates high-frequency upload progress callbacks from persisted `usePending` so
+ * AsyncStorage serialization never runs during chunked file uploads.
+ */
+export const useUploadProgress = create<{
+  byId: Record<string, PendingUploadProgress>;
+  set: (id: string, progress: PendingUploadProgress) => void;
+  clear: (id: string) => void;
+  clearMany: (ids: readonly string[]) => void;
+}>((set) => ({
+  byId: {},
+  set: (id, progress) =>
+    set((s) => ({
+      byId: { ...s.byId, [id]: progress },
+    })),
+  clear: (id) =>
+    set((s) => {
+      if (!s.byId[id]) return s;
+      const next = { ...s.byId };
+      delete next[id];
+      return { byId: next };
+    }),
+  clearMany: (ids) =>
+    set((s) => {
+      let changed = false;
+      for (const id of ids) {
+        if (s.byId[id]) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return s;
+      const next = { ...s.byId };
+      for (const id of ids) delete next[id];
+      return { byId: next };
+    }),
+}));
+
+export function getUploadProgress(id: string): PendingUploadProgress | undefined {
+  return useUploadProgress.getState().byId[id];
+}
 
 export const useCapturedCommands = create<{
   byAgent: Record<string, CapturedMobileCommand[]>;
@@ -269,10 +312,10 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
   if (!kept || (expectedFiles > 0 && keptFiles < expectedFiles)) {
     const restored = restoreAttachmentsForPending(x);
     if (restored.missingFiles) {
+      useUploadProgress.getState().clear(id);
       patch(agentKey, id, {
         state: "failed",
         error: MISSING_FILE_ATTACHMENT_ERROR,
-        uploadProgress: undefined,
       });
       return Promise.resolve({ ok: false, message: MISSING_FILE_ATTACHMENT_ERROR });
     }
@@ -308,6 +351,7 @@ export function forget(agentKey: string, ids: string[]) {
     if (kept) safeReleaseStaged(kept);
     keep.delete(id);
   }
+  useUploadProgress.getState().clearMany(ids);
   usePending.getState().drop(agentKey, ids);
   if (cancelled.size > 256) {
     const iter = cancelled.values();
@@ -356,10 +400,10 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         if (curItem) {
           const restored = restoreAttachmentsForPending(curItem);
           if (restored.missingFiles) {
+            useUploadProgress.getState().clear(id);
             patch(agent.key, id, {
               state: "failed",
               error: MISSING_FILE_ATTACHMENT_ERROR,
-              uploadProgress: undefined,
             });
             return { ok: false, message: MISSING_FILE_ATTACHMENT_ERROR };
           }
@@ -374,17 +418,16 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         signal: ctrl.signal,
         onProgress: (prog) => {
           if (isAborted()) return;
-          patch(agent.key, id, {
-            uploadProgress: {
-              pct: prog.pct,
-              fileName: prog.fileName,
-              fileIndex: prog.fileIndex,
-              fileCount: prog.fileCount,
-              mode: prog.mode,
-            },
+          useUploadProgress.getState().set(id, {
+            pct: prog.pct,
+            fileName: prog.fileName,
+            fileIndex: prog.fileIndex,
+            fileCount: prog.fileCount,
+            mode: prog.mode,
           });
         },
       });
+      useUploadProgress.getState().clear(id);
       if (isAborted()) {
         cancelled.delete(id);
         const stale = keep.get(id);
@@ -398,7 +441,6 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         keep.delete(id);
       }
       const watermarkPatch: Partial<Omit<PendingSend, "id">> = {
-        uploadProgress: undefined,
         ...(typeof accepted.hostTs === "number" && Number.isFinite(accepted.hostTs) ? { hostTs: accepted.hostTs } : {}),
         ...(typeof accepted.baselineEventId === "string" && accepted.baselineEventId ? { baselineEventId: accepted.baselineEventId } : {}),
         ...(typeof accepted.baselinePos === "number" && Number.isFinite(accepted.baselinePos) ? { baselinePos: accepted.baselinePos } : {}),
@@ -476,7 +518,8 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
       }
       const uncertain = e instanceof RelayError && e.uncertain;
       const message = uncertain ? "发送结果待确认" : (e as Error).message || "没发出去";
-      patch(agent.key, id, { state: uncertain ? "uncertain" : "failed", error: message, uploadProgress: undefined });
+      useUploadProgress.getState().clear(id);
+      patch(agent.key, id, { state: uncertain ? "uncertain" : "failed", error: message });
       return { ok: false, message };
     } finally {
       if (controllers.get(id) === ctrl) controllers.delete(id);
@@ -506,7 +549,8 @@ export function onQueueEvent(agentKey: string, ev: QueueEvent) {
     const doneAtts = keep.get(x.id);
     if (doneAtts) safeReleaseStaged(doneAtts);
     keep.delete(x.id);
-    patch(agentKey, x.id, { state: x.waiting ? "queued" : "sent", sentAt: Date.now(), uploadProgress: undefined });
+    useUploadProgress.getState().clear(x.id);
+    patch(agentKey, x.id, { state: x.waiting ? "queued" : "sent", sentAt: Date.now() });
   }
   else if (ev.status === "failed") patch(agentKey, x.id, { state: "failed", error: ev.message || "电脑那边没打进去" });
 }

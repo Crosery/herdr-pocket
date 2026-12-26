@@ -51,6 +51,61 @@ pub(crate) fn request_wants_os_sound(os_sound: Option<&str>) -> bool {
     matches!(os_sound.map(str::trim), Some("default"))
 }
 
+/// Resolves the `tauri-plugin-notification` sound name for `platform`, returning `None` for any
+/// silent/non-default `os_sound`. On Windows `notify-rust` maps `None` to WinRT `<audio silent="true"/>`;
+/// on macOS `mac-notification-sys` leaves `NSUserNotification.soundName` unset (silent).
+pub(crate) fn resolve_plugin_os_sound(platform: &str, os_sound: Option<&str>) -> Option<&'static str> {
+    if !request_wants_os_sound(os_sound) {
+        return None;
+    }
+    match platform {
+        "macos" => Some("Glass"),
+        "windows" => Some("Default"),
+        "linux" => Some("message-new-instant"),
+        _ => None,
+    }
+}
+
+/// Builds explicit `notify-send` CLI arguments for Linux, always emitting
+/// `--hint=boolean:suppress-sound:true` when silent so daemons do not inject a default event sound.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn linux_notify_send_args(title: &str, body: &str, os_sound: Option<&str>) -> Vec<String> {
+    let hint = if request_wants_os_sound(os_sound) {
+        "--hint=string:sound-name:message-new-instant"
+    } else {
+        "--hint=boolean:suppress-sound:true"
+    };
+    vec!["-a".into(), "Herdr Pocket".into(), hint.into(), "--".into(), title.into(), body.into()]
+}
+
+/// Delivery backend choice on Linux. `tauri-plugin-notification` 2.8 only forwards `Hint::SoundName`
+/// and drops `Hint::SuppressSound`, so silent notifications prefer `notify-send` when available.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxNotificationBackend {
+    NotifySendSilent,
+    TauriPlugin,
+}
+
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn select_linux_notification_backend(
+    os_sound: Option<&str>,
+    has_notify_send: bool,
+) -> LinuxNotificationBackend {
+    if !request_wants_os_sound(os_sound) && has_notify_send {
+        LinuxNotificationBackend::NotifySendSilent
+    } else {
+        LinuxNotificationBackend::TauriPlugin
+    }
+}
+
+/// Returns the explicit native sound ID (`"system:<name>"`) to play, filtering out `"none"`,
+/// `"silent"`, `"system:default"`, and non-system IDs.
+pub(crate) fn should_play_explicit_sound_id(sound_id: Option<&str>) -> Option<&str> {
+    let trimmed = sound_id?.trim();
+    if trimmed.starts_with("system:") && trimmed != "system:default" { Some(trimmed) } else { None }
+}
+
 /// Computes `UNNotificationPresentationOptions` for foreground macOS banners.
 /// Never attaches `UNNotificationPresentationOptionSound` unless the request actually
 /// attached an OS sound (`os_sound == "default"`).
@@ -468,48 +523,24 @@ pub fn build_sound_catalog() -> SoundCatalog {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         let priority = [
-            "Glass",
-            "Ping",
-            "Pop",
-            "Hero",
-            "Submarine",
-            "Tink",
-            "Purr",
-            "Bottle",
-            "Blow",
-            "Funk",
-            "Frog",
-            "Morse",
-            "Sosumi",
-            "Basso",
+            "Glass", "Ping", "Pop", "Hero", "Submarine", "Tink", "Purr",
+            "Bottle", "Blow", "Funk", "Frog", "Morse", "Sosumi", "Basso",
         ];
         let mut all_stems: Vec<String> = Vec::new();
         for dir in macos_sound_dirs() {
             for (stem, _) in scan_dir_audio_files(&dir, &["aiff", "caf", "wav", "m4a"]) {
-                if seen.insert(stem.to_lowercase()) {
-                    all_stems.push(stem);
-                }
+                if seen.insert(stem.to_lowercase()) { all_stems.push(stem); }
             }
         }
         // Order curated Apple standard sounds first, followed by any user-installed sounds.
         for name in priority {
             if let Some(pos) = all_stems.iter().position(|s| s.eq_ignore_ascii_case(name)) {
                 let stem = all_stems.remove(pos);
-                items.push(SystemSoundItem {
-                    id: format!("system:{stem}"),
-                    label: macos_sound_label(&stem),
-                    name: stem,
-                    source: "macos",
-                });
+                items.push(SystemSoundItem { id: format!("system:{stem}"), label: macos_sound_label(&stem), name: stem, source: "macos" });
             }
         }
         for stem in all_stems {
-            items.push(SystemSoundItem {
-                id: format!("system:{stem}"),
-                label: macos_sound_label(&stem),
-                name: stem,
-                source: "macos",
-            });
+            items.push(SystemSoundItem { id: format!("system:{stem}"), label: macos_sound_label(&stem), name: stem, source: "macos" });
         }
         let default_blocked = pick_default_id(&items, &["Glass", "Ping"], "chime:bright");
         let default_done = pick_default_id(&items, &["Pop", "Hero", "Tink"], "chime:soft");
@@ -967,9 +998,7 @@ mod mac {
         let Some(center) = current_center() else {
             // Unpackaged dev binary: deliver via tauri-plugin-notification without touching UNCenter.
             let mut b = app.notification().builder().title(&req.title).body(&req.body);
-            if os_default_sound {
-                b = b.sound("Glass");
-            }
+            if let Some(snd) = resolve_plugin_os_sound("macos", req.os_sound.as_deref()) { b = b.sound(snd); }
             return match b.show() {
                 Ok(()) => SendNativeNotificationResult {
                     delivered: true,
@@ -1308,19 +1337,18 @@ mod linux {
         Err("未找到当前桌面环境的通知设置入口，请在系统设置中检查通知选项".into())
     }
 
-    pub fn send_notify_send_fallback(title: &str, body: &str) -> Result<(), String> {
-        if !has_cmd("notify-send") {
+    pub fn has_notify_send() -> bool { has_cmd("notify-send") }
+
+    pub fn send_notify_send_fallback(title: &str, body: &str, os_sound: Option<&str>) -> Result<(), String> {
+        if !has_notify_send() {
             return Err("未安装 notify-send 且 D-Bus 通知服务不可用".into());
         }
+        let args = linux_notify_send_args(title, body, os_sound);
         let status = Command::new("notify-send")
-            .args(["-a", "Herdr Pocket", "--", title, body])
+            .args(&args)
             .status()
             .map_err(|e| format!("调用 notify-send 失败：{e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("notify-send 发送系统通知失败".into())
-        }
+        if status.success() { Ok(()) } else { Err("notify-send 发送系统通知失败".into()) }
     }
 }
 
@@ -1409,46 +1437,28 @@ pub async fn notification_play_sound(
 #[tauri::command]
 pub async fn notification_permission_status(_app: AppHandle) -> NotificationStatus {
     tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(target_os = "macos")]
-        {
-            mac::permission_status()
-        }
-        #[cfg(windows)]
-        {
-            win::permission_status()
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            linux::permission_status()
-        }
+        #[cfg(target_os = "macos")] { mac::permission_status() }
+        #[cfg(windows)] { win::permission_status() }
+        #[cfg(all(unix, not(target_os = "macos")))] { linux::permission_status() }
     })
     .await
-    .unwrap_or_else(|_| NotificationStatus {
-        platform: current_platform(),
-        permission: "unknown",
-        can_open_settings: false,
-        note: None,
-    })
+    .unwrap_or_else(|_| NotificationStatus { platform: current_platform(), permission: "unknown", can_open_settings: false, note: None })
 }
 
 #[tauri::command]
 pub async fn notification_open_settings() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(target_os = "macos")]
-        {
-            mac::open_settings()
-        }
-        #[cfg(windows)]
-        {
-            win::open_settings()
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            linux::open_settings()
-        }
+        #[cfg(target_os = "macos")] { mac::open_settings() }
+        #[cfg(windows)] { win::open_settings() }
+        #[cfg(all(unix, not(target_os = "macos")))] { linux::open_settings() }
     })
     .await
     .map_err(|e| format!("打开系统通知设置异常：{e}"))?
+}
+
+#[cfg(not(target_os = "macos"))]
+fn notif_res(delivered: bool, permission: &'static str, backend: &'static str, sound_played: bool, detail: Option<String>) -> SendNativeNotificationResult {
+    SendNativeNotificationResult { delivered, permission, backend, sound_played, detail }
 }
 
 #[tauri::command]
@@ -1461,102 +1471,59 @@ pub async fn notification_send_native(
         let _ = req.force_foreground;
         let mut res = {
             #[cfg(target_os = "macos")]
-            {
-                mac::send_native(&handle, &req)
-            }
+            { mac::send_native(&handle, &req) }
             #[cfg(windows)]
             {
-                let os_default = req.os_sound.as_deref() == Some("default");
-                let mut builder = handle
-                    .notification()
-                    .builder()
-                    .title(&req.title)
-                    .body(&req.body);
-                if os_default {
-                    builder = builder.sound("Default");
-                }
+                let plugin_sound = resolve_plugin_os_sound("windows", req.os_sound.as_deref());
+                let mut builder = handle.notification().builder().title(&req.title).body(&req.body);
+                if let Some(snd) = plugin_sound { builder = builder.sound(snd); }
                 match builder.show() {
-                    Ok(()) => SendNativeNotificationResult {
-                        delivered: true,
-                        permission: "granted",
-                        backend: "tauri-plugin",
-                        sound_played: os_default,
-                        detail: None,
-                    },
-                    Err(e) => SendNativeNotificationResult {
-                        delivered: false,
-                        permission: "unknown",
-                        backend: "tauri-plugin",
-                        sound_played: false,
-                        detail: Some(format!("发送 Windows 系统通知失败：{e}")),
-                    },
+                    Ok(()) => notif_res(true, "granted", "tauri-plugin", plugin_sound.is_some(), None),
+                    Err(e) => notif_res(false, "unknown", "tauri-plugin", false, Some(format!("发送 Windows 系统通知失败：{e}"))),
                 }
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             {
-                let os_default = req.os_sound.as_deref() == Some("default");
-                let mut builder = handle
-                    .notification()
-                    .builder()
-                    .title(&req.title)
-                    .body(&req.body);
-                if os_default {
-                    builder = builder.sound("message-new-instant");
-                }
-                match builder.show() {
-                    Ok(()) => SendNativeNotificationResult {
-                        delivered: true,
-                        permission: "granted",
-                        backend: "tauri-plugin",
-                        sound_played: os_default,
-                        detail: None,
-                    },
-                    Err(dbus_err) => match linux::send_notify_send_fallback(&req.title, &req.body) {
-                        Ok(()) => SendNativeNotificationResult {
-                            delivered: true,
-                            permission: "granted",
-                            backend: "linux-notify-send",
-                            sound_played: false,
-                            detail: None,
+                let os_sound = req.os_sound.as_deref();
+                let os_default = request_wants_os_sound(os_sound);
+                let plugin_sound = resolve_plugin_os_sound("linux", os_sound);
+                let send_plugin = || {
+                    let mut b = handle.notification().builder().title(&req.title).body(&req.body);
+                    if let Some(snd) = plugin_sound { b = b.sound(snd); }
+                    b.show()
+                };
+                match select_linux_notification_backend(os_sound, linux::has_notify_send()) {
+                    LinuxNotificationBackend::NotifySendSilent => match linux::send_notify_send_fallback(&req.title, &req.body, os_sound) {
+                        Ok(()) => notif_res(true, "granted", "linux-notify-send", false, None),
+                        Err(ns_err) => match send_plugin() {
+                            Ok(()) => notif_res(true, "granted", "tauri-plugin", false, None),
+                            Err(dbus_err) => notif_res(false, "unknown", "none", false, Some(format!("{ns_err}；{dbus_err}"))),
                         },
-                        Err(fallback_err) => SendNativeNotificationResult {
-                            delivered: false,
-                            permission: "unknown",
-                            backend: "none",
-                            sound_played: false,
-                            detail: Some(format!("{dbus_err}；{fallback_err}")),
+                    },
+                    LinuxNotificationBackend::TauriPlugin => match send_plugin() {
+                        Ok(()) => notif_res(true, "granted", "tauri-plugin", os_default, None),
+                        Err(dbus_err) => match linux::send_notify_send_fallback(&req.title, &req.body, os_sound) {
+                            Ok(()) => notif_res(true, "granted", "linux-notify-send", os_default, None),
+                            Err(fb_err) => notif_res(false, "unknown", "none", false, Some(format!("{dbus_err}；{fb_err}"))),
                         },
                     },
                 }
             }
         };
 
-        if let Some(sound_id) = req.sound_id.as_deref() {
-            if sound_id.starts_with("system:") && sound_id != "system:default" {
-                let vol = clamp_volume(req.volume);
-                match play_native_sound_id(&handle, sound_id, vol) {
-                    Ok(true) => {
-                        res.sound_played = true;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        logging::warn(
-                            "notify",
-                            "native notification sound playback failed",
-                            json!({ "soundId": sound_id, "error": err }),
-                        );
-                    }
-                }
+        if let Some(sound_id) = should_play_explicit_sound_id(req.sound_id.as_deref()) {
+            let vol = clamp_volume(req.volume);
+            match play_native_sound_id(&handle, sound_id, vol) {
+                Ok(true) => { res.sound_played = true; }
+                Ok(false) => {}
+                Err(err) => logging::warn("notify", "native notification sound playback failed", json!({ "soundId": sound_id, "error": err })),
             }
         }
         res
     })
     .await
     .unwrap_or_else(|e| SendNativeNotificationResult {
-        delivered: false,
-        permission: "unknown",
-        backend: "none",
-        sound_played: false,
+        delivered: false, permission: "unknown", backend: "none", sound_played: false,
         detail: Some(format!("发送系统通知任务异常：{e}")),
     })
 }
@@ -1647,6 +1614,35 @@ mod sound_spam_p0_tests {
         assert_ne!(sound_opts & UN_PRESENTATION_OPTION_SOUND, 0);
         assert_ne!(sound_opts & UN_PRESENTATION_OPTION_BANNER, 0);
         assert_ne!(sound_opts & UN_PRESENTATION_OPTION_LIST, 0);
+    }
+
+    #[test]
+    fn explicit_silence_policy_guards_linux_notify_send_and_plugin_sound_args() {
+        for silent in [None, Some(""), Some("none"), Some("silent"), Some(" none ")] {
+            assert_eq!(resolve_plugin_os_sound("macos", silent), None);
+            assert_eq!(resolve_plugin_os_sound("windows", silent), None);
+            assert_eq!(resolve_plugin_os_sound("linux", silent), None);
+            assert_eq!(select_linux_notification_backend(silent, true), LinuxNotificationBackend::NotifySendSilent);
+            assert_eq!(select_linux_notification_backend(silent, false), LinuxNotificationBackend::TauriPlugin);
+            let args = linux_notify_send_args("--title", "-body", silent);
+            assert!(args.iter().any(|a| a == "--hint=boolean:suppress-sound:true"), "silent linux notify-send must pass suppress-sound hint: {args:?}");
+            assert!(!args.iter().any(|a| a.contains("sound-name")), "silent linux notify-send must not pass sound-name: {args:?}");
+            assert_eq!(&args[args.len() - 3..], ["--", "--title", "-body"]);
+        }
+        for audible in [Some("default"), Some(" default ")] {
+            assert_eq!(resolve_plugin_os_sound("macos", audible), Some("Glass"));
+            assert_eq!(resolve_plugin_os_sound("windows", audible), Some("Default"));
+            assert_eq!(resolve_plugin_os_sound("linux", audible), Some("message-new-instant"));
+            assert_eq!(select_linux_notification_backend(audible, true), LinuxNotificationBackend::TauriPlugin);
+            let args = linux_notify_send_args("Done", "Body", audible);
+            assert!(args.iter().any(|a| a == "--hint=string:sound-name:message-new-instant"));
+            assert!(!args.iter().any(|a| a.contains("suppress-sound")));
+        }
+        for ignored in [None, Some(""), Some("none"), Some("silent"), Some("system:default"), Some("chime:ding")] {
+            assert_eq!(should_play_explicit_sound_id(ignored), None);
+        }
+        assert_eq!(should_play_explicit_sound_id(Some(" system:Glass ")), Some("system:Glass"));
+        assert_eq!(should_play_explicit_sound_id(Some("system:Windows Notify")), Some("system:Windows Notify"));
     }
 
     #[test]

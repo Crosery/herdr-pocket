@@ -3629,8 +3629,8 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #10B981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+  background: var(--mint-text);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mint-text) 18%, transparent);
   flex-shrink: 0;
 }
 
@@ -3723,6 +3723,8 @@ html[data-app-focused="false"] .asst-think-pill,
 }
 
 .v3-ump-search-input {
+  appearance: none;
+  -webkit-appearance: none;
   flex: 1 1 auto;
   min-width: 0;
   border: 0;
@@ -3866,7 +3868,7 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 6.5px;
   height: 6.5px;
   border-radius: 50%;
-  background: #10B981;
+  background: var(--mint-text);
   flex-shrink: 0;
   box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--surface) 88%, transparent);
 }
@@ -4445,7 +4447,7 @@ html[data-app-focused="false"] .asst-think-pill,
   width: 6.5px;
   height: 6.5px;
   border-radius: 50%;
-  background: #10B981;
+  background: var(--mint-text);
   flex-shrink: 0;
 }
 

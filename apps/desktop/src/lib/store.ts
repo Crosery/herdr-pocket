@@ -110,6 +110,10 @@ export interface AppSettings {
   tutorialStatus: TutorialStatus;
   /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, assistant pulse). */
   mobileUiV3: boolean;
+  /** Default view when opening a coding session on mobile (`"chat"` or `"term"`). */
+  defaultAgentMode?: "chat" | "term";
+  /** Opt-in: close explicitly idle/done live agents via hostd `terminal.closeIfIdle` without modal confirmation (default false). */
+  closeIdleAgentWithoutConfirm?: boolean;
 }
 
 export type SidebarAgentGrouping = "status" | "space" | "recent";
@@ -236,6 +240,8 @@ function writePrefsNow(s: AppSettings): void {
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
     mobileUiV3: s.mobileUiV3,
+    defaultAgentMode: s.defaultAgentMode ?? "chat",
+    closeIdleAgentWithoutConfirm: Boolean(s.closeIdleAgentWithoutConfirm),
   });
   try {
     if (typeof window !== "undefined") {
@@ -381,7 +387,21 @@ function readLegacySidebarGrouping(): SidebarAgentGrouping {
   return "status";
 }
 
+function readUrlMobileUiV3Override(): boolean | null {
+  try {
+    const search = typeof window !== "undefined" ? window.location?.search : "";
+    if (!search || !search.includes("mobileUiV3=")) return null;
+    const raw = new URLSearchParams(search).get("mobileUiV3");
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // ignore invalid URL search environments
+  }
+  return null;
+}
+
 const saved = loadPrefs();
+const urlMobileUiV3 = readUrlMobileUiV3Override();
 const savedLastServer = typeof saved.lastServer === "string" && saved.lastServer.trim() ? saved.lastServer : null;
 const savedFoldedGroups: string[] = Array.isArray(saved.foldedGroups)
   ? saved.foldedGroups.filter((g): g is string => typeof g === "string")
@@ -406,6 +426,7 @@ export const settingsStore = createStore<AppSettings>({
       ? saved.portalDisplayMode
       : "collapsed",
   showShells: typeof saved.showShells === "boolean" ? saved.showShells : false,
+  closeIdleAgentWithoutConfirm: typeof saved.closeIdleAgentWithoutConfirm === "boolean" ? saved.closeIdleAgentWithoutConfirm : false,
   notifications: typeof saved.notifications === "boolean" ? saved.notifications : true,
   denoise: typeof saved.denoise === "boolean" ? saved.denoise : true,
   hostFilter: typeof saved.hostFilter === "string" ? saved.hostFilter : null,
@@ -457,7 +478,8 @@ export const settingsStore = createStore<AppSettings>({
         ? "done"
         : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
-  mobileUiV3: typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false,
+  mobileUiV3: urlMobileUiV3 ?? (typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false),
+  defaultAgentMode: saved.defaultAgentMode === "term" ? "term" : "chat",
 });
 
 export function applyStatusIndicatorSkinAttribute(skin: StatusIndicatorSkin): void {
@@ -625,9 +647,25 @@ export function findAgent(key: string): Agent | undefined {
   return lookupAgentByKey(liveStore.get().agents, key);
 }
 
+const ACTION_REQUIRED_TITLE_PREFIX_RE = /^\s*action\s+required\s*[|｜:：]\s*/i;
+
+/** Gently strips transient Codex terminal prefixes (`Action Required | ` / `Action Required: `) without hiding blocked status. */
+export function stripActionRequiredPrefix(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(ACTION_REQUIRED_TITLE_PREFIX_RE, "").trim();
+  return stripped || undefined;
+}
+
 export function agentTitle(a: Pick<Agent, "name" | "title" | "localId" | "harness">): string {
-  const raw = a.name || a.title || a.harness || a.localId;
-  return unwrapEnvelopeTitle(raw) || a.harness || a.localId;
+  const nameRaw = unwrapEnvelopeTitle(a.name);
+  const cleanName = stripActionRequiredPrefix(nameRaw);
+  if (cleanName) return cleanName;
+  const titleRaw = unwrapEnvelopeTitle(a.title);
+  const cleanTitle = stripActionRequiredPrefix(titleRaw);
+  if (cleanTitle) return cleanTitle;
+  return a.harness || nameRaw || titleRaw || a.localId;
 }
 
 export function agentSpace(a: Pick<Agent, "where">): string | undefined {

@@ -57,7 +57,7 @@ const NOTIFY_OWNER_TOOL_DEF: ToolDef = {
       channels: {
         type: "array",
         items: { type: "string", enum: [...ASSISTANT_REACHOUT_CHANNELS] },
-        description: "可选指定渠道；省略由总闸按紧急度与已绑定渠道编排",
+        description: "只选一个首选社交渠道；省略则按活跃度选择。未回复才换渠道，任意端回复即停",
       },
       sourceChannel: {
         type: "string",

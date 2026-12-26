@@ -19,6 +19,7 @@ import {
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
 import type { OsCaptureDriver } from "../portal/osCapture.ts";
+import { resolvePlannerKey } from "./decisionCredentials.ts";
 import { BrowserActionDriver } from "./browserDriver.ts";
 import {
   NativeDesktopActionDriver,
@@ -126,12 +127,11 @@ export async function runHostActionChain(
       };
 
       const envLlm = resolveLiveLlmPlannerConfigFromEnv(env);
-      const explicitApiKey =
-        (normalized.tacticalPlanner.apiKeyEnv ? env[normalized.tacticalPlanner.apiKeyEnv]?.trim() : "") ||
-        opts.apiKey?.trim() ||
-        envLlm?.apiKey ||
-        "";
       const explicitBaseUrl = normalized.tacticalPlanner.baseUrl || envLlm?.baseUrl || "";
+      const explicitApiKey = resolvePlannerKey(
+        { baseUrl: explicitBaseUrl, apiKeyEnv: normalized.tacticalPlanner.apiKeyEnv },
+        normalized.backend, opts.apiKey, envLlm, opts.env,
+      );
       const explicitModel = normalized.tacticalPlanner.model || envLlm?.model || "gpt-4o-mini";
 
       const planner: ShortHorizonPlanner<ActionChainObservation> =

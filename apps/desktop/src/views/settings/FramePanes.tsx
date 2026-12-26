@@ -55,6 +55,8 @@ import { openSettingsFrame } from "../../shell/shellStore";
 import { RemoveDeviceDialog } from "../DevicesView";
 import { ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
 import { H5IdentityLockSection, H5LayoutModeRow, SignOutBlock, StartupRows, ThemeRow, linkLabel, useHostdStatus } from "./Panes";
+import { LookGraduatedControls } from "./LookGraduatedControls";
+import { MachinesGraduatedSection } from "./MachinesGraduatedSection";
 
 /** Key chips for one combo: ["⌘", "P"] or ["Ctrl", "P"]. */
 function Keys({ keys }: { keys: string[] }) {
@@ -197,25 +199,10 @@ export function PortalDisplayModeRow() {
 }
 
 const CANDIDATE_MONO_FONTS = [
-  "SF Mono",
-  "Menlo",
-  "Monaco",
-  "JetBrains Mono",
-  "JetBrainsMono Nerd Font",
-  "Fira Code",
-  "FiraCode Nerd Font",
-  "Cascadia Mono",
-  "Cascadia Code",
-  "Maple Mono",
-  "Maple Mono NF CN",
-  "Sarasa Mono SC",
-  "Source Code Pro",
-  "IBM Plex Mono",
-  "Iosevka",
-  "MesloLGS NF",
-  "Hack",
-  "Consolas",
-  "Ubuntu Mono",
+  "SF Mono", "Menlo", "Monaco", "JetBrains Mono", "JetBrainsMono Nerd Font",
+  "Fira Code", "FiraCode Nerd Font", "Cascadia Mono", "Cascadia Code", "Maple Mono",
+  "Maple Mono NF CN", "Sarasa Mono SC", "Source Code Pro", "IBM Plex Mono", "Iosevka",
+  "MesloLGS NF", "Hack", "Consolas", "Ubuntu Mono",
 ];
 
 let cachedInstalledFonts: string[] | null = null;
@@ -959,6 +946,7 @@ export function LookPane() {
       <TerminalSettingsSection />
       <SetHeading>侧边栏与空间拓扑</SetHeading>
       <SidebarWorkspaceUxRows />
+      <LookGraduatedControls />
       <SetHeading>列表</SetHeading>
       <ConfigSwitch k="general.showShells" about="列出普通 Shell 终端" />
       <StartupRows />
@@ -1683,6 +1671,7 @@ export function MachinesPane({
 
       <SetHeading>命令行与索引 Skill（可选）</SetHeading>
       <HrpCliSection />
+      <MachinesGraduatedSection />
 
       <SetHeading>服务接入模式</SetHeading>
       <div className="sf-access-modes" data-active-mode={serverModeInfo.mode}>

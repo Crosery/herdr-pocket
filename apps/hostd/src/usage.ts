@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { open, readdir, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, normalize } from "node:path";
@@ -18,6 +18,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
+import { measureHostStage } from "./hostStages.ts";
+import { MAX_AUTH_FILE_BYTES, readSmallJsonFile, readNonEmptySmallFile } from "./usageLocalAuth.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -130,8 +132,6 @@ const MAX_CODEX_SESSIONS_SCAN_DEPTH = 4;
 const MAX_CODEX_SESSIONS_SCAN_ENTRIES = 2_048;
 /** Max discovered rollout candidates stat'd for exact mtime ordering. */
 const MAX_CODEX_STAT_CANDIDATES = 40;
-/** Max byte size accepted when reading small local OAuth metadata JSON files (256 KiB). */
-const MAX_AUTH_FILE_BYTES = 256 * 1024;
 /** Max HTTP response body bytes accepted from OAuth usage endpoints (128 KiB). */
 const MAX_QUOTA_HTTP_BYTES = 128 * 1024;
 /** Official Anthropic API hostname; any other `ANTHROPIC_BASE_URL` implies a third-party gateway. */
@@ -374,29 +374,6 @@ function parseValidResetTimestampMs(raw: unknown): number | undefined {
   const ms = parseTimestampMs(raw);
   if (ms === undefined || ms < MIN_VALID_RESET_EPOCH_MS) return undefined;
   return ms;
-}
-
-function readSmallJsonFile(filePath: string): Record<string, unknown> | null {
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_AUTH_FILE_BYTES) return null;
-    const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function readNonEmptySmallFile(filePath: string): string | null {
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_AUTH_FILE_BYTES) return null;
-    const trimmed = readFileSync(filePath, "utf8").trim();
-    return trimmed.length > 0 ? trimmed : null;
-  } catch {
-    return null;
-  }
 }
 
 function defaultCodexHome(homeDir = homedir()): string {
@@ -1220,6 +1197,10 @@ function retireQuotaSource(source: "codex" | "pi"): void {
 /** Check before serving ANY snapshot, including Host's short-lived agent.usage read cache.
  * Unchanged reads only stat two paths. Neither the RPC key nor the cache retains tokens. */
 export function getUsageQuotaRevision(force = false): number {
+  return measureHostStage("usageIdentity", () => validateUsageIdentity(force));
+}
+
+function validateUsageIdentity(force: boolean): number {
   const path = join(defaultCodexHome(), "auth.json");
   const file = authFileStamp(path);
   let codexChanged = false;

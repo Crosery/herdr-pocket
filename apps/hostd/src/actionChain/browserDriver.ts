@@ -28,8 +28,8 @@ import type {
   ActionExecutionOutcome,
   DesktopFocusState,
 } from "./desktopDriver.ts";
+import { BatchPreview } from "./batchPreview.ts";
 import {
-  CdpStreamFrameProducer,
   LatestFrameSlot,
   type StreamFrameEntry,
 } from "./latestFrameSlot.ts";
@@ -273,7 +273,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 export class BrowserActionDriver implements ActionChainTargetDriver {
   readonly mode = "browser" as const;
   private readonly engine: AiBrowserEngine;
-  private readonly streamProducer = new CdpStreamFrameProducer();
+  private readonly preview = new BatchPreview();
   private readonly actor: "agent" | "user";
   private readonly agentKey: string;
   private readonly profileMode: "persistent" | "ephemeral";
@@ -285,7 +285,6 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
   private spaceId?: string;
   private page?: string;
   private ownsEphemeralSpace = false;
-  private attachedSession: CdpSession | null = null;
   private lastDpr = 1;
   private lastViewport: LogicalRect = {
     x: 0,
@@ -319,7 +318,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
   }
 
   get frameSlot(): LatestFrameSlot {
-    return this.streamProducer.slot;
+    return this.preview.slot;
   }
 
   get activeSpaceId(): string | undefined {
@@ -343,9 +342,8 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
    * that this driver auto-opened (preventing orphaned Chromium spaces/tabs).
    */
   async close(): Promise<void> {
-    this.streamProducer.detach();
-    const sess = this.spaceId ? this.engine.getActiveSession(this.spaceId, this.page) : this.attachedSession;
-    this.attachedSession = null;
+    const sess = this.spaceId ? this.engine.getActiveSession(this.spaceId, this.page) : this.preview.session;
+    this.preview.detach();
     if (sess) {
       await releaseAllHeldInputs(sess).catch(() => {});
     }
@@ -404,19 +402,8 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
       throw new Error(`BrowserActionDriver could not resolve active CDP session for space="${this.spaceId}" page="${this.page ?? "p1"}"`);
     }
 
-    if (this.attachScreencast && this.attachedSession !== sess) {
-      this.streamProducer.attach((cb) =>
-        sess.onFrame((frame) => {
-          cb({
-            data: frame.data,
-            ...(frame.rawBytes ? { rawBytes: Buffer.from(frame.rawBytes) } : {}),
-            width: frame.width,
-            height: frame.height,
-            at: frame.at,
-          });
-        }),
-      );
-      this.attachedSession = sess;
+    if (this.attachScreencast && this.preview.session !== sess) {
+      this.preview.attach(sess);
       const probedDpr = await sess
         .evalJson<number>("typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1")
         .catch(() => null);
@@ -656,7 +643,12 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
       return false;
     };
 
+    let resume: (() => void) | undefined;
+    let releasedHeldInputs: BrowserBatchOutcome["releasedHeldInputs"];
     try {
+      if (!aborted && steps.some(s => s.kind && s.kind !== "wait" && s.kind !== "desktop_wait_stable")) {
+        resume = this.preview.yieldForInput(session);
+      }
       for (const step of steps) {
         if (aborted || signal?.aborted || opts?.takeoverGuard?.isHalted()) {
           aborted = true;
@@ -837,16 +829,13 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
       errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       signal?.removeEventListener("abort", onAbort);
-    }
-
-    let releasedHeldInputs:
-      | { releasedKeys: string[]; releasedMouseButtons: Array<"left" | "right" | "middle"> }
-      | undefined;
-    if (aborted || errorMessage || secureInputBlocked || releaseHeldOnExit) {
-      releasedHeldInputs = await triggerEmergencyRelease().catch(() => ({
-        releasedKeys: [],
-        releasedMouseButtons: [],
-      }));
+      try {
+        if (aborted || errorMessage || secureInputBlocked || releaseHeldOnExit) {
+          releasedHeldInputs = await triggerEmergencyRelease().catch(() => ({ releasedKeys: [], releasedMouseButtons: [] }));
+        }
+      } finally {
+        resume?.();
+      }
     }
 
     const abortLatencyMs =
