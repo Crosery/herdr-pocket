@@ -33,6 +33,7 @@ import {
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
+import { readJsonlHeadThinkingFromFd } from "./jsonlHeadThinking.ts";
 import { MissingSessionRevisions, SessionLineage, type LineageGrant, SupersededSessionRead, matchExactSessionStarts, strictlyIncreasingStarts } from "./sessionReadPolicy.ts";
 import { measureHostStage } from "./hostStages.ts";
 import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
@@ -1624,7 +1625,6 @@ export function readJsonlModelAndThinkingTail(
   const filePath = resolveTranscriptPath(rawPath);
   if (!filePath) return {};
 
-  let text = "";
   try {
     const fd = openSync(filePath, "r");
     try {
@@ -1643,19 +1643,16 @@ export function readJsonlModelAndThinkingTail(
         }
         return {};
       }
-      text = readCompleteTailTextSync(fd, st.size, maxBytes);
+      const text = readCompleteTailTextSync(fd, st.size, maxBytes);
+      const { model, thinkingLevel: tailThinking, queuedItems } = parseJsonlTailText(text);
+      const thinkingLevel = tailThinking ?? (st.size > maxBytes ? readJsonlHeadThinkingFromFd(fd, st.size) : undefined);
+      return { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}), ...(queuedItems ? { queuedItems } : {}) };
     } finally {
       closeSync(fd);
     }
   } catch {
     return {};
   }
-  const { model, thinkingLevel, queuedItems } = parseJsonlTailText(text);
-  return {
-    ...(model ? { model } : {}),
-    ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(queuedItems ? { queuedItems } : {}),
-  };
 }
 
 /**

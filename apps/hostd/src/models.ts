@@ -2204,10 +2204,7 @@ export async function readSessionLiveModelAndThinking(opts: {
   const tail = codex ? await readCodexSessionTurn(filePath).catch(() => undefined)
     : readJsonlModelAndThinkingTail(filePath, SESSION_TAIL_BYTES);
   if (!tail) return {};
-  return {
-    ...(tail.model ? { currentModel: tail.model } : {}),
-    ...(tail.thinkingLevel ? { currentThinking: tail.thinkingLevel } : {}),
-  };
+  return { ...(tail.model ? { currentModel: tail.model } : {}), ...(tail.thinkingLevel ? { currentThinking: tail.thinkingLevel } : {}) };
 }
 
 function prependOmpOff(levels: readonly string[]): string[] {
@@ -2453,8 +2450,9 @@ export async function getAgentModels(
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, opts.discovery ? undefined : combinedCatalog);
       if (opts.discovery && termParsed.currentModel) {
         evidence = termParsed;
+        if (termParsed.currentThinking) liveThinking = termParsed.currentThinking;
+        else if (hNorm === "codex" && !sameModelId(termParsed.currentModel, liveModel)) liveThinking = undefined;
         liveModel = termParsed.currentModel;
-        liveThinking = termParsed.currentThinking;
       }
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen ||
           (hNorm === "codex" && !liveThinking && refinesCodexFamily(liveModel, termParsed.currentModel)))) {

@@ -449,15 +449,14 @@ export function AssistantView({
     if (effectiveThinkingLevels.length === 0) return "";
     if (effectiveThinkingTarget.kind === "http") {
       const rawHttpEffort = primaryModel?.effort?.trim();
-      const candidate = rawHttpEffort || "medium";
-      return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
+      return rawHttpEffort ? (clampThinkingLevel(effectiveThinkingLevels, rawHttpEffort) || "") : "";
     }
     const rawEffort = assistantCfg?.acp?.effort?.trim();
     const inferred = !rawEffort && effectiveThinkingTarget.modelId
       ? inferAgentModelAndThinking(effectiveThinkingTarget.harnessId, effectiveThinkingTarget.modelId).currentThinking
       : undefined;
-    const candidate = rawEffort || inferred || "medium";
-    return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
+    const candidate = rawEffort || inferred;
+    return candidate ? (clampThinkingLevel(effectiveThinkingLevels, candidate) || "") : "";
   }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget, primaryModel?.effort]);
 
   const switchToAcpHarness = useCallback(

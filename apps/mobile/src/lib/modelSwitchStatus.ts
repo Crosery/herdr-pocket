@@ -168,11 +168,109 @@ export function classifyModelSwitchError(error: unknown, fallbackLabel = "模型
   };
 }
 
-// Per-model remembered effort (`valuesByModel`)
+// Per-model remembered effort (`valuesByModel`) with safe AsyncStorage persistence
+export const REMEMBERED_MODEL_EFFORT_STORAGE_KEY = "herdr-pocket-effort-by-model-v1";
 const MAX_REMEMBERED_MODELS = 64;
+const CONTEXT_BRACKET_RE = /\s*\[[0-9.]+[km]\]/gi;
+const HYPHEN_EFFORT_SUFFIX_RE = /-(?:off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+
+export interface MobileModelEffortStorage {
+  getItem(key: string): Promise<string | null> | string | null;
+  setItem(key: string, value: string): Promise<void> | void;
+  removeItem(key: string): Promise<void> | void;
+}
+
 const valuesByModel = new Map<string, string>();
-const normalizeRememberedModelKey = (id: string | undefined): string =>
-  id ? stripModelEffortSuffix(id).trim().toLowerCase() : "";
+let attachedStorage: MobileModelEffortStorage | null = null;
+let hydrateInFlight: Promise<void> | null = null;
+
+function isReactNativeRuntime(): boolean {
+  const g = globalThis as { navigator?: { product?: string }; HermesInternal?: unknown };
+  return g.navigator?.product === "ReactNative" || typeof g.HermesInternal !== "undefined";
+}
+
+function normalizeRememberedModelKey(id: string | undefined): string {
+  if (!id) return "";
+  const noBrackets = id.replace(CONTEXT_BRACKET_RE, "");
+  return stripModelEffortSuffix(noBrackets)
+    .trim()
+    .replace(CONTEXT_BRACKET_RE, "")
+    .replace(HYPHEN_EFFORT_SUFFIX_RE, "")
+    .replace(/(?<=\d)\.(?=\d)/g, "-")
+    .toLowerCase();
+}
+
+function rememberedModelLeaf(normKey: string): string {
+  const slash = normKey.lastIndexOf("/");
+  return slash >= 0 ? normKey.slice(slash + 1) : normKey;
+}
+
+function persistValuesByModel(): void {
+  if (!attachedStorage) return;
+  const obj: Record<string, string> = {};
+  for (const [k, v] of valuesByModel.entries()) obj[k] = v;
+  try {
+    void Promise.resolve(
+      attachedStorage.setItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY, JSON.stringify({ valuesByModel: obj })),
+    ).catch(() => {});
+  } catch { /* ignore storage write failures */ }
+}
+
+export function attachRememberedEffortStorage(storage: MobileModelEffortStorage | null): void {
+  attachedStorage = storage;
+  hydrateInFlight = null;
+}
+
+export async function hydrateRememberedModelEfforts(
+  storage: MobileModelEffortStorage | null = attachedStorage,
+): Promise<void> {
+  if (!storage) return;
+  try {
+    const raw = await storage.getItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    const src = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? ((parsed as Record<string, unknown>).valuesByModel ?? parsed)
+      : null;
+    if (!src || typeof src !== "object" || Array.isArray(src)) return;
+    const liveEntries = [...valuesByModel.entries()];
+    valuesByModel.clear();
+    for (const [rawKey, rawVal] of Object.entries(src as Record<string, unknown>)) {
+      if (typeof rawVal !== "string") continue;
+      const k = normalizeRememberedModelKey(rawKey);
+      const v = normalizeEffort(rawVal);
+      if (k && v) valuesByModel.set(k, v);
+    }
+    // Preserve newer in-memory writes made before hydration settled
+    for (const [k, v] of liveEntries) {
+      valuesByModel.delete(k);
+      valuesByModel.set(k, v);
+    }
+    while (valuesByModel.size > MAX_REMEMBERED_MODELS) {
+      const oldest = valuesByModel.keys().next().value;
+      if (oldest === undefined) break;
+      valuesByModel.delete(oldest);
+    }
+  } catch { /* ignore storage read/parse errors */ }
+}
+
+async function attachDefaultMobileEffortStorage(): Promise<void> {
+  if (attachedStorage || !isReactNativeRuntime()) return;
+  try {
+    const mod = (await import("@react-native-async-storage/async-storage")) as {
+      default?: MobileModelEffortStorage;
+    } & Partial<MobileModelEffortStorage>;
+    const store = mod.default && typeof mod.default.getItem === "function"
+      ? mod.default
+      : typeof mod.getItem === "function" ? (mod as MobileModelEffortStorage) : null;
+    if (!store) return;
+    attachedStorage = store;
+    hydrateInFlight = hydrateRememberedModelEfforts(store);
+    await hydrateInFlight;
+  } catch { /* ignore unavailable native storage */ }
+}
+
+if (isReactNativeRuntime()) void attachDefaultMobileEffortStorage();
 
 export function rememberModelEffort(modelId: string | undefined, effort: string | undefined): void {
   const key = normalizeRememberedModelKey(modelId);
@@ -180,10 +278,12 @@ export function rememberModelEffort(modelId: string | undefined, effort: string 
   if (!key || !cleanEffort) return;
   valuesByModel.delete(key);
   valuesByModel.set(key, cleanEffort);
-  if (valuesByModel.size > MAX_REMEMBERED_MODELS) {
+  while (valuesByModel.size > MAX_REMEMBERED_MODELS) {
     const oldest = valuesByModel.keys().next().value;
-    if (oldest !== undefined) valuesByModel.delete(oldest);
+    if (oldest === undefined) break;
+    valuesByModel.delete(oldest);
   }
+  persistValuesByModel();
 }
 
 export function getRememberedModelEffort(
@@ -192,7 +292,22 @@ export function getRememberedModelEffort(
 ): string | undefined {
   const key = normalizeRememberedModelKey(modelId);
   if (!key) return undefined;
-  const remembered = valuesByModel.get(key);
+  let remembered = valuesByModel.get(key);
+  if (!remembered) {
+    const hasProvider = key.includes("/");
+    const leaf = rememberedModelLeaf(key);
+    if (hasProvider) {
+      remembered = valuesByModel.get(leaf);
+    } else {
+      const entries = [...valuesByModel.entries()];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (rememberedModelLeaf(entries[i]![0]) === leaf) {
+          remembered = entries[i]![1];
+          break;
+        }
+      }
+    }
+  }
   if (!remembered) return undefined;
   if (supportedLevels && supportedLevels.length > 0 && !supportedLevels.some((l) => l.trim().toLowerCase() === remembered)) {
     return undefined;
@@ -200,7 +315,19 @@ export function getRememberedModelEffort(
   return remembered;
 }
 
-export function clearRememberedModelEffortsForTest(): void { valuesByModel.clear(); }
+export function getRememberedEffortValuesByModel(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of valuesByModel.entries()) out[k] = v;
+  return out;
+}
+
+export function clearRememberedModelEffortsForTest(opts?: { keepStorage?: boolean }): void {
+  valuesByModel.clear();
+  if (!opts?.keepStorage && attachedStorage) {
+    try { void Promise.resolve(attachedStorage.removeItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY)).catch(() => {}); }
+    catch { /* ignore */ }
+  }
+}
 
 // Short-TTL module cache for `agent.models` (eliminates cold fetch on reopen)
 /** 30s TTL keeps repeated picker opens instant while still picking up terminal changes quickly. */

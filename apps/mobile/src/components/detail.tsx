@@ -150,7 +150,7 @@ import { shouldShowModelPicker, shouldShowTerminalModelButton } from "../lib/ter
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import {
-  type MobileModelSwitchGuard,
+  isEquivalentMobileModel, type MobileModelSwitchGuard,
   preserveMobileProviderQualifiedModel,
   reconcileMobilePostSwitchModel,
   reconcileMobileGuardOnAgentUpdate,
@@ -2104,10 +2104,10 @@ export const Composer = memo(function Composer({
     [modelData?.models, modelData?.modelRoles, agent.harness, resolvedLookupModel],
   );
   const liveThinking = thinkingOverride ||
-    (modelData?.currentModel === effectiveCurrentModel ? modelData?.currentThinking : undefined) ||
+    (isEquivalentMobileModel(modelData?.currentModel, effectiveCurrentModel, isCodex) ? modelData?.currentThinking : undefined) ||
     ((safeAgentModel
-      ? sameModelId(safeAgentModel, effectiveCurrentModel)
-      : Boolean(effectiveCurrentModel && latestTranscriptModel && sameModelId(latestTranscriptModel, effectiveCurrentModel)))
+      ? isEquivalentMobileModel(safeAgentModel, effectiveCurrentModel, isCodex)
+      : Boolean(effectiveCurrentModel && latestTranscriptModel && isEquivalentMobileModel(latestTranscriptModel, effectiveCurrentModel, isCodex)))
       ? agent.thinkingLevel || inferredMeta.currentThinking
       : undefined);
   const effectiveThinkingLevels = useMemo(() => {
@@ -2437,9 +2437,9 @@ export const Composer = memo(function Composer({
       if (cached) {
         commitFetchedModelData(cached, reqAgentKey);
         setModelLoading(false);
-        return;
+      } else {
+        setModelLoading(true);
       }
-      setModelLoading(true);
       const seq = modelSwitchSeqRef.current;
       void loadModelsWithTerminalFallback()
         .then((res) => {
@@ -2694,7 +2694,6 @@ export const Composer = memo(function Composer({
   }
 
   function applyThinkingChoice(thinkingLevel: string) {
-    rememberModelEffort(effectiveCurrentModel, thinkingLevel);
     const effortModel = effectiveModelOpt?.effortModelMap?.[thinkingLevel.toLowerCase()];
     applyModelOrThinking({
       ...(effortModel ? { modelId: effortModel } : {}),

@@ -31,31 +31,52 @@ export function isMobileSwitchGuardExpired(
   return nowMs - guard.createdAt > MOBILE_MODEL_SWITCH_GUARD_TTL_MS;
 }
 
+const MOBILE_CONTEXT_BRACKET_RE = /\s*\[[0-9.]+[km]\]/gi;
+const MOBILE_HYPHEN_EFFORT_RE = /-(off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+
+function extractMobileHyphenEffort(raw: string): string | undefined {
+  const clean = stripModelEffortSuffix(raw.replace(MOBILE_CONTEXT_BRACKET_RE, "")).trim().replace(MOBILE_CONTEXT_BRACKET_RE, "");
+  return MOBILE_HYPHEN_EFFORT_RE.exec(clean)?.[1]?.toLowerCase();
+}
+
+function normalizeComparableMobileModel(id: string): string {
+  const clean = stripModelEffortSuffix(id.replace(MOBILE_CONTEXT_BRACKET_RE, ""))
+    .trim()
+    .replace(MOBILE_CONTEXT_BRACKET_RE, "")
+    .replace(MOBILE_HYPHEN_EFFORT_RE, "")
+    .replace(/(?<=\d)\.(?=\d)/g, "-")
+    .toLowerCase();
+  return clean;
+}
+
 function mobileModelLeafId(id: string): string {
-  const clean = stripModelEffortSuffix(id);
+  const clean = normalizeComparableMobileModel(id);
   const idx = clean.lastIndexOf("/");
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
 function mobileModelProviderPrefix(id: string | undefined): string | undefined {
   if (!id) return undefined;
-  const clean = stripModelEffortSuffix(id);
+  const clean = stripModelEffortSuffix(id.replace(MOBILE_CONTEXT_BRACKET_RE, "")).trim();
   const idx = clean.lastIndexOf("/");
   return idx > 0 ? clean.slice(0, idx).toLowerCase() : undefined;
 }
 
 function isSameMobileModelLeaf(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
-  const la = mobileModelLeafId(a).toLowerCase();
-  const lb = mobileModelLeafId(b).toLowerCase();
+  const la = mobileModelLeafId(a);
+  const lb = mobileModelLeafId(b);
   return Boolean(la) && la === lb;
 }
 
 export function isEquivalentMobileModel(a: string | undefined, b: string | undefined, exact = false): boolean {
   if (!a || !b) return false;
   if (exact) return sameModelId(a, b);
-  const ca = stripModelEffortSuffix(a).toLowerCase();
-  const cb = stripModelEffortSuffix(b).toLowerCase();
+  const effA = extractMobileHyphenEffort(a);
+  const effB = extractMobileHyphenEffort(b);
+  if (effA && effB && effA !== effB) return false;
+  const ca = normalizeComparableMobileModel(a);
+  const cb = normalizeComparableMobileModel(b);
   if (!ca || !cb) return false;
   if (ca === cb) return true;
   if (!isSameMobileModelLeaf(ca, cb)) return false;
