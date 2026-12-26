@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import test, { describe } from "node:test";
 import {
   AGENT_OPEN_LOCK_MS,
   AGENT_SAME_TARGET_LOCK_MS,
