@@ -7,13 +7,28 @@ import {
   sameModelId,
   sanitizePlausibleModelId,
   stripModelEffortSuffix,
-  type Agent,
+  type Agent, type AgentModelsResult,
 } from "@herdr-pocket/protocol";
 
 export const binding = (a: Agent) =>
   JSON.stringify([a.key, a.harness, a.programPid, a.sessionKey, a.sessionClearedAt, a.isShell, a.exitedToShell]);
 
 type Selection = { currentModel?: string; currentThinking?: string };
+/** Preserve historical metadata for display without upgrading it into queue
+ * evidence. A provider qualifier or effort absent from this exact sample must
+ * not be silently borrowed from the previous agent projection. */
+export function projectModelReadback(result: AgentModelsResult, active: Agent, observed: Selection): AgentModelsResult {
+  const fresh = Boolean(observed.currentModel && active.model && sameModelId(active.model, observed.currentModel));
+  const rest = result.models.filter(m => m.id !== active.model)
+    .map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
+  const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
+  return {
+    ...result, stale: !fresh, pending: !fresh && result.canSwitch,
+    currentModel: active.model, currentThinking: fresh ? observed.currentThinking : active.thinkingLevel,
+    models: current ? [{ ...current, source: "current" as const }, ...rest] : rest,
+  };
+}
+
 type RecordEntry = {
   identity: string;
   rawModel?: string;
@@ -79,8 +94,7 @@ export function preserveProviderQualifiedModel(
 /**
  * Reconciles an immediate post-switch terminal footer observation right after `agent.setModel`
  * submits a switch command:
- * 1. Upgrades a bare observed leaf slug to the requested provider-qualified `requestedModel`
- *    when the terminal confirmed that exact leaf model.
+ * 1. Retains an already established provider, never inventing one from a requested switch.
  * 2. Drops a stale observation that still echoes the pre-switch model/thinking before the TUI
  *    finishes repainting so `agent.setModel` does not flash back to the previous model.
  */
@@ -94,6 +108,7 @@ export function reconcilePostSwitchObservedModel(opts: {
 }): Selection {
   const { observed, requestedModel, requestedThinking, previousModel, previousThinking } = opts;
   const observedWasBare = Boolean(observed.currentModel && !observed.currentModel.includes("/"));
+  if (observedWasBare && requestedModel?.includes("/") && !sameModelId(requestedModel, previousModel)) return {};
   if (opts.exactProvider && (!observed.currentModel ||
       (observedWasBare && requestedModel && requestedModel !== previousModel && sameModelLeaf(previousModel, requestedModel)))) {
     return {};

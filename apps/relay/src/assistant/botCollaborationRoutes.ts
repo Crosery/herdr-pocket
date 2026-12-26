@@ -1,0 +1,71 @@
+import {
+  ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
+  type BotHandoffRequest,
+} from "@herdr-pocket/protocol";
+import { forbidden, invalid, required } from "./botCollaborationProfile.ts";
+import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
+import type { ProjectBotRouteDeps } from "./projectBotRoutes.ts";
+
+/** Delegated from the existing authenticated viewer/admin project router. */
+export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): Promise<boolean> {
+  const { path, req, res, sendJson, sendError, readJson } = deps;
+  const runtime = deps.runtime.collaboration;
+  const method = req.method;
+  const rooms = path === BOT_ROOMS_API_PREFIX;
+  const child = path.startsWith(BOT_ROOMS_API_PREFIX + "/");
+  if (!rooms && !child && path !== ASSISTANT_NEEDS_YOU_PATH && path !== BOT_HANDOFFS_API_PREFIX) return false;
+  const query = new URL(req.url ?? path, "http://relay").searchParams;
+  const body = async () => (await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {};
+  const ok = (data: unknown, status = 200): boolean => { sendJson(res, status, data); return true; };
+  const badMethod = (): boolean => { sendError(res, 405, "bad_request", "method not allowed"); return true; };
+  if (path === ASSISTANT_NEEDS_YOU_PATH) return method === "GET" ? ok(runtime.buildNeedsYouOverview()) : badMethod();
+  const roomFilter = query.get("roomId") ?? undefined;
+  if (path === BOT_HANDOFFS_API_PREFIX) {
+    if (method === "GET") {
+      const bot = query.get("botId");
+      const handoffs = runtime.store.listHandoffs(roomFilter).filter(h => !bot || h.fromBotId === bot || h.toBotId === bot);
+      return ok({ handoffs });
+    }
+    if (method === "POST") {
+      const request = await body();
+      // The runtime rebuilds the request from validated inputs; status, sequence and run ids never come from clients.
+      return ok({ handoff: runtime.dispatchBotHandoff(request as unknown as BotHandoffRequest) }, 201);
+    }
+    return badMethod();
+  }
+  const [id, action, ...extra] = child ? path.slice(BOT_ROOMS_API_PREFIX.length + 1).split("/") : [];
+  if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && action !== "stop")) {
+    sendError(res, 404, "not_found", "地址不存在");
+    return true;
+  }
+  if (id && roomFilter !== undefined && roomFilter !== id) forbidden("房间标识不符");
+  if (method === "GET" && action !== "stop") {
+    const roomId = id ?? roomFilter;
+    return ok({
+      rooms: runtime.store.listRooms(),
+      ...(roomId ? { room: runtime.store.room(roomId), messages: runtime.store.listMessages(roomId) } : {}),
+    });
+  }
+  if (method === "DELETE" && !action) {
+    const payload = await body();
+    const roomId = required(id ?? roomFilter ?? payload.roomId);
+    if (payload.roomId !== undefined && payload.roomId !== roomId) forbidden("房间标识不符");
+    runtime.deleteRoom(roomId);
+    return ok({ ok: true, deleted: true });
+  }
+  if (method !== "POST") return badMethod();
+  const payload = await body();
+  if (rooms) {
+    return ok({ room: runtime.createRoom({
+      name: payload.name as string, memberBotIds: payload.memberBotIds as string[],
+      leadBotId: payload.leadBotId as string | undefined,
+      replyMode: payload.replyMode as Parameters<typeof runtime.createRoom>[0]["replyMode"],
+    }) }, 201);
+  }
+  if (!id || !action) return badMethod();
+  if (payload.roomId !== undefined && payload.roomId !== id) forbidden("房间标识不符");
+  if (action === "stop") return ok({ room: runtime.stopRoom(id) });
+  if (["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"].some(key => key in payload)) invalid("房间消息不能指定发送身份或序号");
+  const posted = runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined);
+  return ok(posted, posted.deduplicated ? 200 : 201);
+}

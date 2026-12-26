@@ -10,9 +10,11 @@ import {
   type ProjectItemStatus, type RpcErrorCode,
 } from "@herdr-pocket/protocol";
 import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
-import { ProjectBotStoreError } from "./projectBotStore.ts";
+import { ProjectBotStoreError, type UpdateProjectBotPatch } from "./projectBotStore.ts";
+import { handleBotCollaborationRoutes } from "./botCollaborationRoutes.ts";
+import { profilePatch, required } from "./botCollaborationProfile.ts";
+import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
 
-const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
 const HTTP_OK = 200;
 const HTTP_CREATED = 201;
 const HTTP_BAD_REQUEST = 400;
@@ -37,6 +39,7 @@ export interface ProjectBotRouteDeps {
   path: string;
   runtime: ProjectBotRuntime;
   actorName?: string;
+  authorized?: () => boolean;
   readJson: (req: IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown> | null | undefined>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   sendError: (res: ServerResponse, status: number, code: RpcErrorCode, message: string) => void;
@@ -63,23 +66,56 @@ function assertBodyProjectScope(urlProjectId: string, body: Record<string, unkno
   }
 }
 
+function botPatch(body: Record<string, unknown>): UpdateProjectBotPatch {
+  return {
+    ...profilePatch(body),
+    ...(typeof body.name === "string" ? { name: body.name } : {}),
+    ...(typeof body.repoPath === "string" ? { repoPath: body.repoPath } : {}),
+    ...(typeof body.color === "string" ? { color: body.color } : {}),
+    ...(typeof body.soulSummary === "string" ? { soulSummary: body.soulSummary } : {}),
+    ...(typeof body.memorySummary === "string" ? { memorySummary: body.memorySummary } : {}),
+    ...(Array.isArray(body.secretGrants) ? { secretGrants: body.secretGrants as string[] } : {}),
+    ...(typeof body.advisorEnabled === "boolean" ? { advisorEnabled: body.advisorEnabled } : {}),
+    ...(body.setActive === true ? { setActive: true } : {}),
+  };
+}
+
 /** Handles all `/v1/assistant/project-bots*` endpoints. Returns true when matched. */
 export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise<boolean> {
-  const { req, res, path, runtime, actorName, readJson, sendJson, sendError } = deps;
-  if (path !== PROJECT_BOT_API_PREFIX && !path.startsWith(`${PROJECT_BOT_API_PREFIX}/`)) return false;
-
+  const { req, res, path, runtime, actorName, sendJson, sendError } = deps;
+  const revoked = new Error("设备权限已失效");
+  const readJson: ProjectBotRouteDeps["readJson"] = async (request, limit) => {
+    const body = await deps.readJson(request, limit);
+    if (deps.authorized && !deps.authorized()) throw revoked;
+    if (!body && request.method !== "DELETE" && !path.endsWith("/stop")) {
+      throw new ProjectBotStoreError(HTTP_BAD_REQUEST, "bad_request", "请提供有效的请求内容");
+    }
+    return body;
+  };
   try {
+    if (path !== PROJECT_BOT_API_PREFIX && !path.startsWith(`${PROJECT_BOT_API_PREFIX}/`)) {
+      return await handleBotCollaborationRoutes({ ...deps, readJson });
+    }
     if (path === PROJECT_BOT_OVERVIEW_PATH) {
       if (req.method !== "GET") { sendError(res, HTTP_METHOD_NOT_ALLOWED, "bad_request", "method not allowed"); return true; }
       sendJson(res, HTTP_OK, runtime.getOverviewSnapshot());
       return true;
     }
 
+    if (path === PROJECT_BOT_API_PREFIX && req.method === "PATCH") {
+      const body = (await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {};
+      if (typeof body.projectId !== "string" || !BOT_ID_RE.test(PROJECT_BOT_API_PREFIX + "/" + body.projectId)) {
+        throw new ProjectBotStoreError(HTTP_BAD_REQUEST, "bad_request", "请指定项目");
+      }
+      sendJson(res, HTTP_OK, runtime.updateBot(body.projectId, botPatch(body)));
+      return true;
+    }
     if (path === PROJECT_BOT_API_PREFIX) {
       if (req.method === "GET") { sendJson(res, HTTP_OK, runtime.listBots()); return true; }
       if (req.method === "POST") {
         const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
         const bot = runtime.createBot({
+          ...profilePatch(body),
           projectId: typeof body.projectId === "string" ? body.projectId : undefined,
           name: typeof body.name === "string" ? body.name : "",
           repoPath: typeof body.repoPath === "string" ? body.repoPath : "",
@@ -108,16 +144,7 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
       if (req.method === "PATCH") {
         const body = ((await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {}) as Record<string, unknown>;
         assertBodyProjectScope(projectId, body);
-        sendJson(res, HTTP_OK, runtime.updateBot(projectId, {
-          ...(typeof body.name === "string" ? { name: body.name } : {}),
-          ...(typeof body.repoPath === "string" ? { repoPath: body.repoPath } : {}),
-          ...(typeof body.color === "string" ? { color: body.color } : {}),
-          ...(typeof body.soulSummary === "string" ? { soulSummary: body.soulSummary } : {}),
-          ...(typeof body.memorySummary === "string" ? { memorySummary: body.memorySummary } : {}),
-          ...(Array.isArray(body.secretGrants) ? { secretGrants: body.secretGrants as string[] } : {}),
-          ...(typeof body.advisorEnabled === "boolean" ? { advisorEnabled: body.advisorEnabled } : {}),
-          ...(body.setActive === true ? { setActive: true } : {}),
-        }));
+        sendJson(res, HTTP_OK, runtime.updateBot(projectId, botPatch(body)));
         return true;
       }
       if (req.method === "DELETE") {
@@ -159,7 +186,8 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
     const oneItemMatch = BOT_ITEM_ONE_RE.exec(path);
     if (oneItemMatch) {
       if (req.method !== "GET") { sendError(res, HTTP_METHOD_NOT_ALLOWED, "bad_request", "method not allowed"); return true; }
-      sendJson(res, HTTP_OK, { item: runtime.getItem(oneItemMatch[1]!, oneItemMatch[2]!) });
+      const item = runtime.getItem(oneItemMatch[1]!, oneItemMatch[2]!);
+      sendJson(res, HTTP_OK, { item, execution: runtime.store.collaboration.execution(item.itemId) });
       return true;
     }
 
@@ -173,8 +201,9 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
         body.mode === "accept_all" || body.mode === "custom_reply" || body.mode === "advisor_decision" || body.mode === "system"
           ? body.mode : "custom_reply";
       // Server NEVER reads `validateAlignment` from client payloads to prevent alignment-gate bypass.
-      sendJson(res, HTTP_OK, runtime.replyToItem(projectId, replyMatch[2]!, {
-        actor: typeof body.actor === "string" ? body.actor : actorName,
+      sendJson(res, HTTP_OK, await runtime.replyWithReceipt(projectId, replyMatch[2]!, {
+        requestId: body.requestId === undefined ? undefined : required(body.requestId),
+        actor: actorName,
         mode,
         text: typeof body.text === "string" ? body.text : undefined,
         alignment: asAlignment(body.alignment),
@@ -226,7 +255,8 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
     sendError(res, HTTP_NOT_FOUND, "not_found", "not found");
     return true;
   } catch (err) {
-    if (err instanceof ProjectBotStoreError) {
+    if (err === revoked) sendError(res, 401, "unauthorized", revoked.message);
+    else if (err instanceof ProjectBotStoreError) {
       sendJson(res, err.status, { error: { code: err.code, message: err.message }, ...(err.details ?? {}) });
     } else {
       sendError(res, HTTP_INTERNAL, "internal", err instanceof Error ? err.message : "项目经理服务处理失败");

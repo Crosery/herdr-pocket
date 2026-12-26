@@ -1,3 +1,5 @@
+import type { BotCollaborationFields } from "./botCollaboration.ts";
+
 /**
  * Shared wire & validation contracts for Chief Assistant Attributed Proxy Card routing,
  * per-project Product Managers, 6-element alignment validation, and read-only Advisor tables.
@@ -98,7 +100,7 @@ export interface AdvisorRecommendationTable {
   premiseAttackCount?: number;
 }
 
-export interface ProjectBotRecord {
+export interface ProjectBotRecord extends BotCollaborationFields {
   projectId: string;
   name: string;
   repoPath: string;

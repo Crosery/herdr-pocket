@@ -1,9 +1,9 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
+import { snapReasoningLevel, ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import {
@@ -437,6 +437,8 @@ export type AcpPromptResult = {
   sessionId?: string;
   usedHarness?: AcpHarnessId;
   usedModel?: string;
+  usedEffort?: string;
+  selectionWarning?: string;
   /** True when hostd rotated a handoff-requested or over-budget auto-resumed ACP session into a fresh `session/new`. */
   sessionRotated?: boolean;
   /** Machine-readable reason for session rotation (`relay_handoff` | `session_budget_exceeded`). */
@@ -965,88 +967,16 @@ export function resolveAcpEffortConfigValue(
   return best;
 }
 
+/** Probes use a disposable cwd even when the adapter performs session/new.
+ * Never copy a real credential file into a temporary profile. */
 function prepareIsolatedProbeArgs(
-  config: AcpHarnessConfig,
-  baseArgs: readonly string[],
-  env: NodeJS.ProcessEnv,
+  config: AcpHarnessConfig, baseArgs: readonly string[], builtin: boolean,
 ): { args: string[]; cwdOverride?: string; cleanup?: () => void } {
-  if (config.id === "antigravity") {
-    const tmp = mkdtempSync(join(tmpdir(), "hp-agy-probe-"));
-    const cleanup = () => {
-      try {
-        rmSync(tmp, { recursive: true, force: true });
-      } catch {
-        // best-effort cleanup
-      }
-    };
-    try {
-      const agyHome = join(tmp, "agy-home");
-      const appDataName = "antigravity-cli";
-      const dstAppData = join(agyHome, appDataName);
-      const dstConfigDir = join(agyHome, "config");
-      mkdirSync(dstAppData, { recursive: true, mode: 0o700 });
-      mkdirSync(dstConfigDir, { recursive: true, mode: 0o700 });
-      const userHome = env.GEMINI_HOME?.trim() || env.HOME?.trim() || homedir();
-      const srcGeminiDir = join(userHome, ".gemini");
-      const srcAppData = join(srcGeminiDir, appDataName);
-      for (const fileName of [
-        "settings.json",
-        "installation_id",
-        "antigravity-oauth-token",
-        "antigravity-oauth-token-unified",
-      ]) {
-        const src = join(srcAppData, fileName);
-        if (!existsSync(src)) continue;
-        const dst = join(dstAppData, fileName);
-        copyFileSync(src, dst);
-        if (process.platform !== "win32") {
-          try {
-            chmodSync(dst, 0o600);
-          } catch {
-            // ignore chmod failure on special filesystems
-          }
-        }
-      }
-      const srcCfg = join(srcGeminiDir, "config", "config.json");
-      if (existsSync(srcCfg)) {
-        const dstCfg = join(dstConfigDir, "config.json");
-        copyFileSync(srcCfg, dstCfg);
-        if (process.platform !== "win32") {
-          try {
-            chmodSync(dstCfg, 0o600);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return {
-        args: [...baseArgs, "--gemini-dir", agyHome, "--app-data-dir", appDataName],
-        cwdOverride: tmp,
-        cleanup,
-      };
-    } catch {
-      cleanup();
-      return { args: [...baseArgs] };
-    }
-  }
-
-  if (config.id === "omp") {
-    const tmp = mkdtempSync(join(tmpdir(), "hp-omp-probe-"));
-    const cleanup = () => {
-      try {
-        rmSync(tmp, { recursive: true, force: true });
-      } catch {
-        // best-effort cleanup
-      }
-    };
-    return {
-      args: [...baseArgs, "--session-dir", tmp],
-      cwdOverride: tmp,
-      cleanup,
-    };
-  }
-
-  return { args: [...baseArgs] };
+  const cwdOverride = mkdtempSync(join(tmpdir(), "pocket-acp-probe-"));
+  const args = [...baseArgs];
+  if (!builtin && config.id === "antigravity") args.push("--gemini-dir", join(cwdOverride, "agy-home"), "--app-data-dir", "antigravity-cli");
+  if (!builtin && config.id === "omp") args.push("--session-dir", cwdOverride);
+  return { args, cwdOverride, cleanup: () => rmSync(cwdOverride, { recursive: true, force: true }) };
 }
 
 /**
@@ -1326,6 +1256,7 @@ async function launch(
   disableNativeTools = false,
 ): Promise<{
   wire: AcpWire;
+  probeCwd?: string;
   injectedSystem?: string;
   cliModel?: string;
   cliEffort?: string;
@@ -1366,8 +1297,8 @@ async function launch(
       ? prepareDshLaunchPatch(config, buddyPrep.args, launchModel.model, launchModel.effort)
       : { args: buddyPrep.args, cleanup: undefined };
   const isolated =
-    probe && !deps.spawn && !isBuiltinBridge
-      ? prepareIsolatedProbeArgs(config, dshPrep.args, env)
+    probe && !deps.spawn
+      ? prepareIsolatedProbeArgs(config, dshPrep.args, isBuiltinBridge)
       : { args: dshPrep.args };
   const combinedCleanup =
     buddyPrep.cleanup || dshPrep.cleanup || isolated.cleanup
@@ -1388,6 +1319,7 @@ async function launch(
     });
     return {
       wire: new AcpWire(child, limits),
+      probeCwd: isolated.cwdOverride,
       injectedSystem: ompPrep.injectedSystem ?? buddyPrep.injectedSystem,
       cliModel: config.id === "dsh" ? launchModel?.model?.trim() || undefined : undefined,
       cliEffort: config.id === "dsh" ? launchModel?.effort?.trim() || undefined : undefined,
@@ -1530,6 +1462,9 @@ class AcpWire {
         else if ((this.pending.method === "session/load" || this.pending.method === "session/resume") &&
                  (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
           this.pending.finish(new Failure("resume_failed"));
+        } else if ((this.pending.method === "session/set_model" || this.pending.method === "session/set_config_option") &&
+                   (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
+          this.pending.finish(new Failure("protocol_error"));
         } else if (msg.result !== undefined) this.pending.finish(undefined, object(msg.result));
         else throw new Failure("protocol_error");
       }
@@ -2012,38 +1947,43 @@ export function parseCursorModelsTextOutput(raw: string, limit = ACP_DEFAULT_LIM
   return out;
 }
 
-function runCliCommandText(
+async function runCliCommandText(
   bin: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
   timeoutMs = ACP_CLI_MODEL_FALLBACK_TIMEOUT_MS,
 ): Promise<string> {
-  return new Promise((resolveText) => {
-    if (signal.aborted) return resolveText("");
-    const child = execFile(
-      bin,
-      [...args],
-      {
-        env,
-        timeout: timeoutMs,
-        maxBuffer: ACP_CLI_MODEL_FALLBACK_MAX_BYTES,
-        windowsHide: true,
-      },
-      (_err, stdout) => {
-        signal.removeEventListener("abort", onAbort);
-        resolveText(typeof stdout === "string" ? stdout : "");
-      },
-    );
-    const onAbort = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  const cwd = mkdtempSync(join(tmpdir(), "pocket-models-"));
+  try {
+    return await new Promise<string>((resolveText) => {
+      if (signal.aborted) return resolveText("");
+      const child = execFile(
+        bin,
+        [...args],
+        {
+          env, cwd, killSignal: "SIGKILL",
+          timeout: timeoutMs,
+          maxBuffer: ACP_CLI_MODEL_FALLBACK_MAX_BYTES,
+          windowsHide: true,
+        },
+        (_err, stdout) => {
+          signal.removeEventListener("abort", onAbort);
+          resolveText(typeof stdout === "string" ? stdout : "");
+        },
+      );
+      const onAbort = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 }
 
 async function probeCliModelsFallback(
@@ -2245,6 +2185,12 @@ class AcpSession {
   private readonly nativeToolsDisabled: boolean;
   private readonly launchCleanup?: () => void;
   private appliedEffort?: string;
+  // Legacy peers acknowledge writes with {}. Keep that request separate from
+  // actual readback, including on a reused session and when clearing overrides.
+  private pendingModel?: string;
+  get requestedOrObservedModel() { return this.pendingModel ?? this.model; }
+  usedEffort?: string;
+  selectionWarning?: string;
   private closing?: Promise<void>;
   private config: Json[] = [];
   private models: Json = {};
@@ -2418,81 +2364,102 @@ class AcpSession {
 
   async configure(request: AcpSessionRequest, signal: AbortSignal) {
     const sessionId = this.sessionId!;
-    const set = async (configId: string, value: string | boolean) => {
-      const revision = this.configRevision;
-      const result = await this.wire.call("session/set_config_option", {
-        sessionId, configId, value, ...(typeof value === "boolean" ? { type: "boolean" } : {}),
-      }, signal);
-      this.apply(result, revision);
-      if (revision !== this.configRevision || Array.isArray(result.configOptions)) {
-        return string(this.option("model")?.currentValue);
-      }
+    this.usedEffort = this.selectionWarning = undefined;
+    const warn = (message: string) => {
+      this.selectionWarning = this.selectionWarning ? this.selectionWarning + "；" + message : message;
     };
+    const write = async (method: string, params: Json) => {
+      const revision = this.configRevision;
+      const result = await this.wire.call(method, { sessionId, ...params }, signal);
+      this.apply(result, revision);
+      // A pushed config supersedes a stale response. Never use the cached config
+      // from before a write as if it were the acknowledgement of that write.
+      const config = revision !== this.configRevision || Array.isArray(result.configOptions);
+      const observed = (config ? string(this.option("model")?.currentValue) : undefined)
+        ?? string(object(result.models ?? object(result._meta).modelState).currentModelId)
+        ?? string(result.currentModelId);
+      const ackOnly = revision === this.configRevision && !Object.keys(result).length;
+      return { model: observed, effort: config ? string(this.thoughtOption?.currentValue) : undefined, ackOnly };
+    };
+    const set = (configId: string, value: string | boolean) =>
+      write("session/set_config_option", { configId, value, ...(typeof value === "boolean" ? { type: "boolean" } : {}) });
+    const choices = (opt?: Json) => flattenConfigOptionEntries(list(opt?.options))
+      .map(({ raw }) => string(object(raw).value) ?? string(object(raw).id) ?? string(raw)).filter((v): v is string => !!v);
+    const options = choices(this.option("model"));
     let model = request.model === undefined || request.model === "" ? this.defaultModel : string(request.model);
-    const reqEffort = request.effort?.trim() || "";
-    if (model && reqEffort && !this.option("thought_level", "reasoning_effort", "effort", "thinking")) {
-      // Support harnesses that expose effort levels as slash-suffixed model variants (e.g. `google/gemini-pro-latest/high`).
-      const modelOpt = this.option("model");
-      const slashVariant = `${model}/${reqEffort.toLowerCase()}`;
-      const hasSlashVariant = flattenConfigOptionEntries(list(modelOpt?.options)).some(({ raw }) => {
-        const rec = object(raw);
-        return (string(rec.value) ?? string(rec.id) ?? string(raw)) === slashVariant;
-      });
-      if (hasSlashVariant) model = slashVariant;
-    }
-    if (model && this.model !== model) {
+    const effort = request.effort?.trim().toLowerCase() || "";
+    const variant = model && effort && !this.thoughtOption
+      ? options.find(id => id === model + "/" + effort || id === model + "-" + effort) : undefined;
+    if (variant) model = variant;
+    if (model && this.requestedOrObservedModel !== model) {
+      const previous = this.requestedOrObservedModel;
       const id = string(this.option("model")?.id);
-      const legacy = () => this.wire.call("session/set_model", { sessionId, modelId: model }, signal);
-      let selected: string | undefined;
+      const legacy = () => write("session/set_model", { modelId: model });
+      let receipt: Awaited<ReturnType<typeof write>>;
       try {
-        if (id) selected = await set(id, model);
-        else await legacy();
+        receipt = await (id ? set(id, model) : legacy());
       } catch (err) {
         if (!(err instanceof Failure) || err.code !== METHOD_NOT_FOUND) throw err;
-        if (id) await legacy();
-        else selected = await set("model", model);
+        receipt = await (id ? legacy() : set("model", model));
       }
-      this.model = selected ?? model;
+      const selected = receipt.model;
+      // Bare unadvertised aliases may resolve to a canonical ID. Never accept
+      // the old ID, a provider change or another advertised selection as an alias.
+      if (selected && selected !== model && (selected === previous || options.includes(model) || /[/:]/.test(model))) {
+        this.pendingModel = undefined;
+        this.model = selected;
+        throw new Failure("model_unavailable");
+      }
+      if (!selected && !receipt.ackOnly) throw new Failure("model_unavailable");
+      this.pendingModel = receipt.ackOnly ? model : undefined;
+      if (selected) this.model = selected;
+      if (selected && selected !== model) warn("适配器已将别名解析为实际模型");
     }
-    const effortOpt = this.option("thought_level", "reasoning_effort", "effort", "thinking");
-    if (reqEffort) {
-      if (effortOpt) {
-        const resolvedEffort = resolveAcpEffortConfigValue(effortOpt, reqEffort);
-        if (resolvedEffort) {
-          try {
-            await set(string(effortOpt.id) ?? "reasoning_effort", resolvedEffort);
-            this.appliedEffort = resolvedEffort;
-          } catch (err) {
-            if (!(err instanceof Failure) || (err.code !== METHOD_NOT_FOUND && err.code !== INVALID_PARAMS)) throw err;
-            this.appliedEffort = undefined;
-          }
-        }
-      } else if (this.config.length === 0) {
-        // Legacy ACP adapter without advertised configOptions: attempt reasoning_effort but tolerate METHOD_NOT_FOUND / INVALID_PARAMS.
-        const resolvedEffort = resolveAcpEffortConfigValue(undefined, reqEffort);
-        if (resolvedEffort) {
-          try {
-            await set("reasoning_effort", resolvedEffort);
-            this.appliedEffort = resolvedEffort;
-          } catch (err) {
-            if (!(err instanceof Failure) || (err.code !== METHOD_NOT_FOUND && err.code !== INVALID_PARAMS)) throw err;
-            this.appliedEffort = undefined;
-          }
-        }
-      } else {
-        // Adapter explicitly advertised configOptions without any thought_level option (non-reasoning model/harness).
-        // Keep appliedEffort intact so if a later turn switches back to a reasoning model with effort="" we still reset it.
+    const opt = this.thoughtOption;
+    const applyEffort = async (value: string) => {
+      const expected = this.requestedOrObservedModel;
+      const receipt = await set(string(opt?.id) ?? "reasoning_effort", value);
+      if (receipt.model && expected && receipt.model !== expected) throw new Failure("model_unavailable");
+      this.appliedEffort = value || undefined;
+      if (receipt.effort && receipt.effort.toLowerCase() !== value.toLowerCase()) throw new Failure("model_unavailable");
+      if (!receipt.effort && value && !receipt.ackOnly) throw new Failure("model_unavailable");
+      if (receipt.ackOnly) warn("适配器未回报实际思考等级");
+      if (receipt.model && this.pendingModel === receipt.model) {
+        this.model = receipt.model;
+        this.pendingModel = undefined;
       }
-    } else if (this.appliedEffort !== undefined) {
-      if (effortOpt) {
-        const resetVal = this.isBuiltinBridge
-          ? ""
-          : (resolveAcpEffortConfigValue(effortOpt, "") ?? this.defaultEffort);
-        if (resetVal !== undefined) {
-          await set(string(effortOpt.id) ?? "reasoning_effort", resetVal).catch(() => {});
-          this.appliedEffort = undefined;
-        }
+      this.usedEffort = receipt.effort;
+    };
+    if (effort && variant) {
+      if (this.model === variant && !this.pendingModel) this.usedEffort = effort;
+      else warn("适配器未回报实际思考等级");
+    } else if (effort && (opt || !this.config.length)) {
+      const levels = choices(opt);
+      const resolved = snapReasoningLevel(effort, levels) ?? resolveAcpEffortConfigValue(opt, effort);
+      const off = /^(?:off|none|disabled)$/i;
+      // Older select-only peers clamp to their highest advertised effort.
+      // Preserve this legacy request only after an opaque model ACK; do not
+      // silently enable persistent or turn an explicit opt-out into reasoning.
+      const legacyClamp = this.pendingModel && effort === "persistent" && resolved &&
+        levels.includes(resolved) && /^(?:minimal|low|medium|high|xhigh|max|ultra)$/i.test(resolved);
+      if (!resolved || off.test(effort) !== off.test(resolved) ||
+          (!legacyClamp && (effort === "persistent") !== (resolved.toLowerCase() === "persistent"))) throw new Failure("model_unavailable");
+      try {
+        await applyEffort(resolved);
+        if (resolved.toLowerCase() !== effort) warn(legacyClamp
+          ? "不支持持续模式，已调整为 " + resolved + " 请求" : "已按适配器支持的思考等级调整");
+      } catch (err) {
+        if (!(err instanceof Failure) || (err.code !== METHOD_NOT_FOUND && err.code !== INVALID_PARAMS)) throw err;
+        if (opt) throw new Failure("model_unavailable");
+        warn("适配器不支持指定思考等级");
       }
+    } else if (effort) {
+      warn("当前模型不支持指定思考等级");
+    } else if (this.appliedEffort !== undefined && opt) {
+      const reset = this.isBuiltinBridge ? "" : resolveAcpEffortConfigValue(opt, "") ?? this.defaultEffort;
+      if (reset === undefined) throw new Failure("model_unavailable");
+      await applyEffort(reset);
+      this.appliedEffort = undefined;
     }
     if (request.mode) {
       const mode = string(this.option("mode")?.id);
@@ -2500,6 +2467,7 @@ class AcpSession {
       else await this.wire.call("session/set_mode", { sessionId, modeId: request.mode }, signal);
     }
     for (const [id, value] of Object.entries(request.configOptions ?? {})) await set(id, value);
+    if (this.pendingModel) warn("适配器未回报实际模型");
   }
 
   private event(method: string, params: Json, id?: number | string) {
@@ -2671,7 +2639,11 @@ class AcpSession {
       if (matches) {
         this.configRevision++;
         this.config = options;
-        this.model = string(this.option("model")?.currentValue) ?? this.model;
+        const selected = string(this.option("model")?.currentValue);
+        if (selected) {
+          this.model = selected;
+          this.pendingModel = undefined;
+        }
       } else if (!this.sessionId && typeof params.sessionId === "string") {
         this.earlyConfig = { id: params.sessionId, options };
       }
@@ -3298,7 +3270,7 @@ export class AcpAssistantRunner {
     const probe = this.scheduleProbe(probeBudgetMs, async (signal, deadline) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true, undefined, preResolved);
       deadline.armOnSpawn(launched.wire);
-      const session = new AcpSession(config, cwd, launched.wire, launched.injectedSystem);
+      const session = new AcpSession(config, launched.probeCwd ?? cwd, launched.wire, launched.injectedSystem);
       try {
         await session.initialize(signal, probeBudgetMs);
         deadline.reset();
@@ -3446,8 +3418,7 @@ export class AcpAssistantRunner {
         return info;
       } finally {
         deadline.clear();
-        await session.close();
-        launched.cleanup?.();
+        try { await session.close(); } finally { launched.cleanup?.(); }
       }
     }).catch((err) => {
       const reason = reasonOf(err);
@@ -3767,7 +3738,9 @@ export class AcpAssistantRunner {
             notify({ type: "done" });
             return {
               ok: true, text: turn.text, steps: turn.steps, attempted, sessionId: session.sessionId!, stopReason,
-              usedHarness: candidate.harness, usedModel: session.model ?? candidate.model,
+              usedHarness: candidate.harness, usedModel: session.requestedOrObservedModel ?? candidate.model,
+              ...(session.usedEffort ? { usedEffort: session.usedEffort } : {}),
+              ...(session.selectionWarning ? { selectionWarning: session.selectionWarning } : {}),
               fellBack: attempted.length > 1, fallbackReason,
               ...(shouldRotate ? { sessionRotated: true, sessionRotationReason } : {}),
             };

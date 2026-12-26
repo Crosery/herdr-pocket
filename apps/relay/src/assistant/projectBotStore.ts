@@ -17,6 +17,10 @@ import {
   type ProjectBotOverviewSnapshot, type ProjectBotRecord, type ProjectHandoverMessage,
   type ProjectItemCardKind, type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
+import { BotCollaborationStore } from "./botCollaborationStore.ts";
+import { ProjectBotStoreError, mergeBotProfile } from "./botCollaborationProfile.ts";
+export { ProjectBotStoreError } from "./botCollaborationProfile.ts";
+import type { BotCollaborationFields } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 
 const SQLITE_BUSY_TIMEOUT_MS = 5_000;
@@ -27,19 +31,8 @@ const META_ACTIVE_PROJECT_KEY = "active_project_id";
 const ITEM_ID_HEX_CHARS = 12;
 const RETRY_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
-export class ProjectBotStoreError extends Error {
-  readonly status: number;
-  readonly code: "bad_request" | "forbidden" | "not_found" | "conflict";
-  readonly details?: Record<string, unknown>;
-  constructor(status: number, code: "bad_request" | "forbidden" | "not_found" | "conflict", message: string, details?: Record<string, unknown>) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.details = details;
-  }
-}
-
 interface BotDbRow {
+  collaboration_json: string;
   project_id: string; name: string; repo_path: string; color: string; soul_summary: string;
   memory_summary: string; secret_grants_json: string; advisor_enabled: number; created_at: number; updated_at: number;
 }
@@ -51,11 +44,11 @@ interface ItemDbRow {
   premise_attack_count: number; same_error_failure_count: number; review_rounds: number; created_at: number; updated_at: number;
 }
 
-export interface CreateProjectBotInput {
+export interface CreateProjectBotInput extends BotCollaborationFields {
   projectId?: string; name: string; repoPath: string; color?: string; soulSummary?: string;
   memorySummary?: string; secretGrants?: string[]; advisorEnabled?: boolean;
 }
-export interface UpdateProjectBotPatch {
+export interface UpdateProjectBotPatch extends BotCollaborationFields {
   name?: string; repoPath?: string; color?: string; soulSummary?: string; memorySummary?: string;
   secretGrants?: string[]; advisorEnabled?: boolean; setActive?: boolean;
 }
@@ -128,6 +121,7 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 export class ProjectBotStore {
+  readonly collaboration: BotCollaborationStore;
   private readonly db: DatabaseSync;
   private readonly owned: boolean;
   private readonly now: () => number;
@@ -139,6 +133,7 @@ export class ProjectBotStore {
     this.owned = resolved.owned;
     this.now = opts.now ?? (() => Date.now());
     this.initSchema();
+    this.collaboration = this.withBusyRetry(() => new BotCollaborationStore(this.db, this.now));
   }
 
   private withBusyRetry<T>(fn: () => T): T {
@@ -223,6 +218,10 @@ export class ProjectBotStore {
   }
 
   createBot(input: CreateProjectBotInput): ProjectBotRecord {
+    return this.withBusyRetry(() => this.collaboration.atomic(() => this.insertBot(input)));
+  }
+
+  private insertBot(input: CreateProjectBotInput): ProjectBotRecord {
     const name = typeof input.name === "string" ? input.name.trim().slice(0, PROJECT_BOT_LIMITS.maxNameChars) : "";
     const repoPath = typeof input.repoPath === "string" ? input.repoPath.trim().slice(0, PROJECT_BOT_LIMITS.maxRepoPathChars) : "";
     if (!name) throw new ProjectBotStoreError(400, "bad_request", "项目名称不能为空");
@@ -238,14 +237,15 @@ export class ProjectBotStore {
     const soulSummary = (input.soulSummary ?? "").trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars);
     const memorySummary = (input.memorySummary ?? "").trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars);
     const secretGrants = sanitizeSecretGrants(input.secretGrants);
+    const profile = mergeBotProfile(projectId, input);
     const advisorEnabled = input.advisorEnabled !== false;
     const now = this.now();
 
     return this.withBusyRetry(() => {
       this.db.prepare(
-        `INSERT INTO project_bots (project_id, name, repo_path, color, soul_summary, memory_summary, secret_grants_json, advisor_enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, name, repoPath, color, soulSummary, memorySummary, JSON.stringify(secretGrants), advisorEnabled ? 1 : 0, now, now);
+        `INSERT INTO project_bots (project_id, name, repo_path, color, soul_summary, memory_summary, secret_grants_json, advisor_enabled, created_at, updated_at, collaboration_json, generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, name, repoPath, color, soulSummary, memorySummary, JSON.stringify(secretGrants), advisorEnabled ? 1 : 0, now, now, JSON.stringify(profile), randomUUID());
       if (!this.getActiveProjectId()) {
         this.clearSecretGrants(now, projectId);
         this.db.prepare("INSERT OR REPLACE INTO project_bot_meta (key, value) VALUES (?, ?)").run(META_ACTIVE_PROJECT_KEY, projectId);
@@ -255,8 +255,13 @@ export class ProjectBotStore {
   }
 
   updateBot(projectId: string, patch: UpdateProjectBotPatch): ProjectBotRecord {
+    return this.withBusyRetry(() => this.collaboration.atomic(() => this.patchBot(projectId, patch)));
+  }
+
+  private patchBot(projectId: string, patch: UpdateProjectBotPatch): ProjectBotRecord {
     const cur = this.getBot(projectId);
     if (!cur) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    const profile = mergeBotProfile(projectId, patch, cur);
     const nextName = patch.name !== undefined ? patch.name.trim().slice(0, PROJECT_BOT_LIMITS.maxNameChars) : cur.name;
     const nextRepo = patch.repoPath !== undefined ? patch.repoPath.trim().slice(0, PROJECT_BOT_LIMITS.maxRepoPathChars) : cur.repoPath;
     if (!nextName) throw new ProjectBotStoreError(400, "bad_request", "项目名称不能为空");
@@ -273,14 +278,16 @@ export class ProjectBotStore {
     return this.withBusyRetry(() => {
       this.db.prepare(
         `UPDATE project_bots SET name = ?, repo_path = ?, color = ?, soul_summary = ?, memory_summary = ?,
-         secret_grants_json = ?, advisor_enabled = ?, updated_at = ? WHERE project_id = ?`,
-      ).run(nextName, nextRepo, nextColor, nextSoul, nextMem, JSON.stringify(nextGrants), nextAdvisor ? 1 : 0, this.now(), projectId);
+         secret_grants_json = ?, advisor_enabled = ?, updated_at = ?, collaboration_json = ? WHERE project_id = ?`,
+      ).run(nextName, nextRepo, nextColor, nextSoul, nextMem, JSON.stringify(nextGrants), nextAdvisor ? 1 : 0, this.now(), JSON.stringify(profile), projectId);
       return this.getBot(projectId)!;
     });
   }
 
   deleteBot(projectId: string): boolean {
-    return this.withBusyRetry(() => {
+    return this.withBusyRetry(() => this.collaboration.atomic(() => {
+      if (!this.getBot(projectId)) return false;
+      this.collaboration.removeBot(projectId);
       const wasActive = this.getActiveProjectId() === projectId;
       this.db.prepare("DELETE FROM project_items WHERE project_id = ?").run(projectId);
       const res = this.db.prepare("DELETE FROM project_bots WHERE project_id = ?").run(projectId);
@@ -289,7 +296,7 @@ export class ProjectBotStore {
         this.clearSecretGrants(this.now());
       }
       return Number(res.changes ?? 0) > 0;
-    });
+    }));
   }
 
   listItems(projectId: string, status?: ProjectItemStatus): ProjectItemRecord[] {
@@ -466,6 +473,7 @@ export class ProjectBotStore {
 
   private toBot(r: BotDbRow): ProjectBotRecord {
     return {
+      ...parseJsonSafe<BotCollaborationFields>(r.collaboration_json, {}),
       projectId: r.project_id, name: r.name, repoPath: r.repo_path, color: r.color,
       soulSummary: r.soul_summary, memorySummary: r.memory_summary,
       secretGrants: sanitizeSecretGrants(parseJsonSafe<string[]>(r.secret_grants_json, [])),

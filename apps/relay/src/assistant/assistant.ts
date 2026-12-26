@@ -230,12 +230,12 @@ import {
   type TeaSourceSummary,
   type UnifiedSourceAtlasResult,
 } from "./sourceAtlas.ts";
+import { isBoilerplate, isSocialChannel, ownerDeliveryIntent, type OwnerDeliveryIntent, WakeOutreach } from "./smartOutreachPolicy.ts";
 import { redactTeaConsultSecrets } from "./teaTools.ts";
 import {
   buildTriagePromptDirective,
   classifyTriageEvent,
   extractUrgencySignals,
-  planEscalationWaves,
   type TriageAssessment,
 } from "./triagePolicy.ts";
 import type { AssistantAttachmentStore } from "./attachments.ts";
@@ -251,6 +251,7 @@ import {
   syncActionItemInMemory,
 } from "./actionGuard.ts";
 import { HARNESS_NAMES, HOST_QUOTAS_TIMEOUT_MS, ago, buildBackendBoard, buildSocialChannelBoardLines, buildTodoOnlyBoard, buildVoiceBoard, collectAlertsReport, fmtClock, fmtTime, formatQuotasReport, handlesFor, parseAgo, spaceOf, span, titleOf, tokens } from "./boardAndAlerts.ts";
+import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { ProjectBotRuntime } from "./projectBotRuntime.ts";
 import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 import {
@@ -296,7 +297,7 @@ import {
   resolveTurnRoundBudget, shouldKeepFullCalendarBriefingBody, splitCalendarNoticeBodyAndDetails, tail, toolInput,
 } from "./quietRuns.ts";
 import {
-  BACKGROUND_WAKE_TOOLS,
+  BACKGROUND_WAKE_TOOLS, LOCAL_WAKE_TOOLS,
   buildBuiltinTools,
   CALENDAR_TRIGGER_TOOLS,
   describeRelayToolRunningTitle,
@@ -307,7 +308,7 @@ import {
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
-import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
+import { evaluateToolSafetyBoundaryForTurn, createLlmSubagentRunner, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
@@ -457,7 +458,7 @@ export interface AssistantOptions {
   ownerActivity?: OwnerActivityTracker;
   /** Optional provider summarizing Tea House online peers & specialties for the Unified Source Atlas. */
   getTeaSourceSummary?: () => TeaSourceSummary | null;
-  /** Enables presence-aware multi-wave escalation planning on `notify_owner` (auto-enabled when `ownerActivity` is provided). */
+  /** @deprecated Presence-aware escalation is always enabled. */
   stagedEscalation?: boolean;
   /** Optional wave delay overrides (ms) for presence-aware multi-wave escalation testing/tuning. */
   escalationWaveDelaysMs?: { activePocketMs?: number; awayWaveMs?: number };
@@ -528,6 +529,9 @@ export interface Asker {
 
 /** One run of the model: what it is for and what it really did. */
 interface Turn {
+  outreach?: WakeOutreach;
+  replyTurnId?: string;
+  ownerDelivery?: OwnerDeliveryIntent;
   occasion: Occasion;
   facts: RunFacts;
   /** Agents held once for a look before acting on them at once (readFirst). */
@@ -601,6 +605,8 @@ const RECALL_TOOL_DEFAULT_LIMIT = 8;
 const LIST_MEMORY_DISPLAY_LIMIT = 40;
 /** Max exchanges and character budget for capturing a full running -> done agent turn trajectory. */
 const MAX_RUN_USER_EXCHANGES = 6;
+// Keep evidence eligibility and the actual wake payload within the same prompt budget.
+const WAKE_MATERIAL_MAX_CHARS = 4_000;
 const WAKE_TRAJECTORY_MAX_CHARS = 1_800;
 const WAKE_AUTO_MEMORY_FACT_MAX_CHARS = 220;
 const WAKE_SOURCE_EXCERPT_MAX_CHARS = 160;
@@ -614,35 +620,6 @@ const ACP_ASSISTANT_SESSION_KEY = "assistant:main";
 const ACP_SUB_ASSISTANT_SESSION_KEY = "assistant:sub";
 const ACP_WOKEN_SESSION_KEY = "assistant:woken";
 const ACP_REMINDER_SESSION_KEY = "assistant:reminder";
-
-/**
- * Races an async operation against an optional `AbortSignal`, rejecting immediately with
- * `Error("cancelled")` when aborted while suppressing any late rejection from the abandoned promise.
- */
-function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    promise.catch(() => {});
-    return Promise.reject(new Error("cancelled"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      promise.catch(() => {});
-      reject(new Error("cancelled"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
 
 import {
   ASSISTANT_ONBOARDING_PRESETS,
@@ -938,7 +915,11 @@ export class Assistant {
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
-    this.projectBots = new ProjectBotRuntime({ store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm });
+    this.projectBots = new ProjectBotRuntime({
+      store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm,
+      collaboration: { host: this.host, items: () => this.items, publishAnswer: item => this.put(item),
+        runner: createLlmSubagentRunner(() => this.subLlm ?? this.llm, this.fiveLayer.vault) },
+    });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -983,6 +964,9 @@ export class Assistant {
         this.store.putSetting(SETTING_OUTBOUND_GATEWAY_LEDGER, snapshot);
       },
       getBoundChannels: () => this.boundReachoutChannels(),
+      getOwnerActivity: () => this.getOwnerActivitySnapshot(),
+      activePocketDelayMs: opts.escalationWaveDelaysMs?.activePocketMs,
+      awayWaveDelayMs: opts.escalationWaveDelaysMs?.awayWaveMs,
       adapters: {
         phone_push: async (payload) => {
           if (payload.notice) {
@@ -1159,14 +1143,6 @@ export class Assistant {
   getOwnerActivitySnapshot() { return this.ownerActivity.snapshot(this.now()); }
   onOwnerActivityObserved(meta: { channel: AssistantOriginChannel; actor?: string; threadId?: string; agentKey?: string; text?: string }): string[] {
     return this.outboundGateway.acknowledgeFromOwnerActivity(meta);
-  }
-
-  private shouldUseStagedEscalation(): boolean {
-    return Boolean(
-      this.opts.ownerActivity ||
-        this.opts.stagedEscalation ||
-        this.opts.escalationWaveDelaysMs,
-    );
   }
 
   private buildCurrentSourceAtlas(
@@ -1741,6 +1717,7 @@ export class Assistant {
     this.activeGoals.clear();
     this.channelCoalescer.close();
     this.outboundGateway.close();
+    this.projectBots.collaboration.close();
     this.fiveLayer.close();
     this.telemetryTree.flushAll("assistant_close");
     clearInterval(this.reminderTimer);
@@ -3230,6 +3207,7 @@ export class Assistant {
           reportBusy: true,
           signal: controller.signal,
           origin: turnOrigin,
+          ownerDelivery: isOwnerDm ? ownerDeliveryIntent(cleanBody) : undefined,
           triage: turnTriage,
           turnMetrics,
           draftItemId: draftId,
@@ -3542,6 +3520,8 @@ export class Assistant {
           : this.messagesFromThread();
       const run = await this.run(runMessages, {
         occasion: "text",
+        ownerDelivery: !isSyntheticWake && latestUser?.origin?.channel === "app" &&
+          latestUser.origin.direction === "inbound" && latestUser.origin.chatType === "dm" ? ownerDeliveryIntent(asked) : undefined,
         reportBusy: true,
         draftItemId: draftId,
         signal: controller.signal,
@@ -4012,6 +3992,8 @@ export class Assistant {
     messages: Msg[],
     opts: {
       occasion: Occasion;
+      outreach?: WakeOutreach;
+      ownerDelivery?: OwnerDeliveryIntent;
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
       reportBusy?: boolean;
       /** Verified sender-device metadata for this turn (injected ONLY into model/ACP prompt context). */
@@ -4219,6 +4201,9 @@ export class Assistant {
     const liveSourceDevice = refreshLiveAssistantSourceDevice(opts.sourceDevice, this.host.devices());
     const senderDeviceContext = formatAssistantSourceDeviceContext(liveSourceDevice);
     const turn: Turn = {
+      outreach: opts.occasion === "woken" ? opts.outreach ?? new WakeOutreach() : undefined,
+      replyTurnId: opts.draftItemId ?? newId("reply"),
+      ownerDelivery: opts.ownerDelivery,
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: opts.sourceContext,
@@ -4292,14 +4277,9 @@ export class Assistant {
     );
     const system = renderCompiledSystemPrompt(compiledSystem);
     const resolveCurrentTools = (): ToolDef[] => {
-      const lazyChannelTools =
-        opts.occasion === "woken"
-          ? []
-          : resolveLazyChannelToolDefs({
-              origin: turn.origin,
-              boundChannels: boundChannelsForTurn,
-              unlockedToolNames: turn.unlockedChannelTools,
-            });
+      const lazyChannelTools = resolveLazyChannelToolDefs({
+        origin: turn.origin, boundChannels: boundChannelsForTurn, unlockedToolNames: turn.unlockedChannelTools,
+      });
       const unlockedConnectorTools = this.connectorSetupFlow?.getUnlockedConnectorToolNames();
       const combined = [
         ...filterBuiltinToolsByPlugins(TOOLS, plugins),
@@ -4949,6 +4929,7 @@ export class Assistant {
         rootSpan.end("aborted");
         throw new Error("cancelled");
       }
+      turn.outreach?.nextRound();
       currentRound = round;
       const res = await answer();
       text = textOf(res.content);
@@ -5626,11 +5607,16 @@ export class Assistant {
           const lines = Math.min(Math.max(Number(input.lines ?? 60) || 60, 10), 300);
           const r = await this.host.call(a.deviceId, "terminal.read", { agent: a.key, lines }, 15_000);
           const text = (r.text ?? "").split("\n").map((l) => l.trimEnd()).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+          turn.outreach?.observe(text);
           return { out: `${this.agentLine(a)}\n终端最后 ${lines} 行：\n${tail(text, 5000)}`, step: `看了「${titleOf(a)}」的终端` };
         }
         const limit = Math.min(Math.max(Number(input.limit ?? 30) || 30, 4), 80);
         const before = typeof input.before === "string" && input.before.trim() ? input.before.trim() : undefined;
         const r = await this.host.call(a.deviceId, "session.events", { agent: a.key, limit, ...(before ? { before } : {}) }, 15_000);
+        if (turn.outreach) for (const event of r.events) {
+          if (event.kind === "assistant_message") turn.outreach.observe(event.text);
+          if (event.kind === "tool_result" && event.is_error) turn.outreach.observe(event.output);
+        }
         const more = r.more && r.nextBefore ? `\n（更早的对话还有，传 before=${r.nextBefore} 接着读）` : "";
         return {
           out: `${this.agentLine(a)}\n最近的对话：\n${tail(renderEvents(r.events), AGENT_CONVERSATION_CLIP_CHARS)}${more}`,
@@ -5645,6 +5631,7 @@ export class Assistant {
         if (typeof input.agent === "string" && input.agent.trim()) {
           const a = this.resolveAgent(input.agent);
           const r = await this.host.call(a.deviceId, "files.list", { agent: a.key, ...(path ? { path } : {}), hidden, limit }, 15_000);
+          turn.outreach?.observe(r.entries[0]?.path);
           const lines = r.entries.slice(0, limit).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.path}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
           return {
             out: `目录：${r.root}${r.path ? `/${r.path}` : ""}\n${lines.join("\n") || "（目录为空）"}${r.truncated ? "\n…（目录项较多，可进入子目录查看）" : ""}`,
@@ -5653,6 +5640,7 @@ export class Assistant {
         }
         const id = this.resolveDevice(input.device);
         const r = await this.host.call(id, "files.list", { ...(cwd ? { cwd } : {}), ...(path ? { path } : { cwd: cwd ?? "~" }), hidden, limit }, 15_000);
+        turn.outreach?.observe(r.entries[0]?.path);
         const lines = r.entries.slice(0, limit).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.path}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
         return {
           out: `电脑「${this.deviceName(id)}」目录：${r.root}${r.path ? `/${r.path}` : ""}\n${lines.join("\n") || "（目录为空）"}${r.truncated ? "\n…（目录项较多，可进入子目录查看）" : ""}`,
@@ -5683,6 +5671,7 @@ export class Assistant {
           return { out: `文件 ${label}（${r.size}B）是二进制/媒体文件（${r.kind ?? "binary"}），未展开文本内容。`, step: `检查了文件 ${clip(path, 24)}` };
         }
         const text = r.text ?? "";
+        turn.outreach?.observe(text);
         const actualOffset = typeof r.offset === "number" && Number.isFinite(r.offset) && r.offset >= 0 ? Math.floor(r.offset) : offset;
         const nextOffset = actualOffset + r.bytes;
         const more = r.truncated
@@ -5982,7 +5971,10 @@ export class Assistant {
           total += value.total ?? 0;
           for (const r of value.results ?? []) {
             lines.push(`${this.deviceName(id)} | ${r.session} | 「${clip(oneLine(r.title || "没有标题"), 40)}」 | ${r.harness} | ${ago(this.now() - r.updatedAt)}前${r.cwd ? ` | ${r.cwd.split("/").filter(Boolean).pop()}` : ""}`);
-            for (const h of r.hits ?? []) lines.push(`  - ${clip(h.snippet, 200)}`);
+            for (const h of r.hits ?? []) {
+              turn.outreach?.observe(h.snippet);
+              lines.push(`  - ${clip(h.snippet, 200)}`);
+            }
           }
         }
         const out = lines.length ? `电脑 | 会话 key | 标题 | 程序 | 上次更新 | 文件夹（下面是命中的片段）\n${lines.join("\n")}` : "没有搜到。";
@@ -6130,6 +6122,7 @@ export class Assistant {
           text: typeof input.text === "string" && input.text.trim() ? input.text.trim().slice(0, 80) : undefined,
           limit,
         });
+        for (const row of rows) turn.outreach?.observe(row.msg);
         const out = rows.length
           ? rows.map((r) => `${fmtClock(r.ts)} ${r.level === "info" ? "" : `${r.level.toUpperCase()} `}${r.source}${r.deviceName ? `/${r.deviceName}` : ""} ${r.kind}: ${clip(r.msg, 240)}`).join("\n")
           : `${since} 以来没有符合条件的日志。`;
@@ -6299,6 +6292,7 @@ export class Assistant {
             return true;
           })
           .slice(0, limit);
+        turn.outreach?.observe(filteredHits[0]?.node.fact);
         if (!filteredHits.length) {
           return { out: `围绕「${clip(query, 40)}」暂时没联想到相关记忆。`, step: "联想回忆了相关记忆" };
         }
@@ -6906,23 +6900,10 @@ export class Assistant {
           : undefined;
 
         const escalateBackup = input.escalateBackup !== false;
-        const useStaged = this.shouldUseStagedEscalation();
-        const wavePlan = useStaged
-          ? planEscalationWaves({
-              urgency,
-              sourceChannel,
-              boundChannels: this.outboundGateway.availableChannels(),
-              explicitChannels: channels,
-              escalateBackup,
-              ownerActivity: this.ownerActivity.snapshot(this.now()),
-              activePocketDelayMs: this.opts.escalationWaveDelaysMs?.activePocketMs,
-              awayWaveDelayMs: this.opts.escalationWaveDelaysMs?.awayWaveMs,
-            })
-          : null;
-
+        turn.outreach?.inspectBeforeNotify(summary);
         const res: OutboundDispatchResult = await this.outboundGateway.notifyOwner({
           urgency,
-          channels: wavePlan ? wavePlan.wave1Channels : channels,
+          channels, userExplicitDualChannel: turn.ownerDelivery === "dual",
           sourceChannel,
           dedupKey,
           title,
@@ -6934,17 +6915,12 @@ export class Assistant {
           agent: resolvedAgentKey,
           taskId,
           escalateBackup,
-          ...(wavePlan && wavePlan.followupWaves.length > 0 ? { followupWaves: wavePlan.followupWaves } : {}),
           ...(collapsibleDetails?.length ? { collapsibleDetails } : {}),
         });
         if (res.status === "sent") {
           const chLabels = res.deliveredChannels.map((c) => channelDisplayLabel(c)).join("、") || "时间线";
-          const waveNote =
-            wavePlan && wavePlan.followupWaves.length > 0
-              ? `；已按主人活跃态排期 ${wavePlan.followupWaves.length} 轮阶梯追联（任意端回复或确认立即停止）`
-              : "";
           return {
-            out: `已通过唯一出站总闸触达主人（级别=${urgency === "urgent" ? "Tier 2 紧急" : "Tier 1 常规"}，通道=${chLabels}，incidentKey=${res.incidentKey}${waveNote}）。任意端已读或回复后会自动停止后续升级提醒。`,
+            out: `已通过唯一出站总闸触达主人（级别=${urgency === "urgent" ? "Tier 2 紧急" : "Tier 1 常规"}，通道=${chLabels}，incidentKey=${res.incidentKey}）。任意端已读或回复后会自动停止后续升级提醒。`,
             step: urgency === "urgent" ? `紧急触达（${chLabels}）` : `同步提醒（${chLabels}）`,
           };
         }
@@ -7086,6 +7062,8 @@ export class Assistant {
               ? turn.origin?.externalMessageId
               : undefined;
         const res = await this.outboundGateway.sendChannelReply({
+          turnId: turn.replyTurnId, userExplicitDualChannel: turn.ownerDelivery === "dual",
+          ownerDirectedSplitMedia: turn.ownerDelivery === "split_media",
           targetChannel,
           chatType,
           threadId,
@@ -7095,6 +7073,7 @@ export class Assistant {
           originChannel: turn.origin?.channel,
           confirmed: input.confirmed === true,
         });
+        if (res.status === "suppressed_dedup") return { out: res.reason!, step: "避免重复发送" };
         if (res.status === "needs_confirm") {
           return {
             out: `未发送：${res.reason}。请先用一句自然话向主人确认，收到同意后再带 confirmed=true 调用。`,
@@ -7791,6 +7770,7 @@ export class Assistant {
       { kind: watching.length ? "reminder" : delegatedCompleted ? "done" : "blocked", targetIdentity: noticeIdentity(a), title, body: say, verdict, details: told?.details || undefined, agent: key },
       {
         scopeKey: `agent:${key}`,
+        localOnly: !isErroredAgent && (!told || !blocked),
         stateFingerprint,
         bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted,
         interactionToken,
@@ -7932,10 +7912,12 @@ export class Assistant {
       return;
     }
 
+    const evidence = finished?.saidText ?? finished?.terminal;
+    const outreach = new WakeOutreach(evidence && finished?.material && clip(finished.material, WAKE_MATERIAL_MAX_CHARS).includes(evidence) ? evidence : undefined);
     let looked: ParsedWakeWithMemories | null = null;
     try {
       looked = finished?.material
-        ? await this.look(finished.material, isUserDelegated ? WAKE_TOOLS : BACKGROUND_WAKE_TOOLS, this.opts.wakeTimeoutMs ?? 60_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background")
+        ? await this.look(finished.material, isUserDelegated ? WAKE_TOOLS : BACKGROUND_WAKE_TOOLS, this.opts.wakeTimeoutMs ?? 60_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background", outreach)
         : null;
     } finally {
       if (inFlightSig) this.releaseInFlightWake(stop.key, inFlightSig);
@@ -7948,7 +7930,7 @@ export class Assistant {
     const isErroredAgent =
       Boolean(latestAgent?.errored ?? a.errored) ||
       isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
-    if (looked?.verdict === "skip" && !watching.length && !isErroredAgent) {
+    if ((looked?.verdict === "skip" || (looked && isBoilerplate(looked.say))) && !watching.length && !isErroredAgent) {
       if (finished && priorFp && finished.lastEventId === priorFp.lastEventId && finished.wants === priorFp.wants) {
         this.recordWakeFingerprint(stop.key, {
           ...priorFp,
@@ -8037,6 +8019,7 @@ export class Assistant {
       },
       {
         scopeKey: `agent:${stop.key}`,
+        localOnly: outreach.explicitOutreachDone || (!isErroredAgent && (!told || !outreach.inspected)),
         stateFingerprint,
         bypassBackstop: watching.length > 0,
         interactionToken,
@@ -8171,14 +8154,15 @@ export class Assistant {
       if (said.length >= 3) break;
       if (e.text) said.push({ handle: e.handle, text: clip(oneLine(e.text), 300) });
     }
+    const outreach = new WakeOutreach(...said.map(s => s.text));
     let looked: ParsedWakeWithMemories | null = null;
     try {
-      looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000) : null;
+      looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000, ACP_WOKEN_SESSION_KEY, "background", outreach) : null;
     } finally {
       this.releaseInFlightWake(batchKey, batchStateHash);
     }
     if (this.closed) return;
-    if (looked?.verdict === "skip") {
+    if (looked?.verdict === "skip" || (looked && isBoilerplate(looked.say))) {
       for (const e of sortedEntries) {
         if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
       }
@@ -8206,6 +8190,7 @@ export class Assistant {
       },
       {
         scopeKey: batchKey,
+        localOnly: outreach.explicitOutreachDone || !outreach.inspected || !told,
         stateFingerprint: batchStateHash,
       },
     );
@@ -8246,6 +8231,7 @@ export class Assistant {
     timeoutMs: number,
     acpSessionKey = ACP_WOKEN_SESSION_KEY,
     pool: WakeBudgetPool = "background",
+    outreach = new WakeOutreach(),
   ): Promise<ParsedWakeWithMemories | null> {
     const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
     if (!this.llm && !this.subLlm && !acpReady) return null;
@@ -8266,10 +8252,11 @@ export class Assistant {
     this.activeWakeAborts.add(ac);
     let timer: NodeJS.Timeout | undefined;
     const t0 = Date.now();
-    const allowSet = tools === true ? BACKGROUND_WAKE_TOOLS : tools === false ? new Set<string>() : tools;
+    const requested = tools === true ? BACKGROUND_WAKE_TOOLS : tools === false ? new Set<string>() : tools;
+    const allowSet = requested === BACKGROUND_WAKE_TOOLS && !this.outboundGateway.availableChannels().some(isSocialChannel) ? LOCAL_WAKE_TOOLS : requested;
     try {
-      const running = this.run([{ role: "user", content: clip(material, 4000) }], {
-        occasion: "woken",
+      const running = this.run([{ role: "user", content: clip(material, WAKE_MATERIAL_MAX_CHARS) }], {
+        occasion: "woken", outreach,
         signal: ac.signal,
         allow: allowSet,
         maxRounds: allowSet.size > 0 ? WAKE_TOOL_ROUNDS : 1,
@@ -8356,6 +8343,7 @@ export class Assistant {
     askedText?: string;
     spokenText?: string;
     saidText?: string;
+    terminal?: string;
   } | null> {
     const events = await this.recentEvents(a, 120);
     const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
@@ -8516,7 +8504,7 @@ export class Assistant {
       askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
       askedText,
       spokenText: spoken,
-      saidText,
+      saidText, terminal,
     };
   }
 
@@ -9409,6 +9397,7 @@ export class Assistant {
     n: Omit<Notice, "id" | "ts">,
     dedupOpts?: {
       scopeKey?: string;
+      localOnly?: boolean;
       stateFingerprint?: string;
       bypassBackstop?: boolean;
       interactionToken?: string;
@@ -9573,6 +9562,7 @@ export class Assistant {
     const prepared = this.outboundGateway.prepareProactiveNotice(notice, {
       stateFingerprint: `${normalizedTextHash}:${derivedStateFingerprint}`,
       bypassAckGate: dedupOpts?.bypassBackstop === true,
+      escalateBackup: !dedupOpts?.localOnly,
       explicitIncidentKey: Boolean(n.incidentKey),
     });
     if (prepared.suppressed) {
