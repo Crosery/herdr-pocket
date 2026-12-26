@@ -154,8 +154,10 @@ import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { blocksAutomaticUpgrade, readHostdHandoff, resumeRollback, supersedeTransientFailedWatchdogBlock } from "./hostdWatchdog.ts";
 import { installedCoreVersion, ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
+import { HOST_FRAME_LIMIT_BYTES as MAX_WS_PAYLOAD_BYTES } from "./unifloStream.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
-import { SessionBindBatch, SupersededSessionRead, sessionEventSignature, sessionOwner, type HostStreamMeta } from "./sessionReadPolicy.ts";
+export { diagnoseSessionUnboundReason, type SessionUnboundReason } from "./sessionReadPolicy.ts";
+import { diagnoseSessionUnboundReason, SessionBindBatch, SupersededSessionRead, sessionEventSignature, sessionOwner, type HostStreamMeta } from "./sessionReadPolicy.ts";
 import { RpcFailure, SessionReadFailure, SessionRpcReader, requireSessionOwner, scopedSessionPage, type SessionTarget } from "./sessionRpc.ts";
 import { isTerminalNotFoundUnifloError, type EventsPageResult } from "./unifloEventsResilience.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
@@ -171,6 +173,7 @@ import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSize
 import { emitHostFileReadDiagnostic, emitHostFileTicketDiagnostic } from "./fileTransferDiagnostics.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
+import { measureHostStage } from "./hostStages.ts";
 import {
   CONFIG_DIR, isRestoreSettingsPatch, restoreSettings, syncRestoreSettings,
   type HostConfig, type RestoreSettingsPatch, type RestoreSettingsState,
@@ -438,38 +441,11 @@ export function isPureOscTitleChunk(chunk: Buffer | Uint8Array): boolean {
 /** Cooldown per agent key for unresolved session-binding diagnostic notes (avoids log spam). */
 export const SESSION_BIND_DIAG_COOLDOWN_MS = 60_000;
 
-export type SessionUnboundReason =
-  | "uniflo_offline"
-  | "cleared_waiting_new_turn"
-  | "no_pid"
-  | "same_cwd_ambiguous"
-  | "no_fd_hit"
-  | "no_matching_session";
-
 /** Formats a daemon console line with an ISO-8601 UTC timestamp prefix matching `dualLogs.ts` `HOST_TS_RE`. */
 export function formatHostdLogLine(message: string, now: Date | number = new Date()): string {
   const d = typeof now === "number" ? new Date(now) : now;
   const iso = Number.isFinite(d.getTime()) ? d.toISOString() : new Date(0).toISOString();
   return `${iso} [hostd] ${message}`;
-}
-
-/** Privacy-safe classifier explaining why an active non-shell agent has no bound Uniflo session. */
-export function diagnoseSessionUnboundReason(opts: {
-  unifloAvailable: boolean;
-  clearedRecently: boolean;
-  hasPid: boolean;
-  fdSupported: boolean;
-  hasFdHit: boolean;
-  sameHarnessCwdLivePeers: number;
-  unifloCandidatesForHarnessCwd: number;
-}): SessionUnboundReason {
-  if (!opts.unifloAvailable) return "uniflo_offline";
-  if (opts.clearedRecently) return "cleared_waiting_new_turn";
-  if (!opts.hasPid) return "no_pid";
-  if (opts.sameHarnessCwdLivePeers > 1 && !opts.hasFdHit) return "same_cwd_ambiguous";
-  if (opts.fdSupported && !opts.hasFdHit) return "no_fd_hit";
-  if (opts.unifloCandidatesForHarnessCwd === 0) return "no_matching_session";
-  return "no_matching_session";
 }
 
 /**
@@ -1902,6 +1878,10 @@ export class Host {
   }
 
   collect(): Agent[] {
+    return measureHostStage("collect", () => this.collectSnapshot());
+  }
+
+  private collectSnapshot(): Agent[] {
     const id = this.deviceId;
     const pids = new Map<string, number | undefined>();
     const hints = new Map<string, string>();
@@ -2608,7 +2588,7 @@ export class Host {
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, this.agents);
     }
-    const data = JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 })));
+    const data = measureHostStage("snapshotJSON", () => JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 }))));
     if (data === this.lastPublished) return;
     this.lastPublished = data;
     this.send({ type: "agents", agents: this.agents });
@@ -2876,9 +2856,8 @@ export class Host {
 
   private send(f: ClientFrame): void {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
-    const json = JSON.stringify(f);
+    const json = measureHostStage("sendJSON", () => JSON.stringify(f));
     // H2: UTF-8 is at most 3 bytes per UTF-16 code unit, so skip Buffer.byteLength scan on normal frames.
-    const MAX_WS_PAYLOAD_BYTES = 28 * 1024 * 1024;
     const bytes = json.length * 3 <= MAX_WS_PAYLOAD_BYTES ? json.length : Buffer.byteLength(json);
     if (bytes > MAX_WS_PAYLOAD_BYTES) {
       this.note("warn", "relay", `outbound ${f.type} frame too large (${bytes} bytes); blocked to prevent 1009`);
@@ -5318,7 +5297,8 @@ export class Host {
     if (!key) return null;
     const bound = this.resolve(agent);
     const owner = sessionOwner(bound);
-    if ((stamp && stamp !== owner) || prior.programPid !== bound.programPid || (!sub && key !== bound.sessionKey))
+    if ((stamp && stamp !== owner) || prior.programPid !== bound.programPid ||
+        prior.sessionClearedAt !== bound.sessionClearedAt || (!sub && key !== bound.sessionKey))
       throw new RpcFailure("conflict", "会话已切换，请重新读取");
     const target = { agent: bound, key, owner, lineage };
     requireSessionOwner(target, bound);
@@ -5333,7 +5313,8 @@ export class Host {
   private dropMissingSession({ key, owner, agent }: SessionTarget): void {
     const current = this.agents.find(x => x.key === agent.key);
     if (!current || current.sessionKey !== key || sessionOwner(current) !== owner) return;
-    this.uniflo.discardMissingSession(key);
+    const pid = (current.source === "hc" ? this.hc.terminals.get(current.localId)?.foreground?.pid : undefined) ?? current.programPid;
+    this.uniflo.discardMissingSession(key, current, pid);
     if (current.programPid) this.sessionHints.invalidatePid(current.programPid);
     this.codexScreenHints.delete(current.key);
     const { sessionKey: _, ...unbound } = current;
@@ -5354,6 +5335,8 @@ export class Host {
     if (!a.sessionKey && !a.isShell && !isExitedToShell(a) && !this.stopped && this.sources.includes("uniflo")) {
       const rawPid =
         (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+      const discovered = this.uniflo.discovery(a, rawPid);
+      if (!discovered) return null;
       await this.sessionBindInflight.join(a, rawPid, async (forced, local) => {
           for (const { pid } of local) this.sessionHints.invalidatePid(pid);
           const probes = new Set(local.map((item) => item.pid));
@@ -5384,6 +5367,7 @@ export class Host {
           }
           this.reconcileStreams(previous, this.agents);
       });
+      discovered();
       a = this.resolve(agent);
       const screenHint = !a.sessionKey ? this.refreshCodexScreenHint(a, true) : undefined;
       if (screenHint) {

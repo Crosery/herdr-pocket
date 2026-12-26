@@ -6436,15 +6436,15 @@ export class Relay {
   }
 
   private failPendingForHost(deviceId: string, targetConn?: Conn): void {
+    if (!this.hostConns.has(deviceId)) this.assistant.detachHost(deviceId);
     for (const [id, p] of this.pending) {
-      if (p.target === deviceId && (!targetConn || p.targetConn === targetConn)) {
-        clearTimeout(p.timer);
-        this.pending.delete(id);
-        const error: RpcError = { code: "offline", message: "电脑端断开了连接" };
-        this.rpcEvent(p, error);
-        if ("resolve" in p.caller) p.caller.reject(new HostCallError(error));
-        else this.send(p.caller, { type: "rpc_result", id: p.callerId, error });
-      }
+      if (p.target !== deviceId || (targetConn && p.targetConn !== targetConn)) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      const error: RpcError = { code: "offline", message: "电脑端断开了连接" };
+      this.rpcEvent(p, error);
+      if ("resolve" in p.caller) p.caller.reject(new HostCallError(error));
+      else this.send(p.caller, { type: "rpc_result", id: p.callerId, error });
     }
   }
 

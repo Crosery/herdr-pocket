@@ -1,6 +1,7 @@
 import type { Agent, ConvEvent, RpcError, RpcMethods } from "@herdr-pocket/protocol";
-import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, type EventsPageResult } from "./unifloEventsResilience.ts";
+import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, SessionRevisionMissing, type EventsPageResult } from "./unifloEventsResilience.ts";
 import { sessionOwner, type LineageGrant } from "./sessionReadPolicy.ts";
+import { measureHostStage } from "./hostStages.ts";
 
 export class RpcFailure extends Error {
   code: RpcError["code"];
@@ -92,6 +93,7 @@ export class SessionRpcReader {
     } catch (err) {
       checkFlight();
       requireSessionOwner(target, this.source.current(agent));
+      if (err instanceof SessionRevisionMissing && !err.current()) throw new RpcFailure("conflict", "对话已更新，请重新读取");
       if (isTerminalNotFoundUnifloError(err)) {
         if (params.sub) throw new RpcFailure("not_found", "子会话已不存在");
         this.source.missing(target);
@@ -99,12 +101,15 @@ export class SessionRpcReader {
         // read; never use that cursor or fill this response with the new thread.
         if (params.before) throw new RpcFailure("not_found", "原会话已不存在");
         const rebound = await this.source.target(agent.key);
-        if (!rebound || rebound.key === key || agent.programPid !== rebound.agent.programPid) {
+        checkFlight();
+        if (rebound && sessionOwner({ ...rebound.agent, sessionKey: key }) !== target.owner)
+          throw new RpcFailure("conflict", "会话已切换，请重新读取");
+        if (!rebound || rebound.key === key) {
           return { sessionKey: null, events: [], more: false, nextBefore: null };
         }
         // Do not recursively retry: even if this new session also disappears,
         // the next user read must perform its own validated lookup.
-        return this.replacement(rebound, limit);
+        return this.replacement(rebound, limit, checkFlight);
       }
       if (isTransientUnifloEventsError(err)) {
         const obj = err && typeof err === "object" ? err : undefined;
@@ -118,11 +123,16 @@ export class SessionRpcReader {
     return this.finish(target, page, Boolean(params.sub), Boolean(params.before) || revision !== this.source.revision(key));
   }
 
-  private async replacement(target: SessionTarget, limit: number): Promise<Page> {
+  private async replacement(target: SessionTarget, limit: number, checkFlight: () => void): Promise<Page> {
+    const revision = this.source.revision(target.key);
     try {
-      return this.finish(target, await this.source.read(target.key, limit), false, false);
+      const page = await this.source.read(target.key, limit);
+      checkFlight();
+      return this.finish(target, page, false, revision !== this.source.revision(target.key));
     } catch (err) {
+      checkFlight();
       requireSessionOwner(target, this.source.current(target.agent));
+      if (err instanceof SessionRevisionMissing && !err.current()) throw new RpcFailure("conflict", "对话已更新，请重新读取");
       if (isTerminalNotFoundUnifloError(err)) {
         this.source.missing(target);
         return { sessionKey: null, events: [], more: false, nextBefore: null };
@@ -137,6 +147,7 @@ export class SessionRpcReader {
     requireSessionOwner(target, current);
     const owner = sub ? undefined : current;
     if (owner && !skipObserve) this.source.observe(owner, page.events);
-    return { ...page, sessionKey: target.key, events: page.events.flatMap(e => this.source.project(e, owner)) };
+    const events = measureHostStage("pageProject", () => page.events.flatMap(e => this.source.project(e, owner)));
+    return { ...page, sessionKey: target.key, events };
   }
 }

@@ -40,7 +40,6 @@ import {
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
-  noticeIdentity,
   resolveTaskExecutor,
   sanitizeAssistantBusyLabel,
   sanitizeAssistantOrigin,
@@ -368,6 +367,8 @@ const OPENCU_READ_ONLY_TOOLS = new Set([
   "list_installed_apps", "list_devices", "observe", "screenshot", "capture",
   "list_windows", "get_windows", "ui_tree", "get_ui_tree", "inspect", "status", "devices",
 ]);
+
+import { NoticeRuns, batchEvidence, isErrorStop, type BatchEntry, type Stop, type StopLease } from "./noticeStops.ts";
 
 export { clip, noEmoji } from "./speech.ts";
 
@@ -739,13 +740,8 @@ export class Assistant {
   private chain: Promise<unknown> = Promise.resolve();
   private busy = false;
   private queued = false;
-  /** Last known status per agent key, to see transitions. */
-  private seen = new Map<string, AgentStatus>();
-  private seenErrored = new Map<string, boolean>();
-  private seenDevices = new Set<string>();
+  private readonly runs = new NoticeRuns();
   private lastNotice = new Map<string, number>();
-  /** When each agent's current turn started (it went to working). */
-  private workingSince = new Map<string, number>();
   /** Last conversation event id processed by wakeFinished for each agent (deterministic run boundary). */
   private lastWakeEventId = new Map<string, string>();
   /** Bounded per-agent/scope fingerprint of the last emitted proactive notice for deterministic delta gating (persisted in SQLite). */
@@ -7244,7 +7240,7 @@ export class Assistant {
           this.followThrough.registerCommitment({ agentKey: r.agent, agentHandle: this.handleByKey(r.agent), userOriginalRequest: act.text || r.text, delegatedText: act.text || r.text, reminderId: r.id, mergeExisting: true });
         }
       },
-      hasSeenAgent: (key) => this.seen.has(key), watchFirstResult: (a) => this.watchFirstResult(a), newReminderId: () => newId("r"),
+      hasSeenAgent: (key) => this.runs.has(key), watchFirstResult: (a) => this.watchFirstResult(a), newReminderId: () => newId("r"),
       approveSafetyAction: (sid, hash) => { this.fiveLayer.safetyApprovals.approve(sid, hash); return `已批准系统安全审批单（${sid}），可按原参数执行一次`; },
     });
     const done: AssistantAction = { ...act, state, result };
@@ -7264,40 +7260,23 @@ export class Assistant {
   // Watching agents
   // -------------------------------------------------------------------------
 
-  /** Called with every agent list a computer publishes. */
+  /** A websocket handover is not evidence of continuous work. */
+  detachHost(deviceId: string): void { this.runs.disconnect(deviceId); }
+
+  /** Called with every full agent list a computer publishes. */
   onAgents(deviceId: string, agents: Agent[]): void {
-    const first = !this.seenDevices.has(deviceId);
-    this.seenDevices.add(deviceId);
     const t = this.now();
-    for (const a of agents) {
-      if (a.isShell) continue;
-      const prev = this.seen.get(a.key);
-      const prevErrored = this.seenErrored.get(a.key) ?? false;
-      const nowErrored = Boolean(a.errored);
-      this.seen.set(a.key, a.status);
-      this.seenErrored.set(a.key, nowErrored);
-      const becameErrored = nowErrored && !prevErrored;
-      if (prev !== a.status || becameErrored) {
-        // The sentence about why it stopped is only true while it stays stopped that way.
-        if (a.status === "working" || prev === "blocked") this.reasons.delete(a.key);
-        if (a.status === "working") {
-          this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
-          const pendingReconcile = this.silentReconcileTimers.get(a.key);
-          if (pendingReconcile) {
-            clearTimeout(pendingReconcile);
-            this.silentReconcileTimers.delete(a.key);
-          }
-        }
+    for (const { agent: a, prior, becameErrored, lease } of this.runs.observe(deviceId, agents, t)) {
+      if (a.status === "working" || prior === "blocked") this.reasons.delete(a.key);
+      if (a.status === "working") {
+        const pending = this.silentReconcileTimers.get(a.key);
+        if (pending) { clearTimeout(pending); this.silentReconcileTimers.delete(a.key); }
       }
-      if ((prev === a.status && !becameErrored) || a.restoredQuiet) continue;
-      if (first || prev === undefined) {
+      if (prior === undefined) {
         this.watchFirstResult(a);
-        continue;
-      }
-      const isUrgentError = nowErrored || isQuotaOrRateLimitErrorText(a.statusNote);
-      if (a.status === "blocked") {
-        this.later(isUrgentError ? 0 : (this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS), () => this.onBlocked(a.key));
-      } else if ((prev === "working" || becameErrored) && (a.status === "done" || a.status === "idle")) {
+      } else if (a.status === "blocked") {
+        this.later(isErrorStop(a) ? 0 : (this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS), () => this.onBlocked(a.key, lease));
+      } else if ((prior === "working" || becameErrored) && (a.status === "done" || a.status === "idle")) {
         this.scheduleStopped(a, t);
       }
     }
@@ -7311,26 +7290,27 @@ export class Assistant {
     const reminder = this.watchers(a.key, "finished")[0];
     if (!reminder) return;
     if (a.status === "blocked") {
+      const lease = this.runs.capture(a);
       this.later(this.opts.blockedDelayMs ?? DEFAULT_BLOCKED_DELAY_MS, async () => {
-        if (this.reminders.includes(reminder)) await this.onBlocked(a.key);
+        if (this.reminders.includes(reminder)) await this.onBlocked(a.key, lease);
       });
-    } else if (!this.stops.some(stop => stop.key === a.key)) {
+    } else if (!this.stops.some(stop => stop.key === a.key && this.runs.current(stop.lease, a))) {
       this.scheduleStopped(a, this.now());
     }
   }
 
   private scheduleStopped(a: Agent, t: number): void {
-    const ranMs = Math.max(0, t - (this.workingSince.get(a.key) ?? t));
+    const lease = this.runs.capture(a);
+    const ranMs = lease?.member.elapsedMs ?? Math.max(0, t - (this.runs.since(a.key) ?? t));
     if (!this.worthLooking(a, t, ranMs)) {
       this.scheduleSilentCalendarReconcile(a);
       return;
     }
-    const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle" };
+    const stop: Stop = { key: a.key, at: t, ranMs, desk: a.status === "idle", lease };
     // Deduplicate queued stops for the same agent so rapid working<->done flickers never pile up duplicate wakes.
     this.stops = this.stops.filter((s) => s.key !== a.key);
     this.stops.push(stop);
-    const isUrgentError = Boolean(a.errored) || isQuotaOrRateLimitErrorText(a.statusNote);
-    this.later(isUrgentError ? 0 : (this.opts.doneDelayMs ?? 10_000), () => this.onStopped(stop));
+    this.later(isErrorStop(a) ? 0 : (this.opts.doneDelayMs ?? 10_000), () => this.onStopped(stop));
   }
 
   /**
@@ -7600,10 +7580,10 @@ export class Assistant {
   }
 
   /** An agent has been waiting for the person for a few seconds: say what it wants. */
-  private async onBlocked(key: string): Promise<void> {
+  private async onBlocked(key: string, lease?: StopLease): Promise<void> {
     if (this.closed) return;
     const a = this.agentByKey(key);
-    if (!a || a.status !== "blocked" || a.restoredQuiet) return;
+    if (!this.runs.current(lease, a) || a.status !== "blocked") return;
     const watching = this.watchers(key, "blocked");
     const activeCommitments = this.followThrough.activeForAgent(key);
     const isUserDelegated = watching.length > 0 || activeCommitments.length > 0;
@@ -7612,7 +7592,7 @@ export class Assistant {
     const { fp: prevFp } = this.activeWakeFingerprint(key, interactionToken);
     const handle = this.handleOf(a);
     const blocked = await this.blockedMaterial(a, handle, watching, buildFollowThroughPromptSection(activeCommitments, "blocked"), isUserDelegated);
-    if (this.closed) return;
+    if (this.closed || !this.runs.current(lease, this.agentByKey(key))) return;
 
     // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) skips LLM and emit.
     if (!hasExplicitBlockedWatcher && blocked && prevFp && this.isExactWakeFingerprintMatch(prevFp, blocked.lastEventId, blocked.wants, blocked.terminalHash)) {
@@ -7649,9 +7629,14 @@ export class Assistant {
     }
 
     const latestAgent = this.agentByKey(key);
+    if (this.closed || (lease && !this.runs.current(lease, latestAgent))) return;
+    const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
+    // A summary is not proof that a live user prompt or an explicit error
+    // was resolved. Never convert either to a quiet routine completion.
+    if ((isErroredAgent || latestAgent?.interaction) && looked &&
+        looked.verdict !== "failed" && looked.verdict !== "paused" && looked.verdict !== "decide") looked = null;
     const delegatedCompleted = isUserDelegated && looked?.verdict === "ok";
     if (!hasExplicitBlockedWatcher && latestAgent?.status !== "blocked" && !delegatedCompleted) return;
-    const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
     if (!hasExplicitBlockedWatcher && !isErroredAgent && !delegatedCompleted && looked && (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")) {
       if (blocked && priorFp && blocked.lastEventId === priorFp.lastEventId && blocked.wants === priorFp.wants) {
         this.recordWakeFingerprint(key, { ...priorFp, terminalHash: blocked.terminalHash, interactionToken });
@@ -7677,18 +7662,19 @@ export class Assistant {
     const stateFingerprint = blocked
       ? `${interactionToken}:${blocked.lastEventId}:${blocked.wants}:${blocked.terminalHash}`
       : allowBlindFallbackRepeat
-        ? `${interactionToken}:no-material:${fallbackTerminalHash}:${this.workingSince.get(key) ?? 0}`
+        ? `${interactionToken}:no-material:${fallbackTerminalHash}:${this.runs.since(key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackTerminalHash}`;
     if (delegatedCompleted) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
     const emitted = await this.emit(
-      { kind: watching.length ? "reminder" : delegatedCompleted ? "done" : "blocked", targetIdentity: noticeIdentity(a), title, body: say, verdict, details: told?.details || undefined, agent: key },
+      { kind: watching.length ? "reminder" : delegatedCompleted ? "done" : "blocked", title, body: say, verdict,
+        details: told?.details || undefined, ...this.runs.member(delegatedCompleted ? lease : undefined, a) },
       {
         scopeKey: `agent:${key}`,
         localOnly: !isErroredAgent && (!told || !blocked),
         stateFingerprint,
         bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted,
         interactionToken,
-        lastEventId: blocked ? blocked.lastEventId : allowBlindFallbackRepeat && !isErroredAgent && !isUserDelegated ? `blind:${this.workingSince.get(key) ?? 0}` : (this.lastWakeEventId.get(key) ?? ""),
+        lastEventId: blocked ? blocked.lastEventId : allowBlindFallbackRepeat && !isErroredAgent && !isUserDelegated ? `blind:${this.runs.since(key) ?? 0}` : (this.lastWakeEventId.get(key) ?? ""),
       },
     );
     if (delegatedCompleted) {
@@ -7725,8 +7711,8 @@ export class Assistant {
       this.stops = this.stops.filter((s) => s !== stop);
     };
     const a = this.agentByKey(stop.key);
-    if (a?.restoredQuiet) return drop();
-    const initialIsErrored = Boolean(a?.errored) || isQuotaOrRateLimitErrorText(a?.statusNote);
+    if (!this.runs.current(stop.lease, a)) return drop();
+    const initialIsErrored = isErrorStop(a);
     // `done` that became `idle` within the delay was opened on the desktop; working or blocked again is not a stop.
     const still =
       a && !a.isShell && (stop.desk || initialIsErrored ? a.status === "idle" || a.status === "done" : a.status === "done");
@@ -7739,9 +7725,9 @@ export class Assistant {
       this.later(this.opts.subagentPollMs ?? 15_000, () => this.onStopped(stop));
       return;
     }
-    if (!isUserDelegated) {
+    if (!isUserDelegated && !initialIsErrored && this.runs.batchable(stop, a)) {
       const window = this.opts.batchWindowMs ?? 10_000;
-      const group = this.stops.filter((s) => Math.abs(s.at - stop.at) <= window && !this.watchers(s.key, "finished").length && !this.followThrough.hasActiveForAgent(s.key) && this.stillStopped(s.key));
+      const group = this.stops.filter((s) => Math.abs(s.at - stop.at) <= window && !this.watchers(s.key, "finished").length && !this.followThrough.hasActiveForAgent(s.key) && this.runs.batchable(s, this.agentByKey(s.key)));
       if (group.length >= (this.opts.batchSize ?? 4)) {
         // Many at once usually share one cause (quota, network, the computer slept): one look, one notice.
         this.stops = this.stops.filter((s) => !group.includes(s));
@@ -7755,7 +7741,7 @@ export class Assistant {
     const { fp: prevFp, userInteracted } = this.activeWakeFingerprint(stop.key, interactionToken);
     const handle = this.handleOf(a);
     const finished = await this.finishedMaterial(a, handle, stop.ranMs, watching, userInteracted, buildFollowThroughPromptSection(activeCommitments, "finished"));
-    if (this.closed) return;
+    if (this.closed || !this.runs.current(stop.lease, this.agentByKey(stop.key))) return;
 
     // Deterministic pre-LLM delta gate: identical (lastEventId, wants, terminalHash) skips LLM.
     // Also suppresses unchanged non-progress repeats when a surviving `until="finished"` watcher keeps the same interactionToken.
@@ -7837,6 +7823,7 @@ export class Assistant {
       if (inFlightSig) this.releaseInFlightWake(stop.key, inFlightSig);
     }
 
+    if (this.closed || !this.runs.current(stop.lease, this.agentByKey(stop.key))) return;
     if (finished?.lastEventId) {
       this.lastWakeEventId.set(stop.key, finished.lastEventId);
     }
@@ -7855,7 +7842,7 @@ export class Assistant {
       this.event({ kind: "wake", msg: `looked at ${this.handleOf(a)}: nothing to tell`, data: { agent: stop.key } });
       return;
     }
-    const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
+    const told = looked && looked.verdict !== "skip" && looked.say && !(isErroredAgent && looked.verdict === "ok") ? looked : null;
     // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known,
     // EXCEPT when `isErroredAgent` is true — preserve `verdict: "failed"` and `statusNote` symmetrically with `onBlocked()`.
     const verdict: NoticeVerdict = told
@@ -7913,7 +7900,7 @@ export class Assistant {
     const stateFingerprint = finished
       ? `${interactionToken}:${finished.lastEventId}:${finished.wants}:${finished.terminalHash}`
       : allowBlindFallbackRepeat
-        ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.workingSince.get(stop.key) ?? 0}`
+        ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.runs.since(stop.key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}`;
     const hasQuotaNote = isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
     const keepWatching =
@@ -7924,12 +7911,11 @@ export class Assistant {
     const emitted = await this.emit(
       {
         kind: watching.length ? "reminder" : "done",
-        targetIdentity: noticeIdentity(a),
+        ...this.runs.member(stop.lease, a),
         title: `${handle} · ${VERDICT_TITLE[verdict]}`,
         body: say,
         verdict,
         details: told?.details || undefined,
-        agent: stop.key,
       },
       {
         scopeKey: `agent:${stop.key}`,
@@ -7975,31 +7961,18 @@ export class Assistant {
 
   private async lookAtMany(group: Stop[]): Promise<void> {
     if (this.closed) return;
-    const seenKeys = new Set<string>();
-    const agents: Agent[] = [];
-    for (const s of group) {
-      if (seenKeys.has(s.key)) continue;
-      seenKeys.add(s.key);
-      const a = this.agentByKey(s.key);
-      if (a) agents.push(a);
-    }
-    if (agents.length === 0) return;
-
-    type BatchEntry = {
-      agent: Agent;
-      handle: string;
-      lastEventId: string;
-      text: string;
-      terminalHash: string;
-      interactionToken: string;
-    };
-
+    const cohort = new Map(group.map(stop => [stop.key, stop]));
+    const valid = (a: Agent) => this.runs.batchable(cohort.get(a.key)!, this.agentByKey(a.key));
+    const active = (entry: BatchEntry) => valid(entry.agent);
     const changedEntries: BatchEntry[] = [];
-    for (const a of agents) {
+    for (const stop of cohort.values()) {
+      const a = this.agentByKey(stop.key);
+      if (!a || !this.runs.batchable(stop, a)) continue;
       const handle = this.handleOf(a);
       const interactionToken = this.agentInteractionToken(a.key);
       const { fp: prevFp } = this.activeWakeFingerprint(a.key, interactionToken);
       const events = await this.recentEvents(a, 20);
+      if (!valid(a)) continue;
       const lastEventId = events.length > 0 ? events[events.length - 1]!.id : (this.lastWakeEventId.get(a.key) ?? "");
       let text = "";
       for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -8029,23 +8002,17 @@ export class Assistant {
       changedEntries.push({ agent: a, handle, lastEventId, text, terminalHash, interactionToken });
     }
     if (this.closed) return;
-    if (changedEntries.length === 0) {
+    let sortedEntries = changedEntries.filter(active).sort((x, y) => x.agent.key.localeCompare(y.agent.key));
+    if (!sortedEntries.length) {
       this.event({
         kind: "wake",
-        msg: `suppressed unchanged batch stop poll (${agents.length} agents)`,
+        msg: `suppressed unchanged batch stop poll (${cohort.size} agents)`,
       });
       return;
     }
 
-    const sortedEntries = [...changedEntries].sort((x, y) => x.agent.key.localeCompare(y.agent.key));
-    const batchKey = `batch:${hashWakeContent(sortedEntries.map((e) => e.agent.key).join(","))}`;
-    const batchInteractionToken = hashWakeContent(
-      sortedEntries.map((e) => `${e.agent.key}:${e.interactionToken}`).join("|"),
-    );
-    const batchStateHash = hashWakeContent(
-      sortedEntries.map((e) => `${e.agent.key}|${e.lastEventId}|${e.terminalHash}`).join("\n"),
-    );
-    const { fp: prevBatchFp } = this.activeWakeFingerprint(batchKey, batchInteractionToken);
+    let { batchKey, batchInteractionToken, batchStateHash, handles } = batchEvidence(sortedEntries);
+    let { fp: prevBatchFp } = this.activeWakeFingerprint(batchKey, batchInteractionToken);
     if (prevBatchFp && prevBatchFp.terminalHash === batchStateHash) {
       this.event({
         kind: "wake",
@@ -8061,8 +8028,6 @@ export class Assistant {
       return;
     }
 
-    const handles = sortedEntries.map((e) => e.handle);
-    for (const e of sortedEntries) this.lastNotice.set(`${e.agent.key}:done`, this.now());
     const said: Array<{ handle: string; text: string }> = [];
     for (const e of sortedEntries) {
       if (said.length >= 3) break;
@@ -8076,6 +8041,18 @@ export class Assistant {
       this.releaseInFlightWake(batchKey, batchStateHash);
     }
     if (this.closed) return;
+    const survivors = sortedEntries.filter(active);
+    if (!survivors.length) return;
+    if (survivors.length !== sortedEntries.length) {
+      // Once membership changes, neither the prose nor the verdict is safe
+      // to reuse. Keep a local factual fallback; never repeat a tool run.
+      sortedEntries = survivors;
+      looked = null;
+      ({ batchKey, batchInteractionToken, batchStateHash, handles } = batchEvidence(sortedEntries));
+      ({ fp: prevBatchFp } = this.activeWakeFingerprint(batchKey, batchInteractionToken));
+      if (prevBatchFp?.terminalHash === batchStateHash) return;
+    }
+    for (const e of sortedEntries) this.lastNotice.set(`${e.agent.key}:done`, this.now());
     if (looked?.verdict === "skip" || (looked && isBoilerplate(looked.say))) {
       for (const e of sortedEntries) {
         if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
@@ -8097,6 +8074,7 @@ export class Assistant {
       {
         kind: "done",
         targetIdentity: batchKey,
+        completionMembers: sortedEntries.map(e => this.runs.member(cohort.get(e.agent.key)?.lease, e.agent)),
         title: told && verdict !== "stopped" ? `${sortedEntries.length} 个 · ${VERDICT_TITLE[verdict]}` : `${sortedEntries.length} 个停了`,
         body: say,
         verdict,
@@ -8306,7 +8284,7 @@ export class Assistant {
 
     // Capture full running -> done multi-step trajectory ONLY for exchanges belonging to this working run
     // (after prior wake watermark, or at/after this agent's workingSince start — never leaking stale prior turns).
-    const workingStartTs = this.workingSince.get(a.key);
+    const workingStartTs = this.runs.since(a.key);
     const runUserIndices =
       prevWatermarkIdx >= 0
         ? userIndices
@@ -10318,15 +10296,6 @@ const COMPUTER_ACT_TOOL: ToolDef = {
 };
 
 const TOOLS: ToolDef[] = buildBuiltinTools(COMPUTER_ACT_TOOL);
-
-/** A turn that ended and passed the first thresholds, waiting for its look. */
-interface Stop {
-  key: string;
-  at: number;
-  ranMs: number;
-  /** It ended already seen on the desktop (working -> idle). */
-  desk: boolean;
-}
 
 const VERDICT_TITLE: Record<NoticeVerdict, string> = {
   ok: "跑完了",

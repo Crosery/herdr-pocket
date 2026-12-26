@@ -4870,26 +4870,11 @@ export type { AssistantAction, AssistantActionState, AssistantDeltaServerFrame }
 
 export type NoticeKind = "blocked" | "done" | "reminder";
 
-/** Detect a replaced prompt without placing its text, choice labels or session key in a deep link.
- * FNV-1a is a change detector only. The viewer still uses its normal authenticated connection. */
-export function noticeIdentity(a: Partial<Pick<Agent,
-  "sessionKey" | "turn" | "programPid" | "sessionClearedAt" | "status" | "statusSince" | "interaction" | "statusKind"
->>) {
-  if (!a.sessionKey && !a.programPid) return undefined;
-  const prompt = a.interaction;
-  const data = JSON.stringify([
-    a.sessionKey, a.programPid, a.sessionClearedAt, a.turn, a.status, a.statusSince, a.statusKind,
-    prompt?.kind, prompt?.prompt, prompt?.multiSelect, prompt?.choices?.map(c => [c.key, c.label]),
-  ]);
-  let hash = 0xcbf29ce484222325n;
-  for (let i = 0; i < data.length; i++) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
-  }
-  return hash.toString(36);
-}
+import type { NoticeCompletionEvidence } from "./noticeCompletion.ts";
+export * from "./noticeCompletion.ts";
 
 /** Something worth telling the person without being asked. */
-export interface Notice {
+export interface Notice extends NoticeCompletionEvidence {
   /** The instance and turn that triggered this notification. */
   targetIdentity?: string;
   id: string;

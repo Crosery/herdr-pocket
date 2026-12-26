@@ -1,5 +1,7 @@
 import http from "node:http";
 import { Worker } from "node:worker_threads";
+import { parseLiveFrame, type LiveFrame, type LiveMessage } from "./unifloStream.ts";
+import { measureHostStage, queuedHostOperation, type QueueStage } from "./hostStages.ts";
 
 /** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
 const NATIVE_FETCH = globalThis.fetch;
@@ -99,11 +101,13 @@ type Release = () => void;
 /** Bounded FIFO semaphore. A cancelled waiter never consumes a future permit. */
 export class BoundedUnifloSemaphore {
   private readonly limit: number;
+  private readonly metric: QueueStage;
   private active = 0;
   private readonly queue: Array<() => void> = [];
 
-  constructor(limit: number) {
+  constructor(limit: number, metric: QueueStage = "httpWait") {
     this.limit = Math.max(1, Math.floor(limit));
+    this.metric = metric;
   }
 
   get inFlight(): number { return this.active; }
@@ -115,11 +119,14 @@ export class BoundedUnifloSemaphore {
       return this.makeRelease();
     }
     return new Promise((resolve, reject) => {
+      const finish = queuedHostOperation(this.metric, this.queue.length + 1);
       const grant = () => {
+        finish();
         signal.removeEventListener("abort", cancel);
         resolve(this.makeRelease());
       };
       const cancel = () => {
+        finish();
         const index = this.queue.indexOf(grant);
         if (index >= 0) this.queue.splice(index, 1);
         reject(signal.reason);
@@ -232,29 +239,45 @@ export function httpGetText(url: string, opts: RequestOptions): Promise<{ ok: bo
 // 8 MiB in local probes. Below that, avoid the much higher startup cost of a worker.
 export const UNIFLO_JSON_WORKER_BYTES = 8 * 1024 * 1024;
 // One transient parser per process bounds peak heap amplification across all adapters.
-const parser = new BoundedUnifloSemaphore(1);
+const parser = new BoundedUnifloSemaphore(1, "parserWait");
 
-async function parseResponse(body: RawResponse["body"], deadline: Deadline): Promise<unknown> {
+/** Small live records stay synchronous. Larger ones share the HTTP parser slot
+ * rather than starting an independent, unbounded set of workers on reconnect. */
+export function parseStreamRecord(frame: Extract<LiveFrame, { kind: "frame" }>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (frame.length < UNIFLO_JSON_WORKER_BYTES) {
+    return measureHostStage("streamDecode", () => {
+      const b = frame.parts.length === 1 ? frame.parts[0]! : Buffer.concat(frame.parts, frame.length);
+      return parseLiveFrame(b.toString("utf8"));
+    }, frame.length);
+  }
+  return parseResponse(frame.parts, { signal, check: () => signal.throwIfAborted() }, true) as Promise<LiveMessage | undefined>;
+}
+
+async function parseResponse(body: RawResponse["body"], deadline: Deadline, stream = false): Promise<unknown> {
   deadline.check();
   const size = typeof body === "string" ? Buffer.byteLength(body) : body.reduce((n, b) => n + b.length, 0);
-  if (size < UNIFLO_JSON_WORKER_BYTES) return JSON.parse(asText(body));
+  if (size < UNIFLO_JSON_WORKER_BYTES) return measureHostStage("pageDecode", () => JSON.parse(asText(body)), size);
   const release = await parser.acquire(deadline.signal);
   let worker: Worker;
   try {
     deadline.check();
     // Copy into an owned buffer once. Never transfer pooled network slabs or duplicate a giant UTF-16 string.
-    const bytes = new Uint8Array(size);
-    if (typeof body === "string") new TextEncoder().encodeInto(body, bytes);
-    else {
-      let offset = 0;
-      for (const block of body) {
-        bytes.set(block, offset);
-        offset += block.length;
+    const bytes = measureHostStage("workerCopy", () => {
+      const data = new Uint8Array(size);
+      if (typeof body === "string") new TextEncoder().encodeInto(body, data);
+      else {
+        let offset = 0;
+        for (const block of body) {
+          data.set(block, offset);
+          offset += block.length;
+        }
       }
-    }
+      return data;
+    }, size);
     deadline.check();
     worker = new Worker(new URL("./unifloJsonWorker.ts", import.meta.url), {
-      workerData: bytes.buffer, transferList: [bytes.buffer], execArgv: [], env: {},
+      workerData: stream ? { stream: bytes.buffer } : bytes.buffer, transferList: [bytes.buffer], execArgv: [], env: {},
     });
   } catch (err) {
     release();
@@ -285,7 +308,7 @@ export function getUnifloJson(
     const release = await semaphore.acquire(deadline.signal);
     try {
       const res = await requestBody(base + path, opts, deadline);
-      if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
+      if (!res.ok) throw Object.assign(new Error(`uniflo ${path}: ${res.status}`), { status: res.status });
       return await parseResponse(res.body, deadline);
     } finally {
       release();

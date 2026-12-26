@@ -66,49 +66,7 @@ export class SessionBindBatch {
   }
 }
 
-/** Fence 404s by the missing revision, not by a guessed timeout. Live content,
- * an updated indexed record, or a successful events read can prove recovery. */
-export class MissingSessionRevisions {
-  private readonly records = new Map<string, Pick<UnifloSession, "updated_at" | "source" | "started_at"> | null>();
-  private readonly capacity: number;
-
-  constructor(capacity: number) {
-    this.capacity = capacity;
-  }
-
-  forget(key: string, prior?: UnifloSession): void {
-    if (this.records.has(key) && !prior) return;
-    this.records.delete(key);
-    this.records.set(key, prior ? {
-      updated_at: prior.updated_at, source: prior.source, started_at: prior.started_at,
-    } : null);
-    if (this.records.size > this.capacity) this.records.delete(this.records.keys().next().value!);
-  }
-
-  has(key: string): boolean {
-    return this.records.has(key);
-  }
-
-  accept(session: UnifloSession): boolean {
-    const prior = this.records.get(session.key);
-    if (prior === undefined) return true;
-    // When the initial binding came from a process hint absent from the
-    // index, the first listing establishes a baseline, not proof of recovery.
-    if (!prior) { this.forget(session.key, session); return false; }
-    if (prior.updated_at >= session.updated_at && prior.source === session.source &&
-        prior.started_at === session.started_at) return false;
-    this.records.delete(session.key);
-    return true;
-  }
-
-  restore(key: string) {
-    return this.records.delete(key);
-  }
-
-  clear() {
-    this.records.clear();
-  }
-}
+export { MissingSessionRevisions } from "./missingSessions.ts";
 
 /** Resolve an exact start match only when the reverse mapping is unique too.
  * PID, explicit ownership, clear barriers and parent filtering run first. */
@@ -152,13 +110,20 @@ export function strictlyIncreasingStarts<T>(items: readonly T[], born: (row: T) 
 export type LineageGrant = () => boolean;
 export class SessionLineage {
   private readonly links = new Map<string, { parent?: string }>();
+  private readonly roots = new Map<string, symbol>();
   private readonly capacity: number;
 
   constructor(capacity: number) { this.capacity = capacity; }
 
-  clear(): void { this.links.clear(); }
+  clear(): void { this.links.clear(); this.roots.clear(); }
+
+  revoke(key: string): void {
+    this.roots.delete(key);
+    this.links.delete(key);
+  }
 
   observe(key: string, parent?: string): boolean {
+    if (parent) this.roots.delete(key);
     const link = this.links.get(key);
     if (!link || (parent && link.parent === parent)) return false;
     this.links.delete(key);
@@ -183,4 +148,65 @@ export class SessionLineage {
       return active;
     };
   }
+
+  /** Pin the root as well as each intermediate child edge before doing I/O.
+   * A parent disappearing and then being recreated is not the same grant. */
+  async verify(key: string, root: string, missing: (id: string) => boolean,
+    localParent: (id: string) => string | undefined, get: (id: string) => Promise<UnifloSession>,
+  ): Promise<LineageGrant | null> {
+    if (missing(root)) return null;
+    const rootToken = this.roots.get(root) ?? Symbol();
+    this.roots.delete(root);
+    this.roots.set(root, rootToken);
+    if (this.roots.size > this.capacity) this.roots.delete(this.roots.keys().next().value!);
+    const seen = new Set<string>();
+    const links: LineageGrant[] = [() => this.roots.get(root) === rootToken];
+    let cur = key;
+    // Existing sub-session contract: no more than eight parent edges.
+    for (let depth = 0; cur && depth <= 8; depth++) {
+      if (cur === root) return () => links.every(valid => valid());
+      if (seen.has(cur) || missing(cur)) return null;
+      seen.add(cur);
+      const confirm = this.watch(cur);
+      const s = await get(cur);
+      if (s.key && s.key !== cur) return null;
+      const local = localParent(cur);
+      if (!s.parent || (local && local !== s.parent)) {
+        this.observe(cur);
+        return null;
+      }
+      const valid = confirm(s.parent);
+      if (!valid) return null;
+      links.push(valid);
+      cur = s.parent;
+    }
+    return null;
+  }
+}
+
+export type SessionUnboundReason =
+  | "uniflo_offline"
+  | "cleared_waiting_new_turn"
+  | "no_pid"
+  | "same_cwd_ambiguous"
+  | "no_fd_hit"
+  | "no_matching_session";
+
+/** Privacy-safe classifier explaining why an active non-shell agent has no bound Uniflo session. */
+export function diagnoseSessionUnboundReason(opts: {
+  unifloAvailable: boolean;
+  clearedRecently: boolean;
+  hasPid: boolean;
+  fdSupported: boolean;
+  hasFdHit: boolean;
+  sameHarnessCwdLivePeers: number;
+  unifloCandidatesForHarnessCwd: number;
+}): SessionUnboundReason {
+  if (!opts.unifloAvailable) return "uniflo_offline";
+  if (opts.clearedRecently) return "cleared_waiting_new_turn";
+  if (!opts.hasPid) return "no_pid";
+  if (opts.sameHarnessCwdLivePeers > 1 && !opts.hasFdHit) return "same_cwd_ambiguous";
+  if (opts.fdSupported && !opts.hasFdHit) return "no_fd_hit";
+  if (opts.unifloCandidatesForHarnessCwd === 0) return "no_matching_session";
+  return "no_matching_session";
 }
