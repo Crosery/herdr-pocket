@@ -185,10 +185,13 @@ function Fold({ title, count, children, initial = false }: { title: string; coun
 */
 
 export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: SidebarData }) {
-  if (!s.open && !s.mounted) {
-    return <View {...s.edge.panHandlers} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 22 }} />;
-  }
-  return <SidebarContent s={s} d={d} />;
+  // Mount the drawer next to the active responder, never in its place.
+  return (
+    <>
+      {!s.open ? <View {...s.edge.panHandlers} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 22 }} /> : null}
+      {s.open || s.mounted ? <SidebarContent s={s} d={d} /> : null}
+    </>
+  );
 }
 
 function SidebarContent({ s, d }: { s: ReturnType<typeof useSidebar>; d: SidebarData }) {
@@ -216,8 +219,6 @@ function SidebarContent({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
   const effectiveHostsFolded = hostsFolded && !q;
   return (
     <>
-      {/* Edge strip for the open swipe (only while closed). */}
-      {!s.open ? <View {...s.edge.panHandlers} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 22 }} /> : null}
       <Animated.View pointerEvents={s.open ? "auto" : "none"} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim, opacity: scrim }}>
         <Pressable accessibilityLabel="关闭侧栏" style={{ flex: 1 }} onPress={s.hide} />
       </Animated.View>

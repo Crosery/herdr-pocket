@@ -187,7 +187,6 @@ function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protoc
 }
 
 const renderTabButton = (props: BottomTabBarButtonProps) => <TabButton {...props} />;
-const renderV3TabBar = (props: BottomTabBarProps) => <V3TabBarWithBackdrop {...props} />;
 
 export default function TabsLayout() {
   const router = useRouter();
@@ -262,12 +261,10 @@ export default function TabsLayout() {
     [p.accentText, p.faint, tabBarStyle],
   );
 
-  if (!server) return <Redirect href="/connect" />;
-
-  return (
-    <>
+  const navigator = useMemo(
+    () => (
       <Tabs
-        tabBar={mobileUiV3 ? renderV3TabBar : undefined}
+        tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : undefined}
         screenOptions={screenOptions}
       >
         <Tabs.Screen
@@ -312,6 +309,15 @@ export default function TabsLayout() {
           options={{ title: "设置", tabBarIcon: ({ color, focused }) => <TabIcon name="gear" focused={focused} color={color as string} /> }}
         />
       </Tabs>
+    ),
+    [mobileUiV3, needsYou, onlineHostsCount, pendingActions, screenOptions],
+  );
+
+  if (!server) return <Redirect href="/connect" />;
+
+  return (
+    <>
+      {navigator}
       <UpdatePrompt />
       <MobileAssistantOnboardingModal />
       <MobileWalkthroughOverlay />

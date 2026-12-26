@@ -277,13 +277,15 @@ export function createSharedMotionStateController(
       appActive = next;
       recomputeAndNotify();
     });
+    let receivedChange = false;
     detachMotion = adapter.subscribeReduceMotion((next) => {
+      receivedChange = true;
       reducedMotion = next;
       recomputeAndNotify();
     });
     void Promise.resolve(adapter.readReduceMotion())
       .then((val) => {
-        if (!attached || epoch !== attachEpoch) return;
+        if (!attached || epoch !== attachEpoch || receivedChange) return;
         reducedMotion = Boolean(val);
         recomputeAndNotify();
       })

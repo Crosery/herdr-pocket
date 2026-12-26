@@ -334,9 +334,14 @@ describe("createSharedMotionStateController", () => {
     assert.equal(ctrl.getSnapshot(), false);
     assert.equal(notifications, 60);
 
-    // Resolve initial async read as false -> updates back to active.
+    // The initial bridge read started before the user enabled reduced motion.
     hooks.resolveReduce?.(false);
     await Promise.resolve();
+    assert.equal(ctrl.getSnapshot(), false, "a stale initial read must not restart animations");
+    assert.equal(notifications, 60);
+
+    // A later native change can resume all subscribers.
+    hooks.emitMotion?.(false);
     assert.equal(ctrl.getSnapshot(), true);
     assert.equal(notifications, 80);
 
