@@ -18,6 +18,7 @@ import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
+import { confirmPasteSubmitted, shouldVerifyPasteSubmit } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
@@ -2409,28 +2410,26 @@ export class HcAdapter extends EventEmitter {
     const t = this.terminals.get(address);
     const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : wrapped);
     if (harness) pasteOpts.harness = harness;
-    try {
-      await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts);
+    let pasted = false;
+    try { await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts); pasted = true; }
+    catch (err) { if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; }
+    if (pasted) {
+      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(opts?.verifyForeground), isShell: this.isShell(address) })) {
+        await confirmPasteSubmitted({
+          text, harness,
+          canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); const st = cur ? HcAdapter.status(cur) : "unknown"; return Boolean(cur && cur.state === "live" && !this.isShell(address) && (st === "idle" || st === "done")); },
+          snapshot: async () => (await this.screens.snapshot(address, 0).catch(() => null))?.text ?? null,
+          sendEnter: async () => { const cur = this.terminals.get(address); await this.screens.input(address, "\r", cur?.cols, cur?.rows, false); },
+          detectInteraction: (s) => Boolean(detectScreenInteraction(s, { harness })), isApprovalOrQuestion: isInteractiveApprovalOrQuestion, endsInPanel,
+        });
+      }
       return;
-    } catch (err) {
-      if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; // Never replay a guarded write.
-      /* remote / non-attachable fallback below */
     }
     if (this.isShell(address)) throw new Error("agent exited to shell");
     if (enter) {
-      try {
-        await run(this.hcBin, ["send", "--force", "--", address, text]);
-      } catch (err) {
-        if (/--force|unexpected argument/i.test((err as Error).message)) {
-          await run(this.hcBin, ["send", "--", address, text]);
-        } else {
-          throw err;
-        }
-      }
-    } else {
-      // Typing without Enter: one key per character keeps it literal.
-      await run(this.hcBin, ["keys", address, ...[...text].map((c) => (c === " " ? "space" : c))]);
-    }
+      try { await run(this.hcBin, ["send", "--force", "--", address, text]); }
+      catch (err) { if (/--force|unexpected argument/i.test((err as Error).message)) await run(this.hcBin, ["send", "--", address, text]); else throw err; }
+    } else await run(this.hcBin, ["keys", address, ...[...text].map((c) => (c === " " ? "space" : c))]);
   }
 
   /**
