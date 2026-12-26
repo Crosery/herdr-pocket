@@ -118,33 +118,19 @@ function MobileEngineChoiceIcon({
 }
 
 export function MobileAssistantOnboardingModal() {
-  const p = usePalette();
-  const insets = useSafeAreaInsets();
-
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
-  const savedCompanionId = useSettings((s) => s.companionId);
-  const savedLastBuiltInId = useSettings((s) => s.lastBuiltInCompanionId);
-  const savedCustomName = useSettings((s) => s.assistantCustomName);
-  const savedLiveDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
-  const savedLiveRig = useSettings((s) => s.liveAvatarRig);
-
-  const devices = useLive((s) => s.devices);
-  const agents = useLive((s) => s.agents);
   const lifecycle = useLive((s) => s.lifecycle);
   const lifecycleServerSynced = useLive((s) => s.lifecycleServerSynced);
   const lifecycleLegacyFallback = useLive((s) => s.lifecycleLegacyFallback);
   const manualOpen = useLive((s) => s.assistantOnboardingOpen);
-
-  const config = useAssistantConfig((s) => s.config);
+  const configLoaded = useAssistantConfig((s) => s.config !== null);
+  const legacyOnboardingCompleted = useAssistantConfig((s) => s.config?.onboardingCompleted);
   const pathname = usePathname();
   const segments = useSegments();
   const [, setDismissTick] = useState(0);
 
   useEffect(() => subscribeLocalOnboardingDismissals(() => setDismissTick((n) => n + 1)), []);
-
-  const isOnAssistantTab = isMobileAssistantTabRoute(pathname, segments);
-  const localDismissed = isLocalAssistantOnboardingDismissed(server);
 
   const autoOpen = shouldAutoOpenMobileAssistantOnboarding({
     hydrated,
@@ -152,14 +138,41 @@ export function MobileAssistantOnboardingModal() {
     lifecycleServerSynced,
     lifecycle,
     lifecycleLegacyFallback,
-    configLoaded: config !== null,
-    legacyOnboardingCompleted: config?.onboardingCompleted,
+    configLoaded,
+    legacyOnboardingCompleted,
     server,
-    inAssistantView: isOnAssistantTab,
-    localDismissed,
+    inAssistantView: isMobileAssistantTabRoute(pathname, segments),
+    localDismissed: isLocalAssistantOnboardingDismissed(server),
   });
-  const visible = manualOpen || autoOpen;
-  const mode: "auto" | "manual" = manualOpen ? "manual" : "auto";
+  if (!manualOpen && !autoOpen) return null;
+  return (
+    <MobileAssistantOnboardingModalContent
+      server={server}
+      mode={manualOpen ? "manual" : "auto"}
+      lifecycleLegacyFallback={lifecycleLegacyFallback}
+    />
+  );
+}
+
+function MobileAssistantOnboardingModalContent({
+  server,
+  mode,
+  lifecycleLegacyFallback,
+}: {
+  server: string | null;
+  mode: "auto" | "manual";
+  lifecycleLegacyFallback: boolean;
+}) {
+  const p = usePalette();
+  const insets = useSafeAreaInsets();
+  const savedCompanionId = useSettings((s) => s.companionId);
+  const savedLastBuiltInId = useSettings((s) => s.lastBuiltInCompanionId);
+  const savedCustomName = useSettings((s) => s.assistantCustomName);
+  const savedLiveDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
+  const savedLiveRig = useSettings((s) => s.liveAvatarRig);
+  const devices = useLive((s) => s.devices);
+  const agents = useLive((s) => s.agents);
+  const config = useAssistantConfig((s) => s.config);
 
   const onlineHosts = useMemo(
     () => Object.values(devices).filter((d): d is Device => d.kind === "host" && d.online),
@@ -212,56 +225,28 @@ export function MobileAssistantOnboardingModal() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState<boolean>(false);
 
-  const prevVisibleRef = useRef(false);
-
   useEffect(() => {
-    const justOpened = visible && !prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-    if (!justOpened) return;
-
     void loadConfig();
-    setStep("engine");
-    setMaxVisitedIdx(0);
-    setSkipping(false);
-    setFinishing(false);
-    setSubmitError(null);
-    setAltsOpen(false);
-    setShowQuickAddCloud(false);
-    setProvNote(null);
-    userPickedChoiceRef.current = false;
-    setSelectedChoiceKey("");
-    setScanDone(false);
-
     const cfg = useAssistantConfig.getState().config;
     setAcpDeviceId(cfg?.acp?.deviceId ?? "");
-    const initialAuto =
+    setAutoFailover(
       typeof cfg?.autoFailover === "boolean"
         ? cfg.autoFailover
-        : cfg?.acp?.fallbackToModel !== false;
-    setAutoFailover(initialAuto);
-
+        : cfg?.acp?.fallbackToModel !== false,
+    );
     const baseCompanionId = isLiveAvatarId(savedCompanionId)
       ? savedLastBuiltInId || DEFAULT_MOBILE_COMPANION_ID
       : savedCompanionId || DEFAULT_MOBILE_COMPANION_ID;
-    const char = resolveMobileCompanionCharacter(baseCompanionId);
-    setAvatarId(char.id);
+    setAvatarId(resolveMobileCompanionCharacter(baseCompanionId).id);
     setLiveDiyEnabled(savedLiveDiyEnabled);
     setLiveRigDraft(
       savedLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_MOBILE_ONBOARDING_LIVE_PRESET_ID),
     );
-    setUseLiveRig(
-      savedLiveDiyEnabled && isLiveAvatarId(savedCompanionId) && savedLiveRig !== null,
-    );
-    setDiySheetOpen(false);
+    setUseLiveRig(savedLiveDiyEnabled && isLiveAvatarId(savedCompanionId) && savedLiveRig !== null);
     setNameInput(savedCustomName || cfg?.name || DEFAULT_ASSISTANT_NAME);
-  }, [
-    savedCompanionId,
-    savedCustomName,
-    savedLastBuiltInId,
-    savedLiveDiyEnabled,
-    savedLiveRig,
-    visible,
-  ]);
+    // Run once when modal content mounts on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const scanHarnesses = useCallback(
     async (refresh = false) => {
@@ -287,9 +272,8 @@ export function MobileAssistantOnboardingModal() {
   );
 
   useEffect(() => {
-    if (!visible) return;
     void scanHarnesses(false);
-  }, [scanHarnesses, visible]);
+  }, [scanHarnesses]);
 
   const enginePlan = useMemo(
     () =>
@@ -314,14 +298,13 @@ export function MobileAssistantOnboardingModal() {
   );
 
   useEffect(() => {
-    if (!visible) return;
     if (userPickedChoiceRef.current && selectedChoiceKey) {
       if (enginePlan.choices.some((c) => c.key === selectedChoiceKey)) return;
     }
     if (enginePlan.recommended && enginePlan.recommended.key !== selectedChoiceKey) {
       setSelectedChoiceKey(enginePlan.recommended.key);
     }
-  }, [enginePlan.choices, enginePlan.recommended, selectedChoiceKey, visible]);
+  }, [enginePlan.choices, enginePlan.recommended, selectedChoiceKey]);
 
   const activeChoice = useMemo<OnboardingEngineChoice | null>(() => {
     if (selectedChoiceKey) {
@@ -610,8 +593,6 @@ export function MobileAssistantOnboardingModal() {
     }
   };
 
-  if (!visible) return null;
-
   const currentIdx = Math.max(0, MINIMAL_ONBOARDING_STEPS.indexOf(step));
   const selectedHost = onlineHosts.find((h) => h.id === acpDeviceId);
   const mintColor = statusColors("done", p).fg;
@@ -630,7 +611,7 @@ export function MobileAssistantOnboardingModal() {
 
   return (
     <Modal
-      visible={visible}
+      visible
       transparent
       animationType="fade"
       statusBarTranslucent

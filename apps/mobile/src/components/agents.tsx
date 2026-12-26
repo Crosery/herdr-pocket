@@ -14,6 +14,7 @@ import { Card, HarnessAvatar, StatusPill } from "./ui";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { useLive, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
+import { sameAgentRowFields } from "../lib/mobileRenderStability";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { openAgentGuarded, type AgentNavTab } from "../lib/mobileNavGuard";
 
@@ -98,10 +99,7 @@ function sameRow(a: AgentRowProps, b: AgentRowProps): boolean {
     return false;
   }
   if (a.agent === b.agent) return true;
-  const x = a.agent as unknown as Record<string, unknown>;
-  const y = b.agent as unknown as Record<string, unknown>;
-  const keys = Object.keys(x);
-  return keys.length === Object.keys(y).length && keys.every((k) => x[k] === y[k]);
+  return sameAgentRowFields(a.agent, b.agent);
 }
 
 export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, plainTitle, lastInSection, onLongPress }: AgentRowProps) {
