@@ -40,15 +40,19 @@ import {
   assistantConfigStore,
   assistantStore,
   loadAssistantPluginConfigs,
+  loadAssistantSettings,
   saveAssistantPluginConfig,
   testAssistantPluginConfig,
   type DesktopAssistantPluginMap,
 } from "../lib/assistant";
+import { localHostIdStore } from "../lib/fonts";
+import { liveStore } from "../lib/store";
 import {
   PocketBadge,
   PocketSwitch,
   useToast,
 } from "./PocketUI";
+import { PluginAutoSetupPanel } from "./PluginAutoSetupPanel";
 import { PluginCoverArt } from "./PluginCoverArt";
 import { SdkPluginSettingsForm } from "./SdkPluginSettingsForm";
 import {
@@ -421,6 +425,12 @@ export function SdkPluginDetailView({
   const audienceShort = entry.audience === "shared" ? "智能体与小羊通用" : "小羊专属";
   const groupName = groupLabelFor(entry.group);
   const depNames = (entry.requires ?? []).map((depId) => getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId);
+  const localHostId = localHostIdStore.use((s) => s);
+  const devices = liveStore.use((s) => s.devices);
+  const preferredDeviceId = useMemo(() => {
+    if (localHostId && devices[localHostId]?.online) return localHostId;
+    return Object.values(devices).find((d) => d.kind === "host" && d.online)?.id;
+  }, [devices, localHostId]);
 
   useEffect(() => {
     if (serverConnected) void controller.refreshConfigs?.();
@@ -537,6 +547,25 @@ export function SdkPluginDetailView({
               })}
             </div>
           ) : null}
+
+          <PluginAutoSetupPanel
+            entry={entry}
+            enabled={enabled}
+            savedCfg={savedCfg}
+            activeHealth={testResult ?? savedCfg?.health}
+            serverConnected={serverConnected}
+            deviceId={preferredDeviceId}
+            onSaveSecret={async (fieldKey, secretValue) => {
+              await saveAssistantPluginConfig(entry.id, { secrets: { [fieldKey]: secretValue } });
+              await controller.refreshConfigs?.();
+            }}
+            onApplied={async (res) => {
+              await controller.refreshConfigs?.();
+              if (res.changed && res.enabled !== enabled) {
+                await loadAssistantSettings().catch(() => {});
+              }
+            }}
+          />
 
           {hasFields ? (
             <SdkPluginSettingsForm

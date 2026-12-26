@@ -318,16 +318,16 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     assert.equal(audioRes.advancedFieldKeys.includes("defaultVoice"), false);
     assert.equal(audioRes.advancedFieldKeys.includes("apiKey"), true);
 
-    // Top-level inheritedFromAssistant + effectiveProviderLabel
+    // Top-level inheritedFromAssistant + effectiveProviderLabel (honest unverified tier until live_verified)
     const topInherited = resolvePluginAutoReuseState(
       { values: {}, secrets: {}, inheritedFromAssistant: true, effectiveProviderLabel: "OpenAI" },
       imageGen.configFields,
     );
     assert.equal(topInherited.autoReusing, true);
     assert.equal(topInherited.expanded, false);
-    assert.equal(topInherited.badgeLabel, "已自动复用小羊模型（OpenAI）· 开箱即用");
+    assert.equal(topInherited.badgeLabel, "已自动复用小羊模型（OpenAI）· 待联网测试");
 
-    // Health-level inheritedFromAssistant + effectiveProviderLabel
+    // Health-level inheritedFromAssistant + effectiveProviderLabel + live_verified tier
     const healthInherited = resolvePluginAutoReuseState(
       {
         values: {},
@@ -337,7 +337,24 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
       imageGen.configFields,
     );
     assert.equal(healthInherited.autoReusing, true);
-    assert.equal(healthInherited.badgeLabel, "已自动复用小羊模型（Gemini）· 开箱即用");
+    assert.equal(healthInherited.badgeLabel, "已自动复用小羊模型（Gemini）· 待联网测试");
+
+    const healthLiveVerified = resolvePluginAutoReuseState(
+      {
+        values: {},
+        secrets: {},
+        health: {
+          ok: true,
+          state: "ready",
+          message: "ok",
+          inheritedFromAssistant: true,
+          effectiveProviderLabel: "Gemini",
+          verificationLevel: "live_verified",
+        },
+      },
+      imageGen.configFields,
+    );
+    assert.equal(healthLiveVerified.badgeLabel, "已自动复用小羊模型（Gemini）· 已联网验证");
 
     // Custom baseUrl or sealed apiKey -> hasCustomOverride + auto-expanded
     const customUrl = resolvePluginAutoReuseState(
@@ -656,7 +673,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     const sticker = getOfficialAssistantPluginMeta("sticker-studio")!;
     const plugins = resolveAssistantPlugins({ "image-gen": true, "sticker-studio": true });
 
-    // Default auto-reuse with health.effectiveProviderLabel
+    // Default auto-reuse with health.effectiveProviderLabel + hard-block repair CTA
     let detailRefreshed = 0;
     const detailCtrl = {
       ...makeDummyController({
@@ -664,9 +681,9 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
           values: {},
           secrets: {},
           health: {
-            ok: true,
-            state: "ready",
-            message: "默认复用就绪",
+            ok: false,
+            state: "needs_config",
+            message: "需启用联动能力",
             inheritedFromAssistant: true,
             effectiveProviderLabel: "Claude",
             repairAction: "enable_dependency",
@@ -690,7 +707,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     detailMount.unmount();
     assert.equal(detailRefreshed, 1, "Opening SdkPluginDetailView with serverConnected must invoke refreshConfigs");
 
-    assert.ok(defaultHtml.includes("已自动复用小羊模型（Claude）· 开箱即用"));
+    assert.ok(defaultHtml.includes("已自动复用小羊模型（Claude）· 待联网测试"));
     assert.ok(defaultHtml.includes(PLUGIN_CUSTOM_SECTION_TITLE));
     assert.ok(defaultHtml.includes(PLUGIN_DEFAULT_MODEL_HINT));
     assert.ok(defaultHtml.includes('data-testid="sdk-plugin-repair-btn-image-gen"'));
@@ -699,7 +716,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     assert.ok(closedDetails, "Expected collapsible advanced disclosure element");
     assert.equal(/\bopen\b/.test(closedDetails[0]!), false, "Advanced disclosure must default collapsed when auto-reusing");
 
-    // Direct SdkPluginSettingsForm interaction: toggle disclosure + click 1-click repair CTA
+    // Direct SdkPluginSettingsForm interaction: toggle disclosure + click 1-click repair CTA (hard block)
     const toggledPlugins: Array<[string, boolean]> = [];
     const formMount = mountStatefulComponent(SdkPluginSettingsForm, {
       entry: imageGen,
@@ -707,9 +724,9 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
         values: {},
         secrets: {},
         health: {
-          ok: true,
-          state: "ready",
-          message: "默认复用就绪",
+          ok: false,
+          state: "needs_config",
+          message: "缺少必需联动能力",
           inheritedFromAssistant: true,
           effectiveProviderLabel: "OpenAI",
           repairAction: "enable_dependency",
@@ -813,7 +830,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
       ),
     );
     assert.ok(galleryHtml.includes('data-testid="sdk-plugin-auto-reuse-badge-image-gen"'));
-    assert.ok(galleryHtml.includes("已自动复用小羊模型（OpenAI）· 开箱即用"));
+    assert.ok(galleryHtml.includes("已自动复用小羊模型（OpenAI）· 待联网测试"));
     assert.ok(catalogHtml.includes('data-testid="sdk-plugin-auto-reuse-badge-image-gen"'));
     assert.ok(catalogHtml.includes(PLUGIN_AUTO_REUSE_BADGE_BASE));
 
@@ -842,7 +859,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     });
     assert.equal(pureRes.autoReusing, true);
     assert.equal(pureRes.expanded, false);
-    assert.equal(pureRes.badgeLabel, "已自动复用小羊模型（Gemini）· 开箱即用");
+    assert.equal(pureRes.badgeLabel, "已自动复用小羊模型（Gemini）· 待联网测试");
 
     const prevSettings = assistantStore.get().settings;
     try {
@@ -870,7 +887,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
         React.createElement(ToastProvider, null, React.createElement(ActionChainPluginPanel, panelProps)),
       );
       assert.ok(autoHtml.includes('data-testid="action-chain-auto-reuse-banner"'));
-      assert.ok(autoHtml.includes("已自动复用小羊模型（OpenAI）· 开箱即用"));
+      assert.ok(autoHtml.includes("已自动复用小羊模型（OpenAI）· 待联网测试"));
       assert.ok(autoHtml.includes(PLUGIN_CUSTOM_SECTION_TITLE));
       const fold = autoHtml.match(/<details[^>]*data-testid="action-chain-custom-disclosure"[^>]*>/);
       assert.ok(fold && !/\bopen\b/.test(fold[0]!), "ActionChain custom disclosure must default collapsed when auto-reusing");

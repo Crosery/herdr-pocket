@@ -64,7 +64,8 @@ import {
   FileIconThemeStorePanel,
   ThemeStorePanel,
 } from "../../components/ThemeStorePanel";
-import { setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
+import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
+import { quotaAlertPrefsStore, setQuotaAlertsEnabled } from "../../lib/hostQuotasStore";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
 
 import { resolveInkSceneArt } from "../../lib/assistantAvatarStore";
@@ -139,82 +140,45 @@ const TAG_STYLE: CSSProperties = {
 };
 
 const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
-  globe: Globe,
-  monitor: Monitor,
-  terminal: Terminal,
-  database: Database,
-  "folder-search": FolderSearch,
-  "book-open": BookOpen,
-  webhook: Webhook,
-  bell: Bell,
-  code: Code,
-  "shield-alert": ShieldAlert,
-  "file-text": FileText,
-  sparkles: Sparkles,
-  blocks: Blocks,
+  globe: Globe, monitor: Monitor, terminal: Terminal, database: Database,
+  "folder-search": FolderSearch, "book-open": BookOpen, webhook: Webhook, bell: Bell,
+  code: Code, "shield-alert": ShieldAlert, "file-text": FileText, sparkles: Sparkles, blocks: Blocks,
 };
 
-/** Built-in Agent & Harness workflow plugins configurable locally on desktop/mobile. */
-const AGENT_WORKFLOW_PLUGINS_KEY = "herdr-pocket-workflow-plugins-v1";
-const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<{
-  id: string;
-  title: string;
-  about: string;
-  icon: typeof Globe;
-  defaultOn: boolean;
-}> = [
-  {
-    id: "hrp-task-bridge",
-    title: "HRP 任务协同桥接",
-    about: "任务一键派发与快捷入单",
-    icon: Sparkles,
-    defaultOn: true,
-  },
-  {
-    id: "auto-resume-guard",
-    title: "临时错误自动续跑",
-    about: "限流断网自动续跑，鉴权即停",
-    icon: RefreshCw,
-    defaultOn: true,
-  },
-  {
-    id: "sleeping-click-to-resume",
-    title: "点击休眠会话自动唤醒",
-    about: "点开休眠会话即自动唤醒",
-    icon: RefreshCw,
-    defaultOn: true,
-  },
-  {
-    id: "swarm-hive-orchestrator",
-    title: "Antigravity 工蜂群协同",
-    about: "侧栏工蜂树与拓扑视图",
-    icon: Blocks,
-    defaultOn: true,
-  },
-  {
-    id: "quota-spend-sentinel",
-    title: "多机额度与 API 花费哨兵",
-    about: "统计多机订阅额度与花费",
-    icon: ShieldCheck,
-    defaultOn: true,
-  },
+export type AgentWorkflowBinding =
+  | { kind: "client-config"; key: "experimental.hrpAutoCollab" | "experimental.swarmHiveView" | "experimental.dshTuiAdapter" }
+  | { kind: "auto-resume-default" }
+  | { kind: "auto-wake-sleeping" }
+  | { kind: "quota-alerts" }
+  | { kind: "builtin-readonly"; targetSection: "machines" | "quotas" | "look"; actionLabel: string };
+
+export interface AgentWorkflowPluginSpec {
+  id: string; title: string; about: string; icon: typeof Globe;
+  binding: AgentWorkflowBinding; targetSection?: "machines" | "quotas" | "look";
+}
+
+/** Built-in Agent & Harness workflow packs backed strictly by real runtime config/store consumers. */
+export const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<AgentWorkflowPluginSpec> = [
+  { id: "hrp-task-bridge", title: "HRP 自动跨会话协作", about: "跨会话技能同步与任务派发", icon: Sparkles, binding: { kind: "client-config", key: "experimental.hrpAutoCollab" }, targetSection: "machines" },
+  { id: "auto-resume-guard", title: "临时错误自动续跑", about: "限流断网自动续跑，鉴权即停", icon: RefreshCw, binding: { kind: "auto-resume-default" } },
+  { id: "sleeping-click-to-resume", title: "点击休眠会话自动唤醒", about: "点开休眠会话即自动唤醒", icon: RefreshCw, binding: { kind: "auto-wake-sleeping" } },
+  { id: "swarm-hive-orchestrator", title: "Antigravity 工蜂群协同", about: "侧栏工蜂树与拓扑视图", icon: Blocks, binding: { kind: "client-config", key: "experimental.swarmHiveView" }, targetSection: "machines" },
+  { id: "quota-spend-sentinel", title: "多机额度与 API 花费哨兵", about: "监控多机订阅额度与预警", icon: ShieldCheck, binding: { kind: "quota-alerts" }, targetSection: "quotas" },
 ];
 
-function loadWorkflowPluginPrefs(): Record<string, boolean> {
-  const defaults: Record<string, boolean> = {};
-  for (const p of AGENT_WORKFLOW_PLUGINS) defaults[p.id] = p.defaultOn;
-  if (typeof localStorage === "undefined") return defaults;
-  try {
-    const raw = localStorage.getItem(AGENT_WORKFLOW_PLUGINS_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    for (const p of AGENT_WORKFLOW_PLUGINS) {
-      if (typeof parsed[p.id] === "boolean") defaults[p.id] = parsed[p.id] as boolean;
-    }
-  } catch {
-    // ignore
-  }
-  return defaults;
+export function resolveAgentWorkflowCardState(
+  spec: Pick<AgentWorkflowPluginSpec, "binding">,
+  state: { hrpAutoCollab: boolean; swarmHiveView: boolean; dshTuiAdapter: boolean; autoResumeDefault: boolean; autoWakeSleeping: boolean; quotaAlertsEnabled: boolean },
+): { interactive: boolean; enabled: boolean; statusLabel: string } {
+  const b = spec.binding;
+  if (b.kind === "builtin-readonly") return { interactive: false, enabled: true, statusLabel: "内置能力" };
+  const enabled =
+    b.kind === "client-config"
+      ? (b.key === "experimental.hrpAutoCollab" ? state.hrpAutoCollab : b.key === "experimental.swarmHiveView" ? state.swarmHiveView : state.dshTuiAdapter)
+      : b.kind === "auto-resume-default" ? state.autoResumeDefault
+      : b.kind === "auto-wake-sleeping" ? state.autoWakeSleeping
+      : state.quotaAlertsEnabled;
+  return { interactive: true, enabled, statusLabel: enabled ? "已启用" : "已停用" };
 }
 
 const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
@@ -507,23 +471,48 @@ export function PluginsPane({
   const [hrpSkillBusy, setHrpSkillBusy] = useState(false);
   const [actionChainModalOpen, setActionChainModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
-  const [workflowPluginState, setWorkflowPluginState] = useState<Record<string, boolean>>(() => loadWorkflowPluginPrefs());
+  const autoResumeDefault = autoResumeStore.use((s) => s.defaultEnabled);
+  const autoWakeSleeping = autoResumeStore.use((s) => s.autoWakeSleepingOnOpen);
+  const quotaAlertsEnabled = quotaAlertPrefsStore.use((s) => s.alertsEnabled);
+  const workflowRuntimeState = useMemo(
+    () => ({
+      hrpAutoCollab: cfg.experimental?.hrpAutoCollab !== false,
+      swarmHiveView: cfg.experimental?.swarmHiveView !== false,
+      dshTuiAdapter: cfg.experimental?.dshTuiAdapter !== false,
+      autoResumeDefault,
+      autoWakeSleeping,
+      quotaAlertsEnabled,
+    }),
+    [autoResumeDefault, autoWakeSleeping, cfg.experimental?.dshTuiAdapter, cfg.experimental?.hrpAutoCollab, cfg.experimental?.swarmHiveView, quotaAlertsEnabled],
+  );
 
-  const toggleWorkflowPlugin = (id: string, next: boolean) => {
-    if (id === "auto-resume-guard") setDefaultAutoResumeEnabled(next);
-    if (id === "sleeping-click-to-resume") setAutoWakeSleepingOnOpen(next);
-    setWorkflowPluginState((prev) => {
-      const updated = { ...prev, [id]: next };
-      if (typeof localStorage !== "undefined") {
-        try {
-          localStorage.setItem(AGENT_WORKFLOW_PLUGINS_KEY, JSON.stringify(updated));
-        } catch {
-          // ignore
+  const toggleWorkflowPlugin = useCallback(
+    async (item: AgentWorkflowPluginSpec, next: boolean) => {
+      try {
+        switch (item.binding.kind) {
+          case "client-config":
+            await setConfig(item.binding.key, next);
+            break;
+          case "auto-resume-default":
+            setDefaultAutoResumeEnabled(next);
+            break;
+          case "auto-wake-sleeping":
+            setAutoWakeSleepingOnOpen(next);
+            break;
+          case "quota-alerts":
+            setQuotaAlertsEnabled(next);
+            break;
+          case "builtin-readonly":
+            openSettingsFrame(item.binding.targetSection);
+            return;
         }
+        toast(`${item.title}已${next ? "启用" : "停用"}`);
+      } catch (err) {
+        toast((err as Error).message || "更新开关失败", true);
       }
-      return updated;
-    });
-  };
+    },
+    [toast],
+  );
 
   const markPluginBusy = useCallback((id: string, on: boolean) => {
     if (on) busyIdsRef.current.add(id);
@@ -844,12 +833,13 @@ export function PluginsPane({
   const filteredWorkflowPlugins = useMemo(
     () =>
       AGENT_WORKFLOW_PLUGINS.filter((item) => {
-        if (tab === "installed" && (workflowPluginState[item.id] ?? item.defaultOn) !== true) {
+        const resolved = resolveAgentWorkflowCardState(item, workflowRuntimeState);
+        if (tab === "installed" && !resolved.enabled) {
           return false;
         }
         return matchesQuery(`${item.id} ${item.title} ${item.about} 智能体协同 智能体专用`);
       }),
-    [queryWords, tab, workflowPluginState],
+    [queryWords, tab, workflowRuntimeState],
   );
 
   const { sharedCapabilityPlugins, notificationPlugins, extraAssistantStorePlugins, extraAgentStorePlugins } = useMemo(() => {
@@ -1640,7 +1630,7 @@ export function PluginsPane({
     if (cfg.plugins.computerUse) installedPackIds.add("computer-use");
     if (actionChainState.installed) installedPackIds.add(ACTION_CHAIN_PLUGIN_ID);
     const enabledWorkflows = AGENT_WORKFLOW_PLUGINS.filter(
-      (item) => (workflowPluginState[item.id] ?? item.defaultOn) === true,
+      (item) => resolveAgentWorkflowCardState(item, workflowRuntimeState).enabled,
     ).length;
     const installedThemes = availableThemes(ts).length;
     const installedAgentIcons = availableAgentIconThemes(agentIconState).length;
@@ -1662,7 +1652,7 @@ export function PluginsPane({
     plugins,
     ps.installed,
     ts,
-    workflowPluginState,
+    workflowRuntimeState,
   ]);
 
   const renderDetailBar = () => (
@@ -2177,54 +2167,45 @@ export function PluginsPane({
                       ? renderGalleryPackCardNodes(extraAgentStorePlugins, { label: "协同守护", Icon: ShieldCheck })
                       : null}
                     {filteredWorkflowPlugins.map((item) => {
-                      const checked = workflowPluginState[item.id] ?? item.defaultOn;
-                      const onToggle = (next: boolean) => {
-                        toggleWorkflowPlugin(item.id, next);
-                        toast(`${item.title}已${next ? "启用" : "停用"}`);
+                      const state = resolveAgentWorkflowCardState(item, workflowRuntimeState);
+                      const checked = state.enabled;
+                      const readonlyBinding = item.binding.kind === "builtin-readonly" ? item.binding : null;
+                      const onToggle = (next: boolean) => { void toggleWorkflowPlugin(item, next); };
+                      const onCardTitleClick = () => {
+                        if (readonlyBinding) openSettingsFrame(readonlyBinding.targetSection);
+                        else onToggle(!checked);
                       };
                       return (
-                        <article
-                          key={item.id}
-                          role="listitem"
-                          className={`mkt-card${checked ? " is-installed" : ""}`}
-                          data-testid={`agent-workflow-card-${item.id}`}
-                        >
-                          <PluginCoverArt
-                            pluginId={item.id}
-                            category="workflow"
-                            badgeLabel={checked ? "已启用" : null}
-                            badgeTone="active"
-                          />
+                        <article key={item.id} role="listitem" className={`mkt-card${checked ? " is-installed" : ""}`} data-testid={`agent-workflow-card-${item.id}`}>
+                          <PluginCoverArt pluginId={item.id} category="workflow" badgeLabel={readonlyBinding ? "内置能力" : checked ? "已启用" : null} badgeTone="active" />
                           <div className="mkt-card-body">
                             <div className="mkt-card-title-row">
                               <h4 className="mkt-card-title">
-                                <button
-                                  type="button"
-                                  className="mkt-card-open-hit"
-                                  onClick={() => onToggle(!checked)}
-                                >
-                                  {item.title}
-                                </button>
+                                <button type="button" className="mkt-card-open-hit" onClick={onCardTitleClick}>{item.title}</button>
                               </h4>
                               <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
                             </div>
-                            <div className="mkt-card-meta">官方</div>
-                            <p className="mkt-card-desc" title={item.about}>
-                              {item.about}
-                            </p>
+                            <div className="mkt-card-meta">{readonlyBinding ? "官方 · 内置能力" : "官方"}</div>
+                            <p className="mkt-card-desc" title={item.about}>{item.about}</p>
                             <div className="mkt-card-foot">
                               {hasSearchQuery ? (
-                                <span className="mkt-cat-chip">
-                                  <ShieldCheck size={11} aria-hidden="true" />
-                                  <span className="truncate">协同守护</span>
-                                </span>
+                                <span className="mkt-cat-chip"><ShieldCheck size={11} aria-hidden="true" /><span className="truncate">协同守护</span></span>
                               ) : null}
                               <div className="mkt-card-actions">
-                                <PocketSwitch
-                                  checked={checked}
-                                  label={item.title}
-                                  onCheckedChange={onToggle}
-                                />
+                                {readonlyBinding ? (
+                                  <button type="button" className="mkt-card-btn is-compact" data-testid={`agent-workflow-goto-${item.id}`} onClick={() => openSettingsFrame(readonlyBinding.targetSection)}>
+                                    {readonlyBinding.actionLabel}
+                                  </button>
+                                ) : (
+                                  <>
+                                    {item.targetSection ? (
+                                      <button type="button" className="mkt-card-btn is-compact" data-testid={`agent-workflow-goto-${item.id}`} onClick={() => openSettingsFrame(item.targetSection!)}>
+                                        前往
+                                      </button>
+                                    ) : null}
+                                    <PocketSwitch checked={checked} label={item.title} data-testid={`agent-workflow-switch-${item.id}`} onCheckedChange={onToggle} />
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>

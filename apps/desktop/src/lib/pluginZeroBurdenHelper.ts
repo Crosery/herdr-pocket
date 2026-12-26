@@ -1,18 +1,29 @@
 /**
  * Pure zero-burden plugin helpers shared by Desktop & H5 Plugin Center UI.
- * Resolves default assistant-model reuse, optional engineering field folding,
- * clean test/model-fetch payloads (omitting SDK defaults while auto-reusing),
- * primary-model refresh signatures, and 1-click backend health repair CTAs.
+ * Resolves default assistant-model reuse, honest verification tiers (separating
+ * static / local-ready / live-verified evidence), optional enhancement separation
+ * (never auto-enabling paid dependencies), optional engineering field folding,
+ * clean test/model-fetch payloads, primary-model refresh signatures, and hard-block repair CTAs.
  */
 import type { AssistantPluginConfigView, AssistantPluginHealth, DecisionBackendConfig } from "@herdr-pocket/protocol";
 
 export type PluginRepairAction = "configure_plugin" | "enable_dependency" | "enable_opencu" | "install_opencu";
+
+export type PluginVerificationLevel = "unverified" | "static_config" | "local_ready" | "live_verified";
+
+export interface PluginOptionalEnhancement {
+  dependencyId: string;
+  label: string;
+  mayIncurCost?: boolean;
+}
 
 export interface AssistantPluginHealthWithReuse extends AssistantPluginHealth {
   inheritedFromAssistant?: boolean;
   effectiveProviderLabel?: string;
   repairAction?: PluginRepairAction;
   dependencyId?: string;
+  verificationLevel?: PluginVerificationLevel;
+  optionalEnhancement?: PluginOptionalEnhancement;
 }
 
 export interface AssistantPluginConfigWithReuse extends AssistantPluginConfigView {
@@ -36,10 +47,31 @@ export interface PluginAutoReuseStateInput {
 export interface PluginAutoReuseResolution {
   autoReusing: boolean; badgeLabel: string; hasCustomOverride: boolean;
   advancedFieldKeys: string[]; expanded: boolean; effectiveProviderLabel: string | null;
+  verificationLevel?: PluginVerificationLevel;
 }
 export interface PluginRepairActionCta { action: PluginRepairAction; label: string; dependencyId?: string; }
 
-export const PLUGIN_AUTO_REUSE_BADGE_BASE = "已自动复用小羊模型 · 开箱即用";
+export interface PluginVerificationStatus {
+  level: PluginVerificationLevel;
+  label: string;
+  tone: "mint" | "sky" | "neutral";
+  isLiveVerified: boolean;
+}
+
+export interface PluginOptionalEnhancementCallout {
+  dependencyId: string;
+  label: string;
+  statusLabel: string;
+  calloutText: string;
+  mayIncurCost: boolean;
+  costNotice?: string;
+  fromLegacyRepairAction: boolean;
+}
+
+export const PLUGIN_AUTO_REUSE_BADGE_BASE = "已自动复用小羊模型 · 待联网测试";
+export const PLUGIN_VERIFIED_LIVE_LABEL = "已联网验证";
+export const PLUGIN_LOCAL_READY_LABEL = "本地可用";
+export const PLUGIN_STATIC_UNVERIFIED_LABEL = "参数已填 · 未联网验证";
 export const PLUGIN_CUSTOM_SECTION_TITLE = "自定义模型与密钥（可选）";
 export const PLUGIN_DEFAULT_MODEL_HINT = "默认复用小羊当前模型";
 
@@ -54,9 +86,15 @@ export function isAdvancedEngineeringField(field: PluginAutoReuseFieldLike): boo
   return field.type === "secret" || Boolean(field.dynamicModels) || ENGINEERING_FIELD_KEY_RE.test(field.key) || ENGINEERING_AUTH_KEY_RE.test(field.key);
 }
 
-export function formatPluginAutoReuseBadge(effectiveProviderLabel?: string | null): string {
+export function formatPluginAutoReuseBadge(
+  effectiveProviderLabel?: string | null,
+  verificationLevel?: PluginVerificationLevel,
+): string {
   const provider = trimmedString(effectiveProviderLabel);
-  return provider ? `已自动复用小羊模型（${provider}）· 开箱即用` : PLUGIN_AUTO_REUSE_BADGE_BASE;
+  if (verificationLevel === "live_verified") {
+    return provider ? `已自动复用小羊模型（${provider}）· ${PLUGIN_VERIFIED_LIVE_LABEL}` : `已自动复用小羊模型 · ${PLUGIN_VERIFIED_LIVE_LABEL}`;
+  }
+  return provider ? `已自动复用小羊模型（${provider}）· 待联网测试` : PLUGIN_AUTO_REUSE_BADGE_BASE;
 }
 
 function hasAnySecretSet(
@@ -89,13 +127,14 @@ function hasCustomUrlOrAuthValue(
 }
 
 export function resolvePluginAutoReuseState(
-  pluginState?: (PluginAutoReuseStateInput & Partial<AssistantPluginConfigWithReuse>) | null,
+  pluginState?: (PluginAutoReuseStateInput & Partial<Omit<AssistantPluginConfigWithReuse, "health">>) | null,
   settingsFields?: readonly PluginAutoReuseFieldLike[],
 ): PluginAutoReuseResolution {
   const advancedFieldKeys = (settingsFields ?? []).filter(isAdvancedEngineeringField).map((f) => f.key);
   const advancedSet = new Set(advancedFieldKeys);
   const inheritedFlag = Boolean(pluginState?.inheritedFromAssistant || pluginState?.health?.inheritedFromAssistant);
   const effectiveProviderLabel = trimmedString(pluginState?.effectiveProviderLabel) || trimmedString(pluginState?.health?.effectiveProviderLabel) || null;
+  const verificationLevel = pluginState?.health?.verificationLevel;
   const hasCustomOverride =
     pluginState?.hasApiKey === true ||
     trimmedString(pluginState?.baseUrl).length > 0 ||
@@ -104,9 +143,96 @@ export function resolvePluginAutoReuseState(
     hasCustomUrlOrAuthValue(pluginState?.values, pluginState?.draftValues, advancedSet);
   const supportsModelReuse = inheritedFlag || settingsFields === undefined || advancedFieldKeys.length > 0;
   const autoReusing = supportsModelReuse && !hasCustomOverride;
-  const badgeLabel = autoReusing ? formatPluginAutoReuseBadge(effectiveProviderLabel) : "";
+  const badgeLabel = autoReusing ? formatPluginAutoReuseBadge(effectiveProviderLabel, verificationLevel) : "";
   const expanded = hasCustomOverride || (!autoReusing && advancedFieldKeys.length > 0);
-  return { autoReusing, badgeLabel, hasCustomOverride, advancedFieldKeys, expanded, effectiveProviderLabel };
+  return {
+    autoReusing,
+    badgeLabel,
+    hasCustomOverride,
+    advancedFieldKeys,
+    expanded,
+    effectiveProviderLabel,
+    ...(verificationLevel ? { verificationLevel } : {}),
+  };
+}
+
+/**
+ * Resolves the honest verification label from server health evidence + local state.
+ * Never claims live network connectivity unless `verificationLevel === "live_verified"`.
+ */
+export function resolvePluginVerificationStatus(input: {
+  health?: Partial<AssistantPluginHealthWithReuse> | null;
+  inheritedFromAssistant?: boolean;
+  autoReusing?: boolean;
+  hasExplicitConfig?: boolean;
+}): PluginVerificationStatus | null {
+  const level = input.health?.verificationLevel;
+  const isHardError = input.health?.ok === false || input.health?.state === "error" || input.health?.state === "needs_config";
+  if (level === "live_verified" && !isHardError) {
+    return { level: "live_verified", label: PLUGIN_VERIFIED_LIVE_LABEL, tone: "mint", isLiveVerified: true };
+  }
+  if (level === "local_ready" && !isHardError) {
+    return { level: "local_ready", label: PLUGIN_LOCAL_READY_LABEL, tone: "sky", isLiveVerified: false };
+  }
+  if (isHardError) return null;
+  const inherited = Boolean(input.inheritedFromAssistant || input.health?.inheritedFromAssistant || input.autoReusing);
+  if (inherited) {
+    return {
+      level: level ?? "static_config",
+      label: PLUGIN_AUTO_REUSE_BADGE_BASE,
+      tone: "sky",
+      isLiveVerified: false,
+    };
+  }
+  if (input.hasExplicitConfig || level === "static_config" || level === "unverified") {
+    return {
+      level: level ?? "static_config",
+      label: PLUGIN_STATIC_UNVERIFIED_LABEL,
+      tone: "neutral",
+      isLiveVerified: false,
+    };
+  }
+  return null;
+}
+
+/**
+ * Separates an optional enhancement (when the plugin is already locally ready) from hard blockers.
+ * Paid or cloud enhancements are surfaced only as soft opt-in callouts and are NEVER auto-enabled.
+ */
+export function resolvePluginOptionalEnhancement(
+  health?: Partial<AssistantPluginHealthWithReuse> | null,
+  resolveDependencyName?: (depId: string) => string | undefined,
+): PluginOptionalEnhancementCallout | null {
+  if (!health || health.ok !== true || health.state !== "ready") return null;
+  if (health.optionalEnhancement) {
+    const depId = trimmedString(health.optionalEnhancement.dependencyId);
+    if (!depId) return null;
+    const label = trimmedString(health.optionalEnhancement.label) || resolveDependencyName?.(depId) || depId;
+    const mayIncurCost = health.optionalEnhancement.mayIncurCost === true;
+    return {
+      dependencyId: depId,
+      label,
+      statusLabel: PLUGIN_LOCAL_READY_LABEL,
+      calloutText: `可按需开启「${label}」解锁进阶能力`,
+      mayIncurCost,
+      ...(mayIncurCost ? { costNotice: "开启后可能产生云端模型费用，默认不会自动启用" } : {}),
+      fromLegacyRepairAction: false,
+    };
+  }
+  if (health.repairAction === "enable_dependency") {
+    const depId = trimmedString(health.dependencyId);
+    if (!depId) return null;
+    const label = resolveDependencyName?.(depId) || depId;
+    return {
+      dependencyId: depId,
+      label,
+      statusLabel: PLUGIN_LOCAL_READY_LABEL,
+      calloutText: `可按需开启「${label}」解锁进阶能力`,
+      mayIncurCost: false,
+      fromLegacyRepairAction: true,
+    };
+  }
+  return null;
 }
 
 function hasExplicitDraftEdit(
@@ -192,6 +318,7 @@ export interface ActionChainAutoReuseInput {
   draftApiKey?: string;
   actionChainInheritedFromAssistant?: boolean;
   actionChainEffectiveProviderLabel?: string | null;
+  verificationLevel?: PluginVerificationLevel;
 }
 
 export function resolveActionChainAutoReuseState(input: ActionChainAutoReuseInput): PluginAutoReuseResolution {
@@ -202,6 +329,7 @@ export function resolveActionChainAutoReuseState(input: ActionChainAutoReuseInpu
       hasApiKey: Boolean(input.hasApiKey || trimmedString(input.draftApiKey)),
       inheritedFromAssistant: input.actionChainInheritedFromAssistant,
       effectiveProviderLabel: input.actionChainEffectiveProviderLabel ?? undefined,
+      ...(input.verificationLevel ? { health: { verificationLevel: input.verificationLevel } } : {}),
     },
     ACTION_CHAIN_ENGINEERING_FIELDS,
   );
@@ -224,12 +352,26 @@ export function resolvePluginRepairActionCta(
   return null;
 }
 
+/**
+ * Returns a primary hard-block repair CTA ONLY when the plugin is genuinely blocked
+ * (`!health.ok` or `health.state !== "ready"`). Already-ready plugins with optional enhancements
+ * are handled via `resolvePluginOptionalEnhancement` instead.
+ */
+export function resolvePluginHardBlockRepairCta(
+  health?: Partial<AssistantPluginHealthWithReuse> | null,
+  resolveDependencyName?: (depId: string) => string | undefined,
+): PluginRepairActionCta | null {
+  if (!health) return null;
+  if (health.ok === true && health.state === "ready") return null;
+  return resolvePluginRepairActionCta(health, resolveDependencyName);
+}
+
 export function findPendingPluginRepairCta(
   pluginConfigs?: Record<string, AssistantPluginConfigWithReuse | undefined>,
   resolveDependencyName?: (depId: string) => string | undefined,
 ): PluginRepairActionCta | null {
   for (const cfg of Object.values(pluginConfigs ?? {})) {
-    const cta = resolvePluginRepairActionCta(cfg?.health, resolveDependencyName);
+    const cta = resolvePluginHardBlockRepairCta(cfg?.health, resolveDependencyName);
     if (cta) return cta;
   }
   return null;
