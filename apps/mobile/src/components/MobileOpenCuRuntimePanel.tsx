@@ -1,51 +1,52 @@
 /**
- * Live host OpenCU runtime status & one-tap upstream update strip for Mobile plugin cards.
- * Uses lazy store/relay imports inside effects so isolated mobile gallery unit tests run
- * without extra native storage stubs while live Expo/RN builds query the connected host.
+ * Zero-burden live host OpenCU runtime panel for Mobile plugin cards.
+ * Uses lazy store/relay/rows imports inside effects so isolated mobile unit tests run
+ * without extra native stubs while live Expo/RN builds query the connected host.
  */
-import { useEffect, useRef, useState } from "react";
-import { Pressable, View } from "react-native";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Pressable, View, type ViewStyle } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { RpcResult } from "@herdr-pocket/protocol";
 import type { Palette } from "../theme/tokens";
+import {
+  MOBILE_OPENCU_CLI_SNIPPETS,
+  MOBILE_WINDOW_MOVE_CONSENT_SCOPE_SUBTITLE,
+  createMobileCuStatusRefreshCoalescer,
+  dispatchMobileSetWindowMoveConsent,
+  formatMobileOpenCuMetaLine,
+  resolveMobileLiveOpenCuVersion,
+  resolveMobileOpenCuCapabilities,
+  resolveMobileOpenCuPrimaryAction,
+  resolveMobileWindowMoveConsentState,
+  type MobileOpenCuStatusLike,
+} from "../lib/mobileOpenCuUiHelper";
+
+export { formatMobileOpenCuMetaLine, resolveMobileLiveOpenCuVersion };
 
 const MOBILE_CU_STATUS_RPC_TIMEOUT_MS = 12_000;
 const MOBILE_CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
+const MOBILE_CU_TOGGLE_RPC_TIMEOUT_MS = 15_000;
 
-function findFirstOnlineHostId(devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined): string | null {
+type MobileToggleComponent = (props: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string }) => ReactNode;
+type RawRpcCallFn = (to: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
+
+const mobileCuFollowUpCoalescer = createMobileCuStatusRefreshCoalescer<MobileOpenCuStatusLike>();
+
+function findFirstOnlineHostId(
+  devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined,
+): string | null {
   if (!devices || typeof devices !== "object") return null;
   for (const d of Object.values(devices)) {
-    if (d && d.kind === "host" && d.online && typeof d.id === "string" && d.id.trim()) {
-      return d.id;
-    }
+    if (d && d.kind === "host" && d.online && typeof d.id === "string" && d.id.trim()) return d.id;
   }
   return null;
-}
-
-export function resolveMobileLiveOpenCuVersion(
-  cuStatus: Pick<RpcResult<"cu.status">, "version" | "upstream"> | null | undefined,
-  fallbackVersion?: string,
-): string {
-  const live = cuStatus?.version?.trim() || cuStatus?.upstream?.version?.trim();
-  return (live || fallbackVersion || "0.9.2").replace(/^v+/i, "");
-}
-
-export function formatMobileOpenCuMetaLine(
-  fallbackVersion: string,
-  cuStatus: Pick<RpcResult<"cu.status">, "installed" | "version" | "upstream" | "runtimeMode"> | null | undefined,
-): string {
-  if (!cuStatus?.installed) return `官方 · v${fallbackVersion}`;
-  const liveVer = resolveMobileLiveOpenCuVersion(cuStatus, fallbackVersion);
-  return cuStatus.runtimeMode === "pure-swift"
-    ? `OpenCU · v${liveVer} · 原生 Swift 引擎`
-    : `OpenCU · v${liveVer}`;
 }
 
 export interface MobileOpenCuRuntimePanelProps {
   palette: Palette;
   fallbackVersion?: string;
-  cuStatusOverride?: RpcResult<"cu.status"> | null;
+  cuStatusOverride?: MobileOpenCuStatusLike | null;
+  hostIdOverride?: string | null;
   onToast?: (msg: string) => void;
 }
 
@@ -53,31 +54,51 @@ export function MobileOpenCuRuntimePanel({
   palette: p,
   fallbackVersion,
   cuStatusOverride,
+  hostIdOverride,
   onToast,
 }: MobileOpenCuRuntimePanelProps) {
-  const [hostId, setHostId] = useState<string | null>(null);
-  const [fetchedStatus, setFetchedStatus] = useState<RpcResult<"cu.status"> | null>(null);
-  const [updating, setUpdating] = useState(false);
+  const [hostId, setHostId] = useState<string | null>(hostIdOverride ?? null);
+  const [fetchedStatus, setFetchedStatus] = useState<MobileOpenCuStatusLike | null>(null);
+  const [busyAction, setBusyAction] = useState<"update" | "enable" | "repair" | "consent" | null>(null);
+  const [localConsentOverride, setLocalConsentOverride] = useState<boolean | undefined>(undefined);
+  const [consentNotice, setConsentNotice] = useState<string | null>(null);
+  const [advancedCliOpen, setAdvancedCliOpen] = useState(false);
+  const [ToggleComp, setToggleComp] = useState<MobileToggleComponent | null>(null);
   const mountedRef = useRef(true);
   const trackedHostRef = useRef<string | null>(null);
+  const effectiveHostId = hostIdOverride !== undefined ? hostIdOverride : hostId;
 
-  const fetchHostStatusRef = useRef(async (targetHostId: string) => {
-    try {
+  const scheduleCoalescedFollowUp = async (targetHostId: string) => {
+    const fresh = await mobileCuFollowUpCoalescer.runForceRefresh(targetHostId, async () => {
       const relayMod = await import("../lib/relay");
-      const res = await relayMod.call(targetHostId, "cu.status", { includeDevices: false }, MOBILE_CU_STATUS_RPC_TIMEOUT_MS);
-      if (mountedRef.current && res && typeof res === "object") {
-        setFetchedStatus(res as RpcResult<"cu.status">);
-      }
-    } catch {
-      // Offline host or hermetic test runner without relay/store modules.
+      const rawCall = relayMod.call as unknown as RawRpcCallFn;
+      const res = await rawCall(
+        targetHostId,
+        "cu.status",
+        { includeDevices: false, forceRefresh: true },
+        MOBILE_CU_STATUS_RPC_TIMEOUT_MS,
+      );
+      return res && typeof res === "object" ? (res as MobileOpenCuStatusLike) : null;
+    });
+    if (!mountedRef.current || trackedHostRef.current !== targetHostId) return;
+    if (fresh) {
+      setFetchedStatus(fresh);
+    } else {
+      setFetchedStatus((prev) => (prev?.refreshing ? { ...prev, refreshing: false } : prev));
     }
-  });
+  };
+
+  const fetchHostStatusRef = useRef(async (_targetHostId: string) => {});
   fetchHostStatusRef.current = async (targetHostId: string) => {
     try {
       const relayMod = await import("../lib/relay");
       const res = await relayMod.call(targetHostId, "cu.status", { includeDevices: false }, MOBILE_CU_STATUS_RPC_TIMEOUT_MS);
       if (mountedRef.current && res && typeof res === "object") {
-        setFetchedStatus(res as RpcResult<"cu.status">);
+        const next = res as MobileOpenCuStatusLike;
+        setFetchedStatus(next);
+        if (next.refreshing === true) {
+          void scheduleCoalescedFollowUp(targetHostId);
+        }
       }
     } catch {
       // Offline host or hermetic test runner without relay/store modules.
@@ -86,6 +107,11 @@ export function MobileOpenCuRuntimePanel({
 
   useEffect(() => {
     mountedRef.current = true;
+    void import("./rows")
+      .then((mod) => {
+        if (mountedRef.current && typeof mod?.Toggle === "function") setToggleComp(() => mod.Toggle as MobileToggleComponent);
+      })
+      .catch(() => {});
     if (cuStatusOverride !== undefined) {
       return () => {
         mountedRef.current = false;
@@ -97,18 +123,28 @@ export function MobileOpenCuRuntimePanel({
       try {
         const storeMod = await import("../lib/store");
         if (!active) return;
-        const handleDevices = (devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined) => {
+        const handleDevices = (
+          devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined,
+        ) => {
           const nextHostId = findFirstOnlineHostId(devices);
           if (nextHostId === trackedHostRef.current) return;
           trackedHostRef.current = nextHostId;
           if (!mountedRef.current) return;
           setHostId(nextHostId);
+          setLocalConsentOverride(undefined);
+          setConsentNotice(null);
           if (nextHostId) void fetchHostStatusRef.current(nextHostId);
         };
-        handleDevices(storeMod.useLive?.getState?.()?.devices as Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined);
-        const maybeUnsub = storeMod.useLive?.subscribe?.((state: { devices?: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> }) => {
-          handleDevices(state?.devices);
-        });
+        handleDevices(
+          storeMod.useLive?.getState?.()?.devices as
+            | Record<string, { id?: string; kind?: string; online?: boolean } | undefined>
+            | undefined,
+        );
+        const maybeUnsub = storeMod.useLive?.subscribe?.(
+          (state: { devices?: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> }) => {
+            handleDevices(state?.devices);
+          },
+        );
         if (typeof maybeUnsub === "function") {
           if (active) unsub = maybeUnsub;
           else maybeUnsub();
@@ -126,79 +162,255 @@ export function MobileOpenCuRuntimePanel({
   }, [cuStatusOverride]);
 
   const status = cuStatusOverride !== undefined ? cuStatusOverride : fetchedStatus;
-  if (!status?.installed) return null;
+  if (!status) return null;
 
   const liveVer = resolveMobileLiveOpenCuVersion(status, fallbackVersion);
-  const latestVer = status.latestVersion?.trim().replace(/^v+/i, "");
-  const showAutoUpdate = status.autoUpdateEnabled !== false && status.source !== "system";
-  const showUpdateBtn = Boolean(status.updateAvailable && latestVer);
+  const showAutoUpdate = status.installed && status.autoUpdateEnabled !== false && status.source !== "system";
+  const caps = resolveMobileOpenCuCapabilities(status);
+  const primary = resolveMobileOpenCuPrimaryAction(status);
+  const consentState = resolveMobileWindowMoveConsentState(status, localConsentOverride);
 
-  const handleUpdate = async () => {
-    if (!hostId || updating) return;
-    setUpdating(true);
+  const handleEnableAndReady = async () => {
+    if (!effectiveHostId || busyAction !== null) return;
+    setBusyAction("enable");
     try {
       const relayMod = await import("../lib/relay");
-      const res = await relayMod.call(
-        hostId,
-        "cu.install",
-        { actor: "user", force: true },
-        MOBILE_CU_INSTALL_RPC_TIMEOUT_MS,
-      );
-      onToast?.(res?.ok ? `已更新 OpenCU 至 v${res.version}` : res?.note || "更新 OpenCU 失败");
-      await fetchHostStatusRef.current(hostId);
+      await relayMod
+        .call(effectiveHostId, "cu.setEnabled", { enabled: true, actor: "user" }, MOBILE_CU_TOGGLE_RPC_TIMEOUT_MS)
+        .catch(() => undefined);
+      if (!status.installed) {
+        const res = await relayMod.call(effectiveHostId, "cu.install", { actor: "user" }, MOBILE_CU_INSTALL_RPC_TIMEOUT_MS);
+        onToast?.(res?.ok ? `已开启并就绪 OpenCU v${res.version}` : res?.note || "开启 OpenCU 失败");
+      } else {
+        onToast?.("已开启本地桌面操控");
+      }
+      await fetchHostStatusRef.current(effectiveHostId);
     } catch (e) {
-      onToast?.(e instanceof Error ? e.message : "更新 OpenCU 失败");
+      onToast?.(e instanceof Error ? e.message : "开启 OpenCU 失败");
     } finally {
-      if (mountedRef.current) setUpdating(false);
+      if (mountedRef.current) setBusyAction(null);
     }
   };
 
+  const handleRepairOrUpdate = async () => {
+    if (!effectiveHostId || busyAction !== null) return;
+    setBusyAction(primary.updateLabel ? "update" : "repair");
+    try {
+      const relayMod = await import("../lib/relay");
+      if (primary.repairIntent === "setup") {
+        const res = await relayMod.call(
+          effectiveHostId,
+          "cu.setup",
+          { actor: "user", action: "all", openSettings: true },
+          MOBILE_CU_TOGGLE_RPC_TIMEOUT_MS,
+        );
+        onToast?.(res?.note || (res?.ok ? "已启动权限修复向导" : "修复失败"));
+      } else {
+        const res = await relayMod.call(effectiveHostId, "cu.install", { actor: "user", force: true }, MOBILE_CU_INSTALL_RPC_TIMEOUT_MS);
+        onToast?.(res?.ok ? `已更新 OpenCU 至 v${res.version}` : res?.note || "修复 OpenCU 失败");
+      }
+      await fetchHostStatusRef.current(effectiveHostId);
+    } catch (e) {
+      onToast?.(e instanceof Error ? e.message : "更新 OpenCU 失败");
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const handleToggleWindowMoveConsent = async (next: boolean) => {
+    if (busyAction !== null) return;
+    setBusyAction("consent");
+    try {
+      const relayMod = await import("../lib/relay");
+      const res = await dispatchMobileSetWindowMoveConsent({
+        hostId: effectiveHostId,
+        windowMoveConsentAlways: next,
+        callRpc: relayMod.call as unknown as RawRpcCallFn,
+      });
+      if (!mountedRef.current) return;
+      setConsentNotice(res.notice);
+      onToast?.(res.notice);
+      if (res.ok && typeof res.windowMoveConsentAlways === "boolean") {
+        setLocalConsentOverride(res.windowMoveConsentAlways);
+        if (effectiveHostId) void fetchHostStatusRef.current(effectiveHostId);
+      }
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const pillBox = (bg: string, border: string): ViewStyle => ({
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 4,
+    backgroundColor: bg,
+    borderWidth: 1,
+    borderColor: border,
+  });
+  const ctaBtnStyle = (disabled: boolean): ViewStyle => ({
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: p.primary,
+    opacity: disabled ? 0.55 : 1,
+  });
+
+  const switchDisabled = busyAction !== null || !effectiveHostId;
+  const primaryBusy = busyAction === "enable" || busyAction === "repair" || busyAction === "update";
+
   return (
-    <View testID="mobile-opencu-runtime-strip" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-      <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
-        <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.ink }}>
-          {`v${liveVer}`}
-        </Text>
+    <View testID="mobile-opencu-runtime-strip" style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        {primary.ctaKind === "ready" ? (
+          <View
+            testID="mobile-opencu-ready-badge"
+            style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, backgroundColor: p.mintContainer }}
+          >
+            <MaterialCommunityIcons name="check-circle-outline" size={12} color={p.mint} />
+            <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "700", color: p.mint }}>已就绪</Text>
+          </View>
+        ) : primary.ctaKind === "enable_and_ready" ? (
+          <Pressable
+            testID="mobile-opencu-primary-cta"
+            accessibilityRole="button"
+            disabled={primaryBusy || !effectiveHostId}
+            onPress={() => void handleEnableAndReady()}
+            style={ctaBtnStyle(primaryBusy || !effectiveHostId)}
+          >
+            <MaterialCommunityIcons name="flash-outline" size={12} color={p.onPrimary} />
+            <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "700", color: p.onPrimary }}>
+              {busyAction === "enable" ? "正在就绪…" : primary.ctaLabel}
+            </Text>
+          </Pressable>
+        ) : (
+          <Pressable
+            testID={primary.updateLabel ? "mobile-opencu-update-btn" : "mobile-opencu-primary-cta"}
+            accessibilityRole="button"
+            disabled={primaryBusy || !effectiveHostId}
+            onPress={() => void handleRepairOrUpdate()}
+            style={ctaBtnStyle(primaryBusy || !effectiveHostId)}
+          >
+            <MaterialCommunityIcons name={primary.updateLabel ? "download-outline" : "wrench-outline"} size={12} color={p.onPrimary} />
+            <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "700", color: p.onPrimary }}>
+              {busyAction === "update"
+                ? "更新中…"
+                : busyAction === "repair"
+                  ? "修复中…"
+                  : primary.updateLabel
+                    ? `${primary.ctaLabel} · ${primary.updateLabel}`
+                    : primary.ctaLabel}
+            </Text>
+          </Pressable>
+        )}
+        {caps.refreshing ? (
+          <View testID="mobile-opencu-refreshing-badge" style={pillBox(p.skyContainer, p.skyContainer)}>
+            <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.sky }}>刷新中…</Text>
+          </View>
+        ) : null}
       </View>
-      {status.runtimeMode === "pure-swift" ? (
-        <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4, backgroundColor: p.accentContainer, borderWidth: 1, borderColor: p.accentBorder }}>
-          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}>
-            原生 Swift 引擎
-          </Text>
+
+      {primary.diagnosisHint ? <Text style={{ fontSize: 11, lineHeight: 16, color: p.muted }}>{primary.diagnosisHint}</Text> : null}
+
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+        {status.installed ? (
+          <View style={pillBox(p.surface2, p.divider)}>
+            <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.ink }}>{`v${liveVer}`}</Text>
+          </View>
+        ) : null}
+        <View testID="mobile-opencu-engine-pill" style={pillBox(status.installed ? p.mintContainer : p.surface2, status.installed ? p.mintContainer : p.divider)}>
+          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: status.installed ? p.mint : p.muted }}>{caps.engineLabel}</Text>
         </View>
-      ) : null}
-      {showAutoUpdate ? (
-        <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
-          <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-            自动跟随上游最新
-          </Text>
+        {status.installed && status.runtimeMode === "pure-swift" ? (
+          <View style={pillBox(p.accentContainer, p.accentBorder)}>
+            <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}>原生 Swift 引擎</Text>
+          </View>
+        ) : null}
+        <View testID="mobile-opencu-vision-ocr-pill" style={pillBox(caps.visionOcrReady ? p.mintContainer : p.surface2, caps.visionOcrReady ? p.mintContainer : p.divider)}>
+          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: caps.visionOcrReady ? p.mint : p.muted }}>{caps.visionOcrLabel}</Text>
         </View>
-      ) : null}
-      {showUpdateBtn ? (
+        <View testID="mobile-opencu-virtual-desktop-pill" style={pillBox(caps.virtualDesktopReady ? p.mintContainer : p.surface2, caps.virtualDesktopReady ? p.mintContainer : p.divider)}>
+          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: caps.virtualDesktopReady ? p.mint : p.muted }}>{caps.virtualDesktopLabel}</Text>
+        </View>
+        {showAutoUpdate ? (
+          <View style={pillBox(p.surface2, p.divider)}>
+            <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>自动跟随上游最新</Text>
+          </View>
+        ) : null}
+      </View>
+
+      <View
+        testID="mobile-opencu-window-move-consent-row"
+        style={{ paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, gap: 6 }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>自动记住允许窗口移入助理桌面</Text>
+              <Text testID="mobile-opencu-window-move-consent-state" style={{ fontSize: 10.5, color: consentState.state === "enabled" ? p.mint : p.faint }}>
+                {consentState.statusLabel}
+              </Text>
+            </View>
+            <Text style={{ fontSize: 10.5, lineHeight: 15, color: p.muted }}>{MOBILE_WINDOW_MOVE_CONSENT_SCOPE_SUBTITLE}</Text>
+          </View>
+          {ToggleComp ? (
+            <View testID="mobile-opencu-window-move-consent-switch">
+              <ToggleComp value={consentState.checked} disabled={switchDisabled} label="自动记住允许窗口移入助理桌面" onChange={(next) => void handleToggleWindowMoveConsent(next)} />
+            </View>
+          ) : (
+            <Pressable
+              testID="mobile-opencu-window-move-consent-switch"
+              accessibilityRole="switch"
+              accessibilityLabel="自动记住允许窗口移入助理桌面"
+              accessibilityState={{ checked: consentState.checked, disabled: switchDisabled }}
+              disabled={switchDisabled}
+              onPress={() => void handleToggleWindowMoveConsent(!consentState.checked)}
+              style={{
+                width: 44,
+                height: 26,
+                borderRadius: 13,
+                padding: 3,
+                justifyContent: "center",
+                backgroundColor: consentState.checked ? p.primary : p.dark ? p.surface3 : p.divider,
+                opacity: switchDisabled ? 0.5 : 1,
+              }}
+            >
+              <View style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: consentState.checked ? p.onPrimary : p.surface, alignSelf: consentState.checked ? "flex-end" : "flex-start" }} />
+            </Pressable>
+          )}
+        </View>
+        {consentNotice ? (
+          <Text testID="mobile-opencu-window-move-consent-notice" style={{ fontSize: 10.5, lineHeight: 15, color: p.muted }}>{consentNotice}</Text>
+        ) : null}
+      </View>
+
+      <View>
         <Pressable
-          testID="mobile-opencu-update-btn"
+          testID="mobile-opencu-advanced-cli-toggle"
           accessibilityRole="button"
-          disabled={updating || !hostId}
-          onPress={() => void handleUpdate()}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 3,
-            paddingHorizontal: 8,
-            paddingVertical: 3,
-            borderRadius: 5,
-            backgroundColor: p.accentContainer,
-            borderWidth: 1,
-            borderColor: p.accentBorder,
-            opacity: updating ? 0.6 : 1,
-          }}
+          accessibilityState={{ expanded: advancedCliOpen }}
+          onPress={() => setAdvancedCliOpen((v) => !v)}
+          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 4 }}
         >
-          <MaterialCommunityIcons name="download-outline" size={11} color={p.accentText} />
-          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}>
-            {updating ? "更新中…" : `一键更新至 v${latestVer}`}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            <MaterialCommunityIcons name="console-line" size={13} color={p.muted} />
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.muted }}>高级命令行</Text>
+          </View>
+          <MaterialCommunityIcons name={advancedCliOpen ? "chevron-up" : "chevron-down"} size={15} color={p.muted} />
         </Pressable>
-      ) : null}
+        {advancedCliOpen ? (
+          <View testID="mobile-opencu-advanced-cli-body" style={{ marginTop: 4, padding: 8, borderRadius: 8, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, gap: 6 }}>
+            {MOBILE_OPENCU_CLI_SNIPPETS.map((snippet) => (
+              <View key={snippet.id} style={{ gap: 2 }}>
+                <Text style={{ fontSize: 10.5, color: p.muted }}>{snippet.label}</Text>
+                <Text style={{ fontSize: 11, color: p.ink }}>{snippet.command}</Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 }

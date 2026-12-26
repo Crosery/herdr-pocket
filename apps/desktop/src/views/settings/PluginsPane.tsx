@@ -25,11 +25,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Stethoscope,
   Terminal,
   Trash2,
   Webhook,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -85,7 +83,6 @@ import {
 } from "../../lib/assistant";
 import {
   BUILT_IN_XIAOYANG_IDS,
-  COMPUTER_USE_CLI_SNIPPETS,
   OPENCU_UPSTREAM,
   buildActionChainMarketplaceItem,
   buildComputerUseFallbackItem,
@@ -114,7 +111,15 @@ import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconT
 import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
-import { formatOpenCuCardMeta, resolveLiveOpenCuVersion } from "./openCuUiHelper";
+import { OpenCuZeroBurdenPanel } from "../../components/OpenCuZeroBurdenPanel";
+import {
+  createCuStatusRefreshCoalescer,
+  dispatchSetWindowMoveConsent,
+  formatOpenCuCardMeta,
+  resolveLiveOpenCuVersion,
+  type OpenCuRepairIntent,
+  type OpenCuStatusLike,
+} from "./openCuUiHelper";
 import {
   SdkPluginCenterSection,
   SdkPluginDetailView,
@@ -302,6 +307,7 @@ function persistCuStatusMap(map: ReadonlyMap<string, RpcResult<"cu.status">>): v
 
 let cachedCefStatus: CefRuntimeInstallStatus | null = loadPersistedCefStatus();
 const cachedCuStatusByHost = loadPersistedCuStatusMap();
+const desktopCuFollowUpCoalescer = createCuStatusRefreshCoalescer<RpcResult<"cu.status"> & OpenCuStatusLike>();
 let prewarmInflight: Promise<void> | null = null;
 
 function readCachedCefStatus(): CefRuntimeInstallStatus | null {
@@ -481,7 +487,9 @@ export function PluginsPane({
   const [cuStatusError, setCuStatusError] = useState<string | null>(null);
   const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
   const [cuSetupNote, setCuSetupNote] = useState<string | null>(null);
-  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
+  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | "consent" | null>(null);
+  const [windowMoveConsentFallbackByHost, setWindowMoveConsentFallbackByHost] = useState<Record<string, boolean>>({});
+  const [windowMoveConsentNotice, setWindowMoveConsentNotice] = useState<string | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const lastOpenedTriggerKeyRef = useRef<string | null>(null);
@@ -552,14 +560,17 @@ export function PluginsPane({
       }
       if (!silent) setCuBusy("status");
       try {
-        const res = await rpcCall(hostId, "cu.status", { includeDevices: true }, 12_000);
+        const params = (!silent ? { includeDevices: true, forceRefresh: true } : { includeDevices: true }) as {
+          includeDevices?: boolean;
+        };
+        const res = (await rpcCall(hostId, "cu.status", params, 12_000)) as (RpcResult<"cu.status"> & OpenCuStatusLike) | null;
         if (cuStatusSeqRef.current !== seq) return;
         if (!res || typeof res !== "object" || typeof res.platform !== "string") {
           setCuStatus(null);
           setCuStatusError("当前主机尚未升级到支持 OpenCU 的版本");
           return;
         }
-        const normalized: RpcResult<"cu.status"> = {
+        const normalized: RpcResult<"cu.status"> & OpenCuStatusLike = {
           ...res,
           sessions: Array.isArray(res.sessions) ? res.sessions : [],
           devices: Array.isArray(res.devices) ? res.devices : undefined,
@@ -567,6 +578,37 @@ export function PluginsPane({
         writeCachedCuStatus(hostId, normalized);
         setCuStatus((prev) => (isSameSerializedStatus(prev, normalized) ? prev : normalized));
         setCuStatusError(null);
+        if (normalized.refreshing === true) {
+          void desktopCuFollowUpCoalescer
+            .runForceRefresh(hostId, async () => {
+              const rawCall = rpcCall as unknown as (
+                to: string,
+                method: string,
+                p: Record<string, unknown>,
+                timeoutMs?: number,
+              ) => Promise<unknown>;
+              const fresh = (await rawCall(hostId, "cu.status", { includeDevices: true, forceRefresh: true }, 12_000)) as
+                | (RpcResult<"cu.status"> & OpenCuStatusLike)
+                | null;
+              if (!fresh || typeof fresh !== "object" || typeof fresh.platform !== "string") return null;
+              return {
+                ...fresh,
+                sessions: Array.isArray(fresh.sessions) ? fresh.sessions : [],
+                devices: Array.isArray(fresh.devices) ? fresh.devices : undefined,
+              };
+            })
+            .then((fresh) => {
+              if (cuStatusSeqRef.current !== seq) return;
+              if (fresh) {
+                writeCachedCuStatus(hostId, fresh);
+                setCuStatus((prev) => (isSameSerializedStatus(prev, fresh) ? prev : fresh));
+              } else {
+                setCuStatus((prev) =>
+                  prev && (prev as OpenCuStatusLike).refreshing ? ({ ...prev, refreshing: false } as RpcResult<"cu.status">) : prev,
+                );
+              }
+            });
+        }
       } catch (e) {
         if (cuStatusSeqRef.current !== seq) return;
         setCuStatus(null);
@@ -1210,6 +1252,71 @@ export function PluginsPane({
       toast(res.ok ? "OpenCU 环境诊断通过" : "OpenCU 环境诊断发现待处理项", !res.ok);
     } catch (e) {
       toast((e as Error).message || "OpenCU 环境诊断失败", true);
+    } finally {
+      setCuBusy(null);
+    }
+  };
+
+  const handleEnableAndReadyOpenCu = async () => {
+    if (!targetCuHostId || !targetCuHostOnline) {
+      toast("请先连接在线主机再开启桌面操控", true);
+      return;
+    }
+    const isEnabled = isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse;
+    if (!isEnabled) {
+      await handleToggleCuHostEnabled(true);
+    }
+    if (!cuStatus?.installed) {
+      await handleInstallOpenCuRuntime(false);
+      return;
+    }
+    const doc = await rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS).catch(() => null);
+    if (doc) {
+      setCuDoctor(doc);
+      if (!isRemoteCuHost && hasPendingCuSetup(doc)) {
+        await handleSetupOpenCu("all", true);
+        return;
+      }
+    }
+    await refreshCuStatus(targetCuHostId, true);
+  };
+
+  const handleRepairOpenCu = async (intent: OpenCuRepairIntent) => {
+    if (intent === "install" || intent === "update") {
+      await handleInstallOpenCuRuntime(true);
+    } else if (intent === "setup") {
+      await handleSetupOpenCu("all", true);
+    } else {
+      await handleDoctorOpenCu();
+      await refreshCuStatus(targetCuHostId, true);
+    }
+  };
+
+  const handleToggleWindowMoveConsent = async (next: boolean) => {
+    setCuBusy("consent");
+    try {
+      const rawCall = rpcCall as unknown as (
+        to: string,
+        method: string,
+        params: Record<string, unknown>,
+        timeoutMs?: number,
+      ) => Promise<unknown>;
+      const res = await dispatchSetWindowMoveConsent({
+        hostId: targetCuHostId,
+        hostOnline: targetCuHostOnline,
+        windowMoveConsentAlways: next,
+        callRpc: rawCall,
+      });
+      setWindowMoveConsentNotice(res.notice);
+      toast(res.notice, !res.ok && res.supported);
+      if (res.ok && typeof res.windowMoveConsentAlways === "boolean" && targetCuHostId) {
+        const confirmed = res.windowMoveConsentAlways;
+        setWindowMoveConsentFallbackByHost((prev) => ({ ...prev, [targetCuHostId]: confirmed }));
+        setCuStatus((prev) =>
+          prev ? ({ ...prev, windowMoveConsentAlways: confirmed } as RpcResult<"cu.status">) : prev,
+        );
+        void refreshCuStatus(targetCuHostId, true);
+      }
     } finally {
       setCuBusy(null);
     }
@@ -2340,297 +2447,50 @@ export function PluginsPane({
               上游仓库
             </PocketButton>
           </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <PocketCard>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>主机运行时状态</span>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  {hostDevices.length > 1 ? (
-                    <PocketSelect
-                      size="sm"
-                      ariaLabel="选择 OpenCU 目标主机"
-                      value={targetCuHostId}
-                      options={hostDevices.map((d) => ({
-                        value: d.id,
-                        label: d.name || d.id,
-                        badge: d.id === localHostId ? "本机" : d.online ? "在线" : "离线",
-                      }))}
-                      onValueChange={(id) => {
-                        setSelectedCuHostId(id);
-                        setCuDoctor(null);
-                      }}
-                    />
-                  ) : targetCuHost ? (
-                    <PocketBadge tone={targetCuHostOnline ? "mint" : "neutral"}>
-                      {targetCuHost.name || targetCuHost.id}{targetCuHostOnline ? " · 在线" : " · 离线"}
-                    </PocketBadge>
-                  ) : (
-                    <PocketBadge tone="neutral">未连接主机</PocketBadge>
-                  )}
-                  <PocketSwitch
-                    checked={isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse}
-                    disabled={busyIds.has("computer-use") || cuBusy !== null || (isRemoteCuHost && !targetCuHostOnline)}
-                    label="启用跨端桌面操控 (OpenCU)"
-                    onCheckedChange={(v) => void handleToggleCuHostEnabled(v)}
-                  />
-                </div>
-              </div>
-
-              {cuStatus ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)" }}>
-                  <div data-testid="opencu-runtime-badges" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <PocketBadge tone={cuStatus.installed ? "mint" : "neutral"}>
-                      {cuStatus.installed ? `已安装 v${resolveLiveOpenCuVersion(cuStatus, OPENCU_UPSTREAM.version)}` : "运行时未安装"}
-                    </PocketBadge>
-                    {cuStatus.runtimeMode === "pure-swift" ? <PocketBadge tone="mint">原生 Swift 引擎</PocketBadge> : null}
-                    {cuStatus.autoUpdateEnabled !== false && cuStatus.source !== "system" ? <PocketBadge tone="sky">自动跟随上游最新</PocketBadge> : null}
-                    {cuStatus.updateAvailable && cuStatus.latestVersion ? (
-                      <PocketBadge tone="warn">可更新至 v{cuStatus.latestVersion.replace(/^v+/i, "")}</PocketBadge>
-                    ) : null}
-                    <PocketBadge tone="neutral">{cuStatus.platform}/{cuStatus.arch}</PocketBadge>
-                    {cuStatus.backgroundControlSupported ? <PocketBadge tone="sky">后台控制</PocketBadge> : null}
-                    {cuStatus.agentDesktopSupported ? <PocketBadge tone="sky">虚拟桌面</PocketBadge> : null}
-                    {cuStatus.androidAdbAvailable ? <PocketBadge tone="sky">Android ADB</PocketBadge> : null}
-                    {Array.isArray(cuStatus.sessions) && cuStatus.sessions.length > 0 ? <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge> : null}
-                  </div>
-                  {cuStatus.installPath ? (
-                    <div className="mono truncate" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }} title={cuStatus.installPath}>
-                      {cuStatus.installPath}
-                    </div>
-                  ) : null}
-                  {cuStatus.note ? <div>{cuStatus.note}</div> : null}
-                </div>
-              ) : (
-                <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--faint)" }}>
-                  {!targetCuHostOnline ? "请先连接在线主机，再查看或安装 OpenCU 外部运行时。" : cuStatusError ? `状态查询提示：${cuStatusError}` : "正在检查主机 OpenCU 运行时状态…"}
-                </div>
-              )}
-
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <PocketButton
-                  size="sm"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void handleInstallOpenCuRuntime(Boolean(cuStatus?.installed))}
-                >
-                  <Download size={13} />
-                  {cuBusy === "install"
-                    ? "安装中…"
-                    : cuStatus?.updateAvailable && cuStatus?.latestVersion
-                      ? `一键更新至 v${cuStatus.latestVersion.replace(/^v+/i, "")}`
-                      : cuStatus?.installed
-                        ? "更新 OpenCU 运行时"
-                        : "安装 OpenCU 运行时"}
-                </PocketButton>
-                {cuStatus?.installed ? (
-                  <PocketButton
-                    size="sm"
-                    variant={cuNeedsSetup ? "primary" : "soft"}
-                    disabled={cuBusy !== null || !targetCuHostOnline}
-                    onClick={() => void handleSetupOpenCu("all", true)}
-                  >
-                    <Wrench size={13} />
-                    {cuBusy === "setup" ? "启动授权中…" : "权限授权 / Setup"}
-                  </PocketButton>
-                ) : null}
-                <PocketButton
-                  size="sm"
-                  variant="soft"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void handleDoctorOpenCu()}
-                >
-                  <Stethoscope size={13} />
-                  {cuBusy === "doctor" ? "诊断中…" : "环境诊断"}
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void refreshCuStatus(targetCuHostId, false)}
-                >
-                  <RefreshCw size={13} />
-                  刷新状态
-                </PocketButton>
-              </div>
-            </div>
-          </PocketCard>
-
-          {cuStatus?.installed && (cuStatus.platform === "macos" || cuStatus.platform === "windows" || cuNeedsSetup) ? (
-            <PocketCard soft>
-              <div data-testid="opencu-setup-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                    {cuNeedsSetup ? <ShieldAlert size={14} style={{ color: "var(--accent-text)" }} /> : <ShieldCheck size={14} style={{ color: "var(--mint-text)" }} />}
-                    权限授权与初始化 (Setup)
-                  </span>
-                  <PocketBadge tone={cuNeedsSetup ? "warn" : "mint"}>
-                    {cuNeedsSetup ? "等待系统授权 · 自动检测中" : "权限已就绪"}
-                  </PocketBadge>
-                </div>
-                <div style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
-                  {cuSetupNote ||
-                    (cuStatus.platform === "macos"
-                      ? "请在系统设置中为 OpenCU.app 开启「辅助功能」和「屏幕录制」，点击下方按钮即可打开授权。"
-                      : cuStatus.platform === "windows"
-                        ? "如需使用 Windows 独立虚拟桌面隔离操控，点击下方按钮执行一次性 Agent Desktop UAC 初始化向导。"
-                        : "请结合下方环境诊断结果完成系统权限设置。")}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <PocketButton
-                    size="sm"
-                    variant={cuNeedsSetup ? "primary" : "soft"}
-                    disabled={cuBusy !== null || !targetCuHostOnline}
-                    onClick={() => void handleSetupOpenCu("all", true)}
-                  >
-                    <Wrench size={12.5} />
-                    {cuBusy === "setup" ? "正在启动…" : "一键运行 Setup 并打开授权"}
-                  </PocketButton>
-                  {cuStatus.platform === "macos" ? (
-                    <>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("accessibility", true)}
-                      >
-                        打开辅助功能设置
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("screen_recording", true)}
-                      >
-                        打开屏幕录制设置
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={cuBusy !== null || !targetCuHostOnline}
-                        onClick={() => void handleSetupOpenCu("reveal_app", true)}
-                      >
-                        <FolderSearch size={12.5} />
-                        Finder 定位 OpenCU.app
-                      </PocketButton>
-                    </>
-                  ) : null}
-                  {cuStatus.platform === "windows" ? (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      disabled={cuBusy !== null || !targetCuHostOnline}
-                      onClick={() => void handleSetupOpenCu("agent_desktop", true)}
-                    >
-                      初始化 Agent Desktop
-                    </PocketButton>
-                  ) : null}
-                </div>
-              </div>
-            </PocketCard>
-          ) : null}
-
-          {cuDoctor ? (
-            <PocketCard>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                    环境诊断结果
-                  </span>
-                  <PocketBadge tone={cuDoctor.ok ? "mint" : "warn"}>
-                    {cuDoctor.ok ? "全部通过" : "存在待处理项"}
-                  </PocketBadge>
-                </div>
-                {(Array.isArray(cuDoctor.checks) ? cuDoctor.checks : []).map((chk) => (
-                  <div
-                    key={chk.id}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 3,
-                      padding: "7px 9px",
-                      borderRadius: 8,
-                      background: "var(--surface-2)",
-                      border: "1px solid var(--divider)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                        {chk.label}
-                      </span>
-                      <PocketBadge tone={chk.status === "ok" ? "mint" : chk.status === "warn" ? "warn" : "blush"}>
-                        {chk.status === "ok" ? "正常" : chk.status === "warn" ? "提示" : "需修复"}
-                      </PocketBadge>
-                    </div>
-                    <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>{chk.detail}</span>
-                    {chk.fix ? (
-                      <code className="mono" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--accent-text)", overflowWrap: "anywhere" }}>
-                        {chk.fix}
-                      </code>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            </PocketCard>
-          ) : null}
-
-          <details className="mkt-detail-fold" data-testid="opencu-cli-snippets-details">
-            <summary className="mkt-detail-fold-summary">命令行参考</summary>
-            <div className="mkt-detail-fold-body">
-              {COMPUTER_USE_CLI_SNIPPETS.map((snippet) => {
-                const copied = copiedSnippetId === snippet.id;
-                return (
-                  <div
-                    key={snippet.id}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      background: "var(--surface-2)",
-                      border: "1px solid var(--divider)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                        {snippet.label}
-                      </span>
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
-                      >
-                        {copied ? <Check size={12} /> : <Copy size={12} />}
-                        {copied ? "已复制" : "复制"}
-                      </PocketButton>
-                    </div>
-                    <code
-                      className="mono"
-                      style={{
-                        fontSize: "calc(11.5px * var(--ts, 1))",
-                        color: "var(--ink)",
-                        background: "var(--surface)",
-                        border: "1px solid var(--divider)",
-                        borderRadius: 6,
-                        padding: "5px 8px",
-                        overflowWrap: "anywhere",
-                      }}
-                    >
-                      {snippet.command}
-                    </code>
-                    <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>{snippet.note}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </details>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => closeDetailView(true)}>
-              返回扩展市场
-            </PocketButton>
-          </div>
-        </div>
+          <OpenCuZeroBurdenPanel
+            hostDevices={hostDevices.map((d) => ({
+              id: d.id,
+              name: d.name || d.id,
+              online: Boolean(d.online),
+              isLocal: d.id === localHostId,
+            }))}
+            targetHostId={targetCuHostId}
+            targetHostName={targetCuHost?.name || targetCuHostId}
+            targetHostOnline={targetCuHostOnline}
+            checked={isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse}
+            toggleDisabled={busyIds.has("computer-use") || cuBusy !== null || (isRemoteCuHost && !targetCuHostOnline)}
+            cuStatus={cuStatus as OpenCuStatusLike | null}
+            cuStatusError={cuStatusError}
+            cuDoctor={cuDoctor}
+            doctorChecks={cuDoctor && Array.isArray(cuDoctor.checks) ? cuDoctor.checks : []}
+            activeSessionCount={cuStatus && Array.isArray(cuStatus.sessions) ? cuStatus.sessions.length : 0}
+            cuNeedsSetup={cuNeedsSetup}
+            cuSetupNote={cuSetupNote}
+            cuBusy={cuBusy}
+            windowMoveConsentFallback={
+              targetCuHostId && typeof windowMoveConsentFallbackByHost[targetCuHostId] === "boolean"
+                ? windowMoveConsentFallbackByHost[targetCuHostId]
+                : undefined
+            }
+            windowMoveConsentNotice={windowMoveConsentNotice}
+            copiedSnippetId={copiedSnippetId}
+            setupCardTestId="opencu-setup-card"
+            onSelectHost={(id) => {
+              setSelectedCuHostId(id);
+              setCuDoctor(null);
+              setWindowMoveConsentNotice(null);
+            }}
+            onToggleEnabled={(v) => void handleToggleCuHostEnabled(v)}
+            onEnableAndReady={() => void handleEnableAndReadyOpenCu()}
+            onRepair={(intent) => void handleRepairOpenCu(intent)}
+            onInstallOrUpdate={() => void handleInstallOpenCuRuntime(Boolean(cuStatus?.installed))}
+            onSetup={(action, openSettings) => void handleSetupOpenCu(action, openSettings)}
+            onDoctor={() => void handleDoctorOpenCu()}
+            onRefreshStatus={() => void refreshCuStatus(targetCuHostId, false)}
+            onToggleWindowMoveConsent={(next) => void handleToggleWindowMoveConsent(next)}
+            onCopySnippet={(id, command) => void handleCopySnippet(id, command)}
+            onBack={() => closeDetailView(true)}
+          />
         </div>
       ) : null}
 
