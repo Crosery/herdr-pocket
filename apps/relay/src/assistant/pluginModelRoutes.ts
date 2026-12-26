@@ -61,6 +61,14 @@ function parseDraftRequest(body: Record<string, unknown> | null | undefined): Pl
 export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promise<boolean> {
   const { req, res, path, catalogService, capabilityLearner, readJson, sendJson, sendError } = deps;
 
+  const learningFor = (pluginId: string) => {
+    const saved = capabilityLearner.getPluginLearning(pluginId);
+    if (!catalogService.isInherited(pluginId)) return saved;
+    const catalog = catalogService.getCatalog(pluginId);
+    const profiles = catalog ? capabilityLearner.buildPreviewProfiles(pluginId, catalog) : [];
+    return { ...saved, profiles, usage: [], updatedAt: catalog?.fetchedAt ?? 0 };
+  };
+
   const modelsMatch = PLUGIN_MODELS_ROUTE_RE.exec(path);
   if (modelsMatch) {
     const pluginId = modelsMatch[1]!;
@@ -72,7 +80,7 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
     if (req.method === "GET") {
       const stale = catalogService.isStale(pluginId);
       if (stale) catalogService.refreshIfStale(pluginId);
-      const learning = capabilityLearner.getPluginLearning(pluginId);
+      const learning = learningFor(pluginId);
       const payload: PluginModelsApiResponse = {
         pluginId,
         catalog: catalogService.getCatalog(pluginId),
@@ -90,7 +98,7 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
       const draft = parseDraftRequest(rawBody);
       try {
         const fetched = await catalogService.fetchModelsWithMeta(pluginId, { draft, force: true });
-        const learning = capabilityLearner.getPluginLearning(pluginId);
+        const learning = learningFor(pluginId);
         // Ephemeral unsaved draft previews NEVER mutate persisted learning state or assistant memory.
         // Non-ephemeral fetches skip re-profiling when `onCatalogUpdated` already profiled once.
         const profiles = fetched.ephemeral
@@ -126,7 +134,7 @@ export async function handlePluginModelRoutes(deps: PluginModelRouteDeps): Promi
   if (learningMatch) {
     const pluginId = learningMatch[1]!;
     if (req.method === "GET") {
-      sendJson(res, HTTP_OK, capabilityLearner.getPluginLearning(pluginId));
+      sendJson(res, HTTP_OK, learningFor(pluginId));
       return true;
     }
     if (req.method === "DELETE") {

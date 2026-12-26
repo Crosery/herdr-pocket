@@ -41,8 +41,8 @@ import {
   normalizeTeaHouseEnabled,
   normalizeTeaRelayBaseUrl,
   parseLiveAvatarRigConfig,
-  sanitizeDecisionBackendConfig,
-  sanitizeViewerActivityFrame,
+  sanitizeDecisionBackendConfig, sanitizeViewerActivityFrame,
+  privateRpcPayload, safePrivateRpcError,
   ActionChainValidationError,
   type DecisionBackendConfig,
   pairLink,
@@ -366,8 +366,8 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setEnabled", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
-const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setEnabled", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
+const MUTATING = new Set(["agent.operatorMessage", "agent.peerMessage", "terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "session.wake", "restore.resume", "restore.dismiss", "restore.settings.set", "subagent.send", "session.rewind", "tools.update", "tools.setAutoUpdate", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "assistant.service.register", "assistant.service.restart", "assistant.service.stop"]);
+const VIEWER_ONLY_RPC = new Set(["cu.install", "cu.setup", "cu.setEnabled", "cu.setWindowMoveConsent", "cu.takeover", "cu.resume", "cu.stop", "tools.setAutoUpdate", "assistant.service.list", "assistant.service.register", "assistant.service.restart", "assistant.service.logs", "assistant.service.stop"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
   "agent.create": 100_000,
@@ -746,14 +746,14 @@ export class Relay {
     });
     this.pluginCapabilityLearner = new PluginCapabilityLearner({
       store: this.store, memoryStore: this.memoryMesh, log: this.log,
-      getDefaultModel: (pluginId) => { const m = this.config.getPluginConfigRaw(pluginId).values.model; return typeof m === "string" ? m : undefined; },
+      getDefaultModel: (pluginId) => { const m = this.config.getEffectivePluginConfig(pluginId).values.model; return typeof m === "string" ? m : undefined; },
     });
     this.assistantPluginRuntime = new AssistantPluginRuntime({
-      mediaStore: this.assistantMediaStore, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+      mediaStore: this.assistantMediaStore, getPluginConfig: (pluginId) => this.config.getEffectivePluginConfig(pluginId),
       onToolOutcome: (ev) => { this.pluginCapabilityLearner.recordPluginToolOutcome(ev); },
     });
     this.pluginModelCatalog = new PluginModelCatalogService({
-      store: this.store, getPluginConfig: (pluginId) => this.config.getPluginConfigRaw(pluginId),
+      store: this.store, getPluginConfig: (pluginId) => this.config.getEffectivePluginConfig(pluginId),
       getEnabledPlugins: () => this.assistant?.settings().plugins ?? {}, hasLearnedProfiles: (id) => this.pluginCapabilityLearner.hasProfiles(id),
       pluginRuntime: this.assistantPluginRuntime, log: this.log,
       ...(opts.pluginModelFetchImpl ? { fetchImpl: opts.pluginModelFetchImpl } : {}),
@@ -772,11 +772,11 @@ export class Relay {
       attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
       pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
-      learnedPluginModelsContext: (ep) => this.pluginCapabilityLearner.buildLearnedPluginModelsContext(ep),
+      learnedPluginModelsContext: (ep) => this.pluginCapabilityLearner.buildLearnedPluginModelsContext(
+        Object.fromEntries(Object.entries(ep).filter(([id, enabled]) => enabled && !this.config.getEffectivePluginConfig(id).inheritedFromAssistant))),
       actionChainSecrets: {
         getKey: () => this.config.getActionChainApiKey(), setKey: (plain) => this.config.sealActionChainApiKey(plain),
-        listAssistantModels: () => this.config.listAssistantDecisionCandidates(),
-        getProviderKey: (providerId) => this.config.getAssistantProviderApiKey(providerId),
+        resolveAssistantBackend: (backend) => this.config.resolveAssistantDecision(backend),
       },
       llm: this.buildLlm(), subLlm: this.buildSubLlm(), executionMode: this.eff.executionMode,
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
@@ -4013,7 +4013,7 @@ export class Relay {
     const from = p.from === "relay" ? "assistant" : (this.store.getDevice(p.from)?.name ?? p.from);
     const to = this.store.getDevice(p.target)?.name ?? p.target;
     const errCode = error && typeof error.code === "string" && error.code ? error.code : "internal";
-    const errMsg = error && typeof error.message === "string" ? error.message.slice(0, 200) : "";
+    const errMsg = error && !privateRpcPayload(p.method) && typeof error.message === "string" ? error.message.slice(0, 200) : "";
     this.events.record({
       kind: "rpc",
       level: error ? (errCode === "internal" || errCode === "timeout" || errCode === "offline" ? "warn" : "info") : "info",
@@ -6222,7 +6222,7 @@ export class Relay {
         if (!p || p.target !== conn.device.id || p.targetConn !== conn) return;
         clearTimeout(p.timer);
         this.pending.delete(frame.id);
-        const error = normalizeRpcError(frame.error);
+        const error = safePrivateRpcError(p.method, p.params, normalizeRpcError(frame.error));
         this.rpcEvent(p, error);
         if ("resolve" in p.caller) {
           if (error) p.caller.reject(new HostCallError(error));
@@ -7377,7 +7377,7 @@ function plainEvent(m: string): EventInput {
 }
 function safeFrameId(id: unknown): string { return typeof id === "string" ? id : typeof id === "number" && Number.isFinite(id) ? String(id) : ""; }
 function rpcSummary(method: string, params: unknown): Record<string, unknown> | undefined {
-  if (method === "agent.operatorMessage" || method === "agent.peerMessage" || !params || typeof params !== "object") return undefined;
+  if (privateRpcPayload(method) || !params || typeof params !== "object") return undefined;
   const p = params as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];

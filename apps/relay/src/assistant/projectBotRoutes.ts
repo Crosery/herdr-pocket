@@ -259,7 +259,7 @@ export async function handleProjectBotRoutes(deps: ProjectBotRouteDeps): Promise
     else if (err instanceof ProjectBotStoreError) {
       sendJson(res, err.status, { error: { code: err.code, message: err.message }, ...(err.details ?? {}) });
     } else {
-      sendError(res, HTTP_INTERNAL, "internal", err instanceof Error ? err.message : "项目经理服务处理失败");
+      sendError(res, HTTP_INTERNAL, "internal", "项目服务处理失败，请稍后重试");
     }
     return true;
   }

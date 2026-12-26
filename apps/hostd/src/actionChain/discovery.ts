@@ -26,7 +26,7 @@ import {
   resolveEndpointUrl,
 } from "./decisionBackend.ts";
 
-const DEFAULT_GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
+import { DEFAULT_GEMINI_DECISIONS_URL, matchesDecisionEndpoint, resolveDecisionEnvAuth } from "./decisionCredentials.ts";
 const DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-2";
 const LOCAL_SYSTEMONE_PROBE_URL = "http://127.0.0.1:8090";
 const LOCAL_SYSTEMONE_PROBE_TIMEOUT_MS = 250;
@@ -557,35 +557,22 @@ export function resolveLocalActionChainApiKey(
   if (opts?.apiKey?.trim()) {
     return { apiKey: opts.apiKey.trim(), authMode: "synced_key" };
   }
+  const none = { apiKey: "", authMode: "none" };
+  if (!backend || backend.localAuthSource?.startsWith("assistant:")) return none;
   const env = buildEffectiveEnv(opts);
-  if (backend?.apiKeyEnv && env[backend.apiKeyEnv]?.trim()) {
-    return { apiKey: env[backend.apiKeyEnv]!.trim(), authMode: `env:${backend.apiKeyEnv}` };
+  const src = backend.localAuthSource?.trim();
+  if (!src || src.startsWith("env:")) return resolveDecisionEnvAuth(backend, env);
+  if (!src.startsWith("omp:") && !src.startsWith("pi:")) return none;
+  const matched = scanHarnessProviders(opts?.homeDir ?? os.homedir(), env)
+    .find(p => p.source + ":" + p.providerName === src);
+  if (!matched?.apiKey || (backend.apiKeyEnv && matched.apiKeyEnv !== backend.apiKeyEnv)) return none;
+  if (!matched.models.some(model => (!backend.model || model.id === backend.model) &&
+      inferDecisionProtocol(matched, model.id) === backend.provider)) return none;
+  // A local discovery lookup may have only a label. A network request always has an endpoint.
+  if (backend.baseUrl || backend.provider === "gemini_decisions") {
+    if (!matchesDecisionEndpoint(backend, { provider: backend.provider, baseUrl: matched.baseUrl }, env)) return none;
   }
-
-  const homeDir = opts?.homeDir ?? os.homedir();
-  const src = backend?.localAuthSource?.trim();
-  if (src) {
-    if (src.startsWith("env:")) {
-      const varName = src.slice(4).trim();
-      if (varName && env[varName]?.trim()) {
-        return { apiKey: env[varName]!.trim(), authMode: `env:${varName}` };
-      }
-    } else if (src.startsWith("omp:") || src.startsWith("pi:")) {
-      const [prefix, providerName] = [src.slice(0, src.indexOf(":")), src.slice(src.indexOf(":") + 1)];
-      const providers = scanHarnessProviders(homeDir, env);
-      const matched = providers.find((p) => p.source === prefix && p.providerName === providerName && p.apiKey);
-      if (matched?.apiKey) {
-        return { apiKey: matched.apiKey, authMode: src };
-      }
-    }
-  }
-
-  if (backend?.provider === "gemini_decisions") {
-    if (env.GEMINI_API_KEY?.trim()) return { apiKey: env.GEMINI_API_KEY.trim(), authMode: "env:GEMINI_API_KEY" };
-    if (env.GOOGLE_API_KEY?.trim()) return { apiKey: env.GOOGLE_API_KEY.trim(), authMode: "env:GOOGLE_API_KEY" };
-  }
-
-  return { apiKey: "", authMode: "none" };
+  return { apiKey: matched.apiKey, authMode: src };
 }
 
 export async function probeHostActionChainBackend(

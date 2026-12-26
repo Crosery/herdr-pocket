@@ -17,7 +17,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
 import {
-  getDefaultAssistantPluginRuntime,
+  getDefaultAssistantPluginRuntime, redactPluginSecrets, redactPluginSecretsDeep,
   type AssistantPluginRuntime,
 } from "./pluginRuntime.ts";
 import {
@@ -1694,15 +1694,11 @@ export async function executePluginTool(
       fireActionChainCancel();
       throw new Error("cancelled");
     }
-    const runPromise = deps.callHost<ActionChainRunResult>(
-      id,
-      "actionChain.run",
-      rpcPayload,
-      rpcTimeoutMs,
-    );
+    const secrets = deps.actionChainApiKey ? [deps.actionChainApiKey] : [];
     let onAbort: (() => void) | undefined;
     let res: ActionChainRunResult;
     try {
+      const runPromise = deps.callHost<ActionChainRunResult>(id, "actionChain.run", rpcPayload, rpcTimeoutMs);
       res = await (signal
         ? new Promise<ActionChainRunResult>((resolve, reject) => {
             onAbort = () => {
@@ -1718,6 +1714,9 @@ export async function executePluginTool(
             runPromise.then(resolve, reject);
           })
         : runPromise);
+      res = redactPluginSecretsDeep(res, secrets);
+    } catch (err) {
+      throw new Error(redactPluginSecrets(err instanceof Error ? err.message : String(err), secrets));
     } finally {
       if (onAbort && signal) {
         signal.removeEventListener("abort", onAbort);

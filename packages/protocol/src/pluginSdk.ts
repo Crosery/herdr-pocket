@@ -116,7 +116,15 @@ export interface AssistantPluginFetchResponse {
   bytes: () => Promise<Uint8Array>;
 }
 
-export interface AssistantPluginHealth {
+/** Safe UI metadata only. The relay resolves inherited credentials at call time. */
+export interface AssistantPluginInheritanceView {
+  inheritedFromAssistant?: boolean;
+  effectiveProviderLabel?: string;
+}
+
+export interface AssistantPluginHealth extends AssistantPluginInheritanceView {
+  repairAction?: "configure_plugin" | "enable_dependency" | "enable_opencu" | "install_opencu";
+  dependencyId?: string;
   ok: boolean;
   state: "ready" | "needs_config" | "error";
   message: string;
@@ -210,7 +218,7 @@ export interface AssistantPluginSecretView {
 }
 
 /** Wire-safe masked plugin parameter view (plaintext secrets never leave the relay). */
-export interface AssistantPluginConfigView {
+export interface AssistantPluginConfigView extends AssistantPluginInheritanceView {
   values: Record<string, string | number | boolean>;
   secrets: Record<string, AssistantPluginSecretView>;
   health?: AssistantPluginHealth;
@@ -1050,56 +1058,4 @@ export function resolveMarketplaceItemAudience(item: {
   return "assistant";
 }
 
-export type PluginReadinessTone = "mint" | "sky" | "warn" | "blush" | "neutral";
-
-export interface PluginReadinessSummary {
-  state: "ready" | "fallback" | "needs_config" | "needs_dep" | "disabled";
-  label: string;
-  tone: PluginReadinessTone;
-}
-
-/**
- * Pure SSOT readiness badge resolver shared by Desktop & Mobile Plugin Center.
- * Never uses retired UI copy.
- */
-export function resolveAssistantPluginReadiness(
-  entry: OfficialAssistantPluginCatalogEntry,
-  enabled: boolean,
-  configView: AssistantPluginConfigView | undefined,
-  enabledPlugins: Partial<Record<string, boolean>>,
-): PluginReadinessSummary {
-  if (!enabled) {
-    return { state: "disabled", label: "未启用", tone: "neutral" };
-  }
-  const missingDeps = (entry.requires ?? []).filter((depId) => enabledPlugins[depId] !== true);
-  if (missingDeps.length > 0) {
-    if (entry.supportsLocalFallback) {
-      return { state: "fallback", label: "本地兜底就绪", tone: "sky" };
-    }
-    return { state: "needs_dep", label: "需联动启用", tone: "blush" };
-  }
-  if (configView?.health?.state === "error") {
-    return { state: "needs_config", label: "连接异常", tone: "blush" };
-  }
-  const requiredFields = (entry.configFields ?? []).filter((f) => f.required);
-  if (requiredFields.length > 0) {
-    const missingRequired = requiredFields.some((f) => {
-      if (f.type === "secret") {
-        return configView?.secrets?.[f.key]?.set !== true;
-      }
-      const val = configView?.values?.[f.key];
-      return val === undefined || val === null || String(val).trim() === "";
-    });
-    if (missingRequired) {
-      return { state: "needs_config", label: "待填参数", tone: "warn" };
-    }
-  }
-  if (configView?.health) {
-    if (configView.health.state === "needs_config") {
-      return entry.supportsLocalFallback
-        ? { state: "fallback", label: "本地兜底就绪", tone: "sky" }
-        : { state: "needs_config", label: "待填参数", tone: "warn" };
-    }
-  }
-  return { state: "ready", label: "已就绪", tone: "mint" };
-}
+export * from "./pluginReadiness.ts";

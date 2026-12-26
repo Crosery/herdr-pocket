@@ -28,6 +28,7 @@ import {
 import type {
   AcpFallbackCandidate,
   ActionChainDiscoveredModel,
+  DecisionBackendConfig,
   AssistantAcpConfig,
   AssistantConfigChange,
   AssistantConfigView,
@@ -59,6 +60,11 @@ import { RESERVED, urlOk } from "../config.ts";
 import type { Store } from "../store.ts";
 import { isBlockedIp } from "./plugins.ts";
 import type { LlmTarget } from "./llm.ts";
+import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
+import {
+  assistantDecision, CLOUD_MEDIA_PLUGINS, decisionBinding, pluginBinding,
+  resolveMediaConfig, trustedAssistantTarget, type AssistantDecisionAccess,
+} from "./pluginInheritance.ts";
 import type { LiveConfig } from "./live.ts";
 import type { PromptEdit } from "./prompts.ts";
 import { MOSS_DEFAULTS, REALTIME_DEFAULTS } from "./providers.ts";
@@ -127,6 +133,7 @@ interface SavedProvider {
   key?: Sealed;
   /** The address (origin) the key was given for: it is never sent anywhere else. */
   keyFor?: string;
+  pluginKeyFor?: string;
 }
 
 interface SavedVoice {
@@ -502,6 +509,26 @@ export class ConfigStore {
     this.store = store;
     this.sealer = sealer;
     this.base = base;
+    // Migrate old phone credentials once, before the first edit. A bare origin alone cannot
+    // authorize a server-only tenant path that the phone never persisted.
+    const s = this.saved();
+    let migrated = false;
+    for (const [id, row] of Object.entries(s.providers)) {
+      if (!row?.key || row.pluginKeyFor !== undefined || row.deleted) continue;
+      const base = this.base.targets.find(t => t.provider === id);
+      const url = row.baseUrl ?? base?.baseUrl;
+      const origin = originOf(url);
+      const known = row.baseUrl || url === origin || url === origin + "/v1" || url === origin + "/v1beta";
+      row.pluginKeyFor = known && origin && row.keyFor === origin ? pluginBinding({ ...base, ...row }) : "";
+      migrated = true;
+    }
+    if (migrated) store.putSetting(CONFIG_KEY, s);
+    // Pin legacy dedicated keys before any settings edit can change their original destination.
+    const legacy = store.getSetting<Sealed & { boundTo?: string }>("assistant.action_chain_api_key_sealed");
+    if (legacy?.iv && !legacy.boundTo) {
+      const boundTo = decisionBinding(store.getSetting<DecisionBackendConfig>("assistant.action_chain_backend"));
+      store.putSetting("assistant.action_chain_api_key_sealed", { ...legacy, boundTo });
+    }
   }
 
   onConnectorConnected(listener: ConnectorConnectedListener): () => void {
@@ -532,104 +559,55 @@ export class ConfigStore {
     if (trimmed.length > 512 || /\s/.test(trimmed)) {
       throw new ConfigError(400, "bad_request", "行动链 API Key 格式无效（不能包含空白或过长）");
     }
-    this.store.putSetting(keyName, this.sealer.seal(trimmed));
+    const boundTo = decisionBinding(this.store.getSetting<DecisionBackendConfig>("assistant.action_chain_backend"));
+    this.store.putSetting(keyName, { ...this.sealer.seal(trimmed), boundTo });
   }
 
-  getActionChainApiKey(): { hasKey: boolean; preview?: string; secret?: string } {
-    const raw = this.store.getSetting<Sealed | null>("assistant.action_chain_api_key_sealed");
+  getActionChainApiKey(): { hasKey: boolean; preview?: string; secret?: string; boundTo?: string } {
+    const raw = this.store.getSetting<(Sealed & { boundTo?: string }) | null>("assistant.action_chain_api_key_sealed");
     if (!raw || typeof raw !== "object" || typeof raw.iv !== "string" || typeof raw.data !== "string") {
       return { hasKey: false };
     }
     const secret = this.sealer.open(raw);
     if (!secret) return { hasKey: false };
     const preview = secret.length > 8 ? `${secret.slice(0, 3)}…${secret.slice(-4)}` : "已设置";
-    return { hasKey: true, preview, secret };
+    return { hasKey: true, preview, secret, boundTo: raw.boundTo };
+  }
+
+  /** Only the selected cloud model is eligible; never scan fallback, deleted or other providers. */
+  private currentPluginProvider() {
+    const s = this.saved();
+    const selected = (s.models ?? this.base.targets)[0];
+    if (!selected || s.executionMode === "acp") return;
+    const row = this.providers(s, []).get(selected.provider);
+    if (!row?.target || row.issue || (s.providers[selected.provider]?.key && row.view.key.from !== "phone")) return;
+    const server = this.base.targets.find(t => t.provider === selected.provider);
+    const binding = row.view.key.from === "phone"
+      ? s.providers[selected.provider]?.pluginKeyFor
+      : server && pluginBinding(server);
+    return trustedAssistantTarget({ ...row.target, model: selected.model }, binding);
+  }
+
+  resolveAssistantDecision(backend?: DecisionBackendConfig | null): AssistantDecisionAccess | undefined {
+    if (this.store.getSetting("assistant.action_chain_api_key_sealed")) return;
+    return assistantDecision(this.currentPluginProvider(), backend);
   }
 
   getAssistantProviderApiKey(providerId: string): string | undefined {
-    const target = providerId.trim().toLowerCase();
-    if (!target) return undefined;
-    const s = this.saved();
-    const providers = this.providers(s, []);
-    const direct = providers.get(providerId.trim());
-    if (direct?.target?.apiKey) return direct.target.apiKey;
-    for (const [id, entry] of providers.entries()) {
-      if (!entry.target?.apiKey) continue;
-      if (id.toLowerCase() === target) return entry.target.apiKey;
-      if (
-        (target === "gemini" || target === "google") &&
-        (entry.view.protocol === "gemini" ||
-          /gemini|google/i.test(id) ||
-          /gemini|google/i.test(entry.view.label ?? "") ||
-          /googleapis\.com/i.test(entry.view.baseUrl))
-      ) {
-        return entry.target.apiKey;
-      }
-    }
+    const target = this.currentPluginProvider();
+    if (target && (target.provider === providerId || (target.gemini && providerId === "gemini"))) return target.apiKey;
     return undefined;
   }
 
   listAssistantDecisionCandidates(): ActionChainDiscoveredModel[] {
-    const s = this.saved();
-    const providers = this.providers(s, []);
-    const out: ActionChainDiscoveredModel[] = [];
-    const seen = new Set<string>();
-    const decisionModelRe = /(?:decision|systemone|startlux|mai-ui|ui-tars|fara|holo)/i;
-
-    for (const [id, entry] of providers.entries()) {
-      if (!entry.target?.apiKey) continue;
-      const isGoogle =
-        entry.view.protocol === "gemini" ||
-        /gemini|google/i.test(id) ||
-        /googleapis\.com/i.test(entry.view.baseUrl);
-      if (isGoogle && !seen.has("assistant:gemini")) {
-        seen.add("assistant:gemini");
-        const cleanBase =
-          entry.view.baseUrl && /googleapis\.com/i.test(entry.view.baseUrl)
-            ? "https://generativelanguage.googleapis.com/v1beta/decisions"
-            : entry.view.baseUrl || "https://generativelanguage.googleapis.com/v1beta/decisions";
-        out.push({
-          id: `assistant:${id}:gemini-decision-2`,
-          label: "Google Gemini Decision 2（复用小羊密钥）",
-          source: "assistant",
-          sourceLabel: `小羊已接 · ${entry.view.label || id}`,
-          provider: "gemini_decisions",
-          model: "gemini-decision-2",
-          baseUrl: cleanBase,
-          localAuthSource: `assistant:${id}`,
-          bypassProxy: false,
-          supportsImages: true,
-          ready: true,
-          authHint: `复用中继已加密保存的「${entry.view.label || id}」密钥`,
-        });
-      }
-    }
-
-    const configuredModels = s.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model }));
-    for (const m of configuredModels) {
-      if (!decisionModelRe.test(m.model)) continue;
-      const entry = providers.get(m.provider);
-      if (!entry?.target?.apiKey || !entry.view.baseUrl) continue;
-      const key = `assistant:${m.provider}:${m.model}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const isGemini = entry.view.protocol === "gemini" || /gemini-decision/i.test(m.model);
-      out.push({
-        id: key,
-        label: m.model,
-        source: "assistant",
-        sourceLabel: `小羊已接 · ${entry.view.label || m.provider}`,
-        provider: isGemini ? "gemini_decisions" : "openai_json",
-        model: m.model,
-        baseUrl: entry.view.baseUrl,
-        localAuthSource: `assistant:${m.provider}`,
-        bypassProxy: !isGemini,
-        supportsImages: isGemini,
-        ready: true,
-        authHint: `复用中继已加密保存的「${entry.view.label || m.provider}」密钥`,
-      });
-    }
-    return out;
+    const access = assistantDecision(this.currentPluginProvider());
+    if (!access || access.backend.provider === "mock") return [];
+    const { provider, model, baseUrl, localAuthSource, supportsImages, bypassProxy } = access.backend;
+    return [{
+      id: `${localAuthSource}:${model}`, label: model!, model: model!, provider, baseUrl,
+      source: "assistant", sourceLabel: access.effectiveProviderLabel, localAuthSource, supportsImages,
+      bypassProxy, ready: true, authHint: "复用当前助理模型服务的密钥",
+    }];
   }
 
   // ---------------------------------------------------------------------------
@@ -1002,6 +980,7 @@ export class ConfigStore {
     }
     if (p.baseUrl !== undefined) {
       const u = text(p.baseUrl, 300)?.replace(/\/+$/, "");
+      if (u && u !== p.baseUrl.trim().replace(/\/+$/, "")) throw new ConfigError(400, "bad_request", "服务地址过长或包含非法字符。");
       if (!u || !urlOk(u, ["http:", "https:"])) throw new ConfigError(400, "bad_request", "地址要以 http:// 或 https:// 开头。");
       o.baseUrl = u;
       said.push("address");
@@ -1015,16 +994,20 @@ export class ConfigStore {
     if (p.apiKey === null) {
       delete o.key;
       delete o.keyFor;
+      delete o.pluginKeyFor;
       said.push("phone key removed");
     } else if (typeof p.apiKey === "string" && p.apiKey.trim()) {
       const key = p.apiKey.trim();
       if (key.length > 500 || /\s/.test(key)) throw new ConfigError(400, "bad_request", "密钥里不能有空格，也不能太长。");
       o.key = this.sealer.seal(key);
       o.keyFor = where;
+      const base = this.base.targets.find(t => t.provider === id);
+      o.pluginKeyFor = pluginBinding({ protocol: "openai", ...base, ...o });
       said.push("key replaced");
     } else if (o.key && o.keyFor !== where) {
       delete o.key;
       delete o.keyFor;
+      delete o.pluginKeyFor;
       said.push("phone key dropped: new address");
     }
     if (isNew && (!o.protocol || !o.baseUrl)) throw new ConfigError(400, "bad_request", "新加的服务商要写协议和地址。");
@@ -1291,6 +1274,14 @@ export class ConfigStore {
     };
   }
 
+  getEffectivePluginConfig(pluginId: string): PluginRuntimeConfigSlice {
+    const raw = this.getPluginConfigRaw(pluginId);
+    if (!CLOUD_MEDIA_PLUGINS.some(id => id === pluginId) || raw.secrets.apiKey || raw.values.baseUrl || raw.values.model) return raw;
+    // An unreadable explicit seal must not silently switch billing to the assistant.
+    if (this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY)?.[pluginId]?.secrets.apiKey) return raw;
+    return resolveMediaConfig(pluginId, raw, this.currentPluginProvider());
+  }
+
   getPluginConfigView(pluginId: string): AssistantPluginConfigView {
     const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
     const entry = saved[pluginId];
@@ -1310,9 +1301,12 @@ export class ConfigStore {
         values[field.key] = field.defaultValue;
       }
     }
+    const effective = this.getEffectivePluginConfig(pluginId);
     return {
-      values,
-      secrets,
+      values, secrets,
+      ...(effective.inheritedFromAssistant ? {
+        inheritedFromAssistant: true, effectiveProviderLabel: effective.effectiveProviderLabel,
+      } : {}),
       ...(entry?.updatedAt ? { updatedAt: entry.updatedAt } : {}),
     };
   }
@@ -1320,9 +1314,10 @@ export class ConfigStore {
   getPluginConfigViews(): Record<string, AssistantPluginConfigView> {
     const saved = this.store.getSetting<SavedPluginConfigs>(PLUGIN_CONFIGS_KEY) ?? {};
     const out: Record<string, AssistantPluginConfigView> = {};
-    for (const pluginId of Object.keys(saved)) {
+    for (const pluginId of new Set([...Object.keys(saved), ...CLOUD_MEDIA_PLUGINS])) {
       if (!getOfficialAssistantPluginMeta(pluginId)) continue;
-      out[pluginId] = this.getPluginConfigView(pluginId);
+      const view = this.getPluginConfigView(pluginId);
+      if (saved[pluginId] || view.inheritedFromAssistant) out[pluginId] = view;
     }
     return out;
   }
@@ -1385,30 +1380,28 @@ export class ConfigStore {
           ) {
             throw new ConfigError(400, "bad_request", `${field.label}不允许使用内网、回环或保留地址（${host}）`);
           }
-          // If origin changed relative to saved or default origin, drop previously sealed secrets unless re-supplied
+          // A service path can identify a different tenant on the same origin.
           const prevRawUrl =
             typeof prev?.values?.[key] === "string"
               ? String(prev.values[key])
               : typeof field.defaultValue === "string"
                 ? field.defaultValue
                 : "";
-          if (prevRawUrl) {
-            try {
-              if (new URL(prevRawUrl).origin !== parsedUrl.origin) {
-                for (const sf of fields) {
-                  if (sf.type === "secret") delete nextSecrets[sf.key];
-                }
-              }
-            } catch {
-              // ignore unparseable legacy value
-            }
+          if (prevRawUrl.replace(/\/+$/, "") !== trimmed) {
+            for (const sf of fields) if (sf.type === "secret") delete nextSecrets[sf.key];
           }
-          nextValues[key] = trimmed.slice(0, 400);
+          // Respect the existing storage limit without silently changing the key destination.
+          const maxPluginUrlChars = 400;
+          if (trimmed.length > maxPluginUrlChars) throw new ConfigError(400, "bad_request", field.label + "过长");
+          nextValues[key] = trimmed;
         } else if (field.type === "select") {
           const valStr = typeof rawVal === "string" ? rawVal.trim() : "";
           const allowed = new Set((field.options ?? []).map((o) => o.value));
           if (!allowed.has(valStr)) {
             throw new ConfigError(400, "bad_request", `${field.label}选项无效`);
+          }
+          if (key === "provider" && valStr !== (prev?.values?.[key] ?? field.defaultValue)) {
+            for (const sf of fields) if (sf.type === "secret") delete nextSecrets[sf.key];
           }
           nextValues[key] = valStr;
         } else if (field.type === "number") {

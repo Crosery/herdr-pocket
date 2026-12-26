@@ -255,9 +255,10 @@ export async function runQueuedCodexSwitch(
 }
 
 function isDefinitiveRefusal(error: unknown) {
-  return ["conflict", "forbidden", "bad_request", "not_found", "unsupported"].includes(
-    (error as { code?: string })?.code ?? "",
-  );
+  const failure = error as { code?: string; uncertain?: boolean } | undefined;
+  // A pre-dispatch offline error is not an acknowledgement lost after forwarding.
+  if (failure?.code === "offline") return failure.uncertain === false;
+  return ["conflict", "unauthorized", "forbidden", "bad_request", "not_found", "unsupported"].includes(failure?.code ?? "");
 }
 
 /** A pending verification is a display state, not a queue failure. The

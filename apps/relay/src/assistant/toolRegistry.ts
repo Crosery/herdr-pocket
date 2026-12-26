@@ -600,7 +600,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
     { name: "delete_calendar_task", description: "删除一条云端日历任务。", input_schema: OBJ({ id: S() }, ["id"]) },
     {
       name: "computer_devices",
-      description: "查看在线电脑的 OpenCU 插件状态及可操控桌面/Android 设备列表。",
+      description: "不填 device 时并行查看所有在线电脑的 OpenCU 版本、桌面就绪度和 Android 设备；按就绪结果中的 device ID 和 target 调用 computer_act。",
       input_schema: OBJ({ device: S("可选电脑名或 id") }),
     },
     computerActTool,

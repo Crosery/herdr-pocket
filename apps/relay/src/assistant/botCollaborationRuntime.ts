@@ -112,7 +112,7 @@ export class BotCollaborationRuntime {
   createRoom(input: RoomInput): BotRoomRecord {
     const memberBotIds = botIds(input.memberBotIds);
     if (!memberBotIds.length) invalid("请至少选择一位成员");
-    const leadBotId = input.leadBotId === undefined ? memberBotIds[0]! : botId(input.leadBotId);
+    const leadBotId = input.leadBotId == null ? memberBotIds[0]! : botId(input.leadBotId);
     if (!memberBotIds.includes(leadBotId)) forbidden("主持人必须是房间成员");
     const replyMode = input.replyMode ?? "lead";
     if (!["lead", "all", "mentions"].includes(replyMode)) invalid("无效的回复方式");
@@ -204,7 +204,9 @@ export class BotCollaborationRuntime {
       }
       const targets = room.replyMode === "all" ? room.memberBotIds
         : mentions.size ? [...mentions.keys()] : room.replyMode === "lead" ? [room.leadBotId] : [];
-      const message = this.store.appendMessage({ roomId, role: "user", text }, requestId);
+      const message = this.store.appendMessage({
+        roomId, role: "user", text, ...(mentions.size ? { mentions: [...mentions.keys()] } : {}),
+      }, requestId);
       const handoffs = targets.map(toBotId => {
         const index = mentions.get(toBotId);
         const excerpt = index === undefined ? text.slice(0, MAX_REQUEST_TEXT) : sliceMentionContext(text, index);

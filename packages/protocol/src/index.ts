@@ -2412,28 +2412,13 @@ export interface RpcMethods {
   };
   /** Optional Computer Use (powered by Daily-AC/opencu, MIT) runtime status & sessions. */
   "cu.status": {
-    params: Record<string, never> | { includeDevices?: boolean };
-    result: {
-      enabled: boolean;
-      installed: boolean;
-      desktopReady?: boolean;
-      androidReady?: boolean;
-      runtimeMode?: ComputerUseRuntimeMode;
-      platform: ComputerUsePlatform;
-      arch: string;
-      supported: boolean;
-      backgroundControlSupported: boolean;
-      agentDesktopSupported: boolean;
-      androidAdbAvailable: boolean;
-      version?: string;
-      latestVersion?: string; updateAvailable?: boolean; autoUpdateEnabled?: boolean;
-      installPath?: string;
-      source?: "managed" | "system" | "none";
-      upstream: ComputerUseUpstreamInfo;
-      sessions: ComputerUseSessionSummary[];
-      devices?: ComputerUseDeviceSummary[];
-      note?: string;
-    };
+    params: { includeDevices?: boolean; forceRefresh?: boolean };
+    result: import("./computerUseStatus.ts").ComputerUseStatus;
+  };
+  /** Explicit viewer action only. Applies to every app and session of this OS user. */
+  "cu.setWindowMoveConsent": {
+    params: { actor: "user"; windowMoveConsentAlways: boolean };
+    result: { ok: true; windowMoveConsentAlways: boolean };
   };
   /** Run diagnostics (permissions, OS support, virtual desktop setup, ADB devices) for Computer Use. */
   "cu.doctor": {
@@ -4155,6 +4140,9 @@ export interface AssistantSettings {
   teaHouseEnabled?: boolean;
   /** Opt-in experimental fast Action-Chain decision plugin toggle (default: `false`). */
   actionChainEnabled?: boolean;
+  /** Display-only: inherited credentials must never be returned or persisted by the viewer. */
+  actionChainInheritedFromAssistant?: boolean;
+  actionChainEffectiveProviderLabel?: string;
   /** Optional synced decision backend parameters when `actionChainEnabled` is active (never stores raw keys). */
   actionChainBackend?: DecisionBackendConfig | null;
   /** True when the relay holds an AES-GCM sealed API key for the action-chain decision backend (plaintext is never returned). */
@@ -9635,7 +9623,11 @@ export * from "./teaCrypto.ts";
 export * from "./teaDeviceGrant.ts";
 export * from "./teaProtocol.ts";
 export * from "./teaEngine.ts";
-export * from "./onboardingRecommend.ts"; export * from "./pluginSdk.ts";
+export * from "./onboardingRecommend.ts";
+export * from "./pluginSdk.ts";
+export type { ComputerUseStatus } from "./computerUseStatus.ts";
+export { privateRpcPayload, safePrivateRpcError } from "./rpcPrivacy.ts";
+export { openCuRecoveryHint, openCuNeedsFreshObservation } from "./openCuRecovery.ts";
 export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
