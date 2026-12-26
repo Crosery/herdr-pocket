@@ -8,7 +8,7 @@ import {
 } from "../lib/hostQuotasStore";
 import { fmtPctClean } from "../lib/turnTelemetry";
 import { teaHouseStore } from "../lib/teaHouse";
-import { openSettingsFrame, shellStore } from "../shell/shellStore";
+import { openSettingsFrame, shellStore, tabLeaves } from "../shell/shellStore";
 
 /** Maximum individual quota alerts previewed inline in a multi-alert pill summary. */
 const MAX_COALESCED_ALERT_ROWS = 2;
@@ -157,6 +157,12 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
 }: QuotaAlertDockProps) {
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  const isSplitWorkPane = shellStore.use((s) => {
+    if (s.workbenchMode !== "work" || !Array.isArray(s.tabs)) return false;
+    const activeId = s.selectedSpace ? (s.activeBySpace?.[s.selectedSpace] ?? s.active) : s.active;
+    const activeTab = (activeId ? s.tabs.find((t) => t.id === activeId) : null) ?? s.tabs[0] ?? null;
+    return activeTab ? tabLeaves(activeTab).length > 1 : false;
+  });
   const settingsOpen = shellStore.use((s) => s.settings);
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
@@ -260,7 +266,9 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
       ? "is-mobile"
       : workbenchMode === "assistant"
         ? "is-assistant"
-        : "is-work";
+        : isSplitWorkPane
+          ? "is-work is-split"
+          : "is-work";
 
   return (
     <div

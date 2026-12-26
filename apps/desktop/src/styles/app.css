@@ -2476,6 +2476,16 @@ html[data-app-focused="false"] .pk-dialog,
   top: 48px;
 }
 
+.pk-quota-alert-dock.is-work.is-split {
+  top: 88px;
+}
+
+@media (min-width: 841px) and (max-width: 1180px) {
+  .pk-quota-alert-dock.is-work {
+    top: 88px;
+  }
+}
+
 .pk-quota-alert-dock.is-assistant {
   top: 156px;
 }

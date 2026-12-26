@@ -355,6 +355,27 @@ describe("v0.3.47-beta.1 Experimental H5 / HarmonyOS Mobile Web Parity", () => {
       assert.match(routedHtml, /空闲与全部 · 2/);
       assert.equal(routedHtml.includes("mp-exp-bot-strip"), false, "bot strip must stay hidden when 0 bots and 0 rooms");
 
+      // Idle parent with active subagents in 运行中 renders "后台运行中" rather than "空闲"
+      const aSubWorking = makeAgent({ key: "h1/sub", deviceId: "h1", status: "idle", subagentsWorking: 2, title: "子任务父会话", preview: "", updatedAt: 2_600 });
+      storeMod.liveStore.set({
+        ...prevLive,
+        link: "online",
+        devices: { h1, h2 },
+        agents: { h1: [aBlocked, aWorking, aSubWorking, aIdle], h2: [aOffline] },
+      });
+      const subWorkingHtml = renderWithToast(
+        React.createElement(MobileAgentsTab, { onSelectAgent: () => {}, onOpenDevices: () => {}, onOpenSettings: () => {} }),
+      );
+      assert.match(subWorkingHtml, /运行中 · 2/);
+      assert.match(subWorkingHtml, /子任务父会话[\s\S]*?后台运行中/);
+      assert.equal(/子任务父会话[\s\S]{0,200}空闲/.test(subWorkingHtml), false, "idle parent with active subagents must say 后台运行中, not 空闲");
+      storeMod.liveStore.set({
+        ...prevLive,
+        link: "online",
+        devices: { h1, h2 },
+        agents: { h1: [aBlocked, aWorking, aIdle], h2: [aOffline] },
+      });
+
       // Classic MobileAgentsTab when mobileUiV3=false
       storeMod.settingsStore.set({ ...prevSettings, server: "https://pocket.example.com", mobileUiV3: false });
       const classicAgentsHtml = renderWithToast(

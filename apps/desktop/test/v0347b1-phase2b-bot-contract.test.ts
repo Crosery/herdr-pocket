@@ -64,8 +64,11 @@ const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { AssistantTeamHeaderButton, BotActivityPanel } = await import("../src/components/BotActivityPanel.tsx");
 const { BotRoomPanel } = await import("../src/components/BotRoomPanel.tsx");
 const { SidebarBotsBlock } = await import("../src/shell/SidebarBotsBlock.tsx");
+const { QuotaAlertDock } = await import("../src/components/QuotaAlertDock.tsx");
+const { setHostQuotasSnapshot, quotaAlertCenterStore } = await import("../src/lib/hostQuotasStore.ts");
+const { shellStore } = await import("../src/shell/shellStore.ts");
 const collab = await import("../src/lib/botCollaborationClient.ts");
-const { projectBotStore } = await import("../src/lib/projectBotClient.ts");
+const { createProjectBot, deleteProjectBot, projectBotStore, updateProjectBot } = await import("../src/lib/projectBotClient.ts");
 const { liveStore, settingsStore } = await import("../src/lib/store.ts");
 
 const FORBIDDEN_POST_KEYS = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"] as const;
@@ -545,6 +548,8 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
       assert.ok(actOverviewHtml.includes("协作助理与多助理房间"));
       assert.ok(actOverviewHtml.includes('data-testid="bot-panel-tab-overview"'));
       assert.ok(actOverviewHtml.includes('data-testid="bot-panel-tab-rooms"'));
+      assert.match(actOverviewHtml, /data-testid="bot-panel-tab-overview"[^>]*class="[^"]*v3-pane-mode-text/, "overview tab must carry v3-pane-mode-text so Chinese text never overlaps at 22px");
+      assert.match(actOverviewHtml, /data-testid="bot-panel-tab-rooms"[^>]*class="[^"]*v3-pane-mode-text/, "rooms tab must carry v3-pane-mode-text so Chinese text never overlaps at 22px");
       assert.ok(actOverviewHtml.includes("协作房间 (1)"));
       assert.ok(actOverviewHtml.includes('data-testid="bot-panel-inline-settings-btn"'));
 
@@ -860,5 +865,86 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
     rooms.delete(freshRoom.roomId);
     await collab.deleteBotRoom(freshRoom.roomId);
     assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === freshRoom.roomId), false);
+  });
+
+  test("6. Real-Chrome QA P0/P1 regressions: QuotaAlertDock split offset & demo://local createProjectBot local CRUD", async () => {
+    // (a) QuotaAlertDock adds `is-split` when active work tab is split-pane, and keeps `is-work` cleanly for single pane
+    const prevShell = shellStore.get();
+    const prevQuota = quotaAlertCenterStore.get();
+    try {
+      setHostQuotasSnapshot(
+        "mac-qa",
+        {
+          updatedAt: Date.UTC(2026, 11, 26, 6, 0, 0),
+          sources: ["codex"],
+          quotas: [{ provider: "openai", source: "codex", label: "5h窗口", usedPct: 86, windowMinutes: 300, resetAt: Date.UTC(2026, 11, 26, 8, 0, 0) }],
+        },
+        "QA Mac",
+      );
+      shellStore.set({
+        ...prevShell,
+        workbenchMode: "work",
+        settings: null,
+        selectedSpace: null,
+        active: "tab-single",
+        tabs: [
+          { id: "tab-single", kind: "agent", agentKey: "h1/a1" },
+          {
+            id: "tab-split",
+            kind: "agent",
+            agentKey: "h1/a1",
+            split: {
+              focusedPaneId: "p1",
+              root: {
+                type: "split",
+                id: "sp-1",
+                axis: "row",
+                weight: 1,
+                children: [
+                  { type: "leaf", id: "p1", weight: 1, content: { kind: "agent", agentKey: "h1/a1", mode: "chat" } },
+                  { type: "leaf", id: "p2", weight: 1, content: { kind: "agent", agentKey: "h1/a2", mode: "term" } },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      const singleHtml = renderToStaticMarkup(React.createElement(QuotaAlertDock, { variant: "desktop" }));
+      assert.match(singleHtml, /class="pk-quota-alert-dock is-work"/);
+      assert.equal(singleHtml.includes("is-split"), false);
+
+      shellStore.set((s) => ({ ...s, active: "tab-split" }));
+      const splitHtml = renderToStaticMarkup(React.createElement(QuotaAlertDock, { variant: "desktop" }));
+      assert.match(splitHtml, /class="pk-quota-alert-dock is-work is-split"/);
+
+      const appCss = fs.readFileSync(fileURLToPath(new URL("../src/styles/app.css", import.meta.url)), "utf8");
+      const dockCss = appCss.slice(appCss.indexOf(".pk-quota-alert-dock"), appCss.indexOf(".empty-state", appCss.indexOf(".pk-quota-alert-dock")));
+      assert.match(dockCss, /\.pk-quota-alert-dock\.is-work\.is-split\s*\{[^}]*top:\s*88px;/);
+      assert.match(dockCss, /@media\s*\(min-width:\s*841px\)\s*and\s*\(max-width:\s*1180px\)\s*\{[\s\S]*\.pk-quota-alert-dock\.is-work\s*\{[^}]*top:\s*88px;/);
+      assert.equal(/\bbottom\s*:/.test(dockCss), false);
+      assert.equal(dockCss.includes(":has("), false);
+    } finally {
+      shellStore.set(prevShell);
+      quotaAlertCenterStore.set(prevQuota);
+    }
+
+    // (b) demo://local createProjectBot / updateProjectBot / deleteProjectBot work locally with zero 404
+    const prevSettings = settingsStore.get();
+    const prevBot = projectBotStore.get();
+    try {
+      settingsStore.set({ ...prevSettings, server: "demo://local" });
+      projectBotStore.set({ ...prevBot, overview: null, drawerProjectId: null });
+      const created = await createProjectBot({ name: "演示架构师", repoPath: "/workspace/demo-arch", roleKind: "architect", specialty: "架构审查" });
+      assert.equal(created.name, "演示架构师");
+      assert.equal(projectBotStore.get().overview?.projects.some((p) => p.bot.projectId === created.projectId), true);
+      const updated = await updateProjectBot(created.projectId, { name: "演示总架构师", setActive: true });
+      assert.equal(updated.bot.name, "演示总架构师");
+      assert.equal(updated.activeProjectId, created.projectId);
+      await deleteProjectBot(created.projectId);
+      assert.equal(projectBotStore.get().overview?.projects.some((p) => p.bot.projectId === created.projectId), false);
+    } finally {
+      settingsStore.set(prevSettings);
+      projectBotStore.set(prevBot);
+    }
   });
 });
