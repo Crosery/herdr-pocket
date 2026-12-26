@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { HERDR_COMMANDS, type HerdrCommand, type HerdrDoc, type LaunchOption, type SpaceInfo } from "@herdr-pocket/protocol";
+import { CloseTargetError, editCloseDocument, findSpace, finishTerminals, uniqueSpace, type CloseCore } from "./closeTargets.ts";
 import type { AppNames, AppTerminalMeta, HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, onPath, programName, windowsBins } from "./platform.ts";
 import { base, run } from "./util.ts";
@@ -1319,13 +1320,7 @@ export class HerdrApp {
    */
   async deleteSpace(
     opts: { spaceId?: string; spaceName?: string },
-    hc: {
-      terminals: ReadonlyMap<string, HcTerminal>;
-      docGet?: (name: string) => Promise<{ value: unknown; version: number } | null>;
-      docSet?: (name: string, value: unknown, version: number) => Promise<number | null>;
-      kill: (address: string) => Promise<void>;
-      label?: (address: string, labels: Record<string, string>) => Promise<void>;
-    },
+    hc: CloseCore,
     deps: {
       names?: AppNames;
       herdr?: {
@@ -1334,136 +1329,86 @@ export class HerdrApp {
         call: (method: string, params: unknown) => Promise<unknown>;
       };
     } = {},
-  ): Promise<{ closedTerminals: number }> {
-    const reqId = opts.spaceId?.trim() || "";
-    const reqName = opts.spaceName?.trim() || "";
-    if (!reqId && !reqName) throw new Error("需要提供 spaceId 或 spaceName");
-
-    // Synthetic read-only `herdr:<wsId>` workspace: close directly in `herdr` TUI without touching `herdr-app`.
-    if (reqId.startsWith("herdr:")) {
-      const wsId = reqId.slice(6).trim();
-      let closedTerminals = 0;
-      if (wsId && deps.herdr) {
-        closedTerminals = deps.herdr.agents.filter((a) => a.workspace_id === wsId).length;
-        await deps.herdr.call("workspace.close", { workspace_id: wsId, close_group: true }).catch(() => {});
-      }
-      return { closedTerminals };
-    }
-
-    let targetId = reqId;
-    if (!targetId && reqName) {
-      const listed = await this.spaces(hc.terminals).catch(() => this.spacesFromDocs(hc.terminals));
-      const matched = listed.find((s) => s.name === reqName);
-      if (matched) targetId = matched.id;
-    }
-
-    const doomed = new Set<string>();
-    for (const [addr, t] of hc.terminals.entries()) {
-      if (targetId && t.labels?.["herdr.space"] === targetId) {
-        doomed.add(addr);
-      } else if (!targetId && reqName) {
-        const spName = t.labels?.["herdr.space"]
-          ? deps.names?.spaces.get(t.labels["herdr.space"])
-          : t.labels?.where?.split(" / ")[0]?.trim();
-        if (spName === reqName) doomed.add(addr);
-      }
-    }
-
-    if (targetId) {
+  ): Promise<{ closedTerminals: number; spaceId?: string }> {
+    let id = opts.spaceId?.trim() ?? "";
+    const name = opts.spaceName?.trim() ?? "";
+    if (!id && !name) throw new CloseTargetError("bad_request", "需要提供 spaceId 或 spaceName");
+    const closeWorkspace = async (wsId: string) => {
+      const bridge = deps.herdr;
+      if (!wsId || !bridge) throw new CloseTargetError("not_found", "找不到要关闭的空间");
+      const count = bridge.agents.filter((a) => a.workspace_id === wsId).length;
       try {
-        await this.command("space.close", { id: targetId, confirmed: true });
+        const res = await bridge.call("workspace.close", { workspace_id: wsId, close_group: true });
+        if (res === false || (res as { ok?: boolean } | null)?.ok === false) throw new Error();
+      } catch {
+        throw new CloseTargetError("internal", "关闭空间失败，请刷新后重试");
+      }
+      return { closedTerminals: count, spaceId: `herdr:${wsId}` };
+    };
+    if (id.startsWith("herdr:")) return closeWorkspace(id.slice("herdr:".length).trim());
+
+    // Check ownership before issuing a destructive window command. Bind a name exactly once;
+    // a CAS retry must never target a different, newly-created space with the same display name.
+    const initial = await hc.docGet?.("herdr-app");
+    const raw = (initial?.value as { spaces?: unknown } | null)?.spaces;
+    const candidate = Array.isArray(raw) ? findSpace(raw, id, name) : undefined;
+    if (!id && typeof candidate?.id === "string") id = candidate.id;
+    if (!id && !candidate) {
+      const listed = await this.spaces(hc.terminals).catch(() => this.spacesFromDocs(hc.terminals));
+      id = uniqueSpace(listed.filter((s) => s.name === name))?.id ?? "";
+      if (Array.isArray(raw) && id) findSpace(raw, id, name);
+    }
+    const doomed = new Set<string>();
+    for (const [addr, t] of hc.terminals) {
+      const key = t.labels?.["herdr.space"];
+      const display = key ? deps.names?.spaces.get(key) : t.labels?.where?.split(" / ")[0]?.trim();
+      if (id ? key === id : display === name) doomed.add(addr);
+    }
+    if (!id && !candidate) {
+      const bridge = deps.herdr;
+      const ws = uniqueSpace(bridge?.workspaces?.filter((w) => w.id === name || w.label?.trim() === name) ?? []);
+      const wsId = ws?.id ?? (bridge?.agents.some((a) => a.workspace_id === name) ? name : "");
+      if (wsId && doomed.size) throw new CloseTargetError("conflict", "存在同名空间，请选择具体空间后重试");
+      if (wsId) return closeWorkspace(wsId);
+    }
+
+    let acknowledged = false;
+    if (id) {
+      try {
+        await this.command("space.close", { id, confirmed: true });
+        acknowledged = true;
       } catch (e) {
-        const msg = (e as Error).message || "";
-        if (!(e instanceof NoDesktopApp) && !/没有打开|no herdr window|no window|not running/i.test(msg)) {
-          throw e;
+        if (!(e instanceof NoDesktopApp) && !isHerdrWindowClosedError(e)) throw e;
+      }
+    }
+    const removed = await editCloseDocument(hc, (doc, spaces) => {
+      const target = findSpace(spaces, id, name);
+      if (!target) return;
+      const remaining = spaces.filter((s) => s !== target);
+      const next = { ...doc, spaces: remaining };
+      if (typeof doc.activeSpaceId === "string" && doc.activeSpaceId === target.id) {
+        Object.assign(next, { activeSpaceId: remaining.find((s) => s && !s.machine && typeof s.id === "string")?.id ?? null });
+      }
+      return { next, receipt: target };
+    }, acknowledged ? undefined : initial);
+    if (removed && Array.isArray(removed.tabs)) {
+      for (const tab of removed.tabs) {
+        if (!tab || typeof tab !== "object") continue;
+        for (const addr of collectTerminalIdsFromRoot(tab.root)) doomed.add(addr);
+        if (Array.isArray(tab.terminals)) {
+          for (const item of tab.terminals) {
+            const addr = item?.terminal ?? item?.id;
+            if (typeof addr === "string" && addr.trim()) doomed.add(addr.trim());
+          }
         }
       }
     }
-
-    // Even when Herdr.app acknowledged `space.close`, verify `docs.json` actually dropped the space;
-    // otherwise remove it directly via `docSet` so phantom spaces (like `~`) cannot survive.
-    if (hc.docGet && hc.docSet) {
-      const doc = await hc.docGet("herdr-app").catch(() => null);
-      const val = doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
-        ? (doc.value as Record<string, unknown>)
-        : null;
-      const list = Array.isArray(val?.spaces) ? (val!.spaces as Array<Record<string, unknown>>) : null;
-      if (val && list) {
-        const idx = list.findIndex((s) => {
-          if (!s || s.machine) return false;
-          if (targetId) return s.id === targetId;
-          return s.name === reqName;
-        });
-        if (idx >= 0) {
-          const removed = list[idx]!;
-          if (!targetId && typeof removed.id === "string") targetId = removed.id;
-          const tabs = Array.isArray(removed.tabs) ? removed.tabs : [];
-          for (const tab of tabs) {
-            if (!tab || typeof tab !== "object") continue;
-            const tRec = tab as Record<string, unknown>;
-            for (const id of collectTerminalIdsFromRoot(tRec.root)) doomed.add(id);
-            if (Array.isArray(tRec.terminals)) {
-              for (const x of tRec.terminals) {
-                const tid = typeof (x as any)?.terminal === "string" ? (x as any).terminal : (x as any)?.id;
-                if (typeof tid === "string" && tid.trim()) doomed.add(tid.trim());
-              }
-            }
-          }
-          if (targetId) {
-            for (const [addr, t] of hc.terminals.entries()) {
-              if (t.labels?.["herdr.space"] === targetId) doomed.add(addr);
-            }
-          }
-          const remaining = list.filter((_, i) => i !== idx);
-          const nextVal: Record<string, unknown> = { ...val, spaces: remaining };
-          if (typeof val.activeSpaceId === "string" && val.activeSpaceId === removed.id) {
-            const fallbackId = remaining.find((s) => s && !s.machine && typeof s.id === "string")?.id;
-            nextVal.activeSpaceId = typeof fallbackId === "string" ? fallbackId : null;
-          }
-          await hc.docSet("herdr-app", nextVal, doc!.version);
-        }
-      }
+    if (!acknowledged && !removed && !doomed.size && !candidate) {
+      throw new CloseTargetError("not_found", "找不到要关闭的空间，请刷新后重试");
     }
-
-    // Collect un-kept child sub-agents recursively (matching Herdr App window.rs)
-    let added = true;
-    while (added) {
-      added = false;
-      for (const [addr, t] of hc.terminals.entries()) {
-        if (doomed.has(addr)) continue;
-        if (t.parent && doomed.has(t.parent) && !t.labels?.["herdr.space"]) {
-          doomed.add(addr);
-          added = true;
-        }
-      }
-    }
-
-    let closedTerminals = doomed.size;
-    if (doomed.size > 0) {
-      await Promise.all(
-        [...doomed].map(async (addr) => {
-          // Clear space/tab labels first so Herdr.app reconcile() cannot resurrect the deleted space
-          if (hc.label) {
-            await hc.label(addr, { "herdr.space": "", "herdr.tab": "", where: "" }).catch(() => {});
-          }
-          await hc.kill(addr).catch(() => {});
-        }),
-      );
-    }
-
-    if (reqName && deps.herdr) {
-      const matchedWs = deps.herdr.workspaces?.find(
-        (w) => w.id === reqName || (w.label || "").trim() === reqName,
-      );
-      const wsIdToClose = matchedWs?.id ?? (deps.herdr.agents.some((a) => a.workspace_id === reqName) ? reqName : "");
-      if (wsIdToClose) {
-        const count = deps.herdr.agents.filter((a) => a.workspace_id === wsIdToClose).length;
-        await deps.herdr.call("workspace.close", { workspace_id: wsIdToClose, close_group: true }).catch(() => {});
-        closedTerminals += count;
-      }
-    }
-
-    return { closedTerminals };
+    await finishTerminals(hc, doomed);
+    this.lsCache = null;
+    return { closedTerminals: doomed.size, ...(id ? { spaceId: id } : {}) };
   }
 
   /**
@@ -1476,14 +1421,7 @@ export class HerdrApp {
    */
   async closeAgentTerminal(
     opts: { localId: string },
-    hc: {
-      terminals: ReadonlyMap<string, HcTerminal>;
-      docGet?: (name: string) => Promise<{ value: unknown; version: number } | null>;
-      docSet?: (name: string, value: unknown, version: number) => Promise<number | null>;
-      kill: (address: string) => Promise<void>;
-      rm?: (address: string) => Promise<void>;
-      label?: (address: string, labels: Record<string, string>) => Promise<void>;
-    },
+    hc: CloseCore,
     _deps: {
       herdr?: {
         agents: Array<{ terminal_id?: string; pane_id?: string; workspace_id?: string; tab_id?: string }>;
@@ -1517,7 +1455,6 @@ export class HerdrApp {
 
     let closedByApp = false;
     let closedTab = false;
-    let appNotOpen = false;
     const isWindowClosed = (e: unknown): boolean =>
       e instanceof NoDesktopApp || /没有打开|no herdr window|no window|not running/i.test((e as Error)?.message || "");
 
@@ -1527,8 +1464,7 @@ export class HerdrApp {
         closedByApp = true;
         closedTab = true;
       } catch (e) {
-        if (isWindowClosed(e)) appNotOpen = true;
-        else throw e;
+        if (!isWindowClosed(e)) throw e;
       }
     } else if (tabId && sharesTab) {
       try {
@@ -1543,21 +1479,13 @@ export class HerdrApp {
           closedTab = false;
         }
       } catch (e) {
-        if (isWindowClosed(e)) appNotOpen = true;
-        else throw e;
+        if (!isWindowClosed(e)) throw e;
       }
-    } else {
-      appNotOpen = true;
     }
 
-    if (!closedByApp && appNotOpen && hc.docGet && hc.docSet) {
-      const doc = await hc.docGet("herdr-app").catch(() => null);
-      const val =
-        doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
-          ? (doc.value as Record<string, unknown>)
-          : null;
-      const spaces = Array.isArray(val?.spaces) ? (val!.spaces as Array<Record<string, unknown>>) : null;
-      if (val && spaces) {
+    if (!closedByApp && hc.docGet) {
+      const removedTab = await editCloseDocument(hc, (val, spaces) => {
+        let removed = false;
         let docChanged = false;
         const removedTabIds = new Set<string>();
         let globalFallbackTabId: string | null = null;
@@ -1607,7 +1535,7 @@ export class HerdrApp {
             if (rootEmpty && termsEmpty) {
               spaceChanged = true;
               docChanged = true;
-              closedTab = true;
+              removed = true;
               if (firstRemovedIdx < 0) firstRemovedIdx = i;
               if (typeof tRec.id === "string") {
                 spaceRemovedTabIds.add(tRec.id);
@@ -1651,24 +1579,14 @@ export class HerdrApp {
           if (typeof val.activeTabId === "string" && removedTabIds.has(val.activeTabId)) {
             nextVal.activeTabId = globalFallbackTabId;
           }
-          await hc.docSet("herdr-app", nextVal, doc!.version);
+          return { next: nextVal, receipt: removed };
         }
-      }
+      });
+      closedTab = Boolean(removedTab);
     }
 
-    // Clear space/tab labels FIRST so Herdr.app reconcile() cannot resurrect the closed tab.
-    if (hc.label) {
-      await Promise.all(
-        [...doomed].map((addr) => hc.label!(addr, { "herdr.space": "", "herdr.tab": "", where: "" }).catch(() => {})),
-      );
-    }
-    await Promise.all(
-      [...doomed].map(async (addr) => {
-        await hc.kill(addr).catch(() => {});
-        await hc.rm?.(addr).catch(() => {});
-      }),
-    );
-
+    await finishTerminals(hc, doomed);
+    this.lsCache = null;
     return { closedTab, closedTerminals: doomed.size };
   }
 }

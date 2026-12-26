@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { Agent, Device, HerdrDoc, SpaceInfo } from "@herdr-pocket/protocol";
+import type { Agent, Device, HerdrDoc, HerdrDocNode, SpaceInfo } from "@herdr-pocket/protocol";
 import { isTauri } from "../lib/bridge";
 import { ensureLocalHostDeviceId, localHostIdStore } from "../lib/fonts";
 import { native } from "../lib/native";
@@ -10,6 +10,7 @@ import { isInteractiveResizeActive, onInteractiveResizeSettled } from "./splitMo
 import {
   focusedLeafOfTab,
   openAgentTab,
+  onLastAgentPaneClosed,
   reconcileHostHerdrDoc,
   refreshHostDocSpaceNames,
   shellStore,
@@ -42,6 +43,7 @@ export interface HerdrDocTransport {
 }
 
 interface HostSlot {
+  closed: Set<string>;
   version: number;
   baseDoc: HerdrDoc | null;
   lastSyncedJson: string;
@@ -84,6 +86,40 @@ interface StoredPendingTab extends Omit<PendingTabPlacement, "createdAt"> {
 const PENDING_SPLIT_TTL_MS = 6_000;
 const pendingSplits = new Map<string, StoredPendingSplit>();
 const pendingTabs = new Map<string, StoredPendingTab>();
+
+// Pending placements represent earlier open intents, not permission to undo a later user close.
+onLastAgentPaneClosed((key) => {
+  const host = key.split("/")[0]!;
+  if (pendingTabs.get(host)?.agentKey === key) pendingTabs.delete(host);
+  if (pendingSplits.get(host)?.agentKey === key) pendingSplits.delete(host);
+});
+
+/** Rebase a close onto an incoming revision without dropping concurrent sibling additions. */
+function excludeClosed(doc: HerdrDoc, closed: ReadonlySet<string>): HerdrDoc {
+  if (!closed.size) return doc;
+  let changed = false;
+  const prune = (node: HerdrDocNode): HerdrDocNode | null => {
+    const id = node?.content?.terminal;
+    if (typeof id === "string" && closed.has(id.trim())) {
+      changed = true;
+      return null;
+    }
+    if (!node?.children) return node;
+    const children = node.children.map(prune).filter((n): n is HerdrDocNode => n !== null);
+    if (children.every((n, i) => n === node.children![i]) && children.length === node.children.length) return node;
+    if (!children.length) return null;
+    if (children.length === 1 && node.type !== "stack") return children[0]!;
+    return { ...node, children };
+  };
+  const spaces = doc.spaces.map((space) => ({
+    ...space,
+    tabs: (space.tabs ?? []).flatMap((tab) => {
+      const root = prune(tab.root);
+      return root ? [{ ...tab, root }] : [];
+    }),
+  }));
+  return changed ? { ...doc, spaces } : doc;
+}
 
 /** Records a fallback split about to be created so an immediate CAS conflict/doc pull cannot revert it to a standalone tab. */
 export function registerPendingSplitPlacement(hostId: string, placement: PendingSplitPlacement): void {
@@ -174,10 +210,18 @@ export function createHerdrDocSyncController(
   const slots = new Map<string, HostSlot>();
   let reconciling = false;
 
+  let offClose: (() => void) | undefined;
   const ensureSlot = (hostId: string): HostSlot => {
+    offClose ??= onLastAgentPaneClosed((key) => {
+      const sep = key.indexOf("/hc:");
+      if (sep <= 0) return;
+      const target = ensureSlot(key.slice(0, sep));
+      target.closed.add(key.slice(sep + "/hc:".length));
+    });
     let slot = slots.get(hostId);
     if (!slot) {
       slot = {
+        closed: new Set(),
         version: 0,
         baseDoc: null,
         lastSyncedJson: "",
@@ -202,7 +246,22 @@ export function createHerdrDocSyncController(
   };
 
   const applyInboundDoc = (hostId: string, slot: HostSlot, doc: HerdrDoc, version: number): boolean => {
+    if (version < slot.version) return false;
     const json = stableDocJson(doc);
+    // Explicit re-opening supersedes the close. Otherwise keep it until a read or write confirms removal.
+    if (slot.closed.size) {
+      for (const tab of shellStore.get().tabs) {
+        for (const { content } of tabLeaves(tab)) {
+          if (content.kind === "agent" && content.agentKey.startsWith(`${hostId}/hc:`)) {
+            slot.closed.delete(content.agentKey.slice(`${hostId}/hc:`.length));
+          }
+        }
+      }
+    }
+    const filtered = excludeClosed(doc, slot.closed);
+    const needsClose = filtered !== doc;
+    if (!needsClose) slot.closed.clear();
+    doc = filtered;
     slot.version = version;
     slot.baseDoc = doc;
     slot.readSucceeded = true;
@@ -307,8 +366,9 @@ export function createHerdrDocSyncController(
     );
     const postJson = stableDocJson(postDoc);
     slot.lastLocalJson = postJson;
-    slot.dirty = (preservedPendingSplit || preservedPendingTab) && postJson !== json;
-    return preservedPendingSplit || preservedPendingTab;
+    const replay = needsClose || preservedPendingSplit || preservedPendingTab;
+    slot.dirty = replay && postJson !== json;
+    return replay;
   };
 
   const flushHost = async (hostId: string): Promise<void> => {
@@ -345,7 +405,10 @@ export function createHerdrDocSyncController(
           slot.baseDoc = nextDoc;
           slot.lastSyncedJson = nextJson;
           // Latest local intent may have moved (even back to the old base) while awaiting ACK.
-          slot.dirty = slot.lastLocalJson !== nextJson;
+          // A close can happen while an earlier write awaits its ACK.
+          const stillClosing = excludeClosed(nextDoc, slot.closed) !== nextDoc;
+          if (!stillClosing) slot.closed.clear();
+          slot.dirty = stillClosing || slot.lastLocalJson !== nextJson;
           continue;
         }
         if (res.conflict) {
@@ -374,7 +437,7 @@ export function createHerdrDocSyncController(
   const syncHost = async (hostId: string, opts?: { forcePull?: boolean }): Promise<void> => {
     if (isInteractiveResizeActive()) return;
     const slot = ensureSlot(hostId);
-    if (opts?.forcePull) {
+    if (opts?.forcePull && !slot.closed.size) {
       if (slot.debounceTimer) {
         clearTimeout(slot.debounceTimer);
         slot.debounceTimer = null;
@@ -394,6 +457,7 @@ export function createHerdrDocSyncController(
         slot.blocked = true;
         return;
       }
+      if (res.version < slot.version) return;
       slot.version = res.version;
       slot.readSucceeded = true;
       if (res.value) {
@@ -472,6 +536,8 @@ export function createHerdrDocSyncController(
       if (slot.debounceTimer) clearTimeout(slot.debounceTimer);
     }
     slots.clear();
+    offClose?.();
+    offClose = undefined;
   };
 
   const getSlotSnapshot = (hostId: string) => {

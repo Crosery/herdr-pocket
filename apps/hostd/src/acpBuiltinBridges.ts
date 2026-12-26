@@ -16,6 +16,12 @@ export type BuiltinAcpBridgeKind = "claude-cli" | "codex-cli" | "pi-cli";
 
 /** Per-CLI timeout for live model enumeration inside built-in bridges. */
 export const BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS = 8_000;
+/** Shared by standalone discovery and the embedded control-only bridge. */
+export const CLAUDE_CONTROL_PROBE_ARGS = [
+  "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+  "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "",
+  "--settings", JSON.stringify({ disableAllHooks: true }),
+] as const;
 /** Page size for paginated `codex app-server` `model/list` queries. */
 export const CODEX_MODEL_LIST_PAGE_SIZE = 100;
 /** Hard page cap preventing infinite cursor loops on malformed upstream responses. */
@@ -507,6 +513,9 @@ function readCodexLocalCatalogFiles(cfgInfo) {
       for (const entry of models) {
         if (out.length >= BRIDGE_MAX_DISCOVERED_MODELS) break;
         if (!entry || typeof entry !== "object") continue;
+        // During discovery only list visible cache rows. A non-probing bridge
+        // also consumes legacy rows locally to *restrict* actual CLI flags.
+        if (process.env.HERDR_POCKET_BRIDGE_PROBE_MODELS === "1" && file !== cfgInfo.catalogPath && entry.visibility !== "list") continue;
         const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
         if (!slug || seen.has(slug)) continue;
         seen.add(slug);
@@ -702,18 +711,17 @@ ${CLAUDE_BRIDGE_CHILD_ENV_FN_JS}
 
 function probeClaudeLiveModels() {
   return new Promise((resolve) => {
-    let child;
+    let child, work;
     try {
-      const spec = resolveCliSpawnSpec(targetBin, [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-      ]);
+      work = mkdtempSync(join(tmpdir(), "pocket-acp-control-"));
+      const spec = resolveCliSpawnSpec(targetBin, ${JSON.stringify(CLAUDE_CONTROL_PROBE_ARGS)});
+      const env = { HOME: work, USERPROFILE: work, CLAUDE_CONFIG_DIR: work, XDG_CONFIG_HOME: work,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
+      for (const [key, value] of Object.entries(buildChildEnvForKind())) {
+        if (/^(?:PATH|SystemRoot|LANG|LC_ALL|HTTPS?_PROXY|NO_PROXY|(?:ANTHROPIC|CLAUDE_CODE)_(?:BASE_URL|API_KEY|AUTH_TOKEN|MODEL|MODEL_CAPABILITIES|SILENT_TURN_REMINDER|TODO_REMINDER_MODE))$/.test(key)) env[key] = value;
+      }
       child = spawn(spec.command, spec.args, {
-        env: buildChildEnvForKind(),
+        env, cwd: work,
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -721,6 +729,7 @@ function probeClaudeLiveModels() {
         detached: process.platform !== "win32",
       });
     } catch {
+      cleanupTempDir(work);
       return resolve([]);
     }
     let settled = false;
@@ -730,6 +739,7 @@ function probeClaudeLiveModels() {
       settled = true;
       clearTimeout(timer);
       killChildTree(child);
+      cleanupTempDir(work);
       resolve(models);
     };
     const timer = setTimeout(() => finish([]), BRIDGE_MODEL_DISCOVERY_TIMEOUT_MS);
@@ -758,14 +768,12 @@ function probeClaudeLiveModels() {
     });
     child.once("error", () => finish([]));
     child.once("close", () => finish([]));
+    child.stdin.on("error", () => {});
     try {
-      child.stdin.write(
-        JSON.stringify({
-          type: "control_request",
-          request_id: "hp-list-models",
-          request: { subtype: "list_models" },
-        }) + "\n",
-      );
+      // Newer adapters reply to initialize; older ones only handle list_models.
+      child.stdin.end(["initialize", "list_models"].map(subtype => JSON.stringify({
+        type: "control_request", request_id: randomUUID(), request: { subtype },
+      }) + "\n").join(""));
     } catch {
       finish([]);
     }
@@ -1013,14 +1021,7 @@ async function discoverModelCatalog() {
       const def = merged.find((m) => m.isDefault) || merged[0];
       return { defaultModel: def.value, options: merged };
     }
-    return {
-      defaultModel: "claude-sonnet-4-6",
-      options: [
-        { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
-        { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
-        { value: "claude-haiku-4-5", name: "Claude Haiku 4.5" },
-      ],
-    };
+    return { defaultModel: "default", options: [] };
   }
 
   if (kind === "codex-cli") {
@@ -1071,19 +1072,7 @@ async function discoverModelCatalog() {
         out[0] = { ...out[0], isDefault: true };
       }
     }
-    if (out.length === 0 || (out.length === 1 && cfgInfo.model)) {
-      for (const preset of [
-        { value: "gpt-5.4", name: "GPT-5.4" },
-        { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
-        { value: "o3", name: "o3" },
-      ]) {
-        if (!seen.has(preset.value)) {
-          seen.add(preset.value);
-          out.push(preset);
-        }
-      }
-    }
-    const def = cfgInfo.model || (out.find((m) => m.isDefault) || out[0]).value;
+    const def = cfgInfo.model || (out.find((m) => m.isDefault) || out[0] || {}).value || "default";
     return { defaultModel: def, options: out };
   }
 
@@ -1139,7 +1128,7 @@ function getActiveModelThinkingLevels(session) {
   const activeOpt =
     opts.find((o) => o && (o.value === modelKey || (modelKeyLow && o.value.toLowerCase() === modelKeyLow))) ||
     (modelLeaf
-      ? opts.find((o) => o && stripModelPrefixLeaf(o.value) === modelLeaf)
+      ? opts.find((o) => o && (!modelKey.includes("/") || !o.value.includes("/")) && stripModelPrefixLeaf(o.value) === modelLeaf)
       : null);
   if (activeOpt && Array.isArray(activeOpt.thinkingLevels)) {
     return activeOpt.thinkingLevels;

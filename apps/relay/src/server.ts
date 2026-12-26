@@ -2854,10 +2854,7 @@ export class Relay {
   }
 
   private async handleAssistant(req: IncomingMessage, res: ServerResponse, path: string, auth: Device | "admin"): Promise<void> {
-    if (req.method === "GET" && path === "/v1/assistant") {
-      sendJson(res, 200, this.assistant.state());
-      return;
-    }
+    if (req.method === "GET" && path === "/v1/assistant") { sendJson(res, 200, this.assistant.state()); return; }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
       await handleAssistantMessagesHttp({
         req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
@@ -2979,7 +2976,9 @@ export class Relay {
       return;
     }
     if (await handlePluginModelRoutes({ req, res, path, catalogService: this.pluginModelCatalog, capabilityLearner: this.pluginCapabilityLearner, readJson, sendJson, sendError })) return;
-    if (await this.assistant.handleProjectBotHttp({ req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError })) return;
+    if (await this.assistant.handleProjectBotHttp({ req, res, path, actorName: auth === "admin" ? "admin" : auth.name, readJson, sendJson, sendError,
+      authorized: () => { const current = this.authenticate(req, new URL(req.url ?? path, "http://relay")); return current === "admin" || current?.kind === "viewer"; },
+    })) return;
     if (path === "/v1/assistant/plugins/configs" && req.method === "GET") {
       const enabledPlugins = { herdr: true, uniflo: true, ...(this.assistant.settings().plugins ?? {}) };
       const configs = this.config.getPluginConfigViews();
