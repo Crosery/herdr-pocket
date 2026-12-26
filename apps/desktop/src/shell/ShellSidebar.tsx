@@ -84,7 +84,6 @@ import {
   openAgentTab, openSettingsFrame, openTasksTab, renameSpaceInShellStore, setActiveTab, setPalette,
   setSelectedSpace, setWorkbenchMode, shellStore, splitActivePaneWithContent, tabLeaves, tabSpaceKey,
 } from "./shellStore";
-import { SidebarBotsBlock } from "./SidebarBotsBlock";
 import { shortcutText } from "./shortcuts";
 import { SpatialHint } from "./useModifierHoldHints";
 import { buildHostSpaces, spaceColorVars, type SidebarSpace } from "./spaceSync";
@@ -1692,7 +1691,6 @@ export const ShellSidebar = memo(function ShellSidebar({
           {collapsed ? null : <span className="grow truncate">任务</span>}
         </button>
       </nav>
-      <SidebarBotsBlock collapsed={collapsed} />
 
       <div ref={listsRef} className="v3-lists">
         <section

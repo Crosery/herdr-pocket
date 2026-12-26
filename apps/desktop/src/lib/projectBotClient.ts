@@ -27,6 +27,7 @@ import {
   type ProjectItemReply,
   type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
+import { isOfficialBotAvatarId, normalizeBotAvatarId } from "./botAvatars";
 import { isMockServer } from "./mock";
 import { getActiveToken, restRequest } from "./relay";
 import { createStore, settingsStore } from "./store";
@@ -44,6 +45,7 @@ export interface ProjectBotExtendedFields {
   handoffGrants?: string[];
   boundAgentKey?: string;
   templateId?: ProjectBotRecord["templateId"];
+  avatarId?: string;
 }
 
 const VALID_BOT_ROLE_KINDS = new Set<NonNullable<ProjectBotRecord["roleKind"]>>([
@@ -156,6 +158,7 @@ export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecor
     ...(Array.isArray(rec.handoffGrants) ? { handoffGrants: rec.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
     ...(typeof rec.boundAgentKey === "string" && rec.boundAgentKey.trim() ? { boundAgentKey: rec.boundAgentKey.trim() } : {}),
     ...(normalizeBotTemplateId(rec.templateId) ? { templateId: normalizeBotTemplateId(rec.templateId) } : {}),
+    ...(isOfficialBotAvatarId(rec.avatarId) ? { avatarId: rec.avatarId.trim() } : {}),
   };
 }
 
@@ -268,6 +271,18 @@ export function closeProjectBotDrawer(): void {
   projectBotStore.set((prev) => ({ ...prev, drawerOpen: false }));
 }
 
+export function resetProjectBotSession(): void {
+  inFlightItemHydrations.clear();
+  projectBotStore.set({
+    overview: null,
+    itemsByProject: {},
+    loading: false,
+    drawerOpen: false,
+    drawerProjectId: null,
+    error: null,
+  });
+}
+
 export function requestEnterProjectWorkspace(bot: ProjectBotRecord): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<ProjectBotRecord>(PROJECT_BOT_ENTER_EVENT, { detail: bot }));
@@ -361,6 +376,7 @@ export async function createProjectBot(input: {
       ...(Array.isArray(input.handoffGrants) ? { handoffGrants: input.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
       ...(input.boundAgentKey?.trim() ? { boundAgentKey: input.boundAgentKey.trim() } : {}),
       ...(normalizeBotTemplateId(input.templateId) ? { templateId: normalizeBotTemplateId(input.templateId) } : {}),
+      ...(isOfficialBotAvatarId(input.avatarId) ? { avatarId: input.avatarId.trim() } : {}),
     };
     projectBotStore.set((prev) => {
       const prevProjects = prev.overview?.projects ?? [];
@@ -387,7 +403,10 @@ export async function createProjectBot(input: {
     });
     return bot;
   }
-  const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: input });
+  const safeAvatarId = normalizeBotAvatarId(input.avatarId);
+  const { avatarId: _ignoredAvatarId, ...restInput } = input;
+  const payload = safeAvatarId ? { ...restInput, avatarId: safeAvatarId } : restInput;
+  const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: payload });
   const bot = normalizeProjectBotRecord(res?.bot);
   if (!bot) throw new Error("创建协作助理返回数据异常");
   await loadProjectBotOverview();
@@ -417,6 +436,7 @@ export async function updateProjectBot(
       ...(patch.roleKind !== undefined ? { roleKind: normalizeBotRoleKind(patch.roleKind) } : {}),
       ...(patch.specialty !== undefined ? { specialty: patch.specialty } : {}),
       ...(patch.boundAgentKey !== undefined ? { boundAgentKey: patch.boundAgentKey } : {}),
+      ...(patch.avatarId !== undefined && isOfficialBotAvatarId(patch.avatarId) ? { avatarId: patch.avatarId.trim() } : {}),
       updatedAt: now,
     };
     const nextActiveId = patch.setActive ? projectId : projectBotStore.get().overview?.activeProjectId ?? null;
@@ -433,9 +453,12 @@ export async function updateProjectBot(
     });
     return { bot: nextBot, activeProjectId: nextActiveId };
   }
+  const safePatchAvatar = patch.avatarId !== undefined ? normalizeBotAvatarId(patch.avatarId) : undefined;
+  const { avatarId: _ignoredPatchAvatar, ...restPatch } = patch;
+  const sanitizedPatch = safePatchAvatar ? { ...restPatch, avatarId: safePatchAvatar } : restPatch;
   const res = await projectBotApi<{ bot?: unknown; activeProjectId?: string | null }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`,
-    { method: "PATCH", body: patch },
+    { method: "PATCH", body: sanitizedPatch },
   );
   const bot = normalizeProjectBotRecord(res?.bot);
   if (!bot) throw new Error("更新协作助理返回数据异常");
