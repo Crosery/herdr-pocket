@@ -160,7 +160,7 @@
     "apps/hostd/src/hrpAiErgonomics.ts": 877,
     "apps/hostd/src/hrpSkill.ts": 1188,
     "apps/hostd/src/kittyHost.ts": 910,
-    "apps/hostd/src/models.ts": 2886,
+    "apps/hostd/src/models.ts": 2883,
     "apps/hostd/src/paletteSearch.ts": 1283,
     "apps/hostd/src/portal/cdpBrowser.ts": 5830,
     "apps/hostd/src/portal/index.ts": 4051,
