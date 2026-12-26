@@ -14,6 +14,8 @@ import { IS_WINDOWS, onPath, programName, windowsBins } from "./platform.ts";
 import { base, run } from "./util.ts";
 import { interactiveAgentPtyArgv, launcherName } from "./agentPty.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
+import { isSafeLaunchModelId, MAX_LAUNCH_MODEL_CHARS } from "./launchModelId.ts";
+export { SAFE_RESOLVED_MODEL_ID_RE } from "./launchModelId.ts";
 
 /**
  * Programs the phone may start. The phone picks an id, never a command line,
@@ -203,9 +205,7 @@ export const LAUNCHER_MODEL_CAPABILITIES: Readonly<Record<string, LauncherModelC
   "cursor-agent": { supportsLaunchModel: true, supportsLaunchEffort: false, modelFlag: "--model" },
 };
 
-const MAX_LAUNCH_MODEL_CHARS = 120;
 const UNSAFE_LAUNCH_MODEL_RE = /[\x00-\x1f\x7f;|&$`<>(){}\\'"\r\n]/;
-export const SAFE_RESOLVED_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,119}$/;
 export const ALLOWED_LAUNCH_EFFORTS: ReadonlySet<string> = new Set([
   "none",
   "off",
@@ -307,7 +307,7 @@ export function launcherArgv(id: string, opts?: { model?: string; effort?: strin
       const suf = COLON_EFFORT_SUFFIX_LAUNCH_RE.exec(finalModel);
       if (suf?.[1]) finalModel = suf[1];
     }
-    if (!SAFE_RESOLVED_MODEL_ID_RE.test(finalModel)) {
+    if (!isSafeLaunchModelId(l.id, finalModel)) {
       throw new Error(`模型标识「${finalModel}」格式无效`);
     }
     out.push(cap.modelFlag, finalModel);

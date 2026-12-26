@@ -51,9 +51,9 @@ import {
   LAUNCHERS,
   launcherLaunchCapabilities,
   normalizeLaunchEffortForCli,
-  SAFE_RESOLVED_MODEL_ID_RE,
   validateLaunchModelSpec,
 } from "./create.ts";
+import { hasClaudeContextVariant, isSafeLaunchModelId, stripModelContextTag } from "./launchModelId.ts";
 import { readAcpCatalogDiskCache, resolveAcpCatalogCachePath } from "./acpAssistantRunner.ts";
 import { endsInPanel } from "./hc.ts";
 import { harnessId, readCodexSessionTurn, readJsonlModelAndThinkingTail } from "./uniflo.ts";
@@ -820,9 +820,7 @@ function parseClaudeModelCapabilities(
     if (!trimmed) continue;
     const eq = trimmed.indexOf("=");
     if (eq > 0) {
-      const modelId = stripModelEffortSuffix(trimmed.slice(0, eq).trim())
-        .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
-        .toLowerCase();
+      const modelId = stripModelContextTag(stripModelEffortSuffix(trimmed.slice(0, eq).trim())).toLowerCase();
       const levels = parseFlags(trimmed.slice(eq + 1));
       if (modelId && levels) {
         map[modelId] = levels;
@@ -834,9 +832,7 @@ function parseClaudeModelCapabilities(
     if (bareLevels) {
       for (const fm of fallbackModels) {
         if (typeof fm !== "string" || !fm.trim()) continue;
-        const modelId = stripModelEffortSuffix(fm.trim())
-          .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
-          .toLowerCase();
+        const modelId = stripModelContextTag(stripModelEffortSuffix(fm.trim())).toLowerCase();
         if (modelId && !map[modelId]) {
           map[modelId] = [...bareLevels];
         }
@@ -850,7 +846,7 @@ function lookupClaudeCapability(
   caps: Record<string, string[]>,
   modelId: string,
 ): string[] | undefined {
-  const capKey = stripModelEffortSuffix(modelId).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
+  const capKey = stripModelContextTag(stripModelEffortSuffix(modelId)).toLowerCase();
   if (!capKey) return undefined;
   if (Object.hasOwn(caps, capKey)) return caps[capKey];
   const leaf = capKey.includes("/") ? capKey.slice(capKey.lastIndexOf("/") + 1) : capKey;
@@ -1324,14 +1320,15 @@ export function resolveHumanModelAlias(
   const exactId = catalog.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
   if (exactId) return { modelId: exactId.id, matchedCatalog: true };
 
-  // 2. A qualified ID is an explicit routing choice, not a fuzzy label.
+  // 2. A qualified ID or an explicit context tag is not a fuzzy label.
   // Never turn a bare leaf into a guess between multiple providers either.
-  if (trimmed.includes("/")) return { modelId: trimmed, matchedCatalog: false };
+  if (trimmed.includes("/") || trimmed.includes("[") || trimmed.includes("]")) return { modelId: trimmed, matchedCatalog: false };
   if (!/\s/.test(trimmed)) {
     const leaf = trimmed.toLowerCase();
     const candidates = catalog.filter(m => m.id.toLowerCase().endsWith("/" + leaf));
     if (candidates.length > 1) throw new Error("多个供应商提供此模型，请选择完整模型 ID");
     if (candidates.length === 1) return { modelId: candidates[0]!.id, matchedCatalog: true };
+    if (hNorm === "claude" && hasClaudeContextVariant(leaf, catalog)) return { modelId: trimmed, matchedCatalog: false };
   }
 
   // 3. Exact normalized label or compact key match (prefer non-suffixed base model when multiple match)
@@ -1436,7 +1433,7 @@ export function resolveLauncherModelSelection(opts: {
 
   if (requestedModel) {
     const aliasRes = resolveHumanModelAlias(launcherId, requestedModel, catalog);
-    if (!aliasRes.matchedCatalog && !SAFE_RESOLVED_MODEL_ID_RE.test(aliasRes.modelId)) {
+    if (!aliasRes.matchedCatalog && !isSafeLaunchModelId(launcherId, aliasRes.modelId)) {
       throw new Error(`无法识别模型名称「${requestedModel}」，请先查询可用模型列表确认准确 ID`);
     }
     resolvedModel = aliasRes.modelId;

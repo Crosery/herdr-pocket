@@ -1,4 +1,4 @@
-import type { DecisionBackendConfig } from "@herdr-pocket/protocol";
+import { sanitizeDecisionBackendConfig, type DecisionBackendConfig } from "@herdr-pocket/protocol";
 
 export const DEFAULT_GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
@@ -44,22 +44,35 @@ export function matchesDecisionEndpoint(
 
 export interface LocalDecisionAuth { apiKey: string; authMode: string }
 
-/** Never look up a remote caller's arbitrary environment name. Only use a locally paired source. */
-export function resolveDecisionEnvAuth(config: DecisionBackendConfig, env: NodeJS.ProcessEnv): LocalDecisionAuth {
+/** Provider credentials are always paired with their original route, even in a scoped bag. */
+const PROVIDER_KEY_ROUTES = {
+  GEMINI_API_KEY: ["gemini_decisions", "GOOGLE_GEMINI_BASE_URL"],
+  GOOGLE_API_KEY: ["gemini_decisions", "GOOGLE_GEMINI_BASE_URL"],
+  ACTION_CHAIN_LLM_API_KEY: ["openai_json", "ACTION_CHAIN_LLM_BASE_URL"],
+  OPENAI_API_KEY: ["openai_json", "OPENAI_BASE_URL"],
+} as const;
+
+/** Only the original, in-process caller can supply a scoped bag. A merged shell
+ * snapshot is ambient even though it has a different identity from process.env. */
+export function resolveDecisionEnvAuth(
+  config: DecisionBackendConfig, env: NodeJS.ProcessEnv, suppliedEnv?: NodeJS.ProcessEnv,
+): LocalDecisionAuth {
   const none = { apiKey: "", authMode: "none" };
   const source = config.localAuthSource?.trim();
   if (source && !source.startsWith("env:")) return none;
   const requested = config.apiKeyEnv || source?.slice("env:".length);
   if (source && source !== "env:" + requested) return none;
-  const candidates = config.provider === "gemini_decisions"
-    ? [["GEMINI_API_KEY", env.GOOGLE_GEMINI_BASE_URL], ["GOOGLE_API_KEY", env.GOOGLE_GEMINI_BASE_URL]] as const
-    : config.provider === "openai_json" && requested
-      ? [["ACTION_CHAIN_LLM_API_KEY", env.ACTION_CHAIN_LLM_BASE_URL], ["OPENAI_API_KEY", env.OPENAI_BASE_URL]] as const
-      : [];
-  for (const [name, baseUrl] of candidates) {
+  if (suppliedEnv === env && env !== process.env && !source && requested && config.baseUrl?.trim() &&
+      config.provider !== "mock" && !Object.hasOwn(PROVIDER_KEY_ROUTES, requested) && Object.hasOwn(env, requested) &&
+      sanitizeDecisionBackendConfig(config)?.apiKeyEnv === requested) {
+    const key = env[requested]?.trim();
+    if (key) return { apiKey: key, authMode: "env:" + requested };
+  }
+  for (const [name, [provider, route]] of Object.entries(PROVIDER_KEY_ROUTES)) {
+    if (provider !== config.provider || (!requested && provider !== "gemini_decisions")) continue;
     if (requested && name !== requested) continue;
     const apiKey = env[name]?.trim();
-    if (apiKey && matchesDecisionEndpoint(config, { provider: config.provider, baseUrl }, env)) {
+    if (apiKey && matchesDecisionEndpoint(config, { provider, baseUrl: env[route] }, env)) {
       return { apiKey, authMode: "env:" + name };
     }
   }
@@ -78,9 +91,7 @@ export function resolvePlannerKey(
   const request = { provider: "openai_json", baseUrl: target.baseUrl } as const;
   const env = providedEnv ?? process.env;
   if (target.apiKeyEnv) {
-    // An in-process caller may pass a scoped credential bag. RPCs never supply an environment.
-    if (providedEnv && providedEnv !== process.env) return providedEnv[target.apiKeyEnv]?.trim() ?? "";
-    return resolveDecisionEnvAuth({ ...request, apiKeyEnv: target.apiKeyEnv }, env).apiKey;
+    return resolveDecisionEnvAuth({ ...request, apiKeyEnv: target.apiKeyEnv }, env, providedEnv).apiKey;
   }
   if (syncedKey && matchesDecisionEndpoint(request, lower, env)) return syncedKey;
   if (local && matchesDecisionEndpoint(request, { provider: "openai_json", baseUrl: local.baseUrl }, env)) return local.apiKey;
