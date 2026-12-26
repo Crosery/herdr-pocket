@@ -245,7 +245,7 @@ export function adaptSetModelResponseForQueue<T extends ModelSwitchRpcResponse>(
   if (status === "rejected" || status === "failed") {
     const reason = formatModelSwitchReason(res.reason);
     const prefix = status === "rejected" ? "切换被拒绝" : "切换失败";
-    throw new Error(reason ? `${prefix}：${reason}` : prefix);
+    throw Object.assign(new Error(reason ? `${prefix}：${reason}` : prefix), { code: "bad_request" });
   }
   const currentModel = res.appliedModel ?? res.currentModel;
   const currentThinking = res.appliedEffort ?? res.currentThinking;

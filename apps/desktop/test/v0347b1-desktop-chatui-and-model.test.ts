@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
+import { runQueuedHarnessSwitch, type Agent, type ConvEvent, type ModelSwitchVerificationStatus } from "@herdr-pocket/protocol";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -218,9 +218,29 @@ describe("v0.3.47b1 modelSwitchStatus: honest 5-state verification, modelErrorTe
     assert.equal(adapted.currentThinking, "xhigh");
     assert.throws(
       () => adaptSetModelResponseForQueue({ ok: false, status: "rejected", reason: "HTTP 429 rate_limit" }),
-      /切换被拒绝/,
+      (err: unknown) => err instanceof Error && /切换被拒绝/.test(err.message) && (err as { code?: string }).code === "bad_request",
     );
     assert.equal(formatModelSwitchReason("HTTP 429 rate_limit"), "被限流了，或额度用完了");
+  });
+
+  test("runQueuedHarnessSwitch with adaptSetModelResponseForQueue NEVER flips rejected/failed into confirmed on same-model readback", async () => {
+    for (const status of ["rejected", "failed"] as const) {
+      let reads = 0;
+      const statuses: ModelSwitchVerificationStatus[] = [];
+      const failure = await runQueuedHarnessSwitch(
+        { agentKey: "dev1/hc:omp-1", modelId: "chat", harness: "omp" },
+        async () => adaptSetModelResponseForQueue({ ok: true, status, reason: "denied" }) as never,
+        async () => { assert.fail("must not send legacy slash fallback"); },
+        async () => {
+          reads += 1;
+          return { currentModel: "chat" };
+        },
+        (s) => { statuses.push(s); },
+      );
+      assert.ok(failure, `${status} receipt must block dependent prompts`);
+      assert.equal(reads, 0, `${status} receipt must perform 0 readback calls`);
+      assert.equal(statuses.includes("confirmed"), false, `${status} receipt must never emit confirmed`);
+    }
   });
 
   test("persists per-model remembered effort (valuesByModel) and matches equivalent model IDs", () => {

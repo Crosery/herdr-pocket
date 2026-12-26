@@ -260,6 +260,14 @@ describe("2. modelSwitchStatus honest verification, TTL cache & remembered effor
     assert.equal(errOutcome.status, "failed");
     assert.equal(errOutcome.shouldOverwriteObservedModel, false);
     assert.ok(errOutcome.errorTitle?.includes("等太久"));
+
+    // Legacy host single mismatched `application: "observed"` frame MUST report pending confirmation, NEVER infer fallback
+    const legacyMismatch = classifyModelSwitchResponse(
+      { modelId: "gpt-5.4" },
+      { ok: true, application: "observed", currentModel: "gpt-5.3" },
+    );
+    assert.equal(legacyMismatch.status, "dispatched_unconfirmed");
+    assert.equal(legacyMismatch.shouldOverwriteObservedModel, false);
   });
 
   test("remembers per-model effort, enforces 30s catalog cache TTL, and expires sticky modelSwitchGuard", () => {
@@ -459,6 +467,87 @@ describe("4. chatFold dedup & chatQueue non-deadlocking queued switch", () => {
       undefined,
       "unconfirmed dispatch must NOT deadlock pendingSwitch.failure",
     );
+    g.__HP_V0347B1_RPC_HANDLER__ = null;
+  });
+
+  test("chatQueue blocks rejected/failed receipts even when readback reports the same model (0 reads) and preserves session-replaced failure during unconfirmed dispatch", async () => {
+    for (const status of ["rejected", "failed"] as const) {
+      rpcLog.length = 0;
+      const agent: Agent = {
+        key: `dev1/hc:omp-${status}`,
+        deviceId: "dev1",
+        localId: `omp-${status}`,
+        source: "hc",
+        harness: "omp",
+        status: "idle",
+        isShell: false,
+        model: "other-model",
+        sessionKey: `omp:${status}`,
+        programPid: 77,
+        updatedAt: Date.now(),
+      };
+      useMobileQueue.getState().clearAgent(agent.key);
+      useLive.setState({ agents: { dev1: [agent] }, devices: { dev1: { id: "dev1", name: "Demo", online: true } as any } });
+      g.__HP_V0347B1_RPC_HANDLER__ = async (_to: string, method: string) => {
+        if (method === "agent.setModel") return { ok: true, status, reason: "denied" };
+        if (method === "agent.models") return { harness: "omp", currentModel: "chat", canSwitch: true, models: [] };
+        return { ok: true };
+      };
+
+      scheduleMobilePendingSwitch(agent, { modelId: "chat" });
+      runDrainTick();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const readCalls = rpcLog.filter((c) => c.method === "agent.models");
+      assert.equal(readCalls.length, 0, `${status} receipt must trigger 0 agent.models reads`);
+      assert.equal(
+        useMobileQueue.getState().pendingSwitchByAgent[agent.key]?.failure,
+        "denied",
+        `${status} receipt must block dependent prompts even when readback would report the same model`,
+      );
+      useMobileQueue.getState().clearAgent(agent.key);
+    }
+
+    // Session replaced while awaiting an unconfirmed dispatch must surface "会话已更换" instead of clearing pendingSwitch
+    rpcLog.length = 0;
+    const swappable: Agent = {
+      key: "dev1/hc:omp-swap",
+      deviceId: "dev1",
+      localId: "omp-swap",
+      source: "hc",
+      harness: "omp",
+      status: "idle",
+      isShell: false,
+      model: "old-model",
+      sessionKey: "omp:s1",
+      programPid: 88,
+      updatedAt: Date.now(),
+    };
+    useMobileQueue.getState().clearAgent(swappable.key);
+    useLive.setState({ agents: { dev1: [swappable] }, devices: { dev1: { id: "dev1", name: "Demo", online: true } as any } });
+    g.__HP_V0347B1_RPC_HANDLER__ = async (_to: string, method: string) => {
+      if (method === "agent.setModel") {
+        // Simulate session rotation while agent.setModel / verification is in flight
+        useLive.setState({
+          agents: { dev1: [{ ...swappable, sessionKey: "omp:s2", programPid: 99 }] },
+          devices: { dev1: { id: "dev1", name: "Demo", online: true } as any },
+        });
+        return { ok: true, status: "dispatched_unconfirmed", application: "submitted" };
+      }
+      if (method === "agent.models") return { harness: "omp", currentModel: "old-model", canSwitch: true, models: [] };
+      return { ok: true };
+    };
+
+    scheduleMobilePendingSwitch(swappable, { modelId: "chat" });
+    runDrainTick();
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(
+      useMobileQueue.getState().pendingSwitchByAgent[swappable.key]?.failure,
+      "会话已更换",
+      "session replacement during unconfirmed dispatch must NEVER be swallowed",
+    );
+    useMobileQueue.getState().clearAgent(swappable.key);
     g.__HP_V0347B1_RPC_HANDLER__ = null;
   });
 });

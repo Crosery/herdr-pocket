@@ -7,7 +7,7 @@
  * with legacy (`application`, `currentModel`, `currentThinking`, `note`) replies.
  */
 import {
-  formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, modelErrorText,
+  formatEffortLabel, isModelSwitchConfirmed, modelErrorText,
   sanitizePlausibleModelId, stripModelEffortSuffix,
   type AgentModelsResult, type RpcResult,
 } from "@herdr-pocket/protocol";
@@ -92,11 +92,6 @@ export function classifyModelSwitchResponse(
     )
   ) {
     status = "confirmed";
-  } else if (
-    response?.application === "observed" && appliedModel &&
-    !isModelSelectionCurrent(request, { currentModel: appliedModel, currentThinking: appliedEffort })
-  ) {
-    status = "fallback";
   } else {
     status = "dispatched_unconfirmed";
   }
