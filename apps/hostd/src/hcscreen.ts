@@ -1,12 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { TerminalDisplay } from "@herdr-pocket/protocol";
 import { DecckmTracker, scanApplicationCursorKeysMode } from "./decckm.ts";
+import {
+  BRACKETED_PASTE_TAIL_BYTES, HC_FRAME_HEADER_BYTES as HEADER, PASTE_CHUNK_MAX_BYTES,
+  chunkPastePayloadUtf8, clampInt, computePasteEnterSettleMs, encodeHcFrame as encode,
+  hasBracketedPasteModeToken, resolveInputAttachSize, sanitizeDisplay, scanBracketedPaste,
+} from "./hcScreenSize.ts";
 import { shouldAvoidOmpSecretPasteTrap, shouldAvoidOmpTokenSecretPasteTrap } from "./ompPasteGuard.ts";
 import { KittyHostStream } from "./kittyHost.ts";
 import { defaultHcBin } from "./platform.ts";
 import { Screen } from "./vt.ts";
 
-export { scanApplicationCursorKeysMode, shouldAvoidOmpSecretPasteTrap, shouldAvoidOmpTokenSecretPasteTrap };
+export {
+  PASTE_CHUNK_MAX_BYTES, chunkPastePayloadUtf8, computePasteEnterSettleMs, scanApplicationCursorKeysMode,
+  scanBracketedPaste, shouldAvoidOmpSecretPasteTrap, shouldAvoidOmpTokenSecretPasteTrap,
+};
 
 /** Frame kinds of `hc connect` in framed mode (herdr-app src/hc.rs). */
 const DATA = 0;
@@ -15,101 +23,16 @@ const CLOSE = 2;
 const RESIZE = 3;
 const FACTS = 5;
 const AUTOMATIC_INPUT = 6;
-const HEADER = 9;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 const MAX_HELLO_BYTES = 1 * 1024 * 1024;
 const MAX_EARLY_BYTES_PER_CHANNEL = 4 * 1024 * 1024;
 const MAX_EARLY_CHANNELS = 64;
 const CREDIT_REPLENISH_THRESHOLD = 4 * 1024 * 1024;
 
-const BRACKETED_PASTE_ON_BUF = Buffer.from("\x1b[?2004h", "ascii");
-const BRACKETED_PASTE_OFF_BUF = Buffer.from("\x1b[?2004l", "ascii");
-const BRACKETED_PASTE_END_BUF = Buffer.from("\x1b[201~", "ascii");
-/** Overlap tail bytes kept across adjacent DATA frames so split `\x1b[?2004h` / `\x1b[?2004l` sequences are never missed. */
-const BRACKETED_PASTE_TAIL_BYTES = 8;
-/** Maximum UTF-8 bytes per `DATA` frame written during `HcScreens.paste()` so huge pastes never overflow OS pipe/PTY buffers. */
-export const PASTE_CHUNK_MAX_BYTES = 4096;
 /** Brief event-loop / PTY pacing yield (ms) between chunks only when a paste spans multiple chunks. */
 const PASTE_CHUNK_YIELD_MS = 4;
-/** Base settle delay (ms) between paste payload and trailing Enter (`\r`) for single-chunk pastes. */
-const PASTE_ENTER_BASE_SETTLE_MS = 140;
-/** Extra settle delay (ms) per additional 4 KiB paste chunk so TUIs finish absorbing `\x1b[201~` before Enter. */
-const PASTE_ENTER_PER_CHUNK_SETTLE_MS = 12;
-/** Upper bound on post-paste Enter settle delay (ms) for very large payloads. */
-const PASTE_ENTER_MAX_SETTLE_MS = 600;
 /** Short quiet wait (ms) when frame 1 of a fresh `openInputEntry` lacks an explicit `?2004h`/`?2004l` mode token. */
 const FIRST_PAINT_BP_QUIET_MS = 15;
-
-/**
- * Splits a UTF-8 paste buffer into chunks of at most `maxChunkBytes` without ever cutting
- * inside a multi-byte UTF-8 sequence or splitting the trailing bracketed-paste end sentinel (`\x1b[201~`).
- * Preserves a zero-copy single-chunk fast path for payloads <= `maxChunkBytes`.
- */
-export function chunkPastePayloadUtf8(
-  payload: Buffer,
-  maxChunkBytes = PASTE_CHUNK_MAX_BYTES,
-): Buffer[] {
-  const cap = Math.max(8, Math.floor(maxChunkBytes));
-  if (payload.length <= cap) return [payload];
-
-  const hasEndSentinel =
-    payload.length >= BRACKETED_PASTE_END_BUF.length &&
-    payload.subarray(payload.length - BRACKETED_PASTE_END_BUF.length).equals(BRACKETED_PASTE_END_BUF);
-  const sentinelStart = hasEndSentinel ? payload.length - BRACKETED_PASTE_END_BUF.length : -1;
-
-  const chunks: Buffer[] = [];
-  let off = 0;
-  while (off < payload.length) {
-    let end = Math.min(off + cap, payload.length);
-    if (end < payload.length) {
-      // Never cut inside the trailing `\x1b[201~` bracketed-paste end sentinel.
-      if (sentinelStart >= 0 && end > sentinelStart && sentinelStart > off) {
-        end = sentinelStart;
-      }
-      // Never cut inside a UTF-8 multi-byte sequence (continuation bytes are 10xxxxxx = 0x80..0xbf).
-      while (end > off && (payload[end]! & 0xc0) === 0x80) {
-        end -= 1;
-      }
-      if (end <= off) {
-        // Safety fallback if a single sequence exceeds cap: advance past its continuation bytes.
-        end = off + 1;
-        while (end < payload.length && (payload[end]! & 0xc0) === 0x80) end += 1;
-      }
-    }
-    chunks.push(payload.subarray(off, end));
-    off = end;
-  }
-  return chunks;
-}
-
-/** Computes post-paste settle delay before Enter (`\r`) scaled cleanly by chunk count. */
-export function computePasteEnterSettleMs(payloadBytes: number): number {
-  if (payloadBytes <= PASTE_CHUNK_MAX_BYTES) return PASTE_ENTER_BASE_SETTLE_MS;
-  const extraChunks = Math.ceil((payloadBytes - PASTE_CHUNK_MAX_BYTES) / PASTE_CHUNK_MAX_BYTES);
-  return Math.min(
-    PASTE_ENTER_MAX_SETTLE_MS,
-    PASTE_ENTER_BASE_SETTLE_MS + extraChunks * PASTE_ENTER_PER_CHUNK_SETTLE_MS,
-  );
-}
-
-/** Checks whether `chunk` explicitly mentions `?2004h` or `?2004l`. */
-function hasBracketedPasteModeToken(chunk: Buffer): boolean {
-  return chunk.indexOf(BRACKETED_PASTE_ON_BUF) >= 0 || chunk.indexOf(BRACKETED_PASTE_OFF_BUF) >= 0;
-}
-
-/** Decodes whether the terminal most recently enabled (`?2004h`) or disabled (`?2004l`) bracketed paste. */
-export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boolean {
-  if (Buffer.isBuffer(chunk)) {
-    const onIdx = chunk.lastIndexOf(BRACKETED_PASTE_ON_BUF);
-    const offIdx = chunk.lastIndexOf(BRACKETED_PASTE_OFF_BUF);
-    if (onIdx < 0 && offIdx < 0) return prev;
-    return onIdx > offIdx;
-  }
-  const onIdx = chunk.lastIndexOf("\x1b[?2004h");
-  const offIdx = chunk.lastIndexOf("\x1b[?2004l");
-  if (onIdx < 0 && offIdx < 0) return prev;
-  return onIdx > offIdx;
-}
 
 export interface PasteOptions {
   /** Fresh foreground query at each write boundary, after all preparation. */
@@ -120,36 +43,6 @@ export interface PasteOptions {
   clearPrompt?: boolean;
   bracketedPaste?: boolean;
   harness?: string;
-}
-
-const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
-
-function clampInt(n: unknown, min: number, max: number, fallback: number): number {
-  const v = typeof n === "number" ? n : Number(n);
-  if (!Number.isFinite(v)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(v)));
-}
-
-function sanitizeDisplay(d?: TerminalDisplay): Record<string, unknown> | undefined {
-  if (!d || typeof d !== "object") return undefined;
-  const out: Record<string, unknown> = {};
-  if (typeof d.fg === "string" && HEX_COLOR.test(d.fg)) out.fg = d.fg;
-  if (typeof d.bg === "string" && HEX_COLOR.test(d.bg)) out.bg = d.bg;
-  if (typeof d.cursor === "string" && HEX_COLOR.test(d.cursor)) out.cursor = d.cursor;
-  if (Array.isArray(d.cell) && d.cell.length === 2) {
-    const w = clampInt(d.cell[0], 1, 200, 0);
-    const h = clampInt(d.cell[1], 1, 200, 0);
-    if (w > 0 && h > 0) out.cell = [w, h];
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
-function encode(channel: number, kind: number, payload: Buffer): Buffer {
-  const h = Buffer.alloc(HEADER);
-  h.writeUInt32LE(channel, 0);
-  h[4] = kind;
-  h.writeUInt32LE(payload.length, 5);
-  return Buffer.concat([h, payload]);
 }
 
 export interface ScreenSnapshot {
@@ -362,6 +255,7 @@ export class HcScreens {
     this.inputs.clear();
     this.pasteQueues.clear();
     this.activeRaw.clear();
+    this.activeWatches.clear();
     try {
       child.kill();
     } catch {
@@ -727,12 +621,35 @@ export class HcScreens {
         cursor: screen.cursor,
       });
     };
+    const applySize = (nextCols: number, nextRows: number) => {
+      if (stopped) return;
+      const c = clampInt(nextCols, 20, 500, cols);
+      const rr = clampInt(nextRows, 5, 200, rows);
+      if (c === cols && rr === rows) return;
+      cols = c;
+      rows = rr;
+      this.knownSizes.set(terminal, { cols, rows });
+      screen.resize(cols, rows);
+      last = undefined;
+      if (!timer) timer = setTimeout(emit, Math.max(40, WATCH_MIN_INTERVAL_MS - (Date.now() - lastAt)));
+    };
+    let watchSet = this.activeWatches.get(terminal);
+    if (!watchSet) {
+      watchSet = new Set();
+      this.activeWatches.set(terminal, watchSet);
+    }
+    watchSet.add(applySize);
     const finish = (sendClose = true) => {
       if (stopped) return;
       stopped = true;
       if (timer) {
         clearTimeout(timer);
         timer = undefined;
+      }
+      const curWatchSet = this.activeWatches.get(terminal);
+      if (curWatchSet) {
+        curWatchSet.delete(applySize);
+        if (!curWatchSet.size) this.activeWatches.delete(terminal);
       }
       this.streams.delete(channel);
       if (sendClose) this.send(channel, CLOSE, Buffer.alloc(0));
@@ -749,12 +666,7 @@ export class HcScreens {
         return;
       }
       if (kind === RESIZE && payload.length >= 4) {
-        cols = clampInt(payload.readUInt16LE(0), 20, 500, cols);
-        rows = clampInt(payload.readUInt16LE(2), 5, 200, rows);
-        this.knownSizes.set(terminal, { cols, rows });
-        screen.resize(cols, rows);
-        last = undefined;
-        if (!timer) timer = setTimeout(emit, Math.max(40, WATCH_MIN_INTERVAL_MS - (Date.now() - lastAt)));
+        applySize(payload.readUInt16LE(0), payload.readUInt16LE(2));
         return;
       }
       if (kind !== DATA) return;
@@ -786,12 +698,51 @@ export class HcScreens {
   private readonly knownBracketedPaste = new Map<string, boolean>();
   private readonly decckm = new DecckmTracker();
   private readonly knownSizes = new Map<string, { cols: number; rows: number }>();
+  private activeWatches = new Map<string, Set<(cols: number, rows: number) => void>>();
   private inputs = new Map<string, InputEntry>();
   private pasteQueues = new Map<string, Promise<void>>();
   private activeRaw = new Map<
     string,
     Set<{ channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean }>
   >();
+
+  /** Seeds `knownSizes` from `terminal.list` only when no fresher live size is recorded yet. */
+  seedSize(terminal: string, cols?: number, rows?: number): void {
+    if (
+      typeof cols !== "number" ||
+      !Number.isFinite(cols) ||
+      cols <= 0 ||
+      typeof rows !== "number" ||
+      !Number.isFinite(rows) ||
+      rows <= 0
+    ) {
+      return;
+    }
+    if (this.knownSizes.has(terminal)) return;
+    this.knownSizes.set(terminal, {
+      cols: clampInt(cols, 20, 500, 80),
+      rows: clampInt(rows, 5, 200, 24),
+    });
+  }
+
+  /** Applies an authoritative `hc` PTY size update to `knownSizes`, active `watch()` screens, and `activeRaw` streams. */
+  notifySize(terminal: string, cols: number, rows: number): void {
+    if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols <= 0 || rows <= 0) return;
+    const c = clampInt(cols, 20, 500, 80);
+    const r = clampInt(rows, 5, 200, 24);
+    this.knownSizes.set(terminal, { cols: c, rows: r });
+    const watches = this.activeWatches.get(terminal);
+    if (watches) {
+      for (const onSize of [...watches]) onSize(c, r);
+    }
+    const rawSet = this.activeRaw.get(terminal);
+    if (rawSet) {
+      for (const entry of rawSet) {
+        entry.cols = c;
+        entry.rows = r;
+      }
+    }
+  }
 
   /** Returns whether the terminal most recently enabled DECCKM application cursor keys (`?1h`). */
   isApplicationCursorKeys(terminal: string): boolean {
@@ -1057,11 +1008,7 @@ export class HcScreens {
     const existing = this.inputs.get(terminal);
     if (existing && !existing.closed) return existing;
 
-    const known = this.knownSizes.get(terminal);
-    const hasExplicit = typeof cols === "number" && cols > 0 && typeof rows === "number" && rows > 0;
-    const isDefaultFallback = hasExplicit && cols === 80 && rows === 24;
-    const attachCols = hasExplicit && (!isDefaultFallback || !known) ? clampInt(cols, 20, 500, 80) : (known?.cols ?? 80);
-    const attachRows = hasExplicit && (!isDefaultFallback || !known) ? clampInt(rows, 5, 200, 24) : (known?.rows ?? 24);
+    const resolved = resolveInputAttachSize(this.knownSizes.get(terminal), cols, rows);
 
     let resolveFirstPaint!: () => void;
     let paintDone = false;
@@ -1087,14 +1034,46 @@ export class HcScreens {
     let consumedBytes = 0;
     let inputBpTail: Buffer = Buffer.alloc(0);
     let inputDecckmTail = "";
-    const channel = this.call("terminal.attach", {
-      terminal,
-      cols: attachCols,
-      rows: attachRows,
-      observe: false,
-      resumed: true,
-    }).then((r) => {
+    const channel = (async () => {
+      let attachCols = resolved.cols;
+      let attachRows = resolved.rows;
+      if (resolved.probeFirst) {
+        const latestKnown = this.knownSizes.get(terminal);
+        if (latestKnown) {
+          attachCols = latestKnown.cols;
+          attachRows = latestKnown.rows;
+        } else {
+          const probe = await this.call("terminal.attach", {
+            terminal,
+            cols: 80,
+            rows: 24,
+            history: 0,
+            observe: true,
+          });
+          const probeCh: number = probe.channel;
+          this.dropEarly(probeCh);
+          this.streams.delete(probeCh);
+          this.send(probeCh, CLOSE, Buffer.alloc(0));
+          attachCols = clampInt(probe.terminal?.cols, 20, 500, 80);
+          attachRows = clampInt(probe.terminal?.rows, 5, 200, 24);
+          this.knownSizes.set(terminal, { cols: attachCols, rows: attachRows });
+        }
+        if (entry.closed) throw new Error("terminal input channel closed");
+      }
+      const r = await this.call("terminal.attach", {
+        terminal,
+        cols: attachCols,
+        rows: attachRows,
+        observe: false,
+        resumed: true,
+      });
       const ch: number = r.channel;
+      if (entry.closed) {
+        this.dropEarly(ch);
+        this.streams.delete(ch);
+        this.send(ch, CLOSE, Buffer.alloc(0));
+        throw new Error("terminal input channel closed");
+      }
       entry.automaticInput = this.supportsAutoInput && Boolean(r.automatic_input);
       const actualCols = clampInt(r.terminal?.cols, 20, 500, attachCols);
       const actualRows = clampInt(r.terminal?.rows, 5, 200, attachRows);
@@ -1154,7 +1133,7 @@ export class HcScreens {
         }
       }
       return ch;
-    });
+    })();
     entry.channel = channel;
     this.inputs.set(terminal, entry);
     channel.catch(() => {
@@ -1341,6 +1320,7 @@ export class HcScreens {
     this.inputs.clear();
     this.pasteQueues.clear();
     this.activeRaw.clear();
+    this.activeWatches.clear();
     for (const r of replies) r({ error: { message: "hc screens stopped" } });
     if (rejectConnect) rejectConnect(new Error("hc screens stopped"));
     try {

@@ -119,6 +119,7 @@ export class TermScreen {
   /** A `terminal_rows` event. False when one was missed: subscribe again for a whole screen. */
   rows(e: TerminalRowsEvent): boolean {
     const whole = Array.isArray(e.lines);
+    if (this.stream !== null && e.seq <= this.seq) return false;
     if (!whole && (this.stream === null || e.seq !== this.seq + 1)) return false;
     this.seq = e.seq;
     this.stream = applyRows(this.stream ?? [], e);

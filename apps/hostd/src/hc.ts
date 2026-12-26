@@ -2,20 +2,13 @@ import { clipInteractionPrompt, extractMenuPrompt } from "./questionMenu.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
-  SHELL_HARNESSES,
-  collapsedQuestionPrompt,
-  isQuestionCountPrompt,
-  inferHarnessFromArgv,
-  isKnownAgentHarness,
-  normalizeStatus,
-  parseTerminalChoices,
-  type Agent,
-  type AgentInteraction,
-  type AgentStatus,
-  type TerminalDisplay,
+  SHELL_HARNESSES, collapsedQuestionPrompt, isQuestionCountPrompt, inferHarnessFromArgv,
+  isKnownAgentHarness, normalizeStatus, parseTerminalChoices,
+  type Agent, type AgentInteraction, type AgentStatus, type TerminalDisplay,
 } from "@herdr-pocket/protocol";
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
+import { parseHcSizeEvent, syncTerminalSizeFromList } from "./hcScreenSize.ts";
 import { defaultHcBin, programName } from "./platform.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
@@ -1618,6 +1611,12 @@ export class HcAdapter extends EventEmitter {
         return;
       }
       const t = typeof p.terminal === "string" ? this.terminals.get(p.terminal) : undefined;
+      const sz = parseHcSizeEvent(p);
+      if (sz) {
+        if (t) { t.cols = sz.cols; t.rows = sz.rows; }
+        this.screens.notifySize(sz.terminal, sz.cols, sz.rows);
+        return;
+      }
       if (p.type === "title" && t) {
         // Spinner frames arrive many times per second; only the human part matters.
         const before = cleanTitle(t.title);
@@ -1917,6 +1916,7 @@ export class HcAdapter extends EventEmitter {
       if (raw.labels?.["pocket.standby"] === "1") continue;
       const prev = this.terminals.get(raw.address);
       const t = observePty(raw, prev);
+      syncTerminalSizeFromList(this.screens, prev, t);
       const tuiExit = detectTuiToShellTransition(prev, t);
       if (tuiExit) {
         void sanitizeReturnedShellPtyTermios(tuiExit.shellPid).catch(() => {});

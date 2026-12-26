@@ -5,26 +5,12 @@ import {
   isPortalBatchPacket, isPortalVideoPacket, isProxyHairpinEvictReason, normalizeStunUrlList,
   portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState,
   type Agent, type ClientFrame, type Device, type DeviceKind, type DirectOffer, type DirectUdpPunchParams, type DirectUdpPunchResult,
-  type JoinClaim,
-  type JoinRequest,
-  type JoinTicket,
-  type PairCode,
-  type PairRequest,
-  type PairResponse,
-  type RpcError,
-  type RpcMethod,
-  type RpcParams,
-  type RpcResult,
-  type ServerFrame,
-  type StreamKind,
-  type SyncedUiStatePatchV1,
-  type SyncedUiStateV1,
-  type TutorialStatus,
-  type UserLifecycleState,
-  type ViewerActivityFrame,
-  type WebRtcAnswerResult,
-  type WebRtcOfferParams,
+  type JoinClaim, type JoinRequest, type JoinTicket, type PairCode, type PairRequest, type PairResponse,
+  type RpcError, type RpcMethod, type RpcParams, type RpcResult, type ServerFrame, type StreamKind,
+  type SyncedUiStatePatchV1, type SyncedUiStateV1, type TutorialStatus, type UserLifecycleState,
+  type ViewerActivityFrame, type WebRtcAnswerResult, type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
+import { classifyTerminalDataSeq } from "./terminalSeq";
 import {
   DIRECT_RPC_TIMER_GAP_MS,
   WEBRTC_FILE_TRANSFER_METHODS,
@@ -1597,13 +1583,14 @@ class SocketClient {
         if (sub) {
           const ev = f.event as { kind?: string; seq?: number } | null | undefined;
           if (sub.stream === "terminal" && ev?.kind === "terminal_data" && typeof ev.seq === "number") {
-            if (sub.lastTermSeq !== undefined && ev.seq > sub.lastTermSeq + 1) {
-              logger.warn("stream", `terminal_data seq gap on ${sub.to} (${sub.lastTermSeq} -> ${ev.seq}); triggering full resync`);
-              // A terminal seq gap on WebRTC P2P is often the first symptom of NAT rebinding or silent UDP loss;
-              // immediately probe bidirectional liveness so a dead channel evicts before the user's next keystroke.
-              if (sub.via?.transportKind === "webrtc") {
-                sub.via.probeStallNow("terminal-seq-gap");
-              }
+            const verdict = classifyTerminalDataSeq(sub.lastTermSeq ?? null, ev.seq);
+            if (verdict === "stale_or_ooo") {
+              logger.warn("stream", `dropping stale/out-of-order terminal_data on ${sub.to} (last=${sub.lastTermSeq ?? "none"}, got=${ev.seq})`);
+              break;
+            }
+            if (verdict === "gap") {
+              logger.warn("stream", `terminal_data seq gap on ${sub.to} (${sub.lastTermSeq ?? 0} -> ${ev.seq}); triggering full resync`);
+              if (sub.via?.transportKind === "webrtc") sub.via.probeStallNow("terminal-seq-gap");
               this.resubscribeSingleStream(sub);
               break;
             }

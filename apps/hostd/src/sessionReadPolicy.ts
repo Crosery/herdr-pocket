@@ -20,6 +20,7 @@ export interface HostStreamMeta {
   lastClearedAt?: number;
   clearSession?: () => void;
   rebindSession?: (nextSessionKey: string) => void;
+  cancelStream?: () => void;
 }
 
 /** Sampled prefixes/suffixes miss equal-length edits to the middle of a reply.

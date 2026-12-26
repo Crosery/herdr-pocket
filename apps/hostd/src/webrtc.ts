@@ -45,8 +45,6 @@ function loadWerift(): Promise<typeof import("werift")> {
 
 /** Max JSON reply length (128 KiB) eligible to reply over `hp-fast` ahead of `hp-bulk` media (e.g. 150+ entry `files.list`). */
 export const WEBRTC_FAST_RPC_MAX_REPLY_CHARS = 128 * 1024;
-/** Max JSON length (16 KiB) for terminal stream events routed on `hp-fast`. */
-const WEBRTC_FAST_STREAM_EVENT_MAX_CHARS = 16 * 1024;
 // Retain only stream IDs. An evicted ID merely gets another reliable image.
 const MAX_RECENT_PORTAL_STREAMS = 128;
 /** Hard WebRTC portal frame send-queue ceiling (< 128 KiB) preventing 500 KiB+ backlog from starving control RPCs. */
@@ -1799,10 +1797,6 @@ export class WebRtcDirectServer {
         active.fastRpcIds.delete(frame.id);
         return jsonLen <= WEBRTC_FAST_RPC_MAX_REPLY_CHARS;
       }
-      if (t === "stream_event" && jsonLen <= WEBRTC_FAST_STREAM_EVENT_MAX_CHARS) {
-        const ev = frame.event as { kind?: string } | undefined;
-        if (ev?.kind === "terminal_data" || ev?.kind === "terminal_rows") return true;
-      }
       return false;
     };
 
@@ -1861,13 +1855,14 @@ export class WebRtcDirectServer {
             const id = randomBytes(6).toString("hex");
             for (let idx = 0; idx < parts.length; idx++)yield JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
           }
+          const streamKey = rec.type === "stream_event" && typeof rec.id === "string" ? rec.id : undefined;
           bulkLane.push(packets(), Buffer.byteLength(json), packet => dc.send(packet), async () => {
             while (dc.readyState === "open" && dc.bufferedAmount > DC_HIGH_WATER) {
               const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER);
               if (!drained) return false;
             }
             return dc.readyState === "open" && dc.bufferedAmount <= DC_HIGH_WATER;
-          });
+          }, streamKey);
           return;
         }
         const parts = splitWebRtcRpcPayload(json);
@@ -1927,6 +1922,7 @@ export class WebRtcDirectServer {
         if (pendingPortalFrames.delete(streamKey)) droppedPortalFrames += 1;
         writeBinaryToDc(targetDc, bytes, frame?.id, reliable);
       },
+      cancelStream: (wireId) => { bulkLane.cancelStream(wireId); },
       close: () => {
         clearPortalBackpressure();
         active.cleanup("peer requested close", true);

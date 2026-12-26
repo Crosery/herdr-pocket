@@ -130,6 +130,7 @@ export interface DirectPeer {
   transportKind?: "ws" | "webrtc";
   send(frame: object): void;
   sendBinary?(bytes: Uint8Array): void;
+  cancelStream?(wireId: string): void;
   close(): void;
   bufferedBytes?(): number;
   queueStats?(): DirectQueueStats;

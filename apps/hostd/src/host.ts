@@ -1466,20 +1466,10 @@ export class Host {
       void this.handleRpc({ type: "rpc", id, from: peer.deviceId, method: f.method as RpcMethod, params: f.params }, (x) => peer.send(x));
     } else if (f.type === "stream_subscribe" && id && (f.stream === "terminal" || f.stream === "session" || f.stream === "portal")) {
       const reply = (x: ClientFrame) => peer.send("id" in x && typeof x.id === "string" ? { ...x, id: x.id.slice(peer.tag.length) } : x);
-      const replyBinary = peer.sendBinary
-        ? {
-            send: (bytes: Uint8Array) => peer.sendBinary!(bytes),
-            wireId: id,
-            coalescing: peer.transportKind === "webrtc",
-          }
-        : undefined;
-      void this.handleStreamSubscribe(
-        { type: "stream_subscribe", id: peer.tag + id, from: peer.deviceId, stream: f.stream, params: f.params },
-        reply,
-        peer.bufferedBytes,
-        replyBinary,
-      );
-    } else if (f.type === "stream_unsubscribe" && id) this.stopStream(peer.tag + id);
+      const replyBinary = peer.sendBinary ? { send: (bytes: Uint8Array) => peer.sendBinary!(bytes), wireId: id, coalescing: peer.transportKind === "webrtc" } : undefined;
+      const cancelStream = peer.cancelStream ? () => peer.cancelStream!(id) : undefined;
+      void this.handleStreamSubscribe({ type: "stream_subscribe", id: peer.tag + id, from: peer.deviceId, stream: f.stream, params: f.params }, reply, peer.bufferedBytes, replyBinary, cancelStream);
+    } else if (f.type === "stream_unsubscribe" && id) { peer.cancelStream?.(id); this.stopStream(peer.tag + id); }
   }
 
   private stopStreams(which: (id: string) => boolean): void {
@@ -3836,6 +3826,7 @@ export class Host {
     reply?: (x: ClientFrame) => void,
     bufferedBytes?: () => number,
     replyBinary?: { send: (bytes: Uint8Array) => void; wireId: string; coalescing?: boolean },
+    cancelStream?: () => void,
   ): Promise<void> {
     const out = reply ?? ((x: ClientFrame) => this.send(x));
     const allow = this.opts.allow ?? [];
@@ -3854,8 +3845,8 @@ export class Host {
         const agentObj = typeof agentName === "string" && agentName ? this.resolve(agentName) : undefined;
         const prev = this.streamMeta.get(f.id);
         if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
-        if (prev) this.stopStream(f.id);
-        const meta = { from: f.from, kind: "portal" as StreamKind, agent: agentObj?.key ?? "" };
+        if (prev) { this.stopStream(f.id); if (!prev.cancelStream) cancelStream?.(); }
+        const meta: HostStreamMeta = { from: f.from, kind: "portal" as StreamKind, agent: agentObj?.key ?? "", ...(cancelStream ? { cancelStream } : {}) };
         ownedMeta = meta;
         this.streamMeta.set(f.id, meta);
         if (reply) this.streamReply.set(f.id, reply);
@@ -3912,8 +3903,8 @@ export class Host {
       const prev = this.streamMeta.get(f.id);
       if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
       // The same viewer again (it reconnected through a relay that did not end the old one): the new one replaces it.
-      if (prev) this.stopStream(f.id);
-      const meta: HostStreamMeta = { from: f.from, kind: f.stream, agent: a.key, programPid: a.programPid };
+      if (prev) { this.stopStream(f.id); if (!prev.cancelStream) cancelStream?.(); }
+      const meta: HostStreamMeta = { from: f.from, kind: f.stream, agent: a.key, programPid: a.programPid, ...(cancelStream ? { cancelStream } : {}) };
       ownedMeta = meta;
       this.streamMeta.set(f.id, meta);
       if (reply) this.streamReply.set(f.id, reply);
@@ -4435,6 +4426,7 @@ export class Host {
 
   private stopStream(id: string): void {
     const meta = this.streamMeta.get(id);
+    meta?.cancelStream?.();
     this.streamStops.get(id)?.();
     this.streamStops.delete(id);
     this.stopTelemetry?.notifyActivity();

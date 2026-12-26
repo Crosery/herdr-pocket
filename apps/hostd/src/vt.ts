@@ -562,7 +562,10 @@ export class Screen {
 
   private resizeGrid(grid: Cell[][], nextCols: number, nextRows: number): Cell[][] {
     const out = grid.slice(0, nextRows).map((r) => {
-      const row = r.slice(0, nextCols);
+      const row: Row = r.slice(0, nextCols);
+      if (r.length > nextCols && r[nextCols]?.ch === "" && nextCols > 0) {
+        row[nextCols - 1] = BLANK;
+      }
       while (row.length < nextCols) row.push(BLANK);
       return row;
     });
@@ -574,6 +577,17 @@ export class Screen {
     const nextCols = Math.max(1, cols);
     const nextRows = Math.max(1, rows);
     if (nextCols === this.cols && nextRows === this.rows) return;
+    const prevRows = this.rows;
+    if (!this.alt && nextRows < prevRows && this.y >= nextRows) {
+      const drop = Math.min(this.y - (nextRows - 1), prevRows - nextRows);
+      const popped = this.grid.splice(0, drop);
+      for (const gone of popped) {
+        this.scrollback.push(gone);
+        if (this.scrollback.length > this.maxScrollback) this.scrollback.shift();
+      }
+      this.y -= drop;
+      this.saved = { ...this.saved, y: this.saved.y - drop };
+    }
     this.cols = nextCols;
     this.rows = nextRows;
     this.grid = this.resizeGrid(this.grid, nextCols, nextRows);

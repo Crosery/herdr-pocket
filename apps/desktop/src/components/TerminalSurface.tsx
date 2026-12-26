@@ -42,6 +42,7 @@ import {
 } from "../lib/paneFind";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../lib/terminalCommandExtract";
+import { classifyTerminalDataSeq, formatFallbackScreenWrite } from "../lib/terminalSeq";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import { overlayStore } from "./PocketUI";
 
@@ -3842,7 +3843,7 @@ export function TerminalSurface({
     const writeFallbackScreen = (lines: string[]) => {
       if (sawRaw) return;
       fallbackLines = lines;
-      term.write(`\x1b[2J\x1b[H${lines.join("\r\n")}`, () => {
+      term.write(formatFallbackScreenWrite(lines), () => {
         if (!alive || termRef.current !== term) return;
         if (!initialReadyDone || wasAtBottomRef.current) {
           wasAtBottomRef.current = true;
@@ -4160,20 +4161,13 @@ export function TerminalSurface({
           if (!alive || !ev) return;
           if (ev.kind === "terminal_data" && typeof ev.data === "string") {
             if (typeof ev.seq === "number") {
-              if (lastRawSeq !== null && ev.seq > lastRawSeq + 1) {
-                logger.warn("term", `terminal_data seq gap (${lastRawSeq} -> ${ev.seq}); triggering full resync`);
-                if (unsubRelay) {
-                  const oldUnsub = unsubRelay;
-                  unsubRelay = null;
-                  oldUnsub();
-                }
-                sawRaw = false;
-                lastRawSeq = null;
-                pendingBytes = [];
-                pendingByteCount = 0;
-                syncOutputTracker.reset();
-                pendingResetBeforeRawFlush = true;
-                startRelayStream();
+              const verdict = classifyTerminalDataSeq(lastRawSeq, ev.seq);
+              if (verdict === "stale_or_ooo") return;
+              if (verdict === "gap") {
+                logger.warn("term", `terminal_data seq gap (${lastRawSeq ?? 0} -> ${ev.seq}); triggering full resync`);
+                if (unsubRelay) { const oldUnsub = unsubRelay; unsubRelay = null; oldUnsub(); }
+                sawRaw = false; lastRawSeq = null; pendingBytes = []; pendingByteCount = 0;
+                syncOutputTracker.reset(); pendingResetBeforeRawFlush = true; startRelayStream();
                 return;
               }
               lastRawSeq = ev.seq;

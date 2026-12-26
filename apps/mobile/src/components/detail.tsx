@@ -1,19 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
 import * as ReactNative from "react-native";
 import {
-  Animated,
-  Dimensions,
-  Image,
-  Modal,
-  PanResponder,
-  Platform,
-  Pressable,
-  ScrollView,
-  TextInput as RNTextInput,
-  useWindowDimensions,
-  View,
-  type TextStyle,
+  Animated, Dimensions, Image, Modal, PanResponder, Platform, Pressable,
+  ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle,
 } from "react-native";
+import {
+  DEFAULT_CJK_CELL_RATIO, DEFAULT_MONO_CELL_RATIO, TerminalStreamRetryController,
+  mergeCjkCellMetric, mergeMonoCellMetric,
+} from "../lib/terminalStreamBackoff";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -302,10 +296,10 @@ function useCellMetrics() {
     <View pointerEvents="none" style={{ position: "absolute", opacity: 0, left: -9999, top: 0 }}>
       <ScrollView horizontal>
         <View>
-          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => ({ cjk: x?.cjk ?? 20, cell: (e.nativeEvent.lines[0]?.width ?? 120) / 10 / 20 }))}>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => mergeMonoCellMetric(x, e.nativeEvent.lines[0]?.width))}>
             MMMMMMMMMM
           </Text>
-          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => ({ cell: x?.cell ?? 0.6, cjk: (e.nativeEvent.lines[0]?.width ?? 200) / 10 / 20 }))}>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => mergeCjkCellMetric(x, e.nativeEvent.lines[0]?.width))}>
             中中中中中中中中中中
           </Text>
         </View>
@@ -313,7 +307,7 @@ function useCellMetrics() {
     </View>
   );
   // Ratios per 1pt of font size; fall back to Maple Mono-ish values until measured.
-  return { cellRatio: m?.cell ?? 0.6, cjkRatio: m?.cjk ?? 1, probe };
+  return { cellRatio: m?.cell ?? DEFAULT_MONO_CELL_RATIO, cjkRatio: m?.cjk ?? DEFAULT_CJK_CELL_RATIO, probe };
 }
 
 /** Queue notices ride every terminal stream; the open terminal hands them to the message box. */
@@ -645,6 +639,8 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
   const [slow, setSlow] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
+  const retryCtrl = useRef<TerminalStreamRetryController | null>(null);
+  if (!retryCtrl.current) retryCtrl.current = new TerminalStreamRetryController();
   const pinch = useRef<{ d: number; size: number } | null>(null);
   const busy = agent.status === "working" || agent.status === "blocked";
   const [screen] = useState(() => new TermScreen());
@@ -687,6 +683,10 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
     show();
   }, [q.data, screen, show]);
   useEffect(() => {
+    retryCtrl.current?.reset(setSlow);
+    return () => { retryCtrl.current?.reset(); };
+  }, [active, agent.deviceId, agent.key, hostOnline]);
+  useEffect(() => {
     if (!active) return;
     if (!hostOnline) {
       setLiveState("error");
@@ -695,14 +695,14 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
     setLiveState("connecting");
     gotLiveRef.current = false;
     setGotLive(false);
-    setSlow(false);
     screen.restart();
     let retry: ReturnType<typeof setTimeout> | undefined;
     const again = (ms: number) => {
       retry ??= setTimeout(() => setAttempt((n) => n + 1), ms);
     };
-    const slowTimer = setTimeout(() => setSlow(true), 1500);
+    retryCtrl.current!.armSlowIfNeeded(() => setSlow(true));
     const got = () => {
+      retryCtrl.current!.onLiveFrame(setSlow);
       if (!gotLiveRef.current) {
         gotLiveRef.current = true;
         setGotLive(true);
@@ -717,9 +717,9 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
       params,
       (event) => {
         if (event?.kind === "terminal_rows") {
-          // A missed change: subscribe again, which starts with a whole screen.
+          // A missed change: resubscribe with bounded backoff so out-of-order bursts never starve slow fallback.
           if (screen.rows(event)) got();
-          else again(0);
+          else again(retryCtrl.current!.onOutOfOrder());
         } else if (event?.kind === "terminal" && event.screen) {
           // Computers before row changes send the whole screen each time.
           screen.screen(event.screen);
@@ -730,6 +730,7 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
       (state) => {
         if (state.status === "open") {
           failures.current = 0;
+          retryCtrl.current!.onStreamOpen();
           setLiveState("live");
         } else {
           // Refused or ended (the computer went away): poll meanwhile and try the stream again.
@@ -743,7 +744,6 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
     // An unchanged screen sends nothing: silence is not a lost stream.
     return () => {
       clearTimeout(retry);
-      clearTimeout(slowTimer);
       stop();
     };
   }, [active, agent.deviceId, agent.key, attempt, hostOnline, screen, show, setLiveState]);
