@@ -764,7 +764,7 @@ export class Host {
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
-    Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; run?: () => Promise<void> }>
+    Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; calibratedStatus?: AgentStatus; run?: () => Promise<void> }>
   >();
   private queueSeq = 0;
   private subscreenByAgent = new Map<string, "viewer" | "pager">();
@@ -4770,10 +4770,10 @@ export class Host {
     let position = q.length;
     if (delivery === "steer" && q.length > 0) {
       // Insert soft-steer right behind the currently draining head so it cuts ahead without killing the turn.
-      q.splice(1, 0, { id, text, enter, delivery });
+      q.splice(1, 0, { id, text, enter, delivery, calibratedStatus: a.status });
       position = 1;
     } else {
-      q.push({ id, text, enter, delivery });
+      q.push({ id, text, enter, delivery, calibratedStatus: a.status });
     }
     this.sendQueues.set(a.key, q);
     this.queueEvent(a.key, { queueId: id, status: "queued", position });
@@ -4802,12 +4802,10 @@ export class Host {
         if (liveA.source === "hc") {
           if (liveA.isShell || isExitedToShell(liveA)) throw new Error("agent exited to shell");
           await this.hc.send(liveA.localId, item.text, item.enter, {
-            harness: liveA.harness,
+            harness: liveA.harness, dismissSubscreens: true, calibratedStatus: item.calibratedStatus,
             checkTarget: () => {
               const cur = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key);
-              if (cur && (cur.isShell || isExitedToShell(cur))) {
-                throw new Error("agent exited to shell");
-              }
+              if (cur && (cur.isShell || isExitedToShell(cur))) throw new Error("agent exited to shell");
             },
           });
           if (item.enter && item.delivery === "steer" && wasWorking) {

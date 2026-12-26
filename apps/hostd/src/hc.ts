@@ -21,7 +21,7 @@ import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
-import { confirmPasteSubmitted, shouldVerifyPasteSubmit } from "./pasteEnterGuard.ts";
+import { PASTE_ENTER_NOT_ACCEPTED_ERROR, canContinuePasteVerifyStatus, confirmPasteSubmitted, isLongOrMultilinePayload, shouldVerifyPasteSubmit, type SendOptions } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
@@ -1428,6 +1428,7 @@ export class HcAdapter extends EventEmitter {
    * launches inside the same terminal, so the new agent's turn-1 `done` is not swallowed as `idle`.
    */
   private ignoredStaleSeen = new Map<string, number>();
+  private lastCleanDismissSnap = new Map<string, string>();
 
   private hcBin: string;
   private screens: HcScreens;
@@ -2354,7 +2355,7 @@ export class HcAdapter extends EventEmitter {
     };
   }
 
-  async send(address: string, text: string, enter = true, opts?: PasteOptions, inspected?: HcTerminal): Promise<void> {
+  async send(address: string, text: string, enter = true, opts?: SendOptions, inspected?: HcTerminal): Promise<void> {
     if (this.isShell(address)) {
       if (opts?.checkTarget) throw new Error("agent exited to shell");
       if (!opts?.harness) return this.sendShell(address, text, enter);
@@ -2367,29 +2368,42 @@ export class HcAdapter extends EventEmitter {
     const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
     const pasteOpts: PasteOptions = { ...opts };
     if (target && guarded) this.guardAgentPaste(address, target, pasteOpts, inspected ? opts?.harness : undefined);
-    if (enter && !opts?.checkTarget) {
+    let beforeText: string | undefined;
+    if (enter && (opts?.dismissSubscreens ?? !opts?.checkTarget)) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
-      // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
+      // and OS pagers (less/man) swallow pasted text; close up to 4 overlay levels quickly.
+      opts?.checkTarget?.();
+      this.lastCleanDismissSnap.delete(address);
       const dismissed = await this.dismissSubscreens(address);
-      if (dismissed === "blocked") {
-        throw new Error("它开着一个面板，消息没送进去：先在终端里按 Esc 或 q 关掉再发");
-      }
+      beforeText = this.lastCleanDismissSnap.get(address);
+      this.lastCleanDismissSnap.delete(address);
+      opts?.checkTarget?.();
+      if (dismissed === "blocked") throw new Error("它开着一个面板，消息没送进去：先在终端里按 Esc 或 q 关掉再发");
     }
     const t = this.terminals.get(address);
     const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : wrapped);
     if (harness) pasteOpts.harness = harness;
+    const preRawStatus = t ? HcAdapter.status(t) : "unknown";
+    const verifySubmit = shouldVerifyPasteSubmit({
+      enter, text, status: t ? (opts?.calibratedStatus ?? preRawStatus) : "unknown",
+      hasVerifyForeground: Boolean(opts?.verifyForeground || inspected), isShell: this.isShell(address),
+    });
+    if (verifySubmit && beforeText === undefined && isLongOrMultilinePayload(text)) {
+      beforeText = (await this.screens.snapshot(address, 0).catch(() => null))?.text;
+    }
     let pasted = false;
     try { await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts); pasted = true; }
     catch (err) { if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; }
     if (pasted) {
-      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(pasteOpts.verifyForeground), isShell: this.isShell(address) })) {
-        await confirmPasteSubmitted({
-          text, harness,
-          canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); const st = cur ? HcAdapter.status(cur) : "unknown"; return Boolean(cur && cur.state === "live" && !this.isShell(address) && (st === "idle" || st === "done")); },
+      if (verifySubmit) {
+        const res = await confirmPasteSubmitted({
+          text, harness, beforeText,
+          canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); return Boolean(cur && cur.state === "live" && !this.isShell(address) && canContinuePasteVerifyStatus(preRawStatus, HcAdapter.status(cur))); },
           snapshot: async () => (await this.screens.snapshot(address, 0).catch(() => null))?.text ?? null,
-          sendEnter: async () => { const cur = this.terminals.get(address); await this.screens.input(address, "\r", cur?.cols, cur?.rows, false); },
+          sendEnter: async () => { await pasteOpts.verifyForeground?.(); pasteOpts.checkTarget?.(); if (this.isShell(address)) throw new Error("agent exited to shell"); const cur = this.terminals.get(address); if (!cur || cur.state !== "live") throw new Error("agent target not live"); await this.screens.input(address, "\r", cur.cols, cur.rows, false); },
           detectInteraction: (s) => Boolean(detectScreenInteraction(s, { harness })), isApprovalOrQuestion: isInteractiveApprovalOrQuestion, endsInPanel,
         });
+        if (res.status === "pending_paste" || res.status === "veto") throw new Error(PASTE_ENTER_NOT_ACCEPTED_ERROR);
       }
       return;
     }
@@ -2400,6 +2414,19 @@ export class HcAdapter extends EventEmitter {
     } else await run(this.hcBin, ["keys", address, ...[...text].map((c) => (c === " " ? "space" : c))]);
   }
 
+  private detectSubscreenDetail(t: HcTerminal | undefined, snap: { text: string; altScreen?: boolean }): SubscreenDetection | null {
+    return detectDismissableSubscreen({
+      screen: snap.text, altScreen: snap.altScreen,
+      status: t ? HcAdapter.status(t) : "idle", statusKind: t ? HcAdapter.statusKind(t) : undefined,
+      fgName: t?.foreground?.name, argv0: t?.foreground?.argv?.[0] ?? t?.argv?.[0],
+    });
+  }
+
+  private recordCleanDismissSnap(address: string, text: string): void {
+    if (this.lastCleanDismissSnap.size >= 64) this.lastCleanDismissSnap.clear();
+    this.lastCleanDismissSnap.set(address, text);
+  }
+
   /**
    * Detects and dismisses up to 4 layers of non-input subscreens (`/status`, `/usage`,
    * `Swarm board`, drilled-in Swarm worker detail panels, transcript viewers, `less`/`man`) via
@@ -2408,8 +2435,7 @@ export class HcAdapter extends EventEmitter {
    */
   async dismissSubscreens(address: string): Promise<"viewer" | "pager" | "none" | "blocked"> {
     const t = this.terminals.get(address);
-    const isShell = this.isShell(address);
-    if (isShell) return "none";
+    if (this.isShell(address)) return "none";
 
     let firstClosed: "viewer" | "pager" | null = null;
     let unchangedAttempts = 0;
@@ -2417,15 +2443,8 @@ export class HcAdapter extends EventEmitter {
       // Snapshot strictly the visible viewport (history = 0) so old scrollback never triggers dismissal.
       const snap = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
       if (!snap) return firstClosed ?? "none";
-      const det = detectDismissableSubscreen({
-        screen: snap.text,
-        altScreen: snap.altScreen,
-        status: t ? HcAdapter.status(t) : "idle",
-        statusKind: t ? HcAdapter.statusKind(t) : undefined,
-        fgName: t?.foreground?.name,
-        argv0: t?.foreground?.argv?.[0] ?? t?.argv?.[0],
-      });
-      if (!det) return firstClosed ?? "none";
+      const det = this.detectSubscreenDetail(t, snap);
+      if (!det) { this.recordCleanDismissSnap(address, snap.text); return firstClosed ?? "none"; }
       if (!firstClosed) firstClosed = det.kind;
       const settleMs = isSwarmSubscreen(snap.text) ? 140 : 90;
 
@@ -2440,55 +2459,27 @@ export class HcAdapter extends EventEmitter {
         }
       }
       const afterRaw = sentRaw ? await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null) : null;
-      if (afterRaw && afterRaw.text !== snap.text) {
-        unchangedAttempts = 0;
-        continue;
-      }
+      if (afterRaw && afterRaw.text !== snap.text) { unchangedAttempts = 0; continue; }
       await run(this.hcBin, ["keys", address, det.dismissAlias]).catch(() => {});
       await new Promise((r) => setTimeout(r, Math.max(120, settleMs)));
       const afterKeys = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
-      if (afterKeys && afterKeys.text !== snap.text) {
-        unchangedAttempts = 0;
-        continue;
-      }
+      if (afterKeys && afterKeys.text !== snap.text) { unchangedAttempts = 0; continue; }
       // Stop retrying if an ambiguous transcript/modal screen didn't respond (prevents Esc-Esc rewind/Vim transitions).
-      if (det.reason === "transcript" || det.reason === "modal_picker") {
-        break;
-      }
+      if (det.reason === "transcript" || det.reason === "modal_picker") break;
       unchangedAttempts += 1;
-      if (unchangedAttempts >= 3) {
-        break;
-      }
+      if (unchangedAttempts >= 3) break;
     }
 
     const remaining = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
     if (remaining) {
-      const still = detectDismissableSubscreen({
-        screen: remaining.text,
-        altScreen: remaining.altScreen,
-        status: t ? HcAdapter.status(t) : "idle",
-        statusKind: t ? HcAdapter.statusKind(t) : undefined,
-        fgName: t?.foreground?.name,
-        argv0: t?.foreground?.argv?.[0] ?? t?.argv?.[0],
-      });
-      if (still) return "blocked";
+      if (this.detectSubscreenDetail(t, remaining)) return "blocked";
+      this.recordCleanDismissSnap(address, remaining.text);
     }
     return firstClosed ?? "none";
   }
 
   detectSubscreenFromSnapshot(address: string, snap: { text: string; altScreen?: boolean }): "viewer" | "pager" | null {
-    const t = this.terminals.get(address);
-    const isShell = this.isShell(address);
-    if (isShell) return null;
-    const det = detectDismissableSubscreen({
-      screen: snap.text,
-      altScreen: snap.altScreen,
-      status: t ? HcAdapter.status(t) : "idle",
-      statusKind: t ? HcAdapter.statusKind(t) : undefined,
-      fgName: t?.foreground?.name,
-      argv0: t?.foreground?.argv?.[0] ?? t?.argv?.[0],
-    });
-    return det?.kind ?? null;
+    return this.isShell(address) ? null : (this.detectSubscreenDetail(this.terminals.get(address), snap)?.kind ?? null);
   }
 
   /** Helper exposing current subscreen kind directly from an attached snapshot. */
