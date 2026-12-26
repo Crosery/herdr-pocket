@@ -47,7 +47,7 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
         protocol: "http",
         title: "dev",
         url: "http://127.0.0.1:3000",
-        source: "ss",
+        source: "cwd",
       },
     ],
     runtime: {
@@ -98,6 +98,7 @@ describe("sameAgentRowFields", () => {
         kind: "permission",
         prompt: "Allow bash?",
         choices: [{ key: "1", label: "Yes", selected: true }],
+        source: "terminal",
       },
       listeningPorts: [
         {
@@ -108,7 +109,7 @@ describe("sameAgentRowFields", () => {
           protocol: "http",
           title: "dev",
           url: "http://127.0.0.1:3000",
-          source: "ss",
+          source: "cwd",
         },
       ],
     });
@@ -185,6 +186,7 @@ describe("sameChatViewAgentFields / sameComposerAgentFields / sameTerminalViewAg
             kind: "question",
             prompt: "Choose strategy",
             choices: [{ key: "1", label: "Fast", selected: true }],
+            source: "terminal",
           },
         }),
       ),
@@ -269,32 +271,38 @@ describe("createSharedMotionStateController", () => {
     let motionSubCount = 0;
     let motionUnsubCount = 0;
     let reduceReadCount = 0;
-    let emitApp: ((active: boolean) => void) | null = null;
-    let emitMotion: ((reduced: boolean) => void) | null = null;
-    let resolveReduce: ((val: boolean) => void) | null = null;
+    const hooks: {
+      emitApp: ((active: boolean) => void) | null;
+      emitMotion: ((reduced: boolean) => void) | null;
+      resolveReduce: ((val: boolean) => void) | null;
+    } = {
+      emitApp: null,
+      emitMotion: null,
+      resolveReduce: null,
+    };
 
     const ctrl = createSharedMotionStateController({
       getInitialAppActive: () => true,
       subscribeAppActive: (cb) => {
         appSubCount += 1;
-        emitApp = cb;
+        hooks.emitApp = cb;
         return () => {
           appUnsubCount += 1;
-          emitApp = null;
+          hooks.emitApp = null;
         };
       },
       readReduceMotion: () => {
         reduceReadCount += 1;
         return new Promise<boolean>((resolve) => {
-          resolveReduce = resolve;
+          hooks.resolveReduce = resolve;
         });
       },
       subscribeReduceMotion: (cb) => {
         motionSubCount += 1;
-        emitMotion = cb;
+        hooks.emitMotion = cb;
         return () => {
           motionUnsubCount += 1;
-          emitMotion = null;
+          hooks.emitMotion = null;
         };
       },
     });
@@ -312,22 +320,22 @@ describe("createSharedMotionStateController", () => {
     assert.equal(ctrl.getSnapshot(), true);
 
     // Backgrounding pauses all 20 subscribers in one broadcast.
-    emitApp?.(false);
+    hooks.emitApp?.(false);
     assert.equal(ctrl.getSnapshot(), false);
     assert.equal(notifications, 20);
 
     // Returning to foreground resumes all 20 subscribers.
-    emitApp?.(true);
+    hooks.emitApp?.(true);
     assert.equal(ctrl.getSnapshot(), true);
     assert.equal(notifications, 40);
 
     // Enabling reduced motion disables animations across all subscribers.
-    emitMotion?.(true);
+    hooks.emitMotion?.(true);
     assert.equal(ctrl.getSnapshot(), false);
     assert.equal(notifications, 60);
 
     // Resolve initial async read as false -> updates back to active.
-    resolveReduce?.(false);
+    hooks.resolveReduce?.(false);
     await Promise.resolve();
     assert.equal(ctrl.getSnapshot(), true);
     assert.equal(notifications, 80);
@@ -349,20 +357,20 @@ describe("createSharedMotionStateController", () => {
   });
 
   test("ignores stale async reduceMotion resolution after detach", async () => {
-    let resolveStale: ((val: boolean) => void) | null = null;
+    const holder: { resolveStale: ((val: boolean) => void) | null } = { resolveStale: null };
     const ctrl = createSharedMotionStateController({
       getInitialAppActive: () => true,
       subscribeAppActive: () => () => {},
       readReduceMotion: () =>
         new Promise<boolean>((resolve) => {
-          resolveStale = resolve;
+          holder.resolveStale = resolve;
         }),
       subscribeReduceMotion: () => () => {},
     });
 
     const unsub = ctrl.subscribe(() => {});
     unsub();
-    resolveStale?.(true);
+    holder.resolveStale?.(true);
     await Promise.resolve();
     assert.equal(ctrl.getSnapshot(), true, "stale detached read must not flip reducedMotion");
   });
