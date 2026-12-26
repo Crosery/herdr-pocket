@@ -78,9 +78,16 @@ const deletedRoomIds = new Set<string>();
 const roomGenerations = new Map<string, number>();
 const pendingRoomTargets = new Map<string, { afterSeq: number; expectedReplies: number }>();
 const activeRoomSyncStops = new Map<string, () => void>();
+let roomFetchSeq = 0;
+const nextRoomFetchSeq = (): number => ++roomFetchSeq;
+const roomMetadataFetchSeq = new Map<string, number>();
+const roomCreatedAtFetchSeq = new Map<string, number>();
 const roomGen = (id: string): number => roomGenerations.get(id) ?? 0;
 const bumpRoomGen = (id: string): number => { const n = roomGen(id) + 1; roomGenerations.set(id, n); return n; };
 const isStaleRoom = (id: string, gen: number): boolean => deletedRoomIds.has(id) || roomGen(id) !== gen;
+const recordRoomMetaSeq = (id: string, seq: number): void => {
+  if (seq > (roomMetadataFetchSeq.get(id) ?? 0)) roomMetadataFetchSeq.set(id, seq);
+};
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -219,12 +226,33 @@ function mergeRoomMessages(existing: readonly BotRoomMessage[], incoming: readon
     : list;
 }
 
-function mergeRoomMetadata(prev: BotRoomRecord | undefined, rawEntry: unknown): BotRoomRecord | null {
+function isStaleRoomMetadata(prev: BotRoomRecord | undefined, incoming: BotRoomRecord, reqSeq?: number): boolean {
+  if (!prev) return false;
+  const prevSeq = finiteNum(prev.sequence) ?? 0;
+  const incSeq = finiteNum(incoming.sequence) ?? 0;
+  if (incSeq < prevSeq) return true;
+  const prevStopped = finiteNum(prev.stoppedThroughSequence) ?? 0;
+  const incStopped = finiteNum(incoming.stoppedThroughSequence) ?? 0;
+  if (incStopped < prevStopped) return true;
+  if (reqSeq !== undefined && incSeq === prevSeq && incStopped === prevStopped) {
+    if (reqSeq < (roomMetadataFetchSeq.get(incoming.roomId) ?? 0)) return true;
+  }
+  return false;
+}
+
+function mergeRoomMetadata(prev: BotRoomRecord | undefined, rawEntry: unknown, reqSeq?: number): BotRoomRecord | null {
   const parsed = normalizeBotRoomRecord(rawEntry);
   if (!parsed || deletedRoomIds.has(parsed.roomId)) return null;
   const hasExplicitMsgs = Array.isArray(asRecord(rawEntry)?.messages);
-  if (!prev) return parsed;
+  if (!prev) {
+    if (reqSeq !== undefined) recordRoomMetaSeq(parsed.roomId, reqSeq);
+    return parsed;
+  }
   const messages = hasExplicitMsgs ? mergeRoomMessages(prev.messages, parsed.messages) : prev.messages;
+  if (isStaleRoomMetadata(prev, parsed, reqSeq)) {
+    return messages === prev.messages ? prev : { ...prev, messages };
+  }
+  if (reqSeq !== undefined) recordRoomMetaSeq(parsed.roomId, reqSeq);
   const busy = parsed.busy !== undefined ? parsed.busy : isBotRoomStopped(parsed) ? false : prev.busy;
   return { ...prev, ...parsed, messages, ...(busy !== undefined ? { busy } : {}) };
 }
@@ -300,16 +328,24 @@ export async function loadBotRooms(): Promise<BotRoomRecord[]> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return botCollaborationStore.get().rooms;
   const startGens = new Map(roomGenerations);
+  const listReqSeq = nextRoomFetchSeq();
   botCollaborationStore.set((prev) => ({ ...prev, roomsLoading: true, error: null }));
   try {
     const raw = await collabApi<{ rooms?: unknown[] }>(BOT_ROOMS_API_PATH, { method: "GET" });
-    const prevById = new Map(botCollaborationStore.get().rooms.map((r) => [r.roomId, r]));
-    const rooms = (Array.isArray(raw?.rooms) ? raw.rooms : []).map((entry) => {
+    const prevRooms = botCollaborationStore.get().rooms;
+    const prevById = new Map(prevRooms.map((r) => [r.roomId, r]));
+    const returnedIds = new Set<string>();
+    const mergedFromServer = (Array.isArray(raw?.rooms) ? raw.rooms : []).map((entry) => {
       const id = nonEmpty(asRecord(entry)?.roomId);
       if (!id || deletedRoomIds.has(id)) return null;
+      returnedIds.add(id);
       if ((startGens.get(id) ?? 0) !== roomGen(id)) return prevById.get(id) ?? null;
-      return mergeRoomMetadata(prevById.get(id), entry);
+      return mergeRoomMetadata(prevById.get(id), entry, listReqSeq);
     }).filter((r): r is BotRoomRecord => r !== null);
+    const preservedCreated = prevRooms.filter(
+      (r) => !returnedIds.has(r.roomId) && !deletedRoomIds.has(r.roomId) && (roomCreatedAtFetchSeq.get(r.roomId) ?? 0) > listReqSeq,
+    );
+    const rooms = [...preservedCreated, ...mergedFromServer];
     botCollaborationStore.set((prev) => ({
       ...prev, rooms, roomsLoading: false, roomsSupported: true,
       activeRoomId: prev.activeRoomId && rooms.some((r) => r.roomId === prev.activeRoomId) ? prev.activeRoomId : rooms[0]?.roomId ?? null,
@@ -330,6 +366,7 @@ export async function loadBotRoomMessages(
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
   const capturedGen = roomGen(roomId);
+  const reqSeq = nextRoomFetchSeq();
   const qs = new URLSearchParams();
   if (typeof opts?.afterSequence === "number" && Number.isFinite(opts.afterSequence) && opts.afterSequence >= 0) qs.set("afterSequence", String(Math.trunc(opts.afterSequence)));
   if (typeof opts?.beforeSequence === "number" && Number.isFinite(opts.beforeSequence) && opts.beforeSequence > 0) qs.set("beforeSequence", String(Math.trunc(opts.beforeSequence)));
@@ -344,12 +381,19 @@ export async function loadBotRoomMessages(
       if (isStaleRoom(roomId, capturedGen)) return prev;
       const prevById = new Map(prev.rooms.map((r) => [r.roomId, r]));
       const baseRooms = Array.isArray(res?.rooms)
-        ? res.rooms.map((e) => mergeRoomMetadata(prevById.get(nonEmpty(asRecord(e)?.roomId)), e)).filter((r): r is BotRoomRecord => r !== null)
+        ? res.rooms.map((e) => mergeRoomMetadata(prevById.get(nonEmpty(asRecord(e)?.roomId)), e, reqSeq)).filter((r): r is BotRoomRecord => r !== null)
         : prev.rooms;
       const existing = prevById.get(roomId);
-      const mergedMeta = res?.room ? mergeRoomMetadata(existing, res.room) : existing ?? null;
+      const parsedTarget = res?.room ? normalizeBotRoomRecord(res.room) : null;
+      const staleTarget = Boolean(parsedTarget && isStaleRoomMetadata(existing, parsedTarget, reqSeq));
+      const mergedMeta = res?.room ? mergeRoomMetadata(existing, res.room, reqSeq) : existing ?? null;
       if (!mergedMeta) return { ...prev, rooms: baseRooms, roomsSupported: true };
       const messages = Array.isArray(res?.messages) ? mergeRoomMessages(existing?.messages ?? [], incomingMsgs) : mergedMeta.messages;
+      if (staleTarget && existing) {
+        const nextRoom: BotRoomRecord = { ...existing, messages };
+        const nextRooms = baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? nextRoom : r)) : [nextRoom, ...baseRooms];
+        return { ...prev, rooms: nextRooms, roomsSupported: true };
+      }
       const target = pendingRoomTargets.get(roomId);
       const receivedReplies = target ? messages.filter((m) => m.role === "bot" && m.sequence > target.afterSeq).length : 0;
       const resolvedDone = Boolean(target && receivedReplies >= target.expectedReplies) || isBotRoomStopped(mergedMeta);
@@ -409,23 +453,40 @@ export async function createBotRoom(input: { name: string; memberBotIds: string[
   const res = await collabApi<{ room?: unknown }>(BOT_ROOMS_API_PATH, { method: "POST", body: payload });
   const room = normalizeBotRoomRecord(res?.room);
   if (!room) throw new Error("创建协作房间返回数据异常");
+  const createdSeq = nextRoomFetchSeq();
   deletedRoomIds.delete(room.roomId);
   bumpRoomGen(room.roomId);
+  recordRoomMetaSeq(room.roomId, createdSeq);
+  roomCreatedAtFetchSeq.set(room.roomId, createdSeq);
   botCollaborationStore.set((prev) => ({ ...prev, roomsSupported: true, rooms: [room, ...prev.rooms.filter((r) => r.roomId !== room.roomId)], activeRoomId: room.roomId, error: null }));
   return room;
 }
 
+function isConfirmedHttpNotFound(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { httpStatus?: unknown; status?: unknown };
+  return rec.httpStatus === 404 || rec.status === 404;
+}
+
 export async function deleteBotRoom(roomId: string): Promise<void> {
+  const server = settingsStore.get().server;
+  if (server && !isMockServer(server)) {
+    try {
+      await collabApi<{ ok?: boolean }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}`, { method: "DELETE" });
+    } catch (err) {
+      if (!isConfirmedHttpNotFound(err)) throw err;
+    }
+  }
   deletedRoomIds.add(roomId);
   bumpRoomGen(roomId);
   pendingRoomTargets.delete(roomId);
+  roomMetadataFetchSeq.delete(roomId);
+  roomCreatedAtFetchSeq.delete(roomId);
   activeRoomSyncStops.get(roomId)?.();
   botCollaborationStore.set((prev) => {
     const nextRooms = prev.rooms.filter((r) => r.roomId !== roomId);
     return { ...prev, rooms: nextRooms, activeRoomId: prev.activeRoomId === roomId ? (nextRooms[0]?.roomId ?? null) : prev.activeRoomId, webActiveRoomId: prev.webActiveRoomId === roomId ? null : prev.webActiveRoomId };
   });
-  const server = settingsStore.get().server;
-  if (server && !isMockServer(server)) await collabApi<{ ok?: boolean }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}`, { method: "DELETE" });
 }
 
 export async function sendBotRoomMessage(
@@ -443,12 +504,14 @@ export async function sendBotRoomMessage(
     }
     return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
   }
+  const reqSeq = nextRoomFetchSeq();
   const res = await collabApi<{ room?: unknown; message?: unknown; messages?: unknown[]; replies?: unknown[]; handoffs?: Array<{ status?: string }> }>(
     `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages`, { method: "POST", body: buildBotRoomMessagePayload(text, requestId) },
   );
   if (isStaleRoom(roomId, capturedGen)) return null;
   const extraRaw = [...(res?.message ? [res.message] : []), ...(Array.isArray(res?.replies) ? res.replies : []), ...(Array.isArray(res?.messages) ? res.messages : [])];
   const extraMsgs = extraRaw.map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
+  const parsedRoom = res?.room ? normalizeBotRoomRecord(res.room) : null;
   const activeHandoffs = Array.isArray(res?.handoffs) ? res.handoffs.filter((h) => h?.status === "queued" || h?.status === "running").length : 0;
   botCollaborationStore.set((prev) => {
     if (isStaleRoom(roomId, capturedGen)) return prev;
@@ -456,12 +519,19 @@ export async function sendBotRoomMessage(
       ...prev,
       rooms: prev.rooms.map((r) => {
         if (r.roomId !== roomId) return r;
-        const mergedMeta = res?.room ? (mergeRoomMetadata(r, res.room) ?? r) : r;
+        const staleMeta = parsedRoom ? isStaleRoomMetadata(r, parsedRoom, reqSeq) : reqSeq < (roomMetadataFetchSeq.get(roomId) ?? 0);
+        if (staleMeta) {
+          const messages = extraMsgs.length > 0 ? mergeRoomMessages(r.messages, extraMsgs) : r.messages;
+          return messages === r.messages ? r : { ...r, messages };
+        }
+        const mergedMeta = res?.room ? (mergeRoomMetadata(r, res.room, reqSeq) ?? r) : r;
+        recordRoomMetaSeq(roomId, reqSeq);
         const messages = extraMsgs.length > 0 ? mergeRoomMessages(mergedMeta.messages, extraMsgs) : mergedMeta.messages;
         const explicitBusy = asRecord(res?.room)?.busy;
-        const busy = typeof explicitBusy === "boolean" ? explicitBusy : activeHandoffs > 0 ? true : mergedMeta.busy;
+        const stopped = isBotRoomStopped(mergedMeta);
+        const busy = typeof explicitBusy === "boolean" ? explicitBusy : (!stopped && activeHandoffs > 0) ? true : mergedMeta.busy;
         const userSeq = extraMsgs.find((m) => m.role === "user")?.sequence ?? mergedMeta.sequence ?? 0;
-        if (activeHandoffs > 0) pendingRoomTargets.set(roomId, { afterSeq: userSeq, expectedReplies: activeHandoffs });
+        if (!stopped && activeHandoffs > 0) pendingRoomTargets.set(roomId, { afterSeq: userSeq, expectedReplies: activeHandoffs });
         return { ...mergedMeta, messages, ...(busy !== undefined ? { busy } : {}), updatedAt: mergedMeta.updatedAt ?? Date.now() };
       }),
     };
@@ -472,15 +542,29 @@ export async function sendBotRoomMessage(
 export async function stopBotRoom(roomId: string): Promise<BotRoomRecord | null> {
   if (deletedRoomIds.has(roomId)) return null;
   const capturedGen = roomGen(roomId);
-  pendingRoomTargets.delete(roomId);
-  activeRoomSyncStops.get(roomId)?.();
+  const reqSeq = nextRoomFetchSeq();
   const server = settingsStore.get().server;
-  if (!server || isMockServer(server)) return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
+  if (!server || isMockServer(server)) {
+    pendingRoomTargets.delete(roomId);
+    activeRoomSyncStops.get(roomId)?.();
+    return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
+  }
   const res = await collabApi<{ ok?: boolean; room?: unknown }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/stop`, { method: "POST", body: {} });
   if (isStaleRoom(roomId, capturedGen)) return null;
+  const parsedRoom = res?.room ? normalizeBotRoomRecord(res.room) : null;
+  const curRoom = botCollaborationStore.get().rooms.find((r) => r.roomId === roomId);
+  const staleStop = parsedRoom ? isStaleRoomMetadata(curRoom, parsedRoom, reqSeq) : reqSeq < (roomMetadataFetchSeq.get(roomId) ?? 0);
+  if (staleStop) return curRoom ?? null;
+  pendingRoomTargets.delete(roomId);
+  activeRoomSyncStops.get(roomId)?.();
+  recordRoomMetaSeq(roomId, reqSeq);
   botCollaborationStore.set((prev) => ({
     ...prev,
-    rooms: prev.rooms.map((r) => (r.roomId === roomId ? { ...(res?.room ? (mergeRoomMetadata(r, res.room) ?? r) : r), busy: false } : r)),
+    rooms: prev.rooms.map((r) => {
+      if (r.roomId !== roomId) return r;
+      if (parsedRoom && isStaleRoomMetadata(r, parsedRoom, reqSeq)) return r;
+      return { ...(res?.room ? (mergeRoomMetadata(r, res.room, reqSeq) ?? r) : r), busy: false };
+    }),
   }));
   return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
 }

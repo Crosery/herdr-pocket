@@ -5,7 +5,7 @@
  * - Compact `工作空间` live pill opening tabbed Workspace modal (`活跃会话 · 浏览器 · 桌面 · 文件`)
  * - Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowUp, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
 import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
@@ -176,14 +176,32 @@ export function ExperimentalAssistantHubWeb({
     }
   };
 
+  const roomDraftVersionRef = useRef(0);
+  const activeRoomIdRef = useRef<string | null>(activeRoom?.roomId ?? null);
+  if (activeRoomIdRef.current !== (activeRoom?.roomId ?? null)) {
+    activeRoomIdRef.current = activeRoom?.roomId ?? null;
+    roomDraftVersionRef.current += 1;
+  }
+
+  const handleRoomDraftChange = (next: string) => {
+    roomDraftVersionRef.current += 1;
+    setRoomDraft(next);
+  };
+
   const handleSendRoom = async () => {
     if (!activeRoom || !roomDraft.trim()) return;
+    const targetRoomId = activeRoom.roomId;
     const text = roomDraft.trim();
+    const sendVersion = ++roomDraftVersionRef.current;
     setRoomDraft("");
-    setSendingRoomId(activeRoom.roomId);
+    setSendingRoomId(targetRoomId);
     try {
-      await sendBotRoomMessage(activeRoom.roomId, text);
+      await sendBotRoomMessage(targetRoomId, text);
     } catch (err) {
+      if (activeRoomIdRef.current === targetRoomId && roomDraftVersionRef.current === sendVersion) {
+        roomDraftVersionRef.current += 1;
+        setRoomDraft(text);
+      }
       toast((err as Error).message || "发送房间消息失败", true);
     } finally {
       setSendingRoomId(null);
@@ -309,7 +327,7 @@ export function ExperimentalAssistantHubWeb({
           <div className="mp-exp-room-composer">
             <PocketInput
               value={roomDraft}
-              onChange={(e) => setRoomDraft(e.target.value)}
+              onChange={(e) => handleRoomDraftChange(e.target.value)}
               placeholder={`在「${activeRoom.name}」发消息…`}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoom(); } }}
             />

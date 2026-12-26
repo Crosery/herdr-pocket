@@ -642,4 +642,223 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
       liveStore.set(prevLive);
     }
   });
+
+  test("5. Desktop room 503 resilience (DELETE/stop), monotonic out-of-order GET/ACK watermarks, and newly-created room survival", async (t) => {
+    const rooms = new Map<string, ProtocolBotRoomRecord & { busy?: boolean }>();
+    const messagesByRoom = new Map<string, ProtocolBotRoomMessage[]>();
+    let failDeleteStatus: number | null = null;
+    let failStopStatus: number | null = null;
+    let holdNextGet: (() => void) | null = null;
+    let onGetHeld: (() => void) | null = null;
+    let holdNextList: (() => void) | null = null;
+    let onListHeld: (() => void) | null = null;
+    let holdNextStop: (() => void) | null = null;
+    let onStopHeld: (() => void) | null = null;
+    let holdNextPost: (() => void) | null = null;
+    let onPostHeld: (() => void) | null = null;
+    let getPollCount = 0;
+
+    const srv = http.createServer(async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      const p = u.pathname;
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+      const send = (code: number, payload: unknown) => {
+        res.writeHead(code, { "content-type": "application/json", connection: "close" });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (p === BOT_ROOMS_API_PREFIX && req.method === "GET") {
+        const snapshot = [...rooms.values()].map((r) => ({ ...r }));
+        if (onListHeld) {
+          const mark = onListHeld;
+          onListHeld = null;
+          mark();
+          await new Promise<void>((resolve) => { holdNextList = resolve; });
+        }
+        return send(200, { rooms: snapshot });
+      }
+      if (p === BOT_ROOMS_API_PREFIX && req.method === "POST") {
+        const roomId = `room-new-${rooms.size + 1}`;
+        const rec: ProtocolBotRoomRecord & { busy?: boolean } = {
+          roomId, name: String(body.name || "新房间"), memberBotIds: body.memberBotIds ?? ["bot-pm"],
+          leadBotId: body.leadBotId ?? "bot-pm", replyMode: body.replyMode ?? "lead",
+          sequence: 0, stoppedThroughSequence: 0, busy: false, createdAt: 100, updatedAt: 100,
+        };
+        rooms.set(roomId, rec);
+        messagesByRoom.set(roomId, []);
+        return send(201, { room: { ...rec } });
+      }
+      const msgMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/messages$/);
+      if (msgMatch && req.method === "GET") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        getPollCount += 1;
+        const roomSnap = rooms.get(id) ? { ...rooms.get(id)! } : undefined;
+        const msgSnap = [...(messagesByRoom.get(id) ?? [])];
+        if (onGetHeld) {
+          const mark = onGetHeld;
+          onGetHeld = null;
+          mark();
+          await new Promise<void>((resolve) => { holdNextGet = resolve; });
+        }
+        if (!roomSnap) return send(404, { error: { code: "not_found", message: "not_found" } });
+        return send(200, { room: roomSnap, messages: msgSnap, hasMore: false });
+      }
+      if (msgMatch && req.method === "POST") {
+        const id = decodeURIComponent(msgMatch[1]!);
+        const room = rooms.get(id);
+        if (!room) return send(404, { error: { code: "not_found", message: "not_found" } });
+        const nextSeq = room.sequence + 1;
+        room.sequence = nextSeq;
+        room.busy = true;
+        room.updatedAt = 200 + nextSeq;
+        const userMessage: ProtocolBotRoomMessage = { messageId: `u-${nextSeq}`, roomId: id, sequence: nextSeq, role: "user", text: String(body.text), createdAt: 200 + nextSeq };
+        messagesByRoom.get(id)!.push(userMessage);
+        const roomSnap = { ...room };
+        if (onPostHeld) {
+          const mark = onPostHeld;
+          onPostHeld = null;
+          mark();
+          await new Promise<void>((resolve) => { holdNextPost = resolve; });
+        }
+        return send(201, {
+          room: roomSnap,
+          message: userMessage,
+          handoffs: [{ runId: `run-${nextSeq}`, status: "running", fromBotId: "@viewer", toBotId: "bot-pm", kind: "question", text: userMessage.text, roomId: id, sequence: nextSeq, depth: 1, createdAt: 200, updatedAt: 200 }],
+          deduplicated: false,
+        });
+      }
+      const stopMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/stop$/);
+      if (stopMatch && req.method === "POST") {
+        const id = decodeURIComponent(stopMatch[1]!);
+        if (failStopStatus !== null) return send(failStopStatus, { error: { code: "internal", message: "gateway busy" } });
+        const room = rooms.get(id)!;
+        room.stoppedThroughSequence = room.sequence;
+        room.busy = false;
+        room.updatedAt += 10;
+        const snap = { ...room };
+        if (onStopHeld) {
+          const mark = onStopHeld;
+          onStopHeld = null;
+          mark();
+          await new Promise<void>((resolve) => { holdNextStop = resolve; });
+        }
+        return send(200, { room: snap });
+      }
+      const delMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)$/);
+      if (delMatch && req.method === "DELETE") {
+        const id = decodeURIComponent(delMatch[1]!);
+        if (failDeleteStatus !== null) return send(failDeleteStatus, { error: { code: "internal", message: "not_found text in 503 body" } });
+        if (!rooms.has(id)) return send(404, { error: { code: "not_found", message: "room missing" } });
+        rooms.delete(id);
+        messagesByRoom.delete(id);
+        return send(200, { ok: true, deleted: true });
+      }
+      return send(404, { error: { code: "not_found", message: "not_found" } });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    const port = (srv.address() as net.AddressInfo).port;
+    const prevSettings = settingsStore.get();
+    const prevCollab = collab.botCollaborationStore.get();
+    t.after(async () => {
+      settingsStore.set(prevSettings);
+      collab.botCollaborationStore.set(prevCollab);
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    });
+
+    settingsStore.set({ ...prevSettings, server: `http://127.0.0.1:${port}` });
+    collab.botCollaborationStore.set({ ...prevCollab, rooms: [], activeRoomId: null });
+
+    const created = await collab.createBotRoom({ name: "守护房间", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" });
+    const id = created.roomId;
+    rooms.get(id)!.sequence = 1;
+    messagesByRoom.get(id)!.push({ messageId: "m-1", roomId: id, sequence: 1, role: "user", text: "原有消息", createdAt: 101 });
+    await collab.loadBotRoomMessages(id);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.messages.length, 1);
+
+    // (1) DELETE 503 and 403 MUST NOT write tombstone or drop room/messages; subsequent GET 200 still sees room
+    failDeleteStatus = 503;
+    await assert.rejects(() => collab.deleteBotRoom(id));
+    failDeleteStatus = 403;
+    await assert.rejects(() => collab.deleteBotRoom(id));
+    failDeleteStatus = null;
+    await collab.loadBotRooms();
+    const afterFailedDel = collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id);
+    assert.ok(afterFailedDel, "failed DELETE 503/403 must keep room intact and un-tombstoned");
+    assert.equal(afterFailedDel.messages.length, 1);
+
+    // (2) Out-of-order GETs: stale seq=1/busy=false cannot regress seq=2/busy=true, while historical messages still merge by messageId
+    const staleIdleHeld = new Promise<void>((resolve) => { onGetHeld = resolve; });
+    const staleIdlePromise = collab.loadBotRoomMessages(id);
+    await staleIdleHeld;
+    rooms.get(id)!.sequence = 2;
+    rooms.get(id)!.busy = true;
+    messagesByRoom.get(id)!.push({ messageId: "m-2", roomId: id, sequence: 2, role: "user", text: "新任务", createdAt: 102 });
+    await collab.loadBotRoomMessages(id);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.sequence, 2);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, true);
+    holdNextGet?.();
+    await staleIdlePromise;
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.sequence, 2, "stale GET must never regress sequence");
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, true, "stale GET must never overwrite busy=true");
+
+    // (3) POST /stop 503 rejects without clearing busy or cancelling active sync polling
+    const stopPoll = collab.startBotRoomMessageSync(id, { intervalMs: 25, maxCycles: 10 });
+    failStopStatus = 503;
+    await assert.rejects(() => collab.stopBotRoom(id));
+    failStopStatus = null;
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, true);
+    const pollsBefore = getPollCount;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(getPollCount > pollsBefore, "POST /stop 503 must NOT cancel active room polling");
+    stopPoll();
+
+    // (4) Out-of-order GET after stop (same seq=2, stale busy=true vs newer stopped=2/busy=false)
+    const staleBusyHeld = new Promise<void>((resolve) => { onGetHeld = resolve; });
+    const staleBusyPromise = collab.loadBotRoomMessages(id);
+    await staleBusyHeld;
+    await collab.stopBotRoom(id);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.stoppedThroughSequence, 2);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, false);
+    holdNextGet?.();
+    await staleBusyPromise;
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.stoppedThroughSequence, 2);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, false, "late same-seq busy GET must never overwrite stopped state");
+
+    // (5) Late stop ACK arriving AFTER newer busy send must NOT clobber busy=true, and late send ACK arriving AFTER stop must NOT clobber busy=false
+    const lateStopHeld = new Promise<void>((resolve) => { onStopHeld = resolve; });
+    const lateStopPromise = collab.stopBotRoom(id);
+    await lateStopHeld;
+    await collab.sendBotRoomMessage(id, "启动新轮次");
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, true);
+    holdNextStop?.();
+    await lateStopPromise;
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, true, "late stop ACK must NEVER clobber newer busy send");
+
+    const latePostHeld = new Promise<void>((resolve) => { onPostHeld = resolve; });
+    const latePostPromise = collab.sendBotRoomMessage(id, "将被后续 stop 截断的发言");
+    await latePostHeld;
+    await collab.stopBotRoom(id);
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, false);
+    holdNextPost?.();
+    await latePostPromise;
+    assert.equal(collab.botCollaborationStore.get().rooms.find((r) => r.roomId === id)?.busy, false, "late send ACK must NEVER overwrite newer stop busy=false");
+
+    // (6) Stale GET /bot-rooms started before createBotRoom preserves newly created room
+    const staleListHeld = new Promise<void>((resolve) => { onListHeld = resolve; });
+    const staleListPromise = collab.loadBotRooms();
+    await staleListHeld;
+    const freshRoom = await collab.createBotRoom({ name: "并发新建房间", memberBotIds: ["bot-pm"], leadBotId: "bot-pm", replyMode: "lead" });
+    holdNextList?.();
+    await staleListPromise;
+    assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === freshRoom.roomId), true, "stale list GET must preserve room created after list started");
+
+    // (7) DELETE returning HTTP 404 (already gone on server) cleanly confirms deletion
+    rooms.delete(freshRoom.roomId);
+    await collab.deleteBotRoom(freshRoom.roomId);
+    assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === freshRoom.roomId), false);
+  });
 });
