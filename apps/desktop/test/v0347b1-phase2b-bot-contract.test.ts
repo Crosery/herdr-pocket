@@ -11,7 +11,6 @@ import fs from "node:fs";
 import http from "node:http";
 import { registerHooks } from "node:module";
 import type net from "node:net";
-import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -30,11 +29,19 @@ import {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier.startsWith("@xterm/")) return { url: `virtual-xterm:${specifier}`, shortCircuit: true };
+    if (specifier === "@radix-ui/react-portal") return { url: "virtual-radix-portal:", shortCircuit: true };
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (url.startsWith("virtual-xterm:")) {
       return { format: "module", shortCircuit: true, source: "export class Terminal {} export default {};" };
+    }
+    if (url === "virtual-radix-portal:") {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: "export const Portal = ({ children }) => children; export const Root = Portal; export default { Portal, Root };",
+      };
     }
     if (/\.(?:css|png|jpg|jpeg|webp|svg|woff2?)$/i.test(url)) {
       return { format: "module", shortCircuit: true, source: "export default '';" };
@@ -54,14 +61,17 @@ registerHooks({
 const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
-const { BotActivityPanel } = await import("../src/components/BotActivityPanel.tsx");
+const { AssistantTeamHeaderButton, BotActivityPanel } = await import("../src/components/BotActivityPanel.tsx");
 const { BotRoomPanel } = await import("../src/components/BotRoomPanel.tsx");
+const { SidebarBotsBlock } = await import("../src/shell/SidebarBotsBlock.tsx");
 const collab = await import("../src/lib/botCollaborationClient.ts");
 const { projectBotStore } = await import("../src/lib/projectBotClient.ts");
 const { liveStore, settingsStore } = await import("../src/lib/store.ts");
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FORBIDDEN_POST_KEYS = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence"] as const;
+const FORBIDDEN_UI_WORDING_RE = /连接器|定时与连接|工具箱|配置|茶话会|社交账号|茶友|茶桌/u;
+const EMOJI_RE = /\p{Extended_Pictographic}/u;
+const NATIVE_FORM_CONTROL_RE = /<(?:select|option)\b|<input\b[^>]*type=["'](?:checkbox|radio|range|color|date)["']/i;
 
 describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
   test("1. Needs-You 5-source round-trip preserves id/createdAt/botId/actionLabel without downgrading and maps legacy aliases", () => {
@@ -415,20 +425,83 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
     assert.equal(collab.botCollaborationStore.get().rooms.some((r) => r.roomId === "room-race"), false, "late GET/POST must NEVER resurrect deleted room");
   });
 
-  test("4. BotActivityPanel & BotRoomPanel render all 5 NeedsYou source badges and stoppedThroughSequence state", () => {
+  test("4. BotActivityPanel, BotRoomPanel & SidebarBotsBlock render all 5 NeedsYou source badges, room controls, and zero forbidden wording", () => {
     const prevCollab = collab.botCollaborationStore.get();
     const prevBot = projectBotStore.get();
     const prevLive = liveStore.get();
     try {
       const sampleBots = [
-        { projectId: "bot-pm", name: "产品推进", repoPath: "/workspace/demo", color: "#E11D48", soulSummary: "", memorySummary: "", secretGrants: [], advisorEnabled: true, createdAt: 1, updatedAt: 1 },
+        {
+          projectId: "bot-pm",
+          name: "产品推进",
+          repoPath: "/workspace/demo",
+          deviceId: "h1",
+          spaceId: "sp-1",
+          spaceName: "核心服务",
+          roleKind: "project" as const,
+          color: "#E11D48",
+          soulSummary: "",
+          memorySummary: "",
+          secretGrants: [],
+          advisorEnabled: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          projectId: "bot-rev",
+          name: "代码审查官",
+          repoPath: "/workspace/review",
+          roleKind: "reviewer" as const,
+          color: "#2563EB",
+          soulSummary: "",
+          memorySummary: "",
+          secretGrants: [],
+          advisorEnabled: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
       ];
       projectBotStore.set({
         ...prevBot,
         overview: {
-          generatedAt: 1, llmCalls: 0, activeProjectId: "bot-pm", totalProjects: 1,
-          totals: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
-          projects: [{ bot: sampleBots[0]!, counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 }, totalItems: 0, latestUpdatedAt: 1 }],
+          generatedAt: 1,
+          llmCalls: 0,
+          activeProjectId: "bot-pm",
+          totalProjects: 2,
+          totals: { needs_you: 1, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+          projects: [
+            {
+              bot: sampleBots[0]!,
+              counts: { needs_you: 1, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+              totalItems: 1,
+              latestUpdatedAt: 30,
+            },
+            {
+              bot: sampleBots[1]!,
+              counts: { needs_you: 0, working: 0, waiting: 0, planned: 0, done: 0, canceled: 0 },
+              totalItems: 0,
+              latestUpdatedAt: 20,
+            },
+          ],
+        },
+      });
+      liveStore.set({
+        ...prevLive,
+        agents: {
+          h1: [
+            {
+              key: "h1/hc:1",
+              deviceId: "h1",
+              localId: "hc:1",
+              title: "核心服务终端",
+              cwd: "/workspace/demo",
+              where: "/workspace/demo",
+              space: "核心服务",
+              status: "blocked",
+              harness: "claude",
+              updatedAt: 100,
+            } as never,
+          ],
         },
       });
       collab.botCollaborationStore.set({
@@ -441,17 +514,17 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
           nowCount: 3,
           todayCount: 2,
           items: [
-            { id: "a1", urgency: "now", source: "agent_blocked", title: "会话阻塞", summary: "等待输入", createdAt: 10, updatedAt: 10 },
-            { id: "a2", urgency: "now", source: "approval", title: "审批动作", summary: "确认执行", createdAt: 20, updatedAt: 20 },
-            { id: "a3", urgency: "now", source: "bot_decision", title: "助理决策", summary: "确认范围", createdAt: 30, updatedAt: 30, botId: "bot-pm", projectId: "bot-pm" },
-            { id: "a4", urgency: "today", source: "handoff", title: "交接异常", summary: "等待接手", createdAt: 40, updatedAt: 40 },
-            { id: "a5", urgency: "today", source: "schedule", title: "定时汇报", summary: "巡检完毕", createdAt: 50, updatedAt: 50 },
+            { id: "a1", urgency: "now", source: "agent_blocked", title: "会话阻塞", summary: "等待终端确认", agentKey: "h1/hc:1", actionLabel: "打开会话", createdAt: 10, updatedAt: 10 },
+            { id: "a2", urgency: "now", source: "approval", title: "审批动作", summary: "确认执行发布", actionLabel: "查看审批", createdAt: 20, updatedAt: 20 },
+            { id: "a3", urgency: "now", source: "bot_decision", title: "助理决策", summary: "确认索引范围", botId: "bot-pm", projectId: "bot-pm", actionLabel: "去决定", createdAt: 30, updatedAt: 30 },
+            { id: "a4", urgency: "today", source: "handoff", title: "交接异常", summary: "等待审查员接手", botId: "bot-rev", actionLabel: "查看转交", createdAt: 40, updatedAt: 40 },
+            { id: "a5", urgency: "today", source: "schedule", title: "定时汇报", summary: "夜间巡检完毕", actionLabel: "查看结果", createdAt: 50, updatedAt: 50 },
           ],
         },
         rooms: [{
           roomId: "r-stop",
           name: "发版房间",
-          memberBotIds: ["bot-pm"],
+          memberBotIds: ["bot-pm", "bot-rev"],
           leadBotId: "bot-pm",
           replyMode: "lead",
           sequence: 2,
@@ -466,17 +539,103 @@ describe("Phase 2B Desktop & H5 Multi-Bot Protocol Contract Alignment", () => {
         activeRoomId: "r-stop",
       });
 
+      // 1. Render real BotActivityPanel (overview tab) inside PocketModal
+      const actOverviewHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
+      assert.ok(actOverviewHtml.includes('data-testid="bot-activity-panel"'), "BotActivityPanel modal content must render");
+      assert.ok(actOverviewHtml.includes("协作助理与多助理房间"));
+      assert.ok(actOverviewHtml.includes('data-testid="bot-panel-tab-overview"'));
+      assert.ok(actOverviewHtml.includes('data-testid="bot-panel-tab-rooms"'));
+      assert.ok(actOverviewHtml.includes("协作房间 (1)"));
+      assert.ok(actOverviewHtml.includes('data-testid="bot-panel-inline-settings-btn"'));
+
+      // Verify all 5 canonical Needs-You sources, labels, titles, and action buttons in rendered HTML
+      const expectedSources: Array<[NeedsYouSource, string, string, string]> = [
+        ["agent_blocked", collab.NEEDS_YOU_SOURCE_LABELS.agent_blocked, "会话阻塞", "打开会话"],
+        ["approval", collab.NEEDS_YOU_SOURCE_LABELS.approval, "审批动作", "查看审批"],
+        ["bot_decision", collab.NEEDS_YOU_SOURCE_LABELS.bot_decision, "助理决策", "去决定"],
+        ["handoff", collab.NEEDS_YOU_SOURCE_LABELS.handoff, "交接异常", "查看转交"],
+        ["schedule", collab.NEEDS_YOU_SOURCE_LABELS.schedule, "定时汇报", "查看结果"],
+      ];
+      for (const [source, label, title, action] of expectedSources) {
+        assert.ok(actOverviewHtml.includes(`data-testid="bot-needs-you-item-${source}"`), `missing source row ${source}`);
+        assert.ok(actOverviewHtml.includes(label), `missing source label ${label}`);
+        assert.ok(actOverviewHtml.includes(title), `missing item title ${title}`);
+        assert.ok(actOverviewHtml.includes(action), `missing action label ${action}`);
+      }
+      assert.ok(actOverviewHtml.includes('data-testid="bot-panel-bound-space-section"'));
+      assert.ok(actOverviewHtml.includes("核心服务终端"));
+      assert.ok(actOverviewHtml.includes("一键进入空间"));
+      assert.ok(actOverviewHtml.includes("直达会话"));
+
+      // 2. Switch BotActivityPanel to rooms tab via real store action and verify rendered BotRoomPanel inside modal
+      collab.setBotActivityPanelTab("rooms");
+      const actRoomsHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-panel-rooms-view"'));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-room-active-view"'));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-room-stopped-badge"'));
+      assert.ok(actRoomsHtml.includes("已停止"));
+      assert.ok(actRoomsHtml.includes("已停于此"));
+      assert.ok(actRoomsHtml.includes("开始检查"));
+      assert.ok(actRoomsHtml.includes("已完成第一轮"));
+      assert.ok(actRoomsHtml.includes("产品推进"));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-room-message-input"'));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-room-send-btn"'));
+      assert.ok(actRoomsHtml.includes('data-testid="bot-room-stop-btn"'));
+
+      // 3. Standalone BotRoomPanel (stopped + active busy room states)
       const roomHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotRoomPanel, { bots: sampleBots })));
       assert.ok(roomHtml.includes('data-testid="bot-room-stopped-badge"'));
-      assert.ok(roomHtml.includes("已停止"));
       assert.ok(roomHtml.includes("已停于此"));
-      assert.ok(roomHtml.includes("产品推进"));
 
-      const panelSrc = fs.readFileSync(path.resolve(__dirname, "../src/components/BotActivityPanel.tsx"), "utf8");
-      assert.ok(panelSrc.includes("NEEDS_YOU_SOURCE_LABELS"));
-      assert.equal(panelSrc.includes("/v1/assistant/"), false);
-      const actHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
-      assert.equal(typeof actHtml, "string");
+      collab.botCollaborationStore.set((prev) => ({
+        ...prev,
+        rooms: prev.rooms.map((r) => ({ ...r, stoppedThroughSequence: 0, busy: true })),
+      }));
+      const busyRoomHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotRoomPanel, { bots: sampleBots })));
+      assert.equal(busyRoomHtml.includes('data-testid="bot-room-stopped-badge"'), false);
+      assert.ok(busyRoomHtml.includes("协作中"));
+      assert.ok(busyRoomHtml.includes('data-testid="bot-room-stop-btn"'));
+      assert.ok(busyRoomHtml.includes('data-testid="bot-room-send-btn"'));
+
+      // 4. Closing BotActivityPanel via real store action unmounts modal content
+      collab.closeBotActivityPanel();
+      const actClosedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotActivityPanel)));
+      assert.equal(actClosedHtml.includes('data-testid="bot-activity-panel"'), false);
+
+      // 5. Render SidebarBotsBlock (expanded + collapsed) and AssistantTeamHeaderButton
+      const sidebarExpandedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(SidebarBotsBlock, { collapsed: false })));
+      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bots-block"'));
+      assert.ok(sidebarExpandedHtml.includes("协作助理"));
+      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bots-total-needs-you"'));
+      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-item-bot-pm"'));
+      assert.ok(sidebarExpandedHtml.includes("产品推进"));
+      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-needs-you-bot-pm"'));
+      assert.ok(sidebarExpandedHtml.includes('data-testid="sidebar-bot-rooms-btn"'));
+      assert.ok(sidebarExpandedHtml.includes("协作房间（1）"));
+
+      const sidebarCollapsedHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(SidebarBotsBlock, { collapsed: true })));
+      assert.ok(sidebarCollapsedHtml.includes('data-testid="sidebar-bots-rail-btn"'));
+      assert.ok(sidebarCollapsedHtml.includes("v3-sidebar-bots-rail-dot"));
+
+      const headerBtnHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(AssistantTeamHeaderButton, { compact: true })));
+      assert.ok(headerBtnHtml.includes('data-testid="assistant-team-shortcut"'));
+      assert.ok(headerBtnHtml.includes("需要你"));
+
+      // 6. Rendered output guardrails: zero raw /v1/assistant/ URLs, zero forbidden wording, zero emojis, zero native OS controls
+      for (const [label, html] of [
+        ["BotActivityPanel(overview)", actOverviewHtml],
+        ["BotActivityPanel(rooms)", actRoomsHtml],
+        ["BotRoomPanel(stopped)", roomHtml],
+        ["BotRoomPanel(busy)", busyRoomHtml],
+        ["SidebarBotsBlock(expanded)", sidebarExpandedHtml],
+        ["SidebarBotsBlock(collapsed)", sidebarCollapsedHtml],
+        ["AssistantTeamHeaderButton", headerBtnHtml],
+      ] as const) {
+        assert.equal(html.includes("/v1/assistant/"), false, `${label}: must not expose raw /v1/assistant/ path`);
+        assert.equal(FORBIDDEN_UI_WORDING_RE.test(html), false, `${label}: must not contain forbidden wording`);
+        assert.equal(EMOJI_RE.test(html), false, `${label}: must not contain emojis`);
+        assert.equal(NATIVE_FORM_CONTROL_RE.test(html), false, `${label}: must not render native OS form controls`);
+      }
     } finally {
       collab.botCollaborationStore.set(prevCollab);
       projectBotStore.set(prevBot);

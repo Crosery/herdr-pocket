@@ -11,10 +11,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { dirname, resolve } from "node:path";
 import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { createElement } from "react";
+import React, { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import ts from "typescript";
@@ -32,8 +30,25 @@ import {
 } from "../src/views/settings/openCuUiHelper.ts";
 
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@xterm/")) return { url: `virtual-xterm:${specifier}`, shortCircuit: true };
+    if (specifier === "@radix-ui/react-portal") return { url: "virtual-radix-portal:", shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
   load(url, context, nextLoad) {
-    if (url.endsWith(".css")) return { format: "module", source: "export default {};", shortCircuit: true };
+    if (url.startsWith("virtual-xterm:")) {
+      return { format: "module", source: "export class Terminal {} export default {};", shortCircuit: true };
+    }
+    if (url === "virtual-radix-portal:") {
+      return {
+        format: "module",
+        source: "export const Portal = ({ children }) => children; export const Root = Portal; export default { Portal, Root };",
+        shortCircuit: true,
+      };
+    }
+    if (/\.(?:css|png|jpg|jpeg|webp|svg|woff2?)$/i.test(url)) {
+      return { format: "module", source: "export default '';", shortCircuit: true };
+    }
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -42,10 +57,182 @@ registerHooks({
   },
 });
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const DESKTOP_ROOT = resolve(HERE, "..");
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
-const FORBIDDEN_RETIRED_RE = /连接器|定时与连接|工具箱|配置|茶话会|社交账号|茶友|茶桌/;
+const FORBIDDEN_RETIRED_RE = /连接器|定时与连接|工具箱|配置|茶话会|社交账号|茶友|茶桌/u;
+const NATIVE_CONTROL_RE = /<(?:select|option)\b|<input\b[^>]*type=["'](?:checkbox|radio|range|color|date)["']/i;
+
+interface ReactDispatcherLike {
+  useState<S>(init: S | (() => S)): [S, (next: S | ((prev: S) => S)) => void];
+  useReducer<S, A>(reducer: (s: S, a: A) => S, init: S, initAction?: (arg: S) => S): [S, (a: A) => void];
+  useRef<T>(init: T): { current: T };
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T;
+  useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T;
+  useEffect(fn: () => void | (() => void), deps?: readonly unknown[]): void;
+  useLayoutEffect(fn: () => void | (() => void), deps?: readonly unknown[]): void;
+  useContext<T>(ctx: { _currentValue: T }): T;
+  useId(): string;
+  useSyncExternalStore<T>(subscribe: (cb: () => void) => () => void, getSnapshot: () => T): T;
+  useTransition(): [boolean, (fn: () => void) => void];
+  useDeferredValue<T>(v: T): T;
+  useDebugValue(): void;
+  useImperativeHandle(): void;
+  useInsertionEffect(): void;
+}
+
+function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function findReactElement(
+  node: unknown,
+  predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
+): React.ReactElement<Record<string, unknown>> | null {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findReactElement(child, predicate);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (React.isValidElement(node)) {
+    const el = node as React.ReactElement<Record<string, unknown>>;
+    if (predicate(el)) return el;
+    const props = el.props ?? {};
+    for (const key of ["children", "leadingCards", "trailingCards"]) {
+      if (props[key]) {
+        const hit = findReactElement(props[key], predicate);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
+}
+
+function mountStatefulComponent<P>(Comp: (props: P) => React.ReactNode, initialProps: P) {
+  const internals = (React as unknown as {
+    __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+  }).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const hooks: unknown[] = [];
+  const cleanups = new Map<number, () => void>();
+  const storeUnsubs = new Map<number, () => void>();
+  let currentProps = initialProps;
+  let tree: React.ReactNode = null;
+  let idSeq = 0;
+
+  const render = (nextProps: P = currentProps) => {
+    currentProps = nextProps;
+    let cursor = 0;
+    const pendingEffects: Array<{ idx: number; fn: () => void | (() => void) }> = [];
+    const dispatcher: ReactDispatcherLike = {
+      useState(init) {
+        const idx = cursor++;
+        if (idx >= hooks.length) hooks.push(typeof init === "function" ? (init as () => unknown)() : init);
+        const setState = (next: unknown) => {
+          hooks[idx] = typeof next === "function" ? (next as (p: unknown) => unknown)(hooks[idx]) : next;
+        };
+        return [hooks[idx] as never, setState as never];
+      },
+      useReducer(reducer, init, initAction) {
+        const idx = cursor++;
+        if (idx >= hooks.length) hooks.push(initAction ? initAction(init) : init);
+        const dispatch = (action: never) => {
+          hooks[idx] = reducer(hooks[idx] as never, action);
+        };
+        return [hooks[idx] as never, dispatch];
+      },
+      useRef(init) {
+        const idx = cursor++;
+        if (idx >= hooks.length) hooks.push({ current: init });
+        return hooks[idx] as { current: never };
+      },
+      useMemo(factory, deps) {
+        const idx = cursor++;
+        const prev = hooks[idx] as { value: unknown; deps?: readonly unknown[] } | undefined;
+        if (idx >= hooks.length || depsChanged(prev?.deps, deps)) {
+          hooks[idx] = { value: factory(), deps };
+        }
+        return (hooks[idx] as { value: never }).value;
+      },
+      useCallback(fn, deps) {
+        const idx = cursor++;
+        const prev = hooks[idx] as { value: unknown; deps?: readonly unknown[] } | undefined;
+        if (idx >= hooks.length || depsChanged(prev?.deps, deps)) {
+          hooks[idx] = { value: fn, deps };
+        }
+        return (hooks[idx] as { value: never }).value;
+      },
+      useEffect(fn, deps) {
+        const idx = cursor++;
+        const prev = hooks[idx] as { deps?: readonly unknown[] } | undefined;
+        if (idx >= hooks.length || !deps || depsChanged(prev?.deps, deps)) {
+          hooks[idx] = { deps };
+          pendingEffects.push({ idx, fn });
+        }
+      },
+      useLayoutEffect(fn, deps) {
+        dispatcher.useEffect(fn, deps);
+      },
+      useContext(ctx) {
+        return ctx._currentValue;
+      },
+      useId() {
+        const idx = cursor++;
+        if (idx >= hooks.length) hooks.push(`:opencu-${idSeq++}:`);
+        return hooks[idx] as string;
+      },
+      useSyncExternalStore(subscribe, getSnapshot) {
+        const idx = cursor++;
+        if (!storeUnsubs.has(idx)) storeUnsubs.set(idx, subscribe(() => {}));
+        hooks[idx] = getSnapshot();
+        return hooks[idx] as never;
+      },
+      useTransition() {
+        return [false, (fn) => fn()];
+      },
+      useDeferredValue(v) {
+        return v;
+      },
+      useDebugValue() {},
+      useImperativeHandle() {},
+      useInsertionEffect() {},
+    };
+    const prevH = internals.H;
+    internals.H = dispatcher;
+    try {
+      tree = Comp(currentProps);
+    } finally {
+      internals.H = prevH;
+    }
+    for (const eff of pendingEffects) {
+      const prevClean = cleanups.get(eff.idx);
+      if (typeof prevClean === "function") prevClean();
+      const res = eff.fn();
+      if (typeof res === "function") cleanups.set(eff.idx, res);
+      else cleanups.delete(eff.idx);
+    }
+    return tree;
+  };
+
+  const unmount = () => {
+    for (const c of cleanups.values()) if (typeof c === "function") c();
+    cleanups.clear();
+    for (const u of storeUnsubs.values()) if (typeof u === "function") u();
+    storeUnsubs.clear();
+  };
+
+  render();
+  return {
+    render,
+    getTree: () => tree,
+    find: (pred: (el: React.ReactElement<Record<string, unknown>>) => boolean) => findReactElement(tree, pred),
+    unmount,
+  };
+}
 
 function makeStatus(overrides: Partial<OpenCuStatusLike> = {}): OpenCuStatusLike {
   return {
@@ -396,23 +583,187 @@ describe("Phase 2B Desktop OpenCuZeroBurdenPanel SSR & static guardrails", () =>
     assert.match(notInstalledHtml, /data-testid="opencu-primary-cta"[^>]*>[\s\S]*?一键开启并就绪/);
   });
 
-  test("Desktop OpenCU files pass zero-retired-words, zero-emoji, zero-native-controls, and forceRefresh coalescing checks", () => {
-    const files = [
-      "src/views/settings/openCuUiHelper.ts",
-      "src/components/OpenCuZeroBurdenPanel.tsx",
-      "src/views/settings/PluginsPane.tsx",
-    ];
-    for (const rel of files) {
-      const src = readFileSync(resolve(DESKTOP_ROOT, rel), "utf8");
-      assert.equal(FORBIDDEN_RETIRED_RE.test(src), false, `${rel}: found retired copy`);
-      assert.equal(EMOJI_RE.test(src), false, `${rel}: found emoji`);
-      assert.equal(/<(?:select|option)\b/i.test(src), false, `${rel}: found native select`);
-      assert.equal(/<input[^>]+type=["']checkbox["']/i.test(src), false, `${rel}: found native checkbox`);
-      assert.equal(/\bwindow\.confirm\b/.test(src), false, `${rel}: found window.confirm`);
-      assert.equal(/:has\(/.test(src), false, `${rel}: found :has()`);
+  test("PluginsPane integrates OpenCuZeroBurdenPanel end-to-end: refreshing follow-up forceRefresh, consent RPC, collapsed CLI, and zero forbidden wording", async () => {
+    const { ToastProvider } = await import("../src/components/PocketUI.tsx");
+    const { PluginsPane } = await import("../src/views/settings/PluginsPane.tsx");
+    const { DEMO_URL, mockApi } = await import("../src/lib/mock.ts");
+    const { liveStore, settingsStore } = await import("../src/lib/store.ts");
+    const { localHostIdStore } = await import("../src/lib/fonts.ts");
+    const { clientConfigStore } = await import("../src/lib/config.ts");
+
+    const prevSettings = settingsStore.get();
+    const prevLive = liveStore.get();
+    const prevLocalHostId = localHostIdStore.get();
+    const prevClientConfig = clientConfigStore.get();
+    const origMockCall = mockApi.call;
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevRaf = (globalThis as Record<string, unknown>).requestAnimationFrame;
+
+    const statusCalls: Array<{ to: string; params: Record<string, unknown> }> = [];
+    const consentCalls: Array<{ to: string; params: Record<string, unknown> }> = [];
+    let consentSaved = false;
+    let releaseForceRefresh!: () => void;
+    let forceRefreshStarted!: () => void;
+    const forceRefreshGate = new Promise<void>((res) => { releaseForceRefresh = res; });
+    const forceRefreshEntered = new Promise<void>((res) => { forceRefreshStarted = res; });
+
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+      setInterval: () => 0,
+      clearInterval() {},
+    };
+    (globalThis as Record<string, unknown>).requestAnimationFrame = () => 0;
+
+    mockApi.call = (async (to: string, method: string, params: Record<string, unknown>) => {
+      if (method === "cu.status") {
+        statusCalls.push({ to, params: { ...(params ?? {}) } });
+        if (params?.forceRefresh === true) {
+          forceRefreshStarted();
+          await forceRefreshGate;
+          return {
+            ...makeStatus({ refreshing: false, version: "0.9.5", windowMoveConsentAlways: consentSaved, installPath: "/opt/demo/opencu" }),
+            sessions: [],
+          };
+        }
+        return {
+          ...makeStatus({ refreshing: true, version: "0.9.5", windowMoveConsentAlways: undefined, installPath: "/opt/demo/opencu" }),
+          sessions: [],
+        };
+      }
+      if (method === "cu.doctor") {
+        return {
+          ok: false,
+          enabled: true,
+          installed: true,
+          platform: "macos" as const,
+          arch: "arm64",
+          checks: [
+            { id: "macos_permissions", label: "macOS 辅助功能与录屏权限", status: "error" as const, detail: "缺少权限", fix: "hrp cu setup" },
+          ],
+        };
+      }
+      if (method === "cu.setWindowMoveConsent") {
+        consentCalls.push({ to, params: { ...(params ?? {}) } });
+        consentSaved = Boolean(params?.windowMoveConsentAlways);
+        return { ok: true, windowMoveConsentAlways: consentSaved };
+      }
+      return origMockCall.call(mockApi, to, method as never, params as never);
+    }) as typeof mockApi.call;
+
+    let mounted: ReturnType<typeof mountStatefulComponent<{ initialTab: "all" }>> | null = null;
+    try {
+      settingsStore.set({ ...prevSettings, server: DEMO_URL });
+      localHostIdStore.set("host-1");
+      clientConfigStore.set({
+        ...prevClientConfig,
+        config: {
+          ...prevClientConfig.config,
+          plugins: { ...prevClientConfig.config.plugins, computerUse: true },
+        },
+      });
+      liveStore.set({
+        ...prevLive,
+        devices: {
+          "host-1": {
+            id: "host-1",
+            name: "Mac Studio",
+            kind: "host",
+            platform: "darwin",
+            online: true,
+            lastSeenAt: Date.now(),
+          },
+        },
+      });
+
+      mounted = mountStatefulComponent(PluginsPane, { initialTab: "all" });
+      await forceRefreshEntered;
+      // Initial mount effect fetches cu.status and, seeing refreshing: true, dispatches coalesced forceRefresh: true
+      assert.equal(statusCalls.some((c) => c.to === "host-1" && c.params.forceRefresh !== true), true);
+      assert.equal(
+        statusCalls.filter((c) => c.to === "host-1" && c.params.forceRefresh === true).length,
+        1,
+        "PluginsPane MUST dispatch a single coalesced cu.status({ includeDevices: true, forceRefresh: true }) when refreshing: true",
+      );
+
+      // Render marketplace gallery while refreshing: true
+      mounted.render();
+      const galleryHtml = renderToStaticMarkup(createElement(ToastProvider, null, mounted.getTree()));
+      assert.ok(galleryHtml.includes('data-testid="ext-plugin-card-computer-use"'));
+      assert.ok(galleryHtml.includes("跨端桌面操控 (OpenCU)"));
+
+      // Click the real OpenCU card trigger inside PluginsPane to open the integrated OpenCuZeroBurdenPanel
+      const openCuTrigger = mounted.find((el) => el.props["data-card-trigger"] === "ext:computer-use");
+      assert.ok(openCuTrigger, "OpenCU card trigger button must be present in PluginsPane");
+      (openCuTrigger.props.onClick as () => void)();
+      mounted.render();
+      // Let cu.doctor effect settle + complete coalesced forceRefresh
+      releaseForceRefresh();
+      await new Promise((r) => setTimeout(r, 20));
+      mounted.render();
+
+      const detailHtml = renderToStaticMarkup(createElement(ToastProvider, null, mounted.getTree()));
+      assert.ok(detailHtml.includes('data-testid="ext-detail-computer-use"'));
+      assert.match(detailHtml, /data-testid="opencu-detail-upstream"[^>]*>[\s\S]*?Daily-AC\/opencu[\s\S]*?v0\.9\.5/);
+      assert.ok(detailHtml.includes('data-testid="opencu-zero-burden-hero"'));
+      assert.match(detailHtml, /data-testid="opencu-primary-cta"[^>]*>[\s\S]*?一键修复/);
+      assert.ok(detailHtml.includes('data-testid="opencu-window-move-consent-switch"'));
+      assert.match(detailHtml, /作用于本机当前用户的所有应用、会话与助理，可随时关闭撤销/);
+
+      // Collapsed 高级命令行 with zero raw hrp command outside <details>
+      const detailsIdx = detailHtml.indexOf('data-testid="opencu-cli-snippets-details"');
+      assert.ok(detailsIdx > 0, "Integrated PluginsPane OpenCU detail must render collapsed 高级命令行");
+      const detailsOpeningTag = detailHtml.slice(detailHtml.lastIndexOf("<details", detailsIdx), detailHtml.indexOf(">", detailsIdx) + 1);
+      assert.equal(/\bopen\b/.test(detailsOpeningTag), false, "高级命令行 MUST be collapsed by default");
+      assert.match(detailHtml, /<summary[^>]*>高级命令行<\/summary>/);
+      assert.equal(/\bhrp\s+(?:cu|config|plugin)\b/.test(detailHtml.slice(0, detailsIdx)), false);
+
+      // Trigger real onToggleWindowMoveConsent(true) wired by PluginsPane to OpenCuZeroBurdenPanel
+      const panelEl = mounted.find((el) => typeof el.props.onToggleWindowMoveConsent === "function");
+      assert.ok(panelEl, "PluginsPane must render OpenCuZeroBurdenPanel with onToggleWindowMoveConsent handler");
+      await (panelEl.props.onToggleWindowMoveConsent as (next: boolean) => Promise<void> | void)(true);
+      await new Promise((r) => setTimeout(r, 20));
+      mounted.render();
+      assert.equal(consentCalls.length, 1);
+      assert.deepEqual(consentCalls[0], {
+        to: "host-1",
+        params: { actor: "user", windowMoveConsentAlways: true },
+      });
+      const afterConsentHtml = renderToStaticMarkup(createElement(ToastProvider, null, mounted.getTree()));
+      assert.match(afterConsentHtml, /data-testid="opencu-window-move-consent-state"[^>]*>[\s\S]*?已开启/);
+
+      // Bidirectional reversibility: click back button to return to marketplace gallery
+      const backBtn = mounted.find((el) => el.props["data-testid"] === "ext-detail-back-btn");
+      assert.ok(backBtn, "Detail view must provide 1-click back button");
+      (backBtn.props.onClick as () => void)();
+      mounted.render();
+      const returnedHtml = renderToStaticMarkup(createElement(ToastProvider, null, mounted.getTree()));
+      assert.equal(returnedHtml.includes('data-testid="ext-detail-computer-use"'), false);
+      assert.ok(returnedHtml.includes('data-testid="ext-plugin-card-computer-use"'));
+
+      // Real rendered HTML guardrails across gallery & OpenCU detail views
+      for (const [label, html] of [
+        ["PluginsPane(gallery)", galleryHtml],
+        ["PluginsPane(opencu-detail)", detailHtml],
+        ["PluginsPane(after-consent)", afterConsentHtml],
+      ] as const) {
+        assert.equal(FORBIDDEN_RETIRED_RE.test(html), false, `${label}: found retired copy`);
+        assert.equal(EMOJI_RE.test(html), false, `${label}: found emoji`);
+        assert.equal(NATIVE_CONTROL_RE.test(html), false, `${label}: found native OS control`);
+        assert.equal(html.includes("/v1/assistant/"), false, `${label}: leaked raw /v1/assistant/ path`);
+      }
+    } finally {
+      mounted?.unmount();
+      mockApi.call = origMockCall;
+      settingsStore.set(prevSettings);
+      liveStore.set(prevLive);
+      localHostIdStore.set(prevLocalHostId);
+      clientConfigStore.set(prevClientConfig);
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevRaf === undefined) delete (globalThis as Record<string, unknown>).requestAnimationFrame;
+      else (globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf;
     }
-    const pluginsPaneSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/PluginsPane.tsx"), "utf8");
-    assert.match(pluginsPaneSrc, /desktopCuFollowUpCoalescer\s*\.runForceRefresh/);
-    assert.match(pluginsPaneSrc, /forceRefresh:\s*true/);
   });
 });
