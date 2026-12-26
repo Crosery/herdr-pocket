@@ -647,9 +647,25 @@ export function findAgent(key: string): Agent | undefined {
   return lookupAgentByKey(liveStore.get().agents, key);
 }
 
+const ACTION_REQUIRED_TITLE_PREFIX_RE = /^\s*action\s+required\s*[|｜:：]\s*/i;
+
+/** Gently strips transient Codex terminal prefixes (`Action Required | ` / `Action Required: `) without hiding blocked status. */
+export function stripActionRequiredPrefix(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(ACTION_REQUIRED_TITLE_PREFIX_RE, "").trim();
+  return stripped || undefined;
+}
+
 export function agentTitle(a: Pick<Agent, "name" | "title" | "localId" | "harness">): string {
-  const raw = a.name || a.title || a.harness || a.localId;
-  return unwrapEnvelopeTitle(raw) || a.harness || a.localId;
+  const nameRaw = unwrapEnvelopeTitle(a.name);
+  const cleanName = stripActionRequiredPrefix(nameRaw);
+  if (cleanName) return cleanName;
+  const titleRaw = unwrapEnvelopeTitle(a.title);
+  const cleanTitle = stripActionRequiredPrefix(titleRaw);
+  if (cleanTitle) return cleanTitle;
+  return a.harness || nameRaw || titleRaw || a.localId;
 }
 
 export function agentSpace(a: Pick<Agent, "where">): string | undefined {

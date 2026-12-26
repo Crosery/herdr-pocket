@@ -56,13 +56,10 @@ import {
 } from "../lib/paneFind";
 import { searchChatEvents, resolveInitialChatMatchIndex } from "../lib/chatSearch";
 import {
-  buildAskQuestionDeck,
-  buildChoiceSelectKeys,
-  findOpenQuestionToolCallWithId,
-  isQuestionToolName,
-  shouldMarkAskCallSubmitted,
-  summarizeAskQuestionInput,
-  createChoiceReader,
+  buildAskQuestionDeck, buildChoiceSelectKeys, createChoiceReader,
+  findOpenQuestionToolCallWithId, isQuestionToolName,
+  resolveAsyncQuestionOptionReply, resolveAsyncQuestionWriteInReply,
+  shouldMarkAskCallSubmitted, summarizeAskQuestionInput,
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
@@ -2983,10 +2980,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     cachedSegmentsRef.current = segs;
     return segs;
   }, [activeMode, dedupedCaptured, foldedRows, hostClockOffsetMs, liveArrivalScopeKey, reconciled.claimedRowIds, reconciled.unmatched]);
-  const chatTurnRailItems = useMemo(
-    () => (turnRailEnabled && !activeSub && !isPlainShellChat ? extractChatTurnRailItems(foldedRows) : []),
-    [activeSub, foldedRows, isPlainShellChat, turnRailEnabled],
-  );
+  const hasPeerTurnRow = useMemo(() => foldedRows.some((r) => r.kind === "peer"), [foldedRows]);
+  const turnRailAgents = liveStore.use((s) => (turnRailEnabled && hasPeerTurnRow ? s.agents : undefined));
+  const turnRailSplitRoot = shellStore.use((s) => { const t = turnRailEnabled && hasPeerTurnRow && !mobile ? s.tabs.find((x) => x.id === s.active) : undefined; return t?.split && !t.split.zoomedPaneId ? t.split.root : undefined; });
+  const chatTurnRailItems = useMemo(() => (turnRailEnabled && !activeSub && !isPlainShellChat ? extractChatTurnRailItems(foldedRows) : []), [activeSub, foldedRows, isPlainShellChat, turnRailEnabled]);
   const lastRowsSegIdx = useMemo(() => {
     for (let i = timelineSegments.length - 1; i >= 0; i -= 1) {
       if (timelineSegments[i]?.kind === "rows") return i;
@@ -6224,7 +6221,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       <PeerReturn agentKey={agent.key} />
       <div className={`chat-scroll-wrap${chatTurnRailItems.length >= 2 ? " has-turn-rail" : ""}`}>
         {turnRailEnabled && !activeSub && !isPlainShellChat ? (
-          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} onBeforeJump={() => { stickRef.current = false; setAtBottom(false); }} />
+          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} agents={turnRailAgents} origin={agent.key} splitRoot={turnRailSplitRoot} onBeforeJump={() => { stickRef.current = false; setAtBottom(false); }} />
         ) : null}
         <div
           ref={chatScrollRef}
@@ -6835,58 +6832,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           <AskQuestionDeck
             deck={questionDeck}
             onSelectKey={async (k) => {
+              const asyncReply = resolveAsyncQuestionOptionReply(questionDeck, k);
+              if (asyncReply) {
+                logAction("ask", "ask.select", { callId: questionDeck.callId ?? null, asyncReply: true, synced: false, submitted: true });
+                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
+                submitComposerRef.current(asyncReply);
+                return;
+              }
               const keys = buildChoiceSelectKeys({
-                entries: questionDeck.entries,
-                targetKey: k,
-                harness: agent.harness,
-                multiSelect: questionDeck.multiSelect,
-                isShell: agent.isShell,
-                confirm: true,
+                entries: questionDeck.entries, targetKey: k, harness: agent.harness,
+                multiSelect: questionDeck.multiSelect, isShell: agent.isShell, confirm: true,
               });
               const submitted = shouldMarkAskCallSubmitted("select", questionDeck);
-              logAction("ask", "ask.select", {
-                callId: questionDeck.callId ?? null,
-                qIdx: questionDeck.currentQuestionIndex,
-                totalQ: questionDeck.totalQuestions,
-                synced: questionDeck.terminalMenuSynced,
-                multi: questionDeck.multiSelect,
-                isSubmit: Boolean(questionDeck.isSubmitStep),
-                submitted,
-                keysCount: keys.length,
-              });
-              if (submitted) {
-                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-              }
+              logAction("ask", "ask.select", { callId: questionDeck.callId ?? null, qIdx: questionDeck.currentQuestionIndex, totalQ: questionDeck.totalQuestions, synced: questionDeck.terminalMenuSynced, multi: questionDeck.multiSelect, isSubmit: Boolean(questionDeck.isSubmitStep), submitted, keysCount: keys.length });
+              if (submitted) setSubmittedAskCallId(questionDeck.callId || "__submitted__");
               await sendKeySequence(keys);
               await refreshChoicesNow(150);
             }}
             onSubmitWriteIn={async (k, customAnswer) => {
+              const asyncReply = resolveAsyncQuestionWriteInReply(questionDeck, customAnswer);
+              if (asyncReply) {
+                logAction("ask", "ask.writein", { callId: questionDeck.callId ?? null, asyncReply: true, synced: false, submitted: true, chars: asyncReply.length });
+                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
+                submitComposerRef.current(asyncReply);
+                return;
+              }
               const navKeys = buildChoiceSelectKeys({
-                entries: questionDeck.entries,
-                targetKey: k,
-                harness: agent.harness,
-                multiSelect: false,
-                isShell: agent.isShell,
-                confirm: true,
+                entries: questionDeck.entries, targetKey: k, harness: agent.harness,
+                multiSelect: false, isShell: agent.isShell, confirm: true,
               });
               const submitted = shouldMarkAskCallSubmitted("writein", questionDeck);
-              logAction("ask", "ask.writein", {
-                callId: questionDeck.callId ?? null,
-                qIdx: questionDeck.currentQuestionIndex,
-                totalQ: questionDeck.totalQuestions,
-                synced: questionDeck.terminalMenuSynced,
-                submitted,
-                chars: customAnswer.length,
-              });
-              if (submitted) {
-                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-              }
+              logAction("ask", "ask.writein", { callId: questionDeck.callId ?? null, qIdx: questionDeck.currentQuestionIndex, totalQ: questionDeck.totalQuestions, synced: questionDeck.terminalMenuSynced, submitted, chars: customAnswer.length });
+              if (submitted) setSubmittedAskCallId(questionDeck.callId || "__submitted__");
               await sendKeySequence(navKeys);
               await new Promise((r) => window.setTimeout(r, 120));
-              await rpcCall(agent.deviceId, "terminal.input", {
-                agent: agent.key,
-                data: customAnswer,
-              }).catch((e) => toast((e as Error).message, true));
+              await rpcCall(agent.deviceId, "terminal.input", { agent: agent.key, data: customAnswer }).catch((e) => toast((e as Error).message, true));
               await new Promise((r) => window.setTimeout(r, 70));
               await sendKeys(["enter"]);
               await refreshChoicesNow(150);
@@ -7406,7 +7386,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       ? "直接输入回复或指令（Enter 立即送入终端）"
                       : agent.isShell
                         ? "输入终端命令按 Enter 执行…"
-                        : `发给 ${clip(agent.name || agent.title || agent.harness, 16)}（/ 命令 · 可拖入或粘贴文件）`
+                        : `发给 ${clip(agentTitle(agent), 16)}（/ 命令 · 可拖入或粘贴文件）`
               }
               onPaste={(e) => {
                 // Pasting into the textarea is never an active IME composition; self-heal any stuck flag

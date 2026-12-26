@@ -8,12 +8,35 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
+import { peerLabel, resolvePeerAgent, type Agent } from "@herdr-pocket/protocol";
 import type { ChatRow } from "../lib/chatFold";
+import { peerPane } from "../lib/peerPane";
+import type { SplitNode } from "../shell/splitTree";
+
+export type TurnRailAgentsInput = Record<string, Agent[]> | readonly Agent[];
+
+export interface ExtractChatTurnRailOptions {
+  /** Optional live agents map (`liveStore.agents`) or flat list used to resolve friendly HRP names. */
+  agents?: TurnRailAgentsInput;
+  /** Current agent key (`agent.key`) used as origin for peer resolution and split-pane direction hints. */
+  origin?: string;
+  /** Active split tree root (omit when zoomed or unsplit) to annotate relative pane direction. */
+  splitRoot?: SplitNode;
+}
 
 export interface TurnRailItem {
   id: string;
   kind: "user" | "peer";
+  /** 1-based ordinal within its own kind (human turns 1..userTotal; HRP collab items 1..peerTotal). */
   index: number;
+  /** Explicit alias of `index` for independent human-turn / collab-item numbering. */
+  turnNumber: number;
+  /** Total items of the same kind (`userTotal` for human turns, `peerTotal` for HRP collab items). */
+  totalInKind: number;
+  /** Top-right counter text in the hover preview (e.g. `2/2 轮` or `协作 3/11`). */
+  counterText: string;
+  /** True when this peer row is an automatic `peer_reply` receipt rather than an initial dispatch. */
+  isPeerReply?: boolean;
   label: string;
   preview: string;
   responsePreview: string;
@@ -21,8 +44,8 @@ export interface TurnRailItem {
 
 /** Minimum number of user/peer turns before showing the edge scrubber rail. */
 const MIN_TURNS_FOR_RAIL = 2;
-/** Character cap for the single-line prompt heading inside the hover tooltip. */
-const MAX_PROMPT_PREVIEW_CHARS = 72;
+/** Character cap for the 2-line prompt heading inside the hover tooltip. */
+const MAX_PROMPT_PREVIEW_CHARS = 96;
 /** Character cap for the 3-line response excerpt inside the hover tooltip. */
 const MAX_RESPONSE_PREVIEW_CHARS = 180;
 /** Vertical offset from scroller top used to decide which turn is currently active. */
@@ -39,6 +62,7 @@ const JUMP_SETTLE_TOLERANCE_PX = 24;
 const JUMP_SCROLL_IDLE_SETTLE_MS = 140;
 /** Safety upper bound (ms) to release scroll-settle listeners if no scroll event fires. */
 const JUMP_SCROLL_MAX_WAIT_MS = 750;
+const ACTION_REQUIRED_PREFIX_RE = /^\s*action\s+required\s*[|｜:：]\s*/i;
 
 function collapsePreview(raw: string, maxChars: number, fallback: string): string {
   const cleaned = raw
@@ -52,12 +76,78 @@ function collapsePreview(raw: string, maxChars: number, fallback: string): strin
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
 }
 
-function summarizeTurnResponse(rows: readonly ChatRow[], startIdx: number): string {
+function stripTransientActionPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const stripped = trimmed.replace(ACTION_REQUIRED_PREFIX_RE, "").trim();
+  return stripped || trimmed;
+}
+
+function normalizeAgentsMap(agents: TurnRailAgentsInput | undefined): Record<string, Agent[]> | undefined {
+  if (!agents) return undefined;
+  if (!Array.isArray(agents)) return agents as Record<string, Agent[]>;
+  const byHost: Record<string, Agent[]> = {};
+  for (const agent of agents) {
+    const host = agent.deviceId || agent.key.split("/")[0] || "local";
+    const list = byHost[host];
+    if (list) list.push(agent);
+    else byHost[host] = [agent];
+  }
+  return byHost;
+}
+
+function isPeerReplyRow(row: Extract<ChatRow, { kind: "peer" }>): boolean {
+  if (row.peer.isReply) return true;
+  if (typeof row.peer.id === "string" && row.peer.id.startsWith("peer_reply:")) return true;
+  const lastMsgId = row.messages.at(-1)?.id;
+  if (typeof lastMsgId === "string" && lastMsgId.startsWith("peer_reply:")) return true;
+  if (typeof row.peer.channelLabel === "string" && row.peer.channelLabel.includes("回复")) return true;
+  return false;
+}
+
+function resolvePeerTurnDisplay(
+  row: Extract<ChatRow, { kind: "peer" }>,
+  agentsMap: Record<string, Agent[]> | undefined,
+  origin: string | undefined,
+  splitRoot: SplitNode | undefined,
+): { label: string; isPeerReply: boolean } {
+  const isPeerReply = isPeerReplyRow(row);
+  const sender = row.peer.sender;
+  const target = agentsMap && sender ? resolvePeerAgent(sender, agentsMap, origin) : undefined;
+  let displayName: string;
+  if (agentsMap && sender) {
+    const localId = sender.agent.split(":").at(-1)?.trim();
+    const rawAlias = row.peer.alias?.trim();
+    // Wire envelopes stamp `peer.alias` with the raw localId (e.g. `t5rw`); drop that bare ID when a
+    // live target exists so `peerLabel` resolves to `target.name` / `target.title` instead of raw IDs.
+    const peerForLabel =
+      target && rawAlias && (rawAlias === localId || rawAlias === target.localId || rawAlias === sender.agent)
+        ? { ...row.peer, alias: undefined }
+        : row.peer;
+    displayName = stripTransientActionPrefix(peerLabel(peerForLabel, agentsMap, origin)) || "协作消息";
+  } else {
+    displayName = stripTransientActionPrefix(row.peer.alias?.trim() || "") || "协作消息";
+  }
+  const resolvedSenderKey = target?.key ?? sender?.agent;
+  const pane = splitRoot && origin && resolvedSenderKey ? peerPane(splitRoot, origin, resolvedSenderKey) : undefined;
+  const paneSuffix = pane ? `（${pane.side}）` : "";
+  const prefix = isPeerReply ? "HRP 回复" : "协作";
+  return {
+    label: `${prefix} · ${displayName}${paneSuffix}`,
+    isPeerReply,
+  };
+}
+
+function summarizeTurnResponse(rows: readonly ChatRow[], startIdx: number, stopAtPeer: boolean): string {
   const parts: string[] = [];
   let toolCount = 0;
   for (let i = startIdx; i < rows.length; i += 1) {
     const row = rows[i]!;
-    if (row.kind === "user" || row.kind === "peer") break;
+    if (row.kind === "user") break;
+    if (row.kind === "peer") {
+      if (stopAtPeer) break;
+      continue;
+    }
     if (row.kind === "assistant" && row.text.trim()) {
       parts.push(row.text.trim());
     } else if (row.kind === "activity_group") {
@@ -75,32 +165,51 @@ function summarizeTurnResponse(rows: readonly ChatRow[], startIdx: number): stri
   return "";
 }
 
-export function extractChatTurnRailItems(rows: readonly ChatRow[]): TurnRailItem[] {
+export function extractChatTurnRailItems(
+  rows: readonly ChatRow[],
+  opts?: ExtractChatTurnRailOptions,
+): TurnRailItem[] {
+  let userTotal = 0;
+  let peerTotal = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    const kind = rows[i]!.kind;
+    if (kind === "user") userTotal += 1;
+    else if (kind === "peer") peerTotal += 1;
+  }
+  const agentsMap = normalizeAgentsMap(opts?.agents);
   const out: TurnRailItem[] = [];
-  let idx = 0;
+  let userIdx = 0;
+  let peerIdx = 0;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!;
     if (row.kind === "user") {
-      idx += 1;
+      userIdx += 1;
       out.push({
         id: row.id,
         kind: "user",
-        index: idx,
-        label: `第 ${idx} 轮`,
+        index: userIdx,
+        turnNumber: userIdx,
+        totalInKind: userTotal,
+        counterText: `${userIdx}/${userTotal} 轮`,
+        label: `第 ${userIdx} 轮`,
         preview: collapsePreview(row.text || "", MAX_PROMPT_PREVIEW_CHARS, "空消息"),
-        responsePreview: summarizeTurnResponse(rows, i + 1),
+        responsePreview: summarizeTurnResponse(rows, i + 1, false),
       });
     } else if (row.kind === "peer") {
-      idx += 1;
+      peerIdx += 1;
       const latest = row.messages.at(-1)?.text ?? "";
-      const alias = row.peer.alias?.trim() || "协作消息";
+      const { label, isPeerReply } = resolvePeerTurnDisplay(row, agentsMap, opts?.origin, opts?.splitRoot);
       out.push({
         id: row.id,
         kind: "peer",
-        index: idx,
-        label: `协作 · ${alias}`,
+        index: peerIdx,
+        turnNumber: peerIdx,
+        totalInKind: peerTotal,
+        counterText: `协作 ${peerIdx}/${peerTotal}`,
+        isPeerReply,
+        label,
         preview: collapsePreview(latest, MAX_PROMPT_PREVIEW_CHARS, "协作消息"),
-        responsePreview: summarizeTurnResponse(rows, i + 1),
+        responsePreview: summarizeTurnResponse(rows, i + 1, true),
       });
     }
   }
@@ -112,6 +221,12 @@ export interface ChatTurnRailProps {
   scrollRef: RefObject<HTMLDivElement | null>;
   /** Called immediately before jumping so auto-stick-to-bottom releases cleanly. */
   onBeforeJump?: () => void;
+  /** Optional live agents map/list used to resolve friendly HRP sender titles. */
+  agents?: TurnRailAgentsInput;
+  /** Current agent key (`agent.key`) used as origin for peer resolution and split direction hints. */
+  origin?: string;
+  /** Active tab split root (omit when zoomed/unsplit) to annotate left/right/top/bottom peer side. */
+  splitRoot?: SplitNode;
 }
 
 /**
@@ -126,8 +241,14 @@ export const ChatTurnRail = memo(function ChatTurnRail({
   rows,
   scrollRef,
   onBeforeJump,
+  agents,
+  origin,
+  splitRoot,
 }: ChatTurnRailProps) {
-  const turns = useMemo(() => extractChatTurnRailItems(rows), [rows]);
+  const turns = useMemo(
+    () => extractChatTurnRailItems(rows, { agents, origin, splitRoot }),
+    [agents, origin, rows, splitRoot],
+  );
   const [activeId, setActiveId] = useState<string | null>(null);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [previewCenter, setPreviewCenter] = useState<number>(PREVIEW_EDGE_PAD_PX);
@@ -364,7 +485,9 @@ export const ChatTurnRail = memo(function ChatTurnRail({
                 else tickRefs.current.delete(item.id);
               }}
               type="button"
-              className={`chat-turn-tick kind-${item.kind}${isActive ? " is-active" : ""}${isPreview ? " is-preview" : ""}`}
+              className={`chat-turn-tick kind-${item.kind}${item.isPeerReply ? " is-reply" : ""}${isActive ? " is-active" : ""}${isPreview ? " is-preview" : ""}`}
+              data-turn-kind={item.kind}
+              data-turn-counter={item.counterText}
               aria-label={`跳转到${item.label}：${item.preview}`}
               aria-current={isActive ? "step" : undefined}
               onClick={() => jumpToTurn(item.id)}
@@ -393,11 +516,14 @@ export const ChatTurnRail = memo(function ChatTurnRail({
         >
           <div className="chat-turn-preview-head">
             <span className="chat-turn-preview-meta">
-              <span className={`chat-turn-dot kind-${previewItem.kind}`} aria-hidden="true" />
+              <span
+                className={`chat-turn-dot kind-${previewItem.kind}${previewItem.isPeerReply ? " is-reply" : ""}`}
+                aria-hidden="true"
+              />
               <span className="truncate">{previewItem.label}</span>
             </span>
             <span className="chat-turn-preview-count mono num">
-              {previewItem.index}/{turns.length}
+              {previewItem.counterText}
             </span>
           </div>
           <div className="chat-turn-preview-prompt">{previewItem.preview}</div>
