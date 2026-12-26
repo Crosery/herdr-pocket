@@ -2382,7 +2382,7 @@ export class HcAdapter extends EventEmitter {
     try { await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts); pasted = true; }
     catch (err) { if (pasteOpts.checkTarget || pasteOpts.verifyForeground) throw err; }
     if (pasted) {
-      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(opts?.verifyForeground), isShell: this.isShell(address) })) {
+      if (shouldVerifyPasteSubmit({ enter, text, status: t ? HcAdapter.status(t) : "unknown", hasVerifyForeground: Boolean(pasteOpts.verifyForeground), isShell: this.isShell(address) })) {
         await confirmPasteSubmitted({
           text, harness,
           canContinue: () => { try { pasteOpts.checkTarget?.(); } catch { return false; } const cur = this.terminals.get(address); const st = cur ? HcAdapter.status(cur) : "unknown"; return Boolean(cur && cur.state === "live" && !this.isShell(address) && (st === "idle" || st === "done")); },
