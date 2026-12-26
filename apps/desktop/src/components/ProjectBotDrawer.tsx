@@ -80,14 +80,36 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
   return (
     <div data-testid="project-overview-strip" className="asst-project-overview-strip">
       <div className="asst-project-overview-bar">
-        <div className="asst-project-overview-summary">
-          <Briefcase size={13.5} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-          <strong style={{ fontSize: fs(12), color: "var(--ink)" }}>协作助理总览</strong>
-          <PocketBadge tone={totals && totals.needs_you > 0 ? "warn" : "neutral"}>需要你 {totals?.needs_you ?? 0}</PocketBadge>
-          <PocketBadge tone="pink">工作中 {totals?.working ?? 0}</PocketBadge>
-          <PocketBadge tone="mint">已完成 {totals?.done ?? 0}</PocketBadge>
+        <div className="asst-project-overview-top">
+          <div className="asst-project-overview-summary">
+            <Briefcase size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
+            <strong style={{ fontSize: fs(12), color: "var(--ink)" }}>协作助理</strong>
+            <span className="asst-overview-stats" aria-label="协作统计">
+              <span className={`asst-overview-stat${totals && totals.needs_you > 0 ? " is-attention" : ""}`}>
+                需要你 {totals?.needs_you ?? 0}
+              </span>
+              <span className="asst-overview-sep" aria-hidden="true">·</span>
+              <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
+              <span className="asst-overview-sep" aria-hidden="true">·</span>
+              <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
+            </span>
+          </div>
+          <div className="asst-project-overview-actions">
+            {needsYouCards.length > 0 ? (
+              <PocketButton size="sm" variant="ghost" data-testid="overview-toggle-cards-btn" onClick={() => setUserExpanded(!cardsExpanded)}>
+                {cardsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                <span>{cardsExpanded ? "收起待确认" : `待确认 (${needsYouCards.length})`}</span>
+              </PocketButton>
+            ) : null}
+            <PocketButton size="sm" variant="ghost" data-testid="overview-manage-project-bots-btn" onClick={() => openProjectBotDrawer(selectedProjectId)}>
+              <span>管理</span>
+            </PocketButton>
+            <PocketButton size="sm" variant="ghost" aria-label="刷新协作助理总览" disabled={loading} onClick={() => void loadProjectBotOverview()}>
+              <RefreshCw size={12} />
+            </PocketButton>
+          </div>
         </div>
-        <div className="asst-project-overview-controls">
+        <div className="asst-project-overview-chips">
           {projects.map((entry) => {
             const isSelected = selectedProjectId === entry.bot.projectId;
             const isActiveProject = activeProjectId === entry.bot.projectId;
@@ -95,35 +117,18 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
               <PocketButton
                 key={entry.bot.projectId}
                 size="sm"
-                variant={isSelected ? "primary" : "soft"}
+                variant={isSelected ? "soft" : "ghost"}
+                className={`asst-overview-chip${isSelected ? " is-selected" : ""}${isActiveProject ? " is-active" : ""}`}
                 data-testid={`overview-project-chip-${entry.bot.projectId}`}
                 data-active-project={isActiveProject ? "true" : "false"}
-                style={isActiveProject && !isSelected ? { borderColor: "var(--line-pink)", boxShadow: "inset 0 0 0 1px var(--line-pink)" } : undefined}
                 onClick={() => setSelectedProjectId((cur) => (cur === entry.bot.projectId ? null : entry.bot.projectId))}
               >
-                <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 99, background: entry.bot.color, flexShrink: 0 }} />
-                <span className="truncate" style={{ maxWidth: 112 }}>{entry.bot.name}</span>
-                {isActiveProject ? <span style={{ fontSize: fs(10), opacity: 0.85 }}>当前</span> : null}
+                <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 99, background: entry.bot.color, flexShrink: 0 }} />
+                <span className="truncate" style={{ maxWidth: 108 }}>{entry.bot.name}</span>
+                {isActiveProject ? <span className="asst-overview-chip-tag">当前</span> : null}
               </PocketButton>
             );
           })}
-          {needsYouCards.length > 0 ? (
-            <PocketButton size="sm" variant="ghost" data-testid="overview-toggle-cards-btn" onClick={() => setUserExpanded(!cardsExpanded)}>
-              {cardsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-              <span>{cardsExpanded ? "收起待确认" : `待确认 (${needsYouCards.length})`}</span>
-            </PocketButton>
-          ) : null}
-          <PocketButton size="sm" variant="ghost" data-testid="overview-open-activity-btn" onClick={() => openBotActivityPanel(selectedProjectId ?? activeProjectId, "overview")}>
-            <Users size={12} />
-            <span>协作面板</span>
-          </PocketButton>
-          <PocketButton size="sm" variant="soft" data-testid="overview-manage-project-bots-btn" onClick={() => openProjectBotDrawer(selectedProjectId)}>
-            <Plus size={12} />
-            <span>管理助理</span>
-          </PocketButton>
-          <PocketButton size="sm" variant="ghost" aria-label="刷新协作助理总览" disabled={loading} onClick={() => void loadProjectBotOverview()}>
-            <RefreshCw size={12} />
-          </PocketButton>
         </div>
       </div>
 

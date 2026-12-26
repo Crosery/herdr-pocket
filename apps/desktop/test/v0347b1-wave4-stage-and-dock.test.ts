@@ -637,4 +637,104 @@ describe("Wave 4 Track W4-A: 6-state Assistant Stage, Centered Composer & Right 
       taskBoardStore.resetForTest();
     }
   });
+
+  test("7. AssistantProjectProxyCard shows honest 补充要点 + single-line summary for 0/6 incomplete items and full 6-field grid + 全采纳 for complete items", async () => {
+    const { AssistantProjectProxyCard } = await import("../src/components/AssistantProjectProxyCard.tsx");
+    const { ProjectOverviewStrip } = await import("../src/components/ProjectBotDrawer.tsx");
+    const { ToastProvider } = await import("../src/components/PocketUI.tsx");
+    const { projectBotStore } = await import("../src/lib/projectBotClient.ts");
+    const prevBot = projectBotStore.get();
+    try {
+      const bot = {
+        projectId: "bot-pm",
+        name: "糯米",
+        repoPath: "/workspace/pocket",
+        color: "#ec4899",
+        soulSummary: "负责需求收敛",
+        memorySummary: "",
+        secretGrants: [],
+        advisorEnabled: true,
+        createdAt: 1,
+        updatedAt: 2,
+      };
+      const emptyItem = {
+        itemId: "item-empty-0",
+        projectId: "bot-pm",
+        title: "等你确认发布清单第 3 项",
+        summary: "核对双主题与设置外框对齐结果",
+        status: "needs_you" as const,
+        cardKind: "pm_alignment" as const,
+        alignment: {},
+        replies: [],
+        premiseAttackCount: 0,
+        sameErrorFailureCount: 0,
+        reviewRounds: 1,
+        createdAt: 1,
+        updatedAt: 2,
+      };
+      const completeItem = {
+        ...emptyItem,
+        itemId: "item-complete-6",
+        alignment: {
+          goal: "完成双主题设置窗 0 跳变交付",
+          users: "桌面与鸿蒙用户",
+          happyPath: "切换 15 个设置页保持外框稳定并可一键返回",
+          constraints: "零改受保护旧测且单文件不超棘轮上限",
+          acceptance: "12 组视口明暗实拍 0 跳变 0 遮挡",
+          outOfScope: "不改动后端中继存储格式",
+        },
+      };
+
+      const htmlEmpty = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(AssistantProjectProxyCard, { bot, item: emptyItem })),
+      );
+      assert.ok(htmlEmpty.includes('data-alignment-complete="false"'));
+      assert.ok(htmlEmpty.includes('data-testid="proxy-alignment-compact-summary"'));
+      assert.ok(htmlEmpty.includes("方案确认进度：0/6"));
+      assert.ok(htmlEmpty.includes("不做范围（必填边界）"));
+      assert.equal(htmlEmpty.includes("待补充明确边界"), false, "0/6 card must collapse empty 6-box placeholders");
+      assert.ok(htmlEmpty.includes('data-action-mode="fill_alignment"'));
+      assert.ok(htmlEmpty.includes("补充要点"));
+      assert.equal(htmlEmpty.includes("全采纳"), false, "0/6 card must not mislead user with 全采纳");
+
+      const htmlComplete = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(AssistantProjectProxyCard, { bot, item: completeItem })),
+      );
+      assert.ok(htmlComplete.includes('data-alignment-complete="true"'));
+      assert.equal(htmlComplete.includes('data-testid="proxy-alignment-compact-summary"'), false);
+      assert.ok(htmlComplete.includes("方案确认进度：6/6"));
+      assert.ok(htmlComplete.includes("不改动后端中继存储格式"));
+      assert.ok(htmlComplete.includes('data-action-mode="accept_all"'));
+      assert.ok(htmlComplete.includes("全采纳"));
+      assert.ok(htmlComplete.includes("自定义回复"));
+
+      projectBotStore.set({
+        ...prevBot,
+        overview: {
+          generatedAt: 100,
+          llmCalls: 0,
+          activeProjectId: "bot-pm",
+          totalProjects: 1,
+          totals: { needs_you: 1, working: 2, waiting: 0, planned: 0, done: 3, canceled: 0 },
+          projects: [{
+            bot,
+            counts: { needs_you: 1, working: 2, waiting: 0, planned: 0, done: 3, canceled: 0 },
+            totalItems: 6,
+            latestNeedsYouItem: emptyItem,
+            latestUpdatedAt: 2,
+          }],
+        },
+      });
+      const stripHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(ProjectOverviewStrip)));
+      assert.ok(stripHtml.includes('data-testid="project-overview-strip"'));
+      assert.ok(stripHtml.includes("需要你 1"));
+      assert.ok(stripHtml.includes("工作中 2"));
+      assert.ok(stripHtml.includes("已完成 3"));
+      assert.ok(stripHtml.includes('data-testid="overview-manage-project-bots-btn"'));
+      assert.ok(stripHtml.includes('data-active-project="true"'));
+      assert.equal(stripHtml.includes("待补充明确边界"), false);
+    } finally {
+      projectBotStore.set(prevBot);
+    }
+  });
 });
