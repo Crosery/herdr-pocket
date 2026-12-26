@@ -71,6 +71,7 @@ import {
   type StartNeedsYouHint,
 } from "../lib/assistantStageState";
 import { prefersReducedMotion } from "../lib/pipMotion";
+import { resolveAssistantCurrentThinking } from "../lib/modelThinkingState";
 import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
@@ -445,20 +446,18 @@ export function AssistantView({
     return resolved.length >= 2 ? resolved : [];
   }, [acpHarnesses, acpModelsCacheVersion, assistantCfg?.acp?.deviceId, driverMode, effectiveThinkingTarget]);
 
-  const effectiveCurrentThinking = useMemo(() => {
-    if (effectiveThinkingLevels.length === 0) return "";
-    if (effectiveThinkingTarget.kind === "http") {
-      const rawHttpEffort = primaryModel?.effort?.trim();
-      const candidate = rawHttpEffort || "medium";
-      return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
-    }
-    const rawEffort = assistantCfg?.acp?.effort?.trim();
-    const inferred = !rawEffort && effectiveThinkingTarget.modelId
-      ? inferAgentModelAndThinking(effectiveThinkingTarget.harnessId, effectiveThinkingTarget.modelId).currentThinking
-      : undefined;
-    const candidate = rawEffort || inferred || "medium";
-    return clampThinkingLevel(effectiveThinkingLevels, candidate) || candidate;
-  }, [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget, primaryModel?.effort]);
+  const effectiveCurrentThinking = useMemo(
+    () =>
+      resolveAssistantCurrentThinking({
+        targetKind: effectiveThinkingTarget.kind,
+        thinkingLevels: effectiveThinkingLevels,
+        httpEffort: primaryModel?.effort,
+        acpEffort: assistantCfg?.acp?.effort,
+        acpHarnessId: effectiveThinkingTarget.kind === "acp" ? effectiveThinkingTarget.harnessId : undefined,
+        acpModelId: effectiveThinkingTarget.kind === "acp" ? effectiveThinkingTarget.modelId : undefined,
+      }),
+    [assistantCfg?.acp?.effort, effectiveThinkingLevels, effectiveThinkingTarget, primaryModel?.effort],
+  );
 
   const switchToAcpHarness = useCallback(
     async (harnessId: string, modelId?: string, explicitEffort?: string) => {

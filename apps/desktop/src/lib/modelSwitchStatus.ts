@@ -129,18 +129,24 @@ export function resolveModelSwitchOutcome(
 }
 
 const HYPHEN_EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+const VERSION_DOT_RE = /(?<=\d)\.(?=\d)/g;
 
 function canonicalBaseModelId(raw?: string | null): string {
   return stripModelEffortSuffix(raw ?? "").trim().replace(HYPHEN_EFFORT_SUFFIX_RE, "").toLowerCase();
 }
 
+function canonicalComparableModelId(raw?: string | null): string {
+  return canonicalBaseModelId(raw).replace(VERSION_DOT_RE, "-");
+}
+
 /**
- * Canonical model ID equivalence: ignores case and `:effort` / `-effort` suffixes, matches `provider/model`
- * against bare `model` when only one side is provider-qualified, and rejects distinct providers.
+ * Canonical model ID equivalence: ignores case, `:effort` / `-effort` suffixes, and numeric dot/hyphen
+ * version separators (`5.6` <-> `5-6`), matches `provider/model` against bare `model` when only one side
+ * is provider-qualified, and rejects distinct providers.
  */
 export function areEquivalentModelIds(a?: string | null, b?: string | null): boolean {
-  const left = canonicalBaseModelId(a);
-  const right = canonicalBaseModelId(b);
+  const left = canonicalComparableModelId(a);
+  const right = canonicalComparableModelId(b);
   if (!left || !right) return false;
   if (left === right) return true;
   const leftSlash = left.lastIndexOf("/");
@@ -218,7 +224,7 @@ export function getRememberedModelEffort(modelId?: string | null, allowedLevels?
   if (!stored) {
     const slash = key.lastIndexOf("/");
     if (slash >= 0) stored = map[key.slice(slash + 1)];
-    else {
+    if (!stored) {
       for (const [k, v] of Object.entries(map)) {
         if (areEquivalentModelIds(k, key)) { stored = v; break; }
       }

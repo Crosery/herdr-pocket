@@ -31,10 +31,14 @@ export function isMobileSwitchGuardExpired(
   return nowMs - guard.createdAt > MOBILE_MODEL_SWITCH_GUARD_TTL_MS;
 }
 
+function normalizeMobileVersionSeparators(id: string): string {
+  return id.replace(/(?<=\d)\.(?=\d)/g, "-");
+}
+
 function mobileModelLeafId(id: string): string {
   const clean = stripModelEffortSuffix(id);
   const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
+  return normalizeMobileVersionSeparators(idx >= 0 ? clean.slice(idx + 1) : clean);
 }
 
 function mobileModelProviderPrefix(id: string | undefined): string | undefined {
@@ -54,8 +58,8 @@ function isSameMobileModelLeaf(a: string | undefined, b: string | undefined): bo
 export function isEquivalentMobileModel(a: string | undefined, b: string | undefined, exact = false): boolean {
   if (!a || !b) return false;
   if (exact) return sameModelId(a, b);
-  const ca = stripModelEffortSuffix(a).toLowerCase();
-  const cb = stripModelEffortSuffix(b).toLowerCase();
+  const ca = normalizeMobileVersionSeparators(stripModelEffortSuffix(a).toLowerCase());
+  const cb = normalizeMobileVersionSeparators(stripModelEffortSuffix(b).toLowerCase());
   if (!ca || !cb) return false;
   if (ca === cb) return true;
   if (!isSameMobileModelLeaf(ca, cb)) return false;

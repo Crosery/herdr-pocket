@@ -47,15 +47,11 @@ import {
   type LaunchOption,
   type OmpModelRole,
 } from "@herdr-pocket/protocol";
-import {
-  LAUNCHERS,
-  launcherLaunchCapabilities,
-  normalizeLaunchEffortForCli,
-  validateLaunchModelSpec,
-} from "./create.ts";
+import { LAUNCHERS, launcherLaunchCapabilities, normalizeLaunchEffortForCli, validateLaunchModelSpec } from "./create.ts";
 import { hasClaudeContextVariant, isSafeLaunchModelId, stripModelContextTag } from "./launchModelId.ts";
 import { readAcpCatalogDiskCache, resolveAcpCatalogCachePath } from "./acpAssistantRunner.ts";
 import { endsInPanel } from "./hc.ts";
+import { isSameRawModel } from "./observedModels.ts";
 import { harnessId, readCodexSessionTurn, readJsonlModelAndThinkingTail } from "./uniflo.ts";
 
 const BRAIN_DIR_CACHE_MS = 15_000;
@@ -2453,8 +2449,9 @@ export async function getAgentModels(
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, opts.discovery ? undefined : combinedCatalog);
       if (opts.discovery && termParsed.currentModel) {
         evidence = termParsed;
+        const termMatchesLive = Boolean(liveModel && (hNorm === "codex" ? sameModelId(liveModel, termParsed.currentModel) : isSameRawModel(liveModel, termParsed.currentModel)));
         liveModel = termParsed.currentModel;
-        liveThinking = termParsed.currentThinking;
+        if (termParsed.currentThinking !== undefined || !termMatchesLive) liveThinking = termParsed.currentThinking;
       }
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen ||
           (hNorm === "codex" && !liveThinking && refinesCodexFamily(liveModel, termParsed.currentModel)))) {

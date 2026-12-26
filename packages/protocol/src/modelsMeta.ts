@@ -971,7 +971,7 @@ const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 const TERMINAL_PUA_RE = /[\uE000-\uF8FF\uFE0E\uFE0F\u200B-\u200D\uFEFF]|\p{Private_Use}/gu;
-const TERMINAL_DECOR_ICONS_RE = /[\u2800-\u28FF\u25D0-\u25D3\u238B\u2B21\u2B22\u25C9\u25CF\u25CB\u25C6\u25C7\u25AA\u25AB]/g;
+const TERMINAL_DECOR_ICONS_RE = /[\u2800-\u28FF\u25D0-\u25D5\u238B\u2B21\u2B22\u25C9\u25CF\u25CB\u25C6\u25C7\u25AA\u25AB]/g;
 const TERMINAL_GAUGE_DELIM_RE = /[▶▸]|[\u2500-\u257F]+/g;
 
 const TERMINAL_EFFORT_ALIASES: Record<string, string> = {

@@ -6,6 +6,7 @@
  * `appliedEffort`, `reason`, `fallbackFrom`) while remaining backwards-compatible
  * with legacy (`application`, `currentModel`, `currentThinking`, `note`) replies.
  */
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   formatEffortLabel, isModelSwitchConfirmed, modelErrorText,
   sanitizePlausibleModelId, stripModelEffortSuffix,
@@ -168,11 +169,78 @@ export function classifyModelSwitchError(error: unknown, fallbackLabel = "模型
   };
 }
 
-// Per-model remembered effort (`valuesByModel`)
+// Per-model remembered effort (`valuesByModel`) with AsyncStorage persistence
+export const REMEMBERED_MODEL_EFFORT_STORAGE_KEY = "herdr-pocket-mobile-effort-by-model-v1";
 const MAX_REMEMBERED_MODELS = 64;
+const HYPHEN_EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+const VERSION_DOT_RE = /(?<=\d)\.(?=\d)/g;
+
 const valuesByModel = new Map<string, string>();
-const normalizeRememberedModelKey = (id: string | undefined): string =>
-  id ? stripModelEffortSuffix(id).trim().toLowerCase() : "";
+const touchedBeforeHydrate = new Set<string>();
+let hydrated = false;
+let dirtyBeforeHydrate = false;
+let hydrateEpoch = 0;
+let hydratePromise: Promise<void> | null = null;
+
+function normalizeRememberedModelKey(id: string | undefined): string {
+  if (!id) return "";
+  return stripModelEffortSuffix(id)
+    .trim()
+    .replace(HYPHEN_EFFORT_SUFFIX_RE, "")
+    .replace(VERSION_DOT_RE, "-")
+    .toLowerCase();
+}
+
+function rememberedModelLeaf(key: string): string {
+  const slash = key.lastIndexOf("/");
+  return slash >= 0 ? key.slice(slash + 1) : key;
+}
+
+function persistValuesByModel(): Promise<void> {
+  const payload = JSON.stringify({ valuesByModel: Object.fromEntries(valuesByModel) });
+  return Promise.resolve(AsyncStorage.setItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY, payload)).catch(() => {});
+}
+
+export function hydrateRememberedModelEfforts(): Promise<void> {
+  if (hydrated) return Promise.resolve();
+  if (hydratePromise) return hydratePromise;
+  const epoch = hydrateEpoch;
+  hydratePromise = Promise.resolve(AsyncStorage.getItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY))
+    .then((raw) => {
+      if (epoch !== hydrateEpoch || !raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      const src =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? ((parsed as Record<string, unknown>).valuesByModel ?? parsed)
+          : null;
+      if (!src || typeof src !== "object" || Array.isArray(src)) return;
+      const merged = new Map<string, string>();
+      for (const [rawKey, rawVal] of Object.entries(src as Record<string, unknown>)) {
+        if (typeof rawVal !== "string") continue;
+        const k = normalizeRememberedModelKey(rawKey);
+        const v = normalizeEffort(rawVal);
+        if (!k || !v || touchedBeforeHydrate.has(k) || valuesByModel.has(k)) continue;
+        merged.set(k, v);
+      }
+      for (const [k, v] of valuesByModel) merged.set(k, v);
+      valuesByModel.clear();
+      const entries = [...merged.entries()].slice(-MAX_REMEMBERED_MODELS);
+      for (const [k, v] of entries) valuesByModel.set(k, v);
+    })
+    .catch(() => {})
+    .then(async () => {
+      if (epoch !== hydrateEpoch) return;
+      hydrated = true;
+      touchedBeforeHydrate.clear();
+      const needsFlush = dirtyBeforeHydrate;
+      dirtyBeforeHydrate = false;
+      if (needsFlush) await persistValuesByModel();
+    });
+  return hydratePromise;
+}
+
+// Lazy hydrate on boot without blocking startup.
+void hydrateRememberedModelEfforts();
 
 export function rememberModelEffort(modelId: string | undefined, effort: string | undefined): void {
   const key = normalizeRememberedModelKey(modelId);
@@ -184,15 +252,38 @@ export function rememberModelEffort(modelId: string | undefined, effort: string 
     const oldest = valuesByModel.keys().next().value;
     if (oldest !== undefined) valuesByModel.delete(oldest);
   }
+  if (!hydrated) {
+    touchedBeforeHydrate.add(key);
+    dirtyBeforeHydrate = true;
+    void hydrateRememberedModelEfforts();
+  } else {
+    void persistValuesByModel();
+  }
 }
 
 export function getRememberedModelEffort(
   modelId: string | undefined,
   supportedLevels?: readonly string[],
 ): string | undefined {
+  if (!hydrated) void hydrateRememberedModelEfforts();
   const key = normalizeRememberedModelKey(modelId);
   if (!key) return undefined;
-  const remembered = valuesByModel.get(key);
+  let remembered = valuesByModel.get(key);
+  if (!remembered) {
+    const slash = key.lastIndexOf("/");
+    if (slash >= 0) {
+      remembered = valuesByModel.get(key.slice(slash + 1));
+    } else {
+      const entries = [...valuesByModel.entries()];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const [k, v] = entries[i]!;
+        if (rememberedModelLeaf(k) === key) {
+          remembered = v;
+          break;
+        }
+      }
+    }
+  }
   if (!remembered) return undefined;
   if (supportedLevels && supportedLevels.length > 0 && !supportedLevels.some((l) => l.trim().toLowerCase() === remembered)) {
     return undefined;
@@ -200,7 +291,19 @@ export function getRememberedModelEffort(
   return remembered;
 }
 
-export function clearRememberedModelEffortsForTest(): void { valuesByModel.clear(); }
+export function resetRememberedModelEffortsMemoryForTest(): void {
+  hydrateEpoch += 1;
+  valuesByModel.clear();
+  touchedBeforeHydrate.clear();
+  hydrated = false;
+  dirtyBeforeHydrate = false;
+  hydratePromise = null;
+}
+
+export function clearRememberedModelEffortsForTest(): void {
+  resetRememberedModelEffortsMemoryForTest();
+  void Promise.resolve(AsyncStorage.removeItem(REMEMBERED_MODEL_EFFORT_STORAGE_KEY)).catch(() => {});
+}
 
 // Short-TTL module cache for `agent.models` (eliminates cold fetch on reopen)
 /** 30s TTL keeps repeated picker opens instant while still picking up terminal changes quickly. */

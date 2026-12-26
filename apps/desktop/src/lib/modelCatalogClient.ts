@@ -21,6 +21,7 @@ import {
 import { isTauri } from "./bridge";
 import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
 import { liveStore } from "./store";
+import { areEquivalentModelIdsForHarness, mergeModelMetaOverride, type ModelMetaOverrideState } from "./modelThinkingState";
 
 const CACHE_TTL_MS = 60_000;
 const TRANSIENT_FALLBACK_TTL_MS = 10_000;
@@ -282,9 +283,10 @@ function mergeAgentModelsResults(primary: AgentModelsResult, secondary: AgentMod
               },
               currentModel,
             );
+  const isCodex = normalizeSwitchHarness(harness) === "codex";
   const currentThinking = clampThinkingLevel(
     thinkingLevels,
-    primary.currentThinking ?? (secondary.currentModel === currentModel ? secondary.currentThinking : undefined),
+    primary.currentThinking ?? (areEquivalentModelIdsForHarness(secondary.currentModel, currentModel, isCodex) ? secondary.currentThinking : undefined),
   );
   return {
     ...primary,
@@ -758,6 +760,7 @@ export interface AutoAgentModelMeta {
   canSwitchThinking?: boolean;
   loaded: boolean;
   refresh: () => void;
+  refreshBackground: () => void;
   applyOverride: (patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> }) => void;
   clearOverride: () => void;
 }
@@ -781,11 +784,13 @@ export function computeAutoAgentModelMeta(
     thinkingLevel?: string;
     transcriptTurnModel?: string;
     refresh?: () => void;
+    refreshBackground?: () => void;
     applyOverride?: AutoAgentModelMeta["applyOverride"];
     clearOverride?: AutoAgentModelMeta["clearOverride"];
   } = {},
 ): AutoAgentModelMeta {
   const refresh = opts.refresh ?? noopMeta;
+  const refreshBackground = opts.refreshBackground ?? refresh;
   const applyOverride = opts.applyOverride ?? noopMeta;
   const clearOverride = opts.clearOverride ?? noopMeta;
 
@@ -796,6 +801,7 @@ export function computeAutoAgentModelMeta(
       canSwitchThinking: false,
       loaded: true,
       refresh,
+      refreshBackground,
       applyOverride,
       clearOverride,
     };
@@ -843,11 +849,12 @@ export function computeAutoAgentModelMeta(
     modelRoles,
   });
 
+  const isCodex = normalizeSwitchHarness(activeFetched?.harness || agent.harness) === "codex";
   const sameModel = safeAgentModel
-    ? sameModelId(safeAgentModel, currentModel)
-    : Boolean(currentModel && safeTranscriptModel && sameModelId(safeTranscriptModel, currentModel));
+    ? areEquivalentModelIdsForHarness(safeAgentModel, currentModel, isCodex)
+    : Boolean(currentModel && safeTranscriptModel && areEquivalentModelIdsForHarness(safeTranscriptModel, currentModel, isCodex));
   const activeThinking = activeOverride?.currentThinking ||
-    (currentModel === activeFetched?.currentModel ? activeFetched?.currentThinking : undefined) ||
+    (areEquivalentModelIdsForHarness(currentModel, activeFetched?.currentModel, isCodex) ? activeFetched?.currentThinking : undefined) ||
     (sameModel ? explicitThinkingLevel : undefined);
   const thinkingLevels = activeFetched
     ? resolveThinkingLevelsForModel(
@@ -890,6 +897,7 @@ export function computeAutoAgentModelMeta(
     ...(activeFetched ? { models: activeFetched.models, canSwitch, canSwitchThinking } : {}),
     loaded: Boolean(activeFetched),
     refresh,
+    refreshBackground,
     applyOverride,
     clearOverride,
   };
@@ -918,16 +926,7 @@ export function useAutoAgentModelMeta(
     return hit ? { key: binding, res: hit } : null;
   });
 
-  const [override, setOverride] = useState<{
-    key: string;
-    baseModel?: string;
-    baseThinking?: string;
-    currentModel?: string;
-    currentThinking?: string;
-    fallbackThinkingCandidate?: string;
-    modelRoles?: Record<string, string>;
-    expiresAt?: number;
-  } | null>(null);
+  const [override, setOverride] = useState<ModelMetaOverrideState | null>(null);
 
   const [rev, setRev] = useState(0);
 
@@ -982,30 +981,25 @@ export function useAutoAgentModelMeta(
     setRev((n) => n + 1);
   }, [agent.key, binding]);
 
+  const refreshBackground = useCallback(() => {
+    invalidateModelCatalogCache(agent.key);
+    setRev((n) => n + 1);
+  }, [agent.key]);
+
   const applyOverride = useCallback(
     (patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> }) => {
       patchCachedAgentModelMeta(agent.key, patch, binding);
-      setOverride((prev) => {
-        const sameKey = prev?.key === binding;
-        const nextModel = patch.currentModel ? stripModelEffortSuffix(patch.currentModel) : sameKey ? prev.currentModel : undefined;
-        const explicitThinking = patch.currentThinking?.trim().toLowerCase() || undefined;
-        const nextThinking = explicitThinking ? explicitThinking : patch.currentModel ? undefined : sameKey ? prev.currentThinking : undefined;
-        const nextFallbackCandidate = explicitThinking ? undefined : patch.currentModel
-          ? sameKey ? (prev.currentThinking ?? prev.fallbackThinkingCandidate) : undefined
-          : sameKey ? prev.fallbackThinkingCandidate : undefined;
-        return {
-          key: binding,
+      setOverride((prev) =>
+        mergeModelMetaOverride(prev, patch, {
+          binding,
+          harness: agent.harness,
           baseModel: agent.model,
           baseThinking: agent.thinkingLevel,
-          currentModel: nextModel,
-          currentThinking: nextThinking,
-          fallbackThinkingCandidate: nextFallbackCandidate === "persistent" ? undefined : nextFallbackCandidate,
-          modelRoles: patch.modelRoles ? { ...(sameKey ? prev.modelRoles : undefined), ...patch.modelRoles } : sameKey ? prev.modelRoles : undefined,
           expiresAt: Date.now() + MODEL_OVERRIDE_TTL_MS,
-        };
-      });
+        }),
+      );
     },
-    [binding, agent.key, agent.model, agent.thinkingLevel],
+    [binding, agent.harness, agent.key, agent.model, agent.thinkingLevel],
   );
 
   const clearOverride = useCallback(() => {
@@ -1024,6 +1018,7 @@ export function useAutoAgentModelMeta(
     thinkingLevel,
     transcriptTurnModel,
     refresh,
+    refreshBackground,
     applyOverride,
     clearOverride,
   });

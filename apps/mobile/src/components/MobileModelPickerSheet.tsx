@@ -265,17 +265,17 @@ export const MobileModelPickerSheet = memo(function MobileModelPickerSheet({
             {!hasDefaultOption && !effectiveCurrentThinking ? (
               <Pressable
                 accessibilityRole="radio"
-                accessibilityLabel="默认思考强度"
-                accessibilityState={{ checked: true, disabled: controlsDisabled }}
+                accessibilityLabel="默认思考强度（未指定）"
+                accessibilityState={{ checked: false, disabled: true }}
                 disabled
                 style={{
                   minHeight: MIN_TOUCH_TARGET_PT, paddingHorizontal: 14, borderRadius: radius.pill,
                   flexDirection: "row", alignItems: "center", gap: 7,
-                  backgroundColor: p.accentContainer, borderWidth: 1, borderColor: p.primary,
+                  backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider,
                 }}
               >
-                <EffortMeter dots={2} active palette={p} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText }}>默认</Text>
+                <EffortMeter dots={0} active={false} palette={p} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>默认（未指定）</Text>
               </Pressable>
             ) : null}
             {thinkingLevels.map((lvl, idx) => {

@@ -3,7 +3,7 @@ import {
   runQueuedHarnessSwitch,
   canonicalUnifloHarnessId,
   parseConvPos,
-  sameMessage,
+  sameMessage, sameModelId,
   isModelSelectionCurrent,
   mergeQueuedModelSwitch,
   codexSwitchTarget,
@@ -1352,7 +1352,7 @@ export function schedulePendingModelSwitch(
 
   const pending = chatQueueStore.get().pendingSwitchByAgent[agent.key];
   if (!pending && isModelSelectionCurrent({ modelId, thinkingLevel }, {
-    currentModel: catalog?.currentModel ?? agent.model, currentThinking: catalog?.currentThinking ?? agent.thinkingLevel,
+    currentModel: catalog?.currentModel ?? agent.model, currentThinking: catalog?.currentThinking ?? (!catalog?.currentModel || sameModelId(catalog.currentModel, agent.model) ? agent.thinkingLevel : undefined),
   })) return null;
   if (pending && !pending.failure && pending.deviceId === agent.deviceId && isSameHarness(pending.harness, agent.harness) &&
       (!pending.target || matchesSwitchTarget(pending.target, agent)) &&

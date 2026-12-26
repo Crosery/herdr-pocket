@@ -7,7 +7,7 @@ import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
-import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
+import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sameModelId, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
 import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
@@ -219,6 +219,7 @@ import {
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import { buildLoadedModelMetaPatch } from "../lib/modelThinkingState";
 import {
   formatModelSwitchReason,
   getRememberedModelEffort,
@@ -1156,7 +1157,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     return modelMeta.thinkingLevels ?? [];
   }, [agent.isShell, modelMeta.canSwitchThinking, modelMeta.thinkingLevels]);
-  const modelSwitchSeq = useRef(0), [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher()), modelMetaRefreshRef = useRef(modelMeta.refresh); modelMetaRefreshRef.current = modelMeta.refresh;
+  const modelSwitchSeq = useRef(0), [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher()), modelMetaRefreshRef = useRef(modelMeta.refresh), modelMetaRefreshBgRef = useRef(modelMeta.refreshBackground); modelMetaRefreshRef.current = modelMeta.refresh; modelMetaRefreshBgRef.current = modelMeta.refreshBackground;
   useEffect(() => () => { modelSwitchSeq.current++; modelSwitchRefresher.clear(); }, [agent.key, agent.sessionKey, agent.programPid, modelSwitchRefresher]);
   const applyModelMetaOverride = modelMeta.applyOverride;
   const clearModelMetaOverride = modelMeta.clearOverride;
@@ -3861,7 +3862,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (switchingModelRef.current) return;
       if (!pendingSwitch && isModelSelectionCurrent(opts, {
         currentModel: effectiveModel,
-        currentThinking: modelMeta.currentThinking || agent.thinkingLevel,
+        currentThinking: modelMeta.currentThinking || (sameModelId(agent.model, effectiveModel) ? agent.thinkingLevel : undefined),
       })) return;
       if (pendingSwitch && !pendingSwitch.failure && isModelSelectionCurrent(opts, {
         currentModel: pendingSwitch.modelId, currentThinking: pendingSwitch.thinkingLevel,
@@ -3870,9 +3871,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       let thinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
       if (!modelId && !thinkingLevel) return;
 
-      if (thinkingLevel) {
-        rememberModelEffort(modelId ?? effectiveModel, thinkingLevel);
-      } else if (modelId) {
+      if (!thinkingLevel && modelId) {
         const targetLevels = resolveThinkingLevelsForModel(
           { harness: agent.harness, models: modelMeta.models ?? [], currentModel: modelId, modelRoles: modelMeta.modelRoles, hasReasoningEvents },
           modelId,
@@ -3904,9 +3903,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       switchingModelRef.current = true;
       setSwitchingModel(true);
       setSending(true);
-      const refreshModelsFresh = () => {
+      const refreshModelsFresh = (preserveOverride = false) => {
         readCoalescer.clearMethod(agent.deviceId, "agent.models");
-        modelMetaRefreshRef.current();
+        if (preserveOverride) modelMetaRefreshBgRef.current(); else modelMetaRefreshRef.current();
       };
       try {
         const res = (await rpcCall(agent.deviceId, "agent.setModel", {
@@ -3936,7 +3935,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             clearModelMetaOverride();
           }
           if (outcome.appliedEffort) rememberModelEffort(outcome.appliedModel ?? modelId ?? effectiveModel, outcome.appliedEffort);
-          refreshModelsFresh();
+          refreshModelsFresh(Boolean(outcome.appliedModel || outcome.appliedEffort));
         } else {
           clearModelMetaOverride();
         }
@@ -3953,7 +3952,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           if (seq !== modelSwitchSeq.current) return;
           if (rec.outcome === "confirmed") {
             applyModelMetaOverride({ ...(rec.observed.currentModel ? { currentModel: rec.observed.currentModel } : {}), ...(rec.observed.currentThinking ? { currentThinking: rec.observed.currentThinking } : {}) });
-            refreshModelsFresh();
+            if (rec.observed.currentThinking) rememberModelEffort(rec.observed.currentModel ?? modelId ?? effectiveModel, rec.observed.currentThinking);
+            refreshModelsFresh(Boolean(rec.observed.currentModel || rec.observed.currentThinking));
             showModelSwitchBadge("confirmed", "已确认");
             toast(`已确认切换：${labelDesc}`);
           } else {
@@ -4025,9 +4025,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   const onModelsLoaded = useCallback((res: AgentModelsResult) => {
-    if (res.modelRoles) {
-      applyModelMetaOverride({ modelRoles: res.modelRoles });
-    }
+    const patch = buildLoadedModelMetaPatch(res);
+    if (patch) applyModelMetaOverride(patch);
   }, [applyModelMetaOverride]);
 
   const runBtwQuestion = useCallback(

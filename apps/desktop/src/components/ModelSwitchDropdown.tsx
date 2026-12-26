@@ -29,7 +29,13 @@ import {
   patchCachedAgentModelMeta,
   updateAgentRoleModel,
 } from "../lib/modelCatalogClient";
-import { areEquivalentModelIds, formatModelSwitchReason, getRememberedModelEffort } from "../lib/modelSwitchStatus";
+import { areEquivalentModelIds, formatModelSwitchReason } from "../lib/modelSwitchStatus";
+import {
+  resolveDropdownCurrentThinking,
+  resolveDropdownThinkingLevelsInputThinking,
+  resolveEffortSliderPresentation,
+  shouldSuppressEffortClick,
+} from "../lib/modelThinkingState";
 import { readCoalescer } from "../lib/relay";
 import { isImeComposingKeyEvent, useImeKeyGuard } from "../lib/composerKeys";
 import { overlayStore } from "./PocketUI";
@@ -100,25 +106,12 @@ export function EffortSliderControl({
 }) {
   const trackRef = useRef<HTMLDivElement>(null);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
-  const stepLevels = useMemo(
-    () => levels.filter((l) => l.toLowerCase() !== "persistent"),
-    [levels],
+  const pres = useMemo(
+    () => resolveEffortSliderPresentation({ levels, currentLevel, draggingIdx, compact }),
+    [levels, currentLevel, draggingIdx, compact],
   );
-  const hasPersistent = useMemo(
-    () => levels.some((l) => l.toLowerCase() === "persistent"),
-    [levels],
-  );
-  const normCurrent = (currentLevel || "").toLowerCase();
-  const isPersistent = hasPersistent && normCurrent === "persistent" && draggingIdx === null;
-  const rawActiveIdx = stepLevels.findIndex((l) => l.toLowerCase() === normCurrent);
-  const committedIdx = rawActiveIdx >= 0 ? rawActiveIdx : Math.max(0, Math.min(stepLevels.length - 1, Math.floor(stepLevels.length / 2)));
-  const displayIdx = draggingIdx ?? committedIdx;
-  const activeLvl = isPersistent ? "persistent" : (stepLevels[displayIdx] ?? levels[0] ?? "");
+  const { stepLevels, hasPersistent, normCurrent, isPersistent, isUnset, displayIdx, titleText, showFill, showThumb, insetPx, thumbLeftCss, fillWidthCss } = pres;
   const stepCount = stepLevels.length;
-  const thumbRatio = stepCount <= 1 ? 0.5 : displayIdx / (stepCount - 1);
-  const insetPx = compact ? 14 : 16;
-  const thumbLeftCss = `calc(${insetPx}px + (100% - ${insetPx * 2}px) * ${thumbRatio})`;
-  const fillWidthCss = `min(100%, calc(${insetPx}px + (100% - ${insetPx * 2}px) * ${thumbRatio} + ${insetPx}px))`;
 
   const idxFromClientX = (clientX: number): number => {
     const el = trackRef.current;
@@ -130,9 +123,8 @@ export function EffortSliderControl({
   };
 
   const commitLevelIfChanged = (chosen: string | undefined) => {
-    if (!chosen) return;
-    if (!allowReselect && chosen.toLowerCase() === normCurrent) return;
-    onSelect(chosen);
+    if (shouldSuppressEffortClick(chosen, normCurrent, allowReselect)) return;
+    onSelect(chosen!);
   };
 
   const handleTrackPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -155,10 +147,8 @@ export function EffortSliderControl({
     commitLevelIfChanged(stepLevels[finalIdx]);
   };
 
-  const titleText = activeLvl ? formatEffortLabel(activeLvl, true) : "思考";
-
   return (
-    <div className={`effort-slider-card${compact ? " is-compact" : ""}${isPersistent ? " is-persistent" : ""}`}>
+    <div className={`effort-slider-card${compact ? " is-compact" : ""}${isPersistent ? " is-persistent" : ""}${isUnset ? " is-unset" : ""}`}>
       {!compact ? (
         <button
           type="button"
@@ -167,7 +157,7 @@ export function EffortSliderControl({
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => onOpenModels?.()}
         >
-          <span className={`effort-slider-title${isPersistent ? " is-persistent" : ""}`}>
+          <span className={`effort-slider-title${isPersistent ? " is-persistent" : ""}${isUnset ? " is-unset" : ""}`}>
             {titleText}
           </span>
           <span className="effort-slider-sub mono truncate">
@@ -178,7 +168,7 @@ export function EffortSliderControl({
       ) : (
         <div className="effort-slider-compact-head">
           <span className="effort-slider-compact-k">思考强度</span>
-          <span className={`effort-slider-compact-v${isPersistent ? " is-persistent" : ""}`}>
+          <span className={`effort-slider-compact-v${isPersistent ? " is-persistent" : ""}${isUnset ? " is-unset" : ""}`}>
             {titleText}
           </span>
         </div>
@@ -234,7 +224,7 @@ export function EffortSliderControl({
               aria-label="思考强度滑条"
               aria-valuemin={0}
               aria-valuemax={Math.max(0, stepCount - 1)}
-              aria-valuenow={displayIdx}
+              aria-valuenow={pres.ariaValuenow}
               aria-valuetext={titleText}
               data-testid="effort-slider-track"
               onPointerDown={handleTrackPointerDown}
@@ -242,27 +232,26 @@ export function EffortSliderControl({
               onPointerUp={handleTrackPointerUp}
               onKeyDown={(e) => {
                 if (disabled || stepCount === 0) return;
-                if (e.key === "ArrowLeft" && displayIdx > 0) {
+                if (e.key === "ArrowLeft") {
                   e.preventDefault();
-                  onSelect(stepLevels[displayIdx - 1]!);
+                  if (displayIdx < 0) onSelect(stepLevels[0]!);
+                  else if (displayIdx > 0) onSelect(stepLevels[displayIdx - 1]!);
                 } else if (e.key === "ArrowRight") {
                   e.preventDefault();
-                  if (displayIdx < stepCount - 1) onSelect(stepLevels[displayIdx + 1]!);
+                  if (displayIdx < 0) onSelect(stepLevels[0]!);
+                  else if (displayIdx < stepCount - 1) onSelect(stepLevels[displayIdx + 1]!);
                   else if (hasPersistent) onSelect("persistent");
                 }
               }}
             >
-              <div
-                className="effort-slider-fill"
-                style={{ width: fillWidthCss }}
-              />
+              {showFill ? <div className="effort-slider-fill" style={{ width: fillWidthCss }} /> : null}
               <div className="effort-slider-dots" aria-hidden="true">
                 {stepLevels.map((lvl, idx) => (
                   <button
                     key={lvl}
                     type="button"
                     tabIndex={-1}
-                    className={`effort-slider-dot${idx <= displayIdx ? " is-passed" : ""}${idx === displayIdx ? " is-current" : ""}`}
+                    className={`effort-slider-dot${displayIdx >= 0 && idx <= displayIdx ? " is-passed" : ""}${displayIdx >= 0 && idx === displayIdx ? " is-current" : ""}`}
                     title={formatEffortLabel(lvl)}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={(e) => {
@@ -272,11 +261,7 @@ export function EffortSliderControl({
                   />
                 ))}
               </div>
-              <span
-                className="effort-slider-thumb"
-                style={{ left: thumbLeftCss }}
-                aria-hidden="true"
-              />
+              {showThumb ? <span className="effort-slider-thumb" style={{ left: thumbLeftCss }} aria-hidden="true" /> : null}
             </div>
 
             {hasPersistent ? (
@@ -341,6 +326,7 @@ export interface ModelSwitchDropdownProps {
   fallbackAnchorRef?: RefObject<HTMLElement | null>;
   currentModelHint?: string;
   currentThinkingHint?: string;
+  allowReselect?: boolean;
   hasReasoningEvents?: boolean;
   initialOmpTab?: "session" | "roles";
   onSelectModel: (modelId: string) => void;
@@ -359,6 +345,7 @@ export function ModelSwitchDropdown({
   fallbackAnchorRef,
   currentModelHint,
   currentThinkingHint,
+  allowReselect = false,
   hasReasoningEvents,
   initialOmpTab = "session",
   onSelectModel,
@@ -367,7 +354,8 @@ export function ModelSwitchDropdown({
   onLoaded,
 }: ModelSwitchDropdownProps) {
   const isOmp = !agent.isShell && normalizeSwitchHarness(agent.harness) === "omp";
-  const [dataState, setDataState] = useState<{ key: string; res: AgentModelsResult } | null>(null);
+  const isCodex = !agent.isShell && normalizeSwitchHarness(agent.harness) === "codex";
+  const [dataState, setDataState] = useState<{ key: string; res: AgentModelsResult; live: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -389,6 +377,7 @@ export function ModelSwitchDropdown({
     () => (open ? getInitialAgentModelsSeed(agent, collectPeerModels(agent), { hasReasoningEvents }) : null),
     [open, binding, agent.key, agent.harness, agent.model, agent.isShell, agent.source, hasReasoningEvents],
   );
+  const dataLoaded = Boolean(dataState?.key === binding && dataState.live);
   const data = (dataState?.key === binding ? dataState.res : null) ?? seededFallback;
 
   const popRef = useRef<HTMLDivElement>(null);
@@ -425,7 +414,7 @@ export function ModelSwitchDropdown({
     if (!open) return;
     const peers = collectPeerModels(agent);
     const seeded = getInitialAgentModelsSeed(agent, peers, { hasReasoningEvents });
-    setDataState((prev) => (prev?.key === binding ? prev : { key: binding, res: seeded }));
+    setDataState((prev) => (prev?.key === binding ? prev : { key: binding, res: seeded, live: false }));
     readCoalescer.clearMethod(agent.deviceId, "agent.models");
 
     let alive = true;
@@ -437,7 +426,7 @@ export function ModelSwitchDropdown({
       onUpdate: (updated) => {
         if (!alive) return;
         setError(null);
-        setDataState({ key: binding, res: updated });
+        setDataState({ key: binding, res: updated, live: true });
         onLoaded?.(updated);
       },
       onRpcError: (err) => {
@@ -449,7 +438,7 @@ export function ModelSwitchDropdown({
       .then((res) => {
         if (!alive) return;
         if (!sawRpcError) setError(null);
-        setDataState({ key: binding, res });
+        setDataState({ key: binding, res, live: true });
         onLoaded?.(res);
       })
       .catch((err) => {
@@ -563,7 +552,7 @@ export function ModelSwitchDropdown({
       return resolveThinkingLevelsForModel(
         {
           ...data,
-          currentThinking: areEquivalentModelIds(currentModel, data.currentModel) ? currentThinkingHint || data.currentThinking : data.currentThinking,
+          currentThinking: resolveDropdownThinkingLevelsInputThinking({ dataLoaded, data, currentModel, currentThinkingHint, isCodex }),
           harness: data.harness || agent.harness,
           models: Array.isArray(data.models) ? data.models : [],
           hasReasoningEvents,
@@ -572,19 +561,17 @@ export function ModelSwitchDropdown({
       );
     }
     return inferred.thinkingLevels ?? [];
-  }, [agent.isShell, agent.harness, data, currentModel, currentThinkingHint, hasReasoningEvents, inferred.thinkingLevels]);
-  const currentThinking =
-    thinkingLevels.length === 0
-      ? ""
-      : (
-          clampThinkingLevel(
-            thinkingLevels,
-            currentThinkingHint ||
-              (areEquivalentModelIds(data?.currentModel, currentModel) ? data?.currentThinking : undefined) ||
-              getRememberedModelEffort(currentModel, thinkingLevels) ||
-              inferred.currentThinking,
-          ) ?? ""
-        ).toLowerCase();
+  }, [agent.isShell, agent.harness, data, dataLoaded, currentModel, currentThinkingHint, hasReasoningEvents, inferred.thinkingLevels, isCodex]);
+  const currentThinking = resolveDropdownCurrentThinking({
+    dataLoaded,
+    data,
+    currentModel,
+    currentThinkingHint,
+    thinkingLevels,
+    inferredThinking: inferred.currentThinking,
+    isCodex,
+  });
+  const canReselectThinking = Boolean(allowReselect || !currentThinking || data?.stale);
 
   const filtered = useMemo(() => {
     const list = data?.models ?? [];
@@ -652,8 +639,7 @@ export function ModelSwitchDropdown({
   const commitThinking = (lvl: string) => {
     const clean = lvl.trim();
     if (!clean || !onSelectThinking) return;
-    if (currentThinking && clean.toLowerCase() === currentThinking.toLowerCase()) {
-      // Strict idempotent no-op when re-selecting the active thinking level
+    if (shouldSuppressEffortClick(clean, currentThinking, canReselectThinking)) {
       onOpenChange(false);
       return;
     }
@@ -669,7 +655,7 @@ export function ModelSwitchDropdown({
     setError(null);
     setDataState((prev) => {
       const base = (prev?.key === binding ? prev.res : null) ?? data;
-      return base ? { key: binding, res: { ...base, modelRoles: nextRoles } } : prev;
+      return base ? { key: binding, res: { ...base, modelRoles: nextRoles }, live: prev?.live ?? false } : prev;
     });
     patchCachedAgentModelMeta(agent.key, { modelRoles: nextRoles }, binding);
     setEditingRole(null);
@@ -685,7 +671,7 @@ export function ModelSwitchDropdown({
       if (res.modelRoles) {
         setDataState((prev) => {
           const base = (prev?.key === binding ? prev.res : null) ?? data;
-          return base ? { key: binding, res: { ...base, modelRoles: res.modelRoles } } : prev;
+          return base ? { key: binding, res: { ...base, modelRoles: res.modelRoles }, live: true } : prev;
         });
       }
     } catch (err) {
@@ -726,6 +712,7 @@ export function ModelSwitchDropdown({
           <EffortSliderControl
             levels={thinkingLevels}
             currentLevel={currentThinking}
+            allowReselect={canReselectThinking}
             disabled={data?.canSwitch === false}
             modelLabel={currentModel}
             onSelect={(lvl) => commitThinking(lvl)}
@@ -1036,6 +1023,7 @@ export function ModelSwitchDropdown({
             compact
             levels={thinkingLevels}
             currentLevel={currentThinking}
+            allowReselect={canReselectThinking}
             disabled={data?.canSwitch === false}
             onSelect={(lvl) => commitThinking(lvl)}
           />

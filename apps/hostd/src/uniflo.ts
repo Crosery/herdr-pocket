@@ -33,6 +33,16 @@ import {
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
+import {
+  DEFAULT_TRANSCRIPT_TAIL_BYTES,
+  TRANSCRIPT_BLOCK_BYTES,
+  extractMetaFromParsedJsonlObject,
+  lineMayContainMeta,
+  readCompleteTailSliceAsync,
+  readCompleteTailSliceSync,
+  scanMissingJsonlMetaAsync,
+  scanMissingJsonlMetaSync,
+} from "./jsonlMetaScan.ts";
 import { MissingSessionRevisions, SessionLineage, type LineageGrant, SupersededSessionRead, matchExactSessionStarts, strictlyIncreasingStarts } from "./sessionReadPolicy.ts";
 import { measureHostStage } from "./hostStages.ts";
 import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
@@ -1186,7 +1196,6 @@ export function harnessId(name: string | undefined): string | undefined {
   return canonicalUnifloHarnessId(name);
 }
 
-const DEFAULT_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
 const MAX_TRANSCRIPT_META_CACHE = 500;
 
 function resolveTranscriptPath(rawPath: string): string {
@@ -1242,102 +1251,6 @@ function isSyntheticQueueText(text: string): boolean {
   if (!text) return true;
   if (/^<task-notification\b/i.test(text)) return true;
   return false;
-}
-
-function lineMayContainMeta(raw: string): boolean {
-  return (
-    raw.includes('"model"') ||
-    raw.includes('"modelId"') ||
-    raw.includes('"requestedModel"') ||
-    raw.includes('"thinking') ||
-    raw.includes('"effort"') ||
-    raw.includes('"perTurnEffort"') ||
-    raw.includes('"reasoning_effort"')
-  );
-}
-
-function extractMetaFromParsedJsonlObject(
-  obj: Record<string, any>,
-  needModel: boolean,
-  needThinking: boolean,
-): { model?: string; thinkingLevel?: string } {
-  const isMainApiRequest =
-    obj.type === "api-request" &&
-    (obj.querySource === undefined || obj.querySource === "repl_main_thread") &&
-    obj.params &&
-    typeof obj.params === "object";
-
-  let thinkingLevel: string | undefined;
-  if (needThinking) {
-    let t: string | undefined;
-    if (obj.type === "thinking_level_change") {
-      t = typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : typeof obj.level === "string" ? obj.level : undefined;
-    } else if (isMainApiRequest && typeof obj.params.output_config?.effort === "string") {
-      t = obj.params.output_config.effort;
-    } else if (obj.thinkingMetadata && typeof obj.thinkingMetadata === "object") {
-      if (obj.thinkingMetadata.disabled === true) {
-        t = "off";
-      } else if (typeof obj.thinkingMetadata.level === "string") {
-        t = obj.thinkingMetadata.level;
-      } else if (typeof obj.thinkingMetadata.effort === "string") {
-        t = obj.thinkingMetadata.effort;
-      }
-    } else if (typeof obj.perTurnEffort === "string") {
-      t = obj.perTurnEffort;
-    } else if (typeof obj.effort === "string") {
-      t = obj.effort;
-    } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
-      t =
-        (typeof obj.payload.reasoning_effort === "string" && obj.payload.reasoning_effort) ||
-        (typeof obj.payload.effort === "string" && obj.payload.effort) ||
-        (typeof obj.payload.collaboration_mode?.settings?.reasoning_effort === "string" &&
-          obj.payload.collaboration_mode.settings.reasoning_effort) ||
-        undefined;
-    } else if (typeof obj.reasoning_effort === "string") {
-      t = obj.reasoning_effort;
-    } else if (typeof obj.payload?.reasoning_effort === "string") {
-      t = obj.payload.reasoning_effort;
-    }
-    if (t && t.trim()) thinkingLevel = t.trim().toLowerCase();
-  }
-
-  let model: string | undefined;
-  if (needModel) {
-    let m: string | undefined;
-    if (obj.type === "model_change") {
-      if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
-        m = obj.model.trim();
-      } else if (typeof obj.modelId === "string" && obj.modelId.trim() && obj.modelId.trim() !== "<synthetic>") {
-        const mid = obj.modelId.trim();
-        const prov = typeof obj.provider === "string" ? obj.provider.trim() : "";
-        m = prov && !mid.startsWith(`${prov}/`) ? `${prov}/${mid}` : mid;
-      }
-    } else if (isMainApiRequest && typeof obj.params.model === "string" && obj.params.model.trim() && obj.params.model.trim() !== "<synthetic>") {
-      m = obj.params.model.trim();
-    } else if (typeof obj.requestedModel === "string" && obj.requestedModel.trim() && obj.requestedModel.trim() !== "<synthetic>") {
-      m = obj.requestedModel.trim();
-    } else if (typeof obj.message?.model === "string" && obj.message.model.trim() && obj.message.model.trim() !== "<synthetic>") {
-      m = obj.message.model.trim();
-    } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
-      const pm =
-        (typeof obj.payload.model === "string" && obj.payload.model) ||
-        (typeof obj.payload.collaboration_mode?.settings?.model === "string" && obj.payload.collaboration_mode.settings.model) ||
-        "";
-      if (pm.trim() && pm.trim() !== "<synthetic>") m = pm.trim();
-    } else if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
-      m = obj.model.trim();
-    }
-    if (m) {
-      const clean = stripModelEffortSuffix(m);
-      const explicitEffort = extractModelExplicitEffort(m);
-      if (clean) {
-        model = clean;
-        if (thinkingLevel === undefined && needThinking && explicitEffort) thinkingLevel = explicitEffort;
-      }
-    }
-  }
-
-  return { model, thinkingLevel };
 }
 
 const JSONL_META_KEY_RE =
@@ -1469,7 +1382,6 @@ function parseJsonlTailText(text: string): {
 // A turn can be followed by many blocks of tool output. Buffer only a split
 // line, with the same ceiling as full transcript reads. Never parse fragments
 // of an over-limit line or join fields from different turns.
-const TRANSCRIPT_BLOCK_BYTES = 128 * 1024;
 function codexTurnReader() {
   const parts: Buffer[] = [];
   let length = 0;
@@ -1530,91 +1442,11 @@ export async function readCodexSessionTurn(path: string) {
   }
 }
 
-const MAX_OVERSIZED_TAIL_LOOKBACK_STEPS = 16;
-const REUSABLE_SYNC_TAIL_BUF = Buffer.allocUnsafe(DEFAULT_TRANSCRIPT_TAIL_BYTES);
-
-function readCompleteTailTextSync(fd: number, size: number, maxBytes: number): string {
-  const start = Math.max(0, size - maxBytes);
-  const len = size - start;
-  const buf = len <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(len);
-  const bytesRead = readSync(fd, buf, 0, len, start);
-  let text = buf.toString("utf8", 0, bytesRead);
-  if (start === 0) return text;
-  const nl = text.indexOf("\n");
-  if (nl >= 0) return text.slice(nl + 1);
-
-  // EB-20: final line exceeds `maxBytes` (>64 KiB) — walk backward to find the previous newline
-  // and read a complete preceding slice so model, thinkingLevel, and queuedItems are preserved.
-  let scanEnd = start;
-  for (let step = 0; step < MAX_OVERSIZED_TAIL_LOOKBACK_STEPS && scanEnd > 0; step += 1) {
-    const chunkStart = Math.max(0, scanEnd - maxBytes);
-    const chunkLen = scanEnd - chunkStart;
-    const chunkBuf = chunkLen <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(chunkLen);
-    const got = readSync(fd, chunkBuf, 0, chunkLen, chunkStart);
-    if (got <= 0) break;
-    const lastNl = chunkBuf.lastIndexOf(0x0a, got - 1);
-    if (lastNl >= 0) {
-      const prevEnd = chunkStart + lastNl + 1;
-      const winStart = Math.max(0, prevEnd - maxBytes);
-      const winLen = prevEnd - winStart;
-      const winBuf = winLen <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(winLen);
-      const winRead = readSync(fd, winBuf, 0, winLen, winStart);
-      let prevText = winBuf.toString("utf8", 0, winRead);
-      if (winStart > 0) {
-        const firstNl = prevText.indexOf("\n");
-        prevText = firstNl >= 0 ? prevText.slice(firstNl + 1) : "";
-      }
-      return prevText;
-    }
-    scanEnd = chunkStart;
-  }
-  return "";
-}
-
-async function readCompleteTailTextAsync(
-  fh: Awaited<ReturnType<typeof openAsync>>,
-  size: number,
-  maxBytes: number,
-): Promise<string> {
-  const start = Math.max(0, size - maxBytes);
-  const len = size - start;
-  const buf = Buffer.allocUnsafe(len);
-  const { bytesRead } = await fh.read(buf, 0, len, start);
-  let text = buf.subarray(0, bytesRead).toString("utf8");
-  if (start === 0) return text;
-  const nl = text.indexOf("\n");
-  if (nl >= 0) return text.slice(nl + 1);
-
-  // EB-20 async equivalent: step back past an oversized (>64 KiB) final line.
-  let scanEnd = start;
-  for (let step = 0; step < MAX_OVERSIZED_TAIL_LOOKBACK_STEPS && scanEnd > 0; step += 1) {
-    const chunkStart = Math.max(0, scanEnd - maxBytes);
-    const chunkLen = scanEnd - chunkStart;
-    const chunkBuf = Buffer.allocUnsafe(chunkLen);
-    const { bytesRead: got } = await fh.read(chunkBuf, 0, chunkLen, chunkStart);
-    if (got <= 0) break;
-    const lastNl = chunkBuf.lastIndexOf(0x0a, got - 1);
-    if (lastNl >= 0) {
-      const prevEnd = chunkStart + lastNl + 1;
-      const winStart = Math.max(0, prevEnd - maxBytes);
-      const winLen = prevEnd - winStart;
-      const winBuf = Buffer.allocUnsafe(winLen);
-      const { bytesRead: winRead } = await fh.read(winBuf, 0, winLen, winStart);
-      let prevText = winBuf.subarray(0, winRead).toString("utf8");
-      if (winStart > 0) {
-        const firstNl = prevText.indexOf("\n");
-        prevText = firstNl >= 0 ? prevText.slice(firstNl + 1) : "";
-      }
-      return prevText;
-    }
-    scanEnd = chunkStart;
-  }
-  return "";
-}
-
 /**
  * Reads the trailing slice of a session JSONL file (`model`, `thinkingLevel`,
  * and any still-pending `queue-operation` entries not yet dequeued/committed).
+ * Falls back to bounded backward chunks + 64 KiB head scan ONLY when `size > maxBytes`
+ * and `model` or `thinkingLevel` is absent from the tail slice.
  */
 export function readJsonlModelAndThinkingTail(
   rawPath: string,
@@ -1624,7 +1456,6 @@ export function readJsonlModelAndThinkingTail(
   const filePath = resolveTranscriptPath(rawPath);
   if (!filePath) return {};
 
-  let text = "";
   try {
     const fd = openSync(filePath, "r");
     try {
@@ -1643,19 +1474,30 @@ export function readJsonlModelAndThinkingTail(
         }
         return {};
       }
-      text = readCompleteTailTextSync(fd, st.size, maxBytes);
+      const tail = readCompleteTailSliceSync(fd, st.size, maxBytes);
+      let { model, thinkingLevel, queuedItems } = parseJsonlTailText(tail.text);
+      if (st.size > maxBytes && (model === undefined || thinkingLevel === undefined)) {
+        const extra = scanMissingJsonlMetaSync(
+          fd,
+          st.size,
+          tail.parsedStartOffset,
+          model === undefined,
+          thinkingLevel === undefined,
+        );
+        if (model === undefined && extra.model !== undefined) model = extra.model;
+        if (thinkingLevel === undefined && extra.thinkingLevel !== undefined) thinkingLevel = extra.thinkingLevel;
+      }
+      return {
+        ...(model ? { model } : {}),
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(queuedItems ? { queuedItems } : {}),
+      };
     } finally {
       closeSync(fd);
     }
   } catch {
     return {};
   }
-  const { model, thinkingLevel, queuedItems } = parseJsonlTailText(text);
-  return {
-    ...(model ? { model } : {}),
-    ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(queuedItems ? { queuedItems } : {}),
-  };
 }
 
 /**
@@ -2924,8 +2766,13 @@ export class UnifloAdapter {
             const { bytesRead } = await fh.read(deltaBuf, 0, deltaLen, prev!.lastReadOffset!);
             const deltaText = deltaBuf.subarray(0, bytesRead).toString("utf8");
             if (deltaText.includes('"queue-operation"')) {
-              const fullText = await readCompleteTailTextAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
-              parsed = parseJsonlTailText(fullText);
+              const tail = await readCompleteTailSliceAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
+              parsed = parseJsonlTailText(tail.text);
+              if (st.size > DEFAULT_TRANSCRIPT_TAIL_BYTES && (parsed.model === undefined || parsed.thinkingLevel === undefined)) {
+                const extra = await scanMissingJsonlMetaAsync(fh, st.size, tail.parsedStartOffset, parsed.model === undefined, parsed.thinkingLevel === undefined);
+                if (parsed.model === undefined && extra.model !== undefined) parsed.model = extra.model;
+                if (parsed.thinkingLevel === undefined && extra.thinkingLevel !== undefined) parsed.thinkingLevel = extra.thinkingLevel;
+              }
             } else {
               const deltaParsed = parseJsonlTailText(deltaText);
               parsed = {
@@ -2935,8 +2782,13 @@ export class UnifloAdapter {
               };
             }
           } else {
-            const fullText = await readCompleteTailTextAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
-            parsed = parseJsonlTailText(fullText);
+            const tail = await readCompleteTailSliceAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
+            parsed = parseJsonlTailText(tail.text);
+            if (st.size > DEFAULT_TRANSCRIPT_TAIL_BYTES && (parsed.model === undefined || parsed.thinkingLevel === undefined)) {
+              const extra = await scanMissingJsonlMetaAsync(fh, st.size, tail.parsedStartOffset, parsed.model === undefined, parsed.thinkingLevel === undefined);
+              if (parsed.model === undefined && extra.model !== undefined) parsed.model = extra.model;
+              if (parsed.thinkingLevel === undefined && extra.thinkingLevel !== undefined) parsed.thinkingLevel = extra.thinkingLevel;
+            }
           }
         } finally {
           await fh.close();

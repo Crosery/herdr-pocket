@@ -18,13 +18,26 @@ type Selection = { currentModel?: string; currentThinking?: string };
  * evidence. A provider qualifier or effort absent from this exact sample must
  * not be silently borrowed from the previous agent projection. */
 export function projectModelReadback(result: AgentModelsResult, active: Agent, observed: Selection): AgentModelsResult {
-  const fresh = Boolean(observed.currentModel && active.model && sameModelId(active.model, observed.currentModel));
+  const isCodex = normalizeSwitchHarness(active.harness || result.harness) === "codex";
+  const fresh = Boolean(
+    observed.currentModel &&
+      active.model &&
+      (isCodex ? sameModelId(active.model, observed.currentModel) : isSameRawModel(active.model, observed.currentModel)),
+  );
   const rest = result.models.filter(m => m.id !== active.model)
     .map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
   const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
+  const resultMatchesActive = Boolean(
+    !result.currentModel || !active.model || isSameRawModel(active.model, result.currentModel),
+  );
+  const currentThinking = isCodex
+    ? (fresh ? observed.currentThinking : active.thinkingLevel)
+    : fresh
+      ? (observed.currentThinking ?? active.thinkingLevel ?? (resultMatchesActive ? result.currentThinking : undefined))
+      : (active.thinkingLevel ?? (resultMatchesActive ? result.currentThinking : undefined));
   return {
     ...result, stale: !fresh, pending: !fresh && result.canSwitch,
-    currentModel: active.model, currentThinking: fresh ? observed.currentThinking : active.thinkingLevel,
+    currentModel: active.model, currentThinking,
     models: current ? [{ ...current, source: "current" as const }, ...rest] : rest,
   };
 }
@@ -41,10 +54,14 @@ type RecordEntry = {
   generation: symbol;
 };
 
+function normalizeVersionSeparators(id: string): string {
+  return id.replace(/(?<=\d)\.(?=\d)/g, "-");
+}
+
 function modelLeafId(id: string): string {
   const clean = stripModelEffortSuffix(id);
   const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
+  return normalizeVersionSeparators(idx >= 0 ? clean.slice(idx + 1) : clean);
 }
 
 function modelProviderPrefix(id: string | undefined): string | undefined {
@@ -54,10 +71,10 @@ function modelProviderPrefix(id: string | undefined): string | undefined {
   return idx > 0 ? clean.slice(0, idx).toLowerCase() : undefined;
 }
 
-function isSameRawModel(a: string | undefined, b: string | undefined): boolean {
+export function isSameRawModel(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
-  const ca = stripModelEffortSuffix(a).toLowerCase();
-  const cb = stripModelEffortSuffix(b).toLowerCase();
+  const ca = normalizeVersionSeparators(stripModelEffortSuffix(a).toLowerCase());
+  const cb = normalizeVersionSeparators(stripModelEffortSuffix(b).toLowerCase());
   if (!ca || !cb) return false;
   if (ca === cb) return true;
   if (!sameModelLeaf(ca, cb)) return false;
@@ -213,7 +230,7 @@ export class ObservedModels {
         )
       : undefined;
     const model = incomingModel ?? prevModel;
-    const modelChanged = Boolean(incomingModel && model !== prevModel);
+    const modelChanged = Boolean(incomingModel && (!prevModel || !isSameRawModel(incomingModel, prevModel)));
     const thinking = value.currentThinking ?? (modelChanged ? undefined : prevThinking);
     if (model === prevModel && thinking === prevThinking) return false;
     r.screen = { currentModel: model, currentThinking: thinking };
@@ -293,7 +310,8 @@ export class ObservedModels {
           const sameQualifiedToBare =
             rawModel.includes("/") && !screenModel.includes("/") && sameModelLeaf(rawModel, screenModel);
           const sameNormalizedModel =
-            stripModelEffortSuffix(rawModel).toLowerCase() === stripModelEffortSuffix(screenModel).toLowerCase();
+            normalizeVersionSeparators(stripModelEffortSuffix(rawModel).toLowerCase()) ===
+            normalizeVersionSeparators(stripModelEffortSuffix(screenModel).toLowerCase());
           if (sameBareToQualified || sameNormalizedModel) {
             // Keep provider-qualified screen model when raw metadata reports bare leaf or :effort variant.
             r.rawModelAtObserve = undefined;
