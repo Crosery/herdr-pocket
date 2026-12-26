@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo } from "react";
 import { Redirect, Tabs, useRouter } from "expo-router";
 import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
@@ -190,18 +190,70 @@ function countPendingAssistantBadge(items: readonly import("@herdr-pocket/protoc
 
 const renderTabButton = (props: BottomTabBarButtonProps) => <TabButton {...props} />;
 
+const AssistantTabIcon = memo(function AssistantTabIcon({ color, focused }: { color: string; focused: boolean }) {
+  const pendingActions = useAssistant((s) => countPendingAssistantBadge(s.items, s.unread));
+  return <TabIcon name="chat" focused={focused} color={color} badge={pendingActions} />;
+});
+
+const AgentsTabIcon = memo(function AgentsTabIcon({ color, focused }: { color: string; focused: boolean }) {
+  const needsYou = useLive((s) => countBlockedAgents(s.agents));
+  return <TabIcon name="robot" focused={focused} color={color} badge={needsYou} />;
+});
+
+const DevicesTabIcon = memo(function DevicesTabIcon({ color, focused }: { color: string; focused: boolean }) {
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
+  const onlineHostsCount = useLive((s) => countOnlineHosts(s.devices));
+  return <TabIcon name="laptop" focused={focused} color={color} onlineDot={mobileUiV3 && onlineHostsCount > 0} />;
+});
+
+const ASSISTANT_TAB_LISTENERS = {
+  tabPress: () => {
+    recordMobileFocusPosition({ workbenchMode: "assistant", assistantSection: "chat" });
+  },
+};
+
+const AGENTS_TAB_LISTENERS = {
+  tabPress: () => {
+    recordMobileFocusPosition({ workbenchMode: "work" });
+  },
+};
+
+const ASSISTANT_TAB_OPTIONS = {
+  title: "助理",
+  tabBarIcon: ({ color, focused }: { color: unknown; focused: boolean }) => (
+    <AssistantTabIcon focused={focused} color={color as string} />
+  ),
+};
+
+const AGENTS_TAB_OPTIONS = {
+  title: "Agents",
+  tabBarIcon: ({ color, focused }: { color: unknown; focused: boolean }) => (
+    <AgentsTabIcon focused={focused} color={color as string} />
+  ),
+};
+
+const DEVICES_TAB_OPTIONS = {
+  title: "设备",
+  tabBarIcon: ({ color, focused }: { color: unknown; focused: boolean }) => (
+    <DevicesTabIcon focused={focused} color={color as string} />
+  ),
+};
+
+const SETTINGS_TAB_OPTIONS = {
+  title: "设置",
+  tabBarIcon: ({ color, focused }: { color: unknown; focused: boolean }) => (
+    <TabIcon name="gear" focused={focused} color={color as string} />
+  ),
+};
+
 export default function TabsLayout() {
   const router = useRouter();
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const needsYou = useLive((s) => countBlockedAgents(s.agents));
-  const onlineHostsCount = useLive((s) => countOnlineHosts(s.devices));
   const hasSnapshot = useLive((s) => s.hasSnapshot);
   const pendingRemoteFocus = useSyncedUiState((s) => s.pendingRemoteFocus);
-  // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
-  const pendingActions = useAssistant((s) => countPendingAssistantBadge(s.items, s.unread));
 
   useEffect(() => {
     if (!server || !hasSnapshot || !pendingRemoteFocus) return;
@@ -269,50 +321,13 @@ export default function TabsLayout() {
         tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : undefined}
         screenOptions={screenOptions}
       >
-        <Tabs.Screen
-          name="index"
-          listeners={{
-            tabPress: () => {
-              recordMobileFocusPosition({ workbenchMode: "assistant", assistantSection: "chat" });
-            },
-          }}
-          options={{
-            title: "助理",
-            tabBarIcon: ({ color, focused }) => (
-              <TabIcon name="chat" focused={focused} color={color as string} badge={pendingActions} />
-            ),
-          }}
-        />
-        <Tabs.Screen
-          name="agents"
-          listeners={{
-            tabPress: () => {
-              recordMobileFocusPosition({ workbenchMode: "work" });
-            },
-          }}
-          options={{
-            title: "Agents",
-            tabBarIcon: ({ color, focused }) => (
-              <TabIcon name="robot" focused={focused} color={color as string} badge={needsYou} />
-            ),
-          }}
-        />
-        <Tabs.Screen
-          name="devices"
-          options={{
-            title: "设备",
-            tabBarIcon: ({ color, focused }) => (
-              <TabIcon name="laptop" focused={focused} color={color as string} onlineDot={mobileUiV3 && onlineHostsCount > 0} />
-            ),
-          }}
-        />
-        <Tabs.Screen
-          name="settings"
-          options={{ title: "设置", tabBarIcon: ({ color, focused }) => <TabIcon name="gear" focused={focused} color={color as string} /> }}
-        />
+        <Tabs.Screen name="index" listeners={ASSISTANT_TAB_LISTENERS} options={ASSISTANT_TAB_OPTIONS} />
+        <Tabs.Screen name="agents" listeners={AGENTS_TAB_LISTENERS} options={AGENTS_TAB_OPTIONS} />
+        <Tabs.Screen name="devices" options={DEVICES_TAB_OPTIONS} />
+        <Tabs.Screen name="settings" options={SETTINGS_TAB_OPTIONS} />
       </Tabs>
     ),
-    [mobileUiV3, needsYou, onlineHostsCount, pendingActions, screenOptions],
+    [mobileUiV3, screenOptions],
   );
 
   if (!server) return <Redirect href="/connect" />;

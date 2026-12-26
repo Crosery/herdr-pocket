@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -21,7 +21,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import { Text } from "react-native-paper";
+import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
@@ -133,6 +133,8 @@ import {
   type MobileChatScrollFlowState,
 } from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
+import { countOnlineBlockedEffectiveAgents, countPendingAssistantActions } from "../../lib/experimentalRenderSelectors";
+import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
 
@@ -176,27 +178,8 @@ function clock(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** Zero-allocation count of online blocked agents so unrelated agent heartbeats never re-render AssistantScreen. */
-function countOnlineBlockedAgents(agentsByHost: Record<string, Agent[]>, devices: Record<string, Device>): number {
-  let total = 0;
-  for (const hostId in agentsByHost) {
-    if (!devices[hostId]?.online) continue;
-    const list = agentsByHost[hostId];
-    if (!list) continue;
-    for (let i = 0; i < list.length; i++) {
-      const a = list[i]!;
-      if (!a.isShell && effectiveAgentStatus(a) === "blocked") total += 1;
-    }
-  }
-  return total;
-}
-
-function countPendingAssistantActions(items: readonly AssistantItem[]): number {
-  let total = 0;
-  for (let i = 0; i < items.length; i++) {
-    if (items[i]!.action?.state === "pending") total += 1;
-  }
-  return total;
+function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
+  return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 }
 
 export default function AssistantScreen() {
@@ -213,7 +196,7 @@ export default function AssistantScreen() {
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const teaUnread = useTeaHouse((s) => (teaHouseEnabled ? s.totalUnread : 0));
   const link = useLive((s) => s.link);
-  const blockedAgentsCount = useLive((s) => countOnlineBlockedAgents(s.agents, s.devices));
+  const blockedAgentsCount = useLive((s) => countOnlineBlockedEffectiveAgents(s.agents, s.devices));
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
@@ -415,6 +398,12 @@ export default function AssistantScreen() {
     });
   }, []);
 
+  const handlePickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
+  const handleOpenPicker = useCallback(() => setPickerOpen(true), []);
+  const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
+  const handleOpenClassicTask = useCallback(() => setSegment("routines"), []);
+  const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
+
   async function call_() {
     setCallOpen(true);
     const err = await startCall();
@@ -459,13 +448,13 @@ export default function AssistantScreen() {
           online={online}
           busy={busy}
           busyLabel={busyLabel}
-          onOpenPicker={() => setPickerOpen(true)}
+          onOpenPicker={handleOpenPicker}
           onError={setToast}
-          onSendFollowUp={(t) => send(t)}
+          onSendFollowUp={send}
           renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />}
           renderChatBody={() => (
             <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>
-              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
+              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
             </PocketKeyboardAvoidingView>
           )}
           renderComposer={() => (
@@ -744,10 +733,10 @@ export default function AssistantScreen() {
           mood={currentMood}
           padLeft={padLeft}
           padRight={padRight}
-          onPickSuggestion={(s) => void send(s)}
-          onOpenPicker={() => setPickerOpen(true)}
-          onOpenTask={() => setSegment("routines")}
-          onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)}
+          onPickSuggestion={handlePickSuggestion}
+          onOpenPicker={handleOpenPicker}
+          onOpenTask={handleOpenClassicTask}
+          onPrefillReply={handlePrefillReply}
           onError={setToast}
         />
 

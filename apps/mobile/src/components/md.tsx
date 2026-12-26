@@ -6,7 +6,7 @@
  * look, so a message only pays for parsing its own text.
  */
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Image, Platform, Pressable, ScrollView, StyleSheet, Text as RNText, View, type TextProps } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
@@ -15,6 +15,7 @@ import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markd
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isSafeMarkdownLink, parseClickableFileTarget, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
+import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
 import { isMermaidFenceInfo } from "../lib/mermaidOffline";
 import { closeStreamingMarkdown } from "../lib/streamingMarkdownHelper";
 import { MobileMermaidBlock } from "./MobileMermaidBlock";
@@ -42,6 +43,9 @@ import { fonts, radius, type Palette } from "../theme/tokens";
 
 type StyleMap = Record<string, object>;
 export type MdLinkPressHandler = (url: string) => boolean | void;
+function Text({ selectable, ...rest }: TextProps) {
+  return <RNText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
+}
 
 const HIGHLIGHT_MAX_LINES = 180;
 const FOLD_MAX_LINES = 40;

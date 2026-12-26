@@ -2,9 +2,14 @@
  * Experimental Sessions Hub (Tab 1 `会话`) — multi-machine unified overview with
  * attention-first triage (`需要你` pinned top + floating `QueuePill`), inline host actions,
  * optional `协作助理` horizontal strip, persisted grouping/folding, and `space.delete` (`spaceId` + `spaceName`).
+ *
+ * Uses narrowed primitive selectors (`selectExperimentalSessionsHubSig`, `selectPendingAssistantActionListSig`),
+ * memoized session rows (`sameAgentRowFields`), and virtualized `FlatList` so volatile CPU/RSS/runtime
+ * heartbeats and large session counts never stall mobile tap latency.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
+import * as ReactNative from "react-native";
+import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, View, type FlatList as FlatListType, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
@@ -21,9 +26,14 @@ import { PocketDialog, PocketSearch, PocketSheet } from "../pocket";
 import { Row, RowDivider, Toggle } from "../rows";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../ui";
 import { useAssistant } from "../../lib/assistant";
+import {
+  selectExperimentalSessionsHubSig,
+  selectPendingAssistantActionListSig,
+} from "../../lib/experimentalRenderSelectors";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { sameAgentRowFields } from "../../lib/mobileRenderStability";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -73,6 +83,105 @@ export function partitionSessionsTriage(agents: readonly Agent[], isOnline: (a: 
   return { needsYou, working, rest };
 }
 
+export interface ExperimentalSessionRowProps {
+  agent: Agent;
+  online: boolean;
+  hostName: string | null;
+  showDivider: boolean;
+  firstInCard: boolean;
+  lastInCard: boolean;
+  accentCard: boolean;
+  minuteBucket: number;
+  onOpen: (agent: Agent) => void;
+}
+
+export function sameExperimentalSessionRowProps(
+  a: ExperimentalSessionRowProps,
+  b: ExperimentalSessionRowProps,
+): boolean {
+  return (
+    a.online === b.online &&
+    a.hostName === b.hostName &&
+    a.showDivider === b.showDivider &&
+    a.firstInCard === b.firstInCard &&
+    a.lastInCard === b.lastInCard &&
+    a.accentCard === b.accentCard &&
+    a.minuteBucket === b.minuteBucket &&
+    a.onOpen === b.onOpen &&
+    sameAgentRowFields(a.agent, b.agent)
+  );
+}
+
+export const ExperimentalSessionRow = memo(function ExperimentalSessionRow({
+  agent,
+  online,
+  hostName,
+  showDivider,
+  firstInCard,
+  lastInCard,
+  accentCard,
+  onOpen,
+}: ExperimentalSessionRowProps) {
+  const p = usePalette();
+  const statusKey = resolveMobileAgentStatusKey(agent, online);
+  const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
+  const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
+  const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
+  const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
+  const cardBorderColor = accentCard ? p.accentBorder : p.divider;
+  const handlePress = useCallback(() => onOpen(agent), [onOpen, agent]);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
+      onPress={handlePress}
+      style={({ pressed }) => [
+        styles.row,
+        {
+          backgroundColor: pressed ? p.surface3 : p.surface,
+          borderLeftWidth: 1,
+          borderRightWidth: 1,
+          borderLeftColor: cardBorderColor,
+          borderRightColor: cardBorderColor,
+          borderTopWidth: firstInCard ? 1 : showDivider ? StyleSheet.hairlineWidth : 0,
+          borderTopColor: firstInCard ? cardBorderColor : p.divider,
+          borderBottomWidth: lastInCard ? 1 : 0,
+          borderBottomColor: cardBorderColor,
+          borderTopLeftRadius: firstInCard ? radius.card : 0,
+          borderTopRightRadius: firstInCard ? radius.card : 0,
+          borderBottomLeftRadius: lastInCard ? radius.card : 0,
+          borderBottomRightRadius: lastInCard ? radius.card : 0,
+          marginBottom: lastInCard ? space.md : 0,
+        },
+      ]}
+    >
+      <View style={{ position: "relative" }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={36} />
+        <View style={[styles.dot, { backgroundColor: stStyle.dot, borderColor: p.surface }]} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
+          <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(recentTs(agent))}</Text>
+        </View>
+        <Text numberOfLines={1} style={{ fontSize: 12.5, color: statusKey === "blocked" ? p.accentText : p.muted }}>{subtitle}</Text>
+      </View>
+    </Pressable>
+  );
+}, sameExperimentalSessionRowProps);
+
+type HubListItem =
+  | { id: string; kind: "empty"; noHosts: boolean }
+  | { id: string; kind: "section"; title: string; accent: boolean }
+  | { id: string; kind: "session"; agent: Agent; online: boolean; hostName: string | null; showDivider: boolean; firstInCard: boolean; lastInCard: boolean; accentCard: boolean }
+  | { id: string; kind: "extraNeedsYou"; item: NeedsYouItem; targetAgent?: Agent; showDivider: boolean; firstInCard: boolean; lastInCard: boolean }
+  | { id: string; kind: "spaceHeader"; foldKey: string; hostId: string; spaceName: string | null; count: number; folded: boolean; canDelete: boolean };
+
+function extractHubItemKey(item: HubListItem): string {
+  return item.id;
+}
+
 function HostRestoreSection({ host }: { host: Device }) {
   const online = useLive((s) => s.link === "online");
   const id = online && host.online ? host.id : "";
@@ -108,22 +217,29 @@ export function ExperimentalSessionsHub() {
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
   const { host } = useLocalSearchParams<{ host?: string }>();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const link = useLive((s) => s.link);
   const showShells = useSettings((s) => s.showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const grouping = useSettings((s) => s.agentGrouping) ?? "status";
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   const setSettings = useSettings((s) => s.set);
-  const assistantItems = useAssistant((s) => s.items);
+  const link = useLive((s) => s.link);
+  const hubLiveSig = useLive((s) => selectExperimentalSessionsHubSig(s.agents, s.devices, showShells));
+  const pendingActionsSig = useAssistant((s) => selectPendingAssistantActionListSig(s.items));
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const rooms = useMobileBotCollaboration((s) => s.rooms);
   const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
   const qc = useQueryClient();
-  useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
+  const minuteBucket = useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
+  const liveSnapshot = useMemo(() => {
+    const state = useLive.getState();
+    return { agentsByHost: state.agents, devices: state.devices };
+  }, [hubLiveSig]);
+  const { agentsByHost, devices } = liveSnapshot;
+  const assistantItems = useMemo(() => useAssistant.getState().items, [pendingActionsSig]);
+
+  const flatListRef = useRef<FlatListType<HubListItem>>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -205,6 +321,11 @@ export function ExperimentalSessionsHub() {
     setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] });
   }, [foldedGroups, setSettings]);
 
+  const requestDeleteSpace = useCallback((hostId: string, spaceName: string, count: number) => {
+    const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", hostId]);
+    setDeleteSpaceTarget({ host: hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, spaceName), name: spaceName, count });
+  }, [qc]);
+
   const onRefresh = useCallback(() => {
     setRefreshing(true);
     pingNow();
@@ -216,39 +337,202 @@ export function ExperimentalSessionsHub() {
     setShowQueuePill((prev) => (prev === shouldShow ? prev : shouldShow));
   }, []);
 
+  const scrollToTop = useCallback(() => {
+    if (flatListRef.current) flatListRef.current.scrollToOffset({ offset: 0, animated: true });
+    else scrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, []);
+
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const showHostName = !hostFilter && hosts.length > 1;
 
-  const renderSessionRow = (agent: Agent, showDivider: boolean) => {
-    const statusKey = resolveMobileAgentStatusKey(agent, isOnline(agent));
-    const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
-    const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
-    const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
-    const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
-    const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
+  const listItems = useMemo<HubListItem[]>(() => {
+    const out: HubListItem[] = [];
+    if (scoped.length === 0 && extraNeedsYou.length === 0) {
+      out.push({ id: "empty", kind: "empty", noHosts: hosts.length === 0 });
+      return out;
+    }
+
+    const byKey = extraNeedsYou.length > 0 ? new Map(all.map((a) => [a.key, a])) : null;
+    if (totalNeedsYou > 0) {
+      out.push({ id: "sec:needs", kind: "section", title: `需要你 · ${totalNeedsYou}`, accent: true });
+      const totalCardRows = triage.needsYou.length + extraNeedsYou.length;
+      for (let i = 0; i < triage.needsYou.length; i += 1) {
+        const a = triage.needsYou[i]!;
+        out.push({
+          id: `needs:${a.key}`, kind: "session", agent: a, online: isOnline(a),
+          hostName: showHostName ? (devices[a.deviceId]?.name ?? null) : null,
+          showDivider: i > 0, firstInCard: i === 0, lastInCard: i === totalCardRows - 1, accentCard: true,
+        });
+      }
+      for (let i = 0; i < extraNeedsYou.length; i += 1) {
+        const item = extraNeedsYou[i]!;
+        const rowIdx = triage.needsYou.length + i;
+        out.push({
+          id: `extra:${item.id}`, kind: "extraNeedsYou", item,
+          targetAgent: item.agentKey ? byKey?.get(item.agentKey) : undefined,
+          showDivider: rowIdx > 0, firstInCard: rowIdx === 0, lastInCard: rowIdx === totalCardRows - 1,
+        });
+      }
+    }
+
+    if (triage.working.length > 0) {
+      out.push({ id: "sec:working", kind: "section", title: `运行中 · ${triage.working.length}`, accent: false });
+      for (let i = 0; i < triage.working.length; i += 1) {
+        const a = triage.working[i]!;
+        out.push({
+          id: `work:${a.key}`, kind: "session", agent: a, online: isOnline(a),
+          hostName: showHostName ? (devices[a.deviceId]?.name ?? null) : null,
+          showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.working.length - 1, accentCard: false,
+        });
+      }
+    }
+
+    if (triage.rest.length > 0) {
+      if (grouping === "space" && groupedRest) {
+        out.push({ id: "sec:rest-space", kind: "section", title: "全部会话 · 按空间", accent: false });
+        for (const g of groupedRest) {
+          const folded = foldedGroups.includes(g.foldKey);
+          out.push({
+            id: `sph:${g.foldKey}`, kind: "spaceHeader", foldKey: g.foldKey, hostId: g.hostId,
+            spaceName: g.spaceName, count: g.items.length, folded,
+            canDelete: Boolean(g.spaceName && devices[g.hostId]?.online),
+          });
+          if (!folded) {
+            for (let i = 0; i < g.items.length; i += 1) {
+              const a = g.items[i]!;
+              out.push({
+                id: `sp:${g.foldKey}:${a.key}`, kind: "session", agent: a, online: isOnline(a),
+                hostName: showHostName ? (devices[a.deviceId]?.name ?? null) : null,
+                showDivider: true, firstInCard: false, lastInCard: i === g.items.length - 1, accentCard: false,
+              });
+            }
+          }
+        }
+      } else {
+        out.push({ id: "sec:rest", kind: "section", title: `空闲与全部 · ${triage.rest.length}`, accent: false });
+        for (let i = 0; i < triage.rest.length; i += 1) {
+          const a = triage.rest[i]!;
+          out.push({
+            id: `rest:${a.key}`, kind: "session", agent: a, online: isOnline(a),
+            hostName: showHostName ? (devices[a.deviceId]?.name ?? null) : null,
+            showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.rest.length - 1, accentCard: false,
+          });
+        }
+      }
+    }
+
+    return out;
+  }, [all, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hosts.length, isOnline, scoped.length, showHostName, totalNeedsYou, triage.needsYou, triage.rest, triage.working]);
+
+  const renderHubItem = useCallback(({ item }: { item: HubListItem }) => {
+    if (item.kind === "empty") {
+      return (
+        <EmptyState
+          mood="sleepy"
+          title={item.noHosts ? "还没有电脑加入" : "还没有运行中的会话"}
+          body={item.noHosts ? "前往设置 → 已配对电脑扫码接入你的开发机。" : "点右上角「+」新建一个会话或工作空间。"}
+        />
+      );
+    }
+    if (item.kind === "section") {
+      return (
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: item.accent ? p.accentText : p.muted, paddingHorizontal: 2, marginBottom: 6 }}>
+          {item.title}
+        </Text>
+      );
+    }
+    if (item.kind === "session") {
+      return (
+        <ExperimentalSessionRow
+          agent={item.agent}
+          online={item.online}
+          hostName={item.hostName}
+          showDivider={item.showDivider}
+          firstInCard={item.firstInCard}
+          lastInCard={item.lastInCard}
+          accentCard={item.accentCard}
+          minuteBucket={minuteBucket}
+          onOpen={openSession}
+        />
+      );
+    }
+    if (item.kind === "spaceHeader") {
+      const label = item.spaceName ?? "未分空间";
+      return (
+        <View
+          style={{
+            flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 10, gap: 8,
+            backgroundColor: p.surface, borderLeftWidth: 1, borderRightWidth: 1, borderTopWidth: 1,
+            borderBottomWidth: item.folded ? 1 : 0, borderColor: p.divider,
+            borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card,
+            borderBottomLeftRadius: item.folded ? radius.card : 0, borderBottomRightRadius: item.folded ? radius.card : 0,
+            marginBottom: item.folded ? space.sm : 0,
+          }}
+        >
+          <Pressable onPress={() => toggleFold(item.foldKey)} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {item.spaceName ? <SpaceBadge name={item.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
+            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{item.count}</Text>
+            <MaterialCommunityIcons name={item.folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
+          </Pressable>
+          {item.canDelete && item.spaceName ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`关闭空间 ${item.spaceName}`}
+              onPress={() => requestDeleteSpace(item.hostId, item.spaceName!, item.count)}
+              hitSlop={6}
+              style={{ padding: 4 }}
+            >
+              <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    }
+    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.item.source];
+    const actionLabel = item.item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.item.source];
     return (
       <Pressable
-        key={agent.key}
-        accessibilityRole="button"
-        accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
-        onPress={() => openSession(agent)}
-        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
+        onPress={() => (item.targetAgent ? openSession(item.targetAgent) : router.navigate("/(tabs)"))}
+        style={({ pressed }) => [
+          styles.row,
+          {
+            backgroundColor: pressed ? p.surface3 : p.surface,
+            borderLeftWidth: 1, borderRightWidth: 1, borderLeftColor: p.accentBorder, borderRightColor: p.accentBorder,
+            borderTopWidth: item.firstInCard ? 1 : item.showDivider ? StyleSheet.hairlineWidth : 0,
+            borderTopColor: item.firstInCard ? p.accentBorder : p.divider,
+            borderBottomWidth: item.lastInCard ? 1 : 0, borderBottomColor: p.accentBorder,
+            borderTopLeftRadius: item.firstInCard ? radius.card : 0, borderTopRightRadius: item.firstInCard ? radius.card : 0,
+            borderBottomLeftRadius: item.lastInCard ? radius.card : 0, borderBottomRightRadius: item.lastInCard ? radius.card : 0,
+            marginBottom: item.lastInCard ? space.md : 0,
+          },
+        ]}
       >
-        <View style={{ position: "relative" }}>
-          <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={36} />
-          <View style={[styles.dot, { backgroundColor: stStyle.dot, borderColor: p.surface }]} />
+        <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
+          <MaterialCommunityIcons name="bell-alert-outline" size={18} color={p.accentText} />
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
-            <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(recentTs(agent))}</Text>
+            <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: item.item.urgency === "now" ? p.accentContainer : p.surface2 }}>
+              <Text style={{ fontSize: 10, fontFamily: fonts.bodyBold, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
+            </View>
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.item.title}</Text>
           </View>
-          <Text numberOfLines={1} style={{ fontSize: 12.5, color: statusKey === "blocked" ? p.accentText : p.muted }}>{subtitle}</Text>
+          <Text numberOfLines={1} style={{ fontSize: 12, color: p.accentText }}>{item.item.summary || item.item.subtitle || actionLabel}</Text>
         </View>
+        <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
+        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
       </Pressable>
     );
-  };
+  }, [minuteBucket, openSession, p, requestDeleteSpace, toggleFold]);
+
+  const listContentStyle = useMemo(
+    () => ({ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: v3Bar.scrollBottomPadding + space.lg }),
+    [padLeft, padRight, v3Bar.scrollBottomPadding],
+  );
+  const NativeFlatList = (ReactNative as { FlatList?: typeof FlatListType }).FlatList;
 
   return (
     <PageBackground>
@@ -337,110 +621,39 @@ export function ExperimentalSessionsHub() {
         />
       ) : (
         <View style={{ flex: 1, position: "relative" }}>
-          <ScrollView
-            ref={scrollRef} onScroll={handleScroll} scrollEventThrottle={32}
-            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-            scrollIndicatorInsets={{ bottom: v3Bar.scrollBottomPadding }}
-            contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: v3Bar.scrollBottomPadding + space.lg, gap: space.md }}
-          >
-            {scoped.length === 0 && extraNeedsYou.length === 0 ? (
-              <EmptyState mood="sleepy" title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"} body={hosts.length === 0 ? "前往设置 → 已配对电脑扫码接入你的开发机。" : "点右上角「+」新建一个会话或工作空间。"} />
-            ) : null}
-
-            {totalNeedsYou > 0 ? (
-              <View style={{ gap: 6 }}>
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText, paddingHorizontal: 2 }}>需要你 · {totalNeedsYou}</Text>
-                <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
-                  {triage.needsYou.map((a, idx) => renderSessionRow(a, idx > 0))}
-                  {extraNeedsYou.map((item, idx) => {
-                    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
-                    const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
-                    const targetAgent = item.agentKey ? all.find((a) => a.key === item.agentKey) : undefined;
-                    return (
-                      <Pressable
-                        key={item.id}
-                        onPress={() => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)"))}
-                        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
-                      >
-                        <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
-                          <MaterialCommunityIcons name="bell-alert-outline" size={18} color={p.accentText} />
-                        </View>
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface2 }}>
-                              <Text style={{ fontSize: 10, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
-                            </View>
-                            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
-                          </View>
-                          <Text numberOfLines={1} style={{ fontSize: 12, color: p.accentText }}>{item.summary || item.subtitle || actionLabel}</Text>
-                        </View>
-                        <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
-                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {triage.working.length > 0 ? (
-              <View style={{ gap: 6 }}>
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>运行中 · {triage.working.length}</Text>
-                <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                  {triage.working.map((a, idx) => renderSessionRow(a, idx > 0))}
-                </View>
-              </View>
-            ) : null}
-
-            {triage.rest.length > 0 ? (
-              grouping === "space" && groupedRest ? (
-                <View style={{ gap: space.sm }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>全部会话 · 按空间</Text>
-                  {groupedRest.map((g) => {
-                    const folded = foldedGroups.includes(g.foldKey);
-                    const label = g.spaceName ?? "未分空间";
-                    return (
-                      <View key={g.foldKey} style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                        <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 10, gap: 8 }}>
-                          <Pressable onPress={() => toggleFold(g.foldKey)} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                            {g.spaceName ? <SpaceBadge name={g.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
-                            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
-                            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{g.items.length}</Text>
-                            <MaterialCommunityIcons name={folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
-                          </Pressable>
-                          {g.spaceName && devices[g.hostId]?.online ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={`关闭空间 ${g.spaceName}`}
-                              onPress={() => {
-                                const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", g.hostId]);
-                                setDeleteSpaceTarget({ host: g.hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.spaceName!), name: g.spaceName!, count: g.items.length });
-                              }}
-                              hitSlop={6}
-                              style={{ padding: 4 }}
-                            >
-                              <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
-                            </Pressable>
-                          ) : null}
-                        </View>
-                        {!folded ? g.items.map((a) => renderSessionRow(a, true)) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>空闲与全部 · {triage.rest.length}</Text>
-                  <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                    {triage.rest.map((a, idx) => renderSessionRow(a, idx > 0))}
-                  </View>
-                </View>
-              )
-            ) : null}
-          </ScrollView>
+          {NativeFlatList ? (
+            <NativeFlatList
+              ref={flatListRef}
+              data={listItems}
+              keyExtractor={extractHubItemKey}
+              renderItem={renderHubItem}
+              onScroll={handleScroll}
+              scrollEventThrottle={32}
+              initialNumToRender={16}
+              maxToRenderPerBatch={12}
+              windowSize={7}
+              removeClippedSubviews={Platform.OS === "android"}
+              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+              scrollIndicatorInsets={{ bottom: v3Bar.scrollBottomPadding }}
+              contentContainerStyle={listContentStyle}
+            />
+          ) : (
+            <ScrollView
+              ref={scrollRef}
+              onScroll={handleScroll}
+              scrollEventThrottle={32}
+              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+              scrollIndicatorInsets={{ bottom: v3Bar.scrollBottomPadding }}
+              contentContainerStyle={listContentStyle}
+            >
+              {listItems.map((item) => (
+                <View key={item.id}>{renderHubItem({ item })}</View>
+              ))}
+            </ScrollView>
+          )}
 
           {showQueuePill && totalNeedsYou > 0 ? (
-            <Pressable testID="experimental-queue-pill" accessibilityRole="button" accessibilityLabel={`待处理 ${totalNeedsYou} 项，点按回到顶部`} onPress={() => scrollRef.current?.scrollTo({ y: 0, animated: true })} style={({ pressed }) => [styles.queuePill, { backgroundColor: pressed ? p.primaryPressed : p.primary, shadowColor: p.shadow }]}>
+            <Pressable testID="experimental-queue-pill" accessibilityRole="button" accessibilityLabel={`待处理 ${totalNeedsYou} 项，点按回到顶部`} onPress={scrollToTop} style={({ pressed }) => [styles.queuePill, { backgroundColor: pressed ? p.primaryPressed : p.primary, shadowColor: p.shadow }]}>
               <MaterialCommunityIcons name="arrow-up" size={14} color={p.onPrimary} />
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.onPrimary }}>待处理 {totalNeedsYou}</Text>
             </Pressable>
@@ -503,7 +716,6 @@ const styles = StyleSheet.create({
   searchRow: { flexDirection: "row", alignItems: "center", gap: space.xs, paddingBottom: space.xs },
   hostChip: { height: 34, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", borderWidth: 1, gap: 4 },
   botChip: { height: 32, paddingHorizontal: 11, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1 },
-  card: { borderRadius: radius.card, borderWidth: 1, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.md, paddingVertical: 11 },
   dot: { position: "absolute", right: -2, bottom: -2, width: 11, height: 11, borderRadius: 6, borderWidth: 2 },
   queuePill: { position: "absolute", top: 8, alignSelf: "center", flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 7, borderRadius: radius.pill, shadowOpacity: 0.2, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 4 },

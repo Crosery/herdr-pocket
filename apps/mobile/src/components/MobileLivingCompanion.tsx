@@ -45,6 +45,7 @@ import {
   type MobileCompanionMood,
 } from "../lib/mobileCompanion";
 import { pushGlobalAppearanceSettings } from "../lib/assistant";
+import { resolveCompanionPauseWhenIdle } from "../lib/mobileRenderStability";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -213,6 +214,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const motionClip = useMemo(() => resolveMotionClip(character.id, mood), [character.id, mood]);
   const staticPoster = useMemo(() => resolveStaticPoster(character.id, mood), [character.id, mood]);
 
+  const effectivePauseWhenIdle = resolveCompanionPauseWhenIdle(pauseWhenIdle, Platform.OS);
+
   const playMotion =
     !staticOnly &&
     shouldPlayCompanionMotion({
@@ -224,7 +227,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
       busy,
       isTyping,
       isScrolling,
-      pauseWhenIdle,
+      pauseWhenIdle: effectivePauseWhenIdle,
     });
 
   const canAnimateLiving = !staticOnly && appActive && isFocused && !reducedMotion && !isScrolling;
@@ -280,7 +283,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
 
   // Subtle living breath when hero avatar is active at rest (auto-pauses cleanly on blur/bg/scroll).
   useEffect(() => {
-    const shouldBreathe = canAnimateLiving && (!pauseWhenIdle || motionClip === null);
+    const shouldBreathe = canAnimateLiving && (!effectivePauseWhenIdle || motionClip === null);
     if (!shouldBreathe) {
       breathAnim.stopAnimation();
       breathAnim.setValue(1);
@@ -307,7 +310,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
       loop.stop();
       breathAnim.setValue(1);
     };
-  }, [breathAnim, canAnimateLiving, motionClip, pauseWhenIdle]);
+  }, [breathAnim, canAnimateLiving, effectivePauseWhenIdle, motionClip]);
 
   const handlePress = useCallback(() => {
     if (!reducedMotion) {
