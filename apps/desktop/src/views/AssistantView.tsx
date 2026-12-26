@@ -1,38 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpRight,
-  Bell,
-  Brain,
-  CalendarPlus,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  Copy,
-  Cpu,
-  FileCode2,
-  FileText,
-  Flag,
-  Folder,
-  Hand,
-  Image as ImageIcon,
-  Mic,
-  MicOff,
-  Minimize2,
-  Moon,
-  PauseCircle,
-  Phone,
-  PhoneOff,
-  Plus,
-  Settings,
-  Sparkles,
-  Upload,
-  X,
+  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Brain, CalendarPlus, Check, CheckCircle2,
+  ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, FileCode2, FileText, Flag, Folder, Hand,
+  Image as ImageIcon, Mic, MicOff, Minimize2, Moon, PauseCircle, Phone, PhoneOff, Plus, Settings, Sparkles, Upload, X,
 } from "lucide-react";
 import {
   COMMON_ACP_HARNESS_CATALOG,
@@ -59,14 +31,16 @@ import {
 } from "@herdr-pocket/protocol";
 import { AssistantUnifiedModelPopover } from "../components/AssistantUnifiedModelPopover";
 import { EffortSliderControl } from "../components/ModelSwitchDropdown";
-import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
+import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, overlayStore, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
 import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
+import { AssistantTeamHeaderButton } from "../components/BotActivityPanel";
 import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
+import { computeAnchoredPopoverBox } from "../lib/botCollaborationClient";
 import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
 import {
@@ -84,72 +58,36 @@ import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "../components/Ma
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { assetUrl, copyToClipboard } from "../lib/bridge";
 import { getActiveToken } from "../lib/relay";
-import { normalizeReasoningText, useSmoothStreamText } from "../lib/smoothStream";
+import { normalizeReasoningText, splitStableMarkdownPrefix, useSmoothStreamText } from "../lib/smoothStream";
 import {
-  ASSISTANT_MAX_ATTACHMENTS,
-  buildAssistantMultimodalSubmission,
-  createAttachmentFromDroppedText,
-  createAttachmentFromOsPath,
-  createAttachmentFromWorkspaceDrag,
-  evictAssistantAttachmentBlobUrl,
-  getCachedAssistantAttachmentUrl,
-  loadAssistantAttachmentBlobUrl,
-  prepareAssistantBrowserFiles,
-  revokeAttachmentPreviews,
-  toDropRailStagedAttachments,
-  type AssistantAttachment,
+  ASSISTANT_MAX_ATTACHMENTS, buildAssistantMultimodalSubmission, createAttachmentFromDroppedText,
+  createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag, evictAssistantAttachmentBlobUrl,
+  getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl, prepareAssistantBrowserFiles,
+  revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import {
-  captureComposerSelectionSnapshot,
-  clipboardAttachmentsToFiles,
-  extractClipboardDataFiles,
-  isScopedPanePasteEligible,
-  refreshComposerSelectionSnapshot,
-  resolveDeferredInsertionSelection,
-  shouldRestoreComposerFocus,
-  tryHandleAssistantNativeClipboardPaste,
-  type ComposerSelectionSnapshot,
+  captureComposerSelectionSnapshot, clipboardAttachmentsToFiles, extractClipboardDataFiles,
+  isScopedPanePasteEligible, refreshComposerSelectionSnapshot, resolveDeferredInsertionSelection,
+  shouldRestoreComposerFocus, tryHandleAssistantNativeClipboardPaste, type ComposerSelectionSnapshot,
 } from "../lib/chatPasteBridge";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
-  acquireAssistantWatch,
-  ackAssistantIncident,
-  assistantActionError,
-  assistantConfigStore,
-  assistantMemoryStore,
-  assistantStore,
-  decideAssistantAction,
-  deleteAssistantReminder,
-  fetchAcpHarnesses,
-  fetchAcpModels,
-  getAcpCatalogClearGen,
-  getCachedAcpHarnesses,
-  getCachedAcpModelsMap,
-  loadAssistant,
-  loadAssistantConfig,
-  saveAssistantConfigWithRevRetry,
-  sendToAssistant,
-  stopAssistantTurn,
-  subscribeAcpCatalogCache,
-  useAcpModelsCacheVersion,
+  acquireAssistantWatch, ackAssistantIncident, assistantActionError, assistantConfigStore,
+  assistantMemoryStore, assistantStore, decideAssistantAction, deleteAssistantReminder,
+  fetchAcpHarnesses, fetchAcpModels, getAcpCatalogClearGen, getCachedAcpHarnesses,
+  getCachedAcpModelsMap, loadAssistant, loadAssistantConfig, saveAssistantConfigWithRevRetry,
+  sendToAssistant, stopAssistantTurn, subscribeAcpCatalogCache, useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
 import { openFileTab, openSettingsFrame, openTasksTab } from "../shell/shellStore";
 import { openAgentFileTarget, parseFileTarget } from "../lib/openFileTarget";
 import {
-  appendAgentDriverNotice,
-  assistantDriverStore,
-  resolveEffectiveDriverAgent,
-  sendViaAgentDriver,
-  setAssistantDriverMode,
-  stopAgentDriverTurn,
+  appendAgentDriverNotice, assistantDriverStore, resolveEffectiveDriverAgent,
+  sendViaAgentDriver, setAssistantDriverMode, stopAgentDriverTurn,
 } from "../lib/assistantDriver";
-import {
-  createTaskFromAssistant,
-  parseAssistantQuickTaskCommand,
-} from "../lib/taskBoardStore";
+import { createTaskFromAssistant, parseAssistantQuickTaskCommand } from "../lib/taskBoardStore";
 import { RichMarkdown } from "../lib/markdown";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore, type VoiceCallState } from "../lib/voiceCall";
 import { useComposerInput } from "../lib/composerKeys";
@@ -358,6 +296,8 @@ export function AssistantView({
   const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId));
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
+  const popoverPortalRef = useRef<HTMLDivElement>(null);
+  const [popoverBox, setPopoverBox] = useState<{ left: number; bottom: number; maxWidth: number } | null>(null);
 
   useEffect(() => { if (!assistantCfg && (link === "online" || isMockServer(server))) void loadAssistantConfig(); }, [assistantCfg, link, server]);
 
@@ -399,20 +339,34 @@ export function AssistantView({
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
   useEffect(() => {
-    if (!driverMenuMode) return;
+    if (!driverMenuMode) { setPopoverBox(null); return; }
+    overlayStore.set((p) => ({ open: p.open + 1 }));
+    const updatePos = () => {
+      const rect = driverMenuRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setPopoverBox(computeAnchoredPopoverBox(rect, driverMenuMode === "model" ? 476 : 268));
+    };
+    updatePos();
     const onDocDown = (e: MouseEvent) => {
-      if (driverMenuRef.current && !driverMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (!driverMenuRef.current?.contains(target) && !popoverPortalRef.current?.contains(target)) {
         setDriverMenuMode(null);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDriverMenuMode(null);
-    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDriverMenuMode(null); };
+    const onClosePopovers = () => setDriverMenuMode(null);
     document.addEventListener("mousedown", onDocDown);
     document.addEventListener("keydown", onKey);
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    window.addEventListener("pocket:close-popovers", onClosePopovers);
     return () => {
+      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+      window.removeEventListener("pocket:close-popovers", onClosePopovers);
     };
   }, [driverMenuMode]);
 
@@ -1322,14 +1276,32 @@ export function AssistantView({
     }
   }, []);
 
+  const smoothScrollCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => { smoothScrollCleanupRef.current?.(); }, []);
+
   const scrollToLatest = useCallback((smooth = false) => {
     const el = listRef.current;
     if (!el) return;
+    smoothScrollCleanupRef.current?.();
     scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
     scrollIntentRef.current.scrollbarDragging = false;
     pinnedToBottomRef.current = true;
     setShowJumpToLatest(false);
     if (smooth && typeof el.scrollTo === "function") {
+      const SMOOTH_SCROLL_SETTLE_MS = 450;
+      let released = false;
+      scrollIntentRef.current.programmaticScrollDepth += 1;
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (smoothScrollCleanupRef.current === release) smoothScrollCleanupRef.current = null;
+        el.removeEventListener("scrollend", release);
+        window.clearTimeout(timer);
+        scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1);
+      };
+      const timer = window.setTimeout(release, SMOOTH_SCROLL_SETTLE_MS);
+      el.addEventListener("scrollend", release, { once: true });
+      smoothScrollCleanupRef.current = release;
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
       pinScrollerInstant(el);
@@ -1370,6 +1342,7 @@ export function AssistantView({
   const handleThreadWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
     if (e.deltaY < -0.5) {
+      smoothScrollCleanupRef.current?.();
       scrollIntentRef.current.lastUpwardInputAtMs = nowPerf;
       const el = listRef.current;
       if (el && el.scrollHeight > el.clientHeight + 2) {
@@ -1485,7 +1458,7 @@ export function AssistantView({
       if (pinnedToBottomRef.current) {
         pinScrollerInstant(scroller);
       } else {
-        setShowJumpToLatest(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2);
+        setShowJumpToLatest(!isNearScrollBottom({ scrollTop: scroller.scrollTop, clientHeight: scroller.clientHeight, scrollHeight: scroller.scrollHeight }));
       }
     };
     const ro = new ResizeObserver(() => {
@@ -1804,6 +1777,7 @@ export function AssistantView({
               />
             </div>
             <div className="asst-dot-top-actions">
+              <AssistantTeamHeaderButton />
               <button
                 type="button"
                 className="asst-memory-shortcut"
@@ -1831,6 +1805,7 @@ export function AssistantView({
           </div>
         ) : (
           <div className="asst-welcome-top-bar">
+            <AssistantTeamHeaderButton />
             <button
               type="button"
               className="asst-memory-shortcut"
@@ -1870,6 +1845,7 @@ export function AssistantView({
           </div>
           {hasHeaderActions ? (
             <div className="assistant-pane-actions">
+              <AssistantTeamHeaderButton compact={false} />
               <PocketButton
                 size="sm"
                 variant="soft"
@@ -2214,15 +2190,11 @@ export function AssistantView({
                         aria-haspopup="dialog"
                         aria-expanded={effortMenuOpen}
                         className={`composer-model-btn composer-effort-btn${effortMenuOpen ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}`}
-                        title={
-                          effectiveCurrentThinking
-                            ? `思考等级：${formatEffortLabel(effectiveCurrentThinking)}（点击切换）`
-                            : "切换思考等级"
-                        }
+                        title={effectiveCurrentThinking ? `思考等级：${formatEffortLabel(effectiveCurrentThinking)}（点击切换）` : "思考等级：默认（点击切换）"}
                         onClick={() => setDriverMenuMode((v) => (v === "thinking" ? null : "thinking"))}
                       >
                         <span className="composer-effort-label truncate">
-                          {effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "思考"}
+                          {effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking, true) : "默认"}
                         </span>
                         <ChevronDown size={10.5} />
                       </button>
@@ -2230,75 +2202,78 @@ export function AssistantView({
                   })() : null}
                 </div>
 
-                {effortMenuOpen && effectiveThinkingLevels.length > 0 ? (
-                  <div
-                    className="model-pop is-effort-slider asst-effort-popover"
-                    role="dialog"
-                    aria-label="切换思考等级"
-                    data-testid="assistant-effort-popover"
-                  >
-                    <EffortSliderControl
-                      levels={effectiveThinkingLevels}
-                      currentLevel={effectiveCurrentThinking || "medium"}
-                      allowReselect={
-                        effectiveThinkingTarget.kind === "http"
-                          ? !primaryModel?.effort
-                          : !assistantCfg?.acp?.effort
-                      }
-                      modelLabel={
-                        effectiveThinkingTarget.modelId ||
-                        (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)
-                      }
-                      onSelect={(lvl) => {
-                        if (effectiveThinkingTarget.kind === "http") {
-                          void switchHttpModelEffort(lvl);
-                        } else {
-                          void switchAcpEffort(lvl, { preserveExecutionMode: true });
-                        }
-                      }}
-                      onOpenModels={() => setDriverMenuMode("model")}
-                    />
-                  </div>
-                ) : null}
+                {effortMenuOpen && effectiveThinkingLevels.length > 0 && typeof document !== "undefined"
+                  ? createPortal(
+                      <div
+                        ref={popoverPortalRef}
+                        className="asst-popover-portal"
+                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                      >
+                        <div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
+                          <EffortSliderControl
+                            levels={effectiveThinkingLevels}
+                            currentLevel={effectiveCurrentThinking || ""}
+                            allowReselect={effectiveThinkingTarget.kind === "http" ? !primaryModel?.effort : !assistantCfg?.acp?.effort}
+                            modelLabel={effectiveThinkingTarget.modelId || (isAcpExecution ? activeAcpDisplayLabel : primaryModelShort)}
+                            onSelect={(lvl) => {
+                              if (effectiveThinkingTarget.kind === "http") void switchHttpModelEffort(lvl);
+                              else void switchAcpEffort(lvl, { preserveExecutionMode: true });
+                            }}
+                            onOpenModels={() => setDriverMenuMode("model")}
+                          />
+                          <div className="asst-effort-default-bar">
+                            <span>{effectiveCurrentThinking ? `已指定：${formatEffortLabel(effectiveCurrentThinking, true)}` : "当前：跟随模型默认"}</span>
+                            {effectiveCurrentThinking ? (
+                              <button
+                                type="button"
+                                className="asst-effort-default-btn"
+                                data-testid="assistant-effort-reset-default"
+                                onClick={() => {
+                                  if (effectiveThinkingTarget.kind === "http") void switchHttpModelEffort(undefined);
+                                  else void switchAcpEffort(undefined, { preserveExecutionMode: true });
+                                }}
+                              >
+                                恢复默认
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>,
+                      document.body,
+                    )
+                  : null}
 
-                {driverMenuOpen ? (
-                  <div
-                    className="asst-driver-popover is-unified"
-                    role="dialog"
-                    aria-label="选择回复模型"
-                    data-testid="assistant-driver-acp-section"
-                  >
-                    <AssistantUnifiedModelPopover
-                      cfg={assistantCfg}
-                      harnesses={acpHarnesses}
-                      scanningHarnesses={scanningHarnesses}
-                      onRefreshHarnesses={() => void refreshAcpHarnesses(true)}
-                      driverMode={driverMode}
-                      activeAgentKey={effectiveDriverAgent?.key ?? null}
-                      onlineAgents={onlineAgents}
-                      devicesMap={devicesMap}
-                      onSelectAcp={(harnessId, modelId, effort) => void switchToAcpHarness(harnessId, modelId, effort)}
-                      onSelectEffort={(effort) => void switchAcpEffort(effort)}
-                      onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
-                      onSelectHttpEffort={(effort, ref) => void switchHttpModelEffort(effort, ref)}
-                      onSelectLiveAgent={(a) => {
-                        setAssistantDriverMode("agent", a.key);
-                        setDriverMenuMode(null);
-                      }}
-                      onOpenSettings={() => {
-                        setDriverMenuMode(null);
-                        if (onOpenConfig) onOpenConfig();
-                        else openSettingsFrame("assistant", "reply");
-                      }}
-                      onOpenProviderSettings={() => {
-                        setDriverMenuMode(null);
-                        if (onOpenConfig) onOpenConfig();
-                        else openSettingsFrame("assistant", "models");
-                      }}
-                      testId="composer-unified-model-popover"
-                    />
-                  </div>
-                ) : null}
+                {driverMenuOpen && typeof document !== "undefined"
+                  ? createPortal(
+                      <div
+                        ref={popoverPortalRef}
+                        className="asst-popover-portal"
+                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                      >
+                        <div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
+                          <AssistantUnifiedModelPopover
+                            cfg={assistantCfg}
+                            harnesses={acpHarnesses}
+                            scanningHarnesses={scanningHarnesses}
+                            onRefreshHarnesses={() => void refreshAcpHarnesses(true)}
+                            driverMode={driverMode}
+                            activeAgentKey={effectiveDriverAgent?.key ?? null}
+                            onlineAgents={onlineAgents}
+                            devicesMap={devicesMap}
+                            onSelectAcp={(harnessId, modelId, effort) => void switchToAcpHarness(harnessId, modelId, effort)}
+                            onSelectEffort={(effort) => void switchAcpEffort(effort)}
+                            onSelectHttpModel={(ref) => void switchToHttpModel(ref)}
+                            onSelectHttpEffort={(effort, ref) => void switchHttpModelEffort(effort, ref)}
+                            onSelectLiveAgent={(a) => { setAssistantDriverMode("agent", a.key); setDriverMenuMode(null); }}
+                            onOpenSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig(); else openSettingsFrame("assistant", "reply"); }}
+                            onOpenProviderSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig(); else openSettingsFrame("assistant", "models"); }}
+                            testId="composer-unified-model-popover"
+                          />
+                        </div>
+                      </div>,
+                      document.body,
+                    )
+                  : null}
               </div>
 
               <button
@@ -2627,10 +2602,7 @@ export function AssistantTurnProgressPreview({
           isVisible={true}
           onOpenFile={onOpenFile}
           renderThinkingBody={(text) => (
-            <RichMarkdown
-              text={normalizeReasoningText(text)}
-              onOpenFile={onOpenFile}
-            />
+            <RichMarkdown text={normalizeReasoningText(text)} streaming={effectiveActive} onOpenFile={onOpenFile} />
           )}
           headerBtnClassName="asst-exec-head"
           viewportClassName="asst-exec-steps"
@@ -2672,27 +2644,35 @@ const AssistantMessages = memo(function AssistantMessages({
 });
 
 const AssistantProseBody = memo(function AssistantProseBody({
-  text,
-  streaming,
-  streamKey,
-  onOpenFile,
+  text, streaming, streamKey, onOpenFile,
 }: {
-  text: string;
-  streaming: boolean;
-  streamKey: string;
-  onOpenFile?: (target: string) => void;
+  text: string; streaming: boolean; streamKey: string; onOpenFile?: (target: string) => void;
 }) {
-  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
-    streamKey,
-  });
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { streamKey });
+  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({ text: "", splitIndex: 0, stable: "", tail: "" });
+  const split = useMemo(() => {
+    const src = displayedText || "…";
+    const prev = splitCacheRef.current;
+    if (prev.text === src) return prev;
+    let next: { splitIndex: number; stable: string; tail: string };
+    if (prev.splitIndex > 0 && src.length > prev.splitIndex && src.charCodeAt(prev.splitIndex) === 10 && src.startsWith(prev.stable)) {
+      const sub = splitStableMarkdownPrefix(src, prev.splitIndex + 1);
+      next = sub.splitIndex > prev.splitIndex ? sub : { splitIndex: prev.splitIndex, stable: prev.stable, tail: src.slice(prev.splitIndex + 1) };
+    } else {
+      next = splitStableMarkdownPrefix(src, 0);
+    }
+    const cached = { text: src, ...next };
+    splitCacheRef.current = cached;
+    return cached;
+  }, [displayedText]);
   const showCaret = streaming || isAnimating;
   return (
-    <div
-      className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`}
-      data-streaming={showCaret ? "true" : undefined}
-    >
-      <RichMarkdown text={displayedText || "…"} streaming={showCaret} onOpenFile={onOpenFile} />
-      {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
+    <div className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`} data-streaming={showCaret ? "true" : undefined}>
+      <div className="asst-prose-stable">{split.stable ? <RichMarkdown text={split.stable} streaming={false} onOpenFile={onOpenFile} /> : null}</div>
+      <div className="asst-prose-tail">
+        {split.tail ? <RichMarkdown text={split.tail} streaming={showCaret} onOpenFile={onOpenFile} /> : null}
+        {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
+      </div>
     </div>
   );
 });

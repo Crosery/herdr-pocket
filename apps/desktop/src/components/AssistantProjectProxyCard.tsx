@@ -118,19 +118,19 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setErrorMsg(null);
     if (!validation.ok) {
       setReplyOpen(true);
-      setErrorMsg(validation.errorMessage || "请补齐 6 要素与不做范围后再拍板");
+      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再确认");
       return;
     }
     setBusyAction("accept");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "accept_all",
-        text: "全采纳当前 6 要素对齐，按方案推进。",
+        text: "全采纳当前确认要点，按方案推进。",
         alignment: effectiveAlignment,
         nextStatus: "working",
       });
       setReplyOpen(false);
-      toast(`已通知「${bot.name}」项目经理开始执行`);
+      toast(`已通知「${bot.name}」协作助理开始执行`);
     } catch (err) {
       setErrorMsg((err as Error).message || "提交确认失败");
     } finally {
@@ -142,24 +142,24 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (trimmedReply && isPseudoConfirmationText(trimmedReply)) {
-      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认需求，请明确边界与不做范围");
+      setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认方案，请明确边界与不做范围");
       return;
     }
     if (!validation.ok) {
-      setErrorMsg(validation.errorMessage || "请补齐 6 要素与不做范围后再提交");
+      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再提交");
       return;
     }
     setBusyAction("reply");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "custom_reply",
-        text: trimmedReply || "已补充并确认 6 要素边界。",
+        text: trimmedReply || "已补充并确认方案边界。",
         alignment: effectiveAlignment,
         nextStatus: "working",
       });
       setReplyText("");
       setReplyOpen(false);
-      toast(`已回传至「${bot.name}」项目经理`);
+      toast(`已回传至「${bot.name}」协作助理`);
     } catch (err) {
       setErrorMsg((err as Error).message || "自定义回复未通过校验");
     } finally {
@@ -289,10 +289,10 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <span style={{ fontSize: fs(11.5), fontWeight: 600, color: "var(--ink)" }}>
-                6 要素对齐进度：{validation.completedCount}/{validation.totalCount}
+                方案确认进度：{validation.completedCount}/{validation.totalCount}
               </span>
               <span style={{ fontSize: fs(11), color: validation.ok ? "var(--accent-text)" : "var(--muted)" }}>
-                {validation.ok ? "已齐备（含不做范围）" : "需补齐必填要素与不做范围"}
+                {validation.ok ? "要点已齐备（含不做范围）" : "需补齐关键要点与不做范围"}
               </span>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 6 }}>

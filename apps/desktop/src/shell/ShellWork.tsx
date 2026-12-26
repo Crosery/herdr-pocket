@@ -56,7 +56,7 @@ import {
   updateBrowserTab,
   useBrowserSpaces,
 } from "../lib/browserSpaces";
-import { assetUrl, copyToClipboard, detectPlatform, isH5Web, isTauri } from "../lib/bridge";
+import { assetUrl, copyToClipboard, detectPlatform, isH5Web } from "../lib/bridge";
 import { clientConfigStore } from "../lib/config";
 import { isDesktopUpdateBadgeVisible, restoreUpdatePrompt, updateStore } from "../lib/updates";
 import {
@@ -312,7 +312,21 @@ export function closeShellTab(tab: ShellTab): void {
   closeTab(tab.id);
 }
 
-/** Closes any open file tabs/panes belonging to `agentKey` whose path matches a deleted file or folder. */
+function normalizeFileAbsPath(rawPath: string, cwd?: string): string | null {
+  const norm = rawPath.trim().replace(/\\/g, "/");
+  if (!norm) return null;
+  const isAbs = /^(\/|~\/|[A-Za-z]:\/)/.test(norm);
+  let full = norm;
+  if (!isAbs) {
+    const cleanCwd = (cwd || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!cleanCwd) return null;
+    full = `${cleanCwd}/${norm.replace(/^\.\//, "")}`;
+  }
+  const collapsed = full.replace(/\/{2,}/g, "/").replace(/\/\.\//g, "/");
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
+}
+
+/** Closes any open file tabs/panes (same agent or matching normalized absPath across agents) for a deleted file or folder. */
 export function closeDeletedFileTabsInShell(
   agentKey: string,
   deletedPath: string,
@@ -320,26 +334,28 @@ export function closeDeletedFileTabsInShell(
   agentCwd?: string,
 ): number {
   const tabs = shellStore.get().tabs;
+  const deletedAbs = normalizeFileAbsPath(deletedPath, agentCwd);
   let closed = 0;
   for (const tab of tabs) {
     const leaves = tabLeaves(tab);
     const matchingLeafIds = leaves
-      .filter(
-        (leaf) =>
-          leaf.content.kind === "file" &&
-          leaf.content.agentKey === agentKey &&
-          matchesDeletedFilePath(leaf.content.path, deletedPath, isDir, agentCwd),
-      )
+      .filter((leaf) => {
+        if (leaf.content.kind !== "file") return false;
+        if (leaf.content.agentKey === agentKey && matchesDeletedFilePath(leaf.content.path, deletedPath, isDir, agentCwd)) {
+          return true;
+        }
+        if (!deletedAbs) return false;
+        const leafCwd = leaf.content.agentKey === agentKey ? agentCwd : findAgent(leaf.content.agentKey)?.cwd;
+        const leafAbs = normalizeFileAbsPath(leaf.content.absPath || leaf.content.path, leafCwd);
+        return Boolean(leafAbs && (leafAbs === deletedAbs || (isDir && leafAbs.startsWith(`${deletedAbs}/`))));
+      })
       .map((leaf) => leaf.id);
     if (matchingLeafIds.length === 0) continue;
     if (matchingLeafIds.length >= leaves.length) {
       closeShellTab(tab);
       closed += matchingLeafIds.length;
     } else {
-      for (const paneId of matchingLeafIds) {
-        closeTabPane(tab.id, paneId);
-        closed += 1;
-      }
+      for (const paneId of matchingLeafIds) { closeTabPane(tab.id, paneId); closed += 1; }
     }
   }
   return closed;
@@ -397,14 +413,7 @@ function killLiveAgent(agent: Agent, devicesToRefresh: Set<string>): void {
   clearOptimisticAgent(agent.key);
   removeAgentFromLiveStore(agent);
   clearAgentOverlays(agent.key);
-  const localId = localHostIdStore.get();
-  const killPromise =
-    isTauri() && native.available() && localId && localId === agent.deviceId && agent.source === "hc" && agent.localId
-      ? native
-          .localTermKill(agent.localId)
-          .catch(() => rpcCall(agent.deviceId, "terminal.kill", { agent: agent.key }))
-      : rpcCall(agent.deviceId, "terminal.kill", { agent: agent.key });
-  void killPromise
+  void rpcCall(agent.deviceId, "terminal.kill", { agent: agent.key })
     .then(() => {
       if (!devicesToRefresh.has(agent.deviceId)) {
         devicesToRefresh.add(agent.deviceId);
@@ -413,10 +422,7 @@ function killLiveAgent(agent: Agent, devicesToRefresh: Set<string>): void {
     })
     .catch((err: unknown) => {
       const code = (err as { code?: string } | null)?.code;
-      if (code === "not_found") {
-        refreshHostSpaces(agent.deviceId);
-        return;
-      }
+      if (code === "not_found") { refreshHostSpaces(agent.deviceId); return; }
       restoreAgentToLiveStore(agent);
       reportCloseError((err as Error)?.message || "关闭终端失败");
     });
@@ -525,25 +531,19 @@ export function requestHideShellTab(tab: ShellTab): void {
   executeCloseTabs([tab], "hideOnly");
 }
 
-/** Closes one pane inside a tab (delegates to requestCloseShellTab when only one pane remains). */
+/** Closes one pane inside a tab (validates paneId exists first; delegates to requestCloseShellTab when only one pane remains). */
 export function requestClosePane(tabId: string, paneId: string): void {
   const tab = shellStore.get().tabs.find((t) => t.id === tabId);
   if (!tab) return;
   const leaves = tabLeaves(tab);
-  if (leaves.length <= 1) {
-    requestCloseShellTab(tab);
-    return;
-  }
+  if (!leaves.some((l) => l.id === paneId)) return;
+  if (leaves.length <= 1) { requestCloseShellTab(tab); return; }
   const { protectedAgent, dirtyFile } = collectPaneCloseGuards(tab, paneId, {
-    allTabs: shellStore.get().tabs,
-    findAgentByKey: findAgent,
-    dirtyFilesByPaneId: dirtyFilePanesStore.get(),
+    allTabs: shellStore.get().tabs, findAgentByKey: findAgent, dirtyFilesByPaneId: dirtyFilePanesStore.get(),
   });
   if (dirtyFile || protectedAgent) {
     closeConfirmStore.set({
-      kind: "pane",
-      tabId,
-      paneId,
+      kind: "pane", tabId, paneId,
       ...(protectedAgent ? { protectedAgent } : {}),
       ...(dirtyFile ? { dirtyFile } : {}),
     });
@@ -3790,7 +3790,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   }
                   toast("当前空间暂无可并排的 Agent，可直接拖动其他标签到此窗格分屏");
                 }}
-                onClosedSpace={() => closeTab(tabId)}
+                onClosedSpace={() => closeTabPane(tabId, leaf.id)}
               />
             </PocketErrorBoundary>
           ) : content.kind === "web" ? (

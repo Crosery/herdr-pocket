@@ -34,6 +34,20 @@ import { createStore, settingsStore } from "./store";
 const PROJECT_BOT_API_TIMEOUT_MS = 12_000;
 export const PROJECT_BOT_ENTER_EVENT = "pocket:enter-project-bot";
 
+export interface ProjectBotExtendedFields {
+  deviceId?: string;
+  spaceId?: string;
+  spaceName?: string;
+  roleKind?: string;
+  specialty?: string;
+  skills?: string[];
+  handoffGrants?: string[];
+  boundAgentKey?: string;
+  templateId?: string;
+}
+
+export type ExtendedProjectBotRecord = ProjectBotRecord & ProjectBotExtendedFields;
+
 export interface ProjectBotClientState {
   overview: ProjectBotOverviewSnapshot | null;
   itemsByProject: Record<string, ProjectItemRecord[]>;
@@ -88,7 +102,7 @@ export function normalizeAdvisorTable(raw: unknown): AdvisorRecommendationTable 
   };
 }
 
-export function normalizeProjectBotRecord(raw: unknown): ProjectBotRecord | null {
+export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecord | null {
   const rec = asRecord(raw);
   if (!rec || typeof rec.projectId !== "string" || !rec.projectId.trim()) return null;
   return {
@@ -102,6 +116,15 @@ export function normalizeProjectBotRecord(raw: unknown): ProjectBotRecord | null
     advisorEnabled: rec.advisorEnabled !== false,
     createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
     updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+    ...(typeof rec.deviceId === "string" && rec.deviceId.trim() ? { deviceId: rec.deviceId.trim() } : {}),
+    ...(typeof rec.spaceId === "string" && rec.spaceId.trim() ? { spaceId: rec.spaceId.trim() } : {}),
+    ...(typeof rec.spaceName === "string" && rec.spaceName.trim() ? { spaceName: rec.spaceName.trim() } : {}),
+    ...(typeof rec.roleKind === "string" && rec.roleKind.trim() ? { roleKind: rec.roleKind.trim() } : {}),
+    ...(typeof rec.specialty === "string" && rec.specialty.trim() ? { specialty: rec.specialty.trim() } : {}),
+    ...(Array.isArray(rec.skills) ? { skills: rec.skills.filter((x): x is string => typeof x === "string") } : {}),
+    ...(Array.isArray(rec.handoffGrants) ? { handoffGrants: rec.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
+    ...(typeof rec.boundAgentKey === "string" && rec.boundAgentKey.trim() ? { boundAgentKey: rec.boundAgentKey.trim() } : {}),
+    ...(typeof rec.templateId === "string" && rec.templateId.trim() ? { templateId: rec.templateId.trim() } : {}),
   };
 }
 
@@ -274,25 +297,30 @@ export async function fetchProjectItem(projectId: string, itemId: string): Promi
 }
 
 export async function createProjectBot(input: {
-  projectId?: string; name: string; repoPath: string; color?: string; soulSummary?: string; advisorEnabled?: boolean;
-}): Promise<ProjectBotRecord> {
+  projectId?: string;
+  name: string;
+  repoPath: string;
+  color?: string;
+  soulSummary?: string;
+  advisorEnabled?: boolean;
+} & ProjectBotExtendedFields): Promise<ExtendedProjectBotRecord> {
   const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: input });
   const bot = normalizeProjectBotRecord(res?.bot);
-  if (!bot) throw new Error("创建项目经理返回数据异常");
+  if (!bot) throw new Error("创建协作助理返回数据异常");
   await loadProjectBotOverview();
   return bot;
 }
 
 export async function updateProjectBot(
   projectId: string,
-  patch: Partial<Pick<ProjectBotRecord, "name" | "repoPath" | "color" | "soulSummary" | "memorySummary" | "advisorEnabled">> & { setActive?: boolean },
-): Promise<{ bot: ProjectBotRecord; activeProjectId: string | null }> {
+  patch: Partial<Pick<ProjectBotRecord, "name" | "repoPath" | "color" | "soulSummary" | "memorySummary" | "advisorEnabled"> & ProjectBotExtendedFields> & { setActive?: boolean },
+): Promise<{ bot: ExtendedProjectBotRecord; activeProjectId: string | null }> {
   const res = await projectBotApi<{ bot?: unknown; activeProjectId?: string | null }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`,
     { method: "PATCH", body: patch },
   );
   const bot = normalizeProjectBotRecord(res?.bot);
-  if (!bot) throw new Error("更新项目经理返回数据异常");
+  if (!bot) throw new Error("更新协作助理返回数据异常");
   await loadProjectBotOverview();
   return { bot, activeProjectId: typeof res?.activeProjectId === "string" ? res.activeProjectId : null };
 }
@@ -302,7 +330,21 @@ export async function deleteProjectBot(projectId: string): Promise<void> {
   projectBotStore.set((prev) => {
     const nextMap = { ...prev.itemsByProject };
     delete nextMap[projectId];
-    return { ...prev, itemsByProject: nextMap };
+    const nextProjects = prev.overview ? prev.overview.projects.filter((p) => p.bot.projectId !== projectId) : [];
+    const nextOverview = prev.overview
+      ? {
+          ...prev.overview,
+          activeProjectId: prev.overview.activeProjectId === projectId ? null : prev.overview.activeProjectId,
+          projects: nextProjects,
+          totalProjects: nextProjects.length,
+        }
+      : prev.overview;
+    return {
+      ...prev,
+      overview: nextOverview,
+      itemsByProject: nextMap,
+      drawerProjectId: prev.drawerProjectId === projectId ? null : prev.drawerProjectId,
+    };
   });
   await loadProjectBotOverview();
 }

@@ -80,23 +80,11 @@ import {
   type SpaceGroupVisualStyle,
 } from "../lib/spaceGroupsStore";
 import {
-  activeTabIdForSpace,
-  closeTabsForSpace,
-  focusedLeafOfTab,
-  focusTabPane,
-  moveTabToSpace,
-  openAgentTab,
-  openSettingsFrame,
-  openTasksTab,
-  renameSpaceInShellStore,
-  setActiveTab,
-  setPalette,
-  setSelectedSpace,
-  setWorkbenchMode,
-  shellStore,
-  splitActivePaneWithContent,
-  tabLeaves,
+  activeTabIdForSpace, closeTab, closeTabsForSpace, focusedLeafOfTab, focusTabPane, moveTabToSpace,
+  openAgentTab, openSettingsFrame, openTasksTab, renameSpaceInShellStore, setActiveTab, setPalette,
+  setSelectedSpace, setWorkbenchMode, shellStore, splitActivePaneWithContent, tabLeaves, tabSpaceKey,
 } from "./shellStore";
+import { SidebarBotsBlock } from "./SidebarBotsBlock";
 import { shortcutText } from "./shortcuts";
 import { SpatialHint } from "./useModifierHoldHints";
 import { buildHostSpaces, spaceColorVars, type SidebarSpace } from "./spaceSync";
@@ -1208,7 +1196,10 @@ export const ShellSidebar = memo(function ShellSidebar({
         if (!fallback) throw e;
         await rpcCall(target.deviceId, "herdr.command", { command: "space.close", args: { id: target.spaceId! } });
       }
-      closeTabsForSpace(target.id, (k) => allByKey.get(k));
+      const spacesMap = liveStore.get().spaces;
+      const lookupAgent = (k: string) => allByKey.get(k);
+      (closeTabsForSpace as (sk: string, lu: typeof lookupAgent, sp?: typeof spacesMap) => void)(target.id, lookupAgent, spacesMap);
+      for (const t of shellStore.get().tabs) { if (tabSpaceKey(t, lookupAgent, spacesMap) === target.id) closeTab(t.id); }
       const curSpaces = liveStore.get().spaces[target.deviceId] ?? [];
       if (curSpaces.length > 0) {
         liveStore.set((prev) => ({
@@ -1701,6 +1692,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           {collapsed ? null : <span className="grow truncate">任务</span>}
         </button>
       </nav>
+      <SidebarBotsBlock collapsed={collapsed} />
 
       <div ref={listsRef} className="v3-lists">
         <section

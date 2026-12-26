@@ -10,12 +10,10 @@ import "./styles/mobile-parity.css";
 import { PairPhoneModal } from "./components/PairPhoneModal";
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "./components/ConnectRelayPanel";
 import { AssistantOnboardingModal } from "./components/AssistantOnboardingModal";
+import { BotActivityPanel } from "./components/BotActivityPanel";
+import { ProjectBotDrawer } from "./components/ProjectBotDrawer";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
-import {
-  TutorialSandboxStage,
-  closeInteractiveTutorialReplay,
-  tutorialReplayStore,
-} from "./components/TutorialSandboxStage";
+import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
 import { OnboardingView, type OnboardStep } from "./views/OnboardingView";
@@ -1259,6 +1257,8 @@ function PocketAppShell() {
           }
         }}
       />
+      <ProjectBotDrawer />
+      <BotActivityPanel />
       {activeTutorialMode ? (
         <TutorialSandboxStage
           mode={activeTutorialMode}

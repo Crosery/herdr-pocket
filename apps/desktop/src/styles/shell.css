@@ -2582,17 +2582,21 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   color: var(--v3-fg);
   container-type: inline-size;
   container-name: panehead;
-  overflow: visible;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .v3-pane-right {
   margin-left: auto;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  min-width: 0;
 }
 
 .v3-act-more {
@@ -2607,6 +2611,11 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   gap: 5px;
   opacity: 0.72;
   transition: opacity 0.14s ease;
+}
+
+.v3-act-close {
+  flex: 0 0 auto;
+  flex-shrink: 0;
 }
 
 .v3-pane-head:hover .v3-pane-actions,
@@ -2665,12 +2674,29 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   font-weight: 500;
 }
 
-@container (max-width: 680px) {
+@container panehead (max-width: 880px) {
   .v3-pane-tool-btn > span {
     display: none;
   }
   .v3-pane-tool-btn {
     padding: 0 6px;
+  }
+}
+
+@container (max-width: 680px) {
+  .v3-pane-tool-btn > span {
+    display: none;
+  }
+}
+
+@container panehead (max-width: 700px) {
+  .v3-pane-sub {
+    flex: 0 1 0;
+  }
+  .v3-pane-pill.num {
+    max-width: 68px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
@@ -2719,6 +2745,10 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   .v3-pane-tool-btn {
     display: none;
   }
+  .file-head-btn {
+    padding: 0 5px;
+    gap: 3px;
+  }
   .v3-pane-head .inst-rail-btn {
     padding: 0 4px;
     gap: 2px;
@@ -2728,7 +2758,9 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 
 @container panehead (max-width: 360px) {
   .v3-pane-head .inst-triggers,
-  .v3-pane-pill.accent {
+  .v3-pane-pill.accent,
+  .file-head-dirty-pill > span,
+  .file-head-readonly-pill > span {
     display: none;
   }
   .v3-pane-name {
