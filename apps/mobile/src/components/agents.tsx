@@ -15,10 +15,10 @@ import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { useLive, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
+import { openAgentGuarded, type AgentNavTab } from "../lib/mobileNavGuard";
 
-export function openAgent(key: string) {
-  Keyboard.dismiss();
-  router.push({ pathname: "/agent/[key]", params: { key } });
+export function openAgent(key: string, tab?: AgentNavTab) {
+  openAgentGuarded(router, { key, tab }, { keyboard: Keyboard });
 }
 
 /** "space · title" (title alone when there is no space or they are the same). */

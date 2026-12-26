@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } 
 import { Pressable, ScrollView, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
+import { router, Stack, useLocalSearchParams, useNavigation, type ErrorBoundaryProps } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -33,6 +33,7 @@ import {
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
+import { goBackFromAgentDetail, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
@@ -87,10 +88,7 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
               </PocketButton>
               <PocketButton
                 variant="soft"
-                onPress={() => {
-                  if (router.canGoBack()) router.back();
-                  else router.replace("/");
-                }}
+                onPress={() => goBackFromAgentDetail(router, "/")}
               >
                 返回
               </PocketButton>
@@ -162,6 +160,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
+  const navigation = useNavigation();
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
@@ -186,6 +185,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   );
   useEffect(() => {
     recordMobileFocusPosition({ workbenchMode: "work", selectedAgentKey: agent.key });
+    return () => releaseAgentOpenGuard();
   }, [agent.key]);
   useEffect(() => {
     if (!syncedAgentMode) return;
@@ -330,10 +330,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="返回"
-            onPress={() => {
-              if (router.canGoBack()) router.back();
-              else router.replace("/agents");
-            }}
+            onPress={() => goBackFromAgentDetail(router, "/agents", navigation)}
             style={({ pressed }) => ({
               width: 38,
               height: 38,
