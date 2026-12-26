@@ -8,14 +8,12 @@
  * Degrades gracefully on HTTP 404 (older relay) with a local read-only diagnosis, and
  * surfaces typed 409/410 conflicts so the UI prompts regeneration instead of silent retry.
  */
-import * as protocolModule from "@herdr-pocket/protocol";
 import {
-  ACTION_CHAIN_PLUGIN_ID,
-  ALL_ASSISTANT_PLUGIN_IDS,
-  getOfficialAssistantPluginMeta,
+  readPluginSetupCard,
   resolveRelaySubpathUrl,
   type AssistantItem,
   type OfficialAssistantPluginCatalogEntry,
+  type PluginSetupCard,
 } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import {
@@ -28,103 +26,9 @@ import {
 } from "./mobilePluginZeroBurdenHelper";
 import { useSettings } from "./store";
 
-export type PluginSetupCard = {
-  kind: "plugin_setup";
-  pluginId: string;
-  title: string;
-  summary: string;
-  mayIncurCost: boolean;
-  verificationLevel: "unverified" | "static_config" | "local_ready" | "live_verified";
-  goal: "configure" | "configure_and_enable";
-} & (
-  | { action: "sealed_secret"; requiresSealedSecret: true }
-  | { action: "review" | "local_runtime" | "open_details"; requiresSealedSecret: false }
-);
-
-export type AssistantItemWithPluginSetupCard = AssistantItem & {
-  setupCard?: PluginSetupCard;
-};
-
-const PLUGIN_SETUP_CARD_FIELDS = [
-  "kind",
-  "pluginId",
-  "title",
-  "summary",
-  "verificationLevel",
-  "goal",
-  "action",
-  "requiresSealedSecret",
-  "mayIncurCost",
-] as const;
-const PLUGIN_SETUP_LOCAL_RUNTIME_IDS = new Set<string>(["computer-use", "ai-browser"]);
-const PLUGIN_SETUP_CARD_IDS = new Set<string>([
-  ...ALL_ASSISTANT_PLUGIN_IDS,
-  "computer-use",
-  "ai-browser",
-  ACTION_CHAIN_PLUGIN_ID,
-]);
-const PROTOCOL_READ_PLUGIN_SETUP_CARD = (
-  protocolModule as {
-    readPluginSetupCard?: (item: { role?: unknown; setupCard?: unknown } | null | undefined) => PluginSetupCard | undefined;
-  }
-).readPluginSetupCard;
-
-export function readMobilePluginSetupCard(
-  item: { role?: unknown; setupCard?: unknown } | null | undefined,
-): PluginSetupCard | undefined {
-  if (typeof PROTOCOL_READ_PLUGIN_SETUP_CARD === "function") {
-    return PROTOCOL_READ_PLUGIN_SETUP_CARD(item);
-  }
-  if (item?.role !== "assistant") return undefined;
-  const raw = item.setupCard;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.getPrototypeOf(raw) !== Object.prototype) {
-    return undefined;
-  }
-  const rec = raw as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  if (
-    keys.length !== PLUGIN_SETUP_CARD_FIELDS.length ||
-    !keys.every((k) => (PLUGIN_SETUP_CARD_FIELDS as readonly string[]).includes(k))
-  ) {
-    return undefined;
-  }
-  const { kind, pluginId, title, summary, verificationLevel, goal, action, requiresSealedSecret, mayIncurCost } = rec;
-  if (
-    kind !== "plugin_setup" ||
-    typeof pluginId !== "string" ||
-    !PLUGIN_SETUP_CARD_IDS.has(pluginId) ||
-    typeof title !== "string" ||
-    !title.trim() ||
-    typeof summary !== "string" ||
-    !summary.trim() ||
-    /[\u0000-\u001f\u007f]|:\/\//.test(title + summary) ||
-    typeof mayIncurCost !== "boolean" ||
-    (goal !== "configure" && goal !== "configure_and_enable") ||
-    (verificationLevel !== "unverified" &&
-      verificationLevel !== "static_config" &&
-      verificationLevel !== "local_ready" &&
-      verificationLevel !== "live_verified")
-  ) {
-    return undefined;
-  }
-  const base = { kind: "plugin_setup", pluginId, title, summary, verificationLevel, goal, mayIncurCost } as const;
-  if (
-    action === "sealed_secret" &&
-    requiresSealedSecret === true &&
-    getOfficialAssistantPluginMeta(pluginId)?.configFields?.some((f) => f.type === "secret")
-  ) {
-    return { ...base, action: "sealed_secret", requiresSealedSecret: true };
-  }
-  if (
-    requiresSealedSecret === false &&
-    (action === "review" ||
-      action === "open_details" ||
-      (action === "local_runtime" && PLUGIN_SETUP_LOCAL_RUNTIME_IDS.has(pluginId)))
-  ) {
-    return { ...base, action, requiresSealedSecret: false };
-  }
-  return undefined;
-}
+export type { PluginSetupCard };
+export type AssistantItemWithPluginSetupCard = AssistantItem;
+export const readMobilePluginSetupCard = readPluginSetupCard;
 
 export function isSameMobilePluginSetupCard(a: PluginSetupCard | undefined, b: PluginSetupCard | undefined): boolean {
   if (a === b) return true;
@@ -145,7 +49,7 @@ export function isSameMobilePluginSetupCard(a: PluginSetupCard | undefined, b: P
 export function normalizeAssistantItemSetupCard(item: AssistantItem): AssistantItem {
   if (!("setupCard" in item)) return item;
   const valid = readMobilePluginSetupCard(item);
-  const copy: AssistantItemWithPluginSetupCard = { ...(item as AssistantItemWithPluginSetupCard) };
+  const copy: AssistantItem = { ...item };
   if (valid) copy.setupCard = valid;
   else delete copy.setupCard;
   return copy;

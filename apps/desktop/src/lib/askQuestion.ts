@@ -1,10 +1,11 @@
-import * as protocolAsk from "@herdr-pocket/protocol";
 import {
   buildChoiceSelectKeys,
   choicesMatchAgentStepList,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
-  isQuestionToolName as isProtocolQuestionToolName,
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
+  isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   shouldMarkAskCallSubmitted,
@@ -21,16 +22,13 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ChoiceOption } from "./markdown";
 
-interface OptionalProtocolAsyncAskHelpers {
-  isAsyncQuestionToolName?: (name?: string | null) => boolean;
-  isAsyncQuestionAcceptedOutput?: (output?: unknown) => boolean;
-}
-const protocolAsyncHelpers = protocolAsk as OptionalProtocolAsyncAskHelpers;
-
 export {
   buildChoiceSelectKeys,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
+  isAsyncQuestionAcceptedOutput,
+  isAsyncQuestionToolName,
+  isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   shouldMarkAskCallSubmitted,
@@ -43,197 +41,8 @@ export {
   type ParsedQuestionItem,
 };
 
-const ASYNC_QUESTION_TOOL_TAIL_RE = /(?:^|[.:/]|__)request_user_input_async$/;
-const ASYNC_ANSWER_KEYS = [
-  "answers",
-  "answer",
-  "selected",
-  "selectedOptions",
-  "selected_options",
-  "response",
-  "responses",
-  "choice",
-  "customText",
-  "custom_text",
-] as const;
-const ASYNC_TERMINAL_STATUSES = new Set([
-  "answered",
-  "completed",
-  "complete",
-  "done",
-  "cancelled",
-  "canceled",
-  "dismissed",
-  "declined",
-  "rejected",
-  "failed",
-  "error",
-  "expired",
-  "timeout",
-  "timed_out",
-  "closed",
-  "resolved",
-  "submitted",
-]);
-const ASYNC_PENDING_STATUSES = new Set(["accepted", "queued", "pending"]);
-const TRANSCRIPT_TS_LINE_RE = /^(?:Created At|Completed At):\s+\S+/i;
-const ASYNC_TEXT_RECEIPT_RE =
-  /^accepted\s*[:=]\s*true(?:[\s,;]+(?:status\s*[:=]\s*(?:accepted|queued|pending)|request_?id\s*[:=]\s*[\w.-]+|id\s*[:=]\s*[\w.-]+|ok\s*[:=]\s*true))*$/i;
-const ASYNC_TEXT_DISQUALIFY_RE =
-  /\b(?:answers?|selected|responses?|cancelled|canceled|dismissed|declined|rejected|completed|answered|failed|error)\b/i;
-
-/**
- * Recognizes Codex's asynchronous `request_user_input_async` tool name across
- * whitespace, case variants, and namespace prefixes (e.g. `functions.request_user_input_async`,
- * `codex:request_user_input_async`, `mcp__codex__request_user_input_async`).
- * Delegates to `@herdr-pocket/protocol` single-source export when available;
- * once protocol merges, the local fallback below can be converged to a direct import.
- */
-export function isAsyncQuestionToolName(name?: string | null): boolean {
-  if (typeof protocolAsyncHelpers.isAsyncQuestionToolName === "function") {
-    return protocolAsyncHelpers.isAsyncQuestionToolName(name);
-  }
-  if (!name) return false;
-  const normalized = name.trim().toLowerCase();
-  return normalized.length > 0 && ASYNC_QUESTION_TOOL_TAIL_RE.test(normalized);
-}
-
-/** Recognizes both protocol-level question tools and async `request_user_input_async` variants. */
-export function isSupportedQuestionToolName(name?: string | null): boolean {
-  return isProtocolQuestionToolName(name) || isAsyncQuestionToolName(name);
-}
-
-/** Backwards-compatible wrapper that also recognizes `request_user_input_async` variants. */
-export function isQuestionToolName(name?: string | null): boolean {
-  return isSupportedQuestionToolName(name);
-}
-
-function hasNonEmptyAnswerValue(value: unknown, depth = 0): boolean {
-  if (value == null || depth > 4) return false;
-  if (typeof value === "string") return value.trim().length > 0;
-  if (typeof value === "number" || typeof value === "boolean") return true;
-  if (Array.isArray(value)) return value.some((item) => hasNonEmptyAnswerValue(item, depth + 1));
-  if (typeof value === "object") {
-    return Object.values(value as Record<string, unknown>).some((item) => hasNonEmptyAnswerValue(item, depth + 1));
-  }
-  return false;
-}
-
-function isAsyncQuestionAcceptedObject(obj: Record<string, unknown>, depth = 0): boolean {
-  if (depth > 3) return false;
-  if (
-    obj.ok === false ||
-    obj.accepted === false ||
-    obj.is_error === true ||
-    obj.isError === true ||
-    obj.cancelled === true ||
-    obj.canceled === true ||
-    obj.dismissed === true ||
-    obj.declined === true ||
-    obj.rejected === true ||
-    obj.answered === true ||
-    obj.completed === true ||
-    obj.done === true
-  ) {
-    return false;
-  }
-  if (
-    obj.error === true ||
-    (typeof obj.error === "string" && obj.error.trim().length > 0) ||
-    (obj.error !== null && typeof obj.error === "object")
-  ) {
-    return false;
-  }
-  for (const key of ASYNC_ANSWER_KEYS) {
-    if (key in obj && hasNonEmptyAnswerValue(obj[key])) {
-      return false;
-    }
-  }
-  const status = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
-  if (status && ASYNC_TERMINAL_STATUSES.has(status)) {
-    return false;
-  }
-  if (obj.accepted === true) return true;
-  if (status && ASYNC_PENDING_STATUSES.has(status)) return true;
-
-  if (Array.isArray(obj.content)) {
-    const textParts: string[] = [];
-    for (const part of obj.content) {
-      if (part && typeof part === "object" && !Array.isArray(part)) {
-        const rec = part as Record<string, unknown>;
-        if (typeof rec.text === "string" && rec.text.trim()) {
-          textParts.push(rec.text.trim());
-        }
-      }
-    }
-    if (textParts.length > 0) {
-      return isAsyncQuestionAcceptedOutputFallback(textParts.join("\n"), depth + 1);
-    }
-  }
-  return false;
-}
-
-function isAsyncQuestionAcceptedOutputFallback(output: unknown, depth: number): boolean {
-  if (output == null || depth > 3) return false;
-  if (typeof output === "object") {
-    if (Array.isArray(output)) return false;
-    return isAsyncQuestionAcceptedObject(output as Record<string, unknown>, depth);
-  }
-  if (typeof output !== "string") return false;
-  const trimmed = output.trim();
-  if (!trimmed) return false;
-
-  if (trimmed.startsWith("{") || trimmed.startsWith('"')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return isAsyncQuestionAcceptedObject(parsed as Record<string, unknown>, depth + 1);
-      }
-      if (typeof parsed === "string") {
-        return isAsyncQuestionAcceptedOutputFallback(parsed, depth + 1);
-      }
-    } catch {
-      // Fall through to timestamp-stripped JSON / concise text receipt check.
-    }
-  }
-
-  const bodyLines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !TRANSCRIPT_TS_LINE_RE.test(line));
-  if (bodyLines.length === 0) return false;
-  const body = bodyLines.join("\n");
-
-  if (body.startsWith("{")) {
-    try {
-      const parsed: unknown = JSON.parse(body);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return isAsyncQuestionAcceptedObject(parsed as Record<string, unknown>, depth + 1);
-      }
-    } catch {
-      // Not valid JSON.
-    }
-  }
-
-  if (ASYNC_TEXT_DISQUALIFY_RE.test(body) || /^A\d+:/m.test(body)) {
-    return false;
-  }
-  return ASYNC_TEXT_RECEIPT_RE.test(body);
-}
-
-/**
- * Returns true when an async question tool's `tool_result` output is only a non-answer
- * acceptance receipt (e.g. `{"accepted":true}` / `{"accepted":true,"status":"pending"}`),
- * and strictly returns false whenever real user answers, cancellation, or error payloads exist.
- * Delegates to `@herdr-pocket/protocol` single-source export when available;
- * once protocol merges, the local fallback above can be converged to a direct import.
- */
-export function isAsyncQuestionAcceptedOutput(output?: unknown): boolean {
-  if (typeof protocolAsyncHelpers.isAsyncQuestionAcceptedOutput === "function") {
-    return protocolAsyncHelpers.isAsyncQuestionAcceptedOutput(output);
-  }
-  return isAsyncQuestionAcceptedOutputFallback(output, 0);
-}
+/** Alias preserved for call sites checking protocol question tools (sync + async). */
+export const isSupportedQuestionToolName = isQuestionToolName;
 
 export interface DeckChoiceEntry extends ChoiceOption {
   title: string;
