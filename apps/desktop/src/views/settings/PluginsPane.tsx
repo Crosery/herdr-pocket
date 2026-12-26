@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   ArrowRight,
@@ -412,11 +413,13 @@ export function PluginsPane({
   hidePageTitle = false,
   initialTab = "all",
   initialExpandedId = null,
+  headerActionsContainer = null,
 }: {
   embedded?: boolean;
   hidePageTitle?: boolean;
   initialTab?: MarketplaceTab;
   initialExpandedId?: string | null;
+  headerActionsContainer?: HTMLElement | null;
 } = {}) {
   const toast = useToast();
   const cfg = useClientConfig();
@@ -457,6 +460,7 @@ export function PluginsPane({
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const lastOpenedTriggerKeyRef = useRef<string | null>(null);
+  const savedScrollTopRef = useRef<number | null>(null); const prevDetailRef = useRef<string | null>(null);
   const webhookSectionRef = useRef<HTMLDivElement>(null);
   const webhookFormRef = useRef<HTMLDivElement>(null);
   const cuStatusSeqRef = useRef(0);
@@ -1506,24 +1510,26 @@ export function PluginsPane({
     () => (activeSdkPluginId ? getOfficialAssistantPluginMeta(activeSdkPluginId) ?? null : null),
     [activeSdkPluginId],
   );
+  const captureListScroll = useCallback(() => {
+    const scroller = rootRef.current?.closest?.(".sf-body");
+    if (scroller) savedScrollTopRef.current = scroller.scrollTop;
+  }, []);
   const openSdkPluginDetail = useCallback(
     (id: AssistantPluginId) => {
+      if (!activeSdkPluginId) captureListScroll();
       lastOpenedTriggerKeyRef.current = `sdk:${id}`;
       sdkController.resetDraft(id);
       setActiveSdkPluginId(id);
     },
-    [sdkController],
+    [activeSdkPluginId, captureListScroll, sdkController],
   );
   const openPackDetail = useCallback((item: PluginMarketplaceItem) => {
+    captureListScroll();
     lastOpenedTriggerKeyRef.current = `ext:${item.id}`;
-    if (isActionChainPlugin(item)) {
-      setActionChainModalOpen(true);
-    } else if (isComputerUsePlugin(item)) {
-      setCuModalOpen(true);
-    } else if (isAiBrowserPlugin(item)) {
-      setCliModalOpen(true);
-    }
-  }, []);
+    if (isActionChainPlugin(item)) setActionChainModalOpen(true);
+    else if (isComputerUsePlugin(item)) setCuModalOpen(true);
+    else if (isAiBrowserPlugin(item)) setCliModalOpen(true);
+  }, [captureListScroll]);
   const openWebhookTemplate = useCallback(
     (item: PluginMarketplaceItem) => {
       if (!server) {
@@ -1566,19 +1572,24 @@ export function PluginsPane({
     setCliModalOpen(false);
     setActionChainModalOpen(false);
     setActiveSdkPluginId(null);
-    if (restoreFocus && lastOpenedTriggerKeyRef.current) {
-      const targetKey = lastOpenedTriggerKeyRef.current;
-      requestAnimationFrame(() => {
-        const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
-        if (!triggers) return;
-        for (const el of triggers) {
-          if (el.dataset.cardTrigger === targetKey) {
-            el.focus();
-            break;
-          }
+    const savedScroll = savedScrollTopRef.current;
+    const targetKey = restoreFocus ? lastOpenedTriggerKeyRef.current : null;
+    requestAnimationFrame(() => {
+      const scroller = rootRef.current?.closest?.(".sf-body");
+      if (scroller && typeof savedScroll === "number") {
+        scroller.scrollTop = savedScroll;
+        savedScrollTopRef.current = null;
+      }
+      if (!targetKey) return;
+      const triggers = rootRef.current?.querySelectorAll<HTMLElement>("[data-card-trigger]");
+      if (!triggers) return;
+      for (const el of triggers) {
+        if (el.dataset.cardTrigger === targetKey) {
+          el.focus({ preventScroll: true });
+          break;
         }
-      });
-    }
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -1590,9 +1601,15 @@ export function PluginsPane({
   }, [initialExpandedId]);
 
   useEffect(() => {
+    const prev = prevDetailRef.current;
+    prevDetailRef.current = activeDetail;
     const scroller = rootRef.current?.closest?.(".sf-body");
-    if (scroller && typeof scroller.scrollTo === "function") {
+    if (!scroller || typeof scroller.scrollTo !== "function") return;
+    if (activeDetail) {
       scroller.scrollTo({ top: 0 });
+    } else if (prev && typeof savedScrollTopRef.current === "number") {
+      const y = savedScrollTopRef.current;
+      requestAnimationFrame(() => { scroller.scrollTop = y; savedScrollTopRef.current = null; });
     }
   }, [activeDetail, activeSdkPluginId]);
 
@@ -1903,6 +1920,21 @@ export function PluginsPane({
     </div>
   );
 
+  const dockHeaderInFrame = Boolean(hidePageTitle && headerActionsContainer && typeof document !== "undefined");
+  const marketplaceHeaderNode = (
+    <header className={`mkt-page-header${dockHeaderInFrame ? " is-in-frame-head" : ""}`} data-testid="marketplace-header">
+      {!embedded && !hidePageTitle ? <div className="mkt-page-header-copy"><h2 className="mkt-page-title">扩展市场</h2></div> : null}
+      <div className="mkt-page-header-actions">
+        <button type="button" className="mkt-header-outline-btn" data-testid="marketplace-add-source-btn" onClick={() => setTab("sources")}>
+          <Plus size={13.5} aria-hidden="true" /><span>添加扩展源</span>
+        </button>
+        <button type="button" className={`mkt-header-icon-btn${loadingCatalog ? " is-spinning" : ""}`} data-testid="marketplace-refresh-btn" title="刷新扩展目录" aria-label="刷新扩展目录" disabled={loadingCatalog} onClick={() => void refreshAllThemeSources()}>
+          <RefreshCw size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+  );
+
   return (
     <div ref={rootRef} className={embedded ? "ext-mkt" : "pane ext-mkt"}>
       {activeDetail === "sdk-plugin" && activeSdkPlugin ? (
@@ -1920,57 +1952,12 @@ export function PluginsPane({
       ) : null}
       {!activeDetail ? (
         <div className="mkt-list-shell">
-          <header className="mkt-page-header" data-testid="marketplace-header">
-            {!embedded && !hidePageTitle ? (
-              <div className="mkt-page-header-copy">
-                <h2 className="mkt-page-title">扩展市场</h2>
-              </div>
-            ) : null}
-            <div className="mkt-page-header-actions">
-              <button
-                type="button"
-                className="mkt-header-outline-btn"
-                data-testid="marketplace-add-source-btn"
-                onClick={() => setTab("sources")}
-              >
-                <Plus size={13.5} aria-hidden="true" />
-                <span>添加扩展源</span>
-              </button>
-              <button
-                type="button"
-                className={`mkt-header-icon-btn${loadingCatalog ? " is-spinning" : ""}`}
-                data-testid="marketplace-refresh-btn"
-                title="刷新扩展目录"
-                aria-label="刷新扩展目录"
-                disabled={loadingCatalog}
-                onClick={() => void refreshAllThemeSources()}
-              >
-                <RefreshCw size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </header>
+          {dockHeaderInFrame && headerActionsContainer ? createPortal(marketplaceHeaderNode, headerActionsContainer) : marketplaceHeaderNode}
 
           <div className="ext-mkt-head" data-testid="marketplace-toolbar">
             <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
-              {(
-                [
-                  ["all", "全部"],
-                  ["themes", "主题"],
-                  ["icon-themes", "图标主题"],
-                  ["plugins", "插件"],
-                  ["installed", "已安装"],
-                  ["sources", "扩展源"],
-                ] as const
-              ).map(([v, label]) => (
-                <button
-                  key={v}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === v}
-                  className={tab === v ? "active" : ""}
-                  data-count={v === "installed" ? String(installedTabCount) : undefined}
-                  onClick={() => setTab(v)}
-                >
+              {([["all", "全部"], ["themes", "主题"], ["icon-themes", "图标主题"], ["plugins", "插件"], ["installed", "已安装"], ["sources", "扩展源"]] as const).map(([v, label]) => (
+                <button key={v} type="button" role="tab" aria-selected={tab === v} className={tab === v ? "active" : ""} data-count={v === "installed" ? String(installedTabCount) : undefined} onClick={() => setTab(v)}>
                   {label}
                 </button>
               ))}
@@ -2006,7 +1993,7 @@ export function PluginsPane({
             <div className="mkt-audience-bar" data-testid="marketplace-audience-filter" role="group" aria-label="按使用对象筛选插件">
               {(
                 [
-                  ["all", "全部插件", audienceCounts.all, LayoutGrid],
+                  ["all", "不限对象", audienceCounts.all, LayoutGrid],
                   ["assistant", "小羊专属", audienceCounts.assistant, Sparkles],
                   ["shared", "智能体与小羊通用", audienceCounts.shared, Layers],
                   ["agent", "智能体协同", audienceCounts.agent, ShieldCheck],
