@@ -3,7 +3,7 @@
  * preset templates, Space/Host binding choices, and viewport-clamped popover geometry.
  * All internal API paths live exclusively in this module (never in JSX copy).
  */
-import type { Agent, Device, SpaceInfo } from "@herdr-pocket/protocol";
+import type { Agent, BotRoleKind, BotTemplateId, Device, SpaceInfo } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import { projectBotStore, type ExtendedProjectBotRecord } from "./projectBotClient";
 import { getActiveToken, restRequest } from "./relay";
@@ -17,16 +17,16 @@ const POPOVER_ANCHOR_GAP_PX = 8;
 
 export type BotRoomReplyMode = "lead" | "all" | "mentions";
 
-export interface BotPresetTemplate { id: string; label: string; roleKind: string; specialty: string; color: string; soulSummary: string; }
+export interface BotPresetTemplate { id: BotTemplateId; label: string; roleKind: BotRoleKind; specialty: string; color: string; soulSummary: string; }
 
 export const BOT_PRESET_TEMPLATES: readonly BotPresetTemplate[] = [
-  { id: "project_lead", label: "项目推进", roleKind: "pm", specialty: "目标拆解、进度跟踪与关键节点拍板", color: "#E11D48", soulSummary: "围绕绑定的工作空间梳理目标与范围，持续跟踪阻塞并及时整理需要你确认的决策卡。" },
-  { id: "code_review", label: "代码审查", roleKind: "reviewer", specialty: "改动评审、边界排查与回归检查", color: "#2563EB", soulSummary: "重点关注改动范围、边界条件、契约一致性与测试覆盖，用简洁直白的语言给出改进建议。" },
-  { id: "research_analysis", label: "调研分析", roleKind: "researcher", specialty: "方案对比、资料归纳与风险评估", color: "#7C3AED", soulSummary: "针对技术选型与复杂问题收集事实依据，输出清晰利弊对比与条件推荐。" },
-  { id: "daily_patrol", label: "日常巡检", roleKind: "ops", specialty: "会话状态巡查、构建健康与卡点汇总", color: "#059669", soulSummary: "定期巡检空间内活跃会话、异常报错与待处理事项，第一时间整理今日要点与卡点。" },
+  { id: "project_pm", label: "项目推进", roleKind: "project", specialty: "目标拆解、进度跟踪与关键节点拍板", color: "#E11D48", soulSummary: "围绕绑定的工作空间梳理目标与范围，持续跟踪阻塞并及时整理需要你确认的决策卡。" },
+  { id: "code_reviewer", label: "代码审查", roleKind: "reviewer", specialty: "改动评审、边界排查与回归检查", color: "#2563EB", soulSummary: "重点关注改动范围、边界条件、契约一致性与测试覆盖，用简洁直白的语言给出改进建议。" },
+  { id: "deep_researcher", label: "调研分析", roleKind: "specialist", specialty: "方案对比、资料归纳与风险评估", color: "#7C3AED", soulSummary: "针对技术选型与复杂问题收集事实依据，输出清晰利弊对比与条件推荐。" },
+  { id: "ops_watcher", label: "日常巡检", roleKind: "ops", specialty: "会话状态巡查、构建健康与卡点汇总", color: "#059669", soulSummary: "定期巡检空间内活跃会话、异常报错与待处理事项，第一时间整理今日要点与卡点。" },
 ] as const;
 
-export const BOT_ROLE_KIND_LABELS: Record<string, string> = { pm: "项目推进", reviewer: "代码审查", researcher: "调研分析", ops: "日常巡检" };
+export const BOT_ROLE_KIND_LABELS: Record<string, string> = { project: "项目推进", pm: "项目推进", reviewer: "代码审查", specialist: "调研分析", researcher: "调研分析", ops: "日常巡检" };
 export const BOT_REPLY_MODE_OPTIONS: ReadonlyArray<{ value: BotRoomReplyMode; label: string }> = [
   { value: "lead", label: "主助理主导" },
   { value: "all", label: "全员回复" },

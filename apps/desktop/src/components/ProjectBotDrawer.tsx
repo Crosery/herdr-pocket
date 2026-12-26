@@ -6,7 +6,7 @@
  */
 import { memo, useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, Briefcase, ChevronDown, ChevronUp, FolderGit2, Pencil, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Users } from "lucide-react";
-import { PROJECT_BOT_DEFAULT_COLORS, PROJECT_ITEM_STATUS_LABELS, parseProjectProxyMarker, type ProjectBotRecord } from "@herdr-pocket/protocol";
+import { PROJECT_BOT_DEFAULT_COLORS, PROJECT_ITEM_STATUS_LABELS, parseProjectProxyMarker, type BotRoleKind, type BotTemplateId, type ProjectBotRecord } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildSpaceBindingChoices, openBotActivityPanel } from "../lib/botCollaborationClient";
 import {
@@ -27,9 +27,9 @@ const COLOR_OPTIONS: SelectOption[] = PROJECT_BOT_DEFAULT_COLORS.map((hex, idx) 
 }));
 
 const ROLE_KIND_OPTIONS: SelectOption[] = [
-  { value: "pm", label: "项目推进" },
+  { value: "project", label: "项目推进" },
   { value: "reviewer", label: "代码审查" },
-  { value: "researcher", label: "调研分析" },
+  { value: "specialist", label: "调研分析" },
   { value: "ops", label: "日常巡检" },
 ];
 
@@ -163,11 +163,11 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
   );
 
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [templateId, setTemplateId] = useState<string>(BOT_PRESET_TEMPLATES[0]!.id);
+  const [templateId, setTemplateId] = useState<BotTemplateId | "">(BOT_PRESET_TEMPLATES[0]!.id);
   const [bindingValue, setBindingValue] = useState<string>(CUSTOM_SPACE_BINDING_VALUE);
   const [name, setName] = useState("");
   const [repoPath, setRepoPath] = useState("");
-  const [roleKind, setRoleKind] = useState("pm");
+  const [roleKind, setRoleKind] = useState<BotRoleKind>("project");
   const [specialty, setSpecialty] = useState(BOT_PRESET_TEMPLATES[0]!.specialty);
   const [color, setColor] = useState<string>(PROJECT_BOT_DEFAULT_COLORS[0]);
   const [soulSummary, setSoulSummary] = useState(BOT_PRESET_TEMPLATES[0]!.soulSummary);
@@ -236,7 +236,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
     setName(bot.name);
     setRepoPath(bot.repoPath);
     setColor(bot.color || PROJECT_BOT_DEFAULT_COLORS[0]);
-    setRoleKind(bot.roleKind || "pm");
+    setRoleKind(bot.roleKind || "project");
     setSpecialty(bot.specialty || "");
     setSoulSummary(bot.soulSummary || "");
     setAdvisorEnabled(bot.advisorEnabled !== false);
@@ -322,7 +322,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
             <PocketInput value={specialty} placeholder="擅长方向（如：拆分任务、排查边界缺陷）" data-testid="project-bot-specialty-input" onChange={(e) => setSpecialty(e.target.value)} />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <div style={{ minWidth: 136 }}><PocketSelect size="sm" ariaLabel="助理角色" value={roleKind} options={ROLE_KIND_OPTIONS} onValueChange={setRoleKind} /></div>
+            <div style={{ minWidth: 136 }}><PocketSelect size="sm" ariaLabel="助理角色" value={roleKind} options={ROLE_KIND_OPTIONS} onValueChange={(v) => setRoleKind(v as BotRoleKind)} /></div>
             <div style={{ minWidth: 136 }}><PocketSelect size="sm" ariaLabel="助理色标" value={color} options={COLOR_OPTIONS} onValueChange={setColor} /></div>
             <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: fs(12), color: "var(--ink)" }}>
               <PocketSwitch checked={advisorEnabled} onCheckedChange={setAdvisorEnabled} label="启用只读参谋顾问" />

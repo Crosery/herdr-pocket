@@ -7,7 +7,7 @@
  */
 import { memo, useEffect, useMemo, useState } from "react";
 import { AlertCircle, ArrowUpRight, FolderGit2, Plus, RefreshCw, Settings, Terminal, Users } from "lucide-react";
-import { PROJECT_BOT_DEFAULT_COLORS, type Agent } from "@herdr-pocket/protocol";
+import { PROJECT_BOT_DEFAULT_COLORS, type Agent, type BotRoleKind } from "@herdr-pocket/protocol";
 import { canUseChatUi } from "../shell/agentInfo";
 import {
   BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, botCollaborationStore, buildSpaceBindingChoices,
@@ -23,9 +23,9 @@ import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, Pock
 import "../styles/bot-collaboration.css";
 
 const ROLE_KIND_OPTIONS: SelectOption[] = [
-  { value: "pm", label: "项目推进" },
+  { value: "project", label: "项目推进" },
   { value: "reviewer", label: "代码审查" },
-  { value: "researcher", label: "调研分析" },
+  { value: "specialist", label: "调研分析" },
   { value: "ops", label: "日常巡检" },
 ];
 
@@ -96,7 +96,7 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editName, setEditName] = useState("");
-  const [editRoleKind, setEditRoleKind] = useState("pm");
+  const [editRoleKind, setEditRoleKind] = useState<BotRoleKind>("project");
   const [editSpecialty, setEditSpecialty] = useState("");
   const [editColor, setEditColor] = useState<string>(PROJECT_BOT_DEFAULT_COLORS[0]);
   const [editBinding, setEditBinding] = useState<string>(CUSTOM_SPACE_BINDING_VALUE);
@@ -117,7 +117,7 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
   useEffect(() => {
     if (!focusedBot || !settingsOpen) return;
     setEditName(focusedBot.name);
-    setEditRoleKind(focusedBot.roleKind || "pm");
+    setEditRoleKind(focusedBot.roleKind || "project");
     setEditSpecialty(focusedBot.specialty || "");
     setEditColor(focusedBot.color || PROJECT_BOT_DEFAULT_COLORS[0]);
     setEditRepoPath(focusedBot.repoPath || "");
@@ -239,7 +239,7 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
                   <PocketInput value={editSpecialty} placeholder="擅长方向" onChange={(e) => setEditSpecialty(e.target.value)} />
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ minWidth: 130 }}><PocketSelect size="sm" ariaLabel="助理角色" value={editRoleKind} options={ROLE_KIND_OPTIONS} onValueChange={setEditRoleKind} /></div>
+                  <div style={{ minWidth: 130 }}><PocketSelect size="sm" ariaLabel="助理角色" value={editRoleKind} options={ROLE_KIND_OPTIONS} onValueChange={(v) => setEditRoleKind(v as BotRoleKind)} /></div>
                   <div style={{ minWidth: 130 }}><PocketSelect size="sm" ariaLabel="助理色标" value={editColor} options={COLOR_OPTIONS} onValueChange={setEditColor} /></div>
                   <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: fs(12), color: "var(--ink)" }}>
                     <PocketSwitch checked={editAdvisor} onCheckedChange={setEditAdvisor} label="启用只读参谋" /><span>启用只读参谋</span>

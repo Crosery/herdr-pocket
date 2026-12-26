@@ -38,12 +38,43 @@ export interface ProjectBotExtendedFields {
   deviceId?: string;
   spaceId?: string;
   spaceName?: string;
-  roleKind?: string;
+  roleKind?: ProjectBotRecord["roleKind"];
   specialty?: string;
   skills?: string[];
   handoffGrants?: string[];
   boundAgentKey?: string;
-  templateId?: string;
+  templateId?: ProjectBotRecord["templateId"];
+}
+
+const VALID_BOT_ROLE_KINDS = new Set<NonNullable<ProjectBotRecord["roleKind"]>>([
+  "project",
+  "specialist",
+  "reviewer",
+  "ops",
+]);
+
+const VALID_BOT_TEMPLATE_IDS = new Set<NonNullable<ProjectBotRecord["templateId"]>>([
+  "project_pm",
+  "code_reviewer",
+  "deep_researcher",
+  "ops_watcher",
+]);
+
+export function normalizeBotRoleKind(raw: unknown): ProjectBotRecord["roleKind"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "pm") return "project";
+  return VALID_BOT_ROLE_KINDS.has(trimmed as NonNullable<ProjectBotRecord["roleKind"]>)
+    ? (trimmed as NonNullable<ProjectBotRecord["roleKind"]>)
+    : undefined;
+}
+
+export function normalizeBotTemplateId(raw: unknown): ProjectBotRecord["templateId"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return VALID_BOT_TEMPLATE_IDS.has(trimmed as NonNullable<ProjectBotRecord["templateId"]>)
+    ? (trimmed as NonNullable<ProjectBotRecord["templateId"]>)
+    : undefined;
 }
 
 export type ExtendedProjectBotRecord = ProjectBotRecord & ProjectBotExtendedFields;
@@ -119,12 +150,12 @@ export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecor
     ...(typeof rec.deviceId === "string" && rec.deviceId.trim() ? { deviceId: rec.deviceId.trim() } : {}),
     ...(typeof rec.spaceId === "string" && rec.spaceId.trim() ? { spaceId: rec.spaceId.trim() } : {}),
     ...(typeof rec.spaceName === "string" && rec.spaceName.trim() ? { spaceName: rec.spaceName.trim() } : {}),
-    ...(typeof rec.roleKind === "string" && rec.roleKind.trim() ? { roleKind: rec.roleKind.trim() } : {}),
+    ...(normalizeBotRoleKind(rec.roleKind) ? { roleKind: normalizeBotRoleKind(rec.roleKind) } : {}),
     ...(typeof rec.specialty === "string" && rec.specialty.trim() ? { specialty: rec.specialty.trim() } : {}),
     ...(Array.isArray(rec.skills) ? { skills: rec.skills.filter((x): x is string => typeof x === "string") } : {}),
     ...(Array.isArray(rec.handoffGrants) ? { handoffGrants: rec.handoffGrants.filter((x): x is string => typeof x === "string") } : {}),
     ...(typeof rec.boundAgentKey === "string" && rec.boundAgentKey.trim() ? { boundAgentKey: rec.boundAgentKey.trim() } : {}),
-    ...(typeof rec.templateId === "string" && rec.templateId.trim() ? { templateId: rec.templateId.trim() } : {}),
+    ...(normalizeBotTemplateId(rec.templateId) ? { templateId: normalizeBotTemplateId(rec.templateId) } : {}),
   };
 }
 
