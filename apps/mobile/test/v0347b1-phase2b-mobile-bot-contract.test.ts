@@ -766,4 +766,236 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
       globalThis.fetch = prevGlobalFetch;
     }
   });
+
+  test("5. Mobile direct chat concurrency & error guards: monotonic sessionEpoch, activeOpenSeq, runRevision watermark, tombstone time-order, real 404 rejection, 409 conflict != busy & high-entropy requestId", async () => {
+    storeMod.useSettings.setState({ server: "https://pocket.example.com" });
+    collab.resetBotCollaborationSession();
+
+    const roomState = new Map<string, { sequence: number; runRevision: number; busy: boolean; messages: Array<Record<string, unknown>> }>([
+      ["mdirect-a", {
+        sequence: 2, runRevision: 3, busy: false,
+        messages: [
+          { messageId: "ma-1", roomId: "mdirect-a", sequence: 1, role: "user", text: "你好 A", createdAt: 1000, runStatus: "sent" },
+          { messageId: "ma-2", roomId: "mdirect-a", sequence: 2, role: "bot", botId: "bot-a", text: "A 初始回复", createdAt: 1100, runStatus: "sent" },
+        ],
+      }],
+      ["mdirect-b", {
+        sequence: 1, runRevision: 1, busy: false,
+        messages: [{ messageId: "mb-1", roomId: "mdirect-b", sequence: 1, role: "user", text: "你好 B", createdAt: 1200, runStatus: "sent" }],
+      }],
+    ]);
+    const gates = {
+      holdDirectBotId: null as string | null,
+      onDirectHeld: null as (() => void) | null,
+      releaseDirect: null as (() => void) | null,
+      holdList: false,
+      onListHeld: null as (() => void) | null,
+      releaseList: null as (() => void) | null,
+    };
+    let post409Mode: "none" | "conflict" | "busy_str" | "busy_code" = "none";
+
+    const mockFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const p = url.pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (p === `${BOT_ROOMS_API_PREFIX}/direct` && method === "POST") {
+        const botId = String(body.botId ?? "");
+        const roomId = botId === "bot-a" ? "mdirect-a" : botId === "bot-b" ? "mdirect-b" : "";
+        if (!roomId) return new Response(JSON.stringify({ error: { code: "not_found", message: "项目成员不存在" } }), { status: 404 });
+        const snap = structuredClone(roomState.get(roomId)!);
+        if (gates.holdDirectBotId === botId) {
+          gates.holdDirectBotId = null;
+          gates.onDirectHeld?.();
+          await new Promise<void>((r) => { gates.releaseDirect = r; });
+        }
+        return new Response(JSON.stringify({
+          room: {
+            roomId, name: botId === "bot-a" ? "助理 A" : "助理 B", kind: "direct", directBotId: botId,
+            memberBotIds: [botId], leadBotId: botId, replyMode: "lead",
+            sequence: snap.sequence, stoppedThroughSequence: 0, runRevision: snap.runRevision, busy: snap.busy,
+            messages: snap.messages, createdAt: 900, updatedAt: 1500,
+          },
+        }), { status: 200 });
+      }
+      if (p === BOT_ROOMS_API_PREFIX && method === "GET") {
+        const snap = [...roomState.entries()].map(([roomId, s]) => ({
+          roomId, name: roomId, kind: "direct", directBotId: roomId === "mdirect-a" ? "bot-a" : "bot-b",
+          memberBotIds: [roomId === "mdirect-a" ? "bot-a" : "bot-b"], leadBotId: roomId === "mdirect-a" ? "bot-a" : "bot-b",
+          replyMode: "lead", sequence: s.sequence, stoppedThroughSequence: 0, runRevision: s.runRevision, busy: s.busy, createdAt: 900, updatedAt: 1500,
+        }));
+        if (gates.holdList) {
+          gates.holdList = false;
+          gates.onListHeld?.();
+          await new Promise<void>((r) => { gates.releaseList = r; });
+        }
+        return new Response(JSON.stringify({ rooms: snap }), { status: 200 });
+      }
+      const msgMatch = p.match(/^\/v1\/assistant\/bot-rooms\/([^/]+)\/messages$/);
+      if (msgMatch && method === "GET") {
+        const roomId = decodeURIComponent(msgMatch[1]!);
+        const st = roomState.get(roomId);
+        if (!st) return new Response(JSON.stringify({ error: { code: "not_found", message: "房间不存在" } }), { status: 404 });
+        return new Response(JSON.stringify({
+          room: {
+            roomId, name: roomId, kind: "direct", directBotId: roomId === "mdirect-a" ? "bot-a" : "bot-b",
+            memberBotIds: [roomId === "mdirect-a" ? "bot-a" : "bot-b"], leadBotId: roomId === "mdirect-a" ? "bot-a" : "bot-b",
+            replyMode: "lead", sequence: st.sequence, stoppedThroughSequence: 0, runRevision: st.runRevision, busy: st.busy, createdAt: 900, updatedAt: 1600,
+          },
+          messages: st.messages,
+        }), { status: 200 });
+      }
+      if (msgMatch && method === "POST") {
+        if (post409Mode === "conflict") return new Response(JSON.stringify({ error: { code: "conflict", message: "请求标识已被其他消息使用" } }), { status: 409 });
+        if (post409Mode === "busy_str") return new Response(JSON.stringify({ error: "busy", activeRunId: "mrun-88" }), { status: 409 });
+        if (post409Mode === "busy_code") return new Response(JSON.stringify({ error: { code: "busy", message: "处理中" } }), { status: 409 });
+        return new Response(JSON.stringify({ room: { roomId: decodeURIComponent(msgMatch[1]!), sequence: 3, stoppedThroughSequence: 0, runRevision: 4, busy: false } }), { status: 201 });
+      }
+      if (/^\/v1\/assistant\/bot-rooms\/[^/]+$/.test(p) && method === "DELETE") {
+        return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", message: "not found" } }), { status: 404 });
+    }) as typeof fetch;
+
+    const opts = { server: "https://pocket.example.com", token: "tok", fetchImpl: mockFetch };
+
+    // (1) Real 404 not_found MUST throw and NEVER fabricate `direct:missing-bot`
+    await assert.rejects(
+      () => collab.openDirectMobileBotRoom("missing-bot", opts),
+      (err: unknown) => {
+        assert.equal((err as { httpStatus?: number }).httpStatus, 404);
+        assert.equal((err as { code?: string }).code, "not_found");
+        assert.equal((err as Error).message, "项目成员不存在");
+        return true;
+      },
+    );
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "direct:missing-bot"), false);
+
+    // (2) sessionEpoch afterReset: late openDirectMobileBotRoom & loadMobileBotRooms abort with zero store writes
+    const heldReset = new Promise<void>((r) => { gates.onDirectHeld = r; });
+    gates.holdDirectBotId = "bot-a";
+    const lateResetOpen = collab.openDirectMobileBotRoom("bot-a", opts);
+    await heldReset;
+    const heldListReset = new Promise<void>((r) => { gates.onListHeld = r; });
+    gates.holdList = true;
+    const lateResetList = collab.loadMobileBotRooms({ ...opts, includeDirect: true });
+    await heldListReset;
+    collab.resetBotCollaborationSession();
+    collab.resetBotCollaborationSession();
+    gates.releaseDirect?.();
+    gates.releaseList?.();
+    assert.equal(await lateResetOpen, null);
+    assert.deepEqual(await lateResetList, []);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.length, 0);
+    assert.deepEqual(collab.useMobileBotCollaboration.getState().messagesByRoom, {});
+    assert.equal(collab.useMobileBotCollaboration.getState().activeRoomId, null);
+
+    // (3) activeOpenSeq afterAB & setActiveRoomId: superseded A returns null & cannot steal activeRoomId from B
+    const heldAB = new Promise<void>((r) => { gates.onDirectHeld = r; });
+    gates.holdDirectBotId = "bot-a";
+    const lateA = collab.openDirectMobileBotRoom("bot-a", opts);
+    await heldAB;
+    const openedB = await collab.openDirectMobileBotRoom("bot-b", opts);
+    assert.equal(openedB?.roomId, "mdirect-b");
+    assert.equal(collab.useMobileBotCollaboration.getState().activeRoomId, "mdirect-b");
+    gates.releaseDirect?.();
+    assert.equal(await lateA, null);
+    assert.equal(collab.useMobileBotCollaboration.getState().activeRoomId, "mdirect-b");
+
+    const heldSetActive = new Promise<void>((r) => { gates.onDirectHeld = r; });
+    gates.holdDirectBotId = "bot-a";
+    const lateASet = collab.openDirectMobileBotRoom("bot-a", opts);
+    await heldSetActive;
+    collab.useMobileBotCollaboration.getState().setActiveRoomId("mdirect-b");
+    gates.releaseDirect?.();
+    assert.equal(await lateASet, null);
+    assert.equal(collab.useMobileBotCollaboration.getState().activeRoomId, "mdirect-b");
+
+    // (4) Metadata / runRevision watermark afterNewer
+    await collab.openDirectMobileBotRoom("bot-a", opts);
+    const heldNewer = new Promise<void>((r) => { gates.onDirectHeld = r; });
+    gates.holdDirectBotId = "bot-a";
+    roomState.get("mdirect-a")!.busy = true;
+    const staleOpen = collab.openDirectMobileBotRoom("bot-a", opts);
+    await heldNewer;
+    roomState.set("mdirect-a", {
+      sequence: 4, runRevision: 6, busy: false,
+      messages: [
+        { messageId: "ma-1", roomId: "mdirect-a", sequence: 1, role: "user", text: "你好 A", createdAt: 1000, runStatus: "sent" },
+        { messageId: "ma-2", roomId: "mdirect-a", sequence: 2, role: "bot", botId: "bot-a", text: "A 完整回复", createdAt: 1100, runStatus: "answered" },
+        { messageId: "ma-3", roomId: "mdirect-a", sequence: 3, role: "user", text: "再问一次", createdAt: 1300, runStatus: "sent" },
+        { messageId: "ma-4", roomId: "mdirect-a", sequence: 4, role: "bot", botId: "bot-a", text: "已收到", createdAt: 1400, runStatus: "answered" },
+      ],
+    });
+    await collab.loadMobileBotRoomMessages("mdirect-a", opts);
+    gates.releaseDirect?.();
+    const afterStale = await staleOpen;
+    const storedA = collab.useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === "mdirect-a");
+    assert.equal(storedA?.sequence, 4);
+    assert.equal(storedA?.runRevision, 6);
+    assert.equal(storedA?.busy, false);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["mdirect-a"]?.find((m) => m.messageId === "ma-2")?.runStatus, "answered");
+    assert.equal(afterStale?.runRevision, 6);
+
+    // (5) Tombstone time-order afterDelete + later legitimate re-open
+    const heldDel = new Promise<void>((r) => { gates.onDirectHeld = r; });
+    gates.holdDirectBotId = "bot-a";
+    const lateDeleteOpen = collab.openDirectMobileBotRoom("bot-a", opts);
+    await heldDel;
+    await collab.deleteMobileBotRoom("mdirect-a", opts);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "mdirect-a"), false);
+    gates.releaseDirect?.();
+    assert.equal(await lateDeleteOpen, null);
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "mdirect-a"), false);
+    assert.equal(collab.useMobileBotCollaboration.getState().messagesByRoom["mdirect-a"], undefined);
+    assert.deepEqual(await collab.loadMobileBotRoomMessages("mdirect-a", opts), []);
+    const reopenedA = await collab.openDirectMobileBotRoom("bot-a", opts);
+    assert.equal(reopenedA?.roomId, "mdirect-a");
+    assert.equal(collab.useMobileBotCollaboration.getState().rooms.some((r) => r.roomId === "mdirect-a"), true);
+
+    // (6) HTTP 409 conflict != busy, busy still detected, and high-entropy cross-client requestId
+    post409Mode = "conflict";
+    let conflictErr: unknown;
+    try {
+      await collab.sendMobileBotRoomMessage("mdirect-a", "不同正文", { ...opts, requestId: "same-mreq-id" });
+    } catch (e) { conflictErr = e; }
+    assert.ok(conflictErr instanceof Error);
+    assert.equal((conflictErr as { code?: string }).code, "conflict");
+    assert.equal((conflictErr as { httpStatus?: number }).httpStatus, 409);
+    assert.equal(conflictErr.message, "请求标识已被其他消息使用");
+    assert.equal(collab.isMobileBotRoomBusyError(conflictErr), false, "409 conflict MUST NEVER be treated as busy");
+    assert.equal(collab.isMobileBotRoomBusyError({ httpStatus: 409, status: 409, code: "conflict" }), false);
+
+    post409Mode = "busy_str";
+    await assert.rejects(
+      () => collab.sendMobileBotRoomMessage("mdirect-a", "并发中", { ...opts, requestId: "mreq-busy-1" }),
+      (err: unknown) => collab.isMobileBotRoomBusyError(err) && err.activeRunId === "mrun-88",
+    );
+    post409Mode = "busy_code";
+    await assert.rejects(
+      () => collab.sendMobileBotRoomMessage("mdirect-a", "并发中2", { ...opts, requestId: "mreq-busy-2" }),
+      (err: unknown) => collab.isMobileBotRoomBusyError(err),
+    );
+
+    const origNow = Date.now;
+    Date.now = () => 1_760_000_000_000;
+    try {
+      const ids = new Set<string>();
+      for (let i = 0; i < 32; i += 1) {
+        const id = collab.createMobileBotRoomMessageRequestId("direct:bot-a");
+        assert.match(id, /^[A-Za-z0-9][A-Za-z0-9:._-]*$/);
+        assert.ok(id.length <= 128);
+        ids.add(id);
+      }
+      assert.equal(ids.size, 32, "mobile requestIds generated in the same millisecond must carry high random entropy");
+    } finally {
+      Date.now = origNow;
+    }
+
+    // Demo server (`mock://local`) still builds local direct room cleanly
+    collab.resetBotCollaborationSession();
+    const demoRoom = await collab.openDirectMobileBotRoom("missing-bot", { server: "mock://local" });
+    assert.equal(demoRoom?.roomId, "direct:missing-bot");
+  });
 });

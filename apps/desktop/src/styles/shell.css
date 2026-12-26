@@ -705,6 +705,16 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
   mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 10px), transparent 100%);
 }
 
+.v3-block-agents .v3-block-body {
+  padding-top: 4px;
+  scroll-padding-top: 32px;
+  overscroll-behavior-y: contain;
+}
+
+.v3-block-agents .v3-block-body > div:first-child > .v3-group-head {
+  margin-top: 0;
+}
+
 .v3.collapsed .v3-block-body {
   padding: 6px 4px;
   -webkit-mask-image: none;
@@ -1182,6 +1192,24 @@ button.v3-row {
 
 .v3-group-head:hover {
   color: var(--v3-fg);
+}
+
+.v3-block-agents .v3-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--v3-sidebar-bg, var(--surface));
+}
+
+.v3-block-agents .v3-group-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 6px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, var(--v3-sidebar-bg, var(--surface)), transparent);
 }
 
 .v3-group-meta {

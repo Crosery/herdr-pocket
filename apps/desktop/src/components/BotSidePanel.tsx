@@ -145,6 +145,7 @@ export const BotSidePanel = memo(function BotSidePanel({
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [busyNotice, setBusyNotice] = useState<string | null>(null);
+  const [directError, setDirectError] = useState<string | null>(null);
   const [optimisticMsg, setOptimisticMsg] = useState<BotRoomMessage | null>(null);
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [newRoomName, setNewRoomName] = useState("");
@@ -159,13 +160,24 @@ export const BotSidePanel = memo(function BotSidePanel({
   useEffect(() => {
     setAvatarPickerOpen(false);
     setBusyNotice(null);
+    setDirectError(null);
     setOptimisticMsg(null);
   }, [mode, activeBot?.projectId, activeGroupRoom?.roomId]);
 
   useEffect(() => {
     if (mode !== "bot" || !activeBot) return;
-    void openDirectBotRoom(activeBot.projectId).catch(() => {});
+    let cancelled = false;
+    void openDirectBotRoom(activeBot.projectId)
+      .then((room) => {
+        if (!cancelled && room) setDirectError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error && err.message ? err.message : "打开直聊失败，请稍后重试";
+        setDirectError(msg);
+      });
     void listProjectItems(activeBot.projectId).catch(() => {});
+    return () => { cancelled = true; };
   }, [mode, activeBot?.projectId]);
 
   useEffect(() => {
@@ -240,13 +252,16 @@ export const BotSidePanel = memo(function BotSidePanel({
     const text = draft.trim();
     if (!text || sending) return;
     setBusyNotice(null);
+    setDirectError(null);
     setSending(true);
     let targetRoom = currentRoom;
     try {
       if (!targetRoom && mode === "bot" && activeBot) targetRoom = await openDirectBotRoom(activeBot.projectId);
-    } catch {
+    } catch (err) {
       setSending(false);
-      toast("打开直聊失败，请稍后重试", true);
+      const msg = err instanceof Error && err.message ? err.message : "打开直聊失败，请稍后重试";
+      setDirectError(msg);
+      toast(msg, true);
       return;
     }
     if (!targetRoom) { setSending(false); return; }
@@ -274,7 +289,11 @@ export const BotSidePanel = memo(function BotSidePanel({
         setBusyNotice(BOT_ROOM_BUSY_MESSAGE);
         toast(BOT_ROOM_BUSY_MESSAGE, true);
       } else {
-        toast("发送消息失败，草稿已保留", true);
+        if (err && typeof err === "object" && (err as { code?: unknown }).code === "conflict") {
+          pendingReqRef.current = null;
+        }
+        const msg = err instanceof Error && err.message ? `${err.message}，草稿已保留` : "发送消息失败，草稿已保留";
+        toast(msg, true);
       }
     } finally { setSending(false); }
   };
@@ -401,11 +420,12 @@ export const BotSidePanel = memo(function BotSidePanel({
                   <BotMessageBubble key={m.messageId || m.id} msg={m} bots={bots} stopBoundary={Boolean(directRoom?.stoppedThroughSequence && m.sequence > 0 && m.sequence === directRoom.stoppedThroughSequence)} />
                 ))}
               </div>
+              {directError ? <div className="bot-side-busy-banner" data-testid="bot-direct-error-banner" role="alert"><AlertCircle size={13} aria-hidden="true" /><span>{directError}</span></div> : null}
               {busyNotice ? <div className="bot-side-busy-banner" data-testid="bot-direct-busy-banner" role="alert"><AlertCircle size={13} aria-hidden="true" /><span>{busyNotice}</span></div> : null}
               <BotSideComposer
                 draft={draft} placeholder={`发消息给 ${activeBot.name}…`} busy={Boolean(directRoom?.busy)} stopped={currentRoomStopped}
                 sending={sending} testPrefix="bot-direct"
-                onChange={(v) => { setBusyNotice(null); setBotSideDraft(draftKey, v); }}
+                onChange={(v) => { setBusyNotice(null); setDirectError(null); setBotSideDraft(draftKey, v); }}
                 onSend={() => void handleSend()} onStop={() => void handleStop()}
               />
             </>

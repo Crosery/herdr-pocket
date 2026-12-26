@@ -5010,8 +5010,22 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
   transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.14s ease, height 0.14s ease;
 }
 
+.chat-turn-tick.kind-peer {
+  height: 8px;
+}
+
 .chat-turn-tick.kind-peer::after {
-  background: color-mix(in srgb, var(--accent-text) 48%, var(--divider));
+  width: 5px;
+  height: 3.5px;
+  opacity: 0.78;
+  background: color-mix(in srgb, var(--accent-text) 56%, var(--divider));
+  transform: translateY(-50%) scaleX(0.76);
+  transition: transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), width 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.14s ease, height 0.14s ease, opacity 0.14s ease;
+}
+
+:root[data-theme="dark"] .chat-turn-tick.kind-peer::after {
+  opacity: 0.86;
+  background: color-mix(in srgb, var(--accent-text) 68%, var(--divider));
 }
 
 .chat-turn-tick:hover::after,
@@ -5024,7 +5038,11 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
 .chat-turn-tick.kind-peer:hover::after,
 .chat-turn-tick.kind-peer:focus-visible::after,
 .chat-turn-tick.kind-peer.is-preview::after {
+  width: 9px;
+  height: 3px;
+  opacity: 1;
   background: var(--accent-text);
+  transform: translateY(-50%) scaleX(1);
 }
 
 .chat-turn-tick.is-active::after {
@@ -5034,7 +5052,11 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
 }
 
 .chat-turn-tick.kind-peer.is-active::after {
+  width: 10px;
+  height: 3px;
+  opacity: 1;
   background: var(--accent-text);
+  transform: translateY(-50%) scaleX(1);
 }
 
 .chat-turn-tick:focus-visible {
@@ -5100,6 +5122,11 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
   background: var(--accent-text);
 }
 
+.chat-turn-dot.kind-peer.is-reply {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.6px var(--accent-text);
+}
+
 .chat-turn-preview-prompt {
   font-size: calc(12px * var(--ts, 1));
   font-weight: 600;
@@ -5107,7 +5134,8 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .inst-ic-dot {
   color: var(--ink);
   overflow: hidden;
   display: -webkit-box;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 

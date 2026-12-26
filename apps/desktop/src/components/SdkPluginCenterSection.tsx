@@ -1,30 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import {
-  ArrowLeft,
-  ArrowRight,
-  BadgeCheck,
-  Blocks,
-  BookOpen,
-  CalendarClock,
-  ChevronRight,
-  Database,
-  FileText,
-  Film,
-  FolderSearch,
-  GitFork,
-  Globe,
-  Image as ImageIcon,
-  Languages,
-  Layers,
-  Link2,
-  Rss,
-  Smile,
-  Sparkles,
-  Terminal,
-  Volume2,
-  Webhook,
-  Zap,
-} from "lucide-react";
+import { ArrowLeft, ArrowRight, BadgeCheck, Blocks, ChevronRight, Link2 } from "lucide-react";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
@@ -54,6 +29,13 @@ import {
 } from "./PocketUI";
 import { PluginAutoSetupPanel } from "./PluginAutoSetupPanel";
 import { PluginCoverArt } from "./PluginCoverArt";
+import {
+  SDK_ICON_MAP,
+  SdkPluginCatalogRow,
+  SdkPluginGalleryCard,
+  SdkPluginMasterDetailRow,
+  readinessToneClass,
+} from "./SdkPluginCardView";
 import { SdkPluginSettingsForm } from "./SdkPluginSettingsForm";
 import {
   buildPluginTestDraftPayload,
@@ -62,25 +44,6 @@ import {
   type AssistantPluginConfigWithReuse,
   type AssistantPluginHealthWithReuse,
 } from "../lib/pluginZeroBurdenHelper";
-
-const SDK_ICON_MAP: Record<string, typeof Blocks> = {
-  image: ImageIcon,
-  film: Film,
-  smile: Smile,
-  "volume-2": Volume2,
-  "git-fork": GitFork,
-  "file-text": FileText,
-  languages: Languages,
-  rss: Rss,
-  "calendar-clock": CalendarClock,
-  terminal: Terminal,
-  database: Database,
-  globe: Globe,
-  "folder-search": FolderSearch,
-  "book-open": BookOpen,
-  webhook: Webhook,
-  blocks: Blocks,
-};
 
 export interface PluginFormDraft {
   values: Record<string, string | number | boolean>;
@@ -106,40 +69,6 @@ function buildInitialDraft(
 
 function groupLabelFor(groupId: string): string {
   return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
-}
-
-function galleryCategoryChipFor(entry: OfficialAssistantPluginCatalogEntry): {
-  label: string;
-  Icon: typeof Blocks;
-} {
-  if (entry.audience === "shared") return { label: "通用能力", Icon: Layers };
-  switch (entry.group) {
-    case "creative-media":
-      return { label: "创意媒体", Icon: Sparkles };
-    case "productivity-research":
-      return { label: "效率工具", Icon: BookOpen };
-    case "automation":
-      return { label: "自动化", Icon: Zap };
-    default:
-      return { label: "小羊能力", Icon: Blocks };
-  }
-}
-
-function galleryActionLabelFor(
-  enabled: boolean,
-  readinessState: string,
-): string {
-  if (!enabled) return "查看与启用";
-  if (readinessState === "needs_config") return "参数设置";
-  return "管理";
-}
-
-function readinessToneClass(tone: string): string {
-  if (tone === "mint") return "is-mint";
-  if (tone === "sky") return "is-sky";
-  if (tone === "warn") return "is-warn";
-  if (tone === "blush") return "is-blush";
-  return "is-neutral";
 }
 
 export interface SdkPluginConfigsController {
@@ -785,91 +714,19 @@ export function SdkPluginCenterSection({
       >
         <div className="mkt-gallery-grid sdk-catalog-grid" role="list">
           {leadingCards}
-          {filteredCatalog.map((entry) => {
-            const enabled = plugins[entry.id] === true;
-            const savedCfg = controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined;
-            const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-            const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-            const showCardReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-            const { label: catLabel, Icon: CatIcon } = galleryCategoryChipFor(entry);
-            const actionLabel = galleryActionLabelFor(enabled, readiness.state);
-            const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
-            const coverBadgeTone = readiness.state === "needs_config" ? "warn" : "active";
-            const depLabels = (entry.requires ?? []).map(
-              (depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`,
-            );
-            const metaLine = depLabels.length > 0 ? `官方 · ${depLabels.join(" · ")}` : "官方";
-            const showCategoryChip = queryWords.length > 0;
-
-            return (
-              <article
-                key={entry.id}
-                ref={(node) => {
-                  rowRefs.current[entry.id] = node;
-                }}
-                role="listitem"
-                className={`mkt-card${enabled ? " is-installed" : ""}`}
-                data-testid={`sdk-plugin-card-${entry.id}`}
-                data-audience={entry.audience}
-                data-plugin-id={entry.id}
-              >
-                <PluginCoverArt
-                  pluginId={entry.id}
-                  category={entry.category}
-                  badgeLabel={coverBadge}
-                  badgeTone={coverBadgeTone}
-                />
-                <div className="mkt-card-body">
-                  <div className="mkt-card-title-row">
-                    <h4 className="mkt-card-title">
-                      <button
-                        type="button"
-                        className="mkt-card-open-hit"
-                        data-card-trigger={`sdk:${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        {entry.nameZh}
-                      </button>
-                    </h4>
-                    <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
-                  </div>
-                  <div className="mkt-card-meta">{metaLine}</div>
-                  {showCardReuse ? (
-                    <div style={{ marginTop: 4 }}>
-                      <span
-                        className="sdk-status-word is-ready"
-                        data-testid={`sdk-plugin-auto-reuse-badge-${entry.id}`}
-                        style={{ fontSize: "calc(11px * var(--ts, 1))", fontWeight: 550 }}
-                      >
-                        {autoReuse.badgeLabel}
-                      </span>
-                    </div>
-                  ) : null}
-                  <p className="mkt-card-desc" title={entry.summaryZh}>
-                    {entry.summaryZh}
-                  </p>
-                  <div className="mkt-card-foot">
-                    {showCategoryChip ? (
-                      <span className="mkt-cat-chip">
-                        <CatIcon size={11} aria-hidden="true" />
-                        <span className="truncate">{catLabel}</span>
-                      </span>
-                    ) : null}
-                    <div className="mkt-card-actions">
-                      <button
-                        type="button"
-                        className="mkt-card-btn"
-                        data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        {actionLabel}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
+          {filteredCatalog.map((entry) => (
+            <SdkPluginGalleryCard
+              key={entry.id}
+              entry={entry}
+              plugins={plugins}
+              savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+              showCategoryChip={queryWords.length > 0}
+              onSelect={selectPlugin}
+              rowRef={(node) => {
+                rowRefs.current[entry.id] = node;
+              }}
+            />
+          ))}
           {trailingCards}
         </div>
       </div>
@@ -897,60 +754,19 @@ export function SdkPluginCenterSection({
                 {group.labelZh}（{group.items.length}）
               </div>
               <div className="sdk-md-group-rows">
-                {group.items.map((entry) => {
-                  const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
-                  const enabled = plugins[entry.id] === true;
-                  const savedCfg = controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined;
-                  const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-                  const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-                  const showRowReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-                  const isActive = activeEntry?.id === entry.id;
-                  const depText = (entry.requires ?? [])
-                    .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
-                    .filter((depLabel) => !entry.summaryZh.includes(depLabel))
-                    .join(" · ");
-
-                  return (
-                    <div
-                      key={entry.id}
-                      ref={(node) => {
-                        rowRefs.current[entry.id] = node;
-                      }}
-                      role="option"
-                      aria-selected={isActive}
-                      className={`sdk-md-row${isActive ? " is-selected" : ""}`}
-                      data-testid={`sdk-plugin-card-${entry.id}`}
-                      data-audience={entry.audience}
-                    >
-                      <button
-                        type="button"
-                        className="sdk-md-row-trigger"
-                        data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        <span
-                          className={`sdk-plugin-icon-box is-sm${entry.audience === "shared" ? " is-shared" : " is-assistant"}`}
-                          aria-hidden="true"
-                        >
-                          <Icon size={15} />
-                        </span>
-                        <span className="sdk-md-row-body">
-                          <span className="sdk-md-row-line1">
-                            <span className="sdk-md-row-name">{entry.nameZh}</span>
-                            <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>
-                              {readiness.label}
-                            </span>
-                          </span>
-                          <span className="sdk-md-row-sub">
-                            {showRowReuse ? `${autoReuse.badgeLabel} · ` : ""}
-                            {depText ? `${depText} · ${entry.summaryZh}` : entry.summaryZh}
-                          </span>
-                        </span>
-                        <ChevronRight size={14} className="sdk-row-chevron" aria-hidden="true" />
-                      </button>
-                    </div>
-                  );
-                })}
+                {group.items.map((entry) => (
+                  <SdkPluginMasterDetailRow
+                    key={entry.id}
+                    entry={entry}
+                    plugins={plugins}
+                    savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+                    isActive={activeEntry?.id === entry.id}
+                    onSelect={selectPlugin}
+                    rowRef={(node) => {
+                      rowRefs.current[entry.id] = node;
+                    }}
+                  />
+                ))}
               </div>
             </section>
           ))}
@@ -1003,82 +819,22 @@ export function SdkPluginCenterSection({
               </span>
             </div>
             <div className="sdk-catalog-grid">
-              {group.items.map((entry) => {
-                const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
-                const enabled = plugins[entry.id] === true;
-                const savedCfg = controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined;
-                const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-                const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-                const showCatalogReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-                const isSelected = activeEntry?.id === entry.id;
-                const depNames = (entry.requires ?? [])
-                  .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
-                  .filter((depLabel) => !entry.summaryZh.includes(depLabel));
-
-                return (
-                  <article
-                    key={entry.id}
-                    ref={(node) => {
-                      rowRefs.current[entry.id] = node;
-                    }}
-                    className={`sdk-catalog-row${enabled ? " is-enabled" : ""}${isSelected ? " is-selected" : ""}`}
-                    data-testid={`sdk-plugin-card-${entry.id}`}
-                    data-audience={entry.audience}
-                  >
-                    <button
-                      type="button"
-                      className="sdk-catalog-row-main"
-                      data-testid={`sdk-plugin-params-btn-${entry.id}`}
-                      onClick={() => selectPlugin(entry)}
-                    >
-                      <span
-                        className={`sdk-plugin-icon-box${entry.audience === "shared" ? " is-shared" : " is-assistant"}`}
-                        aria-hidden="true"
-                      >
-                        <Icon size={16} />
-                      </span>
-                      <span className="sdk-catalog-row-copy">
-                        <span className="sdk-catalog-row-line1">
-                          <span className="sdk-plugin-name">{entry.nameZh}</span>
-                          <span className={`sdk-status-word ${readinessToneClass(readiness.tone)}`}>
-                            {readiness.label}
-                          </span>
-                          {showCatalogReuse ? (
-                            <span
-                              className="sdk-status-word is-ready"
-                              data-testid={`sdk-plugin-auto-reuse-badge-${entry.id}`}
-                            >
-                              · {autoReuse.badgeLabel}
-                            </span>
-                          ) : null}
-                          {depNames.length > 0 ? (
-                            <span className="sdk-dep-inline">· {depNames.join(" · ")}</span>
-                          ) : null}
-                        </span>
-                        <span className="sdk-catalog-row-sub">{entry.summaryZh}</span>
-                      </span>
-                    </button>
-
-                    <div className="sdk-catalog-row-trail">
-                      <PocketSwitch
-                        checked={enabled}
-                        disabled={!serverConnected || savingKey === entry.id}
-                        label={entry.nameZh}
-                        data-testid={`sdk-plugin-switch-${entry.id}`}
-                        onCheckedChange={(v) => void onTogglePlugin(entry.id, v)}
-                      />
-                      <button
-                        type="button"
-                        className="sdk-row-open-btn"
-                        aria-label={`打开 ${entry.nameZh} 详情与参数设置`}
-                        onClick={() => selectPlugin(entry)}
-                      >
-                        <ChevronRight size={15} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
+              {group.items.map((entry) => (
+                <SdkPluginCatalogRow
+                  key={entry.id}
+                  entry={entry}
+                  plugins={plugins}
+                  savedCfg={controller.effectiveConfigs[entry.id] as AssistantPluginConfigWithReuse | undefined}
+                  isSelected={activeEntry?.id === entry.id}
+                  serverConnected={serverConnected}
+                  savingKey={savingKey}
+                  onSelect={selectPlugin}
+                  onTogglePlugin={onTogglePlugin}
+                  rowRef={(node) => {
+                    rowRefs.current[entry.id] = node;
+                  }}
+                />
+              ))}
             </div>
           </section>
         ))}

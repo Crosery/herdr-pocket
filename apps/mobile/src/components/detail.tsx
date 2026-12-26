@@ -123,6 +123,8 @@ import {
   buildMobileAskState,
   findOpenMobileQuestionToolCall,
   parseChoices,
+  resolveMobileAsyncQuestionOptionReply,
+  resolveMobileAsyncQuestionWriteInReply,
   shouldMarkAskCallSubmitted,
   type Choice,
   type MobileQuestionEntry,
@@ -995,33 +997,16 @@ function useScreenTail(
 }
 
 const WaitingCard = memo(function WaitingCard({
-  agent,
-  events,
-  onKey,
-  onPickChoice,
-  onSubmitWriteIn,
-  onRetry,
-  busy,
-  compact,
-  onOpenTerminal,
-  onOpenQuotas,
-  marginLeft = space.lg,
-  marginRight = space.lg,
-  maxHeight,
+  agent, events, onKey, onPickChoice, onSubmitWriteIn, onSendAsyncReply, onRetry,
+  busy, compact, onOpenTerminal, onOpenQuotas, marginLeft = space.lg, marginRight = space.lg, maxHeight,
 }: {
-  agent: Agent;
-  events: readonly ConvEvent[];
-  onKey: (key: string) => void;
+  agent: Agent; events: readonly ConvEvent[]; onKey: (key: string) => void;
   onPickChoice?: (choice: Choice, all: Choice[], multiSelect: boolean) => void;
   onSubmitWriteIn?: (choice: Choice, text: string, all: Choice[]) => Promise<boolean> | void;
-  onRetry: () => void;
-  busy: boolean;
-  compact: boolean;
-  onOpenTerminal?: () => void;
-  onOpenQuotas?: () => void;
-  marginLeft?: number;
-  marginRight?: number;
-  maxHeight?: number;
+  onSendAsyncReply?: (text: string) => Promise<boolean> | void;
+  onRetry: () => void; busy: boolean; compact: boolean;
+  onOpenTerminal?: () => void; onOpenQuotas?: () => void;
+  marginLeft?: number; marginRight?: number; maxHeight?: number;
 }) {
   const p = usePalette();
   const c = statusColors("blocked", p);
@@ -1198,15 +1183,21 @@ const WaitingCard = memo(function WaitingCard({
     }
   };
 
+  const isAsyncMsg = Boolean(askState?.asyncMessageReply && !askState?.terminalMenuSynced);
   const submitCustom = async () => {
     const clean = writeInText.trim();
-    if (!writeInEntry || !clean || busy || !onSubmitWriteIn) return;
+    if (!writeInEntry || !clean || busy || (!onSubmitWriteIn && !onSendAsyncReply)) return;
+    const asyncReply = resolveMobileAsyncQuestionWriteInReply(askState, clean);
+    if (asyncReply && onSendAsyncReply) {
+      setSubmittedCallId(askState?.callId || "__submitted__");
+      const ok = await onSendAsyncReply(asyncReply);
+      if (ok !== false) { setWriteInEntry(null); setWriteInText(""); }
+      return;
+    }
+    if (!onSubmitWriteIn) return;
     markIfSubmitted("writein");
     const ok = await onSubmitWriteIn(writeInEntry, clean, entries);
-    if (ok !== false) {
-      setWriteInEntry(null);
-      setWriteInText("");
-    }
+    if (ok !== false) { setWriteInEntry(null); setWriteInText(""); }
   };
 
   const choiceRow = (o: MobileQuestionEntry) => {
@@ -1219,8 +1210,11 @@ const WaitingCard = memo(function WaitingCard({
         key={o.key}
         disabled={busy || blockUnsyncedMulti}
         onPress={() => {
-          if (o.isWriteIn && onSubmitWriteIn) {
-            setWriteInEntry(o);
+          if (o.isWriteIn && (onSubmitWriteIn || onSendAsyncReply)) { setWriteInEntry(o); return; }
+          const asyncReply = resolveMobileAsyncQuestionOptionReply(askState, o.key);
+          if (asyncReply && onSendAsyncReply) {
+            setSubmittedCallId(askState?.callId || "__submitted__");
+            void onSendAsyncReply(asyncReply);
             return;
           }
           markIfSubmitted("select");
@@ -1487,21 +1481,19 @@ const WaitingCard = memo(function WaitingCard({
         </ScrollView>
       ) : null}
       {entries.length ? (
-        <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
-          {askState && askState.totalQuestions > 1 ? (
-            <>
-              {answer(compact ? "←" : "上一题", "left", "上一题")}
-              {answer(compact ? "→" : "下一题", "right", "下一题")}
-            </>
-          ) : null}
-          {answer("Esc", "esc", "按 Esc 取消")}
-          {answer(
-            isSubmitStep ? "确认提交" : isMulti ? "提交所选" : "回车",
-            "enter",
-            isSubmitStep ? "按回车确认提交" : isMulti ? "按回车提交已勾选项" : "按回车确认当前高亮项",
-            isMulti || isSubmitStep,
-          )}
-        </View>
+        isAsyncMsg ? (
+          <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
+            <Pressable disabled={busy} onPress={() => setSubmittedCallId(askState?.callId || "__submitted__")} accessibilityRole="button" accessibilityLabel="收起异步提问卡片" style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface, opacity: busy ? 0.5 : 1 })}>
+              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>暂不回复</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
+            {askState && askState.totalQuestions > 1 ? (<>{answer(compact ? "←" : "上一题", "left", "上一题")}{answer(compact ? "→" : "下一题", "right", "下一题")}</>) : null}
+            {answer("Esc", "esc", "按 Esc 取消")}
+            {answer(isSubmitStep ? "确认提交" : isMulti ? "提交所选" : "回车", "enter", isSubmitStep ? "按回车确认提交" : isMulti ? "按回车提交已勾选项" : "按回车确认当前高亮项", isMulti || isSubmitStep)}
+          </View>
+        )
       ) : (
         <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
           {answer("是 y", "y", `同意，发送 y 给 ${agent.harness}`, true)}
@@ -3376,15 +3368,20 @@ export const Composer = memo(function Composer({
       agent.interaction?.kind === "auth" ||
       (workingEffective && Boolean(openQuestionCallId)));
 
-  /** After an error (a dropped connection, a model that failed): ask it to carry on. */
-  async function retry() {
+  /** Send a concise chat message (used by retry and collapsed async-question card replies). */
+  async function sendAsyncQuestionReply(replyText: string): Promise<boolean> {
+    const clean = replyText.trim();
+    if (!clean) return false;
     Haptics.selectionAsync().catch(() => undefined);
     setSending(true);
-    const r = await sendOut(agent, "继续");
-    setSending(false);
-    if (r.ok) refreshSoon();
-    else if (mode === "terminal") setToast(r.message);
+    try {
+      const r = await sendOut(agent, clean);
+      if (r.ok) refreshSoon();
+      else if (mode === "terminal") setToast(r.message);
+      return r.ok;
+    } finally { setSending(false); }
   }
+  async function retry() { await sendAsyncQuestionReply("继续"); }
 
   const keyStyle = { borderRadius: radius.pill, minHeight: 40, minWidth: 48, paddingHorizontal: 14, alignItems: "center" as const, justifyContent: "center" as const };
   const padOpen = mode === "terminal" && pad && online && !boxOnly;
@@ -4138,6 +4135,7 @@ export const Composer = memo(function Composer({
             void pressKeys(keys);
           }}
           onSubmitWriteIn={submitWriteInChoice}
+          onSendAsyncReply={sendAsyncQuestionReply}
           onRetry={retry}
           compact={mode === "terminal"}
           onOpenTerminal={onOpenTerminal}
