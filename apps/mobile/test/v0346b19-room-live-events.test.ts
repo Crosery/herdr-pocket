@@ -223,6 +223,14 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
     let getCount = 0;
     let postCount = 0;
     const gates: { firstGet: (() => void) | null; historyGet: (() => void) | null } = { firstGet: null, historyGet: null };
+    const waiters: Array<{ target: number; resolve: () => void }> = [];
+    const waitForGetCount = (target: number) =>
+      getCount >= target ? Promise.resolve() : new Promise<void>((resolve) => { waiters.push({ target, resolve }); });
+    const notifyGetCount = () => {
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        if (getCount >= waiters[i]!.target) { waiters[i]!.resolve(); waiters.splice(i, 1); }
+      }
+    };
     let phaseStep = 0;
 
     const baseRoom = {
@@ -248,7 +256,9 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
       getCount += 1;
       const before = url.searchParams.get("beforeSequence");
       if (before) {
-        await new Promise<void>((r) => { gates.historyGet = r; });
+        const p = new Promise<void>((r) => { gates.historyGet = r; });
+        notifyGetCount();
+        await p;
         res.writeHead(200, { "content-type": "application/json" });
         // History page carries NO liveReplies and MUST NOT overwrite or resurrect active previews
         res.end(
@@ -262,7 +272,9 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
       }
       phaseStep += 1;
       if (phaseStep === 1) {
-        await new Promise<void>((r) => { gates.firstGet = r; });
+        const p = new Promise<void>((r) => { gates.firstGet = r; });
+        notifyGetCount();
+        await p;
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -296,6 +308,7 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
             ],
           }),
         );
+        notifyGetCount();
         return;
       }
       // Step 3: final bot receipt with matching runId immediately clears live preview
@@ -309,6 +322,7 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
           ],
         }),
       );
+      notifyGetCount();
     });
 
     storeMod.useSettings.setState({ server: serverUrl });
@@ -322,11 +336,13 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
     // Subscribe open room and fire burst of 6 dirty markers -> strictly 1 in-flight + 1 trailing = 2 GET, 0 POST
     const unsub = liveSync.subscribeOpenMobileBotRoom("room-live-1");
     for (let i = 0; i < 6; i += 1) liveSync.notifyMobileBotRoomChanged("room-live-1");
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForGetCount(1);
     assert.equal(getCount, 1, "burst must coalesce to single in-flight GET");
     assert.equal(postCount, 0);
     gates.firstGet?.();
-    await new Promise((r) => setTimeout(r, 50));
+    await waitForGetCount(2);
+    // Wait deterministically for client response processing of GET #2
+    while ((liveSync.useMobileBotRoomLive.getState().byRoom["room-live-1"]?.[0]?.revision ?? 0) < 2) await tick();
     assert.equal(getCount, 2, "burst during in-flight must drain exactly 1 trailing GET");
     assert.equal(postCount, 0);
     const liveAfterTrailing = liveSync.useMobileBotRoomLive.getState().byRoom["room-live-1"] ?? [];
@@ -337,14 +353,15 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
 
     // History paging (`beforeSequence`) must NOT be preempted by dirty marker and must NOT clobber live replies
     const histPromise = collab.loadMobileBotRoomMessages("room-live-1", { server: serverUrl, beforeSequence: 2 });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForGetCount(3);
     assert.equal(getCount, 3);
     liveSync.notifyMobileBotRoomChanged("room-live-1");
     await tick();
     assert.equal(getCount, 3, "dirty marker must wait until history GET completes");
     gates.historyGet?.();
     await histPromise;
-    await new Promise((r) => setTimeout(r, 50));
+    await waitForGetCount(4);
+    while ((liveSync.useMobileBotRoomLive.getState().byRoom["room-live-1"] ?? []).length > 0) await tick();
     assert.equal(getCount, 4, "trailing live refresh drains cleanly right after history GET finishes");
     // Step 3 returned final bot message with runId="run-1" + busy:false -> live preview cleared immediately!
     assert.equal((liveSync.useMobileBotRoomLive.getState().byRoom["room-live-1"] ?? []).length, 0);
@@ -434,6 +451,86 @@ describe("Mobile Room 3a live reply sync & generation fences", () => {
       assert.ok(text.includes("预览，完成后显示全文"), "truncated preview displays exact truncation notice");
       assert.equal(findNodes(tree, (n) => n.props.testID === "experimental-room-live-run-think").length, 1);
       assert.equal(findNodes(tree, (n) => n.props.testID === "experimental-room-live-text-run-text").length, 1);
+    }
+  });
+
+  test("4. loadMobileBotRooms list membership & loadingRooms ownership fences (disconnected, missing, resurrect, busy, newer, scope & newer detail/create preservation)", async () => {
+    const srv = "https://pocket.example.com";
+    storeMod.useSettings.setState({ server: srv });
+    const makeRoom = (id: string, n: number, kind: "group" | "direct" = "group") => ({
+      roomId: id,
+      memberBotIds: ["p"],
+      kind,
+      ...(kind === "direct" ? { directBotId: "p" } : {}),
+      sequence: n,
+      busy: true,
+      runRevision: n,
+      name: `${id}-${n}`,
+    });
+    const fetchList = (answer: Promise<unknown> | unknown, extra?: { kind?: "group" | "direct"; includeDirect?: boolean }) =>
+      collab.loadMobileBotRooms({
+        server: srv,
+        token: "fixture",
+        ...extra,
+        fetchImpl: async () => new Response(JSON.stringify({ rooms: await answer }), { status: 200, headers: { "content-type": "application/json" } }),
+      });
+    const seqSnap = () => collab.useMobileBotCollaboration.getState().rooms.map((r) => `${r.roomId}:${r.sequence}`).join(",");
+
+    try {
+      for (const which of ["disconnected", "missing", "resurrect", "busy", "newer"] as const) {
+        collab.resetBotCollaborationSession();
+        setOnline("online");
+        await fetchList([makeRoom("room", 1)]);
+        let resolveOld!: (v: unknown) => void;
+        const oldPromise = new Promise<unknown>((r) => { resolveOld = r; });
+        const old = fetchList(oldPromise);
+        if (which === "disconnected") {
+          setOnline("idle");
+          setOnline("online");
+        } else if (which === "busy") {
+          let resolveFresh!: (v: unknown) => void;
+          const freshPromise = new Promise<unknown>((r) => { resolveFresh = r; });
+          const fresh = fetchList(freshPromise);
+          resolveOld([]);
+          await old;
+          assert.equal(collab.useMobileBotCollaboration.getState().loadingRooms, true, "older finished list MUST NOT clear active newer loadingRooms");
+          resolveFresh([makeRoom("room", 2)]);
+          await fresh;
+          assert.equal(collab.useMobileBotCollaboration.getState().loadingRooms, false);
+          assert.equal(seqSnap(), "room:2");
+          continue;
+        } else {
+          await fetchList(which === "resurrect" ? [] : [makeRoom("room", 2)]);
+        }
+        resolveOld(which === "missing" ? [] : [makeRoom("room", which === "disconnected" ? 3 : 1)]);
+        await old;
+        const expected = which === "disconnected" ? "room:1" : which === "resurrect" ? "" : "room:2";
+        assert.equal(seqSnap(), expected, `list fence scenario '${which}'`);
+      }
+
+      // Scoped coverage: group-only list MUST preserve direct rooms; includeDirect older list MUST NOT wipe newer direct list or newer openDirect/detail!
+      collab.resetBotCollaborationSession();
+      setOnline("online");
+      await fetchList([makeRoom("g1", 1, "group"), makeRoom("d1", 1, "direct")], { includeDirect: true });
+      let resolveOldAll!: (v: unknown) => void;
+      const oldAll = fetchList(new Promise<unknown>((r) => { resolveOldAll = r; }), { includeDirect: true });
+      // Newer direct-only list updates d1 -> seq 2 and removes nothing in group scope
+      await fetchList([makeRoom("d1", 2, "direct")], { kind: "direct" });
+      // Newer detail load adds g2
+      await collab.loadMobileBotRoomMessages("g2", {
+        server: srv,
+        token: "fixture",
+        fetchImpl: async () => new Response(JSON.stringify({ room: makeRoom("g2", 4, "group"), messages: [] }), { status: 200 }),
+      });
+      // Stale includeDirect resolves with [g1:1] (missing g2 and missing d1)
+      resolveOldAll([makeRoom("g1", 1, "group")]);
+      await oldAll;
+      const idsAfter = new Map(collab.useMobileBotCollaboration.getState().rooms.map((r) => [r.roomId, r.sequence]));
+      assert.equal(idsAfter.get("d1"), 2, "stale includeDirect MUST NOT wipe or downgrade newer direct-only list");
+      assert.equal(idsAfter.get("g2"), 4, "stale list MUST preserve newer detail-loaded room");
+      assert.equal(idsAfter.get("g1"), 1, "fresh group portion still applies cleanly");
+    } finally {
+      await cleanupServerAndState();
     }
   });
 });
