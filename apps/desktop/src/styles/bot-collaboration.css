@@ -230,6 +230,7 @@
   color: var(--ink);
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 
 .asst-proxy-prose {

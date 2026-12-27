@@ -113,8 +113,10 @@ const {
   canAcceptServerSnapshotDirectly,
   computeSingleCardPinnedScrollTop,
   isDraftDirty,
+  isProxyItemDecisionMutable,
   isProxyResponseStillCurrent,
   mergeAdvisorAdoptionIntoDraft,
+  resolveProxyDecisionMode,
   splitProxyAlignmentFields,
   toggleProxyPanel,
   updateDraftFieldEdit,
@@ -285,6 +287,25 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
     const revertedEdits = updateDraftFieldEdit(FULL_SPEC, dirtyEdits, "constraints", FULL_SPEC.constraints);
     assert.equal(isDraftDirty(FULL_SPEC, revertedEdits, ""), false);
     assert.deepEqual(canAcceptServerSnapshotDirectly(FULL_SPEC, revertedEdits, ""), { ok: true });
+
+    // Controlled input preserves trailing space while typing ("Run tests" + " " + "now" -> "Run tests now")
+    const baseSpec: Partial<ProjectAlignmentSpec> = { ...FULL_SPEC, goal: "Run tests" };
+    const afterSpace = updateDraftFieldEdit(baseSpec, {}, "goal", "Run tests ");
+    assert.equal(afterSpace.goal, "Run tests ", "controlled edit must keep raw trailing space");
+    assert.equal(isDraftDirty(baseSpec, afterSpace, ""), false, "dirty check still trims whitespace");
+    const afterWord = updateDraftFieldEdit(baseSpec, afterSpace, "goal", "Run tests now");
+    assert.equal(afterWord.goal, "Run tests now");
+    assert.equal(isDraftDirty(baseSpec, afterWord, ""), true);
+
+    // Decision mutability contract matches Relay status rules
+    assert.equal(resolveProxyDecisionMode("needs_you"), "mutable");
+    assert.equal(isProxyItemDecisionMutable("needs_you"), true);
+    assert.equal(resolveProxyDecisionMode("working"), "working_readonly");
+    assert.equal(isProxyItemDecisionMutable("working"), false);
+    assert.equal(resolveProxyDecisionMode("done"), "terminal_readonly");
+    assert.equal(resolveProxyDecisionMode("canceled"), "terminal_readonly");
+    assert.equal(isProxyItemDecisionMutable("done"), false);
+    assert.equal(isProxyItemDecisionMutable("canceled"), false);
 
     // Reply text alone also marks dirty and blocks silent direct accept
     assert.deepEqual(canAcceptServerSnapshotDirectly(FULL_SPEC, {}, "先等灰度结果"), {
@@ -475,6 +496,27 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       );
       assert.ok(railHtml.includes("网关推进"));
       assert.ok(!railHtml.includes('data-testid="overview-manage-project-bots-btn"'));
+
+      // E2) Expanded working card disables 已采纳执行中; done & canceled omit 全采纳 completely
+      const expandedWorkingHtml = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(AssistantProjectProxyCard, { bot: botA, item: histItem, defaultCollapsed: false })),
+      );
+      assert.ok(expandedWorkingHtml.includes('data-action-mode="working_readonly"'));
+      assert.ok(expandedWorkingHtml.includes("disabled"));
+      assert.ok(!expandedWorkingHtml.includes('data-testid="proxy-custom-reply-btn"'));
+
+      for (const terminalStatus of ["done", "canceled"] as const) {
+        const termHtml = renderToStaticMarkup(
+          React.createElement(ToastProvider, null, React.createElement(AssistantProjectProxyCard, {
+            bot: botA,
+            item: makeItem(botA.projectId, `item-${terminalStatus}`, FULL_SPEC, terminalStatus),
+            defaultCollapsed: false,
+          })),
+        );
+        assert.ok(!termHtml.includes('data-testid="proxy-accept-all-btn"'), `${terminalStatus} must not render 全采纳`);
+        assert.ok(!termHtml.includes('data-testid="proxy-custom-reply-btn"'), `${terminalStatus} must not render 自定义回复`);
+        assert.ok(termHtml.includes('data-testid="proxy-enter-project-btn"'));
+      }
 
       // F) Flat Advisor card preserves exact 5 columns, read-only badge, data-label & 0 time estimates
       const advHtml = renderToStaticMarkup(
@@ -891,6 +933,20 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       assert.ok(hist1440.proseW >= 500, `historical prose must have full readable width, got ${hist1440.proseW}px`);
       assert.ok(hist1440.cardH < 150, `collapsed historical card must not stretch into vertical 1-char column, got ${hist1440.cardH}px`);
 
+      // Expand historical working card -> 已采纳执行中 MUST be disabled and clicking it sends 0 POSTs!
+      await evalJs(`document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-card-collapse-btn"]')?.click()`);
+      await waitUntil(`Boolean(document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-accept-all-btn"]'))`, "historical working expanded");
+      const histBtnState = await evalJs<{ disabled: boolean; mode: string | null }>(`(() => {
+        const b = document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-accept-all-btn"]');
+        return { disabled: Boolean(b?.disabled), mode: b?.getAttribute("data-action-mode") ?? null };
+      })()`);
+      assert.equal(histBtnState.disabled, true, "historical working 已采纳执行中 must be disabled");
+      assert.equal(histBtnState.mode, "working_readonly");
+      await evalJs(`document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-accept-all-btn"]')?.click()`);
+      assert.equal(replyPosts.length, 0, "clicking disabled historical working button must send 0 POSTs");
+      await evalJs(`document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-card-collapse-btn"]')?.click()`);
+      await waitUntil(`!document.querySelector('.bubble-row.assistant [data-item-id="item-hist-working"] [data-testid="proxy-accept-all-btn"]')`, "historical working re-collapsed");
+
       // Open 更多 -> 0 writes -> press Escape -> closes & returns focus to proxy-more-actions-btn
       await evalJs(`document.querySelector('[data-testid="proxy-more-actions-btn"]')?.click()`);
       await waitUntil(`Boolean(document.querySelector('[data-testid="proxy-more-actions-tray"]'))`, "more tray opened");
@@ -977,43 +1033,56 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       assert.equal(replyPosts.length, 1);
       assert.equal(replyPosts[0]!.body.text, "DRAFT_A+DRAFT_B");
 
-      // Phase B3 (Deferred read-only Advisor does NOT lock or overwrite in-progress reply draft):
-      currentPendingItem = makeItem(botGateway.projectId, "item-adv-readonly", FULL_SPEC, "needs_you", "顾问只读不误锁验证");
+      // Phase B3 (Deferred read-only Advisor: reply -> click Advisor -> keep typing space+word -> Advisor resolves without stealing focus or swallowing space!):
+      currentPendingItem = makeItem(botGateway.projectId, "item-adv-readonly", { ...FULL_SPEC, goal: "Run tests" }, "needs_you", "顾问只读不误锁验证");
       await loadApp(1440, 900, 1);
+      await evalJs(`document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-custom-reply-btn"]')?.click()`);
+      await waitUntil(`Boolean(document.querySelector('[data-testid="proxy-custom-reply-form"]'))`, "reply opened before advisor");
+      // Verify trailing space is preserved when typing " " then "now" after "Run tests"
+      await evalJs(`(() => { const inp = document.querySelector('[data-testid="proxy-field-input-goal"]'); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); })()`);
+      await send("Input.insertText", { text: " " });
+      await send("Input.insertText", { text: "now" });
+      assert.equal(
+        await evalJs<string>(`document.querySelector('[data-testid="proxy-field-input-goal"]')?.value ?? ""`),
+        "Run tests now",
+        "trailing space in controlled alignment field must never be swallowed",
+      );
+      // Now click Advisor while reply is open, then keep typing in textarea before Advisor resolves
       holdNextAdvisor = true;
-      await evalJs(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.click()`);
-      await waitUntil(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.textContent?.includes("顾问对比中")`, "advisor in flight");
-      // While read-only Advisor is in flight, user can open custom reply and type freely!
-      await evalJs(`document.querySelector('[data-testid="proxy-custom-reply-btn"]')?.click()`);
-      await waitUntil(`Boolean(document.querySelector('[data-testid="proxy-custom-reply-form"]'))`, "reply opened while advisor loading");
+      await evalJs(`document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-consult-advisor-btn"]')?.click()`);
+      await waitUntil(`document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-consult-advisor-btn"]')?.textContent?.includes("顾问对比中")`, "advisor in flight");
       assert.equal(
         await evalJs<boolean>(`Boolean(document.querySelector('[data-testid="proxy-reply-textarea"]')?.readOnly)`),
         false,
         "read-only Advisor consultation must never lock reply editor",
       );
-      await setReactInputValue('[data-testid="proxy-reply-textarea"]', "顾问加载中编辑的草稿");
-      // Release Advisor -> MUST NOT overwrite or submit or yank away the active reply editor!
+      await evalJs(`document.querySelector('[data-testid="proxy-reply-textarea"]')?.focus()`);
+      await send("Input.insertText", { text: "顾问加载中继续打字" });
+      // Release Advisor -> MUST ONLY cache result: reply stays open, focus stays on textarea, zero overwrite or POST!
       assert.ok(holdAdvisorConsult, "expected held read-only advisor");
       holdAdvisorConsult!();
       holdAdvisorConsult = null;
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))`);
-      assert.equal(
-        await evalJs<string>(`document.querySelector('[data-testid="proxy-reply-textarea"]')?.value ?? ""`),
-        "顾问加载中编辑的草稿",
-        "read-only Advisor response must never clobber or send in-progress draft",
-      );
+      const afterAdvWhileTyping = await evalJs<{ formOpen: boolean; activeTestId: string | null; taVal: string }>(`({
+        formOpen: Boolean(document.querySelector('[data-testid="proxy-custom-reply-form"]')),
+        activeTestId: document.activeElement?.getAttribute("data-testid") ?? null,
+        taVal: document.querySelector('[data-testid="proxy-reply-textarea"]')?.value ?? "",
+      })`);
+      assert.equal(afterAdvWhileTyping.formOpen, true, "Advisor response after user edited must NOT collapse reply form");
+      assert.equal(afterAdvWhileTyping.activeTestId, "proxy-reply-textarea", "Advisor response must NOT steal focus from active input");
+      assert.equal(afterAdvWhileTyping.taVal, "顾问加载中继续打字");
       assert.equal(replyPosts.length, 1, "read-only Advisor must never send reply POST");
 
       // Discard dirty draft -> click 全采纳 -> submits clean server snapshot only (mode: accept_all)
       await evalJs(`document.querySelector('[data-testid="proxy-form-discard-btn"]')?.click()`);
       await waitUntil(`!document.querySelector('[data-testid="proxy-custom-reply-form"]')`, "reply discarded cleanly");
-      await evalJs(`document.querySelector('[data-testid="proxy-accept-all-btn"]')?.click()`);
+      await evalJs(`document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-accept-all-btn"]')?.click()`);
       await waitUntil(`Boolean(document.querySelector('[data-testid="project-overview-strip"][data-receipt-state="settled"]'))`, "clean server accept_all settled");
       assert.equal(replyPosts.length, 2);
       assert.equal(replyPosts[1]!.body.mode, "accept_all");
       assert.equal((replyPosts[1]!.body.alignment as Record<string, string>).constraints, FULL_SPEC.constraints);
 
-      // Phase C: Cross-item late Advisor response fence + narrow 420px historical card width check
+      // Phase C: 420×640 @ 1.6x — verify historical width, 更多 scroll-anchor preservation (tray visible & hit-testable!), and cross-item fence
       currentBot = botGateway;
       currentPendingItem = makeItem(botGateway.projectId, "item-full-a", FULL_SPEC, "needs_you", "项目 A 事项");
       await loadApp(420, 640, 1.6);
@@ -1025,6 +1094,36 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       })()`);
       assert.ok(hist420.cardW >= 260, `420px 1.6x historical card must fill full column width, got ${hist420.cardW}px`);
       assert.ok(hist420.proseW >= 220, `420px 1.6x historical prose must be readable width, got ${hist420.proseW}px`);
+
+      // Scroll down to 更多 at 420x640 @ 1.6x, open 更多 -> tray items MUST stay inside viewport & clickable (no snap-back to card top!)
+      await evalJs(`(() => {
+        const b = document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-btn"]');
+        b.scrollIntoView({ block: "center" });
+        b.click();
+      })()`);
+      await waitUntil(`Boolean(document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-tray"]'))`, "420 1.6x more tray opened");
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r(1)))))`);
+      const more420 = await evalJs<{ clipped: string[]; missed: string[] }>(`(() => {
+        const strip = document.querySelector('[data-testid="project-overview-strip"]');
+        const scR = document.querySelector('.asst-chat-scroll').getBoundingClientRect();
+        const btns = [
+          strip.querySelector('[data-testid="proxy-more-actions-btn"]'),
+          ...strip.querySelectorAll('[data-testid="proxy-more-actions-tray"] button'),
+        ].filter(Boolean);
+        const clipped = [], missed = [];
+        for (const b of btns) {
+          const r = b.getBoundingClientRect();
+          const nm = b.dataset.testid || b.textContent.trim();
+          if (r.top < scR.top - 1 || r.bottom > scR.bottom + 1 || r.left < -0.5 || r.right > innerWidth + 0.5) clipped.push(nm);
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (!hit || !b.contains(hit)) missed.push(nm);
+        }
+        return { clipped, missed };
+      })()`);
+      assert.deepEqual(more420.clipped, [], `420x640 1.6x 更多 & tray clipped: ${more420.clipped.join(", ")}`);
+      assert.deepEqual(more420.missed, [], `420x640 1.6x 更多 & tray missed hit-test: ${more420.missed.join(", ")}`);
+      await evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+      await waitUntil(`!document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-tray"]')`, "420 1.6x more closed on Escape");
       holdNextAdvisor = true;
       await evalJs(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.click()`);
       await waitUntil(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.textContent?.includes("对比中")`, "item A advisor in-flight");

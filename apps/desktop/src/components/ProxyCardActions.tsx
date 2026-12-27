@@ -1,18 +1,22 @@
 /**
  * Action bar and in-place Pocket-style "更多" disclosure tray for `AssistantProjectProxyCard`.
- * - Single primary CTA (`全采纳` when server spec is 6/6, `补充要点` otherwise) + quiet text actions.
- * - "更多" houses secondary actions (`移交接管`, `进入项目`) with `Escape` and visible close returning
- *   keyboard focus cleanly to the trigger button, and zero write side-effects on open/close.
+ * - Mutable items (`needs_you` / `waiting` / `planned`): single primary CTA (`全采纳` when 6/6,
+ *   `补充要点` otherwise) + quiet text actions + in-place `更多` (`移交接管`, `进入项目`, `收起`).
+ * - Historical `working` items: displays `已采纳执行中` explicitly `disabled` (zero fake re-dispatch)
+ *   plus read-only Advisor / `进入项目`.
+ * - Terminal `done` / `canceled` items: read-only details + `进入项目` only (zero 409-prone `全采纳`).
+ * - Opening/closing `更多` preserves the scroll anchor so the action bar & tray remain visible.
  */
 import { memo, useEffect, useRef, type RefObject } from "react";
 import { ArrowUpRight, Check, Edit3, Forward, MoreHorizontal, Scale } from "lucide-react";
-import type { ProxyCardActivePanel } from "../lib/proxyCardState";
+import type { ProxyCardActivePanel, ProxyDecisionMode } from "../lib/proxyCardState";
 import { PocketButton } from "./PocketUI";
 
 export interface ProxyCardActionBarProps {
   actionBarRef: RefObject<HTMLDivElement | null>;
+  moreTrayRef: RefObject<HTMLDivElement | null>;
+  decisionMode: ProxyDecisionMode;
   isCompleteServerSpec: boolean;
-  isWorking: boolean;
   advisorEnabled: boolean;
   activePanel: ProxyCardActivePanel;
   /** Confirming write in-flight (`accept` | `reply` | `handover`): locks destructive/switching controls. */
@@ -24,15 +28,16 @@ export interface ProxyCardActionBarProps {
   onAcceptAll: () => void;
   onToggleReply: () => void;
   onConsultAdvisor: () => void;
-  onSetMoreOpen: (next: boolean | ((prev: boolean) => boolean)) => void;
+  onToggleMore: (nextOpen: boolean) => void;
   onHandToBot: () => void;
   onEnterProject: () => void;
 }
 
 export const ProxyCardActionBar = memo(function ProxyCardActionBar({
   actionBarRef,
+  moreTrayRef,
+  decisionMode,
   isCompleteServerSpec,
-  isWorking,
   advisorEnabled,
   activePanel,
   writeBusy,
@@ -42,12 +47,13 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
   onAcceptAll,
   onToggleReply,
   onConsultAdvisor,
-  onSetMoreOpen,
+  onToggleMore,
   onHandToBot,
   onEnterProject,
 }: ProxyCardActionBarProps) {
   const moreBtnRef = useRef<HTMLButtonElement>(null);
-  const moreTrayRef = useRef<HTMLDivElement>(null);
+  const onToggleMoreRef = useRef(onToggleMore);
+  onToggleMoreRef.current = onToggleMore;
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -55,13 +61,13 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      onSetMoreOpen(false);
+      onToggleMoreRef.current(false);
       moreBtnRef.current?.focus({ preventScroll: true });
     };
     const onDocDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (!moreTrayRef.current?.contains(t) && !moreBtnRef.current?.contains(t)) {
-        onSetMoreOpen(false);
+        onToggleMoreRef.current(false);
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
@@ -70,13 +76,41 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("mousedown", onDocDown);
     };
-  }, [moreOpen, onSetMoreOpen]);
+  }, [moreOpen, moreTrayRef]);
 
   const writeLocked = writeBusy !== null;
 
+  // Terminal (`done` / `canceled`): strictly read-only — zero 409-prone decision CTAs.
+  if (decisionMode === "terminal_readonly") {
+    return (
+      <div ref={actionBarRef} className="asst-proxy-card-actions is-readonly">
+        <button
+          type="button"
+          className="asst-proxy-text-act"
+          data-testid="proxy-enter-project-btn"
+          onClick={onEnterProject}
+        >
+          <ArrowUpRight size={12.5} aria-hidden="true" />
+          <span>进入项目</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div ref={actionBarRef} className="asst-proxy-card-actions">
-      {isCompleteServerSpec ? (
+      {decisionMode === "working_readonly" ? (
+        <PocketButton
+          size="sm"
+          variant="soft"
+          data-testid="proxy-accept-all-btn"
+          data-action-mode="working_readonly"
+          disabled
+        >
+          <Check size={12.5} aria-hidden="true" />
+          <span>已采纳执行中</span>
+        </PocketButton>
+      ) : isCompleteServerSpec ? (
         <>
           <PocketButton
             size="sm"
@@ -87,7 +121,7 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
             onClick={onAcceptAll}
           >
             <Check size={12.5} aria-hidden="true" />
-            <span>{writeBusy === "accept" ? "提交中…" : isWorking ? "已采纳执行中" : "全采纳"}</span>
+            <span>{writeBusy === "accept" ? "提交中…" : "全采纳"}</span>
           </PocketButton>
           <button
             type="button"
@@ -152,7 +186,7 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
           aria-expanded={moreOpen}
           aria-haspopup="true"
           disabled={writeLocked}
-          onClick={() => onSetMoreOpen((v) => !v)}
+          onClick={() => onToggleMore(!moreOpen)}
         >
           <MoreHorizontal size={13} aria-hidden="true" />
           <span className="asst-proxy-more-label">更多</span>
@@ -165,16 +199,18 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
             role="group"
             aria-label="更多协作操作"
           >
-            <button
-              type="button"
-              className="asst-proxy-more-item"
-              data-testid="proxy-hand-to-bot-btn"
-              disabled={writeLocked}
-              onClick={onHandToBot}
-            >
-              <Forward size={12.5} aria-hidden="true" />
-              <span>{handoverDone ? "已移交接管" : "移交接管"}</span>
-            </button>
+            {decisionMode === "mutable" ? (
+              <button
+                type="button"
+                className="asst-proxy-more-item"
+                data-testid="proxy-hand-to-bot-btn"
+                disabled={writeLocked}
+                onClick={onHandToBot}
+              >
+                <Forward size={12.5} aria-hidden="true" />
+                <span>{handoverDone ? "已移交接管" : "移交接管"}</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="asst-proxy-more-item"
@@ -189,7 +225,7 @@ export const ProxyCardActionBar = memo(function ProxyCardActionBar({
               className="asst-proxy-more-item is-dismiss"
               data-testid="proxy-more-close-btn"
               onClick={() => {
-                onSetMoreOpen(false);
+                onToggleMore(false);
                 moreBtnRef.current?.focus({ preventScroll: true });
               }}
             >

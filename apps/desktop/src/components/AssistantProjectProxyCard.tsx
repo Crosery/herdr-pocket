@@ -36,9 +36,11 @@ import {
   buildEffectiveDraftAlignment,
   canAcceptServerSnapshotDirectly,
   isDraftDirty,
+  isProxyItemDecisionMutable,
   isProxyResponseStillCurrent,
   mergeAdvisorAdoptionIntoDraft,
   normalizeAlignmentSnapshot,
+  resolveProxyDecisionMode,
   splitProxyAlignmentFields,
   toggleProxyPanel,
   updateDraftFieldEdit,
@@ -121,11 +123,17 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   const [handoverDone, setHandoverDone] = useState(false);
 
   const actionBarRef = useRef<HTMLDivElement>(null);
+  const moreTrayRef = useRef<HTMLDivElement>(null);
   const advisorWrapRef = useRef<HTMLDivElement>(null);
   const activeTargetRef = useRef(targetKey);
   const requestEpochRef = useRef(0);
+  const interactionSeqRef = useRef(0);
+  const writeBusyRef = useRef<"accept" | "reply" | "handover" | null>(null);
   const prevTargetKeyRef = useRef(targetKey);
 
+  writeBusyRef.current = writeBusy;
+  const decisionMode = resolveProxyDecisionMode(item?.status);
+  const isDecisionMutable = isProxyItemDecisionMutable(item?.status);
   const isConfirmWritePending = writeBusy === "accept" || writeBusy === "reply";
   const isAnyWriteBusy = writeBusy !== null;
 
@@ -140,6 +148,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     if (prevTargetKeyRef.current !== targetKey) {
       prevTargetKeyRef.current = targetKey;
       requestEpochRef.current += 1;
+      interactionSeqRef.current += 1;
       setCollapsed(defaultCollapsed);
       setActivePanel("none");
       setMoreOpen(false);
@@ -169,18 +178,20 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         if (!curBar || !scroller) return;
         const scrollerRect = scroller.getBoundingClientRect();
         const barRect = curBar.getBoundingClientRect();
-        const safeTop = scrollerRect.top + 60;
+        const safeTop = scrollerRect.top + 48;
+        const safeBottom = scrollerRect.bottom - 12;
         if (barRect.top < safeTop) {
           scroller.scrollTop = Math.max(0, scroller.scrollTop - (safeTop - barRect.top));
           return;
         }
         const revealed = revealElRef?.current;
-        if (!revealed) return;
-        const revRect = revealed.getBoundingClientRect();
-        const overflowBottom = Math.max(0, revRect.bottom - (scrollerRect.bottom - 16));
-        const maxDown = Math.max(0, barRect.top - safeTop);
-        const delta = Math.min(maxDown, overflowBottom);
-        if (delta > 1) scroller.scrollTop += Math.round(delta);
+        const targetBottom = revealed ? Math.max(barRect.bottom, revealed.getBoundingClientRect().bottom) : barRect.bottom;
+        const overflowBottom = Math.max(0, targetBottom - safeBottom);
+        if (overflowBottom > 1) {
+          const maxDown = Math.max(0, barRect.top - safeTop);
+          const delta = Math.min(maxDown, overflowBottom);
+          if (delta > 1) scroller.scrollTop += Math.round(delta);
+        }
       });
     });
   };
@@ -211,6 +222,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
 
   const discardDraft = () => {
     if (isConfirmWritePending) return;
+    interactionSeqRef.current += 1;
     setDraftEdits({});
     setReplyText("");
     setDirtyGuardOpen(false);
@@ -219,7 +231,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   };
 
   const resumeEditingDraft = () => {
-    if (isConfirmWritePending) return;
+    if (isConfirmWritePending || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setDirtyGuardOpen(false);
     setErrorMsg(null);
     setMoreOpen(false);
@@ -228,7 +241,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   };
 
   const handleAcceptAll = async () => {
-    if (isAnyWriteBusy) return;
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
     const check = canAcceptServerSnapshotDirectly(serverAlignment, draftEdits, replyText);
     if (!check.ok) {
@@ -268,7 +282,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   };
 
   const handleCustomReplySubmit = async () => {
-    if (isAnyWriteBusy) return;
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (trimmedReply && isPseudoConfirmationText(trimmedReply)) {
@@ -313,18 +328,20 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
     setDirtyGuardOpen(false);
     setMoreOpen(false);
     if (activePanel === "advisor") {
+      interactionSeqRef.current += 1;
       preserveActionBarAnchor();
       setActivePanel("none");
       return;
     }
     if (liveAdvisorTable) {
+      interactionSeqRef.current += 1;
       preserveActionBarAnchor(advisorWrapRef);
       setActivePanel("advisor");
       return;
     }
     const reqTarget = targetKey;
     const reqEpoch = requestEpochRef.current;
-    const startedFromReply = activePanel === "reply";
+    const reqInteractionSeq = interactionSeqRef.current;
     setAdvisorBusy(true);
     try {
       const res = await consultProjectAdvisor(bot.projectId, {
@@ -336,11 +353,13 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         contextSummary: item.summary,
       });
       if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
-      actionBarRef.current?.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
       setAdvisorTable(res.table);
-      // If user intentionally opened the reply editor while Advisor was still loading, preserve their active editor.
-      setActivePanel((cur) => (!startedFromReply && cur === "reply" ? cur : "advisor"));
-      preserveActionBarAnchor(advisorWrapRef);
+      // Only switch panel & adjust scroll if the user has not edited, switched panels, or started a write while loading.
+      if (interactionSeqRef.current === reqInteractionSeq && writeBusyRef.current === null) {
+        actionBarRef.current?.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
+        setActivePanel("advisor");
+        preserveActionBarAnchor(advisorWrapRef);
+      }
     } catch (err) {
       if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setErrorMsg((err as Error).message || "顾问对比暂不可用");
@@ -352,7 +371,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   };
 
   const handleHandToBot = async () => {
-    if (isAnyWriteBusy) return;
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
     setMoreOpen(false);
     const reqTarget = targetKey;
@@ -418,6 +438,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
       data-item-status={item.status}
       data-alignment-complete={isCompleteServerSpec ? "true" : "false"}
       data-active-panel={activePanel}
+      data-more-open={moreOpen ? "true" : "false"}
       className="asst-proxy-card"
     >
       <div className="asst-proxy-card-head">
@@ -510,6 +531,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                   disabled={isConfirmWritePending}
                   onClick={() => {
                     if (isConfirmWritePending) return;
+                    interactionSeqRef.current += 1;
                     setMoreOpen(false);
                     preserveActionBarAnchor();
                     setActivePanel((cur) => toggleProxyPanel(cur, "details"));
@@ -521,9 +543,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                   <span className="asst-proxy-progress-hint">
                     {activePanel === "details"
                       ? `收起其余 ${extraFields.length} 项`
-                      : isAdvisorReading
-                        ? `查看目标与其余 ${hiddenFactCountInAdvisor} 项`
-                        : `查看其余 ${extraFields.length} 项`}
+                      : `查看其余 ${hiddenFactCountInAdvisor} 项`}
                   </span>
                   {activePanel === "details" ? <ChevronUp size={12.5} aria-hidden="true" /> : <ChevronDown size={12.5} aria-hidden="true" />}
                 </button>
@@ -592,8 +612,9 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
 
           <ProxyCardActionBar
             actionBarRef={actionBarRef}
+            moreTrayRef={moreTrayRef}
+            decisionMode={decisionMode}
             isCompleteServerSpec={isCompleteServerSpec}
-            isWorking={item.status === "working"}
             advisorEnabled={Boolean(bot.advisorEnabled)}
             activePanel={activePanel}
             writeBusy={writeBusy}
@@ -602,7 +623,8 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
             handoverDone={handoverDone}
             onAcceptAll={() => void handleAcceptAll()}
             onToggleReply={() => {
-              if (isConfirmWritePending) return;
+              if (isConfirmWritePending || !isDecisionMutable) return;
+              interactionSeqRef.current += 1;
               setErrorMsg(null);
               setDirtyGuardOpen(false);
               setMoreOpen(false);
@@ -610,12 +632,17 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
               setActivePanel((cur) => toggleProxyPanel(cur, "reply"));
             }}
             onConsultAdvisor={() => void handleConsultAdvisor()}
-            onSetMoreOpen={(next) => { if (!isAnyWriteBusy) setMoreOpen(next); }}
+            onToggleMore={(nextOpen) => {
+              if (isAnyWriteBusy) return;
+              interactionSeqRef.current += 1;
+              preserveActionBarAnchor(nextOpen ? moreTrayRef : undefined);
+              setMoreOpen(nextOpen);
+            }}
             onHandToBot={() => void handleHandToBot()}
             onEnterProject={handleEnter}
           />
 
-          {activePanel === "reply" ? (
+          {activePanel === "reply" && isDecisionMutable ? (
             <ProxyCardReplyPane
               serverAlignment={serverAlignment}
               draftEdits={draftEdits}
@@ -624,16 +651,22 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
               writeLocked={isConfirmWritePending}
               onFieldChange={(field, val) => {
                 if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
                 setDirtyGuardOpen(false);
                 setDraftEdits((prev) => updateDraftFieldEdit(serverAlignment, prev, field, val));
               }}
               onReplyTextChange={(val) => {
                 if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
                 setDirtyGuardOpen(false);
                 setReplyText(val);
               }}
               onDiscard={discardDraft}
-              onHide={() => { if (!isConfirmWritePending) setActivePanel("none"); }}
+              onHide={() => {
+                if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
+                setActivePanel("none");
+              }}
               onSubmit={() => void handleCustomReplySubmit()}
             />
           ) : null}
@@ -644,16 +677,18 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                 table={liveAdvisorTable}
                 onCollapse={() => {
                   if (isConfirmWritePending) return;
+                  interactionSeqRef.current += 1;
                   preserveActionBarAnchor();
                   setActivePanel("none");
                 }}
-                onAdoptOption={(opt) => {
+                onAdoptOption={isDecisionMutable ? (opt) => {
                   if (isConfirmWritePending) return;
+                  interactionSeqRef.current += 1;
                   preserveActionBarAnchor();
                   setDirtyGuardOpen(false);
                   setReplyText((prev) => mergeAdvisorAdoptionIntoDraft(prev, opt));
                   setActivePanel("reply");
-                }}
+                } : undefined}
               />
             </div>
           ) : null}

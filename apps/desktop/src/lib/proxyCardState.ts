@@ -20,9 +20,21 @@ import {
   type ProjectAlignmentField,
   type ProjectAlignmentSpec,
   type ProjectBotOverviewSnapshot,
+  type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 
 export type ProxyCardActivePanel = "none" | "details" | "reply" | "advisor";
+export type ProxyDecisionMode = "mutable" | "working_readonly" | "terminal_readonly";
+
+export function resolveProxyDecisionMode(status: ProjectItemStatus | string | undefined): ProxyDecisionMode {
+  if (status === "working") return "working_readonly";
+  if (status === "done" || status === "canceled") return "terminal_readonly";
+  return "mutable";
+}
+
+export function isProxyItemDecisionMutable(status: ProjectItemStatus | string | undefined): boolean {
+  return resolveProxyDecisionMode(status) === "mutable";
+}
 
 /** High-signal fields always surfaced inline on the note when present in the server snapshot. */
 export const PROXY_KEY_FACT_FIELDS = ["goal", "constraints", "outOfScope"] as const;
@@ -48,15 +60,19 @@ export function normalizeAlignmentSnapshot(raw: unknown): Partial<ProjectAlignme
   return out;
 }
 
-/** Updates sparse user-edited field overrides relative to the current server snapshot. */
+/**
+ * Updates sparse user-edited field overrides relative to the current server snapshot.
+ * Preserves raw untrimmed input during controlled typing (so trailing spaces & cursor
+ * positions are never swallowed); trimming happens only in dirty/validation/submit checks.
+ */
 export function updateDraftFieldEdit(
   serverAlignment: Partial<ProjectAlignmentSpec>,
   currentEdits: Partial<ProjectAlignmentSpec>,
   field: ProjectAlignmentField,
   nextRawValue: string,
 ): Partial<ProjectAlignmentSpec> {
-  const serverVal = (serverAlignment[field] ?? "").trim();
-  if (nextRawValue.trim() === serverVal) {
+  const serverRaw = serverAlignment[field] ?? "";
+  if (nextRawValue === serverRaw) {
     if (!(field in currentEdits)) return currentEdits;
     const copy = { ...currentEdits };
     delete copy[field];
@@ -218,7 +234,7 @@ export function resolveAssistantPinnedScrollTop(el: HTMLElement): number {
   const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
   if (maxTop <= 0) return 0;
   const singleCard = el.querySelector<HTMLElement>(
-    '.asst-project-overview-strip.is-single-pending [data-testid="assistant-project-proxy-card"][data-active-panel="none"]',
+    '.asst-project-overview-strip.is-single-pending [data-testid="assistant-project-proxy-card"][data-active-panel="none"][data-more-open="false"]',
   );
   if (!singleCard) return maxTop;
   const scrollerRect = el.getBoundingClientRect();
