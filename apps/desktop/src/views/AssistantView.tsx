@@ -1371,11 +1371,14 @@ export function AssistantView({
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      if (items.length || busy) {
+      if ((items.length || busy) && resolveAssistantPinnedScrollTop(el) < Math.max(0, el.scrollHeight - el.clientHeight)) {
         pinScrollerInstant(el);
       } else {
         scrollIntentRef.current.programmaticScrollDepth += 1;
-        try { el.scrollTop = 0; lastThreadScrollTopRef.current = 0; } finally {
+        try {
+          el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+          lastThreadScrollTopRef.current = el.scrollTop;
+        } finally {
           queueMicrotask(() => { scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1); });
         }
       }
