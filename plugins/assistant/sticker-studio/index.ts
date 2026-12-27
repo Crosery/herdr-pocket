@@ -151,7 +151,7 @@ async function createSingleSticker(
     .join(", ");
 
   let fallbackReason: string | undefined;
-  if (!opts.preferLocalSvg && ctx.isPluginEnabled("image-gen")) {
+  if (!opts.preferLocalSvg && ctx.isPluginEnabled("image-gen") && ctx.isDependencyConfigured?.("image-gen") !== false) {
     try {
       const res = await ctx.invokePluginTool("image_generate", {
         prompt: composedPrompt,
@@ -176,7 +176,9 @@ async function createSingleSticker(
       }
     }
   } else if (!opts.preferLocalSvg) {
-    fallbackReason = "AI 生图插件未启用，已生成本地矢量表情兜底（启用并配置 AI 生图后自动切换真生图）";
+    fallbackReason = ctx.isPluginEnabled("image-gen")
+      ? "图片服务未配置，使用本地矢量表情兜底"
+      : "图片服务未启用，使用本地矢量表情兜底";
   }
 
   const svg = buildLocalFallbackStickerSvg({
@@ -427,24 +429,13 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
     },
   ],
   promptHint(ctx) {
-    const linked = ctx.isPluginEnabled("image-gen");
-    return linked
-      ? "sticker_create / sticker_pack_create / sticker_search_library（表情包工坊已联动 AI 生图：先查 sticker_search_library 零成本复用已有表情，需要新图时用 sticker_create 或 sticker_pack_create）"
-      : "sticker_create / sticker_pack_create / sticker_search_library（表情包工坊当前使用本地矢量表情兜底，启用 AI 生图后可自动升级为真生图表情）";
+    const status = ctx.isDependencyConfigured?.("image-gen") ? "图片参数已填，未联网验证，新图可能收费" : "仅本地矢量表情";
+    return "sticker_create / sticker_pack_create / sticker_search_library（" + status + "；先查表情库复用，明确说明生成方式）";
   },
   healthCheck(ctx) {
-    if (ctx.isPluginEnabled("image-gen")) {
-      return {
-        ok: true,
-        state: "ready",
-        message: "已就绪（已联动 AI 生图插件）",
-      };
-    }
-    return {
-      ok: true,
-      state: "ready",
-      message: "本地矢量表情兜底就绪（启用 AI 生图可解锁真生图）",
-    };
+    const cloud = !ctx.isPluginEnabled("image-gen") ? "图片服务未启用" :
+      ctx.isDependencyConfigured?.("image-gen") ? "图片服务参数已填，未联网验证" : "图片服务未配置";
+    return { ok: true, state: "ready", message: "本地矢量表情可用；" + cloud };
   },
 });
 

@@ -427,8 +427,8 @@ export function MobileAgentDetail({
           <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
             <Suspense
               fallback={
-                <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <XiaoyangOrb mood="working" size={56} />
+                <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)" }}>
+                  <Loader2 size={20} className="spin" aria-label="正在加载文件视图" />
                 </div>
               }
             >

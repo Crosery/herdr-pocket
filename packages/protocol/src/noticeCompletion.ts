@@ -1,5 +1,22 @@
 import type { Agent } from "./index.ts";
 
+/**
+ * Validate the counter only at the edge from the same owner's active work
+ * to done. hc counts finished turns, so a completion can itself increment
+ * the counter. Never use this rule to continue working or match a stop lease.
+ */
+export function isWorkCompletionTurn(
+  startTurn: Agent["turn"],
+  stop: Pick<Agent, "source" | "status" | "turn">,
+): boolean {
+  if (stop.status !== "done") return false;
+  const endTurn = stop.turn;
+  // A legacy source with no counter on either frame can still be timed.
+  if (startTurn === undefined || endTurn === undefined) return startTurn === endTurn;
+  if (!Number.isSafeInteger(startTurn) || !Number.isSafeInteger(endTurn) || startTurn < 0 || endTurn < 0) return false;
+  return endTurn === startTurn || (stop.source === "hc" && endTurn === startTurn + 1);
+}
+
 /** Completion evidence is added by the observing process, never inferred
  * from notification prose, the delivery clock or the current terminal. */
 interface StoppedRun {

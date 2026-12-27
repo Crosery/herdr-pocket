@@ -32,7 +32,7 @@ export interface GuardedTerminalBackend {
   }): Promise<GuardedIdleCloseResult["outcome"]>;
 }
 
-interface LiveTarget {
+export interface LiveTarget {
   agent: Agent;
   terminal: HcTerminal;
   activityRevision: number;
@@ -70,7 +70,7 @@ function request(p: GuardedIdleCloseRequest): Readonly<GuardedIdleCloseRequest> 
 
 type Eligible = { localId: string; createdAt: number; programPid: number; epoch: string };
 const stale = (): GuardedIdleCloseResult => ({ outcome: "staleTarget" });
-function check(current: LiveTarget | undefined, p: GuardedIdleCloseRequest): Eligible | GuardedIdleCloseResult {
+export function checkIdleTarget(current: LiveTarget | undefined, p: Omit<GuardedIdleCloseRequest, "operationId">): Eligible | GuardedIdleCloseResult {
   if (!current) return stale();
   const { agent: a, terminal: term, activityRevision } = current;
   const createdAt = term.created_ms;
@@ -140,7 +140,7 @@ export class GuardedIdleClose {
 
   private async close(p: GuardedIdleCloseRequest, from: string, adapter: GuardedTerminalBackend, signal: AbortSignal): Promise<GuardedIdleCloseResult> {
     this.control.authorize(from);
-    const first = check(this.control.live(p.agent), p);
+    const first = checkIdleTarget(this.control.live(p.agent), p);
     if ("outcome" in first) return first;
     let current: AtomicIdleSnapshot | null;
     try { current = await adapter.inspect(first.localId, signal); }
@@ -154,7 +154,7 @@ export class GuardedIdleClose {
     const unchanged = () => {
       if (signal.aborted) return false;
       try { this.control.authorize(from); } catch { return false; }
-      const last = check(this.control.live(p.agent), p);
+      const last = checkIdleTarget(this.control.live(p.agent), p);
       return this.control.backend() === adapter && "epoch" in last && last.epoch === first.epoch;
     };
     if (!unchanged()) return stale();

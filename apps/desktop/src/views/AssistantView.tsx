@@ -54,9 +54,10 @@ import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
 import {
   NEEDS_YOU_SOURCE_LABELS,
   botCollaborationStore,
-  computeAnchoredPopoverBox,
   openBotActivityPanel,
 } from "../lib/botCollaborationClient";
+import { toAnchoredPopoverStyle, useAnchoredPopoverPosition } from "../lib/anchoredPopover";
+import { resolveAssistantPinnedScrollTop } from "../lib/proxyCardState";
 import { openBotDirectSideSurface } from "../lib/botLifecycle";
 import {
   applyStartSuggestionDraft,
@@ -84,10 +85,10 @@ import { copyToClipboard } from "../lib/bridge";
 import { getActiveToken } from "../lib/relay";
 import { normalizeReasoningText, splitStableMarkdownPrefix, useSmoothStreamText } from "../lib/smoothStream";
 import {
-  ASSISTANT_MAX_ATTACHMENTS, buildAssistantMultimodalSubmission, createAttachmentFromDroppedText,
-  createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag, evictAssistantAttachmentBlobUrl,
-  getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl, prepareAssistantBrowserFiles,
-  revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
+  ASSISTANT_MAX_ATTACHMENTS, assistantAttachmentCacheStore, buildAssistantMultimodalSubmission,
+  createAttachmentFromDroppedText, createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag,
+  evictAssistantAttachmentBlobUrl, getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl,
+  prepareAssistantBrowserFiles, revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import {
@@ -261,8 +262,9 @@ export function AssistantView({
   const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId));
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
+  const driverTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
   const popoverPortalRef = useRef<HTMLDivElement>(null);
-  const [popoverBox, setPopoverBox] = useState<{ left: number; bottom: number; maxWidth: number } | null>(null);
 
   useEffect(() => { if (!assistantCfg && (link === "online" || isMockServer(server))) void loadAssistantConfig(); }, [assistantCfg, link, server]);
 
@@ -303,37 +305,16 @@ export function AssistantView({
     return () => { cancelled = true; };
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
-  useEffect(() => {
-    if (!driverMenuMode) { setPopoverBox(null); return; }
-    overlayStore.set((p) => ({ open: p.open + 1 }));
-    const updatePos = () => {
-      const rect = driverMenuRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      setPopoverBox(computeAnchoredPopoverBox(rect, driverMenuMode === "model" ? 476 : 268));
-    };
-    updatePos();
-    const onDocDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (!driverMenuRef.current?.contains(target) && !popoverPortalRef.current?.contains(target)) {
-        setDriverMenuMode(null);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDriverMenuMode(null); };
-    const onClosePopovers = () => setDriverMenuMode(null);
-    document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
-    window.addEventListener("resize", updatePos);
-    window.addEventListener("scroll", updatePos, true);
-    window.addEventListener("pocket:close-popovers", onClosePopovers);
-    return () => {
-      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
-      document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", updatePos);
-      window.removeEventListener("scroll", updatePos, true);
-      window.removeEventListener("pocket:close-popovers", onClosePopovers);
-    };
-  }, [driverMenuMode]);
+  const activePopoverAnchorRef = driverMenuMode === "thinking" ? effortTriggerRef : driverTriggerRef;
+  const popoverBox = useAnchoredPopoverPosition({
+    mode: driverMenuMode,
+    preferredWidth: driverMenuMode === "model" ? 476 : 268,
+    anchorRef: activePopoverAnchorRef,
+    containerRef: driverMenuRef,
+    portalRef: popoverPortalRef,
+    onClose: () => setDriverMenuMode(null),
+    onOverlayChange: (delta) => overlayStore.set((p) => ({ open: Math.max(0, p.open + delta) })),
+  });
 
   const primaryModelShort = useMemo(() => {
     const raw = primaryModel?.model || "";
@@ -1232,16 +1213,18 @@ export function AssistantView({
   const lastTouchYRef = useRef<number | null>(null);
 
   const pinScrollerInstant = useCallback((el: HTMLDivElement) => {
+    const target = resolveAssistantPinnedScrollTop(el);
+    if (Math.abs(el.scrollTop - target) <= 0.5) {
+      lastThreadScrollTopRef.current = el.scrollTop;
+      return;
+    }
     scrollIntentRef.current.programmaticScrollDepth += 1;
     try {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = target;
       lastThreadScrollTopRef.current = el.scrollTop;
     } finally {
       queueMicrotask(() => {
-        scrollIntentRef.current.programmaticScrollDepth = Math.max(
-          0,
-          scrollIntentRef.current.programmaticScrollDepth - 1,
-        );
+        scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1);
       });
     }
   }, []);
@@ -1272,7 +1255,7 @@ export function AssistantView({
       const timer = window.setTimeout(release, SMOOTH_SCROLL_SETTLE_MS);
       el.addEventListener("scrollend", release, { once: true });
       smoothScrollCleanupRef.current = release;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: resolveAssistantPinnedScrollTop(el), behavior: "smooth" });
     } else {
       pinScrollerInstant(el);
     }
@@ -1360,20 +1343,20 @@ export function AssistantView({
         scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
       }
     };
+    const onPreserveAnchor = () => { pinnedToBottomRef.current = false; };
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     el.addEventListener("keydown", onKeyDown);
+    el.addEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
     window.addEventListener("pointerup", stopScrollbarDrag, { passive: true });
     window.addEventListener("pointercancel", stopScrollbarDrag, { passive: true });
     window.addEventListener("blur", stopScrollbarDrag);
     return () => {
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("pointerdown", onPointerDown);
-      el.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("pointerup", stopScrollbarDrag);
-      window.removeEventListener("pointercancel", stopScrollbarDrag);
+      el.removeEventListener("touchstart", onTouchStart); el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("pointerdown", onPointerDown); el.removeEventListener("keydown", onKeyDown);
+      el.removeEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
+      window.removeEventListener("pointerup", stopScrollbarDrag); window.removeEventListener("pointercancel", stopScrollbarDrag);
       window.removeEventListener("blur", stopScrollbarDrag);
     };
   }, []);
@@ -1388,20 +1371,19 @@ export function AssistantView({
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      scrollIntentRef.current.programmaticScrollDepth += 1;
-      try {
-        el.scrollTop = items.length || busy ? el.scrollHeight : 0;
-        lastThreadScrollTopRef.current = el.scrollTop;
-      } finally {
-        queueMicrotask(() => {
-          scrollIntentRef.current.programmaticScrollDepth = Math.max(
-            0,
-            scrollIntentRef.current.programmaticScrollDepth - 1,
-          );
-        });
+      if ((items.length || busy) && resolveAssistantPinnedScrollTop(el) < Math.max(0, el.scrollHeight - el.clientHeight)) {
+        pinScrollerInstant(el);
+      } else {
+        scrollIntentRef.current.programmaticScrollDepth += 1;
+        try {
+          el.scrollTop = items.length || busy ? el.scrollHeight : 0;
+          lastThreadScrollTopRef.current = el.scrollTop;
+        } finally {
+          queueMicrotask(() => { scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1); });
+        }
       }
     }
-  }, [threadSig, hasThread, items.length, busy]);
+  }, [threadSig, hasThread, items.length, busy, pinScrollerInstant]);
 
   // Re-pin smoothly when streaming markdown, tool chains, images, composer growth, or window resize change layout.
   useEffect(() => {
@@ -1986,7 +1968,6 @@ export function AssistantView({
         data-stage-state={stageState.kind}
         data-testid="assistant-stage-lower"
       >
-      <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
       {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2059,6 +2040,7 @@ export function AssistantView({
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
                 }}
               />
+              <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
                 <AssistantReplyErrorRecoveryBar
                   executionMode={assistantCfg?.executionMode}
@@ -2086,20 +2068,6 @@ export function AssistantView({
           <div className="asst-scroll-bottom-sentinel" aria-hidden="true" />
         </div>
       </div>
-
-      {showJumpToLatest && !isStartLayout ? (
-        <div className="asst-jump-latest-wrap">
-          <button
-            type="button"
-            className="asst-jump-latest-btn"
-            data-testid="assistant-jump-latest"
-            onClick={() => scrollToLatest(true)}
-          >
-            <ArrowDown size={13} />
-            <span>{busy ? "回到最新进展" : "回到最新消息"}</span>
-          </button>
-        </div>
-      ) : null}
 
       {/* Folded Call Bar */}
       {inCall && !callExpanded ? (
@@ -2173,6 +2141,7 @@ export function AssistantView({
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
                 <div className="composer-model-combo" data-testid="assistant-composer-model-combo">
                   <button
+                    ref={driverTriggerRef}
                     type="button"
                     className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
                     data-testid="assistant-driver-switcher"
@@ -2237,6 +2206,7 @@ export function AssistantView({
                       normThinking === "ultra";
                     return (
                       <button
+                        ref={effortTriggerRef}
                         type="button"
                         data-testid="assistant-effort-switcher"
                         aria-haspopup="dialog"
@@ -2254,12 +2224,12 @@ export function AssistantView({
                   })() : null}
                 </div>
 
-                {effortMenuOpen && effectiveThinkingLevels.length > 0 && typeof document !== "undefined"
+                {effortMenuOpen && popoverBox && effectiveThinkingLevels.length > 0 && typeof document !== "undefined"
                   ? createPortal(
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
                           <EffortSliderControl
@@ -2295,12 +2265,12 @@ export function AssistantView({
                     )
                   : null}
 
-                {driverMenuOpen && typeof document !== "undefined"
+                {driverMenuOpen && popoverBox && typeof document !== "undefined"
                   ? createPortal(
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
                           <AssistantUnifiedModelPopover
@@ -2351,6 +2321,18 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
+              {showJumpToLatest && !isStartLayout ? (
+                <button
+                  type="button"
+                  className="asst-jump-latest-btn"
+                  data-testid="assistant-jump-latest"
+                  aria-label={busy ? "回到最新进展" : "回到最新消息"}
+                  title={busy ? "回到最新进展" : "回到最新消息"}
+                  onClick={() => scrollToLatest(true)}
+                >
+                  <ArrowDown size={15} aria-hidden="true" />
+                </button>
+              ) : null}
               {busy ? (
                 <>
                   {canSendNow ? (
@@ -2926,21 +2908,18 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   const server = settingsStore.use((s) => s.server);
+  const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
   const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
     const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
     if (imgs.length === 0) return [];
+    const token = getActiveToken(server);
     return imgs.map((att) => ({
-      id: att.id,
-      name: att.name,
-      mime: att.mime,
-      size: att.size,
-      width: att.width,
-      height: att.height,
-      src: getCachedAssistantAttachmentUrl(att, server) ?? undefined,
+      id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
+      src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
       loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
-      onEvictSrc: () => evictAssistantAttachmentBlobUrl(att, server),
+      onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
     }));
-  }, [item.attachments, server]);
+  }, [item.attachments, server, attachmentCacheEpoch]);
 
   const isUser = item.role === "user";
   const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
@@ -2990,7 +2969,7 @@ const AssistantBubble = memo(function AssistantBubble({
         </div>
       ) : null}
       {directImageItems.length > 0 ? (
-        <InlineImageStrip targets={[]} directItems={directImageItems} />
+        <InlineImageStrip targets={[]} directItems={directImageItems} cacheScope={`${server ?? ""}:${attachmentCacheEpoch}`} />
       ) : null}
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />

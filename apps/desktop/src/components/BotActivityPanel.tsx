@@ -11,8 +11,8 @@ import { PROJECT_BOT_DEFAULT_COLORS, type Agent, type BotRoleKind } from "@herdr
 import { canUseChatUi } from "../shell/agentInfo";
 import {
   BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS,
-  botCollaborationStore, buildSpaceBindingChoices, closeBotActivityPanel, loadBotRooms, loadNeedsYouSnapshot,
-  matchLiveAgentsForBot, openBotActivityPanel, setBotActivityPanelTab, type NeedsYouItem,
+  botCollaborationStore, buildBotBindingPatch, buildSpaceBindingChoices, closeBotActivityPanel, loadBotRooms, loadNeedsYouSnapshot,
+  matchBotSpaceBindingChoice, matchLiveAgentsForBot, openBotActivityPanel, setBotActivityPanelTab, type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import { listProjectItems, loadProjectBotOverview, openProjectBotDrawer, projectBotStore, updateProjectBot, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { agentSpace, liveStore } from "../lib/store";
@@ -103,6 +103,7 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
   const [editRepoPath, setEditRepoPath] = useState("");
   const [editSoul, setEditSoul] = useState("");
   const [editAdvisor, setEditAdvisor] = useState(true);
+  const [editBindingDirty, setEditBindingDirty] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
@@ -123,8 +124,9 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
     setEditRepoPath(focusedBot.repoPath || "");
     setEditSoul(focusedBot.soulSummary || "");
     setEditAdvisor(focusedBot.advisorEnabled !== false);
-    const matched = spaceChoices.find((c) => (focusedBot.spaceId && c.spaceId === focusedBot.spaceId && (!focusedBot.deviceId || c.deviceId === focusedBot.deviceId)) || (focusedBot.repoPath && c.repoPath === focusedBot.repoPath));
+    const matched = matchBotSpaceBindingChoice(focusedBot, spaceChoices);
     setEditBinding(matched ? matched.value : CUSTOM_SPACE_BINDING_VALUE);
+    setEditBindingDirty(false);
   }, [focusedBot, settingsOpen, spaceChoices]);
 
   const botNeedsYouItems = useMemo(() => {
@@ -180,16 +182,14 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
 
   const handleSaveInlineSettings = async () => {
     if (!focusedBot) return;
-    if (!editName.trim() || !editRepoPath.trim()) { toast("请填写助理名称与空间路径", true); return; }
+    if (!editName.trim() || (editBindingDirty && !editRepoPath.trim())) { toast("请填写助理名称与空间路径", true); return; }
     setSavingSettings(true);
     try {
       const choice = spaceChoices.find((c) => c.value === editBinding);
       await updateProjectBot(focusedBot.projectId, {
-        name: editName.trim(), repoPath: editRepoPath.trim(), roleKind: editRoleKind, specialty: editSpecialty.trim(),
+        name: editName.trim(), roleKind: editRoleKind, specialty: editSpecialty.trim(),
         color: editColor, soulSummary: editSoul.trim(), advisorEnabled: editAdvisor,
-        ...(choice && choice.value !== CUSTOM_SPACE_BINDING_VALUE
-          ? { deviceId: choice.deviceId, spaceId: choice.spaceId, spaceName: choice.spaceName, boundAgentKey: choice.boundAgentKey }
-          : {}),
+        ...buildBotBindingPatch({ mode: "update", choice, repoPath: editRepoPath, bindingChanged: editBindingDirty }),
       });
       setSettingsOpen(false);
       toast(`已更新「${editName.trim()}」的设置`);
@@ -252,8 +252,8 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 }}>
                   <PocketInput value={editName} placeholder="助理名称" onChange={(e) => setEditName(e.target.value)} />
-                  <PocketSelect size="sm" ariaLabel="绑定空间" value={editBinding} options={spaceSelectOptions} onValueChange={(v) => { setEditBinding(v); const hit = spaceChoices.find((c) => c.value === v); if (hit && v !== CUSTOM_SPACE_BINDING_VALUE) setEditRepoPath(hit.repoPath); }} />
-                  <PocketInput mono value={editRepoPath} placeholder="空间路径" onChange={(e) => setEditRepoPath(e.target.value)} />
+                  <PocketSelect size="sm" ariaLabel="绑定空间" value={editBinding} options={spaceSelectOptions} onValueChange={(v) => { setEditBinding(v); setEditBindingDirty(true); const hit = spaceChoices.find((c) => c.value === v); if (hit && v !== CUSTOM_SPACE_BINDING_VALUE) setEditRepoPath(hit.repoPath); }} />
+                  <PocketInput mono value={editRepoPath} placeholder="空间路径" onChange={(e) => { const next = e.target.value; setEditRepoPath(next); setEditBindingDirty(true); const cur = spaceChoices.find((c) => c.value === editBinding); if (cur && cur.value !== CUSTOM_SPACE_BINDING_VALUE && cur.repoPath && cur.repoPath !== next) setEditBinding(CUSTOM_SPACE_BINDING_VALUE); }} />
                   <PocketInput value={editSpecialty} placeholder="擅长方向" onChange={(e) => setEditSpecialty(e.target.value)} />
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

@@ -11,6 +11,8 @@ import {
 } from "./botCollaborationRooms.ts";
 
 export interface BotExecution {
+  /** A single confirmed delivery. Generic approval can never relaunch it. */
+  origin?: "owner_project_handoff";
   runId: string;
   replyId: string;
   requestId?: string;

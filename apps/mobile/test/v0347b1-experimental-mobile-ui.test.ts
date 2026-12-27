@@ -29,6 +29,7 @@ const HOST_KEY = "__HP_EXP_MOB_TEST_HOST__";
 const RELAY_LOG_KEY = "__HP_EXP_MOB_RELAY_LOG__";
 const QUERY_MAP_KEY = "__HP_EXP_MOB_QUERY_MAP__";
 const ROUTER_LOG_KEY = "__HP_EXP_MOB_ROUTER_LOG__";
+const VIEWPORT_W_KEY = "__HP_EXP_MOB_VIEWPORT_W__";
 const host = createInteractiveReactHost();
 const relayLog: Array<{ to: string; method: string; params: Record<string, unknown> }> = [];
 const queryMap = new Map<string, unknown>();
@@ -40,6 +41,7 @@ g[HOST_KEY] = host;
 g[RELAY_LOG_KEY] = relayLog;
 g[QUERY_MAP_KEY] = queryMap;
 g[ROUTER_LOG_KEY] = routerLog;
+g[VIEWPORT_W_KEY] = 390;
 g.__HP_EXP_ASYNC__ = memAsync;
 
 const NS = "hp-exp-mob-v0347b1";
@@ -97,8 +99,8 @@ installMobileTsxHooks({
       export const Platform = { OS: "ios", Version: 18, select: (m) => m.ios ?? m.default, constants: {} };
       export const AppState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
       export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s, flatten: (s) => (Array.isArray(s) ? Object.assign({}, ...s.filter(Boolean)) : s || {}) };
-      export const Dimensions = { get: () => ({ width: 390, height: 844 }) };
-      export function useWindowDimensions() { return { width: 390, height: 844 }; }
+      export const Dimensions = { get: () => ({ width: Number(globalThis.${VIEWPORT_W_KEY} ?? 390), height: 844 }) };
+      export function useWindowDimensions() { return { width: Number(globalThis.${VIEWPORT_W_KEY} ?? 390), height: 844 }; }
       export const Linking = { openURL: async () => true, canOpenURL: async () => true };
       export const PermissionsAndroid = { PERMISSIONS: { POST_NOTIFICATIONS: "POST_NOTIFICATIONS", RECORD_AUDIO: "RECORD_AUDIO" }, RESULTS: { GRANTED: "granted" }, request: async () => "granted" };
       export const AccessibilityInfo = { isReduceMotionEnabled: async () => false, addEventListener: () => ({ remove() {} }) };
@@ -702,62 +704,94 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
       assertCleanRenderedText("ExperimentalAssistantHub workspace sheet", wsText);
     }
 
-    // Real compiled ExperimentalSessionChrome render across Light & Dark
+    // Real compiled ExperimentalSessionChrome render across 390dp phone compact & 768dp wide × Light & Dark
     const RenderChrome = chromeMod.ExperimentalSessionChrome as unknown as (props: Record<string, unknown>) => unknown;
-    for (const dark of [false, true]) {
-      host.reset();
-      host.setDark(dark);
-      routerLog.length = 0;
-      const tabSelections: string[] = [];
-      const baseChromeProps = {
-        agent: byHost.h1![0]!,
-        tab: "chat",
-        chatAllowed: true,
-        padLeft: 16,
-        padRight: 16,
-        topInset: 47,
-        hostName: "Mac Studio",
-        runtimeTotal: 2,
-        portalCount: 1,
-        switcherCount: 3,
-        switcherA11y: "切换会话",
-        onSelectTab: (next: string) => { tabSelections.push(next); },
-        onOpenPortals: () => {},
-        onTriggerComposerCommand: () => {},
-      };
-      const tree = host.render(RenderChrome, baseChromeProps);
-      const modeToggle = findNodes(tree, (n) => n.props.testID === "experimental-mode-toggle")[0];
-      const nextReplyPill = findNodes(tree, (n) => n.props.testID === "experimental-next-reply-pill")[0];
-      assert.ok(modeToggle, "ExperimentalSessionChrome must render testID='experimental-mode-toggle'");
-      assert.ok(nextReplyPill, "ExperimentalSessionChrome must render testID='experimental-next-reply-pill'");
-      assert.ok(collectText([modeToggle]).includes("终端"));
-      assert.ok(collectText([nextReplyPill]).includes("新回复"));
-      assertCleanRenderedText("ExperimentalSessionChrome", collectText(tree));
+    try {
+      for (const viewportWidth of [390, 768]) {
+        g[VIEWPORT_W_KEY] = viewportWidth;
+        for (const dark of [false, true]) {
+          host.reset();
+          host.setDark(dark);
+          routerLog.length = 0;
+          const tabSelections: string[] = [];
+          const baseChromeProps = {
+            agent: byHost.h1![0]!,
+            tab: "chat",
+            chatAllowed: true,
+            padLeft: 16,
+            padRight: 16,
+            topInset: 47,
+            hostName: "Mac Studio",
+            runtimeTotal: 2,
+            portalCount: 1,
+            switcherCount: 3,
+            switcherA11y: "切换会话",
+            onSelectTab: (next: string) => { tabSelections.push(next); },
+            onOpenPortals: () => {},
+            onTriggerComposerCommand: () => {},
+          };
+          const tree = host.render(RenderChrome, baseChromeProps);
+          const titleBtn = findNodes(tree, (n) => n.props.testID === "experimental-session-title-btn")[0];
+          const modeToggle = findNodes(tree, (n) => n.props.testID === "experimental-mode-toggle")[0];
+          const nextReplyPill = findNodes(tree, (n) => n.props.testID === "experimental-next-reply-pill")[0];
+          assert.ok(titleBtn, "ExperimentalSessionChrome must render testID='experimental-session-title-btn'");
+          assert.ok(modeToggle, "ExperimentalSessionChrome must render testID='experimental-mode-toggle'");
+          assert.ok(nextReplyPill, "ExperimentalSessionChrome must render testID='experimental-next-reply-pill'");
+          const avatarNode = findNodes([titleBtn], (n) => n.tag === "HarnessAvatar")[0];
+          assert.ok(avatarNode, "ExperimentalSessionChrome must keep 20dp HarnessAvatar in title zone");
+          assert.equal(avatarNode.props.size, 20);
+          assert.equal(avatarNode.props.harness, byHost.h1![0]!.harness);
+          assert.equal(avatarNode.props.isShell, byHost.h1![0]!.isShell);
 
-      // Click 1-tap 对话 <-> 终端 toggle
-      (modeToggle.props.onPress as () => void)();
-      assert.deepEqual(tabSelections, ["terminal"]);
-      const termTree = host.render(RenderChrome, { ...baseChromeProps, tab: "terminal" });
-      const termToggle = findNodes(termTree, (n) => n.props.testID === "experimental-mode-toggle")[0];
-      assert.ok(collectText([termToggle!]).includes("对话"));
-      (termToggle!.props.onPress as () => void)();
-      assert.deepEqual(tabSelections, ["terminal", "chat"]);
+          if (viewportWidth >= 768) {
+            assert.ok(collectText([modeToggle]).includes("终端"));
+            assert.ok(collectText([nextReplyPill]).includes("新回复"));
+          } else {
+            assert.equal(collectText([modeToggle]).includes("终端"), false, "390dp yields 终端 label without hidden text shell");
+            assert.equal(modeToggle.props.accessibilityLabel, "切到终端视图");
+            assert.ok(findNodes([modeToggle], (n) => n.tag === "MaterialCommunityIcons" && n.props.name === "console").length >= 1);
+            assert.equal(collectText([nextReplyPill]).includes("新回复"), false, "390dp yields 新回复 label without hidden text shell");
+            assert.ok(String(nextReplyPill.props.accessibilityLabel ?? "").includes("跳转到新回复"));
+            assert.ok(findNodes([nextReplyPill], (n) => n.tag === "MaterialCommunityIcons" && n.props.name === "message-reply-text-outline").length >= 1);
+            assert.ok(findNodes([nextReplyPill], (n) => n.props.testID === "experimental-next-reply-dot").length === 1);
+          }
+          assertCleanRenderedText("ExperimentalSessionChrome", collectText(tree));
 
-      // Click 新回复 quick-jump pill -> router.replace to blk-1
-      (nextReplyPill.props.onPress as () => void)();
-      assert.ok(
-        routerLog.some((e) => e.method === "replace" && (e.target as { params?: { key?: string } })?.params?.key === encodeURIComponent("blk-1")),
-        "clicking 新回复 pill must jump to highest-priority blocked sibling session",
-      );
+          // Click 1-tap 对话 <-> 终端 toggle
+          (modeToggle.props.onPress as () => void)();
+          assert.deepEqual(tabSelections, ["terminal"]);
+          const termTree = host.render(RenderChrome, { ...baseChromeProps, tab: "terminal" });
+          const termToggle = findNodes(termTree, (n) => n.props.testID === "experimental-mode-toggle")[0];
+          assert.ok(termToggle);
+          if (viewportWidth >= 768) {
+            assert.ok(collectText([termToggle]).includes("对话"));
+          } else {
+            assert.equal(collectText([termToggle]).includes("对话"), false, "390dp yields 对话 label without hidden text shell");
+            assert.equal(termToggle.props.accessibilityLabel, "切回对话视图");
+            assert.ok(findNodes([termToggle], (n) => n.tag === "MaterialCommunityIcons" && n.props.name === "message-text-outline").length >= 1);
+          }
+          (termToggle.props.onPress as () => void)();
+          assert.deepEqual(tabSelections, ["terminal", "chat"]);
 
-      // Click Workspace Drawer button -> opens PocketSheet with clean actions
-      const drawerBtn = findNodes(tree, (n) => n.props.testID === "experimental-workspace-drawer-btn")[0];
-      assert.ok(drawerBtn);
-      (drawerBtn.props.onPress as () => void)();
-      const drawerTree = host.render(RenderChrome, baseChromeProps);
-      const drawerText = collectText(drawerTree);
-      assert.ok(drawerText.includes("工作区与会话") && drawerText.includes("文件与代码") && drawerText.includes("Git 与变更") && drawerText.includes("结束会话"));
-      assertCleanRenderedText("ExperimentalSessionChrome drawer", drawerText);
+          // Click 新回复 quick-jump pill -> router.replace to blk-1
+          (nextReplyPill.props.onPress as () => void)();
+          assert.ok(
+            routerLog.some((e) => e.method === "replace" && (e.target as { params?: { key?: string } })?.params?.key === encodeURIComponent("blk-1")),
+            "clicking 新回复 pill must jump to highest-priority blocked sibling session",
+          );
+
+          // Click Workspace Drawer button -> opens PocketSheet with clean actions
+          const drawerBtn = findNodes(tree, (n) => n.props.testID === "experimental-workspace-drawer-btn")[0];
+          assert.ok(drawerBtn);
+          (drawerBtn.props.onPress as () => void)();
+          const drawerTree = host.render(RenderChrome, baseChromeProps);
+          const drawerText = collectText(drawerTree);
+          assert.ok(drawerText.includes("工作区与会话") && drawerText.includes("文件与代码") && drawerText.includes("Git 与变更") && drawerText.includes("结束会话"));
+          assertCleanRenderedText("ExperimentalSessionChrome drawer", drawerText);
+        }
+      }
+    } finally {
+      g[VIEWPORT_W_KEY] = 390;
     }
   });
 

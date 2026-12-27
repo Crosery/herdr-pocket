@@ -9,6 +9,7 @@
  * - Hard `<= 900` char prompt budget under 200-model stress + full Relay REST routes (`/models`, `/learning`, `/config`)
  */
 import assert from "node:assert/strict";
+import { readImageEditUpload } from "./imageUploadFixture.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -401,7 +402,7 @@ describe("Track 4: Dynamic Plugin Model Catalog, SWR Sync & Usage-Driven Capabil
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/images/edits") {
-        const body = await readBodyJson(req);
+        const body = await readImageEditUpload(req, "gpt-image-1", Buffer.from(VALID_1X1_PNG_BASE64, "base64"));
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: `model ${String(body.model)} edits not supported` }));
         return;

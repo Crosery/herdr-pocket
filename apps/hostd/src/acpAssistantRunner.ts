@@ -1,3 +1,7 @@
+import {
+  completedSessionRecord, Failure, reasonOf, recoveryReason, resumeFailure, rpcFailure,
+  savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease,
+} from "./acpRecovery.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -366,6 +370,7 @@ export interface AcpRunnerDeps {
   limits?: Partial<Limits>;
   sessions?: readonly AcpSavedSession[];
   onSessionsChange?: (sessions: AcpSavedSession[]) => void;
+  onResumeFailure?: (diagnostic: ResumeDiagnostic) => void;
   onCatalogUpdate?: (info: AcpHarnessInfo) => void;
 }
 export interface AcpToolStep {
@@ -401,6 +406,7 @@ export interface AcpSessionRequest {
   signal?: AbortSignal;
 }
 export interface AcpPromptRequest extends AcpSessionRequest {
+  recoveryContext?: string;
   prompt: string;
   images?: readonly AcpPromptImageBlock[];
   fallbacks?: readonly AcpFallbackCandidate[];
@@ -439,9 +445,9 @@ export type AcpPromptResult = {
   usedModel?: string;
   usedEffort?: string;
   selectionWarning?: string;
-  /** True when hostd rotated a handoff-requested or over-budget auto-resumed ACP session into a fresh `session/new`. */
+  /** True when the host rotated or recovered a saved session before prompting. */
   sessionRotated?: boolean;
-  /** Machine-readable reason for session rotation (`relay_handoff` | `session_budget_exceeded`). */
+  /** Machine-readable reason for session rotation. */
   sessionRotationReason?: string;
 } & (
   | { ok: true; sessionId: string; usedHarness: AcpHarnessId; stopReason: string }
@@ -463,30 +469,6 @@ function remember<V>(map: Map<string, V>, key: string, value: V, max: number) {
   if (map.size > max) map.delete(map.keys().next().value!);
 }
 
-// Never surface raw RPC data, process errors, argv or stderr as failure text.
-class Failure extends Error {
-  readonly reason: AcpFailureReason;
-  readonly code?: number;
-  constructor(reason: AcpFailureReason, code?: number) {
-    super(reason);
-    this.reason = reason;
-    this.code = code;
-  }
-}
-function reasonOf(error: unknown): AcpFailureReason { return error instanceof Failure ? error.reason : "rpc_error"; }
-function rpcFailure(error: Json): Failure {
-  const code = typeof error.code === "number" ? error.code : undefined;
-  const data = object(error.data);
-  const details = [code, error.message, data.code, data.status, data.message, data.type, string(error.data)]
-    .filter((v) => typeof v === "string" || typeof v === "number").join(" ");
-  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) return new Failure("rate_limit", code);
-  if (/quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details)) return new Failure("quota", code);
-  if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
-  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported) model/i.test(details)) return new Failure("model_unavailable", code);
-  if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required/i.test(details)) return new Failure("auth_required", code);
-  if (/\b50[0234]\b|overloaded|service unavailable/i.test(details)) return new Failure("upstream_unavailable", code);
-  return new Failure("rpc_error", code);
-}
 const RETRYABLE = new Set<AcpFailureReason>([
   "rate_limit", "quota", "timeout", "first_token_timeout", "model_unavailable", "harness_unavailable",
   "process_exit", "auth_required", "upstream_unavailable", "tool_loop",
@@ -1335,6 +1317,7 @@ async function launch(
 
 interface Pending {
   id: number;
+  sessionId?: string;
   method: string;
   finish: (error?: Failure, value?: Json) => void;
 }
@@ -1458,10 +1441,11 @@ class AcpWire {
         this.onEvent?.(msg.method, object(msg.params), id);
       } else if (this.pending && id === this.pending.id) {
         this.lastReplyWasPrompt = this.pending.method === "session/prompt";
-        if (msg.error !== undefined) this.pending.finish(rpcFailure(object(msg.error)));
+        if (msg.error !== undefined && msg.result !== undefined) this.pending.finish(new Failure("protocol_error"));
+        else if (msg.error !== undefined) this.pending.finish(rpcFailure(object(msg.error), this.pending.method, this.pending.sessionId));
         else if ((this.pending.method === "session/load" || this.pending.method === "session/resume") &&
                  (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
-          this.pending.finish(new Failure("resume_failed"));
+          this.pending.finish(resumeFailure(this.pending.method, "invalid_reply"));
         } else if ((this.pending.method === "session/set_model" || this.pending.method === "session/set_config_option") &&
                    (!msg.result || typeof msg.result !== "object" || Array.isArray(msg.result))) {
           this.pending.finish(new Failure("protocol_error"));
@@ -1510,7 +1494,7 @@ class AcpWire {
         if (settled || timer) return;
         timer = setTimeout(() => this.interrupt("timeout", string(params.sessionId)), timeoutMs);
       };
-      this.pending = { id, method, finish: (error, value) => {
+      this.pending = { id, method, sessionId: string(params.sessionId), finish: (error, value) => {
         settled = true;
         cancelSpawnHook();
         if (timer) clearTimeout(timer);
@@ -2315,24 +2299,25 @@ class AcpSession {
     const revision = this.configRevision;
     let data: Json;
     if (sessionId !== undefined) {
-      if (!string(sessionId) || (!this.canLoad && !this.canResume)) throw new Failure("resume_failed");
+      if (!string(sessionId)) throw new Failure("invalid_request");
+      if (!this.canLoad && !this.canResume) throw resumeFailure("capabilities", "unsupported");
+      let method: "session/load" | "session/resume" = this.canLoad ? "session/load" : "session/resume";
       this.loadingReplay = true;
       this.loadReplayBytes = 0;
       this.loadReplayImages = 0;
       try {
-        if (this.canLoad) {
-          data = await this.wire.call("session/load", params, signal, timeoutMs).catch((error: unknown) => {
-            if (error instanceof Failure && error.code === METHOD_NOT_FOUND && this.canResume) return this.wire.call("session/resume", params, signal, timeoutMs);
-            throw error;
-          });
-        } else data = await this.wire.call("session/resume", params, signal, timeoutMs);
-      } catch (error) {
-        if (reasonOf(error) === "rpc_error") throw new Failure("resume_failed");
-        throw error;
+        try {
+          data = await this.wire.call(method, params, signal, timeoutMs);
+        } catch (error) {
+          if (method !== "session/load" || !(error instanceof Failure) ||
+              error.resume?.issue !== "unsupported" || !this.canResume) throw error;
+          method = "session/resume";
+          data = await this.wire.call(method, params, signal, timeoutMs);
+        }
       } finally {
         this.loadingReplay = false;
       }
-      if (data.sessionId !== undefined && data.sessionId !== sessionId) throw new Failure("resume_failed");
+      if (data.sessionId !== undefined && data.sessionId !== sessionId) throw resumeFailure(method, "different_session");
       this.sessionId = sessionId;
     } else {
       this.loadReplayBytes = 0;
@@ -3484,14 +3469,21 @@ export class AcpAssistantRunner {
     return probed?.models ?? [];
   }
 
-  private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal) {
+  private savedLease(key: string) {
+    return savedSessionLease(this.sessions, key,
+      entry => remember(this.sessions, key, entry, this.limits.maxCacheEntries),
+      () => this.deps.onSessionsChange?.(this.snapshotSessions()));
+  }
+
+  private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal, lease?: SavedSessionLease) {
     const { harness, sessionKey } = request;
     const cwd = resolve(request.cwd ?? process.cwd());
     const config = this.adapters.get(harness);
     if (!config) throw new Failure("harness_unavailable");
-    const key = savedKey({ cwd, sessionKey, harness });
+    lease ??= this.savedLease(savedKey({ cwd, sessionKey, harness }));
     const forceNew = request.forceNewSession === true && !request.sessionId;
-    const sessionId = forceNew ? undefined : (request.sessionId ?? this.sessions.get(key)?.sessionId);
+    const observed = lease.check();
+    const sessionId = forceNew ? undefined : (request.sessionId ?? observed?.sessionId);
     const isolateNativeTools = shouldIsolateNativeToolsForHarness(harness, request.disableNativeTools);
     let session = slot.session;
     if (
@@ -3536,31 +3528,29 @@ export class AcpAssistantRunner {
       );
       slot.session = session;
       await session.initialize(signal);
-      await session.open(signal, sessionId, request.system);
+      try {
+        await session.open(signal, sessionId, request.system);
+      } catch (error) {
+        if (error instanceof Failure && error.resume) this.deps.onResumeFailure?.(error.resume);
+        throw error;
+      }
+      if (signal.aborted) throw new Failure("cancelled");
+      lease.check();
       this.absorbLiveSessionCatalog(config, cwd, session);
       if (session.canLoad || session.canResume) {
-        const existing = this.sessions.get(key);
-        const sameSession = existing?.sessionId === session.sessionId!;
-        const observedBytes = Math.max(sameSession ? (existing?.approxBytes ?? 0) : 0, session.loadReplayBytes);
-        const observedImages = Math.max(sameSession ? (existing?.imageCount ?? 0) : 0, session.loadReplayImages);
-        remember(
-          this.sessions,
-          key,
-          {
-            ...(sameSession && existing ? existing : {}),
-            cwd,
-            harness,
-            sessionKey,
-            sessionId: session.sessionId!,
-            ...(observedBytes > 0 ? { approxBytes: observedBytes } : {}),
-            ...(observedImages > 0 ? { imageCount: observedImages } : {}),
-          },
-          this.limits.maxCacheEntries,
-        );
-        this.deps.onSessionsChange?.(this.snapshotSessions());
+        const prior = observed?.sessionId === session.sessionId ? observed : undefined;
+        const replayBytes = Math.max(prior?.approxBytes ?? 0, session.loadReplayBytes);
+        const replayImages = Math.max(prior?.imageCount ?? 0, session.loadReplayImages);
+        lease.replace({
+          ...prior, cwd, harness, sessionKey, sessionId: session.sessionId!,
+          ...(replayBytes > 0 ? { approxBytes: replayBytes } : {}),
+          ...(replayImages > 0 ? { imageCount: replayImages } : {}),
+        });
       }
     }
+    lease.check();
     await session.configure(request, signal);
+    lease.check();
     this.absorbLiveSessionCatalog(config, cwd, session);
     return session;
   }
@@ -3648,7 +3638,8 @@ export class AcpAssistantRunner {
           };
           const explicitSessionId = candidate.harness === request.harness ? request.sessionId : undefined;
           const candidateSavedKey = savedKey({ cwd, sessionKey: request.sessionKey, harness: candidate.harness });
-          const existingSaved = !explicitSessionId ? this.sessions.get(candidateSavedKey) : undefined;
+          const lease = this.savedLease(candidateSavedKey);
+          const existingSaved = !explicitSessionId ? lease.check() : undefined;
           const sessionBudget = resolveAcpSessionBudget(request.sessionKey, this.limits);
           const budgetExceeded =
             Boolean(existingSaved) &&
@@ -3664,19 +3655,27 @@ export class AcpAssistantRunner {
               await slot.session.close();
               delete slot.session;
             }
-            if (this.sessions.delete(candidateSavedKey)) {
-              this.deps.onSessionsChange?.(this.snapshotSessions());
-            }
+            if (signal.aborted) return failure("cancelled");
+            lease.replace();
           }
-          let hadAutoLoadedSession = !explicitSessionId && !shouldRotate && this.sessions.has(candidateSavedKey);
+          let hadAutoLoadedSession = !shouldRotate && !!existingSaved;
           try {
-            let session = await this.attach(slot, {
-              ...request,
-              ...candidate,
-              cwd,
-              sessionId: explicitSessionId,
-              forceNewSession: shouldRotate,
-            }, signal);
+            const target = { ...request, ...candidate, cwd, sessionId: explicitSessionId, forceNewSession: shouldRotate };
+            let session: AcpSession;
+            try {
+              session = await this.attach(slot, target, signal, lease);
+            } catch (error) {
+              const reason = recoveryReason(error);
+              if (!reason || !hadAutoLoadedSession || !lease.current() || request.sessionId || signal.aborted || turn.unsafeToRetry) throw error;
+              await slot.session?.close();
+              delete slot.session;
+              if (signal.aborted) throw error;
+              lease.replace();
+              hadAutoLoadedSession = false;
+              shouldRotate = true;
+              sessionRotationReason = reason;
+              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease);
+            }
             // If an auto-resumed legacy session replayed more bytes/images than allowed for this sessionKey,
             // evict it right away and open a clean session/new before prompting.
             if (
@@ -3690,49 +3689,26 @@ export class AcpAssistantRunner {
               hadAutoLoadedSession = false;
               await session.close();
               delete slot.session;
-              if (this.sessions.delete(candidateSavedKey)) {
-                this.deps.onSessionsChange?.(this.snapshotSessions());
-              }
-              session = await this.attach(slot, {
-                ...request,
-                ...candidate,
-                cwd,
-                sessionId: undefined,
-                forceNewSession: true,
-              }, signal);
+              if (signal.aborted) throw new Failure("cancelled");
+              lease.replace();
+              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease);
+            }
+            if (shouldRotate && !request.forceNewSession && candidate.harness === request.harness) {
+              turn.request = withRecoveryContext(request);
             }
             notify({ type: "ready" });
+            lease.check();
             const stopReason = await session.prompt(turn, signal);
             const activeCfg = this.adapters.get(candidate.harness);
             if (activeCfg) this.absorbLiveSessionCatalog(activeCfg, cwd, session);
             // Update persisted ACP session volume telemetry so future turns auto-rotate before bloat stalls.
-            if (session.canLoad || session.canResume) {
-              const prev = this.sessions.get(candidateSavedKey);
-              const promptImageBytes = (request.images ?? []).reduce(
-                (acc, img) => acc + Buffer.byteLength(img.data ?? "", "utf8"),
-                0,
+            if ((session.canLoad || session.canResume) && lease.current()) {
+              const prev = lease.check();
+              const record = completedSessionRecord(
+                { cwd, harness: candidate.harness, sessionKey: request.sessionKey, sessionId: session.sessionId! },
+                prev, turn.request, turn.text, this.now(),
               );
-              const deltaBytes =
-                Buffer.byteLength(request.prompt, "utf8") +
-                Buffer.byteLength(turn.text, "utf8") +
-                promptImageBytes;
-              const sameSession = prev?.sessionId === session.sessionId!;
-              remember(
-                this.sessions,
-                candidateSavedKey,
-                {
-                  cwd,
-                  harness: candidate.harness,
-                  sessionKey: request.sessionKey,
-                  sessionId: session.sessionId!,
-                  approxBytes: (sameSession ? (prev?.approxBytes ?? 0) : 0) + deltaBytes,
-                  imageCount: (sameSession ? (prev?.imageCount ?? 0) : 0) + (request.images?.length ?? 0),
-                  turnCount: (sameSession ? (prev?.turnCount ?? 0) : 0) + 1,
-                  updatedAt: this.now(),
-                },
-                this.limits.maxCacheEntries,
-              );
-              this.deps.onSessionsChange?.(this.snapshotSessions());
+              lease.replace(record);
             }
             attempted.push({ ...candidate, status: "ok" });
             notify({ type: "done" });
@@ -3760,10 +3736,8 @@ export class AcpAssistantRunner {
             if (
               hadAutoLoadedSession &&
               (reason === "first_token_timeout" || reason === "timeout") &&
-              this.sessions.delete(candidateSavedKey)
-            ) {
-              this.deps.onSessionsChange?.(this.snapshotSessions());
-            }
+              lease.current()
+            ) lease.replace();
             const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
             if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
             if (!NO_COOLDOWN_RETRYABLE_REASONS.has(reason)) {

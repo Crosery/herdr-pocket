@@ -1,5 +1,4 @@
-import * as protocol from "@herdr-pocket/protocol";
-import type { Agent } from "@herdr-pocket/protocol";
+import { isSubagentLikeAgent as sharedIsSubagentLikeAgent, isWorkCompletionTurn, type Agent } from "@herdr-pocket/protocol";
 import { findAgent, settingsStore, type AppSettings } from "./store";
 
 export type AlertSoundCategory = "blocked" | "done" | "error";
@@ -57,39 +56,12 @@ const MAX_PERSISTED_ENTRIES = 200;
 const KEY_SEP = "\u001f";
 export const SOUND_EVENT_GATE_STORAGE_KEY = "pocket.sound.event-gate.v1";
 
-const SUBAGENT_LABEL_RE = /\b(?:subagent|sub-agent|swarm-worker)\b|^swarm-[a-z0-9][a-z0-9._-]*|子代理|子\s*Agent/i;
-const SUBAGENT_ROLE_RE = /\b(?:subagent|sub-agent|swarm-worker|worker|helper)\b/i;
-const SUBAGENT_SESSION_MARKER_RE = /(?:^|:)(?:subagent|sub)(?::|$)|^agy-swarm-/i;
-const SUBAGENT_PATH_RE = /(?:^|[\\/])(?:subagents|worktrees[\\/][^\\/]+[\\/]swarm-)/i;
-
-type ProtocolWithSubagentHelper = { isSubagentLikeAgent?: (agent: SubagentAgentInput) => boolean };
-
 /**
  * Deterministic structural detector for subagent / swarm worker sessions whose routine completions
- * must not spam user audio alerts. Delegates to `@herdr-pocket/protocol` when exported at runtime.
+ * must not spam user audio alerts. Delegates directly to `@herdr-pocket/protocol`.
  */
 export function isSubagentLikeAgent(agent: SubagentAgentInput): boolean {
-  const shared = (protocol as ProtocolWithSubagentHelper).isSubagentLikeAgent;
-  if (typeof shared === "function") return shared(agent);
-  if (!agent) return false;
-  if (agent.isSubagent === true) return true;
-  for (const parentRef of [agent.parent, agent.parentAgentKey, agent.parentSessionKey]) {
-    if (typeof parentRef === "string" && parentRef.trim().length > 0) return true;
-  }
-  if (typeof agent.role === "string" && agent.role.trim() && SUBAGENT_ROLE_RE.test(agent.role.trim())) return true;
-  const sessionKey = typeof agent.sessionKey === "string" ? agent.sessionKey.trim() : "";
-  if (sessionKey && (SUBAGENT_SESSION_MARKER_RE.test(sessionKey) || SUBAGENT_LABEL_RE.test(sessionKey) || SUBAGENT_PATH_RE.test(sessionKey))) {
-    return true;
-  }
-  for (const field of [agent.localId, agent.name, agent.title, agent.where]) {
-    if (typeof field === "string" && field.trim() && SUBAGENT_LABEL_RE.test(field.trim())) return true;
-  }
-  if (typeof agent.key === "string" && agent.key.trim()) {
-    const slash = agent.key.indexOf("/");
-    const tail = slash >= 0 ? agent.key.slice(slash + 1) : agent.key;
-    if (SUBAGENT_LABEL_RE.test(tail)) return true;
-  }
-  return typeof agent.cwd === "string" && agent.cwd.trim().length > 0 && SUBAGENT_PATH_RE.test(agent.cwd);
+  return sharedIsSubagentLikeAgent(agent);
 }
 
 /** Maps a relay assistant notice (`kind` + `verdict`) to the matching notification sound slot. */
@@ -456,13 +428,13 @@ export function isAgentAlertRecentlyNotified(agentKey: string, category: string,
 
 /** Classifies whether a background attention alert should be silenced before emitting an OS banner or sound. */
 export function classifyAttentionAlertSuppression(
-  alert: { category: "approval" | "question" | "error" | "completed"; elapsedMs: number; durationKnown?: boolean },
+  alert: { category: "approval" | "question" | "error" | "completed"; elapsedMs: number; durationKnown?: boolean; isSubagent?: boolean },
   agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where"> | undefined,
   settings: Pick<AppSettings, "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused">,
   windowFocused: boolean,
 ): AlertSoundSuppressedReason | null {
   if (!settings.notifications) return "notifications_disabled";
-  if (alert.category === "completed" && isSubagentLikeAgent(agent)) return "subagent";
+  if (alert.category === "completed" && (alert.isSubagent === true || isSubagentLikeAgent(agent))) return "subagent";
   if (alert.category === "completed" && settings.alertChimeOnlyLongTasks) {
     if (alert.durationKnown === false) return "unknown_duration";
     if (alert.elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS) return "short_task";
@@ -636,42 +608,63 @@ const attentionSoundCat = (c: AttentionCat): AlertSoundCategory => (c === "error
 export interface AgentWorkSpan {
   hostStartMs?: number;
   localStartMs: number;
+  source?: Agent["source"];
+  harness?: Agent["harness"];
   sessionKey?: string;
   programPid?: number;
   sessionClearedAt?: number;
   turn?: number;
+  isSubagent?: true;
 }
 
-type WorkGenAgent = Pick<Agent, "statusSince" | "sessionKey" | "programPid" | "sessionClearedAt" | "turn">;
+type WorkOwnerAgent = Pick<Agent, "source" | "harness" | "sessionKey" | "programPid" | "sessionClearedAt">;
+type WorkSpanAgent = WorkOwnerAgent &
+  Pick<Agent, "status" | "statusSince" | "turn"> &
+  Partial<Pick<Agent, "key" | "localId" | "name" | "title" | "cwd" | "where">> & {
+    isSubagent?: boolean;
+    parent?: string;
+    parentAgentKey?: string;
+    parentSessionKey?: string;
+    role?: string;
+  };
 
-function isSameWorkGeneration(span: AgentWorkSpan, agent: WorkGenAgent): boolean {
+function isSameWorkOwner(span: AgentWorkSpan, agent: WorkOwnerAgent): boolean {
   return (
+    span.source === agent.source &&
+    span.harness === agent.harness &&
     span.sessionClearedAt === agent.sessionClearedAt &&
     span.programPid === agent.programPid &&
-    span.sessionKey === agent.sessionKey &&
-    span.turn === agent.turn
+    span.sessionKey === agent.sessionKey
   );
 }
 
-/** Tracks an agent's active `working` span per generation and clears it on any non-working status (including `unknown`). */
+function isSameWorkingTurn(span: AgentWorkSpan, agent: WorkOwnerAgent & Pick<Agent, "turn">): boolean {
+  return isSameWorkOwner(span, agent) && span.turn === agent.turn;
+}
+
+/** Tracks an agent's active `working` span per owner+turn and clears it on any non-working status (including `unknown`). */
 export function updateAgentWorkSpan(
   spans: Map<string, AgentWorkSpan>,
   workStartedAt: Map<string, number>,
   key: string,
-  agent: Pick<Agent, "status" | "statusSince" | "sessionKey" | "programPid" | "sessionClearedAt" | "turn">,
+  agent: WorkSpanAgent,
   now: number,
 ): AgentWorkSpan | undefined {
   if (agent.status === "working") {
     const existing = spans.get(key);
     const hostStartMs = normalizeElapsedMs(agent.statusSince);
-    if (!existing || !isSameWorkGeneration(existing, agent)) {
+    const subagentNow = isSubagentLikeAgent(agent);
+    if (!existing || !isSameWorkingTurn(existing, agent)) {
       const fresh: AgentWorkSpan = {
         ...(hostStartMs !== undefined ? { hostStartMs } : {}),
         localStartMs: now,
+        source: agent.source,
+        harness: agent.harness,
         sessionKey: agent.sessionKey,
         programPid: agent.programPid,
         sessionClearedAt: agent.sessionClearedAt,
         turn: agent.turn,
+        ...(subagentNow ? { isSubagent: true as const } : {}),
       };
       spans.set(key, fresh);
       workStartedAt.set(key, hostStartMs ?? now);
@@ -681,6 +674,7 @@ export function updateAgentWorkSpan(
       existing.hostStartMs = hostStartMs;
       workStartedAt.set(key, hostStartMs);
     }
+    if (subagentNow) existing.isSubagent = true;
     return existing;
   }
   const prior = spans.get(key);
@@ -690,29 +684,30 @@ export function updateAgentWorkSpan(
 }
 
 /**
- * Resolves completed work duration strictly within the same work generation:
+ * Resolves completed work duration strictly at the prior-working -> done edge for the same owner:
+ * delegates turn validation directly to `@herdr-pocket/protocol`'s `isWorkCompletionTurn`,
  * prefers host same-clock interval (`done.statusSince - start.statusSince`) when the host
- * explicitly advances `statusSince` (immune to cross-machine skew & queue lag), rejects
- * cross-generation reuse (clear / PID / sessionKey / turn), and falls back to `now - start`
- * only for legacy hosts that omit or keep `statusSince` unchanged on `done`.
+ * explicitly advances `statusSince` (immune to cross-machine skew & queue lag), and falls back
+ * to `now - start` only for legacy hosts that omit or keep `statusSince` unchanged on `done`.
  */
 export function resolveCompletedWorkElapsedMs(
   priorSpan: AgentWorkSpan | undefined,
-  agent: WorkGenAgent,
+  agent: WorkSpanAgent,
   now: number,
-): { elapsedMs: number; durationKnown: boolean; workStartedAt?: number } {
-  if (!priorSpan || !isSameWorkGeneration(priorSpan, agent)) {
+): { elapsedMs: number; durationKnown: boolean; workStartedAt?: number; isSubagent?: true } {
+  if (!priorSpan || !isSameWorkOwner(priorSpan, agent) || !isWorkCompletionTurn(priorSpan.turn, agent)) {
     return { elapsedMs: 0, durationKnown: false };
   }
+  const sub = priorSpan.isSubagent || isSubagentLikeAgent(agent) ? ({ isSubagent: true as const }) : {};
   const doneHostMs = normalizeElapsedMs(agent.statusSince);
   if (priorSpan.hostStartMs !== undefined && doneHostMs !== undefined && doneHostMs > priorSpan.hostStartMs) {
-    return { elapsedMs: doneHostMs - priorSpan.hostStartMs, durationKnown: true, workStartedAt: priorSpan.hostStartMs };
+    return { elapsedMs: doneHostMs - priorSpan.hostStartMs, durationKnown: true, workStartedAt: priorSpan.hostStartMs, ...sub };
   }
   if (priorSpan.hostStartMs !== undefined && doneHostMs !== undefined && doneHostMs < priorSpan.hostStartMs) {
-    return { elapsedMs: Math.max(0, now - priorSpan.localStartMs), durationKnown: true, workStartedAt: priorSpan.localStartMs };
+    return { elapsedMs: Math.max(0, now - priorSpan.localStartMs), durationKnown: true, workStartedAt: priorSpan.localStartMs, ...sub };
   }
   const start = priorSpan.hostStartMs ?? priorSpan.localStartMs;
-  return { elapsedMs: Math.max(0, now - start), durationKnown: true, workStartedAt: start };
+  return { elapsedMs: Math.max(0, now - start), durationKnown: true, workStartedAt: start, ...sub };
 }
 
 export interface AttentionAlertCandidate<TItem> {
@@ -720,6 +715,7 @@ export interface AttentionAlertCandidate<TItem> {
   category: AttentionCat;
   elapsedMs: number;
   durationKnown?: boolean;
+  isSubagent?: true;
   targetIdentity?: string;
   workStartedAt?: number;
 }

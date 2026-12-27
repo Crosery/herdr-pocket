@@ -1,3 +1,5 @@
+export * from "./botRoomLive.ts";
+
 /** Collaboration identifiers are scoped by the authenticated relay, never by display name. */
 export const ASSISTANT_NEEDS_YOU_PATH = "/v1/assistant/needs-you";
 export const BOT_ROOMS_API_PREFIX = "/v1/assistant/bot-rooms";
@@ -150,6 +152,8 @@ export interface BotRoomBusyResponse { error: "busy"; activeRunId: string }
 export interface BotRoomMessagePage {
   room: BotRoomRecord;
   messages: BotRoomMessage[];
+  /** Ephemeral snapshots on latest/forward reads only. Never append to messages or unread counts. */
+  liveReplies?: import("./botRoomLive.ts").BotRoomLiveReply[];
   hasMore: boolean;
   nextBeforeSequence?: number;
   nextAfterSequence?: number;

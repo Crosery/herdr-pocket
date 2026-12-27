@@ -1,5 +1,5 @@
 import {
-  getOfficialAssistantPluginMeta, type AssistantPluginConfigPatch, type AssistantPluginDefinition, type AssistantPluginConfigView,
+  getOfficialAssistantPluginMeta, imageRoute, type AssistantPluginConfigPatch, type AssistantPluginDefinition, type AssistantPluginConfigView,
   type AssistantPluginHealth, type PluginConfigField,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
@@ -118,6 +118,28 @@ export function healthDetails(
   return details;
 }
 
+/** Offline summary, not a credential or a live probe. Only an official pack
+ * may inspect the declared dependency's configuration bit. */
+export function dependencyConfigured(
+  def: AssistantPluginDefinition | undefined, id: string, enabled: Partial<Record<string, boolean>>,
+  getConfig: (id: string) => PluginRuntimeConfigSlice,
+): boolean {
+  if (!def || !ASSISTANT_SDK_PLUGINS.includes(def) || enabled[id] !== true || !def.manifest.requires?.includes(id)) return false;
+  const meta = getOfficialAssistantPluginMeta(id);
+  if (!meta) return false;
+  const { values, secrets } = getConfig(id);
+  for (const field of meta.configFields ?? []) {
+    if (!field.required) continue;
+    const val = field.type === "secret" ? secrets[field.key] : values[field.key] ?? field.defaultValue;
+    if (!String(val ?? "").trim()) return false;
+  }
+  if (id === "image-gen") {
+    const val = (key: string) => String(values[key] ?? meta.configFields?.find(field => field.key === key)?.defaultValue ?? "");
+    try { imageRoute(val("baseUrl"), val("provider"), val("model"), false); } catch { return false; }
+  }
+  return true;
+}
+
 /** A single SDK invocation can include several requests (upload/poll/download). Re-check before each. */
 export function inheritedGuard(
   pluginId: string, config: PluginRuntimeConfigSlice, current: () => PluginRuntimeConfigSlice,
@@ -139,9 +161,8 @@ export function inheritedGuard(
       if (!auth) return;
       const path = url.href.slice(String(baseUrl).length);
       if (url.href.startsWith(String(baseUrl)) && (
-        (pluginId === "image-gen" && (provider === "gemini"
-          ? path === "/v1beta/models/" + encodeURIComponent(String(model)) + ":generateContent"
-          : ["/images/generations", "/images/edits"].includes(path))) ||
+        (pluginId === "image-gen" && [false, true].some(withImage =>
+          url.href === imageRoute(String(baseUrl), String(provider), String(model), withImage).url)) ||
         (pluginId === "audio-tts" && path === "/audio/speech") ||
         (pluginId === "video-gen" && /^\/videos\/generations(?:\/[\w.-]+)?$/.test(path))
       )) return;

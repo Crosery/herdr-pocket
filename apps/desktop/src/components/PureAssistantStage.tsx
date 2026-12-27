@@ -37,7 +37,7 @@ import {
 } from "../lib/assistant";
 import { getTotalTeaUnread, setTeaSideTab, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
-import { computeStageAnchorFit } from "../lib/assistantStageState";
+import { computeStageAnchorFit, measureStageAnchorBounds, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
 import { subscribeConnectorReady } from "../lib/connectorSetupClient";
 import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
 import {
@@ -1316,9 +1316,14 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   }, [clearResidualStageSelection]);
 
   useEffect(() => { syncLegacyUpstreamFeedsToAssistantSources(); }, []);
+  const [anchorMetrics, setAnchorMetrics] = useState<StageAnchorMeasurement | undefined>(undefined);
   useLayoutEffect(() => {
     const node = body.current;
     if (!node) return;
+    const syncAnchor = () => {
+      const m = measureStageAnchorBounds(node);
+      setAnchorMetrics((prev) => (sameStageAnchorMeasurement(prev, m) ? prev : m));
+    };
     const resize = () => {
       const w = node.clientWidth;
       setBodyWidth((prev) => (prev === w ? prev : w));
@@ -1327,13 +1332,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       const nextBrowserExcl = w < 984;
       setBrowserExclusive((prev) => (prev === nextBrowserExcl ? prev : nextBrowserExcl));
       if (next.profileExclusive) setProfileOpen(false);
+      syncAnchor();
     };
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(node);
-    // Observe only direct children, never cursor/frame churn. The PiP already handles
-    // ownership, canonical keys, dismissed sessions, native occlusion and tucking.
-    const syncPip = () => setPipVisible(Boolean(node.querySelector(":scope > .aib-pip")));
+    const syncPip = () => { setPipVisible(Boolean(node.querySelector(":scope > .aib-pip"))); syncAnchor(); };
     syncPip();
     const pip = new MutationObserver(syncPip);
     pip.observe(node, { childList: true });
@@ -1341,25 +1345,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   }, []);
 
   const showTeaFullStage = teaHouseEnabled && teaStageOpen;
-  const railMode =
-    showTeaFullStage || exclusive
-      ? "none"
-      : inlineBrowser
-        ? "browser"
-        : drawer
-          ? "drawer"
-          : showCard
-            ? teaSideWide
-              ? "tea-side-wide"
-              : teaSideActive
-                ? "tea-side"
-                : botSideWideActive
-                  ? "bot-side-wide"
-                  : botSideActive
-                    ? "bot-side"
-                    : "card"
-            : "none";
-  const anchorFit = computeStageAnchorFit(bodyWidth, railMode);
+  const railMode = showTeaFullStage || exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? (teaSideWide ? "tea-side-wide" : teaSideActive ? "tea-side" : botSideWideActive ? "bot-side-wide" : botSideActive ? "bot-side" : "card") : "none";
+  const anchorFit = computeStageAnchorFit(bodyWidth, railMode, anchorMetrics);
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser

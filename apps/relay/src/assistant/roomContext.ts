@@ -11,7 +11,7 @@ type Job = Readonly<AssistantSubagentJob>;
 
 /** The generic engine retains clipped diagnostics. Keep the complete, already redacted
  * answer only for the lifetime of the live authorization, never in shared job metadata. */
-export interface DirectTurn {
+export interface RoomTurn {
   authorized: () => boolean;
   answer?: string;
 }

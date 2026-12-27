@@ -13,6 +13,9 @@ import {
   type ModelAuth,
   type ModelProtocol,
 } from "@herdr-pocket/protocol";
+import { firstActivityBudget, hasMultimodalImageContent, resolveEffectiveTotalMs } from "./llmDeadline.ts";
+export { DEFAULT_FIRST_BYTE_TIMEOUT_MS, MULTIMODAL_FIRST_BYTE_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS,
+  MULTIMODAL_TOTAL_TIMEOUT_MS, hasMultimodalImageContent, resolveEffectiveTotalMs } from "./llmDeadline.ts";
 import { HIGH_REASONING_EFFORT_TIERS } from "./adaptiveEffort.ts";
 import { estimateTextTokens, isContextOverflowError } from "./contextHandoff.ts";
 import {
@@ -92,6 +95,10 @@ export interface LlmRequest {
   signal?: AbortSignal;
   /** When true (after context handoff), stateful ACP bridges bypass session resume and open a fresh session. */
   forceNewSession?: boolean;
+  /** Reset provisional content when a retry changes the underlying stream. */
+  onAttemptStart?: () => void;
+  /** Do not synthesize a terminal marker on unconfirmed EOF. */
+  requireFinalEvent?: boolean;
   /** Streamed text of the current answer, as it arrives. */
   onText?: (delta: string) => void;
   /** Called as reasoning/thinking deltas stream before text output. */
@@ -507,10 +514,6 @@ export function isTransportFailureError(err: unknown, aborted?: boolean): boolea
 }
 const VISION_UNSUPPORTED_DETAIL_RE = /image_url|input_image|inlineData|vision|multimodal|image.*not\s+support|unsupported.*image|does not support image/i;
 
-function hasImageBlocks(messages: Msg[]): boolean {
-  return messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "image"));
-}
-
 function stripImageBlocks(messages: Msg[]): Msg[] {
   return messages.map((m) => {
     if (!Array.isArray(m.content)) return m;
@@ -600,7 +603,7 @@ export function makeLlm(cfg: LlmConfig): Llm {
           const firstMsg = (firstErr as Error).message ?? "";
           if (
             !req.signal?.aborted &&
-            hasImageBlocks(req.messages) &&
+            hasMultimodalImageContent(req.messages) &&
             VISION_UNSUPPORTED_RE.test(firstMsg) &&
             VISION_UNSUPPORTED_DETAIL_RE.test(firstMsg)
           ) {
@@ -930,36 +933,10 @@ export async function listModels(t: LlmTarget): Promise<string[]> {
   return [...collected].sort();
 }
 
-/** Default first-byte timeout for text-only streaming LLM responses. */
-export const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 15_000;
-/** Expanded first-byte timeout when vision image blocks are attached (avoids 15s abort-retry storms). */
-export const MULTIMODAL_FIRST_BYTE_TIMEOUT_MS = 45_000;
-/** Default total wall-clock timeout for text-only LLM responses. */
-export const DEFAULT_TOTAL_TIMEOUT_MS = 120_000;
-/** Expanded total timeout when vision image blocks are attached. */
-export const MULTIMODAL_TOTAL_TIMEOUT_MS = 180_000;
-
-/** Returns true if any message in the request carries multimodal image content. */
-export function hasMultimodalImageContent(messages: readonly Msg[]): boolean {
-  for (const m of messages) {
-    if (!Array.isArray(m.content)) continue;
-    for (const b of m.content) {
-      if (b.type === "image") return true;
-    }
-  }
-  return false;
-}
-
-/** Computes effective first-byte timeout: automatically lifts floor to 45s on multimodal vision turns. */
-export function resolveEffectiveFirstByteMs(cfg: LlmConfig, req: LlmRequest): number {
-  const base = cfg.firstByteMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
-  return hasMultimodalImageContent(req.messages) ? Math.max(base, MULTIMODAL_FIRST_BYTE_TIMEOUT_MS) : base;
-}
-
-/** Computes effective total timeout: automatically lifts floor to 180s on multimodal vision turns. */
-export function resolveEffectiveTotalMs(cfg: LlmConfig, req: LlmRequest): number {
-  const base = cfg.totalMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
-  return hasMultimodalImageContent(req.messages) ? Math.max(base, MULTIMODAL_TOTAL_TIMEOUT_MS) : base;
+/** Resolve each actual attempt, including compatible retries and colder fallback models. */
+export function resolveEffectiveFirstByteMs(cfg: LlmConfig, req: LlmRequest, target = cfg.targets[0]): number {
+  const wire = target && resolveEffectiveWireReasoningEffort(target, req.reasoningEffortOverride, req.adaptiveLightweightEffort);
+  return firstActivityBudget(cfg, req, wire?.effectiveEffort);
 }
 
 /** What a protocol needs to know while a stream is read. */
@@ -1181,7 +1158,7 @@ async function once(
   const onAbort = () => ac.abort();
   req.signal?.addEventListener("abort", onAbort, { once: true });
   let gotContent = false;
-  const effectiveFirstByteMs = resolveEffectiveFirstByteMs(cfg, req);
+  const effectiveFirstByteMs = resolveEffectiveFirstByteMs(cfg, req, t);
   const effectiveTotalMs = resolveEffectiveTotalMs(cfg, req);
   const firstTimer = setTimeout(() => {
     if (!gotContent) ac.abort();
@@ -1190,6 +1167,7 @@ async function once(
   const label = `${t.provider}:${t.model}`;
   const stream: Stream = { started: () => (gotContent = true) };
   try {
+    req.onAttemptStart?.();
     const base = t.baseUrl.replace(/\/+$/, "");
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -1986,7 +1964,9 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       else if (typeof d.item.id === "string" && d.item.id && !c.callId) c.callId = d.item.id;
       if (typeof d.item.name === "string" && d.item.name) c.name = d.item.name;
       if (typeof d.item.arguments === "string" && d.item.arguments && !c.args) c.args = d.item.arguments;
-    } else if (d.type === "response.completed") {
+    } else if (d.type === "response.incomplete" && req.requireFinalEvent) {
+      stopReason = "incomplete";
+    } else if (d.type === "response.completed" && (!req.requireFinalEvent || !d.response?.status || d.response.status === "completed")) {
       stopReason = callOrder.some((k) => callsByKey.get(k)?.name) ? "tool_use" : "end_turn";
     }
   }
@@ -1999,7 +1979,7 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
   });
   return {
     content,
-    stopReason: stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"),
+    stopReason: req.requireFinalEvent ? stopReason : stopReason ?? (content.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn"),
     model: t.model,
     ...(reasoning.trim() ? { reasoning } : {}),
     ...(usage ? { usage } : {}),
@@ -2138,7 +2118,7 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
       }
     }
     if (cand.finishReason) {
-      stopReason = calls.length ? "tool_use" : cand.finishReason === "STOP" ? "end_turn" : String(cand.finishReason).toLowerCase();
+      stopReason = cand.finishReason === "STOP" ? (calls.length ? "tool_use" : "end_turn") : String(cand.finishReason).toLowerCase();
     }
   }
   const content: ContentBlock[] = [];
@@ -2146,7 +2126,7 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
   return {
     content,
-    stopReason: calls.length ? "tool_use" : stopReason,
+    stopReason: !req.requireFinalEvent && calls.length ? "tool_use" : stopReason,
     model: t.model,
     ...(reasoning.trim() ? { reasoning } : {}),
     ...(usage ? { usage } : {}),
@@ -2222,8 +2202,10 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
   let seq = 0;
+  let finished: string | undefined;
   let usage: LlmUsage | undefined;
   for await (const d of events) {
+    if (d.done === true) finished = d.done_reason ?? "stop";
     if (d.error) throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error), t.apiKey)}`);
     if (d.prompt_eval_count !== undefined || d.eval_count !== undefined) {
       const parsed = buildLlmUsage({
@@ -2264,7 +2246,7 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
   for (const c of calls) content.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
   return {
     content,
-    stopReason: calls.length ? "tool_use" : "end_turn",
+    stopReason: req.requireFinalEvent && finished !== "stop" ? (finished ?? null) : calls.length ? "tool_use" : "end_turn",
     model: t.model,
     ...(reasoning.trim() ? { reasoning } : {}),
     ...(usage ? { usage } : {}),
