@@ -24,6 +24,8 @@ export { ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROLE_KINDS, BOT_
 export type { BotHandoffRecord, BotRoleKind, BotRoomReplyMode, BotTemplateId, NeedsYouOverview, NeedsYouSource, NeedsYouUrgency };
 
 const POPOVER_VIEWPORT_MARGIN_PX = 8;
+/** Horizontal viewport gutter shared with CSS `min(476px, calc(100vw - 24px))`. */
+export const POPOVER_WIDTH_GUTTER_PX = 24;
 const POPOVER_ANCHOR_GAP_PX = 8;
 /** Relay direct-message `requestId` maximum length contract. */
 const REQUEST_ID_MAX_LEN = 128;
@@ -184,7 +186,10 @@ export function computeAnchoredPopoverBox(
   viewportW = typeof window !== "undefined" ? window.innerWidth : 1280,
   viewportH = typeof window !== "undefined" ? window.innerHeight : 800,
 ): { left: number; bottom: number; maxWidth: number } {
-  const maxWidth = Math.max(220, Math.min(preferredWidth, viewportW - POPOVER_VIEWPORT_MARGIN_PX * 2));
+  const viewportCap = Math.max(0, viewportW - POPOVER_VIEWPORT_MARGIN_PX * 2);
+  const gutterAvail = Math.max(0, viewportW - POPOVER_WIDTH_GUTTER_PX);
+  const minFloor = Math.min(preferredWidth, 220, viewportCap);
+  const maxWidth = Math.min(preferredWidth, Math.max(minFloor, gutterAvail));
   const clampedLeft = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(anchor.left, viewportW - maxWidth - POPOVER_VIEWPORT_MARGIN_PX));
   const bottomFromAnchor = viewportH - anchor.top + POPOVER_ANCHOR_GAP_PX;
   const clampedBottom = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(bottomFromAnchor, Math.max(POPOVER_VIEWPORT_MARGIN_PX, viewportH - 120)));

@@ -35,8 +35,14 @@ registerHooks({
 
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { boxesNearlyEqual, POPOVER_TRANSITION_TRACK_MAX_MS } from "../src/lib/anchoredPopover";
-import { computeAnchoredPopoverBox } from "../src/lib/botRoomGuards";
+import {
+  applyPortalStyles,
+  boxesNearlyEqual,
+  measureAnchoredPopoverBox,
+  POPOVER_TRANSITION_TRACK_MAX_MS,
+  toAnchoredPopoverStyle,
+} from "../src/lib/anchoredPopover";
+import { computeAnchoredPopoverBox, POPOVER_WIDTH_GUTTER_PX } from "../src/lib/botRoomGuards";
 
 const { AssistantThinkingOrb } = await import("../src/components/AssistantThinkingOrb");
 const { TraceShimmerText } = await import("../src/components/CompactTraceViewport");
@@ -68,6 +74,71 @@ describe("Desktop β19 3-item polish: model menu anchor & button, ring-free avat
     const clamped = computeAnchoredPopoverBox({ left: 600.4, top: 660, bottom: 690, width: 120 }, 476, 960, 720);
     assert.ok(clamped.left >= 8 && clamped.left + clamped.maxWidth <= 952);
     assert.ok(POPOVER_TRANSITION_TRACK_MAX_MS >= 420 && POPOVER_TRANSITION_TRACK_MAX_MS <= 650, "bounded transition rAF window must cover 380ms shift without idle spinning");
+  });
+
+  test("1b. Portal width uses single-source min(preferred, vw-24) across narrow->wide round-trip, double-shrink, and transform-scaled portal frames", () => {
+    assert.equal(POPOVER_WIDTH_GUTTER_PX, 24);
+    const props = new Map<string, string>();
+    const fakePortalStyle: Record<string, unknown> = {
+      left: "",
+      bottom: "",
+      width: "",
+      maxWidth: "",
+      setProperty(k: string, v: string) {
+        props.set(k, v);
+      },
+    };
+    const fakePortal = {
+      style: fakePortalStyle,
+      // Simulate historical narrow clamp (396px) and transient CSS transform scale(0.8) shrinkage:
+      // neither may ever feed back as a lower cap on subsequent measurements.
+      getBoundingClientRect: () => ({ left: 16, top: 196, width: 316.8, height: 300, right: 332.8, bottom: 496 }),
+    } as unknown as HTMLElement;
+
+    const sequence: Array<{ vw: number; vh: number; anchorLeft: number; expectedW: number }> = [
+      { vw: 960, vh: 720, anchorLeft: 234, expectedW: 476 },
+      { vw: 420, vh: 640, anchorLeft: 144, expectedW: 396 },
+      { vw: 420, vh: 640, anchorLeft: 144, expectedW: 396 }, // repeated narrow sample must not double-shrink
+      { vw: 438, vh: 660, anchorLeft: 144, expectedW: 414 },
+      { vw: 476, vh: 640, anchorLeft: 144, expectedW: 452 },
+      { vw: 491, vh: 640, anchorLeft: 144, expectedW: 467 },
+      { vw: 492, vh: 640, anchorLeft: 144, expectedW: 468 },
+      { vw: 500, vh: 640, anchorLeft: 144, expectedW: 476 },
+      { vw: 960, vh: 720, anchorLeft: 234, expectedW: 476 },
+      { vw: 1475, vh: 981, anchorLeft: 561.5, expectedW: 476 },
+      { vw: 420, vh: 640, anchorLeft: 144, expectedW: 396 },
+      { vw: 1475, vh: 981, anchorLeft: 561.5, expectedW: 476 },
+    ];
+
+    for (const step of sequence) {
+      const anchor = {
+        getBoundingClientRect: () => ({ left: step.anchorLeft, top: step.vh - 54, bottom: step.vh - 28, width: 77, height: 26, right: step.anchorLeft + 77 }),
+      };
+      const box = measureAnchoredPopoverBox(anchor, 476, { width: step.vw, height: step.vh });
+      assert.ok(box, `expected box at vw=${step.vw}`);
+      assert.equal(box.maxWidth, step.expectedW, `vw=${step.vw} must recover single-source width ${step.expectedW}`);
+      assert.ok(box.left >= 8 && box.left + box.maxWidth <= step.vw - 8, `vw=${step.vw} portal [${box.left}, ${box.left + box.maxWidth}] must stay inside viewport`);
+
+      applyPortalStyles(fakePortal, box);
+      assert.equal(fakePortalStyle.width, `${step.expectedW}px`);
+      assert.equal(fakePortalStyle.maxWidth, `${step.expectedW}px`);
+      assert.equal(props.get("--asst-popover-width"), `${step.expectedW}px`);
+
+      const reactStyle = toAnchoredPopoverStyle(box) as Record<string, unknown>;
+      assert.equal(reactStyle.width, step.expectedW);
+      assert.equal(reactStyle.maxWidth, step.expectedW);
+      assert.equal(reactStyle["--asst-popover-width"], `${step.expectedW}px`);
+    }
+
+    // Thinking popover (268px) preserves its own width down to 292px and shrinks cleanly below 292px
+    const anchorNarrow = { getBoundingClientRect: () => ({ left: 144, top: 586, bottom: 612, width: 64, height: 26, right: 208 }) };
+    assert.equal(measureAnchoredPopoverBox(anchorNarrow, 268, { width: 420, height: 640 })?.maxWidth, 268);
+    assert.equal(measureAnchoredPopoverBox(anchorNarrow, 268, { width: 280, height: 640 })?.maxWidth, 256);
+
+    // Portal child CSS consumes the exact same --asst-popover-width single source with higher specificity than .is-unified
+    const collabCss = readCss("src/styles/bot-collaboration.css");
+    assert.match(collabCss, /\.asst-popover-portal\s+\.asst-driver-popover\.is-unified/);
+    assert.match(collabCss, /width:\s*var\(--asst-popover-width,\s*100%\)/);
   });
 
   test("2. All assistant avatars eliminate outer breathing aura, stroke, and drop-shadow while keeping real circular clip container and live status text", () => {

@@ -56,7 +56,7 @@ import {
   botCollaborationStore,
   openBotActivityPanel,
 } from "../lib/botCollaborationClient";
-import { useAnchoredPopoverPosition } from "../lib/anchoredPopover";
+import { toAnchoredPopoverStyle, useAnchoredPopoverPosition } from "../lib/anchoredPopover";
 import { openBotDirectSideSurface } from "../lib/botLifecycle";
 import {
   applyStartSuggestionDraft,
@@ -2227,7 +2227,7 @@ export function AssistantView({
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={{ left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth }}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
                           <EffortSliderControl
@@ -2268,7 +2268,7 @@ export function AssistantView({
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={{ left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth }}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
                           <AssistantUnifiedModelPopover

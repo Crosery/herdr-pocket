@@ -13,7 +13,7 @@
  * - Never auto-closes an open portal on layout transitions; restores keyboard focus to the exact
  *   trigger button on `Escape`.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { computeAnchoredPopoverBox } from "./botRoomGuards";
 
 export interface AnchoredPopoverBox {
@@ -68,9 +68,8 @@ export function boxesNearlyEqual(a: AnchoredPopoverBox | null, b: AnchoredPopove
   );
 }
 
-function collectObservedLayoutElements(anchorEl: HTMLElement, portalEl: HTMLElement | null): HTMLElement[] {
+function collectObservedLayoutElements(anchorEl: HTMLElement): HTMLElement[] {
   const seen = new Set<HTMLElement>([anchorEl]);
-  if (portalEl) seen.add(portalEl);
   for (const sel of UPSTREAM_LAYOUT_SELECTORS) {
     const found = anchorEl.closest<HTMLElement>(sel);
     if (found) seen.add(found);
@@ -88,11 +87,38 @@ function collectObservedLayoutElements(anchorEl: HTMLElement, portalEl: HTMLElem
   return [...seen];
 }
 
-function applyPortalStyles(el: HTMLElement | null, box: AnchoredPopoverBox): void {
+/**
+ * Computes the single-source portal geometry from live trigger rect + viewport size only.
+ * Never reads historical or transform-scaled portal widths back as a new upper bound.
+ */
+export function measureAnchoredPopoverBox(
+  anchorEl: Pick<HTMLElement, "getBoundingClientRect"> | null,
+  preferredWidth: number,
+  viewport: { width: number; height: number } = readAnchoredViewportSize(),
+): AnchoredPopoverBox | null {
+  if (!anchorEl) return null;
+  const rect = anchorEl.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return null;
+  return computeAnchoredPopoverBox(rect, preferredWidth, viewport.width, viewport.height);
+}
+
+export function toAnchoredPopoverStyle(box: AnchoredPopoverBox): CSSProperties {
+  return {
+    left: box.left,
+    bottom: box.bottom,
+    width: box.maxWidth,
+    maxWidth: box.maxWidth,
+    ["--asst-popover-width" as string]: `${box.maxWidth}px`,
+  };
+}
+
+export function applyPortalStyles(el: HTMLElement | null, box: AnchoredPopoverBox): void {
   if (!el) return;
   el.style.left = `${box.left}px`;
   el.style.bottom = `${box.bottom}px`;
+  el.style.width = `${box.maxWidth}px`;
   el.style.maxWidth = `${box.maxWidth}px`;
+  el.style.setProperty("--asst-popover-width", `${box.maxWidth}px`);
 }
 
 export function useAnchoredPopoverPosition<TMode extends string>(opts: {
@@ -121,17 +147,8 @@ export function useAnchoredPopoverPosition<TMode extends string>(opts: {
 
     onOverlayChangeRef.current?.(1);
 
-    const measure = (): AnchoredPopoverBox | null => {
-      const anchorEl = anchorRef.current ?? containerRef.current;
-      if (!anchorEl) return null;
-      const rect = anchorEl.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return null;
-      const { width: vw, height: vh } = readAnchoredViewportSize();
-      const portalEl = portalRef.current;
-      const measuredW = portalEl ? portalEl.getBoundingClientRect().width : 0;
-      const effectivePreferred = measuredW > 0 ? Math.min(preferredWidth, measuredW) : preferredWidth;
-      return computeAnchoredPopoverBox(rect, effectivePreferred, vw, vh);
-    };
+    const measure = (): AnchoredPopoverBox | null =>
+      measureAnchoredPopoverBox(anchorRef.current ?? containerRef.current, preferredWidth, readAnchoredViewportSize());
 
     const syncNow = (commitState: boolean): boolean => {
       const next = measure();
@@ -186,6 +203,12 @@ export function useAnchoredPopoverPosition<TMode extends string>(opts: {
       syncNow(false);
       if (reducedMotion || typeof window.requestAnimationFrame !== "function") {
         syncNow(true);
+        if (typeof window.requestAnimationFrame === "function" && !rafId) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = 0;
+            if (!disposed) syncNow(true);
+          });
+        }
         return;
       }
       const nowTs = performance.now();
@@ -201,7 +224,7 @@ export function useAnchoredPopoverPosition<TMode extends string>(opts: {
     startBoundedTrack(POPOVER_TRANSITION_TRACK_MAX_MS);
 
     const anchorEl = anchorRef.current ?? containerRef.current;
-    const observedEls = anchorEl ? collectObservedLayoutElements(anchorEl, portalRef.current) : [];
+    const observedEls = anchorEl ? collectObservedLayoutElements(anchorEl) : [];
     const ro = typeof ResizeObserver !== "undefined"
       ? new ResizeObserver(() => startBoundedTrack(POPOVER_TRANSITION_TRACK_MAX_MS))
       : null;
