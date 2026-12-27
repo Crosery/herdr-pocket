@@ -150,7 +150,7 @@ function installFakeAudioHarness(opts?: { focused?: boolean }): FakeAudioHarness
   };
 }
 
-const flush = () => new Promise<void>((r) => setTimeout(r, 10));
+const flush = () => new Promise<void>((r) => setImmediate(r));
 
 function resetAll() {
   resetSoundCatalogCacheForTest();
@@ -503,6 +503,165 @@ describe("P0 hc turn-advance completion sound gate (0->1 / 96->97, strict guards
       await flush();
       assert.equal(lateRelayWhileBlurred, false, "focused completion must suppress late Relay replay");
       assert.equal(harness.totalSoundTriggers - beforeFoc, 0);
+    } finally {
+      stopCenter();
+      resetAll();
+      harness.restore();
+      settingsStore.set(prevSettings);
+      liveStore.set(prevLive);
+      shellStore.set(prevShell);
+    }
+  });
+
+  test("4. Transient subagent evidence (first or mid-turn working frame) suppresses renamed done@N+1 while next normal turn on same key rings and errors/approvals never suppress", async () => {
+    const prevSettings = settingsStore.get();
+    const prevLive = liveStore.get();
+    const prevShell = shellStore.get();
+    const harness = installFakeAudioHarness({ focused: false });
+    const stopCenter = startAttentionCenter();
+    try {
+      const server = "https://pocket.example.com";
+      const deviceId = "viewer-transient-sub";
+      const scope = normalizeSoundGateScope(server, deviceId);
+      settingsStore.set({
+        ...prevSettings,
+        server,
+        deviceId,
+        notifications: true,
+        alertSound: true,
+        alertChimeOnlyLongTasks: true,
+        notifySuppressWhenFocused: true,
+      });
+      shellStore.set({ ...prevShell, tabs: [], active: null });
+
+      const pushSnapshot = (agents: Agent[]) => {
+        liveStore.set((prev) => ({
+          ...prev,
+          hasSnapshot: true,
+          devices: { "host-hc": { id: "host-hc", name: "Host", kind: "host", online: true, lastSeenAt: Date.now() } },
+          agents: { "host-hc": agents },
+          spaces: {},
+        }));
+      };
+
+      const t0 = Date.now() - 180_000;
+
+      // (a) First working@96 carries title="子代理 · 编译", done@97 reverts to normal title (65s):
+      // attention arrives first -> MUST stay silent (chimes=0, audio=0), and late Relay notice stays silent too!
+      resetAll();
+      harness.setFocused(false);
+      const transKey = "host-hc/hc:transient-sub";
+      const transStart = makeAgent({
+        key: transKey,
+        title: "子代理 · 编译",
+        source: "hc",
+        harness: "codex",
+        sessionKey: "codex:transient",
+        programPid: 9301,
+        turn: 96,
+        status: "working",
+        statusSince: t0,
+      });
+      const transDone: Agent = { ...transStart, title: "常规主会话", status: "done", turn: 97, statusSince: t0 + 65_000 };
+      const transDoneId = noticeIdentity(transDone);
+      pushSnapshot([transStart]);
+      await flush();
+
+      const beforeTrans = harness.totalSoundTriggers;
+      pushSnapshot([transDone]);
+      await flush();
+      assert.equal(harness.totalSoundTriggers - beforeTrans, 0, "transient subagent working@96 -> renamed done@97 must not ring via attention");
+
+      const lateRelay = await dispatchRelayNoticeNotification(
+        { id: "notice-trans-1", kind: "done", verdict: "ok", title: "常规主会话", body: "done", agent: transKey, targetIdentity: transDoneId, elapsedMs: 65_000, isSubagent: true },
+        { windowFocused: false, now: t0 + 65_200, scope },
+      );
+      await flush();
+      assert.equal(lateRelay, false);
+      assert.equal(harness.totalSoundTriggers - beforeTrans, 0);
+
+      // (b) Same key starts NEXT normal turn working@97 -> done@98 (65s): span cleared -> MUST ring ONCE!
+      const nextTurnStart: Agent = { ...transDone, title: "常规主会话", status: "working", turn: 97, statusSince: t0 + 70_000 };
+      const nextTurnDone: Agent = { ...nextTurnStart, status: "done", turn: 98, statusSince: t0 + 135_000 };
+      pushSnapshot([nextTurnStart]);
+      await flush();
+      pushSnapshot([nextTurnDone]);
+      await flush();
+      assert.equal(harness.totalSoundTriggers - beforeTrans, 1, "subsequent normal long turn on same key must ring once");
+
+      // (c) Mid-turn only subagent frame: normal working@10 -> subagent working@10 -> normal working@10 -> normal done@11 (65s) -> MUST stay silent (chimes=0, audio=0)
+      resetAll();
+      harness.setFocused(false);
+      const midKey = "host-hc/hc:mid-sub";
+      const midF1 = makeAgent({
+        key: midKey,
+        title: "正常标题",
+        source: "hc",
+        harness: "codex",
+        sessionKey: "codex:mid",
+        programPid: 9302,
+        turn: 10,
+        status: "working",
+        statusSince: t0,
+      });
+      const midF2: Agent = { ...midF1, title: "子代理 · 检索" };
+      const midF3: Agent = { ...midF1, title: "正常标题" };
+      const midDone: Agent = { ...midF3, status: "done", turn: 11, statusSince: t0 + 65_000 };
+
+      const pureTracker = createAttentionTracker();
+      reconcileAttentionSnapshot(pureTracker, [], [midF1], new Set(), false, t0 + 100);
+      reconcileAttentionSnapshot(pureTracker, [], [midF2], new Set(), false, t0 + 5_000);
+      reconcileAttentionSnapshot(pureTracker, [], [midF3], new Set(), false, t0 + 10_000);
+      const pureRes = reconcileAttentionSnapshot(pureTracker, [], [midDone], new Set(), false, t0 + 65_100);
+      assert.equal(pureRes.systemAlerts[0]?.isSubagent, true, "mid-turn subagent evidence must propagate to completed alert");
+      assert.equal(pureRes.chimes.length, 0, "mid-turn subagent completion must not emit done chime");
+
+      const beforeMid = harness.totalSoundTriggers;
+      pushSnapshot([midF1]);
+      await flush();
+      pushSnapshot([midF2]);
+      await flush();
+      pushSnapshot([midF3]);
+      await flush();
+      pushSnapshot([midDone]);
+      await flush();
+      assert.equal(harness.totalSoundTriggers - beforeMid, 0, "mid-turn subagent evidence must silence audio on renamed done");
+
+      // (d) Subagent marker on working span NEVER suppresses error or approval/question alerts
+      const errTracker = createAttentionTracker();
+      const errStart = makeAgent({
+        key: "host-hc/hc:sub-err",
+        title: "子代理 · 编译",
+        source: "hc",
+        harness: "codex",
+        sessionKey: "codex:sub-err",
+        programPid: 9303,
+        turn: 20,
+        status: "working",
+        statusSince: t0,
+      });
+      reconcileAttentionSnapshot(errTracker, [], [errStart], new Set(), false, t0 + 100);
+      const errRes = reconcileAttentionSnapshot(
+        errTracker,
+        [],
+        [{ ...errStart, status: "blocked", statusKind: "permission", statusNote: "Allow command?" }],
+        new Set(),
+        false,
+        t0 + 2_000,
+      );
+      assert.equal(errRes.chimes.length, 1, "approval request must never be suppressed by subagent span");
+      assert.equal(errRes.systemAlerts[0]?.category, "approval");
+
+      const failRes = reconcileAttentionSnapshot(
+        errTracker,
+        [],
+        [{ ...errStart, status: "done", errored: true, statusNote: "build failed" }],
+        new Set(),
+        false,
+        t0 + 3_000,
+      );
+      assert.equal(failRes.chimes.length, 1, "error alert must never be suppressed by subagent span");
+      assert.equal(failRes.systemAlerts[0]?.category, "error");
     } finally {
       stopCenter();
       resetAll();

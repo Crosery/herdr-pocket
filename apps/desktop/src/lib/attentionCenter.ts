@@ -318,7 +318,7 @@ export interface AttentionSystemAlert {
   item: AttentionItem;
   category: AttentionCategory;
   elapsedMs: number;
-  durationKnown?: boolean;
+  durationKnown?: boolean; isSubagent?: true;
   targetIdentity?: string;
   workStartedAt?: number;
 }
@@ -591,7 +591,7 @@ export function reconcileAttentionSnapshot(
           workStartedAt: spanTiming.workStartedAt ?? workStart,
         });
       } else {
-        const { elapsedMs, durationKnown } = spanTiming;
+        const { elapsedMs, durationKnown, isSubagent } = spanTiming;
         const item: AttentionItem = {
           id: `${a.key}:completed:${now}`,
           agentKey: a.key,
@@ -603,8 +603,8 @@ export function reconcileAttentionSnapshot(
           deviceId: a.deviceId,
         };
         itemMap.set(a.key, item);
-        systemAlerts.push({ item, category: "completed", elapsedMs, durationKnown, targetIdentity: frozenIdentity, workStartedAt: spanTiming.workStartedAt });
-        if (durationKnown && elapsedMs >= LONG_TASK_MS) {
+        systemAlerts.push({ item, category: "completed", elapsedMs, durationKnown, ...(isSubagent ? { isSubagent } : {}), targetIdentity: frozenIdentity, workStartedAt: spanTiming.workStartedAt });
+        if (durationKnown && elapsedMs >= LONG_TASK_MS && !isSubagent) {
           chimes.push({ kind: "done", elapsedMs });
           if (!newPeek) newPeek = item;
         }

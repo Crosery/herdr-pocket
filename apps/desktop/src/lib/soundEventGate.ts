@@ -428,13 +428,13 @@ export function isAgentAlertRecentlyNotified(agentKey: string, category: string,
 
 /** Classifies whether a background attention alert should be silenced before emitting an OS banner or sound. */
 export function classifyAttentionAlertSuppression(
-  alert: { category: "approval" | "question" | "error" | "completed"; elapsedMs: number; durationKnown?: boolean },
+  alert: { category: "approval" | "question" | "error" | "completed"; elapsedMs: number; durationKnown?: boolean; isSubagent?: boolean },
   agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where"> | undefined,
   settings: Pick<AppSettings, "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused">,
   windowFocused: boolean,
 ): AlertSoundSuppressedReason | null {
   if (!settings.notifications) return "notifications_disabled";
-  if (alert.category === "completed" && isSubagentLikeAgent(agent)) return "subagent";
+  if (alert.category === "completed" && (alert.isSubagent === true || isSubagentLikeAgent(agent))) return "subagent";
   if (alert.category === "completed" && settings.alertChimeOnlyLongTasks) {
     if (alert.durationKnown === false) return "unknown_duration";
     if (alert.elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS) return "short_task";
@@ -614,10 +614,19 @@ export interface AgentWorkSpan {
   programPid?: number;
   sessionClearedAt?: number;
   turn?: number;
+  isSubagent?: true;
 }
 
 type WorkOwnerAgent = Pick<Agent, "source" | "harness" | "sessionKey" | "programPid" | "sessionClearedAt">;
-type WorkSpanAgent = WorkOwnerAgent & Pick<Agent, "status" | "statusSince" | "turn">;
+type WorkSpanAgent = WorkOwnerAgent &
+  Pick<Agent, "status" | "statusSince" | "turn"> &
+  Partial<Pick<Agent, "key" | "localId" | "name" | "title" | "cwd" | "where">> & {
+    isSubagent?: boolean;
+    parent?: string;
+    parentAgentKey?: string;
+    parentSessionKey?: string;
+    role?: string;
+  };
 
 function isSameWorkOwner(span: AgentWorkSpan, agent: WorkOwnerAgent): boolean {
   return (
@@ -644,6 +653,7 @@ export function updateAgentWorkSpan(
   if (agent.status === "working") {
     const existing = spans.get(key);
     const hostStartMs = normalizeElapsedMs(agent.statusSince);
+    const subagentNow = isSubagentLikeAgent(agent);
     if (!existing || !isSameWorkingTurn(existing, agent)) {
       const fresh: AgentWorkSpan = {
         ...(hostStartMs !== undefined ? { hostStartMs } : {}),
@@ -654,6 +664,7 @@ export function updateAgentWorkSpan(
         programPid: agent.programPid,
         sessionClearedAt: agent.sessionClearedAt,
         turn: agent.turn,
+        ...(subagentNow ? { isSubagent: true as const } : {}),
       };
       spans.set(key, fresh);
       workStartedAt.set(key, hostStartMs ?? now);
@@ -663,6 +674,7 @@ export function updateAgentWorkSpan(
       existing.hostStartMs = hostStartMs;
       workStartedAt.set(key, hostStartMs);
     }
+    if (subagentNow) existing.isSubagent = true;
     return existing;
   }
   const prior = spans.get(key);
@@ -682,19 +694,20 @@ export function resolveCompletedWorkElapsedMs(
   priorSpan: AgentWorkSpan | undefined,
   agent: WorkSpanAgent,
   now: number,
-): { elapsedMs: number; durationKnown: boolean; workStartedAt?: number } {
+): { elapsedMs: number; durationKnown: boolean; workStartedAt?: number; isSubagent?: true } {
   if (!priorSpan || !isSameWorkOwner(priorSpan, agent) || !isWorkCompletionTurn(priorSpan.turn, agent)) {
     return { elapsedMs: 0, durationKnown: false };
   }
+  const sub = priorSpan.isSubagent || isSubagentLikeAgent(agent) ? ({ isSubagent: true as const }) : {};
   const doneHostMs = normalizeElapsedMs(agent.statusSince);
   if (priorSpan.hostStartMs !== undefined && doneHostMs !== undefined && doneHostMs > priorSpan.hostStartMs) {
-    return { elapsedMs: doneHostMs - priorSpan.hostStartMs, durationKnown: true, workStartedAt: priorSpan.hostStartMs };
+    return { elapsedMs: doneHostMs - priorSpan.hostStartMs, durationKnown: true, workStartedAt: priorSpan.hostStartMs, ...sub };
   }
   if (priorSpan.hostStartMs !== undefined && doneHostMs !== undefined && doneHostMs < priorSpan.hostStartMs) {
-    return { elapsedMs: Math.max(0, now - priorSpan.localStartMs), durationKnown: true, workStartedAt: priorSpan.localStartMs };
+    return { elapsedMs: Math.max(0, now - priorSpan.localStartMs), durationKnown: true, workStartedAt: priorSpan.localStartMs, ...sub };
   }
   const start = priorSpan.hostStartMs ?? priorSpan.localStartMs;
-  return { elapsedMs: Math.max(0, now - start), durationKnown: true, workStartedAt: start };
+  return { elapsedMs: Math.max(0, now - start), durationKnown: true, workStartedAt: start, ...sub };
 }
 
 export interface AttentionAlertCandidate<TItem> {
@@ -702,6 +715,7 @@ export interface AttentionAlertCandidate<TItem> {
   category: AttentionCat;
   elapsedMs: number;
   durationKnown?: boolean;
+  isSubagent?: true;
   targetIdentity?: string;
   workStartedAt?: number;
 }
