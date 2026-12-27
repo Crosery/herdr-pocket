@@ -44,7 +44,12 @@ import {
 } from "../src/lib/anchoredPopover";
 import { computeAnchoredPopoverBox, POPOVER_WIDTH_GUTTER_PX } from "../src/lib/botRoomGuards";
 
-const { AssistantThinkingOrb } = await import("../src/components/AssistantThinkingOrb");
+const {
+  AssistantThinkingOrb,
+  bindThinkingVideoPlayback,
+  mountThinkingFallbackPoseLoop,
+} = await import("../src/components/AssistantThinkingOrb");
+const { createXiaoyangRig } = await import("../src/lib/xiaoyangMotionEngine");
 const { TraceShimmerText } = await import("../src/components/CompactTraceViewport");
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const readCss = (rel: string) => fs.readFileSync(resolve(DESKTOP_ROOT, rel), "utf8");
@@ -171,6 +176,313 @@ describe("Desktop β19 3-item polish: model menu anchor & button, ring-free avat
     const orbInnerBlocks = [...appCss.matchAll(/(?:^|\})\s*\.xiaoyang-orb\s+\.ring-inner\s*\{([^}]*)\}/gm)].map((m) => m[1] ?? "");
     assert.ok(orbOuterBlocks.some((b) => /display:\s*none/.test(b)), ".xiaoyang-orb .ring-outer must be hidden");
     assert.ok(orbInnerBlocks.some((b) => /display:\s*none/.test(b)), ".xiaoyang-orb .ring-inner must be hidden");
+  });
+
+  test("2b. AssistantThinkingOrb SVG pose loop runs zero rAF/listeners while portrait media is healthy, animates only when fallback SVG mounts, pauses on reduced-motion/blur/hidden, and cleans up on recovery", () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevMO = globalThis.MutationObserver;
+
+    let nextRafId = 1;
+    let rafRequests = 0;
+    let rafCancels = 0;
+    const rafQueue = new Map<number, (ts: number) => void>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    const mqListeners = new Set<() => void>();
+    let reducedMotion = false;
+    let visibilityState: "visible" | "hidden" = "visible";
+    let moCount = 0;
+    let moDisconnected = 0;
+    const rootAttrs = new Map<string, string>();
+    const rootDataset: Record<string, string | undefined> = {};
+
+    const fakeWindow = {
+      requestAnimationFrame(cb: (ts: number) => void) {
+        rafRequests += 1;
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame(id: number) {
+        if (rafQueue.delete(id)) rafCancels += 1;
+      },
+      addEventListener(type: string, fn: () => void) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        winListeners.get(type)?.delete(fn);
+      },
+      matchMedia() {
+        return {
+          get matches() { return reducedMotion; },
+          addEventListener(_t: string, fn: () => void) { mqListeners.add(fn); },
+          removeEventListener(_t: string, fn: () => void) { mqListeners.delete(fn); },
+        };
+      },
+    };
+    const fakeDocument = {
+      get visibilityState() { return visibilityState; },
+      documentElement: {
+        dataset: rootDataset,
+        getAttribute(name: string) { return rootAttrs.get(name) ?? null; },
+      },
+      addEventListener(type: string, fn: () => void) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    class FakeMO {
+      cb: () => void;
+      constructor(cb: () => void) { this.cb = cb; moCount += 1; }
+      observe() {}
+      disconnect() { moDisconnected += 1; }
+    }
+    const makeSvgPart = () => {
+      const attrs = new Map<string, string>();
+      return { attrs, setAttribute(k: string, v: string) { attrs.set(k, v); } };
+    };
+    const emit = (map: Map<string, Set<() => void>>, type: string) => {
+      for (const fn of [...(map.get(type) ?? [])]) fn();
+    };
+    const stepRaf = (ts: number) => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(ts);
+    };
+
+    try {
+      (globalThis as unknown as { window: unknown }).window = fakeWindow;
+      (globalThis as unknown as { document: unknown }).document = fakeDocument;
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = FakeMO;
+
+      const rig = createXiaoyangRig("thinking");
+      const head = makeSvgPart();
+      const earL = makeSvgPart();
+      const earR = makeSvgPart();
+      const gaze = makeSvgPart();
+      const blink = makeSvgPart();
+      const mountedSvg = { isConnected: true };
+
+      // (a) Healthy portrait/video path (mediaFailed=false): zero rAF, zero observers, zero listeners
+      const cleanHealthy = mountThinkingFallbackPoseLoop({
+        mediaFailed: false,
+        getRefs: () => ({ svg: mountedSvg, head, earL, earR, gaze, blink }),
+        rig,
+        getMood: () => "thinking",
+      });
+      assert.equal(rafRequests, 0, "healthy portrait must never start SVG pose rAF loop");
+      assert.equal(moCount, 0, "healthy portrait must not create MutationObserver");
+      assert.equal((winListeners.get("blur")?.size ?? 0) + (docListeners.get("visibilitychange")?.size ?? 0), 0);
+      cleanHealthy();
+
+      // (b) mediaFailed=true but fallback SVG not connected/mounted: still zero rAF & listeners
+      const cleanDisconnected = mountThinkingFallbackPoseLoop({
+        mediaFailed: true,
+        getRefs: () => ({ svg: { isConnected: false }, head, earL, earR, gaze, blink }),
+        rig,
+        getMood: () => "thinking",
+      });
+      assert.equal(rafRequests, 0, "disconnected fallback SVG must not start rAF");
+      assert.equal(moCount, 0);
+      cleanDisconnected();
+
+      // (c) mediaFailed=true with mounted fallback SVG: animates frames & mutates real SVG transforms
+      const cleanupFallback = mountThinkingFallbackPoseLoop({
+        mediaFailed: true,
+        getRefs: () => ({ svg: mountedSvg, head, earL, earR, gaze, blink }),
+        rig,
+        getMood: () => "thinking",
+      });
+      assert.equal(rafQueue.size, 1, "mounted fallback SVG must schedule rAF");
+      assert.equal(moCount, 1);
+      stepRaf(16);
+      stepRaf(32);
+      assert.match(head.attrs.get("transform") ?? "", /^translate\(0 /);
+      assert.match(earL.attrs.get("transform") ?? "", /^rotate\(/);
+      assert.match(blink.attrs.get("transform") ?? "", /scale\(/);
+      assert.equal(rafQueue.size, 1);
+
+      // (d) Blur pauses immediately (0 pending rAF); focus resumes
+      emit(winListeners, "blur");
+      assert.equal(rafQueue.size, 0, "blur must cancel pending fallback rAF");
+      emit(winListeners, "focus");
+      assert.equal(rafQueue.size, 1, "focus must resume fallback rAF");
+
+      // (e) Hidden tab pauses immediately; visible resumes
+      visibilityState = "hidden";
+      emit(docListeners, "visibilitychange");
+      assert.equal(rafQueue.size, 0, "hidden document must cancel fallback rAF");
+      visibilityState = "visible";
+      emit(docListeners, "visibilitychange");
+      assert.equal(rafQueue.size, 1, "visible document must resume fallback rAF");
+
+      // (f) Reduced-motion pauses immediately; turning off resumes
+      reducedMotion = true;
+      for (const fn of [...mqListeners]) fn();
+      assert.equal(rafQueue.size, 0, "prefers-reduced-motion must cancel fallback rAF");
+      reducedMotion = false;
+      for (const fn of [...mqListeners]) fn();
+      assert.equal(rafQueue.size, 1, "clearing reduced-motion must resume fallback rAF");
+
+      // (g) Switching back to real portrait media cleans up rAF, observer, and every listener
+      const staleTick = [...rafQueue.values()][0];
+      cleanupFallback();
+      assert.equal(rafQueue.size, 0, "cleanup must cancel pending rAF");
+      assert.ok(rafCancels >= 1);
+      assert.equal(moDisconnected, 1, "cleanup must disconnect MutationObserver");
+      assert.equal(mqListeners.size, 0, "cleanup must remove matchMedia listener");
+      assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+      assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+      assert.equal(winListeners.get("blur")?.size ?? 0, 0);
+
+      // Stale rAF tick firing after cleanup must be a strict no-op
+      const beforeReqs = rafRequests;
+      staleTick?.(64);
+      assert.equal(rafRequests, beforeReqs, "stale tick after cleanup must not re-schedule rAF");
+    } finally {
+      (globalThis as unknown as { window: unknown }).window = prevWindow;
+      (globalThis as unknown as { document: unknown }).document = prevDocument;
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = prevMO;
+    }
+  });
+
+  test("2c. bindThinkingVideoPlayback reacts immediately to data-app-focused (pointerdown / native callback) and prefers-reduced-motion changes without waiting on OS focus or elapsedSec, and unbinds on unmount", () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevMO = globalThis.MutationObserver;
+
+    const winListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    const mqListeners = new Set<() => void>();
+    const observers: Array<{ cb: () => void; disconnected: boolean }> = [];
+    let reducedMotion = false;
+    let visibilityState: "visible" | "hidden" = "visible";
+    const rootAttrs = new Map<string, string>();
+    const rootDataset: Record<string, string | undefined> = { appFocused: "true" };
+
+    const videoState = { paused: true, playCalls: 0, pauseCalls: 0, currentTime: 1.417 };
+    const fakeVideo = {
+      get paused() { return videoState.paused; },
+      play() {
+        videoState.playCalls += 1;
+        videoState.paused = false;
+        return Promise.resolve();
+      },
+      pause() {
+        videoState.pauseCalls += 1;
+        videoState.paused = true;
+      },
+    };
+    const fakeWindow = {
+      addEventListener(type: string, fn: () => void) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        winListeners.get(type)?.delete(fn);
+      },
+      matchMedia() {
+        return {
+          get matches() { return reducedMotion; },
+          addEventListener(_t: string, fn: () => void) { mqListeners.add(fn); },
+          removeEventListener(_t: string, fn: () => void) { mqListeners.delete(fn); },
+        };
+      },
+    };
+    const fakeDocument = {
+      get visibilityState() { return visibilityState; },
+      documentElement: {
+        dataset: rootDataset,
+        getAttribute(name: string) { return rootAttrs.get(name) ?? null; },
+      },
+      addEventListener(type: string, fn: () => void) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    class FakeMO {
+      entry: { cb: () => void; disconnected: boolean };
+      constructor(cb: () => void) {
+        this.entry = { cb, disconnected: false };
+        observers.push(this.entry);
+      }
+      observe() {}
+      disconnect() { this.entry.disconnected = true; }
+    }
+    const triggerAttrMutation = () => {
+      for (const o of observers) if (!o.disconnected) o.cb();
+    };
+    const emit = (map: Map<string, Set<() => void>>, type: string) => {
+      for (const fn of [...(map.get(type) ?? [])]) fn();
+    };
+
+    try {
+      (globalThis as unknown as { window: unknown }).window = fakeWindow;
+      (globalThis as unknown as { document: unknown }).document = fakeDocument;
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = FakeMO;
+
+      const unbind = bindThinkingVideoPlayback({ getVideo: () => fakeVideo });
+      assert.equal(videoState.paused, false, "initial active focus must play video");
+      assert.equal(observers.length, 1);
+
+      // (1) DesktopShell blur -> data-app-focused=false + window blur => pauses immediately
+      rootDataset.appFocused = "false";
+      emit(winListeners, "blur");
+      triggerAttrMutation();
+      assert.equal(videoState.paused, true, "blur must pause video");
+
+      // (2) pointerdown without OS focus -> DesktopShell sets data-app-focused=true => resumes immediately at same currentTime
+      rootDataset.appFocused = "true";
+      triggerAttrMutation();
+      assert.equal(videoState.paused, false, "data-app-focused=true via pointerdown must resume video without OS focus");
+      assert.equal(videoState.currentTime, 1.417);
+
+      // (3) Native callback sets data-app-focused=false directly (no window blur) => pauses immediately
+      rootDataset.appFocused = "false";
+      triggerAttrMutation();
+      assert.equal(videoState.paused, true, "native data-app-focused=false must pause video without window blur");
+
+      // (4) Native callback sets data-app-focused=true directly => resumes immediately
+      rootDataset.appFocused = "true";
+      triggerAttrMutation();
+      assert.equal(videoState.paused, false, "native data-app-focused=true must resume video");
+
+      // (5) prefers-reduced-motion change => pauses and resumes synchronously via matchMedia change
+      reducedMotion = true;
+      for (const fn of [...mqListeners]) fn();
+      assert.equal(videoState.paused, true, "prefers-reduced-motion:reduce must pause immediately");
+      reducedMotion = false;
+      for (const fn of [...mqListeners]) fn();
+      assert.equal(videoState.paused, false, "clearing prefers-reduced-motion must resume immediately");
+
+      // (6) Hidden tab pauses; visible resumes
+      visibilityState = "hidden";
+      emit(docListeners, "visibilitychange");
+      assert.equal(videoState.paused, true);
+      visibilityState = "visible";
+      emit(docListeners, "visibilitychange");
+      assert.equal(videoState.paused, false);
+
+      // (7) Unmount cleanly disconnects observer and unbinds all listeners
+      unbind();
+      assert.equal(observers[0]?.disconnected, true);
+      assert.equal(mqListeners.size, 0);
+      assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+      assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+      assert.equal(winListeners.get("blur")?.size ?? 0, 0);
+    } finally {
+      (globalThis as unknown as { window: unknown }).window = prevWindow;
+      (globalThis as unknown as { document: unknown }).document = prevDocument;
+      (globalThis as unknown as { MutationObserver: unknown }).MutationObserver = prevMO;
+    }
   });
 
   test("3. TraceShimmerText renders single-layer glyphs with zero attr(data-text) duplication, single 160-220ms hairline sweep, and tabular-nums", () => {
