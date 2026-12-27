@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -18,7 +18,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import { Text } from "react-native-paper";
+import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
@@ -127,6 +127,8 @@ import {
   type MobileChatScrollFlowState,
 } from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
+import { countOnlineBlockedEffectiveAgents, countPendingAssistantActions } from "../../lib/experimentalRenderSelectors";
+import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
 import { usePalette } from "../../theme/theme";
 import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
@@ -171,27 +173,8 @@ function clock(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** Zero-allocation count of online blocked agents so unrelated agent heartbeats never re-render AssistantScreen. */
-function countOnlineBlockedAgents(agentsByHost: Record<string, Agent[]>, devices: Record<string, Device>): number {
-  let total = 0;
-  for (const hostId in agentsByHost) {
-    if (!devices[hostId]?.online) continue;
-    const list = agentsByHost[hostId];
-    if (!list) continue;
-    for (let i = 0; i < list.length; i++) {
-      const a = list[i]!;
-      if (!a.isShell && effectiveAgentStatus(a) === "blocked") total += 1;
-    }
-  }
-  return total;
-}
-
-function countPendingAssistantActions(items: readonly AssistantItem[]): number {
-  let total = 0;
-  for (let i = 0; i < items.length; i++) {
-    if (items[i]!.action?.state === "pending") total += 1;
-  }
-  return total;
+function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
+  return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 }
 
 export default function AssistantScreen() {
@@ -208,7 +191,7 @@ export default function AssistantScreen() {
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const teaUnread = useTeaHouse((s) => (teaHouseEnabled ? s.totalUnread : 0));
   const link = useLive((s) => s.link);
-  const blockedAgentsCount = useLive((s) => countOnlineBlockedAgents(s.agents, s.devices));
+  const blockedAgentsCount = useLive((s) => countOnlineBlockedEffectiveAgents(s.agents, s.devices));
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const assistantCustomName = useSettings((s) => s.assistantCustomName);
@@ -410,6 +393,11 @@ export default function AssistantScreen() {
     });
   }, []);
 
+  const handlePickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
+  const handleOpenPicker = useCallback(() => setPickerOpen(true), []);
+  const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
+  const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
+
   async function call_() {
     setCallOpen(true);
     const err = await startCall();
@@ -455,14 +443,14 @@ export default function AssistantScreen() {
           online={online}
           busy={busy}
           busyLabel={busyLabel}
-          onOpenPicker={() => setPickerOpen(true)}
+          onOpenPicker={handleOpenPicker}
           onError={setToast}
-          onSendFollowUp={(t) => send(t)}
+          onSendFollowUp={send}
           renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={28} />}
           renderKeyboardAvoiding={(children) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>}
           renderMarkdown={(mdText) => <Md style={asstRoomMdStyles}>{mdText}</Md>}
           renderChatBody={() => (
-            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
+            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
           )}
           renderComposer={() => (
             <>
@@ -740,10 +728,10 @@ export default function AssistantScreen() {
           mood={currentMood}
           padLeft={padLeft}
           padRight={padRight}
-          onPickSuggestion={(s) => void send(s)}
-          onOpenPicker={() => setPickerOpen(true)}
+          onPickSuggestion={handlePickSuggestion}
+          onOpenPicker={handleOpenPicker}
           onOpenTask={() => setSegment("routines")}
-          onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)}
+          onPrefillReply={handlePrefillReply}
           onError={setToast}
         />
 
@@ -856,6 +844,9 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 });
 
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
+export function areAssistantChatBodyPropsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+  return a.listRef === b.listRef && a.atBottomRef === b.atBottomRef && a.scopeKey === b.scopeKey && a.chatVisible === b.chatVisible && a.sendScrollSeq === b.sendScrollSeq && a.items === b.items && a.loaded === b.loaded && a.busy === b.busy && a.busyLabel === b.busyLabel && a.voice === b.voice && a.companionName === b.companionName && a.mood === b.mood && a.padLeft === b.padLeft && a.padRight === b.padRight && a.onPickSuggestion === b.onPickSuggestion && a.onOpenPicker === b.onOpenPicker && a.onPrefillReply === b.onPrefillReply && a.onError === b.onError && Boolean(a.onOpenTask) === Boolean(b.onOpenTask);
+}
 const AssistantChatBody = memo(function AssistantChatBody({
   listRef,
   atBottomRef,
@@ -897,6 +888,9 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
 }) {
+  const onOpenTaskRef = useRef(onOpenTask);
+  onOpenTaskRef.current = onOpenTask;
+  const stableOnOpenTask = useCallback((taskId?: string) => onOpenTaskRef.current?.(taskId), []);
   const p = usePalette();
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
   const scrollFlowRef = useRef<MobileChatScrollFlowState>(createChatScrollFlowState());
@@ -1058,10 +1052,10 @@ const AssistantChatBody = memo(function AssistantChatBody({
       const renderKey = getAssistantItemRenderKey(it);
       const isTurnActive = resolveMobileAssistantTurnActive(it, { busy, isLatestPending: Boolean(streamingTailId && it.id === streamingTailId) });
       return (
-        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} onError={onError} />
+        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask ? stableOnOpenTask : undefined} onPrefillReply={onPrefillReply} onError={onError} />
       );
     },
-    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, Boolean(onOpenTask), onPrefillReply, scopeKey, stableOnOpenTask, streamingTailId],
   );
   const renderItem = useCallback(
     ({ item }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
@@ -1151,7 +1145,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
       ) : null}
     </View>
   );
-});
+}, areAssistantChatBodyPropsEqual);
 
 /** Isolated composer container reading `useAssistantDraft` so typing or picking images NEVER re-renders AssistantScreen or FlatList. */
 const AssistantComposerSlot = memo(function AssistantComposerSlot({

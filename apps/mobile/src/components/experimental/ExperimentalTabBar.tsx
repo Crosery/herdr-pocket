@@ -3,6 +3,7 @@
  * Uses `computeV3TabBarMetrics(insets.bottom)`, Pocket palette tokens (zero hardcoded hex),
  * zero emojis, and displays the unified `需要你` badge count on `会话`.
  */
+import { memo } from "react";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -10,6 +11,12 @@ import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@
 import { CuteIcon, type CuteIconName } from "../icons";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useAssistant } from "../../lib/assistant";
+import {
+  computeExperimentalTabNeedsYouCount,
+  countOnlineBlockedNonShellAgents,
+  countPendingAssistantActions,
+  countProjectBotNeedsYou,
+} from "../../lib/experimentalRenderSelectors";
 import {
   computeNeedsYouBadgeCount,
   useMobileBotCollaboration,
@@ -95,17 +102,16 @@ function isTabBarHiddenByDescriptor(props: BottomTabBarProps): boolean {
   return flat?.display === "none";
 }
 
-export function ExperimentalTabBar(
+export const ExperimentalTabBar = memo(function ExperimentalTabBar(
   props: BottomTabBarProps & { bottomOffset?: number; barHeight?: number },
 ) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { keyboardOpen } = useKeyboardState();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const assistantItems = useAssistant((s) => s.items);
+  const blockedAgents = useLive((s) => countOnlineBlockedNonShellAgents(s.agents, s.devices));
+  const pendingApprovals = useAssistant((s) => countPendingAssistantActions(s.items));
   const assistantUnread = useAssistant((s) => s.unread);
-  const projectOverview = useMobileProjectBots((s) => s.overview);
+  const projectNeedsYou = useMobileProjectBots((s) => countProjectBotNeedsYou(s.overview));
   const remoteNeedsYouTotal = useMobileBotCollaboration((s) => s.needsYou?.total ?? null);
 
   // Hide floating tab bar on BOTH iOS and Android while keyboard is open so it never collides with composer.
@@ -116,11 +122,10 @@ export function ExperimentalTabBar(
   const bottomOffset = props.bottomOffset ?? metrics.bottomOffset;
   const barHeight = props.barHeight ?? metrics.barHeight;
 
-  const needsYouCount = computeExperimentalNeedsYouBadge({
-    agentsByHost,
-    devices,
-    assistantItems,
-    projectOverview,
+  const needsYouCount = computeExperimentalTabNeedsYouCount({
+    blockedAgents,
+    pendingApprovals,
+    projectNeedsYou,
     remoteTotal: remoteNeedsYouTotal,
   });
 
@@ -268,4 +273,4 @@ export function ExperimentalTabBar(
       </View>
     </View>
   );
-}
+});

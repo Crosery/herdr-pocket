@@ -2,10 +2,14 @@
  * Experimental Sessions Hub (Tab 1 `会话`) — multi-machine unified overview with
  * attention-first triage (`需要你` pinned top + floating `QueuePill`), inline host actions,
  * optional `协作助理` horizontal strip, persisted grouping/folding, and `space.delete` (`spaceId` + `spaceName`).
+ *
+ * Uses narrowed primitive selectors (`selectExperimentalSessionsHubSig`, `selectPendingAssistantActionListSig`),
+ * memoized session rows (`sameAgentRowFields`), and virtualized `FlatList` so volatile CPU/RSS/runtime
+ * heartbeats and large session counts never stall mobile tap latency.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
 import * as ReactNative from "react-native";
-import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type FlatList as FlatListType, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
@@ -17,7 +21,8 @@ import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
 import { MobilePortalModal } from "../MobilePortalModal";
-import { MobileQuietSessionEmpty, MobileSessionRow, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
+import { MobileQuietSessionEmpty, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
+import { ExperimentalSessionRow, sameExperimentalSessionRowProps, type ExperimentalSessionRowProps } from "./ExperimentalSessionRow";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../MobileSmartSearchResults";
 import { PocketDialog, PocketSearch } from "../pocket";
 import { HarnessAvatar, PageBackground, PocketToast } from "../ui";
@@ -27,6 +32,10 @@ import {
   ExperimentalSessionsScopeSheet,
 } from "./ExperimentalSessionsSheets";
 import { useAssistant } from "../../lib/assistant";
+import {
+  selectExperimentalSessionsHubSig,
+  selectPendingAssistantActionListSig,
+} from "../../lib/experimentalRenderSelectors";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
@@ -80,27 +89,54 @@ export function partitionSessionsTriage(agents: readonly Agent[], isOnline: (a: 
   return { needsYou, working, rest };
 }
 
+export { ExperimentalSessionRow, sameExperimentalSessionRowProps, type ExperimentalSessionRowProps };
+
+type HubListItem =
+  | { id: string; kind: "empty"; noHosts: boolean; selectedHostName: string | null; selectedHostOffline: boolean }
+  | { id: string; kind: "section"; title: string; accent: boolean; isNeedsYou?: boolean }
+  | { id: string; kind: "session"; agent: Agent; online: boolean; hostName: string | null; showSpaceName: boolean; showDivider: boolean; firstInCard: boolean; lastInCard: boolean; accentCard: boolean }
+  | { id: string; kind: "extraNeedsYou"; item: NeedsYouItem; targetAgent?: Agent; targetOnline: boolean; showDivider: boolean; firstInCard: boolean; lastInCard: boolean }
+  | { id: string; kind: "spaceHeader"; foldKey: string; hostId: string; spaceName: string | null; count: number; folded: boolean; canDelete: boolean };
+
+function extractHubItemKey(item: HubListItem): string {
+  return item.id;
+}
 export function ExperimentalSessionsHub() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
   const reducedMotion = useReducedMotionFlag();
   const { host } = useLocalSearchParams<{ host?: string }>();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const link = useLive((s) => s.link);
   const showShells = useSettings((s) => s.showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const grouping = useSettings((s) => s.agentGrouping) ?? "status";
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   const setSettings = useSettings((s) => s.set);
-  const assistantItems = useAssistant((s) => s.items);
+  const link = useLive((s) => s.link);
+  const liveSnapshotRef = useRef<{ agentsByHost: Record<string, Agent[]>; devices: Record<string, Device> }>({
+    agentsByHost: {},
+    devices: {},
+  });
+  const assistantItemsRef = useRef<readonly import("@herdr-pocket/protocol").AssistantItem[]>([]);
+  const hubLiveSig = useLive((s) => {
+    liveSnapshotRef.current = { agentsByHost: s.agents, devices: s.devices };
+    return selectExperimentalSessionsHubSig(s.agents, s.devices, showShells);
+  });
+  const pendingActionsSig = useAssistant((s) => {
+    assistantItemsRef.current = s.items;
+    return selectPendingAssistantActionListSig(s.items);
+  });
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
   const qc = useQueryClient();
-  useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
+  const minuteBucket = useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
+  const liveSnapshot = useMemo(() => liveSnapshotRef.current, [hubLiveSig]);
+  const { agentsByHost, devices } = liveSnapshot;
+  const assistantItems = useMemo(() => assistantItemsRef.current, [pendingActionsSig]);
+
+  const flatListRef = useRef<FlatListType<HubListItem>>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const lastScrollYRef = useRef(0);
   const pendingScrollRestoreRef = useRef<number | null>(null);
@@ -245,6 +281,11 @@ export function ExperimentalSessionsHub() {
     setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] });
   }, [foldedGroups, setSettings]);
 
+  const requestDeleteSpace = useCallback((hostId: string, spaceName: string, count: number) => {
+    const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", hostId]);
+    setDeleteSpaceTarget({ host: hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, spaceName), name: spaceName, count });
+  }, [qc]);
+
   const onRefresh = useCallback(() => {
     setRefreshing(true);
     pingNow();
@@ -300,6 +341,11 @@ export function ExperimentalSessionsHub() {
     return null;
   }, [all, extraNeedsYou, openSession, triage.needsYou]);
 
+  const scrollToTop = useCallback(() => {
+    if (flatListRef.current) flatListRef.current.scrollToOffset({ offset: 0, animated: true });
+    else scrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, []);
+
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const bottomBoundary = useMemo(
@@ -316,31 +362,157 @@ export function ExperimentalSessionsHub() {
       }),
     [insets.bottom, keyboardHeight, keyboardOpen, keyboardScreenY, winHeight],
   );
+  const hostNameFor = useCallback(
+    (a: Agent) => (hosts.length > 1 && (!hostFilter || a.deviceId !== hostFilter) ? (devices[a.deviceId]?.name ?? null) : null),
+    [devices, hostFilter, hosts.length],
+  );
+  const showSpaceName = grouping !== "space";
 
-  const renderSessionRow = (agent: Agent, showDivider: boolean, inNeedsYouSection = false) => {
-    const online = isOnline(agent);
-    const hostName =
-      hosts.length > 1 && (!hostFilter || agent.deviceId !== hostFilter)
-        ? devices[agent.deviceId]?.name
-        : null;
+  const listItems = useMemo<HubListItem[]>(() => {
+    const out: HubListItem[] = [];
+    if (scoped.length === 0 && totalNeedsYou === 0) {
+      out.push({ id: "empty", kind: "empty", noHosts: hosts.length === 0, selectedHostName: selectedHost?.name ?? null, selectedHostOffline: Boolean(selectedHost && !selectedHost.online) });
+      return out;
+    }
+    const byKey = extraNeedsYou.length > 0 ? new Map(all.map((a) => [a.key, a])) : null;
+    if (totalNeedsYou > 0) {
+      out.push({ id: "sec:needs", kind: "section", title: `需要你 · ${totalNeedsYou}`, accent: true, isNeedsYou: true });
+      const totalCardRows = triage.needsYou.length + extraNeedsYou.length;
+      for (let i = 0; i < triage.needsYou.length; i += 1) {
+        const a = triage.needsYou[i]!;
+        out.push({ id: `needs:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === totalCardRows - 1, accentCard: true });
+      }
+      for (let i = 0; i < extraNeedsYou.length; i += 1) {
+        const item = extraNeedsYou[i]!;
+        const rowIdx = triage.needsYou.length + i;
+        const targetAgent = item.agentKey ? byKey?.get(item.agentKey) : undefined;
+        out.push({ id: `extra:${item.id}`, kind: "extraNeedsYou", item, targetAgent, targetOnline: targetAgent ? Boolean(devices[targetAgent.deviceId]?.online) : false, showDivider: rowIdx > 0, firstInCard: rowIdx === 0, lastInCard: rowIdx === totalCardRows - 1 });
+      }
+    }
+    if (triage.working.length > 0) {
+      out.push({ id: "sec:working", kind: "section", title: `运行中 · ${triage.working.length}`, accent: false });
+      for (let i = 0; i < triage.working.length; i += 1) {
+        const a = triage.working[i]!;
+        out.push({ id: `work:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.working.length - 1, accentCard: false });
+      }
+    }
+    if (triage.rest.length > 0) {
+      if (grouping === "space" && groupedRest) {
+        out.push({ id: "sec:rest-space", kind: "section", title: "全部会话 · 按空间", accent: false });
+        for (const g of groupedRest) {
+          const folded = foldedGroups.includes(g.foldKey);
+          out.push({ id: `sph:${g.foldKey}`, kind: "spaceHeader", foldKey: g.foldKey, hostId: g.hostId, spaceName: g.spaceName, count: g.items.length, folded, canDelete: Boolean(g.spaceName && devices[g.hostId]?.online) });
+          if (!folded) {
+            for (let i = 0; i < g.items.length; i += 1) {
+              const a = g.items[i]!;
+              out.push({ id: `sp:${g.foldKey}:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName: false, showDivider: true, firstInCard: false, lastInCard: i === g.items.length - 1, accentCard: false });
+            }
+          }
+        }
+      } else {
+        out.push({ id: "sec:rest", kind: "section", title: `其他会话 · ${triage.rest.length}`, accent: false });
+        for (let i = 0; i < triage.rest.length; i += 1) {
+          const a = triage.rest[i]!;
+          out.push({ id: `rest:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.rest.length - 1, accentCard: false });
+        }
+      }
+    }
+    return out;
+  }, [all, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.needsYou, triage.rest, triage.working]);
+
+  const renderHubItem = useCallback(({ item }: { item: HubListItem }) => {
+    if (item.kind === "empty") {
+      return (
+        <MobileQuietSessionEmpty
+          palette={p}
+          icon={item.noHosts ? "laptop" : "layers-outline"}
+          title={item.noHosts ? "还没有电脑加入" : item.selectedHostName ? `${item.selectedHostName} 暂无会话` : "还没有运行中的会话"}
+          body={item.noHosts ? "扫一下电脑端二维码，几秒就能直接连上。" : item.selectedHostOffline ? "这台电脑当前离线，上线后会同步最新会话。" : "点右上角「+」新建一个会话或工作空间。"}
+          actionLabel={item.noHosts ? "扫码连接电脑" : undefined}
+          actionIcon="qrcode-scan"
+          actionTestID="experimental-empty-scan-btn"
+          onAction={item.noHosts ? () => router.push("/scan") : undefined}
+        />
+      );
+    }
+    if (item.kind === "section") {
+      return (
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: item.accent ? p.accentText : p.muted, paddingHorizontal: 2, marginBottom: 6 }}>
+          {item.title}
+        </Text>
+      );
+    }
+    if (item.kind === "session") {
+      return (
+        <ExperimentalSessionRow
+          agent={item.agent}
+          online={item.online}
+          hostName={item.hostName}
+          showSpaceName={item.showSpaceName}
+          showDivider={item.showDivider}
+          firstInCard={item.firstInCard}
+          lastInCard={item.lastInCard}
+          accentCard={item.accentCard}
+          minuteBucket={minuteBucket}
+          onOpen={openSession}
+          onOpenTerminal={openSessionTerminal}
+          onCopyPath={copySessionPath}
+          onLongPressPreview={setPreviewAgent}
+        />
+      );
+    }
+    if (item.kind === "spaceHeader") {
+      const label = item.spaceName ?? "未分空间";
+      return (
+        <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 10, gap: 8, backgroundColor: p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: item.folded ? StyleSheet.hairlineWidth : 0, borderColor: p.divider, borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card, borderBottomLeftRadius: item.folded ? radius.card : 0, borderBottomRightRadius: item.folded ? radius.card : 0, marginBottom: item.folded ? space.sm : 0 }}>
+          <Pressable onPress={() => toggleFold(item.foldKey)} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {item.spaceName ? <SpaceBadge name={item.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
+            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{item.count}</Text>
+            <MaterialCommunityIcons name={item.folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
+          </Pressable>
+          {item.canDelete && item.spaceName ? (
+            <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${item.spaceName}`} onPress={() => requestDeleteSpace(item.hostId, item.spaceName!, item.count)} hitSlop={6} style={{ padding: 4 }}>
+              <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
+            </Pressable>
+          ) : null}
+        </View>
+      );
+    }
+    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.item.source];
+    const actionLabel = item.item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.item.source];
     return (
-      <MobileSessionRow
-        key={agent.key}
-        agent={agent}
-        online={online}
-        palette={p}
-        avatar={<HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={34} />}
-        hostName={hostName}
-        showSpaceName={grouping !== "space"}
-        showDivider={showDivider}
-        inNeedsYouSection={inNeedsYouSection}
-        onPress={openSession}
-        onOpenTerminal={openSessionTerminal}
-        onCopyPath={copySessionPath}
-        onLongPressPreview={setPreviewAgent}
-      />
+      <Pressable
+        testID={`experimental-extra-needs-you-${item.item.id}`}
+        onPress={() => (item.targetAgent ? openSession(item.targetAgent) : router.navigate("/(tabs)"))}
+        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderLeftColor: p.accentBorder, borderRightColor: p.accentBorder, borderTopWidth: item.firstInCard ? StyleSheet.hairlineWidth : item.showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: item.firstInCard ? p.accentBorder : p.divider, borderBottomWidth: item.lastInCard ? StyleSheet.hairlineWidth : 0, borderBottomColor: p.accentBorder, borderTopLeftRadius: item.firstInCard ? radius.card : 0, borderTopRightRadius: item.firstInCard ? radius.card : 0, borderBottomLeftRadius: item.lastInCard ? radius.card : 0, borderBottomRightRadius: item.lastInCard ? radius.card : 0, marginBottom: item.lastInCard ? space.md : 0 }]}
+      >
+        {item.targetAgent ? (
+          <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
+            <HarnessAvatar harness={item.targetAgent.harness} isShell={item.targetAgent.isShell} dim={!item.targetOnline} size={34} />
+            <MobileStatusCornerBadge status={resolveMobileAgentStatusKey(item.targetAgent, item.targetOnline)} palette={p} />
+          </View>
+        ) : (
+          <View style={{ paddingTop: 2 }}><PocketStatusMark status="blocked" palette={p} size={18} /></View>
+        )}
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{item.item.title}</Text>
+            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
+          </View>
+          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{item.item.summary || item.item.subtitle || actionLabel}</Text>
+        </View>
+        <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
+        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+      </Pressable>
     );
-  };
+  }, [copySessionPath, minuteBucket, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);
+
+  const listContentStyle = useMemo(
+    () => ({ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.listTailPadding }),
+    [bottomBoundary.listTailPadding, padLeft, padRight],
+  );
+  const NativeFlatList = (ReactNative as { FlatList?: typeof FlatListType }).FlatList;
 
   return (
     <PageBackground>
@@ -493,176 +665,47 @@ export function ExperimentalSessionsHub() {
                 testID="experimental-queue-pill"
                 accessibilityRole="button"
                 accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
-                onPress={() => {
-                  if (nextAttentionTarget) nextAttentionTarget.jump();
-                  else scrollRef.current?.scrollTo({ y: 0, animated: true });
-                }}
-                style={({ pressed }) => [
-                  styles.condensedAttentionBar,
-                  {
-                    backgroundColor: pressed ? p.accentPressed : p.accentContainer,
-                    borderColor: p.accentBorder,
-                  },
-                ]}
+                onPress={() => { if (nextAttentionTarget) nextAttentionTarget.jump(); else scrollToTop(); }}
+                style={({ pressed }) => [styles.condensedAttentionBar, { backgroundColor: pressed ? p.accentPressed : p.accentContainer, borderColor: p.accentBorder }]}
               >
                 <PocketStatusMark status="blocked" palette={p} size={16} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>
-                  待处理 {totalNeedsYou}
-                </Text>
-                {nextAttentionTarget ? (
-                  <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>
-                    {nextAttentionTarget.label}
-                  </Text>
-                ) : (
-                  <View style={{ flex: 1 }} />
-                )}
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>
-                  下一条
-                </Text>
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>待处理 {totalNeedsYou}</Text>
+                {nextAttentionTarget ? <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>{nextAttentionTarget.label}</Text> : <View style={{ flex: 1 }} />}
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>下一条</Text>
                 <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
               </Pressable>
             </View>
           ) : null}
 
-          <ScrollView
-            ref={scrollRef} onScroll={handleScroll} scrollEventThrottle={32}
-            onContentSizeChange={() => {
-              if (pendingScrollRestoreRef.current !== null) {
-                const y = pendingScrollRestoreRef.current;
-                pendingScrollRestoreRef.current = null;
-                scrollRef.current?.scrollTo({ y, animated: false });
-              }
-            }}
-            style={{ flex: 1 }}
-            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-            scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
-            contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.listTailPadding, gap: space.md }}
-          >
-            {scoped.length === 0 && totalNeedsYou === 0 ? (
-              <MobileQuietSessionEmpty
-                palette={p}
-                icon={hosts.length === 0 ? "laptop" : "layers-outline"}
-                title={hosts.length === 0 ? "还没有电脑加入" : selectedHost ? `${selectedHost.name} 暂无会话` : "还没有运行中的会话"}
-                body={
-                  hosts.length === 0
-                    ? "扫一下电脑端二维码，几秒就能直接连上。"
-                    : selectedHost && !selectedHost.online
-                      ? "这台电脑当前离线，上线后会同步最新会话。"
-                      : "点右上角「+」新建一个会话或工作空间。"
-                }
-                actionLabel={hosts.length === 0 ? "扫码连接电脑" : undefined}
-                actionIcon="qrcode-scan"
-                actionTestID="experimental-empty-scan-btn"
-                onAction={hosts.length === 0 ? () => router.push("/scan") : undefined}
-              />
-            ) : null}
-
-            {totalNeedsYou > 0 ? (
-              <View
-                onLayout={(e) => {
-                  const { y, height } = e.nativeEvent.layout;
-                  if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
-                    needsYouBottomRef.current = y + height;
-                  }
-                }}
-                style={{ gap: 6 }}
-              >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText, paddingHorizontal: 2 }}>需要你 · {totalNeedsYou}</Text>
-                <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
-                  {triage.needsYou.map((a, idx) => renderSessionRow(a, idx > 0, true))}
-                  {extraNeedsYou.map((item, idx) => {
-                    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
-                    const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
-                    const targetAgent = item.agentKey ? all.find((a) => a.key === item.agentKey) : undefined;
-                    const targetOnline = targetAgent ? Boolean(devices[targetAgent.deviceId]?.online) : false;
-                    return (
-                      <Pressable
-                        key={item.id}
-                        testID={`experimental-extra-needs-you-${item.id}`}
-                        onPress={() => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)"))}
-                        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
-                      >
-                        {targetAgent ? (
-                          <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
-                            <HarnessAvatar harness={targetAgent.harness} isShell={targetAgent.isShell} dim={!targetOnline} size={34} />
-                            <MobileStatusCornerBadge status={resolveMobileAgentStatusKey(targetAgent, targetOnline)} palette={p} />
-                          </View>
-                        ) : (
-                          <View style={{ paddingTop: 2 }}>
-                            <PocketStatusMark status="blocked" palette={p} size={18} />
-                          </View>
-                        )}
-                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{item.title}</Text>
-                            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
-                          </View>
-                          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{item.summary || item.subtitle || actionLabel}</Text>
-                        </View>
-                        <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
-                        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-            ) : null}
-
-            {triage.working.length > 0 ? (
-              <View style={{ gap: 6 }}>
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>运行中 · {triage.working.length}</Text>
-                <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                  {triage.working.map((a, idx) => renderSessionRow(a, idx > 0))}
-                </View>
-              </View>
-            ) : null}
-
-            {triage.rest.length > 0 ? (
-              grouping === "space" && groupedRest ? (
-                <View style={{ gap: space.sm }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>全部会话 · 按空间</Text>
-                  {groupedRest.map((g) => {
-                    const folded = foldedGroups.includes(g.foldKey);
-                    const label = g.spaceName ?? "未分空间";
-                    return (
-                      <View key={g.foldKey} style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                        <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 10, gap: 8 }}>
-                          <Pressable onPress={() => toggleFold(g.foldKey)} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
-                            {g.spaceName ? <SpaceBadge name={g.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
-                            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
-                            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{g.items.length}</Text>
-                            <MaterialCommunityIcons name={folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
-                          </Pressable>
-                          {g.spaceName && devices[g.hostId]?.online ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              accessibilityLabel={`关闭空间 ${g.spaceName}`}
-                              onPress={() => {
-                                const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", g.hostId]);
-                                setDeleteSpaceTarget({ host: g.hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.spaceName!), name: g.spaceName!, count: g.items.length });
-                              }}
-                              hitSlop={6}
-                              style={{ padding: 4 }}
-                            >
-                              <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
-                            </Pressable>
-                          ) : null}
-                        </View>
-                        {!folded ? g.items.map((a) => renderSessionRow(a, true)) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>其他会话 · {triage.rest.length}</Text>
-                  <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
-                    {triage.rest.map((a, idx) => renderSessionRow(a, idx > 0))}
-                  </View>
-                </View>
-              )
-            ) : null}
-          </ScrollView>
+          {NativeFlatList ? (
+            <NativeFlatList
+              ref={flatListRef}
+              data={listItems}
+              keyExtractor={extractHubItemKey}
+              renderItem={renderHubItem}
+              onScroll={handleScroll}
+              scrollEventThrottle={32}
+              initialNumToRender={16}
+              maxToRenderPerBatch={12}
+              windowSize={7}
+              removeClippedSubviews={Platform.OS === "android"}
+              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+              scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
+              contentContainerStyle={listContentStyle}
+            />
+          ) : (
+            <ScrollView
+              ref={scrollRef}
+              onScroll={handleScroll}
+              scrollEventThrottle={32}
+              style={{ flex: 1 }}
+              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+              scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
+              contentContainerStyle={listContentStyle}
+            >
+              {listItems.map((item) => (<View key={item.id}>{renderHubItem({ item })}</View>))}
+            </ScrollView>
+          )}
         </View>
       )}
 
@@ -739,14 +782,5 @@ const styles = StyleSheet.create({
   createBtn: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", marginLeft: 2 },
   card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 64 },
-  condensedAttentionBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    minHeight: 40,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
+  condensedAttentionBar: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
 });

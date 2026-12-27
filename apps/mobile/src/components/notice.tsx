@@ -17,7 +17,6 @@ import {
   resolveReadableAnchorLabel,
   selectUsefulInlineDetails,
   stripLeadingDuplicateAnchorPrefixFromCandidates,
-  unwrapEnvelopeTitle,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -36,6 +35,12 @@ import {
   splitMobileProseWithAnchors,
 } from "../lib/assistantInlineProse";
 import * as storeMod from "../lib/store";
+import {
+  computeMobileLiveAgentTitleSig,
+  extractMobileNoticeAgentTargets,
+  extractMobileNoticeAgentTitle,
+  type MobileNoticeAgentLike,
+} from "../lib/mobileNoticeTitleSig";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
@@ -133,16 +138,9 @@ function clock(ts: number): string {
 const CAPSULE_HIT_SLOP = { top: 6, bottom: 6, left: 4, right: 4 } as const;
 const META_LINK_HIT_SLOP = { top: 10, bottom: 10, left: 6, right: 6 } as const;
 
-type MobileAgentLike = { key: string; name?: string; title?: string };
-
-function extractMobileAgentTitle(agent: MobileAgentLike | undefined): string | undefined {
-  const raw = agent ? agent.name || agent.title || "" : "";
-  return raw ? unwrapEnvelopeTitle(raw) || raw : undefined;
-}
-
 const liveStoreHook = (
   storeMod as {
-    useLive?: <T>(sel: (s: { agents?: Record<string, readonly MobileAgentLike[]> }) => T) => T;
+    useLive?: <T>(sel: (s: { agents?: Record<string, readonly MobileNoticeAgentLike[]> }) => T) => T;
   }
 ).useLive;
 
@@ -150,23 +148,17 @@ function useMobileLiveAgentTitleSig(
   anchors?: readonly AssistantInlineAnchor[],
   fallbackAgentKey?: string,
 ): string {
+  const targets = useMemo(
+    () => extractMobileNoticeAgentTargets(anchors, fallbackAgentKey),
+    [anchors, fallbackAgentKey],
+  );
+  const selectTitleSig = useCallback(
+    (s: { agents?: Record<string, readonly MobileNoticeAgentLike[]> }) =>
+      computeMobileLiveAgentTitleSig(s?.agents, targets),
+    [targets],
+  );
   if (typeof liveStoreHook !== "function") return "";
-  return liveStoreHook((s) => {
-    const agentsByHost = s?.agents;
-    if (!agentsByHost) return "";
-    const keys = new Set<string>(fallbackAgentKey ? [fallbackAgentKey] : []);
-    for (const a of anchors ?? []) if (a.targetKind === "agent" && a.targetId) keys.add(a.targetId);
-    if (keys.size === 0) return "";
-    let sig = "";
-    for (const list of Object.values(agentsByHost)) {
-      for (const a of list) {
-        if (!keys.has(a.key)) continue;
-        const title = extractMobileAgentTitle(a);
-        if (title) sig += `${a.key}=${title}|`;
-      }
-    }
-    return sig;
-  });
+  return liveStoreHook(selectTitleSig);
 }
 
 function resolveMobileLiveAgentTitle(
@@ -174,7 +166,7 @@ function resolveMobileLiveAgentTitle(
   agentTitles?: Readonly<Record<string, string>>,
 ): string | undefined {
   if (anchor.targetKind !== "agent" || !anchor.targetId) return undefined;
-  return agentTitles?.[anchor.targetId] ?? extractMobileAgentTitle(storeMod.findAgent(anchor.targetId));
+  return agentTitles?.[anchor.targetId] ?? extractMobileNoticeAgentTitle(storeMod.findAgent(anchor.targetId));
 }
 
 function resolveMobileAnchorDisplayLabel(

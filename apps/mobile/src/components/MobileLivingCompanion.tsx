@@ -44,6 +44,7 @@ import {
   type MobileCompanionMood,
 } from "../lib/mobileCompanion";
 import { pushGlobalAppearanceSettings } from "../lib/assistant";
+import { resolveCompanionPauseWhenIdle } from "../lib/mobileRenderStability";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { useReducedMotionFlag } from "../theme/pocketMotion";
@@ -180,6 +181,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const motionClip = useMemo(() => resolveMotionClip(character.id, mood), [character.id, mood]);
   const staticPoster = useMemo(() => resolveStaticPoster(character.id, mood), [character.id, mood]);
 
+  const effectivePauseWhenIdle = resolveCompanionPauseWhenIdle(pauseWhenIdle, Platform.OS);
+
   const playMotion =
     !staticOnly &&
     shouldPlayCompanionMotion({
@@ -191,7 +194,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
       busy,
       isTyping,
       isScrolling,
-      pauseWhenIdle,
+      pauseWhenIdle: effectivePauseWhenIdle,
     });
 
   const canAnimateFade = !staticOnly && appActive && isFocused && !reducedMotion;

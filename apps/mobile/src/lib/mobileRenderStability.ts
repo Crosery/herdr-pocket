@@ -228,6 +228,31 @@ export function shouldBuildSmartSearchIndex(query: string): boolean {
   return query.trim().length > 0;
 }
 
+/**
+ * Disables native Android `TextView.setTextIsSelectable(true)` inside virtualized chat lists
+ * where per-paragraph selection editors stall touch/focus dispatch; iOS keeps native selection
+ * while Android users still have `MobileTextSelectModal`.
+ */
+export function resolvePlatformTextSelectable(
+  selectable: boolean | undefined,
+  platformOs: string,
+): boolean | undefined {
+  if (platformOs === "android" && selectable) return false;
+  return selectable;
+}
+
+/**
+ * Forces `pauseWhenIdle = true` on Android so Fresco stops decoding 600–712 KB 12 FPS
+ * animated WebP clips continuously at quiet rest (`mood === "idle"`, `!busy`), while iOS
+ * keeps its GPU-cached `PocketAnimatedImageView` living animation.
+ */
+export function resolveCompanionPauseWhenIdle(
+  pauseWhenIdle: boolean,
+  platformOs: string,
+): boolean {
+  return platformOs === "android" ? true : pauseWhenIdle;
+}
+
 export interface SharedMotionStateAdapter {
   getInitialAppActive: () => boolean;
   subscribeAppActive: (onChange: (active: boolean) => void) => () => void;
