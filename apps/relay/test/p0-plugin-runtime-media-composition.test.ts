@@ -15,6 +15,7 @@
  *    0-leak across outputs/errors/HTTP views, `MAX_PLUGIN_CALL_DEPTH = 4` cycle breaker, and SVG XSS block.
  */
 import assert from "node:assert/strict";
+import { readImageEditUpload } from "./imageUploadFixture.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -102,7 +103,7 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/images/edits") {
-        const body = await readBodyJson(req);
+        const body = await readImageEditUpload(req, "demo-img-1", Buffer.from(VALID_1X1_PNG_BASE64, "base64"));
         imageRequests.push({ path: url.pathname, auth: req.headers.authorization, body });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ data: [{ b64_json: VALID_1X1_PNG_BASE64 }] }));
@@ -247,6 +248,7 @@ describe("Assistant Plugin SDK v1 Runtime: Real HTTP Media Trio Composition & Se
       );
       assert.ok(editRes?.media?.[0]);
       assert.equal(imageRequests.some((r) => r.path === "/v1/images/edits"), true);
+      assert.equal(imageRequests.at(-1)?.body.prompt, "改成日落金色光线");
 
       const vidStart = await runtime.executeTool(
         "video_generate",

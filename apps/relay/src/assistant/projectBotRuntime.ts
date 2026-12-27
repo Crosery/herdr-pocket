@@ -118,7 +118,7 @@ export class ProjectBotRuntime {
       if (patch.handoffGrants !== undefined) this.collaboration.updateGrants(projectId);
       return updated;
     });
-    if (patch.handoffGrants !== undefined) this.collaboration.cancelRevoked();
+    this.collaboration.cancelRevoked();
     return { bot, activeProjectId: this.store.getActiveProjectId() };
   }
   switchActiveProject(projectId: string | null): { activeProjectId: string | null; clearedGrantCount: number } { return this.store.switchActiveProject(projectId); }

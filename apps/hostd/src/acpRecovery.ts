@@ -1,0 +1,165 @@
+import {
+  ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ACP_RECOVERY_CONTEXT_MAX_CHARS,
+  type AcpPromptImageBlock, type AcpPromptParams,
+} from "@herdr-pocket/protocol";
+import type { AcpFailureReason, AcpPromptRequest, AcpSavedSession } from "./acpAssistantRunner.ts";
+
+type Json = Record<string, unknown>;
+type ResumeMethod = "session/load" | "session/resume";
+type ResumeIssue = "missing" | "unsupported" | "invalid_reply" | "different_session" | "rejected";
+export type ResumeDiagnostic = {
+  stage: ResumeMethod | "capabilities";
+  issue: ResumeIssue;
+  code?: number;
+};
+
+// Never persist or surface the upstream message, session id, request arguments, or stderr.
+export class Failure extends Error {
+  readonly reason: AcpFailureReason;
+  readonly code?: number;
+  readonly resume?: ResumeDiagnostic;
+  constructor(reason: AcpFailureReason, code?: number, resume?: ResumeDiagnostic) {
+    super(reason);
+    this.reason = reason;
+    this.code = code;
+    this.resume = resume;
+  }
+}
+
+export function reasonOf(error: unknown): AcpFailureReason {
+  return error instanceof Failure ? error.reason : "rpc_error";
+}
+
+export function resumeFailure(stage: ResumeDiagnostic["stage"], issue: ResumeIssue, code?: number): Failure {
+  return new Failure("resume_failed", code, { stage, issue, ...(code !== undefined ? { code } : {}) });
+}
+
+function missingSignal(value: unknown, expectedId: string | undefined): "missing" | "conflict" | undefined {
+  if (typeof value !== "string" || !expectedId) return;
+  // An adapter may report an internal error with the actual cause in data.details.
+  // Require a dedicated session error, and an exact match if the adapter named the missing id.
+  const match = /^(?:acp[ _-])?(?:session[ _-](?:not[ _-]found|expired|does not exist)|unknown[ _-]session)(?:\s*:\s*(.+))?$/i.exec(value.trim());
+  if (match) return !match[1] || match[1] === expectedId ? "missing" : "conflict";
+}
+
+// Only diagnostic fields understood by this bridge can certify record absence.
+// An unclassified nested cause may instead be a transient outage or denial.
+const RESUME_DATA_FIELDS = new Set(["code", "status", "type", "message", "details", "sessionId", "session_id"]);
+
+export function rpcFailure(error: Json, method: string, expectedId?: string): Failure {
+  const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
+  const data = error.data && typeof error.data === "object" && !Array.isArray(error.data) ? error.data as Json : {};
+  const restoring = method === "session/load" || method === "session/resume";
+  const fields = [error.message, data.code, data.status, data.message, data.type, typeof error.data === "string" ? error.data : undefined];
+  if (restoring) fields.push(data.details);
+  // A saved id is opaque. Strip only an exact, positively identified missing-session
+  // field, not any separate service/permission diagnostic in the same response.
+  const signals = restoring ? fields.map(value => missingSignal(value, expectedId)) : [];
+  const details = [code, ...fields.filter((_, i) => signals[i] !== "missing")]
+    .filter(v => typeof v === "string" || typeof v === "number").join(" ");
+  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) return new Failure("rate_limit", code);
+  if (/quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details)) return new Failure("quota", code);
+  if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
+  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported) model/i.test(details)) return new Failure("model_unavailable", code);
+  if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required/i.test(details)) return new Failure("auth_required", code);
+  if (/\b50[0234]\b|overloaded|service unavailable/i.test(details)) return new Failure("upstream_unavailable", code);
+  if (restoring) {
+    if (code === undefined || !expectedId || typeof error.message !== "string" ||
+        (error.data != null && typeof error.data !== "string" && error.data !== data) ||
+        Object.keys(data).some(k => !RESUME_DATA_FIELDS.has(k)) || signals.includes("conflict")
+        || [data.sessionId, data.session_id].some(id => id !== undefined && id !== expectedId)) {
+      return resumeFailure(method, "rejected", code);
+    }
+    const neutral = (v: unknown) => v == null ||
+      (typeof v === "string" && /^internal[ _-]error[.]?$/i.test(v.trim()));
+    // A method error may negotiate the *other* advertised method, never retry itself.
+    if (code === -32601 && fields.every(v => neutral(v) ||
+        (typeof v === "string" && /^(?:method[ _-]not[ _-]found|unsupported(?:[ _-]method)?)[.]?$/i.test(v.trim())))) {
+      return resumeFailure(method, "unsupported", code);
+    }
+    const missing = signals.includes("missing") && (code === -32603 || code === -32002 || code === 404) &&
+      fields.every((v, i) => neutral(v) || signals[i] === "missing" || v === 404 || v === "404");
+    return resumeFailure(method, missing ? "missing" : "rejected", code);
+  }
+  return new Failure("rpc_error", code);
+}
+
+/** Only a pre-prompt failure on the exact auto-saved session may replace it. Not a retry policy. */
+export function recoveryReason(error: unknown) {
+  if (!(error instanceof Failure)) return;
+  if (error.resume?.issue === "missing") return "saved_session_missing";
+  if (error.resume?.issue === "unsupported") return "resume_unsupported";
+}
+
+/** Only a fresh peer sees the minimal text replay. Never promote prior material to the system role. */
+export function withRecoveryContext(request: AcpPromptRequest): AcpPromptRequest {
+  const history = request.recoveryContext;
+  if (typeof history !== "string" || !history.trim() || history.length > ACP_RECOVERY_CONTEXT_MAX_CHARS) return request;
+  return { ...request, prompt: history + "\n\n[本次输入]\n" + request.prompt };
+}
+
+/** Keep image and recovery input limits at the host boundary, including callers other than the relay. */
+export function acpPromptExtras(p: Pick<AcpPromptParams, "images" | "recoveryContext">) {
+  const images: AcpPromptImageBlock[] = [];
+  if (Array.isArray(p.images)) {
+    for (const raw of p.images) {
+      if (images.length >= ACP_MAX_PROMPT_IMAGES) break;
+      if (!raw || typeof raw !== "object") continue;
+      const mimeType = typeof raw.mimeType === "string" ? raw.mimeType.trim().toLowerCase() : "";
+      const data = typeof raw.data === "string" ? raw.data.trim() : "";
+      if (!/^image\/[a-z0-9.+-]+$/.test(mimeType) || !data || data.length > ACP_MAX_IMAGE_BASE64_CHARS) continue;
+      images.push({ mimeType, data });
+    }
+  }
+  const { recoveryContext } = p;
+  return {
+    ...(images.length ? { images } : {}),
+    ...(typeof recoveryContext === "string" && recoveryContext.length <= ACP_RECOVERY_CONTEXT_MAX_CHARS ? { recoveryContext } : {}),
+  };
+}
+
+/** Include the actual prompt sent (including a recovery prefix), not just the new text. */
+export function completedSessionRecord(
+  identity: Pick<AcpSavedSession, "cwd" | "sessionKey" | "harness" | "sessionId">,
+  saved: AcpSavedSession | undefined,
+  request: AcpPromptRequest,
+  answer: string,
+  now: number,
+): AcpSavedSession {
+  const previous = saved?.sessionId === identity.sessionId ? saved : undefined;
+  const imageBytes = request.images?.reduce((n, img) => n + Buffer.byteLength(img.data ?? ""), 0) ?? 0;
+  return {
+    ...identity,
+    approxBytes: (previous?.approxBytes ?? 0) + Buffer.byteLength(request.prompt) + Buffer.byteLength(answer) + imageBytes,
+    imageCount: (previous?.imageCount ?? 0) + (request.images?.length ?? 0),
+    turnCount: (previous?.turnCount ?? 0) + 1,
+    updatedAt: now,
+  };
+}
+
+/**
+ * Queueing serializes calls, not restoreSessions or observer callbacks. A successful prompt
+ * may return its answer after a newer restore; it must never overwrite that restore's record.
+ * Track the actual object rather than the id, which can be reused across generations.
+ */
+export function savedSessionLease(
+  records: Map<string, AcpSavedSession>, key: string,
+  write: (entry: AcpSavedSession) => void, publish: () => void,
+) {
+  let owned = records.get(key);
+  const current = () => records.get(key) === owned;
+  function check() {
+    if (!current()) throw new Failure("resume_failed");
+    return owned;
+  }
+  function replace(entry?: AcpSavedSession) {
+    check();
+    if (entry) write(entry);
+    else if (!records.delete(key)) return;
+    owned = entry;
+    publish();
+  }
+  return { current, check, replace };
+}
+
+export type SavedSessionLease = ReturnType<typeof savedSessionLease>;

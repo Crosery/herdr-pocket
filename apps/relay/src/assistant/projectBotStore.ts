@@ -260,6 +260,16 @@ export class ProjectBotStore {
     const nextRepo = patch.repoPath !== undefined ? patch.repoPath.trim().slice(0, PROJECT_BOT_LIMITS.maxRepoPathChars) : cur.repoPath;
     if (!nextName) throw new ProjectBotStoreError(400, "bad_request", "项目名称不能为空");
     if (!nextRepo) throw new ProjectBotStoreError(400, "bad_request", "项目仓库路径不能为空");
+    // Stop in-flight reads in this transaction. Changing back to the previous name/path
+    // must not revive a response from the old scope (including same-millisecond updates).
+    if (cur.deviceId !== profile.deviceId || cur.spaceId !== profile.spaceId ||
+        cur.boundAgentKey !== profile.boundAgentKey || cur.repoPath !== nextRepo) {
+      for (const run of this.collaboration.activeHandoffs()) {
+        if (run.toBotId === projectId && run.roomId && this.collaboration.room(run.roomId).kind === "direct") {
+          this.collaboration.updateHandoff({ ...run, status: "stopped" });
+        }
+      }
+    }
     const nextColor = patch.color !== undefined && PROJECT_HEX_COLOR_RE.test(patch.color.trim()) ? patch.color.trim() : cur.color;
     const nextSoul = patch.soulSummary !== undefined ? patch.soulSummary.trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars) : cur.soulSummary;
     const nextMem = patch.memorySummary !== undefined ? patch.memorySummary.trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars) : cur.memorySummary;

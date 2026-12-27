@@ -3,6 +3,10 @@ import { Image, Linking, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
+import {
+  getMobileAssistantAttachmentCacheEpoch,
+  subscribeMobileAssistantAttachmentCacheEpoch,
+} from "../lib/assistantAttachments";
 
 export interface MobileMediaPalette {
   ink: string;
@@ -17,11 +21,13 @@ export interface MobileAssistantMediaAttachmentsProps {
   attachments?: readonly AssistantItemAttachment[];
   palette: MobileMediaPalette;
   server?: string | null;
+  viewerId?: string | null;
   resolvedMap?: Record<string, string>;
   includeImages?: boolean;
   getCachedUri?: (att: AssistantItemAttachment) => string | null;
   loadMediaUri?: (att: AssistantItemAttachment) => Promise<string | null>;
   onRetryMedia?: (att: AssistantItemAttachment) => void;
+  onMediaLoadError?: (att: AssistantItemAttachment, failedUri: string, failedEpoch: number) => void;
   onOpenMedia?: (att: AssistantItemAttachment, uri?: string) => Promise<void> | void;
 }
 
@@ -33,11 +39,13 @@ export function MobileAssistantMediaAttachments({
   attachments,
   palette: p,
   server,
+  viewerId,
   resolvedMap = {},
   includeImages = false,
   getCachedUri,
   loadMediaUri,
   onRetryMedia,
+  onMediaLoadError,
   onOpenMedia,
 }: MobileAssistantMediaAttachmentsProps) {
   const items = useMemo(
@@ -52,6 +60,9 @@ export function MobileAssistantMediaAttachments({
       ),
     [attachments, includeImages],
   );
+
+  const [cacheEpoch, setCacheEpoch] = useState<number>(() => getMobileAssistantAttachmentCacheEpoch());
+  useEffect(() => subscribeMobileAssistantAttachmentCacheEpoch(setCacheEpoch), []);
 
   const [loadedMap, setLoadedMap] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
@@ -71,6 +82,8 @@ export function MobileAssistantMediaAttachments({
   loadedRef.current = loadedMap;
   const failedRef = useRef(failedIds);
   failedRef.current = failedIds;
+  const epochRef = useRef(cacheEpoch);
+  epochRef.current = cacheEpoch;
   const inFlightRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -86,12 +99,14 @@ export function MobileAssistantMediaAttachments({
     failedRef.current = {};
     setLoadedMap(init);
     setFailedIds({});
+    setOpeningId(null);
     inFlightRef.current.clear();
-  }, [server]);
+  }, [cacheEpoch, server, viewerId]);
 
   useEffect(() => {
     if (!loadMediaUri) return;
     let alive = true;
+    const loadEpoch = cacheEpoch;
     const pending = items.filter(
       (att) =>
         VISUAL_MEDIA_KINDS.has(att.kind) &&
@@ -108,7 +123,7 @@ export function MobileAssistantMediaAttachments({
       void loadMediaUri(att)
         .then((uri) => {
           inFlightRef.current.delete(att.id);
-          if (!alive) return;
+          if (!alive || epochRef.current !== loadEpoch) return;
           if (uri) {
             setLoadedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
             setFailedIds((prev) => {
@@ -123,7 +138,7 @@ export function MobileAssistantMediaAttachments({
         })
         .catch(() => {
           inFlightRef.current.delete(att.id);
-          if (!alive) return;
+          if (!alive || epochRef.current !== loadEpoch) return;
           setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
         });
     }
@@ -131,7 +146,25 @@ export function MobileAssistantMediaAttachments({
       alive = false;
       for (const att of pending) inFlightRef.current.delete(att.id);
     };
-  }, [items, loadMediaUri, resolvedMap, retryNonce, server]);
+  }, [cacheEpoch, items, loadMediaUri, resolvedMap, retryNonce, server, viewerId]);
+
+  const handleImageError = useCallback(
+    (att: AssistantItemAttachment, failedUri: string, failedEpoch: number) => {
+      // Late onError from an earlier cacheEpoch or superseded URI MUST NOT clear B's newer image or cache lock.
+      if (epochRef.current !== failedEpoch) return;
+      const currentDisplayed = att.previewUrl || resolvedMap[att.id] || loadedRef.current[att.id];
+      if (currentDisplayed && currentDisplayed !== failedUri) return;
+      onMediaLoadError?.(att, failedUri, failedEpoch);
+      setLoadedMap((prev) => {
+        if (prev[att.id] !== failedUri) return prev;
+        const next = { ...prev };
+        delete next[att.id];
+        return next;
+      });
+      setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
+    },
+    [onMediaLoadError, resolvedMap],
+  );
 
   const handleRetry = useCallback(
     (att: AssistantItemAttachment) => {
@@ -203,7 +236,7 @@ export function MobileAssistantMediaAttachments({
                   source={{ uri }}
                   style={{ width: STICKER_IMG_SIZE_PX, height: STICKER_IMG_SIZE_PX, borderRadius: 12 }}
                   resizeMode="contain"
-                  onError={() => setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }))}
+                  onError={() => handleImageError(att, uri, cacheEpoch)}
                 />
               ) : isFailed ? (
                 <Pressable
@@ -357,7 +390,7 @@ export function MobileAssistantMediaAttachments({
                 source={{ uri }}
                 style={{ width: 220, height: 150, borderRadius: 10 }}
                 resizeMode="contain"
-                onError={() => setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }))}
+                onError={() => handleImageError(att, uri, cacheEpoch)}
               />
             ) : isFailed ? (
               <Pressable

@@ -1,9 +1,6 @@
-import type { IncomingMessage } from "node:http";
 import {
   PLUGIN_SETUP_REVIEW_MS, type AssistantItem, type Device, type PluginSetupCard, type PluginSetupDiagnosis,
 } from "@herdr-pocket/protocol";
-import { extractBearerToken } from "../httpAuth.ts";
-import { hashToken } from "../store.ts";
 import {
   CHAT_PLUGIN_IDS, DIAGNOSE_PLUGIN, SETUP_PLUGIN, parsePluginChatIntent, pluginSetupQuery, pluginTitle,
   validChatToolInput, type PluginChatIntent,
@@ -37,22 +34,13 @@ interface Outcome {
 /** Identity, not a serialized item ID, links a direct HTTP message to its one foreground answer.
  * A queued preview, a copy from disk, a synthetic wake or a channel sender has no such capability. */
 const pending = new WeakMap<AssistantItem, Ticket>();
-const CHAT_BODY_KEYS = new Set(["text", "sourceDevice", "images", "attachments", "busyMode", "busyMessageMode", "channel", "saveHash"]);
-
 export function registerPluginChat(
-  services: ChatServices, req: IncomingMessage, auth: Device | "admin", body: Record<string, unknown>, item: AssistantItem,
+  services: ChatServices, auth: Device, digest: string, item: AssistantItem,
 ): void {
-  if (auth === "admin" || auth.kind !== "viewer" || typeof body.text !== "string" ||
-      item.text !== body.text.trim() || item.role !== "user" || item.via !== "text" ||
-      item.sourceDevice?.viewerDeviceId !== auth.id || item.attachments?.length ||
-      item.origin?.channel !== "app" || item.origin.chatType !== "dm" || item.origin.direction !== "inbound" ||
-      (body.channel !== undefined && body.channel !== "main") || Object.keys(body).some(key => !CHAT_BODY_KEYS.has(key))) return;
-  const bearer = extractBearerToken(req);
-  if (!bearer) return;
   const intent = parsePluginChatIntent(item.text);
   if (!intent && !pluginSetupQuery(item.text)) return;
   pending.set(item, {
-    services, actor: auth.id, createdAt: auth.createdAt, digest: hashToken(bearer), text: item.text, intent,
+    services, actor: auth.id, createdAt: auth.createdAt, digest, text: item.text, intent,
     revision: services.store.pluginSetup.revision(), expires: Date.now() + PLUGIN_SETUP_REVIEW_MS,
     allowChanges: services.assistant.settings().confirm === "never",
   });

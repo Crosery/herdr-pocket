@@ -10,8 +10,9 @@ import type { ProjectBotStore } from "./projectBotStore.ts";
 import type { BotCollaborationStore } from "./botCollaborationStore.ts";
 import { ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
 import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
-import { directQuestion, directRequestId, type DirectTurn } from "./roomContext.ts";
+import { directQuestion, directRequestId, type RoomTurn } from "./roomContext.ts";
 import { USER_ORIGIN } from "./botCollaborationRooms.ts";
+import { RoomLiveFeed } from "./botRoomLive.ts";
 
 // Groups use excerpts; a direct room validates the complete question before reserving a turn.
 export const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
@@ -90,7 +91,8 @@ export class BotCollaborationRuntime {
   private readonly now: () => number;
   private readonly jobs = new Map<string, string>();
   // Live authorization is intentionally process-local. Recovery never replays an interrupted request.
-  private readonly directAccess = new Map<string, DirectTurn>();
+  private readonly roomAccess = new Map<string, RoomTurn>();
+  private readonly live: RoomLiveFeed;
   private closed = false;
 
   constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number) {
@@ -98,8 +100,9 @@ export class BotCollaborationRuntime {
     this.store = projects.collaboration;
     this.services = services;
     this.now = now;
+    this.live = new RoomLiveFeed(services.onRoomChange);
     this.bridge = new BotExecutionBridge(projects, services, now,
-      job => this.finish(String(job.meta?.runId), resultOf(job)), runId => this.directTurn(runId));
+      job => this.finish(String(job.meta?.runId), resultOf(job)), runId => this.roomTurn(runId), this.live);
     this.recover();
   }
 
@@ -118,8 +121,8 @@ export class BotCollaborationRuntime {
     return this.store.openDirectRoom(botId(id), MAX_PROJECT_BOT_BODY_BYTES);
   }
 
-  private directTurn(runId: string): DirectTurn | undefined {
-    const turn = this.directAccess.get(runId);
+  private roomTurn(runId: string): RoomTurn | undefined {
+    const turn = this.roomAccess.get(runId);
     try { return turn?.authorized() === true ? turn : undefined; } catch { return; }
   }
 
@@ -175,7 +178,7 @@ export class BotCollaborationRuntime {
     return run;
   }
 
-  dispatchBotHandoff(input: BotHandoffRequest): BotHandoffRecord {
+  dispatchBotHandoff(input: BotHandoffRequest, authorized?: () => boolean): BotHandoffRecord {
     const { kind } = input;
     if (kind !== "question" && kind !== "handoff") invalid("无效的转交方式");
     const req: BotHandoffRequest = {
@@ -199,14 +202,18 @@ export class BotCollaborationRuntime {
       const depth = this.depthOf({ ...req, depth: input.depth }, room);
       return { created: this.enqueue(req, req.roomId ? this.store.nextSequence(req.roomId) : 0, depth) };
     });
-    return result.previous ?? this.launch(result.created!);
+    return result.previous ?? this.launch(result.created!, authorized);
+  }
+
+  liveReplies(room: BotRoomRecord) {
+    return this.live.read(room, id => this.store.handoff(id));
   }
 
   postRoomMessage(roomId: string, rawText: string, rawRequestId?: string, authorized: () => boolean = () => true) {
     const result = this.store.atomic(() => {
       const room = this.store.room(roomId);
       const direct = room.kind === "direct";
-      if (direct && !authorized()) forbidden("直聊授权已失效");
+      if (!authorized()) forbidden("房间授权已失效");
       const text = direct ? directQuestion(rawText) : required(rawText, MAX_PROJECT_BOT_BODY_BYTES);
       const requestId = direct ? directRequestId(rawRequestId) : rawRequestId === undefined ? undefined : required(rawRequestId);
       const existing = requestId && this.store.findMessage(roomId, requestId);
@@ -225,7 +232,7 @@ export class BotCollaborationRuntime {
         const message = this.store.appendMessage({ roomId, role: "user", text, requestId, runId, runStatus: "sent" }, requestId);
         const run = this.enqueue({ roomId, fromBotId: USER_ORIGIN, toBotId: room.leadBotId, kind: "question", text },
           message.sequence, 1, runId);
-        return { message, handoffs: [run], duplicate: false, authorized };
+        return { message, handoffs: [run], duplicate: false };
       }
       const members = room.memberBotIds.map(id => this.bot(id));
       const mentions = new Map<string, number>();
@@ -244,17 +251,19 @@ export class BotCollaborationRuntime {
       });
       return { message, handoffs, duplicate: false };
     });
-    const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run, result.authorized));
+    const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run, authorized));
+    if (!result.duplicate) this.live.changed(roomId);
     return { message: result.message, handoffs, room: this.store.room(roomId), deduplicated: result.duplicate };
   }
 
-  private launch(run: BotHandoffRecord, authorized?: () => boolean): BotHandoffRecord {
+  private launch(run: BotHandoffRecord, authorized: () => boolean = () => true): BotHandoffRecord {
     try {
-      if (authorized) this.directAccess.set(run.runId, { authorized });
+      const room = run.roomId ? this.store.room(run.roomId) : undefined;
+      if (room) this.roomAccess.set(run.runId, { authorized });
       const bot = this.bot(run.toBotId);
       const job = this.bridge.engine.spawn({
         kind: "bot_peer", title: bot.name, meta: { runId: run.runId },
-        task: authorized ? run.text : botTask(bot, { kind: run.kind, text: run.text }),
+        task: room?.kind === "direct" ? run.text : botTask(bot, { kind: run.kind, text: run.text }),
       });
       this.jobs.set(run.runId, job.jobId);
       return this.store.updateHandoff({ ...run, status: job.status === "queued" ? "queued" : "running" });
@@ -268,18 +277,18 @@ export class BotCollaborationRuntime {
     this.jobs.delete(runId);
     if (this.closed || !this.store.open) return;
     const published = this.store.atomic(() => {
-      const turn = this.directTurn(runId);
-      this.directAccess.delete(runId);
+      const turn = this.roomTurn(runId);
+      this.roomAccess.delete(runId);
       const run = this.store.handoff(runId);
       if (!run || (run.status !== "running" && run.status !== "queued")) return;
       const room = run.roomId ? this.store.room(run.roomId) : undefined;
-      if ((room?.kind === "direct" && (!turn || room.directBotId !== run.toBotId))
+      if ((room && !turn) || (room?.kind === "direct" && room.directBotId !== run.toBotId)
         || (room && (run.sequence <= room.stoppedThroughSequence || !room.memberBotIds.includes(run.toBotId)))
         || (run.fromBotId !== USER_ORIGIN && !this.projects.getBot(run.fromBotId)?.handoffGrants?.includes(run.toBotId))) {
         this.store.updateHandoff({ ...run, status: "stopped" });
         return;
       }
-      const answer = room?.kind === "direct" && result.answer ? turn?.answer : result.answer;
+      const answer = room && result.answer ? turn?.answer : result.answer;
       if (!answer || Buffer.byteLength(answer) > MAX_PROJECT_BOT_BODY_BYTES) {
         this.store.updateHandoff({ ...run, status: "failed", error: result.error });
         return;
@@ -293,6 +302,7 @@ export class BotCollaborationRuntime {
         return { id: runId, ts: this.now(), role: "assistant" as const, text: answer, incidentKey };
       }
     });
+    this.live.end(runId, true);
     if (published) this.services.publishAnswer?.(published);
   }
 
@@ -301,7 +311,8 @@ export class BotCollaborationRuntime {
       const run = this.store.handoff(runId);
       if (run && (run.status === "queued" || run.status === "running")) continue;
       this.jobs.delete(runId);
-      this.directAccess.delete(runId);
+      this.roomAccess.delete(runId);
+      this.live.end(runId);
       this.bridge.engine.cancel(jobId);
     }
   }
@@ -318,12 +329,14 @@ export class BotCollaborationRuntime {
   stopRoom(roomId: string): BotRoomRecord {
     const room = this.store.stopRoom(roomId);
     this.cancelFenced();
+    this.live.changed(roomId, true);
     return room;
   }
 
   deleteRoom(roomId: string): void {
     this.store.deleteRoom(roomId);
     this.cancelFenced();
+    this.live.changed(roomId, true);
   }
 
   deleteBot(projectId: string): boolean {
@@ -342,6 +355,7 @@ export class BotCollaborationRuntime {
     this.bridge.close();
     if (this.store.open) this.recover();
     this.jobs.clear();
-    this.directAccess.clear();
+    this.roomAccess.clear();
+    this.live.close();
   }
 }

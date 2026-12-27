@@ -7,13 +7,12 @@
  * - iOS plays animated `.webp` natively via `PocketAnimatedImageView` (Apple ImageIO +
  *   `CAKeyframeAnimation`, zero third-party CocoaPods); Android plays animated `.webp` via Fresco `<Image>`.
  * - Auto-pauses cleanly on app background, screen blur, reduced-motion, or active scrolling/typing.
- * - Uses native-driver `Animated` springs (`useNativeDriver: true`) with subtle ambient halo on busy
- *   and zero 2-image flash across mood/avatar changes.
+ * - Keeps a constant borderless circular frame (zero outer halo/ripple/glow ring and zero layout shift)
+ *   with a subtle one-shot 140ms internal image fade-in on idle/busy/mood transitions (instant under reduced-motion).
  * - Zero bottom-right green status dot and zero emojis.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AccessibilityInfo,
   Animated,
   AppState,
   Easing,
@@ -48,6 +47,7 @@ import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { resolveCompanionPauseWhenIdle } from "../lib/mobileRenderStability";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
+import { useReducedMotionFlag } from "../theme/pocketMotion";
 import { fonts, radius, space } from "../theme/tokens";
 import { LiveAvatarDiySheet, LiveAvatarPickerSection } from "./LiveAvatarDiySheet";
 import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
@@ -122,6 +122,8 @@ function resolveAssetUri(source: ImageSourcePropType | null): string | null {
   }
 }
 
+const COMPANION_STATE_FADE_MS = 140;
+
 export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   mood,
   busy = false,
@@ -150,7 +152,6 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   onPress?: () => void;
   accessibilityLabel?: string;
 }) {
-  const p = usePalette();
   const isFocused = useIsFocused();
   const companionId = useSettings((s) => s.companionId);
   const lastBuiltInCompanionId = useSettings((s) => s.lastBuiltInCompanionId);
@@ -164,52 +165,18 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const character = useMemo(() => resolveMobileCompanionCharacter(effectiveStaticId), [effectiveStaticId]);
   const displayName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const reducedMotion = useReducedMotionFlag();
 
-  const [scaleAnim] = useState(() => new Animated.Value(1));
-  const [liftAnim] = useState(() => new Animated.Value(0));
-  const [breathAnim] = useState(() => new Animated.Value(1));
-  const combinedScale = useMemo(() => Animated.multiply(scaleAnim, breathAnim), [breathAnim, scaleAnim]);
-  const [haloOpacity] = useState(() => new Animated.Value(0));
-  const [haloScale] = useState(() => new Animated.Value(1));
-  const prevMoodRef = useRef<MobileCompanionMood>(mood);
+  const [mediaOpacity] = useState(() => new Animated.Value(1));
 
   useEffect(() => {
     const appSub = AppState.addEventListener("change", (next) => {
       setAppActive(next === "active");
     });
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((val) => {
-        if (mounted) setReducedMotion(Boolean(val));
-      })
-      .catch(() => undefined);
-    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
-      setReducedMotion(Boolean(val));
-    });
     return () => {
-      mounted = false;
       appSub.remove();
-      motionSub.remove();
     };
   }, []);
-
-  // Crisp one-shot native-driver spring bounce whenever the companion's mood transitions.
-  useEffect(() => {
-    if (prevMoodRef.current === mood) return;
-    prevMoodRef.current = mood;
-    if (reducedMotion || !appActive || !isFocused) return;
-    Animated.sequence([
-      Animated.parallel([
-        Animated.spring(scaleAnim, { toValue: 1.07, damping: 14, stiffness: 320, useNativeDriver: true }),
-        Animated.timing(liftAnim, { toValue: -3, duration: 110, useNativeDriver: true }),
-      ]),
-      Animated.parallel([
-        Animated.spring(scaleAnim, { toValue: 1, damping: 16, stiffness: 260, useNativeDriver: true }),
-        Animated.spring(liftAnim, { toValue: 0, damping: 16, stiffness: 260, useNativeDriver: true }),
-      ]),
-    ]).start();
-  }, [appActive, isFocused, liftAnim, mood, reducedMotion, scaleAnim]);
 
   const motionClip = useMemo(() => resolveMotionClip(character.id, mood), [character.id, mood]);
   const staticPoster = useMemo(() => resolveStaticPoster(character.id, mood), [character.id, mood]);
@@ -230,99 +197,42 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
       pauseWhenIdle: effectivePauseWhenIdle,
     });
 
-  const canAnimateLiving = !staticOnly && appActive && isFocused && !reducedMotion && !isScrolling;
+  const canAnimateFade = !staticOnly && appActive && isFocused && !reducedMotion;
+  // Key strictly by character/mood/busy (never playMotion) so blur/background/scroll recovery never replays a reverse fade.
+  const visualStateKey = `${character.id}:${mood}:${busy ? 1 : 0}`;
+  const prevVisualKeyRef = useRef<string>(visualStateKey);
 
-  // Subtle ambient halo pulse while assistant is actively busy/thinking (auto-pauses cleanly).
+  // Subtle one-shot 140ms internal image fade-in on idle/busy/mood transitions; immediate when reduced-motion/offscreen/background.
   useEffect(() => {
-    if (!canAnimateLiving || !busy) {
-      haloOpacity.stopAnimation();
-      haloScale.stopAnimation();
-      haloOpacity.setValue(0);
-      haloScale.setValue(1);
+    if (!canAnimateFade) {
+      prevVisualKeyRef.current = visualStateKey;
+      mediaOpacity.stopAnimation();
+      mediaOpacity.setValue(1);
       return;
     }
-    const loop = Animated.loop(
-      Animated.parallel([
-        Animated.sequence([
-          Animated.timing(haloOpacity, {
-            toValue: 0.42,
-            duration: 950,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          Animated.timing(haloOpacity, {
-            toValue: 0.14,
-            duration: 950,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-        Animated.sequence([
-          Animated.timing(haloScale, {
-            toValue: 1.09,
-            duration: 950,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          Animated.timing(haloScale, {
-            toValue: 1,
-            duration: 950,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-      ]),
-    );
-    loop.start();
+    if (prevVisualKeyRef.current === visualStateKey) return;
+    prevVisualKeyRef.current = visualStateKey;
+    mediaOpacity.stopAnimation();
+    mediaOpacity.setValue(0.76);
+    const anim = Animated.timing(mediaOpacity, {
+      toValue: 1,
+      duration: COMPANION_STATE_FADE_MS,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    });
+    anim.start();
     return () => {
-      loop.stop();
-      haloOpacity.setValue(0);
-      haloScale.setValue(1);
+      anim.stop();
+      mediaOpacity.setValue(1);
     };
-  }, [busy, canAnimateLiving, haloOpacity, haloScale]);
-
-  // Subtle living breath when hero avatar is active at rest (auto-pauses cleanly on blur/bg/scroll).
-  useEffect(() => {
-    const shouldBreathe = canAnimateLiving && (!effectivePauseWhenIdle || motionClip === null);
-    if (!shouldBreathe) {
-      breathAnim.stopAnimation();
-      breathAnim.setValue(1);
-      return;
-    }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(breathAnim, {
-          toValue: 1.022,
-          duration: 1600,
-          easing: Easing.inOut(Easing.sin),
-          useNativeDriver: true,
-        }),
-        Animated.timing(breathAnim, {
-          toValue: 1,
-          duration: 1600,
-          easing: Easing.inOut(Easing.sin),
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-    loop.start();
-    return () => {
-      loop.stop();
-      breathAnim.setValue(1);
-    };
-  }, [breathAnim, canAnimateLiving, effectivePauseWhenIdle, motionClip]);
+  }, [canAnimateFade, mediaOpacity, visualStateKey]);
 
   const handlePress = useCallback(() => {
     if (!reducedMotion) {
       Haptics.selectionAsync().catch(() => undefined);
-      Animated.sequence([
-        Animated.timing(scaleAnim, { toValue: 0.91, duration: 80, useNativeDriver: true }),
-        Animated.spring(scaleAnim, { toValue: 1.04, damping: 12, stiffness: 340, useNativeDriver: true }),
-        Animated.spring(scaleAnim, { toValue: 1, damping: 16, stiffness: 280, useNativeDriver: true }),
-      ]).start();
     }
     onPress?.();
-  }, [onPress, reducedMotion, scaleAnim]);
+  }, [onPress, reducedMotion]);
 
   const moodMeta = MOBILE_COMPANION_MOOD_META[mood] ?? MOBILE_COMPANION_MOOD_META.idle;
   const nativeAnimatedUri = useMemo(
@@ -347,59 +257,35 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const useIosNativeAnimated = Platform.OS === "ios" && PocketAnimatedImageView !== null && nativeAnimatedUri !== null;
   const imgSource = playMotion && motionClip ? motionClip : staticPoster;
   const frameBg = "#FFFFFF";
-  const borderColor = busy ? p.primary : p.accentBorder;
-  const innerSize = size - 2;
   const NativeAnimatedView = PocketAnimatedImageView;
 
   const avatar = (
     <View
+      testID="mobile-living-companion-frame"
       style={{
         width: size,
         height: size,
+        borderRadius: size / 2,
+        backgroundColor: frameBg,
+        overflow: "hidden",
         alignItems: "center",
         justifyContent: "center",
       }}
     >
-      <Animated.View
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          width: size + 6,
-          height: size + 6,
-          borderRadius: (size + 6) / 2,
-          borderWidth: 1.5,
-          borderColor: p.primary,
-          opacity: haloOpacity,
-          transform: [{ scale: haloScale }],
-        }}
-      />
-      <Animated.View
-        style={{
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          backgroundColor: frameBg,
-          borderWidth: busy ? 1.5 : 1,
-          borderColor,
-          overflow: "hidden",
-          alignItems: "center",
-          justifyContent: "center",
-          transform: [{ translateY: liftAnim }, { scale: combinedScale }],
-        }}
-      >
+      <Animated.View style={{ width: size, height: size, opacity: mediaOpacity }}>
         {useIosNativeAnimated && NativeAnimatedView ? (
           <NativeAnimatedView
             uri={nativeAnimatedUri}
             paused={!playMotion}
             contentMode="cover"
-            style={{ width: innerSize, height: innerSize, borderRadius: innerSize / 2 }}
+            style={{ width: size, height: size, borderRadius: size / 2 }}
           />
         ) : (
           <Image
             source={imgSource}
             resizeMode="cover"
             fadeDuration={0}
-            style={{ width: innerSize, height: innerSize, borderRadius: innerSize / 2 }}
+            style={{ width: size, height: size, borderRadius: size / 2 }}
           />
         )}
       </Animated.View>
@@ -414,6 +300,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
       accessibilityLabel={accessibilityLabel ?? `${displayName}，当前状态：${moodMeta.label}，点按切换助理形象与昵称`}
       onPress={handlePress}
       hitSlop={6}
+      style={({ pressed }) => ({ borderRadius: size / 2, opacity: pressed ? 0.84 : 1 })}
     >
       {avatar}
     </Pressable>

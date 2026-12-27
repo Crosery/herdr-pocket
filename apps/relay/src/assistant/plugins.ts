@@ -1025,6 +1025,7 @@ export interface PluginExecDeps {
   signal?: AbortSignal;
   /** Best-effort fire-and-forget cancellation hook for an in-flight host actionChain.run RPC. */
   cancelActionChain?: (deviceId: string, runId?: string) => void;
+  imageLease?: import("./imageChat.ts").ImageLease;
   teaTools?: TeaToolsRuntime | null;
   pluginRuntime?: AssistantPluginRuntime;
 }
@@ -1745,15 +1746,13 @@ export async function executePluginTool(
 
   const sdkRuntime = deps.pluginRuntime ?? getDefaultAssistantPluginRuntime();
   if (sdkRuntime.hasTool(name)) {
-    const sdkRes = await sdkRuntime.executeTool(name, input, deps.plugins);
-    if (sdkRes) {
-      return {
-        out: sdkRes.out,
-        step: sdkRes.step ?? `调用了 ${name}`,
-        ...(sdkRes.images?.length ? { images: sdkRes.images } : {}),
-        ...(sdkRes.media?.length ? { media: sdkRes.media } : {}),
-      };
-    }
+    const sdkRes = await sdkRuntime.executeTool(name, input, deps.plugins, deps.imageLease);
+    if (sdkRes) return {
+      out: sdkRes.out,
+      step: sdkRes.step ?? `调用了 ${name}`,
+      ...(sdkRes.images?.length ? { images: sdkRes.images } : {}),
+      ...(sdkRes.media?.length ? { media: sdkRes.media } : {}),
+    };
   }
 
   return null;

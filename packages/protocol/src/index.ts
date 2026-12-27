@@ -1,5 +1,7 @@
 import type { SpaceInfo } from "./workspaceImport.ts";
 export * from "./workspaceImport.ts";
+export * from "./projectStatus.ts";
+export * from "./projectHandoff.ts";
 export * from "./guardedIdleClose.ts";
 export * from "./pluginSetup.ts";
 import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitch.ts";
@@ -12,7 +14,9 @@ export * from "./peerTimeline.ts";
 import type { DirectEndpoint, DirectTransportRouteKind, DirectUdpPunchOffer, DirectUdpPunchParams, DirectUdpPunchResult } from "./directP2p.ts";
 import type { FileEncoding } from "./fileEncoding.ts";
 export * from "./fileEncoding.ts";
-import type { AcpProbeStatus, AcpPromptImageBlock } from "./acpCatalog.ts";
+import type { AcpProbeStatus } from "./acpCatalog.ts";
+import type { AcpPromptParams, AcpPermissionMode, AcpFallbackCandidate } from "./acpPrompt.ts";
+export * from "./acpPrompt.ts";
 export * from "./acpCatalog.ts";
 import type {
   ActionChainDiscoverResult,
@@ -1527,10 +1531,12 @@ export interface RpcMethods {
      */
     result: TerminalSendResult;
   };
-  /** Best-effort workspace folder trust pre-seeding before local fast-create launches a CLI directly in `hc`. */
+  "workspace.projectHandoff": import("./projectHandoff.ts").ProjectHandoffRpc;
+  "workspace.projectStatus": import("./projectStatus.ts").ProjectStatusRpc;
   "workspace.discoverImportable": import("./workspaceImport.ts").DiscoverImportableRpc;
   "workspace.importSpaces": import("./workspaceImport.ts").ImportSpacesRpc;
   "workspace.undoImport": import("./workspaceImport.ts").UndoImportRpc;
+  /** Best-effort workspace folder trust pre-seeding before local fast-create launches a CLI directly in `hc`. */
   "workspace.preTrust": { params: { folder: string; launcher: string }; result: { ok: true } };
   /** Press keys: enter, esc, up, down, tab, ctrl+c, y, n ... */
   "terminal.keys": { params: { agent: string; keys: string[] }; result: { ok: true } };
@@ -2565,30 +2571,7 @@ export interface RpcMethods {
   };
   /** Run one personal-assistant prompt turn through an ACP harness with ordered multi-model/harness fallback. */
   "acp.prompt": {
-    params: {
-      sessionKey: string;
-      prompt: string;
-      system?: string;
-      harness: string;
-      model?: string;
-      effort?: string;
-      fallbacks?: AcpFallbackCandidate[];
-      /** Explicitly allow Relay Model Mode fallback when all local ACP candidates fail for retryable reasons. */
-      fallbackToRelayModel?: boolean;
-      /** Optional screenshot/image blocks forwarded natively when supported by the target harness. */
-      images?: AcpPromptImageBlock[];
-      permissionMode?: AcpPermissionMode;
-      /** When true, Relay owns the tool loop (Relay Tool Bridge); disable native harness tools (e.g. Bash/Grep/Read). */
-      disableNativeTools?: boolean;
-      /** When true (e.g. immediately after explicit engine/model switch), clear stale cooldown for the primary candidate before attempting. */
-      clearCooldown?: boolean;
-      /** When true (e.g. after structured context handoff compression), evict any auto-resumed session and open a fresh session/new. */
-      forceNewSession?: boolean;
-      cwd?: string;
-      timeoutMs?: number;
-      /** Optional stream token; when present, hostd pushes incremental `acp_stream` frames during execution. */
-      streamId?: string;
-    };
+    params: AcpPromptParams;
     result: {
       ok: boolean;
       text: string;
@@ -2600,7 +2583,7 @@ export interface RpcMethods {
       selectionWarning?: string;
       fellBack?: boolean;
       fallbackReason?: string;
-      /** True when hostd rotated an oversized or handoff-requested ACP session into a fresh session/new. */
+      /** True when hostd started a fresh session for handoff, budget, or safe pre-prompt recovery. */
       sessionRotated?: boolean;
       /** Machine-readable reason when `sessionRotated` is true (e.g. `relay_handoff` or `session_budget_exceeded`). */
       sessionRotationReason?: string;
@@ -4269,15 +4252,6 @@ export interface AcpHarnessInfoView {
   /** True on the single silently recommended ready engine inferred from local usage history + availability. */
   recommended?: boolean;
 }
-
-export interface AcpFallbackCandidate {
-  harness?: string;
-  model?: string;
-  effort?: string;
-}
-
-/** Tool permission policy inside ACP ("auto" approves safe/non-destructive ops; "full" approves non-destructive local tools with catastrophic guardrails; "ask" requires confirmation). */
-export type AcpPermissionMode = "auto" | "ask" | "full";
 
 export interface AssistantAcpConfig {
   /** Target host device id running the ACP harness; omitted picks the first online host. */
@@ -6093,6 +6067,8 @@ export type ServerFrame =
   /** Assistant thread: a new item, or a newer version of one with the same id. Sent to viewers. */
   | { type: "assistant_item"; item: AssistantItem }
   | AssistantDeltaServerFrame
+  /** Invalidation only: viewers refetch an open room through the authenticated read path. */
+  | { type: "bot_room_changed"; roomId: string }
   /** The assistant started or stopped working; `label` says on what. */
   | { type: "assistant_busy"; busy: boolean; label?: string }
   /** The thread was cleared or reminders changed: refetch GET /v1/assistant. */

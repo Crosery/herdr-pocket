@@ -406,7 +406,7 @@ export interface InlineDirectImageItem {
   /** Optional async loader for authenticated Relay attachment blobs. */
   loadSrc?: () => Promise<string | null>;
   /** Optional cache eviction hook invoked when a cached blob URL fails to decode so retry fetches fresh bytes. */
-  onEvictSrc?: () => void;
+  onEvictSrc?: (failedSrc?: string) => void;
 }
 
 const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
@@ -512,28 +512,16 @@ const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
 });
 
 export function InlineImageStrip({
-  targets,
-  directItems,
-  agentKey,
-  deviceId,
-  cwd,
-  onOpenFile,
-  inline = false,
-  fallbackPath = false,
+  targets, directItems, agentKey, deviceId, cwd, onOpenFile, inline = false, fallbackPath = false, cacheScope,
 }: {
-  targets: string[];
-  directItems?: readonly InlineDirectImageItem[];
-  agentKey?: string;
-  deviceId?: string;
-  cwd?: string;
-  onOpenFile?: (target: string) => void;
-  inline?: boolean;
-  fallbackPath?: boolean;
+  targets: string[]; directItems?: readonly InlineDirectImageItem[]; agentKey?: string; deviceId?: string;
+  cwd?: string; onOpenFile?: (target: string) => void; inline?: boolean; fallbackPath?: boolean; cacheScope?: string | number;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [resolvedDirectMap, setResolvedDirectMap] = useState<Record<string, string>>({});
   const [invalidatedDirectMap, setInvalidatedDirectMap] = useState<Record<string, string>>({});
   const [openDirectId, setOpenDirectId] = useState<string | null>(null);
+  useEffect(() => { setResolvedDirectMap({}); setInvalidatedDirectMap({}); setOpenDirectId(null); }, [cacheScope]);
   const handleDirectResolved = useCallback((id: string, src: string) => {
     setInvalidatedDirectMap((prev) => {
       if (!(id in prev)) return prev;
@@ -580,7 +568,7 @@ export function InlineImageStrip({
   const handleDirectInvalidated = useCallback(
     (id: string, failedSrc: string) => {
       const target = directSlice.items.find((it) => it.id === id);
-      target?.onEvictSrc?.();
+      target?.onEvictSrc?.(failedSrc);
       setResolvedDirectMap((prev) => {
         if (!(id in prev)) return prev;
         const next = { ...prev };
@@ -652,7 +640,7 @@ export function InlineImageStrip({
         >
           {directSlice.visibleItems.map((item) => (
             <DirectInlineImageThumb
-              key={item.id}
+              key={`${cacheScope ?? ""}:${item.id}`}
               item={item}
               effectiveSrc={effectiveDirectSrcOf(item)}
               onResolved={handleDirectResolved}

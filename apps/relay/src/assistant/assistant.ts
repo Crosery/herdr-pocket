@@ -251,6 +251,7 @@ import {
 } from "./actionGuard.ts";
 import { HARNESS_NAMES, HOST_QUOTAS_TIMEOUT_MS, ago, buildBackendBoard, buildSocialChannelBoardLines, buildTodoOnlyBoard, buildVoiceBoard, collectAlertsReport, fmtClock, fmtTime, formatQuotasReport, handlesFor, parseAgo, spaceOf, span, titleOf, tokens } from "./boardAndAlerts.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
+import { desktopDestination, checkDesktopHost, desktopDecision } from "./computerUseTarget.ts";
 import { ASSISTANT_CU_AGENT_KEY, computerUseRecovery, describeOpenCuHost } from "./computerUse.ts";
 import { ProjectBotRuntime } from "./projectBotRuntime.ts";
 import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
@@ -274,7 +275,10 @@ import {
   pushUser,
   textOf,
 } from "./historyCompactor.ts";
-import { evaluateHumanLikeness } from "./humanLikeness.ts";
+import { imagePermissionsForChat, isImageOperation, takeImageChat, type ImageChatTurn } from "./imageChat.ts";
+import { scheduleReplyTelemetry, textTurnEvent } from "./turnEvidence.ts";
+import { projectChatRequest, runProjectChat } from "./projectChat.ts";
+import { parseProjectRequest } from "./projectChatIntent.ts";
 import {
   buildSplitUserMemoryPrompt,
   compileSystemPrompt,
@@ -499,6 +503,7 @@ export interface Asker {
 /** One run of the model: what it is for and what it really did. */
 interface Turn {
   pluginChat?: PluginChatTurn;
+  image?: ImageChatTurn;
   outreach?: WakeOutreach;
   replyTurnId?: string;
   ownerDelivery?: OwnerDeliveryIntent;
@@ -856,6 +861,7 @@ export class Assistant {
     this.projectBots = new ProjectBotRuntime({
       store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm,
       collaboration: { host: this.host, items: () => this.items, publishAnswer: item => this.put(item),
+        onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
         runner: createLlmSubagentRunner(() => this.subLlm ?? this.llm, this.fiveLayer.vault) },
     });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
@@ -2538,7 +2544,7 @@ export class Assistant {
     this.ownerActivity.record({ surface: inferPocketSurfaceFromDevice(sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined), kind: "chat_send", label: "助理对话", deviceId: sourceDevice?.viewerDeviceId ?? from?.id, deviceName: sourceDevice?.viewerDeviceName ?? from?.name });
     this.outboundGateway.acknowledgeFromOwnerActivity({ channel: "app", actor: from?.name, text: text || (attachments ? `[附带 ${attachments.length} 张图片]` : "") });
     const item = this.put(buildUserChatItem(mailboxEntryId ?? newId("u"), this.now(), text, from, sourceDevice, attachments));
-    const routed = !attachments?.length ? this.projectBots.tryRouteMainAssistantMessage(text) : null;
+    const routed = !attachments?.length && !parseProjectRequest(text) ? this.projectBots.tryRouteMainAssistantMessage(text) : null;
     if (routed) {
       this.put({ id: newId("pb"), ts: this.now() + 1, role: "assistant", text: routed.receiptText, incidentKey: routed.proxyMarker, via: "text" });
       if (mailboxEntryId) { this.turnMailbox.settleInFlight(mailboxEntryId); this.pendingMailboxEntryId = null; }
@@ -2991,6 +2997,7 @@ export class Assistant {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
+    if (parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
     this.preemptBackgroundWakes();
     if (this.activeForegroundTurn) {
       this.stopActiveTurn("user_steered");
@@ -3194,7 +3201,7 @@ export class Assistant {
             guard: run.guard.join(",") || undefined,
           },
         });
-        this.scheduleHumanLikenessTelemetry(said, "external_im");
+        scheduleReplyTelemetry("external_im", clean, said, run, () => this.closed, e => this.event(e));
         this.sideHook?.({
           sourceKind: "user_chat",
           speaker: "owner",
@@ -3351,23 +3358,6 @@ export class Assistant {
     return autoCfg;
   }
 
-  /** Non-blocking redacted human-likeness telemetry attached asynchronously after foreground replies. */
-  private scheduleHumanLikenessTelemetry(replyText: string, occasion: Occasion): void {
-    const sample = replyText.trim();
-    if (!sample || this.closed) return;
-    setImmediate(() => {
-      if (this.closed) return;
-      try {
-        const report = evaluateHumanLikeness(sample, { casualShortReply: sample.length < 40 });
-        this.event({
-          kind: "assistant.turn", level: report.passed ? "info" : "warn",
-          msg: `human-likeness(${occasion}) score=${report.score} passed=${report.passed} violations=${report.violations.length}`,
-          data: { occasion, metric: "human_likeness", humanLikenessScore: report.score, humanLikenessPassed: report.passed, charCount: report.charCount, sentenceCount: report.sentenceCount, violationCount: report.violations.length, violationKinds: report.violations.map((v) => v.kind).join(",") || undefined },
-        });
-      } catch { /* telemetry must never disrupt main replies */ }
-    });
-  }
-
   private async answer(): Promise<void> {
     const mailboxEntryId = this.pendingMailboxEntryId;
     const internalWakePrompt = this.pendingInternalWakePrompt;
@@ -3377,7 +3367,8 @@ export class Assistant {
     const turnClearSeq = this.clearSeq;
     const draftId = newId("a");
     const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
-    if (!this.llm && !acpReady) {
+    const project = !internalWakePrompt && !this.pendingResumeEntry ? projectChatRequest(this.projectBots, this.items) : undefined;
+    if (!this.llm && !acpReady && !project) {
       const discoveredAcp = await this.discoverZeroStateAcpConfig();
       if (this.clearSeq !== turnClearSeq) { this.turnMailbox.settleInFlight(mailboxEntryId, "thread_cleared"); return; }
       if (!discoveredAcp) {
@@ -3415,20 +3406,36 @@ export class Assistant {
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
     const asked = internalWakePrompt ?? (resumeEntry?.text?.trim() || latestUser?.text?.trim() || (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : ""));
     const turnSourceDevice = internalWakePrompt ? undefined : latestUser?.sourceDevice;
-    const pluginChat = !isSyntheticWake && !mailboxEntryId ? takePluginChat(latestUser, controller.signal, () =>
-      !this.closed && this.clearSeq === turnClearSeq && this.activeForegroundTurn === turnHandle &&
-      this.items.findLast(item => item.role === "user") === latestUser) : undefined;
+    const current = () => !this.closed && !controller.signal.aborted && this.clearSeq === turnClearSeq &&
+      this.activeForegroundTurn === turnHandle && this.items.findLast(item => item.role === "user") === latestUser;
+    const pluginChat = !isSyntheticWake && !mailboxEntryId ? takePluginChat(latestUser, controller.signal, current) : undefined;
+    let image: ImageChatTurn | undefined;
     try {
-      const bgReply = isSyntheticWake ? null : this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
+      if (project) {
+        if (project.item !== latestUser) return;
+        const result = await runProjectChat({ runtime: this.projectBots, host: this.host,
+          current: () => !mailboxEntryId && current(), reviewRequired: () => this.confirmMode() === "always" }, project);
+        if (!current()) return;
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text" });
+        this.event({ kind: "assistant.tool", msg: result.tool + ": " + result.outcome, data: { outcome: result.outcome, ms: Date.now() - t0 } });
+        return;
+      }
+      const decision = !isSyntheticWake ? takeImageChat(this.items, latestUser, draftId, this.attachments, controller.signal, current) : undefined;
+      if (decision && "text" in decision) {
+        if (current()) this.put({ id: draftId, ts: this.now(), role: "assistant", via: "text", ...decision });
+        return;
+      }
+      image = decision;
+      const bgReply = isSyntheticWake || image ? null : this.tryHandleBackgroundGoalRouting(asked, who, draftId, turnSourceDevice);
       if (bgReply !== null) return;
-      const runMessages = internalWakePrompt
+      const runMessages = image ? [{ role: "user" as const, content: image.prompt }] : internalWakePrompt
         ? [...this.messagesFromThread(), { role: "user" as const, content: `[系统事件唤醒]\n${internalWakePrompt}` }]
         : resumeEntry
           ? [...this.messagesFromThread(), { role: "user" as const, content: resumeEntry.text }]
           : this.messagesFromThread();
       const run = await this.run(runMessages, {
         occasion: "text",
-        pluginChat,
+        pluginChat, image,
         ownerDelivery: !isSyntheticWake && latestUser?.origin?.channel === "app" &&
           latestUser.origin.direction === "inbound" && latestUser.origin.chatType === "dm" ? ownerDeliveryIntent(asked) : undefined,
         reportBusy: true,
@@ -3441,7 +3448,7 @@ export class Assistant {
           excerpt: clip(oneLine(asked), WAKE_SOURCE_EXCERPT_MAX_CHARS) || undefined,
           at: this.now(),
         },
-        onDraft: pluginChat?.intent ? undefined : (text, steps, meta) => {
+        onDraft: (image || pluginChat?.intent) ? undefined : (text, steps, meta) => {
           if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) return;
           this.put({
             id: draftId,
@@ -3478,7 +3485,7 @@ export class Assistant {
       }
       const said = filterTalk(run.text);
       if (!said) throw new Error("model returned no displayable answer");
-      this.put({
+      const delivered = this.put({
         id: draftId,
         ts: this.now(),
         role: "assistant",
@@ -3492,27 +3499,10 @@ export class Assistant {
         streaming: false,
         via: "text",
       });
+      image?.noteDelivered(delivered);
       this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
-      const totalMs = Math.max(0, Date.now() - t0);
-      const ttftMs = run.ttftMs;
-      const effortSuffix = run.effectiveEffort ? ` effort=${run.effectiveEffort}` : "";
-      this.event({
-        kind: "assistant.turn",
-        msg: `text from ${who} ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix}${usageLogSuffix(run.usage)}: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
-        data: {
-          occasion: "text",
-          from: who,
-          ms: totalMs,
-          totalMs,
-          ttftMs,
-          ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
-          ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
-          ...usageTelemetryData(run.usage),
-          tools: run.tools.join(",") || undefined,
-          guard: run.guard.join(",") || undefined,
-        },
-      });
-      this.scheduleHumanLikenessTelemetry(said, "text");
+      this.event(textTurnEvent(who, Math.max(0, Date.now() - t0), run, image ? undefined : { asked, said }));
+      scheduleReplyTelemetry("text", asked, said, run, () => this.closed, e => this.event(e));
       this.sideHook?.({
         sourceKind: "user_chat",
         speaker: "owner",
@@ -3533,9 +3523,9 @@ export class Assistant {
       this.event({
         kind: "assistant.turn",
         level: "error",
-        msg: `text from ${who} failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
+        msg: image ? "image request failed" : `text from ${who} failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
         data: {
-          asked: clip(oneLine(asked), 200),
+          asked: image ? undefined : clip(oneLine(asked), 200),
           ms: totalMs,
           totalMs,
           ttftMs,
@@ -3547,7 +3537,7 @@ export class Assistant {
         id: draftId,
         ts: this.now(),
         role: "assistant",
-        text: formatUserFacingAssistantError(e, {
+        text: image ? "这次图片请求未完成，请检查服务设置。" : formatUserFacingAssistantError(e, {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         }),
@@ -3903,6 +3893,7 @@ export class Assistant {
     opts: {
       occasion: Occasion;
       pluginChat?: PluginChatTurn;
+      image?: ImageChatTurn;
       outreach?: WakeOutreach;
       ownerDelivery?: OwnerDeliveryIntent;
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
@@ -3962,6 +3953,7 @@ export class Assistant {
     thinking?: string;
     traceSteps: AssistantTraceStep[];
     tools: string[];
+    actionStates: AssistantAction["state"][];
     hadActions: boolean;
     guard: string[];
     notes: string[];
@@ -4112,7 +4104,7 @@ export class Assistant {
     const liveSourceDevice = refreshLiveAssistantSourceDevice(opts.sourceDevice, this.host.devices());
     const senderDeviceContext = formatAssistantSourceDeviceContext(liveSourceDevice);
     const turn: Turn = {
-      pluginChat: opts.pluginChat,
+      pluginChat: opts.pluginChat, image: opts.image,
       outreach: opts.occasion === "woken" ? opts.outreach ?? new WakeOutreach() : undefined,
       replyTurnId: opts.draftItemId ?? newId("reply"),
       ownerDelivery: opts.ownerDelivery,
@@ -4189,6 +4181,7 @@ export class Assistant {
     );
     const system = renderCompiledSystemPrompt(compiledSystem);
     const resolveCurrentTools = (): ToolDef[] => {
+      if (turn.image) return turn.image.tools;
       const lazyChannelTools = resolveLazyChannelToolDefs({
         origin: turn.origin, boundChannels: boundChannelsForTurn, unlockedToolNames: turn.unlockedChannelTools,
       });
@@ -4200,7 +4193,7 @@ export class Assistant {
         ...lazyChannelTools,
         ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : []),
       ];
-      const tiered = selectToolsForTurn(combined, {
+      const tiered = selectToolsForTurn(combined.filter(tool => !isImageOperation(tool.name)), {
         occasion: opts.occasion, userQuery: currentUserQuery, allow: opts.allow,
         unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
@@ -4280,6 +4273,7 @@ export class Assistant {
       return {
         text: g.text,
         steps,
+        actionStates: turn.facts.actions.map(a => a.state),
         hadActions: turn.facts.actions.length > 0,
         ...(turn.generatedAttachments.length > 0 ? { attachments: [...turn.generatedAttachments] } : {}),
         ...(fullThinking.trim() ? { thinking: fullThinking.trim() } : {}),
@@ -4364,13 +4358,12 @@ export class Assistant {
             },
             onSessionRotated: ({ reason }) => {
               if (opts.signal?.aborted) return;
-              if (reason !== "session_budget_exceeded") return;
-              const title = "旧会话历史较长，已自动交接至新会话继续";
+              const title = reason === "session_budget_exceeded" ? "旧会话历史较长，已自动交接至新会话继续"
+                : reason === "saved_session_missing" || reason === "resume_unsupported" ? "原会话无法恢复，已在新会话中继续" : "";
+              if (!title) return;
               upsertTraceStep({
                 id: `acp-session-rotate-${currentRound}-${this.now()}`,
-                kind: "note",
-                title,
-                status: "done",
+                kind: "note", title, status: "done",
               });
               if (!steps.includes(title)) steps.push(title);
               emitLiveDraft(true);
@@ -4843,10 +4836,17 @@ export class Assistant {
       }
       turn.outreach?.nextRound();
       currentRound = round;
-      const modelAnswer = await answer();
+      // Agent backends have their own tool namespaces. Never hand the source or dispatch to their terminal.
+      const modelAnswer = turn.image && useAcpEngine
+        ? { content: [{ type: "tool_use" as const, id: newId("img"), name: turn.image.name, input: { prompt: turn.image.prompt } }], reasoning: undefined }
+        : await answer();
       const res = { ...modelAnswer, content: modelAnswer.content.map(sanitizePluginCall) };
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
+      if (turn.image ? !turn.image.accept(calls) : calls.some(call => isImageOperation(call.name))) {
+        upsertTraceStep({ id: newId("img"), kind: "tool", title: "图片操作未匹配", status: "error" });
+        return finish("没有生成图片：请求与原图或操作不一致，未提交图片服务。");
+      }
       if (turn.pluginChat?.intent) {
         const request = turn.pluginChat.intent;
         if (!matchesPluginRequest(calls, request)) return finish("这次操作和你指定的插件不一致，没有改动。");
@@ -4954,7 +4954,7 @@ export class Assistant {
           toolSpan.end("error", e);
         }
         const elapsedMs = Math.max(1, Date.now() - t0);
-        const inputBrief = argSummary(input);
+        const inputBrief = turn.image ? "" : argSummary(input);
         const outBrief = clip(oneLine(out), 220);
         const traceDetail = isError
           ? outBrief
@@ -5020,8 +5020,8 @@ export class Assistant {
             traceId: rootSpan.traceId,
             ...(goalId ? { goalId } : {}),
             round,
-            args: argSummary(item.input),
-            result: item.isError ? undefined : clip(oneLine(item.out), 200),
+            args: turn.image ? undefined : argSummary(item.input),
+            result: item.isError || turn.image ? undefined : clip(oneLine(item.out), 200),
           },
         });
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
@@ -5032,6 +5032,7 @@ export class Assistant {
           }
         }
       }
+      if (turn.image) return finish(turn.image.receipt(turn.generatedAttachments, outcomes.some(o => o.isError)));
       if (turn.pluginChat?.intent && turn.pluginChat.receipt) return finish(turn.pluginChat.receipt.summary);
       const roundSig = calls
         .map((c) => `${c.name}:${JSON.stringify(c.input ?? {})}`)
@@ -5470,8 +5471,10 @@ export class Assistant {
     const isManagedChannelReply = Object.values(CHANNEL_REPLY_TOOL_MAP).includes(name);
     const rawChannelReplyConfirmed = isManagedChannelReply && input.confirmed === true;
     // Resolve before hashing: a changed set of online hosts must not redirect an approval.
-    const cuApproval = name === "computer_act" && typeof input.approvedActionId === "string" ? input.approvedActionId : undefined;
-    if (name === "computer_act") input = { ...input, device: this.resolveDevice(input.device) };
+    const approval = input.approvedActionId;
+    const desktop = name === "computer_act" || (name === "run_action_chain" && this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true)
+      ? desktopDestination(this.host.devices(), name, input, turn, this.fiveLayer.safetyApprovals) : undefined;
+    if (desktop) input = { ...input, device: desktop.id, hostCreatedAt: desktop.createdAt };
     const safetyCheck = evaluateToolSafetyBoundaryForTurn(name, input, this.fiveLayer, {
       askFirst: !this.direct(turn),
       ownerDelegatedBrowserResume: this.isOwnerDelegatedResumeTurn(turn),
@@ -5482,6 +5485,16 @@ export class Assistant {
       return safetyCheck.result;
     }
     input = rawChannelReplyConfirmed ? { ...safetyCheck.sanitizedArgs, confirmed: true } : safetyCheck.sanitizedArgs;
+    if (desktop && safetyCheck.decision.riskClass === "local_safe") {
+      const card = desktopDecision(desktop, this.fiveLayer.safetyApprovals, name, input, approval,
+        safetyCheck.decision.payloadHash, this.direct(turn), OPENCU_READ_ONLY_TOOLS);
+      if (card) {
+        this.propose({ kind: "safety_boundary", summary: card.summary, toolName: name, safetyActionId: card.actionId,
+          safetyPayloadHash: card.payloadHash, args: card.redactedArgs });
+        return { out: "尚未执行，需要你先确认：" + card.summary + "。请用户确认操作卡，批准后用原参数带 approvedActionId=" +
+          card.actionId + " 执行一次。", step: "等待确认桌面操控" };
+      }
+    }
     if (name === CONNECTOR_SETUP_TOOL_NAME) {
       if (!this.connectorSetupFlow) return { out: "当前中继未启用内联接入卡片流。", step: "检查连接接入流" };
       const latestUser = [...this.items].reverse().find((i) => i.role === "user");
@@ -6637,30 +6650,11 @@ export class Assistant {
         if (!toolName) {
           throw new Error("需要提供 OpenCU tool 名称，例如 list_apps / get_app_state / activate_app / click / type_text / paste / press_key / scroll / run_actions");
         }
-        const id = input.device as string; // Already resolved before the safety boundary.
+        const id = checkDesktopHost(this.host.devices(), desktop!);
         const argsObj =
           input.args && typeof input.args === "object" && !Array.isArray(input.args)
             ? (input.args as Record<string, unknown>)
             : undefined;
-        const isReadOnly = OPENCU_READ_ONLY_TOOLS.has(toolName.toLowerCase()) ||
-          (toolName === "agent_desktop" && argsObj?.action === "status");
-        // High-risk approvals have already been verified and consumed by the
-        // boundary. Ask-first mode uses the same one-shot mechanism for local
-        // input, never a model-supplied "confirmed" flag or an unrelated reply.
-        if (!isReadOnly && !this.direct(turn) && safetyCheck.decision.riskClass === "local_safe") {
-          const approvals = this.fiveLayer.safetyApprovals;
-          const payloadHash = safetyCheck.decision.payloadHash;
-          if (!cuApproval || !approvals.verifyAndConsumeApproved(cuApproval, name, payloadHash).ok) {
-            const summary = `在「${this.deviceName(id)}」上通过 OpenCU 执行 ${toolName}`;
-            const redactedArgs = { device: id, tool: toolName, target: input.target ?? "host" };
-            const card = approvals.issuePending({ toolName: name, summary, payloadHash, redactedArgs });
-            this.propose({ kind: "safety_boundary", summary, toolName: name, safetyActionId: card.actionId, safetyPayloadHash: payloadHash, args: redactedArgs });
-            return {
-              out: `尚未执行，需要你先确认：${summary}。请用户确认操作卡，批准后用原参数带 approvedActionId=${card.actionId} 执行一次。`,
-              step: "等待确认桌面操控",
-            };
-          }
-        }
         const ownerDelegatedResume = this.isOwnerDelegatedResumeTurn(turn);
         const r = await this.ask(
           id,
@@ -7017,12 +7011,12 @@ export class Assistant {
           ? resolveActionChainAccess(this.opts.actionChainSecrets, sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
           : undefined;
         const pluginResult = await executePluginTool(name, input, {
-          plugins: this.pluginMap(),
+          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image),
           webhooks: this.storedWebhooks(),
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),
-          pluginRuntime: this.pluginRuntime,
-          resolveDevice: (ref) => this.resolveDevice(ref),
+          pluginRuntime: this.pluginRuntime, imageLease: turn.image,
+          resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveDevice(ref),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
             this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
@@ -7059,7 +7053,7 @@ export class Assistant {
             });
           },
           requireConfirm: (opKey, summary, confirmedArg) => {
-            if (this.direct(turn)) return null;
+            if (desktop || this.direct(turn)) return null;
             const proposedAt = this.pendingPluginConfirms.get(opKey);
             const userAgreedAfter =
               proposedAt !== undefined &&
@@ -10280,7 +10274,7 @@ const COMPUTER_ACT_TOOL: ToolDef = {
   input_schema: {
     type: "object",
     properties: {
-      device: { type: "string", description: "可选电脑名或 id" },
+      device: { type: "string", description: "完整电脑名或设备 ID，多机时遵守用户明确指向，不能猜测或改用其他电脑" },
       tool: {
         type: "string",
         description:

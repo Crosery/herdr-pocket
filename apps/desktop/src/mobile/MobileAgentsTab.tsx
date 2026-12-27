@@ -312,14 +312,9 @@ export function MobileAgentsTab({
 
       <div className="mp-scroll" style={{ paddingTop: 8 }}>
         <div className="stack" style={{ gap: 12 }}>
-          <div className="between" style={{ gap: 8 }}>
-            <div style={{ minWidth: 0 }}>
-              <h1 className="cute-font mp-page-title" style={{ fontSize: 22 }}>{greeting()}</h1>
-              <div className="mp-page-sub truncate">{headline}</div>
-            </div>
-            <div style={{ flexShrink: 0 }}>
-              <XiaoyangOrb mood={counts.blocked ? "waiting" : counts.working ? "working" : "hello"} size={40} />
-            </div>
+          <div style={{ minWidth: 0 }}>
+            <h1 className="cute-font mp-page-title" style={{ fontSize: 22 }}>{greeting()}</h1>
+            <div className="mp-page-sub truncate">{headline}</div>
           </div>
 
           {searching ? (

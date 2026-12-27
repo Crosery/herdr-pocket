@@ -6,8 +6,8 @@
  * - Header subscribes ONLY to narrow primitive summary selectors while closed sheets and active room views mount lazily,
  *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, type Href } from "expo-router";
@@ -15,7 +15,8 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { decideAction, useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
-import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { horizontalPad } from "../../lib/layoutMetrics";
+import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import {
   countProjectBotNeedsYou,
   parseExperimentalAssistantActionSig,
@@ -24,33 +25,25 @@ import {
   selectExperimentalAssistantLiveSummarySig,
 } from "../../lib/experimentalRenderSelectors";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
   buildLocalNeedsYouFallback,
   createMobileBotRoom,
-  deleteMobileBotRoom,
-  isMobileBotRoomStopped,
-  loadMobileBotRoomMessages,
   loadMobileBotRooms,
   loadMobileNeedsYou,
-  resolveMobileBotRoomSenderName,
-  sendMobileBotRoomMessage,
-  startMobileBotRoomMessageSync,
-  stopMobileBotRoom,
   useMobileBotCollaboration,
-  type BotRoomMessage,
-  type BotRoomRecord,
   type BotRoomReplyMode,
   type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
-import { allAgents, useLive } from "../../lib/store";
+import { allAgents, useLive, useSettings } from "../../lib/store";
+import { useKeyboardState } from "../../lib/useKeyboardState";
 import { effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
 
 type PocketSheetProps = { visible: boolean; onDismiss: () => void; title?: string; sub?: string; children: ReactNode };
 let cachedPocketSheet: ComponentType<PocketSheetProps> | null = null;
-const EMPTY_ROOM_MESSAGES: readonly BotRoomMessage[] = [];
 
 function ExpSheet(props: PocketSheetProps) {
   const [SheetImpl, setSheetImpl] = useState<ComponentType<PocketSheetProps> | null>(() => cachedPocketSheet);
@@ -109,132 +102,6 @@ const WS_TABS = [
   { id: "files", label: "文件" },
 ] as const;
 type WorkspaceTab = (typeof WS_TABS)[number]["id"];
-
-const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomView({
-  palette: p,
-  assistantName,
-  activeRoom,
-  focused,
-  padLeft,
-  scrollBottomPadding,
-  composerBottomMargin,
-  onError,
-}: {
-  palette: Palette;
-  assistantName: string;
-  activeRoom: BotRoomRecord;
-  focused: boolean;
-  padLeft: number;
-  scrollBottomPadding: number;
-  composerBottomMargin: number;
-  onError: (msg: string) => void;
-}) {
-  const activeRoomMessages = useMobileBotCollaboration((s) => s.messagesByRoom[activeRoom.roomId] ?? EMPTY_ROOM_MESSAGES);
-  const sendingThisRoom = useMobileBotCollaboration((s) => s.sendingRoomId === activeRoom.roomId);
-  const projectOverview = useMobileProjectBots((s) => s.overview);
-  const roomBots = useMemo(() => (projectOverview?.projects ?? []).map((e) => e.bot), [projectOverview]);
-  const activeRoomStopped = useMemo(() => isMobileBotRoomStopped(activeRoom), [activeRoom]);
-
-  const [roomDraft, setRoomDraft] = useState("");
-  const roomDraftVersionRef = useRef(0);
-  const activeRoomIdRef = useRef<string | null>(activeRoom.roomId);
-  if (activeRoomIdRef.current !== activeRoom.roomId) {
-    activeRoomIdRef.current = activeRoom.roomId;
-    roomDraftVersionRef.current += 1;
-  }
-
-  useEffect(() => {
-    if (focused && activeRoom.roomId) void loadMobileBotRoomMessages(activeRoom.roomId);
-  }, [focused, activeRoom.roomId]);
-
-  useEffect(() => {
-    if (!focused || !activeRoom.roomId || activeRoomStopped || (!activeRoom.busy && !sendingThisRoom)) return undefined;
-    return startMobileBotRoomMessageSync(activeRoom.roomId);
-  }, [focused, activeRoom.roomId, activeRoom.busy, activeRoom.sequence, activeRoomStopped, sendingThisRoom]);
-
-  const handleRoomDraftChange = (next: string) => {
-    roomDraftVersionRef.current += 1;
-    setRoomDraft(next);
-  };
-
-  const handleSendRoom = async () => {
-    if (!roomDraft.trim()) return;
-    const targetRoomId = activeRoom.roomId;
-    const text = roomDraft.trim();
-    const sendVersion = ++roomDraftVersionRef.current;
-    setRoomDraft("");
-    try {
-      await sendMobileBotRoomMessage(targetRoomId, text);
-    } catch (err) {
-      if (activeRoomIdRef.current === targetRoomId && roomDraftVersionRef.current === sendVersion) {
-        roomDraftVersionRef.current += 1;
-        setRoomDraft(text);
-      }
-      onError((err as Error).message || "发送失败");
-    }
-  };
-
-  return (
-    <View style={{ flex: 1 }}>
-      <View style={[styles.roomBanner, { paddingHorizontal: padLeft, backgroundColor: p.surface2, borderBottomColor: p.divider }]}>
-        <Pressable onPress={() => useMobileBotCollaboration.getState().setActiveRoomId(null)} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <MaterialCommunityIcons name="arrow-left" size={16} color={p.accentText} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>返回 {assistantName} 主对话</Text>
-        </Pressable>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          {activeRoomStopped ? (
-            <Text testID="experimental-room-stopped-badge" style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.warn }}>
-              已停止{activeRoom.stoppedThroughSequence ? ` #${activeRoom.stoppedThroughSequence}` : ""}
-            </Text>
-          ) : (
-            <Pressable accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
-              <Text style={{ fontSize: 12, color: p.muted }}>停止</Text>
-            </Pressable>
-          )}
-          <Pressable onPress={() => void deleteMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
-            <Text style={{ fontSize: 12, color: p.error }}>删除房间</Text>
-          </Pressable>
-        </View>
-      </View>
-      <ScrollView contentContainerStyle={{ padding: padLeft, gap: space.sm, paddingBottom: scrollBottomPadding }}>
-        {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
-          <Pressable onPress={() => void loadMobileBotRoomMessages(activeRoom.roomId, { beforeSequence: activeRoom.nextBeforeSequence })} style={{ alignSelf: "center", paddingHorizontal: 12, paddingVertical: 5 }}>
-            <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>加载更早消息</Text>
-          </Pressable>
-        ) : null}
-        {activeRoomMessages.length === 0 ? (
-          <Text style={{ textAlign: "center", color: p.muted, fontSize: 13, paddingVertical: space.xl }}>
-            房间助理将按「{REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label}」协作回复。
-          </Text>
-        ) : activeRoomMessages.map((m) => {
-          const senderLabel = resolveMobileBotRoomSenderName(m, roomBots);
-          const isStopBoundary = Boolean(activeRoom.stoppedThroughSequence && m.sequence && m.sequence === activeRoom.stoppedThroughSequence);
-          return (
-            <View key={m.messageId || m.id} style={[styles.roomBubble, { alignSelf: m.role === "user" ? "flex-end" : "flex-start", backgroundColor: m.role === "user" ? p.accentContainer : p.surface, borderColor: p.divider }]}>
-              {m.role !== "user" ? (
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: m.role === "system" ? p.muted : p.accentText }}>{senderLabel}</Text>
-              ) : null}
-              <Text style={{ color: p.ink, fontSize: 14.5, lineHeight: 20 }}>{m.text}</Text>
-              {isStopBoundary ? <Text style={{ fontSize: 10.5, color: p.warn }}>已停于此</Text> : null}
-            </View>
-          );
-        })}
-      </ScrollView>
-      <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
-        <TextInput testID="experimental-room-input" value={roomDraft} onChangeText={handleRoomDraftChange} placeholder={`在「${activeRoom.name}」发消息…`} placeholderTextColor={p.faint} style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 14.5, paddingVertical: 6 }} />
-        {sendingThisRoom ? (
-          <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message || "停止失败"))} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
-            <MaterialCommunityIcons name="stop" size={16} color={p.error} />
-          </Pressable>
-        ) : (
-          <Pressable testID="experimental-room-send-btn" accessibilityRole="button" accessibilityLabel="发送到协作房间" disabled={!roomDraft.trim()} onPress={() => void handleSendRoom()} style={[styles.sendCircle, { backgroundColor: roomDraft.trim() ? p.primary : p.surface3 }]}>
-            <MaterialCommunityIcons name="arrow-up" size={18} color={roomDraft.trim() ? p.onPrimary : p.faint} />
-          </Pressable>
-        )}
-      </View>
-    </View>
-  );
-});
 
 const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   palette: p,
@@ -467,7 +334,7 @@ const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
 
 export function ExperimentalAssistantHub({
   palette: p, assistantName, online, busy, busyLabel,
-  renderCompanion, renderChatBody, renderComposer, onOpenPicker, onError, onSendFollowUp,
+  renderCompanion, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
 }: {
   palette: Palette;
   assistantName: string;
@@ -477,12 +344,20 @@ export function ExperimentalAssistantHub({
   renderCompanion: () => ReactNode;
   renderChatBody: () => ReactNode;
   renderComposer: () => ReactNode;
+  /** Single keyboard-avoidance wrapper owning BOTH body + composer (and activeRoom) so composer is never buried. */
+  renderKeyboardAvoiding?: (children: ReactNode) => ReactNode;
+  /** Optional rich Markdown renderer for frameless multi-bot room replies. */
+  renderMarkdown?: (text: string) => ReactNode;
   onOpenPicker: () => void;
   onError: (msg: string) => void;
   onSendFollowUp: (text: string) => Promise<boolean>;
 }) {
   const insets = useSafeAreaInsets();
+  const { height: winHeight } = useWindowDimensions();
   const focused = useIsFocused();
+  const textScale = useSettings((s) => s.textScale);
+  const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
+  const { keyboardOpen, keyboardHeight, keyboardScreenY } = useKeyboardState();
   const liveSummarySig = useLive((s) => selectExperimentalAssistantLiveSummarySig(s.agents, s.devices));
   const actionSummarySig = useAssistant((s) => selectExperimentalAssistantActionSig(s.items));
   const projectNeedsYouCount = useMobileProjectBots((s) => countProjectBotNeedsYou(s.overview));
@@ -520,9 +395,25 @@ export function ExperimentalAssistantHub({
     busy, busyLabel, workingCount: liveSummary.workingCount, online,
   }), [actionSummary.firstPendingSummary, busy, busyLabel, liveSummary.firstBlockedTitle, liveSummary.workingCount, online]);
 
+
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const roomBoundary = useMemo(
+    () =>
+      solveMobileBottomBoundary({
+        platform: Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web",
+        windowHeight: winHeight,
+        safeBottomInset: insets.bottom,
+        tabBarMode: "floating",
+        keyboardOpen: focused && keyboardOpen,
+        keyboardHeight,
+        keyboardScreenY,
+        keyboardConsumedByAncestor: Boolean(renderKeyboardAvoiding),
+      }),
+    [focused, insets.bottom, keyboardHeight, keyboardOpen, keyboardScreenY, renderKeyboardAvoiding, winHeight],
+  );
+  const wrapKeyboardAvoiding = (children: ReactNode) =>
+    renderKeyboardAvoiding ? renderKeyboardAvoiding(children) : <View style={{ flex: 1 }}>{children}</View>;
 
   const openAgentRoute = useCallback((agent: Agent, tab: "chat" | "files" = "chat") => {
     setWorkspaceOpen(false);
@@ -536,35 +427,68 @@ export function ExperimentalAssistantHub({
 
   return (
     <View testID="experimental-assistant-hub" style={{ flex: 1, backgroundColor: p.page }}>
-      <View style={[styles.headerWrap, { paddingTop: insets.top + space.sm, paddingLeft: padLeft, paddingRight: padRight, backgroundColor: p.pageTop, borderBottomColor: p.divider }]}>
+      <View style={[styles.headerWrap, { paddingTop: insets.top + 4, paddingLeft: padLeft, paddingRight: padRight, backgroundColor: p.page }]}>
         <View style={styles.headerRow}>
-          <Pressable testID="experimental-team-btn" accessibilityRole="button" accessibilityLabel="团队与对话" onPress={() => setTeamSheetOpen(true)} style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: activeRoom ? p.primary : p.divider }]}>
-            <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={20} color={activeRoom ? p.accentText : p.ink} />
+          <Pressable
+            testID="experimental-team-btn"
+            accessibilityRole="button"
+            accessibilityLabel="团队与对话"
+            hitSlop={4}
+            onPress={() => setTeamSheetOpen(true)}
+            style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: activeRoom ? p.primary : p.divider }]}
+          >
+            <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={19} color={activeRoom ? p.accentText : p.ink} />
           </Pressable>
 
-          <Pressable accessibilityRole="button" accessibilityLabel={`${activeRoom ? activeRoom.name : assistantName}，${statusLine}`} onPress={activeRoom ? () => setTeamSheetOpen(true) : onOpenPicker} style={styles.centerSlot}>
-            {renderCompanion()}
-            <View style={{ flexShrink: 1, minWidth: 0 }}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: p.ink }}>{activeRoom ? activeRoom.name : assistantName}</Text>
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: needsYouCount > 0 ? p.accentText : p.muted }}>
-                {activeRoom ? `${activeRoom.memberBotIds.length} 位助理 · ${REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label ?? "主理人回复"}` : statusLine}
-              </Text>
-            </View>
-          </Pressable>
+          {/* Single unified centered axis: left 44pt avatar -> persona picker, right 44pt title/status -> workspace (zero stacked micro-targets) */}
+          <View style={styles.centerCluster}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${activeRoom ? activeRoom.name : assistantName}，点按切换形象或房间`}
+              onPress={activeRoom ? () => setTeamSheetOpen(true) : onOpenPicker}
+              style={({ pressed }) => [styles.avatarHitBox, { opacity: pressed ? 0.72 : 1 }]}
+            >
+              {renderCompanion()}
+            </Pressable>
 
-          <Pressable testID="experimental-needs-bell-btn" accessibilityRole="button" accessibilityLabel={`需要你，${needsYouCount} 项待处理`} onPress={() => setNeedsSheetOpen(true)} style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: needsYouCount > 0 ? p.accentBorder : p.divider }]}>
-            <MaterialCommunityIcons name="bell-outline" size={20} color={needsYouCount > 0 ? p.accentText : p.ink} />
+            <Pressable
+              testID="experimental-workspace-pill"
+              accessibilityRole="button"
+              accessibilityLabel={`工作空间：${liveSummary.onlineHostsCount} 台电脑在线，${liveSummary.workingCount} 个运行中，${statusLine}`}
+              onPress={() => setWorkspaceOpen(true)}
+              style={({ pressed }) => [styles.titleHitBox, { opacity: pressed ? 0.68 : 1 }]}
+            >
+              <View style={styles.titleLine}>
+                <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 16, lineHeight: 20, color: p.ink }}>
+                  {activeRoom ? activeRoom.name : assistantName}
+                </Text>
+                <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
+              </View>
+              {activeRoom || needsYouCount > 0 ? (
+                <View style={styles.statusSubLine}>
+                  <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: needsYouCount > 0 ? p.primary : p.accentText }} />
+                  <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.body, fontSize: 11.5, lineHeight: 15, color: needsYouCount > 0 ? p.accentText : p.muted }}>
+                    {activeRoom
+                      ? `${activeRoom.memberBotIds.length} 位助理 · ${REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label ?? "主理人回复"}`
+                      : statusLine}
+                  </Text>
+                </View>
+              ) : null}
+            </Pressable>
+          </View>
+
+          <Pressable
+            testID="experimental-needs-bell-btn"
+            accessibilityRole="button"
+            accessibilityLabel={`需要你，${needsYouCount} 项待处理`}
+            hitSlop={4}
+            onPress={() => setNeedsSheetOpen(true)}
+            style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: needsYouCount > 0 ? p.accentBorder : p.divider }]}
+          >
+            <MaterialCommunityIcons name="bell-outline" size={19} color={needsYouCount > 0 ? p.accentText : p.ink} />
             {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.surface }]} /> : null}
           </Pressable>
         </View>
-
-        <Pressable testID="experimental-workspace-pill" accessibilityRole="button" accessibilityLabel={`工作空间：${liveSummary.onlineHostsCount} 台电脑在线，${liveSummary.workingCount} 个运行中`} onPress={() => setWorkspaceOpen(true)} style={({ pressed }) => [styles.wsPill, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: p.divider }]}>
-          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: liveSummary.onlineHostsCount > 0 ? p.primary : p.faint }} />
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
-            工作空间 · {liveSummary.onlineHostsCount} 台电脑在线 · {liveSummary.workingCount} 个运行中
-          </Text>
-          <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
-        </Pressable>
       </View>
 
       {activeRoom ? (
@@ -574,27 +498,32 @@ export function ExperimentalAssistantHub({
           activeRoom={activeRoom}
           focused={focused}
           padLeft={padLeft}
-          scrollBottomPadding={v3Bar.scrollBottomPadding}
-          composerBottomMargin={v3Bar.composerBottomMargin}
+          scale={scale}
+          composerBottomMargin={roomBoundary.composerBottomMargin}
+          maxComposerInputHeight={roomBoundary.maxComposerInputHeight}
+          renderKeyboardAvoiding={renderKeyboardAvoiding}
+          renderMarkdown={renderMarkdown}
           onError={onError}
         />
       ) : (
-        <View style={{ flex: 1 }}>
-          {renderChatBody()}
-          {followUpQueue.length > 0 ? (
-            <View style={{ paddingHorizontal: padLeft, paddingBottom: 4, gap: 4 }}>
-              {followUpQueue.map((qItem) => (
-                <View key={qItem.id} style={[styles.queueItem, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
-                  <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.accentText }}>待发送：{qItem.text}</Text>
-                  <Pressable onPress={() => setFollowUpQueue((prev) => prev.filter((x) => x.id !== qItem.id))} hitSlop={8}>
-                    <MaterialCommunityIcons name="close" size={14} color={p.accentText} />
-                  </Pressable>
-                </View>
-              ))}
-            </View>
-          ) : null}
-          {renderComposer()}
-        </View>
+        wrapKeyboardAvoiding(
+          <>
+            {renderChatBody()}
+            {followUpQueue.length > 0 ? (
+              <View style={{ paddingHorizontal: padLeft, paddingBottom: 4, gap: 4 }}>
+                {followUpQueue.map((qItem) => (
+                  <View key={qItem.id} style={[styles.queueItem, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
+                    <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.accentText }}>待发送：{qItem.text}</Text>
+                    <Pressable onPress={() => setFollowUpQueue((prev) => prev.filter((x) => x.id !== qItem.id))} hitSlop={8}>
+                      <MaterialCommunityIcons name="close" size={14} color={p.accentText} />
+                    </Pressable>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+            {renderComposer()}
+          </>,
+        )
       )}
 
       {teamSheetOpen ? (
@@ -631,16 +560,20 @@ export function ExperimentalAssistantHub({
 const styles = StyleSheet.create({
   fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },
   fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
-  headerWrap: { paddingBottom: space.xs, borderBottomWidth: StyleSheet.hairlineWidth, gap: 8 },
-  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 46 },
-  slotBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", borderWidth: 1 },
-  centerSlot: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingHorizontal: 8 },
-  bellDot: { position: "absolute", right: 7, top: 7, width: 9, height: 9, borderRadius: 5, borderWidth: 1.5 },
-  wsPill: { alignSelf: "center", height: 30, paddingHorizontal: 12, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", gap: 6, borderWidth: StyleSheet.hairlineWidth },
+  headerWrap: { paddingBottom: 6 },
+  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48, gap: 6 },
+  slotBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", borderWidth: StyleSheet.hairlineWidth, flexShrink: 0 },
+  centerCluster: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "center" },
+  avatarHitBox: { width: 44, height: 44, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  titleHitBox: { minHeight: 44, maxWidth: "82%", justifyContent: "center", paddingHorizontal: 4, flexShrink: 1, minWidth: 0 },
+  titleLine: { flexDirection: "row", alignItems: "center", gap: 3, maxWidth: "100%" },
+  statusSubLine: { flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%", marginTop: 1 },
+  bellDot: { position: "absolute", right: 7, top: 7, width: 8.5, height: 8.5, borderRadius: 4.5, borderWidth: 1.5 },
   roomBanner: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth },
-  roomBubble: { maxWidth: "85%", borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.md, paddingHorizontal: 12, paddingVertical: 8, gap: 2 },
-  roomComposer: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.xl, borderWidth: 1 },
-  sendCircle: { width: 34, height: 34, borderRadius: 17, alignItems: "center", justifyContent: "center" },
+  roomUserBubble: { alignSelf: "flex-end", maxWidth: "78%", borderRadius: 20, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9 },
+  roomFramelessReply: { alignSelf: "stretch", paddingHorizontal: 2, gap: 4 },
+  roomComposer: { flexDirection: "row", alignItems: "flex-end", gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.xl, borderWidth: 1 },
+  sendCircle: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" },
   queueItem: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
   sheetCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderRadius: radius.md, borderWidth: 1 },
   createBox: { padding: 12, borderRadius: radius.md, borderWidth: 1, gap: 8 },

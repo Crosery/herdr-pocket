@@ -248,7 +248,8 @@ installMobileTsxHooks({
       export function Redirect(props) { return createElement("Redirect", props); }
       export function Tabs(props) { return createElement("Tabs", props, props?.children); }
       Tabs.Screen = function TabsScreen(props) { return createElement("TabsScreen", props); };
-      export const router = { push() {}, replace() {}, back() {}, navigate() {}, canGoBack() { return true; }, setParams() {} };
+      export const routerPushCalls = [];
+      export const router = { push(arg) { routerPushCalls.push(arg); }, replace() {}, back() {}, navigate() {}, canGoBack() { return true; }, setParams() {} };
       export function useRouter() { return router; }
       export function useFocusEffect() {}
       export function useIsFocused() { return true; }
@@ -600,7 +601,7 @@ describe("PR #129: Mobile tap latency regressions", () => {
     );
   });
 
-  test("3. Compiled ExperimentalSessionsHub uses virtualized FlatList and closed sheets stay unmounted in Chrome & AssistantHub", () => {
+  test("3. Compiled ExperimentalSessionsHub uses virtualized FlatList and closed sheets stay unmounted in Chrome & AssistantHub", async () => {
     g[PLATFORM_KEY] = "android";
     const devices: Record<string, Device> = { h1: makeDevice("h1", true, "Mac Studio") };
     const agents: Record<string, Agent[]> = {
@@ -626,8 +627,10 @@ describe("PR #129: Mobile tap latency regressions", () => {
     const scrolledHub = host.render(sessionsHubMod.ExperimentalSessionsHub as unknown as (p: Record<string, unknown>) => unknown, {});
     const pill = findNodes(scrolledHub, (n) => n.props.testID === "experimental-queue-pill")[0];
     assert.ok(pill);
+    const { routerPushCalls } = (await import("expo-router")) as unknown as { routerPushCalls: unknown[] };
+    routerPushCalls.length = 0;
     (pill.props.onPress as () => void)();
-    assert.deepEqual(scrollCalls[0], { offset: 0, animated: true });
+    assert.equal(routerPushCalls.length, 1, "condensed attention bar jumps directly to next blocked session");
 
     host.reset();
     const chromeTree = host.render(sessionChromeMod.ExperimentalSessionChrome as unknown as (p: Record<string, unknown>) => unknown, {
@@ -666,7 +669,7 @@ describe("PR #129: Mobile tap latency regressions", () => {
     assert.ok(collectText(assistantTree).includes("需要输入 · 阻塞任务"));
   });
 
-  test("4. Real compiled Md & MobileLivingCompanion enforce Android selectable/idle-WebP guards, and direct.ts includes host.metrics", () => {
+  test("4. Real compiled Md & MobileLivingCompanion enforce Android selectable/idle-WebP guards, and direct.ts includes host.metrics", async () => {
     assert.equal(resolvePlatformTextSelectable(true, "android"), false);
     assert.equal(resolvePlatformTextSelectable(true, "ios"), true);
     assert.equal(resolveCompanionPauseWhenIdle(false, "android"), true);
@@ -736,8 +739,11 @@ describe("PR #129: Mobile tap latency regressions", () => {
     g[PLATFORM_KEY] = "ios";
     animatedLoopLog.length = 0;
     host.reset();
-    const iosComp = host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
     host.flushEffects();
+    await Promise.resolve();
+    await Promise.resolve();
+    const iosComp = host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
     const iosNativeViews = findNodes(iosComp, (n) => n.tag === "PocketAnimatedImageView");
     assert.equal(iosNativeViews.length, 1, "iOS companion must mount PocketAnimatedImageView");
     assert.equal(iosNativeViews[0]!.props.paused, false, "iOS hero companion stays dynamically alive when pauseWhenIdle=false");
@@ -822,7 +828,23 @@ describe("PR #129: Mobile tap latency regressions", () => {
       const p2 = chatBodyPropsLog[1]!;
       assert.equal(p1.onPickSuggestion, p2.onPickSuggestion, `mobileUiV3=${mobileUiV3}: onPickSuggestion must be memoized`);
       assert.equal(p1.onOpenPicker, p2.onOpenPicker, `mobileUiV3=${mobileUiV3}: onOpenPicker must be memoized`);
-      assert.equal(p1.onOpenTask, p2.onOpenTask, `mobileUiV3=${mobileUiV3}: onOpenTask must be memoized`);
+      if (mobileUiV3) {
+        assert.equal(p1.onOpenTask, p2.onOpenTask, `mobileUiV3=true: onOpenTask must be memoized`);
+      } else {
+        assert.equal(typeof p1.onOpenTask, "function", "classic: onOpenTask must remain wired");
+        const eq = (assistantScreenMod as { areAssistantChatBodyPropsEqual?: (a: Record<string, unknown>, b: Record<string, unknown>) => boolean })
+          .areAssistantChatBodyPropsEqual;
+        assert.equal(
+          eq?.(p1, { ...p1, onOpenTask: p2.onOpenTask }),
+          true,
+          "classic: AssistantChatBody memo comparator must skip re-renders despite inline onOpenTask wrapper",
+        );
+        assert.equal(
+          eq?.(p1, { ...p1, busy: !p1.busy }),
+          false,
+          "classic: AssistantChatBody memo comparator must still re-render when real data props change",
+        );
+      }
       assert.equal(p1.onPrefillReply, p2.onPrefillReply, `mobileUiV3=${mobileUiV3}: onPrefillReply must be memoized`);
     }
   });

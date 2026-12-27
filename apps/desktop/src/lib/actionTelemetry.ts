@@ -1,4 +1,5 @@
 import { logger, redact } from "./log";
+import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
 import { getCurrentPageContext } from "./pageTelemetry";
 import { recordClickPaintSample, recordKeyPaintSample } from "./perfTelemetry";
 
@@ -293,6 +294,10 @@ export function installGlobalActionTelemetry(): () => void {
 
   const onRejection = (ev: PromiseRejectionEvent) => {
     const reason = ev.reason;
+    if (isBenignMonacoCanceledRejection(reason)) {
+      ev.preventDefault();
+      return;
+    }
     const msg = reason instanceof Error ? reason.message : String(reason ?? "unhandled rejection");
     const stack = reason instanceof Error ? reason.stack : undefined;
     logger.error("app.error", `unhandledrejection: ${msg}`, {

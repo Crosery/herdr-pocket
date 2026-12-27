@@ -1,10 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
 import {
-  AccessibilityInfo,
   ActivityIndicator,
-  Animated as RNAnimated,
   AppState,
-  Easing,
   FlatList,
   Image,
   Keyboard,
@@ -52,6 +49,7 @@ import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
+import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
@@ -103,13 +101,9 @@ import { pingNow } from "../../lib/relay";
 import { loadToken } from "../../lib/auth";
 import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
 import {
-  MOBILE_ASSISTANT_MAX_IMAGES,
-  addAssistantPictures,
-  buildMobileAssistantImageSubmission,
-  evictMobileAssistantAttachmentUri,
-  getCachedMobileAssistantAttachmentUri,
-  loadMobileAssistantAttachmentUri,
-  requestMobileMediaSignedUrl,
+  MOBILE_ASSISTANT_MAX_IMAGES, addAssistantPictures, buildMobileAssistantImageSubmission,
+  evictMobileAssistantAttachmentUri, getCachedMobileAssistantAttachmentUri, getMobileAssistantAttachmentCacheEpoch,
+  loadMobileAssistantAttachmentUri, requestMobileMediaSignedUrl, subscribeMobileAssistantAttachmentCacheEpoch,
   toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
@@ -136,6 +130,7 @@ import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardStat
 import { countOnlineBlockedEffectiveAgents, countPendingAssistantActions } from "../../lib/experimentalRenderSelectors";
 import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
 import { usePalette } from "../../theme/theme";
+import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
 
 const TITLE = "助理";
@@ -401,7 +396,6 @@ export default function AssistantScreen() {
   const handlePickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
   const handleOpenPicker = useCallback(() => setPickerOpen(true), []);
   const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
-  const handleOpenClassicTask = useCallback(() => setSegment("routines"), []);
   const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
 
   async function call_() {
@@ -421,10 +415,11 @@ export default function AssistantScreen() {
           ? "尚未选择助理模型"
           : null;
 
+  const asstBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: false, active: focused, composerHeight: 68 });
+  const asstRoomMdStyles = useMemo(() => mdStyles(p, useSettings.getState().textScale), [p]);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
-  const scrollBottomPad = mobileUiV3 ? v3Bar.scrollBottomPadding : space.xxl;
+  const scrollBottomPad = mobileUiV3 ? asstBoundary.listBottomPadding : space.xxl;
   const currentMood = useMemo(
     () =>
       deriveMobileCompanionMood({
@@ -451,11 +446,11 @@ export default function AssistantScreen() {
           onOpenPicker={handleOpenPicker}
           onError={setToast}
           onSendFollowUp={send}
-          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />}
+          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={28} />}
+          renderKeyboardAvoiding={(children) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>}
+          renderMarkdown={(mdText) => <Md style={asstRoomMdStyles}>{mdText}</Md>}
           renderChatBody={() => (
-            <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>
-              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
-            </PocketKeyboardAvoidingView>
+            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
           )}
           renderComposer={() => (
             <>
@@ -466,7 +461,7 @@ export default function AssistantScreen() {
         />
         {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
         {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
-        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={v3Bar.composerBottomMargin} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
+        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
       </PageBackground>
     );
   }
@@ -735,7 +730,7 @@ export default function AssistantScreen() {
           padRight={padRight}
           onPickSuggestion={handlePickSuggestion}
           onOpenPicker={handleOpenPicker}
-          onOpenTask={handleOpenClassicTask}
+          onOpenTask={() => setSegment("routines")}
           onPrefillReply={handlePrefillReply}
           onError={setToast}
         />
@@ -767,7 +762,7 @@ export default function AssistantScreen() {
         visible={!!toast || !!callMessage}
         message={toast ?? callMessage}
         tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"}
-        bottom={86}
+        bottom={asstBoundary.toastBottomOffset}
         onDismiss={() => (toast ? setToast(null) : dismissCallMessage())}
       />
     </PageBackground>
@@ -849,6 +844,9 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 });
 
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
+export function areAssistantChatBodyPropsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+  return a.listRef === b.listRef && a.atBottomRef === b.atBottomRef && a.scopeKey === b.scopeKey && a.chatVisible === b.chatVisible && a.sendScrollSeq === b.sendScrollSeq && a.items === b.items && a.loaded === b.loaded && a.busy === b.busy && a.busyLabel === b.busyLabel && a.voice === b.voice && a.companionName === b.companionName && a.mood === b.mood && a.padLeft === b.padLeft && a.padRight === b.padRight && a.onPickSuggestion === b.onPickSuggestion && a.onOpenPicker === b.onOpenPicker && a.onPrefillReply === b.onPrefillReply && a.onError === b.onError && Boolean(a.onOpenTask) === Boolean(b.onOpenTask);
+}
 const AssistantChatBody = memo(function AssistantChatBody({
   listRef,
   atBottomRef,
@@ -890,6 +888,9 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
 }) {
+  const onOpenTaskRef = useRef(onOpenTask);
+  onOpenTaskRef.current = onOpenTask;
+  const stableOnOpenTask = useCallback((taskId?: string) => onOpenTaskRef.current?.(taskId), []);
   const p = usePalette();
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
   const scrollFlowRef = useRef<MobileChatScrollFlowState>(createChatScrollFlowState());
@@ -1051,10 +1052,10 @@ const AssistantChatBody = memo(function AssistantChatBody({
       const renderKey = getAssistantItemRenderKey(it);
       const isTurnActive = resolveMobileAssistantTurnActive(it, { busy, isLatestPending: Boolean(streamingTailId && it.id === streamingTailId) });
       return (
-        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} onError={onError} />
+        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask ? stableOnOpenTask : undefined} onPrefillReply={onPrefillReply} onError={onError} />
       );
     },
-    [busy, busyLabel, freshLiveIds, onError, onOpenTask, onPrefillReply, scopeKey, streamingTailId],
+    [busy, busyLabel, freshLiveIds, onError, Boolean(onOpenTask), onPrefillReply, scopeKey, stableOnOpenTask, streamingTailId],
   );
   const renderItem = useCallback(
     ({ item }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
@@ -1144,7 +1145,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
       ) : null}
     </View>
   );
-});
+}, areAssistantChatBodyPropsEqual);
 
 /** Isolated composer container reading `useAssistantDraft` so typing or picking images NEVER re-renders AssistantScreen or FlatList. */
 const AssistantComposerSlot = memo(function AssistantComposerSlot({
@@ -1806,11 +1807,11 @@ function Thinking({ label, name }: { label: string | null; name: string }) {
 }
 
 /**
- * Borderless living thinking indicator (zero boxy capsule border, zero bouncing dots):
- * - Left: 32px living circular `MobileLivingCompanion` locked to `mood="thinking"` with a soft
- *   native-driver breathing ambient aura halo (never swaps clip mid-turn).
- * - Middle: Crisp live phrase (`正在思考` or real phase label) with native-driver light-breath shimmer.
- * - Right: Subtle monospace elapsed seconds shown after `ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC` (3s).
+ * Clean borderless living thinking indicator (zero outer ring/glow, zero bouncing dots, zero text breathing):
+ * - Left: 32px constant-box `MobileLivingCompanion` locked to `mood="thinking"` (never swaps clip mid-turn).
+ * - Middle: Single factual status phrase (`正在思考` or real phase label) on a constant baseline.
+ * - Right: Subtle monospace elapsed seconds shown after `ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC` (3s),
+ *   ticking only while focused and active.
  */
 const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   label,
@@ -1822,155 +1823,105 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   const p = usePalette();
   const isFocused = useIsFocused();
   const phrase = normalizeMobileThinkingLabel(label);
+  const startedAtRef = useRef<{ phrase: string; startedAt: number }>({ phrase, startedAt: Date.now() });
+  if (startedAtRef.current.phrase !== phrase) {
+    startedAtRef.current = { phrase, startedAt: Date.now() };
+  }
   const [elapsedState, setElapsedState] = useState<{ phrase: string; sec: number }>(() => ({ phrase, sec: 0 }));
-  const elapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
-
-  const [auraOpacity] = useState(() => new RNAnimated.Value(0.14));
-  const [auraScale] = useState(() => new RNAnimated.Value(1));
-  const [textShimmer] = useState(() => new RNAnimated.Value(1));
+  const reducedMotion = useReducedMotionFlag();
+  // Lock initial enter fade decision at mount so offscreen/background/reduced-motion/unknown never enters with FadeIn,
+  // and returning to focus never remounts or replays FadeIn.
+  const mountFadeRef = useRef<boolean | null>(null);
+  if (mountFadeRef.current === null) {
+    mountFadeRef.current = appActive && isFocused && !reducedMotion;
+  }
 
   useEffect(() => {
     const appSub = AppState.addEventListener("change", (next) => {
       setAppActive(next === "active");
     });
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((val) => {
-        if (mounted) setReducedMotion(Boolean(val));
-      })
-      .catch(() => undefined);
-    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
-      setReducedMotion(Boolean(val));
-    });
     return () => {
-      mounted = false;
       appSub.remove();
-      motionSub.remove();
     };
   }, []);
 
   useEffect(() => {
-    const startedAt = Date.now();
-    const timer = setInterval(() => {
-      const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-      setElapsedState({ phrase, sec });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [phrase]);
-
-  const animate = appActive && isFocused && !reducedMotion;
-
-  useEffect(() => {
-    if (!animate) {
-      auraOpacity.stopAnimation();
-      auraScale.stopAnimation();
-      textShimmer.stopAnimation();
-      auraOpacity.setValue(0.14);
-      auraScale.setValue(1);
-      textShimmer.setValue(1);
-      return;
-    }
-    const loop = RNAnimated.loop(
-      RNAnimated.parallel([
-        RNAnimated.sequence([
-          RNAnimated.timing(auraOpacity, {
-            toValue: 0.36,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(auraOpacity, {
-            toValue: 0.1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-        RNAnimated.sequence([
-          RNAnimated.timing(auraScale, {
-            toValue: 1.18,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(auraScale, {
-            toValue: 1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-        RNAnimated.sequence([
-          RNAnimated.timing(textShimmer, {
-            toValue: 0.56,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(textShimmer, {
-            toValue: 1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-      ]),
-    );
-    loop.start();
-    return () => {
-      loop.stop();
-      auraOpacity.setValue(0.14);
-      auraScale.setValue(1);
-      textShimmer.setValue(1);
+    if (!appActive || !isFocused) return;
+    const syncElapsed = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - startedAtRef.current.startedAt) / 1000));
+      setElapsedState((prev) => (prev.phrase === phrase && prev.sec >= sec ? prev : { phrase, sec }));
     };
-  }, [animate, auraOpacity, auraScale, textShimmer]);
+    syncElapsed();
+    const timer = setInterval(syncElapsed, 1000);
+    return () => clearInterval(timer);
+  }, [appActive, isFocused, phrase]);
 
-  return (
-    <Animated.View
-      entering={FadeIn.duration(ASSISTANT_THINKING_FADE_MS)}
-      accessibilityLiveRegion="polite"
-      accessibilityLabel={`${name}${phrase}`}
-      style={{
-        alignSelf: "flex-start",
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 2,
-        paddingVertical: 6,
-      }}
-    >
-      <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
-        <RNAnimated.View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            width: 34,
-            height: 34,
-            borderRadius: 17,
-            backgroundColor: p.primary,
-            opacity: auraOpacity,
-            transform: [{ scale: auraScale }],
-          }}
-        />
+  const liveElapsedSec = Math.max(0, Math.floor((Date.now() - startedAtRef.current.startedAt) / 1000));
+  const prevElapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
+  const elapsedSec = appActive && isFocused ? Math.max(prevElapsedSec, liveElapsedSec) : prevElapsedSec;
+
+  const rowStyle = {
+    alignSelf: "flex-start" as const,
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 10,
+    paddingHorizontal: 2,
+    paddingVertical: 6,
+    minHeight: 44,
+  };
+  const inner = (
+    <>
+      <View style={{ width: 32, height: 32, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         <MobileLivingCompanion mood="thinking" busy pauseWhenIdle={false} size={32} />
       </View>
-      <RNAnimated.Text
+      <Text
+        testID="mobile-assistant-thinking-label"
         numberOfLines={1}
         style={{
           flexShrink: 1,
+          minWidth: 0,
           color: p.muted,
           fontSize: 13.5,
+          lineHeight: 20,
           fontFamily: fonts.bodySemi,
-          opacity: textShimmer,
         }}
       >
         {phrase}
-      </RNAnimated.Text>
+      </Text>
       {elapsedSec >= ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC ? (
-        <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.mono }}>{elapsedSec}s</Text>
+        <Text
+          testID="mobile-assistant-thinking-elapsed"
+          style={{ flexShrink: 0, color: p.faint, fontSize: 11.5, lineHeight: 20, fontFamily: fonts.mono }}
+        >
+          {elapsedSec}s
+        </Text>
       ) : null}
+    </>
+  );
+
+  if (!mountFadeRef.current) {
+    return (
+      <View
+        testID="mobile-assistant-thinking-orb"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={`${name}${phrase}`}
+        style={rowStyle}
+      >
+        {inner}
+      </View>
+    );
+  }
+
+  return (
+    <Animated.View
+      testID="mobile-assistant-thinking-orb"
+      entering={FadeIn.duration(ASSISTANT_THINKING_FADE_MS)}
+      accessibilityLiveRegion="polite"
+      accessibilityLabel={`${name}${phrase}`}
+      style={rowStyle}
+    >
+      {inner}
     </Animated.View>
   );
 });
@@ -2499,114 +2450,69 @@ const MOBILE_BUBBLE_PAIR_IMG_WIDTH = 112;
 const MOBILE_BUBBLE_PAIR_IMG_HEIGHT = 96;
 const MOBILE_BUBBLE_GRID_IMG_SIZE = 78;
 
-const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
-  attachments,
-}: {
-  attachments: readonly AssistantItemAttachment[];
-}) {
+const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({ attachments }: { attachments: readonly AssistantItemAttachment[] }) {
   const p = usePalette();
   const server = useSettings((s) => s.server);
-  const imageAtts = useMemo(
-    () => attachments.filter((att) => att.kind === "image"),
-    [attachments],
-  );
+  const viewerId = useSettings((s) => s.deviceId);
+  const [cacheEpoch, setCacheEpoch] = useState(() => getMobileAssistantAttachmentCacheEpoch());
+  useEffect(() => subscribeMobileAssistantAttachmentCacheEpoch(setCacheEpoch), []);
+  const imageAtts = useMemo(() => attachments.filter((att) => att.kind === "image"), [attachments]);
   const [resolvedMap, setResolvedMap] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
-    for (const att of imageAtts) {
-      const cached = getCachedMobileAssistantAttachmentUri(att, server);
-      if (cached) initial[att.id] = cached;
-    }
+    for (const att of imageAtts) { const cached = getCachedMobileAssistantAttachmentUri(att, server, { viewerId }); if (cached) initial[att.id] = cached; }
     return initial;
   });
   const [failedIds, setFailedIds] = useState<Record<string, true>>({});
   const [retryNonce, setRetryNonce] = useState(0);
   const [openIndex, setOpenIndex] = useState<number | null>(null);
-  const resolvedRef = useRef(resolvedMap);
-  resolvedRef.current = resolvedMap;
-  const failedRef = useRef(failedIds);
-  failedRef.current = failedIds;
+  const resolvedRef = useRef(resolvedMap); resolvedRef.current = resolvedMap;
+  const failedRef = useRef(failedIds); failedRef.current = failedIds;
+  const epochRef = useRef(cacheEpoch); epochRef.current = cacheEpoch;
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setResolvedMap(() => {
       const initial: Record<string, string> = {};
-      for (const att of imageAtts) {
-        const cached = getCachedMobileAssistantAttachmentUri(att, server);
-        if (cached) initial[att.id] = cached;
-      }
+      for (const att of imageAtts) { const cached = getCachedMobileAssistantAttachmentUri(att, server, { viewerId }); if (cached) initial[att.id] = cached; }
       return initial;
     });
-    setFailedIds({});
-    inFlightIdsRef.current.clear();
-  }, [server]);
+    setFailedIds({}); setOpenIndex(null); inFlightIdsRef.current.clear();
+  }, [cacheEpoch, server, viewerId]);
 
   useEffect(() => {
     let alive = true;
-    const pending = imageAtts.filter(
-      (att) =>
-        !att.previewUrl &&
-        Boolean(att.url) &&
-        !resolvedRef.current[att.id] &&
-        !failedRef.current[att.id] &&
-        !inFlightIdsRef.current.has(att.id),
-    );
+    const loadEpoch = cacheEpoch;
+    const pending = imageAtts.filter((att) => !att.previewUrl && Boolean(att.url) && !resolvedRef.current[att.id] && !failedRef.current[att.id] && !inFlightIdsRef.current.has(att.id));
     if (pending.length === 0) return;
     for (const att of pending) inFlightIdsRef.current.add(att.id);
-    void loadToken()
-      .then(async (token) => {
-        for (const att of pending) {
-          if (!alive) break;
-          const uri = await loadMobileAssistantAttachmentUri(att, server, token);
-          inFlightIdsRef.current.delete(att.id);
-          if (!alive) break;
-          if (uri) {
-            setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
-            setFailedIds((prev) => {
-              if (!prev[att.id]) return prev;
-              const next = { ...prev };
-              delete next[att.id];
-              return next;
-            });
-          } else {
-            setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
-          }
+    void loadToken().then(async (token) => {
+      for (const att of pending) {
+        if (!alive || epochRef.current !== loadEpoch) break;
+        const uri = await loadMobileAssistantAttachmentUri(att, server, token, { viewerId });
+        inFlightIdsRef.current.delete(att.id);
+        if (!alive || epochRef.current !== loadEpoch) break;
+        if (uri) {
+          setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+          setFailedIds((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+        } else {
+          setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
         }
-      })
-      .catch(() => {
-        for (const att of pending) inFlightIdsRef.current.delete(att.id);
-        if (!alive) return;
-        setFailedIds((prev) => {
-          const next = { ...prev };
-          for (const att of pending) next[att.id] = true;
-          return next;
-        });
-      });
-    return () => {
-      alive = false;
+      }
+    }).catch(() => {
       for (const att of pending) inFlightIdsRef.current.delete(att.id);
-    };
-  }, [imageAtts, retryNonce, server]);
+      if (!alive || epochRef.current !== loadEpoch) return;
+      setFailedIds((prev) => { const next = { ...prev }; for (const att of pending) next[att.id] = true; return next; });
+    });
+    return () => { alive = false; for (const att of pending) inFlightIdsRef.current.delete(att.id); };
+  }, [cacheEpoch, imageAtts, retryNonce, server, viewerId]);
 
-  const retryAttachment = useCallback(
-    (att: AssistantItemAttachment) => {
-      evictMobileAssistantAttachmentUri(att, server);
-      inFlightIdsRef.current.delete(att.id);
-      setResolvedMap((prev) => {
-        if (!prev[att.id]) return prev;
-        const next = { ...prev };
-        delete next[att.id];
-        return next;
-      });
-      setFailedIds((prev) => {
-        if (!prev[att.id]) return prev;
-        const next = { ...prev };
-        delete next[att.id];
-        return next;
-      });
-      setRetryNonce((n) => n + 1);
-    },
-    [server],
-  );
+  const retryAttachment = useCallback((att: AssistantItemAttachment) => {
+    evictMobileAssistantAttachmentUri(att, server, { viewerId });
+    inFlightIdsRef.current.delete(att.id);
+    setResolvedMap((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+    setFailedIds((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+    setRetryNonce((n) => n + 1);
+  }, [server, viewerId]);
 
   const lightboxItems = useMemo<MobileLightboxItem[]>(
     () => toMobileAssistantLightboxItems(imageAtts, resolvedMap),
@@ -2677,13 +2583,9 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
                   resizeMode="cover"
                   style={{ width: "100%", height: "100%" }}
                   onError={() => {
-                    evictMobileAssistantAttachmentUri(att, server);
-                    setResolvedMap((prev) => {
-                      if (!prev[att.id]) return prev;
-                      const next = { ...prev };
-                      delete next[att.id];
-                      return next;
-                    });
+                    if (epochRef.current !== cacheEpoch || (resolvedRef.current[att.id] ?? att.previewUrl) !== uri) return;
+                    evictMobileAssistantAttachmentUri(att, server, { viewerId, expectedUri: uri, expectedEpoch: cacheEpoch });
+                    setResolvedMap((prev) => { if (prev[att.id] !== uri) return prev; const next = { ...prev }; delete next[att.id]; return next; });
                     setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
                   }}
                 />
@@ -2740,44 +2642,18 @@ const Bubble = memo(function Bubble({
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const server = useSettings((s) => s.server);
-  const getCachedMediaUri = useCallback(
-    (att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server),
-    [server],
-  );
-  const loadMediaUri = useCallback(
-    async (att: AssistantItemAttachment) => {
-      const token = await loadToken();
-      return loadMobileAssistantAttachmentUri(att, server, token);
-    },
-    [server],
-  );
-  const retryMediaUri = useCallback(
-    (att: AssistantItemAttachment) => {
-      evictMobileAssistantAttachmentUri(att, server);
-    },
-    [server],
-  );
-  const openSignedMedia = useCallback(
-    async (att: AssistantItemAttachment) => {
-      let targetUrl: string | null = null;
-      if (att.url) {
-        const token = await loadToken();
-        targetUrl = await requestMobileMediaSignedUrl(att, server, token);
-      } else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) {
-        targetUrl = att.previewUrl;
-      }
-      if (!targetUrl) {
-        onError("无法获取媒体播放链接，请稍后重试");
-        return;
-      }
-      try {
-        await Linking.openURL(targetUrl);
-      } catch {
-        onError("无法打开媒体，请稍后重试");
-      }
-    },
-    [onError, server],
-  );
+  const viewerId = useSettings((s) => s.deviceId);
+  const getCachedMediaUri = useCallback((att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server, { viewerId }), [server, viewerId]);
+  const loadMediaUri = useCallback(async (att: AssistantItemAttachment) => loadMobileAssistantAttachmentUri(att, server, await loadToken(), { viewerId }), [server, viewerId]);
+  const retryMediaUri = useCallback((att: AssistantItemAttachment) => { evictMobileAssistantAttachmentUri(att, server, { viewerId }); }, [server, viewerId]);
+  const handleMediaLoadError = useCallback((att: AssistantItemAttachment, expectedUri: string, expectedEpoch: number) => { evictMobileAssistantAttachmentUri(att, server, { viewerId, expectedUri, expectedEpoch }); }, [server, viewerId]);
+  const openSignedMedia = useCallback(async (att: AssistantItemAttachment) => {
+    let targetUrl: string | null = null;
+    if (att.url) targetUrl = await requestMobileMediaSignedUrl(att, server, await loadToken(), { viewerId });
+    else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) targetUrl = att.previewUrl;
+    if (!targetUrl) { onError("无法获取媒体播放链接，请稍后重试"); return; }
+    try { await Linking.openURL(targetUrl); } catch { onError("无法打开媒体，请稍后重试"); }
+  }, [onError, server, viewerId]);
   const styles = useMemo(() => {
     let byScale = assistantMdStyleCache.get(p);
     if (!byScale) {
@@ -2853,21 +2729,18 @@ const Bubble = memo(function Bubble({
     const hasText = Boolean(cleanUserText.trim());
     return (
       <View
-        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 4, alignItems: "flex-end" }}
+        style={{ alignSelf: "flex-end", maxWidth: "78%", gap: 4, alignItems: "flex-end" }}
       >
         {hasText || !hasImages ? (
           <View
             style={{
-              backgroundColor: p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-              borderRadius: 18,
+              backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: 18,
               borderBottomRightRadius: 6,
               paddingHorizontal: 14,
               paddingVertical: 9,
             }}
           >
-            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{cleanUserText}</Text>
+            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23.5 * scale }}>{cleanUserText}</Text>
           </View>
         ) : null}
         {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
@@ -2915,7 +2788,7 @@ const Bubble = memo(function Bubble({
       ) : hasVisibleBody ? (
         <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
           {item.via === "voice" ? (
-            <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>{item.text}</Text>
+            <Text style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{item.text}</Text>
           ) : mdSplit && mdSplit.stable ? (
             <>
               <StableAssistantMdBlock text={mdSplit.stable} styles={styles} />
@@ -2924,7 +2797,7 @@ const Bubble = memo(function Bubble({
           ) : displayedText ? (
             <Md style={styles}>{displayedText}</Md>
           ) : (
-            <Text style={{ color: p.faint, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>…</Text>
+            <Text style={{ color: p.faint, fontSize: 16 * scale, lineHeight: 24 * scale }}>…</Text>
           )}
         </View>
       ) : null}
@@ -2933,10 +2806,12 @@ const Bubble = memo(function Bubble({
           attachments={item.attachments}
           palette={p}
           server={server}
+          viewerId={viewerId}
           includeImages
           getCachedUri={getCachedMediaUri}
           loadMediaUri={loadMediaUri}
           onRetryMedia={retryMediaUri}
+          onMediaLoadError={handleMediaLoadError}
           onOpenMedia={openSignedMedia}
         />
       ) : null}
@@ -3230,11 +3105,10 @@ function Composer({
   const textScale = useSettings((x) => x.textScale);
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
-  const { keyboardOpen } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const composerBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: true, active: focused });
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
@@ -3315,7 +3189,7 @@ function Composer({
           gap: space.sm,
           marginLeft: padLeft,
           marginRight: padRight,
-          marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
+          marginBottom: composerBoundary.composerBottomMargin,
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
@@ -3350,9 +3224,10 @@ function Composer({
             flex: 1,
             minWidth: 0,
             fontFamily: fonts.body,
-            fontSize: 15.5 * textScale,
+            fontSize: 16 * textScale,
+            lineHeight: 24 * textScale,
             color: p.ink,
-            maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
+            maxHeight: Math.min(composerBoundary.maxComposerInputHeight, Math.round(24 * textScale * 6) + 16),
             paddingVertical: 9,
           }}
           accessibilityLabel={`发给${name}的消息`}
