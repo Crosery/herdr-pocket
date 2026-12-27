@@ -857,4 +857,138 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
     (heroScanBtn.props.onPress as () => void)();
     assert.deepEqual(routerCalls, [{ method: "push", target: "/scan" }]);
   });
+
+  test("7. MobileSessionRow large-text status priority: non-shrinking 出错了/需要你 head before yielding cross-host origin (computer first) + full a11y", () => {
+    const RenderRow = sessionRowMod.MobileSessionRow as unknown as (props: Record<string, unknown>) => unknown;
+    const cases: Array<{
+      name: string;
+      agent: Agent;
+      inNeedsYouSection: boolean;
+      expectedHead: string;
+    }> = [
+      {
+        name: "error inside needs-you section",
+        agent: makeAgent({
+          key: "h-cloud/a-err",
+          deviceId: "h-cloud",
+          status: "idle",
+          errored: true,
+          title: "整理发布说明与非常长的变更检查任务",
+          where: "herdr-pocket / 1",
+          preview: "构建退出码 1",
+          updatedAt: Date.now() - 180_000,
+        }),
+        inNeedsYouSection: true,
+        expectedHead: "出错了",
+      },
+      {
+        name: "blocked outside needs-you section (e.g. grouped by space)",
+        agent: makeAgent({
+          key: "h-cloud/a-blk",
+          deviceId: "h-cloud",
+          status: "blocked",
+          title: "确认是否重启生产中继",
+          where: "herdr-pocket / 2",
+          preview: "等待确认重启",
+          updatedAt: Date.now() - 240_000,
+        }),
+        inNeedsYouSection: false,
+        expectedHead: "需要你",
+      },
+    ];
+
+    for (const dark of [false, true]) {
+      for (const ts of [1.0, 1.6]) {
+        const expectedSubSize = Math.round(13 * ts * 10) / 10;
+        const expectedSubLineHeight = Math.round(18 * ts * 10) / 10;
+        storeMod.useSettings.setState({ textScale: ts });
+        for (const c of cases) {
+          host.reset();
+          host.setDark(dark);
+          const tree = host.render(RenderRow, {
+            agent: c.agent,
+            online: true,
+            palette: makePalette(dark),
+            avatar: createElement("HarnessAvatar", { harness: "claude", size: 34 }),
+            hostName: "云服务器",
+            showSpaceName: true,
+            inNeedsYouSection: c.inNeedsYouSection,
+            onPress: () => {},
+          });
+
+          const head = findNodes(tree, (n) => n.props.testID === "mobile-session-row-status-head")[0];
+          const origin = findNodes(tree, (n) => n.props.testID === "mobile-session-row-status-origin")[0];
+          assert.ok(head, `${c.name} (${dark ? "dark" : "light"} ${ts}x): missing status head`);
+          assert.ok(origin, `${c.name} (${dark ? "dark" : "light"} ${ts}x): missing trailing origin`);
+
+          assert.equal(collectText([head]), c.expectedHead);
+          assert.equal(head.props.numberOfLines, 1);
+          const headStyle = head.props.style as { flexShrink?: number; fontSize?: number; lineHeight?: number };
+          assert.equal(headStyle.flexShrink, 0, "status head must never shrink under large text or narrow width");
+          assert.equal(headStyle.fontSize, expectedSubSize, "status head must preserve full scaled fontSize (never shrink font)");
+          assert.equal(headStyle.lineHeight, expectedSubLineHeight);
+
+          const originText = collectText([origin]);
+          assert.equal(origin.props.numberOfLines, 1);
+          const originStyle = origin.props.style as { flex?: number; minWidth?: number; fontSize?: number; lineHeight?: number };
+          assert.equal(originStyle.flex, 1, "trailing origin must yield remaining width");
+          assert.equal(originStyle.minWidth, 0, "trailing origin must set minWidth:0 for single-line ellipsis");
+          assert.equal(originStyle.fontSize, expectedSubSize);
+          assert.equal(originStyle.lineHeight, expectedSubLineHeight);
+          assert.ok(
+            originText.startsWith("· 云服务器 · herdr-pocket"),
+            `cross-host origin must prioritize computer name ahead of space; got: ${originText}`,
+          );
+          assert.ok(originText.includes(c.agent.preview ?? ""), "distinct preview stays in trailing origin");
+
+          // Verify strict visual ordering: status head precedes trailing origin in rendered text stream
+          const fullText = collectText(tree);
+          const headIdx = fullText.indexOf(c.expectedHead);
+          const hostIdx = fullText.indexOf("云服务器");
+          const spaceIdx = fullText.indexOf("herdr-pocket");
+          assert.ok(headIdx >= 0 && hostIdx > headIdx && spaceIdx > hostIdx, `expected head < host < space in "${fullText}"`);
+
+          // Verify complete untruncated accessibility label for screen readers
+          const rowBtn = findNodes(tree, (n) => n.tag === "Pressable" && n.props.accessibilityRole === "button")[0];
+          assert.ok(rowBtn);
+          const a11y = String(rowBtn.props.accessibilityLabel ?? "");
+          assert.ok(a11y.includes(c.agent.title ?? ""), "a11y label must include full untruncated title");
+          assert.ok(a11y.includes(c.expectedHead), "a11y label must include status");
+          assert.ok(a11y.includes("云服务器") && a11y.includes("herdr-pocket"), "a11y label must include full origin");
+          assert.ok(a11y.includes(c.agent.preview ?? ""), "a11y label must include preview");
+        }
+      }
+    }
+
+    // Single-host and empty-origin edge cases
+    storeMod.useSettings.setState({ textScale: 1.6 });
+    host.reset();
+    host.setDark(true);
+    const singleHostTree = host.render(RenderRow, {
+      agent: cases[0]!.agent,
+      online: true,
+      palette: makePalette(true),
+      hostName: null,
+      showSpaceName: true,
+      inNeedsYouSection: true,
+      onPress: () => {},
+    });
+    const singleOrigin = findNodes(singleHostTree, (n) => n.props.testID === "mobile-session-row-status-origin")[0];
+    assert.ok(singleOrigin);
+    assert.equal(collectText([singleOrigin]), "· herdr-pocket · 构建退出码 1");
+
+    host.reset();
+    const bareErrorTree = host.render(RenderRow, {
+      agent: makeAgent({ key: "h/bare", deviceId: "h", status: "idle", errored: true, title: "独立错误" }),
+      online: true,
+      palette: makePalette(true),
+      hostName: null,
+      showSpaceName: false,
+      inNeedsYouSection: true,
+      onPress: () => {},
+    });
+    assert.equal(findNodes(bareErrorTree, (n) => n.props.testID === "mobile-session-row-status-head").length, 1);
+    assert.equal(findNodes(bareErrorTree, (n) => n.props.testID === "mobile-session-row-status-origin").length, 0);
+    storeMod.useSettings.setState({ textScale: 1.0 });
+  });
 });

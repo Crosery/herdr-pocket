@@ -244,11 +244,17 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       : statusKey === "blocked" && !inNeedsYouSection
         ? "需要你"
         : null;
+  const distinctPreview = previewText && previewText !== semanticTail ? previewText : "";
+  const statusTrailingOrigin = [hostName, spaceName, distinctPreview].filter(Boolean).join(" · ");
   const plainProgress =
     statusKey === "blocked" && inNeedsYouSection
       ? previewText
       : previewText || statusText;
   const metaLine = [originPrefix, plainProgress].filter(Boolean).join(" · ") || statusText;
+  const a11yDetail = semanticTail ? statusTrailingOrigin : metaLine !== statusText ? metaLine : "";
+  const rowA11yLabel = [agentTitle(agent), semanticTail ?? statusText, a11yDetail]
+    .filter(Boolean)
+    .join("，");
   const timeText = relTime(agent.statusSince ?? agent.updatedAt);
 
   // Reversible horizontal left-swipe revealing direct non-destructive actions.
@@ -342,7 +348,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       ) : null}
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${agentTitle(agent)}，${statusText}${metaLine ? `，${metaLine}` : ""}`}
+        accessibilityLabel={rowA11yLabel}
         onPress={() => {
           if (swipedOpenRef.current) {
             closeSwipe();
@@ -408,41 +414,62 @@ export const MobileSessionRow = memo(function MobileSessionRow({
             </Text>
           </View>
 
-          {/* Line 2 (13/18): Neutral Space · Device + real question/progress or single factual error accent */}
+          {/* Line 2 (13/18): Non-shrinking error/needs-you status head ahead of yielding cross-host origin, or neutral Space · Device + progress */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minWidth: 0 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                fontFamily: fonts.body,
-                fontSize: subSize,
-                lineHeight: subLineHeight,
-                color: p.muted,
-              }}
-            >
-              {semanticTail ? (
-                <>
-                  {originPrefix ? `${originPrefix} · ` : ""}
+            {semanticTail ? (
+              <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Text
+                  testID="mobile-session-row-status-head"
+                  numberOfLines={1}
+                  style={{
+                    flexShrink: 0,
+                    fontFamily: fonts.bodySemi,
+                    fontSize: subSize,
+                    lineHeight: subLineHeight,
+                    color: statusKey === "error" ? p.error : p.accentText,
+                  }}
+                >
+                  {semanticTail}
+                </Text>
+                {statusTrailingOrigin ? (
                   <Text
+                    testID="mobile-session-row-status-origin"
+                    numberOfLines={1}
                     style={{
-                      fontFamily: fonts.bodySemi,
-                      color: statusKey === "error" ? p.error : p.accentText,
+                      flex: 1,
+                      minWidth: 0,
+                      fontFamily: fonts.body,
+                      fontSize: subSize,
+                      lineHeight: subLineHeight,
+                      color: p.muted,
                     }}
                   >
-                    {semanticTail}
+                    {`· ${statusTrailingOrigin}`}
                   </Text>
-                  {previewText && previewText !== semanticTail ? ` · ${previewText}` : ""}
-                </>
-              ) : statusKey === "blocked" && inNeedsYouSection && previewText ? (
-                <>
-                  {originPrefix ? `${originPrefix} · ` : ""}
-                  <Text style={{ fontFamily: fonts.body, color: p.ink }}>{previewText}</Text>
-                </>
-              ) : (
-                metaLine
-              )}
-            </Text>
+                ) : null}
+              </View>
+            ) : (
+              <Text
+                numberOfLines={1}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontFamily: fonts.body,
+                  fontSize: subSize,
+                  lineHeight: subLineHeight,
+                  color: p.muted,
+                }}
+              >
+                {statusKey === "blocked" && inNeedsYouSection && previewText ? (
+                  <>
+                    {originPrefix ? `${originPrefix} · ` : ""}
+                    <Text style={{ fontFamily: fonts.body, color: p.ink }}>{previewText}</Text>
+                  </>
+                ) : (
+                  metaLine
+                )}
+              </Text>
+            )}
             {agent.queued ? (
               <Text
                 numberOfLines={1}
