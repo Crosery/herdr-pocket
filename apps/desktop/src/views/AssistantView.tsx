@@ -1360,20 +1360,20 @@ export function AssistantView({
         scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
       }
     };
+    const onPreserveAnchor = () => { pinnedToBottomRef.current = false; };
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     el.addEventListener("keydown", onKeyDown);
+    el.addEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
     window.addEventListener("pointerup", stopScrollbarDrag, { passive: true });
     window.addEventListener("pointercancel", stopScrollbarDrag, { passive: true });
     window.addEventListener("blur", stopScrollbarDrag);
     return () => {
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("pointerdown", onPointerDown);
-      el.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("pointerup", stopScrollbarDrag);
-      window.removeEventListener("pointercancel", stopScrollbarDrag);
+      el.removeEventListener("touchstart", onTouchStart); el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("pointerdown", onPointerDown); el.removeEventListener("keydown", onKeyDown);
+      el.removeEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
+      window.removeEventListener("pointerup", stopScrollbarDrag); window.removeEventListener("pointercancel", stopScrollbarDrag);
       window.removeEventListener("blur", stopScrollbarDrag);
     };
   }, []);

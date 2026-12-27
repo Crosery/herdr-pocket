@@ -53,7 +53,14 @@ import { BotSidePanel } from "./BotSidePanel";
 import { BotTeamRosterSection } from "./BotTeamRosterSection";
 import { CompanionUtilityRows, createDeviceChecks } from "./CompanionUtilityRows";
 import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
-import { botSideSurfaceStore, computeBotRailFit, goBackBotSideSurface, setBotRosterScrollTop } from "../lib/botLifecycle";
+import {
+  botSideSurfaceStore,
+  clearBotRosterFreeze,
+  computeAnchorRestoredScrollTop,
+  computeBotRailFit,
+  goBackBotSideSurface,
+  setBotRosterScrollTop,
+} from "../lib/botLifecycle";
 import { isImeComposingKeyEvent } from "../lib/composerKeys";
 import { prefersReducedMotion } from "../lib/pipMotion";
 
@@ -173,15 +180,33 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   useEffect(() => {
     checks.retain(new Set(Object.values(devices).filter(d => d.kind === "host" && d.online).map(d => d.id)));
   }, [checks, devices]);
+  const prevVisibleRef = useRef(visible);
+  useEffect(() => {
+    if (prevVisibleRef.current && !visible) clearBotRosterFreeze();
+    prevVisibleRef.current = visible;
+  }, [visible]);
   useLayoutEffect(() => {
     if (!mounted || botSideTab !== "assistant" || rosterReturnSeq <= 0) return;
     const el = cardRef.current;
     if (!el) return;
-    const { rosterScrollTop, rosterAnchorBotId } = botSideSurfaceStore.get();
+    const { rosterScrollTop, rosterAnchorBotId, rosterAnchorOffsetY } = botSideSurfaceStore.get();
     el.scrollTop = rosterScrollTop;
     if (rosterAnchorBotId) {
       const row = el.querySelector<HTMLButtonElement>(`[data-testid="bot-team-item-${rosterAnchorBotId}"]`);
-      row?.focus({ preventScroll: true });
+      if (row) {
+        const cardRect = el.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+        el.scrollTop = computeAnchorRestoredScrollTop({
+          currentScrollTop: el.scrollTop,
+          maxScrollTop: Math.max(0, el.scrollHeight - el.clientHeight),
+          cardTop: cardRect.top,
+          cardBottom: cardRect.bottom,
+          rowTop: rowRect.top,
+          rowBottom: rowRect.bottom,
+          targetOffsetY: rosterAnchorOffsetY,
+        });
+        row.focus({ preventScroll: true });
+      }
     }
   }, [mounted, botSideTab, rosterReturnSeq]);
   if (!mounted) return null;

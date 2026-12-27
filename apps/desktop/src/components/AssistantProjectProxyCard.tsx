@@ -4,7 +4,7 @@
  * - Pre-validates 6-element alignment & pseudo-confirmations before submission.
  * - Auto-hydrates `pbproxy:<projectId>:<itemId>` receipts on demand so routed & historical cards never vanish.
  */
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -96,6 +96,35 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [handoverDone, setHandoverDone] = useState(false);
+  const actionBarRef = useRef<HTMLDivElement>(null);
+  const advisorWrapRef = useRef<HTMLDivElement>(null);
+
+  const preserveActionBarAnchor = (revealElRef?: { current: HTMLElement | null }) => {
+    const bar = actionBarRef.current;
+    if (!bar || typeof window === "undefined") return;
+    bar.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const curBar = actionBarRef.current;
+        const scroller = curBar?.closest<HTMLElement>(".asst-chat-scroll") ?? null;
+        if (!curBar || !scroller) return;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const barRect = curBar.getBoundingClientRect();
+        const safeTop = scrollerRect.top + 56;
+        if (barRect.top < safeTop) {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - (safeTop - barRect.top));
+          return;
+        }
+        const revealed = revealElRef?.current;
+        if (!revealed) return;
+        const revRect = revealed.getBoundingClientRect();
+        const overflowBottom = Math.max(0, revRect.bottom - (scrollerRect.bottom - 16));
+        const maxDown = Math.max(0, barRect.top - safeTop);
+        const delta = Math.min(maxDown, overflowBottom);
+        if (delta > 1) scroller.scrollTop += Math.round(delta);
+      });
+    });
+  };
 
   useEffect(() => {
     setDraftAlignment({ ...(item?.alignment && typeof item.alignment === "object" ? item.alignment : {}) });
@@ -182,7 +211,9 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         options: ["A. 最小增量闭环", "B. 边界重构统一契约"],
         contextSummary: item.summary,
       });
+      actionBarRef.current?.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
       setAdvisorTable(res.table);
+      preserveActionBarAnchor(advisorWrapRef);
     } catch (err) {
       setErrorMsg((err as Error).message || "顾问对比暂不可用");
     } finally {
@@ -336,7 +367,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
             </div>
           ) : null}
 
-          <div className="asst-proxy-card-actions">
+          <div ref={actionBarRef} className="asst-proxy-card-actions">
             {isCompleteAlignment ? (
               <>
                 <PocketButton
@@ -355,7 +386,10 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                   variant="ghost"
                   data-testid="proxy-custom-reply-btn"
                   disabled={busyAction !== null}
-                  onClick={() => setReplyOpen((v) => !v)}
+                  onClick={() => {
+                    if (!replyOpen) preserveActionBarAnchor();
+                    setReplyOpen((v) => !v);
+                  }}
                 >
                   <Edit3 size={12.5} />
                   <span>{replyOpen ? "收起自定义回复" : "自定义回复"}</span>
@@ -370,6 +404,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                 disabled={busyAction !== null}
                 onClick={() => {
                   setErrorMsg(null);
+                  if (!replyOpen) preserveActionBarAnchor();
                   setReplyOpen((v) => !v);
                 }}
               >
@@ -437,13 +472,16 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
           ) : null}
 
           {liveAdvisorTable ? (
-            <AdvisorConsultCard
-              table={liveAdvisorTable}
-              onAdoptOption={(opt) => {
-                setReplyOpen(true);
-                setReplyText(`采纳顾问倾向方案：${opt}`);
-              }}
-            />
+            <div ref={advisorWrapRef}>
+              <AdvisorConsultCard
+                table={liveAdvisorTable}
+                onAdoptOption={(opt) => {
+                  preserveActionBarAnchor();
+                  setReplyOpen(true);
+                  setReplyText(`采纳顾问倾向方案：${opt}`);
+                }}
+              />
+            </div>
           ) : null}
         </>
       ) : null}

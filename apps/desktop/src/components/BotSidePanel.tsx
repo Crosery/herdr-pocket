@@ -385,12 +385,9 @@ export const BotSidePanel = memo(function BotSidePanel({
   ], [bots, newRoomMembers]);
 
   const stageKey = mode === "bot" ? `bot:${activeBot?.projectId ?? "empty"}:${botSubTab}` : `room:${activeGroupRoom?.roomId ?? "empty"}`;
-  const originGlidePx = !prefersReducedMotion() && typeof transitionOriginY === "number" && transitionOriginY > 12 ? Math.min(180, transitionOriginY) : 0;
+  const hasOriginSettle = !prefersReducedMotion() && typeof transitionOriginY === "number";
   const panelStyle: CSSProperties | undefined = swipeDx > 0
     ? { transform: `translate3d(${swipeDx}px, 0, 0)`, transition: "none" }
-    : undefined;
-  const headStyle: CSSProperties | undefined = originGlidePx > 0
-    ? ({ "--bot-origin-dy": `${originGlidePx}px` } as CSSProperties)
     : undefined;
   const wideToggleBtn = canWide ? (
     <PocketIconButton size="sm" tooltip={wide ? "收窄侧栏" : "扩宽侧栏"} data-testid="bot-side-wide-toggle" onClick={() => setBotSideWide(!wide)}>
@@ -418,8 +415,7 @@ export const BotSidePanel = memo(function BotSidePanel({
       >
         <div
           key={`head:${openRequestSeq}:${activeBot?.projectId ?? "none"}`}
-          className={`bot-side-head${originGlidePx > 0 ? " has-origin-glide" : ""}`}
-          style={headStyle}
+          className={`bot-side-head${hasOriginSettle ? " has-origin-glide" : ""}`}
           data-testid="bot-side-head"
         >
           <button type="button" className="v3-dot-tea-back-btn" data-testid="bot-side-back-btn" onClick={goBackBotSideSurface}>
@@ -569,8 +565,7 @@ export const BotSidePanel = memo(function BotSidePanel({
     >
       <div
         key={`room-head:${openRequestSeq}:${activeGroupRoom?.roomId ?? "none"}`}
-        className={`bot-side-head${originGlidePx > 0 ? " has-origin-glide" : ""}`}
-        style={headStyle}
+        className={`bot-side-head${hasOriginSettle ? " has-origin-glide" : ""}`}
         data-testid="bot-room-side-head"
       >
         <button type="button" className="v3-dot-tea-back-btn" data-testid="bot-side-back-btn" onClick={goBackBotSideSurface}>

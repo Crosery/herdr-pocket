@@ -12030,13 +12030,13 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   top: 4px;
   right: 5px;
   min-width: 16px;
-  height: 15px;
-  padding: 0 4px;
+  min-height: 15px;
+  padding: 1px 4px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface-2) 92%, var(--divider));
   color: var(--muted);
   font-size: calc(10px * var(--ts, 1));
-  line-height: 15px;
+  line-height: 1.35;
   font-weight: 550;
   text-align: center;
   pointer-events: none;
@@ -12053,15 +12053,15 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   background: transparent;
   color: var(--ink);
   width: 100%;
-  height: 35px;
-  min-height: 34px;
-  padding: 0 6px;
+  min-height: 35px;
+  padding: 5px 6px;
   border-radius: 9px;
   display: flex;
   align-items: center;
   gap: 8px;
   font: inherit;
   font-size: calc(13px * var(--ts, 1));
+  line-height: 1.38;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -12079,6 +12079,7 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   flex: none;
   max-width: 88px;
   font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.35;
   color: var(--faint);
   font-weight: 450;
 }

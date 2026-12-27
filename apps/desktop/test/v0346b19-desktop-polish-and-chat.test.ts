@@ -82,7 +82,10 @@ const {
   resolveStageRailReservedPx,
 } = await import("../src/lib/assistantStageState.ts");
 const {
+  applyRosterOrderFreeze,
   botSideSurfaceStore,
+  clearBotRosterFreeze,
+  computeAnchorRestoredScrollTop,
   goBackBotSideSurface,
   openBotDirectSideSurface,
   resetBotSideSurface,
@@ -546,5 +549,78 @@ describe("v0.3.46-beta.19 Track A: 58px anchor fit, zero-bar approvals, first-cl
         boundAgentKey: "",
       },
     );
+  });
+
+  test("7. Round-trip roster order freeze & 1,000-round anchor scroll PBT keep clicked mid-list bot visible on return; scaled roster line-heights stay unitless & header settle never crosses subtabs", () => {
+    // (a) Short-term order freeze keeps bot-8 in slot 7 even after a new message moves it to index 0 in fresh sort
+    const snapshot = Array.from({ length: 19 }, (_, i) => `bot-${i + 1}`);
+    const freshlySorted = [
+      { entry: { projectId: "bot-8" }, status: "idle" },
+      ...snapshot.filter((id) => id !== "bot-8").map((id) => ({ entry: { projectId: id }, status: "idle" })),
+    ];
+    const frozen = applyRosterOrderFreeze(freshlySorted, snapshot);
+    assert.equal(frozen.map((x) => x.entry.projectId).indexOf("bot-8"), 7, "bot-8 must remain in its pre-trip slot during round-trip");
+
+    // Brand-new urgent needs_you bot absent from snapshot still surfaces at top
+    const withNewUrgent = [{ entry: { projectId: "bot-new-urgent" }, status: "needs_you" }, ...freshlySorted];
+    const frozenWithUrgent = applyRosterOrderFreeze(withNewUrgent, snapshot);
+    assert.equal(frozenWithUrgent[0]?.entry.projectId, "bot-new-urgent");
+    assert.equal(frozenWithUrgent.map((x) => x.entry.projectId).indexOf("bot-8"), 8);
+
+    // clearBotRosterFreeze restores live sort cleanly
+    resetBotSideSurface();
+    openBotDirectSideSurface("bot-8", "chat", { rosterScrollTop: 180, originOffsetY: 260, anchorBotId: "bot-8", orderSnapshot: snapshot });
+    assert.equal(botSideSurfaceStore.get().rosterAnchorOffsetY, 260);
+    assert.deepEqual(botSideSurfaceStore.get().rosterOrderSnapshot, snapshot);
+    clearBotRosterFreeze();
+    assert.equal(botSideSurfaceStore.get().rosterOrderSnapshot, null);
+    assert.equal(botSideSurfaceStore.get().rosterAnchorOffsetY, null);
+
+    // (b) 1,000-round seeded PBT: computeAnchorRestoredScrollTop always places anchor visibly inside card bounds
+    const rng = mulberry32(4242);
+    for (let i = 0; i < 1000; i++) {
+      const cardTop = 80;
+      const cardHeight = 420 + Math.floor(rng() * 380);
+      const cardBottom = cardTop + cardHeight;
+      const maxScrollTop = 200 + Math.floor(rng() * 900);
+      const currentScrollTop = Math.floor(rng() * maxScrollTop);
+      // Place row anywhere inside valid scrollable content [0, scrollHeight - rowHeight]
+      const rowHeight = 44 + Math.floor(rng() * 24);
+      const contentY = Math.floor(rng() * (maxScrollTop + cardHeight - rowHeight));
+      const rowTop = cardTop + contentY - currentScrollTop;
+      const rowBottom = rowTop + rowHeight;
+      const targetOffsetY = 40 + Math.floor(rng() * (cardHeight - rowHeight - 80));
+
+      const nextScroll = computeAnchorRestoredScrollTop({
+        currentScrollTop,
+        maxScrollTop,
+        cardTop,
+        cardBottom,
+        rowTop,
+        rowBottom,
+        targetOffsetY,
+      });
+      assert.ok(nextScroll >= 0 && nextScroll <= maxScrollTop, `round ${i}: scrollTop out of bounds`);
+      const shift = nextScroll - currentScrollTop;
+      const finalTop = rowTop - shift;
+      const finalBottom = rowBottom - shift;
+      assert.ok(finalTop >= cardTop - 1 && finalBottom <= cardBottom + 1, `round ${i}: returned row [${finalTop},${finalBottom}] fell outside card [${cardTop},${cardBottom}]`);
+    }
+    // Explicit edge containment when targetOffsetY is absent and row landed offscreen top/bottom
+    assert.ok(
+      computeAnchorRestoredScrollTop({ currentScrollTop: 180, maxScrollTop: 600, cardTop: 80, cardBottom: 500, rowTop: 20, rowBottom: 68, targetOffsetY: null }) <= 120,
+      "offscreen-above row with null targetOffsetY must scroll back into view",
+    );
+    assert.ok(
+      computeAnchorRestoredScrollTop({ currentScrollTop: 100, maxScrollTop: 600, cardTop: 80, cardBottom: 500, rowTop: 530, rowBottom: 578, targetOffsetY: null }) >= 180,
+      "offscreen-below row with null targetOffsetY must scroll into view",
+    );
+
+    // (c) Scaled CSS typography uses unitless line-heights on .bot-team-row-meta & header settle never launches from +180px
+    const botCss = fs.readFileSync(new URL("../src/styles/bot-collaboration.css", import.meta.url), "utf8");
+    assert.match(botCss, /\.bot-team-row-meta strong\s*\{[^}]*line-height:\s*1\.4;/s);
+    assert.match(botCss, /\.bot-team-row-meta span\s*\{[^}]*line-height:\s*1\.4;/s);
+    assert.equal(botCss.includes("var(--bot-origin-dy"), false, "header settle must not translate clickable identity across subtabs/messages");
+    assert.match(botCss, /@keyframes bot-origin-settle[\s\S]*translate3d\(0,\s*4px,\s*0\)/);
   });
 });

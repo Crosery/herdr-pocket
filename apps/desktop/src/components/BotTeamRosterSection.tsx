@@ -24,7 +24,14 @@ import {
   buildBotBindingPatch,
   buildSpaceBindingChoices,
 } from "../lib/botCollaborationClient";
-import { botSideSurfaceStore, openBotDirectSideSurface, openBotRoomSideSurface, setBotRosterShowAll, type BotSideTransitionOrigin } from "../lib/botLifecycle";
+import {
+  applyRosterOrderFreeze,
+  botSideSurfaceStore,
+  openBotDirectSideSurface,
+  openBotRoomSideSurface,
+  setBotRosterShowAll,
+  type BotSideTransitionOrigin,
+} from "../lib/botLifecycle";
 import {
   COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT,
   selectCompanionTeamPreview,
@@ -240,20 +247,10 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
 
   const showAll = botSideSurfaceStore.use((s) => s.rosterShowAll);
   const anchorBotId = botSideSurfaceStore.use((s) => s.rosterAnchorBotId);
+  const rosterOrderSnapshot = botSideSurfaceStore.use((s) => s.rosterOrderSnapshot);
   const returnPulseSeq = botSideSurfaceStore.use((s) => s.returnPulseSeq);
   const [creating, setCreating] = useState(false);
 
-  const captureRowOrigin = (target: HTMLElement | null, botId?: string | null): BotSideTransitionOrigin => {
-    const card = target?.closest<HTMLElement>(".v3-dot-card") ?? null;
-    if (!target || !card) return { anchorBotId: botId ?? null };
-    const cardRect = card.getBoundingClientRect();
-    const rowRect = target.getBoundingClientRect();
-    return {
-      rosterScrollTop: card.scrollTop,
-      originOffsetY: Math.max(0, Math.round(rowRect.top - cardRect.top)),
-      anchorBotId: botId ?? null,
-    };
-  };
   const [templateId, setTemplateId] = useState<BotTemplateId>("project_pm");
   const [roleKind, setRoleKind] = useState<BotRoleKind>("project");
   const [name, setName] = useState("");
@@ -296,10 +293,29 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
     });
   }, [entries, needsYou, rooms]);
 
-  const preview = useMemo(
-    () => selectCompanionTeamPreview(sortableMembers, showAll ? Infinity : COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT),
-    [sortableMembers, showAll],
-  );
+  const orderedAll = useMemo(() => {
+    const full = selectCompanionTeamPreview(sortableMembers, Infinity);
+    return applyRosterOrderFreeze(full.visible, rosterOrderSnapshot);
+  }, [sortableMembers, rosterOrderSnapshot]);
+
+  const preview = useMemo(() => {
+    const visible = showAll ? orderedAll : orderedAll.slice(0, COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT);
+    return { visible, totalCount: orderedAll.length };
+  }, [orderedAll, showAll]);
+
+  const captureRowOrigin = (target: HTMLElement | null, botId?: string | null): BotSideTransitionOrigin => {
+    const orderSnapshot = orderedAll.map((m) => m.entry.projectId);
+    const card = target?.closest<HTMLElement>(".v3-dot-card") ?? null;
+    if (!target || !card) return { anchorBotId: botId ?? null, orderSnapshot };
+    const cardRect = card.getBoundingClientRect();
+    const rowRect = target.getBoundingClientRect();
+    return {
+      rosterScrollTop: card.scrollTop,
+      originOffsetY: Math.round(rowRect.top - cardRect.top),
+      anchorBotId: botId ?? null,
+      orderSnapshot,
+    };
+  };
 
   const applyTemplate = (tplId: BotTemplateId) => {
     const tpl = BOT_PRESET_TEMPLATES.find((t) => t.id === tplId);

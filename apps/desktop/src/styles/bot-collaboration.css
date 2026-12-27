@@ -831,7 +831,7 @@
   align-items: center;
   gap: 6px;
   font-size: calc(14px * var(--ts, 1));
-  line-height: 20px;
+  line-height: 1.43;
   font-weight: 600;
   color: var(--ink);
   white-space: nowrap;
@@ -857,11 +857,12 @@
   border: 0;
   background: transparent;
   color: var(--muted);
-  height: 26px;
-  padding: 0 7px;
+  min-height: 26px;
+  padding: 3px 7px;
   border-radius: 7px;
   font: inherit;
   font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
   font-weight: 500;
   cursor: pointer;
   transition: color 100ms ease, background-color 100ms ease, transform 75ms ease;
@@ -892,7 +893,7 @@
   margin: 0;
   padding: 0 2px;
   font-size: calc(13px * var(--ts, 1));
-  line-height: 19px;
+  line-height: 1.46;
   color: var(--muted);
 }
 
@@ -959,19 +960,19 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 
 .bot-team-row-meta strong {
   font-size: calc(13px * var(--ts, 1));
-  line-height: 18px;
+  line-height: 1.4;
   font-weight: 550;
   color: var(--ink);
 }
 
 .bot-team-row-meta span {
   font-size: calc(11.5px * var(--ts, 1));
-  line-height: 16px;
+  line-height: 1.4;
   color: var(--muted);
 }
 
@@ -1000,6 +1001,7 @@
 
 .bot-team-status-text {
   font-size: calc(11px * var(--ts, 1));
+  line-height: 1.35;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -1016,13 +1018,14 @@
   color: var(--muted);
   width: 100%;
   min-height: 30px;
-  padding: 0 6px;
+  padding: 4px 6px;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   font: inherit;
   font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 100ms ease, color 100ms ease;
@@ -1054,13 +1057,14 @@
   color: var(--ink);
   width: 100%;
   min-height: 34px;
-  padding: 0 6px;
+  padding: 5px 6px;
   border-radius: 9px;
   display: flex;
   align-items: center;
   gap: 8px;
   font: inherit;
   font-size: calc(13px * var(--ts, 1));
+  line-height: 1.35;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -1182,6 +1186,8 @@
 
 .bot-side-head {
   flex: none;
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1192,13 +1198,13 @@
 }
 
 .bot-side-head.has-origin-glide .bot-side-identity {
-  animation: bot-origin-glide 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: bot-origin-settle 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-@keyframes bot-origin-glide {
+@keyframes bot-origin-settle {
   from {
-    opacity: 0.72;
-    transform: translate3d(0, var(--bot-origin-dy, 36px), 0);
+    opacity: 0.35;
+    transform: translate3d(0, 4px, 0);
   }
   to {
     opacity: 1;
@@ -1239,11 +1245,13 @@
 
 .bot-side-identity-meta strong {
   font-size: calc(13.5px * var(--ts, 1));
+  line-height: 1.38;
   color: var(--ink);
 }
 
 .bot-side-identity-meta span {
   font-size: calc(11px * var(--ts, 1));
+  line-height: 1.38;
   color: var(--muted);
 }
 
@@ -1291,9 +1299,11 @@
   border-radius: 8px;
   background: transparent;
   color: var(--muted);
-  height: 28px;
+  min-height: 28px;
+  padding: 4px 8px;
   font: inherit;
   font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
   font-weight: 550;
   cursor: pointer;
   transition: background-color 150ms ease, color 150ms ease;
