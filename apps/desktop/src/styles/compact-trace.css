@@ -433,7 +433,7 @@
   background: color-mix(in srgb, var(--blush-soft) 72%, transparent);
 }
 
-/* Non-destructive dual-layer shimmer: 100% opaque solid base text + aria-hidden mask sweep overlay */
+/* Single-layer trace text: 100% concrete glyphs once + quiet 1.5px bottom light-silk step sweep */
 .is-shimmer,
 .ctv-shimmer-root {
   position: relative;
@@ -466,11 +466,15 @@
   white-space: nowrap;
   color: inherit;
   opacity: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 .ctv-shimmer-decor {
   position: absolute;
-  inset: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
   overflow: clip;
   pointer-events: none;
   user-select: none;
@@ -481,65 +485,44 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
-  color: var(--ctv-shimmer-hi);
   -webkit-mask-image: linear-gradient(
-    105deg,
+    90deg,
     transparent 0%,
-    rgba(15, 23, 42, 1) 40%,
-    rgba(15, 23, 42, 1) 60%,
+    rgba(15, 23, 42, 0.9) 35%,
+    rgba(15, 23, 42, 0.9) 65%,
     transparent 100%
   );
   mask-image: linear-gradient(
-    105deg,
+    90deg,
     transparent 0%,
-    rgba(15, 23, 42, 1) 40%,
-    rgba(15, 23, 42, 1) 60%,
+    rgba(15, 23, 42, 0.9) 35%,
+    rgba(15, 23, 42, 0.9) 65%,
     transparent 100%
   );
   transform: translate3d(-100%, 0, 0);
-  animation: ctvShimmerSweep 1.8s ease-in-out 0.25s infinite;
+  opacity: 0;
+  animation: ctvShimmerSweep 200ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
 }
 
 .ctv-shimmer-hi {
   display: block;
   width: 100%;
   height: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: inherit;
-  transform: translate3d(100%, 0, 0);
-  animation: ctvShimmerHighlight 1.8s ease-in-out 0.25s infinite;
-}
-
-.ctv-shimmer-hi::before {
-  content: attr(data-text);
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: inherit;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 52%, var(--ctv-muted));
 }
 
 @keyframes ctvShimmerSweep {
   0% {
     transform: translate3d(-100%, 0, 0);
+    opacity: 0.72;
   }
-  66.6667%,
+  70% {
+    opacity: 0.5;
+  }
   100% {
     transform: translate3d(100%, 0, 0);
-  }
-}
-
-@keyframes ctvShimmerHighlight {
-  0% {
-    transform: translate3d(100%, 0, 0);
-  }
-  66.6667%,
-  100% {
-    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
   }
 }
 

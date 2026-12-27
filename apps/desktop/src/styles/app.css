@@ -929,19 +929,18 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
 }
 
 .xiaoyang-orb .ring-outer {
-  background: radial-gradient(circle, color-mix(in srgb, var(--ink) 7%, transparent) 0%, transparent 72%);
-  animation: orbBreathe 2.8s ease-in-out infinite;
+  display: none;
+  background: none;
+  animation: none;
 }
 
 .xiaoyang-orb .ring-inner {
-  inset: 10%;
-  border: 2px solid var(--divider);
-  background: var(--surface-2);
+  display: none;
+  border: 0;
+  background: none;
 }
 
-/* Full-body transparent stickers stay inside the ring's inner border edge, also at the top of
-   the float. 62% fits orbs from 44 px up; the component sets --orb-img to 58% below that
-   (measured with the orb-fit script over every mood). */
+/* Full-body transparent stickers stay centered cleanly with zero outer breathing rings. */
 .xiaoyang-orb img {
   position: absolute;
   inset: 0;
@@ -949,14 +948,13 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
   width: var(--orb-img, 62%);
   height: var(--orb-img, 62%);
   object-fit: contain;
-  animation: mascotFloat 3.4s ease-in-out infinite;
+  animation: none;
 }
 
-/* Square portrait art is cropped to the disc. */
+/* Square portrait art is cropped cleanly to the circular disc. */
 .xiaoyang-orb.portrait img {
-  /* The ring's inner disc minus its 2 px border on each side. */
-  width: calc(80% - 4px);
-  height: calc(80% - 4px);
+  width: 100%;
+  height: 100%;
   border-radius: 50%;
   object-fit: cover;
   animation: none;

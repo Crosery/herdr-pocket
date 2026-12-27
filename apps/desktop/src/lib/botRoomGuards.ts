@@ -188,7 +188,11 @@ export function computeAnchoredPopoverBox(
   const clampedLeft = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(anchor.left, viewportW - maxWidth - POPOVER_VIEWPORT_MARGIN_PX));
   const bottomFromAnchor = viewportH - anchor.top + POPOVER_ANCHOR_GAP_PX;
   const clampedBottom = Math.max(POPOVER_VIEWPORT_MARGIN_PX, Math.min(bottomFromAnchor, Math.max(POPOVER_VIEWPORT_MARGIN_PX, viewportH - 120)));
-  return { left: Math.round(clampedLeft), bottom: Math.round(clampedBottom), maxWidth: Math.round(maxWidth) };
+  return {
+    left: Number(clampedLeft.toFixed(2)),
+    bottom: Number(clampedBottom.toFixed(2)),
+    maxWidth: Number(maxWidth.toFixed(2)),
+  };
 }
 
 export function normalizeNeedsYouSnapshot(raw: unknown): NeedsYouSnapshot | null {
