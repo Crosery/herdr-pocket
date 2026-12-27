@@ -3179,7 +3179,7 @@ export function FileViewer({
             probeLanHttpUrl: (url, sig) => {
               const onSigAbort = () => probeCtrl.abort();
               if (sig) { if (sig.aborted) probeCtrl.abort(); else sig.addEventListener("abort", onSigAbort, { once: true }); }
-              return fetch(url, { method: "HEAD", signal: probeCtrl.signal }).then((r) => r.ok, () => false).finally(() => sig?.removeEventListener("abort", onSigAbort));
+              return fetch(url, { method: "HEAD", cache: "no-store", signal: probeCtrl.signal }).then((r) => r.ok, () => false).finally(() => sig?.removeEventListener("abort", onSigAbort));
             },
             requestRelayStreamUrl: () => {
               const s = settingsStore.get().server;
@@ -4176,7 +4176,7 @@ export function FileViewer({
 
     const ctrl = new AbortController();
     if (activeDirectUrl && isDirectFetchBinary && !activeDirectUrl.startsWith("blob:")) {
-      fetch(activeDirectUrl, { signal: ctrl.signal })
+      fetch(activeDirectUrl, { cache: "no-store", signal: ctrl.signal })
         .then(async (r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const lenHdr = r.headers.get("content-length");
@@ -4783,7 +4783,7 @@ export function FileViewer({
     };
     if (blobUrl) { triggerUrl(blobUrl); return; }
     if (p2pStreamUrl) {
-      void fetch(p2pStreamUrl).then((r) => r.blob()).then(triggerBlobDownload).catch(() => triggerUrl(p2pStreamUrl));
+      void fetch(p2pStreamUrl, { cache: "no-store" }).then((r) => r.blob()).then(triggerBlobDownload).catch(() => triggerUrl(p2pStreamUrl));
       return;
     }
     if (textComplete && !data?.truncated && (text || data?.text !== undefined)) {

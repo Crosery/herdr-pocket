@@ -227,7 +227,7 @@ export async function loadAssistantAttachmentBlobUrl(
     try {
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(fullUrl, { headers, redirect: "error" });
+      const res = await fetch(fullUrl, { headers, redirect: "error", cache: "no-store" });
       if (!isGenAlive() || !res.ok || res.redirected) return null;
       if (res.url && !resolveSameOriginAttachmentUrl(res.url, server)) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();

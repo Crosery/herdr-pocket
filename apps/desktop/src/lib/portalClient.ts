@@ -68,7 +68,7 @@ export async function fetchPortalFileP2p(
         opts.end !== undefined ? `bytes=${opts.start}-${opts.end}` : `bytes=${opts.start}-`;
     }
     const resp = await fetch(targetUrl, {
-      ...(Object.keys(headers).length ? { headers } : {}),
+      cache: "no-store", ...(Object.keys(headers).length ? { headers } : {}),
       ...(opts?.signal ? { signal: opts.signal } : {}),
     }).catch(() => null);
     if (resp && resp.ok) {

@@ -63,6 +63,8 @@ import {
   resolveSameOriginAttachmentUrl,
 } from "../src/lib/assistantAttachments";
 import { getActiveToken, startRelayLink, stopRelayLink } from "../src/lib/relay";
+import { probeLocalMediaHttpStatus } from "../src/lib/mediaPlayerController";
+import { pullVoiceprintFromRelay } from "../src/lib/voiceprintSync";
 import "../src/lib/assistant";
 import { settingsStore } from "../src/lib/store";
 
@@ -359,5 +361,55 @@ describe("Assistant media attachment generation-scoped auth & cache fences (zero
     assert.equal(getCachedAssistantAttachmentUrl(localPreviewAtt, RELAY_ORIGIN), "data:image/png;base64,AAAA");
     assert.equal(await loadAssistantAttachmentBlobUrl(localPreviewAtt, RELAY_ORIGIN, secretToken1), "data:image/png;base64,AAAA");
     assert.equal(fetchCount, fetchesBeforePreview, "local previewUrl must remain intact without fetching");
+  });
+
+  test("4. Private media/binary GETs enforce cache:'no-store' (bypassing legacy 24h immutable HTTP caches) and never append auth tokens to URLs", async () => {
+    URL.createObjectURL = () => "blob:nostore/1";
+    URL.revokeObjectURL = () => {};
+    const observed: Array<{ url: string; cache?: RequestCache; redirect?: RequestRedirect; auth: string }> = [];
+    const secret = "hp_secret_no_query_leak_42";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const h = (init?.headers ?? {}) as Record<string, string>;
+      observed.push({ url, cache: init?.cache, redirect: init?.redirect, auth: h.Authorization ?? "" });
+      if (url.includes("/v1/assistant/media/")) {
+        return new Response(PNG_A, {
+          status: 200,
+          headers: {
+            "content-type": "image/png",
+            "cache-control": "private, max-age=86400, immutable",
+          },
+        });
+      }
+      if (url.includes("/v1/voiceprint")) {
+        return new Response(JSON.stringify({ voiceprint: null }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("", { status: 200 });
+    }) as typeof fetch;
+
+    settingsStore.set({ ...settingsStore.get(), server: RELAY_ORIGIN, deviceId: "viewer-nostore" });
+    startRelayLink(RELAY_ORIGIN, secret);
+
+    const blobUrl = await loadAssistantAttachmentBlobUrl(MED_ATT, RELAY_ORIGIN, secret);
+    assert.equal(blobUrl, "blob:nostore/1");
+    const mediaCall = observed.find((c) => c.url.includes("/v1/assistant/media/"));
+    assert.ok(mediaCall, "expected authenticated media fetch");
+    assert.equal(mediaCall.cache, "no-store", "bearer media GET must bypass browser HTTP cache via cache:'no-store'");
+    assert.equal(mediaCall.redirect, "error");
+    assert.equal(mediaCall.auth, `Bearer ${secret}`);
+    assert.equal(mediaCall.url.includes(secret), false, "token must never be appended to media URL");
+    assert.equal(mediaCall.url.includes("token="), false, "token query param must never be added to media URL");
+
+    await pullVoiceprintFromRelay();
+    const vpCall = observed.find((c) => c.url.includes("/v1/voiceprint"));
+    assert.ok(vpCall, "expected voiceprint GET");
+    assert.equal(vpCall.cache, "no-store", "private voiceprint GET must enforce cache:'no-store'");
+    assert.equal(vpCall.url.includes(secret), false);
+
+    await probeLocalMediaHttpStatus("http://127.0.0.1:41234/m/test.mp4");
+    const localProbeCall = observed.find((c) => c.url.includes("127.0.0.1:41234/m/test.mp4"));
+    assert.ok(localProbeCall);
+    assert.equal(localProbeCall.cache, "no-store", "local media HEAD probe must enforce cache:'no-store'");
   });
 });
