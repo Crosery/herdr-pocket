@@ -224,7 +224,7 @@ describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
     assert.equal(get("reply-input")!.editable, true, "read-only advisor fetch must NOT lock reply editing");
     assert.equal(get("field-goal")!.editable, true, "read-only advisor fetch must NOT lock alignment fields");
     resolveAdvisor(undefined);
-    await new Promise((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(() => r()));
     render();
 
     // Start deferred custom_reply submit -> synchronous single-flight + all 6 fields & reply input locked
@@ -245,7 +245,7 @@ describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
 
     // Simulate network failure -> inputs unlock AND draft A is preserved intact!
     rejectReply(new Error("网络波动"));
-    await new Promise((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(() => r()));
     render();
     assert.equal(get("reply-input")!.editable, true, "error must restore editability");
     assert.equal(get("reply-input")!.value, "A 我的意见", "error must preserve draft A");
@@ -256,7 +256,7 @@ describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
     render();
     assert.equal(calls.length, 2);
     resolveReply(makeItem("working"));
-    await new Promise((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(() => r()));
     render();
     assert.equal(get("accept-btn")!.disabled, true);
   });
