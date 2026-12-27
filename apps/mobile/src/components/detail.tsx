@@ -30,6 +30,7 @@ import { computeMobilePriorityComposerFit, createPrimaryActionIntentGuard, shoul
 import { MobileV3ComposerExpandHandle, MobileV3ComposerMetaRow } from "./MobileV3ComposerBar";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { sameComposerAgentFields, sameTerminalViewAgentFields } from "../lib/mobileRenderStability";
+import { computeRemainingSlowMs, mergeCjkCellMetric, mergeMonoCellMetric, nextSeqGapRetryDelayMs } from "../lib/termRetry";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
   PUT_LIMITS,
@@ -306,10 +307,10 @@ function useCellMetrics() {
     <View pointerEvents="none" style={{ position: "absolute", opacity: 0, left: -9999, top: 0 }}>
       <ScrollView horizontal>
         <View>
-          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => ({ cjk: x?.cjk ?? 20, cell: (e.nativeEvent.lines[0]?.width ?? 120) / 10 / 20 }))}>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => mergeMonoCellMetric(x, e.nativeEvent.lines[0]?.width))}>
             MMMMMMMMMM
           </Text>
-          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => ({ cell: x?.cell ?? 0.6, cjk: (e.nativeEvent.lines[0]?.width ?? 200) / 10 / 20 }))}>
+          <Text style={{ fontFamily: fonts.mono, fontSize: 20 }} onTextLayout={(e) => setM((x) => mergeCjkCellMetric(x, e.nativeEvent.lines[0]?.width))}>
             中中中中中中中中中中
           </Text>
         </View>
@@ -366,18 +367,12 @@ function publishUsageOpenState(agentKey: string, open: boolean): void {
 
 function useSharedUsageReport(agentKey: string): AgentUsageReport | null {
   return useSyncExternalStore(
-    useCallback(
-      (onStoreChange) => {
-        const set = usageReportListeners.get(agentKey) ?? new Set();
-        set.add(onStoreChange);
-        usageReportListeners.set(agentKey, set);
-        return () => {
-          set.delete(onStoreChange);
-          if (!set.size) usageReportListeners.delete(agentKey);
-        };
-      },
-      [agentKey],
-    ),
+    useCallback((onStoreChange) => {
+      const set = usageReportListeners.get(agentKey) ?? new Set();
+      set.add(onStoreChange);
+      usageReportListeners.set(agentKey, set);
+      return () => { set.delete(onStoreChange); if (!set.size) usageReportListeners.delete(agentKey); };
+    }, [agentKey]),
     () => usageReportCache.get(agentKey) ?? null,
     () => null,
   );
@@ -385,18 +380,12 @@ function useSharedUsageReport(agentKey: string): AgentUsageReport | null {
 
 function useSharedUsageOpen(agentKey: string): boolean {
   return useSyncExternalStore(
-    useCallback(
-      (onStoreChange) => {
-        const set = usageOpenStateListeners.get(agentKey) ?? new Set();
-        set.add(onStoreChange);
-        usageOpenStateListeners.set(agentKey, set);
-        return () => {
-          set.delete(onStoreChange);
-          if (!set.size) usageOpenStateListeners.delete(agentKey);
-        };
-      },
-      [agentKey],
-    ),
+    useCallback((onStoreChange) => {
+      const set = usageOpenStateListeners.get(agentKey) ?? new Set();
+      set.add(onStoreChange);
+      usageOpenStateListeners.set(agentKey, set);
+      return () => { set.delete(onStoreChange); if (!set.size) usageOpenStateListeners.delete(agentKey); };
+    }, [agentKey]),
     () => usageOpenStateByAgent.get(agentKey) === true,
     () => false,
   );
@@ -616,14 +605,7 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
   const usageReport = useSharedUsageReport(agent.key);
   const usageCardOpen = useSharedUsageOpen(agent.key);
   const inlineQuota = useMemo(
-    () =>
-      agent.isShell
-        ? null
-        : pickInlineQuotaSummary(
-            usageReport?.quotas,
-            agent.harness,
-            usageReport?.model ?? agent.model,
-          ),
+    () => (agent.isShell ? null : pickInlineQuotaSummary(usageReport?.quotas, agent.harness, usageReport?.model ?? agent.model)),
     [agent.isShell, usageReport?.quotas, agent.harness, usageReport?.model, agent.model],
   );
   const savedTermMode = useSettings((s) => s.termViewMode);
@@ -649,6 +631,9 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
   const [slow, setSlow] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
+  const firstConnectAtRef = useRef<number | null>(null);
+  const seqGapCountRef = useRef(0);
+  const connectTargetRef = useRef("");
   const pinch = useRef<{ d: number; size: number } | null>(null);
   const busy = agent.status === "working" || agent.status === "blocked";
   const [screen] = useState(() => new TermScreen());
@@ -691,26 +676,46 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
     show();
   }, [q.data, screen, show]);
   useEffect(() => {
-    if (!active) return;
+    const target = `${agent.deviceId}:${agent.key}`;
+    if (!active) {
+      firstConnectAtRef.current = null;
+      seqGapCountRef.current = 0;
+      return;
+    }
     if (!hostOnline) {
+      firstConnectAtRef.current = null;
+      seqGapCountRef.current = 0;
       setLiveState("error");
       return;
+    }
+    if (connectTargetRef.current !== target) {
+      connectTargetRef.current = target;
+      firstConnectAtRef.current = null;
+      seqGapCountRef.current = 0;
     }
     setLiveState("connecting");
     gotLiveRef.current = false;
     setGotLive(false);
-    setSlow(false);
     screen.restart();
     let retry: ReturnType<typeof setTimeout> | undefined;
     const again = (ms: number) => {
       retry ??= setTimeout(() => setAttempt((n) => n + 1), ms);
     };
-    const slowTimer = setTimeout(() => setSlow(true), 1500);
+    const now = Date.now();
+    if (firstConnectAtRef.current === null) {
+      firstConnectAtRef.current = now;
+      setSlow(false);
+    }
+    const remainingSlowMs = computeRemainingSlowMs(firstConnectAtRef.current, now);
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+    if (remainingSlowMs === 0) setSlow(true);
+    else slowTimer = setTimeout(() => setSlow(true), remainingSlowMs);
     const got = () => {
-      if (!gotLiveRef.current) {
-        gotLiveRef.current = true;
-        setGotLive(true);
-      }
+      seqGapCountRef.current = 0;
+      firstConnectAtRef.current = null;
+      if (slowTimer) { clearTimeout(slowTimer); slowTimer = undefined; }
+      setSlow(false);
+      if (!gotLiveRef.current) { gotLiveRef.current = true; setGotLive(true); }
       setLiveState("live");
       show();
     };
@@ -721,35 +726,24 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
       params,
       (event) => {
         if (event?.kind === "terminal_rows") {
-          // A missed change: subscribe again, which starts with a whole screen.
+          // A missed change: subscribe again with bounded backoff, without resetting slowTimer.
           if (screen.rows(event)) got();
-          else again(0);
+          else if (!retry) again(nextSeqGapRetryDelayMs(seqGapCountRef.current++));
         } else if (event?.kind === "terminal" && event.screen) {
-          // Computers before row changes send the whole screen each time.
           screen.screen(event.screen);
           got();
         } else if (event?.kind === "stale") setLiveState("stale");
         else if (event?.kind === "queue") queueListeners.get(agent.key)?.forEach((fn) => fn(event));
       },
       (state) => {
-        if (state.status === "open") {
-          failures.current = 0;
-          setLiveState("live");
-        } else {
-          // Refused or ended (the computer went away): poll meanwhile and try the stream again.
+        if (state.status === "open") { failures.current = 0; setLiveState("live"); }
+        else {
           setLiveState("error");
-          if (useLive.getState().devices[agent.deviceId]?.online !== false) {
-            again(Math.min(30_000, 3000 * 2 ** failures.current++));
-          }
+          if (useLive.getState().devices[agent.deviceId]?.online !== false) again(Math.min(30_000, 3000 * 2 ** failures.current++));
         }
       },
     );
-    // An unchanged screen sends nothing: silence is not a lost stream.
-    return () => {
-      clearTimeout(retry);
-      clearTimeout(slowTimer);
-      stop();
-    };
+    return () => { clearTimeout(retry); clearTimeout(slowTimer); stop(); };
   }, [active, agent.deviceId, agent.key, attempt, hostOnline, screen, show, setLiveState]);
   const linkOnline = useLive((s) => s.link === "online");
   const shown: LiveState = !linkOnline ? "stale" : liveState;
@@ -770,8 +764,8 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
 
   const cursorCol = view?.cursor?.col ?? 0;
   useEffect(() => {
-    if (follow) requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: false }));
-  }, [follow, fontSize]);
+    if (active && follow) requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: false }));
+  }, [active, follow, fontSize]);
   useEffect(() => {
     if (mode !== "read" || !follow || !width || !hScroller.current) return;
     const cursorPx = cursorCol * cellW + TERM_PAD;
