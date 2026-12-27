@@ -15,6 +15,8 @@ import {
   createVirtualZustandSource,
   findNodes,
   installMobileTsxHooks,
+  nodeHttp,
+  type NodeHttpServerLike,
 } from "./_tsxRenderHelper.mjs";
 
 const HOST_KEY = "__HP_B19_ATT_HOST__";
@@ -351,6 +353,89 @@ describe("Mobile assistantAttachments identity isolation, generation locks, old-
       assert.equal(await pendingTicket, null, "ticket resolved after viewer switch/clear must be discarded");
     } finally {
       globalThis.fetch = origFetch;
+      attMod.clearMobileAssistantAttachmentCache();
+    }
+  });
+
+  test("5. Private media GET enforces HTTP no-store/no-cache revalidation headers & init.cache='no-store' over real loopback HTTP (never token in URL)", async () => {
+    const origFetch = globalThis.fetch;
+    const tok = "secret-http-cache-bypass-tok";
+    const capturedInits: Array<{ url: string; cache: unknown; redirect: unknown; cc: string | null; pragma: string | null }> = [];
+    const serverSeen: Array<{ url: string; auth: string; cc: string; pragma: string }> = [];
+
+    const srv: NodeHttpServerLike = nodeHttp.createServer((req, res) => {
+      const hdrs = (req as unknown as { headers?: Record<string, string | undefined> }).headers ?? {};
+      const reqUrl = req.url || "";
+      const auth = hdrs.authorization || "";
+      serverSeen.push({
+        url: reqUrl,
+        auth,
+        cc: hdrs["cache-control"] || "",
+        pragma: hdrs.pragma || "",
+      });
+      if (auth === `Bearer ${tok}`) {
+        // Simulate legacy relay returning 24h immutable private cache header
+        res.writeHead(200, {
+          "content-type": "image/png",
+          "cache-control": "private, max-age=86400, immutable",
+        });
+        res.end(PNG_A as unknown as string);
+        return;
+      }
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+    });
+
+    const baseUrl = await new Promise<string>((resolve, reject) => {
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === "string") return reject(new Error("no port"));
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      capturedInits.push({
+        url: String(input),
+        cache: init?.cache,
+        redirect: init?.redirect,
+        cc: h.get("cache-control"),
+        pragma: h.get("pragma"),
+      });
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      attMod.clearMobileAssistantAttachmentCache();
+      attMod.syncMobileAssistantAttachmentScope(baseUrl, "v-http");
+
+      const okUri = await attMod.loadMobileAssistantAttachmentUri(MEDIA_ATT, baseUrl, tok, { viewerId: "v-http" });
+      assert.ok(okUri && okUri.startsWith("data:image/png;base64,"));
+      assert.equal(serverSeen.length, 1);
+
+      // Clear JS cache and re-fetch WITHOUT Bearer auth -> MUST still reach server with no-store & receive 401 -> null
+      attMod.clearMobileAssistantAttachmentCache();
+      const unauthUri = await attMod.loadMobileAssistantAttachmentUri(MEDIA_ATT, baseUrl, null, { viewerId: "v-http" });
+      assert.equal(unauthUri, null);
+      assert.equal(serverSeen.length, 2, "unauthenticated follow-up must reach server instead of serving cached legacy immutable response");
+
+      assert.equal(capturedInits.length, 2);
+      for (const entry of capturedInits) {
+        assert.equal(entry.cache, "no-store");
+        assert.equal(entry.redirect, "manual");
+        assert.equal(entry.cc, "no-cache, no-store");
+        assert.equal(entry.pragma, "no-cache");
+        assert.equal(entry.url.includes(tok), false, "Bearer token must NEVER appear in fetch URL");
+      }
+      for (const hit of serverSeen) {
+        assert.equal(hit.cc, "no-cache, no-store");
+        assert.equal(hit.pragma, "no-cache");
+        assert.equal(hit.url.includes(tok), false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      srv.close();
       attMod.clearMobileAssistantAttachmentCache();
     }
   });

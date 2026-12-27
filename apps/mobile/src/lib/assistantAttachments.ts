@@ -644,9 +644,14 @@ export async function loadMobileAssistantAttachmentUri(
 
   const promise = (async (): Promise<string | null> => {
     try {
-      const headers: Record<string, string> = {};
+      // Force HTTP/OS cache revalidation on private Relay attachment/media GETs so legacy
+      // `private, max-age=86400, immutable` responses cannot survive viewer switch or logout.
+      const headers: Record<string, string> = {
+        "Cache-Control": "no-cache, no-store",
+        Pragma: "no-cache",
+      };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(fullUrl, { headers, redirect: "manual" });
+      const res = await fetch(fullUrl, { headers, cache: "no-store", redirect: "manual" });
       if (isStale()) return null;
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
