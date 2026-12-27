@@ -8,7 +8,6 @@
  */
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AccessibilityInfo,
   AppState,
   Image,
   Pressable,
@@ -37,6 +36,7 @@ import {
   type MobileLiveAvatarLayerSpec,
 } from "../lib/liveAvatarPresets";
 import type { MobileCompanionMood } from "../lib/mobileCompanion";
+import { useReducedMotionFlag } from "../theme/pocketMotion";
 
 const LIVE_BG_WHITE = "#FFFFFF";
 export const MOBILE_STATIC_AVATAR_MAX_PX = 44;
@@ -242,7 +242,7 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
 }: Omit<LiveDynamicAvatarProps, "staticOnly">) {
   const isFocused = useIsFocused();
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const reducedMotion = useReducedMotionFlag();
 
   const manifest = useMemo(() => resolveMobileLiveAvatarPreset(rig.presetId), [rig.presetId]);
   const sortedLayers = useMemo(
@@ -262,19 +262,8 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
 
   useEffect(() => {
     const sub = AppState.addEventListener("change", (next) => setAppActive(next === "active"));
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((v) => {
-        if (mounted) setReducedMotion(Boolean(v));
-      })
-      .catch(() => undefined);
-    const mSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (v) =>
-      setReducedMotion(Boolean(v)),
-    );
     return () => {
-      mounted = false;
       sub.remove();
-      mSub.remove();
     };
   }, []);
 

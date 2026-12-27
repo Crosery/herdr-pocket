@@ -13,7 +13,6 @@
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AccessibilityInfo,
   Animated,
   AppState,
   Easing,
@@ -47,6 +46,7 @@ import {
 import { pushGlobalAppearanceSettings } from "../lib/assistant";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
+import { useReducedMotionFlag } from "../theme/pocketMotion";
 import { fonts, radius, space } from "../theme/tokens";
 import { LiveAvatarDiySheet, LiveAvatarPickerSection } from "./LiveAvatarDiySheet";
 import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
@@ -164,7 +164,7 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
   const character = useMemo(() => resolveMobileCompanionCharacter(effectiveStaticId), [effectiveStaticId]);
   const displayName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const reducedMotion = useReducedMotionFlag();
 
   const [mediaOpacity] = useState(() => new Animated.Value(1));
 
@@ -172,19 +172,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
     const appSub = AppState.addEventListener("change", (next) => {
       setAppActive(next === "active");
     });
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((val) => {
-        if (mounted) setReducedMotion(Boolean(val));
-      })
-      .catch(() => undefined);
-    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
-      setReducedMotion(Boolean(val));
-    });
     return () => {
-      mounted = false;
       appSub.remove();
-      motionSub.remove();
     };
   }, []);
 
@@ -206,7 +195,8 @@ export const MobileLivingCompanion = memo(function MobileLivingCompanion({
     });
 
   const canAnimateFade = !staticOnly && appActive && isFocused && !reducedMotion;
-  const visualStateKey = `${character.id}:${mood}:${busy ? 1 : 0}:${playMotion ? 1 : 0}`;
+  // Key strictly by character/mood/busy (never playMotion) so blur/background/scroll recovery never replays a reverse fade.
+  const visualStateKey = `${character.id}:${mood}:${busy ? 1 : 0}`;
   const prevVisualKeyRef = useRef<string>(visualStateKey);
 
   // Subtle one-shot 140ms internal image fade-in on idle/busy/mood transitions; immediate when reduced-motion/offscreen/background.

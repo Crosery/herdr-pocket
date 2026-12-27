@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
-  AccessibilityInfo,
   ActivityIndicator,
   AppState,
   FlatList,
@@ -129,6 +128,7 @@ import {
 } from "../../lib/chatViewportAnchor";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
+import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
 
 const TITLE = "助理";
@@ -1832,25 +1832,20 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   const [elapsedState, setElapsedState] = useState<{ phrase: string; sec: number }>(() => ({ phrase, sec: 0 }));
   const elapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  const [reducedMotion, setReducedMotion] = useState(false);
+  const reducedMotion = useReducedMotionFlag();
+  // Lock initial enter fade decision at mount so offscreen/background/reduced-motion/unknown never enters with FadeIn,
+  // and returning to focus never remounts or replays FadeIn.
+  const mountFadeRef = useRef<boolean | null>(null);
+  if (mountFadeRef.current === null) {
+    mountFadeRef.current = appActive && isFocused && !reducedMotion;
+  }
 
   useEffect(() => {
     const appSub = AppState.addEventListener("change", (next) => {
       setAppActive(next === "active");
     });
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((val) => {
-        if (mounted) setReducedMotion(Boolean(val));
-      })
-      .catch(() => undefined);
-    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (val) => {
-      setReducedMotion(Boolean(val));
-    });
     return () => {
-      mounted = false;
       appSub.remove();
-      motionSub.remove();
     };
   }, []);
 
@@ -1903,7 +1898,7 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
     </>
   );
 
-  if (reducedMotion) {
+  if (!mountFadeRef.current) {
     return (
       <View
         testID="mobile-assistant-thinking-orb"
