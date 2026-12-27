@@ -419,6 +419,11 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   background: var(--mp-faint);
 }
 
+.mp-v3-status-badge.is-error {
+  background: var(--blush-text, var(--primary));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--blush-text, var(--primary)) 26%, transparent);
+}
+
 .mp-v3-status-badge.is-blocked {
   background: var(--blush-text, var(--primary));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--blush-text, var(--primary)) 26%, transparent);
@@ -435,12 +440,13 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
 .mp-v3-task-title {
   font-size: calc(14.5px * var(--ts, 1));
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.32;
   color: var(--mp-ink);
 }
 
 .mp-v3-task-sub {
   font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
   color: var(--mp-muted);
   display: flex;
   align-items: center;
@@ -454,6 +460,32 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
   font-weight: 600;
 }
 
+.mp-v3-task-sub.is-semantic {
+  gap: 4px;
+}
+
+.mp-v3-task-status-head {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 700;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
+}
+
+.mp-v3-task-status-head.is-error {
+  color: var(--blush-text, var(--primary));
+}
+
+.mp-v3-task-status-head.is-blocked {
+  color: var(--mp-accent-text);
+}
+
+.mp-v3-task-status-origin {
+  flex: 1;
+  min-width: 0;
+  color: var(--mp-muted);
+}
+
 .mp-v3-task-badges {
   display: flex;
   flex-wrap: wrap;
@@ -464,7 +496,8 @@ html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
 }
 
 .mp-v3-task-time {
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.25;
   color: var(--mp-faint);
   white-space: nowrap;
   flex-shrink: 0;
@@ -525,7 +558,8 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  height: 48px;
+  min-height: 48px;
+  padding: 5px 4px;
   border-radius: 999px;
   display: flex;
   flex-direction: column;
@@ -573,9 +607,9 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
 }
 
 .mp-exp-tab-label {
-  font-size: 10.5px;
+  font-size: calc(10.5px * clamp(1, var(--ts, 1), 1.25));
   font-weight: 700;
-  line-height: 13px;
+  line-height: 1.25;
 }
 
 .mp-exp-hub {
@@ -589,12 +623,194 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   flex-shrink: 0;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px) 16px 6px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px) 16px 6px;
 }
 
 .mp-shell.has-top-banner .mp-exp-topbar {
-  padding-top: 10px;
+  padding-top: 8px;
+}
+
+.mp-exp-scope-trigger {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px 6px 4px 0;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mp-exp-scope-trigger:active {
+  opacity: 0.78;
+}
+
+.mp-exp-scope-title {
+  font-size: calc(19px * var(--ts, 1));
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.mp-exp-scope-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 160ms ease;
+}
+
+.mp-exp-scope-trigger.is-open .mp-exp-scope-chevron {
+  transform: rotate(180deg);
+  color: var(--accent-text);
+}
+
+@keyframes mpExpPanelIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mp-exp-scope-panel {
+  flex-shrink: 0;
+  padding: 2px 14px 8px;
+}
+
+.mp-exp-scope-panel.is-open {
+  animation: mpExpPanelIn 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-exp-scope-panel.is-open {
+    animation: none;
+  }
+  .mp-exp-scope-chevron {
+    transition: none;
+  }
+}
+
+.mp-exp-scope-card {
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow);
+  padding: 10px 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(56vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mp-exp-scope-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.mp-exp-scope-sec-label {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 800;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.mp-exp-scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mp-exp-scope-opt,
+.mp-exp-scope-host-row {
+  width: 100%;
+  min-height: 40px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: calc(13.5px * var(--ts, 1));
+  line-height: 1.3;
+  text-align: left;
+}
+
+.mp-exp-scope-opt {
+  appearance: none;
+  cursor: pointer;
+}
+
+.mp-exp-scope-opt:hover,
+.mp-exp-scope-host-row:hover {
+  background: var(--surface-2);
+}
+
+.mp-exp-scope-opt.is-active,
+.mp-exp-scope-host-row.is-active {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.mp-exp-scope-opt-main {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.mp-exp-scope-check {
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.mp-exp-scope-footer {
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  justify-content: flex-start;
+}
+
+.mp-exp-scope-collab {
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mp-exp-needs-action {
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.3;
+  color: var(--accent-text);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .mp-exp-online-dot {
@@ -669,11 +885,21 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   color: var(--muted);
 }
 
+.mp-exp-bot-strip.is-in-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 0;
+  overflow: visible;
+}
+
 .mp-exp-bot-chip {
   appearance: none;
   flex-shrink: 0;
-  height: 31px;
-  padding: 0 11px;
+  min-height: 34px;
+  max-width: 100%;
+  padding: 6px 11px;
   border-radius: 999px;
   border: 1px solid var(--divider);
   background: var(--surface-2);
@@ -681,7 +907,8 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.3;
   font-weight: 700;
   cursor: pointer;
 }
@@ -691,6 +918,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   height: 7px;
   border-radius: 999px;
   background: var(--primary);
+  flex-shrink: 0;
 }
 
 .mp-exp-bot-badge {
@@ -698,18 +926,29 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   border-radius: 999px;
   background: var(--primary);
   color: var(--on-primary);
-  font-size: 10.5px;
+  font-size: calc(10.5px * var(--ts, 1));
+  line-height: 1.25;
   font-weight: 800;
+  flex-shrink: 0;
+}
+
+.mp-exp-scroll-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .mp-exp-queue-pill-wrap {
-  position: sticky;
-  top: 6px;
+  position: absolute;
+  top: 8px;
+  left: 0;
+  right: 0;
   z-index: 12;
   display: flex;
   justify-content: center;
   pointer-events: none;
-  margin-bottom: 6px;
 }
 
 .mp-exp-queue-pill {
@@ -720,7 +959,8 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   background: var(--primary);
   color: var(--on-primary);
   padding: 6px 14px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.25;
   font-weight: 800;
   display: inline-flex;
   align-items: center;
