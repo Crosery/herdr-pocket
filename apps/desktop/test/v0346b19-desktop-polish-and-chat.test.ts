@@ -622,5 +622,11 @@ describe("v0.3.46-beta.19 Track A: 58px anchor fit, zero-bar approvals, first-cl
     assert.match(botCss, /\.bot-team-row-meta span\s*\{[^}]*line-height:\s*1\.4;/s);
     assert.equal(botCss.includes("var(--bot-origin-dy"), false, "header settle must not translate clickable identity across subtabs/messages");
     assert.match(botCss, /@keyframes bot-origin-settle[\s\S]*translate3d\(0,\s*4px,\s*0\)/);
+
+    // (d) Jump-to-latest docks strictly outside the reading column on wide stage (>=860px) and in-flow inside composer when narrower (never floating over center prose)
+    const callCss = fs.readFileSync(new URL("../src/styles/assistant-call.css", import.meta.url), "utf8");
+    assert.match(callCss, /\.asst-stage-lower\s*\{[^}]*container-name:\s*asst-stage-lower;/s);
+    assert.match(callCss, /@container asst-stage-lower \(min-width:\s*860px\)[\s\S]*left:\s*calc\(100% \+ 8px\);/);
+    assert.equal(callCss.includes(".asst-jump-latest-wrap"), false, "jump-to-latest must not use centered negative-top overlay wrapper over chat prose");
   });
 });

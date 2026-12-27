@@ -2087,20 +2087,6 @@ export function AssistantView({
         </div>
       </div>
 
-      {showJumpToLatest && !isStartLayout ? (
-        <div className="asst-jump-latest-wrap">
-          <button
-            type="button"
-            className="asst-jump-latest-btn"
-            data-testid="assistant-jump-latest"
-            onClick={() => scrollToLatest(true)}
-          >
-            <ArrowDown size={13} />
-            <span>{busy ? "回到最新进展" : "回到最新消息"}</span>
-          </button>
-        </div>
-      ) : null}
-
       {/* Folded Call Bar */}
       {inCall && !callExpanded ? (
         <CallMiniBar
@@ -2351,6 +2337,18 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
+              {showJumpToLatest && !isStartLayout ? (
+                <button
+                  type="button"
+                  className="asst-jump-latest-btn"
+                  data-testid="assistant-jump-latest"
+                  aria-label={busy ? "回到最新进展" : "回到最新消息"}
+                  title={busy ? "回到最新进展" : "回到最新消息"}
+                  onClick={() => scrollToLatest(true)}
+                >
+                  <ArrowDown size={15} aria-hidden="true" />
+                </button>
+              ) : null}
               {busy ? (
                 <>
                   {canSendNow ? (
