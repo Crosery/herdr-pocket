@@ -1,0 +1,229 @@
+import { createHash } from "node:crypto";
+import {
+  ASSISTANT_MEDIA_ASSET_ID_RE, MAX_IMAGE_PROMPT_CHARS, type AssistantItem, type AssistantItemAttachment,
+  type Device, type PluginSetupCard,
+} from "@herdr-pocket/protocol";
+import { getSdkAssistantPlugin } from "../../../../plugins/sdkRegistry.ts";
+import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
+import { ASSISTANT_ATTACHMENT_ID_RE, type AssistantAttachmentStore } from "./attachments.ts";
+import type { ContentBlock, ToolDef } from "./llm.ts";
+import type { PluginSetupContext } from "./pluginSetupState.ts";
+
+const PLUGIN = "image-gen";
+const REVIEW_EDIT = "确认改图";
+const REVIEW_GENERATE = "确认生图";
+type Operation = "image_edit" | "image_generate";
+type ToolUse = Extract<ContentBlock, { type: "tool_use" }>;
+type Request = Operation | "review";
+type Services = Pick<PluginSetupContext, "store" | "assistant" | "config" | "runtime">;
+type Source = { id: string; mime: string; size: number; origin: "upload" | "generated" };
+type Ticket = {
+  services: Services; request: Request; text: string; actor: string; digest: string; createdAt: number;
+  expires: number; scope: string; revision: number; reviewRequired: boolean;
+};
+type Job = { ticket: Ticket; name: Operation; source?: Source };
+type Pending = { job: Job; draftId: string; fingerprint?: string };
+type Note = { text: string; setupCard?: PluginSetupCard };
+const tickets = new WeakMap<AssistantItem, Ticket>();
+const pending = new WeakMap<AssistantItem, Pending>();
+// Only our own successful receipt can bind a follow-up to "the previous image".
+// Never infer authorization from a client-supplied file name or a global latest-asset search.
+const delivered = new WeakMap<AssistantItem, { ticket: Ticket; source: Source }>();
+
+const expired = "这次确认已失效，没有发起新的图片请求。请重新说明要做的图。";
+const chooseOne = "请在同一条消息中附上一张原图和改图要求，我不会从其他会话里猜选图片。";
+const failed = "没能拿到可用的图片，没有自动重试。请检查图片服务的模型、格式和额度。";
+
+function review(name: Operation): string {
+  return name === "image_edit" ? REVIEW_EDIT : REVIEW_GENERATE;
+}
+
+/** Narrow owner commands only. A caption, help question, quoted reply, prompt-writing
+ * request or compound workflow is not consent to execute an extra paid operation. */
+export function imageRequest(text: string, upload: boolean): Request | undefined {
+  if (text === REVIEW_GENERATE || text === REVIEW_EDIT) return "review";
+  const command = text.replace(/^(?:请|麻烦|帮我|给我|帮忙|直接|小羊[，, ]*)+/u, "").trimStart();
+  if (/^(?:不要|不许|别|仅|只|如何|怎么)|[?？]|(?:请勿|不必|无需|不需要|不要|先别|别再)(?:改图|画|生图|生成|修改|出图)|(?:写|整理|优化|润色|生成).*(?:提示词|prompt)/iu.test(command)) return;
+  const edit = /^(?:保留[^。！？\n]*[，,]\s*)?(?:(?:请|帮我)?(?:把|将|给|在|对|基于|参考|按照|用|修改|编辑|重绘)?(?:上(?:一)?张|这张|刚才的|原|附)图(?:片)?|改图|修图|重绘)/u.test(command)
+    && /(?:换|改|替|加|去|移|擦|修|调整|裁|重绘|画|编辑|生成|变成|扩图|放大|缩小)/u.test(command);
+  if (edit || (upload && /^(?:改|换|加|把|将|去掉|擦除|替换|调整|裁剪|扩图|重新画|重画|重绘|移除|修复)/u.test(command))) {
+    return "image_edit";
+  }
+  if (/^(?:画(?:一(?:张|幅|个)|张|幅|个|出)|生图(?:[：:\s]|$)|(?:生成|制作|创建|绘制|设计|出)(?:一[张幅个]|张|幅)?.*(?:图(?:片|像)?|海报|插画|壁纸|头像|照片|封面))/.test(command) &&
+      !/(?:图表|流程图|架构图|时序图|思维导图|示意图代码|表情包|贴纸|视频|动图|脚本|(?:然后|并且|再帮我|并发给|发给|发布到))/.test(command)) {
+    return upload ? "image_edit" : "image_generate";
+  }
+}
+
+export function registerImageChat(services: Services, auth: Device, digest: string, item: AssistantItem): boolean {
+  const request = imageRequest(item.text, Boolean(item.attachments?.length));
+  if (!request) return false;
+  tickets.set(item, {
+    services, request, text: item.text, actor: auth.id, createdAt: auth.createdAt, digest,
+    expires: Date.now() + ASSISTANT_ACTION_TTL_MS, revision: services.store.pluginSetup.revision(),
+    scope: services.config.pluginSetupScope(PLUGIN), reviewRequired: services.assistant.settings().confirm === "always",
+  });
+  return true;
+}
+
+function active(t: Ticket): boolean {
+  return Date.now() < t.expires && t.services.store.matchesViewerSession(t.actor, t.createdAt, t.digest)
+    && t.services.store.pluginSetup.revision() === t.revision
+    && t.services.config.pluginSetupScope(PLUGIN) === t.scope
+    && t.services.runtime.getPlugin(PLUGIN) === getSdkAssistantPlugin(PLUGIN);
+}
+
+function sameViewer(a: Ticket, b: Ticket): boolean {
+  return a.actor === b.actor && a.createdAt === b.createdAt && a.digest === b.digest &&
+    a.services.store === b.services.store && a.scope === b.scope;
+}
+
+function setup(t: Ticket): Note | undefined {
+  const config = t.services.config.getEffectivePluginConfig(PLUGIN);
+  const configured = Boolean(config.secrets.apiKey?.trim() && config.values.baseUrl);
+  if (configured && t.services.assistant.settings().plugins?.[PLUGIN]) return;
+  const summary = configured ? "图片服务还未启用。请先查看配置，再决定是否开启。" :
+    "图片服务还没有可用的配置。请在插件详情里设置，不要把密钥发到对话里。";
+  return { text: summary, setupCard: {
+    kind: "plugin_setup", pluginId: PLUGIN, title: "图片生成", summary, mayIncurCost: true,
+    goal: "configure_and_enable", verificationLevel: configured ? "static_config" : "unverified",
+    action: configured ? "review" : "open_details", requiresSealedSecret: false,
+  } };
+}
+
+function readSource(job: Job, store?: AssistantAttachmentStore) {
+  const src = job.source;
+  if (!src) return;
+  if (src.origin === "upload") {
+    const found = store?.readForDownload(src.id);
+    if (found?.record.mime === src.mime && found.bytes.length === src.size) return { bytes: found.bytes, mimeType: src.mime };
+  } else {
+    const found = job.ticket.services.runtime.mediaStore.readForDownload(src.id);
+    if (found?.record.pluginId === PLUGIN && found.record.mimeType === src.mime && found.bytes.length === src.size) {
+      return { bytes: found.bytes, mimeType: src.mime };
+    }
+  }
+}
+
+function fingerprint(job: Job, store?: AssistantAttachmentStore) {
+  const source = readSource(job, store);
+  return source && createHash("sha256").update(source.bytes).digest("hex");
+}
+
+export type ImageLease = {
+  name: Operation;
+  signal: AbortSignal;
+  check(): void;
+  authorizePost(): void;
+  readSelectedImage?: () => { bytes: Uint8Array; mimeType: string };
+};
+
+export interface ImageChatTurn extends ImageLease {
+  prompt: string;
+  tools: ToolDef[];
+  accept(calls: ToolUse[]): boolean;
+  receipt(attachments: readonly AssistantItemAttachment[], error: boolean): string;
+  noteDelivered(item: AssistantItem): void;
+}
+
+function executable(
+  job: Job, store: AssistantAttachmentStore | undefined, expected: string | undefined,
+  signal: AbortSignal, current: () => boolean, reviewed: boolean,
+): ImageChatTurn {
+  const { name, ticket: t } = job;
+  let posted = false, accepted = false;
+  function check() {
+    if (signal.aborted || !current() || !active(t) || setup(t) ||
+        (!reviewed && t.services.assistant.settings().confirm === "always")) throw new Error(expired);
+  }
+  const tools: ToolDef[] = [{
+    name,
+    description: job.source ? "已选定本次原图。只提交用户的改图要求，不要指定文件或网址。" : "按用户要求生成一张图片。只提交原始绘图要求。",
+    input_schema: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"], additionalProperties: false },
+  }];
+  let deliveredAsset: Source | undefined;
+  return {
+    name, prompt: t.text, signal, check, tools,
+    accept(calls) {
+      const first = calls[0], input = first?.input;
+      if (accepted || calls.length !== 1 || first?.name !== name || !input || typeof input !== "object" ||
+          Object.keys(input).length !== 1 || !("prompt" in input) || typeof input.prompt !== "string" || !input.prompt.trim()) return false;
+      // The model doesn't own target selection, size, billing or the content sent to the image service.
+      first.input = { prompt: t.text };
+      accepted = true;
+      return true;
+    },
+    authorizePost() {
+      check();
+      if (!accepted || posted) throw new Error(expired);
+      posted = true;
+    },
+    ...(job.source ? { readSelectedImage() {
+      check();
+      const src = readSource(job, store);
+      if (!src || !expected || createHash("sha256").update(src.bytes).digest("hex") !== expected) throw new Error(chooseOne);
+      return src;
+    } } : {}),
+    receipt(items, error) {
+      const att = items[0];
+      if (!posted || error || items.length !== 1 || att?.kind !== "image" || att.pluginId !== PLUGIN ||
+          !ASSISTANT_MEDIA_ASSET_ID_RE.test(att.id) || !att.size) return failed;
+      deliveredAsset = { id: att.id, size: att.size, mime: att.mime, origin: "generated" };
+      return name === "image_edit" ? "改好了，下面是新图。" : "画好了，图片在下面。";
+    },
+    noteDelivered(item) {
+      if (deliveredAsset && item.attachments?.[0]?.id === deliveredAsset.id) {
+        delivered.set(item, { ticket: t, source: deliveredAsset });
+      }
+    },
+  };
+}
+
+export function takeImageChat(
+  items: AssistantItem[], user: AssistantItem | undefined, draftId: string,
+  store: AssistantAttachmentStore | undefined, signal: AbortSignal, current: () => boolean,
+): Note | ImageChatTurn | undefined {
+  if (!user) return;
+  const t = tickets.get(user);
+  tickets.delete(user);
+  if (!t) {
+    // An unbound queued/replayed confirmation cannot be forwarded to the model as fresh consent.
+    if (imageRequest(user.text, Boolean(user.attachments?.length)) && (user.attachments?.length ||
+        user.text === REVIEW_EDIT || user.text === REVIEW_GENERATE)) return { text: expired };
+    return;
+  }
+  if (user.text !== t.text || !current() || !active(t) || user !== items.at(-1)) return { text: expired };
+  const previous = items.at(-2), origin = items.at(-3);
+  if (t.request === "review") {
+    const action = origin && pending.get(origin);
+    if (origin) pending.delete(origin);
+    if (!action || user.attachments?.length || previous?.id !== action.draftId || previous.role !== "assistant" ||
+        t.text !== review(action.job.name) || !sameViewer(action.job.ticket, t) || !active(action.job.ticket) ||
+        origin?.text !== action.job.ticket.text) return { text: expired };
+    return setup(t) ?? executable(action.job, store, action.fingerprint, signal, current, true);
+  }
+  const needsSetup = setup(t);
+  if (needsSetup) return needsSetup;
+  if (t.text.length > MAX_IMAGE_PROMPT_CHARS) return { text: "绘图要求过长，请缩短后重发，避免丢失细节。" };
+  let source: Source | undefined;
+  if (t.request === "image_edit") {
+    const upload = user.attachments?.[0];
+    if (upload) {
+      if (user.attachments?.length !== 1 || upload.kind !== "image" || !ASSISTANT_ATTACHMENT_ID_RE.test(upload.id)) return { text: chooseOne };
+      source = { id: upload.id, mime: upload.mime, size: upload.size, origin: "upload" };
+    } else {
+      const original = previous && delivered.get(previous);
+      if (!original || !sameViewer(original.ticket, t)) return { text: chooseOne };
+      source = original.source;
+    }
+  }
+  const job: Job = { name: t.request, ticket: t, source };
+  const expected = fingerprint(job, store);
+  if (source && !expected) return { text: chooseOne };
+  if (source?.origin === "upload" || t.reviewRequired || t.services.assistant.settings().confirm === "always") {
+    pending.set(user, { job, draftId, fingerprint: expected });
+    const scope = source ? "原图和改图要求" : "绘图要求";
+    return { text: "将把" + scope + "交给已配置的图片服务，可能产生费用。回复“" + review(job.name) + "”后才会提交。" };
+  }
+  return executable(job, store, expected, signal, current, false);
+}

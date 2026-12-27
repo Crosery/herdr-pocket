@@ -1,18 +1,18 @@
 import {
   defineAssistantPlugin,
+  MAX_IMAGE_PROMPT_CHARS,
   type AssistantMediaKind,
   type AssistantPluginContext,
   type AssistantPluginDefinition,
   type AssistantPluginManifestV1,
 } from "../../../packages/protocol/src/pluginSdk.ts";
+import { callImageEndpoint, IMAGE_REQUEST_TIMEOUT_MS } from "./imageWire.ts";
 import manifestJson from "./manifest.json" with { type: "json" };
 
 export const manifest: AssistantPluginManifestV1 = manifestJson as AssistantPluginManifestV1;
 
-const MAX_PROMPT_CHARS = 2000;
 const DEFAULT_IMAGE_MODEL = "gpt-image-1";
 const DEFAULT_IMAGE_SIZE = "1024x1024";
-const IMAGE_REQUEST_TIMEOUT_MS = 45_000;
 
 const STYLE_TEMPLATES: Readonly<Record<string, { cue: string; negative: string; size: string }>> = {
   illustration: {
@@ -74,153 +74,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
 }
 
-function base64ToBytes(b64: string): Uint8Array {
-  const clean = b64.replace(/^data:[^;,]+;base64,/i, "").replace(/\s+/g, "");
-  return new Uint8Array(Buffer.from(clean, "base64"));
-}
-
-async function extractImageFromResponse(
-  payload: Record<string, unknown>,
-  ctx: AssistantPluginContext,
-): Promise<{ bytes: Uint8Array; mimeType: string; revisedPrompt?: string }> {
-  const dataArr = Array.isArray(payload.data) ? (payload.data as Array<Record<string, unknown>>) : null;
-  const firstItem = dataArr?.[0] ?? payload;
-  const revisedPrompt =
-    typeof firstItem.revised_prompt === "string" ? firstItem.revised_prompt : undefined;
-
-  const b64 =
-    (typeof firstItem.b64_json === "string" && firstItem.b64_json) ||
-    (typeof firstItem.imageBase64 === "string" && firstItem.imageBase64) ||
-    (typeof firstItem.base64 === "string" && firstItem.base64) ||
-    (typeof payload.b64_json === "string" && payload.b64_json) ||
-    (typeof payload.imageBase64 === "string" && payload.imageBase64);
-
-  if (b64) {
-    const mimeType =
-      (typeof firstItem.mime_type === "string" && firstItem.mime_type) ||
-      (typeof firstItem.mimeType === "string" && firstItem.mimeType) ||
-      (typeof payload.mimeType === "string" && payload.mimeType) ||
-      "image/png";
-    return { bytes: base64ToBytes(b64), mimeType, revisedPrompt };
-  }
-
-  // Gemini generateContent inlineData response shape
-  const candidates = Array.isArray(payload.candidates)
-    ? (payload.candidates as Array<Record<string, unknown>>)
-    : [];
-  for (const cand of candidates) {
-    const content = cand.content as { parts?: Array<Record<string, unknown>> } | undefined;
-    for (const part of content?.parts ?? []) {
-      const inline = (part.inlineData ?? part.inline_data) as
-        | { data?: string; mimeType?: string; mime_type?: string }
-        | undefined;
-      if (inline?.data) {
-        return {
-          bytes: base64ToBytes(inline.data),
-          mimeType: inline.mimeType || inline.mime_type || "image/png",
-          revisedPrompt,
-        };
-      }
-    }
-  }
-
-  const imageUrl =
-    (typeof firstItem.url === "string" && firstItem.url) ||
-    (typeof payload.url === "string" && payload.url);
-  if (imageUrl) {
-    const downloaded = await ctx.fetchSafe(imageUrl, { method: "GET", timeoutMs: IMAGE_REQUEST_TIMEOUT_MS });
-    if (!downloaded.ok) {
-      throw new Error(`拉取生成图片失败（HTTP ${downloaded.status}）`);
-    }
-    const bytes = await downloaded.bytes();
-    const mimeType = downloaded.contentType.split(";")[0]?.trim() || "image/png";
-    return { bytes, mimeType, revisedPrompt };
-  }
-
-  throw new Error("生图服务返回结果中缺少图片数据（b64_json / inlineData / url）");
-}
-
-async function callImageEndpoint(
-  ctx: AssistantPluginContext,
-  opts: {
-    mode: "generate" | "edit";
-    prompt: string;
-    size: string;
-    model?: string;
-    aspectRatio?: string;
-    style?: string;
-    referenceDataUri?: string;
-  },
-): Promise<{ bytes: Uint8Array; mimeType: string; revisedPrompt?: string; model: string; provider: string }> {
-  const provider = resolveProvider(ctx);
-  const baseUrl = trimBaseUrl(ctx.getConfig("baseUrl"));
-  const apiKey = ctx.getSecret("apiKey")?.trim() ?? "";
-  const model =
-    (typeof opts.model === "string" && opts.model.trim()) ||
-    (typeof ctx.getConfig("model") === "string" && String(ctx.getConfig("model")).trim()) ||
-    DEFAULT_IMAGE_MODEL;
-
-  if (!baseUrl || !apiKey) {
-    throw new Error("NEEDS_CONFIG: 请先在插件中心填写「AI 生图」的服务地址与 API 密钥");
-  }
-
-  let endpoint = "";
-  let headers: Record<string, string> = { "content-type": "application/json" };
-  let body: Record<string, unknown> = {};
-
-  if (provider === "gemini") {
-    endpoint = `${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    headers["x-goog-api-key"] = apiKey;
-    const parts: Array<Record<string, unknown>> = [{ text: opts.prompt }];
-    if (opts.referenceDataUri) {
-      const m = /^data:([^;,]+);base64,(.+)$/i.exec(opts.referenceDataUri);
-      if (m) {
-        parts.push({ inlineData: { mimeType: m[1], data: m[2] } });
-      }
-    }
-    body = {
-      contents: [{ role: "user", parts }],
-      generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
-    };
-  } else if (provider === "custom_http") {
-    endpoint = opts.mode === "edit" ? `${baseUrl}/edit` : baseUrl;
-    headers.authorization = `Bearer ${apiKey}`;
-    body = {
-      model,
-      mode: opts.mode,
-      prompt: opts.prompt,
-      size: opts.size,
-      ...(opts.aspectRatio ? { aspectRatio: opts.aspectRatio } : {}),
-      ...(opts.style ? { style: opts.style } : {}),
-      ...(opts.referenceDataUri ? { image: opts.referenceDataUri } : {}),
-    };
-  } else {
-    endpoint = opts.mode === "edit" ? `${baseUrl}/images/edits` : `${baseUrl}/images/generations`;
-    headers.authorization = `Bearer ${apiKey}`;
-    body = {
-      model,
-      prompt: opts.prompt,
-      size: opts.size,
-      response_format: "b64_json",
-      ...(opts.aspectRatio ? { aspect_ratio: opts.aspectRatio } : {}),
-      ...(opts.style ? { style: opts.style } : {}),
-      ...(opts.referenceDataUri ? { image: opts.referenceDataUri } : {}),
-    };
-  }
-
-  const res = await ctx.fetchSafe(endpoint, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    timeoutMs: IMAGE_REQUEST_TIMEOUT_MS,
-  });
-  if (!res.ok) {
-    const errBody = (await res.text()).slice(0, 200);
-    throw new Error(`AI 生图请求失败（HTTP ${res.status}）：${errBody}`);
-  }
-  const parsed = await res.json<Record<string, unknown>>();
-  const extracted = await extractImageFromResponse(parsed, ctx);
-  return { ...extracted, model, provider };
+function withStyle(prompt: string, style: string | undefined, ctx: AssistantPluginContext) {
+  // Send style as prompt content, not as an unsupported provider-specific flag.
+  if (!style || ctx.getConfig("provider") === "custom_http" || !Object.hasOwn(STYLE_TEMPLATES, style)) return prompt;
+  return prompt + "\n" + STYLE_TEMPLATES[style]!.cue;
 }
 
 export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
@@ -248,30 +105,30 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
       },
       examples: ["画一张柔和樱花粉风格的白色小羊喝咖啡插画"],
       async execute(input, ctx) {
-        const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, MAX_PROMPT_CHARS) : "";
+        const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, MAX_IMAGE_PROMPT_CHARS) : "";
         if (!prompt) throw new Error("需要提供生图描述 prompt");
         const size = typeof input.size === "string" && input.size.trim() ? input.size.trim() : DEFAULT_IMAGE_SIZE;
         const aspectRatio = typeof input.aspectRatio === "string" ? input.aspectRatio.trim() : undefined;
         const style = typeof input.style === "string" ? input.style.trim() : undefined;
 
-        let referenceDataUri: string | undefined;
+        let source: { bytes: Uint8Array; mimeType: string } | undefined;
         const refId = typeof input.referenceAssetId === "string" ? input.referenceAssetId.trim() : "";
         if (refId) {
           const refAsset = await ctx.getMediaAsset(refId);
           if (!refAsset) {
             throw new Error(`未找到参考图资产：${refId}`);
           }
-          referenceDataUri = `data:${refAsset.record.mimeType};base64,${bytesToBase64(refAsset.bytes)}`;
+          source = { bytes: refAsset.bytes, mimeType: refAsset.record.mimeType };
         }
 
         const result = await callImageEndpoint(ctx, {
           mode: "generate",
-          prompt,
+          prompt: withStyle(prompt, style, ctx),
           size,
           model: typeof input.model === "string" ? input.model.trim() : undefined,
           aspectRatio,
           style,
-          referenceDataUri,
+          source,
         });
 
         const mediaKind: AssistantMediaKind = input.kind === "sticker" ? "sticker" : "image";
@@ -287,6 +144,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         const asset = await ctx.saveMediaAsset({
           bytes: result.bytes,
           mimeType: result.mimeType,
+          width: result.width, height: result.height,
           kind: mediaKind,
           label,
           caption,
@@ -294,8 +152,6 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
           metadata: {
             provider: result.provider,
             model: result.model,
-            prompt,
-            ...(result.revisedPrompt ? { revisedPrompt: result.revisedPrompt } : {}),
             ...(refId ? { referenceAssetId: refId } : {}),
           },
         });
@@ -346,18 +202,24 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         required: ["prompt"],
       },
       async execute(input, ctx) {
-        const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, MAX_PROMPT_CHARS) : "";
+        const prompt = typeof input.prompt === "string" ? input.prompt.trim().slice(0, MAX_IMAGE_PROMPT_CHARS) : "";
         if (!prompt) throw new Error("需要提供改图指令 prompt");
 
         const assetId = typeof input.assetId === "string" ? input.assetId.trim() : "";
         const imageUrl = typeof input.imageUrl === "string" ? input.imageUrl.trim() : "";
-        if (!assetId && !imageUrl) {
+        if (assetId && imageUrl) throw new Error("请只选择一个改图来源");
+        if (ctx.readSelectedImage && (assetId || imageUrl)) throw new Error("本次不能更换原图");
+        if (!ctx.readSelectedImage && !assetId && !imageUrl) {
           throw new Error("请提供源图 assetId 或公开 imageUrl");
         }
 
         let sourceBytes: Uint8Array;
         let sourceMime = "image/png";
-        if (assetId) {
+        if (ctx.readSelectedImage) {
+          const selected = ctx.readSelectedImage();
+          sourceBytes = selected.bytes;
+          sourceMime = selected.mimeType;
+        } else if (assetId) {
           const found = await ctx.getMediaAsset(assetId);
           if (!found) throw new Error(`未找到源图资产：${assetId}`);
           sourceBytes = found.bytes;
@@ -371,15 +233,15 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
 
         const size = typeof input.size === "string" && input.size.trim() ? input.size.trim() : DEFAULT_IMAGE_SIZE;
         const style = typeof input.style === "string" ? input.style.trim() : undefined;
-        const referenceDataUri = `data:${sourceMime};base64,${bytesToBase64(sourceBytes)}`;
+        const source = { bytes: sourceBytes, mimeType: sourceMime };
 
         const result = await callImageEndpoint(ctx, {
           mode: "edit",
-          prompt,
+          prompt: withStyle(prompt, style, ctx),
           size,
           model: typeof input.model === "string" ? input.model.trim() : undefined,
           style,
-          referenceDataUri,
+          source,
         });
 
         const label =
@@ -388,13 +250,13 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
         const asset = await ctx.saveMediaAsset({
           bytes: result.bytes,
           mimeType: result.mimeType,
+          width: result.width, height: result.height,
           kind: "image",
           label,
           tags: tags.length > 0 ? tags : ["edited"],
           metadata: {
             provider: result.provider,
             model: result.model,
-            prompt,
             ...(assetId ? { sourceAssetId: assetId } : {}),
           },
         });
@@ -484,8 +346,8 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
   promptHint(ctx) {
     const ready = Boolean(trimBaseUrl(ctx.getConfig("baseUrl")) && ctx.getSecret("apiKey"));
     return ready
-      ? "image_generate / image_edit / image_prompt_refine（AI 生图已就绪：生成结果会自动入库并返回 assetId，可直接供 video_generate 与 sticker_studio 联动复用）"
-      : "image_prompt_refine（AI 生图尚未填写 API 密钥，可先用 image_prompt_refine 润色提示词并提醒主人在插件中心补充参数）";
+      ? "image_generate / image_edit / image_prompt_refine（图片参数已填，未联网验证。只有收到 assetId 并附图才算出图，润色提示词不算出图）"
+      : "image_prompt_refine（仅润色提示词，不能出图。要出图请引导到插件中心密封填写参数，勿在聊天索取密钥）";
   },
   healthCheck(ctx) {
     const baseUrl = trimBaseUrl(ctx.getConfig("baseUrl"));
@@ -500,7 +362,7 @@ export const plugin: AssistantPluginDefinition = defineAssistantPlugin({
     return {
       ok: true,
       state: "ready",
-      message: `已就绪（${resolveProvider(ctx)} · ${(ctx.getConfig("model") as string) || DEFAULT_IMAGE_MODEL}）`,
+      message: `参数已填写，未联网验证（${resolveProvider(ctx)} · ${(ctx.getConfig("model") as string) || DEFAULT_IMAGE_MODEL}）`,
     };
   },
 });

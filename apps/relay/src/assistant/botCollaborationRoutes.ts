@@ -68,7 +68,7 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
       const request = await body();
       if (roomFilter !== undefined && request.roomId !== roomFilter) forbidden("房间标识不符");
       // The runtime rebuilds the request from validated inputs; status, sequence and run ids never come from clients.
-      return ok({ handoff: runtime.dispatchBotHandoff(request as unknown as BotHandoffRequest) }, 201);
+      return ok({ handoff: runtime.dispatchBotHandoff(request as unknown as BotHandoffRequest, deps.authorized) }, 201);
     }
     return badMethod();
   }
@@ -92,6 +92,7 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
       return ok({ room, messages: message ? [message] : [], hasMore: false });
     }
     const page = runtime.store.messagePage(roomId, messageCursor(query), MAX_PROJECT_BOT_BODY_BYTES);
+    if (action === "messages" && !query.has("beforeSequence")) page.liveReplies = runtime.liveReplies(page.room);
     // Preserve the legacy collection query but never reload every room on a single-room poll.
     return ok(child ? page : { rooms: runtime.store.listRooms(filter), ...page });
   }

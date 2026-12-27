@@ -26,6 +26,7 @@ import {
   PLUGIN_MODEL_FETCH_TIMEOUT_MS,
   classifyPluginModelCapabilities,
   getOfficialAssistantPluginMeta,
+  imageApiRoot,
   sanitizeSafePluginModelId,
   sanitizeSafePromptText,
   type PluginModelCatalogSnapshot,
@@ -102,6 +103,19 @@ function buildModelsCandidateUrls(baseUrl: string, provider: string): string[] {
     }
   } catch { /* syntax checked downstream */ }
   return [`${clean}/models`];
+}
+
+function imageCatalogUrls(base: string, provider: string, inherited: boolean): string[] {
+  // Never try alternative paths with the assistant's credentials. Keep the
+  // older, explicit catalog-only /models input and 404 fallback for bare hosts.
+  try {
+    const canonical = imageApiRoot(base, provider) + "/models";
+    if (inherited) return [canonical];
+    if (/\/models$/i.test(base)) return [base];
+    return new URL(base).pathname === "/" ? [canonical, base + "/models"] : [canonical];
+  } catch {
+    throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "图片服务地址格式无效");
+  }
 }
 
 function extractRawUpstreamEntries(payload: unknown): Array<{ id: string; label?: string; geminiMethods?: string[] }> {
@@ -412,6 +426,9 @@ export class PluginModelCatalogService {
     try { url = new URL(baseUrl); } catch { return; }
     if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(baseUrl) ||
         trimBaseUrl(url.href) !== baseUrl || baseUrl.includes(apiKey) || baseUrl.includes(encodeURIComponent(apiKey))) return;
+    if (pluginId === "image-gen") {
+      try { return { creds, selected, endpoint: imageApiRoot(baseUrl, provider) + "/models" }; } catch { return; }
+    }
     const suffix = provider === "gemini" && !baseUrl.endsWith("/v1beta") ? "/v1beta/models" : "/models";
     return { creds, selected, endpoint: baseUrl + suffix };
   }
@@ -487,7 +504,9 @@ export class PluginModelCatalogService {
     const headers: Record<string, string> = creds.provider === "gemini"
       ? { "x-goog-api-key": creds.apiKey }
       : { Authorization: `Bearer ${creds.apiKey}` };
-    const candidates = creds.inherited
+    const candidates = pluginId === "image-gen" && creds.provider !== "custom_http"
+      ? imageCatalogUrls(creds.baseUrl, creds.provider, !!creds.inherited)
+      : creds.inherited
       ? [creds.baseUrl + (creds.provider === "gemini" ? "/v1beta/models" : "/models")]
       : buildModelsCandidateUrls(creds.baseUrl, creds.provider);
     if (candidates.length === 0) throw new PluginModelFetchError(HTTP_BAD_REQUEST, "bad_request", "服务地址格式无效");

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
-import { HANDOFF_MAX_PACKET_CHARS, HANDOFF_MESSAGE_PREFIX } from "./contextHandoff.ts";
+import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
+export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -403,110 +404,6 @@ export function buildAcpSystemWithRelayToolProtocol(
   ].join("\n");
 }
 
-function renderMessageContentText(content: Msg["content"]): string {
-  if (typeof content === "string") return content;
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block.type === "text") {
-      if (block.text.trim()) parts.push(block.text.trim());
-    } else if (block.type === "tool_result") {
-      const status = block.is_error ? "ERROR" : "OK";
-      parts.push(`[工具返回 ${block.tool_use_id} (${status})]\n${block.content}`);
-    } else if (block.type === "tool_use") {
-      parts.push(`[已请求工具 ${block.name}] ${JSON.stringify(block.input ?? {})}`);
-    } else if (block.type === "image") {
-      parts.push(`[附带截图 ${block.mimeType}]`);
-    }
-  }
-  return parts.join("\n\n");
-}
-
-/** Max character budget for preserved Handoff Packet messages inside cold-start ACP prompts. */
-const ACP_HANDOFF_HISTORY_BUDGET_CHARS = HANDOFF_MAX_PACKET_CHARS + 200;
-
-export function formatAcpRoundPrompt(
-  messages: readonly Msg[],
-  round: number,
-  toolChoice?: "auto" | "none",
-  opts?: {
-    statefulSession?: boolean;
-    forceNewSession?: boolean;
-    senderDeviceContext?: string;
-    volatileContext?: string;
-    disableNativeTools?: boolean;
-  },
-): string {
-  if (messages.length === 0) return "";
-  const latest = messages[messages.length - 1]!;
-  const latestText = renderMessageContentText(latest.content);
-  const latestHasToolResult =
-    Array.isArray(latest.content) && latest.content.some((b) => b.type === "tool_result");
-  const isToolContinuation = round > 0 && (latestHasToolResult || toolChoice === "none");
-  const includeHistoryContext = (!isToolContinuation || opts?.forceNewSession === true) && !opts?.statefulSession;
-
-  const buildHistoryPrefix = (): string => {
-    if (!includeHistoryContext || messages.length <= 1) return "";
-    const allPrior = messages.slice(0, messages.length - 1);
-    // Explicitly locate the most recent structured Handoff Packet so it is NEVER dropped when
-    // messages.length >= 8 and NEVER truncated from 3,600 chars down to 1,200 chars.
-    let handoffIdx = -1;
-    for (let i = allPrior.length - 1; i >= 0; i -= 1) {
-      const txt = renderMessageContentText(allPrior[i]!.content).trim();
-      if (txt.startsWith(HANDOFF_MESSAGE_PREFIX)) {
-        handoffIdx = i;
-        break;
-      }
-    }
-    const recentWindowStart = Math.max(0, allPrior.length - 6);
-    const historyLines: string[] = [];
-    if (handoffIdx >= 0) {
-      const handoffMsg = allPrior[handoffIdx]!;
-      const renderedHandoff = clip(
-        renderMessageContentText(handoffMsg.content).trim(),
-        ACP_HANDOFF_HISTORY_BUDGET_CHARS,
-      );
-      if (renderedHandoff) {
-        historyLines.push(`${handoffMsg.role === "user" ? "用户" : "小羊"}:\n${renderedHandoff}`);
-      }
-    }
-    for (let i = recentWindowStart; i < allPrior.length; i += 1) {
-      if (i === handoffIdx) continue;
-      const m = allPrior[i]!;
-      const raw = renderMessageContentText(m.content).trim();
-      if (!raw) continue;
-      const rendered = clip(raw, raw.startsWith(HANDOFF_MESSAGE_PREFIX) ? ACP_HANDOFF_HISTORY_BUDGET_CHARS : 1200);
-      historyLines.push(`${m.role === "user" ? "用户" : "小羊"}:\n${rendered}`);
-    }
-    if (!historyLines.length) return "";
-    return `[近期对话上下文]\n${historyLines.join("\n\n")}\n\n`;
-  };
-
-  if (!isToolContinuation) {
-    const volatileTrim = opts?.volatileContext?.trim() ?? "";
-    const senderTrim = opts?.senderDeviceContext?.trim() ?? "";
-    const volatilePrefix = volatileTrim ? `${volatileTrim}\n\n` : "";
-    const senderPrefix = senderTrim && !volatileTrim.includes(senderTrim) ? `${senderTrim}\n\n` : "";
-    const historyPrefix = buildHistoryPrefix();
-    if (!historyPrefix) return `${volatilePrefix}${senderPrefix}${latestText}`;
-    return `${historyPrefix}${volatilePrefix}[当前用户消息]\n${senderPrefix}${latestText}`;
-  }
-
-  const isolateNative = opts?.disableNativeTools !== false;
-  const suffix =
-    toolChoice === "none"
-      ? isolateNative
-        ? "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，禁止调用内置 Shell/Bash/文件工具，也不要再输出 tool_calls JSON。"
-        : "\n\n请基于以上工具执行结果直接用自然中文给出最终回复，不要再输出 tool_calls JSON。"
-      : isolateNative
-        ? "\n\n禁止调用内置 Shell/Bash/文件/搜索工具（严禁执行 true/grep 等命令）。如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。"
-        : "\n\n如需继续调用中枢工具，请直接以纯文本输出 {\"tool_calls\":[...]} JSON；若已完成核查或操作，请直接用自然中文回复用户。";
-  const historyPrefix = buildHistoryPrefix();
-  if (historyPrefix) {
-    return `${historyPrefix}[当前工具执行结果]\n${latestText}${suffix}`;
-  }
-  return `${latestText}${suffix}`;
-}
-
 function normalizeAcpToolStatus(raw?: string): AssistantTraceStep["status"] {
   const s = (raw ?? "").trim().toLowerCase();
   if (s === "completed" || s === "done" || s === "ok" || s === "succeeded" || s === "success") {
@@ -787,6 +684,9 @@ function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string):
   if (reason === "auth_required") {
     return `本地智能体 ${harness} 尚未登录，请先在终端完成登录后重试（auth_required）`;
   }
+  if (reason === "resume_failed") {
+    return "本地会话未能恢复，尚未发送这条消息。请检查本地智能体状态后重试（resume_failed）";
+  }
   if (reason === "harness_unavailable") {
     return `当前电脑未检测到可用的 ${harness} 程序（harness_unavailable）`;
   }
@@ -965,6 +865,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       volatileContext: currentRound === 0 || forceNewSession ? volatileContext : undefined,
       disableNativeTools,
     });
+    const recoveryContext = buildAcpRecoveryContext(req.messages, currentRound, req.toolChoice, statefulSession, forceNewSession);
     const promptImages = extractAcpPromptImages(req.messages, forceNewSession ? 0 : currentRound, { statefulSession });
     const allowedNames = new Set(req.tools.map((t) => t.name));
 
@@ -1062,6 +963,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           sessionKey: deps.sessionKey,
           streamId,
           prompt,
+          ...(recoveryContext ? { recoveryContext } : {}),
           ...(promptImages.length > 0 ? { images: promptImages } : {}),
           system: systemWithTools,
           harness: cfg.harness,
@@ -1222,7 +1124,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const primaryFailureReason = res.reason ?? res.fallbackReason ?? res.error ?? "unavailable";
     const isStaleTimeoutFailure =
       primaryFailureReason === "first_token_timeout" || primaryFailureReason === "timeout";
-    if (isStaleTimeoutFailure || primaryFailureReason === "process_exit") {
+    if (isStaleTimeoutFailure || primaryFailureReason === "process_exit" || primaryFailureReason === "resume_failed") {
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
     }
 

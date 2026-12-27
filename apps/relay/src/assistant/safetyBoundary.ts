@@ -591,6 +591,47 @@ export class RuntimeVaultInjector {
     return out;
   }
 
+  /**
+   * A partial result may end anywhere inside a secret. Only release a prefix whose
+   * remaining suffix cannot grow into one. Keep sealed records, not plaintext, for
+   * the in-flight request so rotating a key cannot unmask a previously hidden value.
+   */
+  roomOutputFilter(): (text: string, partial: boolean) => string {
+    const records = new Set(this.sealedSecrets.values());
+    return (text, partial) => {
+      for (const record of this.sealedSecrets.values()) records.add(record);
+      if (!records.size || !text) return text;
+      const secrets: string[] = [];
+      for (const record of records) {
+        const value = this.sealer.open(record);
+        if (value === undefined) return ""; // unreadable vault: fail closed
+        secrets.push(value);
+      }
+      const variants = buildSecretVariants(secrets);
+      let end = text.length;
+      if (partial) {
+        for (const variant of variants) {
+          // Scan the bounded preview, not the (potentially much larger) secret.
+          const start = Math.max(0, text.length - variant.length + 1);
+          for (let i = text.indexOf(variant[0]!, start); i >= 0 && i < end; i = text.indexOf(variant[0]!, i + 1)) {
+            if (variant.startsWith(text.slice(i))) { end = i; break; }
+          }
+        }
+        // A held suffix may overlap an earlier complete secret. Do not release
+        // that secret's leading fragment on the other side of the cut.
+        if (end < text.length) {
+          for (const variant of variants) {
+            const at = text.indexOf(variant, Math.max(0, end - variant.length + 1));
+            if (at >= 0 && at < end) end = at;
+          }
+        }
+      }
+      let visible = text.slice(0, end);
+      for (const variant of variants) visible = visible.split(variant).join(REDACTED_SECRET_MARKER);
+      return visible;
+    };
+  }
+
   /** Type-preserving, cycle-safe bidirectional secret scrubber across strings, Buffers, objects, and Errors (`cause` + custom props). */
   redactValue<T>(value: T, extraSecrets: readonly string[] = []): T {
     const variants = buildSecretVariants(this.allActivePlainSecrets(extraSecrets));

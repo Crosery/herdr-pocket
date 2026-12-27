@@ -19,7 +19,9 @@ import type { Store } from "../store.ts";
 import type { Sealer } from "./configstore.ts";
 import { EventHooksStore } from "./eventHooks.ts";
 import type { Llm, ToolDef } from "./llm.ts";
+import { directProgress, projectReadTools, resolveProjectRead } from "./projectProgress.ts";
 import { directSystem, subagentMessages } from "./roomContext.ts";
+import { markRoomProjectRead, roomTextStream } from "./botRoomLive.ts";
 import {
   RuntimeVaultInjector,
   SafetyApprovalStore,
@@ -219,6 +221,13 @@ export function createLlmSubagentRunner(
 ): SubagentRunnerFn {
   return async (job, signal, reportProgress) => {
     if (signal.aborted) throw new Error("cancelled");
+    const progress = directProgress(job);
+    if (progress) {
+      markRoomProjectRead(job);
+      reportProgress("reading_project");
+      const answer = await progress;
+      return { status: "completed", summary: answer, output: answer };
+    }
     const llm = getLlm();
     if (!llm) {
       return {
@@ -229,17 +238,24 @@ export function createLlmSubagentRunner(
     }
     reportProgress("thinking", SUBAGENT_PROGRESS_STARTED_PCT);
     const direct = directSystem(job);
+    const tools = direct ? projectReadTools(job) : [];
+    const preview = roomTextStream(job, vault);
     const res = await llm({
+      ...(preview ? { onText: preview.onText, onAttemptStart: preview.reset, requireFinalEvent: true } : {}),
       system: direct ??
         "你是 Herdr Pocket 主助理派发的独立后台子任务执行器。仅针对给定任务输出简明、严谨、可直接交给主助理汇总的结论；严禁编造事实或执行未授权外部写操作。",
       messages: subagentMessages(job),
-      tools: [],
-      toolChoice: "none",
+      tools,
+      toolChoice: tools.length ? "auto" : "none",
       maxTokens: SUBAGENT_LLM_MAX_TOKENS,
       signal,
     });
     if (signal.aborted) throw new Error("cancelled");
-    if (direct && (res.stopReason === "max_tokens" || res.stopReason === "length" || res.stopReason === "tool_use"
+    if (tools.length) {
+      const receipt = await resolveProjectRead(job, res);
+      if (receipt) return receipt;
+    }
+    if ((direct || preview) && (res.stopReason !== "end_turn" && res.stopReason !== "stop" && res.stopReason !== "stop_sequence"
       || res.content.some(block => block.type === "tool_use" || block.type === "tool_result"))) {
       return { status: "blocked", summary: "这次未收到完整的文字答复，请重新发送。", blockerReason: "incomplete_direct_answer" };
     }
@@ -248,7 +264,7 @@ export function createLlmSubagentRunner(
       .map((b) => b.text)
       .join("\n")
       .trim();
-    const cleanText = vault.redactString(rawText);
+    const cleanText = preview ? preview.final(rawText) : vault.redactString(rawText);
     if (!cleanText) {
       return {
         status: "blocked",

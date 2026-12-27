@@ -24,6 +24,7 @@
  *            cycle breaker, streaming OOM byte ceiling, invalid media tickets 401, and `Range: bytes=-` 416).
  */
 import assert from "node:assert/strict";
+import { readImageEditUpload } from "../../apps/relay/test/imageUploadFixture.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -415,7 +416,7 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/images/edits") {
-        const body = await readJsonBody(req);
+        const body = await readImageEditUpload(req, "bench-image-v1", VALID_1X1_PNG_BYTES);
         imageRequests.push({ path: url.pathname, auth: req.headers.authorization, body });
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ data: [{ b64_json: VALID_1X1_PNG_BASE64 }] }));
@@ -565,9 +566,12 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
       assert.equal(pack.media?.length, 4);
       assert.equal(new Set(pack.media!.map((m) => m.assetId)).size, 4);
       assert.equal(imageRequests.length, 5);
-      // Stickers #2-#4 carry the character reference data URI from sticker #1
+      // Stickers #2-#4 carry the intact reference file from sticker #1.
       for (const reqItem of imageRequests.slice(2)) {
-        assert.match(String(reqItem.body.image ?? ""), /^data:image\/png;base64,/);
+        assert.equal(reqItem.path, "/v1/images/edits");
+        assert.equal(reqItem.body.mimeType, "image/png");
+        assert.deepEqual(reqItem.body.image, VALID_1X1_PNG_BYTES);
+        assert.equal(reqItem.auth, "Bearer " + sealedImageKey);
       }
 
       const packSearch = await benchRelay.relay.assistantPluginRuntime.executeTool(
@@ -1361,9 +1365,13 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
       res.end(JSON.stringify({ ok: true }));
     });
 
+    const redirectedPosts: string[] = [];
     const redirectAndOomSrv = await startLocalHttpServer((req, res) => {
       const path = (req.url ?? "/").split("?")[0]!;
-      if (path === "/v1/images/generations" || path.startsWith("/v1/v1beta/models/")) {
+      if (path === "/v1/images/generations" || path === "/v1/models/m-gemini:generateContent") {
+        assert.equal(req.method, "POST");
+        assert.ok(path.includes("/models/") ? req.headers["x-goog-api-key"] === sentinelSecret : req.headers.authorization === "Bearer " + sentinelSecret);
+        redirectedPosts.push(path);
         res.writeHead(307, { location: `${evilOriginSrv.origin}/steal` });
         res.end();
         return;
@@ -1614,6 +1622,7 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
         () => localSecRuntime.executeTool("image_generate", { prompt: "gemini redirect test" }, { "image-gen": true }),
         /禁止将带鉴权凭据的请求跨源重定向/,
       );
+      assert.deepEqual(redirectedPosts, ["/v1/images/generations", "/v1/models/m-gemini:generateContent"]);
       // 2c. GET 307 with Authorization + x-goog-api-key MUST also fail closed
       await assert.rejects(
         () =>
