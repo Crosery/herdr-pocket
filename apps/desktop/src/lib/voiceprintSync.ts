@@ -46,6 +46,7 @@ export async function pullVoiceprintFromRelay(): Promise<VoiceAiState | null> {
   const ep = relayEndpoint();
   if (!ep) return null;
   const res = await fetch(ep.url, {
+    cache: "no-store",
     headers: { Authorization: `Bearer ${ep.token}` },
   });
   if (!res.ok) return null;

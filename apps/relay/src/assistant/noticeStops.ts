@@ -1,5 +1,5 @@
 import {
-  isQuotaOrRateLimitErrorText, isSubagentLikeAgent, noticeCompletionMember, noticeIdentity,
+  isQuotaOrRateLimitErrorText, isSubagentLikeAgent, isWorkCompletionTurn, noticeCompletionMember, noticeIdentity,
   type Agent, type AgentStatus, type NoticeCompletionMember,
 } from "@herdr-pocket/protocol";
 import { hashWakeContent } from "./quietRuns.ts";
@@ -122,9 +122,13 @@ export class NoticeRuns {
       const last = this.entries.get(a.key);
       const prev = last?.owner === stamp ? last : undefined;
       const sameTurn = prev && a.turn === prev.turn;
+      // Only a direct working → done edge may carry work across an hc
+      // counter increment. Subsequent snapshots identify the new stop exactly.
+      const carryRun = prev?.status === "working" && a.status === "done"
+        ? isWorkCompletionTurn(prev.turn, a) : sameTurn;
       const becameErrored = Boolean(a.errored && !prev?.errored);
       const current: Observation = { owner: stamp, turn: a.turn, status: a.status,
-        errored: Boolean(a.errored), since: sameTurn ? prev.since : undefined };
+        errored: Boolean(a.errored), since: carryRun ? prev?.since : undefined };
       if (a.status === "working") {
         const continuing = sameTurn && prev.status === "working" && prev.work;
         current.work = continuing || {
@@ -136,7 +140,7 @@ export class NoticeRuns {
         if (!continuing) current.since = prev ? now : instant(a.statusSince) ?? now;
       } else if (a.status === "done" || a.status === "idle" || a.status === "blocked") {
         current.lease = prev?.lease && matches(prev.lease, a) ? prev.lease :
-          stopLease(a, stamp, sameTurn ? prev.work : undefined, now);
+          stopLease(a, stamp, carryRun ? prev?.work : undefined, now);
         // A host may enrich the same stop after publishing its status. A
         // later rename cannot undo positive child evidence on that lease.
         if (!current.lease.member.isSubagent && isSubagentLikeAgent(a)) this.identifiedWorkers.add(current.lease);

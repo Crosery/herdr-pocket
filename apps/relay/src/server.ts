@@ -144,15 +144,15 @@ import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assista
 import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
 import {
   ASSISTANT_ATTACHMENT_ID_RE,
-  ASSISTANT_ATTACHMENT_SECURITY_HEADERS,
   AssistantAttachmentError,
   AssistantAttachmentStore,
 } from "./assistant/attachments.ts";
-import { ASSISTANT_MEDIA_SECURITY_HEADERS, AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
+import { PRIVATE_MEDIA_HEADERS } from "./assistant/privateMediaHeaders.ts";
+import { AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
 import { PluginCapabilityLearner } from "./assistant/pluginCapabilityLearner.ts";
 import { PluginModelCatalogService } from "./assistant/pluginModelCatalog.ts";
 import { handlePluginSetupRoutes } from "./assistant/pluginSetupRoutes.ts";
-import { registerPluginChat } from "./assistant/pluginChatSetup.ts";
+import { registerDirectChat } from "./assistant/directOwnerChat.ts";
 import { handlePluginModelRoutes } from "./assistant/pluginModelRoutes.ts";
 import type { OutboundChannelAdapter } from "./assistant/outboundGateway.ts";
 import { resolveVerifiedAssistantSourceDevice } from "./assistant/sourceDevice.ts";
@@ -275,6 +275,8 @@ export interface RelayOptions {
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn; githubOAuthClientId?: string; connectorQuickAuthFetch?: typeof fetch; connectorQuickAuthLookup?: LookupFn; connectorQuickAuthPollIntervalMs?: number;
   socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
   pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
+  /** Isolated SDK transport for integration tests, never read from settings or the environment. */
+  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> };
 }
 
 interface Conn {
@@ -569,10 +571,7 @@ export class Relay {
     const total = found.bytes.length;
     const baseHeaders: Record<string, string | number> = {
       "Content-Type": found.record.mimeType,
-      "Content-Security-Policy": ASSISTANT_MEDIA_SECURITY_HEADERS.csp,
-      "X-Content-Type-Options": ASSISTANT_MEDIA_SECURITY_HEADERS.noSniff,
-      "Cache-Control": viaTicket ? "private, no-store" : ASSISTANT_MEDIA_SECURITY_HEADERS.cacheControl,
-      "Referrer-Policy": "no-referrer",
+      ...PRIVATE_MEDIA_HEADERS,
       "Accept-Ranges": "bytes",
       ...(viaTicket && found.record.mimeType === "image/svg+xml"
         ? { "Content-Disposition": `attachment; filename="${found.record.assetId}.svg"` }
@@ -751,18 +750,17 @@ export class Relay {
       store: this.store, memoryStore: this.memoryMesh, log: this.log,
       getDefaultModel: (pluginId) => { const m = this.config.getEffectivePluginConfig(pluginId).values.model; return typeof m === "string" ? m : undefined; },
     });
+    const getPluginConfig = (id: string) => this.config.getEffectivePluginConfig(id);
     this.assistantPluginRuntime = new AssistantPluginRuntime({
-      mediaStore: this.assistantMediaStore, getPluginConfig: (pluginId) => this.config.getEffectivePluginConfig(pluginId),
-      onToolOutcome: (ev) => { this.pluginCapabilityLearner.recordPluginToolOutcome(ev); },
+      mediaStore: this.assistantMediaStore, getPluginConfig, onToolOutcome: ev => this.pluginCapabilityLearner.recordPluginToolOutcome(ev),
+      fetchImpl: opts.pluginTestTransport?.fetchImpl, allowTestLoopbackOrigins: opts.pluginTestTransport?.origins,
     });
     this.pluginModelCatalog = new PluginModelCatalogService({
-      store: this.store, getPluginConfig: (pluginId) => this.config.getEffectivePluginConfig(pluginId),
+      store: this.store, getPluginConfig,
       getEnabledPlugins: () => this.assistant?.settings().plugins ?? {}, hasLearnedProfiles: (id) => this.pluginCapabilityLearner.hasProfiles(id),
       pluginRuntime: this.assistantPluginRuntime, log: this.log,
-      ...(opts.pluginModelFetchImpl ? { fetchImpl: opts.pluginModelFetchImpl } : {}),
-      ...(opts.pluginModelLookup ? { lookup: opts.pluginModelLookup } : {}),
-      ...(opts.pluginModelAllowTestLoopbackOrigins ? { allowTestLoopbackOrigins: opts.pluginModelAllowTestLoopbackOrigins } : {}),
-      ...(opts.pluginModelSyncIntervalMs !== undefined ? { syncIntervalMs: opts.pluginModelSyncIntervalMs } : {}),
+      fetchImpl: opts.pluginModelFetchImpl, lookup: opts.pluginModelLookup,
+      allowTestLoopbackOrigins: opts.pluginModelAllowTestLoopbackOrigins, syncIntervalMs: opts.pluginModelSyncIntervalMs,
       onCatalogUpdated: (snapshot) => { this.pluginCapabilityLearner.profilePluginCatalog(snapshot.pluginId, snapshot); },
     });
     this.pluginModelCatalog.startBackgroundSync();
@@ -2865,7 +2863,7 @@ export class Relay {
     if (req.method === "POST" && path === "/v1/assistant/messages") {
       await handleAssistantMessagesHttp({
         req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
-        recheckViewer, onDirectItem: (body, item) => registerPluginChat(setup, req, auth, body, item),
+        recheckViewer, onDirectItem: (body, item) => registerDirectChat(setup, req, auth, body, item),
         resolveSourceDevice: (raw) => resolveVerifiedAssistantSourceDevice(auth, raw, this.devices()),
       });
       return;
@@ -2907,10 +2905,7 @@ export class Relay {
       res.writeHead(200, {
         "Content-Type": found.record.mime,
         "Content-Length": found.bytes.length,
-        "Content-Security-Policy": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.csp,
-        "X-Content-Type-Options": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.noSniff,
-        "Cache-Control": ASSISTANT_ATTACHMENT_SECURITY_HEADERS.cacheControl,
-        "Referrer-Policy": "no-referrer",
+        ...PRIVATE_MEDIA_HEADERS,
       });
       res.end(req.method === "HEAD" ? undefined : found.bytes);
       return;
@@ -6345,6 +6340,9 @@ export class Relay {
 
   private routeRpc(caller: Conn, frame: Extract<ClientFrame, { type: "rpc" }>): void {
     const fail = (error: RpcError) => this.send(caller, { type: "rpc_result", id: safeFrameId(frame.id), error });
+    if (frame.method === "workspace.projectHandoff" || frame.method === "workspace.projectStatus") {
+      return fail({ code: "forbidden", message: "仅接受助理核验过的项目请求" });
+    }
     if (typeof frame.id !== "string" || typeof frame.to !== "string" || typeof frame.method !== "string") {
       fail({ code: "bad_request", message: "rpc needs id, to and method" });
       return;

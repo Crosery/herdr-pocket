@@ -6,7 +6,9 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { MessagesSquare, Plus, Send, Square, Trash2, Users } from "lucide-react";
 import {
   BOT_REPLY_MODE_OPTIONS,
+  EMPTY_BOT_ROOM_LIVE_REPLIES,
   botCollaborationStore,
+  botRoomLiveStore,
   createBotRoom,
   deleteBotRoom,
   isBotRoomStopped,
@@ -15,8 +17,10 @@ import {
   sendBotRoomMessage,
   startBotRoomMessageSync,
   stopBotRoom,
+  subscribeOpenBotRoom,
   type BotRoomReplyMode,
 } from "../lib/botCollaborationClient";
+import { BotChatLiveReplyRow } from "./BotChatSurface";
 import type { ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, PocketSelect, fs, useToast, type SelectOption } from "./PocketUI";
 
@@ -52,6 +56,10 @@ export const BotRoomPanel = memo(function BotRoomPanel({
     [rooms, activeRoomId],
   );
   const roomStopped = useMemo(() => isBotRoomStopped(activeRoom), [activeRoom]);
+  const liveReplies = botRoomLiveStore.use((s) =>
+    activeRoom?.roomId ? s.byRoom[activeRoom.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES : EMPTY_BOT_ROOM_LIVE_REPLIES,
+  );
+  useEffect(() => subscribeOpenBotRoom(activeRoom?.roomId), [activeRoom?.roomId]);
 
   useEffect(() => {
     if (activeRoom?.roomId) void loadBotRoomMessages(activeRoom.roomId);
@@ -281,6 +289,15 @@ export const BotRoomPanel = memo(function BotRoomPanel({
                 </div>
               );
             })}
+            {liveReplies.map((live) => (
+              <BotChatLiveReplyRow
+                key={`live:${live.roomId}:${live.runId}`}
+                reply={live}
+                bots={bots}
+                conversationKind="group"
+                onStop={() => void handleStopRoom()}
+              />
+            ))}
           </div>
           <div className="bot-room-composer">
             <PocketInput value={roomDraft} placeholder="发送讨论内容，支持 @助理名 点名交接…" data-testid="bot-room-message-input" onChange={(e) => setRoomDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoomMessage(); } }} />

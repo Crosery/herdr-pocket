@@ -17,11 +17,11 @@ import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../co
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
+import { MobileQuietSessionEmpty } from "../../components/MobileSessionRow";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive, useSettings } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
-import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentSpace, agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
@@ -136,11 +136,10 @@ export default function AgentDetail() {
     return (
       <PageBackground>
         <Stack.Screen options={{ title: "" }} />
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md }}>
-          <Mascot mood="hello" size={120} />
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md, paddingHorizontal: space.xl }}>
           <PocketSpinner size={28} />
-          <Text style={{ fontFamily: fonts.cute, fontSize: 20, color: p.ink }}>{destination ? "正在连接任务…" : "正在启动…"}</Text>
-          <Text style={{ color: p.muted }}>{destination ? "连接恢复后自动打开" : "电脑上的新终端打开后就会显示"}</Text>
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 18, color: p.ink }}>{destination ? "正在连接任务…" : "正在启动…"}</Text>
+          <Text style={{ color: p.muted, textAlign: "center" }}>{destination ? "连接恢复后自动打开" : "电脑上的新终端打开后就会显示"}</Text>
         </View>
       </PageBackground>
     );
@@ -149,7 +148,7 @@ export default function AgentDetail() {
     return (
       <PageBackground>
         <Stack.Screen options={{ title: "" }} />
-        <EmptyState mood="waiting" title={destination ? "这条提醒已失效" : "找不到这个 agent"} body="任务可能已切换，或电脑已离线。" />
+        <View style={{ flex: 1, justifyContent: "center" }}><MobileQuietSessionEmpty palette={p} icon="layers-outline" title={destination ? "这条提醒已失效" : "找不到这个 agent"} body="任务可能已切换，或电脑已离线。" /></View>
       </PageBackground>
     );
   }
@@ -166,6 +165,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
+  const hostOnline = useLive((s) => Boolean(s.devices[agent.deviceId]?.online));
   const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
   const switcherAgents = useMemo(() => ({ length: switcherCount }), [switcherCount]);
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
@@ -277,8 +277,8 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
 
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  // PocketStackHeader enforces minHeight: insets.top + 52 (which can exceed NativeStackView's initial 44pt estimate).
-  const effectiveHeaderOffset = mobileUiV3 ? insets.top + 56 : Math.max(headerHeight, insets.top + 52);
+  // PocketStackHeader & ExperimentalSessionChrome both enforce minHeight: insets.top + 52.
+  const effectiveHeaderOffset = mobileUiV3 ? insets.top + 52 : Math.max(headerHeight, insets.top + 52);
 
   return (
     <PageBackground>
@@ -350,7 +350,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           <>
             <View style={{ flexShrink: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.sm }}>
               <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", minHeight: 30 }}>
-                <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={28} />
+                <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!hostOnline} size={28} />
                 <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
                   <DeviceLine agent={agent} />
                 </View>
@@ -495,6 +495,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const { keyboardOpen } = useKeyboardState();
+  const hostOnline = useLive((s) => Boolean(s.devices[agent.deviceId]?.online));
   const effectiveHeaderOffset = Math.max(headerHeight, insets.top + 52);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
@@ -606,17 +607,11 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
       <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
         <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
           <Breadcrumb agent={agent} trail={trail} />
-          <View style={{ flexDirection: "row", gap: space.md, alignItems: "center" }}>
-            <HarnessAvatar harness={me?.harness ?? agent.harness} isShell={false} size={42} />
-            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text numberOfLines={2} style={{ fontFamily: fonts.cute, fontSize: 19, lineHeight: 26, color: p.ink }}>
-                {title}
-              </Text>
-              {meta ? (
-                <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 }}>
-                  {meta}
-                </Text>
-              ) : null}
+          <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center" }}>
+            <HarnessAvatar harness={me?.harness ?? agent.harness} isShell={false} dim={!hostOnline} size={42} />
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <Text numberOfLines={2} style={{ fontFamily: fonts.bodyBold, fontSize: 18, lineHeight: 24, color: p.ink }}>{title}</Text>
+              {meta ? <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 }}>{meta}</Text> : null}
             </View>
             {me ? (
               <View

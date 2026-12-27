@@ -21,7 +21,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import {
   ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEDIA_PREFIX,
-  MAX_PLUGIN_CALL_DEPTH,
+  MAX_PLUGIN_CALL_DEPTH, MAX_IMAGE_MEDIA_BYTES,
   validateAssistantPluginDefinition,
   type AssistantItemAttachment,
   type AssistantMediaAssetRecord,
@@ -36,7 +36,9 @@ import {
   type SaveMediaAssetInput,
 } from "@herdr-pocket/protocol";
 import { MIN_REDACT_SECRET_LEN } from "./pluginInheritance.ts";
-import { healthDetails, inheritedGuard, resolveContextConfig } from "./pluginCredentialScope.ts";
+import type { ImageLease } from "./imageChat.ts";
+import { deriveSafeScenarioTag } from "./pluginMediaScenario.ts";
+import { dependencyConfigured, healthDetails, inheritedGuard, resolveContextConfig } from "./pluginCredentialScope.ts";
 import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
 import type { ToolDef } from "./llm.ts";
@@ -48,7 +50,6 @@ const MEDIA_DIR_MODE = 0o700;
 const MEDIA_FILE_MODE = 0o600;
 export const MAX_MEDIA_ASSETS = 500;
 export const MAX_MEDIA_TOTAL_BYTES = 256 * 1024 * 1024;
-const MAX_IMAGE_MEDIA_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_MEDIA_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_MEDIA_BYTES = 15 * 1024 * 1024;
 const MAX_SVG_MEDIA_BYTES = 2 * 1024 * 1024;
@@ -68,11 +69,7 @@ const SENSITIVE_AUTH_HEADER_NAMES = new Set([
   "cookie",
 ]);
 
-export const ASSISTANT_MEDIA_SECURITY_HEADERS = {
-  csp: "default-src 'none'; sandbox",
-  noSniff: "nosniff",
-  cacheControl: "private, max-age=86400, immutable",
-} as const;
+export { PRIVATE_MEDIA_POLICY as ASSISTANT_MEDIA_SECURITY_HEADERS } from "./privateMediaHeaders.ts";
 
 const ALLOWED_MEDIA_MIMES_BY_KIND: Readonly<Record<AssistantMediaKind, ReadonlySet<string>>> = {
   image: new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]),
@@ -741,6 +738,7 @@ export class AssistantPluginRuntime {
   private async fetchSafeInternal(
     rawUrl: string,
     init: AssistantPluginFetchInit = {}, guard?: ReturnType<typeof inheritedGuard>,
+    lease?: ImageLease,
   ): Promise<AssistantPluginFetchResponse> {
     const fetchFn = this.fetchImpl ?? fetch;
     const timeoutMs =
@@ -755,6 +753,8 @@ export class AssistantPluginRuntime {
 
     for (let hop = 0; hop <= MAX_PLUGIN_FETCH_REDIRECTS; hop += 1) {
       guard?.request(current, hasSensitiveAuthHeader(currentHeaders));
+      if (lease && currentMethod !== "POST") throw new Error("本次只允许提交一张图片");
+      lease?.authorizePost();
       const res = await fetchFn(current.toString(), {
         method: currentMethod,
         headers: currentHeaders,
@@ -765,7 +765,7 @@ export class AssistantPluginRuntime {
               : Buffer.from(currentBody)
             : undefined,
         redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: lease ? AbortSignal.any([lease.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       if (res.status >= 300 && res.status < 400) {
         try {
@@ -793,6 +793,7 @@ export class AssistantPluginRuntime {
           currentHeaders = stripSensitiveAuthHeaders(currentHeaders);
         }
 
+        if (init.redirect === "error") throw new Error("本次请求不允许重定向，未重新发送");
         // Standard RFC 9110 redirect method/body transitions for 303 and POST 301/302
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
           currentMethod = "GET";
@@ -836,30 +837,25 @@ export class AssistantPluginRuntime {
     enabledPlugins: Partial<Record<string, boolean>>,
     callDepth: number,
     draftOverride?: PluginRuntimeConfigSlice,
+    lease?: ImageLease,
   ): AssistantPluginContext {
     const def = this.definitions.get(pluginId);
     const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
     const { values, secrets } = config;
     const guard = inheritedGuard(pluginId, config, () => this.getPluginConfigFn(pluginId));
 
-    const getDefaultValue = (key: string): string | number | boolean | undefined => {
-      const field = def?.manifest.configFields?.find((f) => f.key === key);
-      return field?.defaultValue;
-    };
-
     return {
       pluginId,
       callDepth,
-      getConfig: (key) => {
-        const val = values[key];
-        return val !== undefined ? val : getDefaultValue(key);
-      },
+      getConfig: key => values[key] ?? def?.manifest.configFields?.find(f => f.key === key)?.defaultValue,
       getSecret: (key) => {
         const val = secrets[key];
         return typeof val === "string" && val.trim() ? val.trim() : undefined;
       },
       isPluginEnabled: (targetId) => enabledPlugins[targetId] === true,
+      isDependencyConfigured: id => dependencyConfigured(def, id, enabledPlugins, this.getPluginConfigFn),
       invokePluginTool: async (targetToolName, targetInput) => {
+        if (lease) throw new Error("本次图片操作不能嵌套调用");
         const nextDepth = callDepth + 1;
         if (nextDepth >= MAX_PLUGIN_CALL_DEPTH) {
           throw new Error(
@@ -868,7 +864,9 @@ export class AssistantPluginRuntime {
         }
         return this.executeToolAtDepth(targetToolName, targetInput, enabledPlugins, nextDepth);
       },
+      ...(lease?.readSelectedImage ? { readSelectedImage: lease.readSelectedImage } : {}),
       saveMediaAsset: async (input) => {
+        lease?.check();
         if (guard) {
           const { bytes, ...meta } = input;
           guard.response(typeof bytes === "string" ? Buffer.from(bytes, input.encoding) : bytes);
@@ -878,7 +876,7 @@ export class AssistantPluginRuntime {
       },
       listMediaAssets: async (query) => this.mediaStore.list(query),
       getMediaAsset: async (assetId) => this.mediaStore.readForDownload(assetId),
-      fetchSafe: (url, init) => this.fetchSafeInternal(url, init, guard),
+      fetchSafe: (url, init) => this.fetchSafeInternal(url, init, guard, lease),
     };
   }
 
@@ -917,11 +915,11 @@ export class AssistantPluginRuntime {
     const def = this.definitions.get(pluginId);
     if (!def) return { ok: false, state: "error", verificationLevel: "unverified", message: "未找到插件" };
     const secrets = this.collectAllSecrets(draftOverride);
-    const { getConfig, getSecret, isPluginEnabled } = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
+    const { getConfig, getSecret, isPluginEnabled, isDependencyConfigured } = this.buildContext(pluginId, enabledPlugins, 0, draftOverride);
     const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
     // A static check is not an execution context; never grant tool, file or network access here.
     const ctx = {
-      pluginId, getConfig, getSecret, isPluginEnabled,
+      pluginId, getConfig, getSecret, isPluginEnabled, isDependencyConfigured,
       fetchSafe: async (): Promise<never> => { throw new Error("参数检查不访问网络"); },
     };
     for (const field of def.manifest.configFields ?? []) {
@@ -953,27 +951,10 @@ export class AssistantPluginRuntime {
     toolName: string,
     input: Record<string, unknown>,
     enabledPlugins: Partial<Record<string, boolean>>,
+    lease?: ImageLease,
   ): Promise<AssistantPluginToolExecutionResult | null> {
     if (!this.toolIndex.has(toolName)) return null;
-    return this.executeToolAtDepth(toolName, input, enabledPlugins, 0);
-  }
-
-  private deriveSafeScenarioTag(toolName: string, input: Record<string, unknown>): string {
-    if (toolName === "image_edit") return "image_edit";
-    if (toolName === "image_generate") {
-      if (input.kind === "sticker") return "sticker";
-      if (typeof input.referenceAssetId === "string" && input.referenceAssetId.trim()) return "image_ref";
-      if (input.style === "poster") return "poster";
-      if (input.style === "photo") return "portrait_photo";
-      return "text2image";
-    }
-    if (toolName === "video_generate") {
-      if (input.mode === "keyframes" || (input.firstFrameAssetId && input.lastFrameAssetId)) return "keyframes";
-      if (input.mode === "image2video" || input.firstFrameAssetId) return "image2video";
-      return "text2video";
-    }
-    if (toolName === "tts_speak") return "tts_speech";
-    return toolName;
+    return this.executeToolAtDepth(toolName, input, enabledPlugins, 0, lease);
   }
 
   private async executeToolAtDepth(
@@ -981,6 +962,7 @@ export class AssistantPluginRuntime {
     input: Record<string, unknown>,
     enabledPlugins: Partial<Record<string, boolean>>,
     callDepth: number,
+    lease?: ImageLease,
   ): Promise<AssistantPluginToolExecutionResult> {
     const hit = this.toolIndex.get(toolName);
     if (!hit) throw new Error(`未找到插件工具：${toolName}`);
@@ -989,10 +971,15 @@ export class AssistantPluginRuntime {
     const toolSpec = hit.plugin.tools.find((t) => t.name === toolName);
     if (!toolSpec) throw new Error(`插件「${pluginId}」未实现工具：${toolName}`);
     const secrets = this.collectAllSecrets();
-    const ctx = this.buildContext(pluginId, enabledPlugins, callDepth);
-    const hasDynamicModels = !this.getPluginConfigFn(pluginId).inheritedFromAssistant && Boolean(hit.plugin.manifest.configFields?.some((f) => Boolean(f.dynamicModels)));
+    if (lease && (callDepth || pluginId !== "image-gen" || toolName !== lease.name)) throw new Error("本次图片操作不匹配");
+    lease?.check();
+    const ctx = this.buildContext(pluginId, enabledPlugins, callDepth, undefined, lease);
+    const effective = this.getPluginConfigFn(pluginId);
+    if (effective.inheritedFromAssistant && typeof input.model === "string" && input.model.trim() &&
+        input.model.trim() !== effective.values.model) throw new Error("复用助理凭据时不能更换模型");
+    const hasDynamicModels = !effective.inheritedFromAssistant && hit.plugin.manifest.configFields?.some(f => f.dynamicModels);
     const configuredModel = redactPluginSecrets((typeof input.model === "string" && input.model.trim()) || (typeof ctx.getConfig("model") === "string" ? String(ctx.getConfig("model")).trim() : ""), secrets);
-    const scenarioTag = this.deriveSafeScenarioTag(toolName, input);
+    const scenarioTag = deriveSafeScenarioTag(toolName, input);
     const t0 = performance.now();
     try {
       const res = await toolSpec.execute(input, ctx);

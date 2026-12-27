@@ -1,25 +1,16 @@
 /**
- * Inline Attributed Proxy Card rendered inside the Chief Assistant stream.
- * - Defensively handles partial/malformed payloads with zero crashes.
- * - Pre-validates 6-element alignment & pseudo-confirmations before submission.
- * - Auto-hydrates `pbproxy:<projectId>:<itemId>` receipts on demand so routed & historical cards never vanish.
+ * Inline Attributed Proxy Note rendered inside the Chief Assistant stream, history receipts, and side panels.
+ * - Editorial memo aesthetic: single quiet surface, zero double header, zero loud side bars, zero nested 6-box grid.
+ * - Single active expansion surface at a time (`details` | `reply` | `advisor`) while preserving in-progress drafts.
+ * - Strict server-snapshot vs draft separation: browse mode & 1-click `全采纳` only validate/submit the current
+ *   server snapshot, never smuggling unsubmitted or canceled edits; dirty drafts require explicit resume or discard.
+ * - Cross-item/owner async responses are fenced so late replies never land on a switched item.
  */
-import { memo, useEffect, useMemo, useState } from "react";
-import {
-  AlertCircle,
-  ArrowUpRight,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Edit3,
-  Forward,
-  Scale,
-} from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, ChevronDown, ChevronUp } from "lucide-react";
 import {
   PROJECT_ALIGNMENT_FIELD_LABELS,
-  PROJECT_ALIGNMENT_REQUIRED_FIELDS,
   PROJECT_BOT_DEFAULT_COLORS,
-  PROJECT_BOT_ROLE_LABEL,
   PROJECT_CARD_KIND_LABELS,
   PROJECT_ITEM_STATUS_LABELS,
   isPseudoConfirmationText,
@@ -41,11 +32,34 @@ import {
   replyProjectItem,
   requestEnterProjectWorkspace,
 } from "../lib/projectBotClient";
+import {
+  buildEffectiveDraftAlignment,
+  canAcceptServerSnapshotDirectly,
+  isDraftDirty,
+  isProxyItemDecisionMutable,
+  isProxyResponseStillCurrent,
+  mergeAdvisorAdoptionIntoDraft,
+  normalizeAlignmentSnapshot,
+  resolveProxyDecisionMode,
+  splitProxyAlignmentFields,
+  toggleProxyPanel,
+  updateDraftFieldEdit,
+  type ProxyCardActivePanel,
+  type ProxyStatSegment,
+} from "../lib/proxyCardState";
 import { AdvisorConsultCard } from "./AdvisorConsultCard";
-import { PocketButton, PocketInput, PocketTextarea, fs, useToast } from "./PocketUI";
+import { ProxyCardActionBar } from "./ProxyCardActions";
+import { ProxyCardReplyPane } from "./ProxyCardReplyPane";
+import { fs, useToast } from "./PocketUI";
 
 const MAX_HANDOVER_CONTEXT_MESSAGES = 12;
 const HANDOVER_TITLE_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
+
+export interface ProxyStripHeaderContext {
+  isActiveProject: boolean;
+  stats: readonly ProxyStatSegment[];
+  onManage: () => void;
+}
 
 export interface AssistantProjectProxyCardProps {
   bot: ProjectBotRecord;
@@ -53,7 +67,12 @@ export interface AssistantProjectProxyCardProps {
   activeSessionKey?: string;
   activeAgentKey?: string;
   onEnterProject?: (bot: ProjectBotRecord) => void;
+  onSettled?: (bot: ProjectBotRecord, item: ProjectItemRecord) => void;
   defaultCollapsed?: boolean;
+  /** Unified single-pending strip header (eliminates duplicate project header above the note). */
+  stripHeader?: ProxyStripHeaderContext;
+  /** Per-card active project attribution metadata when multiple pending cards render in a list. */
+  chipMeta?: { isActiveProject: boolean };
 }
 
 function buildHandoverMessages(item: ProjectItemRecord): ProjectHandoverMessage[] {
@@ -82,29 +101,115 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   activeSessionKey,
   activeAgentKey,
   onEnterProject,
+  onSettled,
   defaultCollapsed = false,
+  stripHeader,
+  chipMeta,
 }: AssistantProjectProxyCardProps) {
   const toast = useToast();
-  const safeAlignment = item?.alignment && typeof item.alignment === "object" ? item.alignment : {};
+  const targetKey = `${bot?.projectId ?? ""}:${item?.itemId ?? ""}`;
+  const serverAlignment = useMemo(() => normalizeAlignmentSnapshot(item?.alignment), [item?.alignment]);
+
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  const [replyOpen, setReplyOpen] = useState(false);
+  const [activePanel, setActivePanel] = useState<ProxyCardActivePanel>("none");
+  const [moreOpen, setMoreOpen] = useState(false);
   const [replyText, setReplyText] = useState("");
-  const [draftAlignment, setDraftAlignment] = useState<Partial<ProjectAlignmentSpec>>(() => ({ ...safeAlignment }));
+  const [draftEdits, setDraftEdits] = useState<Partial<ProjectAlignmentSpec>>({});
   const [advisorTable, setAdvisorTable] = useState<AdvisorRecommendationTable | null>(() => item?.advisorTable ?? null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [writeBusy, setWriteBusy] = useState<"accept" | "reply" | "handover" | null>(null);
+  const [advisorBusy, setAdvisorBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dirtyGuardOpen, setDirtyGuardOpen] = useState(false);
   const [handoverDone, setHandoverDone] = useState(false);
 
-  useEffect(() => {
-    setDraftAlignment({ ...(item?.alignment && typeof item.alignment === "object" ? item.alignment : {}) });
-    setAdvisorTable(item?.advisorTable ?? null);
-  }, [item?.itemId]);
+  const actionBarRef = useRef<HTMLDivElement>(null);
+  const moreTrayRef = useRef<HTMLDivElement>(null);
+  const advisorWrapRef = useRef<HTMLDivElement>(null);
+  const activeTargetRef = useRef(targetKey);
+  const requestEpochRef = useRef(0);
+  const interactionSeqRef = useRef(0);
+  const writeBusyRef = useRef<"accept" | "reply" | "handover" | null>(null);
+  const prevTargetKeyRef = useRef(targetKey);
 
-  const effectiveAlignment = useMemo<Partial<ProjectAlignmentSpec>>(
-    () => ({ ...safeAlignment, ...draftAlignment }),
-    [safeAlignment, draftAlignment],
+  writeBusyRef.current = writeBusy;
+  const decisionMode = resolveProxyDecisionMode(item?.status);
+  const isDecisionMutable = isProxyItemDecisionMutable(item?.status);
+  const isConfirmWritePending = writeBusy === "accept" || writeBusy === "reply";
+  const isAnyWriteBusy = writeBusy !== null;
+
+  const hasDirtyDraft = useMemo(
+    () => isDraftDirty(serverAlignment, draftEdits, replyText),
+    [serverAlignment, draftEdits, replyText],
   );
-  const validation = useMemo(() => validateProjectAlignmentSpec(effectiveAlignment), [effectiveAlignment]);
+
+  // Switching project/item fences all in-flight async calls and clears item-local state cleanly.
+  useEffect(() => {
+    activeTargetRef.current = targetKey;
+    if (prevTargetKeyRef.current !== targetKey) {
+      prevTargetKeyRef.current = targetKey;
+      requestEpochRef.current += 1;
+      interactionSeqRef.current += 1;
+      setCollapsed(defaultCollapsed);
+      setActivePanel("none");
+      setMoreOpen(false);
+      setReplyText("");
+      setDraftEdits({});
+      setAdvisorTable(item?.advisorTable ?? null);
+      setWriteBusy(null);
+      setAdvisorBusy(false);
+      setErrorMsg(null);
+      setDirtyGuardOpen(false);
+      setHandoverDone(false);
+      return;
+    }
+    if (item?.advisorTable && !advisorTable) {
+      setAdvisorTable(item.advisorTable);
+    }
+  }, [targetKey, defaultCollapsed, item?.advisorTable]);
+
+  const preserveActionBarAnchor = (revealElRef?: { current: HTMLElement | null }) => {
+    const bar = actionBarRef.current;
+    if (!bar || typeof window === "undefined") return;
+    bar.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const curBar = actionBarRef.current;
+        const scroller = curBar?.closest<HTMLElement>(".asst-chat-scroll") ?? null;
+        if (!curBar || !scroller) return;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const barRect = curBar.getBoundingClientRect();
+        const safeTop = scrollerRect.top + 48;
+        const safeBottom = scrollerRect.bottom - 12;
+        if (barRect.top < safeTop) {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - (safeTop - barRect.top));
+          return;
+        }
+        const revealed = revealElRef?.current;
+        const targetBottom = revealed ? Math.max(barRect.bottom, revealed.getBoundingClientRect().bottom) : barRect.bottom;
+        const overflowBottom = Math.max(0, targetBottom - safeBottom);
+        if (overflowBottom > 1) {
+          const maxDown = Math.max(0, barRect.top - safeTop);
+          const delta = Math.min(maxDown, overflowBottom);
+          if (delta > 1) scroller.scrollTop += Math.round(delta);
+        }
+      });
+    });
+  };
+
+  // Strict server-snapshot validation for browse mode & 1-click accept (never reads unsubmitted draft).
+  const serverValidation = useMemo(() => validateProjectAlignmentSpec(serverAlignment), [serverAlignment]);
+  const effectiveDraftAlignment = useMemo(
+    () => buildEffectiveDraftAlignment(serverAlignment, draftEdits),
+    [serverAlignment, draftEdits],
+  );
+  const draftValidation = useMemo(
+    () => validateProjectAlignmentSpec(effectiveDraftAlignment),
+    [effectiveDraftAlignment],
+  );
+  const { keyFacts, extraFields, missingFields } = useMemo(
+    () => splitProxyAlignmentFields(serverAlignment),
+    [serverAlignment],
+  );
   const liveAdvisorTable = advisorTable ?? item?.advisorTable ?? null;
 
   if (!bot || !item || !bot.projectId || !item.itemId) return null;
@@ -112,63 +217,132 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   const badgeColor = bot.color || PROJECT_BOT_DEFAULT_COLORS[0];
   const statusLabel = PROJECT_ITEM_STATUS_LABELS[item.status] ?? "需要你";
   const kindLabel = PROJECT_CARD_KIND_LABELS[item.cardKind] ?? "需求对齐";
+  const isCompleteServerSpec = serverValidation.ok;
+  const hasAnyFilledField = keyFacts.length > 0 || extraFields.length > 0;
+
+  const discardDraft = () => {
+    if (isConfirmWritePending) return;
+    interactionSeqRef.current += 1;
+    setDraftEdits({});
+    setReplyText("");
+    setDirtyGuardOpen(false);
+    setErrorMsg(null);
+    if (activePanel === "reply") setActivePanel("none");
+  };
+
+  const resumeEditingDraft = () => {
+    if (isConfirmWritePending || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
+    setDirtyGuardOpen(false);
+    setErrorMsg(null);
+    setMoreOpen(false);
+    preserveActionBarAnchor();
+    setActivePanel("reply");
+  };
 
   const handleAcceptAll = async () => {
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
-    if (!validation.ok) {
-      setReplyOpen(true);
-      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再确认");
+    const check = canAcceptServerSnapshotDirectly(serverAlignment, draftEdits, replyText);
+    if (!check.ok) {
+      if (check.reason === "dirty_unsubmitted_draft") {
+        setDirtyGuardOpen(true);
+        setErrorMsg("有未提交的草稿，请先「继续编辑」提交或「放弃草稿」后再一键全采纳");
+        return;
+      }
+      setActivePanel("reply");
+      setErrorMsg(serverValidation.errorMessage || "请补齐关键要点与不做范围后再确认");
       return;
     }
-    setBusyAction("accept");
+    const reqTarget = targetKey;
+    const reqEpoch = requestEpochRef.current;
+    setMoreOpen(false);
+    setWriteBusy("accept");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "accept_all",
         text: "全采纳当前确认要点，按方案推进。",
-        alignment: effectiveAlignment,
+        alignment: serverAlignment,
         nextStatus: "working",
       });
-      setReplyOpen(false);
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
+      setActivePanel("none");
+      setDirtyGuardOpen(false);
+      onSettled?.(bot, { ...item, status: "working" });
       toast(`已通知「${bot.name}」协作助理开始执行`);
     } catch (err) {
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setErrorMsg((err as Error).message || "提交确认失败");
     } finally {
-      setBusyAction(null);
+      if (isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) {
+        setWriteBusy(null);
+      }
     }
   };
 
   const handleCustomReplySubmit = async () => {
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (trimmedReply && isPseudoConfirmationText(trimmedReply)) {
       setErrorMsg("不能使用「随便 / 看着办 / 都行 / 你定」等模糊回复确认方案，请明确边界与不做范围");
       return;
     }
-    if (!validation.ok) {
-      setErrorMsg(validation.errorMessage || "请补齐关键要点与不做范围后再提交");
+    if (!draftValidation.ok) {
+      setErrorMsg(draftValidation.errorMessage || "请补齐关键要点与不做范围后再提交");
       return;
     }
-    setBusyAction("reply");
+    const reqTarget = targetKey;
+    const reqEpoch = requestEpochRef.current;
+    setMoreOpen(false);
+    setWriteBusy("reply");
     try {
       await replyProjectItem(bot.projectId, item.itemId, {
         mode: "custom_reply",
         text: trimmedReply || "已补充并确认方案边界。",
-        alignment: effectiveAlignment,
+        alignment: effectiveDraftAlignment,
         nextStatus: "working",
       });
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
+      setDraftEdits({});
       setReplyText("");
-      setReplyOpen(false);
+      setActivePanel("none");
+      setDirtyGuardOpen(false);
+      onSettled?.(bot, { ...item, status: "working" });
       toast(`已回传至「${bot.name}」协作助理`);
     } catch (err) {
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setErrorMsg((err as Error).message || "自定义回复未通过校验");
     } finally {
-      setBusyAction(null);
+      if (isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) {
+        setWriteBusy(null);
+      }
     }
   };
 
   const handleConsultAdvisor = async () => {
+    if (isAnyWriteBusy || advisorBusy) return;
     setErrorMsg(null);
-    setBusyAction("advisor");
+    setDirtyGuardOpen(false);
+    setMoreOpen(false);
+    if (activePanel === "advisor") {
+      interactionSeqRef.current += 1;
+      preserveActionBarAnchor();
+      setActivePanel("none");
+      return;
+    }
+    if (liveAdvisorTable) {
+      interactionSeqRef.current += 1;
+      preserveActionBarAnchor(advisorWrapRef);
+      setActivePanel("advisor");
+      return;
+    }
+    const reqTarget = targetKey;
+    const reqEpoch = requestEpochRef.current;
+    const reqInteractionSeq = interactionSeqRef.current;
+    setAdvisorBusy(true);
     try {
       const res = await consultProjectAdvisor(bot.projectId, {
         itemId: item.itemId,
@@ -178,17 +352,32 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         options: ["A. 最小增量闭环", "B. 边界重构统一契约"],
         contextSummary: item.summary,
       });
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setAdvisorTable(res.table);
+      // Only switch panel & adjust scroll if the user has not edited, switched panels, or started a write while loading.
+      if (interactionSeqRef.current === reqInteractionSeq && writeBusyRef.current === null) {
+        actionBarRef.current?.dispatchEvent(new CustomEvent("herdr:preserve-scroll-anchor", { bubbles: true }));
+        setActivePanel("advisor");
+        preserveActionBarAnchor(advisorWrapRef);
+      }
     } catch (err) {
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setErrorMsg((err as Error).message || "顾问对比暂不可用");
     } finally {
-      setBusyAction(null);
+      if (isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) {
+        setAdvisorBusy(false);
+      }
     }
   };
 
   const handleHandToBot = async () => {
+    if (isAnyWriteBusy || !isDecisionMutable) return;
+    interactionSeqRef.current += 1;
     setErrorMsg(null);
-    setBusyAction("handover");
+    setMoreOpen(false);
+    const reqTarget = targetKey;
+    const reqEpoch = requestEpochRef.current;
+    setWriteBusy("handover");
     try {
       const cleanBaseTitle = (item.title || "").replace(HANDOVER_TITLE_PREFIX_RE, "").trim();
       const sessionKey =
@@ -199,9 +388,10 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         title: cleanBaseTitle || undefined,
         sourceSessionKey: sessionKey,
         sourceAgentKey: activeAgentKey || item.sourceAgentKey,
-        alignment: effectiveAlignment,
+        alignment: serverAlignment,
         messages: buildHandoverMessages(item),
       });
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setHandoverDone(true);
       toast(
         res.deduplicated
@@ -209,20 +399,36 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
           : `已无损移交 ${res.preservedMessageCount} 条上下文给「${bot.name}」项目经理`,
       );
     } catch (err) {
+      if (!isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) return;
       setErrorMsg((err as Error).message || "移交项目经理接管失败");
     } finally {
-      setBusyAction(null);
+      if (isProxyResponseStillCurrent(reqTarget, activeTargetRef.current, reqEpoch, requestEpochRef.current)) {
+        setWriteBusy(null);
+      }
     }
   };
 
   const handleEnter = () => {
+    setMoreOpen(false);
     if (onEnterProject) onEnterProject(bot);
     else requestEnterProjectWorkspace(bot);
   };
 
-  const isCompleteAlignment = validation.ok;
-  const filledFields = PROJECT_ALIGNMENT_REQUIRED_FIELDS.filter((field) => Boolean(effectiveAlignment[field]?.trim()));
-  const hasAnyFilledField = filledFields.length > 0;
+  const chipActiveFlag = stripHeader
+    ? stripHeader.isActiveProject
+    : chipMeta
+      ? chipMeta.isActiveProject
+      : undefined;
+  const showHistoricalCollapseToggle = defaultCollapsed;
+  const missingLabelsText = missingFields.map((f) => PROJECT_ALIGNMENT_FIELD_LABELS[f]).join("、");
+  const missingOutOfScope = missingFields.includes("outOfScope");
+  const isAdvisorReading = activePanel === "advisor" && Boolean(liveAdvisorTable);
+  const visibleFacts = isAdvisorReading
+    ? keyFacts.filter((f) => f.field === "outOfScope")
+    : keyFacts;
+  const hiddenFactCountInAdvisor = isAdvisorReading
+    ? Math.max(0, serverValidation.completedCount - visibleFacts.length)
+    : extraFields.length;
 
   return (
     <section
@@ -230,216 +436,269 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
       data-project-id={bot.projectId}
       data-item-id={item.itemId}
       data-item-status={item.status}
-      data-alignment-complete={isCompleteAlignment ? "true" : "false"}
+      data-alignment-complete={isCompleteServerSpec ? "true" : "false"}
+      data-active-panel={activePanel}
+      data-more-open={moreOpen ? "true" : "false"}
       className="asst-proxy-card"
-      style={{
-        borderLeft: `3px solid ${badgeColor}`,
-      }}
     >
       <div className="asst-proxy-card-head">
         <div className="asst-proxy-card-meta">
-          <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: 99, background: badgeColor, flexShrink: 0 }} />
-          <strong style={{ fontSize: fs(13), color: "var(--ink)", overflowWrap: "anywhere" }}>{bot.name}</strong>
-          <span className="asst-proxy-meta-sub">{PROJECT_BOT_ROLE_LABEL} · {kindLabel}</span>
           <span
-            className={`asst-proxy-status-pill${item.status === "needs_you" ? " is-needs" : item.status === "done" ? " is-done" : ""}`}
+            className="asst-proxy-origin"
+            data-testid={chipActiveFlag !== undefined ? `overview-project-chip-${bot.projectId}` : undefined}
+            data-active-project={chipActiveFlag !== undefined ? (chipActiveFlag ? "true" : "false") : undefined}
           >
-            {statusLabel}
+            <span className="asst-proxy-dot" aria-hidden="true" style={{ background: badgeColor }} />
+            <strong className="asst-proxy-origin-name">{bot.name}</strong>
           </span>
+          {stripHeader ? (
+            <span className="asst-overview-stats" aria-label="协作统计">
+              {stripHeader.stats.map((seg) => (
+                <span key={seg.kind} className="asst-overview-stat-wrap">
+                  <span className="asst-overview-sep" aria-hidden="true">·</span>
+                  <span className={`asst-overview-stat${seg.kind === "needs_you" ? " is-attention" : ""}`}>
+                    {seg.label}
+                  </span>
+                </span>
+              ))}
+            </span>
+          ) : (
+            <span className="asst-proxy-meta-sub">
+              <span className="asst-overview-sep" aria-hidden="true">·</span>
+              <span>{item.status === "needs_you" ? statusLabel : `${kindLabel} · ${statusLabel}`}</span>
+            </span>
+          )}
         </div>
-        <PocketButton
-          size="sm"
-          variant="ghost"
-          data-testid="proxy-card-collapse-btn"
-          onClick={() => setCollapsed((v) => !v)}
-        >
-          {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-          <span>{collapsed ? "展开详情" : "收起"}</span>
-        </PocketButton>
+        <div className="asst-proxy-head-right">
+          {stripHeader ? (
+            <button
+              type="button"
+              className="asst-proxy-text-act asst-proxy-manage-act"
+              data-testid="overview-manage-project-bots-btn"
+              onClick={stripHeader.onManage}
+            >
+              管理
+            </button>
+          ) : null}
+          {showHistoricalCollapseToggle ? (
+            <button
+              type="button"
+              className="asst-proxy-text-act"
+              data-testid="proxy-card-collapse-btn"
+              aria-expanded={!collapsed}
+              disabled={isConfirmWritePending}
+              onClick={() => { if (!isConfirmWritePending) setCollapsed((v) => !v); }}
+            >
+              {collapsed ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronUp size={13} aria-hidden="true" />}
+              <span>{collapsed ? "展开" : "收起"}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <div className="asst-proxy-card-body-head">
-        <div style={{ fontSize: fs(13), fontWeight: 600, color: "var(--ink)", overflowWrap: "anywhere" }}>{item.title}</div>
-        {item.summary ? (
-          <div style={{ fontSize: fs(12), color: "var(--muted)", overflowWrap: "anywhere" }}>{item.summary}</div>
-        ) : null}
+        <h4 className="asst-proxy-question">{item.title}</h4>
+        {item.summary && !isAdvisorReading ? <p className="asst-proxy-prose">{item.summary}</p> : null}
       </div>
 
       {!collapsed ? (
         <>
+          {visibleFacts.length > 0 ? (
+            <dl className={`asst-proxy-facts${isAdvisorReading ? " is-advisor-focus" : ""}`} data-testid="proxy-key-facts">
+              {visibleFacts.map(({ field, value }) => (
+                <div
+                  key={field}
+                  className={`asst-proxy-fact-row${field === "outOfScope" ? " is-out-of-scope" : ""}`}
+                >
+                  <dt className="asst-proxy-fact-label">{PROJECT_ALIGNMENT_FIELD_LABELS[field]}</dt>
+                  <dd className="asst-proxy-fact-value">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
+
           <div
             data-testid="proxy-alignment-box"
-            className={`asst-proxy-alignment-box${!isCompleteAlignment && !hasAnyFilledField ? " is-compact-empty" : ""}`}
+            className={`asst-proxy-progress-strip${!isCompleteServerSpec && !hasAnyFilledField ? " is-compact-empty" : ""}`}
           >
-            <div className="asst-proxy-alignment-head">
-              <span style={{ fontSize: fs(11.5), fontWeight: 600, color: "var(--ink)" }}>
-                方案确认进度：{validation.completedCount}/{validation.totalCount}
-              </span>
-              <span
-                data-testid={!isCompleteAlignment && !hasAnyFilledField ? "proxy-alignment-compact-summary" : undefined}
-                style={{ fontSize: fs(11), color: isCompleteAlignment ? "var(--accent-text)" : "var(--muted)" }}
-              >
-                {isCompleteAlignment
-                  ? "要点已齐备（含不做范围）"
-                  : !hasAnyFilledField
+            <div className="asst-proxy-progress-row">
+              {hiddenFactCountInAdvisor > 0 ? (
+                <button
+                  type="button"
+                  className="asst-proxy-disclosure-btn"
+                  data-testid="proxy-details-toggle-btn"
+                  aria-expanded={activePanel === "details"}
+                  aria-label={`方案确认进度：${serverValidation.completedCount}/${serverValidation.totalCount}，${activePanel === "details" ? `收起其余 ${extraFields.length} 项` : `查看其余 ${hiddenFactCountInAdvisor} 项`}`}
+                  disabled={isConfirmWritePending}
+                  onClick={() => {
+                    if (isConfirmWritePending) return;
+                    interactionSeqRef.current += 1;
+                    setMoreOpen(false);
+                    preserveActionBarAnchor();
+                    setActivePanel((cur) => toggleProxyPanel(cur, "details"));
+                  }}
+                >
+                  <span className="asst-proxy-progress-count">
+                    方案确认进度：{serverValidation.completedCount}/{serverValidation.totalCount}
+                  </span>
+                  <span className="asst-proxy-progress-hint">
+                    <span className="asst-proxy-hint-full">
+                      {activePanel === "details"
+                        ? `收起其余 ${extraFields.length} 项`
+                        : `查看其余 ${hiddenFactCountInAdvisor} 项`}
+                    </span>
+                    <span className="asst-proxy-hint-compact" aria-hidden="true">
+                      {activePanel === "details"
+                        ? `收起 ${extraFields.length} 项`
+                        : `其余 ${hiddenFactCountInAdvisor} 项`}
+                    </span>
+                    {activePanel === "details" ? <ChevronUp size={12.5} aria-hidden="true" /> : <ChevronDown size={12.5} aria-hidden="true" />}
+                  </span>
+                </button>
+              ) : (
+                <span className="asst-proxy-progress-count">
+                  方案确认进度：{serverValidation.completedCount}/{serverValidation.totalCount}
+                </span>
+              )}
+
+              {!isCompleteServerSpec ? (
+                <span
+                  data-testid={!hasAnyFilledField ? "proxy-alignment-compact-summary" : "proxy-alignment-missing-summary"}
+                  className="asst-proxy-missing-note"
+                >
+                  {!hasAnyFilledField
                     ? "需先补齐关键要点与「不做范围（必填边界）」"
-                    : "尚缺剩余要点或「不做范围（必填边界）」"}
-              </span>
+                    : missingOutOfScope
+                      ? `尚缺 ${missingLabelsText}，含「不做范围（必填边界）」`
+                      : `尚缺 ${missingLabelsText}`}
+                </span>
+              ) : null}
             </div>
-            {isCompleteAlignment || hasAnyFilledField ? (
-              <div className="asst-proxy-alignment-grid">
-                {(isCompleteAlignment ? PROJECT_ALIGNMENT_REQUIRED_FIELDS : filledFields).map((field) => {
-                  const value = effectiveAlignment[field]?.trim() || "";
-                  const isOut = field === "outOfScope";
-                  return (
-                    <div
-                      key={field}
-                      className={`asst-proxy-alignment-cell${isOut ? " is-out-of-scope" : ""}`}
-                    >
-                      <div style={{ fontSize: fs(10.5), fontWeight: 600, color: isOut ? "var(--accent-text)" : "var(--muted)" }}>
-                        {PROJECT_ALIGNMENT_FIELD_LABELS[field]}
-                        {isOut ? "（必填边界）" : ""}
-                      </div>
-                      <div style={{ fontSize: fs(11.5), color: value ? "var(--ink)" : "var(--faint)", overflowWrap: "anywhere", marginTop: 2 }}>
-                        {value || "待补充明确边界"}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+
+            {activePanel === "details" && extraFields.length > 0 ? (
+              <dl className="asst-proxy-kv-list" data-testid="proxy-alignment-extra-list">
+                {extraFields.map(({ field, value }) => (
+                  <div key={field} className="asst-proxy-kv-item">
+                    <dt className="asst-proxy-kv-label">{PROJECT_ALIGNMENT_FIELD_LABELS[field]}</dt>
+                    <dd className="asst-proxy-kv-value">{value}</dd>
+                  </div>
+                ))}
+              </dl>
             ) : null}
           </div>
+
+          {hasDirtyDraft && activePanel !== "reply" && !dirtyGuardOpen ? (
+            <div className="asst-proxy-dirty-bar" data-testid="proxy-dirty-draft-banner" role="status">
+              <span className="asst-proxy-dirty-copy">有未提交的草稿</span>
+              <div className="asst-proxy-dirty-actions">
+                <button type="button" className="asst-proxy-text-act" data-testid="proxy-resume-draft-btn" disabled={isConfirmWritePending} onClick={resumeEditingDraft}>
+                  继续编辑
+                </button>
+                <button type="button" className="asst-proxy-text-act" data-testid="proxy-discard-draft-btn" disabled={isConfirmWritePending} onClick={discardDraft}>
+                  放弃草稿
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {errorMsg ? (
-            <div
-              role="alert"
-              data-testid="proxy-card-error"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "7px 10px",
-                borderRadius: 8,
-                border: "1px solid var(--line-pink)",
-                background: "var(--accent-soft)",
-                color: "var(--accent-text)",
-                fontSize: fs(12),
-                overflowWrap: "anywhere",
-              }}
-            >
-              <AlertCircle size={13} style={{ flexShrink: 0 }} />
-              <span>{errorMsg}</span>
+            <div role="alert" data-testid="proxy-card-error" className="asst-proxy-error-line">
+              <AlertCircle size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1, minWidth: 0 }}>{errorMsg}</span>
+              {dirtyGuardOpen ? (
+                <div className="asst-proxy-dirty-actions">
+                  <button type="button" className="asst-proxy-text-act" data-testid="proxy-guard-resume-btn" disabled={isConfirmWritePending} onClick={resumeEditingDraft}>
+                    继续编辑
+                  </button>
+                  <button type="button" className="asst-proxy-text-act" data-testid="proxy-guard-discard-btn" disabled={isConfirmWritePending} onClick={discardDraft}>
+                    放弃草稿
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
-          <div className="asst-proxy-card-actions">
-            {isCompleteAlignment ? (
-              <>
-                <PocketButton
-                  size="sm"
-                  variant="primary"
-                  data-testid="proxy-accept-all-btn"
-                  data-action-mode="accept_all"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleAcceptAll()}
-                >
-                  <Check size={12.5} />
-                  <span>{item.status === "working" ? "已采纳执行中" : "全采纳"}</span>
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  data-testid="proxy-custom-reply-btn"
-                  disabled={busyAction !== null}
-                  onClick={() => setReplyOpen((v) => !v)}
-                >
-                  <Edit3 size={12.5} />
-                  <span>{replyOpen ? "收起自定义回复" : "自定义回复"}</span>
-                </PocketButton>
-              </>
-            ) : (
-              <PocketButton
-                size="sm"
-                variant="primary"
-                data-testid="proxy-accept-all-btn"
-                data-action-mode="fill_alignment"
-                disabled={busyAction !== null}
-                onClick={() => {
-                  setErrorMsg(null);
-                  setReplyOpen((v) => !v);
-                }}
-              >
-                <Edit3 size={12.5} />
-                <span>{replyOpen ? "收起补充表单" : "补充要点"}</span>
-              </PocketButton>
-            )}
-            {bot.advisorEnabled ? (
-              <PocketButton size="sm" variant="ghost" data-testid="proxy-consult-advisor-btn" disabled={busyAction !== null} onClick={() => void handleConsultAdvisor()}>
-                <Scale size={12.5} />
-                <span>{busyAction === "advisor" ? "顾问对比中…" : "请顾问对比"}</span>
-              </PocketButton>
-            ) : null}
-            <PocketButton size="sm" variant="ghost" className="asst-proxy-quiet-action" data-testid="proxy-hand-to-bot-btn" disabled={busyAction !== null} onClick={() => void handleHandToBot()}>
-              <Forward size={12} />
-              <span>{handoverDone ? "已移交接管" : "移交接管"}</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="ghost" className="asst-proxy-quiet-action" data-testid="proxy-enter-project-btn" onClick={handleEnter}>
-              <ArrowUpRight size={12} />
-              <span>进入项目</span>
-            </PocketButton>
-          </div>
+          <ProxyCardActionBar
+            actionBarRef={actionBarRef}
+            moreTrayRef={moreTrayRef}
+            decisionMode={decisionMode}
+            isCompleteServerSpec={isCompleteServerSpec}
+            advisorEnabled={Boolean(bot.advisorEnabled)}
+            activePanel={activePanel}
+            writeBusy={writeBusy}
+            advisorBusy={advisorBusy}
+            moreOpen={moreOpen}
+            handoverDone={handoverDone}
+            onAcceptAll={() => void handleAcceptAll()}
+            onToggleReply={() => {
+              if (isConfirmWritePending || !isDecisionMutable) return;
+              interactionSeqRef.current += 1;
+              setErrorMsg(null);
+              setDirtyGuardOpen(false);
+              setMoreOpen(false);
+              if (activePanel !== "reply") preserveActionBarAnchor();
+              setActivePanel((cur) => toggleProxyPanel(cur, "reply"));
+            }}
+            onConsultAdvisor={() => void handleConsultAdvisor()}
+            onToggleMore={(nextOpen) => {
+              if (isAnyWriteBusy) return;
+              interactionSeqRef.current += 1;
+              preserveActionBarAnchor(nextOpen ? moreTrayRef : undefined);
+              setMoreOpen(nextOpen);
+            }}
+            onHandToBot={() => void handleHandToBot()}
+            onEnterProject={handleEnter}
+          />
 
-          {replyOpen ? (
-            <div
-              data-testid="proxy-custom-reply-form"
-              style={{
-                borderRadius: 10,
-                border: "1px solid var(--divider)",
-                background: "var(--surface-2)",
-                padding: 10,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
+          {activePanel === "reply" && isDecisionMutable ? (
+            <ProxyCardReplyPane
+              serverAlignment={serverAlignment}
+              draftEdits={draftEdits}
+              replyText={replyText}
+              hasDirtyDraft={hasDirtyDraft}
+              writeLocked={isConfirmWritePending}
+              onFieldChange={(field, val) => {
+                if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
+                setDirtyGuardOpen(false);
+                setDraftEdits((prev) => updateDraftFieldEdit(serverAlignment, prev, field, val));
               }}
-            >
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 6 }}>
-                {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
-                  <label key={field} style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: fs(11), color: field === "outOfScope" ? "var(--accent-text)" : "var(--muted)" }}>
-                    <span>
-                      {PROJECT_ALIGNMENT_FIELD_LABELS[field]}
-                      {field === "outOfScope" ? "（必填边界）" : ""}
-                    </span>
-                    <PocketInput
-                      value={draftAlignment[field] ?? ""}
-                      placeholder={`填写明确的${PROJECT_ALIGNMENT_FIELD_LABELS[field]}`}
-                      onChange={(e) => setDraftAlignment((prev) => ({ ...prev, [field]: e.target.value }))}
-                    />
-                  </label>
-                ))}
-              </div>
-              <PocketTextarea
-                rows={2}
-                value={replyText}
-                placeholder="补充拍板说明（禁止只写「随便 / 看着办 / 都行」）"
-                onChange={(e) => setReplyText(e.target.value)}
-              />
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-                <PocketButton size="sm" variant="ghost" onClick={() => setReplyOpen(false)}>取消</PocketButton>
-                <PocketButton size="sm" variant="primary" data-testid="proxy-custom-submit-btn" disabled={busyAction !== null} onClick={() => void handleCustomReplySubmit()}>
-                  <span>提交给项目经理</span>
-                </PocketButton>
-              </div>
-            </div>
-          ) : null}
-
-          {liveAdvisorTable ? (
-            <AdvisorConsultCard
-              table={liveAdvisorTable}
-              onAdoptOption={(opt) => {
-                setReplyOpen(true);
-                setReplyText(`采纳顾问倾向方案：${opt}`);
+              onReplyTextChange={(val) => {
+                if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
+                setDirtyGuardOpen(false);
+                setReplyText(val);
               }}
+              onDiscard={discardDraft}
+              onHide={() => {
+                if (isConfirmWritePending) return;
+                interactionSeqRef.current += 1;
+                setActivePanel("none");
+              }}
+              onSubmit={() => void handleCustomReplySubmit()}
             />
+          ) : null}
+
+          {activePanel === "advisor" && liveAdvisorTable ? (
+            <div ref={advisorWrapRef} className="asst-proxy-advisor-wrap">
+              <AdvisorConsultCard
+                table={liveAdvisorTable}
+                onCollapse={() => {
+                  if (isConfirmWritePending) return;
+                  interactionSeqRef.current += 1;
+                  preserveActionBarAnchor();
+                  setActivePanel("none");
+                }}
+                onAdoptOption={isDecisionMutable ? (opt) => {
+                  if (isConfirmWritePending) return;
+                  interactionSeqRef.current += 1;
+                  preserveActionBarAnchor();
+                  setDirtyGuardOpen(false);
+                  setReplyText((prev) => mergeAdvisorAdoptionIntoDraft(prev, opt));
+                  setActivePanel("reply");
+                } : undefined}
+              />
+            </div>
           ) : null}
         </>
       ) : null}
@@ -488,5 +747,5 @@ export const AssistantInlineProjectProxyReceipt = memo(function AssistantInlineP
       </div>
     ) : null;
   }
-  return <AssistantProjectProxyCard bot={entry.bot} item={item} />;
+  return <AssistantProjectProxyCard bot={entry.bot} item={item} defaultCollapsed={item.status !== "needs_you"} />;
 });

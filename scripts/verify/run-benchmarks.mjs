@@ -36,6 +36,26 @@ const SUITES = [
     file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
   },
   {
+    id: "project-progress-roundtrip",
+    title: "进度直聊、项目管理与单次接力：回环 HTTP/SQLite/WS/主机/临时 Git 仓库 + 受控终端",
+    file: "scripts/verify/bench-v0346b19-project-progress.mjs",
+  },
+  {
+    id: "acp-recovery-roundtrip",
+    title: "本地会话自动恢复：多轮、进程重启、坏缓存与拒绝重派（独立进程受控协议端）",
+    file: "scripts/verify/bench-v0346b19-acp-recovery.mjs",
+  },
+  {
+    id: "room-live-roundtrip",
+    title: "直聊与群聊增量：双查看端、断线补读、单次尝试边界和停止（受控上游流）",
+    file: "scripts/verify/bench-v0346b19-room-live.mjs",
+  },
+  {
+    id: "image-chat-delivery",
+    title: "生图、改图与上传复核：真实聊天入口、原文件、失败回执与重启回读（受控上游）",
+    file: "scripts/verify/bench-v0346b19-image-delivery.mjs",
+  },
+  {
     id: "task-completion-lifecycle",
     title: "任务完成自动划掉全链路 + 404 容错 + 零误判防线基准（36 场景）",
     file: "tests/e2e/task-completion-lifecycle.bench.test.ts",

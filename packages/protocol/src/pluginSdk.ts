@@ -1,26 +1,27 @@
 /**
  * Herdr Pocket Assistant Plugin SDK v1 contracts, strict validators, official
- * 15-plugin catalog metadata, and readiness helpers shared across Relay,
+ * catalog metadata, and readiness helpers shared across Relay,
  * Desktop, HarmonyOS NEXT, and Mobile.
  */
 
-import {
-  isValidPluginDynamicModelsSpec,
-  type PluginDynamicModelsSpec,
-} from "./pluginModelCatalog.ts";
+import { isValidPluginDynamicModelsSpec, type PluginDynamicModelsSpec } from "./pluginModelCatalog.ts";
+import type { AssistantPluginFetchInit, AssistantPluginFetchResponse } from "./pluginTransport.ts";
+export * from "./pluginTransport.ts";
+export * from "./assistantRaster.ts";
+export * from "./pluginImage.ts";
 export * from "./pluginModelCatalog.ts";
 import type { AssistantPluginInheritanceView, PluginVerification } from "./pluginSetup.ts";
 export type { AssistantPluginInheritanceView } from "./pluginSetup.ts";
 
 export const PLUGIN_SDK_VERSION = 1 as const;
 
-/** Maximum nested `ctx.invokePluginTool(...)` call depth before cycle protection trips. */
+/** Maximum nested SDK call depth before cycle protection trips. */
 export const MAX_PLUGIN_CALL_DEPTH = 4;
 
 /** Relative authenticated REST prefix for Relay-stored plugin media assets. */
 export const ASSISTANT_MEDIA_PREFIX = "/v1/assistant/media";
 
-/** Opaque random asset ID format (`med_` + 24 lowercase hex chars = 96 bits entropy). */
+/** Opaque random asset ID format (med_ + 24 lowercase hex chars = 96 bits entropy). */
 export const ASSISTANT_MEDIA_ASSET_ID_RE = /^med_[a-f0-9]{24}$/;
 
 export const CORE_ASSISTANT_PLUGIN_IDS = ["herdr", "uniflo", "browser", "workspace", "webfetch", "webhooks"] as const;
@@ -100,24 +101,6 @@ export interface ListMediaAssetsQuery {
   limit?: number;
 }
 
-export interface AssistantPluginFetchInit {
-  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
-  headers?: Record<string, string>;
-  body?: string | Uint8Array;
-  timeoutMs?: number;
-}
-
-export interface AssistantPluginFetchResponse {
-  ok: boolean;
-  status: number;
-  finalUrl: string;
-  contentType: string;
-  headers: Record<string, string>;
-  text: () => Promise<string>;
-  json: <T = unknown>() => Promise<T>;
-  bytes: () => Promise<Uint8Array>;
-}
-
 export interface AssistantPluginHealth extends AssistantPluginInheritanceView, PluginVerification {
   repairAction?: "configure_plugin" | "enable_dependency" | "enable_opencu" | "install_opencu";
   dependencyId?: string;
@@ -145,12 +128,15 @@ export interface AssistantPluginContext {
   getConfig(key: string): string | number | boolean | undefined;
   getSecret(key: string): string | undefined;
   isPluginEnabled(pluginId: string): boolean;
+  isDependencyConfigured?(pluginId: string): boolean; // Declared dependency only; static, not reachability.
   invokePluginTool(
     toolName: string,
     input: Record<string, unknown>,
   ): Promise<AssistantPluginToolExecutionResult>;
   saveMediaAsset(input: SaveMediaAssetInput): Promise<AssistantMediaAssetRecord>;
   listMediaAssets(query?: ListMediaAssetsQuery): Promise<AssistantMediaAssetRecord[]>;
+  /** One scoped, user-selected input; opaque to tool arguments and never inherited by nested tools. */
+  readSelectedImage?(): { bytes: Uint8Array; mimeType: string };
   getMediaAsset(
     assetId: string,
   ): Promise<{ record: AssistantMediaAssetRecord; bytes: Uint8Array } | null>;
@@ -162,12 +148,12 @@ export interface AssistantPluginContext {
 
 export type AssistantPluginPromptContext = Pick<
   AssistantPluginContext,
-  "pluginId" | "getConfig" | "getSecret" | "isPluginEnabled"
+  "pluginId" | "getConfig" | "getSecret" | "isPluginEnabled" | "isDependencyConfigured"
 >;
 
 export type AssistantPluginHealthContext = Pick<
   AssistantPluginContext,
-  "pluginId" | "getConfig" | "getSecret" | "isPluginEnabled" | "fetchSafe"
+  "pluginId" | "getConfig" | "getSecret" | "isPluginEnabled" | "isDependencyConfigured" | "fetchSafe"
 >;
 
 export interface AssistantPluginToolSpec {

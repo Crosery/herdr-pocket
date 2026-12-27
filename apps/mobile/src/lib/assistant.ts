@@ -19,7 +19,7 @@ import { ALL_ASSISTANT_PLUGIN_IDS, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS
 import { applyMobileConnectorReadyToItems, pruneMobileConnectorReadyByActiveKinds, publishMobileConnectorReadyEvent, resetMobileConnectorReadyState } from "./connectorSetupClient";
 import { normalizeAssistantItemSetupCard, readMobilePluginSetupCard } from "./mobilePluginSetupClient";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
-import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls } from "./assistantAttachments";
+import { clearMobileAssistantAttachmentCache, stripWarmAttachmentPreviewUrls, syncMobileAssistantAttachmentScope } from "./assistantAttachments";
 import type { Attachment } from "./attach";
 import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
@@ -322,14 +322,11 @@ function syncAssistantLinkPriority(): void {
  * can never leave stale `streaming: true` or `serverBusy` locking out background link recovery.
  */
 export function onAssistantSocketDisconnected(): void {
+  clearMobileAssistantAttachmentCache();
   const activeServer = useSettings.getState().server;
   const hasPendingSend = hasActiveUnreconciledSend(activeServer, threadResetEpoch);
-  serverBusy = false;
-  serverBusyLabel = null;
-  serverBusyMutationSeq = ++liveMutationSeq;
-  if (!hasPendingSend) {
-    optimisticBusyLatch = null;
-  }
+  serverBusy = false; serverBusyLabel = null; serverBusyMutationSeq = ++liveMutationSeq;
+  if (!hasPendingSend) optimisticBusyLatch = null;
   useAssistant.setState((prev) => {
     const nextItems = hasPendingSend ? prev.items : clearStaleStreamingItems(prev.items);
     const effective = computeEffectiveBusyState(activeServer, threadResetEpoch, prev.ready);
@@ -827,12 +824,15 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   });
 }
 
+let lastObservedDeviceId = useSettings.getState().deviceId;
+syncMobileAssistantAttachmentScope(lastObservedServer, lastObservedDeviceId);
 useSettings.subscribe(() => {
-  const nextServer = useSettings.getState().server;
-  if (nextServer !== lastObservedServer) {
-    lastObservedServer = nextServer;
-    cancelPendingWarmSnapshotSave();
-    resetAssistantThreadFences("server-switch");
+  const { server: nextServer, deviceId: nextDeviceId } = useSettings.getState();
+  if (nextServer !== lastObservedServer || nextDeviceId !== lastObservedDeviceId) {
+    const serverChanged = nextServer !== lastObservedServer;
+    lastObservedServer = nextServer; lastObservedDeviceId = nextDeviceId;
+    syncMobileAssistantAttachmentScope(nextServer, nextDeviceId);
+    if (serverChanged) { cancelPendingWarmSnapshotSave(); resetAssistantThreadFences("server-switch"); }
   }
 });
 queueMicrotask(() => {

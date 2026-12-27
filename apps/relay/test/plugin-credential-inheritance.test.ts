@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { IMAGE_FIXTURE_PNG_BASE64 } from "./imageUploadFixture.ts";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import type { DecisionBackendConfig } from "@herdr-pocket/protocol";
@@ -162,7 +163,7 @@ test("custom SDK definitions cannot obtain inherited secrets by claiming an offi
 test("official SDK call uses the exact tenant, rejects authenticated redirects, echo and stale results", async t => {
   const { cfg, sdk } = fixture(t);
   const requests: string[] = [];
-  let response = () => Response.json({ data: [{ b64_json: Buffer.from("fixture").toString("base64") }] });
+  let response = () => Response.json({ data: [{ b64_json: IMAGE_FIXTURE_PNG_BASE64 }] });
   let persisted = false;
   const runtime = sdk(async (url, init) => {
     requests.push(String(url));
@@ -172,6 +173,9 @@ test("official SDK call uses the exact tenant, rejects authenticated redirects, 
   }, () => { persisted = true; });
   const run = () => runtime.executeTool("image_generate", { prompt: "sunrise" }, enabled);
   assert.ok((await run())?.media?.length);
+  const delivered = runtime.mediaStore.list({})[0]!;
+  assert.equal(delivered.mimeType, "image/png");
+  assert.deepEqual(Buffer.from(runtime.mediaStore.readForDownload(delivered.assetId)!.bytes), Buffer.from(IMAGE_FIXTURE_PNG_BASE64, "base64"));
   assert.deepEqual(requests, [baseUrl + "/images/generations"]);
   response = () => Response.redirect(otherTenant, 307);
   await assert.rejects(run, /禁止重定向/);

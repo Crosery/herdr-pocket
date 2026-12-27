@@ -4,6 +4,7 @@ import {
   Animated,
   Dimensions,
   Image,
+  Keyboard,
   Modal,
   PanResponder,
   Platform,
@@ -25,6 +26,9 @@ import {
   scheduleAfterMobileInteractions,
   type MobileInteractionRunner,
 } from "../lib/mobileSessionEventsCache";
+import { computeMobilePriorityComposerFit, createPrimaryActionIntentGuard, shouldCondenseWaitingCardForKeyboard, solveMobileBottomBoundary, type PrimaryActionIntent } from "../lib/mobileBottomBoundary";
+import { MobileV3ComposerExpandHandle, MobileV3ComposerMetaRow } from "./MobileV3ComposerBar";
+import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { sameComposerAgentFields, sameTerminalViewAgentFields } from "../lib/mobileRenderStability";
 import {
   DEFAULT_QUOTA_WARN_REMAINING_PCT,
@@ -1023,7 +1027,7 @@ const WaitingCard = memo(function WaitingCard({
     winHeight - effectiveKb - WAITING_CARD_CHROME_RESERVE_PX,
   );
   const minCardHeight = keyboardOpen
-    ? WAITING_CARD_MIN_HEIGHT_KEYBOARD
+    ? Math.max(WAITING_CARD_MIN_HEIGHT_KEYBOARD, 168)
     : compact
       ? WAITING_CARD_MIN_HEIGHT_COMPACT
       : WAITING_CARD_MIN_HEIGHT_DEFAULT;
@@ -1112,7 +1116,7 @@ const WaitingCard = memo(function WaitingCard({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
           <MaterialCommunityIcons name="alert-circle-outline" size={18} color={c.fg} />
-          <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16, color: c.fg }}>{errTitle}</Text>
+          <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15.5, color: c.fg }}>{errTitle}</Text>
         </View>
         {agent.statusNote ? (
           <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={{ flexShrink: 1 }}>
@@ -1331,6 +1335,56 @@ const WaitingCard = memo(function WaitingCard({
 
   const hasScrollableBody = Boolean(promptText || (!compact && tail.length && !entries.length) || entries.length);
 
+  // Safety rule: while the soft keyboard is open for the main composer (and not typing inside a
+  // write-in choice), NEVER render a truncated choice card that exposes only affirmative Option 1
+  // while scrolling negative Option 2 out of view. Condense cleanly to a 1-line summary bar that
+  // dismisses the keyboard to reveal ALL choices safely, and frees vertical room for the composer.
+  if (shouldCondenseWaitingCardForKeyboard({ keyboardOpen, editingWriteIn: Boolean(writeInEntry), choiceCount: entries.length })) {
+    return (
+      <View
+        testID="waiting-card-keyboard-summary"
+        accessibilityLiveRegion="polite"
+        style={{
+          marginLeft,
+          marginRight,
+          marginBottom: space.xs,
+          backgroundColor: c.bg,
+          borderRadius: radius.card,
+          paddingHorizontal: space.md,
+          paddingVertical: 9,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: space.sm,
+        }}
+      >
+        <MaterialCommunityIcons name="help-circle-outline" size={17} color={c.fg} />
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>
+          {promptText ? `需要确认：${promptText}` : "需要你确认选项"}
+        </Text>
+        <Pressable
+          testID="waiting-card-expand-choices"
+          accessibilityRole="button"
+          accessibilityLabel={`收起键盘并查看全部 ${entries.length} 个选项`}
+          hitSlop={6}
+          onPress={() => Keyboard.dismiss()}
+          style={({ pressed }) => ({
+            flexShrink: 0,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: radius.pill,
+            backgroundColor: pressed ? p.surface3 : p.surface,
+            borderWidth: 1,
+            borderColor: p.divider,
+          })}
+        >
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: c.fg }}>
+            查看 {entries.length} 个选项
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
   return (
     <View
       accessibilityLiveRegion="polite"
@@ -1353,7 +1407,7 @@ const WaitingCard = memo(function WaitingCard({
             size={18}
             color={c.fg}
           />
-          <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 16, color: c.fg, flexShrink: 1 }}>
+          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15.5, color: c.fg, flexShrink: 1 }}>
             {isSubmitStep
               ? "确认提交"
               : activeInteractionKind === "permission"
@@ -1718,7 +1772,16 @@ export const Composer = memo(function Composer({
   const { width, height } = useWindowDimensions();
   const { keyboardOpen, keyboardHeight } = useKeyboardState();
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
+  const reducedMotion = useReducedMotionFlag();
   const [v3PlusOpen, setV3PlusOpen] = useState(false);
+  const [v3Expanded, setV3Expanded] = useState(false);
+  const [v3RowWidth, setV3RowWidth] = useState(0);
+  const v3IntentGuardRef = useRef(createPrimaryActionIntentGuard());
+  const v3PrevWorkingRef = useRef(false);
+  useEffect(() => {
+    v3IntentGuardRef.current.onPressCancel();
+    setV3Expanded(false);
+  }, [agent.key, agent.sessionKey, agent.sessionClearedAt, agent.programPid]);
   const [text, setTextState] = useState(() => getMobileDraft(agent.key).text);
   /** Pictures to go with the next message (chat only). */
   const [pictures, setPicturesState] = useState<Attachment[]>(() => getMobileDraft(agent.key).pictures);
@@ -3359,6 +3422,10 @@ export const Composer = memo(function Composer({
   }, [agent, online, rewindOpen, usageData]);
   const liveSummary = useSyncExternalStore(subscribeSessionEvents, getComposerLiveSummary);
   const { openQuestionCallId, workingEffective, telemetry, rewindEventCount } = liveSummary;
+  useEffect(() => {
+    if (v3PrevWorkingRef.current && !workingEffective) v3IntentGuardRef.current.noteTransition("natural_end");
+    v3PrevWorkingRef.current = workingEffective;
+  }, [workingEffective]);
   const showWaitingCard =
     online &&
     (Boolean(agent.errored) ||
@@ -4059,8 +4126,25 @@ export const Composer = memo(function Composer({
     </Modal>
   ) : null;
 
+  const composerBoundary = useMemo(
+    () =>
+      solveMobileBottomBoundary({
+        platform: Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web",
+        windowHeight: height,
+        safeBottomInset: bottomInset,
+        tabBarMode: "none",
+        keyboardOpen,
+        keyboardHeight,
+        keyboardConsumedByAncestor: true,
+        composerHeight: mobileUiV3 ? 104 : 96,
+        queueStripHeight: totalQueued > 0 ? 72 : 0,
+        waitingCardHeight: showWaitingCard ? 160 : 0,
+      }),
+    [bottomInset, height, keyboardHeight, keyboardOpen, mobileUiV3, showWaitingCard, totalQueued],
+  );
+
   return (
-    <View style={{ flexShrink: 0, paddingBottom: (keyboardOpen ? 0 : bottomInset) + space.xs, paddingTop: space.xs }}>
+    <View style={{ flexShrink: 0, paddingBottom: composerBoundary.composerBottomMargin, paddingTop: space.xs }}>
       {mode === "terminal" && !boxOnly ? direct.input : null}
       {mode === "terminal" && direct.on ? (
         <View accessibilityLiveRegion="polite" style={{ marginLeft: padLeft, marginRight: padRight, marginBottom: space.xs, paddingLeft: space.md, paddingRight: 4, minHeight: 32, borderRadius: radius.pill, backgroundColor: p.accentContainer, flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -4835,7 +4919,7 @@ export const Composer = memo(function Composer({
           onDismiss={() => setModelOpen(false)}
         />
       ) : null}
-      {mode === "chat" && inlineQuota ? (
+      {!keyboardOpen && mode === "chat" && inlineQuota ? (
         <View
           style={{
             marginLeft: padLeft,
@@ -4858,261 +4942,77 @@ export const Composer = memo(function Composer({
       {showInput ? (
       mobileUiV3 && mode === "chat" ? (() => {
         const ctxSub = [usedPct !== null ? `已用 ${contextLabel}` : contextTokens ? contextLabel : "查看上下文占用", tps !== null && speed].filter(Boolean).join(" · ");
-        const canSendV3 =
-          online &&
-          (isBtwDraft
-            ? /^\/btw\s+\S/i.test(text.trim())
-            : Boolean(text.trim() || pictures.length));
+        const canSendV3 = online && (isBtwDraft ? /^\/btw\s+\S/i.test(text.trim()) : Boolean(text.trim() || pictures.length));
         const showV3Stop = online && workingEffective && !text.trim() && !pictures.length;
-        const v3ModelShort = effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() || effectiveCurrentModel : "模型";
-        const v3ModelEffortLabel = hasThinkingControl && effectiveCurrentThinking
-          ? `${v3ModelShort} · ${effectiveEffortText}`
-          : v3ModelShort;
-        const v3TypingYield = text.trim().length > 0;
+        const showV3StopBeside = online && workingEffective && canSendV3;
+        const v3Intent: PrimaryActionIntent = showV3Stop ? "stop" : "send";
+        const v3TurnKey = `${agent.turn ?? 0}:${agent.status}:${workingEffective ? 1 : 0}`;
+        const v3Gen = { sessionKey: agent.sessionKey ?? null, sessionClearedAt: agent.sessionClearedAt ?? null, programPid: agent.programPid ?? null };
+        const v3Fit = computeMobilePriorityComposerFit({
+          availableRowWidth: v3RowWidth > 120 ? v3RowWidth : Math.max(200, Math.floor(width - padLeft - padRight - 22)),
+          textScale, hasModelControl, hasThinkingControl: hasThinkingControl && Boolean(effectiveCurrentThinking),
+          modelLabel: effectiveCurrentModel ?? undefined, effortLabel: effectiveEffortText, stopBesideSend: showV3StopBeside,
+        });
+        const v3Scale = Math.min(1.6, Math.max(0.85, textScale));
+        const v3LineH = Math.round(24 * v3Scale);
+        const v3MaxH = v3Expanded ? Math.max(v3LineH * 6 + 16, Math.min(280, Math.round(composerBoundary.maxComposerInputHeight * 1.6))) : Math.max(v3LineH + 16, Math.min(v3LineH * 6 + 16, composerBoundary.maxComposerInputHeight));
         const v3PlusActions: SheetAction[] = [
-          {
-            key: "image",
-            label: "添加图片",
-            sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送",
-            icon: "image-outline",
-            disabled: !online || picking,
-            onPress: attach,
-          },
-          {
-            key: "file",
-            label: "添加文件",
-            sub: "PDF、代码、文档、压缩包等任意文件",
-            icon: "file-plus-outline",
-            disabled: !online || picking,
-            onPress: attachFiles,
-          },
-          {
-            key: "keys",
-            label: extra ? "收起快捷按键" : "快捷按键",
-            sub: "回车、Esc、方向键与控制键",
-            icon: "keyboard-outline",
-            onPress: () => setExtra((v) => !v),
-          },
-          ...(!agent.isShell && (agent.source === "hc" || agent.source === "herdr")
-            ? [
-                {
-                  key: "model",
-                  label: "切换模型",
-                  sub: effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "选择会话模型",
-                  icon: "tune-variant" as const,
-                  disabled: !online,
-                  onPress: () => openModelPicker("model"),
-                },
-                ...(effectiveThinkingLevels.length > 0
-                  ? [
-                      {
-                        key: "thinking",
-                        label: "思考等级",
-                        sub: effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking) : "调整推理深度",
-                        icon: "brain" as const,
-                        disabled: !online,
-                        onPress: () => openModelPicker("thinking"),
-                      },
-                    ]
-                  : []),
-              ]
-            : []),
-          ...(!agent.isShell
-            ? [
-                {
-                  key: "usage",
-                  label: "用量与上下文",
-                  sub: inlineQuota ? `${ctxSub} · ${inlineQuota.shortText}` : ctxSub,
-                  icon: "gauge" as const,
-                  onPress: () => openUsageCard(),
-                },
-              ]
-            : []),
-          {
-            key: "slash",
-            label: "斜杠命令",
-            sub: "输入 / 快速调用会话命令",
-            icon: "slash-forward-box",
-            disabled: !online,
-            onPress: () => {
-              setText((prev) => (prev.trimStart().startsWith("/") ? prev : `/${prev}`));
-            },
-          },
+          { key: "image", label: "添加图片", sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送", icon: "image-outline", disabled: !online || picking, onPress: attach },
+          { key: "file", label: "添加文件", sub: "PDF、代码、文档、压缩包等任意文件", icon: "file-plus-outline", disabled: !online || picking, onPress: attachFiles },
+          { key: "keys", label: extra ? "收起快捷按键" : "快捷按键", sub: "回车、Esc、方向键与控制键", icon: "keyboard-outline", onPress: () => setExtra((v) => !v) },
+          ...(!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? [
+            { key: "model", label: "切换模型", sub: effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "选择会话模型", icon: "tune-variant" as const, disabled: !online, onPress: () => openModelPicker("model") },
+            ...(effectiveThinkingLevels.length > 0 ? [{ key: "thinking", label: "思考等级", sub: effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking) : "调整推理深度", icon: "brain" as const, disabled: !online, onPress: () => openModelPicker("thinking") }] : []),
+          ] : []),
+          ...(!agent.isShell ? [{ key: "usage", label: "用量与上下文", sub: inlineQuota ? `${ctxSub} · ${inlineQuota.shortText}` : ctxSub, icon: "gauge" as const, onPress: () => openUsageCard() }] : []),
+          { key: "slash", label: "斜杠命令", sub: "输入 / 快速调用会话命令", icon: "slash-forward-box", disabled: !online, onPress: () => setText((prev) => (prev.trimStart().startsWith("/") ? prev : `/${prev}`)) },
         ];
+        const v3Snap = { intent: v3Intent, targetKey: agent.key, turnKey: v3TurnKey, ...v3Gen };
+        const v3StopSnap = { intent: "stop" as const, targetKey: agent.key, turnKey: v3TurnKey, ...v3Gen };
         return (
           <>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "flex-end",
-                gap: 8,
-                marginLeft: padLeft,
-                marginRight: padRight,
-                marginTop: space.xs,
-                paddingHorizontal: 8,
-                paddingVertical: 6,
-                borderRadius: 28,
-                backgroundColor: p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-                shadowColor: p.shadow,
-                shadowOpacity: p.dark ? 0 : 0.1,
-                shadowRadius: 12,
-                shadowOffset: { width: 0, height: 3 },
-                elevation: p.dark ? 0 : 2,
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="更多输入工具（图片、模型、思考等级、用量、快捷按键）"
-                onPress={() => setV3PlusOpen(true)}
-                style={({ pressed }) => ({
-                  width: 38,
-                  height: 38,
-                  borderRadius: 19,
-                  flexShrink: 0,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? p.surface3 : p.surface2,
-                })}
-              >
-                <MaterialCommunityIcons name="plus" size={21} color={p.ink} />
-              </Pressable>
+            <View testID="mobile-v3-composer-card" style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.xs, paddingHorizontal: 10, paddingTop: 4, paddingBottom: 8, borderRadius: 24, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, shadowColor: p.shadow, shadowOpacity: p.dark ? 0.24 : 0.08, shadowRadius: 12, shadowOffset: { width: 0, height: 3 }, elevation: p.dark ? 0 : 2, gap: 4 }}>
+              <MobileV3ComposerExpandHandle expanded={v3Expanded} onToggle={setV3Expanded} />
               <RNTextInput
                 ref={v3InputRef}
                 value={text}
                 onChangeText={setText}
-                onFocus={() => {
-                  v3InputFocusedRef.current = true;
-                  bumpKeyboardShowSeq();
-                }}
-                onBlur={() => {
-                  v3InputFocusedRef.current = false;
-                }}
+                onFocus={() => { v3InputFocusedRef.current = true; bumpKeyboardShowSeq(); }}
+                onBlur={() => { v3InputFocusedRef.current = false; }}
                 blurOnSubmit={false}
-                placeholder={!online ? "这台电脑离线了" : workingEffective ? "正在忙，随心输入排队…" : "随心输入"}
+                placeholder={!online ? "这台电脑离线了" : workingEffective ? "正在忙，随心输入排队…" : agent.isShell ? "输入终端命令…" : "随心输入（输入 / 调用命令）…"}
                 placeholderTextColor={p.faint}
                 editable={online}
                 multiline
                 autoCapitalize={agent.isShell || text.startsWith("/") ? "none" : undefined}
                 autoCorrect={!agent.isShell && !text.startsWith("/")}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontFamily: fonts.body,
-                  fontSize: 15.5 * textScale,
-                  color: p.ink,
-                  minHeight: 38,
-                  maxHeight: Math.round(15.5 * textScale * 1.4 * 5) + 16,
-                  paddingHorizontal: 4,
-                  paddingTop: 8,
-                  paddingBottom: 8,
-                }}
+                style={{ width: "100%", minWidth: 0, fontFamily: fonts.body, fontSize: Math.round(16 * v3Scale * 10) / 10, lineHeight: v3LineH, color: p.ink, minHeight: v3Expanded ? Math.min(132, v3MaxH) : v3LineH + 12, maxHeight: v3MaxH, paddingHorizontal: 4, paddingTop: 2, paddingBottom: 6, textAlignVertical: "top" }}
                 accessibilityLabel="发送给 agent 的内容"
               />
-              {/* Stable right-hand action slot wrapper: priority-yielding Model·Effort pill + in-place Send/Stop (no misleading mic redirect). */}
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                {hasModelControl ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={effectiveCurrentModel ? `模型与思考强度：${v3ModelEffortLabel}，点按切换` : "切换模型与思考强度"}
-                    disabled={!online}
-                    onPress={() => openModelPicker("model")}
-                    style={({ pressed }) => ({
-                      height: 38,
-                      ...(v3TypingYield
-                        ? { width: 38, paddingHorizontal: 0, justifyContent: "center" as const }
-                        : { maxWidth: width < 380 ? 124 : 156, paddingHorizontal: 10 }),
-                      borderRadius: 19,
-                      flexShrink: 0,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      backgroundColor: pressed ? p.surface3 : modelOpen ? p.accentContainer : p.surface2,
-                      borderWidth: 1,
-                      borderColor: modelOpen ? p.primary : p.divider,
-                      opacity: online ? 1 : 0.45,
-                    })}
-                  >
-                    <ModelBrandIcon model={effectiveCurrentModel} provider={agent.harness} size={15} color={modelOpen ? p.accentText : p.ink} />
-                    {!v3TypingYield ? (
-                      <>
-                        <Text
-                          numberOfLines={1}
-                          ellipsizeMode="middle"
-                          style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 11.5, color: modelOpen ? p.accentText : p.ink }}
-                        >
-                          {v3ModelEffortLabel}
-                        </Text>
-                        <MaterialCommunityIcons name="chevron-down" size={13} color={p.muted} style={{ flexShrink: 0 }} />
-                      </>
-                    ) : null}
-                  </Pressable>
-                ) : null}
-                {showV3Stop ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="中断当前运行"
-                    disabled={stopping}
-                    onPress={stopAgent}
-                    style={({ pressed }) => ({
-                      width: 38,
-                      height: 38,
-                      borderRadius: 19,
-                      flexShrink: 0,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: pressed ? p.surface3 : p.surface2,
-                      opacity: stopping ? 0.55 : 1,
-                    })}
-                  >
-                    <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.ink }} />
-                  </Pressable>
-                ) : (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={
-                      isBtwDraft
-                        ? "发送旁路提问（不打断主线）"
-                        : workingEffective
-                          ? "发送（运行中将自动排队）"
-                          : "发送"
-                    }
-                    disabled={!canSendV3}
-                    onPress={() => {
-                      const keepFocus = v3InputRef.current?.isFocused?.() || v3InputFocusedRef.current;
-                      send();
-                      if (keepFocus) {
-                        requestAnimationFrame(() => {
-                          if (online) v3InputRef.current?.focus?.();
-                        });
-                      }
-                    }}
-                    style={({ pressed }) => ({
-                      width: 38,
-                      height: 38,
-                      borderRadius: 19,
-                      flexShrink: 0,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      backgroundColor: !canSendV3 ? p.surface2 : pressed ? p.primaryPressed : p.primary,
-                      opacity: !canSendV3 ? 0.6 : 1,
-                    })}
-                  >
-                    <MaterialCommunityIcons name="arrow-up" size={20} color={canSendV3 ? p.onPrimary : p.faint} />
-                  </Pressable>
-                )}
+              <View onLayout={(e) => { const w = e.nativeEvent.layout.width; if (Number.isFinite(w) && w > 120 && Math.abs(w - v3RowWidth) > 2) setV3RowWidth(w); }} style={{ flexDirection: "row", alignItems: "center", gap: v3Fit.gap, minHeight: v3Fit.primaryVisualSize }}>
+                <Pressable testID="mobile-v3-composer-plus" accessibilityRole="button" accessibilityLabel="更多输入工具（图片、文件、模型、思考等级、用量、快捷按键）" hitSlop={v3Fit.primaryHitSlop} onPress={() => setV3PlusOpen(true)} style={({ pressed }) => ({ width: v3Fit.primaryVisualSize, height: v3Fit.primaryVisualSize, borderRadius: v3Fit.primaryVisualSize / 2, flexShrink: 0, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2 })}>
+                  <MaterialCommunityIcons name="plus" size={21} color={p.ink} />
+                </Pressable>
+                <MobileV3ComposerMetaRow fit={v3Fit} harness={agent.harness} online={online} modelOpen={Boolean(modelOpen)} effectiveCurrentModel={effectiveCurrentModel} effectiveEffortText={effectiveEffortText} onOpenModelPicker={openModelPicker} />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  {showV3StopBeside ? (
+                    <Pressable testID="mobile-v3-composer-stop-beside" accessibilityRole="button" accessibilityLabel="中断当前运行" disabled={stopping} hitSlop={v3Fit.primaryHitSlop} onPressIn={() => v3IntentGuardRef.current.onPressIn(v3StopSnap)} onPress={() => { if (!v3IntentGuardRef.current.authorizePress(v3StopSnap).allowed) return; v3IntentGuardRef.current.noteTransition("user_stop"); triggerCommitHaptic(reducedMotion); stopAgent(); }} style={({ pressed }) => ({ width: v3Fit.primaryVisualSize, height: v3Fit.primaryVisualSize, borderRadius: v3Fit.primaryVisualSize / 2, flexShrink: 0, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, opacity: stopping ? 0.55 : 1 })}>
+                      <View style={{ width: 10, height: 10, borderRadius: 2.5, backgroundColor: p.ink }} />
+                    </Pressable>
+                  ) : null}
+                  {showV3Stop ? (
+                    <Pressable testID="mobile-v3-composer-stop" accessibilityRole="button" accessibilityLabel="中断当前运行" disabled={stopping} hitSlop={v3Fit.primaryHitSlop} onPressIn={() => v3IntentGuardRef.current.onPressIn(v3Snap)} onPress={() => { if (!v3IntentGuardRef.current.authorizePress(v3Snap).allowed) return; v3IntentGuardRef.current.noteTransition("user_stop"); triggerCommitHaptic(reducedMotion); stopAgent(); }} style={({ pressed }) => ({ width: v3Fit.primaryVisualSize, height: v3Fit.primaryVisualSize, borderRadius: v3Fit.primaryVisualSize / 2, flexShrink: 0, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, opacity: stopping ? 0.55 : 1 })}>
+                      <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.ink }} />
+                    </Pressable>
+                  ) : (
+                    <Pressable testID="mobile-v3-composer-send" accessibilityRole="button" accessibilityLabel={isBtwDraft ? "发送旁路提问（不打断主线）" : workingEffective ? "发送（运行中将自动排队）" : "发送"} disabled={!canSendV3} hitSlop={v3Fit.primaryHitSlop} onPressIn={() => v3IntentGuardRef.current.onPressIn(v3Snap)} onPress={() => { if (!v3IntentGuardRef.current.authorizePress(v3Snap).allowed) return; const keepFocus = v3InputRef.current?.isFocused?.() || v3InputFocusedRef.current; triggerCommitHaptic(reducedMotion); send(); setV3Expanded(false); if (keepFocus) { requestAnimationFrame(() => { if (online) v3InputRef.current?.focus?.(); }); } }} style={({ pressed }) => ({ width: v3Fit.primaryVisualSize, height: v3Fit.primaryVisualSize, borderRadius: v3Fit.primaryVisualSize / 2, flexShrink: 0, alignItems: "center", justifyContent: "center", backgroundColor: !canSendV3 ? p.surface2 : pressed ? p.primaryPressed : p.primary, opacity: !canSendV3 ? 0.6 : 1 })}>
+                      <MaterialCommunityIcons name="arrow-up" size={20} color={canSendV3 ? p.onPrimary : p.faint} />
+                    </Pressable>
+                  )}
+                </View>
               </View>
             </View>
-            {v3PlusOpen ? (
-              <PocketActionSheet
-                visible
-                onDismiss={() => setV3PlusOpen(false)}
-                title="输入工具"
-                sub="图片、文件、快捷按键、模型与用量"
-                actions={v3PlusActions}
-              />
-            ) : null}
+            {v3PlusOpen ? <PocketActionSheet visible onDismiss={() => setV3PlusOpen(false)} title="输入工具" sub="图片、文件、快捷按键、模型与用量" actions={v3PlusActions} /> : null}
           </>
         );
       })() : (
@@ -5621,7 +5521,7 @@ export const Composer = memo(function Composer({
           onClose={() => setPreviewGallery(null)}
         />
       ) : null}
-      <PocketToast visible={!!toast} message={toast} tone="info" bottom={140} onDismiss={() => setToast(null)} />
+      <PocketToast visible={!!toast} message={toast} tone="info" bottom={composerBoundary.toastBottomOffset} onDismiss={() => setToast(null)} />
     </View>
   );
 }, (prev, next) => (

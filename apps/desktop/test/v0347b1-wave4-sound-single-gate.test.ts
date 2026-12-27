@@ -654,7 +654,9 @@ test("same-clock host statusSince delta resists cross-machine skew/queue lag and
       ["sessionClearedAt", { sessionClearedAt: hostStart + 59_000 }],
       ["programPid", { programPid: 9999 }],
       ["sessionKey", { sessionKey: "claude:different" }],
-      ["turn", { turn: 2 }],
+      ["turn", { turn: 3 }],
+      ["turn_regress", { turn: 0 }],
+      ["turn_gap_missing", { turn: undefined }],
     ] as const) {
       const genTracker = createAttentionTracker();
       const genStart = makeAgent({

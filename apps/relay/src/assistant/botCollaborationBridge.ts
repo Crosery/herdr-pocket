@@ -6,12 +6,16 @@ import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
 import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS, type SubagentRunnerFn } from "./subagentEngine.ts";
-import { bindDirectContext, type DirectTurn } from "./roomContext.ts";
+import { bindProjectReader } from "./projectProgress.ts";
+import { availableForDelivery, submitHandoff, submittedHandoff, uncertainHandoff, verifyHandoff, type HandoffReview } from "./projectHandoff.ts";
+import { bindDirectContext, type RoomTurn } from "./roomContext.ts";
+import type { RoomLiveFeed } from "./botRoomLive.ts";
 
 export interface CollaborationServices {
   host?: Pick<AssistantHost, "agents" | "devices" | "call">;
   items?: () => readonly AssistantItem[];
   publishAnswer?: (item: AssistantItem) => void;
+  onRoomChange?: (roomId: string) => void;
   runner?: SubagentRunnerFn;
 }
 
@@ -42,7 +46,7 @@ export class BotExecutionBridge {
   private readonly receipts = new Map<string, Promise<void>>();
 
   constructor(projects: ProjectBotStore, services: CollaborationServices, now: () => number,
-    onPeer: (job: AssistantSubagentJob) => void, directTurn: (runId: string) => DirectTurn | undefined) {
+    onPeer: (job: AssistantSubagentJob) => void, roomTurn: (runId: string) => RoomTurn | undefined, feed: RoomLiveFeed) {
     this.projects = projects;
     this.services = services;
     this.now = now;
@@ -59,14 +63,18 @@ export class BotExecutionBridge {
             if (!run || !["queued", "running"].includes(run.status)) conflict("转交已结束");
             const room = run.roomId ? db.room(run.roomId) : undefined;
             if (room && room.stoppedThroughSequence >= run.sequence) conflict("房间已暂停");
-            const turn = room?.kind === "direct" ? directTurn(runId) : undefined;
+            const turn = room && roomTurn(runId);
+            if (room && (!turn || !room.memberBotIds.includes(run.toBotId))) forbidden("房间授权已失效");
             if (room?.kind === "direct") {
-              if (!turn || room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
+              if (room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
               const bot = this.projects.getBot(run.toBotId);
               if (!bot) conflict("直聊成员已变更");
               bindDirectContext(job, bot, run.text, db.directHistory(run));
+              bindProjectReader(job, bot, this.projects, services.host,
+                () => !signal.aborted && !this.closed && roomTurn(runId) === turn && db.activeRunId(room.roomId) === runId);
             }
             if (run.status === "queued") db.updateHandoff({ ...run, status: "running" });
+            if (turn) feed.bind(job, run, signal, () => !this.closed && roomTurn(runId) === turn);
             return turn;
           } else {
             const run = db.execution(String(job.meta?.itemId));
@@ -97,12 +105,48 @@ export class BotExecutionBridge {
   private target(bot: ProjectBotRecord): string | undefined {
     if (!bot.boundAgentKey) return undefined;
     const host = this.services.host;
-    const agent = host?.agents().find(a => a.key === bot.boundAgentKey);
+    const matches = host?.agents().filter(a => a.key === bot.boundAgentKey);
+    const agent = matches?.length === 1 ? matches[0] : undefined;
     if (agent && bot.deviceId && bot.deviceId !== agent.deviceId) forbidden("绑定会话所属设备不一致");
     if (!agent || !host?.devices().some(d => d.kind === "host" && d.online && d.id === agent.deviceId)
-      || agent.dormant || agent.exitedToShell || agent.isShell || agent.interaction || agent.status === "blocked"
-      || agent.status === "unknown" || agent.subscreen) conflict("绑定会话离线或暂不可接收任务，请检查后再派发");
+      || !availableForDelivery(agent)) conflict("绑定会话离线或暂不可接收任务，请检查后再派发");
     return agent.deviceId;
+  }
+
+  /** The owner approved this exact task, not an agent-selected worker. Commit
+   * the claim before the only write; no lease or connection secret is persisted. */
+  async handoff(projectId: string, requestId: string, task: string, review: HandoffReview, assertCurrent: () => void) {
+    const host = this.services.host;
+    if (!host || this.closed) conflict("服务正在停止");
+    const store = this.projects.collaboration;
+    const run = store.atomic(() => {
+      assertCurrent();
+      const bot = this.projects.getBot(projectId);
+      if (!bot) conflict("项目已变更");
+      verifyHandoff(bot, host, review);
+      const agentKey = review.lease.agent;
+      const { itemId } = this.projects.createItem(projectId, {
+        title: "工作区接力", summary: task, alignment: { goal: task }, status: "working", sourceAgentKey: agentKey,
+      });
+      const now = this.now(), replyId = randomUUID();
+      this.projects.saveItemMutation(projectId, itemId, {
+        appendReply: { id: replyId, actor: "owner", text: task, mode: "custom_reply", createdAt: now },
+      });
+      const claim: BotExecution = {
+        origin: "owner_project_handoff", runId: randomUUID(), requestId, projectId, itemId, replyId,
+        status: "running", agentKey, createdAt: now, updatedAt: now,
+      };
+      store.insertExecution(claim);
+      return claim;
+    });
+    const result = await submitHandoff(host, review, task);
+    if (this.closed || !store.open) return { error: uncertainHandoff };
+    try {
+      this.settle(run.itemId, run.runId, result);
+      const active = store.execution(run.itemId);
+      if (active?.runId === run.runId && (active.status === "sent" || active.status === "failed")) return result;
+    } catch { /* no retry even if the receipt could not be recorded */ }
+    return { error: uncertainHandoff };
   }
 
   /** Claim and item mutation commit together. Caller launches only after COMMIT. */
@@ -113,6 +157,7 @@ export class BotExecutionBridge {
     this.task(bot, item, reply);
     const store = this.projects.collaboration;
     const previous = store.execution(item.itemId);
+    if (previous?.origin === "owner_project_handoff") conflict("请先核对原会话，不能重复派发接力事项");
     if (previous && ["queued", "running", "sent", "completed"].includes(previous.status)) conflict("事项已派发，请先查看执行记录");
     const now = this.now();
     const run: BotExecution = {
@@ -173,11 +218,13 @@ export class BotExecutionBridge {
       store.updateExecution({ ...run, status, error: result.error });
       const item = this.projects.getItemScoped(run.projectId, itemId);
       if (item.status !== "working" || !item.replies.some(reply => reply.id === run.replyId)) return;
+      const handoff = run.origin === "owner_project_handoff";
       this.projects.saveItemMutation(run.projectId, itemId, {
-        status: result.error ? "needs_you" : result.sent ? "working" : "waiting",
+        // A transport receipt is not proof of work. Do not manufacture a six-field approval.
+        status: handoff ? "waiting" : result.error ? "needs_you" : result.sent ? "working" : "waiting",
         appendReply: {
           id: runId, mode: "system", actor: "任务记录", createdAt: this.now(),
-          text: result.error || result.answer || "会话已接收任务，尚未确认完成。",
+          text: result.error || result.answer || (handoff ? submittedHandoff : "会话已接收任务，尚未确认完成。"),
         },
       });
     });

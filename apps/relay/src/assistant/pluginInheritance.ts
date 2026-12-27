@@ -1,14 +1,13 @@
 /** Ephemeral credential bindings. Neither a model name nor a provider label is an authorization. */
 import { isIP } from "node:net";
 import {
-  ACTION_CHAIN_QUICK_PRESETS, classifyPluginModelCapabilities, getOfficialAssistantPluginMeta,
+  ACTION_CHAIN_QUICK_PRESETS, MIN_REDACT_SECRET_LEN, classifyPluginModelCapabilities, getOfficialAssistantPluginMeta,
   sanitizeSafePluginModelId, type DecisionBackendConfig, type ModelAuth, type ModelProtocol,
 } from "@herdr-pocket/protocol";
 import type { LlmTarget } from "./llm.ts";
 import type { PluginRuntimeConfigSlice } from "./pluginRuntime.ts";
 
-// Shorter strings are not covered by the SDK's exact redaction guard.
-export const MIN_REDACT_SECRET_LEN = 4;
+export { MIN_REDACT_SECRET_LEN };
 export const CLOUD_MEDIA_PLUGINS = ["image-gen", "video-gen", "audio-tts"] as const;
 type Binding = { protocol?: ModelProtocol; auth?: ModelAuth; baseUrl?: string };
 const trimRoot = (url: string) => url.trim().replace(/\/+$/, "");

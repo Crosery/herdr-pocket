@@ -213,7 +213,7 @@ export async function probeLocalMediaHttpStatus(
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
-    const res = await fetch(url, { method: "HEAD", signal: ctrl?.signal });
+    const res = await fetch(url, { method: "HEAD", cache: "no-store", signal: ctrl?.signal });
     return typeof res.status === "number" ? res.status : null;
   } catch {
     return null;

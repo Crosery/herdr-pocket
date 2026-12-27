@@ -1,15 +1,13 @@
+import { acpPromptExtras } from "./acpRecovery.ts";
 import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
+import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts";
+import { ProjectHandoff } from "./projectHandoff.ts";
 import { WorkspaceImports } from "./workspaceImport.ts";
 import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
 import {
-  AcpAssistantRunner,
-  evaluateAssistantToolPermission,
-  loadAcpSavedSessions,
-  persistAcpSavedSessions,
-  resolveAssistantHome,
-  shouldIsolateNativeToolsForHarness,
-  type AcpSavedSession,
+  AcpAssistantRunner, evaluateAssistantToolPermission, resolveAssistantHome, shouldIsolateNativeToolsForHarness,
+  loadAcpSavedSessions, persistAcpSavedSessions, type AcpSavedSession,
 } from "./acpAssistantRunner.ts";
 import { analyzeShellCommandForTrust, ensureWorkspaceTrustForCommand, prepareShellCommandTrust } from "./codexTrust.ts";
 
@@ -53,8 +51,6 @@ import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
-  ACP_MAX_IMAGE_BASE64_CHARS,
-  ACP_MAX_PROMPT_IMAGES,
   privateRpcPayload, safePrivateRpcError,
   FILES_LIMITS,
   HOST_WS_CLOSE_REPLACED_CODE,
@@ -62,7 +58,6 @@ import {
   SILENT_USAGE_SAMPLE_TIMEOUT_MS,
   isModelSelectionCurrent,
   rankHarnessesByUsage,
-  type AcpPromptImageBlock,
   type OnboardingUsageSample,
   matchesSwitchTarget,
   HARNESS_ICON_MAX,
@@ -77,7 +72,6 @@ import {
   extractTerminalQueuedMessages,
   getRewindCapabilityInfo,
   isAntigravityHarness,
-  isQuotaOrRateLimitErrorText,
   isKnownAgentHarness,
   parseAgentKey,
   resolveHcSenderAgentKey,
@@ -706,6 +700,7 @@ export class Host {
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
   private acpRunner = new AcpAssistantRunner({
     onSessionsChange: (sessions) => this.persistAcpSessions(sessions),
+    onResumeFailure: info => this.note("warn", "acp.resume", "本地会话恢复未通过", info),
   });
   private acpSessionsFilePath(): string {
     return join(stateDir(), "acp-sessions.json");
@@ -816,6 +811,7 @@ export class Host {
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
   /** Screen-verified active inline quota / rate-limit / credits error bound to its CAS raw state signature. */
+  private readonly inlineQuotaRecovery = new InlineQuotaRecovery();
   private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineQuotaError }>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
   private readonly liveQuestionToolByAgent = new LiveQuestions();
@@ -2181,6 +2177,7 @@ export class Host {
     });
     const enriched = this.waits.decorate(normalized);
     const liveKeys = new Set(enriched.map(a => a.key));
+    this.inlineQuotaRecovery.prune(liveKeys);
     this.liveQuestionToolByAgent.prune(liveKeys);
     if (this.quietRestoredByAddr.size > 0) {
       const liveHcAddrs = new Set(enriched.filter((a) => a.source === "hc").map((a) => a.localId));
@@ -2335,31 +2332,15 @@ export class Host {
         this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       }
       if (this.todoFor(agent)?.observe(ev)) this.publish();
-      const isLocalNonTurnSlash =
-        ev.kind === "user_message" &&
-        /^\/(?:credits|usage|status|help|model|models|clear|new|reset|login|auth|cost|theme|plan|billing|upgrade)\b/i.test(
-          (ev.text ?? "").trim(),
-        );
-      const isSystemErrorEvent =
-        ev.kind === "system" &&
-        (ev.subtype === "error" ||
-          ev.subtype === "quota" ||
-          ev.subtype === "rate_limit" ||
-          isQuotaOrRateLimitErrorText(ev.text));
-      const isForegroundWorkEvent =
-        ev.kind === "turn_start" ||
-        (ev.kind === "user_message" && !isLocalNonTurnSlash) ||
-        ev.kind === "reasoning" ||
-        ev.kind === "tool_call" ||
-        ev.kind === "tool_result" ||
-        (ev.kind === "assistant_message" && ev.partial === true);
-      if (isSystemErrorEvent) {
+      const role = foregroundEventRole(ev);
+      const quotaRecovered = this.inlineQuotaRecovery.observe(agent, this.hc.terminals.get(agent.localId), ev, role);
+      if (role === "error") {
         const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key);
         this.bumpForegroundGen(agent.key);
         if (clearedFg) {
           this.scheduleInteractionRescan(150);
         }
-      } else if (isForegroundWorkEvent) {
+      } else if (role === "work") {
         this.bumpForegroundGen(agent.key);
         let entry = this.foregroundTurnActiveByAgent.get(agent.key);
         if (!entry || entry.sessionKey !== sessionKey) {
@@ -2373,7 +2354,7 @@ export class Host {
         }
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
         const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
-        const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(agent.key);
+        const clearedInlineQuota = !this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key);
         if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
           this.publish();
           this.scheduleInteractionRescan(300);
@@ -2381,6 +2362,7 @@ export class Host {
       } else if (ev.kind === "turn_end") {
         this.foregroundTurnActiveByAgent.delete(agent.key);
         this.bumpForegroundGen(agent.key);
+        if (quotaRecovered && this.inlineQuotaErrorByAgent.has(agent.key)) this.scheduleInteractionRescan();
       }
       if (ev.kind === "system" && ev.subtype === "model_switch" && !ev.partial && !ev.truncated) {
         this.modelReads.drop(this.modelReadKey(agent));
@@ -4985,7 +4967,8 @@ export class Host {
 
           // Priority 0: Inline quota / rate-limit / credits error directly on live screen.
           // Unconditionally breaks `foregroundTurnActiveByAgent` deadlocks when a quota abort skips `turn_end`.
-          const inlineQuotaErr = detectScreenInlineQuotaError(text, { harness: rawHarness });
+          const inlineQuotaErr = scanStaleByForeground ? detectScreenInlineQuotaError(text, { harness: rawHarness })
+            : this.inlineQuotaRecovery.scan(a, rawTerm, text, rawHarness);
           if (inlineQuotaErr) {
             if (scanStaleByForeground) {
               this.scheduleInteractionRescan(300);
@@ -5482,21 +5465,32 @@ export class Host {
     invalidate: () => { this.appSpacesReads.clear(); this.app.invalidateSpaces(); },
   });
 
+  private idleTarget(key: string, ownQueue = false) {
+    const matches = this.agents.filter(a => a.key === key && a.deviceId === this.deviceId);
+    const agent = matches.length === 1 ? matches[0] : undefined;
+    const terminal = agent && this.hc.terminals.get(agent.localId);
+    if (!terminal || !agent) return;
+    const clear = this.sessionClearedByAgent.get(key);
+    if (clear && clear.at !== agent.sessionClearedAt) return;
+    const busy = (ownQueue ? this.sendQueues.get(key)?.length !== 1 : this.sendQueues.has(key)) || this.waking.has(key) ||
+      this.activeInteractionByAgent.has(key) || this.subscreenByAgent.has(key) ||
+      this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) ||
+      [...this.hc.terminals.values()].some(t => t.parent === agent.localId && t.state !== "finished");
+    return { agent, terminal, busy, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
+  }
+  private readonly projectHandoff = new ProjectHandoff({
+    source: () => ({
+      deviceId: this.deviceId, privateDirs: this.privateDirs, filesDir: this.filesDir, agents: () => this.agents,
+      core: this.sources.includes("hc") && !this.stopped ? this.hc : undefined,
+      writable: !this.opts.readOnly, connected: this.connected, connection: this.ws,
+    }),
+    live: (key, own) => this.idleTarget(key, own),
+    serialize: (a, run) => this.enqueueSerializedTask(a, "project handoff", run),
+  });
   private readonly idleClose = new GuardedIdleClose({
     backend: () => this.opts.readOnly || !this.sources.includes("hc") ? undefined : this.opts.guardedIdleClose,
     authorize: from => this.requireOwner(from),
-    live: key => {
-      const matches = this.agents.filter(a => a.key === key && a.deviceId === this.deviceId);
-      const agent = matches.length === 1 ? matches[0] : undefined;
-      const terminal = agent && this.hc.terminals.get(agent.localId);
-      if (!terminal || !agent) return;
-      const clear = this.sessionClearedByAgent.get(key);
-      if (clear && clear.at !== agent.sessionClearedAt) return;
-      const busy = this.sendQueues.has(key) || this.activeInteractionByAgent.has(key) || this.subscreenByAgent.has(key) ||
-        this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) ||
-        [...this.hc.terminals.values()].some(t => t.parent === agent.localId && t.state !== "finished");
-      return { agent, terminal, busy, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
-    },
+    live: key => this.idleTarget(key),
     closed: (key, snapshot) => {
       const term = this.hc.terminals.get(snapshot.localId);
       if (term?.created_ms !== snapshot.createdAt || term.foreground?.pid !== snapshot.programPid ||
@@ -6721,6 +6715,8 @@ export class Host {
         spaces: listed.spaces,
       };
     },
+    "workspace.projectStatus": (p, from) => this.projectHandoff.status(p, from),
+    "workspace.projectHandoff": (p, from) => this.projectHandoff.run(p, from),
     "workspace.discoverImportable": (p, from) => this.workspaceImports.discover(p, from),
     "workspace.importSpaces": (p, from) => this.workspaceImports.commit(p, from),
     "workspace.undoImport": (p, from) => this.workspaceImports.undo(p, from),
@@ -8734,17 +8730,6 @@ export class Host {
       if (!prompt.trim()) {
         throw new RpcFailure("bad_request", "prompt is required");
       }
-      const images: AcpPromptImageBlock[] = [];
-      if (Array.isArray(p?.images)) {
-        for (const raw of p.images) {
-          if (images.length >= ACP_MAX_PROMPT_IMAGES) break;
-          if (!raw || typeof raw !== "object") continue;
-          const mimeType = typeof raw.mimeType === "string" ? raw.mimeType.trim().toLowerCase() : "";
-          const data = typeof raw.data === "string" ? raw.data.trim() : "";
-          if (!/^image\/[a-z0-9.+-]+$/.test(mimeType) || !data || data.length > ACP_MAX_IMAGE_BASE64_CHARS) continue;
-          images.push({ mimeType, data });
-        }
-      }
       const streamId = typeof p?.streamId === "string" && p.streamId.trim() ? p.streamId.trim() : "";
       const fallbacks = Array.isArray(p?.fallbacks) ? p.fallbacks : undefined;
       const requestedDisableNativeTools = p?.disableNativeTools === true;
@@ -8759,7 +8744,7 @@ export class Host {
       const res = await this.acpRunner.runPromptWithFallback({
         sessionKey,
         prompt,
-        ...(images.length > 0 ? { images } : {}),
+        ...acpPromptExtras(p),
         system: typeof p?.system === "string" ? p.system : undefined,
         harness,
         model: typeof p?.model === "string" && p.model.trim() ? p.model.trim() : undefined,

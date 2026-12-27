@@ -57,6 +57,7 @@ export interface HcTerminal {
   rows?: number;
 }
 
+type AgentPasteOptions = PasteOptions & { checkInspected?: (current: HcTerminal) => void };
 const VIEWER_SUBSCREEN_TAIL_PATTERNS: readonly RegExp[] = [
   /\btab\s+switch\s+pane\b.*\besc\s+back\b/i,
   /\besc\b[^\n]{0,16}?\b(?:to\s+)?(?:go\s+back|back|close|exit|return)\b/i,
@@ -280,7 +281,7 @@ const INLINE_QUOTA_ERROR_PATTERNS: ReadonlyArray<{
 }> = [
   {
     kind: "quota",
-    re: /\b(?:you(?:'ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:'ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:'re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex|third[\s_-]?party|3p)\s+(?:(?:third[\s_-]?party|3p)\s+)?(?:usage\s+)?limit\s+reached|you(?:'ve| have)\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?!\s+(?:responses?|errors?|exceptions?|messages?|events?|cases?|scenarios?|handling|handler|status|codes?|logs?|metrics?|alerts?)\b)(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|billing_hard_limit_reached|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
+    re: /\b(?:you(?:['’]ve| have)\s+reached\s+your\s+[^.\n]{0,48}?(?:quota|usage)\s+limit|google\s+ai\s+(?:ultra|pro)\s+quota\s+limit|you(?:['’]ve| have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit|you(?:['’]re| are)\s+out\s+of\s+extra\s+usage|out\s+of\s+extra\s+usage|(?:weekly|daily|5-?hour|hourly|claude|codex|third[\s_-]?party|3p)\s+(?:(?:third[\s_-]?party|3p)\s+)?(?:usage\s+)?limit\s+reached|usage\s+limit\s+reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded(?!\s+(?:responses?|errors?|exceptions?|messages?|events?|cases?|scenarios?|handling|handler|status|codes?|logs?|metrics?|alerts?)\b)(?:\s+for\s+quota\s+metric)?|exhausted\s+your\s+capacity(?:\s+on\s+this\s+model)?|resource_exhausted|insufficient_quota|billing_hard_limit_reached|quota\s+exhausted|daily\s+quota\s+limit)\b|额度已?(?:耗尽|用尽|达到上限|超限)|配额已?(?:耗尽|用尽|超限)/i,
   },
   {
     kind: "credits",
@@ -2319,10 +2320,9 @@ export class HcAdapter extends EventEmitter {
 
   /** A subscribed terminal can lag a PTY ownership change. A cached match is
    * only a veto check; each write also needs its own affirmative core reply. */
-  private guardAgentPaste(address: string, target: HcTerminal, opts: PasteOptions, requested?: string): void {
-    const { pid, created_ms } = target;
-    const agentPid = target.foreground?.pid;
-    const executable = target.foreground?.argv?.[0];
+  private guardAgentPaste(address: string, target: HcTerminal, opts: AgentPasteOptions, requested?: string): void {
+    const { pid, created_ms, foreground } = target;
+    const { pid: agentPid, argv: [executable] = [] } = foreground ?? {};
     const check = (current?: HcTerminal) => {
       if (
         !pid || !agentPid || agentPid === pid || !executable ||
@@ -2330,9 +2330,8 @@ export class HcAdapter extends EventEmitter {
         current?.address !== address || current.state !== "live" ||
         current.pid !== pid || current.created_ms !== created_ms || !matchesPty(current, target, requested) ||
         current.foreground?.pid !== agentPid || current.foreground.argv?.[0] !== executable
-      ) {
-        throw new Error("agent foreground changed");
-      }
+      ) throw new Error("agent foreground changed");
+      opts.checkInspected?.(current);
     };
     const { checkTarget, verifyForeground } = opts;
     opts.verifyForeground = async () => {
@@ -2354,7 +2353,7 @@ export class HcAdapter extends EventEmitter {
     };
   }
 
-  async send(address: string, text: string, enter = true, opts?: PasteOptions, inspected?: HcTerminal): Promise<void> {
+  async send(address: string, text: string, enter = true, opts?: AgentPasteOptions, inspected?: HcTerminal): Promise<void> {
     if (this.isShell(address)) {
       if (opts?.checkTarget) throw new Error("agent exited to shell");
       if (!opts?.harness) return this.sendShell(address, text, enter);
@@ -2365,7 +2364,7 @@ export class HcAdapter extends EventEmitter {
     const target = inspected ?? this.terminals.get(address);
     const wrapped = target && ptyLauncher(target);
     const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
-    const pasteOpts: PasteOptions = { ...opts };
+    const pasteOpts: AgentPasteOptions = { ...opts };
     if (target && guarded) this.guardAgentPaste(address, target, pasteOpts, inspected ? opts?.harness : undefined);
     if (enter && !opts?.checkTarget) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),

@@ -6,15 +6,18 @@
  * - Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowUp, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
+import { ArrowLeft, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
 import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
+import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, fs, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
 import {
+  EMPTY_BOT_ROOM_LIVE_REPLIES,
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
   botCollaborationStore,
+  botRoomLiveStore,
   buildLocalNeedsYouFallback,
   createBotRoom,
   deleteBotRoom,
@@ -22,17 +25,17 @@ import {
   loadBotRoomMessages,
   loadBotRooms,
   loadNeedsYouSnapshot,
-  resolveBotRoomSenderName,
   sendBotRoomMessage,
   setWebActiveBotRoomId,
   startBotRoomMessageSync,
   stopBotRoom,
+  subscribeOpenBotRoom,
   type BotRoomRecord,
   type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import { isMockServer } from "../lib/mock";
 import { openPortalSurface } from "../lib/portalClient";
-import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
+import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore } from "../lib/store";
 import { hasWorkingSubagents } from "../shell/agentInfo";
 import { AssistantView } from "../views/AssistantView";
@@ -106,7 +109,13 @@ export function ExperimentalAssistantHubWeb({
   const activeRoom = activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null;
   const activeMessages = activeRoom?.messages ?? [];
   const activeRoomStopped = isBotRoomStopped(activeRoom);
-  const knownBots = useMemo(() => (projectOverview?.projects ?? []).map((p) => p.bot), [projectOverview]);
+  const activeLiveReplies = botRoomLiveStore.use((s) => (activeRoom?.roomId ? s.byRoom[activeRoom.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES : EMPTY_BOT_ROOM_LIVE_REPLIES));
+  const knownBots = useMemo<ExtendedProjectBotRecord[]>(
+    () => (projectOverview?.projects ?? []).map((p) => p.bot as ExtendedProjectBotRecord),
+    [projectOverview],
+  );
+
+  useEffect(() => subscribeOpenBotRoom(activeRoom?.roomId), [activeRoom?.roomId]);
 
   useEffect(() => {
     if (activeRoom?.roomId) void loadBotRoomMessages(activeRoom.roomId);
@@ -297,7 +306,7 @@ export function ExperimentalAssistantHubWeb({
             </div>
           </div>
           <div className="mp-scroll" style={{ paddingTop: 10 }}>
-            <div className="stack" style={{ gap: 10 }}>
+            <div className="stack" style={{ gap: 14 }}>
               {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
                 <div style={{ display: "flex", justifyContent: "center" }}>
                   <PocketButton size="sm" variant="ghost" onClick={() => void loadBotRoomMessages(activeRoom.roomId, { beforeSequence: activeRoom.nextBeforeSequence })}>
@@ -309,38 +318,48 @@ export function ExperimentalAssistantHubWeb({
                 <div className="faint" style={{ textAlign: "center", padding: "24px 0", fontSize: 13 }}>
                   在「{activeRoom.name}」发送消息，团队助理会按设定模式协作回复。
                 </div>
-              ) : activeMessages.map((m) => {
-                const senderLabel = resolveBotRoomSenderName(m, knownBots);
-                const isStopBoundary = Boolean(activeRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeRoom.stoppedThroughSequence);
+              ) : activeMessages.map((m, idx) => {
+                const prev = idx > 0 ? activeMessages[idx - 1] : null;
+                const sameSpeaker = Boolean(prev && prev.role === "bot" && m.role === "bot" && prev.botId && prev.botId === m.botId && prev.runStatus !== "failed");
                 return (
-                  <div key={m.messageId || m.id} className={`mp-exp-room-bubble${m.role === "user" ? " is-user" : ""}`}>
-                    {m.role !== "user" ? (
-                      <div style={{ fontWeight: 700, fontSize: 11.5, color: m.role === "system" ? "var(--muted)" : "var(--accent-text)" }}>{senderLabel}</div>
-                    ) : null}
-                    <div style={{ fontSize: 14, lineHeight: 1.5 }}>{m.text}</div>
-                    {isStopBoundary ? <div style={{ fontSize: 11, color: "var(--muted)" }}>已停于此</div> : null}
-                  </div>
+                  <BotChatMessageRow
+                    key={m.messageId || m.id}
+                    msg={m}
+                    bots={knownBots}
+                    conversationKind={activeRoom.kind === "direct" ? "direct" : "group"}
+                    sameSpeakerAsPrev={sameSpeaker}
+                    density="mobile"
+                    stopBoundary={Boolean(activeRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeRoom.stoppedThroughSequence)}
+                  />
                 );
               })}
+              {activeLiveReplies.map((live) => (
+                <BotChatLiveReplyRow
+                  key={`live:${live.roomId}:${live.runId}`}
+                  reply={live}
+                  bots={knownBots}
+                  conversationKind={activeRoom.kind === "direct" ? "direct" : "group"}
+                  density="mobile"
+                  onStop={() => void handleStopRoom(activeRoom.roomId)}
+                />
+              ))}
+              {activeRoom.busy && !activeRoomStopped && activeLiveReplies.length === 0 ? (
+                <BotChatBusyIndicator label="正在等待协作助理回复…" onStop={() => void handleStopRoom(activeRoom.roomId)} />
+              ) : null}
             </div>
           </div>
-          <div className="mp-exp-room-composer">
-            <PocketInput
-              value={roomDraft}
-              onChange={(e) => handleRoomDraftChange(e.target.value)}
-              placeholder={`在「${activeRoom.name}」发消息…`}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoom(); } }}
-            />
-            {sendingRoomId === activeRoom.roomId ? (
-              <PocketIconButton tooltip="停止" onClick={() => void handleStopRoom(activeRoom.roomId)}>
-                <Square size={15} />
-              </PocketIconButton>
-            ) : (
-              <PocketIconButton tooltip="发送" disabled={!roomDraft.trim()} onClick={() => void handleSendRoom()}>
-                <ArrowUp size={16} />
-              </PocketIconButton>
-            )}
-          </div>
+          <BotChatComposer
+            draft={roomDraft}
+            placeholder={`在「${activeRoom.name}」发消息…`}
+            busy={Boolean(activeRoom.busy || sendingRoomId === activeRoom.roomId)}
+            stopped={activeRoomStopped}
+            sending={sendingRoomId === activeRoom.roomId}
+            testPrefix="exp-web-room"
+            density="mobile"
+            onChange={handleRoomDraftChange}
+            onSend={() => void handleSendRoom()}
+            onStop={() => void handleStopRoom(activeRoom.roomId)}
+          />
         </div>
       ) : (
         <div className="mp-exp-asst-body">
