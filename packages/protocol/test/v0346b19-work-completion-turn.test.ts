@@ -22,7 +22,8 @@ test("only an hc completion can consume a single completed-turn increment", () =
 
 test("malformed or imprecise counters are not completion evidence, even when equal", () => {
   const end = { source: "hc", status: "done" } as const;
-  for (const invalid of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+  // Even a fractional start can round to a safe integer on increment (MIN_VALUE + 1 === 1).
+  for (const invalid of [-1, 0.5, Number.MIN_VALUE, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(isWorkCompletionTurn(invalid, { ...end, turn: invalid }), false);
     assert.equal(isWorkCompletionTurn(invalid, { ...end, turn: invalid + 1 }), false);
     assert.equal(isWorkCompletionTurn(invalid - 1, { ...end, turn: invalid }), false);
