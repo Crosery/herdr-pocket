@@ -68,6 +68,13 @@ import {
   stopBotRoom,
   subscribeOpenBotRoom,
 } from "../src/lib/botCollaborationClient";
+import {
+  beginBotRoomHistoryFetch,
+  beginBotRoomLiveFetch,
+  isBotRoomOpen,
+  registerBotRoomLiveRefresher,
+  resetBotRoomLiveSync,
+} from "../src/lib/botRoomLiveSync";
 import { liveStore, settingsStore } from "../src/lib/store";
 
 const { BotChatLiveReplyRow } = await import("../src/components/BotChatSurface");
@@ -621,5 +628,172 @@ describe("Room 3a live replies & bot_room_changed dirty-marker behavioral regres
     const legacyRoom = botCollaborationStore.get().rooms.find((r) => r.roomId === "room-legacy");
     assert.equal(legacyRoom?.busy, false);
     assert.equal(legacyRoom?.messages.some((m) => m.text === "旧中继回复"), true);
+  });
+
+  test("8. Zero-delay cross-generation fences: disconnect/reopen/reset locks, drain microtask, stale unsubscribe, unsubscribed GET & pre-disconnect metadata", async () => {
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    // (8a) Pure zero-delay flight-slot invariants for both live & history locks
+    const prevRefresherCalls: string[] = [];
+    let currentRefresher: (roomId: string) => Promise<void> = async (roomId) => {
+      prevRefresherCalls.push(roomId);
+    };
+    registerBotRoomLiveRefresher((rid) => currentRefresher(rid));
+
+    const restoreDefaultRefresher = () => {
+      registerBotRoomLiveRefresher(async (roomId) => {
+        const cur = botCollaborationStore.get().rooms.find((r) => r.roomId === roomId);
+        const maxSeq = cur ? cur.messages.reduce((mx, m) => Math.max(mx, m.sequence || 0), cur.nextAfterSequence ?? 0) : 0;
+        await loadBotRoomMessages(roomId, maxSeq > 0 ? { afterSequence: maxSeq } : undefined);
+      });
+    };
+    cleanups.push(restoreDefaultRefresher);
+
+    for (const kind of ["live", "history"] as const) {
+      const begin = kind === "live" ? beginBotRoomLiveFetch : beginBotRoomHistoryFetch;
+      const calls: string[] = [];
+      currentRefresher = async (rid) => { calls.push(rid); };
+
+      // 1) Old in-flight across WS disconnect -> reconnect must NOT block reconnect catch-up
+      resetBotRoomLiveSync();
+      liveStore.set((s) => ({ ...s, link: "online" }));
+      const unsub1 = subscribeOpenBotRoom(`reconnect-${kind}`);
+      const endOld1 = begin(`reconnect-${kind}`);
+      liveStore.set((s) => ({ ...s, link: "connecting" }));
+      liveStore.set((s) => ({ ...s, link: "online" }));
+      await flushMicrotasks();
+      assert.deepEqual(calls, [`reconnect-${kind}`], `${kind}: reconnect catch-up must fire despite old in-flight`);
+      endOld1();
+      unsub1();
+
+      // 2) Old in-flight across A -> close -> A + dirty marker must NOT block reopened room
+      calls.length = 0;
+      resetBotRoomLiveSync();
+      liveStore.set((s) => ({ ...s, link: "online" }));
+      const unsub2a = subscribeOpenBotRoom(`reopen-${kind}`);
+      const endOld2 = begin(`reopen-${kind}`);
+      unsub2a();
+      const unsub2b = subscribeOpenBotRoom(`reopen-${kind}`);
+      notifyBotRoomChanged(`reopen-${kind}`);
+      await flushMicrotasks();
+      assert.deepEqual(calls, [`reopen-${kind}`], `${kind}: reopened room dirty marker must fire despite old in-flight`);
+      endOld2();
+      unsub2b();
+
+      // 3) Reset + reopen same roomId: old finally must NOT release new lock; new finally MUST drain trailing
+      calls.length = 0;
+      resetBotRoomLiveSync();
+      liveStore.set((s) => ({ ...s, link: "online" }));
+      const unsub3a = subscribeOpenBotRoom(`reset-${kind}`);
+      const endOld3 = begin(`reset-${kind}`);
+      resetBotRoomLiveSync();
+      const unsub3b = subscribeOpenBotRoom(`reset-${kind}`);
+      // Old unsubscribe from prior epoch MUST NOT decrement new identity's open refcount!
+      unsub3a();
+      assert.equal(isBotRoomOpen(`reset-${kind}`), true, `${kind}: stale unsubscribe must not close reopened room`);
+      const endNew3 = begin(`reset-${kind}`);
+      notifyBotRoomChanged(`reset-${kind}`);
+      endOld3();
+      await flushMicrotasks();
+      assert.deepEqual(calls, [], `${kind}: old finally must never release new generation lock`);
+      endNew3();
+      await flushMicrotasks();
+      assert.deepEqual(calls, [`reset-${kind}`], `${kind}: new finally must drain trailing dirty marker`);
+      unsub3b();
+    }
+
+    // (8b) Queued drain microtask must be fenced across synchronous reset + reopen same roomId
+    {
+      const calls: string[] = [];
+      currentRefresher = async (rid) => { calls.push(rid); };
+      resetBotRoomLiveSync();
+      liveStore.set((s) => ({ ...s, link: "online" }));
+      const unsubOld = subscribeOpenBotRoom("cross");
+      const endOld = beginBotRoomLiveFetch("cross");
+      notifyBotRoomChanged("cross");
+      endOld(); // queues drain microtask for old generation
+      // Synchronously switch identity and reopen same roomId before microtask executes!
+      resetBotRoomLiveSync();
+      const unsubNew = subscribeOpenBotRoom("cross");
+      await flushMicrotasks();
+      assert.deepEqual(calls, [], "drain microtask from old epoch must never fire GET for new identity");
+      unsubOld();
+      assert.equal(isBotRoomOpen("cross"), true, "stale unsubOld after reset must preserve new open subscription");
+      unsubNew();
+    }
+
+    // (8c) Unsubscribed plain GET started before first subscribe + late pre-disconnect metadata/messages cannot overwrite new generation
+    restoreDefaultRefresher();
+    const relay = await setupRelay();
+    relay.seed({
+      roomId: "room-fence",
+      sequence: 1,
+      runRevision: 1,
+      busy: true,
+      messages: [
+        { messageId: "m-old-1", roomId: "room-fence", sequence: 1, role: "user", text: "旧代未订阅消息", createdAt: 1_700_000_000_000 },
+      ],
+    });
+    relay.liveByRoom.set("room-fence", [{
+      roomId: "room-fence", runId: "run-old", botId: "bot-a", sourceSequence: 1, runRevision: 1, revision: 1,
+      phase: "responding", text: "旧未订阅快照",
+    }]);
+
+    // Start unsubscribed plain GET first, hold it
+    const heldUnsub = relay.holdNextGet("room-fence");
+    const unsubGetPromise = loadBotRoomMessages("room-fence");
+    await heldUnsub.arrived;
+
+    // Now first subscribe opens the room and newer server state arrives
+    const unsubFence = subscribeOpenBotRoom("room-fence");
+    cleanups.push(unsubFence);
+    relay.rooms.get("room-fence")!.sequence = 2;
+    relay.rooms.get("room-fence")!.runRevision = 2;
+    relay.rooms.get("room-fence")!.busy = false;
+    relay.rooms.get("room-fence")!.messages = [
+      { messageId: "m-new-2", roomId: "room-fence", sequence: 2, role: "bot", botId: "bot-a", text: "首次订阅后的新代数据", createdAt: 1_700_000_002_000 },
+    ];
+    relay.liveByRoom.set("room-fence", []);
+    await loadBotRoomMessages("room-fence");
+
+    // Release earlier unsubscribed GET -> MUST NOT merge stale old message/metadata or resurrect live preview!
+    heldUnsub.release();
+    const unsubResult = await unsubGetPromise;
+    assert.equal(unsubResult, null, "unsubscribed GET resolving after first subscribe must be fenced");
+    const afterUnsub = botCollaborationStore.get().rooms.find((r) => r.roomId === "room-fence");
+    assert.deepEqual(afterUnsub?.messages.map((m) => m.messageId), ["m-new-2"]);
+    assert.equal(afterUnsub?.busy, false);
+    assert.equal((botRoomLiveStore.get().byRoom["room-fence"] ?? []).length, 0);
+
+    // Pre-disconnect full room metadata/messages resolving late AFTER WS disconnect -> reconnect MUST NOT overwrite post-disconnect state!
+    relay.rooms.get("room-fence")!.sequence = 3;
+    relay.rooms.get("room-fence")!.runRevision = 3;
+    relay.rooms.get("room-fence")!.busy = true;
+    relay.rooms.get("room-fence")!.messages = [
+      { messageId: "m-pre-drop", roomId: "room-fence", sequence: 3, role: "user", text: "断连前旧快照消息", createdAt: 1_700_000_003_000 },
+    ];
+    const heldPreDrop = relay.holdNextGet("room-fence");
+    const preDropPromise = loadBotRoomMessages("room-fence");
+    await heldPreDrop.arrived;
+
+    // Disconnect WS -> reconnect WS -> server has post-reconnect clean state
+    relay.rooms.get("room-fence")!.sequence = 2;
+    relay.rooms.get("room-fence")!.runRevision = 2;
+    relay.rooms.get("room-fence")!.busy = false;
+    relay.rooms.get("room-fence")!.messages = [
+      { messageId: "m-new-2", roomId: "room-fence", sequence: 2, role: "bot", botId: "bot-a", text: "首次订阅后的新代数据", createdAt: 1_700_000_002_000 },
+    ];
+    liveStore.set((s) => ({ ...s, link: "connecting" }));
+    liveStore.set((s) => ({ ...s, link: "online" }));
+
+    // Release pre-disconnect GET late -> MUST be fenced (neither room metadata nor messages overwritten!)
+    heldPreDrop.release();
+    const preDropResult = await preDropPromise;
+    assert.equal(preDropResult, null, "pre-disconnect GET resolving after disconnect must be fenced");
+    const afterReconnect = botCollaborationStore.get().rooms.find((r) => r.roomId === "room-fence");
+    assert.equal(afterReconnect?.busy, false, "pre-disconnect busy=true must not overwrite post-disconnect state");
+    assert.equal(afterReconnect?.messages.some((m) => m.messageId === "m-pre-drop"), false, "pre-disconnect messages must not pollute post-disconnect room");
   });
 });

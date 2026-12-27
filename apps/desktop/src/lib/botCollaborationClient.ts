@@ -15,6 +15,7 @@ import {
   beginBotRoomLiveFetch,
   botRoomLiveStore,
   clearBotRoomLiveReplies,
+  getBotRoomLinkDisconnectGen,
   getBotRoomLiveSubGen,
   getBotRoomLiveSyncEpoch,
   notifyBotRoomChanged,
@@ -319,6 +320,7 @@ export async function loadBotRooms(opts?: { includeDirect?: boolean; kind?: BotR
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return botCollaborationStore.get().rooms;
   const startGens = new Map(roomGenerations);
+  const capturedDisconnectGen = getBotRoomLinkDisconnectGen();
   const listReqSeq = nextRoomFetchSeq();
   const qs = new URLSearchParams();
   if (opts?.kind === "direct" || opts?.kind === "group") qs.set("kind", opts.kind);
@@ -328,9 +330,13 @@ export async function loadBotRooms(opts?: { includeDirect?: boolean; kind?: BotR
   try {
     const raw = await collabApi<{ rooms?: unknown[] }>(listPath, { method: "GET" });
     if (isStaleSession(epoch)) return [];
+    if (capturedDisconnectGen !== getBotRoomLinkDisconnectGen()) {
+      mutateBotStore((prev) => (isStaleSession(epoch) ? prev : { ...prev, roomsLoading: false }));
+      return botCollaborationStore.get().rooms;
+    }
     let nextRoomsSnapshot: BotRoomRecord[] = [];
     mutateBotStore((prev) => {
-      if (isStaleSession(epoch)) return prev;
+      if (isStaleSession(epoch) || capturedDisconnectGen !== getBotRoomLinkDisconnectGen()) return prev;
       const prevById = new Map(prev.rooms.map((r) => [r.roomId, r]));
       const returnedIds = new Set<string>();
       const mergedFromServer = (Array.isArray(raw?.rooms) ? raw.rooms : []).map((entry) => {
@@ -395,6 +401,7 @@ export async function openDirectBotRoom(botId: string): Promise<BotRoomRecord | 
   }
   const reqSeq = nextRoomFetchSeq();
   const capturedLiveEpoch = getBotRoomLiveSyncEpoch();
+  const capturedDisconnectGen = getBotRoomLinkDisconnectGen();
   let res: { room?: unknown; messages?: unknown[]; liveReplies?: unknown; hasMore?: boolean; nextBeforeSequence?: number };
   try {
     res = await collabApi<typeof res>(`${BOT_ROOMS_API_PATH}/direct`, { method: "POST", body: { botId: cleanBotId } });
@@ -402,7 +409,7 @@ export async function openDirectBotRoom(botId: string): Promise<BotRoomRecord | 
     if (isStaleSession(epoch)) return null;
     throw err;
   }
-  if (isStaleSession(epoch)) return null;
+  if (isStaleSession(epoch) || capturedDisconnectGen !== getBotRoomLinkDisconnectGen()) return null;
   const parsed = normalizeBotRoomRecord(res?.room);
   if (!parsed) throw new Error("打开直聊房间返回数据异常");
   const roomId = parsed.roomId;
@@ -427,7 +434,7 @@ export async function openDirectBotRoom(botId: string): Promise<BotRoomRecord | 
   const isActiveIntent = openSeq === activeOpenSeq;
   let resolvedRoom: BotRoomRecord | null = null;
   mutateBotStore((prev) => {
-    if (isStaleSession(epoch) || isDeletedAtOrAfter(roomId, reqSeq)) return prev;
+    if (isStaleSession(epoch) || capturedDisconnectGen !== getBotRoomLinkDisconnectGen() || isDeletedAtOrAfter(roomId, reqSeq)) return prev;
     const existing = prev.rooms.find((r) => r.roomId === roomId);
     const staleMeta = isStaleRoomMetadata(existing, incomingCandidate, reqSeq);
     const mergedMsgs = existing
@@ -448,7 +455,7 @@ export async function openDirectBotRoom(botId: string): Promise<BotRoomRecord | 
     }
     resolvedRoom = nextRoom;
     const directIncomingLive = !staleMeta && Object.prototype.hasOwnProperty.call(res ?? {}, "liveReplies") ? res.liveReplies : undefined;
-    applyBotRoomLiveReplies(nextRoom, directIncomingLive, { requireOpen: true, capturedEpoch: capturedLiveEpoch });
+    applyBotRoomLiveReplies(nextRoom, directIncomingLive, { requireOpen: true, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
     const nextRooms = existing
       ? (isActiveIntent ? [nextRoom, ...prev.rooms.filter((r) => r.roomId !== roomId)] : prev.rooms.map((r) => (r.roomId === roomId ? nextRoom : r)))
       : (isActiveIntent ? [nextRoom, ...prev.rooms] : [...prev.rooms, nextRoom]);
@@ -471,6 +478,12 @@ export async function loadBotRoomMessages(
   const capturedGen = roomGen(roomId);
   const capturedSubGen = getBotRoomLiveSubGen(roomId);
   const capturedLiveEpoch = getBotRoomLiveSyncEpoch();
+  const capturedDisconnectGen = getBotRoomLinkDisconnectGen();
+  const isFencedLoad = (): boolean =>
+    isStaleRoom(roomId, capturedGen, epoch) ||
+    capturedLiveEpoch !== getBotRoomLiveSyncEpoch() ||
+    capturedDisconnectGen !== getBotRoomLinkDisconnectGen() ||
+    capturedSubGen !== getBotRoomLiveSubGen(roomId);
   const reqSeq = nextRoomFetchSeq();
   const isHistory = typeof opts?.beforeSequence === "number" && Number.isFinite(opts.beforeSequence) && opts.beforeSequence > 0;
   const qs = new URLSearchParams();
@@ -482,10 +495,10 @@ export async function loadBotRoomMessages(
     const res = await collabApi<{ rooms?: unknown[]; room?: unknown; messages?: unknown[]; liveReplies?: unknown; hasMore?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number }>(
       `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages${suffix}`, { method: "GET" },
     );
-    if (isStaleRoom(roomId, capturedGen, epoch)) return null;
+    if (isFencedLoad()) return null;
     const incomingMsgs = (Array.isArray(res?.messages) ? res.messages : []).map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
     mutateBotStore((prev) => {
-      if (isStaleRoom(roomId, capturedGen, epoch)) return prev;
+      if (isFencedLoad()) return prev;
       const prevById = new Map(prev.rooms.map((r) => [r.roomId, r]));
       const baseRooms = Array.isArray(res?.rooms)
         ? res.rooms.map((e) => mergeRoomMetadata(prevById.get(nonEmpty(asRecord(e)?.roomId)), e, reqSeq)).filter((r): r is BotRoomRecord => r !== null)
@@ -500,7 +513,7 @@ export async function loadBotRoomMessages(
         : mergedMeta.messages;
       if (staleTarget && existing) {
         const nextRoom: BotRoomRecord = { ...existing, messages };
-        applyBotRoomLiveReplies(nextRoom, undefined, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch });
+        applyBotRoomLiveReplies(nextRoom, undefined, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
         const nextRooms = baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? nextRoom : r)) : [nextRoom, ...baseRooms];
         return { ...prev, rooms: nextRooms, roomsSupported: true };
       }
@@ -520,11 +533,11 @@ export async function loadBotRoomMessages(
         ...(resolvedDone && asRecord(res?.room)?.busy === undefined ? { busy: false } : {}),
       };
       const liveIncoming = isHistory ? undefined : res?.liveReplies;
-      applyBotRoomLiveReplies(finalRoom, liveIncoming, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch });
+      applyBotRoomLiveReplies(finalRoom, liveIncoming, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
       const nextRooms = baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? finalRoom : r)) : [finalRoom, ...baseRooms];
       return { ...prev, rooms: nextRooms, roomsSupported: true };
     });
-    if (isStaleSession(epoch)) return null;
+    if (isFencedLoad()) return null;
     return botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null;
   } catch {
     return isStaleSession(epoch) || deletedRoomIds.has(roomId) ? null : (botCollaborationStore.get().rooms.find((r) => r.roomId === roomId) ?? null);

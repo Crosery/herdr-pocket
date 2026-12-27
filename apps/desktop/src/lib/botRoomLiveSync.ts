@@ -2,17 +2,19 @@
  * Transient live-preview & WebSocket dirty-marker (`bot_room_changed`) coordinator for Multi-Bot
  * & 1v1 Direct rooms (Room 3a incremental event contract).
  *
- * Architectural invariants:
+ * Architectural invariants (Layer 1 — per-generation slot identity):
  * - Strictly delegates preview filtering, cursor checks, and revocation/receipt clearing to the
  *   protocol single source `mergeBotRoomLiveReplies` (zero parallel client heuristics).
  * - Stores live previews in an isolated non-persisted store (`botRoomLiveStore`), physically
  *   separate from `BotRoomRecord.messages`, unread counters, and localStorage.
- * - `bot_room_changed` is a dirty marker only: coalesces into single-flight + 1 trailing GET
- *   for currently subscribed open rooms, never preempts in-flight `beforeSequence` history paging,
- *   and never initiates any `POST`.
- * - Immediately clears transient previews and fences late responses on room unsubscribe/switch,
- *   WebSocket disconnect (`link !== "online"`), room delete/stop, or session reset; triggers a
- *   single-flight catch-up GET on reconnect.
+ * - Every flight lock (`inFlightLive`, `inFlightHistory`, `trailingDirty`) belongs to a unique
+ *   per-generation `FlightGeneration` object bound to `{ roomId, epoch, subGen }`. Any session
+ *   reset, WS disconnect, room close, or first open disposes the prior generation object so:
+ *     1) Old in-flight live/history GETs never block post-reconnect or reopened room catch-up;
+ *     2) Old `finally` handlers can never decrement a newer generation's lock;
+ *     3) Queued drain microtasks verify exact generation object identity before running.
+ * - Subscriptions (`RoomSubscriptionEntry`) are bound to `epoch`, so an old `unsubscribe()`
+ *   cannot decrement a newer session/identity's open refcount after reset.
  */
 import { mergeBotRoomLiveReplies, type BotRoomLiveReply } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
@@ -30,25 +32,46 @@ export interface BotRoomLiveCursor {
   messages: readonly { role: string; runId?: string }[];
 }
 
+interface RoomSubscriptionEntry {
+  readonly roomId: string;
+  readonly epoch: number;
+  openCount: number;
+  disposed: boolean;
+}
+
+interface FlightGeneration {
+  readonly roomId: string;
+  readonly epoch: number;
+  readonly subGen: number;
+  inFlightLive: number;
+  inFlightHistory: number;
+  trailingDirty: boolean;
+  drainQueued: boolean;
+  disposed: boolean;
+}
+
 export const EMPTY_BOT_ROOM_LIVE_REPLIES: readonly BotRoomLiveReply[] = Object.freeze([]);
 
 export const botRoomLiveStore = createStore<{ byRoom: Record<string, readonly BotRoomLiveReply[]> }>({
   byRoom: {},
 });
 
-const openRefCounts = new Map<string, number>();
+const openSubscriptions = new Map<string, RoomSubscriptionEntry>();
+const flightGens = new Map<string, FlightGeneration>();
 const liveSubGenerations = new Map<string, number>();
-const inFlightLiveFetchCount = new Map<string, number>();
-const inFlightHistoryFetchCount = new Map<string, number>();
-const trailingDirtyRooms = new Set<string>();
 
 let liveSyncEpoch = 0;
+let linkDisconnectGen = 0;
 let refreshHandler: ((roomId: string) => Promise<void>) | null = null;
 let linkUnsubscribe: (() => void) | null = null;
 let lastObservedLink: ReturnType<typeof liveStore.get>["link"] = liveStore.get().link;
 
 export function getBotRoomLiveSyncEpoch(): number {
   return liveSyncEpoch;
+}
+
+export function getBotRoomLinkDisconnectGen(): number {
+  return linkDisconnectGen;
 }
 
 export function getBotRoomLiveSubGen(roomId: string): number {
@@ -61,8 +84,52 @@ function bumpLiveSubGen(roomId: string): number {
   return next;
 }
 
+function rotateFlightGen(roomId: string): void {
+  const old = flightGens.get(roomId);
+  if (old) {
+    old.disposed = true;
+    old.trailingDirty = false;
+    flightGens.delete(roomId);
+  }
+  bumpLiveSubGen(roomId);
+}
+
+function getCurrentFlightGen(roomId: string): FlightGeneration {
+  const subGen = getBotRoomLiveSubGen(roomId);
+  const existing = flightGens.get(roomId);
+  if (existing && !existing.disposed && existing.epoch === liveSyncEpoch && existing.subGen === subGen) {
+    return existing;
+  }
+  if (existing) {
+    existing.disposed = true;
+    existing.trailingDirty = false;
+  }
+  const fresh: FlightGeneration = {
+    roomId,
+    epoch: liveSyncEpoch,
+    subGen,
+    inFlightLive: 0,
+    inFlightHistory: 0,
+    trailingDirty: false,
+    drainQueued: false,
+    disposed: false,
+  };
+  flightGens.set(roomId, fresh);
+  return fresh;
+}
+
+function isFlightGenCurrent(gen: FlightGeneration): boolean {
+  return (
+    !gen.disposed &&
+    gen.epoch === liveSyncEpoch &&
+    gen.subGen === getBotRoomLiveSubGen(gen.roomId) &&
+    flightGens.get(gen.roomId) === gen
+  );
+}
+
 export function isBotRoomOpen(roomId: string): boolean {
-  return (openRefCounts.get(roomId) ?? 0) > 0;
+  const sub = openSubscriptions.get(roomId);
+  return Boolean(sub && !sub.disposed && sub.epoch === liveSyncEpoch && sub.openCount > 0);
 }
 
 function isLinkLive(): boolean {
@@ -109,6 +176,14 @@ function setRoomLiveList(roomId: string, next: readonly BotRoomLiveReply[]): voi
   botRoomLiveStore.set((prev) => ({ byRoom: { ...prev.byRoom, [roomId]: next } }));
 }
 
+function allTrackedRoomIds(): Set<string> {
+  return new Set([
+    ...openSubscriptions.keys(),
+    ...flightGens.keys(),
+    ...Object.keys(botRoomLiveStore.get().byRoom),
+  ]);
+}
+
 function ensureLinkSubscription(): void {
   if (linkUnsubscribe) return;
   lastObservedLink = liveStore.get().link;
@@ -118,10 +193,11 @@ function ensureLinkSubscription(): void {
     const prevLink = lastObservedLink;
     lastObservedLink = nextLink;
     if (nextLink !== "online") {
-      // Disconnect: clear all transient previews immediately and fence any in-flight reads.
-      trailingDirtyRooms.clear();
-      for (const roomId of new Set([...openRefCounts.keys(), ...Object.keys(botRoomLiveStore.get().byRoom)])) {
-        bumpLiveSubGen(roomId);
+      // Disconnect: advance disconnect generation, dispose all active flight generations so old
+      // in-flight live/history GETs cannot block reconnect catch-up or overwrite post-reconnect state.
+      linkDisconnectGen += 1;
+      for (const roomId of allTrackedRoomIds()) {
+        rotateFlightGen(roomId);
       }
       if (Object.keys(botRoomLiveStore.get().byRoom).length > 0) {
         botRoomLiveStore.set({ byRoom: {} });
@@ -130,12 +206,16 @@ function ensureLinkSubscription(): void {
     }
     if (prevLink !== "online") {
       // Reconnect: catch up sequence & live previews for every currently open subscribed room.
-      for (const roomId of openRefCounts.keys()) {
-        notifyBotRoomChanged(roomId);
+      for (const [roomId, sub] of openSubscriptions.entries()) {
+        if (!sub.disposed && sub.epoch === liveSyncEpoch && sub.openCount > 0) {
+          notifyBotRoomChanged(roomId);
+        }
       }
     }
   });
 }
+
+ensureLinkSubscription();
 
 export function registerBotRoomLiveRefresher(fn: (roomId: string) => Promise<void>): void {
   refreshHandler = fn;
@@ -146,36 +226,44 @@ export function subscribeOpenBotRoom(roomId: string | null | undefined): () => v
   const cleanId = typeof roomId === "string" ? roomId.trim() : "";
   if (!cleanId) return () => {};
   ensureLinkSubscription();
-  const prevCount = openRefCounts.get(cleanId) ?? 0;
-  openRefCounts.set(cleanId, prevCount + 1);
-  if (prevCount === 0) bumpLiveSubGen(cleanId);
+  let sub = openSubscriptions.get(cleanId);
+  if (!sub || sub.disposed || sub.epoch !== liveSyncEpoch) {
+    if (sub) sub.disposed = true;
+    sub = { roomId: cleanId, epoch: liveSyncEpoch, openCount: 1, disposed: false };
+    openSubscriptions.set(cleanId, sub);
+    // Dispose any prior unsubscribed flight slot and advance subGen so an earlier unsubscribed GET
+    // cannot hold locks for or overwrite this newly subscribed room generation.
+    rotateFlightGen(cleanId);
+  } else {
+    sub.openCount += 1;
+  }
 
+  const boundSub = sub;
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    const cur = openRefCounts.get(cleanId) ?? 0;
-    if (cur <= 1) {
-      openRefCounts.delete(cleanId);
-      bumpLiveSubGen(cleanId);
-      trailingDirtyRooms.delete(cleanId);
+    if (boundSub.disposed || boundSub.epoch !== liveSyncEpoch || openSubscriptions.get(cleanId) !== boundSub) {
+      return;
+    }
+    boundSub.openCount -= 1;
+    if (boundSub.openCount <= 0) {
+      boundSub.disposed = true;
+      openSubscriptions.delete(cleanId);
+      rotateFlightGen(cleanId);
       setRoomLiveList(cleanId, EMPTY_BOT_ROOM_LIVE_REPLIES);
-    } else {
-      openRefCounts.set(cleanId, cur - 1);
     }
   };
 }
 
 export function clearBotRoomLiveReplies(roomId?: string): void {
   if (roomId !== undefined) {
-    bumpLiveSubGen(roomId);
-    trailingDirtyRooms.delete(roomId);
+    rotateFlightGen(roomId);
     setRoomLiveList(roomId, EMPTY_BOT_ROOM_LIVE_REPLIES);
     return;
   }
-  trailingDirtyRooms.clear();
-  for (const id of new Set([...openRefCounts.keys(), ...Object.keys(botRoomLiveStore.get().byRoom)])) {
-    bumpLiveSubGen(id);
+  for (const id of allTrackedRoomIds()) {
+    rotateFlightGen(id);
   }
   if (Object.keys(botRoomLiveStore.get().byRoom).length > 0) {
     botRoomLiveStore.set({ byRoom: {} });
@@ -184,10 +272,17 @@ export function clearBotRoomLiveReplies(roomId?: string): void {
 
 export function resetBotRoomLiveSync(): void {
   liveSyncEpoch += 1;
-  trailingDirtyRooms.clear();
-  inFlightLiveFetchCount.clear();
-  inFlightHistoryFetchCount.clear();
-  for (const id of new Set([...openRefCounts.keys(), ...Object.keys(botRoomLiveStore.get().byRoom)])) {
+  for (const sub of openSubscriptions.values()) {
+    sub.disposed = true;
+  }
+  const tracked = allTrackedRoomIds();
+  openSubscriptions.clear();
+  for (const gen of flightGens.values()) {
+    gen.disposed = true;
+    gen.trailingDirty = false;
+  }
+  flightGens.clear();
+  for (const id of tracked) {
     bumpLiveSubGen(id);
   }
   botRoomLiveStore.set({ byRoom: {} });
@@ -196,9 +291,12 @@ export function resetBotRoomLiveSync(): void {
 export function applyBotRoomLiveReplies(
   room: BotRoomLiveCursor,
   incoming: unknown,
-  opts?: { requireOpen?: boolean; capturedSubGen?: number; capturedEpoch?: number },
+  opts?: { requireOpen?: boolean; capturedSubGen?: number; capturedEpoch?: number; capturedDisconnectGen?: number },
 ): readonly BotRoomLiveReply[] {
   if (opts?.capturedEpoch !== undefined && opts.capturedEpoch !== liveSyncEpoch) {
+    return botRoomLiveStore.get().byRoom[room.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES;
+  }
+  if (opts?.capturedDisconnectGen !== undefined && opts.capturedDisconnectGen !== linkDisconnectGen) {
     return botRoomLiveStore.get().byRoom[room.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES;
   }
   if (opts?.capturedSubGen !== undefined && opts.capturedSubGen !== getBotRoomLiveSubGen(room.roomId)) {
@@ -214,24 +312,25 @@ export function applyBotRoomLiveReplies(
   return merged;
 }
 
-function drainTrailingIfReady(roomId: string, epoch: number, subGen: number): void {
-  if (
-    epoch === liveSyncEpoch &&
-    subGen === getBotRoomLiveSubGen(roomId) &&
-    isBotRoomOpen(roomId) &&
-    isLinkLive() &&
-    (inFlightLiveFetchCount.get(roomId) ?? 0) === 0 &&
-    (inFlightHistoryFetchCount.get(roomId) ?? 0) === 0 &&
-    trailingDirtyRooms.delete(roomId)
-  ) {
-    queueMicrotask(() => runSingleFlightRefresh(roomId));
-  }
+function scheduleDrain(gen: FlightGeneration): void {
+  if (!isFlightGenCurrent(gen) || !isBotRoomOpen(gen.roomId) || !isLinkLive()) return;
+  if (gen.inFlightLive > 0 || gen.inFlightHistory > 0 || !gen.trailingDirty || gen.drainQueued) return;
+  gen.trailingDirty = false;
+  gen.drainQueued = true;
+  queueMicrotask(() => {
+    gen.drainQueued = false;
+    if (!isFlightGenCurrent(gen) || !isBotRoomOpen(gen.roomId) || !isLinkLive()) return;
+    runSingleFlightRefresh(gen.roomId, gen);
+  });
 }
 
-function runSingleFlightRefresh(roomId: string): void {
+function runSingleFlightRefresh(roomId: string, expectedGen?: FlightGeneration): void {
   if (!refreshHandler || !isBotRoomOpen(roomId) || !isLinkLive()) return;
-  if ((inFlightLiveFetchCount.get(roomId) ?? 0) > 0 || (inFlightHistoryFetchCount.get(roomId) ?? 0) > 0) {
-    trailingDirtyRooms.add(roomId);
+  const gen = getCurrentFlightGen(roomId);
+  if (expectedGen && gen !== expectedGen) return;
+  if (gen.drainQueued) return;
+  if (gen.inFlightLive > 0 || gen.inFlightHistory > 0) {
+    gen.trailingDirty = true;
     return;
   }
   const endLive = beginBotRoomLiveFetch(roomId);
@@ -241,32 +340,32 @@ function runSingleFlightRefresh(roomId: string): void {
 }
 
 export function beginBotRoomLiveFetch(roomId: string): () => void {
-  inFlightLiveFetchCount.set(roomId, (inFlightLiveFetchCount.get(roomId) ?? 0) + 1);
-  const epoch = liveSyncEpoch;
-  const subGen = getBotRoomLiveSubGen(roomId);
+  const gen = getCurrentFlightGen(roomId);
+  gen.inFlightLive += 1;
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    const rem = (inFlightLiveFetchCount.get(roomId) ?? 1) - 1;
-    if (rem <= 0) inFlightLiveFetchCount.delete(roomId);
-    else inFlightLiveFetchCount.set(roomId, rem);
-    if (rem <= 0) drainTrailingIfReady(roomId, epoch, subGen);
+    if (!isFlightGenCurrent(gen)) return;
+    gen.inFlightLive = Math.max(0, gen.inFlightLive - 1);
+    if (gen.inFlightLive === 0 && gen.inFlightHistory === 0 && gen.trailingDirty) {
+      scheduleDrain(gen);
+    }
   };
 }
 
 export function beginBotRoomHistoryFetch(roomId: string): () => void {
-  inFlightHistoryFetchCount.set(roomId, (inFlightHistoryFetchCount.get(roomId) ?? 0) + 1);
-  const epoch = liveSyncEpoch;
-  const subGen = getBotRoomLiveSubGen(roomId);
+  const gen = getCurrentFlightGen(roomId);
+  gen.inFlightHistory += 1;
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    const rem = (inFlightHistoryFetchCount.get(roomId) ?? 1) - 1;
-    if (rem <= 0) inFlightHistoryFetchCount.delete(roomId);
-    else inFlightHistoryFetchCount.set(roomId, rem);
-    if (rem <= 0) drainTrailingIfReady(roomId, epoch, subGen);
+    if (!isFlightGenCurrent(gen)) return;
+    gen.inFlightHistory = Math.max(0, gen.inFlightHistory - 1);
+    if (gen.inFlightLive === 0 && gen.inFlightHistory === 0 && gen.trailingDirty) {
+      scheduleDrain(gen);
+    }
   };
 }
 
