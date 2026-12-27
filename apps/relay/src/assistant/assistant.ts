@@ -275,7 +275,7 @@ import {
   pushUser,
   textOf,
 } from "./historyCompactor.ts";
-import { takeImageChat, type ImageChatTurn } from "./imageChat.ts";
+import { imagePermissionsForChat, isImageOperation, takeImageChat, type ImageChatTurn } from "./imageChat.ts";
 import { scheduleReplyTelemetry, textTurnEvent } from "./turnEvidence.ts";
 import { projectChatRequest, runProjectChat } from "./projectChat.ts";
 import { parseProjectRequest } from "./projectChatIntent.ts";
@@ -4193,7 +4193,7 @@ export class Assistant {
         ...lazyChannelTools,
         ...(unlockedConnectorTools?.size ? resolveDynamicConnectorToolDefs(unlockedConnectorTools) : []),
       ];
-      const tiered = selectToolsForTurn(combined, {
+      const tiered = selectToolsForTurn(combined.filter(tool => !isImageOperation(tool.name)), {
         occasion: opts.occasion, userQuery: currentUserQuery, allow: opts.allow,
         unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
@@ -4843,7 +4843,7 @@ export class Assistant {
       const res = { ...modelAnswer, content: modelAnswer.content.map(sanitizePluginCall) };
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
-      if (turn.image && !turn.image.accept(calls)) {
+      if (turn.image ? !turn.image.accept(calls) : calls.some(call => isImageOperation(call.name))) {
         upsertTraceStep({ id: newId("img"), kind: "tool", title: "图片操作未匹配", status: "error" });
         return finish("没有生成图片：请求与原图或操作不一致，未提交图片服务。");
       }
@@ -7011,7 +7011,7 @@ export class Assistant {
           ? resolveActionChainAccess(this.opts.actionChainSecrets, sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
           : undefined;
         const pluginResult = await executePluginTool(name, input, {
-          plugins: this.pluginMap(),
+          plugins: imagePermissionsForChat(this.pluginMap(), name, turn.image),
           webhooks: this.storedWebhooks(),
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),

@@ -175,6 +175,7 @@ for (const [name, rejected] of Object.entries<Reply>({
   unrelated: { error: { code: -32603, message: "Internal error", data: { details: "Session not found: unrelated" } } },
   connection: { error: { code: -32603, message: "Failed to start: bind operation not permitted" } },
   arbitrary: { error: { code: -32002, message: "opaque error" } },
+  internalOnly: { error: { code: -32603, message: "Internal error" } },
   rate: { error: { code: 429, message: "busy" } },
 })) {
   test("auto restore does not infer a stale mapping from " + name, async t => {

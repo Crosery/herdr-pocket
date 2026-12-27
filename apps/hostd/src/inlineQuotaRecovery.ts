@@ -19,7 +19,7 @@ export function foregroundEventRole(ev: ConvEvent) {
 interface Observation {
   owner: string;
   screen: string;
-  seenAt: number;
+  /** Start at observation time; the first event must strictly postdate the screen. */
   ts: number;
   pos: number | null;
   phase: "limit" | "started" | "replied" | "succeeded";
@@ -71,8 +71,7 @@ export class InlineQuotaRecovery {
       if (o.phase !== "succeeded") return error;
       if (o.end && o.end === idleEpoch(t)) return null;
     }
-    const seenAt = Date.now();
-    this.observations.set(a.key, { owner: instance, screen, seenAt, ts: seenAt, pos: null, phase: "limit" });
+    this.observations.set(a.key, { owner: instance, screen, ts: Date.now(), pos: null, phase: "limit" });
     return error;
   }
 
@@ -86,7 +85,7 @@ export class InlineQuotaRecovery {
     }
     if (role === "local" || ev.kind === "usage" || ev.kind === "system") return false;
     const pos = parseConvPos(ev.pos);
-    const ordered = Number.isSafeInteger(ev.ts) && ev.ts > o.seenAt && ev.ts <= Date.now() &&
+    const ordered = Number.isSafeInteger(ev.ts) && ev.ts <= Date.now() &&
       ev.ts >= o.ts && (o.pos !== null && pos !== null ? pos > o.pos : ev.ts > o.ts);
     if (!ordered || ev.truncated) {
       o.phase = "limit";
@@ -100,7 +99,9 @@ export class InlineQuotaRecovery {
         !isQuotaOrRateLimitErrorText(ev.text) && (o.phase === "started" || o.phase === "replied")) {
       o.phase = "replied";
     } else if (ev.kind === "turn_end" && !ev.partial && o.phase === "replied" &&
-        (!ev.reason || /^(?:completed|end_turn|task_complete|stop)$/.test(ev.reason)) && (o.end = idleEpoch(t))) {
+        (!ev.reason || /^(?:completed|end_turn|task_complete|stop)$/.test(ev.reason))) {
+      o.end = idleEpoch(t);
+      if (!o.end) { o.phase = "limit"; return false; }
       o.phase = "succeeded";
       return true;
     } else {

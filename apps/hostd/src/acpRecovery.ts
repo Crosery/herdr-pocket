@@ -74,7 +74,7 @@ export function rpcFailure(error: Json, method: string, expectedId?: string): Fa
       (typeof v === "string" && /^internal[ _-]error[.]?$/i.test(v.trim()));
     // A method error may negotiate the *other* advertised method, never retry itself.
     if (code === -32601 && fields.every(v => neutral(v) ||
-        (typeof v === "string" && /^(?:method[ _-]not[ _-]found|unsupported[ _-]method)[.]?$/i.test(v.trim())))) {
+        (typeof v === "string" && /^(?:method[ _-]not[ _-]found|unsupported(?:[ _-]method)?)[.]?$/i.test(v.trim())))) {
       return resumeFailure(method, "unsupported", code);
     }
     const missing = signals.includes("missing") && (code === -32603 || code === -32002 || code === 404) &&

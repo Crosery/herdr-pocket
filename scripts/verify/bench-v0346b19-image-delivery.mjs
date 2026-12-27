@@ -45,8 +45,8 @@ export async function imageFixture(t, raster = png) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (!answered) {
         answered = true;
-        const name = decision.assetId || decision.upload ? "image_edit" : "image_generate";
-        assert.ok(names.includes(name), "user did not receive the appropriate image tool");
+        const name = decision.proposedTool ?? (decision.assetId || decision.upload ? "image_edit" : "image_generate");
+        if (!decision.unrequested) assert.ok(names.includes(name), "user did not receive the appropriate image tool");
         // The model is not given an asset id out-of-band. The server must select
         // the exact original and reject attempts to substitute an unrelated source.
         const args = { prompt: decision.text, ...decision.extra };
@@ -175,6 +175,31 @@ async function verifyReceipt(f, message) {
 }
 
 if (import.meta.main) {
+  test("a model cannot start paid generation behind a request for writing advice",
+    { timeout: IMAGE_REQUEST_TIMEOUT_MS }, async t => {
+      const f = await imageFixture(t);
+      const reply = await f.ask({ text: "帮我润色一段绘画提示词，不需要真的生图。", unrequested: true });
+      assert.ok(f.chats.some(c => c.first), "the chat model actually tried the unsolicited tool");
+      assert.deepEqual(f.calls, [], "a model proposal cannot confer permission to contact the provider");
+      assert.ok(!reply.attachments?.length);
+      assert.match(reply.text, /未提交图片服务/);
+      assert.doesNotMatch(reply.text, /已经画好/);
+      assert.ok(f.chats.every(c => !c.names.includes("image_generate") && !c.names.includes("image_edit")));
+    });
+
+  test("a chat sticker cannot silently add a second paid image operation through a plugin dependency",
+    { timeout: IMAGE_REQUEST_TIMEOUT_MS }, async t => {
+      const f = await imageFixture(t);
+      await f.api("/v1/assistant/settings", { plugins: { [pluginId]: true, "sticker-studio": true } });
+      const reply = await f.ask({
+        text: "做一枚开心的本地矢量表情包", proposedTool: "sticker_create", extra: { emotion: "开心" },
+      });
+      assert.deepEqual(f.calls, []);
+      assert.ok(f.chats.some(c => c.first && c.names.includes("sticker_create")));
+      assert.equal(reply.attachments?.[0]?.kind, "sticker");
+      assert.equal(reply.attachments[0].mime, "image/svg+xml");
+    });
+
   test("direct chat: generate → original file edit → reopen after relay restart with authenticated media retrieval",
     { timeout: IMAGE_REQUEST_TIMEOUT_MS }, async t => {
       const f = await imageFixture(t);

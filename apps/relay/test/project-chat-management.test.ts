@@ -98,6 +98,7 @@ test("paired owner: one sentence discovers and binds the real project, retries c
   assert.ok(bot && bot.deviceId === f.primary.id && bot.spaceId === f.space.id && bot.repoPath === f.space.folder);
   assert.equal(bot.boundAgentKey, undefined);
   assert.match(await f.ask(create), /已有|已关联|已存在/);
+  assert.match(await f.ask(create.replace("小桥", "小河")), /已有.*小桥/);
   assert.deepEqual(f.all(), [bot]);
   assert.match(await f.ask("列出我的协作助理"), /小桥.*移动端/);
   assert.match(await f.ask(change), /已.*小鹿/);

@@ -204,9 +204,16 @@ test("structured image downloads are unauthenticated; forged MIME, nonimages and
   assert.equal(f.seen.length, 2);
   assert.equal(f.seen.at(-1)!.headers.authorization, undefined);
   const truncated = png.subarray(0, png.length - 1).toString("base64");
+  // Preserve dimensions, frame boundaries and the terminal marker; corrupt just the IDAT check value.
+  const badChecksum = Buffer.from(png);
+  const dataTag = badChecksum.indexOf("IDAT");
+  const checksum = dataTag + "IDAT".length + badChecksum.readUInt32BE(dataTag - Uint32Array.BYTES_PER_ELEMENT);
+  badChecksum[checksum] = badChecksum[checksum]! ^ 1;
   for (const payload of [
     { data: [{ b64_json: Buffer.from("fixture").toString("base64") }] },
     { data: [{ b64_json: truncated }] },
+    { data: [{ b64_json: badChecksum.toString("base64") }] },
+    { data: [{ b64_json: png.toString("base64"), mime_type: "image/jpeg" }] },
     { data: [{ b64_json: uri, mime_type: "image/jpeg" }] },
     { data: [{ b64_json: uri + "!" }] },
     { data: [{ b64_json: uri.replace(/==$/, "=") }] },
@@ -216,6 +223,7 @@ test("structured image downloads are unauthenticated; forged MIME, nonimages and
     { data: [{ error: "blocked", ...result.data[0] }] },
     { promptFeedback: { blockReason: "SAFETY" }, ...result },
     { candidates: [{ finishReason: "SAFETY", content: { parts: [{ inlineData: { data: uri } }] } }] },
+    { candidates: [{ finishReason: "STOP", content: { parts: [{ thought: true, inlineData: { data: uri } }] } }] },
     { choices: [{ message: { images: [{ image_url: { url: uri } }] }, finish_reason: "content_filter" }] },
   ]) {
     f.upstream.result = payload;

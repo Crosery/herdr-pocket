@@ -8,6 +8,7 @@ import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
 import { ASSISTANT_ATTACHMENT_ID_RE, type AssistantAttachmentStore } from "./attachments.ts";
 import type { ContentBlock, ToolDef } from "./llm.ts";
 import type { PluginSetupContext } from "./pluginSetupState.ts";
+import type { AssistantPluginMap } from "./plugins.ts";
 
 const PLUGIN = "image-gen";
 const REVIEW_EDIT = "确认改图";
@@ -38,19 +39,47 @@ function review(name: Operation): string {
   return name === "image_edit" ? REVIEW_EDIT : REVIEW_GENERATE;
 }
 
+export function isImageOperation(name: string): name is Operation {
+  return name === "image_generate" || name === "image_edit";
+}
+
+// Narrow this invocation only. Nested sticker/video calls inherit the same map,
+// so they cannot add an image charge of their own. Offline prompt help remains usable.
+// Standalone SDK composition is not a chat turn and keeps its caller's explicit policy.
+export function imagePermissionsForChat(
+  enabled: AssistantPluginMap, name: string, lease?: ImageLease,
+): AssistantPluginMap {
+  if (isImageOperation(name) && lease?.name !== name) throw new Error("本次没有对应的绘图请求。");
+  if (!enabled[PLUGIN] || lease?.name === name || name === "image_prompt_refine") return enabled;
+  return { ...enabled, [PLUGIN]: false };
+}
+
+function asksForSomethingElse(command: string): boolean {
+  // Evaluate the whole message before selecting an edit OR a generation. A newline
+  // must not turn a request for advice, a condition or a refusal into authorization.
+  const text = command.replace(/\s+/gu, " ");
+  if (!text || /[?？]|^(?:不要|不许|别|仅|只|如何|怎么)|(?:请先|先要)(?:确认|问我|询问)/u.test(text)) return true;
+  if (/(?:请勿|不必|无需|不需要|不要|别|禁止|暂不|不要先)\s*(?:真的|实际|直接|现在|自动|立即|再|给我|马上|\s)*(?:执行|提交|调用|付费|花钱|上传|改图|画|生图|生成|绘制|修改|出图|制作)/u.test(text)) return true;
+  if (/(?:提示词|文案|材料清单|所需的?|教程|步骤|方法|操作说明|方案|插件|组件|脚本|代码|图库|图标库|的说明|使用说明|表情包|视频|动图)/u.test(text)) return true;
+  if (/(?:图表|流程图|架构图|时序图|思维导图|柱状图|折线图|饼图|然后|并且|再帮我|发给|发送到|发布到|上传到)/u.test(text)) return true;
+  return /\b(?:prompts?|instructions?|tutorial|code|diagram|then|send|post|don't|don’t|do not|without (?:actually )?generating)\b/iu.test(text);
+}
+
 /** Narrow owner commands only. A caption, help question, quoted reply, prompt-writing
  * request or compound workflow is not consent to execute an extra paid operation. */
 export function imageRequest(text: string, upload: boolean): Request | undefined {
   if (text === REVIEW_GENERATE || text === REVIEW_EDIT) return "review";
-  const command = text.replace(/^(?:请|麻烦|帮我|给我|帮忙|直接|小羊[，, ]*)+/u, "").trimStart();
-  if (/^(?:不要|不许|别|仅|只|如何|怎么)|[?？]|(?:请勿|不必|无需|不需要|不要|先别|别再)(?:改图|画|生图|生成|修改|出图)|(?:写|整理|优化|润色|生成).*(?:提示词|prompt)/iu.test(command)) return;
-  const edit = /^(?:保留[^。！？\n]*[，,]\s*)?(?:(?:请|帮我)?(?:把|将|给|在|对|基于|参考|按照|用|修改|编辑|重绘)?(?:上(?:一)?张|这张|刚才的|原|附)图(?:片)?|改图|修图|重绘)/u.test(command)
-    && /(?:换|改|替|加|去|移|擦|修|调整|裁|重绘|画|编辑|生成|变成|扩图|放大|缩小)/u.test(command);
-  if (edit || (upload && /^(?:改|换|加|把|将|去掉|擦除|替换|调整|裁剪|扩图|重新画|重画|重绘|移除|修复)/u.test(command))) {
-    return "image_edit";
-  }
-  if (/^(?:画(?:一(?:张|幅|个)|张|幅|个|出)|生图(?:[：:\s]|$)|(?:生成|制作|创建|绘制|设计|出)(?:一[张幅个]|张|幅)?.*(?:图(?:片|像)?|海报|插画|壁纸|头像|照片|封面))/.test(command) &&
-      !/(?:图表|流程图|架构图|时序图|思维导图|示意图代码|表情包|贴纸|视频|动图|脚本|(?:然后|并且|再帮我|并发给|发给|发布到))/.test(command)) {
+  // Never authorize a prefix. Only inspect up to the actual provider limit here;
+  // takeImageChat rejects oversized commands in full, before any service call.
+  const command = text.slice(0, MAX_IMAGE_PROMPT_CHARS).replace(/^(?:请|麻烦|帮我|给我|帮忙|直接|小羊[，, ]*|please\s+)+/iu, "").trimStart();
+  if (asksForSomethingElse(command)) return;
+  const namedImage = /^(?:保留[^。！？\n]*[，,]\s*)?(?:请|帮我)?(?:把|将|给|在|对|基于|参考|按照|用|修改|编辑|重绘)?(?:上(?:一)?张|这张|刚才的|原|附)图(?:片)?/u.test(command);
+  const change = /(?:换|改成|改为|更改|修改|替换|加上|添加|增加|去掉|去除|移除|擦除|修复|调整|裁剪|重绘|重画|编辑|生成|变成|扩图|放大|缩小)/u;
+  if (/^(?:改图|修图|重绘|(?:edit|redraw) (?:this|the|my) (?:image|photo)\b)/iu.test(command)
+      || ((namedImage || (upload && /^(?:把|将)/u.test(command))) && change.test(command))
+      || (upload && /^(?:改成|改为|换成|加上|添加|去掉|擦除|替换|调整|裁剪|扩图|重新画|重画|移除|修复)/u.test(command))) return "image_edit";
+  if (/^(?:画(?:一[张幅个只朵座头匹条棵片]|张|幅|个|出)|生图(?:[：:\s]|$)|(?:生成|制作|创建|绘制|设计|出)[^。！？\n]*(?:图(?:片|像)?|海报|插画|壁纸|头像|照片|封面))/u.test(command)
+      || /^(?:draw|paint|(?:generate|create) (?:an? )?(?:image|picture|illustration|photo|poster)(?: of)?)\s+\S/iu.test(command)) {
     return upload ? "image_edit" : "image_generate";
   }
 }
