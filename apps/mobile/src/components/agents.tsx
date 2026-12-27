@@ -10,8 +10,8 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, spaceColo
 import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
 import { harnessLook } from "../lib/harness";
 import { horizontalPad } from "../lib/layoutMetrics";
-import { Card, StatusPill } from "./ui";
-import { PocketStatusMark } from "./MobileSessionRow";
+import { Card, HarnessAvatar, StatusPill } from "./ui";
+import { MobileStatusCornerBadge } from "./MobileSessionRow";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { resolveMobileAgentStatusKey } from "../lib/mobileUiHelpers";
 import { useLive, useSettings, type LinkStatus } from "../lib/store";
@@ -154,8 +154,9 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
         opacity: offline ? 0.65 : 1,
       })}
     >
-      <View style={{ paddingTop: 3 }}>
-        <PocketStatusMark status={statusKey} palette={p} size={18} />
+      <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center", marginTop: 2 }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={34} />
+        <MobileStatusCornerBadge status={statusKey} palette={p} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>

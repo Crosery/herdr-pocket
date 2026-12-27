@@ -754,9 +754,12 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
       updatedAt: 7_000,
     });
 
-    // 6a. Multi-host default view: single clean header (`全部会话`), real HarnessAvatar on every row, ZERO host-chip strip, 1-tap QR scan
+    // 6a. Multi-host default view: single clean header (`全部会话`), real HarnessAvatar on every row, ZERO host-chip or persistent bot-chip strip, `其他会话` tail heading, 1-tap QR scan
     routerCalls.length = 0;
     createTargets.length = 0;
+    collabMod.useMobileBotCollaboration.setState({
+      rooms: [{ roomId: "r-quiet", name: "常驻房间不该成顶条", memberBotIds: ["b1"], leadBotId: "b1", replyMode: "lead", unreadCount: 0 }],
+    });
     storeMod.useSettings.setState({ hostFilter: null, agentGrouping: "status", showShells: true, textScale: 1.0 });
     storeMod.useLive.setState({
       link: "online",
@@ -768,9 +771,36 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
     let tree = host.render(RenderSessionsHub, {});
     const initialText = collectText(tree);
     assert.ok(initialText.includes("全部会话"), "header shows 全部会话 by default");
+    assert.ok(initialText.includes("其他会话 · 1"), "state-grouped tail heading uses accurate 其他会话");
+    assert.equal(initialText.includes("空闲与全部"), false, "state-grouped tail must not claim 空闲与全部");
+    assert.equal(initialText.includes("常驻房间不该成顶条"), false, "idle rooms/bots must not resurrect persistent horizontal chips on Sessions");
     assert.equal(initialText.includes("台电脑在线"), false, "online host summary bar must NOT appear on main Sessions screen");
     assert.equal(initialText.includes("全部电脑"), false, "horizontal host chips must NOT appear on main Sessions screen");
     assert.equal(findNodes(tree, (n) => n.tag === "HarnessAvatar").length, 3, "every visible session row must render a real HarnessAvatar");
+    collabMod.useMobileBotCollaboration.setState({ rooms: [] });
+
+    // 6a2. Scroll -> search -> cancel restores exact prior scroll offset (never snaps back to top)
+    const scrolledTo: Array<{ y: number; animated?: boolean }> = [];
+    const sv = findNodes(tree, (n) => n.tag === "ScrollView" && typeof n.props.onScroll === "function")[0];
+    assert.ok(sv);
+    const svRef = sv.props.ref as { current: unknown } | undefined;
+    if (svRef && typeof svRef === "object") svRef.current = { scrollTo: (p: { y: number; animated?: boolean }) => scrolledTo.push(p) };
+    (sv.props.onScroll as (e: { nativeEvent: { contentOffset: { y: number } } }) => void)({ nativeEvent: { contentOffset: { y: 240 } } });
+    const searchBtn = findNodes(tree, (n) => n.props.testID === "experimental-search-btn")[0];
+    assert.ok(searchBtn);
+    (searchBtn.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    const searchInput = findNodes(tree, (n) => n.tag === "PocketSearch")[0];
+    assert.ok(searchInput);
+    (searchInput.props.onChangeText as (t: string) => void)("确认");
+    tree = host.render(RenderSessionsHub, {});
+    host.flushEffects();
+    const cancelBtn = findNodes(tree, (n) => n.props.testID === "experimental-search-cancel")[0];
+    assert.ok(cancelBtn);
+    (cancelBtn.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    host.flushEffects();
+    assert.deepEqual(scrolledTo, [{ y: 240, animated: false }], "cancelling search must restore prior scroll position");
 
     // 6b. 1-tap QR scan pushes `/scan` cleanly once
     const scanBtn = findNodes(tree, (n) => n.props.testID === "experimental-scan-btn")[0];

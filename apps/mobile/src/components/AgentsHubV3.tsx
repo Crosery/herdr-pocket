@@ -7,9 +7,9 @@ import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, openAgent, SpaceBadge } from "./agents";
-import { PocketStatusMark } from "./MobileSessionRow";
+import { MobileStatusCornerBadge } from "./MobileSessionRow";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
-import { EmptyState, IconTile, PageBackground, PocketToast } from "./ui";
+import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "./MobileSmartSearchResults";
@@ -108,7 +108,7 @@ const V3TaskRow = memo(function V3TaskRow({
       onPress={() => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
       onLongPress={() => onLongPress(agent)}
       style={({ pressed }) => ({
-        flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 66,
+        flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 66,
         backgroundColor: pressed ? p.surface2 : p.surface,
         borderLeftWidth: borderWidth, borderRightWidth: borderWidth,
         borderTopWidth: firstInGroup ? borderWidth : StyleSheet.hairlineWidth,
@@ -119,8 +119,8 @@ const V3TaskRow = memo(function V3TaskRow({
         marginBottom: lastInGroup ? space.md : 0,
       })}
     >
-      <View style={{ paddingTop: 3, flexShrink: 0 }}>
-        <PocketStatusMark status={statusKey} palette={p} size={18} />
+      <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={34} /><MobileStatusCornerBadge status={statusKey} palette={p} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>

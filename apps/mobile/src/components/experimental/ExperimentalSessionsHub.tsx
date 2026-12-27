@@ -96,12 +96,14 @@ export function ExperimentalSessionsHub() {
   const setSettings = useSettings((s) => s.set);
   const assistantItems = useAssistant((s) => s.items);
   const projectOverview = useMobileProjectBots((s) => s.overview);
-  const rooms = useMobileBotCollaboration((s) => s.rooms);
   const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
   const qc = useQueryClient();
   useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const lastScrollYRef = useRef(0);
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const prevQueryActiveRef = useRef(false);
   const needsYouBottomRef = useRef<number | null>(null);
   const prevScopeKeyRef = useRef<string | null>(null);
   const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
@@ -202,15 +204,6 @@ export function ExperimentalSessionsHub() {
   }, [agentsByHost, devices, assistantItems, projectOverview, remoteNeedsYou, triage.needsYou]);
   const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
 
-  const botsStripItems = useMemo(() => {
-    const list: Array<{ id: string; name: string; needs: number; kind: "project" | "room" }> = [];
-    for (const entry of projectOverview?.projects ?? []) {
-      list.push({ id: entry.bot.projectId, name: entry.bot.name, needs: entry.counts.needs_you ?? 0, kind: "project" });
-    }
-    for (const room of rooms) list.push({ id: room.roomId, name: room.name, needs: room.unreadCount ?? 0, kind: "room" });
-    return list;
-  }, [projectOverview, rooms]);
-
   const groupedRest = useMemo(() => {
     if (grouping !== "space") return null;
     const map = new Map<string, { foldKey: string; hostId: string; spaceName: string | null; items: Agent[] }>();
@@ -258,13 +251,34 @@ export function ExperimentalSessionsHub() {
   }, []);
 
   const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const y = e.nativeEvent.contentOffset.y;
+    if (Number.isFinite(y) && y >= 0) lastScrollYRef.current = y;
     const shouldShow = shouldCondenseNeedsYouHeader({
       totalNeedsYou,
-      scrollOffsetY: e.nativeEvent.contentOffset.y,
+      scrollOffsetY: y,
       needsYouSectionBottomY: needsYouBottomRef.current,
     });
     setShowQueuePill((prev) => (prev === shouldShow ? prev : shouldShow));
   }, [totalNeedsYou]);
+
+  // Restore prior scroll offset cleanly when returning from search results instead of snapping to top.
+  useEffect(() => {
+    const active = Boolean(q);
+    const wasActive = prevQueryActiveRef.current;
+    prevQueryActiveRef.current = active;
+    if (wasActive && !active && lastScrollYRef.current > 0) {
+      const targetY = lastScrollYRef.current;
+      pendingScrollRestoreRef.current = targetY;
+      const restore = () => {
+        if (pendingScrollRestoreRef.current === null) return;
+        const y = pendingScrollRestoreRef.current;
+        pendingScrollRestoreRef.current = null;
+        scrollRef.current?.scrollTo({ y, animated: false });
+      };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
+      else restore();
+    }
+  }, [q]);
 
   const nextAttentionTarget = useMemo(() => {
     if (triage.needsYou.length > 0) {
@@ -460,27 +474,6 @@ export function ExperimentalSessionsHub() {
         )}
       </View>
 
-      {botsStripItems.length > 0 ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: 4, paddingBottom: 6, gap: 8 }}>
-          {botsStripItems.map((bot) => (
-            <Pressable
-              key={`${bot.kind}:${bot.id}`}
-              accessibilityRole="button"
-              onPress={() => { if (bot.kind === "room") useMobileBotCollaboration.getState().setActiveRoomId(bot.id); router.navigate("/(tabs)"); }}
-              style={({ pressed }) => [styles.botChip, { backgroundColor: pressed ? p.surface3 : p.surface2, borderColor: bot.needs > 0 ? p.accentBorder : p.divider }]}
-            >
-              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: bot.needs > 0 ? p.primary : p.accentText }} />
-              <Text numberOfLines={1} style={{ maxWidth: 128, fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>{bot.name}</Text>
-              {bot.needs > 0 ? (
-                <View style={{ backgroundColor: p.primary, borderRadius: radius.pill, paddingHorizontal: 5, paddingVertical: 1 }}>
-                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: p.onPrimary }}>需要你 {bot.needs}</Text>
-                </View>
-              ) : null}
-            </Pressable>
-          ))}
-        </ScrollView>
-      ) : null}
-
       {q ? (
         <MobileSmartSearchResults
           scrollable characterFree results={smartSearch.results} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
@@ -532,6 +525,13 @@ export function ExperimentalSessionsHub() {
 
           <ScrollView
             ref={scrollRef} onScroll={handleScroll} scrollEventThrottle={32}
+            onContentSizeChange={() => {
+              if (pendingScrollRestoreRef.current !== null) {
+                const y = pendingScrollRestoreRef.current;
+                pendingScrollRestoreRef.current = null;
+                scrollRef.current?.scrollTo({ y, animated: false });
+              }
+            }}
             style={{ flex: 1 }}
             refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
             scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
@@ -645,7 +645,7 @@ export function ExperimentalSessionsHub() {
                 </View>
               ) : (
                 <View style={{ gap: 6 }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>空闲与全部 · {triage.rest.length}</Text>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted, paddingHorizontal: 2 }}>其他会话 · {triage.rest.length}</Text>
                   <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.divider }]}>
                     {triage.rest.map((a, idx) => renderSessionRow(a, idx > 0))}
                   </View>
@@ -727,7 +727,6 @@ const styles = StyleSheet.create({
   scopeTitleBtn: { flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 4 },
   bareIconBtn: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   createBtn: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", marginLeft: 2 },
-  botChip: { height: 32, paddingHorizontal: 11, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1 },
   card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 64 },
   condensedAttentionBar: {
