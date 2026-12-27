@@ -1,10 +1,7 @@
+import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
 import {
-  LATEST_MANIFEST_URL,
-  LATEST_SUMS_URL,
-  RELEASES_LIST_API_URL,
-  RELEASE_REPO,
-  SOURCE_PROBE_SLACK_MS,
-  SOURCE_PROBE_TIMEOUT_MS,
+  LATEST_MANIFEST_URL, LATEST_SUMS_URL, RELEASES_LIST_API_URL, RELEASE_REPO,
+  SOURCE_PROBE_SLACK_MS, SOURCE_PROBE_TIMEOUT_MS,
   cachedWinner,
   compareVersions,
   decideRegion,
@@ -2558,6 +2555,7 @@ export function installErrorLogging(): void {
     true,
   );
   window.addEventListener("unhandledrejection", (e) => {
+    if (isBenignMonacoCanceledRejection(e.reason)) { e.preventDefault(); return; }
     const r = e.reason as { message?: string; name?: string; stack?: string } | string | undefined;
     send("app.js", typeof r === "string" ? r : r?.message || "unhandled rejection", {
       name: typeof r === "object" ? r?.name : undefined,

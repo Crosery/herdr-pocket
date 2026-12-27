@@ -72,6 +72,24 @@ export interface BotSideSurfaceState {
   draftByKey: Record<string, string>;
   draftVersionByKey: Record<string, number>;
   scrollTopByKey: Record<string, number>;
+  /** Restored when returning from 1v1/room back to the companion roster. */
+  rosterScrollTop: number;
+  rosterShowAll: boolean;
+  rosterAnchorBotId: string | null;
+  /** Exact unclamped Y offset (px inside `.v3-dot-card`) of the clicked roster row for anchor-preserving return. */
+  rosterAnchorOffsetY: number | null;
+  /** Short-term roster order snapshot captured on row click so sending a message doesn't yank the anchor offscreen on return. */
+  rosterOrderSnapshot: string[] | null;
+  /** Relative Y offset (px inside `.v3-dot-card`) of the clicked roster row for subtle header arrival settle. */
+  transitionOriginY: number | null;
+  returnPulseSeq: number;
+}
+
+export interface BotSideTransitionOrigin {
+  rosterScrollTop?: number;
+  originOffsetY?: number;
+  anchorBotId?: string | null;
+  orderSnapshot?: string[];
 }
 
 const MAX_BACK_STACK = 12;
@@ -87,9 +105,21 @@ const INITIAL_BOT_SIDE_STATE: BotSideSurfaceState = {
   draftByKey: {},
   draftVersionByKey: {},
   scrollTopByKey: {},
+  rosterScrollTop: 0,
+  rosterShowAll: false,
+  rosterAnchorBotId: null,
+  rosterAnchorOffsetY: null,
+  rosterOrderSnapshot: null,
+  transitionOriginY: null,
+  returnPulseSeq: 0,
 };
 
 export const botSideSurfaceStore = createStore<BotSideSurfaceState>({ ...INITIAL_BOT_SIDE_STATE });
+
+function clampOriginOffsetY(raw: number | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return Math.max(0, Math.min(360, Math.round(raw)));
+}
 
 function pushFrame(prev: BotSideSurfaceState): BotSideFrame[] {
   const frame: BotSideFrame = {
@@ -105,7 +135,11 @@ function pushFrame(prev: BotSideSurfaceState): BotSideFrame[] {
   return [...prev.backStack.slice(-(MAX_BACK_STACK - 1)), frame];
 }
 
-export function openBotDirectSideSurface(botId: string, subTab: BotDetailSubTab = "chat"): void {
+export function openBotDirectSideSurface(
+  botId: string,
+  subTab: BotDetailSubTab = "chat",
+  origin?: BotSideTransitionOrigin,
+): void {
   const cleanId = botId.trim();
   if (!cleanId) return;
   setTeaSideTab("assistant");
@@ -116,10 +150,23 @@ export function openBotDirectSideSurface(botId: string, subTab: BotDetailSubTab 
     botId: cleanId,
     botSubTab: subTab,
     openRequestSeq: prev.openRequestSeq + 1,
+    rosterScrollTop:
+      typeof origin?.rosterScrollTop === "number" && Number.isFinite(origin.rosterScrollTop)
+        ? Math.max(0, Math.round(origin.rosterScrollTop))
+        : prev.rosterScrollTop,
+    rosterAnchorBotId: origin?.anchorBotId !== undefined ? origin.anchorBotId : cleanId,
+    rosterAnchorOffsetY:
+      typeof origin?.originOffsetY === "number" && Number.isFinite(origin.originOffsetY)
+        ? Math.round(origin.originOffsetY)
+        : prev.rosterAnchorOffsetY,
+    rosterOrderSnapshot: Array.isArray(origin?.orderSnapshot) && origin.orderSnapshot.length > 0
+      ? [...origin.orderSnapshot]
+      : prev.rosterOrderSnapshot,
+    transitionOriginY: clampOriginOffsetY(origin?.originOffsetY),
   }));
 }
 
-export function openBotRoomSideSurface(roomId?: string | null): void {
+export function openBotRoomSideSurface(roomId?: string | null, origin?: BotSideTransitionOrigin): void {
   setTeaSideTab("assistant");
   botSideSurfaceStore.set((prev) => ({
     ...prev,
@@ -127,6 +174,19 @@ export function openBotRoomSideSurface(roomId?: string | null): void {
     tab: "room",
     roomId: roomId !== undefined ? roomId : prev.roomId,
     openRequestSeq: prev.openRequestSeq + 1,
+    rosterScrollTop:
+      typeof origin?.rosterScrollTop === "number" && Number.isFinite(origin.rosterScrollTop)
+        ? Math.max(0, Math.round(origin.rosterScrollTop))
+        : prev.rosterScrollTop,
+    rosterAnchorBotId: origin?.anchorBotId !== undefined ? origin.anchorBotId : prev.rosterAnchorBotId,
+    rosterAnchorOffsetY:
+      typeof origin?.originOffsetY === "number" && Number.isFinite(origin.originOffsetY)
+        ? Math.round(origin.originOffsetY)
+        : prev.rosterAnchorOffsetY,
+    rosterOrderSnapshot: Array.isArray(origin?.orderSnapshot) && origin.orderSnapshot.length > 0
+      ? [...origin.orderSnapshot]
+      : prev.rosterOrderSnapshot,
+    transitionOriginY: clampOriginOffsetY(origin?.originOffsetY),
   }));
 }
 
@@ -134,7 +194,14 @@ export function goBackBotSideSurface(): void {
   botSideSurfaceStore.set((prev) => {
     const top = prev.backStack[prev.backStack.length - 1];
     if (!top) {
-      return { ...prev, tab: "assistant", wide: false, backStack: [] };
+      return {
+        ...prev,
+        tab: "assistant",
+        wide: false,
+        backStack: [],
+        transitionOriginY: null,
+        returnPulseSeq: prev.returnPulseSeq + 1,
+      };
     }
     return {
       ...prev,
@@ -144,8 +211,88 @@ export function goBackBotSideSurface(): void {
       botSubTab: top.botSubTab,
       wide: top.tab === "assistant" ? false : prev.wide,
       backStack: prev.backStack.slice(0, -1),
+      transitionOriginY: null,
+      returnPulseSeq: top.tab === "assistant" ? prev.returnPulseSeq + 1 : prev.returnPulseSeq,
     };
   });
+}
+
+export function setBotRosterShowAll(showAll: boolean): void {
+  botSideSurfaceStore.set((prev) =>
+    prev.rosterShowAll === showAll
+      ? prev
+      : { ...prev, rosterShowAll: showAll, ...(showAll ? {} : { rosterOrderSnapshot: null, rosterAnchorOffsetY: null }) },
+  );
+}
+
+export function clearBotRosterFreeze(): void {
+  botSideSurfaceStore.set((prev) =>
+    prev.rosterOrderSnapshot === null && prev.rosterAnchorOffsetY === null
+      ? prev
+      : { ...prev, rosterOrderSnapshot: null, rosterAnchorOffsetY: null },
+  );
+}
+
+/**
+ * Preserves the short-term roster display order captured when entering a 1v1 bot chat so
+ * sending a message doesn't re-sort the clicked row offscreen upon return. Brand-new bots or
+ * newly escalated `needs_you` bots absent from the snapshot still surface cleanly at the top.
+ */
+export function applyRosterOrderFreeze<T extends { entry: { projectId: string }; status: string }>(
+  sorted: readonly T[],
+  orderSnapshot: readonly string[] | null,
+): T[] {
+  if (!orderSnapshot || orderSnapshot.length === 0) return [...sorted];
+  const rankById = new Map<string, number>();
+  for (let i = 0; i < orderSnapshot.length; i++) rankById.set(orderSnapshot[i]!, i);
+  const incomingTop: T[] = [];
+  const frozen: T[] = [];
+  const trailing: T[] = [];
+  for (const item of sorted) {
+    if (rankById.has(item.entry.projectId)) frozen.push(item);
+    else if (item.status === "needs_you") incomingTop.push(item);
+    else trailing.push(item);
+  }
+  frozen.sort((a, b) => (rankById.get(a.entry.projectId) ?? 0) - (rankById.get(b.entry.projectId) ?? 0));
+  return [...incomingTop, ...frozen, ...trailing];
+}
+
+/**
+ * Computes a clamped container `scrollTop` that keeps the returned anchor row at its pre-trip
+ * visual offset inside `.v3-dot-card` AND strictly inside the visible viewport bounds.
+ */
+export function computeAnchorRestoredScrollTop(args: {
+  currentScrollTop: number;
+  maxScrollTop: number;
+  cardTop: number;
+  cardBottom: number;
+  rowTop: number;
+  rowBottom: number;
+  targetOffsetY: number | null;
+  marginPx?: number;
+}): number {
+  const maxS = Math.max(0, args.maxScrollTop);
+  const clamp = (v: number) => Math.max(0, Math.min(maxS, Math.round(v)));
+  const margin = args.marginPx ?? 8;
+  let scrollTop = clamp(args.currentScrollTop);
+  const curOffset = args.rowTop - args.cardTop;
+  if (typeof args.targetOffsetY === "number" && Number.isFinite(args.targetOffsetY)) {
+    scrollTop = clamp(scrollTop + (curOffset - args.targetOffsetY));
+  }
+  const shift = scrollTop - args.currentScrollTop;
+  const nextRowTop = args.rowTop - shift;
+  const nextRowBottom = args.rowBottom - shift;
+  if (nextRowTop < args.cardTop + margin) {
+    scrollTop = clamp(scrollTop - (args.cardTop + margin - nextRowTop));
+  } else if (nextRowBottom > args.cardBottom - margin) {
+    scrollTop = clamp(scrollTop + (nextRowBottom - (args.cardBottom - margin)));
+  }
+  return scrollTop;
+}
+
+export function setBotRosterScrollTop(scrollTop: number): void {
+  const safe = Number.isFinite(scrollTop) ? Math.max(0, Math.round(scrollTop)) : 0;
+  botSideSurfaceStore.set((prev) => (prev.rosterScrollTop === safe ? prev : { ...prev, rosterScrollTop: safe }));
 }
 
 export function setBotSideSubTab(botSubTab: BotDetailSubTab): void {

@@ -1,12 +1,20 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
-  ASSISTANT_ATTACHMENTS_PREFIX,
-  ASSISTANT_MEDIA_PREFIX,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
 import { dropKindOf, mediaTypeFor, sniffRasterImageMime, type StagedAttachment } from "./dropPreview";
 import type { WorkspaceDragItem } from "./fileDrag";
+export {
+  ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX,
+  assistantAttachmentCacheStore,
+  clearAssistantAttachmentBlobCache,
+  evictAssistantAttachmentBlobUrl,
+  getAssistantAttachmentCacheEpoch,
+  getCachedAssistantAttachmentUrl,
+  loadAssistantAttachmentBlobUrl,
+  resolveSameOriginAttachmentUrl,
+} from "./assistantAttachmentCache";
 
 export type AssistantAttachmentKind = "image" | "text-file" | "file" | "dir" | "snippet";
 
@@ -51,8 +59,6 @@ export const ASSISTANT_IMAGE_LOSSLESS_MAX_BYTES = Math.floor(1.5 * 1024 * 1024);
 export const ASSISTANT_IMAGE_MAX_SIDE_PX = 1600;
 /** JPEG encode quality when compressing oversized images (matches ChatUI `dropPreview.ts`). */
 export const ASSISTANT_IMAGE_JPEG_QUALITY = 0.84;
-/** Bounded LRU capacity for authenticated Relay attachment blob URLs. */
-export const ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX = 64;
 /** Inline preview budget for attached text/code files. */
 export const ASSISTANT_TEXT_PREVIEW_MAX_BYTES = 16_384;
 /** Inline character budget for dropped text snippets. */
@@ -628,192 +634,4 @@ export function buildAssistantMessageWithAttachments(
   }
 
   return blocks.join("\n\n");
-}
-
-// ---------------------------------------------------------------------------
-// Authenticated Relay attachment fetcher & bounded LRU blob-URL cache
-// ---------------------------------------------------------------------------
-
-const attachmentBlobCache = new Map<string, string>();
-const attachmentInFlight = new Map<string, Promise<string | null>>();
-
-function attachmentCacheKey(server: string, url: string): string {
-  return `${server.replace(/\/+$/, "")}\0${url}`;
-}
-
-/**
- * Resolves an attachment URL against the active Relay server origin and enforces strict same-origin
- * plus attachment-path containment so viewer Bearer tokens are NEVER dispatched cross-origin.
- */
-export function resolveSameOriginAttachmentUrl(attUrl: string, server: string): string | null {
-  const trimmedUrl = attUrl.trim();
-  const trimmedServer = server.trim();
-  if (!trimmedUrl || !trimmedServer) return null;
-  let baseUrl: URL;
-  try {
-    baseUrl = new URL(trimmedServer.replace(/\/+$/, ""));
-  } catch {
-    return null;
-  }
-  if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") return null;
-  const base = trimmedServer.replace(/\/+$/, "");
-  const basePath = baseUrl.pathname.replace(/\/+$/, "");
-  const rawTarget =
-    trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("//")
-      ? trimmedUrl
-      : `${base}${trimmedUrl.startsWith("/") ? trimmedUrl : `/${trimmedUrl}`}`;
-  let resolved: URL;
-  try {
-    resolved = new URL(rawTarget, `${base}/`);
-  } catch {
-    return null;
-  }
-  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
-  if (resolved.origin !== baseUrl.origin) return null;
-  const expectedSubpathPrefix = `${basePath}${ASSISTANT_ATTACHMENTS_PREFIX}/`;
-  const expectedRootPrefix = `${ASSISTANT_ATTACHMENTS_PREFIX}/`;
-  const expectedMediaSubpathPrefix = `${basePath}${ASSISTANT_MEDIA_PREFIX}/`;
-  const expectedMediaRootPrefix = `${ASSISTANT_MEDIA_PREFIX}/`;
-  if (
-    !resolved.pathname.startsWith(expectedSubpathPrefix) &&
-    !resolved.pathname.startsWith(expectedRootPrefix) &&
-    !resolved.pathname.startsWith(expectedMediaSubpathPrefix) &&
-    !resolved.pathname.startsWith(expectedMediaRootPrefix)
-  ) {
-    return null;
-  }
-  return resolved.toString();
-}
-
-export function getCachedAssistantAttachmentUrl(
-  att: AssistantItemAttachment,
-  server: string | null | undefined,
-): string | null {
-  if (att.previewUrl) return att.previewUrl;
-  if (!att.url || !server) return null;
-  const key = attachmentCacheKey(server, att.url);
-  const hit = attachmentBlobCache.get(key);
-  if (!hit) return null;
-  // Refresh LRU recency.
-  attachmentBlobCache.delete(key);
-  attachmentBlobCache.set(key, hit);
-  return hit;
-}
-
-export function evictAssistantAttachmentBlobUrl(
-  att: AssistantItemAttachment,
-  server: string | null | undefined,
-): void {
-  if (!att.url || !server) return;
-  const key = attachmentCacheKey(server, att.url);
-  const existing = attachmentBlobCache.get(key);
-  attachmentBlobCache.delete(key);
-  attachmentInFlight.delete(key);
-  if (existing?.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-    try {
-      URL.revokeObjectURL(existing);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-export async function loadAssistantAttachmentBlobUrl(
-  att: AssistantItemAttachment,
-  server: string | null | undefined,
-  token: string | null | undefined,
-): Promise<string | null> {
-  if (att.previewUrl) return att.previewUrl;
-  if (!att.url || !server) return null;
-  const fullUrl = resolveSameOriginAttachmentUrl(att.url, server);
-  if (!fullUrl) return null;
-  const key = attachmentCacheKey(server, att.url);
-  const cached = getCachedAssistantAttachmentUrl(att, server);
-  if (cached) return cached;
-
-  const pending = attachmentInFlight.get(key);
-  if (pending) return pending;
-
-  const req = (async (): Promise<string | null> => {
-    try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(fullUrl, { headers });
-      if (!res.ok) return null;
-      const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
-      const isMediaAssetUrl = fullUrl.includes(`${ASSISTANT_MEDIA_PREFIX}/`);
-      const allowedMediaMime =
-        ALLOWED_UPLOAD_IMAGE_MIME_SET.has(contentType) ||
-        (isMediaAssetUrl &&
-          (contentType === "image/svg+xml" ||
-            contentType === "video/mp4" ||
-            contentType === "video/webm" ||
-            contentType.startsWith("audio/")));
-      if (!allowedMediaMime) return null;
-      // Security isolation (P0-2): NEVER mount `image/svg+xml` as a same-origin `blob:` URL
-      // (which can be opened as a top-level SVG document). Encode as a base64 data URI instead
-      // so `<img src="data:image/svg+xml;base64,...">` renders with zero script/DOM access.
-      if (contentType === "image/svg+xml") {
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.byteLength === 0) return null;
-        const dataUri = `data:image/svg+xml;base64,${bytesToBase64(bytes)}`;
-        attachmentBlobCache.set(key, dataUri);
-        while (attachmentBlobCache.size > ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX) {
-          const oldestKey = attachmentBlobCache.keys().next().value;
-          if (!oldestKey) break;
-          const oldestUrl = attachmentBlobCache.get(oldestKey);
-          attachmentBlobCache.delete(oldestKey);
-          if (oldestUrl?.startsWith("blob:")) {
-            try {
-              URL.revokeObjectURL(oldestUrl);
-            } catch {
-              // ignore
-            }
-          }
-        }
-        return dataUri;
-      }
-      const blob = await res.blob();
-      if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
-      const objectUrl = URL.createObjectURL(blob);
-      attachmentBlobCache.set(key, objectUrl);
-      while (attachmentBlobCache.size > ASSISTANT_ATTACHMENT_BLOB_CACHE_MAX) {
-        const oldestKey = attachmentBlobCache.keys().next().value;
-        if (!oldestKey) break;
-        const oldestUrl = attachmentBlobCache.get(oldestKey);
-        attachmentBlobCache.delete(oldestKey);
-        if (oldestUrl?.startsWith("blob:")) {
-          try {
-            URL.revokeObjectURL(oldestUrl);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return objectUrl;
-    } catch {
-      return null;
-    } finally {
-      attachmentInFlight.delete(key);
-    }
-  })();
-
-  attachmentInFlight.set(key, req);
-  return req;
-}
-
-export function clearAssistantAttachmentBlobCache(): void {
-  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-    for (const url of attachmentBlobCache.values()) {
-      if (url.startsWith("blob:")) {
-        try {
-          URL.revokeObjectURL(url);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  attachmentBlobCache.clear();
-  attachmentInFlight.clear();
 }

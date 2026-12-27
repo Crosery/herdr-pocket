@@ -84,10 +84,10 @@ import { copyToClipboard } from "../lib/bridge";
 import { getActiveToken } from "../lib/relay";
 import { normalizeReasoningText, splitStableMarkdownPrefix, useSmoothStreamText } from "../lib/smoothStream";
 import {
-  ASSISTANT_MAX_ATTACHMENTS, buildAssistantMultimodalSubmission, createAttachmentFromDroppedText,
-  createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag, evictAssistantAttachmentBlobUrl,
-  getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl, prepareAssistantBrowserFiles,
-  revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
+  ASSISTANT_MAX_ATTACHMENTS, assistantAttachmentCacheStore, buildAssistantMultimodalSubmission,
+  createAttachmentFromDroppedText, createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag,
+  evictAssistantAttachmentBlobUrl, getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl,
+  prepareAssistantBrowserFiles, revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import {
@@ -1360,20 +1360,20 @@ export function AssistantView({
         scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
       }
     };
+    const onPreserveAnchor = () => { pinnedToBottomRef.current = false; };
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     el.addEventListener("keydown", onKeyDown);
+    el.addEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
     window.addEventListener("pointerup", stopScrollbarDrag, { passive: true });
     window.addEventListener("pointercancel", stopScrollbarDrag, { passive: true });
     window.addEventListener("blur", stopScrollbarDrag);
     return () => {
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("pointerdown", onPointerDown);
-      el.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("pointerup", stopScrollbarDrag);
-      window.removeEventListener("pointercancel", stopScrollbarDrag);
+      el.removeEventListener("touchstart", onTouchStart); el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("pointerdown", onPointerDown); el.removeEventListener("keydown", onKeyDown);
+      el.removeEventListener("herdr:preserve-scroll-anchor", onPreserveAnchor);
+      window.removeEventListener("pointerup", stopScrollbarDrag); window.removeEventListener("pointercancel", stopScrollbarDrag);
       window.removeEventListener("blur", stopScrollbarDrag);
     };
   }, []);
@@ -1986,7 +1986,6 @@ export function AssistantView({
         data-stage-state={stageState.kind}
         data-testid="assistant-stage-lower"
       >
-      <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
       {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2059,6 +2058,7 @@ export function AssistantView({
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
                 }}
               />
+              <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
                 <AssistantReplyErrorRecoveryBar
                   executionMode={assistantCfg?.executionMode}
@@ -2086,20 +2086,6 @@ export function AssistantView({
           <div className="asst-scroll-bottom-sentinel" aria-hidden="true" />
         </div>
       </div>
-
-      {showJumpToLatest && !isStartLayout ? (
-        <div className="asst-jump-latest-wrap">
-          <button
-            type="button"
-            className="asst-jump-latest-btn"
-            data-testid="assistant-jump-latest"
-            onClick={() => scrollToLatest(true)}
-          >
-            <ArrowDown size={13} />
-            <span>{busy ? "回到最新进展" : "回到最新消息"}</span>
-          </button>
-        </div>
-      ) : null}
 
       {/* Folded Call Bar */}
       {inCall && !callExpanded ? (
@@ -2351,6 +2337,18 @@ export function AssistantView({
               </button>
             </div>
             <div className="composer-actions">
+              {showJumpToLatest && !isStartLayout ? (
+                <button
+                  type="button"
+                  className="asst-jump-latest-btn"
+                  data-testid="assistant-jump-latest"
+                  aria-label={busy ? "回到最新进展" : "回到最新消息"}
+                  title={busy ? "回到最新进展" : "回到最新消息"}
+                  onClick={() => scrollToLatest(true)}
+                >
+                  <ArrowDown size={15} aria-hidden="true" />
+                </button>
+              ) : null}
               {busy ? (
                 <>
                   {canSendNow ? (
@@ -2926,21 +2924,18 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   const server = settingsStore.use((s) => s.server);
+  const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
   const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
     const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
     if (imgs.length === 0) return [];
+    const token = getActiveToken(server);
     return imgs.map((att) => ({
-      id: att.id,
-      name: att.name,
-      mime: att.mime,
-      size: att.size,
-      width: att.width,
-      height: att.height,
-      src: getCachedAssistantAttachmentUrl(att, server) ?? undefined,
+      id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
+      src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
       loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
-      onEvictSrc: () => evictAssistantAttachmentBlobUrl(att, server),
+      onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
     }));
-  }, [item.attachments, server]);
+  }, [item.attachments, server, attachmentCacheEpoch]);
 
   const isUser = item.role === "user";
   const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
@@ -2990,7 +2985,7 @@ const AssistantBubble = memo(function AssistantBubble({
         </div>
       ) : null}
       {directImageItems.length > 0 ? (
-        <InlineImageStrip targets={[]} directItems={directImageItems} />
+        <InlineImageStrip targets={[]} directItems={directImageItems} cacheScope={`${server ?? ""}:${attachmentCacheEpoch}`} />
       ) : null}
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />

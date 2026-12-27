@@ -912,8 +912,8 @@ settingsStore.subscribe(() => {
   if (nextServer !== lastObservedAssistantServer || settingsStore.get().deviceId !== configDevice) {
     configDevice = settingsStore.get().deviceId;
     pairingEpoch++;
-    assistantConfigStore.set({ config: null, prompts: [], loaded: false, loading: false });
-    clearAcpDiscoveryCache();
+    clearAssistantAttachmentBlobCache();
+    assistantConfigStore.set({ config: null, prompts: [], loaded: false, loading: false }); clearAcpDiscoveryCache();
   }
   if (nextServer !== lastObservedAssistantServer) {
     lastObservedAssistantServer = nextServer;

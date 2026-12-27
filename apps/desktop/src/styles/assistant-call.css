@@ -23,6 +23,8 @@
   min-width: 0;
   min-height: 0;
   box-sizing: border-box;
+  container-type: inline-size;
+  container-name: asst-stage-lower;
 }
 
 /* Override shell.css `.v3-panel-body.assistant > * { overflow: auto; }` so CallOverlay stays pinned to the pane */
@@ -882,8 +884,8 @@
 
 .asst-prose-body {
   padding: 0;
-  font-size: calc(14px * var(--ts, 1));
-  line-height: 1.72;
+  font-size: calc(15px * var(--ts, 1));
+  line-height: calc(24px * var(--ts, 1));
   color: var(--ink);
 }
 
@@ -892,7 +894,13 @@
 }
 
 .asst-prose-body .md-p {
-  line-height: 1.72;
+  line-height: calc(24px * var(--ts, 1));
+}
+
+.mp-shell .asst-prose-body,
+.mp-shell .bubble.user {
+  font-size: calc(16px * var(--ts, 1));
+  line-height: calc(24px * var(--ts, 1));
 }
 
 .bubble.assistant.has-trace-above {
@@ -1003,35 +1011,22 @@
   pointer-events: none;
 }
 
-.asst-jump-latest-wrap {
-  position: relative;
-  height: 0;
-  display: flex;
-  justify-content: center;
-  z-index: 20;
-  pointer-events: none;
-}
-
 .asst-jump-latest-btn {
-  pointer-events: auto;
-  position: relative;
-  top: -40px;
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border-radius: 50%;
   border: 1px solid color-mix(in srgb, var(--ink) 14%, var(--divider));
   background: color-mix(in srgb, var(--surface) 94%, var(--surface-2));
   color: var(--ink);
-  font-family: inherit;
-  font-size: calc(12px * var(--ts, 1));
-  font-weight: 600;
-  white-space: nowrap;
   cursor: pointer;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 8%, transparent);
   transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -1039,6 +1034,24 @@
   transform: translateY(-1px);
   border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
   background: var(--surface);
+}
+
+.asst-jump-latest-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+@container asst-stage-lower (min-width: 860px) {
+  .assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap .asst-jump-latest-btn {
+    position: absolute;
+    left: calc(100% + 8px);
+    top: -40px;
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    z-index: 20;
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--ink) 11%, transparent);
+  }
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-chat-column {
@@ -1066,7 +1079,7 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .bubble-row.user {
-  max-width: min(82%, 540px);
+  max-width: min(78%, 540px);
   align-self: flex-end;
   align-items: flex-end;
 }
@@ -1077,7 +1090,8 @@
   max-width: 100%;
   width: fit-content;
   min-width: 0;
-  line-height: 1.55;
+  font-size: calc(15px * var(--ts, 1));
+  line-height: calc(24px * var(--ts, 1));
   word-break: normal;
   overflow-wrap: break-word;
 }
@@ -1087,6 +1101,7 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap {
+  position: relative;
   width: 100%;
   max-width: clamp(740px, 68cqi, 1080px);
   max-width: round(nearest, clamp(740px, 68cqi, 1080px), 2px);
@@ -1096,6 +1111,7 @@
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-composer-wrap .composer-card {
+  position: static;
   margin: 0;
   border-radius: 16px;
   border: 1px solid var(--divider);

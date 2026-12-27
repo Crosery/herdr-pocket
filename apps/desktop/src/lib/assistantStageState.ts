@@ -249,10 +249,21 @@ export type StageRailMode =
 
 export type StageAnchorFit = "full" | "compact" | "compact-safe";
 
+export interface StageAnchorMeasurement {
+  /** Measured half-width of the full anchor (avatar + vertical/inline caption). */
+  fullHalfWidthPx?: number;
+  /** Measured half-width of the caption-collapsed avatar anchor (never shrinks the 58px portrait). */
+  compactHalfWidthPx?: number;
+  /** Measured right-rail width including outer gutter when mounted. */
+  railReservedPx?: number;
+}
+
 const ANCHOR_FULL_HALF_WIDTH_PX = 128;
-const ANCHOR_COMPACT_HALF_WIDTH_PX = 20;
+/** True 58px portrait radius (29px) + 6px horizontal comfort pad — never assumes a shrunken 20px circle. */
+const ANCHOR_COMPACT_HALF_WIDTH_PX = 35;
 const ANCHOR_FULL_CLEARANCE_PX = 12;
-const ANCHOR_COMPACT_CLEARANCE_PX = 8;
+const ANCHOR_COMPACT_CLEARANCE_PX = 10;
+const RAIL_OUTER_GUTTER_PX = 16;
 
 export function resolveStageRailReservedPx(stageWidth: number, railMode: StageRailMode): number {
   switch (railMode) {
@@ -276,21 +287,74 @@ export function resolveStageRailReservedPx(stageWidth: number, railMode: StageRa
 }
 
 /**
- * Ensures the stationary top identity anchor never collides with an open right card/drawer:
- * 1. `"full"`: avatar + nickname + arrow centered on full stage width.
- * 2. `"compact"`: collapses nickname to 36px avatar-only pill while remaining centered on full stage.
- * 3. `"compact-safe"`: avatar-only pill kept clear of wide right panels when full-stage center enters the rail.
+ * Measures the real rendered top identity anchor (58px portrait + caption) and open right rail
+ * inside `.v3-asst-body` so collision detection uses actual DOM geometry instead of guessing.
  */
-export function computeStageAnchorFit(stageWidth: number, railMode: StageRailMode): StageAnchorFit {
+export function measureStageAnchorBounds(stageRoot: HTMLElement | null): StageAnchorMeasurement | undefined {
+  if (!stageRoot || typeof stageRoot.querySelector !== "function") return undefined;
+  const anchorEl = stageRoot.querySelector<HTMLElement>(".asst-avatar-stage.is-stage .asst-dot-mascot-anchor");
+  const frameEl = stageRoot.querySelector<HTMLElement>(".asst-avatar-stage.is-stage .asst-bighead-frame");
+  const captionEl = stageRoot.querySelector<HTMLElement>(".asst-avatar-stage.is-stage .asst-stage-caption");
+  const railEl = stageRoot.querySelector<HTMLElement>(
+    ":scope > .v3-dot-card, :scope > .v3-dot-drawer, :scope > .v3-asst-inline-browser",
+  );
+  const frameW = frameEl ? Math.ceil(frameEl.getBoundingClientRect().width) : 0;
+  const captionW = captionEl ? Math.ceil(captionEl.getBoundingClientRect().width) : 0;
+  const anchorW = anchorEl ? Math.ceil(anchorEl.getBoundingClientRect().width) : 0;
+  const railW = railEl ? Math.ceil(railEl.getBoundingClientRect().width) : 0;
+  const compactHalfWidthPx = frameW > 0 ? Math.max(ANCHOR_COMPACT_HALF_WIDTH_PX, Math.ceil(frameW / 2) + 6) : undefined;
+  const measuredFullW = Math.max(anchorW, captionW > 0 ? captionW + 24 : 0, frameW > 0 ? frameW + 24 : 0);
+  const fullHalfWidthPx = measuredFullW > 0 ? Math.max(compactHalfWidthPx ?? ANCHOR_COMPACT_HALF_WIDTH_PX, Math.ceil(measuredFullW / 2)) : undefined;
+  const railReservedPx = railW > 0 ? railW + RAIL_OUTER_GUTTER_PX : undefined;
+  if (compactHalfWidthPx === undefined && fullHalfWidthPx === undefined && railReservedPx === undefined) {
+    return undefined;
+  }
+  return { fullHalfWidthPx, compactHalfWidthPx, railReservedPx };
+}
+
+export function sameStageAnchorMeasurement(
+  a: StageAnchorMeasurement | undefined,
+  b: StageAnchorMeasurement | undefined,
+): boolean {
+  return (
+    a?.fullHalfWidthPx === b?.fullHalfWidthPx &&
+    a?.compactHalfWidthPx === b?.compactHalfWidthPx &&
+    a?.railReservedPx === b?.railReservedPx
+  );
+}
+
+/**
+ * Ensures the stationary 58px top identity anchor never collides with an open right card/drawer:
+ * 1. `"full"`: 58px avatar + vertical caption centered on full stage width.
+ * 2. `"compact"`: collapses caption ONLY while keeping the full 58px portrait centered on stage.
+ * 3. `"compact-safe"`: shifts the 58px portrait safely clear of wide right panels without ever shrinking it.
+ */
+export function computeStageAnchorFit(
+  stageWidth: number,
+  railMode: StageRailMode,
+  measured?: StageAnchorMeasurement,
+): StageAnchorFit {
   if (railMode === "none" || !Number.isFinite(stageWidth)) return "full";
-  const reserved = resolveStageRailReservedPx(stageWidth, railMode);
+  const fallbackReserved = resolveStageRailReservedPx(stageWidth, railMode);
+  const reserved =
+    typeof measured?.railReservedPx === "number" && Number.isFinite(measured.railReservedPx) && measured.railReservedPx > 0
+      ? Math.max(fallbackReserved, measured.railReservedPx)
+      : fallbackReserved;
   if (reserved <= 0) return "full";
+  const fullHalf =
+    typeof measured?.fullHalfWidthPx === "number" && Number.isFinite(measured.fullHalfWidthPx) && measured.fullHalfWidthPx > 0
+      ? measured.fullHalfWidthPx
+      : ANCHOR_FULL_HALF_WIDTH_PX;
+  const compactHalf =
+    typeof measured?.compactHalfWidthPx === "number" && Number.isFinite(measured.compactHalfWidthPx) && measured.compactHalfWidthPx > 0
+      ? Math.max(ANCHOR_COMPACT_HALF_WIDTH_PX, measured.compactHalfWidthPx)
+      : ANCHOR_COMPACT_HALF_WIDTH_PX;
   const centerX = stageWidth / 2;
   const railLeft = stageWidth - reserved;
-  if (centerX + ANCHOR_FULL_HALF_WIDTH_PX <= railLeft - ANCHOR_FULL_CLEARANCE_PX) {
+  if (centerX + fullHalf <= railLeft - ANCHOR_FULL_CLEARANCE_PX) {
     return "full";
   }
-  if (centerX + ANCHOR_COMPACT_HALF_WIDTH_PX <= railLeft - ANCHOR_COMPACT_CLEARANCE_PX) {
+  if (centerX + compactHalf <= railLeft - ANCHOR_COMPACT_CLEARANCE_PX) {
     return "compact";
   }
   return "compact-safe";

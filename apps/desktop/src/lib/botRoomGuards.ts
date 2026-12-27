@@ -274,27 +274,95 @@ export function buildSpaceBindingChoices(
     const group = host.online ? `${host.name}（在线）` : `${host.name}（离线）`;
     const hostAgents = agentsByDevice[host.id] ?? [];
     for (const sp of spacesByDevice[host.id] ?? []) {
-      const matched = hostAgents.find((a) => sp.name && agentSpace(a) === sp.name);
-      const repoPath = (sp.folder || matched?.cwd || "").trim();
-      const val = `space:${host.id}:${sp.id || sp.name}`;
-      if (seen.has(val)) continue;
+      const spaceId = (sp.id || "").trim() || undefined;
+      const spaceName = (sp.name || "").trim() || undefined;
+      const repoPath = (sp.folder || "").trim();
+      const val = `space:${host.id}:${spaceId || spaceName || "unnamed"}`;
+      if ((!spaceId && !spaceName) || seen.has(val)) continue;
       seen.add(val);
       out.push({
-        value: val, label: sp.name || repoPath || "未命名空间", group, badge: sp.terminals > 0 ? `${sp.terminals} 会话` : undefined,
-        deviceId: host.id, spaceId: sp.id, spaceName: sp.name, repoPath: repoPath || `/${sp.name || sp.id}`, ...(matched ? { boundAgentKey: matched.key } : {}),
+        value: val,
+        label: spaceName || repoPath || "未命名空间",
+        group,
+        badge: sp.terminals > 0 ? `${sp.terminals} 会话` : undefined,
+        deviceId: host.id,
+        ...(spaceId ? { spaceId } : {}),
+        ...(spaceName ? { spaceName } : {}),
+        repoPath,
       });
     }
     for (const a of hostAgents) {
+      const key = (a.key || "").trim();
       const cwd = (a.cwd || "").trim();
       const spName = agentSpace(a);
-      const val = `agent:${a.key}`;
-      if (!cwd || seen.has(val) || out.some((c) => c.deviceId === host.id && c.repoPath === cwd)) continue;
+      const val = `agent:${key}`;
+      if (!key || !cwd || seen.has(val)) continue;
       seen.add(val);
-      out.push({ value: val, label: a.title || a.localId || cwd, group, badge: spName || undefined, deviceId: host.id, spaceName: spName, repoPath: cwd, boundAgentKey: a.key });
+      out.push({
+        value: val,
+        label: a.title || a.localId || cwd,
+        group,
+        badge: spName ? `指定会话 · ${spName}` : "指定会话",
+        deviceId: host.id,
+        ...(spName ? { spaceName: spName } : {}),
+        repoPath: cwd,
+        boundAgentKey: key,
+      });
     }
   }
   out.push({ value: CUSTOM_SPACE_BINDING_VALUE, label: "手动输入本地路径", group: "其他方式", repoPath: "" });
   return out;
+}
+
+export function matchBotSpaceBindingChoice(
+  bot: Pick<ExtendedProjectBotRecord, "deviceId" | "spaceId" | "repoPath" | "boundAgentKey">,
+  choices: readonly SpaceBindingChoice[],
+): SpaceBindingChoice | undefined {
+  if (bot.boundAgentKey) {
+    return choices.find((c) => c.boundAgentKey === bot.boundAgentKey);
+  }
+  if (bot.spaceId) {
+    return choices.find((c) => !c.boundAgentKey && c.spaceId === bot.spaceId && (!bot.deviceId || c.deviceId === bot.deviceId));
+  }
+  if (bot.repoPath) {
+    return choices.find((c) => !c.boundAgentKey && c.repoPath === bot.repoPath && (!bot.deviceId || c.deviceId === bot.deviceId));
+  }
+  return undefined;
+}
+
+export interface BotBindingPatchResult {
+  repoPath?: string;
+  deviceId?: string;
+  spaceId?: string;
+  spaceName?: string;
+  boundAgentKey?: string;
+}
+
+export function buildBotBindingPatch(args: {
+  mode: "create" | "update";
+  choice: SpaceBindingChoice | null | undefined;
+  repoPath: string;
+  bindingChanged?: boolean;
+}): BotBindingPatchResult {
+  if (args.mode === "update" && !args.bindingChanged) return {};
+  const isBound = Boolean(args.choice && args.choice.value !== CUSTOM_SPACE_BINDING_VALUE);
+  const cleanPath = args.repoPath.trim();
+  if (args.mode === "update") {
+    return {
+      repoPath: cleanPath,
+      deviceId: isBound ? (args.choice?.deviceId ?? "") : "",
+      spaceId: isBound ? (args.choice?.spaceId ?? "") : "",
+      spaceName: isBound ? (args.choice?.spaceName ?? "") : "",
+      boundAgentKey: isBound ? (args.choice?.boundAgentKey ?? "") : "",
+    };
+  }
+  return {
+    repoPath: cleanPath,
+    ...(isBound && args.choice?.deviceId ? { deviceId: args.choice.deviceId } : {}),
+    ...(isBound && args.choice?.spaceId ? { spaceId: args.choice.spaceId } : {}),
+    ...(isBound && args.choice?.spaceName ? { spaceName: args.choice.spaceName } : {}),
+    ...(isBound && args.choice?.boundAgentKey ? { boundAgentKey: args.choice.boundAgentKey } : {}),
+  };
 }
 
 export function matchLiveAgentsForBot(bot: ExtendedProjectBotRecord, agentsByDevice: Readonly<Record<string, readonly Agent[]>>): Agent[] {
@@ -314,4 +382,60 @@ export function matchLiveAgentsForBot(bot: ExtendedProjectBotRecord, agentsByDev
     }
   }
   return matched;
+}
+
+export interface BotRoomListReconcileInput {
+  prevRooms: readonly BotRoomRecord[];
+  rawEntries: readonly unknown[];
+  listReqSeq: number;
+  groupFresh: boolean;
+  directFresh: boolean;
+  isDeleted: (roomId: string) => boolean;
+  isDeletedAtOrAfter: (roomId: string, reqSeq: number) => boolean;
+  hasGenChanged: (roomId: string) => boolean;
+  isNewerThanList: (roomId: string, listReqSeq: number) => boolean;
+  normalizeEntry: (raw: unknown) => BotRoomRecord | null;
+  mergeEntry: (prev: BotRoomRecord | undefined, raw: unknown, reqSeq: number) => BotRoomRecord | null;
+}
+
+/**
+ * Pure partitioned membership reconciler for `GET /v1/assistant/bot-rooms`.
+ * Only updates partitions (`group` / `direct`) where `listReqSeq` is strictly newer than the last
+ * applied list watermark for that partition; preserves any room proven alive by a newer detail,
+ * open, send, or create watermark (`> listReqSeq`) and reports rooms cleanly removed by server.
+ */
+export function reconcileBotRoomListSnapshot(input: BotRoomListReconcileInput): {
+  rooms: BotRoomRecord[];
+  removedRoomIds: string[];
+} {
+  const prevById = new Map(input.prevRooms.map((r) => [r.roomId, r]));
+  const returnedIds = new Set<string>();
+  const mergedFromServer: BotRoomRecord[] = [];
+  for (const entry of input.rawEntries) {
+    const parsed = input.normalizeEntry(entry);
+    if (!parsed || input.isDeleted(parsed.roomId) || input.isDeletedAtOrAfter(parsed.roomId, input.listReqSeq)) continue;
+    const isDirect = parsed.kind === "direct";
+    if ((isDirect && !input.directFresh) || (!isDirect && !input.groupFresh)) continue;
+    returnedIds.add(parsed.roomId);
+    const merged = input.hasGenChanged(parsed.roomId)
+      ? (prevById.get(parsed.roomId) ?? null)
+      : input.mergeEntry(prevById.get(parsed.roomId), entry, input.listReqSeq);
+    if (merged) mergedFromServer.push(merged);
+  }
+  const preserved: BotRoomRecord[] = [];
+  const removedRoomIds: string[] = [];
+  for (const r of input.prevRooms) {
+    if (returnedIds.has(r.roomId) || input.isDeleted(r.roomId)) continue;
+    const isDirect = r.kind === "direct";
+    if ((isDirect && !input.directFresh) || (!isDirect && !input.groupFresh)) {
+      preserved.push(r);
+      continue;
+    }
+    if (input.isNewerThanList(r.roomId, input.listReqSeq) || input.hasGenChanged(r.roomId)) {
+      preserved.push(r);
+      continue;
+    }
+    removedRoomIds.push(r.roomId);
+  }
+  return { rooms: [...preserved, ...mergedFromServer], removedRoomIds };
 }

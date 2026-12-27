@@ -1,29 +1,15 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
+import { clearAssistantAttachmentBlobCache } from "./assistantAttachmentCache";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
   DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
   isPortalBatchPacket, isPortalVideoPacket, isProxyHairpinEvictReason, normalizeStunUrlList,
   portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState,
   type Agent, type ClientFrame, type Device, type DeviceKind, type DirectOffer, type DirectUdpPunchParams, type DirectUdpPunchResult,
-  type JoinClaim,
-  type JoinRequest,
-  type JoinTicket,
-  type PairCode,
-  type PairRequest,
-  type PairResponse,
-  type RpcError,
-  type RpcMethod,
-  type RpcParams,
-  type RpcResult,
-  type ServerFrame,
-  type StreamKind,
-  type SyncedUiStatePatchV1,
-  type SyncedUiStateV1,
-  type TutorialStatus,
-  type UserLifecycleState,
-  type ViewerActivityFrame,
-  type WebRtcAnswerResult,
-  type WebRtcOfferParams,
+  type JoinClaim, type JoinRequest, type JoinTicket, type PairCode, type PairRequest, type PairResponse,
+  type RpcError, type RpcMethod, type RpcParams, type RpcResult, type ServerFrame, type StreamKind,
+  type SyncedUiStatePatchV1, type SyncedUiStateV1, type TutorialStatus, type UserLifecycleState,
+  type ViewerActivityFrame, type WebRtcAnswerResult, type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
 import {
   DIRECT_RPC_TIMER_GAP_MS,
@@ -109,6 +95,7 @@ import {
 export type { NoticeCompletionMember };
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
+import { notifyBotRoomChanged } from "./botRoomLiveSync";
 import { logger, registerWebLogUploader } from "./log";
 import { clientConfigStore } from "./config";
 import { clearLocalHostCoUpgradeEntry, maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
@@ -1031,6 +1018,7 @@ class SocketClient {
   private pauseRemoteRelayKeepLocal(reason: string): void {
     if (this.closed) return;
     this.remoteAuthPaused = true;
+    clearAssistantAttachmentBlobCache();
     this.clearPong();
     if (this.initPingTimer) {
       clearTimeout(this.initPingTimer);
@@ -1636,11 +1624,8 @@ class SocketClient {
         logger.warn("relay", `server error ${f.error.code}: ${f.error.message}`);
         if (f.error.code === "unauthorized") setLink("unauthorized", "server said unauthorized");
         break;
-      case "assistant_memories":
-        onAssistantFrame(f);
-        break;
-      default:
-        onAssistantFrame(f);
+      case "bot_room_changed": notifyBotRoomChanged(f.roomId); break;
+      default: onAssistantFrame(f);
     }
   }
 
@@ -2853,7 +2838,7 @@ let currentToken: string | null = null;
 let currentServer: string | null = null;
 
 export function getActiveToken(server?: string | null): string | null {
-  return server !== undefined && server !== currentServer ? null : currentToken;
+  return server !== undefined && (!server || !currentServer || normalizeServer(server) !== normalizeServer(currentServer)) ? null : currentToken;
 }
 
 export function startRelayLink(server: string, token: string): void {
@@ -2897,6 +2882,7 @@ export function startLocalDirectOnly(): void {
 }
 
 export function stopRelayLink(): void {
+  clearAssistantAttachmentBlobCache();
   registerWebLogUploader(null);
   resetLocalHostCoUpgradeDedup();
   activeClient?.close();
