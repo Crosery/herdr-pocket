@@ -3,7 +3,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
-import { devNull } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ProjectGitEvidence } from "@herdr-pocket/protocol";
@@ -15,6 +14,9 @@ const execute = promisify(execFile);
 const STATUS_OUTPUT_BYTES = 2 * 1024 * 1024;
 const GIT_POINTER_BYTES = 4096; // A single local path, not arbitrary file contents.
 const NO_GIT = { state: "unavailable" } as const;
+// Git (including Git for Windows) recognises /dev/null for disabled config and hooks.
+// Node's OS device namespace is not a portable Git configuration path.
+const GIT_NULL_PATH = "/dev/null";
 const HEAD_KEY = "# branch.oid ";
 
 async function pointer(path: string) {
@@ -101,11 +103,11 @@ export async function projectGitEvidence(root: string, paths: Paths, signal: Abo
     // No inherited GIT_DIR/worktree/config/askpass, hooks, fsmonitor, textconv or lazy fetch.
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C",
-      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: GIT_NULL_PATH, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1",
     };
     const run = async (...args: string[]) => (await execute("git", [
       "--no-optional-locks", "--git-dir", dir, "--work-tree", root,
-      "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + devNull, ...args,
+      "-c", "protocol.allow=never", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + GIT_NULL_PATH, ...args,
     ], { cwd: root, env, signal, encoding: "utf8", maxBuffer: STATUS_OUTPUT_BYTES, windowsHide: true })).stdout;
     // A status walk can invoke local clean filters. Never opt in on a background read.
     const keys = await run("config", "--local", "--no-includes", "--list", "--name-only", "-z");
