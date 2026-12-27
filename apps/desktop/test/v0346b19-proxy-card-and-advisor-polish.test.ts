@@ -726,8 +726,9 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       await vite.listen();
       const appUrl = `http://127.0.0.1:${vitePort}/`;
 
+      const isHeadlessShell = path.basename(chromePath).includes("headless-shell");
       chromeProc = spawn(chromePath, [
-        "--headless=new", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
+        isHeadlessShell ? "--headless" : "--headless=new", "--no-sandbox", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
         "--disable-gpu", "--disable-dev-shm-usage", "--no-default-browser-check", "--mute-audio",
         "--disable-background-networking", "--disable-extensions", "--remote-debugging-port=0",
@@ -777,9 +778,22 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       const send = (method: string, params: Record<string, unknown> = {}) =>
         new Promise<Record<string, unknown>>((resolve, reject) => {
           const id = nextId++;
-          inflight.set(id, { resolve: (v) => resolve(v as Record<string, unknown>), reject });
+          const timer = setTimeout(() => {
+            inflight.delete(id);
+            reject(new Error(`CDP timeout: ${method}`));
+          }, CDP_STEP_TIMEOUT_MS);
+          inflight.set(id, {
+            resolve: (v) => { clearTimeout(timer); resolve(v as Record<string, unknown>); },
+            reject: (e) => { clearTimeout(timer); reject(e); },
+          });
           ws!.send(JSON.stringify({ id, method, params }));
         });
+      ws.addEventListener("close", () => {
+        for (const [id, slot] of inflight.entries()) {
+          inflight.delete(id);
+          slot.reject(new Error("CDP WebSocket closed unexpectedly"));
+        }
+      });
 
       const evalJs = async <T,>(expr: string): Promise<T> => {
         const res = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
@@ -797,6 +811,7 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
         throw new Error(`Timed out waiting for: ${label}`);
       };
 
+      let navSeq = 0;
       const loadApp = async (width = 1440, height = 900, scale = 1) => {
         await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
         const initScript = `
@@ -809,8 +824,8 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
         `;
         const added = await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
         try {
-          await send("Page.navigate", { url: "about:blank" });
-          await send("Page.navigate", { url: appUrl });
+          navSeq += 1;
+          await send("Page.navigate", { url: `${appUrl}?r=${navSeq}` });
           await waitUntil(`document.readyState === "complete"`, "page load");
         } finally {
           if (typeof added.identifier === "string") {
