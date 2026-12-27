@@ -659,7 +659,7 @@ export function resetAttentionRuntimeForTest(opts?: { keepStorage?: boolean }): 
   runtimeTracker.prevStatus.clear();
   runtimeTracker.prevErrored.clear();
   runtimeTracker.prevInteractionKind.clear();
-  runtimeTracker.workStartedAt.clear();
+  runtimeTracker.workStartedAt.clear(); runtimeTracker.workSpans?.clear();
   runtimeTracker.dismissedSigByKey.clear();
   runtimeTracker.demoUntil = 0;
   if (opts?.keepStorage) {
