@@ -29,6 +29,8 @@ const rtState = {
   appState: "active" as "active" | "background",
   focused: true,
   reducedMotion: false,
+  deferredSnapshot: null as null | { promise: Promise<boolean>; resolve: (v: boolean) => void },
+  a11yCallOrder: [] as string[],
   loopCalls: 0,
   springCalls: 0,
   timingCalls: [] as Array<{ toValue: number; duration: number; useNativeDriver?: boolean }>,
@@ -178,8 +180,13 @@ installMobileTsxHooks({
         },
       };
       export const AccessibilityInfo = {
-        async isReduceMotionEnabled() { return globalThis.${STATE_KEY}.reducedMotion; },
+        isReduceMotionEnabled() {
+          globalThis.${STATE_KEY}.a11yCallOrder.push("snapshot");
+          if (globalThis.${STATE_KEY}.deferredSnapshot) return globalThis.${STATE_KEY}.deferredSnapshot.promise;
+          return Promise.resolve(globalThis.${STATE_KEY}.reducedMotion);
+        },
         addEventListener(_ev, cb) {
+          globalThis.${STATE_KEY}.a11yCallOrder.push("subscribe");
           globalThis.${STATE_KEY}.motionListeners.add(cb);
           return { remove() { globalThis.${STATE_KEY}.motionListeners.delete(cb); } };
         },
@@ -297,16 +304,30 @@ installMobileTsxHooks({
 const { createElement } = await import("react");
 const companionMod = await import("../src/components/MobileLivingCompanion.tsx");
 const mobileCompanionLib = await import("../src/lib/mobileCompanion.ts");
+const pocketMotionMod = await import("../src/theme/pocketMotion.ts");
 const assistantMod = await import("../src/lib/assistant.ts");
 const storeMod = await import("../src/lib/store.ts");
 const sessionRowMod = await import("../src/components/MobileSessionRow.tsx");
 const { makePalette } = await import("../src/theme/tokens.ts");
 const AssistantScreenMod = await import("../src/app/(tabs)/index.tsx");
 
+function createDeferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function flushMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 function resetRuntimeState() {
   rtState.appState = "active";
   rtState.focused = true;
   rtState.reducedMotion = false;
+  rtState.deferredSnapshot = null;
+  rtState.a11yCallOrder.length = 0;
   rtState.loopCalls = 0;
   rtState.springCalls = 0;
   rtState.timingCalls.length = 0;
@@ -315,7 +336,7 @@ function resetRuntimeState() {
 }
 
 describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
-  test("1. MobileLivingCompanion: zero outer halo/border/loops, constant size×size frame, one-shot 140ms internal fade-in, instant under reduced-motion/blur/bg", () => {
+  test("1. MobileLivingCompanion: zero outer halo/border/loops, constant size×size frame, one-shot 140ms internal fade-in, instant under reduced-motion/blur/bg", async () => {
     const RenderCompanion = companionMod.MobileLivingCompanion as unknown as (props: Record<string, unknown>) => unknown;
 
     for (const dark of [false, true]) {
@@ -326,7 +347,7 @@ describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
       let tapped = 0;
       const onPress = () => { tapped += 1; };
 
-      // Idle render
+      // Idle render -> flush effects + microtask so OS reducedMotion=false is confirmed (unknown starts static!)
       const idleTree = host.render(RenderCompanion, {
         mood: "idle",
         busy: false,
@@ -335,6 +356,16 @@ describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
         onPress,
       });
       host.flushEffects();
+      await flushMicrotasks();
+      host.render(RenderCompanion, {
+        mood: "idle",
+        busy: false,
+        pauseWhenIdle: false,
+        size: 46,
+        onPress,
+      });
+      host.flushEffects();
+      assert.deepEqual(rtState.a11yCallOrder.slice(0, 2), ["subscribe", "snapshot"], "must subscribe to reduceMotionChanged BEFORE reading async snapshot");
 
       const frameIdle = findNodes(idleTree, (n) => n.props.testID === "mobile-living-companion-frame")[0];
       assert.ok(frameIdle, "must render constant mobile-living-companion-frame");
@@ -399,10 +430,7 @@ describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
         host.setDark(dark);
         const t1 = host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
         host.flushEffects();
-        // Flush async reduceMotion promise if needed
-        if (mode === "reduced") {
-          for (const cb of rtState.motionListeners) cb(true);
-        }
+        await flushMicrotasks();
         const t2 = host.render(RenderCompanion, { mood: "thinking", busy: true, pauseWhenIdle: false, size: 46 });
         host.flushEffects();
         assert.equal(rtState.loopCalls, 0, `${mode}: zero loops`);
@@ -427,6 +455,153 @@ describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
         );
         assert.ok(t1.length > 0);
       }
+      host.reset();
+    }
+  });
+
+  test("1b. Reduced-motion race & focus/background recovery: unknown stays static, live true discards late deferred false, blur->focus/bg->fg recovery NEVER replays fade", async () => {
+    const RenderCompanion = companionMod.MobileLivingCompanion as unknown as (props: Record<string, unknown>) => unknown;
+    const RenderScreen = AssistantScreenMod.default as unknown as (props: Record<string, unknown>) => unknown;
+
+    // A. Pure single-source observer contract: subscribe first, live true discards late deferred false
+    const deferredPure = createDeferred<boolean>();
+    const order: string[] = [];
+    const seen: Array<boolean | null> = [];
+    let liveCb: ((v: boolean) => void) | null = null;
+    let removed = 0;
+    const unsub = pocketMotionMod.subscribeReducedMotion(
+      {
+        addEventListener(_ev, cb) {
+          order.push("subscribe");
+          liveCb = cb;
+          return { remove() { removed += 1; } };
+        },
+        isReduceMotionEnabled() {
+          order.push("snapshot");
+          return deferredPure.promise;
+        },
+      },
+      (v) => seen.push(v),
+    );
+    assert.deepEqual(order, ["subscribe", "snapshot"]);
+    assert.deepEqual(seen, [], "unknown state emits nothing before live event or snapshot");
+    liveCb!(true);
+    assert.deepEqual(seen, [true]);
+    deferredPure.resolve(false);
+    await flushMicrotasks();
+    assert.deepEqual(seen, [true], "late stale snapshot=false MUST NOT overwrite earlier live reduceMotionChanged(true)");
+    unsub();
+    assert.equal(removed, 1);
+
+    // B. Real rendered MobileLivingCompanion + AssistantScreen: unknown stays static, live true beats late deferred false
+    resetRuntimeState();
+    host.reset();
+    host.setDark(true);
+    const deferredUi = createDeferred<boolean>();
+    rtState.deferredSnapshot = deferredUi;
+
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    // Still unknown -> busy transition MUST stay static (0 fade animations)
+    host.render(RenderCompanion, { mood: "thinking", busy: true, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 0, "unknown reducedMotion must stay static");
+
+    // Live reduceMotionChanged(true) arrives BEFORE deferred snapshot resolves false
+    for (const cb of rtState.motionListeners) cb(true);
+    deferredUi.resolve(false);
+    await flushMicrotasks();
+
+    // Subsequent transitions MUST remain static (stale false was discarded!)
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    host.render(RenderCompanion, { mood: "thinking", busy: true, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 0, "late deferred false must NOT re-enable animations after live true");
+    host.reset();
+
+    // C. Blur -> focus AND background -> foreground recovery MUST NOT replay fade when playMotion toggles
+    resetRuntimeState();
+    host.reset();
+    host.setDark(false);
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    await flushMicrotasks();
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 0, "confirming reducedMotion=false must not spuriously fade");
+
+    // Blur -> Refocus (playMotion flips true -> false -> true while character/mood/busy stay unchanged)
+    rtState.focused = false;
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    rtState.focused = true;
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 0, "unfocus -> refocus recovery must NOT trigger reverse fade");
+
+    // Background -> Foreground recovery
+    rtState.appState = "background";
+    for (const cb of rtState.appListeners) cb("background");
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    rtState.appState = "active";
+    for (const cb of rtState.appListeners) cb("active");
+    host.render(RenderCompanion, { mood: "idle", busy: false, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 0, "background -> active recovery must NOT trigger reverse fade");
+
+    // Genuine idle -> busy transition after recovery still fades cleanly once (140ms)
+    host.render(RenderCompanion, { mood: "thinking", busy: true, pauseWhenIdle: false, size: 46 });
+    host.flushEffects();
+    assert.equal(rtState.timingCalls.length, 1);
+    host.reset();
+
+    // D. MobileAssistantThinkingOrb first mount while unfocused or background NEVER enters with FadeIn even after refocus
+    try {
+      for (const mode of ["blurred", "background"] as const) {
+        resetRuntimeState();
+        host.reset();
+        host.setDark(true);
+        storeMod.useSettings.setState({ mobileUiV3: true, textScale: 1.0, server: "https://pocket.example.com", assistantCustomName: "小羊" });
+        storeMod.useLive.setState({
+          link: "online",
+          devices: { h1: { id: "h1", name: "MacBook", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 } },
+          agents: { h1: [] },
+        });
+        // First confirm reducedMotion=false while idle so reducedMotion itself is false
+        assistantMod.useAssistant.setState({ loaded: true, busy: false, busyLabel: null, error: null, items: [{ id: "u1", role: "user", text: "hi", ts: 1000 }] });
+        host.render(RenderScreen, {});
+        host.flushEffects();
+        await flushMicrotasks();
+
+        // Now move offscreen / background BEFORE ThinkingOrb first mounts
+        if (mode === "blurred") rtState.focused = false;
+        if (mode === "background") {
+          rtState.appState = "background";
+          for (const cb of rtState.appListeners) cb("background");
+        }
+        assistantMod.useAssistant.setState({ busy: true, busyLabel: "正在思考" });
+        const hiddenTree = host.render(RenderScreen, {});
+        host.flushEffects();
+        const hiddenOrb = findNodes(hiddenTree, (n) => n.props.testID === "mobile-assistant-thinking-orb")[0];
+        assert.ok(hiddenOrb);
+        assert.equal(hiddenOrb.tag, "View", `${mode}: ThinkingOrb first mount while offscreen/background must NOT enter with Reanimated FadeIn`);
+
+        // Returning to focus/foreground must keep plain View without replaying FadeIn
+        rtState.focused = true;
+        rtState.appState = "active";
+        for (const cb of rtState.appListeners) cb("active");
+        const resumedTree = host.render(RenderScreen, {});
+        const resumedOrb = findNodes(resumedTree, (n) => n.props.testID === "mobile-assistant-thinking-orb")[0];
+        assert.ok(resumedOrb);
+        assert.equal(resumedOrb.tag, "View", `${mode}: returning to focus/foreground must NOT swap to Animated.View/replay FadeIn`);
+        host.reset();
+      }
+    } finally {
+      host.reset();
+      storeMod.useSettings.setState({ mobileUiV3: false, textScale: 1.0 });
+      assistantMod.useAssistant.setState({ loaded: false, busy: false, busyLabel: null, items: [] });
     }
   });
 
