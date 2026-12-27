@@ -40,9 +40,9 @@ import { shouldBuildSmartSearchIndex } from "../lib/mobileRenderStability";
 import { call } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
-import { resolveMobileAgentStatusKey } from "../lib/mobileUiHelpers";
 import { SpaceBadge } from "./agents";
-import { MobileQuietSessionEmpty, PocketStatusMark } from "./MobileSessionRow";
+import { MobileQuietSessionEmpty, MobileStatusCornerBadge } from "./MobileSessionRow";
+import { resolveMobileAgentStatusKey } from "../lib/mobileUiHelpers";
 import { StatusIndicatorGlyph, type StatusIndicatorGlyphState } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar } from "./ui";
 
@@ -484,11 +484,10 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
           opacity: hit.online ? 1 : 0.68,
         })}
       >
-        {characterFree ? (
-          <PocketStatusMark status={resolveMobileAgentStatusKey(hit.agent, hit.online)} palette={p} size={18} />
-        ) : (
+        <View style={{ width: 32, height: 32, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
           <HarnessAvatar harness={hit.agent.harness} isShell={hit.agent.isShell} dim={!hit.online} size={32} />
-        )}
+          <MobileStatusCornerBadge status={resolveMobileAgentStatusKey(hit.agent, hit.online)} palette={p} />
+        </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
             <HighlightedText

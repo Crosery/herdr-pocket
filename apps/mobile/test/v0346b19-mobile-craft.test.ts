@@ -32,15 +32,21 @@ import {
 const HOST_KEY = "__HP_B19_CRAFT_HOST__";
 const KB_KEY = "__HP_B19_CRAFT_KB__";
 const PLAT_KEY = "__HP_B19_CRAFT_PLAT__";
+const ROUTER_KEY = "__HP_B19_CRAFT_ROUTER__";
+const CREATE_KEY = "__HP_B19_CRAFT_CREATE__";
 const host = createInteractiveReactHost();
 const kbState = { keyboardOpen: false, keyboardHeight: 0, keyboardScreenY: 0, showSeq: 0, animationDuration: 0 };
 const platState = { OS: "ios" as "ios" | "android" };
+const routerCalls: Array<{ method: string; target: unknown }> = [];
+const createTargets: Array<unknown> = [];
 const memAsync = new Map<string, string>();
 
 const g = globalThis as Record<string, unknown>;
 g[HOST_KEY] = host;
 g[KB_KEY] = kbState;
 g[PLAT_KEY] = platState;
+g[ROUTER_KEY] = routerCalls;
+g[CREATE_KEY] = createTargets;
 g.__HP_B19_ASYNC__ = memAsync;
 
 const NS = "hp-b19-mobile-craft";
@@ -55,6 +61,12 @@ installMobileTsxHooks({
     if (specifier === "../pocket" || specifier === "./pocket" || specifier.endsWith("/components/pocket")) return { url: `virtual-${NS}:pocket`, shortCircuit: true };
     if (specifier === "../rows" || specifier.endsWith("/components/rows")) return { url: `virtual-${NS}:rows`, shortCircuit: true };
     if (specifier === "../ui" || specifier.endsWith("/components/ui")) return { url: `virtual-${NS}:ui`, shortCircuit: true };
+    if (specifier === "../agents" || specifier.endsWith("/components/agents")) return { url: `virtual-${NS}:agents`, shortCircuit: true };
+    if (specifier === "../CreateAgentSheet" || specifier.endsWith("/components/CreateAgentSheet")) return { url: `virtual-${NS}:CreateAgentSheet`, shortCircuit: true };
+    if (specifier === "../HostMetricsSheet" || specifier.endsWith("/components/HostMetricsSheet")) return { url: `virtual-${NS}:HostMetricsSheet`, shortCircuit: true };
+    if (specifier === "../HostToolsSheet" || specifier.endsWith("/components/HostToolsSheet")) return { url: `virtual-${NS}:HostToolsSheet`, shortCircuit: true };
+    if (specifier === "../MobilePortalModal" || specifier.endsWith("/components/MobilePortalModal")) return { url: `virtual-${NS}:MobilePortalModal`, shortCircuit: true };
+    if (specifier === "../MobileSmartSearchResults" || specifier.endsWith("/components/MobileSmartSearchResults")) return { url: `virtual-${NS}:MobileSmartSearchResults`, shortCircuit: true };
     if (specifier === "./ModelBrandIcon" || specifier.endsWith("/components/ModelBrandIcon")) return { url: `virtual-${NS}:ModelBrandIcon`, shortCircuit: true };
     if (specifier === "../lib/useKeyboardState" || specifier === "../../lib/useKeyboardState") return { url: `virtual-${NS}:useKeyboardState`, shortCircuit: true };
     if (specifier === "../../lib/relay") return { url: `virtual-${NS}:relay`, shortCircuit: true };
@@ -72,6 +84,7 @@ installMobileTsxHooks({
       export const View = makeHost("View");
       export const ScrollView = makeHost("ScrollView");
       export const Pressable = makeHost("Pressable");
+      export const RefreshControl = makeHost("RefreshControl");
       export const TextInput = makeHost("TextInput");
       export const Text = makeHost("Text");
       export const ActivityIndicator = makeHost("ActivityIndicator");
@@ -86,10 +99,20 @@ installMobileTsxHooks({
     "react-native-paper": `import { createElement } from "react"; export function Text(props) { return createElement("Text", props, props?.children); }`,
     "react-native-safe-area-context": `export function useSafeAreaInsets() { return { top: 47, bottom: 34, left: 0, right: 0 }; }`,
     "@expo/vector-icons": `import { createElement } from "react"; export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }`,
+    "@tanstack/react-query": `export function useQueryClient() { return { invalidateQueries() {}, getQueryData() { return undefined; } }; }`,
     "expo-clipboard": `export async function setStringAsync() {}`,
     "expo-haptics": `export async function selectionAsync() {}`,
+    "expo-crypto": `export async function getRandomBytesAsync(n) { return new Uint8Array(n); } export async function digestStringAsync() { return "0".repeat(64); } export const CryptoDigestAlgorithm = { SHA256: "SHA-256" };`,
+    expo: `export function requireOptionalNativeModule() { return null; } export function requireNativeView() { return null; }`,
     "expo-router": `
-      export const router = { push() {}, replace() {}, back() {}, navigate() {}, canGoBack() { return true; }, setParams() {} };
+      export const router = {
+        push(t) { globalThis.${ROUTER_KEY}.push({ method: "push", target: t }); },
+        replace(t) { globalThis.${ROUTER_KEY}.push({ method: "replace", target: t }); },
+        back() { globalThis.${ROUTER_KEY}.push({ method: "back", target: null }); },
+        navigate(t) { globalThis.${ROUTER_KEY}.push({ method: "navigate", target: t }); },
+        canGoBack() { return true; },
+        setParams() {},
+      };
       export function useFocusEffect() {}
       export function useIsFocused() { return true; }
       export function useLocalSearchParams() { return {}; }
@@ -106,22 +129,30 @@ installMobileTsxHooks({
     "expo-constants": `export default { expoConfig: { version: "0.3.46-beta.19" }, nativeAppVersion: "0.3.46-beta.19" };`,
     icons: `import { createElement } from "react"; export function CuteIcon(props) { return createElement("CuteIcon", props); }`,
     ModelBrandIcon: `import { createElement } from "react"; export function ModelBrandIcon(props) { return createElement("ModelBrandIcon", props); }`,
+    agents: `import { createElement } from "react"; export function ConnectionBanner() { return null; } export function SpaceBadge(props) { return createElement("SpaceBadge", props); }`,
+    CreateAgentSheet: `import { createElement } from "react"; export function CreateAgentSheet(props) { if (props.visible) globalThis.${CREATE_KEY}.push(props.target); return props.visible ? createElement("CreateAgentSheet", props) : null; }`,
+    HostMetricsSheet: `export function HostMetricsSheet() { return null; }`,
+    HostToolsSheet: `export function HostToolsSheet() { return null; }`,
+    MobilePortalModal: `export function MobilePortalModal() { return null; }`,
+    MobileSmartSearchResults: `export function MobileSmartSearchResults() { return null; } export function useMobileSmartSearch() { return { results: { spaces: [], titles: [], messages: [] }, deepLoading: false, deepError: null, agentByKey: new Map(), agentBySessionKey: new Map() }; }`,
     pocket: `
       import { createElement } from "react";
-      export function PocketSheet(props) { return props.visible ? createElement("PocketSheet", props, props.title ? createElement("Text", null, props.title) : null, props.children) : null; }
+      export function PocketSheet(props) { return props.visible ? createElement("PocketSheet", props, props.title ? createElement("Text", null, props.title) : null, props.sub ? createElement("Text", null, props.sub) : null, props.children) : null; }
       export function PocketDialog(props) { return props.visible ? createElement("PocketDialog", props, props.children) : null; }
       export function PocketActionSheet(props) { return props.visible ? createElement("PocketActionSheet", props, props.children) : null; }
       export function PocketButton(props) { return createElement("PocketButton", props, props.children); }
+      export function PocketSearch(props) { return createElement("PocketSearch", props); }
       export function PocketSpinner(props) { return createElement("PocketSpinner", props); }
     `,
-    rows: `import { createElement } from "react"; export function Row(props) { return createElement("Row", props, props.title ? createElement("Text", null, props.title) : null); } export function RowDivider() { return null; }`,
-    ui: `import { createElement } from "react"; export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); }`,
+    rows: `import { createElement } from "react"; export function Row(props) { return createElement("Row", props, props.title ? createElement("Text", null, props.title) : null); } export function RowDivider() { return null; } export function Toggle(props) { return createElement("Toggle", props); }`,
+    ui: `import { createElement } from "react"; export function HarnessAvatar(props) { return createElement("HarnessAvatar", props); } export function PageBackground(props) { return createElement("PageBackground", props, props.children); } export function PocketToast(props) { return props.visible ? createElement("PocketToast", props, props.message) : null; }`,
     "theme-hook": `import { makePalette } from "${new URL("../src/theme/tokens.ts", import.meta.url).href}"; export function usePalette() { return makePalette(globalThis.${HOST_KEY}.isDark()); }`,
     useKeyboardState: `export function useKeyboardState() { return globalThis.${KB_KEY}; } export function bumpKeyboardShowSeq() {}`,
     relay: `export async function call() { return { ok: true }; } export function pingNow() {}`,
   },
 });
 
+const { createElement } = await import("react");
 const boundaryMod = await import("../src/lib/mobileBottomBoundary.ts");
 const kbLayoutMod = await import("../src/lib/mobileKeyboardLayout.ts");
 const motionMod = await import("../src/theme/pocketMotion.ts");
@@ -131,6 +162,7 @@ const collabMod = await import("../src/lib/mobileBotCollaborationClient.ts");
 const sessionRowMod = await import("../src/components/MobileSessionRow.tsx");
 const composerBarMod = await import("../src/components/MobileV3ComposerBar.tsx");
 const chromeMod = await import("../src/components/experimental/ExperimentalSessionChrome.tsx");
+const sessionsHubMod = await import("../src/components/experimental/ExperimentalSessionsHub.tsx");
 const hubMod = await import("../src/components/experimental/ExperimentalAssistantHub.tsx");
 const tabBarMod = await import("../src/components/experimental/ExperimentalTabBar.tsx");
 
@@ -461,26 +493,36 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
     });
 
     for (const dark of [false, true]) {
-      // 5a. MobileSessionRow: zero HarnessAvatar, scales height with textScale, long-press preview works without navigating
+      // 5a. MobileSessionRow: renders real HarnessAvatar + inset divider + non-repeating 需要你 subline, scales height with textScale
       for (const ts of [1.0, 1.3, 1.6]) {
         storeMod.useSettings.setState({ textScale: ts });
         host.reset();
         host.setDark(dark);
         let opened = 0;
         let previewed = 0;
+        const avatarEl = createElement("HarnessAvatar", { harness: "claude", size: 34 });
         const rowTree = host.render(RenderRow, {
           agent,
           online: true,
           palette: makePalette(dark),
+          avatar: avatarEl,
           hostName: "MacBook Pro",
+          showDivider: true,
+          inNeedsYouSection: true,
           onPress: () => { opened += 1; },
           onLongPressPreview: () => { previewed += 1; },
         });
-        assert.equal(findNodes(rowTree, (n) => n.tag === "HarnessAvatar").length, 0, "MobileSessionRow must render ZERO HarnessAvatar stickers");
+        assert.equal(findNodes(rowTree, (n) => n.tag === "HarnessAvatar").length, 1, "MobileSessionRow must preserve real HarnessAvatar when passed");
+        const insetDividers = findNodes(
+          rowTree,
+          (n) => n.tag === "View" && typeof n.props.style === "object" && n.props.style !== null && (n.props.style as { marginLeft?: number }).marginLeft === 62,
+        );
+        assert.equal(insetDividers.length, 1, "row divider must start at the title column (marginLeft=62), never slicing across HarnessAvatar");
         const rowText = collectText(rowTree);
         assert.ok(rowText.includes("修复底部边界遮挡"));
         assert.ok(rowText.includes("herdr-pocket") && rowText.includes("MacBook Pro") && rowText.includes("请确认是否合并 PR"));
-        assert.equal(rowText.includes("Claude"), false, "blocked/error rows must hide trailing harness hint so status is never crowded");
+        assert.equal(rowText.includes("需要你"), false, "rows inside 需要你 section must NOT repeat 需要你 when a real question preview exists");
+        assert.equal(rowText.includes("Claude"), false, "rows must NOT repeat trailing harness names");
         assert.equal(EMOJI_RE.test(rowText), false);
         const btn = findNodes(rowTree, (n) => n.tag === "Pressable" && typeof n.props.onLongPress === "function")[0];
         assert.ok(btn);
@@ -562,7 +604,6 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
         onOpenPortals: () => {},
         onTriggerComposerCommand: () => {},
       });
-      assert.equal(findNodes(chromeTree, (n) => n.tag === "HarnessAvatar").length, 0, "ExperimentalSessionChrome must render ZERO HarnessAvatar stickers");
       const filesBtn = findNodes(chromeTree, (n) => n.props.testID === "experimental-files-toggle")[0];
       assert.ok(filesBtn, "1-tap Files toggle button must be visible in header");
       (filesBtn.props.onPress as () => void)();
@@ -678,5 +719,111 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
       boundaryMod.shouldCondenseWaitingCardForKeyboard({ keyboardOpen: true, editingWriteIn: false, choiceCount: 0 }),
       false,
     );
+  });
+
+  test("6. B2 Sessions Hub: single-row header, exact-ID host filter, non-nested Manage, 1-tap QR scan & 0-host CTA, real HarnessAvatar, create inherits host", () => {
+    const RenderSessionsHub = sessionsHubMod.ExperimentalSessionsHub as unknown as (props: Record<string, unknown>) => unknown;
+    const onlineHost = makeDevice("h-online", true, "我的 MacBook");
+    const offlineHost = makeDevice("h-offline", false, "离线服务器");
+    const blockedOnOnline = makeAgent({
+      key: "h-online/a-blocked",
+      deviceId: "h-online",
+      harness: "claude",
+      status: "blocked",
+      title: "确认发布分支",
+      where: "herdr-pocket / 1",
+      preview: "是否推送到远端？",
+      updatedAt: 9_000,
+    });
+    const workingOnOnline = makeAgent({
+      key: "h-online/a-work",
+      deviceId: "h-online",
+      harness: "opencode",
+      status: "working",
+      title: "运行单元测试",
+      where: "herdr-pocket / 2",
+      updatedAt: 8_000,
+    });
+    const idleOnOffline = makeAgent({
+      key: "h-offline/a-idle",
+      deviceId: "h-offline",
+      harness: "gemini",
+      status: "idle",
+      title: "离线日志分析",
+      where: "ops / 1",
+      updatedAt: 7_000,
+    });
+
+    // 6a. Multi-host default view: single clean header (`全部会话`), real HarnessAvatar on every row, ZERO host-chip strip, 1-tap QR scan
+    routerCalls.length = 0;
+    createTargets.length = 0;
+    storeMod.useSettings.setState({ hostFilter: null, agentGrouping: "status", showShells: true, textScale: 1.0 });
+    storeMod.useLive.setState({
+      link: "online",
+      devices: { "h-online": onlineHost, "h-offline": offlineHost },
+      agents: { "h-online": [blockedOnOnline, workingOnOnline], "h-offline": [idleOnOffline] },
+    });
+    host.reset();
+    host.setDark(false);
+    let tree = host.render(RenderSessionsHub, {});
+    const initialText = collectText(tree);
+    assert.ok(initialText.includes("全部会话"), "header shows 全部会话 by default");
+    assert.equal(initialText.includes("台电脑在线"), false, "online host summary bar must NOT appear on main Sessions screen");
+    assert.equal(initialText.includes("全部电脑"), false, "horizontal host chips must NOT appear on main Sessions screen");
+    assert.equal(findNodes(tree, (n) => n.tag === "HarnessAvatar").length, 3, "every visible session row must render a real HarnessAvatar");
+
+    // 6b. 1-tap QR scan pushes `/scan` cleanly once
+    const scanBtn = findNodes(tree, (n) => n.props.testID === "experimental-scan-btn")[0];
+    assert.ok(scanBtn, "top-right QR scan icon must be present when >=1 host exists");
+    (scanBtn.props.onPress as () => void)();
+    assert.deepEqual(routerCalls, [{ method: "push", target: "/scan" }]);
+
+    // 6c. Open scope sheet -> Manage button on offlineHost opens hostSheet WITHOUT changing hostFilter!
+    const scopeTrigger = findNodes(tree, (n) => n.props.testID === "experimental-scope-trigger")[0];
+    assert.ok(scopeTrigger);
+    (scopeTrigger.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    const manageOfflineBtn = findNodes(tree, (n) => n.props.testID === "experimental-manage-host-h-offline")[0];
+    assert.ok(manageOfflineBtn, "scope sheet must expose independent non-nested Manage button per host");
+    (manageOfflineBtn.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    assert.equal(storeMod.useSettings.getState().hostFilter, null, "tapping Manage must NOT select or mutate hostFilter");
+    assert.ok(collectText(tree).includes("离线服务器") && collectText(tree).includes("电脑端组件更新"), "Manage opens hostSheet");
+
+    // 6d. Selecting offlineHost filters strictly by exact host ID, NEVER auto-switches to onlineHost, and NEVER narrows 需要你!
+    const scopeTrigger2 = findNodes(tree, (n) => n.props.testID === "experimental-scope-trigger")[0];
+    assert.ok(scopeTrigger2);
+    (scopeTrigger2.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    const pickOfflineBtn = findNodes(tree, (n) => n.props.testID === "experimental-scope-host-h-offline")[0];
+    assert.ok(pickOfflineBtn);
+    (pickOfflineBtn.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    assert.equal(storeMod.useSettings.getState().hostFilter, "h-offline");
+    const filteredText = collectText(tree);
+    assert.ok(filteredText.includes("离线服务器"), "header title switches to selected offline host name");
+    assert.ok(filteredText.includes("确认发布分支"), "需要你 MUST stay global and not be silently narrowed by host filter");
+    assert.ok(filteredText.includes("离线日志分析"), "selected offline host session remains visible");
+    assert.equal(filteredText.includes("运行单元测试"), false, "non-selected host working session is filtered out");
+
+    // 6e. Tapping `+` while offlineHost is selected passes `{ host: "h-offline", spaceName: null }` to CreateAgentSheet
+    const createBtn = findNodes(tree, (n) => n.props.testID === "experimental-create-btn")[0];
+    assert.ok(createBtn);
+    (createBtn.props.onPress as () => void)();
+    tree = host.render(RenderSessionsHub, {});
+    assert.deepEqual(createTargets, [{ host: "h-offline", spaceName: null }]);
+
+    // 6f. 0-host state: top-right scan icon is omitted (no duplicate scan trigger), single hero CTA `扫码连接电脑` pushes `/scan`
+    routerCalls.length = 0;
+    storeMod.useSettings.setState({ hostFilter: null });
+    storeMod.useLive.setState({ link: "online", devices: {}, agents: {} });
+    host.reset();
+    const zeroHostTree = host.render(RenderSessionsHub, {});
+    assert.equal(findNodes(zeroHostTree, (n) => n.props.testID === "experimental-scan-btn").length, 0, "0-host state must not duplicate scan icon in top bar");
+    const heroScanBtn = findNodes(zeroHostTree, (n) => n.props.testID === "experimental-empty-scan-btn")[0];
+    assert.ok(heroScanBtn, "0-host empty state must surface prominent single 扫码连接电脑 CTA");
+    assert.ok(collectText(zeroHostTree).includes("扫码连接电脑"));
+    (heroScanBtn.props.onPress as () => void)();
+    assert.deepEqual(routerCalls, [{ method: "push", target: "/scan" }]);
   });
 });

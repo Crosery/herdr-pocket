@@ -11,8 +11,9 @@ import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { PocketDialog, PocketSheet } from "../pocket";
-import { PocketStatusMark } from "../MobileSessionRow";
+import { MobileStatusCornerBadge } from "../MobileSessionRow";
 import { Row, RowDivider } from "../rows";
+import { HarnessAvatar } from "../ui";
 import { agentTitle, basename } from "../../lib/format";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { call } from "../../lib/relay";
@@ -461,7 +462,10 @@ export function ExperimentalSessionChrome({
                   borderColor: active ? p.primary : p.divider,
                 })}
               >
-                <PocketStatusMark status={statusKey} palette={p} size={18} />
+                <View style={{ width: 32, height: 32, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
+                  <HarnessAvatar harness={a.harness} isShell={a.isShell} dim={!devices[a.deviceId]?.online} size={32} />
+                  <MobileStatusCornerBadge status={statusKey} palette={p} />
+                </View>
                 <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                   <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14.5, color: active ? p.accentText : p.ink }}>
                     {agentTitle(a)}

@@ -11,31 +11,14 @@
  *   keeping the left edge free for system back-swipe and vertical scroll prioritized.
  * - Long-press triggers in-place preview (never navigates or performs destructive actions).
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
-import { resolveMobileAgentStatusKey, type MobileSemanticAgentStatus } from "../lib/mobileUiHelpers";
-
-const SHORT_HARNESS_LABELS: Record<string, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  gemini: "Gemini",
-  opencode: "OpenCode",
-  omp: "omp",
-  aider: "Aider",
-  cursor: "Cursor",
-  antigravity: "AGY",
-};
-
-function formatShortHarness(harness: string, isShell: boolean): string {
-  if (isShell) return "终端";
-  const key = harness.trim().toLowerCase();
-  return SHORT_HARNESS_LABELS[key] ?? harness.trim();
-}
+import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle, type MobileSemanticAgentStatus } from "../lib/mobileUiHelpers";
 import { useSettings } from "../lib/store";
 import { POCKET_MOTION_MS, resolveMotionDuration, triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { agentStatusLabel, fonts, radius, space, type Palette } from "../theme/tokens";
@@ -156,13 +139,72 @@ export const PocketStatusMark = memo(function PocketStatusMark({
   );
 });
 
+/**
+ * Compact 9–10dp corner status badge overlaid at the bottom-right of a `HarnessAvatar`,
+ * separated by a 1.5dp surface ring. Only `working` animates subtly (respecting reduced motion).
+ */
+export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
+  status,
+  palette: p,
+}: {
+  status: MobileSemanticAgentStatus;
+  palette: Palette;
+}) {
+  const reducedMotion = useReducedMotionFlag();
+  const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
+  const pulseRef = useRef<ReactNative.Animated.Value | null>(null);
+  if (!pulseRef.current && AnimatedApi?.Value) {
+    pulseRef.current = new AnimatedApi.Value(1);
+  }
+
+  useEffect(() => {
+    const val = pulseRef.current;
+    if (!val || !AnimatedApi || status !== "working" || reducedMotion) {
+      val?.setValue?.(1);
+      return;
+    }
+    const loop = AnimatedApi.loop(
+      AnimatedApi.sequence([
+        AnimatedApi.timing(val, { toValue: 0.42, duration: 750, useNativeDriver: true }),
+        AnimatedApi.timing(val, { toValue: 1, duration: 750, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [AnimatedApi, reducedMotion, status]);
+
+  if (status === "idle") return null;
+
+  const dotColor = resolveMobileAgentStatusStyle(status, p).dot;
+  const badgeStyle = {
+    position: "absolute" as const,
+    right: -2,
+    bottom: -2,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: dotColor,
+    borderWidth: 1.5,
+    borderColor: p.surface,
+  };
+
+  if (status === "working" && AnimatedApi?.View && pulseRef.current) {
+    return <AnimatedApi.View pointerEvents="none" style={[badgeStyle, { opacity: pulseRef.current }]} />;
+  }
+  return <View pointerEvents="none" style={badgeStyle} />;
+});
+
 export interface MobileSessionRowProps {
   agent: Agent;
   online: boolean;
   palette: Palette;
+  /** Real `HarnessAvatar` (respecting user-selected `agentIconTheme`) rendered at leading lane. */
+  avatar?: ReactNode;
   hostName?: string | null;
   showSpaceName?: boolean;
   showDivider?: boolean;
+  /** True when rendered under the `需要你` section header so rows avoid repeating "需要你" on every line. */
+  inNeedsYouSection?: boolean;
   onPress: (agent: Agent) => void;
   onOpenTerminal?: (agent: Agent) => void;
   onCopyPath?: (agent: Agent) => void;
@@ -173,9 +215,11 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   agent,
   online,
   palette: p,
+  avatar,
   hostName,
   showSpaceName = true,
   showDivider = false,
+  inNeedsYouSection = false,
   onPress,
   onOpenTerminal,
   onCopyPath,
@@ -194,11 +238,17 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const spaceName = showSpaceName ? agentSpace(agent) : null;
   const originPrefix = [spaceName, hostName].filter(Boolean).join(" · ");
   const previewText = agent.preview?.trim() || "";
-  const semanticTail = statusKey === "error" ? "出错了" : statusKey === "blocked" ? "需要你" : null;
-  const plainProgress = previewText || statusText;
-  const metaLine = [originPrefix, plainProgress].filter(Boolean).join(" · ");
-  const harnessShort = formatShortHarness(agent.harness, agent.isShell);
-  const showHarnessHint = Boolean(harnessShort) && !needsAttention && scale <= 1.15;
+  const semanticTail =
+    statusKey === "error"
+      ? "出错了"
+      : statusKey === "blocked" && !inNeedsYouSection
+        ? "需要你"
+        : null;
+  const plainProgress =
+    statusKey === "blocked" && inNeedsYouSection
+      ? previewText
+      : previewText || statusText;
+  const metaLine = [originPrefix, plainProgress].filter(Boolean).join(" · ") || statusText;
   const timeText = relTime(agent.statusSince ?? agent.updatedAt);
 
   // Reversible horizontal left-swipe revealing direct non-destructive actions.
@@ -272,130 +322,146 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   }, [PanResponderApi, animateTo, canSwipe, reducedMotion]);
 
   const rowMinHeight = Math.round(68 * Math.max(1, scale));
-  const titleSize = Math.round(15.5 * scale * 10) / 10;
-  const titleLineHeight = Math.round(titleSize * 1.38);
+  const titleSize = Math.round(16 * scale * 10) / 10;
+  const titleLineHeight = Math.round(22 * scale * 10) / 10;
   const subSize = Math.round(13 * scale * 10) / 10;
-  const subLineHeight = Math.round(subSize * 1.38);
+  const subLineHeight = Math.round(18 * scale * 10) / 10;
+  const dividerInsetLeft = avatar ? 62 : 46;
 
   const rowBody = (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`${agentTitle(agent)}，${statusText}${metaLine ? `，${metaLine}` : ""}`}
-      onPress={() => {
-        if (swipedOpenRef.current) {
-          closeSwipe();
-          return;
+    <View style={{ backgroundColor: p.surface }}>
+      {showDivider ? (
+        <View
+          pointerEvents="none"
+          style={{
+            height: StyleSheet.hairlineWidth,
+            backgroundColor: p.divider,
+            marginLeft: dividerInsetLeft,
+          }}
+        />
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${agentTitle(agent)}，${statusText}${metaLine ? `，${metaLine}` : ""}`}
+        onPress={() => {
+          if (swipedOpenRef.current) {
+            closeSwipe();
+            return;
+          }
+          onPress(agent);
+        }}
+        onLongPress={
+          onLongPressPreview
+            ? () => {
+                triggerCommitHaptic(reducedMotion);
+                onLongPressPreview(agent);
+              }
+            : undefined
         }
-        onPress(agent);
-      }}
-      onLongPress={
-        onLongPressPreview
-          ? () => {
-              triggerCommitHaptic(reducedMotion);
-              onLongPressPreview(agent);
-            }
-          : undefined
-      }
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "flex-start",
-        gap: 12,
-        paddingHorizontal: 16,
-        paddingVertical: Math.round(12 * Math.max(1, scale * 0.96)),
-        minHeight: rowMinHeight,
-        backgroundColor: pressed ? p.surface2 : p.surface,
-        opacity: online ? 1 : 0.62,
-      })}
-    >
-      {/* Leading 20dp optical lane aligned to line 1 baseline */}
-      <View style={{ paddingTop: Math.max(2, Math.round((titleLineHeight - 18) / 2)) }}>
-        <PocketStatusMark status={statusKey} palette={p} size={18} />
-      </View>
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingHorizontal: 16,
+          paddingVertical: Math.round(12 * Math.max(1, scale * 0.96)),
+          minHeight: rowMinHeight,
+          backgroundColor: pressed ? p.surface2 : p.surface,
+          opacity: online ? 1 : 0.62,
+        })}
+      >
+        {/* Leading real HarnessAvatar (34dp, vertically centered against 2 lines) + subtle corner status badge */}
+        {avatar ? (
+          <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
+            {avatar}
+            <MobileStatusCornerBadge status={statusKey} palette={p} />
+          </View>
+        ) : (
+          <PocketStatusMark status={statusKey} palette={p} size={18} />
+        )}
 
-      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-        {/* Line 1: Title + trailing recency */}
-        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontFamily: needsAttention ? fonts.bodyBold : fonts.bodySemi,
-              fontSize: titleSize,
-              lineHeight: titleLineHeight,
-              color: online ? p.ink : p.muted,
-            }}
-          >
-            {agentTitle(agent)}
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={{
-              flexShrink: 0,
-              fontFamily: fonts.mono,
-              fontSize: Math.round(11.5 * Math.min(1.3, scale) * 10) / 10,
-              color: needsAttention ? p.accentText : p.faint,
-            }}
-          >
-            {timeText}
-          </Text>
-        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+          {/* Line 1: Title (16/22) + calm muted recency (11.5) */}
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                fontFamily: needsAttention ? fonts.bodyBold : fonts.bodySemi,
+                fontSize: titleSize,
+                lineHeight: titleLineHeight,
+                color: online ? p.ink : p.muted,
+              }}
+            >
+              {agentTitle(agent)}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{
+                flexShrink: 0,
+                fontFamily: fonts.mono,
+                fontSize: Math.round(11.5 * Math.min(1.25, scale) * 10) / 10,
+                color: p.faint,
+              }}
+            >
+              {timeText}
+            </Text>
+          </View>
 
-        {/* Line 2: Neutral Space · Device + single semantic accent on status + priority-yielding trailing hint */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minWidth: 0 }}>
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontFamily: fonts.body,
-              fontSize: subSize,
-              lineHeight: subLineHeight,
-              color: p.muted,
-            }}
-          >
-            {semanticTail ? (
-              <>
-                {originPrefix ? `${originPrefix} · ` : ""}
-                <Text
-                  style={{
-                    fontFamily: fonts.bodySemi,
-                    color: statusKey === "error" ? p.error : p.accentText,
-                  }}
-                >
-                  {semanticTail}
-                </Text>
-                {previewText && previewText !== semanticTail ? ` · ${previewText}` : ""}
-              </>
-            ) : (
-              metaLine
-            )}
-          </Text>
-          {agent.queued ? (
+          {/* Line 2 (13/18): Neutral Space · Device + real question/progress or single factual error accent */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minWidth: 0 }}>
             <Text
               numberOfLines={1}
-              style={{ flexShrink: 0, fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                fontFamily: fonts.body,
+                fontSize: subSize,
+                lineHeight: subLineHeight,
+                color: p.muted,
+              }}
             >
-              排队 {agent.queued}
+              {semanticTail ? (
+                <>
+                  {originPrefix ? `${originPrefix} · ` : ""}
+                  <Text
+                    style={{
+                      fontFamily: fonts.bodySemi,
+                      color: statusKey === "error" ? p.error : p.accentText,
+                    }}
+                  >
+                    {semanticTail}
+                  </Text>
+                  {previewText && previewText !== semanticTail ? ` · ${previewText}` : ""}
+                </>
+              ) : statusKey === "blocked" && inNeedsYouSection && previewText ? (
+                <>
+                  {originPrefix ? `${originPrefix} · ` : ""}
+                  <Text style={{ fontFamily: fonts.body, color: p.ink }}>{previewText}</Text>
+                </>
+              ) : (
+                metaLine
+              )}
             </Text>
-          ) : agent.subagentsWorking ? (
-            <Text
-              numberOfLines={1}
-              style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.almaDotWorking }}
-            >
-              {agent.subagentsWorking} 子任务
-            </Text>
-          ) : showHarnessHint ? (
-            <Text
-              numberOfLines={1}
-              style={{ flexShrink: 0, fontFamily: fonts.body, fontSize: 11, color: p.faint }}
-            >
-              {harnessShort}
-            </Text>
-          ) : null}
+            {agent.queued ? (
+              <Text
+                numberOfLines={1}
+                style={{ flexShrink: 0, fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}
+              >
+                排队 {agent.queued}
+              </Text>
+            ) : agent.subagentsWorking ? (
+              <Text
+                numberOfLines={1}
+                style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.almaDotWorking }}
+              >
+                {agent.subagentsWorking} 子任务
+              </Text>
+            ) : null}
+          </View>
         </View>
-      </View>
-    </Pressable>
+      </Pressable>
+    </View>
   );
 
   const AnimatedView = AnimatedApi?.View;
@@ -413,8 +479,6 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       style={{
         position: "relative",
         overflow: "hidden",
-        borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0,
-        borderTopColor: p.divider,
         backgroundColor: p.surface2,
       }}
     >
@@ -496,11 +560,19 @@ export const MobileQuietSessionEmpty = memo(function MobileQuietSessionEmpty({
   icon = "layers-outline",
   title,
   body,
+  actionLabel,
+  actionIcon = "qrcode-scan",
+  actionTestID,
+  onAction,
 }: {
   palette: Palette;
   icon?: "layers-outline" | "laptop" | "message-text-outline" | "magnify";
   title: string;
   body?: string;
+  actionLabel?: string;
+  actionIcon?: "qrcode-scan" | "plus";
+  actionTestID?: string;
+  onAction?: () => void;
 }) {
   return (
     <View
@@ -533,6 +605,28 @@ export const MobileQuietSessionEmpty = memo(function MobileQuietSessionEmpty({
         <Text style={{ fontFamily: fonts.body, fontSize: 13.5, lineHeight: 20, color: p.muted, textAlign: "center", maxWidth: 300 }}>
           {body}
         </Text>
+      ) : null}
+      {actionLabel && onAction ? (
+        <Pressable
+          testID={actionTestID}
+          accessibilityRole="button"
+          accessibilityLabel={actionLabel}
+          onPress={onAction}
+          style={({ pressed }) => ({
+            marginTop: space.sm,
+            minHeight: 46,
+            paddingHorizontal: 22,
+            borderRadius: radius.pill,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 8,
+            backgroundColor: pressed ? p.primaryPressed : p.primary,
+          })}
+        >
+          <MaterialCommunityIcons name={actionIcon} size={18} color={p.onPrimary} />
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.onPrimary }}>{actionLabel}</Text>
+        </Pressable>
       ) : null}
     </View>
   );
