@@ -13,6 +13,7 @@ import {
   closeProjectBotDrawer, createProjectBot, deleteProjectBot, listProjectItems, loadProjectBotOverview,
   openProjectBotDrawer, projectBotStore, requestEnterProjectWorkspace, updateProjectBot, type ExtendedProjectBotRecord,
 } from "../lib/projectBotClient";
+import { buildNonZeroProjectStats } from "../lib/proxyCardState";
 import { liveStore, settingsStore } from "../lib/store";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, fs, useToast, type SelectOption } from "./PocketUI";
@@ -84,6 +85,7 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
   }
 
   const totals = overview.totals;
+  const nonZeroStats = buildNonZeroProjectStats(totals);
   const activeProjectId = overview.activeProjectId ?? null;
   const highlightEntry =
     needsYouCards.find((e) => e.bot.projectId === activeProjectId) ??
@@ -106,6 +108,7 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
 
   if (needsYouCards.length === 0 && settledReceipts.length > 0) {
     const latest = settledReceipts[0]!;
+    const settledStats = nonZeroStats.filter((s) => s.kind !== "needs_you");
     return (
       <div
         data-testid="project-overview-strip"
@@ -118,23 +121,24 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
           <span className="asst-approval-settled-copy truncate">
             已交由「{latest.botName}」推进 · {latest.title}
           </span>
-          <span className="asst-overview-stats" aria-label="协作统计">
-            <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
-            {(totals?.done ?? 0) > 0 ? (
-              <>
-                <span className="asst-overview-sep" aria-hidden="true">·</span>
-                <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
-              </>
-            ) : null}
-          </span>
-          <PocketButton
-            size="sm"
-            variant="ghost"
+          {settledStats.length > 0 ? (
+            <span className="asst-overview-stats" aria-label="协作统计">
+              {settledStats.map((seg, idx) => (
+                <span key={seg.kind} className="asst-overview-stat-wrap">
+                  {idx > 0 ? <span className="asst-overview-sep" aria-hidden="true">·</span> : null}
+                  <span className="asst-overview-stat">{seg.label}</span>
+                </span>
+              ))}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="asst-proxy-text-act asst-proxy-manage-act"
             data-testid="overview-manage-project-bots-btn"
             onClick={() => openProjectBotDrawer(latest.projectId)}
           >
-            <span>管理</span>
-          </PocketButton>
+            管理
+          </button>
           <button
             type="button"
             className="asst-approval-settled-dismiss"
@@ -149,41 +153,64 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
     );
   }
 
+  // Single pending approval: fuse attribution + non-zero counts + quiet "管理" into the note's own top row (zero double header).
+  if (needsYouCards.length === 1) {
+    const only = needsYouCards[0]!;
+    return (
+      <div
+        data-testid="project-overview-strip"
+        data-receipt-state="pending"
+        className="asst-project-overview-strip is-inline-flow is-single-pending"
+      >
+        <div data-testid="overview-pending-cards-scroll" className="asst-project-overview-cards">
+          <AssistantProjectProxyCard
+            key={`${only.bot.projectId}:${only.latestNeedsYouItem!.itemId}`}
+            bot={only.bot}
+            item={only.latestNeedsYouItem!}
+            activeSessionKey={activeSessionKey}
+            activeAgentKey={activeAgentKey}
+            onEnterProject={onEnterProject}
+            onSettled={handleCardSettled}
+            stripHeader={{
+              isActiveProject: activeProjectId === only.bot.projectId,
+              stats: nonZeroStats,
+              onManage: () => openProjectBotDrawer(only.bot.projectId),
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  // Multiple pending projects: show aggregate non-zero count header (no single project mislabeling others) + per-card attribution.
   return (
     <div
       data-testid="project-overview-strip"
       data-receipt-state="pending"
-      className="asst-project-overview-strip is-inline-flow"
+      className="asst-project-overview-strip is-inline-flow is-multi-pending"
     >
       <div className="asst-approval-flow-head">
         <div className="asst-project-overview-summary">
-          <span
-            className="asst-overview-active-tag"
-            data-testid={`overview-project-chip-${highlightEntry.bot.projectId}`}
-            data-active-project={activeProjectId === highlightEntry.bot.projectId ? "true" : "false"}
-          >
-            <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 99, background: highlightEntry.bot.color, flexShrink: 0 }} />
-            <strong className="truncate" style={{ maxWidth: 160 }}>{highlightEntry.bot.name}</strong>
-          </span>
           <span className="asst-overview-stats" aria-label="协作统计">
-            <span className={`asst-overview-stat${totals && totals.needs_you > 0 ? " is-attention" : ""}`}>
-              需要你 {totals?.needs_you ?? 0}
-            </span>
-            <span className="asst-overview-sep" aria-hidden="true">·</span>
-            <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
-            <span className="asst-overview-sep" aria-hidden="true">·</span>
-            <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
+            {nonZeroStats.map((seg, idx) => (
+              <span key={seg.kind} className="asst-overview-stat-wrap">
+                {idx > 0 ? <span className="asst-overview-sep" aria-hidden="true">·</span> : null}
+                <span className={`asst-overview-stat${seg.kind === "needs_you" ? " is-attention" : ""}`}>
+                  {seg.label}
+                </span>
+              </span>
+            ))}
           </span>
         </div>
         <div className="asst-project-overview-actions">
-          <PocketButton
-            size="sm"
-            variant="ghost"
+          <button
+            type="button"
+            className="asst-proxy-text-act asst-proxy-manage-act"
             data-testid="overview-manage-project-bots-btn"
             onClick={() => openProjectBotDrawer(highlightEntry.bot.projectId)}
           >
-            <span>管理</span>
-          </PocketButton>
+            管理
+          </button>
         </div>
       </div>
 
@@ -197,6 +224,7 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
             activeAgentKey={activeAgentKey}
             onEnterProject={onEnterProject}
             onSettled={handleCardSettled}
+            chipMeta={{ isActiveProject: activeProjectId === entry.bot.projectId }}
           />
         ))}
       </div>
