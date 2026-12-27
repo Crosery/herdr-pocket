@@ -383,3 +383,59 @@ export function matchLiveAgentsForBot(bot: ExtendedProjectBotRecord, agentsByDev
   }
   return matched;
 }
+
+export interface BotRoomListReconcileInput {
+  prevRooms: readonly BotRoomRecord[];
+  rawEntries: readonly unknown[];
+  listReqSeq: number;
+  groupFresh: boolean;
+  directFresh: boolean;
+  isDeleted: (roomId: string) => boolean;
+  isDeletedAtOrAfter: (roomId: string, reqSeq: number) => boolean;
+  hasGenChanged: (roomId: string) => boolean;
+  isNewerThanList: (roomId: string, listReqSeq: number) => boolean;
+  normalizeEntry: (raw: unknown) => BotRoomRecord | null;
+  mergeEntry: (prev: BotRoomRecord | undefined, raw: unknown, reqSeq: number) => BotRoomRecord | null;
+}
+
+/**
+ * Pure partitioned membership reconciler for `GET /v1/assistant/bot-rooms`.
+ * Only updates partitions (`group` / `direct`) where `listReqSeq` is strictly newer than the last
+ * applied list watermark for that partition; preserves any room proven alive by a newer detail,
+ * open, send, or create watermark (`> listReqSeq`) and reports rooms cleanly removed by server.
+ */
+export function reconcileBotRoomListSnapshot(input: BotRoomListReconcileInput): {
+  rooms: BotRoomRecord[];
+  removedRoomIds: string[];
+} {
+  const prevById = new Map(input.prevRooms.map((r) => [r.roomId, r]));
+  const returnedIds = new Set<string>();
+  const mergedFromServer: BotRoomRecord[] = [];
+  for (const entry of input.rawEntries) {
+    const parsed = input.normalizeEntry(entry);
+    if (!parsed || input.isDeleted(parsed.roomId) || input.isDeletedAtOrAfter(parsed.roomId, input.listReqSeq)) continue;
+    const isDirect = parsed.kind === "direct";
+    if ((isDirect && !input.directFresh) || (!isDirect && !input.groupFresh)) continue;
+    returnedIds.add(parsed.roomId);
+    const merged = input.hasGenChanged(parsed.roomId)
+      ? (prevById.get(parsed.roomId) ?? null)
+      : input.mergeEntry(prevById.get(parsed.roomId), entry, input.listReqSeq);
+    if (merged) mergedFromServer.push(merged);
+  }
+  const preserved: BotRoomRecord[] = [];
+  const removedRoomIds: string[] = [];
+  for (const r of input.prevRooms) {
+    if (returnedIds.has(r.roomId) || input.isDeleted(r.roomId)) continue;
+    const isDirect = r.kind === "direct";
+    if ((isDirect && !input.directFresh) || (!isDirect && !input.groupFresh)) {
+      preserved.push(r);
+      continue;
+    }
+    if (input.isNewerThanList(r.roomId, input.listReqSeq) || input.hasGenChanged(r.roomId)) {
+      preserved.push(r);
+      continue;
+    }
+    removedRoomIds.push(r.roomId);
+  }
+  return { rooms: [...preserved, ...mergedFromServer], removedRoomIds };
+}
