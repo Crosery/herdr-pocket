@@ -730,6 +730,7 @@ export function AgentsHubV3() {
           onDismiss={() => setMenu(null)}
           title={agentTitle(menu)}
           sub={[menuSpace, devices[menu.deviceId]?.name, menuOnline ? agentStatusLabel(menu) : "电脑离线"].filter(Boolean).join(" · ")}
+          lead={<HarnessAvatar harness={menu.harness} isShell={menu.isShell} dim={!menuOnline} size={40} />}
           actions={menuActions}
         />
       ) : null}

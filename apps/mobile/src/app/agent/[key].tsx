@@ -16,12 +16,11 @@ import { MobileFileBrowser, MobileFileViewerModal } from "../../components/Mobil
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
-import { EmptyState, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
-import { MobileQuietSessionEmpty, PocketStatusMark } from "../../components/MobileSessionRow";
+import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
+import { MobileQuietSessionEmpty } from "../../components/MobileSessionRow";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive, useSettings } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
-import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
@@ -166,6 +165,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   // Narrow primitive selectors so unrelated agent heartbeats NEVER re-render MainDetail/ChatView/Composer.
   const v3HostName = useLive((s) => s.devices[agent.deviceId]?.name ?? agent.deviceId);
+  const hostOnline = useLive((s) => Boolean(s.devices[agent.deviceId]?.online));
   const switcherCount = useLive((s) => (mobileUiV3 ? countSwitcherAgents(s.agents, agent.key) : 0));
   const switcherAgents = useMemo(() => ({ length: switcherCount }), [switcherCount]);
   const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
@@ -350,7 +350,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           <>
             <View style={{ flexShrink: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.sm }}>
               <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", minHeight: 30 }}>
-                <PocketStatusMark status={resolveMobileAgentStatusKey(agent, true)} palette={p} size={18} />
+                <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!hostOnline} size={28} />
                 <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
                   <DeviceLine agent={agent} />
                 </View>
@@ -495,6 +495,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const { keyboardOpen } = useKeyboardState();
+  const hostOnline = useLive((s) => Boolean(s.devices[agent.deviceId]?.online));
   const effectiveHeaderOffset = Math.max(headerHeight, insets.top + 52);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
@@ -607,7 +608,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
         <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
           <Breadcrumb agent={agent} trail={trail} />
           <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center" }}>
-            <PocketStatusMark status={subWorking ? "working" : "idle"} palette={p} size={20} />
+            <HarnessAvatar harness={me?.harness ?? agent.harness} isShell={false} dim={!hostOnline} size={42} />
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
               <Text numberOfLines={2} style={{ fontFamily: fonts.bodyBold, fontSize: 18, lineHeight: 24, color: p.ink }}>{title}</Text>
               {meta ? <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 }}>{meta}</Text> : null}

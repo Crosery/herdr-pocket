@@ -17,7 +17,7 @@ import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
 import { MobilePortalModal } from "../MobilePortalModal";
-import { MobileQuietSessionEmpty, MobileSessionRow, PocketStatusMark } from "../MobileSessionRow";
+import { MobileQuietSessionEmpty, MobileSessionRow, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../MobileSmartSearchResults";
 import { PocketDialog, PocketSearch } from "../pocket";
 import { HarnessAvatar, PageBackground, PocketToast } from "../ui";
@@ -29,6 +29,7 @@ import {
 import { useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
+import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { shouldCondenseNeedsYouHeader, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
@@ -573,15 +574,24 @@ export function ExperimentalSessionsHub() {
                     const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
                     const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
                     const targetAgent = item.agentKey ? all.find((a) => a.key === item.agentKey) : undefined;
+                    const targetOnline = targetAgent ? Boolean(devices[targetAgent.deviceId]?.online) : false;
                     return (
                       <Pressable
                         key={item.id}
+                        testID={`experimental-extra-needs-you-${item.id}`}
                         onPress={() => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)"))}
                         style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
                       >
-                        <View style={{ paddingTop: 2 }}>
-                          <PocketStatusMark status="blocked" palette={p} size={18} />
-                        </View>
+                        {targetAgent ? (
+                          <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
+                            <HarnessAvatar harness={targetAgent.harness} isShell={targetAgent.isShell} dim={!targetOnline} size={34} />
+                            <MobileStatusCornerBadge status={resolveMobileAgentStatusKey(targetAgent, targetOnline)} palette={p} />
+                          </View>
+                        ) : (
+                          <View style={{ paddingTop: 2 }}>
+                            <PocketStatusMark status="blocked" palette={p} size={18} />
+                          </View>
+                        )}
                         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                             <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{item.title}</Text>

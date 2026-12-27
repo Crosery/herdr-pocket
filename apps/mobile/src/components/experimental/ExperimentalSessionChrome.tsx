@@ -23,6 +23,70 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "..
 
 export type SessionDetailTab = "chat" | "terminal" | "files" | "subs" | "info";
 
+/** Minimum readable title lane (dp) preserved before yielding secondary header labels. */
+const HEADER_MIN_READABLE_TITLE_DP = 132;
+
+export interface ExperimentalHeaderChromeBudget {
+  showModeLabel: boolean;
+  showNextReplyLabel: boolean;
+  estimatedTitleWidthDp: number;
+}
+
+/**
+ * Computes progressive header label yielding from actual viewport width and font scale.
+ * Order of yielding:
+ * 1. Yield `终端 / 对话` text label first (keeps crisp hairline icon + full a11y label).
+ * 2. Yield `新回复` text label second (keeps recognizable message icon + status accent dot + full a11y label).
+ * 3. NEVER drop the 20dp `HarnessAvatar` or any 1-tap primary action (Back / Switcher / Files / More).
+ */
+export function resolveExperimentalHeaderChromeBudget({
+  viewportWidth,
+  effectiveFontScale,
+  hasNextReply,
+  chatAllowed,
+  padLeft,
+  padRight,
+  hasSwitcherChevron,
+}: {
+  viewportWidth: number;
+  effectiveFontScale: number;
+  hasNextReply: boolean;
+  chatAllowed: boolean;
+  padLeft: number;
+  padRight: number;
+  hasSwitcherChevron: boolean;
+}): ExperimentalHeaderChromeBudget {
+  const safeWidth = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 375;
+  const safeScale = Number.isFinite(effectiveFontScale) && effectiveFontScale > 0 ? effectiveFontScale : 1;
+  const hPad = Math.max(8, padLeft - 6) + Math.max(8, padRight - 6);
+  // Fixed chrome: Back (40) + Files (38) + More (38) + title leading HarnessAvatar (20 + 7 gap)
+  // + horizontal gaps (~20) + optional switcher chevron (19).
+  const fixedChrome = hPad + 40 + 38 + 38 + 27 + 20 + (hasSwitcherChevron ? 19 : 0);
+  const modeIconW = chatAllowed ? 36 : 0;
+  // Measured width of `终端/对话` pill: paddingHorizontal 9*2 + icon 17 + gap 4 + 2 CJK chars (~24 * scale).
+  const modeFullW = chatAllowed ? Math.ceil(39 + 24 * safeScale) : 0;
+  const nextCompactW = hasNextReply ? 34 : 0;
+  // Measured width of `新回复` pill: paddingHorizontal 8*2 + dot 6 + gap 4 + 3 CJK chars (~34.5 * scale).
+  const nextFullW = hasNextReply ? Math.ceil(26 + 34.5 * safeScale) : 0;
+
+  let showModeLabel = chatAllowed;
+  let showNextReplyLabel = hasNextReply;
+
+  const calcTitleW = (modeLbl: boolean, nextLbl: boolean) =>
+    Math.max(0, Math.round(safeWidth - fixedChrome - (modeLbl ? modeFullW : modeIconW) - (nextLbl ? nextFullW : nextCompactW)));
+
+  let titleW = calcTitleW(showModeLabel, showNextReplyLabel);
+  if (titleW < HEADER_MIN_READABLE_TITLE_DP && showModeLabel) {
+    showModeLabel = false;
+    titleW = calcTitleW(showModeLabel, showNextReplyLabel);
+  }
+  if (titleW < HEADER_MIN_READABLE_TITLE_DP && showNextReplyLabel) {
+    showNextReplyLabel = false;
+    titleW = calcTitleW(showModeLabel, showNextReplyLabel);
+  }
+  return { showModeLabel, showNextReplyLabel, estimatedTitleWidthDp: titleW };
+}
+
 /** Picks the highest-priority sibling session needing attention (`blocked` > `done`, online only). */
 export function pickNextReplyAgent(
   agentsByHost: Record<string, Agent[]>,
@@ -91,10 +155,9 @@ export function ExperimentalSessionChrome({
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.4, Math.max(0.85, textScale)) : 1;
   const pixelRatioApi = (ReactNative as { PixelRatio?: { getFontScale?: () => number } }).PixelRatio;
   const osFontScale = typeof pixelRatioApi?.getFontScale === "function" ? pixelRatioApi.getFontScale() : 1;
+  const dimsHook = (ReactNative as { useWindowDimensions?: () => { width: number } }).useWindowDimensions;
+  const viewportWidth = typeof dimsHook === "function" ? dimsHook().width : 375;
   const effectiveFontScale = Math.max(scale, Number.isFinite(osFontScale) && osFontScale > 0 ? osFontScale : 1);
-  // Under large accessibility text (>= 1.25x), yield secondary header labels (`新回复`, `终端`) to
-  // compact dot/icon buttons first so the readable session title keeps priority without shrinking font size.
-  const compactChrome = effectiveFontScale >= 1.25;
   const agentsByHost = useLive((s) => s.agents);
   const devices = useLive((s) => s.devices);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -107,6 +170,15 @@ export function ExperimentalSessionChrome({
     () => pickNextReplyAgent(agentsByHost, devices, agent.key),
     [agentsByHost, devices, agent.key],
   );
+  const headerBudget = resolveExperimentalHeaderChromeBudget({
+    viewportWidth,
+    effectiveFontScale,
+    hasNextReply: Boolean(nextReply),
+    chatAllowed,
+    padLeft,
+    padRight,
+    hasSwitcherChevron: switcherCount > 1,
+  });
   const online = devices[agent.deviceId]?.online ?? false;
   const workspaceLabel = agent.where || basename(agent.cwd) || "";
   const subtitle = [hostName, online ? agentStatusLabel(agent) : "离线", workspaceLabel].filter(Boolean).join(" · ");
@@ -186,13 +258,15 @@ export function ExperimentalSessionChrome({
             testID="experimental-next-reply-pill"
             accessibilityRole="button"
             accessibilityLabel={`跳转到新回复：${agentTitle(nextReply)}`}
-            hitSlop={compactChrome ? 9 : 4}
+            hitSlop={headerBudget.showNextReplyLabel ? 4 : 5}
             onPress={() =>
               router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(nextReply.key) } })
             }
             style={({ pressed }) => ({
-              height: compactChrome ? 30 : 28,
-              ...(compactChrome ? { width: 30, justifyContent: "center" as const } : { paddingHorizontal: 8 }),
+              height: headerBudget.showNextReplyLabel ? 30 : 34,
+              ...(headerBudget.showNextReplyLabel
+                ? { paddingHorizontal: 8 }
+                : { width: 34, justifyContent: "center" as const }),
               borderRadius: radius.pill,
               flexDirection: "row",
               alignItems: "center",
@@ -201,51 +275,78 @@ export function ExperimentalSessionChrome({
               flexShrink: 0,
             })}
           >
-            <View style={{ width: compactChrome ? 8 : 6, height: compactChrome ? 8 : 6, borderRadius: 4, backgroundColor: p.primary }} />
-            {compactChrome ? null : (
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: p.accentText }}>新回复</Text>
+            {headerBudget.showNextReplyLabel ? (
+              <>
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.primary }} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: p.accentText }}>新回复</Text>
+              </>
+            ) : (
+              <View style={{ position: "relative", alignItems: "center", justifyContent: "center" }}>
+                <MaterialCommunityIcons name="message-reply-text-outline" size={17} color={p.accentText} />
+                <View
+                  testID="experimental-next-reply-dot"
+                  style={{
+                    position: "absolute",
+                    top: -2,
+                    right: -3,
+                    width: 7,
+                    height: 7,
+                    borderRadius: 3.5,
+                    backgroundColor: p.primary,
+                    borderWidth: 1.5,
+                    borderColor: p.accentContainer,
+                  }}
+                />
+              </View>
             )}
           </Pressable>
         ) : null}
 
-        {/* Center: Character-free tappable Title + Host/Status -> opens in-place session switcher */}
+        {/* Center: Tappable tool avatar + Title + Host/Status -> opens in-place session switcher */}
         <Pressable
+          testID="experimental-session-title-btn"
           accessibilityRole="button"
           accessibilityLabel={switcherA11y}
           onPress={() => setSwitcherOpen(true)}
           style={({ pressed }) => ({
             flex: 1,
             minWidth: 0,
-            alignItems: "flex-start",
-            justifyContent: "center",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
             paddingHorizontal: 4,
             paddingVertical: 2,
             borderRadius: radius.sm,
             backgroundColor: pressed ? p.surface2 : "transparent",
           })}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%" }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                flexShrink: 1,
-                minWidth: 0,
-                fontFamily: fonts.bodyBold,
-                fontSize: Math.round(15.5 * scale * 10) / 10,
-                color: p.ink,
-              }}
-            >
-              {agentTitle(agent)}
-            </Text>
-            {switcherCount > 1 ? (
-              switcherIcon ?? <MaterialCommunityIcons name="chevron-down" size={15} color={p.faint} />
+          <View style={{ flexShrink: 0 }} pointerEvents="none">
+            <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={20} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start", justifyContent: "center" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%" }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  flexShrink: 1,
+                  minWidth: 0,
+                  fontFamily: fonts.bodyBold,
+                  fontSize: Math.round(15.5 * scale * 10) / 10,
+                  color: p.ink,
+                }}
+              >
+                {agentTitle(agent)}
+              </Text>
+              {switcherCount > 1 ? (
+                switcherIcon ?? <MaterialCommunityIcons name="chevron-down" size={15} color={p.faint} />
+              ) : null}
+            </View>
+            {subtitle ? (
+              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted, marginTop: 1 }}>
+                {subtitle}
+              </Text>
             ) : null}
           </View>
-          {subtitle ? (
-            <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted, marginTop: 1 }}>
-              {subtitle}
-            </Text>
-          ) : null}
         </Pressable>
 
         {/* Right: 1-tap 对话/终端 + 1-tap 文件 + clean borderless ⋯ Workspace Drawer */}
@@ -255,11 +356,11 @@ export function ExperimentalSessionChrome({
               testID="experimental-mode-toggle"
               accessibilityRole="button"
               accessibilityLabel={isTerminal ? "切回对话视图" : "切到终端视图"}
-              hitSlop={compactChrome ? 6 : 4}
+              hitSlop={headerBudget.showModeLabel ? 4 : 5}
               onPress={() => onSelectTab(isTerminal ? "chat" : "terminal")}
               style={({ pressed }) => ({
                 height: 36,
-                ...(compactChrome ? { width: 36, justifyContent: "center" as const } : { paddingHorizontal: 9 }),
+                ...(headerBudget.showModeLabel ? { paddingHorizontal: 9 } : { width: 36, justifyContent: "center" as const }),
                 borderRadius: radius.pill,
                 flexDirection: "row",
                 alignItems: "center",
@@ -269,14 +370,14 @@ export function ExperimentalSessionChrome({
             >
               <MaterialCommunityIcons
                 name={isTerminal ? "message-text-outline" : "console"}
-                size={compactChrome ? 19 : 17}
+                size={headerBudget.showModeLabel ? 17 : 19}
                 color={isTerminal ? p.accentText : p.ink}
               />
-              {compactChrome ? null : (
+              {headerBudget.showModeLabel ? (
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: isTerminal ? p.accentText : p.ink }}>
                   {isTerminal ? "对话" : "终端"}
                 </Text>
-              )}
+              ) : null}
             </Pressable>
           ) : null}
 
