@@ -1624,6 +1624,9 @@ class SocketClient {
         logger.warn("relay", `server error ${f.error.code}: ${f.error.message}`);
         if (f.error.code === "unauthorized") setLink("unauthorized", "server said unauthorized");
         break;
+      case "assistant_memories":
+        onAssistantFrame(f);
+        break;
       case "bot_room_changed": notifyBotRoomChanged(f.roomId); break;
       default: onAssistantFrame(f);
     }

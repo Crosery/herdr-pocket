@@ -3179,7 +3179,7 @@ export function FileViewer({
             probeLanHttpUrl: (url, sig) => {
               const onSigAbort = () => probeCtrl.abort();
               if (sig) { if (sig.aborted) probeCtrl.abort(); else sig.addEventListener("abort", onSigAbort, { once: true }); }
-              return fetch(url, { method: "HEAD", cache: "no-store", signal: probeCtrl.signal }).then((r) => r.ok, () => false).finally(() => sig?.removeEventListener("abort", onSigAbort));
+              return fetch(url, { method: "HEAD", signal: probeCtrl.signal, cache: "no-store" }).then((r) => r.ok, () => false).finally(() => sig?.removeEventListener("abort", onSigAbort));
             },
             requestRelayStreamUrl: () => {
               const s = settingsStore.get().server;

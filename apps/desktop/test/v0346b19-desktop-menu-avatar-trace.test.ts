@@ -9,9 +9,12 @@
  *     with linear-gradient mask for a single 160-220ms bottom hairline sweep and tabular-nums).
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
-import { dirname, resolve } from "node:path";
+import os from "node:os";
+import path, { dirname, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -552,5 +555,244 @@ describe("Desktop β19 3-item polish: model menu anchor & button, ring-free avat
     assert.ok(durMatch?.[1], "expected explicit ms duration on ctvShimmerSweep");
     const durMs = Number(durMatch[1]);
     assert.ok(durMs >= 160 && durMs <= 220, `expected single sweep duration in [160, 220]ms, got ${durMs}ms`);
+  });
+
+  test("4. Real Chromium behavior: pause-state visibility (opacity=1), narrow H5 scope-card scroll reachability, 82%/540px user bubbles at 420x640 1.6x & desktop, and borderless radial avatar plates", async (t) => {
+    const home = os.homedir();
+    const candidates: string[] = [
+      process.env.CHROME_PATH || "",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/usr/bin/chromium",
+      "/usr/bin/google-chrome",
+    ].filter(Boolean);
+    for (const root of [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(home, "Library/Caches/ms-playwright"), path.join(home, ".cache/ms-playwright")].filter((p): p is string => Boolean(p))) {
+      if (!fs.existsSync(root)) continue;
+      for (const entry of fs.readdirSync(root).sort().reverse()) {
+        if (entry.startsWith("chromium-")) {
+          candidates.push(
+            path.join(root, entry, "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+            path.join(root, entry, "chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+            path.join(root, entry, "chrome-linux/chrome"),
+          );
+        }
+      }
+    }
+    const chromeBin = candidates.find((p) => fs.existsSync(p)) ?? null;
+    if (!chromeBin) {
+      t.skip("No Chromium binary available in this environment");
+      return;
+    }
+
+    const htmlDoc = `<!doctype html>
+<html data-app-focused="false" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<style>${readCss("src/styles/tokens.css")}\n${readCss("src/styles/app.css")}\n${readCss("src/styles/assistant-call.css")}\n${readCss("src/styles/bot-collaboration.css")}\n${readCss("src/styles/mobile-v3.css")}</style>
+</head>
+<body style="margin:0;padding:0;background:var(--bg);color:var(--ink);">
+  <div id="pause-stage">
+    <div class="asst-approval-settled-line" id="settled-line">已批准：构建任务</div>
+    <div style="display:flex;flex-direction:column;height:260px;overflow:hidden;">
+      <div class="mp-exp-scope-panel is-open" id="scope-panel" style="display:flex;flex-direction:column;flex:1 1 auto;min-height:0;">
+        <div class="mp-exp-scope-card" id="scope-card">
+          ${Array.from({ length: 14 }, (_, i) => `<button type="button" class="mp-exp-scope-row" id="scope-item-${i}" style="min-height:36px;flex-shrink:0;">电脑主机 ${i + 1}</button>`).join("")}
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="avatar-stage" class="asst-avatar-stage is-stage">
+    <span class="asst-bighead-frame" data-plate="light" id="stage-light"></span>
+    <span class="asst-bighead-frame" data-plate="neutral" id="stage-neutral"></span>
+  </div>
+  <div id="welcome-stage" class="asst-avatar-stage is-welcome">
+    <span class="asst-bighead-frame" data-plate="light" id="welcome-light"></span>
+  </div>
+  <div class="asst-think-pill"><span class="asst-think-orb"><span class="asst-think-media-ring" id="think-ring"></span></span></div>
+  <div class="assistant-pane-root" data-chatui-parity="1" id="chat-stage" style="display:flex;flex-direction:column;width:100%;padding:0 16px;box-sizing:border-box;">
+    <div class="bubble-row user" id="row-short"><div class="bubble user" id="bub-short">好的</div></div>
+    <div class="bubble-row user" id="row-cjk"><div class="bubble user" id="bub-cjk">请核对桌面端与移动端在超宽屏及窄屏大字模式下的气泡换行、滚动可达与失焦暂停表现，确保无二次压窄或横向溢出。</div></div>
+    <div class="bubble-row user" id="row-token"><div class="bubble user" id="bub-token">https://pocket.example.com/sessions/very_long_continuous_identifier_0123456789abcdef0123456789abcdef_end</div></div>
+  </div>
+</body>
+</html>`;
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(htmlDoc);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/`;
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-b19-pause-bubble-"));
+    const proc = spawn(chromeBin, [
+      "--headless=new", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
+      "--disable-gpu", "--disable-dev-shm-usage", "--mute-audio", "--disable-extensions",
+      "--remote-debugging-port=0", `--user-data-dir=${userDataDir}`, "about:blank",
+    ], { stdio: ["ignore", "ignore", "pipe"] });
+
+    let ws: WebSocket | null = null;
+    try {
+      const port = await new Promise<number>((resolvePort, rejectPort) => {
+        let buf = "";
+        const timer = setTimeout(() => rejectPort(new Error(`Chrome startup timeout: ${buf}`)), 15_000);
+        proc.stderr.on("data", (d) => {
+          buf += String(d);
+          const m = /DevTools listening on ws:\/\/[^:]+:(\d+)\//.exec(buf);
+          if (m) { clearTimeout(timer); resolvePort(Number(m[1])); }
+        });
+      });
+      const list = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+      const target = list.find((item) => item.type === "page") ?? ((await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json()) as { webSocketDebuggerUrl: string });
+      ws = new WebSocket(target.webSocketDebuggerUrl);
+      await new Promise<void>((res, rej) => {
+        ws!.addEventListener("open", () => res(), { once: true });
+        ws!.addEventListener("error", (e) => rej(e), { once: true });
+      });
+      let nextId = 1;
+      const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+      ws.addEventListener("message", (ev) => {
+        const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message: string } };
+        if (typeof msg.id === "number" && pending.has(msg.id)) {
+          const entry = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message));
+          else entry.resolve(msg.result);
+        }
+      });
+      const send = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<unknown>((resolveCmd, rejectCmd) => {
+          const id = nextId++;
+          pending.set(id, { resolve: resolveCmd, reject: rejectCmd });
+          ws!.send(JSON.stringify({ id, method, params }));
+        });
+      const evalJs = async <T,>(expression: string): Promise<T> => {
+        const res = (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as {
+          result?: { value?: T };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        };
+        if (res.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "eval error");
+        return res.result?.value as T;
+      };
+
+      await send("Page.enable");
+      await send("Runtime.enable");
+      await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 640, deviceScaleFactor: 2, mobile: false });
+      await send("Page.navigate", { url });
+      await evalJs(`new Promise((r) => { const check = () => document.readyState === "complete" ? r(true) : setTimeout(check, 20); check(); })`);
+
+      // 1) Pause-state visibility (opacity=1, animationName=none) & narrow H5 scope-card scroll reachability
+      const pauseAndScroll = await evalJs<{
+        settledAnim: string; settledOpacity: string;
+        panelAnim: string; panelOpacity: string;
+        cardMinH: string; cardScrollable: boolean; lastReachable: boolean;
+      }>(`(() => {
+        const settled = document.getElementById("settled-line");
+        const panel = document.getElementById("scope-panel");
+        const card = document.getElementById("scope-card");
+        const last = document.getElementById("scope-item-13");
+        const sCs = getComputedStyle(settled);
+        const pCs = getComputedStyle(panel);
+        const cCs = getComputedStyle(card);
+        card.scrollTop = card.scrollHeight;
+        const cRect = card.getBoundingClientRect();
+        const lRect = last.getBoundingClientRect();
+        return {
+          settledAnim: sCs.animationName,
+          settledOpacity: sCs.opacity,
+          panelAnim: pCs.animationName,
+          panelOpacity: pCs.opacity,
+          cardMinH: cCs.minHeight,
+          cardScrollable: card.scrollHeight > card.clientHeight,
+          lastReachable: lRect.bottom <= cRect.bottom + 1.5 && lRect.top >= cRect.top - 1.5,
+        };
+      })()`);
+      assert.equal(pauseAndScroll.settledAnim, "none");
+      assert.equal(pauseAndScroll.settledOpacity, "1");
+      assert.equal(pauseAndScroll.panelAnim, "none");
+      assert.equal(pauseAndScroll.panelOpacity, "1");
+      assert.equal(pauseAndScroll.cardMinH, "0px");
+      assert.equal(pauseAndScroll.cardScrollable, true);
+      assert.equal(pauseAndScroll.lastReachable, true);
+
+      // 2) Stage/welcome avatar plates keep subtle radial-gradient with 0 border/shadow while thinking orb stays transparent
+      const plates = await evalJs<{
+        stageLightBg: string; stageLightShadow: string; stageLightBorder: string;
+        welcomeLightBg: string; stageNeutralLightBg: string; stageNeutralDarkBg: string;
+        thinkBg: string; thinkShadow: string;
+      }>(`(() => {
+        const sl = getComputedStyle(document.getElementById("stage-light"));
+        const wl = getComputedStyle(document.getElementById("welcome-light"));
+        const snL = getComputedStyle(document.getElementById("stage-neutral")).backgroundImage;
+        document.documentElement.dataset.theme = "dark";
+        const snD = getComputedStyle(document.getElementById("stage-neutral")).backgroundImage;
+        document.documentElement.dataset.theme = "light";
+        const tr = getComputedStyle(document.getElementById("think-ring"));
+        return {
+          stageLightBg: sl.backgroundImage,
+          stageLightShadow: sl.boxShadow,
+          stageLightBorder: sl.borderTopWidth,
+          welcomeLightBg: wl.backgroundImage,
+          stageNeutralLightBg: snL,
+          stageNeutralDarkBg: snD,
+          thinkBg: tr.backgroundColor,
+          thinkShadow: tr.boxShadow,
+        };
+      })()`);
+      assert.match(plates.stageLightBg, /radial-gradient/);
+      assert.match(plates.welcomeLightBg, /radial-gradient/);
+      assert.match(plates.stageNeutralLightBg, /radial-gradient/);
+      assert.match(plates.stageNeutralDarkBg, /radial-gradient/);
+      assert.equal(plates.stageLightShadow, "none");
+      assert.equal(plates.stageLightBorder, "0px");
+      assert.equal(plates.thinkBg, "rgba(0, 0, 0, 0)");
+      assert.equal(plates.thinkShadow, "none");
+
+      // 3) User bubbles (short, long CJK, unbroken token) at 420x640 1.6x AND 1280x800 1.0x
+      for (const vp of [
+        { width: 420, height: 640, ts: 1.6 },
+        { width: 1280, height: 800, ts: 1 },
+      ]) {
+        await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: false });
+        const check = await evalJs<{
+          stageW: number;
+          rows: Array<{ id: string; rowW: number; bubW: number; bubOverflowX: boolean; outOfStage: boolean; cap: number }>;
+        }>(`(() => {
+          document.documentElement.style.setProperty("--ts", ${JSON.stringify(String(vp.ts))});
+          const stage = document.getElementById("chat-stage");
+          const sr = stage.getBoundingClientRect();
+          const contentW = sr.width - 32;
+          const cap = Math.min(contentW * 0.82, 540);
+          const rows = ["short", "cjk", "token"].map((id) => {
+            const row = document.getElementById("row-" + id);
+            const bub = document.getElementById("bub-" + id);
+            const rr = row.getBoundingClientRect();
+            const br = bub.getBoundingClientRect();
+            return {
+              id,
+              rowW: +rr.width.toFixed(1),
+              bubW: +br.width.toFixed(1),
+              bubOverflowX: bub.scrollWidth > bub.clientWidth + 1,
+              outOfStage: rr.left < sr.left - 0.5 || rr.right > sr.right + 0.5 || br.right > sr.right + 0.5,
+              cap: +cap.toFixed(1),
+            };
+          });
+          return { stageW: +contentW.toFixed(1), rows };
+        })()`);
+        for (const r of check.rows) {
+          assert.equal(r.bubOverflowX, false, `${vp.width}x${vp.height} ${r.id} must not overflow bubble horizontally`);
+          assert.equal(r.outOfStage, false, `${vp.width}x${vp.height} ${r.id} must stay inside stage bounds`);
+          assert.ok(r.rowW <= r.cap + 1.5, `${vp.width}x${vp.height} ${r.id} rowW=${r.rowW} must obey cap=${r.cap}`);
+          assert.ok(Math.abs(r.rowW - r.bubW) <= 1.5, `${vp.width}x${vp.height} ${r.id} inner bubble must not double-squash inside row (${r.bubW} vs ${r.rowW})`);
+        }
+      }
+    } finally {
+      try { ws?.close(); } catch {}
+      try { proc.kill("SIGTERM"); } catch {}
+      await new Promise((r) => setTimeout(r, 120));
+      try { proc.kill("SIGKILL"); } catch {}
+      fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 });
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });
