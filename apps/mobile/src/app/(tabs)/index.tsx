@@ -104,13 +104,9 @@ import { pingNow } from "../../lib/relay";
 import { loadToken } from "../../lib/auth";
 import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
 import {
-  MOBILE_ASSISTANT_MAX_IMAGES,
-  addAssistantPictures,
-  buildMobileAssistantImageSubmission,
-  evictMobileAssistantAttachmentUri,
-  getCachedMobileAssistantAttachmentUri,
-  loadMobileAssistantAttachmentUri,
-  requestMobileMediaSignedUrl,
+  MOBILE_ASSISTANT_MAX_IMAGES, addAssistantPictures, buildMobileAssistantImageSubmission,
+  evictMobileAssistantAttachmentUri, getCachedMobileAssistantAttachmentUri, getMobileAssistantAttachmentCacheEpoch,
+  loadMobileAssistantAttachmentUri, requestMobileMediaSignedUrl, subscribeMobileAssistantAttachmentCacheEpoch,
   toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
@@ -2512,114 +2508,69 @@ const MOBILE_BUBBLE_PAIR_IMG_WIDTH = 112;
 const MOBILE_BUBBLE_PAIR_IMG_HEIGHT = 96;
 const MOBILE_BUBBLE_GRID_IMG_SIZE = 78;
 
-const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
-  attachments,
-}: {
-  attachments: readonly AssistantItemAttachment[];
-}) {
+const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({ attachments }: { attachments: readonly AssistantItemAttachment[] }) {
   const p = usePalette();
   const server = useSettings((s) => s.server);
-  const imageAtts = useMemo(
-    () => attachments.filter((att) => att.kind === "image"),
-    [attachments],
-  );
+  const viewerId = useSettings((s) => s.deviceId);
+  const [cacheEpoch, setCacheEpoch] = useState(() => getMobileAssistantAttachmentCacheEpoch());
+  useEffect(() => subscribeMobileAssistantAttachmentCacheEpoch(setCacheEpoch), []);
+  const imageAtts = useMemo(() => attachments.filter((att) => att.kind === "image"), [attachments]);
   const [resolvedMap, setResolvedMap] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
-    for (const att of imageAtts) {
-      const cached = getCachedMobileAssistantAttachmentUri(att, server);
-      if (cached) initial[att.id] = cached;
-    }
+    for (const att of imageAtts) { const cached = getCachedMobileAssistantAttachmentUri(att, server, { viewerId }); if (cached) initial[att.id] = cached; }
     return initial;
   });
   const [failedIds, setFailedIds] = useState<Record<string, true>>({});
   const [retryNonce, setRetryNonce] = useState(0);
   const [openIndex, setOpenIndex] = useState<number | null>(null);
-  const resolvedRef = useRef(resolvedMap);
-  resolvedRef.current = resolvedMap;
-  const failedRef = useRef(failedIds);
-  failedRef.current = failedIds;
+  const resolvedRef = useRef(resolvedMap); resolvedRef.current = resolvedMap;
+  const failedRef = useRef(failedIds); failedRef.current = failedIds;
+  const epochRef = useRef(cacheEpoch); epochRef.current = cacheEpoch;
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     setResolvedMap(() => {
       const initial: Record<string, string> = {};
-      for (const att of imageAtts) {
-        const cached = getCachedMobileAssistantAttachmentUri(att, server);
-        if (cached) initial[att.id] = cached;
-      }
+      for (const att of imageAtts) { const cached = getCachedMobileAssistantAttachmentUri(att, server, { viewerId }); if (cached) initial[att.id] = cached; }
       return initial;
     });
-    setFailedIds({});
-    inFlightIdsRef.current.clear();
-  }, [server]);
+    setFailedIds({}); setOpenIndex(null); inFlightIdsRef.current.clear();
+  }, [cacheEpoch, server, viewerId]);
 
   useEffect(() => {
     let alive = true;
-    const pending = imageAtts.filter(
-      (att) =>
-        !att.previewUrl &&
-        Boolean(att.url) &&
-        !resolvedRef.current[att.id] &&
-        !failedRef.current[att.id] &&
-        !inFlightIdsRef.current.has(att.id),
-    );
+    const loadEpoch = cacheEpoch;
+    const pending = imageAtts.filter((att) => !att.previewUrl && Boolean(att.url) && !resolvedRef.current[att.id] && !failedRef.current[att.id] && !inFlightIdsRef.current.has(att.id));
     if (pending.length === 0) return;
     for (const att of pending) inFlightIdsRef.current.add(att.id);
-    void loadToken()
-      .then(async (token) => {
-        for (const att of pending) {
-          if (!alive) break;
-          const uri = await loadMobileAssistantAttachmentUri(att, server, token);
-          inFlightIdsRef.current.delete(att.id);
-          if (!alive) break;
-          if (uri) {
-            setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
-            setFailedIds((prev) => {
-              if (!prev[att.id]) return prev;
-              const next = { ...prev };
-              delete next[att.id];
-              return next;
-            });
-          } else {
-            setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
-          }
+    void loadToken().then(async (token) => {
+      for (const att of pending) {
+        if (!alive || epochRef.current !== loadEpoch) break;
+        const uri = await loadMobileAssistantAttachmentUri(att, server, token, { viewerId });
+        inFlightIdsRef.current.delete(att.id);
+        if (!alive || epochRef.current !== loadEpoch) break;
+        if (uri) {
+          setResolvedMap((prev) => (prev[att.id] === uri ? prev : { ...prev, [att.id]: uri }));
+          setFailedIds((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+        } else {
+          setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
         }
-      })
-      .catch(() => {
-        for (const att of pending) inFlightIdsRef.current.delete(att.id);
-        if (!alive) return;
-        setFailedIds((prev) => {
-          const next = { ...prev };
-          for (const att of pending) next[att.id] = true;
-          return next;
-        });
-      });
-    return () => {
-      alive = false;
+      }
+    }).catch(() => {
       for (const att of pending) inFlightIdsRef.current.delete(att.id);
-    };
-  }, [imageAtts, retryNonce, server]);
+      if (!alive || epochRef.current !== loadEpoch) return;
+      setFailedIds((prev) => { const next = { ...prev }; for (const att of pending) next[att.id] = true; return next; });
+    });
+    return () => { alive = false; for (const att of pending) inFlightIdsRef.current.delete(att.id); };
+  }, [cacheEpoch, imageAtts, retryNonce, server, viewerId]);
 
-  const retryAttachment = useCallback(
-    (att: AssistantItemAttachment) => {
-      evictMobileAssistantAttachmentUri(att, server);
-      inFlightIdsRef.current.delete(att.id);
-      setResolvedMap((prev) => {
-        if (!prev[att.id]) return prev;
-        const next = { ...prev };
-        delete next[att.id];
-        return next;
-      });
-      setFailedIds((prev) => {
-        if (!prev[att.id]) return prev;
-        const next = { ...prev };
-        delete next[att.id];
-        return next;
-      });
-      setRetryNonce((n) => n + 1);
-    },
-    [server],
-  );
+  const retryAttachment = useCallback((att: AssistantItemAttachment) => {
+    evictMobileAssistantAttachmentUri(att, server, { viewerId });
+    inFlightIdsRef.current.delete(att.id);
+    setResolvedMap((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+    setFailedIds((prev) => { if (!prev[att.id]) return prev; const next = { ...prev }; delete next[att.id]; return next; });
+    setRetryNonce((n) => n + 1);
+  }, [server, viewerId]);
 
   const lightboxItems = useMemo<MobileLightboxItem[]>(
     () => toMobileAssistantLightboxItems(imageAtts, resolvedMap),
@@ -2690,13 +2641,9 @@ const MobileAssistantBubbleImages = memo(function MobileAssistantBubbleImages({
                   resizeMode="cover"
                   style={{ width: "100%", height: "100%" }}
                   onError={() => {
-                    evictMobileAssistantAttachmentUri(att, server);
-                    setResolvedMap((prev) => {
-                      if (!prev[att.id]) return prev;
-                      const next = { ...prev };
-                      delete next[att.id];
-                      return next;
-                    });
+                    if (epochRef.current !== cacheEpoch || (resolvedRef.current[att.id] ?? att.previewUrl) !== uri) return;
+                    evictMobileAssistantAttachmentUri(att, server, { viewerId, expectedUri: uri, expectedEpoch: cacheEpoch });
+                    setResolvedMap((prev) => { if (prev[att.id] !== uri) return prev; const next = { ...prev }; delete next[att.id]; return next; });
                     setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
                   }}
                 />
@@ -2753,44 +2700,18 @@ const Bubble = memo(function Bubble({
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const server = useSettings((s) => s.server);
-  const getCachedMediaUri = useCallback(
-    (att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server),
-    [server],
-  );
-  const loadMediaUri = useCallback(
-    async (att: AssistantItemAttachment) => {
-      const token = await loadToken();
-      return loadMobileAssistantAttachmentUri(att, server, token);
-    },
-    [server],
-  );
-  const retryMediaUri = useCallback(
-    (att: AssistantItemAttachment) => {
-      evictMobileAssistantAttachmentUri(att, server);
-    },
-    [server],
-  );
-  const openSignedMedia = useCallback(
-    async (att: AssistantItemAttachment) => {
-      let targetUrl: string | null = null;
-      if (att.url) {
-        const token = await loadToken();
-        targetUrl = await requestMobileMediaSignedUrl(att, server, token);
-      } else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) {
-        targetUrl = att.previewUrl;
-      }
-      if (!targetUrl) {
-        onError("无法获取媒体播放链接，请稍后重试");
-        return;
-      }
-      try {
-        await Linking.openURL(targetUrl);
-      } catch {
-        onError("无法打开媒体，请稍后重试");
-      }
-    },
-    [onError, server],
-  );
+  const viewerId = useSettings((s) => s.deviceId);
+  const getCachedMediaUri = useCallback((att: AssistantItemAttachment) => getCachedMobileAssistantAttachmentUri(att, server, { viewerId }), [server, viewerId]);
+  const loadMediaUri = useCallback(async (att: AssistantItemAttachment) => loadMobileAssistantAttachmentUri(att, server, await loadToken(), { viewerId }), [server, viewerId]);
+  const retryMediaUri = useCallback((att: AssistantItemAttachment) => { evictMobileAssistantAttachmentUri(att, server, { viewerId }); }, [server, viewerId]);
+  const handleMediaLoadError = useCallback((att: AssistantItemAttachment, expectedUri: string, expectedEpoch: number) => { evictMobileAssistantAttachmentUri(att, server, { viewerId, expectedUri, expectedEpoch }); }, [server, viewerId]);
+  const openSignedMedia = useCallback(async (att: AssistantItemAttachment) => {
+    let targetUrl: string | null = null;
+    if (att.url) targetUrl = await requestMobileMediaSignedUrl(att, server, await loadToken(), { viewerId });
+    else if (att.previewUrl && /^https?:\/\//i.test(att.previewUrl)) targetUrl = att.previewUrl;
+    if (!targetUrl) { onError("无法获取媒体播放链接，请稍后重试"); return; }
+    try { await Linking.openURL(targetUrl); } catch { onError("无法打开媒体，请稍后重试"); }
+  }, [onError, server, viewerId]);
   const styles = useMemo(() => {
     let byScale = assistantMdStyleCache.get(p);
     if (!byScale) {
@@ -2943,10 +2864,12 @@ const Bubble = memo(function Bubble({
           attachments={item.attachments}
           palette={p}
           server={server}
+          viewerId={viewerId}
           includeImages
           getCachedUri={getCachedMediaUri}
           loadMediaUri={loadMediaUri}
           onRetryMedia={retryMediaUri}
+          onMediaLoadError={handleMediaLoadError}
           onOpenMedia={openSignedMedia}
         />
       ) : null}

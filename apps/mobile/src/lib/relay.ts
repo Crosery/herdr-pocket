@@ -41,6 +41,7 @@ import {
 import { isMockServer, mockLink, mockApi } from "./mock";
 import * as updateMod from "./update";
 import * as assistantMod from "./assistant";
+import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
 import { onLinkBack } from "./assistantConfig";
 import { applog } from "./applog";
 import {
@@ -892,6 +893,7 @@ class SocketLink implements Link {
     this.ws = null;
     this.detachWs(prevWs);
     this.failPending("unauthorized", "这台手机的授权已失效，请重新配对");
+    clearMobileAssistantAttachmentCache();
     useLive.setState({ link: "unauthorized", direct: {}, lastError: "这台手机的授权已失效，请重新配对" });
   }
 
@@ -1793,9 +1795,7 @@ export function stopLink() {
   current = null;
   currentServerUrl = null;
   currentAuthToken = null;
-  mobileLinkPriority.reset();
-  resetMobileUiStateSyncSession();
-  useLive.getState().reset();
+  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); useLive.getState().reset();
 }
 
 setMobileUiStateSyncTransport({
