@@ -1635,10 +1635,20 @@
 }
 
 .bot-chat-composer-wrap.is-mobile {
-  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 88px);
+  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
 }
 
-html[data-kb-open="true"] .bot-chat-composer-wrap.is-mobile {
+.mp-shell.is-v3 .bot-chat-composer-wrap.is-mobile {
+  padding-bottom: 10px;
+}
+
+.mp-shell.is-v3.no-tabs .bot-chat-composer-wrap.is-mobile {
+  padding-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
+}
+
+html[data-kb-open="true"] .bot-chat-composer-wrap.is-mobile,
+html[data-kb-open="true"] .mp-shell.is-v3 .bot-chat-composer-wrap.is-mobile,
+html[data-kb-open="true"] .mp-shell.is-v3.no-tabs .bot-chat-composer-wrap.is-mobile {
   padding-bottom: 10px;
 }
 

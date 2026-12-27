@@ -1,20 +1,36 @@
 /* Experimental Mobile/H5 UI v3 — opt-in via settingsStore.mobileUiV3
  * Uses Pocket design tokens exclusively for Light + Dark parity. */
 
-/* Floating 4-item Capsule Bottom Nav */
+/* Single-coordinate bottom boundary: .mp-exp-tabbar sits in flex flow at the bottom of
+ * .mp-shell.is-v3 and consumes --safe-bottom once, so .mp-scroll terminates strictly above
+ * nav.top (0px spill, 0 duplicate safe-bottom, 0 dead 96px tail pad). */
 .mp-shell.is-v3 {
   position: relative;
 }
 
 .mp-shell.is-v3 .mp-scroll {
-  padding-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 96px);
+  padding-bottom: 12px;
+}
+
+.mp-shell.is-v3.no-tabs .mp-scroll {
+  padding-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 16px);
+}
+
+html[data-kb-open="true"] .mp-shell.is-v3 .mp-scroll,
+html[data-kb-open="true"] .mp-shell.is-v3.no-tabs .mp-scroll {
+  padding-bottom: 12px;
 }
 
 .mp-shell.is-v3 .assistant-pane-root .composer-card {
-  margin-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 88px);
+  margin-bottom: 6px;
 }
 
-html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
+.mp-shell.is-v3.no-tabs .assistant-pane-root .composer-card {
+  margin-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 8px);
+}
+
+html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card,
+html[data-kb-open="true"] .mp-shell.is-v3.no-tabs .assistant-pane-root .composer-card {
   margin-bottom: 8px;
 }
 
@@ -534,10 +550,10 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
 }
 
 .mp-exp-tabbar {
-  position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
+  position: relative;
+  flex-shrink: 0;
+  align-self: center;
+  margin: 8px auto calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
   width: min(calc(100% - 32px), 328px);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -941,14 +957,10 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
 }
 
 .mp-exp-queue-pill-wrap {
-  position: absolute;
-  top: 8px;
-  left: 0;
-  right: 0;
-  z-index: 12;
+  flex-shrink: 0;
+  padding: 4px 16px 4px;
   display: flex;
   justify-content: center;
-  pointer-events: none;
 }
 
 .mp-exp-queue-pill {
@@ -1114,12 +1126,17 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 88px);
+  padding: 8px 12px 10px;
   background: var(--surface);
   border-top: 1px solid var(--divider);
 }
 
-html[data-kb-open="true"] .mp-exp-room-composer {
+.mp-shell.no-tabs .mp-exp-room-composer {
+  padding-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 10px);
+}
+
+html[data-kb-open="true"] .mp-exp-room-composer,
+html[data-kb-open="true"] .mp-shell.no-tabs .mp-exp-room-composer {
   padding-bottom: 10px;
 }
 

@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
+import { dirname, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -88,6 +89,8 @@ import { liveStore, settingsStore } from "../src/lib/store";
 
 const { ToastProvider } = await import("../src/components/PocketUI");
 const { ExperimentalSessionsHubWeb, buildWebSessionRowMeta } = await import("../src/mobile/ExperimentalSessionsHubWeb");
+const { MobileAppShell } = await import("../src/mobile/MobileAppShell");
+const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function renderHub(): string {
   return renderToStaticMarkup(
@@ -282,6 +285,91 @@ describe("B2 H5 ExperimentalSessionsHubWeb: scope trigger, collapsible collab pa
       liveStore.set(prevLive);
       projectBotStore.set(prevBot);
       botCollaborationStore.set(prevCollab);
+    }
+  });
+
+  test("3. Single-coordinate H5 bottom boundary: flex-flow floating tabbar bounds .mp-scroll strictly above nav.top with single safe-bottom deduction and clean keyboard toggle", () => {
+    const prevSettings = settingsStore.get();
+    const prevLive = liveStore.get();
+    try {
+      const h1 = makeDevice("h1", "MacBook Studio", true);
+      const a1 = makeAgent({ key: "h1/1", deviceId: "h1", status: "idle", title: "会话一" });
+      settingsStore.set({ ...prevSettings, server: "https://pocket.example.com", mobileUiV3: true, theme: "light", hostFilter: null });
+      liveStore.set({ ...prevLive, link: "online", devices: { h1 }, agents: { h1: [a1] } });
+
+      // With tabs visible: MobileAppShell mounts .mp-body and nav.mp-exp-tabbar as flex siblings under .mp-shell.is-v3
+      const shellWithTabs = renderToStaticMarkup(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(MobileAppShell, {
+            tab: "agents",
+            onTab: () => {},
+            selectedAgentKey: null,
+            onSelectAgent: () => {},
+            workbenchAgent: null,
+            onOpenWorkbench: () => {},
+            onPairPhone: () => {},
+            onConnectRelay: () => {},
+            banner: null,
+            overlays: null,
+            fontSize: "14px",
+          }),
+        ),
+      );
+      assert.match(shellWithTabs, /class="mp-shell is-v3"/);
+      assert.match(shellWithTabs, /class="mp-body"[\s\S]*class="mp-exp-scroll-stage"[\s\S]*data-testid="mp-exp-sessions-scroll"[\s\S]*data-testid="experimental-mobile-tabbar"/);
+
+      // With detail screen active: MobileAppShell sets .no-tabs and omits .mp-exp-tabbar
+      const shellDetail = renderToStaticMarkup(
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(MobileAppShell, {
+            tab: "agents",
+            onTab: () => {},
+            selectedAgentKey: "h1/1",
+            onSelectAgent: () => {},
+            workbenchAgent: null,
+            onOpenWorkbench: () => {},
+            onPairPhone: () => {},
+            onConnectRelay: () => {},
+            banner: null,
+            overlays: null,
+            fontSize: "14px",
+          }),
+        ),
+      );
+      assert.match(shellDetail, /class="mp-shell is-v3 no-tabs"/);
+      assert.equal(shellDetail.includes('data-testid="experimental-mobile-tabbar"'), false);
+
+      // CSS layout contract: .mp-exp-tabbar is flex-flow (not position:fixed), consumes --safe-bottom once,
+      // .mp-shell.is-v3 .mp-scroll has light tail padding without duplicate safe-bottom or +96px hack,
+      // and .mp-exp-queue-pill-wrap is in-flow above .mp-scroll (0px row-1 occlusion).
+      const v3Css = fs.readFileSync(resolve(DESKTOP_ROOT, "src/styles/mobile-v3.css"), "utf8");
+      const tabbarBlock = v3Css.match(/^\.mp-exp-tabbar\s*\{([^}]*)\}/m)?.[1] ?? "";
+      assert.ok(tabbarBlock.length > 0, ".mp-exp-tabbar rule must exist");
+      assert.equal(/position:\s*fixed/.test(tabbarBlock), false, ".mp-exp-tabbar must occupy flex flow so .mp-scroll terminates above nav.top");
+      assert.match(tabbarBlock, /flex-shrink:\s*0/);
+      assert.match(tabbarBlock, /--safe-bottom/);
+
+      const v3ScrollBlock = v3Css.match(/^\.mp-shell\.is-v3\s+\.mp-scroll\s*\{([^}]*)\}/m)?.[1] ?? "";
+      assert.ok(v3ScrollBlock.length > 0, ".mp-shell.is-v3 .mp-scroll rule must exist");
+      assert.equal(v3ScrollBlock.includes("96px"), false, ".mp-shell.is-v3 .mp-scroll must not rely on +96px dead tail padding");
+      assert.equal(v3ScrollBlock.includes("--safe-bottom"), false, ".mp-shell.is-v3 .mp-scroll must not double-deduct --safe-bottom when tabbar is visible");
+
+      const v3NoTabsScrollBlock = v3Css.match(/^\.mp-shell\.is-v3\.no-tabs\s+\.mp-scroll\s*\{([^}]*)\}/m)?.[1] ?? "";
+      assert.match(v3NoTabsScrollBlock, /--safe-bottom/, ".mp-shell.is-v3.no-tabs .mp-scroll must deduct --safe-bottom once when tabbar is absent");
+      assert.match(v3Css, /html\[data-kb-open="true"\]\s+\.mp-shell\.is-v3\s+\.mp-exp-tabbar\s*\{[^}]*display:\s*none/s);
+
+      const queuePillBlock = v3Css.match(/^\.mp-exp-queue-pill-wrap\s*\{([^}]*)\}/m)?.[1] ?? "";
+      assert.equal(/position:\s*(?:absolute|fixed)/.test(queuePillBlock), false, "queue pill wrapper must be in-flow above .mp-scroll so row 1 is never occluded");
+
+      const botCss = fs.readFileSync(resolve(DESKTOP_ROOT, "src/styles/bot-collaboration.css"), "utf8");
+      assert.equal(/\.bot-chat-composer-wrap\.is-mobile\s*\{[^}]*88px/s.test(botCss), false, "mobile bot composer must not retain +88px dead clearance hack");
+    } finally {
+      settingsStore.set(prevSettings);
+      liveStore.set(prevLive);
     }
   });
 });
