@@ -17,6 +17,7 @@ import { horizontalPad } from "../../lib/layoutMetrics";
 import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
+  EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES,
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
   buildLocalNeedsYouFallback,
@@ -30,7 +31,10 @@ import {
   sendMobileBotRoomMessage,
   startMobileBotRoomMessageSync,
   stopMobileBotRoom,
+  subscribeOpenMobileBotRoom,
   useMobileBotCollaboration,
+  useMobileBotRoomLive,
+  type BotRoomLiveReply,
   type BotRoomReplyMode,
   type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
@@ -87,6 +91,11 @@ export function resolveExperimentalAssistantStatusLine(input: AssistantLiveStatu
   return "随时待命";
 }
 
+const LIVE_PHASE_LABELS: Record<BotRoomLiveReply["phase"], string> = {
+  thinking: "正在思考…",
+  reading_project: "正在查看项目状态…",
+  responding: "正在整理回复…",
+};
 const REPLY_MODES: ReadonlyArray<{ value: BotRoomReplyMode; label: string }> = [
   { value: "lead", label: "主理人回复" },
   { value: "mentions", label: "点名回复" },
@@ -181,8 +190,13 @@ export function ExperimentalAssistantHub({
 
   const activeRoom = useMemo(() => (activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null), [activeRoomId, rooms]);
   const activeRoomMessages = activeRoom ? (messagesByRoom[activeRoom.roomId] ?? []) : [];
+  const activeLiveReplies = useMobileBotRoomLive((s) =>
+    activeRoom?.roomId ? s.byRoom[activeRoom.roomId] ?? EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES : EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES,
+  );
   const roomBots = useMemo(() => (projectOverview?.projects ?? []).map((e) => e.bot), [projectOverview]);
   const activeRoomStopped = useMemo(() => isMobileBotRoomStopped(activeRoom), [activeRoom]);
+
+  useEffect(() => (focused && activeRoom?.roomId ? subscribeOpenMobileBotRoom(activeRoom.roomId) : undefined), [focused, activeRoom?.roomId]);
 
   useEffect(() => {
     if (focused && activeRoom?.roomId) void loadMobileBotRoomMessages(activeRoom.roomId);
@@ -389,6 +403,43 @@ export function ExperimentalAssistantHub({
                       <Text selectable style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{m.text}</Text>
                     )}
                     {isStopBoundary ? <Text style={{ fontSize: 11, color: p.warn }}>已停于此</Text> : null}
+                  </View>
+                );
+              })}
+              {activeLiveReplies.map((live) => {
+                const senderLabel = resolveMobileBotRoomSenderName({ role: "bot", botId: live.botId }, roomBots);
+                const isGroup = activeRoom.memberBotIds.length > 1;
+                const hasRealText = live.phase === "responding" && typeof live.text === "string" && live.text.length > 0;
+                const phaseLabel = LIVE_PHASE_LABELS[live.phase] ?? LIVE_PHASE_LABELS.thinking;
+                if (!hasRealText) {
+                  return (
+                    <View
+                      key={`live:${live.roomId}:${live.runId}`}
+                      testID={`experimental-room-live-${live.runId}`}
+                      style={[styles.roomFramelessReply, { flexDirection: "row", alignItems: "center", gap: 8 }]}
+                    >
+                      <ActivityIndicator size="small" color={p.muted} />
+                      <Text style={{ fontSize: 13.5, color: p.muted }}>
+                        {isGroup ? `${senderLabel} · ${phaseLabel}` : phaseLabel}
+                      </Text>
+                    </View>
+                  );
+                }
+                return (
+                  <View
+                    key={`live:${live.roomId}:${live.runId}`}
+                    testID={`experimental-room-live-${live.runId}`}
+                    style={styles.roomFramelessReply}
+                  >
+                    {isGroup ? (
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>{senderLabel}</Text>
+                    ) : null}
+                    <Text selectable testID={`experimental-room-live-text-${live.runId}`} style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>
+                      {live.text}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, color: p.faint }}>
+                      {live.truncated ? "预览，完成后显示全文" : "实时预览"}
+                    </Text>
                   </View>
                 );
               })}
