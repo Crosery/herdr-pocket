@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Film, Image as ImageIcon, RefreshCw, Smile, Volume2 } from "lucide-react";
 import type { AssistantItemAttachment } from "@herdr-pocket/protocol";
 import {
+  assistantAttachmentCacheStore,
   evictAssistantAttachmentBlobUrl,
+  getAssistantAttachmentCacheEpoch,
   getCachedAssistantAttachmentUrl,
   loadAssistantAttachmentBlobUrl,
 } from "../lib/assistantAttachments";
@@ -35,10 +37,12 @@ export function AssistantMediaAttachments({
     [attachments, includeImages],
   );
 
+  const cacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
+    const token = server ? getActiveToken(server) : null;
     for (const att of mediaItems) {
-      const hit = getCachedAssistantAttachmentUrl(att, server);
+      const hit = getCachedAssistantAttachmentUrl(att, server, token);
       if (hit) initial[att.id] = hit;
     }
     return initial;
@@ -51,11 +55,12 @@ export function AssistantMediaAttachments({
   failedRef.current = failedIds;
   const inFlightIdsRef = useRef<Set<string>>(new Set());
 
-  // Reset cached URLs & error state cleanly whenever active Relay server switches.
+  // Reset cached URLs & error state cleanly whenever active Relay server or viewer auth generation switches.
   useEffect(() => {
     const next: Record<string, string> = {};
+    const token = server ? getActiveToken(server) : null;
     for (const att of mediaItems) {
-      const hit = getCachedAssistantAttachmentUrl(att, server);
+      const hit = getCachedAssistantAttachmentUrl(att, server, token);
       if (hit) next[att.id] = hit;
     }
     resolvedRef.current = next;
@@ -63,10 +68,11 @@ export function AssistantMediaAttachments({
     setResolvedUrls(next);
     setFailedIds({});
     inFlightIdsRef.current.clear();
-  }, [server]);
+  }, [server, cacheEpoch]);
 
   useEffect(() => {
     let alive = true;
+    const capturedEpoch = cacheEpoch;
     const pending = mediaItems.filter(
       (att) =>
         !att.previewUrl &&
@@ -82,7 +88,7 @@ export function AssistantMediaAttachments({
       void loadAssistantAttachmentBlobUrl(att, server, token)
         .then((resolvedUrl) => {
           inFlightIdsRef.current.delete(att.id);
-          if (!alive) return;
+          if (!alive || capturedEpoch !== getAssistantAttachmentCacheEpoch()) return;
           if (resolvedUrl) {
             setResolvedUrls((prev) => (prev[att.id] === resolvedUrl ? prev : { ...prev, [att.id]: resolvedUrl }));
             setFailedIds((prev) => {
@@ -97,7 +103,7 @@ export function AssistantMediaAttachments({
         })
         .catch(() => {
           inFlightIdsRef.current.delete(att.id);
-          if (!alive) return;
+          if (!alive || capturedEpoch !== getAssistantAttachmentCacheEpoch()) return;
           setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
         });
     }
@@ -105,11 +111,11 @@ export function AssistantMediaAttachments({
       alive = false;
       for (const att of pending) inFlightIdsRef.current.delete(att.id);
     };
-  }, [mediaItems, retryNonce, server]);
+  }, [mediaItems, retryNonce, server, cacheEpoch]);
 
   const handleRetry = useCallback(
     (att: AssistantItemAttachment) => {
-      evictAssistantAttachmentBlobUrl(att, server);
+      evictAssistantAttachmentBlobUrl(att, server, { expectedEpoch: cacheEpoch });
       inFlightIdsRef.current.delete(att.id);
       setResolvedUrls((prev) => {
         if (!prev[att.id]) return prev;
@@ -125,21 +131,23 @@ export function AssistantMediaAttachments({
       });
       setRetryNonce((n) => n + 1);
     },
-    [server],
+    [server, cacheEpoch],
   );
 
   const markMediaError = useCallback(
-    (att: AssistantItemAttachment) => {
-      evictAssistantAttachmentBlobUrl(att, server);
+    (att: AssistantItemAttachment, failedSrc: string) => {
+      if (cacheEpoch !== getAssistantAttachmentCacheEpoch()) return;
+      if (resolvedRef.current[att.id] && resolvedRef.current[att.id] !== failedSrc) return;
+      evictAssistantAttachmentBlobUrl(att, server, { expectedUrl: failedSrc, expectedEpoch: cacheEpoch });
       setResolvedUrls((prev) => {
-        if (!prev[att.id]) return prev;
+        if (prev[att.id] !== failedSrc) return prev;
         const next = { ...prev };
         delete next[att.id];
         return next;
       });
       setFailedIds((prev) => (prev[att.id] ? prev : { ...prev, [att.id]: true }));
     },
-    [server],
+    [server, cacheEpoch],
   );
 
   if (mediaItems.length === 0) return null;
@@ -175,7 +183,7 @@ export function AssistantMediaAttachments({
         if (att.kind === "sticker") {
           return (
             <figure
-              key={att.id}
+              key={`${cacheEpoch}:${att.id}`}
               className="asst-sticker-tile"
               data-testid={`media-sticker-${att.id}`}
             >
@@ -186,7 +194,7 @@ export function AssistantMediaAttachments({
                   alt={att.caption || att.name}
                   loading="lazy"
                   decoding="async"
-                  onError={() => markMediaError(att)}
+                  onError={() => markMediaError(att, src)}
                 />
               ) : isFailed ? (
                 renderErrorFallback(att)
@@ -215,7 +223,7 @@ export function AssistantMediaAttachments({
         if (att.kind === "video") {
           return (
             <div
-              key={att.id}
+              key={`${cacheEpoch}:${att.id}`}
               className="asst-media-video-card"
               data-testid={`media-video-${att.id}`}
             >
@@ -226,7 +234,7 @@ export function AssistantMediaAttachments({
                   controls
                   playsInline
                   preload="metadata"
-                  onError={() => markMediaError(att)}
+                  onError={() => markMediaError(att, src)}
                 />
               ) : isFailed ? (
                 renderErrorFallback(att)
@@ -247,7 +255,7 @@ export function AssistantMediaAttachments({
         if (att.kind === "audio") {
           return (
             <div
-              key={att.id}
+              key={`${cacheEpoch}:${att.id}`}
               className="asst-media-audio-card"
               data-testid={`media-audio-${att.id}`}
             >
@@ -264,7 +272,7 @@ export function AssistantMediaAttachments({
                   src={src}
                   controls
                   preload="metadata"
-                  onError={() => markMediaError(att)}
+                  onError={() => markMediaError(att, src)}
                 />
               ) : isFailed ? (
                 renderErrorFallback(att)
@@ -280,7 +288,7 @@ export function AssistantMediaAttachments({
         // `svg` or standalone `image`
         return (
           <figure
-            key={att.id}
+            key={`${cacheEpoch}:${att.id}`}
             className="asst-media-svg-card"
             data-testid={`media-${att.kind}-${att.id}`}
           >
@@ -291,7 +299,7 @@ export function AssistantMediaAttachments({
                 alt={att.caption || att.name}
                 loading="lazy"
                 decoding="async"
-                onError={() => markMediaError(att)}
+                onError={() => markMediaError(att, src)}
               />
             ) : isFailed ? (
               renderErrorFallback(att)

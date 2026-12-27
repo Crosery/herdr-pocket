@@ -84,10 +84,10 @@ import { copyToClipboard } from "../lib/bridge";
 import { getActiveToken } from "../lib/relay";
 import { normalizeReasoningText, splitStableMarkdownPrefix, useSmoothStreamText } from "../lib/smoothStream";
 import {
-  ASSISTANT_MAX_ATTACHMENTS, buildAssistantMultimodalSubmission, createAttachmentFromDroppedText,
-  createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag, evictAssistantAttachmentBlobUrl,
-  getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl, prepareAssistantBrowserFiles,
-  revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
+  ASSISTANT_MAX_ATTACHMENTS, assistantAttachmentCacheStore, buildAssistantMultimodalSubmission,
+  createAttachmentFromDroppedText, createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag,
+  evictAssistantAttachmentBlobUrl, getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl,
+  prepareAssistantBrowserFiles, revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import {
@@ -2924,21 +2924,18 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   const server = settingsStore.use((s) => s.server);
+  const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
   const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
     const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
     if (imgs.length === 0) return [];
+    const token = getActiveToken(server);
     return imgs.map((att) => ({
-      id: att.id,
-      name: att.name,
-      mime: att.mime,
-      size: att.size,
-      width: att.width,
-      height: att.height,
-      src: getCachedAssistantAttachmentUrl(att, server) ?? undefined,
+      id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
+      src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
       loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
-      onEvictSrc: () => evictAssistantAttachmentBlobUrl(att, server),
+      onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
     }));
-  }, [item.attachments, server]);
+  }, [item.attachments, server, attachmentCacheEpoch]);
 
   const isUser = item.role === "user";
   const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
@@ -2988,7 +2985,7 @@ const AssistantBubble = memo(function AssistantBubble({
         </div>
       ) : null}
       {directImageItems.length > 0 ? (
-        <InlineImageStrip targets={[]} directItems={directImageItems} />
+        <InlineImageStrip targets={[]} directItems={directImageItems} cacheScope={`${server ?? ""}:${attachmentCacheEpoch}`} />
       ) : null}
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
