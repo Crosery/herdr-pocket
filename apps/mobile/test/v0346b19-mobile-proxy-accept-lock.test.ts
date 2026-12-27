@@ -181,4 +181,133 @@ describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
       assert.equal(calls[0]?.mode, "custom_reply");
     }
   });
+
+  test("3. Deferred in-flight submit locks all 6 alignment fields + reply input (never eats draft B), recovers on error, and advisor read-only does NOT lock editing", async () => {
+    let resolveReply!: (v: ProjectItemRecord) => void;
+    let rejectReply!: (e: Error) => void;
+    let resolveAdvisor!: (v: undefined) => void;
+    const calls: Array<{ mode: string; text: string }> = [];
+    const props = {
+      bot: baseBot,
+      item: makeItem("needs_you"),
+      onReplySubmit: (p: { mode: string; text: string }) => {
+        calls.push({ mode: p.mode, text: p.text });
+        return new Promise<ProjectItemRecord>((resolve, reject) => {
+          resolveReply = resolve;
+          rejectReply = reject;
+        });
+      },
+      onConsultAdvisor: () =>
+        new Promise<undefined>((resolve) => {
+          resolveAdvisor = resolve;
+        }),
+    };
+
+    host.reset();
+    let tree = host.render(RenderCard, props);
+    const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-proxy-${id}`)[0]?.props;
+    const render = () => {
+      tree = host.render(RenderCard, props);
+    };
+
+    // Open custom reply and type draft A
+    (get("custom-btn")!.onPress as () => void)();
+    render();
+    (get("reply-input")!.onChangeText as (v: string) => void)("A 我的意见");
+    render();
+    assert.equal(get("reply-input")!.value, "A 我的意见");
+    assert.equal(get("reply-input")!.editable, true);
+
+    // Trigger read-only advisor consult -> inputs MUST remain editable!
+    (get("advisor-btn")!.onPress as () => void)();
+    render();
+    assert.equal(get("reply-input")!.editable, true, "read-only advisor fetch must NOT lock reply editing");
+    assert.equal(get("field-goal")!.editable, true, "read-only advisor fetch must NOT lock alignment fields");
+    resolveAdvisor(undefined);
+    await new Promise((r) => setImmediate(r));
+    render();
+
+    // Start deferred custom_reply submit -> synchronous single-flight + all 6 fields & reply input locked
+    const submitFn = get("submit-reply-btn")!.onPress as () => void;
+    submitFn();
+    submitFn(); // synchronous double-tap MUST NOT fire a second submit!
+    render();
+    assert.equal(calls.length, 1, "synchronous re-entrant onPress must dispatch strictly once");
+    assert.equal(get("reply-input")!.editable, false, "reply input must be locked in flight");
+    for (const fid of ["field-goal", "field-users", "field-happyPath", "field-constraints", "field-acceptance", "outofscope-input"]) {
+      assert.equal(get(fid)!.editable, false, `${fid} must be locked in flight`);
+    }
+
+    // Attempting to type draft B while in flight MUST be ignored
+    (get("reply-input")!.onChangeText as (v: string) => void)("B 新改意见");
+    render();
+    assert.equal(get("reply-input")!.value, "A 我的意见", "in-flight guard preserves draft A without accepting lost edit B");
+
+    // Simulate network failure -> inputs unlock AND draft A is preserved intact!
+    rejectReply(new Error("网络波动"));
+    await new Promise((r) => setImmediate(r));
+    render();
+    assert.equal(get("reply-input")!.editable, true, "error must restore editability");
+    assert.equal(get("reply-input")!.value, "A 我的意见", "error must preserve draft A");
+    assert.ok(collectText(tree).includes("网络波动"));
+
+    // Retry and resolve cleanly
+    (get("submit-reply-btn")!.onPress as () => void)();
+    render();
+    assert.equal(calls.length, 2);
+    resolveReply(makeItem("working"));
+    await new Promise((r) => setImmediate(r));
+    render();
+    assert.equal(get("accept-btn")!.disabled, true);
+  });
+
+  test("4. Collapsed unsubmitted draft blocks implicit 全采纳 with in-place warning and provides explicit 放弃草稿 path", async () => {
+    const calls: Array<{ mode: string; text: string }> = [];
+    const props = {
+      bot: baseBot,
+      item: makeItem("needs_you"),
+      onReplySubmit: async (p: { mode: string; text: string }) => {
+        calls.push({ mode: p.mode, text: p.text });
+        return makeItem("working");
+      },
+    };
+
+    host.reset();
+    let tree = host.render(RenderCard, props);
+    const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-proxy-${id}`)[0]?.props;
+    const render = () => {
+      tree = host.render(RenderCard, props);
+    };
+
+    // Type draft A, then collapse custom reply form, then tap 全采纳
+    (get("custom-btn")!.onPress as () => void)();
+    render();
+    (get("reply-input")!.onChangeText as (v: string) => void)("A 我的意见");
+    render();
+    (get("custom-btn")!.onPress as () => void)(); // collapse form while draft A stays in memory
+    render();
+    assert.equal(get("reply-input"), undefined, "form is collapsed");
+
+    // Clicking 全采纳 MUST NOT silently post fixed copy or drop draft A; it re-expands with explicit warning
+    (get("accept-btn")!.onPress as () => void)();
+    render();
+    assert.equal(calls.length, 0, "全采纳 with unsubmitted draft must dispatch 0 submits");
+    assert.ok(get("reply-input"), "reply form must re-expand in place");
+    assert.equal(get("reply-input")!.value, "A 我的意见", "draft A must remain intact");
+    assert.ok(collectText(tree).includes("有未提交的回复，请先确认内容"), "warning must instruct user to confirm content");
+
+    // Explicit 放弃草稿 clears draft and restores clean 全采纳 path
+    const discardBtn = get("discard-draft-btn");
+    assert.ok(discardBtn, "visible 放弃草稿 button must be offered for unsubmitted draft");
+    (discardBtn.onPress as () => void)();
+    render();
+    assert.equal(get("reply-input")!.value, "", "放弃草稿 clears draft text");
+    assert.equal(get("discard-draft-btn"), undefined, "放弃草稿 disappears once draft is clean");
+
+    // Now 全采纳 succeeds cleanly once
+    await (get("accept-btn")!.onPress as () => Promise<void>)();
+    render();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.mode, "accept_all");
+  });
 });
