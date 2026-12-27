@@ -728,7 +728,7 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
 
       const isHeadlessShell = path.basename(chromePath).includes("headless-shell");
       chromeProc = spawn(chromePath, [
-        isHeadlessShell ? "--headless" : "--headless=new", "--no-sandbox", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
+        isHeadlessShell ? "--headless" : "--headless=new", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
         "--disable-gpu", "--disable-dev-shm-usage", "--no-default-browser-check", "--mute-audio",
         "--disable-background-networking", "--disable-extensions", "--remote-debugging-port=0",
@@ -825,8 +825,9 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
         const added = await send("Page.addScriptToEvaluateOnNewDocument", { source: initScript });
         try {
           navSeq += 1;
-          await send("Page.navigate", { url: `${appUrl}?r=${navSeq}` });
-          await waitUntil(`document.readyState === "complete"`, "page load");
+          const url = `${appUrl}?r=${navSeq}`;
+          await send("Page.navigate", { url });
+          await waitUntil(`location.href === ${JSON.stringify(url)} && document.readyState === "complete"`, "page load");
         } finally {
           if (typeof added.identifier === "string") {
             await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }).catch(() => {});
