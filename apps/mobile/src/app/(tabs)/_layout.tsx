@@ -120,7 +120,8 @@ function V3TabBarWithBackdrop(props: BottomTabBarProps) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { keyboardOpen } = useKeyboardState();
-  if (Platform.OS === "android" && keyboardOpen) return null;
+  // Hide floating pill on BOTH iOS and Android whenever keyboard is open (single-coordinate boundary).
+  if (keyboardOpen) return null;
   const v3Bar = computeV3TabBarMetrics(insets.bottom);
   return (
     <View
@@ -142,6 +143,13 @@ function V3TabBarWithBackdrop(props: BottomTabBarProps) {
       <ExperimentalTabBar {...props} bottomOffset={v3Bar.bottomOffset} barHeight={v3Bar.barHeight} />
     </View>
   );
+}
+
+/** Classic docked tab bar wrapper that hides cleanly on iOS & Android keyboard open without native double-jump. */
+function ClassicKeyboardAwareTabBar(props: BottomTabBarProps) {
+  const { keyboardOpen } = useKeyboardState();
+  if (keyboardOpen) return null;
+  return <BottomTabBar {...props} />;
 }
 
 /** Zero-allocation selectors so agent/device snapshots do not allocate arrays on every heartbeat. */
@@ -266,7 +274,7 @@ export default function TabsLayout() {
   const navigator = useMemo(
     () => (
       <Tabs
-        tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : undefined}
+        tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : (props) => <ClassicKeyboardAwareTabBar {...props} />}
         screenOptions={screenOptions}
       >
         <Tabs.Screen

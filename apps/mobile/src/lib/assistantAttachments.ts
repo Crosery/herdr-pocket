@@ -302,18 +302,181 @@ export function toMobileAssistantLightboxItems(
 // Authenticated Relay attachment fetcher & byte-bounded LRU data-URI cache
 // ---------------------------------------------------------------------------
 
+/**
+ * Pure synchronous SHA-256 (RFC 6234) over UTF-8 bytes so Bearer tokens are NEVER stored
+ * in plaintext inside cache keys, in-flight lock maps, or diagnostics.
+ */
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexSync(input: string): string {
+  const utf8 = typeof TextEncoder === "function" ? new TextEncoder().encode(input) : new Uint8Array(Array.from(input, (ch) => ch.charCodeAt(0) & 0xff));
+  const bitLen = utf8.length * 8;
+  const totalLen = Math.ceil((utf8.length + 9) / 64) * 64;
+  const buf = new Uint8Array(totalLen);
+  buf.set(utf8);
+  buf[utf8.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
+function makeProcessSalt(): string {
+  try {
+    if (globalThis.crypto?.getRandomValues) {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch { /* fallback */ }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+const PROCESS_TOKEN_SALT = makeProcessSalt();
+
+function digestAuthToken(token: string | null | undefined): string {
+  const clean = typeof token === "string" ? token.trim() : "";
+  if (!clean) return "anon";
+  return sha256HexSync(`${PROCESS_TOKEN_SALT}\0${clean}`).slice(0, 32);
+}
+
+export interface MobileAttachmentAuthScope {
+  viewerId?: string | null;
+  token?: string | null;
+}
+
+export interface MobileAttachmentEvictOptions extends MobileAttachmentAuthScope {
+  /** When set (e.g. from `<Image onError>`), ONLY evict if cached URI equals this exact URI and never delete newer in-flight locks. */
+  expectedUri?: string | null;
+  /** When set, ignore stale evictions from an earlier cache epoch. */
+  expectedEpoch?: number;
+}
+
 interface CachedMobileAttachmentEntry {
   uri: string;
   /** Serialized data-URI byte length (bounded by `MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES`). */
   bytes: number;
+  epoch: number;
+}
+
+interface InFlightMobileAttachmentSlot {
+  readonly key: string;
+  readonly epoch: number;
+  promise: Promise<string | null>;
 }
 
 const mobileAttachmentCache = new Map<string, CachedMobileAttachmentEntry>();
-const mobileAttachmentInFlight = new Map<string, Promise<string | null>>();
+const mobileAttachmentInFlight = new Map<string, InFlightMobileAttachmentSlot>();
+const cacheEpochListeners = new Set<(epoch: number) => void>();
 let mobileAttachmentCacheBytes = 0;
+let mobileAttachmentCacheEpoch = 1;
+let activeScopeServer = "";
+let activeScopeViewerId = "";
+let activeScopeTokenDigest: string | null = null;
 
-function cacheKeyOf(server: string, url: string): string {
-  return `${server.replace(/\/+$/, "")}\0${url}`;
+function normServerKey(server: string | null | undefined): string {
+  return typeof server === "string" ? server.trim().replace(/\/+$/, "") : "";
+}
+
+function normViewerKey(viewerId: string | null | undefined): string {
+  return typeof viewerId === "string" ? viewerId.trim() : "";
+}
+
+function notifyCacheEpochListeners(): void {
+  const epoch = mobileAttachmentCacheEpoch;
+  for (const listener of cacheEpochListeners) {
+    try {
+      listener(epoch);
+    } catch { /* ignore subscriber errors */ }
+  }
+}
+
+function invalidateCacheEpoch(): void {
+  mobileAttachmentCache.clear();
+  mobileAttachmentCacheBytes = 0;
+  mobileAttachmentInFlight.clear();
+  mobileAttachmentCacheEpoch += 1;
+  notifyCacheEpochListeners();
+}
+
+function cacheKeyOf(server: string, url: string, viewerId: string, tokenDigest: string): string {
+  return `${normServerKey(server)}\0${viewerId}\0${tokenDigest}\0${url}`;
+}
+
+export function getMobileAssistantAttachmentCacheEpoch(): number {
+  return mobileAttachmentCacheEpoch;
+}
+
+export function subscribeMobileAssistantAttachmentCacheEpoch(listener: (epoch: number) => void): () => void {
+  cacheEpochListeners.add(listener);
+  return () => {
+    cacheEpochListeners.delete(listener);
+  };
+}
+
+/**
+ * Synchronizes active viewer/server identity. Any server change or viewer switch on the same server
+ * immediately invalidates prior cached entries & in-flight locks and bumps `cacheEpoch`.
+ */
+export function syncMobileAssistantAttachmentScope(
+  server: string | null | undefined,
+  viewerId: string | null | undefined,
+): void {
+  const nextServer = normServerKey(server);
+  const nextViewer = normViewerKey(viewerId);
+  if (nextServer === activeScopeServer && nextViewer === activeScopeViewerId) return;
+  activeScopeServer = nextServer;
+  activeScopeViewerId = nextViewer;
+  activeScopeTokenDigest = null;
+  invalidateCacheEpoch();
+}
+
+function reconcileActiveScope(server: string, viewerId: string, tokenDigest: string): void {
+  const normSrv = normServerKey(server);
+  const scopeChanged =
+    (activeScopeServer !== "" && normSrv !== activeScopeServer) ||
+    viewerId !== activeScopeViewerId ||
+    (activeScopeTokenDigest !== null && tokenDigest !== activeScopeTokenDigest);
+  activeScopeServer = normSrv;
+  activeScopeViewerId = viewerId;
+  activeScopeTokenDigest = tokenDigest;
+  if (scopeChanged) {
+    invalidateCacheEpoch();
+  }
 }
 
 /**
@@ -360,7 +523,8 @@ export function resolveSafeMobileAttachmentUrl(attUrl: string, server: string): 
   return resolved.toString();
 }
 
-function setCachedMobileAttachment(key: string, uri: string): void {
+function setCachedMobileAttachment(key: string, uri: string, epoch: number): void {
+  if (epoch !== mobileAttachmentCacheEpoch) return;
   const prev = mobileAttachmentCache.get(key);
   if (prev) {
     mobileAttachmentCacheBytes = Math.max(0, mobileAttachmentCacheBytes - prev.bytes);
@@ -368,7 +532,7 @@ function setCachedMobileAttachment(key: string, uri: string): void {
   }
   const entryBytes = uri.length;
   if (entryBytes > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX_BYTES) return;
-  mobileAttachmentCache.set(key, { uri, bytes: entryBytes });
+  mobileAttachmentCache.set(key, { uri, bytes: entryBytes, epoch });
   mobileAttachmentCacheBytes += entryBytes;
   while (
     mobileAttachmentCache.size > MOBILE_ASSISTANT_ATTACHMENT_CACHE_MAX ||
@@ -387,12 +551,19 @@ function setCachedMobileAttachment(key: string, uri: string): void {
 export function getCachedMobileAssistantAttachmentUri(
   att: AssistantItemAttachment,
   server: string | null | undefined,
+  scope?: MobileAttachmentAuthScope,
 ): string | null {
   if (att.previewUrl) return att.previewUrl;
   if (!att.url || !server) return null;
-  const key = cacheKeyOf(server, att.url);
+  const normSrv = normServerKey(server);
+  if (!normSrv || (activeScopeServer && normSrv !== activeScopeServer)) return null;
+  const viewer = scope?.viewerId !== undefined ? normViewerKey(scope.viewerId) : activeScopeViewerId;
+  if (scope?.viewerId !== undefined && viewer !== activeScopeViewerId) return null;
+  const tokDigest = scope?.token !== undefined ? digestAuthToken(scope.token) : activeScopeTokenDigest;
+  if (tokDigest === null || (activeScopeTokenDigest !== null && tokDigest !== activeScopeTokenDigest)) return null;
+  const key = cacheKeyOf(normSrv, att.url, viewer, tokDigest);
   const hit = mobileAttachmentCache.get(key);
-  if (!hit) return null;
+  if (!hit || hit.epoch !== mobileAttachmentCacheEpoch) return null;
   mobileAttachmentCache.delete(key);
   mobileAttachmentCache.set(key, hit);
   return hit.uri;
@@ -401,42 +572,87 @@ export function getCachedMobileAssistantAttachmentUri(
 export function evictMobileAssistantAttachmentUri(
   att: AssistantItemAttachment,
   server: string | null | undefined,
+  opts?: MobileAttachmentEvictOptions,
 ): void {
   if (!att.url || !server) return;
-  const key = cacheKeyOf(server, att.url);
+  if (opts?.expectedEpoch !== undefined && opts.expectedEpoch !== mobileAttachmentCacheEpoch) return;
+  const normSrv = normServerKey(server);
+  const viewer = opts?.viewerId !== undefined ? normViewerKey(opts.viewerId) : activeScopeViewerId;
+  const tokDigest = opts?.token !== undefined ? digestAuthToken(opts.token) : activeScopeTokenDigest;
+  if (tokDigest === null) return;
+  const key = cacheKeyOf(normSrv, att.url, viewer, tokDigest);
   const existing = mobileAttachmentCache.get(key);
   if (existing) {
+    if (opts?.expectedUri && existing.uri !== opts.expectedUri) return;
     mobileAttachmentCacheBytes = Math.max(0, mobileAttachmentCacheBytes - existing.bytes);
     mobileAttachmentCache.delete(key);
   }
-  mobileAttachmentInFlight.delete(key);
+  // An `<Image onError>` eviction targeting an already-rendered URI MUST NEVER delete a newer in-flight lock.
+  if (!opts?.expectedUri) {
+    const slot = mobileAttachmentInFlight.get(key);
+    if (slot && (opts?.expectedEpoch === undefined || slot.epoch === opts.expectedEpoch)) {
+      mobileAttachmentInFlight.delete(key);
+    }
+  }
 }
 
 export function getMobileAssistantAttachmentCacheStats(): { count: number; bytes: number } {
   return { count: mobileAttachmentCache.size, bytes: mobileAttachmentCacheBytes };
 }
 
+export function getMobileAssistantAttachmentCacheDiagnostics(): {
+  count: number;
+  bytes: number;
+  epoch: number;
+  inFlightCount: number;
+  keys: string[];
+} {
+  return {
+    count: mobileAttachmentCache.size,
+    bytes: mobileAttachmentCacheBytes,
+    epoch: mobileAttachmentCacheEpoch,
+    inFlightCount: mobileAttachmentInFlight.size,
+    keys: [...mobileAttachmentCache.keys()],
+  };
+}
+
 export async function loadMobileAssistantAttachmentUri(
   att: AssistantItemAttachment,
   server: string | null | undefined,
   token: string | null | undefined,
+  scope?: { viewerId?: string | null },
 ): Promise<string | null> {
   if (att.previewUrl) return att.previewUrl;
   if (!att.url || !server) return null;
   const fullUrl = resolveSafeMobileAttachmentUrl(att.url, server);
   if (!fullUrl) return null;
-  const key = cacheKeyOf(server, att.url);
-  const cached = getCachedMobileAssistantAttachmentUri(att, server);
+  const normSrv = normServerKey(server);
+  const viewer = scope?.viewerId !== undefined ? normViewerKey(scope.viewerId) : activeScopeViewerId;
+  const tokDigest = digestAuthToken(token);
+  reconcileActiveScope(normSrv, viewer, tokDigest);
+
+  const key = cacheKeyOf(normSrv, att.url, viewer, tokDigest);
+  const cached = getCachedMobileAssistantAttachmentUri(att, normSrv, { viewerId: viewer, token });
   if (cached) return cached;
 
   const inflight = mobileAttachmentInFlight.get(key);
-  if (inflight) return inflight;
+  if (inflight && inflight.epoch === mobileAttachmentCacheEpoch) return inflight.promise;
+
+  const myEpoch = mobileAttachmentCacheEpoch;
+  const slot: InFlightMobileAttachmentSlot = { key, epoch: myEpoch, promise: Promise.resolve(null) };
+  const isStale = () => mobileAttachmentCacheEpoch !== myEpoch || mobileAttachmentInFlight.get(key) !== slot;
 
   const promise = (async (): Promise<string | null> => {
     try {
-      const headers: Record<string, string> = {};
+      // Force HTTP/OS cache revalidation on private Relay attachment/media GETs so legacy
+      // `private, max-age=86400, immutable` responses cannot survive viewer switch or logout.
+      const headers: Record<string, string> = {
+        "Cache-Control": "no-cache, no-store",
+        Pragma: "no-cache",
+      };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch(fullUrl, { headers });
+      const res = await fetch(fullUrl, { headers, cache: "no-store", redirect: "manual" });
+      if (isStale()) return null;
       if (!res.ok) return null;
       const contentType = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
       const isMediaAssetUrl = fullUrl.includes(`${ASSISTANT_MEDIA_PREFIX}/`);
@@ -452,33 +668,39 @@ export async function loadMobileAssistantAttachmentUri(
       let uri: string | null = null;
       if (typeof FileReader === "function" && typeof res.blob === "function") {
         const blob = await res.blob();
+        if (isStale()) return null;
         if (blob && blob.size > 0) {
           uri = await readBlobAsDataUrl(blob, contentType);
         }
       }
       if (!uri) {
         const arrBuf = await res.arrayBuffer();
+        if (isStale()) return null;
         const bytes = new Uint8Array(arrBuf);
         if (bytes.length === 0) return null;
         uri = `data:${contentType};base64,${bytesToBase64(bytes)}`;
       }
-      setCachedMobileAttachment(key, uri);
+      if (isStale()) return null;
+      setCachedMobileAttachment(key, uri, myEpoch);
       return uri;
     } catch {
       return null;
     } finally {
-      mobileAttachmentInFlight.delete(key);
+      // Strictly identity-checked lock release: a delayed request A MUST NEVER delete a newer slot B.
+      if (mobileAttachmentInFlight.get(key) === slot) {
+        mobileAttachmentInFlight.delete(key);
+      }
     }
   })();
 
-  mobileAttachmentInFlight.set(key, promise);
+  slot.promise = promise;
+  mobileAttachmentInFlight.set(key, slot);
   return promise;
 }
 
 export function clearMobileAssistantAttachmentCache(): void {
-  mobileAttachmentCache.clear();
-  mobileAttachmentCacheBytes = 0;
-  mobileAttachmentInFlight.clear();
+  activeScopeTokenDigest = null;
+  invalidateCacheEpoch();
 }
 
 /**
@@ -490,6 +712,7 @@ export async function requestMobileMediaSignedUrl(
   att: AssistantItemAttachment,
   server: string | null | undefined,
   token: string | null | undefined,
+  scope?: { viewerId?: string | null },
 ): Promise<string | null> {
   if (!att.url || !server) return null;
   const fullUrl = resolveSafeMobileAttachmentUrl(att.url, server);
@@ -503,23 +726,34 @@ export async function requestMobileMediaSignedUrl(
   if (!parsedAsset.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) {
     return null;
   }
+  const normSrv = normServerKey(server);
+  const viewer = scope?.viewerId !== undefined ? normViewerKey(scope.viewerId) : activeScopeViewerId;
+  reconcileActiveScope(normSrv, viewer, digestAuthToken(token));
+  const myEpoch = mobileAttachmentCacheEpoch;
   const ticketEndpoint = `${parsedAsset.origin}${parsedAsset.pathname.replace(/\/+$/, "")}/ticket`;
   try {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
-    const res = await fetch(ticketEndpoint, { method: "POST", headers });
+    const res = await fetch(ticketEndpoint, { method: "POST", headers, redirect: "manual" });
+    if (mobileAttachmentCacheEpoch !== myEpoch) return null;
     if (!res.ok) return null;
-    const body = (await res.json().catch(() => null)) as { url?: unknown } | null;
+    const body = (await res.json().catch(() => null)) as { url?: unknown; expiresAt?: unknown } | null;
+    if (mobileAttachmentCacheEpoch !== myEpoch) return null;
     if (!body || typeof body.url !== "string" || !body.url.trim()) return null;
-    const base = server.trim().replace(/\/+$/, "");
+    if (typeof body.expiresAt === "number" && Number.isFinite(body.expiresAt) && body.expiresAt <= Date.now()) {
+      return null;
+    }
+    const base = normSrv;
     const rawSigned =
       body.url.startsWith("http://") || body.url.startsWith("https://")
         ? body.url
         : `${base}${body.url.startsWith("/") ? body.url : `/${body.url}`}`;
     const signedUrl = new URL(rawSigned);
     if (signedUrl.origin !== parsedAsset.origin) return null;
-    if (!signedUrl.pathname.includes(`${ASSISTANT_MEDIA_PREFIX}/`)) return null;
-    if (!signedUrl.searchParams.get("t")) return null;
+    if (signedUrl.pathname.replace(/\/+$/, "") !== parsedAsset.pathname.replace(/\/+$/, "")) return null;
+    const ticketParam = signedUrl.searchParams.get("t");
+    if (!ticketParam || !ticketParam.trim()) return null;
+    if (token && signedUrl.toString().includes(token)) return null;
     return signedUrl.toString();
   } catch {
     return null;

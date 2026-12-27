@@ -296,14 +296,14 @@ export function mdStyles(p: Palette, scale: number) {
 }
 
 function makeMdStyles(p: Palette, scale: number) {
-  const base = 15.5 * scale;
+  const base = 16 * scale;
   return {
-    body: { color: p.ink, fontFamily: fonts.body, fontSize: base, lineHeight: base * 1.55 },
+    body: { color: p.ink, fontFamily: fonts.body, fontSize: base, lineHeight: 24 * scale },
     strong: { fontFamily: fonts.bodyBold, fontWeight: "700" as const },
     em: { fontStyle: "italic" as const },
-    heading1: { fontFamily: fonts.cute, fontSize: base * 1.4, lineHeight: base * 1.9, color: p.ink },
-    heading2: { fontFamily: fonts.cute, fontSize: base * 1.25, lineHeight: base * 1.7, color: p.ink },
-    heading3: { fontFamily: fonts.bodyBold, fontSize: base * 1.1, color: p.ink },
+    heading1: { fontFamily: fonts.bodyBold, fontSize: base * 1.32, lineHeight: base * 1.72, color: p.ink },
+    heading2: { fontFamily: fonts.bodyBold, fontSize: base * 1.18, lineHeight: base * 1.58, color: p.ink },
+    heading3: { fontFamily: fonts.bodyBold, fontSize: base * 1.08, lineHeight: base * 1.48, color: p.ink },
     link: { color: p.accentText },
     bullet_list_icon: { color: p.accentText, marginTop: 1 },
     ordered_list_icon: { color: p.accentText },
@@ -858,10 +858,10 @@ const UserBubble = memo(function UserBubble({
   }, [classified.images, pictures?.length]);
 
   return (
-    <View style={{ alignItems: "flex-end", paddingLeft: 48, gap: space.xs }}>
+    <View style={{ alignItems: "flex-end", gap: space.xs }}>
       {shown.text ? (
-        <View style={{ backgroundColor: p.bubble, borderRadius: radius.card, borderBottomRightRadius: radius.xs, paddingHorizontal: space.lg, paddingVertical: space.md, gap: isLong ? 6 : 0 }}>
-          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 15.5 * scale * 1.5 }}>
+        <View style={{ maxWidth: "78%", backgroundColor: p.bubble, borderRadius: 20, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 10, gap: isLong ? 6 : 0 }}>
+          <Text selectable style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>
             {displayText}
           </Text>
           {isLong ? (
@@ -1610,18 +1610,18 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
         >
           <View
             style={{
-              width: 22,
-              height: 22,
-              borderRadius: 7,
-              backgroundColor: failed ? p.errorContainer : meta.bg,
+              width: 20,
+              height: 20,
+              borderRadius: 6,
+              backgroundColor: failed ? p.errorContainer : pending ? p.accentContainer : "transparent",
               alignItems: "center",
               justifyContent: "center",
               flexShrink: 0,
             }}
           >
-            <MaterialCommunityIcons name={meta.icon} size={13} color={failed ? p.error : meta.fg} />
+            <MaterialCommunityIcons name={meta.icon} size={14} color={failed ? p.error : pending ? p.accentText : p.muted} />
           </View>
-          <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : p.ink, fontSize: 12.5, flexShrink: 0 }}>
+          <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : pending ? p.ink : p.muted, fontSize: 12.5, flexShrink: 0 }}>
             {meta.label}
           </Text>
           <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
@@ -1633,15 +1633,7 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
             <MaterialCommunityIcons name="alert-circle" size={14} color={p.error} />
           ) : orphaned ? (
             <MaterialCommunityIcons name="minus-circle-outline" size={14} color={p.faint} />
-          ) : (
-            <CuteIcon
-              name="done"
-              size={13}
-              color={statusColors("working", p).fg}
-              fill={p.dark ? "transparent" : statusColors("working", p).bg}
-              strokeWidth={2.4}
-            />
-          )}
+          ) : null}
           <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
         </Pressable>
         {fileTarget && subs?.onOpenFile ? (
@@ -3731,7 +3723,7 @@ function SessionChatView({
           message={`对话太长，只载入了最近约 ${JUMP_CAP} 条，这里是已载入部分的开头`}
           tone="info"
           duration={2800}
-          bottom={24}
+          bottom={bottomInset + 64}
           onDismiss={() => setCapped(false)}
         />
         <MobileLightboxModal

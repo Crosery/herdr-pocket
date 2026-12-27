@@ -11,8 +11,10 @@ import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
 import { harnessLook } from "../lib/harness";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { Card, HarnessAvatar, StatusPill } from "./ui";
+import { MobileStatusCornerBadge } from "./MobileSessionRow";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
-import { useLive, type LinkStatus } from "../lib/store";
+import { resolveMobileAgentStatusKey } from "../lib/mobileUiHelpers";
+import { useLive, useSettings, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
 import { sameAgentRowFields } from "../lib/mobileRenderStability";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
@@ -104,16 +106,18 @@ function sameRow(a: AgentRowProps, b: AgentRowProps): boolean {
 
 export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, plainTitle, lastInSection, onLongPress }: AgentRowProps) {
   const p = usePalette();
+  const textScale = useSettings((s) => s.textScale);
+  const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
   const sp = agentSpace(agent);
   const sub = [
     !plainTitle ? sp : null,
-    harnessLook(agent.harness, agent.isShell).label,
     deviceName,
-    agent.turn ? `第 ${agent.turn} 轮` : null,
+    agent.preview?.trim() || harnessLook(agent.harness, agent.isShell).label,
   ]
     .filter(Boolean)
     .join(" · ");
   const effStatus = effectiveAgentStatus(agent);
+  const statusKey = resolveMobileAgentStatusKey(agent, !offline);
   const title = agentTitle(agent);
   const rawStatusText = agentStatusLabel(agent);
   const statusText =
@@ -139,18 +143,21 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
       accessibilityLabel={`${title}，${harnessLook(agent.harness, agent.isShell).label}，${offline ? "电脑离线" : agentStatusLabel(agent)}${onLongPress ? "，长按有更多操作" : ""}`}
       style={({ pressed }) => ({
         flexDirection: "row",
-        alignItems: "center",
-        paddingVertical: 13,
-        paddingHorizontal: space.xs,
-        gap: 11,
-        minHeight: 62,
+        alignItems: "flex-start",
+        paddingVertical: Math.round(13 * Math.max(1, scale * 0.96)),
+        paddingHorizontal: 16,
+        gap: 12,
+        minHeight: Math.round(66 * Math.max(1, scale)),
         backgroundColor: pressed ? p.surface2 : "transparent",
         borderBottomWidth: lastInSection ? 0 : StyleSheet.hairlineWidth,
         borderBottomColor: p.divider,
         opacity: offline ? 0.65 : 1,
       })}
     >
-      <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={34} />
+      <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center", marginTop: 2 }}>
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={34} />
+        <MobileStatusCornerBadge status={statusKey} palette={p} />
+      </View>
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
           <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15.5, color: offline ? p.muted : p.ink }}>

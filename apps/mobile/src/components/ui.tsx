@@ -760,9 +760,9 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
         style={{
           flex: 1,
           minWidth: 0,
-          fontFamily: fonts.cute,
-          fontSize: width < 360 ? 17.5 : 19,
-          lineHeight: 26,
+          fontFamily: fonts.bodyBold,
+          fontSize: width < 360 ? 17 : 18,
+          lineHeight: 24,
           color: p.ink,
         }}
       >

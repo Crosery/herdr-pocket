@@ -108,7 +108,8 @@ export function ExperimentalTabBar(
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const remoteNeedsYouTotal = useMobileBotCollaboration((s) => s.needsYou?.total ?? null);
 
-  if (Platform.OS === "android" && keyboardOpen) return null;
+  // Hide floating tab bar on BOTH iOS and Android while keyboard is open so it never collides with composer.
+  if (keyboardOpen) return null;
   if (isTabBarHiddenByDescriptor(props)) return null;
 
   const metrics = computeV3TabBarMetrics(insets.bottom);
