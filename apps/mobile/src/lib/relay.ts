@@ -43,6 +43,7 @@ import * as updateMod from "./update";
 import * as assistantMod from "./assistant";
 import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
 import { onLinkBack } from "./assistantConfig";
+import { notifyMobileBotRoomChanged, resetMobileBotRoomLiveSync } from "./mobileBotRoomLiveSync";
 import { applog } from "./applog";
 import {
   DirectError,
@@ -1098,13 +1099,9 @@ class SocketLink implements Link {
       case "assistant_memories":
         void import("./assistantConfig").then((m) => m.onAssistantMemoriesFrame?.(f)).catch(() => {});
         break;
-      case "tea_message":
-      case "tea_room_update":
-      case "tea_event":
-        assistantMod.onAssistantFrame(f);
-        break;
+      case "bot_room_changed": notifyMobileBotRoomChanged(f.roomId); break;
       default:
-        // Viewers never execute rpc; unknown frames are ignored (forward compatible).
+        // Viewers never execute rpc; unknown frames (including tea_*) forward to assistantMod.
         assistantMod.onAssistantFrame(f);
         break;
     }
@@ -1795,7 +1792,7 @@ export function stopLink() {
   current = null;
   currentServerUrl = null;
   currentAuthToken = null;
-  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); useLive.getState().reset();
+  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); resetMobileBotRoomLiveSync(); useLive.getState().reset();
 }
 
 setMobileUiStateSyncTransport({

@@ -10,6 +10,12 @@ import {
   type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type Device,
   type NeedsYouItem as ProtocolNeedsYouItem, type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency, type ProjectBotOverviewSnapshot,
 } from "@herdr-pocket/protocol";
+import {
+  EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES, applyMobileBotRoomLiveReplies, beginMobileBotRoomHistoryFetch, beginMobileBotRoomLiveFetch,
+  clearMobileBotRoomLiveReplies, getMobileBotRoomLinkDisconnectGen, getMobileBotRoomLiveSubGen, getMobileBotRoomLiveSyncEpoch,
+  notifyMobileBotRoomChanged, registerMobileBotRoomLiveRefresher, resetMobileBotRoomLiveSync, subscribeOpenMobileBotRoom,
+  useMobileBotRoomLive, type BotRoomLiveReply,
+} from "./mobileBotRoomLiveSync";
 import { loadToken } from "./auth";
 import { agentSpace, agentTitle } from "./format";
 import { isMockServer } from "./mock";
@@ -24,8 +30,12 @@ export const BOT_HANDOFFS_API_PATH = BOT_HANDOFFS_API_PREFIX;
 export const MOBILE_BOT_ROOM_POLL_INTERVAL_MS = 1_500;
 /** Upper bound on poll cycles per turn so stalled handoffs cannot poll indefinitely. */
 export const MOBILE_BOT_ROOM_POLL_MAX_CYCLES = 20;
-export { ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX };
-export type { BotHandoffRecord, BotRoleKind, BotRoomReplyMode, BotTemplateId, NeedsYouOverview, NeedsYouSource, NeedsYouUrgency };
+export {
+  ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX,
+  EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES, clearMobileBotRoomLiveReplies, notifyMobileBotRoomChanged,
+  resetMobileBotRoomLiveSync, subscribeOpenMobileBotRoom, useMobileBotRoomLive,
+};
+export type { BotHandoffRecord, BotRoleKind, BotRoomLiveReply, BotRoomReplyMode, BotTemplateId, NeedsYouOverview, NeedsYouSource, NeedsYouUrgency };
 
 const REQUEST_TIMEOUT_MS = 10_000;
 /** Relay direct-message `requestId` maximum length contract. */
@@ -51,21 +61,11 @@ export const MOBILE_BOT_ROOM_BUSY_MESSAGE = "该助理正在回复上一条消�
 export const MOBILE_BOT_ROOM_CONFLICT_MESSAGE = "请求标识冲突，请刷新或重新发送";
 
 export class MobileBotRoomBusyError extends Error {
-  readonly code = "busy" as const;
-  readonly httpStatus = 409 as const;
-  readonly activeRunId?: string;
-  constructor(activeRunId?: string, message = MOBILE_BOT_ROOM_BUSY_MESSAGE) {
-    super(message);
-    this.name = "MobileBotRoomBusyError";
-    if (activeRunId) this.activeRunId = activeRunId;
-  }
+  readonly code = "busy" as const; readonly httpStatus = 409 as const; readonly activeRunId?: string;
+  constructor(activeRunId?: string, message = MOBILE_BOT_ROOM_BUSY_MESSAGE) { super(message); this.name = "MobileBotRoomBusyError"; if (activeRunId) this.activeRunId = activeRunId; }
 }
-
 export type MobileBotRoomHttpError = Error & { code: string; httpStatus: number };
-
-function createMobileBotRoomHttpError(httpStatus: number, code: string, message: string): MobileBotRoomHttpError {
-  return Object.assign(new Error(message), { code, httpStatus });
-}
+const createMobileBotRoomHttpError = (httpStatus: number, code: string, message: string): MobileBotRoomHttpError => Object.assign(new Error(message), { code, httpStatus });
 
 export function isMobileBotRoomBusyError(err: unknown): err is MobileBotRoomBusyError {
   if (err instanceof MobileBotRoomBusyError) return true;
@@ -159,17 +159,10 @@ const asRec = (v: unknown): Record<string, unknown> | null => (v && typeof v ===
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const finite = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
-function parseMobileBotRoom409Body(
-  json: unknown,
-): { isBusy: true; activeRunId?: string } | { isBusy: false; code: string; message: string } {
-  const rec = asRec(json);
-  const errObj = asRec(rec?.error);
-  const activeRunId = str(rec?.activeRunId) || str(errObj?.activeRunId) || undefined;
-  const isBusy = rec?.error === "busy" || errObj?.code === "busy" || Boolean(activeRunId);
-  if (isBusy) return { isBusy: true, ...(activeRunId ? { activeRunId } : {}) };
-  const code = str(errObj?.code) || "conflict";
-  const message = str(errObj?.message) || str(rec?.error) || MOBILE_BOT_ROOM_CONFLICT_MESSAGE;
-  return { isBusy: false, code, message };
+function parseMobileBotRoom409Body(json: unknown): { isBusy: true; activeRunId?: string } | { isBusy: false; code: string; message: string } {
+  const rec = asRec(json), errObj = asRec(rec?.error), activeRunId = str(rec?.activeRunId) || str(errObj?.activeRunId) || undefined;
+  if (rec?.error === "busy" || errObj?.code === "busy" || Boolean(activeRunId)) return { isBusy: true, ...(activeRunId ? { activeRunId } : {}) };
+  return { isBusy: false, code: str(errObj?.code) || "conflict", message: str(errObj?.message) || str(rec?.error) || MOBILE_BOT_ROOM_CONFLICT_MESSAGE };
 }
 
 export function normalizeBotRoomReplyMode(raw: unknown): BotRoomReplyMode { return raw === "all" || raw === "mentions" ? raw : "lead"; }
@@ -361,6 +354,7 @@ export const useMobileBotCollaboration = create<MobileBotCollaborationState>()((
     for (const stop of activeRoomSyncStops.values()) stop();
     activeRoomSyncStops.clear(); deletedRoomIds.clear(); deletedRoomAtSeq.clear(); roomGenerations.clear();
     pendingRoomTargets.clear(); roomMetadataFetchSeq.clear(); roomCreatedAtFetchSeq.clear();
+    resetMobileBotRoomLiveSync();
     set({ ...INITIAL });
   },
 }));
@@ -451,7 +445,9 @@ export async function loadMobileBotRooms(opts?: BotCollaborationClientOptions): 
         .map((r) => {
           returnedIds.add(r.roomId);
           if ((startGens.get(r.roomId) ?? 0) !== roomGen(r.roomId)) return prevById.get(r.roomId) ?? r;
-          return mergeMobileRoomMetadata(prevById.get(r.roomId), r, listReqSeq);
+          const merged = mergeMobileRoomMetadata(prevById.get(r.roomId), r, listReqSeq);
+          applyMobileBotRoomLiveReplies({ ...merged, messages: s.messagesByRoom[merged.roomId] ?? [] }, undefined, { requireOpen: true });
+          return merged;
         });
       const preserved = s.rooms.filter((r) => {
         if (returnedIds.has(r.roomId) || deletedRoomIds.has(r.roomId)) return false;
@@ -495,15 +491,15 @@ export async function openDirectMobileBotRoom(botId: string, opts?: BotCollabora
     }));
     return room;
   }
-  const reqSeq = nextRoomFetchSeq();
-  let res: { status: number; ok: boolean; data: { room?: unknown; messages?: unknown[]; hasMore?: boolean; nextBeforeSequence?: number; error?: { code?: string; message?: string } | string } | null };
+  const reqSeq = nextRoomFetchSeq(), capturedLiveEpoch = getMobileBotRoomLiveSyncEpoch(), capturedDisconnectGen = getMobileBotRoomLinkDisconnectGen();
+  let res: { status: number; ok: boolean; data: { room?: unknown; messages?: unknown[]; liveReplies?: unknown; hasMore?: boolean; nextBeforeSequence?: number; error?: { code?: string; message?: string } | string } | null };
   try {
     res = await collabRequest(`${BOT_ROOMS_API_PATH}/direct`, { method: "POST", body: { botId: cleanBotId } }, opts);
   } catch (err) {
     if (isStaleSession(epoch)) return null;
     throw err;
   }
-  if (isStaleSession(epoch)) return null;
+  if (isStaleSession(epoch) || capturedDisconnectGen !== getMobileBotRoomLinkDisconnectGen()) return null;
   if (!res.ok) {
     const errObj = asRec(res.data?.error);
     const code = str(errObj?.code) || (res.status === 404 ? "not_found" : "internal");
@@ -525,19 +521,21 @@ export async function openDirectMobileBotRoom(botId: string, opts?: BotCollabora
   const isActiveIntent = openSeq === activeOpenSeq;
   let resolvedRoom: BotRoomRecord | null = null;
   useMobileBotCollaboration.setState((s) => {
-    if (isStaleSession(epoch) || isDeletedAtOrAfter(roomId, reqSeq)) return s;
+    if (isStaleSession(epoch) || capturedDisconnectGen !== getMobileBotRoomLinkDisconnectGen() || isDeletedAtOrAfter(roomId, reqSeq)) return s;
     const existing = s.rooms.find((x) => x.roomId === roomId);
     const staleMeta = isStaleMobileRoomMetadata(existing, incomingCandidate, reqSeq);
     const nextRoom = staleMeta && existing ? existing : (recordRoomMetaSeq(roomId, reqSeq), recordRoomCreatedSeq(roomId, reqSeq), mergeMobileRoomMetadata(existing, incomingCandidate, reqSeq));
     resolvedRoom = nextRoom;
+    const prevMsgs = s.messagesByRoom[roomId] ?? [];
+    const mergedMsgs = staleMeta ? mergeMobileRoomMessages(incomingMsgs, prevMsgs) : mergeMobileRoomMessages(prevMsgs, incomingMsgs);
+    const directIncomingLive = !staleMeta && Object.prototype.hasOwnProperty.call(res.data ?? {}, "liveReplies") ? res.data?.liveReplies : undefined;
+    applyMobileBotRoomLiveReplies({ ...nextRoom, messages: mergedMsgs }, directIncomingLive, { requireOpen: true, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
     const nextRooms = existing
       ? (isActiveIntent ? [nextRoom, ...s.rooms.filter((x) => x.roomId !== roomId)] : s.rooms.map((x) => (x.roomId === roomId ? nextRoom : x)))
       : (isActiveIntent ? [nextRoom, ...s.rooms] : [...s.rooms, nextRoom]);
-    const prevMsgs = s.messagesByRoom[roomId] ?? [];
-    const mergedMsgs = staleMeta ? mergeMobileRoomMessages(incomingMsgs, prevMsgs) : mergeMobileRoomMessages(prevMsgs, incomingMsgs);
     return { rooms: nextRooms, messagesByRoom: { ...s.messagesByRoom, [roomId]: mergedMsgs }, ...(isActiveIntent ? { activeRoomId: roomId, error: null } : {}) };
   });
-  return isStaleSession(epoch) || !isActiveIntent ? null : resolvedRoom;
+  return isStaleSession(epoch) || capturedDisconnectGen !== getMobileBotRoomLinkDisconnectGen() || !isActiveIntent ? null : resolvedRoom;
 }
 
 export async function loadMobileBotRoomMessages(roomId: string, opts?: BotCollaborationClientOptions): Promise<BotRoomMessage[]> {
@@ -545,21 +543,25 @@ export async function loadMobileBotRoomMessages(roomId: string, opts?: BotCollab
   if (deletedRoomIds.has(roomId)) return [];
   const server = opts?.server ?? useSettings.getState().server;
   if (!server || isMockServer(server)) return useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? [];
-  const capturedGen = roomGen(roomId), reqSeq = nextRoomFetchSeq(), qs = new URLSearchParams();
+  const capturedGen = roomGen(roomId), capturedSubGen = getMobileBotRoomLiveSubGen(roomId);
+  const capturedLiveEpoch = getMobileBotRoomLiveSyncEpoch(), capturedDisconnectGen = getMobileBotRoomLinkDisconnectGen();
+  const isFencedLoad = (): boolean => isStaleRoom(roomId, capturedGen, epoch) || capturedLiveEpoch !== getMobileBotRoomLiveSyncEpoch() || capturedDisconnectGen !== getMobileBotRoomLinkDisconnectGen() || capturedSubGen !== getMobileBotRoomLiveSubGen(roomId);
+  const reqSeq = nextRoomFetchSeq(), qs = new URLSearchParams(), isHistory = typeof opts?.beforeSequence === "number" && Number.isFinite(opts.beforeSequence) && opts.beforeSequence > 0;
   if (typeof opts?.afterSequence === "number" && Number.isFinite(opts.afterSequence) && opts.afterSequence >= 0) qs.set("afterSequence", String(Math.trunc(opts.afterSequence)));
-  if (typeof opts?.beforeSequence === "number" && Number.isFinite(opts.beforeSequence) && opts.beforeSequence > 0) qs.set("beforeSequence", String(Math.trunc(opts.beforeSequence)));
+  if (isHistory) qs.set("beforeSequence", String(Math.trunc(opts!.beforeSequence!)));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const endFlight = isHistory ? beginMobileBotRoomHistoryFetch(roomId) : beginMobileBotRoomLiveFetch(roomId);
   try {
-    const res = await collabRequest<{ rooms?: unknown[]; room?: unknown; messages?: unknown[]; hasMore?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number }>(
+    const res = await collabRequest<{ rooms?: unknown[]; room?: unknown; messages?: unknown[]; liveReplies?: unknown; hasMore?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number }>(
       `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages${suffix}`, { method: "GET" }, opts,
     );
-    if (isStaleSession(epoch)) return [];
-    if (!res.ok || !res.data || isStaleRoom(roomId, capturedGen, epoch)) return deletedRoomIds.has(roomId) ? [] : (useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? []);
+    if (isFencedLoad()) return deletedRoomIds.has(roomId) || isStaleSession(epoch) ? [] : (useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? []);
+    if (!res.ok || !res.data) return deletedRoomIds.has(roomId) ? [] : (useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? []);
     const parsedRoom = normalizeBotRoom(res.data.room), incoming = (Array.isArray(res.data.messages) ? res.data.messages : []).map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
     const parsedRooms = Array.isArray(res.data.rooms) ? res.data.rooms.map(normalizeBotRoom).filter((r): r is BotRoomRecord => r !== null && !deletedRoomIds.has(r.roomId)) : null;
-    const isAfterOnly = opts?.afterSequence !== undefined && opts?.beforeSequence === undefined;
+    const isAfterOnly = opts?.afterSequence !== undefined && !isHistory;
     useMobileBotCollaboration.setState((s) => {
-      if (isStaleRoom(roomId, capturedGen, epoch)) return s;
+      if (isFencedLoad()) return s;
       const prevById = new Map(s.rooms.map((r) => [r.roomId, r]));
       const prevRoom = prevById.get(roomId);
       const staleTarget = Boolean(parsedRoom && isStaleMobileRoomMetadata(prevRoom, parsedRoom, reqSeq));
@@ -568,6 +570,7 @@ export async function loadMobileBotRoomMessages(roomId: string, opts?: BotCollab
         : (s.messagesByRoom[roomId] ?? []);
       const baseRooms = parsedRooms ? parsedRooms.map((r) => mergeMobileRoomMetadata(prevById.get(r.roomId), r, reqSeq)) : s.rooms;
       if (staleTarget && prevRoom) {
+        applyMobileBotRoomLiveReplies({ ...prevRoom, messages: mergedMsgs }, undefined, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
         const rooms = baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? prevRoom : r)) : [prevRoom, ...baseRooms];
         return { rooms, messagesByRoom: { ...s.messagesByRoom, [roomId]: mergedMsgs }, error: null };
       }
@@ -582,15 +585,22 @@ export async function loadMobileBotRoomMessages(roomId: string, opts?: BotCollab
       const nextTarget = mergedTarget
         ? { ...mergedTarget, ...pageMeta, ...(resolvedDone && asRec(res.data?.room)?.busy === undefined ? { busy: false } : {}) }
         : undefined;
+      if (nextTarget) applyMobileBotRoomLiveReplies({ ...nextTarget, messages: mergedMsgs }, isHistory ? undefined : res.data?.liveReplies, { requireOpen: true, capturedSubGen, capturedEpoch: capturedLiveEpoch, capturedDisconnectGen });
       const rooms = nextTarget ? (baseRooms.some((r) => r.roomId === roomId) ? baseRooms.map((r) => (r.roomId === roomId ? nextTarget : r)) : [nextTarget, ...baseRooms]) : baseRooms;
       return { rooms, messagesByRoom: { ...s.messagesByRoom, [roomId]: mergedMsgs }, error: null };
     });
     return isStaleSession(epoch) ? [] : (useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? []);
   } catch {
     return isStaleSession(epoch) || deletedRoomIds.has(roomId) ? [] : (useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? []);
-  }
+  } finally { endFlight(); }
 }
 export const loadMobileBotRoomDetail = loadMobileBotRoomMessages;
+
+registerMobileBotRoomLiveRefresher(async (roomId: string) => {
+  const st = useMobileBotCollaboration.getState(), curRoom = st.rooms.find((r) => r.roomId === roomId);
+  const maxSeq = (st.messagesByRoom[roomId] ?? []).reduce((mx, m) => Math.max(mx, m.sequence ?? 0), curRoom?.nextAfterSequence ?? 0);
+  await loadMobileBotRoomMessages(roomId, maxSeq > 0 ? { afterSequence: maxSeq } : undefined);
+});
 
 export function startMobileBotRoomMessageSync(roomId: string, opts?: BotCollaborationClientOptions & { intervalMs?: number; maxCycles?: number }): () => void {
   activeRoomSyncStops.get(roomId)?.();
@@ -655,6 +665,7 @@ export async function deleteMobileBotRoom(roomId: string, opts?: BotCollaboratio
   const delSeq = nextRoomFetchSeq();
   deletedRoomIds.add(roomId); deletedRoomAtSeq.set(roomId, delSeq); bumpRoomGen(roomId); pendingRoomTargets.delete(roomId);
   roomMetadataFetchSeq.delete(roomId); roomCreatedAtFetchSeq.delete(roomId); activeRoomSyncStops.get(roomId)?.();
+  clearMobileBotRoomLiveReplies(roomId);
   useMobileBotCollaboration.setState((s) => {
     if (isStaleSession(epoch)) return s;
     const messagesByRoom = { ...s.messagesByRoom };
@@ -712,8 +723,10 @@ export async function sendMobileBotRoomMessage(roomId: string, text: string, opt
       const nextRoom = mergedRoom
         ? { ...mergedRoom, ...(!stopped && activeHandoffs > 0 && asRec(res.data?.room)?.busy === undefined ? { busy: true } : {}) }
         : null;
+      const nextMsgs = mergeMobileRoomMessages(base, incoming);
+      if (nextRoom) applyMobileBotRoomLiveReplies({ ...nextRoom, messages: nextMsgs }, undefined, { requireOpen: true });
       return {
-        messagesByRoom: { ...s.messagesByRoom, [roomId]: mergeMobileRoomMessages(base, incoming) },
+        messagesByRoom: { ...s.messagesByRoom, [roomId]: nextMsgs },
         ...(nextRoom ? { rooms: s.rooms.map((r) => (r.roomId === nextRoom.roomId ? nextRoom : r)) } : {}),
       };
     });
@@ -740,7 +753,7 @@ export async function stopMobileBotRoom(roomId: string, opts?: BotCollaborationC
   const capturedGen = roomGen(roomId), reqSeq = nextRoomFetchSeq();
   const server = opts?.server ?? useSettings.getState().server;
   if (!server || isMockServer(server)) {
-    pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.();
+    pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.(); clearMobileBotRoomLiveReplies(roomId);
     return null;
   }
   const res = await collabRequest<{ ok?: boolean; room?: unknown }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/stop`, { method: "POST", body: {} }, opts);
@@ -751,7 +764,7 @@ export async function stopMobileBotRoom(roomId: string, opts?: BotCollaborationC
   const curRoom = useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === roomId);
   const staleStop = updatedRoom ? isStaleMobileRoomMetadata(curRoom, updatedRoom, reqSeq) : reqSeq < (roomMetadataFetchSeq.get(roomId) ?? 0);
   if (staleStop) return curRoom ?? null;
-  pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.();
+  pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.(); clearMobileBotRoomLiveReplies(roomId);
   recordRoomMetaSeq(roomId, reqSeq);
   useMobileBotCollaboration.setState((s) => (isStaleRoom(roomId, capturedGen, epoch) ? s : {
     sendingRoomId: s.sendingRoomId === roomId ? null : s.sendingRoomId,
