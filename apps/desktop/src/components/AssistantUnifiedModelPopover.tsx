@@ -464,8 +464,8 @@ export function AssistantUnifiedModelPopover({
                       >
                         <VendorIcon harness={hit.harness.id} isShell={false} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{hit.modelLabel}</span>
-                          <span className="v3-ump-row-detail truncate">{hit.detail}</span>
+                          <span className="v3-ump-row-title truncate" title={hit.modelId && hit.modelId !== hit.modelLabel ? `${hit.modelLabel} (${hit.modelId})` : hit.modelLabel}>{hit.modelLabel}</span>
+                          <span className="v3-ump-row-detail truncate" title={hit.detail}>{hit.detail}</span>
                         </span>
                         <span className="v3-ump-row-check">
                           {checked ? <Check size={13.5} /> : null}
@@ -509,8 +509,8 @@ export function AssistantUnifiedModelPopover({
                       >
                         <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.model)}</span>
-                          <span className="v3-ump-row-detail truncate">{m.provider}</span>
+                          <span className="v3-ump-row-title truncate" title={m.model}>{formatUserModelDisplayName(m.model)}</span>
+                          <span className="v3-ump-row-detail truncate" title={m.provider}>{m.provider}</span>
                         </span>
                         <span className="v3-ump-row-check">
                           {checked ? <Check size={13.5} /> : null}
@@ -540,8 +540,8 @@ export function AssistantUnifiedModelPopover({
                       >
                         <VendorIcon harness={a.harness || "agent"} isShell={false} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{a.title || a.localId}</span>
-                          <span className="v3-ump-row-detail truncate">{hostName}</span>
+                          <span className="v3-ump-row-title truncate" title={a.title || a.localId}>{a.title || a.localId}</span>
+                          <span className="v3-ump-row-detail truncate" title={hostName}>{hostName}</span>
                         </span>
                         <span className="v3-ump-row-check">
                           {checked ? <Check size={13.5} /> : null}
@@ -685,8 +685,8 @@ export function AssistantUnifiedModelPopover({
                       >
                         <ModelBrandIcon model={m.id} provider={activePaneHarness.id} size={14} />
                         <span className="v3-ump-row-main">
-                          <span className="v3-ump-row-title truncate">{m.label || m.id}</span>
-                          {m.detail ? <span className="v3-ump-row-detail truncate">{m.detail}</span> : null}
+                          <span className="v3-ump-row-title truncate" title={m.id !== (m.label || m.id) ? `${m.label || m.id} (${m.id})` : (m.label || m.id)}>{m.label || m.id}</span>
+                          {m.detail ? <span className="v3-ump-row-detail truncate" title={m.detail}>{m.detail}</span> : null}
                         </span>
                         <span className="v3-ump-row-check">
                           {checked ? <Check size={13.5} /> : null}
@@ -740,8 +740,8 @@ export function AssistantUnifiedModelPopover({
                     >
                       <ModelBrandIcon model={m.model} provider={m.provider} size={14} />
                       <span className="v3-ump-row-main">
-                        <span className="v3-ump-row-title truncate">{formatUserModelDisplayName(m.model)}</span>
-                        <span className="v3-ump-row-detail truncate">
+                        <span className="v3-ump-row-title truncate" title={m.model}>{formatUserModelDisplayName(m.model)}</span>
+                        <span className="v3-ump-row-detail truncate" title={`${prov?.label || m.provider}${idx === 0 ? " · 首选" : ` · 备用 #${idx + 1}`}`}>
                           {prov?.label || m.provider}
                           {idx === 0 ? " · 首选" : ` · 备用 #${idx + 1}`}
                         </span>
@@ -784,8 +784,8 @@ export function AssistantUnifiedModelPopover({
                   >
                     <VendorIcon harness={a.harness || "agent"} isShell={false} size={14} />
                     <span className="v3-ump-row-main">
-                      <span className="v3-ump-row-title truncate">{a.title || a.localId}</span>
-                      <span className="v3-ump-row-detail truncate">
+                      <span className="v3-ump-row-title truncate" title={a.title || a.localId}>{a.title || a.localId}</span>
+                      <span className="v3-ump-row-detail truncate" title={a.where ? `${hostName} · ${a.where}` : hostName}>
                         {hostName}
                         {a.where ? ` · ${a.where}` : ""}
                       </span>

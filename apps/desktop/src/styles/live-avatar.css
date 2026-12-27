@@ -40,7 +40,8 @@
 
 .asst-bighead-frame.is-live-rig {
   background-color: #FFFFFF !important;
-  border: 1px solid var(--line-soft, var(--divider));
+  border: 0;
+  box-shadow: none;
 }
 
 .asst-avatar-picker-preview.is-live-rig {

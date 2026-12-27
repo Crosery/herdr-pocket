@@ -44,6 +44,227 @@ function isOrbPaused(): boolean {
   return false;
 }
 
+function readReducedMotionPreference(): boolean {
+  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+}
+
+export interface ThinkingVideoElementLike {
+  paused?: boolean;
+  play: () => Promise<unknown> | unknown;
+  pause: () => void;
+}
+
+/**
+ * Keeps the thinking companion `<video>` strictly synchronized with `data-app-focused`,
+ * low-power/idle root attributes, `prefers-reduced-motion`, visibility, and focus/blur
+ * without waiting on React re-renders or OS focus events.
+ */
+export function bindThinkingVideoPlayback(opts: {
+  getVideo: () => ThinkingVideoElementLike | null;
+  isPaused?: () => boolean;
+}): () => void {
+  if (typeof window === "undefined") return () => {};
+  const checkPaused = opts.isPaused ?? isOrbPaused;
+  let disposed = false;
+  let blurredWithoutAttr = false;
+
+  const syncPlayback = () => {
+    if (disposed) return;
+    const el = opts.getVideo();
+    if (!el) return;
+    if (blurredWithoutAttr || checkPaused()) {
+      el.pause();
+    } else {
+      try {
+        const res = el.play();
+        if (res && typeof (res as Promise<unknown>).catch === "function") {
+          void (res as Promise<unknown>).catch(() => {});
+        }
+      } catch {
+        // Ignore autoplay rejection in locked media contexts.
+      }
+    }
+  };
+
+  const onAttrChange = () => {
+    if (typeof document !== "undefined" && document.documentElement.dataset.appFocused === "true") {
+      blurredWithoutAttr = false;
+    }
+    syncPlayback();
+  };
+  const onBlur = () => {
+    if (typeof document === "undefined" || document.documentElement.dataset.appFocused === undefined) {
+      blurredWithoutAttr = true;
+    }
+    syncPlayback();
+  };
+  const onFocus = () => {
+    blurredWithoutAttr = false;
+    syncPlayback();
+  };
+
+  syncPlayback();
+  const obs =
+    typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement
+      ? new MutationObserver(onAttrChange)
+      : null;
+  obs?.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-app-focused", ...PAUSE_ATTRS],
+  });
+  const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  mq?.addEventListener?.("change", syncPlayback);
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", syncPlayback);
+  window.addEventListener("focus", onFocus);
+  window.addEventListener("blur", onBlur);
+
+  return () => {
+    disposed = true;
+    obs?.disconnect();
+    mq?.removeEventListener?.("change", syncPlayback);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", syncPlayback);
+    window.removeEventListener("focus", onFocus);
+    window.removeEventListener("blur", onBlur);
+  };
+}
+
+export interface ThinkingFallbackPoseRefs {
+  svg: Pick<SVGSVGElement, "isConnected"> | null;
+  head: Pick<SVGGElement, "setAttribute"> | null;
+  earL: Pick<SVGGElement, "setAttribute"> | null;
+  earR: Pick<SVGGElement, "setAttribute"> | null;
+  gaze: Pick<SVGGElement, "setAttribute"> | null;
+  blink: Pick<SVGGElement, "setAttribute"> | null;
+}
+
+/**
+ * Starts the procedural fallback SVG pose rAF loop only when `mediaFailed` is true and
+ * the fallback SVG is mounted and connected. Cleans up all listeners, observers, and
+ * pending rAF frames immediately when real portrait/video media recovers or on unmount.
+ */
+export function mountThinkingFallbackPoseLoop(opts: {
+  mediaFailed: boolean;
+  getRefs: () => ThinkingFallbackPoseRefs;
+  rig: ReturnType<typeof createXiaoyangRig>;
+  getMood: () => CompanionMood;
+  isPaused?: () => boolean;
+}): () => void {
+  if (typeof window === "undefined" || !opts.mediaFailed) return () => {};
+  const hasMountedFallback = (): boolean => {
+    const refs = opts.getRefs();
+    return Boolean(refs.svg && refs.svg.isConnected !== false && refs.head);
+  };
+  if (!hasMountedFallback()) return () => {};
+
+  const checkPaused = opts.isPaused ?? isOrbPaused;
+  let rafId = 0;
+  let lastTs = 0;
+  let elapsed = 0;
+  let disposed = false;
+  let blurredWithoutAttr = false;
+
+  const cancelRaf = () => {
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    lastTs = 0;
+  };
+
+  const applyPose = (reduced: boolean, dtSec: number) => {
+    const refs = opts.getRefs();
+    if (!refs.svg || refs.svg.isConnected === false || !refs.head) return;
+    const pose = evaluateXiaoyangFrame(opts.rig, opts.getMood(), elapsed, dtSec, reduced);
+    const scale = 0.5;
+    refs.head.setAttribute(
+      "transform",
+      `translate(0 ${(pose.headTranslateY * scale).toFixed(2)}) rotate(${(pose.headRotateDeg * 0.7).toFixed(2)} 16 17)`,
+    );
+    refs.earL?.setAttribute("transform", `rotate(${pose.earLRotateDeg.toFixed(2)} 7.5 16)`);
+    refs.earR?.setAttribute("transform", `rotate(${pose.earRRotateDeg.toFixed(2)} 24.5 16)`);
+    refs.gaze?.setAttribute(
+      "transform",
+      `translate(${(pose.eyeOffsetX * 0.52).toFixed(2)} ${(pose.eyeOffsetY * 0.52).toFixed(2)})`,
+    );
+    refs.blink?.setAttribute(
+      "transform",
+      `translate(16 18) scale(${pose.eyeScaleX.toFixed(3)} ${(pose.eyeScaleY * pose.blinkScaleY).toFixed(3)}) translate(-16 -18)`,
+    );
+  };
+
+  const tick = (ts: number) => {
+    rafId = 0;
+    if (disposed || !hasMountedFallback() || blurredWithoutAttr || checkPaused()) {
+      lastTs = 0;
+      return;
+    }
+    const dtSec = lastTs > 0 ? Math.min(0.05, Math.max(0, (ts - lastTs) / 1000)) : 1 / 60;
+    lastTs = ts;
+    elapsed += dtSec;
+    applyPose(false, dtSec);
+    rafId = window.requestAnimationFrame(tick);
+  };
+
+  const syncRun = () => {
+    if (disposed) return;
+    if (!hasMountedFallback()) {
+      cancelRaf();
+      return;
+    }
+    if (blurredWithoutAttr || checkPaused()) {
+      cancelRaf();
+      applyPose(true, 0);
+      return;
+    }
+    if (!rafId) {
+      lastTs = 0;
+      rafId = window.requestAnimationFrame(tick);
+    }
+  };
+
+  const onAttrChange = () => {
+    if (typeof document !== "undefined" && document.documentElement.dataset.appFocused === "true") {
+      blurredWithoutAttr = false;
+    }
+    syncRun();
+  };
+  const onBlur = () => {
+    if (typeof document === "undefined" || document.documentElement.dataset.appFocused === undefined) {
+      blurredWithoutAttr = true;
+    }
+    syncRun();
+  };
+  const onFocus = () => {
+    blurredWithoutAttr = false;
+    syncRun();
+  };
+
+  syncRun();
+  const obs =
+    typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement
+      ? new MutationObserver(onAttrChange)
+      : null;
+  obs?.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-app-focused", ...PAUSE_ATTRS],
+  });
+  const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  mq?.addEventListener?.("change", syncRun);
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", syncRun);
+  window.addEventListener("focus", onFocus);
+  window.addEventListener("blur", onBlur);
+
+  return () => {
+    disposed = true;
+    cancelRaf();
+    obs?.disconnect();
+    mq?.removeEventListener?.("change", syncRun);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", syncRun);
+    window.removeEventListener("focus", onFocus);
+    window.removeEventListener("blur", onBlur);
+  };
+}
+
 /**
  * Original borderless procedural SVG living Xiaoyang thinking indicator:
  * - Zero boxy capsule border, zero bouncing dots, and zero black third-party orb silhouettes
@@ -68,8 +289,15 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
   const activeMood: CompanionMood = mood ?? deriveBusyMoodFromLabel(cleanLabel);
   const avatarId = assistantAvatarStore.use((s) => s.avatarId);
   const character = resolveCompanionCharacter(avatarId);
-  const reducedMotion =
-    typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(readReducedMotionPreference);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const sync = () => setReducedMotion(Boolean(mq?.matches));
+    sync();
+    mq?.addEventListener?.("change", sync);
+    return () => mq?.removeEventListener?.("change", sync);
+  }, []);
   const motionPaused = useEnvironmentMotionPaused(reducedMotion);
   // Lock both static poster and looping video to the companion's `thinking` clip so
   // mid-turn busyLabel changes ("在思考" -> "在查" -> "在整理") never swap video files or flash.
@@ -96,7 +324,7 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
   }, [portraitSrc]);
 
   useEffect(() => {
-    if (!playThinkingVideo || !motionVideoSrc) {
+    if (mediaFailed || !playThinkingVideo || !motionVideoSrc) {
       setLoadedVideoSrc(null);
       return;
     }
@@ -104,30 +332,10 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
     if (v && v.readyState >= 2) {
       setLoadedVideoSrc(motionVideoSrc);
     }
-    const syncPlayback = () => {
-      const el = videoRef.current;
-      if (!el) return;
-      const focused =
-        typeof document !== "undefined" &&
-        document.visibilityState === "visible" &&
-        document.documentElement.dataset.appFocused !== "false";
-      if (focused) {
-        void el.play().catch(() => {});
-      } else {
-        el.pause();
-      }
-    };
-    syncPlayback();
-    document.addEventListener("visibilitychange", syncPlayback);
-    window.addEventListener("focus", syncPlayback);
-    window.addEventListener("blur", syncPlayback);
-    return () => {
-      document.removeEventListener("visibilitychange", syncPlayback);
-      window.removeEventListener("focus", syncPlayback);
-      window.removeEventListener("blur", syncPlayback);
-    };
-  }, [motionVideoSrc, playThinkingVideo]);
+    return bindThinkingVideoPlayback({ getVideo: () => videoRef.current });
+  }, [mediaFailed, motionVideoSrc, playThinkingVideo]);
 
+  const fallbackSvgRef = useRef<SVGSVGElement>(null);
   const headRef = useRef<SVGGElement>(null);
   const earLRef = useRef<SVGGElement>(null);
   const earRRef = useRef<SVGGElement>(null);
@@ -152,83 +360,21 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
   }, [activeMood]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    let rafId = 0;
-    let lastTs = 0;
-    let elapsed = 0;
-    let disposed = false;
-
-    const applyPose = (reduced: boolean, dtSec: number) => {
-      const pose = evaluateXiaoyangFrame(rigRef.current, moodRef.current, elapsed, dtSec, reduced);
-      const scale = 0.5;
-      headRef.current?.setAttribute(
-        "transform",
-        `translate(0 ${(pose.headTranslateY * scale).toFixed(2)}) rotate(${(pose.headRotateDeg * 0.7).toFixed(2)} 16 17)`,
-      );
-      earLRef.current?.setAttribute("transform", `rotate(${pose.earLRotateDeg.toFixed(2)} 7.5 16)`);
-      earRRef.current?.setAttribute("transform", `rotate(${pose.earRRotateDeg.toFixed(2)} 24.5 16)`);
-      gazeRef.current?.setAttribute(
-        "transform",
-        `translate(${(pose.eyeOffsetX * 0.52).toFixed(2)} ${(pose.eyeOffsetY * 0.52).toFixed(2)})`,
-      );
-      blinkRef.current?.setAttribute(
-        "transform",
-        `translate(16 18) scale(${pose.eyeScaleX.toFixed(3)} ${(pose.eyeScaleY * pose.blinkScaleY).toFixed(3)}) translate(-16 -18)`,
-      );
-    };
-
-    const tick = (ts: number) => {
-      rafId = 0;
-      if (disposed || isOrbPaused()) {
-        lastTs = 0;
-        return;
-      }
-      const dtSec = lastTs > 0 ? Math.min(0.05, Math.max(0, (ts - lastTs) / 1000)) : 1 / 60;
-      lastTs = ts;
-      elapsed += dtSec;
-      applyPose(false, dtSec);
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    const syncRun = () => {
-      if (disposed) return;
-      if (isOrbPaused()) {
-        if (rafId) {
-          window.cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        lastTs = 0;
-        applyPose(true, 0);
-        return;
-      }
-      if (!rafId) {
-        lastTs = 0;
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-
-    syncRun();
-    const obs = typeof MutationObserver !== "undefined" ? new MutationObserver(syncRun) : null;
-    obs?.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-app-focused", ...PAUSE_ATTRS],
+    if (!mediaFailed || !fallbackSvgRef.current) return;
+    return mountThinkingFallbackPoseLoop({
+      mediaFailed,
+      getRefs: () => ({
+        svg: fallbackSvgRef.current,
+        head: headRef.current,
+        earL: earLRef.current,
+        earR: earRRef.current,
+        gaze: gazeRef.current,
+        blink: blinkRef.current,
+      }),
+      rig: rigRef.current,
+      getMood: () => moodRef.current,
     });
-    const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    mq?.addEventListener?.("change", syncRun);
-    document.addEventListener("visibilitychange", syncRun);
-    window.addEventListener("focus", syncRun);
-    window.addEventListener("blur", syncRun);
-
-    return () => {
-      disposed = true;
-      if (rafId) window.cancelAnimationFrame(rafId);
-      obs?.disconnect();
-      mq?.removeEventListener?.("change", syncRun);
-      document.removeEventListener("visibilitychange", syncRun);
-      window.removeEventListener("focus", syncRun);
-      window.removeEventListener("blur", syncRun);
-    };
-  }, [activeMood]);
+  }, [activeMood, mediaFailed]);
 
   const faceGradId = `xy-orb-face-${uid}`;
   const rimGradId = `xy-orb-rim-${uid}`;
@@ -265,8 +411,14 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
                 disableRemotePlayback
                 preload="auto"
                 aria-hidden="true"
-                onLoadedData={() => setLoadedVideoSrc(motionVideoSrc)}
-                onCanPlay={() => setLoadedVideoSrc(motionVideoSrc)}
+                onLoadedData={() => {
+                  setLoadedVideoSrc(motionVideoSrc);
+                  if (isOrbPaused()) videoRef.current?.pause();
+                }}
+                onCanPlay={() => {
+                  setLoadedVideoSrc(motionVideoSrc);
+                  if (isOrbPaused()) videoRef.current?.pause();
+                }}
                 onError={() => {
                   setVideoFailedSrc(motionVideoSrc);
                   setLoadedVideoSrc(null);
@@ -275,7 +427,7 @@ export const AssistantThinkingOrb = memo(function AssistantThinkingOrb({
             ) : null}
           </span>
         ) : (
-        <svg className="asst-think-svg xy-think-sheep-svg" viewBox="0 0 32 32" width="28" height="28">
+        <svg ref={fallbackSvgRef} className="asst-think-svg xy-think-sheep-svg" viewBox="0 0 32 32" width="28" height="28">
           <defs>
             <radialGradient id={faceGradId} cx="36%" cy="28%" r="74%">
               <stop offset="0%" className="xy-paper-hi" />

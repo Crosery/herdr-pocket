@@ -70,12 +70,11 @@ const TRACE_IO_PREVIEW_LIMIT = 3600;
 const TRACE_RAW_JSON_FORMAT_MAX_CHARS = TRACE_IO_PREVIEW_LIMIT * 2;
 
 /**
- * Non-destructive dual-layer shimmer text: base glyphs always paint at 100% concrete
- * foreground color (never transparent / never background-clip: text), while an
- * aria-hidden mask-image overlay sweeps a crisp highlight across the text.
- * The highlight overlay renders via CSS `::before { content: attr(data-text) }` so
- * DOM `textContent` / `innerText` / screen-readers / click telemetry NEVER see duplicate text.
- * Under pause, blur, hidden, or prefers-reduced-motion, the overlay hides via display:none.
+ * Single-layer trace label: renders concrete solid foreground glyphs ONCE (never
+ * duplicated via `::before { content: attr(data-text) }`, never shifted by opposing
+ * transforms, and never `background-clip: text`), paired with a quiet aria-hidden
+ * bottom 1.5px hairline light-silk sweep that plays once (200ms) on step transitions
+ * and hides immediately under pause, blur, hidden, or prefers-reduced-motion.
  */
 export const TraceShimmerText = memo(function TraceShimmerText({
   active,
@@ -95,6 +94,7 @@ export const TraceShimmerText = memo(function TraceShimmerText({
       </span>
     );
   }
+  const stepSweepKey = children.replace(/\d+/g, "#");
   return (
     <span
       className={`ctv-shimmer-root is-shimmer${className ? ` ${className}` : ""}`}
@@ -103,8 +103,8 @@ export const TraceShimmerText = memo(function TraceShimmerText({
     >
       <span className="ctv-shimmer-base">{children}</span>
       <span className="ctv-shimmer-decor" aria-hidden="true">
-        <span className="ctv-shimmer-sweep" aria-hidden="true">
-          <span className="ctv-shimmer-hi" aria-hidden="true" data-text={children} />
+        <span key={stepSweepKey} className="ctv-shimmer-sweep" aria-hidden="true">
+          <span className="ctv-shimmer-hi" aria-hidden="true" />
         </span>
       </span>
     </span>

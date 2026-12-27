@@ -635,12 +635,15 @@
 }
 
 .asst-popover-portal .asst-driver-popover,
+.asst-popover-portal .asst-driver-popover.is-unified,
 .asst-popover-portal .asst-effort-popover.model-pop.is-effort-slider {
   position: static;
   left: auto;
   bottom: auto;
   z-index: auto;
-  max-width: calc(100vw - 16px);
+  width: var(--asst-popover-width, 100%);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .asst-effort-default-bar {

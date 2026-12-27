@@ -54,9 +54,9 @@ import { ProjectOverviewStrip } from "../components/ProjectBotDrawer";
 import {
   NEEDS_YOU_SOURCE_LABELS,
   botCollaborationStore,
-  computeAnchoredPopoverBox,
   openBotActivityPanel,
 } from "../lib/botCollaborationClient";
+import { toAnchoredPopoverStyle, useAnchoredPopoverPosition } from "../lib/anchoredPopover";
 import { openBotDirectSideSurface } from "../lib/botLifecycle";
 import {
   applyStartSuggestionDraft,
@@ -261,8 +261,9 @@ export function AssistantView({
   const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(rawAssistantCfg?.acp?.deviceId));
   const [scanningHarnesses, setScanningHarnesses] = useState(false);
   const driverMenuRef = useRef<HTMLDivElement>(null);
+  const driverTriggerRef = useRef<HTMLButtonElement>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement>(null);
   const popoverPortalRef = useRef<HTMLDivElement>(null);
-  const [popoverBox, setPopoverBox] = useState<{ left: number; bottom: number; maxWidth: number } | null>(null);
 
   useEffect(() => { if (!assistantCfg && (link === "online" || isMockServer(server))) void loadAssistantConfig(); }, [assistantCfg, link, server]);
 
@@ -303,37 +304,16 @@ export function AssistantView({
     return () => { cancelled = true; };
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
-  useEffect(() => {
-    if (!driverMenuMode) { setPopoverBox(null); return; }
-    overlayStore.set((p) => ({ open: p.open + 1 }));
-    const updatePos = () => {
-      const rect = driverMenuRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      setPopoverBox(computeAnchoredPopoverBox(rect, driverMenuMode === "model" ? 476 : 268));
-    };
-    updatePos();
-    const onDocDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (!driverMenuRef.current?.contains(target) && !popoverPortalRef.current?.contains(target)) {
-        setDriverMenuMode(null);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDriverMenuMode(null); };
-    const onClosePopovers = () => setDriverMenuMode(null);
-    document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
-    window.addEventListener("resize", updatePos);
-    window.addEventListener("scroll", updatePos, true);
-    window.addEventListener("pocket:close-popovers", onClosePopovers);
-    return () => {
-      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
-      document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", updatePos);
-      window.removeEventListener("scroll", updatePos, true);
-      window.removeEventListener("pocket:close-popovers", onClosePopovers);
-    };
-  }, [driverMenuMode]);
+  const activePopoverAnchorRef = driverMenuMode === "thinking" ? effortTriggerRef : driverTriggerRef;
+  const popoverBox = useAnchoredPopoverPosition({
+    mode: driverMenuMode,
+    preferredWidth: driverMenuMode === "model" ? 476 : 268,
+    anchorRef: activePopoverAnchorRef,
+    containerRef: driverMenuRef,
+    portalRef: popoverPortalRef,
+    onClose: () => setDriverMenuMode(null),
+    onOverlayChange: (delta) => overlayStore.set((p) => ({ open: Math.max(0, p.open + delta) })),
+  });
 
   const primaryModelShort = useMemo(() => {
     const raw = primaryModel?.model || "";
@@ -2159,6 +2139,7 @@ export function AssistantView({
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
                 <div className="composer-model-combo" data-testid="assistant-composer-model-combo">
                   <button
+                    ref={driverTriggerRef}
                     type="button"
                     className={`composer-model-btn asst-driver-trigger${driverMenuOpen ? " open" : ""}`}
                     data-testid="assistant-driver-switcher"
@@ -2223,6 +2204,7 @@ export function AssistantView({
                       normThinking === "ultra";
                     return (
                       <button
+                        ref={effortTriggerRef}
                         type="button"
                         data-testid="assistant-effort-switcher"
                         aria-haspopup="dialog"
@@ -2240,12 +2222,12 @@ export function AssistantView({
                   })() : null}
                 </div>
 
-                {effortMenuOpen && effectiveThinkingLevels.length > 0 && typeof document !== "undefined"
+                {effortMenuOpen && popoverBox && effectiveThinkingLevels.length > 0 && typeof document !== "undefined"
                   ? createPortal(
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
                           <EffortSliderControl
@@ -2281,12 +2263,12 @@ export function AssistantView({
                     )
                   : null}
 
-                {driverMenuOpen && typeof document !== "undefined"
+                {driverMenuOpen && popoverBox && typeof document !== "undefined"
                   ? createPortal(
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={popoverBox ? { left: popoverBox.left, bottom: popoverBox.bottom, maxWidth: popoverBox.maxWidth } : undefined}
+                        style={toAnchoredPopoverStyle(popoverBox)}
                       >
                         <div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
                           <AssistantUnifiedModelPopover
