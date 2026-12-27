@@ -1,7 +1,4 @@
-import {
-  completedSessionRecord, Failure, reasonOf, recoveryReason, resumeFailure, rpcFailure,
-  savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease,
-} from "./acpRecovery.ts";
+import { canSkipBrokenFallbackFailure, completedSessionRecord, Failure, reasonOf, recoveryReason, resolveExhaustedFallbackReason, resumeFailure, rpcFailure, savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease } from "./acpRecovery.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -3739,7 +3736,7 @@ export class AcpAssistantRunner {
               lease.current()
             ) lease.replace();
             const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
-            if (!RETRYABLE.has(reason) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
+            if ((!RETRYABLE.has(reason) && !canSkipBrokenFallbackFailure(attempted.length, fallbackReason, reason)) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
             if (!NO_COOLDOWN_RETRYABLE_REASONS.has(reason)) {
               const cooldownUntil = this.now() + this.limits.cooldownMs;
               attempt.cooldownUntil = cooldownUntil;
@@ -3748,7 +3745,7 @@ export class AcpAssistantRunner {
             fallbackReason ??= reason;
           }
         }
-        return failure(attempted.at(-1)?.reason ?? "harness_unavailable", true);
+        return failure(resolveExhaustedFallbackReason(attempted.at(-1)?.reason, fallbackReason), true);
       }, request.sessionKey);
     } catch (error) { return failure(reasonOf(error)); }
   }

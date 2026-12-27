@@ -30,6 +30,23 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm --filter @herdr-pocket/protocol test
       - run: pnpm --filter @herdr-pocket/relay test
+      - name: Terminal, relay and streaming performance budgets
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          args=()
+          policy=scripts/verify/perf-budgets.json
+          if [[ -n "$BASE" ]]; then
+            git cat-file -e "$BASE^{commit}"
+            exists=$(git ls-tree --name-only "$BASE" -- "$policy")
+            if [[ "$exists" == "$policy" ]]; then
+              git show "$BASE:$policy" > "$RUNNER_TEMP/perf-base.json"
+              args=(--base-budgets "$RUNNER_TEMP/perf-base.json")
+            fi
+          fi
+          node scripts/verify/perf.mjs "${args[@]}"
       - name: Task completion lifecycle benchmark
         run: node scripts/verify/task-completion-benchmark.mjs
       - run: pnpm --filter @herdr-pocket/hostd test

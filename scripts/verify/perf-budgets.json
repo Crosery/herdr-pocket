@@ -1,0 +1,46 @@
+{
+  "bugs": {
+    "PERF-01A": {
+      "terminal.input p50": "<= 120ms",
+      "terminal.input p95": "<= 200ms",
+      "terminal.input max": "<= 450ms"
+    },
+    "PERF-01B": {
+      "SCTP initial RTO": "<= 500ms",
+      "5%-loss RPC p95": "<= 400ms",
+      "5%-loss RPC max": "<= 800ms"
+    },
+    "PERF-02": {
+      "total flush latency": "<= 280ms",
+      "terminal.input RPCs": "<= 8 rpcs"
+    },
+    "PERF-03": {
+      "event-loop p99": "<= 25ms",
+      "event-loop max": "<= 80ms",
+      "terminal.input p99": "<= 10ms",
+      "HcAdapter.docGet p95": "<= 15ms"
+    },
+    "PERF-04": {
+      "Store.putEvents(200) p50": "<= 5ms",
+      "Store.putEvents(200) p95": "<= 15ms",
+      "relay fwd p95": "<= 5ms",
+      "relay fwd p99": "<= 15ms"
+    },
+    "PERF-05": {
+      "portal.list post-recovery polls (25s)": "<= 1 rpcs",
+      "herdr.doc.get extra calls (10 updates)": "<= 1 rpcs"
+    }
+  },
+  "portal": {
+    "G1-LAN-120HZ": {
+      "g2g_p50": "<= 16ms",
+      "g2g_p95": "<= 28ms",
+      "effective_fps": ">= 114 fps",
+      "gap_p95": "<= 11.5ms"
+    },
+    "G1-ZERO-Q": {
+      "pending_queue_depth": "== 0 frames",
+      "recovered_idr_seq": "== 9901 seq"
+    }
+  }
+}
