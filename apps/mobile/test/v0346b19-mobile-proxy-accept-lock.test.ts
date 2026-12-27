@@ -1,0 +1,184 @@
+/**
+ * Regression test for MobileProjectBotProxyCard `accept_all` status lock:
+ * - Disables `mobile-proxy-accept-btn` AND short-circuits `submitDecision("accept_all")`
+ *   when status is `working` / `done` / `canceled` (prevents repeat `/reply` POSTs).
+ * - Preserves read-only collapse/expand and explicit custom-reply/correction flows without blocking.
+ */
+import assert from "node:assert/strict";
+import test, { describe } from "node:test";
+import type { ProjectBotRecord, ProjectItemRecord } from "@herdr-pocket/protocol";
+import {
+  collectText,
+  createInteractiveReactHost,
+  createVirtualJsxRuntimeSource,
+  createVirtualReactHostSource,
+  createVirtualZustandMiddlewareSource,
+  createVirtualZustandSource,
+  findNodes,
+  installMobileTsxHooks,
+} from "./_tsxRenderHelper.mjs";
+
+const HOST_KEY = "__HP_B19_PROXY_LOCK_HOST__";
+const host = createInteractiveReactHost();
+(globalThis as Record<string, unknown>)[HOST_KEY] = host;
+
+const NS = "hp-b19-proxy-lock";
+const stubs: Record<string, string> = {
+  react: createVirtualReactHostSource(HOST_KEY),
+  "react/jsx-runtime": createVirtualJsxRuntimeSource(),
+  "react/jsx-dev-runtime": createVirtualJsxRuntimeSource(),
+  zustand: createVirtualZustandSource(),
+  "zustand/middleware": createVirtualZustandMiddlewareSource(),
+  "react-native": `
+    export const View = "View";
+    export const Text = "Text";
+    export const TextInput = "TextInput";
+    export const Pressable = "Pressable";
+    export const ScrollView = "ScrollView";
+    export const Keyboard = { addListener: () => ({ remove() {} }) };
+    export const Platform = { OS: "ios", select: (m) => m.ios ?? m.default };
+    export const StyleSheet = { create: (s) => s, hairlineWidth: 1, flatten: (s) => s || {} };
+    export const Easing = { bezier: () => (t) => t, linear: (t) => t, ease: (t) => t, inOut: (f) => f, out: (f) => f };
+    export default { View, Text, TextInput, Pressable, ScrollView, Keyboard, Platform, StyleSheet, Easing };
+  `,
+  "react-native-paper": `export const Text = "PaperText";`,
+  "@expo/vector-icons": `export const MaterialCommunityIcons = "Icon";`,
+  "react-native-reanimated": `export const Easing = { bezier: () => (t) => t };`,
+  "__virtual:client": `
+    export const consultMobileProjectAdvisor = async () => ({ table: null });
+    export const fetchMobileProjectItem = async () => null;
+    export const handSessionToMobileProjectBot = async () => ({ ok: true });
+    export const loadMobileProjectBotOverview = async () => {};
+    export const parseProjectProxyMarker = () => null;
+    export const replyMobileProjectItem = async () => { throw new Error("unexpected network fallback"); };
+    export const useMobileProjectBots = (sel) => sel({ overview: null });
+  `,
+};
+
+installMobileTsxHooks({
+  namespace: NS,
+  stubs,
+  resolveOverride(specifier) {
+    if (specifier.endsWith("/lib/mobileProjectBotClient") || specifier === "../lib/mobileProjectBotClient") {
+      return { url: `virtual-${NS}:${encodeURIComponent("__virtual:client")}`, shortCircuit: true };
+    }
+    return null;
+  },
+});
+
+const { MobileProjectBotProxyCard } = await import("../src/components/MobileProjectBotProxyCard.tsx");
+const RenderCard = MobileProjectBotProxyCard as unknown as (props: Record<string, unknown>) => unknown;
+
+const baseBot: ProjectBotRecord = {
+  projectId: "proj-1",
+  name: "网关推进",
+  color: "#E11D48",
+  advisorEnabled: true,
+  createdAt: 1_760_000_000_000,
+  updatedAt: 1_760_000_000_000,
+} as unknown as ProjectBotRecord;
+
+function makeItem(status: ProjectItemRecord["status"]): ProjectItemRecord {
+  return {
+    itemId: `item-${status}`,
+    projectId: "proj-1",
+    title: "确认网关路由边界",
+    summary: "核对 6 项要素后推进",
+    status,
+    cardKind: "pm_alignment",
+    alignment: {
+      goal: "统一错误映射",
+      users: "全端用户",
+      happyPath: "失败保留草稿",
+      constraints: "协议向后兼容",
+      acceptance: "全量实测通过",
+      outOfScope: "不改设置外框",
+    },
+    createdAt: 1_760_000_000_000,
+    updatedAt: 1_760_000_000_000,
+  } as unknown as ProjectItemRecord;
+}
+
+describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
+  test("1. needs_you accepts once, transitions to working (disabled), and rejects direct second onPress with 0 extra submits", async () => {
+    const calls: Array<{ mode: string; text: string }> = [];
+    const props = {
+      bot: baseBot,
+      item: makeItem("needs_you"),
+      onReplySubmit: async (p: { mode: string; text: string }) => {
+        calls.push({ mode: p.mode, text: p.text });
+        return makeItem("working");
+      },
+    };
+
+    host.reset();
+    let tree = host.render(RenderCard, props);
+    const accept1 = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0];
+    assert.ok(accept1);
+    assert.equal(accept1.props.disabled, false);
+    assert.equal(collectText([accept1]).trim(), "全采纳");
+
+    await (accept1.props.onPress as () => Promise<void>)();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.mode, "accept_all");
+
+    tree = host.render(RenderCard, props);
+    const accept2 = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0];
+    assert.ok(accept2);
+    assert.equal(accept2.props.disabled, true, "working state must disable accept button");
+    assert.equal(collectText([accept2]).trim(), "已采纳执行中");
+
+    // Even direct programmatic invocation of onPress MUST be blocked by handler guard
+    await (accept2.props.onPress as () => Promise<void>)();
+    assert.equal(calls.length, 1, "second accept_all tap while working must dispatch 0 extra submits");
+  });
+
+  test("2. working / done / canceled disable accept_all while keeping collapse/expand and explicit custom_reply correction open", async () => {
+    for (const [status, expectedLabel] of [
+      ["working", "已采纳执行中"],
+      ["done", "已完成"],
+      ["canceled", "已取消"],
+    ] as const) {
+      const calls: Array<{ mode: string }> = [];
+      const props = {
+        bot: baseBot,
+        item: makeItem(status),
+        onReplySubmit: async (p: { mode: string }) => {
+          calls.push({ mode: p.mode });
+          return makeItem("working");
+        },
+      };
+
+      host.reset();
+      let tree = host.render(RenderCard, props);
+      const acceptBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn")[0];
+      assert.ok(acceptBtn);
+      assert.equal(acceptBtn.props.disabled, true, `${status} must disable mobile-proxy-accept-btn`);
+      assert.equal(collectText([acceptBtn]).trim(), expectedLabel);
+      await (acceptBtn.props.onPress as () => Promise<void>)();
+      assert.equal(calls.length, 0, `${status} must block accept_all submit in handler`);
+
+      // Read-only collapse/expand still toggles cleanly
+      const collapseBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-collapse-btn")[0];
+      assert.ok(collapseBtn);
+      (collapseBtn.props.onPress as () => void)();
+      tree = host.render(RenderCard, props);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn").length, 0, "collapsed hides body");
+      (findNodes(tree, (n) => n.props.testID === "mobile-proxy-collapse-btn")[0]!.props.onPress as () => void)();
+      tree = host.render(RenderCard, props);
+      assert.equal(findNodes(tree, (n) => n.props.testID === "mobile-proxy-accept-btn").length, 1, "re-expanding restores body");
+
+      // Explicit custom reply / correction flow stays unblocked
+      const customBtn = findNodes(tree, (n) => n.props.testID === "mobile-proxy-custom-btn")[0];
+      assert.ok(customBtn);
+      assert.equal(customBtn.props.disabled, false, `${status} must keep explicit custom reply/correction reachable`);
+      (customBtn.props.onPress as () => void)();
+      tree = host.render(RenderCard, props);
+      const submitReply = findNodes(tree, (n) => n.props.testID === "mobile-proxy-submit-reply-btn")[0];
+      assert.ok(submitReply, "custom reply form opens cleanly");
+      await (submitReply.props.onPress as () => Promise<void>)();
+      assert.equal(calls.length, 1, "explicit custom_reply correction submits cleanly");
+      assert.equal(calls[0]?.mode, "custom_reply");
+    }
+  });
+});

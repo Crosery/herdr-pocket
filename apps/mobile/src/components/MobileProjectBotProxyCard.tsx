@@ -82,8 +82,12 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
   const statusLabel = PROJECT_ITEM_STATUS_LABELS[status] ?? "需要你";
   const kindLabel = PROJECT_CARD_KIND_LABELS[item.cardKind] ?? "需求对齐";
   const busy = busyAction !== null;
+  const acceptLocked = status === "working" || status === "done" || status === "canceled";
+  const acceptLabel =
+    status === "working" ? "已采纳执行中" : status === "done" ? "已完成" : status === "canceled" ? "已取消" : "全采纳";
 
   const submitDecision = async (mode: "accept_all" | "custom_reply") => {
+    if (busy || (mode === "accept_all" && acceptLocked)) return;
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (mode === "custom_reply" && trimmedReply && isPseudoConfirmationText(trimmedReply)) {
@@ -223,12 +227,13 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
             <Pressable
               testID="mobile-proxy-accept-btn"
               accessibilityRole="button"
-              disabled={busy}
+              accessibilityState={{ disabled: busy || acceptLocked }}
+              disabled={busy || acceptLocked}
               onPress={() => void submitDecision("accept_all")}
-              style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: p.primary, opacity: pressed || busy ? 0.72 : 1 })}
+              style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: p.primary, opacity: pressed || busy || acceptLocked ? 0.56 : 1 })}
             >
               <Text style={{ fontSize: 12.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
-                {status === "working" ? "已采纳执行中" : "全采纳"}
+                {acceptLabel}
               </Text>
             </Pressable>
 
