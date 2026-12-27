@@ -47,10 +47,20 @@ const stubs: Record<string, string> = {
   "__virtual:client": `
     export const consultMobileProjectAdvisor = async () => ({ table: null });
     export const fetchMobileProjectItem = async () => null;
-    export const handSessionToMobileProjectBot = async () => ({ ok: true });
+    export const handSessionToMobileProjectBot = async (...args) => {
+      if (typeof globalThis.__HP_B19_HAND_SPY__ === "function") {
+        return await globalThis.__HP_B19_HAND_SPY__(...args);
+      }
+      return { ok: true };
+    };
     export const loadMobileProjectBotOverview = async () => {};
     export const parseProjectProxyMarker = () => null;
-    export const replyMobileProjectItem = async () => { throw new Error("unexpected network fallback"); };
+    export const replyMobileProjectItem = async (...args) => {
+      if (typeof globalThis.__HP_B19_REPLY_SPY__ === "function") {
+        return await globalThis.__HP_B19_REPLY_SPY__(...args);
+      }
+      throw new Error("unexpected network fallback");
+    };
     export const useMobileProjectBots = (sel) => sel({ overview: null });
   `,
 };
@@ -66,7 +76,7 @@ installMobileTsxHooks({
   },
 });
 
-const { MobileProjectBotProxyCard } = await import("../src/components/MobileProjectBotProxyCard.tsx");
+const { MobileProjectBotProxyCard, mergeMobileAdvisorAdoptionIntoDraft } = await import("../src/components/MobileProjectBotProxyCard.tsx");
 const RenderCard = MobileProjectBotProxyCard as unknown as (props: Record<string, unknown>) => unknown;
 
 const baseBot: ProjectBotRecord = {
@@ -382,5 +392,171 @@ describe("MobileProjectBotProxyCard accept_all settled-status lock", () => {
     render();
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.mode, "accept_all");
+  });
+
+  test("6. Handover sends ONLY server-confirmed alignment (never unsubmitted local draft across all 4 states, omits empty alignment, uses server receipt after submit)", async () => {
+    const g = globalThis as Record<string, unknown>;
+    try {
+      // A. Across all 4 states (needs_you/working/done/canceled), unsubmitted local-only edit MUST NEVER leak into handover payload
+      for (const after of ["needs_you", "working", "done", "canceled"] as const) {
+        const outbound: Array<Record<string, unknown>> = [];
+        g.__HP_B19_HAND_SPY__ = async (_projectId: string, payload: Record<string, unknown>) => {
+          outbound.push(payload);
+          return { item: makeItem(after), preservedMessageCount: 2 };
+        };
+        const props = { bot: baseBot, item: makeItem("needs_you") };
+        host.reset();
+        let tree = host.render(RenderCard, props);
+        const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-proxy-${id}`)[0]?.props;
+        const render = () => { tree = host.render(RenderCard, props); };
+
+        (get("custom-btn")!.onPress as () => void)();
+        render();
+        (get("field-goal")!.onChangeText as (v: string) => void)("local-only");
+        render();
+        (get("custom-btn")!.onPress as () => void)(); // collapse form
+        render();
+
+        props.item = { ...props.item, status: after };
+        render();
+        host.flushEffects();
+        render();
+
+        await (get("handover-btn")!.onPress as () => Promise<void>)();
+        render();
+        assert.equal(outbound.length, 1, `${after} must still permit independent handover`);
+        assert.equal(
+          (outbound[0]?.alignment as Record<string, string> | undefined)?.goal,
+          "统一错误映射",
+          `${after} handover must send server-confirmed alignment, never local-only draft`,
+        );
+      }
+
+      // B. When server item has empty/missing alignment, handover omits `alignment` instead of leaking local draft
+      {
+        const outbound: Array<Record<string, unknown>> = [];
+        g.__HP_B19_HAND_SPY__ = async (_projectId: string, payload: Record<string, unknown>) => {
+          outbound.push(payload);
+          return { item: makeItem("needs_you"), preservedMessageCount: 2 };
+        };
+        const emptyAlignItem = { ...makeItem("needs_you"), alignment: {} };
+        const props = { bot: baseBot, item: emptyAlignItem };
+        host.reset();
+        let tree = host.render(RenderCard, props);
+        const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-proxy-${id}`)[0]?.props;
+        const render = () => { tree = host.render(RenderCard, props); };
+
+        (get("custom-btn")!.onPress as () => void)();
+        render();
+        (get("field-goal")!.onChangeText as (v: string) => void)("unsaved-empty-goal");
+        render();
+        await (get("handover-btn")!.onPress as () => Promise<void>)();
+        assert.equal(outbound.length, 1);
+        assert.equal("alignment" in outbound[0]!, false, "empty server alignment must be omitted from handover payload");
+      }
+
+      // C. Immediately after a successful server submit (before parent re-passes props), handover uses the server receipt's alignment
+      {
+        const outbound: Array<Record<string, unknown>> = [];
+        g.__HP_B19_HAND_SPY__ = async (_projectId: string, payload: Record<string, unknown>) => {
+          outbound.push(payload);
+          return { item: makeItem("working"), preservedMessageCount: 2 };
+        };
+        g.__HP_B19_REPLY_SPY__ = async () => ({
+          item: {
+            ...makeItem("working"),
+            alignment: {
+              ...makeItem("working").alignment,
+              goal: "服务端回包已确认目标",
+            },
+          },
+          peerBotsWoken: 0,
+        });
+        const props = { bot: baseBot, item: makeItem("needs_you") };
+        host.reset();
+        let tree = host.render(RenderCard, props);
+        const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-proxy-${id}`)[0]?.props;
+        const render = () => { tree = host.render(RenderCard, props); };
+
+        (get("custom-btn")!.onPress as () => void)();
+        render();
+        (get("field-goal")!.onChangeText as (v: string) => void)("客户端输入目标");
+        render();
+        (get("submit-reply-btn")!.onPress as () => void)();
+        await new Promise<void>((r) => setImmediate(() => r()));
+        render();
+        assert.equal(get("accept-btn")!.disabled, true, "submit must settle to working before handover");
+        (get("handover-btn")!.onPress as () => void)();
+        await new Promise<void>((r) => setImmediate(() => r()));
+        render();
+        assert.equal(outbound.length, 1);
+        assert.equal(
+          (outbound[0]?.alignment as Record<string, string> | undefined)?.goal,
+          "服务端回包已确认目标",
+          "post-submit handover must use server receipt alignment",
+        );
+      }
+    } finally {
+      delete g.__HP_B19_HAND_SPY__;
+      delete g.__HP_B19_REPLY_SPY__;
+    }
+  });
+
+  test("7. Advisor 采纳此倾向 appends full recommendation line idempotently without swallowing user draft, replaces pure vague placeholder, and never auto-submits", () => {
+    const submitCalls: Array<unknown> = [];
+    const props = {
+      bot: baseBot,
+      item: {
+        ...makeItem("needs_you"),
+        advisorTable: {
+          preferredOption: "建议方案",
+          plainLanguageSummary: "仅作只读参考",
+          rows: [],
+        },
+      },
+      onReplySubmit: async (p: unknown) => {
+        submitCalls.push(p);
+        return makeItem("working");
+      },
+    };
+
+    host.reset();
+    let tree = host.render(RenderCard, props);
+    const get = (id: string) => findNodes(tree, (n) => n.props.testID === `mobile-${id}`)[0]?.props;
+    const render = () => { tree = host.render(RenderCard, props); };
+
+    // 1. Existing meaningful note is preserved; adopting twice is idempotent; 0 auto-submits
+    (get("proxy-custom-btn")!.onPress as () => void)();
+    render();
+    (get("proxy-reply-input")!.onChangeText as (v: string) => void)("先别改线上");
+    render();
+
+    (get("advisor-adopt-btn")!.onPress as () => void)();
+    render();
+    assert.equal(
+      get("proxy-reply-input")!.value,
+      "先别改线上\n采纳顾问倾向方案：建议方案",
+      "advisor adopt must append recommendation line while preserving existing note",
+    );
+
+    (get("advisor-adopt-btn")!.onPress as () => void)();
+    render();
+    assert.equal(
+      get("proxy-reply-input")!.value,
+      "先别改线上\n采纳顾问倾向方案：建议方案",
+      "second advisor adopt must be strictly idempotent on full line",
+    );
+    assert.equal(submitCalls.length, 0, "advisor adopt must NEVER auto-submit");
+
+    // 2. Pure vague pseudo-confirmation placeholder (e.g. 随便吧) is replaced cleanly (preserving p0 contract)
+    assert.equal(
+      mergeMobileAdvisorAdoptionIntoDraft("随便吧", "A. 渐进增量方案"),
+      "采纳顾问倾向方案：A. 渐进增量方案",
+    );
+    assert.equal(
+      mergeMobileAdvisorAdoptionIntoDraft("先别改线上，不要盲目用建议方案", "建议方案"),
+      "先别改线上，不要盲目用建议方案\n采纳顾问倾向方案：建议方案",
+      "substring match in user prose must not falsely skip full-line append",
+    );
   });
 });

@@ -26,6 +26,35 @@ const FALLBACK_PALETTE = makePalette(false);
 const HANDOVER_PREFIX_RE = /^(?:接管(?:会话)?[：:]\s*)+/;
 const MOBILE_OVERVIEW_LIST_MAX_HEIGHT = 290;
 
+function pickNonEmptyAlignment(
+  raw: Partial<ProjectAlignmentSpec> | null | undefined,
+): Partial<ProjectAlignmentSpec> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: Partial<ProjectAlignmentSpec> = {};
+  let hasAny = false;
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "string" && val.trim().length > 0) {
+      (out as Record<string, string>)[key] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+export function mergeMobileAdvisorAdoptionIntoDraft(currentReplyText: string, optionLabel: string): string {
+  const opt = optionLabel.trim();
+  if (!opt) return currentReplyText;
+  const line = `采纳顾问倾向方案：${opt}`;
+  const trimmed = currentReplyText.trim();
+  if (!trimmed || isPseudoConfirmationText(trimmed)) return line;
+  const lines = currentReplyText
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (lines.includes(line)) return currentReplyText;
+  return `${currentReplyText.replace(/\s+$/, "")}\n${line}`;
+}
+
 export interface MobileProjectBotProxyCardProps {
   bot: ProjectBotRecord;
   item: ProjectItemRecord;
@@ -48,7 +77,11 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
   bot, item, palette, apiOptions, onReplySubmit, onConsultAdvisor, onHandToBot, onEnterProject,
 }: MobileProjectBotProxyCardProps) {
   const p = palette ?? FALLBACK_PALETTE;
-  const safeAlignment = item?.alignment && typeof item.alignment === "object" ? item.alignment : {};
+  const safeAlignment = useMemo<Partial<ProjectAlignmentSpec>>(
+    () => (item?.alignment && typeof item.alignment === "object" ? item.alignment : {}),
+    [item?.alignment],
+  );
+  const [serverConfirmedAlignment, setServerConfirmedAlignment] = useState<Partial<ProjectAlignmentSpec> | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [replyOpen, setReplyOpen] = useState(false);
   const [advisorCollapsed, setAdvisorCollapsed] = useState(false);
@@ -64,13 +97,17 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
 
   useEffect(() => { if (item?.status) setStatus(item.status); }, [item?.status]);
   useEffect(() => {
+    setServerConfirmedAlignment(null);
+  }, [item?.itemId, item?.alignment]);
+  useEffect(() => {
     setDraftAlignment({ ...(item?.alignment && typeof item.alignment === "object" ? item.alignment : {}) });
     setAdvisorTable(item?.advisorTable ?? null);
   }, [item?.itemId]);
 
+  const confirmedAlignment = serverConfirmedAlignment ?? safeAlignment;
   const effectiveAlignment = useMemo<Partial<ProjectAlignmentSpec>>(
-    () => ({ ...safeAlignment, ...draftAlignment }),
-    [safeAlignment, draftAlignment],
+    () => ({ ...confirmedAlignment, ...draftAlignment }),
+    [confirmedAlignment, draftAlignment],
   );
   const validation = useMemo(() => validateProjectAlignmentSpec(effectiveAlignment), [effectiveAlignment]);
   const liveAdvisor = advisorTable ?? item?.advisorTable ?? null;
@@ -92,13 +129,13 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
   const hasUnsubmittedDraft =
     replyText.trim().length > 0 ||
     PROJECT_ALIGNMENT_REQUIRED_FIELDS.some(
-      (field) => (draftAlignment[field] ?? "").trim() !== (safeAlignment[field] ?? "").trim(),
+      (field) => (draftAlignment[field] ?? "").trim() !== (confirmedAlignment[field] ?? "").trim(),
     );
 
   const discardDraft = () => {
     if (submitInFlightRef.current || decisionBusy) return;
     setReplyText("");
-    setDraftAlignment({ ...safeAlignment });
+    setDraftAlignment({ ...confirmedAlignment });
     setErrorMsg(null);
     if (decisionSettled) setReplyOpen(false);
   };
@@ -128,11 +165,19 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
       if (onReplySubmit) {
         const next = await onReplySubmit({ projectId: bot.projectId, itemId: item.itemId, mode, text, alignment: effectiveAlignment });
         setStatus(next?.status ?? "working");
+        if (next?.alignment && typeof next.alignment === "object") {
+          setServerConfirmedAlignment({ ...next.alignment });
+          setDraftAlignment({ ...next.alignment });
+        }
       } else {
         const res = await replyMobileProjectItem(
           bot.projectId, item.itemId, { mode, text, alignment: effectiveAlignment, nextStatus: "working" }, apiOptions,
         );
         setStatus(res.item.status);
+        if (res.item.alignment && typeof res.item.alignment === "object") {
+          setServerConfirmedAlignment({ ...res.item.alignment });
+          setDraftAlignment({ ...res.item.alignment });
+        }
       }
       setReplyOpen(false);
       setReplyText("");
@@ -169,7 +214,7 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
   };
 
   const handleHandToBot = async () => {
-    if (handoverInFlightRef.current || busyAction === "handover") return;
+    if (handoverInFlightRef.current || submitInFlightRef.current || busyAction === "handover" || decisionBusy) return;
     setErrorMsg(null);
     handoverInFlightRef.current = true;
     setBusyAction("handover");
@@ -178,12 +223,13 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
       if (onHandToBot) {
         await onHandToBot({ projectId: bot.projectId, itemId: item.itemId, sourceSessionKey });
       } else {
+        const handoverAlignment = pickNonEmptyAlignment(confirmedAlignment);
         await handSessionToMobileProjectBot(
           bot.projectId,
           {
             title: (item.title || "").replace(HANDOVER_PREFIX_RE, "").trim() || undefined,
             sourceSessionKey,
-            alignment: effectiveAlignment,
+            ...(handoverAlignment ? { alignment: handoverAlignment } : {}),
             messages: [
               { id: `mh_u_${item.itemId}`, role: "user", text: item.title || "待接管项目事项", ts: item.createdAt || Date.now() },
               { id: `mh_a_${item.itemId}`, role: "assistant", text: item.summary || "已同步手机端上下文。", ts: item.updatedAt || Date.now() },
@@ -410,7 +456,8 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
                     onPress={() => {
                       if (submitInFlightRef.current || decisionBusy || decisionSettled) return;
                       setReplyOpen(true);
-                      setReplyText(`采纳顾问倾向方案：${liveAdvisor.preferredOption}`);
+                      setErrorMsg(null);
+                      setReplyText((prev) => mergeMobileAdvisorAdoptionIntoDraft(prev, liveAdvisor.preferredOption!));
                     }}
                     style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: p.surface, borderWidth: StyleSheet.hairlineWidth, borderColor: p.primary, opacity: decisionBusy ? 0.56 : 1 }}
                   >
