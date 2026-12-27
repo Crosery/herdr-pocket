@@ -4,7 +4,7 @@
  * optional `协作助理` horizontal strip, persisted grouping/folding, and `space.delete` (`spaceId` + `spaceName`).
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
@@ -16,13 +16,15 @@ import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
 import { MobilePortalModal } from "../MobilePortalModal";
+import { MobileQuietSessionEmpty, MobileSessionRow, PocketStatusMark } from "../MobileSessionRow";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../MobileSmartSearchResults";
 import { PocketDialog, PocketSearch, PocketSheet } from "../pocket";
 import { Row, RowDivider, Toggle } from "../rows";
-import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../ui";
+import { IconTile, PageBackground, PocketToast } from "../ui";
 import { useAssistant } from "../../lib/assistant";
-import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../../lib/format";
-import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { agentSpace, agentTitle, canUseMobileChatUi, relTime, shortPath } from "../../lib/format";
+import { horizontalPad } from "../../lib/layoutMetrics";
+import { shouldCondenseNeedsYouHeader, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
@@ -35,14 +37,13 @@ import {
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
-import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../../lib/mobileUiHelpers";
 import { call, pingNow } from "../../lib/relay";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { allAgents, useLive, useSettings } from "../../lib/store";
+import { useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../../theme/tokens";
 
-const QUEUE_PILL_SCROLL_THRESHOLD_PX = 140;
 const NO_SPACE = "__none__";
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
@@ -125,11 +126,15 @@ export function ExperimentalSessionsHub() {
   useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const needsYouBottomRef = useRef<number | null>(null);
+  const { height: winHeight } = useWindowDimensions();
+  const { keyboardOpen, keyboardHeight, keyboardScreenY } = useKeyboardState();
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [showQueuePill, setShowQueuePill] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
+  const [previewAgent, setPreviewAgent] = useState<Agent | null>(null);
   const [hostSheet, setHostSheet] = useState<Device | null>(null);
   const [metricsHost, setMetricsHost] = useState<Device | null>(null);
   const [toolsHost, setToolsHost] = useState<Device | null>(null);
@@ -201,6 +206,22 @@ export function ExperimentalSessionsHub() {
     openAgentGuarded(router, { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode });
   }, [defaultAgentMode]);
 
+  const openSessionTerminal = useCallback((agent: Agent) => {
+    openAgentGuarded(router, { key: agent.key, tab: "terminal" });
+  }, []);
+
+  const copySessionPath = useCallback((agent: Agent) => {
+    if (!agent.cwd) {
+      setToast("该会话未记录目录路径");
+      return;
+    }
+    const targetPath = agent.cwd;
+    void import("expo-clipboard")
+      .then((clip) => clip.setStringAsync(targetPath))
+      .then(() => setToast("路径已复制"))
+      .catch(() => setToast("复制路径失败"));
+  }, []);
+
   const toggleFold = useCallback((key: string) => {
     setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] });
   }, [foldedGroups, setSettings]);
@@ -212,41 +233,66 @@ export function ExperimentalSessionsHub() {
   }, []);
 
   const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const shouldShow = e.nativeEvent.contentOffset.y > QUEUE_PILL_SCROLL_THRESHOLD_PX;
+    const shouldShow = shouldCondenseNeedsYouHeader({
+      totalNeedsYou,
+      scrollOffsetY: e.nativeEvent.contentOffset.y,
+      needsYouSectionBottomY: needsYouBottomRef.current,
+    });
     setShowQueuePill((prev) => (prev === shouldShow ? prev : shouldShow));
-  }, []);
+  }, [totalNeedsYou]);
+
+  const nextAttentionTarget = useMemo(() => {
+    if (triage.needsYou.length > 0) {
+      const first = triage.needsYou[0]!;
+      return {
+        label: agentTitle(first),
+        jump: () => openSession(first),
+      };
+    }
+    if (extraNeedsYou.length > 0) {
+      const first = extraNeedsYou[0]!;
+      const targetAgent = first.agentKey ? all.find((a) => a.key === first.agentKey) : undefined;
+      return {
+        label: first.title,
+        jump: () => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)")),
+      };
+    }
+    return null;
+  }, [all, extraNeedsYou, openSession, triage.needsYou]);
 
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const bottomBoundary = useMemo(
+    () =>
+      solveMobileBottomBoundary({
+        platform: Platform.OS === "ios" ? "ios" : Platform.OS === "android" ? "android" : "web",
+        windowHeight: winHeight,
+        safeBottomInset: insets.bottom,
+        tabBarMode: "floating",
+        keyboardOpen,
+        keyboardHeight,
+        keyboardScreenY,
+        keyboardConsumedByAncestor: false,
+      }),
+    [insets.bottom, keyboardHeight, keyboardOpen, keyboardScreenY, winHeight],
+  );
 
   const renderSessionRow = (agent: Agent, showDivider: boolean) => {
-    const statusKey = resolveMobileAgentStatusKey(agent, isOnline(agent));
-    const stStyle = resolveMobileAgentStatusStyle(statusKey, p);
     const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
-    const hasSubagentsWorking = agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
-    const statusText = hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
-    const subtitle = [agentSpace(agent), hostName, agent.preview?.trim() || statusText].filter(Boolean).join(" · ");
     return (
-      <Pressable
+      <MobileSessionRow
         key={agent.key}
-        accessibilityRole="button"
-        accessibilityLabel={`${agentTitle(agent)}，${statusText}`}
-        onPress={() => openSession(agent)}
-        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
-      >
-        <View style={{ position: "relative" }}>
-          <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={36} />
-          <View style={[styles.dot, { backgroundColor: stStyle.dot, borderColor: p.surface }]} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{agentTitle(agent)}</Text>
-            <Text style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(recentTs(agent))}</Text>
-          </View>
-          <Text numberOfLines={1} style={{ fontSize: 12.5, color: statusKey === "blocked" ? p.accentText : p.muted }}>{subtitle}</Text>
-        </View>
-      </Pressable>
+        agent={agent}
+        online={isOnline(agent)}
+        palette={p}
+        hostName={hostName}
+        showSpaceName={grouping !== "space"}
+        showDivider={showDivider}
+        onPress={openSession}
+        onOpenTerminal={openSessionTerminal}
+        onCopyPath={copySessionPath}
+        onLongPressPreview={setPreviewAgent}
+      />
     );
   };
 
@@ -328,27 +374,79 @@ export function ExperimentalSessionsHub() {
 
       {q ? (
         <MobileSmartSearchResults
-          scrollable results={smartSearch.results} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
+          scrollable characterFree results={smartSearch.results} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
           agentByKey={smartSearch.agentByKey} agentBySessionKey={smartSearch.agentBySessionKey} multiHost={hosts.length > 1 && !hostFilter}
-          padLeft={padLeft} padRight={padRight} bottomPad={v3Bar.scrollBottomPadding + space.lg}
+          padLeft={padLeft} padRight={padRight} bottomPad={bottomBoundary.listTailPadding} viewportBottomInset={bottomBoundary.listViewportBottomInset}
           onSelectSpace={(_sp, deviceId) => { Keyboard.dismiss(); setSettings({ hostFilter: deviceId }); setQuery(""); setSearching(false); }}
           onOpenAgent={openSession} onOpenMessageAgent={openSession}
           onArchivedHit={(hit) => { Keyboard.dismiss(); setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`); }}
         />
       ) : (
-        <View style={{ flex: 1, position: "relative" }}>
+        <View style={{ flex: 1, marginBottom: bottomBoundary.listViewportBottomInset }}>
+          {/* In-flow condensed attention bar: appears ONLY once top 需要你 scrolls out of view (0px overlap with row 1). */}
+          {showQueuePill && totalNeedsYou > 0 ? (
+            <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: 4, paddingBottom: 6 }}>
+              <Pressable
+                testID="experimental-queue-pill"
+                accessibilityRole="button"
+                accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
+                onPress={() => {
+                  if (nextAttentionTarget) nextAttentionTarget.jump();
+                  else scrollRef.current?.scrollTo({ y: 0, animated: true });
+                }}
+                style={({ pressed }) => [
+                  styles.condensedAttentionBar,
+                  {
+                    backgroundColor: pressed ? p.accentPressed : p.accentContainer,
+                    borderColor: p.accentBorder,
+                  },
+                ]}
+              >
+                <PocketStatusMark status="blocked" palette={p} size={16} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>
+                  待处理 {totalNeedsYou}
+                </Text>
+                {nextAttentionTarget ? (
+                  <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>
+                    {nextAttentionTarget.label}
+                  </Text>
+                ) : (
+                  <View style={{ flex: 1 }} />
+                )}
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>
+                  下一条
+                </Text>
+                <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
+              </Pressable>
+            </View>
+          ) : null}
+
           <ScrollView
             ref={scrollRef} onScroll={handleScroll} scrollEventThrottle={32}
+            style={{ flex: 1 }}
             refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-            scrollIndicatorInsets={{ bottom: v3Bar.scrollBottomPadding }}
-            contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: v3Bar.scrollBottomPadding + space.lg, gap: space.md }}
+            scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
+            contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.listTailPadding, gap: space.md }}
           >
             {scoped.length === 0 && extraNeedsYou.length === 0 ? (
-              <EmptyState mood="sleepy" title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"} body={hosts.length === 0 ? "前往设置 → 已配对电脑扫码接入你的开发机。" : "点右上角「+」新建一个会话或工作空间。"} />
+              <MobileQuietSessionEmpty
+                palette={p}
+                icon={hosts.length === 0 ? "laptop" : "layers-outline"}
+                title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"}
+                body={hosts.length === 0 ? "前往设置 → 已配对电脑扫码接入你的开发机。" : "点右上角「+」新建一个会话或工作空间。"}
+              />
             ) : null}
 
             {totalNeedsYou > 0 ? (
-              <View style={{ gap: 6 }}>
+              <View
+                onLayout={(e) => {
+                  const { y, height } = e.nativeEvent.layout;
+                  if (Number.isFinite(y) && Number.isFinite(height) && height > 0) {
+                    needsYouBottomRef.current = y + height;
+                  }
+                }}
+                style={{ gap: 6 }}
+              >
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.accentText, paddingHorizontal: 2 }}>需要你 · {totalNeedsYou}</Text>
                 <View style={[styles.card, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
                   {triage.needsYou.map((a, idx) => renderSessionRow(a, idx > 0))}
@@ -362,19 +460,17 @@ export function ExperimentalSessionsHub() {
                         onPress={() => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)"))}
                         style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent", borderTopWidth: triage.needsYou.length > 0 || idx > 0 ? StyleSheet.hairlineWidth : 0, borderTopColor: p.divider }]}
                       >
-                        <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
-                          <MaterialCommunityIcons name="bell-alert-outline" size={18} color={p.accentText} />
+                        <View style={{ paddingTop: 2 }}>
+                          <PocketStatusMark status="blocked" palette={p} size={18} />
                         </View>
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface2 }}>
-                              <Text style={{ fontSize: 10, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
-                            </View>
-                            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
+                            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{item.title}</Text>
+                            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
                           </View>
-                          <Text numberOfLines={1} style={{ fontSize: 12, color: p.accentText }}>{item.summary || item.subtitle || actionLabel}</Text>
+                          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{item.summary || item.subtitle || actionLabel}</Text>
                         </View>
-                        <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
+                        <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
                         <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
                       </Pressable>
                     );
@@ -438,15 +534,50 @@ export function ExperimentalSessionsHub() {
               )
             ) : null}
           </ScrollView>
-
-          {showQueuePill && totalNeedsYou > 0 ? (
-            <Pressable testID="experimental-queue-pill" accessibilityRole="button" accessibilityLabel={`待处理 ${totalNeedsYou} 项，点按回到顶部`} onPress={() => scrollRef.current?.scrollTo({ y: 0, animated: true })} style={({ pressed }) => [styles.queuePill, { backgroundColor: pressed ? p.primaryPressed : p.primary, shadowColor: p.shadow }]}>
-              <MaterialCommunityIcons name="arrow-up" size={14} color={p.onPrimary} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.onPrimary }}>待处理 {totalNeedsYou}</Text>
-            </Pressable>
-          ) : null}
         </View>
       )}
+
+      {/* Long-press in-place session preview sheet (reversible, zero accidental navigation/send/delete) */}
+      <PocketSheet
+        visible={Boolean(previewAgent)}
+        onDismiss={() => setPreviewAgent(null)}
+        title={previewAgent ? agentTitle(previewAgent) : ""}
+        sub={
+          previewAgent
+            ? [
+                agentSpace(previewAgent),
+                devices[previewAgent.deviceId]?.name,
+                isOnline(previewAgent) ? agentStatusLabel(previewAgent) : "离线",
+                previewAgent.model,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : undefined
+        }
+      >
+        {previewAgent ? (
+          <View style={{ gap: space.sm }}>
+            {previewAgent.preview?.trim() ? (
+              <View style={{ padding: space.md, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+                <Text numberOfLines={4} style={{ fontSize: 13.5, lineHeight: 20, color: p.ink }}>
+                  {previewAgent.preview.trim()}
+                </Text>
+              </View>
+            ) : null}
+            <View style={{ gap: 2 }}>
+              {canUseMobileChatUi(previewAgent) ? (
+                <>
+                  <Row icon="message-text-outline" title="打开对话" sub="进入当前会话阅读最新回复" onPress={() => { const target = previewAgent; setPreviewAgent(null); openSession(target); }} />
+                  <RowDivider />
+                </>
+              ) : null}
+              <Row icon="console" title="查看终端" sub="直连实时终端输出与按键控制" onPress={() => { const target = previewAgent; setPreviewAgent(null); openSessionTerminal(target); }} />
+              <RowDivider />
+              <Row icon="content-copy" title="复制工作目录" sub={previewAgent.cwd ? shortPath(previewAgent.cwd) : "未记录工作目录"} dim={!previewAgent.cwd} onPress={previewAgent.cwd ? () => { const target = previewAgent; setPreviewAgent(null); copySessionPath(target); } : undefined} />
+            </View>
+          </View>
+        ) : null}
+      </PocketSheet>
 
       <PocketSheet visible={Boolean(hostSheet)} onDismiss={() => setHostSheet(null)} title={hostSheet?.name ?? "电脑管理"} sub={hostSheet ? `${hostSheet.online ? "在线" : "离线"} · ${hostSheet.platform ?? "主机"}` : undefined}>
         {hostSheet ? (
@@ -492,7 +623,7 @@ export function ExperimentalSessionsHub() {
           },
         ]}
       />
-      <PocketToast visible={Boolean(toast)} message={toast} onDismiss={() => setToast(null)} bottom={v3Bar.composerBottomMargin} />
+      <PocketToast visible={Boolean(toast)} message={toast} onDismiss={() => setToast(null)} bottom={bottomBoundary.toastBottomOffset} />
     </PageBackground>
   );
 }
@@ -503,8 +634,16 @@ const styles = StyleSheet.create({
   searchRow: { flexDirection: "row", alignItems: "center", gap: space.xs, paddingBottom: space.xs },
   hostChip: { height: 34, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", borderWidth: 1, gap: 4 },
   botChip: { height: 32, paddingHorizontal: 11, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1 },
-  card: { borderRadius: radius.card, borderWidth: 1, overflow: "hidden" },
-  row: { flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.md, paddingVertical: 11 },
-  dot: { position: "absolute", right: -2, bottom: -2, width: 11, height: 11, borderRadius: 6, borderWidth: 2 },
-  queuePill: { position: "absolute", top: 8, alignSelf: "center", flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 7, borderRadius: radius.pill, shadowOpacity: 0.2, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 4 },
+  card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
+  row: { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 64 },
+  condensedAttentionBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
 });

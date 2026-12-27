@@ -40,7 +40,9 @@ import { shouldBuildSmartSearchIndex } from "../lib/mobileRenderStability";
 import { call } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
+import { resolveMobileAgentStatusKey } from "../lib/mobileUiHelpers";
 import { SpaceBadge } from "./agents";
+import { MobileQuietSessionEmpty, PocketStatusMark } from "./MobileSessionRow";
 import { StatusIndicatorGlyph, type StatusIndicatorGlyphState } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar } from "./ui";
 
@@ -348,6 +350,10 @@ export interface MobileSmartSearchResultsProps {
   padLeft?: number;
   padRight?: number;
   bottomPad?: number;
+  /** Optional viewport inset (`marginBottom`) so scrollable search stops cleanly above floating tab bars. */
+  viewportBottomInset?: number;
+  /** Character-free V3 editorial chrome: geometric status mark + quiet empty state. */
+  characterFree?: boolean;
   onSelectSpace: (spaceName: string, deviceId: string) => void;
   onOpenAgent: (agent: Agent) => void;
   onOpenMessageAgent: (agent: Agent, hit: MobileMessageSearchHit) => void;
@@ -365,6 +371,8 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
   padLeft = 0,
   padRight = 0,
   bottomPad = space.xxl,
+  viewportBottomInset = 0,
+  characterFree = false,
   onSelectSpace,
   onOpenAgent,
   onOpenMessageAgent,
@@ -476,7 +484,11 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
           opacity: hit.online ? 1 : 0.68,
         })}
       >
-        <HarnessAvatar harness={hit.agent.harness} isShell={hit.agent.isShell} dim={!hit.online} size={32} />
+        {characterFree ? (
+          <PocketStatusMark status={resolveMobileAgentStatusKey(hit.agent, hit.online)} palette={p} size={18} />
+        ) : (
+          <HarnessAvatar harness={hit.agent.harness} isShell={hit.agent.isShell} dim={!hit.online} size={32} />
+        )}
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
             <HighlightedText
@@ -704,11 +716,20 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
       ) : null}
 
       {!hasAny && !deepLoading && !deepError ? (
-        <EmptyState
-          mood="sleepy"
-          title="没有找到匹配项"
-          body="试试空间名、Agent 标题、拼音首字母或对话里的关键词。"
-        />
+        characterFree ? (
+          <MobileQuietSessionEmpty
+            palette={p}
+            icon="magnify"
+            title="没有找到匹配项"
+            body="试试空间名、Agent 标题、拼音首字母或对话里的关键词。"
+          />
+        ) : (
+          <EmptyState
+            mood="sleepy"
+            title="没有找到匹配项"
+            body="试试空间名、Agent 标题、拼音首字母或对话里的关键词。"
+          />
+        )
       ) : null}
     </View>
   );
@@ -717,7 +738,7 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
 
   return (
     <ScrollView
-      style={{ flex: 1 }}
+      style={{ flex: 1, marginBottom: viewportBottomInset }}
       keyboardShouldPersistTaps="handled"
       contentContainerStyle={{
         paddingLeft: padLeft,

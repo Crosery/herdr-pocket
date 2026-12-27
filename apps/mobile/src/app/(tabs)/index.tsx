@@ -52,6 +52,7 @@ import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
+import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
 import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
@@ -432,10 +433,11 @@ export default function AssistantScreen() {
           ? "尚未选择助理模型"
           : null;
 
+  const asstBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: false, active: focused, composerHeight: 68 });
+  const asstRoomMdStyles = useMemo(() => mdStyles(p, useSettings.getState().textScale), [p]);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
-  const scrollBottomPad = mobileUiV3 ? v3Bar.scrollBottomPadding : space.xxl;
+  const scrollBottomPad = mobileUiV3 ? asstBoundary.listBottomPadding : space.xxl;
   const currentMood = useMemo(
     () =>
       deriveMobileCompanionMood({
@@ -462,11 +464,11 @@ export default function AssistantScreen() {
           onOpenPicker={() => setPickerOpen(true)}
           onError={setToast}
           onSendFollowUp={(t) => send(t)}
-          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={36} />}
+          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={28} />}
+          renderKeyboardAvoiding={(children) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>}
+          renderMarkdown={(mdText) => <Md style={asstRoomMdStyles}>{mdText}</Md>}
           renderChatBody={() => (
-            <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>
-              <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
-            </PocketKeyboardAvoidingView>
+            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={(s) => void send(s)} onOpenPicker={() => setPickerOpen(true)} onOpenTask={() => setShowReminders(true)} onPrefillReply={(prompt) => useAssistantDraft.getState().setDraft(prompt)} onError={setToast} />
           )}
           renderComposer={() => (
             <>
@@ -477,7 +479,7 @@ export default function AssistantScreen() {
         />
         {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
         {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
-        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={v3Bar.composerBottomMargin} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
+        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
       </PageBackground>
     );
   }
@@ -778,7 +780,7 @@ export default function AssistantScreen() {
         visible={!!toast || !!callMessage}
         message={toast ?? callMessage}
         tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"}
-        bottom={86}
+        bottom={asstBoundary.toastBottomOffset}
         onDismiss={() => (toast ? setToast(null) : dismissCallMessage())}
       />
     </PageBackground>
@@ -2864,21 +2866,18 @@ const Bubble = memo(function Bubble({
     const hasText = Boolean(cleanUserText.trim());
     return (
       <View
-        style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 4, alignItems: "flex-end" }}
+        style={{ alignSelf: "flex-end", maxWidth: "78%", gap: 4, alignItems: "flex-end" }}
       >
         {hasText || !hasImages ? (
           <View
             style={{
-              backgroundColor: p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-              borderRadius: 18,
+              backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: 18,
               borderBottomRightRadius: 6,
               paddingHorizontal: 14,
               paddingVertical: 9,
             }}
           >
-            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{cleanUserText}</Text>
+            <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23.5 * scale }}>{cleanUserText}</Text>
           </View>
         ) : null}
         {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
@@ -2926,7 +2925,7 @@ const Bubble = memo(function Bubble({
       ) : hasVisibleBody ? (
         <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
           {item.via === "voice" ? (
-            <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>{item.text}</Text>
+            <Text style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{item.text}</Text>
           ) : mdSplit && mdSplit.stable ? (
             <>
               <StableAssistantMdBlock text={mdSplit.stable} styles={styles} />
@@ -2935,7 +2934,7 @@ const Bubble = memo(function Bubble({
           ) : displayedText ? (
             <Md style={styles}>{displayedText}</Md>
           ) : (
-            <Text style={{ color: p.faint, fontSize: 15.5 * scale, lineHeight: 23 * scale }}>…</Text>
+            <Text style={{ color: p.faint, fontSize: 16 * scale, lineHeight: 24 * scale }}>…</Text>
           )}
         </View>
       ) : null}
@@ -3241,11 +3240,10 @@ function Composer({
   const textScale = useSettings((x) => x.textScale);
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
-  const { keyboardOpen } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const composerBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: true, active: focused });
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
@@ -3326,7 +3324,7 @@ function Composer({
           gap: space.sm,
           marginLeft: padLeft,
           marginRight: padRight,
-          marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
+          marginBottom: composerBoundary.composerBottomMargin,
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
@@ -3361,9 +3359,10 @@ function Composer({
             flex: 1,
             minWidth: 0,
             fontFamily: fonts.body,
-            fontSize: 15.5 * textScale,
+            fontSize: 16 * textScale,
+            lineHeight: 24 * textScale,
             color: p.ink,
-            maxHeight: Math.max(120, Math.round(15.5 * textScale * 1.4 * 5) + 18),
+            maxHeight: Math.min(composerBoundary.maxComposerInputHeight, Math.round(24 * textScale * 6) + 16),
             paddingVertical: 9,
           }}
           accessibilityLabel={`发给${name}的消息`}

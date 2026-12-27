@@ -586,7 +586,7 @@ export function PocketSheet({
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: padLeft, paddingRight: horizontalPad(space.md, insets.right), paddingTop: space.xs, paddingBottom: space.xs }}>
               {lead}
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text accessibilityRole="header" numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
+                <Text accessibilityRole="header" numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 19, lineHeight: 26, color: p.ink }}>
                   {title}
                 </Text>
                 {sub ? (
@@ -683,7 +683,7 @@ export function PocketDialog({
           }}
         >
           {hero ? <View style={{ alignItems: "center" }}>{hero}</View> : null}
-          <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 21, lineHeight: 28, color: p.ink, paddingHorizontal: space.xl, textAlign: hero ? "center" : "left" }}>
+          <Text accessibilityRole="header" style={{ fontFamily: fonts.bodyBold, fontSize: 19, lineHeight: 26, color: p.ink, paddingHorizontal: space.xl, textAlign: hero ? "center" : "left" }}>
             {title}
           </Text>
           {scroll ? (

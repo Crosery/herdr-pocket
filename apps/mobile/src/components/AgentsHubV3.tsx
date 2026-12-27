@@ -7,8 +7,9 @@ import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, openAgent, SpaceBadge } from "./agents";
+import { PocketStatusMark } from "./MobileSessionRow";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
-import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
+import { EmptyState, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "./MobileSmartSearchResults";
@@ -107,7 +108,7 @@ const V3TaskRow = memo(function V3TaskRow({
       onPress={() => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
       onLongPress={() => onLongPress(agent)}
       style={({ pressed }) => ({
-        flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 13, paddingVertical: 11,
+        flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 66,
         backgroundColor: pressed ? p.surface2 : p.surface,
         borderLeftWidth: borderWidth, borderRightWidth: borderWidth,
         borderTopWidth: firstInGroup ? borderWidth : StyleSheet.hairlineWidth,
@@ -118,15 +119,8 @@ const V3TaskRow = memo(function V3TaskRow({
         marginBottom: lastInGroup ? space.md : 0,
       })}
     >
-      <View style={{ position: "relative", flexShrink: 0 }}>
-        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
-        {isDoneStatus ? (
-          <View style={{ position: "absolute", right: -3, bottom: -3, width: 14, height: 14, borderRadius: 7, backgroundColor: statusStyle.dot, borderWidth: 1.5, borderColor: p.surface, alignItems: "center", justifyContent: "center" }}>
-            <MaterialCommunityIcons name="check" size={9} color="#FFFFFF" />
-          </View>
-        ) : (
-          <View style={{ position: "absolute", right: -2, bottom: -2, width: 11, height: 11, borderRadius: 6, backgroundColor: statusStyle.dot, borderWidth: 2, borderColor: p.surface }} />
-        )}
+      <View style={{ paddingTop: 3, flexShrink: 0 }}>
+        <PocketStatusMark status={statusKey} palette={p} size={18} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -137,7 +131,13 @@ const V3TaskRow = memo(function V3TaskRow({
           <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, fontFamily: fonts.body, color: p.muted }}>{originText}</Text>
           <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: statusStyle.bg, borderWidth: 1, borderColor: statusStyle.border }}>
-              <StatusIndicatorGlyph state={statusStyle.tone} compact size={13} />
+              {isDoneStatus ? (
+                <View style={{ width: 13, height: 13, borderRadius: 7, backgroundColor: doneEmerald, alignItems: "center", justifyContent: "center" }}>
+                  <MaterialCommunityIcons name="check" size={9.5} color="#FFFFFF" />
+                </View>
+              ) : (
+                <StatusIndicatorGlyph state={statusStyle.tone} compact size={13} />
+              )}
               <Text numberOfLines={1} style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: statusStyle.fg }}>{statusText}</Text>
             </View>
             {primaryPort ? (
@@ -730,7 +730,6 @@ export function AgentsHubV3() {
           onDismiss={() => setMenu(null)}
           title={agentTitle(menu)}
           sub={[menuSpace, devices[menu.deviceId]?.name, menuOnline ? agentStatusLabel(menu) : "电脑离线"].filter(Boolean).join(" · ")}
-          lead={<HarnessAvatar harness={menu.harness} isShell={menu.isShell} size={40} />}
           actions={menuActions}
         />
       ) : null}

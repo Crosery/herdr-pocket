@@ -11,6 +11,7 @@ import {
 } from "../lib/keyboardMetrics";
 import { IME_MEASURE_SETTLE_DELAY_MS, resolveAndroidImeAvoidance } from "../lib/keyboardAvoidance";
 import { useKeyboardState } from "../lib/useKeyboardState";
+import { useReducedMotionFlag } from "../theme/pocketMotion";
 import { motion } from "../theme/tokens";
 
 export interface PocketKeyboardAvoidingViewProps extends ViewProps {
@@ -49,6 +50,7 @@ function PocketKeyboardAvoidingInner({
   const [frame, setFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const [windowFrame, setWindowFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const kb = useKeyboardState();
+  const reducedMotion = useReducedMotionFlag();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const screenHeight =
@@ -123,7 +125,7 @@ function PocketKeyboardAvoidingInner({
       cancelAnimationFrame(raf);
       if (settleTimer !== null) clearTimeout(settleTimer);
     };
-  }, [active, kb.keyboardOpen, kb.keyboardHeight, kb.keyboardScreenY, kb.showSeq, windowHeight, measureSelfInWindow]);
+  }, [active, insets.bottom, insets.top, kb.keyboardOpen, kb.keyboardHeight, kb.keyboardScreenY, kb.showSeq, windowHeight, measureSelfInWindow]);
 
   const avoidance =
     enabled && guardResult.allowPadding
@@ -156,6 +158,7 @@ function PocketKeyboardAvoidingInner({
 
     if (
       Platform.OS === "ios" &&
+      !reducedMotion &&
       active &&
       !focusChanged &&
       kbChanged &&
@@ -166,7 +169,7 @@ function PocketKeyboardAvoidingInner({
       cancelAnimation(pad);
       pad.set(bottomPadding);
     }
-  }, [active, bottomPadding, kb, pad]);
+  }, [active, bottomPadding, kb, pad, reducedMotion]);
 
   useEffect(() => () => cancelAnimation(pad), [pad]);
 
