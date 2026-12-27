@@ -1986,7 +1986,6 @@ export function AssistantView({
         data-stage-state={stageState.kind}
         data-testid="assistant-stage-lower"
       >
-      <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
       {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2059,6 +2058,7 @@ export function AssistantView({
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
                 }}
               />
+              <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
               {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
                 <AssistantReplyErrorRecoveryBar
                   executionMode={assistantCfg?.executionMode}

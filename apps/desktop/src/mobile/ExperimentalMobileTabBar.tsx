@@ -3,9 +3,8 @@
  * Mirrors Native `ExperimentalTabBar.tsx`: 3 tabs, unified `需要你` badge on `会话`,
  * warm-pink Pocket token styling, zero emojis, zero native OS controls.
  */
-import { Bot, Settings } from "lucide-react";
+import { MessageSquareText, Settings, Sparkles } from "lucide-react";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
-import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { allAgents } from "../lib/store";
 import { recordLocalFocusPosition } from "../lib/uiStateSync";
 import type { MobileTabId } from "./MobileAppShell";
@@ -81,11 +80,11 @@ export function ExperimentalMobileTabBar({
           >
             <span className="mp-exp-tab-icon">
               {item.id === "assistant" ? (
-                <ProductBrandAvatar size={20} radius="50%" testId="mobile-shell-product-brand-avatar" />
+                <Sparkles size={20} aria-hidden="true" />
               ) : item.id === "agents" ? (
-                <Bot size={20} />
+                <MessageSquareText size={20} aria-hidden="true" />
               ) : (
-                <Settings size={20} />
+                <Settings size={20} aria-hidden="true" />
               )}
               {badge > 0 ? (
                 <span className="mp-exp-tab-badge num" data-testid={`mp-exp-badge-${item.id}`}>

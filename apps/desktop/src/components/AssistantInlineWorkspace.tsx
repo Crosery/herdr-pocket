@@ -53,95 +53,46 @@ import { BotSidePanel } from "./BotSidePanel";
 import { BotTeamRosterSection } from "./BotTeamRosterSection";
 import { CompanionUtilityRows, createDeviceChecks } from "./CompanionUtilityRows";
 import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
-import { botSideSurfaceStore, computeBotRailFit, goBackBotSideSurface } from "../lib/botLifecycle";
+import { botSideSurfaceStore, computeBotRailFit, goBackBotSideSurface, setBotRosterScrollTop } from "../lib/botLifecycle";
+import { isImeComposingKeyEvent } from "../lib/composerKeys";
 import { prefersReducedMotion } from "../lib/pipMotion";
 
 export { createDeviceChecks };
 
-function LabeledCheckRow({
-  checked,
-  onCheckedChange,
-  label,
-  description,
-}: {
-  checked: boolean;
-  onCheckedChange: (next: boolean) => void;
-  label: string;
-  description?: string;
+function LabeledCheckRow({ checked, onCheckedChange, label, description }: {
+  checked: boolean; onCheckedChange: (next: boolean) => void; label: string; description?: string;
 }) {
   return (
-    <div
-      className="v3-asst-check-row"
-      role="button"
-      tabIndex={0}
-      onClick={() => onCheckedChange(!checked)}
-      onKeyDown={(e) => {
-        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          onCheckedChange(!checked);
-        }
-      }}
-    >
+    <div className="v3-asst-check-row" role="button" tabIndex={0} onClick={() => onCheckedChange(!checked)}
+      onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onCheckedChange(!checked); } }}>
       <PocketCheckbox checked={checked} onCheckedChange={onCheckedChange} ariaLabel={label} />
-      <div className="v3-asst-check-body">
-        <strong>{label}</strong>
-        {description ? <span className="faint">{description}</span> : null}
-      </div>
+      <div className="v3-asst-check-body"><strong>{label}</strong>{description ? <span className="faint">{description}</span> : null}</div>
     </div>
   );
 }
 
 export type AssistantSpaceId =
-  | "chat"
-  | "memories"
-  | "abilities"
-  | "plugins"
-  | "subscriptions"
-  | "social"
-  | "tools"
-  | "automation"
-  | "config"
-  | "connectors"
-  | "onboarding";
+  | "chat" | "memories" | "abilities" | "plugins" | "subscriptions"
+  | "social" | "tools" | "automation" | "config" | "connectors" | "onboarding";
 
-export function useMotionPresence(open: boolean, exitMs = 280): {
-  mounted: boolean;
-  phase: "entering" | "open" | "closing";
-} {
+export function useMotionPresence(open: boolean, exitMs = 280): { mounted: boolean; phase: "entering" | "open" | "closing" } {
   const [mounted, setMounted] = useState(open);
   const [phase, setPhase] = useState<"entering" | "open" | "closing">(open ? "open" : "entering");
   const mountedRef = useRef(open);
   useEffect(() => {
     const reduced = prefersReducedMotion();
     if (open) {
-      mountedRef.current = true;
-      setMounted(true);
-      if (reduced) {
-        setPhase("open");
-        return;
-      }
+      mountedRef.current = true; setMounted(true);
+      if (reduced) { setPhase("open"); return; }
       setPhase("entering");
       let raf2 = 0;
-      const raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => setPhase("open"));
-      });
-      return () => {
-        cancelAnimationFrame(raf1);
-        cancelAnimationFrame(raf2);
-      };
+      const raf1 = requestAnimationFrame(() => { raf2 = requestAnimationFrame(() => setPhase("open")); });
+      return () => { cancelAnimationFrame(raf1); cancelAnimationFrame(raf2); };
     }
     if (!mountedRef.current) return;
-    if (reduced || exitMs <= 0) {
-      mountedRef.current = false;
-      setPhase("closing");
-      setMounted(false);
-      return;
-    }
+    if (reduced || exitMs <= 0) { mountedRef.current = false; setPhase("closing"); setMounted(false); return; }
     setPhase("closing");
-    const timer = window.setTimeout(() => {
-      mountedRef.current = false;
-      setMounted(false);
-    }, exitMs);
+    const timer = window.setTimeout(() => { mountedRef.current = false; setMounted(false); }, exitMs);
     return () => window.clearTimeout(timer);
   }, [open, exitMs]);
   return { mounted, phase };
@@ -194,6 +145,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const botSideTab = botSideSurfaceStore.use(s => s.tab);
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
+  const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
+  const cardRef = useRef<HTMLElement>(null);
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
   const socialCount = (connectors ?? []).filter(c => c.enabled).length;
@@ -216,10 +169,21 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const notifyEnabled = settingsStore.use(s => s.notifications);
   const devices = liveStore.use(s => s.devices);
   const checks = useMemo(() => createDeviceChecks(), [server, viewerId, online]);
-  const { mounted, phase } = useMotionPresence(visible, 280);
+  const { mounted, phase } = useMotionPresence(visible, 260);
   useEffect(() => {
     checks.retain(new Set(Object.values(devices).filter(d => d.kind === "host" && d.online).map(d => d.id)));
   }, [checks, devices]);
+  useLayoutEffect(() => {
+    if (!mounted || botSideTab !== "assistant" || rosterReturnSeq <= 0) return;
+    const el = cardRef.current;
+    if (!el) return;
+    const { rosterScrollTop, rosterAnchorBotId } = botSideSurfaceStore.get();
+    el.scrollTop = rosterScrollTop;
+    if (rosterAnchorBotId) {
+      const row = el.querySelector<HTMLButtonElement>(`[data-testid="bot-team-item-${rosterAnchorBotId}"]`);
+      row?.focus({ preventScroll: true });
+    }
+  }, [mounted, botSideTab, rosterReturnSeq]);
   if (!mounted) return null;
   const activeSideTab: "assistant" | "bot" | "room" | "teahouse" =
     teaHouseEnabled && teaSideTab === "teahouse" ? "teahouse" : botSideTab === "bot" || botSideTab === "room" ? botSideTab : "assistant";
@@ -252,14 +216,18 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   ].filter(Boolean).join(" ");
   return (
     <aside
+      ref={cardRef}
       className={cardClass}
       id="assistant-profile"
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
       aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : inBotSide ? "协作助理侧栏" : "助理协作与资料"}
+      onScroll={(e) => {
+        if (activeSideTab === "assistant") setBotRosterScrollTop(e.currentTarget.scrollTop);
+      }}
       onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (isImeComposingKeyEvent(e)) return;
         if (e.key === "Escape" && inBotSide) {
           e.stopPropagation();
           goBackBotSideSurface();
@@ -319,31 +287,36 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
                   type="button"
                   className="v3-dot-utility-item"
                   data-testid="dot-quick-memories"
-                  title={count == null ? "查看记忆" : `查看记忆（${count} 条）`}
+                  aria-label={count == null ? "记忆" : `记忆 · ${count} 条`}
+                  title={count == null ? "记忆" : `记忆 · ${count} 条`}
                   onClick={() => onSelectSpace("memories")}
                 >
-                  <Sparkles size={13.5} aria-hidden="true" />
-                  <span className="truncate">{count == null ? "记忆" : `记忆 · ${count}`}</span>
+                  <Sparkles size={15} aria-hidden="true" />
+                  <span className="v3-dot-utility-label">记忆</span>
+                  {count != null ? <span className="v3-dot-utility-count num" data-testid="dot-quick-memories-count">{count}</span> : null}
                 </button>
                 <button
                   type="button"
                   className="v3-dot-utility-item"
                   data-testid="dot-subscriptions-btn"
-                  title={connected ? `消息订阅 · ${connected}` : "查看消息订阅"}
+                  aria-label={connected ? `消息订阅 · ${connected}` : "消息订阅"}
+                  title={connected ? `消息订阅 · ${connected}` : "消息订阅"}
                   onClick={() => onSelectSpace("subscriptions")}
                 >
-                  <Inbox size={13.5} aria-hidden="true" />
-                  <span className="truncate">消息订阅</span>
+                  <Inbox size={15} aria-hidden="true" />
+                  <span className="v3-dot-utility-label">消息订阅</span>
                 </button>
                 <button
                   type="button"
                   className="v3-dot-utility-item"
                   data-testid="dot-connectors-btn"
-                  title={socialCount > 0 ? `已接入 ${socialCount} 个连接` : "管理外部连接"}
+                  aria-label={socialCount > 0 ? `连接 · ${socialCount} 个` : "连接"}
+                  title={socialCount > 0 ? `连接 · ${socialCount} 个` : "连接"}
                   onClick={() => onSelectSpace("social")}
                 >
-                  <MessageSquare size={13.5} aria-hidden="true" />
-                  <span className="truncate">{socialCount > 0 ? `连接 · ${socialCount}` : "连接"}</span>
+                  <MessageSquare size={15} aria-hidden="true" />
+                  <span className="v3-dot-utility-label">连接</span>
+                  {socialCount > 0 ? <span className="v3-dot-utility-count num" data-testid="dot-connectors-count">{socialCount}</span> : null}
                 </button>
               </>
             }

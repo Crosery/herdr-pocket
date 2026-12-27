@@ -72,6 +72,19 @@ export interface BotSideSurfaceState {
   draftByKey: Record<string, string>;
   draftVersionByKey: Record<string, number>;
   scrollTopByKey: Record<string, number>;
+  /** Restored when returning from 1v1/room back to the companion roster. */
+  rosterScrollTop: number;
+  rosterShowAll: boolean;
+  rosterAnchorBotId: string | null;
+  /** Relative Y offset (px inside `.v3-dot-card`) of the clicked roster row for shared-origin glide. */
+  transitionOriginY: number | null;
+  returnPulseSeq: number;
+}
+
+export interface BotSideTransitionOrigin {
+  rosterScrollTop?: number;
+  originOffsetY?: number;
+  anchorBotId?: string | null;
 }
 
 const MAX_BACK_STACK = 12;
@@ -87,9 +100,19 @@ const INITIAL_BOT_SIDE_STATE: BotSideSurfaceState = {
   draftByKey: {},
   draftVersionByKey: {},
   scrollTopByKey: {},
+  rosterScrollTop: 0,
+  rosterShowAll: false,
+  rosterAnchorBotId: null,
+  transitionOriginY: null,
+  returnPulseSeq: 0,
 };
 
 export const botSideSurfaceStore = createStore<BotSideSurfaceState>({ ...INITIAL_BOT_SIDE_STATE });
+
+function clampOriginOffsetY(raw: number | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return Math.max(0, Math.min(360, Math.round(raw)));
+}
 
 function pushFrame(prev: BotSideSurfaceState): BotSideFrame[] {
   const frame: BotSideFrame = {
@@ -105,7 +128,11 @@ function pushFrame(prev: BotSideSurfaceState): BotSideFrame[] {
   return [...prev.backStack.slice(-(MAX_BACK_STACK - 1)), frame];
 }
 
-export function openBotDirectSideSurface(botId: string, subTab: BotDetailSubTab = "chat"): void {
+export function openBotDirectSideSurface(
+  botId: string,
+  subTab: BotDetailSubTab = "chat",
+  origin?: BotSideTransitionOrigin,
+): void {
   const cleanId = botId.trim();
   if (!cleanId) return;
   setTeaSideTab("assistant");
@@ -116,10 +143,16 @@ export function openBotDirectSideSurface(botId: string, subTab: BotDetailSubTab 
     botId: cleanId,
     botSubTab: subTab,
     openRequestSeq: prev.openRequestSeq + 1,
+    rosterScrollTop:
+      typeof origin?.rosterScrollTop === "number" && Number.isFinite(origin.rosterScrollTop)
+        ? Math.max(0, Math.round(origin.rosterScrollTop))
+        : prev.rosterScrollTop,
+    rosterAnchorBotId: origin?.anchorBotId !== undefined ? origin.anchorBotId : cleanId,
+    transitionOriginY: clampOriginOffsetY(origin?.originOffsetY),
   }));
 }
 
-export function openBotRoomSideSurface(roomId?: string | null): void {
+export function openBotRoomSideSurface(roomId?: string | null, origin?: BotSideTransitionOrigin): void {
   setTeaSideTab("assistant");
   botSideSurfaceStore.set((prev) => ({
     ...prev,
@@ -127,6 +160,12 @@ export function openBotRoomSideSurface(roomId?: string | null): void {
     tab: "room",
     roomId: roomId !== undefined ? roomId : prev.roomId,
     openRequestSeq: prev.openRequestSeq + 1,
+    rosterScrollTop:
+      typeof origin?.rosterScrollTop === "number" && Number.isFinite(origin.rosterScrollTop)
+        ? Math.max(0, Math.round(origin.rosterScrollTop))
+        : prev.rosterScrollTop,
+    rosterAnchorBotId: origin?.anchorBotId !== undefined ? origin.anchorBotId : prev.rosterAnchorBotId,
+    transitionOriginY: clampOriginOffsetY(origin?.originOffsetY),
   }));
 }
 
@@ -134,7 +173,14 @@ export function goBackBotSideSurface(): void {
   botSideSurfaceStore.set((prev) => {
     const top = prev.backStack[prev.backStack.length - 1];
     if (!top) {
-      return { ...prev, tab: "assistant", wide: false, backStack: [] };
+      return {
+        ...prev,
+        tab: "assistant",
+        wide: false,
+        backStack: [],
+        transitionOriginY: null,
+        returnPulseSeq: prev.returnPulseSeq + 1,
+      };
     }
     return {
       ...prev,
@@ -144,8 +190,19 @@ export function goBackBotSideSurface(): void {
       botSubTab: top.botSubTab,
       wide: top.tab === "assistant" ? false : prev.wide,
       backStack: prev.backStack.slice(0, -1),
+      transitionOriginY: null,
+      returnPulseSeq: top.tab === "assistant" ? prev.returnPulseSeq + 1 : prev.returnPulseSeq,
     };
   });
+}
+
+export function setBotRosterShowAll(showAll: boolean): void {
+  botSideSurfaceStore.set((prev) => (prev.rosterShowAll === showAll ? prev : { ...prev, rosterShowAll: showAll }));
+}
+
+export function setBotRosterScrollTop(scrollTop: number): void {
+  const safe = Number.isFinite(scrollTop) ? Math.max(0, Math.round(scrollTop)) : 0;
+  botSideSurfaceStore.set((prev) => (prev.rosterScrollTop === safe ? prev : { ...prev, rosterScrollTop: safe }));
 }
 
 export function setBotSideSubTab(botSubTab: BotDetailSubTab): void {

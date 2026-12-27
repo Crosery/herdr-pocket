@@ -5,10 +5,10 @@
  * - Supports 1-tap preset templates and real Space/Host `PocketSelect` binding (with manual path fallback).
  */
 import { memo, useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, Briefcase, ChevronDown, ChevronUp, FolderGit2, Pencil, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Users } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, FolderGit2, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Users, X } from "lucide-react";
 import { PROJECT_BOT_DEFAULT_COLORS, PROJECT_ITEM_STATUS_LABELS, parseProjectProxyMarker, type BotRoleKind, type BotTemplateId, type ProjectBotRecord } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
-import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildSpaceBindingChoices, openBotActivityPanel } from "../lib/botCollaborationClient";
+import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildBotBindingPatch, buildSpaceBindingChoices, matchBotSpaceBindingChoice, openBotActivityPanel } from "../lib/botCollaborationClient";
 import {
   closeProjectBotDrawer, createProjectBot, deleteProjectBot, listProjectItems, loadProjectBotOverview,
   openProjectBotDrawer, projectBotStore, requestEnterProjectWorkspace, updateProjectBot, type ExtendedProjectBotRecord,
@@ -18,7 +18,6 @@ import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, fs, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
 
-const OVERVIEW_AUTO_EXPAND_MAX_CARDS = 1;
 const DRAWER_PREVIEW_ITEMS_LIMIT = 4;
 const DRAWER_ITEM_TITLE_PREVIEW_CHARS = 18;
 
@@ -33,19 +32,31 @@ const ROLE_KIND_OPTIONS: SelectOption[] = [
   { value: "ops", label: "日常巡检" },
 ];
 
-/** Top cross-project overview strip inside `AssistantView`. Renders nothing when 0 bots exist. */
+interface SettledApprovalReceipt {
+  projectId: string;
+  botName: string;
+  botColor: string;
+  itemId: string;
+  title: string;
+}
+
+/**
+ * Inline conversation-flow approval & settled-receipt container inside `AssistantView`.
+ * - Renders `null` whenever zero pending `needs_you` approvals and zero settled receipts exist
+ *   (0, 1, or 19 idle projects produce zero persistent bar and zero horizontal chip strip).
+ * - Deduplicates against inline `pbproxy:` receipts so each `itemId` appears at most once.
+ * - Morphs in-place into a compact 1-line working receipt once a displayed approval is resolved.
+ */
 export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
   activeSessionKey, activeAgentKey, onEnterProject,
 }: {
   activeSessionKey?: string; activeAgentKey?: string; onEnterProject?: (bot: ProjectBotRecord) => void;
 }) {
   const overview = projectBotStore.use((s) => s.overview);
-  const loading = projectBotStore.use((s) => s.loading);
   const threadItems = assistantStore.use((s) => s.items);
   const server = settingsStore.use((s) => s.server);
   const link = liveStore.use((s) => s.link);
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [settledReceipts, setSettledReceipts] = useState<SettledApprovalReceipt[]>([]);
 
   useEffect(() => { if (server) void loadProjectBotOverview(); }, [server, link]);
 
@@ -62,90 +73,133 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
     () => (Array.isArray(overview?.projects) ? overview.projects.filter((e) => Boolean(e?.bot?.projectId)) : []),
     [overview],
   );
-  const visibleEntries = useMemo(
-    () => (selectedProjectId ? projects.filter((e) => e.bot.projectId === selectedProjectId) : projects),
-    [projects, selectedProjectId],
-  );
   const needsYouCards = useMemo(
-    () => visibleEntries.filter((e) => Boolean(e.latestNeedsYouItem?.itemId) && !inlineProxyItemIds.has(e.latestNeedsYouItem!.itemId)),
-    [visibleEntries, inlineProxyItemIds],
+    () => projects.filter((e) => Boolean(e.latestNeedsYouItem?.itemId) && !inlineProxyItemIds.has(e.latestNeedsYouItem!.itemId)),
+    [projects, inlineProxyItemIds],
   );
 
-  if (!overview || projects.length === 0) return null;
+  // If no pending approval cards and no in-place settled working receipt exist, render ZERO DOM.
+  if (!overview || projects.length === 0 || (needsYouCards.length === 0 && settledReceipts.length === 0)) {
+    return null;
+  }
 
-  const cardsExpanded = userExpanded !== null ? userExpanded : needsYouCards.length <= OVERVIEW_AUTO_EXPAND_MAX_CARDS;
   const totals = overview.totals;
   const activeProjectId = overview.activeProjectId ?? null;
+  const highlightEntry =
+    needsYouCards.find((e) => e.bot.projectId === activeProjectId) ??
+    needsYouCards[0] ??
+    projects.find((e) => e.bot.projectId === activeProjectId) ??
+    projects[0]!;
+
+  const handleCardSettled = (bot: ProjectBotRecord, item: { itemId: string; title: string }) => {
+    setSettledReceipts((prev) => [
+      {
+        projectId: bot.projectId,
+        botName: bot.name,
+        botColor: bot.color || PROJECT_BOT_DEFAULT_COLORS[0],
+        itemId: item.itemId,
+        title: item.title,
+      },
+      ...prev.filter((r) => r.itemId !== item.itemId),
+    ].slice(0, 3));
+  };
+
+  if (needsYouCards.length === 0 && settledReceipts.length > 0) {
+    const latest = settledReceipts[0]!;
+    return (
+      <div
+        data-testid="project-overview-strip"
+        data-receipt-state="settled"
+        className="asst-project-overview-strip is-settled-receipt"
+        role="status"
+      >
+        <div className="asst-approval-settled-line">
+          <CheckCircle2 size={14} className="asst-approval-settled-ic" aria-hidden="true" />
+          <span className="asst-approval-settled-copy truncate">
+            已交由「{latest.botName}」推进 · {latest.title}
+          </span>
+          <span className="asst-overview-stats" aria-label="协作统计">
+            <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
+            {(totals?.done ?? 0) > 0 ? (
+              <>
+                <span className="asst-overview-sep" aria-hidden="true">·</span>
+                <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
+              </>
+            ) : null}
+          </span>
+          <PocketButton
+            size="sm"
+            variant="ghost"
+            data-testid="overview-manage-project-bots-btn"
+            onClick={() => openProjectBotDrawer(latest.projectId)}
+          >
+            <span>管理</span>
+          </PocketButton>
+          <button
+            type="button"
+            className="asst-approval-settled-dismiss"
+            aria-label="关闭这条工作回执"
+            data-testid="overview-dismiss-receipt-btn"
+            onClick={() => setSettledReceipts([])}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div data-testid="project-overview-strip" className="asst-project-overview-strip">
-      <div className="asst-project-overview-bar">
-        <div className="asst-project-overview-top">
-          <div className="asst-project-overview-summary">
-            <Briefcase size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
-            <strong style={{ fontSize: fs(12), color: "var(--ink)" }}>协作助理</strong>
-            <span className="asst-overview-stats" aria-label="协作统计">
-              <span className={`asst-overview-stat${totals && totals.needs_you > 0 ? " is-attention" : ""}`}>
-                需要你 {totals?.needs_you ?? 0}
-              </span>
-              <span className="asst-overview-sep" aria-hidden="true">·</span>
-              <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
-              <span className="asst-overview-sep" aria-hidden="true">·</span>
-              <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
+    <div
+      data-testid="project-overview-strip"
+      data-receipt-state="pending"
+      className="asst-project-overview-strip is-inline-flow"
+    >
+      <div className="asst-approval-flow-head">
+        <div className="asst-project-overview-summary">
+          <span
+            className="asst-overview-active-tag"
+            data-testid={`overview-project-chip-${highlightEntry.bot.projectId}`}
+            data-active-project={activeProjectId === highlightEntry.bot.projectId ? "true" : "false"}
+          >
+            <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 99, background: highlightEntry.bot.color, flexShrink: 0 }} />
+            <strong className="truncate" style={{ maxWidth: 160 }}>{highlightEntry.bot.name}</strong>
+          </span>
+          <span className="asst-overview-stats" aria-label="协作统计">
+            <span className={`asst-overview-stat${totals && totals.needs_you > 0 ? " is-attention" : ""}`}>
+              需要你 {totals?.needs_you ?? 0}
             </span>
-          </div>
-          <div className="asst-project-overview-actions">
-            {needsYouCards.length > 0 ? (
-              <PocketButton size="sm" variant="ghost" data-testid="overview-toggle-cards-btn" onClick={() => setUserExpanded(!cardsExpanded)}>
-                {cardsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                <span>{cardsExpanded ? "收起待确认" : `待确认 (${needsYouCards.length})`}</span>
-              </PocketButton>
-            ) : null}
-            <PocketButton size="sm" variant="ghost" data-testid="overview-manage-project-bots-btn" onClick={() => openProjectBotDrawer(selectedProjectId)}>
-              <span>管理</span>
-            </PocketButton>
-            <PocketButton size="sm" variant="ghost" aria-label="刷新协作助理总览" disabled={loading} onClick={() => void loadProjectBotOverview()}>
-              <RefreshCw size={12} />
-            </PocketButton>
-          </div>
+            <span className="asst-overview-sep" aria-hidden="true">·</span>
+            <span className="asst-overview-stat">工作中 {totals?.working ?? 0}</span>
+            <span className="asst-overview-sep" aria-hidden="true">·</span>
+            <span className="asst-overview-stat">已完成 {totals?.done ?? 0}</span>
+          </span>
         </div>
-        <div className="asst-project-overview-chips">
-          {projects.map((entry) => {
-            const isSelected = selectedProjectId === entry.bot.projectId;
-            const isActiveProject = activeProjectId === entry.bot.projectId;
-            return (
-              <PocketButton
-                key={entry.bot.projectId}
-                size="sm"
-                variant={isSelected ? "soft" : "ghost"}
-                className={`asst-overview-chip${isSelected ? " is-selected" : ""}${isActiveProject ? " is-active" : ""}`}
-                data-testid={`overview-project-chip-${entry.bot.projectId}`}
-                data-active-project={isActiveProject ? "true" : "false"}
-                onClick={() => setSelectedProjectId((cur) => (cur === entry.bot.projectId ? null : entry.bot.projectId))}
-              >
-                <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 99, background: entry.bot.color, flexShrink: 0 }} />
-                <span className="truncate" style={{ maxWidth: 108 }}>{entry.bot.name}</span>
-                {isActiveProject ? <span className="asst-overview-chip-tag">当前</span> : null}
-              </PocketButton>
-            );
-          })}
+        <div className="asst-project-overview-actions">
+          <PocketButton
+            size="sm"
+            variant="ghost"
+            data-testid="overview-manage-project-bots-btn"
+            onClick={() => openProjectBotDrawer(highlightEntry.bot.projectId)}
+          >
+            <span>管理</span>
+          </PocketButton>
         </div>
       </div>
 
-      {cardsExpanded && needsYouCards.length > 0 ? (
-        <div data-testid="overview-pending-cards-scroll" className="asst-project-overview-cards">
-          {needsYouCards.map((entry) => (
-            <AssistantProjectProxyCard
-              key={`${entry.bot.projectId}:${entry.latestNeedsYouItem!.itemId}`}
-              bot={entry.bot}
-              item={entry.latestNeedsYouItem!}
-              activeSessionKey={activeSessionKey}
-              activeAgentKey={activeAgentKey}
-              onEnterProject={onEnterProject}
-            />
-          ))}
-        </div>
-      ) : null}
+      <div data-testid="overview-pending-cards-scroll" className="asst-project-overview-cards">
+        {needsYouCards.map((entry) => (
+          <AssistantProjectProxyCard
+            key={`${entry.bot.projectId}:${entry.latestNeedsYouItem!.itemId}`}
+            bot={entry.bot}
+            item={entry.latestNeedsYouItem!}
+            activeSessionKey={activeSessionKey}
+            activeAgentKey={activeAgentKey}
+            onEnterProject={onEnterProject}
+            onSettled={handleCardSettled}
+          />
+        ))}
+      </div>
     </div>
   );
 });
@@ -178,6 +232,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
   const [soulSummary, setSoulSummary] = useState(BOT_PRESET_TEMPLATES[0]!.soulSummary);
   const [advisorEnabled, setAdvisorEnabled] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [bindingDirty, setBindingDirty] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const bots = useMemo<ExtendedProjectBotRecord[]>(
@@ -206,6 +261,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
     setColor(p.color);
     setSoulSummary(p.soulSummary);
     setAdvisorEnabled(true);
+    setBindingDirty(false);
   };
 
   useEffect(() => {
@@ -229,6 +285,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
 
   const handleSpaceChange = (nextVal: string) => {
     setBindingValue(nextVal);
+    setBindingDirty(true);
     const hit = spaceChoices.find((c) => c.value === nextVal);
     if (hit && nextVal !== CUSTOM_SPACE_BINDING_VALUE) {
       setRepoPath(hit.repoPath);
@@ -246,28 +303,32 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
     setSoulSummary(bot.soulSummary || "");
     setAdvisorEnabled(bot.advisorEnabled !== false);
     setTemplateId(bot.templateId || "");
-    const matched = spaceChoices.find((c) => (bot.spaceId && c.spaceId === bot.spaceId && (!bot.deviceId || c.deviceId === bot.deviceId)) || (bot.repoPath && c.repoPath === bot.repoPath));
+    const matched = matchBotSpaceBindingChoice(bot, spaceChoices);
     setBindingValue(matched ? matched.value : CUSTOM_SPACE_BINDING_VALUE);
+    setBindingDirty(false);
   };
 
   const handleSubmit = async () => {
     const cleanName = name.trim();
     const cleanPath = (repoPath || selectedChoice?.repoPath || "").trim();
-    if (!cleanName || !cleanPath) { toast("请填写助理名称并选择工作空间或路径", true); return; }
+    if (!cleanName || ((!editingId || bindingDirty) && !cleanPath)) { toast("请填写助理名称并选择工作空间或路径", true); return; }
     setSubmitting(true);
     try {
-      const bind = selectedChoice && selectedChoice.value !== CUSTOM_SPACE_BINDING_VALUE
-        ? { deviceId: selectedChoice.deviceId, spaceId: selectedChoice.spaceId, spaceName: selectedChoice.spaceName, boundAgentKey: selectedChoice.boundAgentKey }
-        : {};
-      const payload = {
-        name: cleanName, repoPath: cleanPath, color, soulSummary: soulSummary.trim(), advisorEnabled,
-        roleKind, specialty: specialty.trim(), ...(templateId ? { templateId } : {}), ...bind,
+      const bindPatch = buildBotBindingPatch({
+        mode: editingId ? "update" : "create",
+        choice: selectedChoice,
+        repoPath: cleanPath,
+        bindingChanged: bindingDirty,
+      });
+      const basePayload = {
+        name: cleanName, color, soulSummary: soulSummary.trim(), advisorEnabled,
+        roleKind, specialty: specialty.trim(), ...(templateId ? { templateId } : {}), ...bindPatch,
       };
       if (editingId) {
-        await updateProjectBot(editingId, payload);
+        await updateProjectBot(editingId, basePayload);
         toast(`已保存「${cleanName}」的设置`);
       } else {
-        const created = await createProjectBot(payload);
+        const created = await createProjectBot({ ...basePayload, repoPath: cleanPath });
         projectBotStore.set((prev) => ({ ...prev, drawerProjectId: created.projectId }));
         toast(`已创建协作助理「${created.name}」`);
       }
@@ -323,7 +384,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
             <PocketSelect size="sm" ariaLabel="绑定工作空间或主机" placeholder="选择在线空间或手动填写路径" value={bindingValue} options={spaceSelectOptions} onValueChange={handleSpaceChange} />
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 8 }}>
-            <PocketInput mono value={repoPath} placeholder="工作空间路径（如：/workspace/demo）" data-testid="project-bot-repo-input" onChange={(e) => { setRepoPath(e.target.value); setBindingValue(CUSTOM_SPACE_BINDING_VALUE); }} />
+            <PocketInput mono value={repoPath} placeholder="工作空间路径（如：/workspace/demo）" data-testid="project-bot-repo-input" onChange={(e) => { const next = e.target.value; setRepoPath(next); setBindingDirty(true); if (selectedChoice && selectedChoice.value !== CUSTOM_SPACE_BINDING_VALUE && selectedChoice.repoPath && selectedChoice.repoPath !== next) setBindingValue(CUSTOM_SPACE_BINDING_VALUE); }} />
             <PocketInput value={specialty} placeholder="擅长方向（如：拆分任务、排查边界缺陷）" data-testid="project-bot-specialty-input" onChange={(e) => setSpecialty(e.target.value)} />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>

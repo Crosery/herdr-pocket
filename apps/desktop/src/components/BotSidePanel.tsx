@@ -2,10 +2,10 @@
  * Right-rail Collaborative Bot 1v1 Direct Chat & Multi-Bot Room side panel (`BotSidePanel`).
  * Uses Pocket UI primitives exclusively; zero emojis, zero native OS controls.
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  AlertCircle, ArrowLeft, ArrowUpRight, FolderGit2, Maximize2, MessagesSquare,
-  Minimize2, Plus, Send, Square, Terminal, Trash2, Users, X,
+  AlertCircle, ArrowDown, ArrowLeft, ArrowUpRight, FolderGit2, Maximize2, MessagesSquare,
+  Minimize2, Plus, Terminal, Trash2, Users, X,
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { resolveBotAvatarId, type BotAvatarId } from "../lib/botAvatars";
@@ -14,7 +14,7 @@ import {
   NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS, botCollaborationStore,
   createBotRoom, createBotRoomMessageRequestId, deleteBotRoom, isBotRoomBusyError,
   isBotRoomStopped, loadBotRoomMessages, matchLiveAgentsForBot, openDirectBotRoom,
-  resolveBotRoomSenderName, sendBotRoomMessage, startBotRoomMessageSync, stopBotRoom,
+  sendBotRoomMessage, startBotRoomMessageSync, stopBotRoom,
   type BotRoomMessage, type BotRoomReplyMode, type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import {
@@ -22,11 +22,14 @@ import {
   restoreBotSideDraftIfUnchanged, setBotSideDraft, setBotSideScrollTop,
   setBotSideSubTab, setBotSideWide,
 } from "../lib/botLifecycle";
+import { isImeComposingKeyEvent } from "../lib/composerKeys";
+import { prefersReducedMotion } from "../lib/pipMotion";
 import { listProjectItems, projectBotStore, updateProjectBot, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { agentSpace, liveStore } from "../lib/store";
 import { canUseChatUi } from "../shell/agentInfo";
 import { openAgentTab, setSelectedSpace, setWorkbenchMode } from "../shell/shellStore";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
+import { BotChatBusyIndicator, BotChatComposer, BotChatMessageRow, botChatMessageReactKey } from "./BotChatSurface";
 import {
   BotAvatarImg, BotAvatarPickerGrid, BotSpawnInlineCard,
   type BotAvatarVisualState, type BotSpawnInlineCardProps, type BotSpawnObservedStatus,
@@ -40,65 +43,10 @@ import "../styles/bot-collaboration.css";
 export { BotAvatarImg, BotAvatarPickerGrid, BotSpawnInlineCard };
 export type { BotAvatarVisualState, BotSpawnInlineCardProps, BotSpawnObservedStatus };
 
-function BotMessageBubble({ msg, bots, stopBoundary }: { msg: BotRoomMessage; bots: readonly ExtendedProjectBotRecord[]; stopBoundary?: boolean }) {
-  const senderLabel = resolveBotRoomSenderName(msg, bots);
-  const botMeta = msg.botId ? bots.find((b) => b.projectId === msg.botId) : undefined;
-  if (msg.runStatus === "failed") {
-    return (
-      <div className="bot-msg-failed-receipt" data-testid="bot-msg-failed-receipt" role="status">
-        <div className="bot-msg-failed-head"><AlertCircle size={13} aria-hidden="true" /><strong>{senderLabel} · 回复未完成</strong></div>
-        <div className="bot-msg-failed-body">{msg.failureReason || msg.text}</div>
-      </div>
-    );
-  }
-  return (
-    <div className={`bot-side-msg${msg.role === "user" ? " is-user" : msg.role === "system" ? " is-system" : ""}`}>
-      <div className="bot-side-msg-head">
-        <span className="bot-side-msg-sender">
-          {msg.role === "bot" ? <BotAvatarImg bot={botMeta} size={20} alt={senderLabel} /> : null}
-          <strong>{senderLabel}</strong>
-          {msg.runStatus === "stopped" ? <PocketBadge tone="warn">已停止</PocketBadge> : null}
-          {msg.runStatus === "unverified" ? <PocketBadge tone="neutral">待核实</PocketBadge> : null}
-        </span>
-        <span className="mono bot-side-msg-time">
-          {new Date(msg.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-          {stopBoundary ? " · 已停于此" : ""}
-        </span>
-      </div>
-      <div className="bot-side-msg-body">{msg.text}</div>
-    </div>
-  );
-}
-
-function BotSideComposer({
-  draft, placeholder, busy, stopped, sending, testPrefix, onChange, onSend, onStop,
-}: {
-  draft: string; placeholder: string; busy: boolean; stopped: boolean; sending: boolean;
-  testPrefix: string; onChange: (v: string) => void; onSend: () => void; onStop: () => void;
-}) {
-  return (
-    <div className="bot-side-composer" data-testid={`${testPrefix}-composer`}>
-      <PocketInput
-        value={draft}
-        placeholder={placeholder}
-        data-testid={`${testPrefix}-input`}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSend(); }
-        }}
-      />
-      {busy && !stopped ? (
-        <PocketIconButton size="sm" tooltip="停止本轮回复" data-testid={`${testPrefix}-stop-btn`} onClick={onStop}>
-          <Square size={12} />
-        </PocketIconButton>
-      ) : null}
-      <PocketButton size="sm" variant="primary" disabled={sending || !draft.trim()} data-testid={`${testPrefix}-send-btn`} onClick={onSend}>
-        <Send size={12.5} /><span>发送</span>
-      </PocketButton>
-    </div>
-  );
-}
+const EDGE_SWIPE_ZONE_PX = 28;
+const EDGE_SWIPE_COMMIT_PX = 84;
+const EDGE_SWIPE_COMMIT_RATIO = 0.32;
+const EDGE_SWIPE_MAX_Y_SLOPE = 0.7;
 
 export const BotSidePanel = memo(function BotSidePanel({
   mode, canWide, onCloseCard,
@@ -112,6 +60,8 @@ export const BotSidePanel = memo(function BotSidePanel({
   const wide = botSideSurfaceStore.use((s) => s.wide);
   const draftByKey = botSideSurfaceStore.use((s) => s.draftByKey);
   const scrollTopByKey = botSideSurfaceStore.use((s) => s.scrollTopByKey);
+  const transitionOriginY = botSideSurfaceStore.use((s) => s.transitionOriginY);
+  const openRequestSeq = botSideSurfaceStore.use((s) => s.openRequestSeq);
 
   const overview = projectBotStore.use((s) => s.overview);
   const itemsByProject = projectBotStore.use((s) => s.itemsByProject);
@@ -153,15 +103,56 @@ export const BotSidePanel = memo(function BotSidePanel({
   const [newRoomLead, setNewRoomLead] = useState("");
   const [newRoomMode, setNewRoomMode] = useState<BotRoomReplyMode>("lead");
   const [confirmDeleteRoomId, setConfirmDeleteRoomId] = useState<string | null>(null);
+  const [swipeDx, setSwipeDx] = useState(0);
+  const [unseenBelow, setUnseenBelow] = useState(0);
+  const swipeRef = useRef<{ pointerId: number; startX: number; startY: number; width: number; locked: boolean } | null>(null);
 
   const feedRef = useRef<HTMLDivElement>(null);
+  const followingRef = useRef(true);
+  const prevMsgCountRef = useRef(0);
   const pendingReqRef = useRef<{ key: string; text: string; requestId: string } | null>(null);
+
+  const onPanelPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    if (relX > EDGE_SWIPE_ZONE_PX) return;
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (targetEl?.closest("button, input, textarea, a, [role='button']")) return;
+    swipeRef.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, width: Math.max(240, rect.width), locked: false };
+  }, []);
+
+  const onPanelPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const s = swipeRef.current;
+    if (!s || s.pointerId !== e.pointerId) return;
+    const dx = e.clientX - s.startX;
+    const dy = Math.abs(e.clientY - s.startY);
+    if (!s.locked) {
+      if (dx < 8) return;
+      if (dy > dx * EDGE_SWIPE_MAX_Y_SLOPE) { swipeRef.current = null; return; }
+      s.locked = true;
+    }
+    setSwipeDx(Math.max(0, Math.min(dx, s.width)));
+  }, []);
+
+  const finishPanelSwipe = useCallback((e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const s = swipeRef.current;
+    if (!s || s.pointerId !== e.pointerId) return;
+    const dx = e.clientX - s.startX;
+    const shouldCommit = !cancelled && s.locked && dx >= Math.max(EDGE_SWIPE_COMMIT_PX, s.width * EDGE_SWIPE_COMMIT_RATIO);
+    swipeRef.current = null;
+    setSwipeDx(0);
+    if (shouldCommit) goBackBotSideSurface();
+  }, []);
 
   useEffect(() => {
     setAvatarPickerOpen(false);
     setBusyNotice(null);
     setDirectError(null);
     setOptimisticMsg(null);
+    setUnseenBelow(0);
+    followingRef.current = true;
+    prevMsgCountRef.current = 0;
   }, [mode, activeBot?.projectId, activeGroupRoom?.roomId]);
 
   useEffect(() => {
@@ -273,8 +264,10 @@ export const BotSidePanel = memo(function BotSidePanel({
 
     const clearedVersion = setBotSideDraft(draftKey, "");
     const optId = `opt:${reqId}`;
+    followingRef.current = true;
+    setUnseenBelow(0);
     setOptimisticMsg({
-      id: optId, messageId: optId, roomId: targetRoom.roomId, sequence: (targetRoom.sequence ?? 0) + 1,
+      id: optId, messageId: optId, requestId: reqId, roomId: targetRoom.roomId, sequence: (targetRoom.sequence ?? 0) + 1,
       role: "user", senderType: "user", senderId: "user", senderName: "你", text, createdAt: Date.now(),
     });
     try {
@@ -334,9 +327,57 @@ export const BotSidePanel = memo(function BotSidePanel({
   const displayedMessages = useMemo(() => {
     const base = currentRoom?.messages ?? [];
     if (!optimisticMsg) return base;
-    if (base.some((m) => m.role === "user" && m.text.trim() === optimisticMsg.text.trim() && m.createdAt >= optimisticMsg.createdAt - 5_000)) return base;
+    if (
+      base.some(
+        (m) =>
+          (optimisticMsg.requestId && m.requestId === optimisticMsg.requestId) ||
+          (m.role === "user" && m.text.trim() === optimisticMsg.text.trim() && m.createdAt >= optimisticMsg.createdAt - 5_000),
+      )
+    ) {
+      return base;
+    }
     return [...base, optimisticMsg];
   }, [currentRoom?.messages, optimisticMsg]);
+
+  useEffect(() => {
+    const el = feedRef.current;
+    const count = displayedMessages.length;
+    const prevCount = prevMsgCountRef.current;
+    prevMsgCountRef.current = count;
+    if (!el || count <= prevCount) return;
+    if (followingRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setUnseenBelow(0);
+    } else if (prevCount > 0) {
+      setUnseenBelow((n) => n + (count - prevCount));
+    }
+  }, [displayedMessages.length]);
+
+  const handleFeedScroll = useCallback((el: HTMLDivElement) => {
+    setBotSideScrollTop(draftKey, el.scrollTop);
+    const distFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    if (distFromBottom <= 14) {
+      followingRef.current = true;
+      setUnseenBelow(0);
+    } else if (distFromBottom > 36) {
+      followingRef.current = false;
+    }
+  }, [draftKey]);
+
+  const jumpToLatest = useCallback(() => {
+    const el = feedRef.current;
+    followingRef.current = true;
+    setUnseenBelow(0);
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  const handlePanelKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposingKeyEvent(e)) return;
+    if (e.key !== "Escape") return;
+    if (avatarPickerOpen) { e.stopPropagation(); setAvatarPickerOpen(false); return; }
+    if (confirmDeleteRoomId) { e.stopPropagation(); setConfirmDeleteRoomId(null); return; }
+    if (creatingRoom) { e.stopPropagation(); setCreatingRoom(false); }
+  }, [avatarPickerOpen, confirmDeleteRoomId, creatingRoom]);
 
   const leadOptions = useMemo<SelectOption[]>(() => [
     { value: "", label: "默认第一位成员" },
@@ -344,6 +385,13 @@ export const BotSidePanel = memo(function BotSidePanel({
   ], [bots, newRoomMembers]);
 
   const stageKey = mode === "bot" ? `bot:${activeBot?.projectId ?? "empty"}:${botSubTab}` : `room:${activeGroupRoom?.roomId ?? "empty"}`;
+  const originGlidePx = !prefersReducedMotion() && typeof transitionOriginY === "number" && transitionOriginY > 12 ? Math.min(180, transitionOriginY) : 0;
+  const panelStyle: CSSProperties | undefined = swipeDx > 0
+    ? { transform: `translate3d(${swipeDx}px, 0, 0)`, transition: "none" }
+    : undefined;
+  const headStyle: CSSProperties | undefined = originGlidePx > 0
+    ? ({ "--bot-origin-dy": `${originGlidePx}px` } as CSSProperties)
+    : undefined;
   const wideToggleBtn = canWide ? (
     <PocketIconButton size="sm" tooltip={wide ? "收窄侧栏" : "扩宽侧栏"} data-testid="bot-side-wide-toggle" onClick={() => setBotSideWide(!wide)}>
       {wide ? <Minimize2 size={13.5} /> : <Maximize2 size={13.5} />}
@@ -357,8 +405,23 @@ export const BotSidePanel = memo(function BotSidePanel({
     const totalPending = botNeedsYouItems.length + extraBotNeedsYou.length;
 
     return (
-      <div className="bot-side-panel" data-testid="bot-side-panel" data-mode="bot">
-        <div className="bot-side-head" data-testid="bot-side-head">
+      <div
+        className={`bot-side-panel${swipeDx > 0 ? " is-swiping" : ""}`}
+        style={panelStyle}
+        data-testid="bot-side-panel"
+        data-mode="bot"
+        onKeyDown={handlePanelKeyDown}
+        onPointerDown={onPanelPointerDown}
+        onPointerMove={onPanelPointerMove}
+        onPointerUp={(e) => finishPanelSwipe(e, false)}
+        onPointerCancel={(e) => finishPanelSwipe(e, true)}
+      >
+        <div
+          key={`head:${openRequestSeq}:${activeBot?.projectId ?? "none"}`}
+          className={`bot-side-head${originGlidePx > 0 ? " has-origin-glide" : ""}`}
+          style={headStyle}
+          data-testid="bot-side-head"
+        >
           <button type="button" className="v3-dot-tea-back-btn" data-testid="bot-side-back-btn" onClick={goBackBotSideSurface}>
             <ArrowLeft size={14} aria-hidden="true" /><span>返回</span>
           </button>
@@ -404,7 +467,7 @@ export const BotSidePanel = memo(function BotSidePanel({
             <div className="bot-side-empty">未找到对应协作助理，点击左上角返回小队列表。</div>
           ) : botSubTab === "chat" ? (
             <>
-              <div ref={feedRef} className="bot-side-feed" data-testid="bot-direct-messages" onScroll={(e) => setBotSideScrollTop(draftKey, e.currentTarget.scrollTop)}>
+              <div ref={feedRef} className="bot-side-feed" data-testid="bot-direct-messages" onScroll={(e) => handleFeedScroll(e.currentTarget)}>
                 {directRoom?.hasMoreMessages && directRoom.nextBeforeSequence ? (
                   <div className="bot-side-load-more">
                     <PocketButton size="sm" variant="ghost" onClick={() => void loadBotRoomMessages(directRoom.roomId, { beforeSequence: directRoom.nextBeforeSequence })}>加载更早消息</PocketButton>
@@ -417,12 +480,28 @@ export const BotSidePanel = memo(function BotSidePanel({
                     <span>{activeBot.specialty || activeBot.soulSummary || "直接交代任务或确认进展，上下文与其他对话保持独立。"}</span>
                   </div>
                 ) : displayedMessages.map((m) => (
-                  <BotMessageBubble key={m.messageId || m.id} msg={m} bots={bots} stopBoundary={Boolean(directRoom?.stoppedThroughSequence && m.sequence > 0 && m.sequence === directRoom.stoppedThroughSequence)} />
+                  <BotChatMessageRow
+                    key={botChatMessageReactKey(m)}
+                    msg={m}
+                    bots={bots}
+                    conversationKind="direct"
+                    linkedAgent={boundAgents[0] ?? null}
+                    stopBoundary={Boolean(directRoom?.stoppedThroughSequence && m.sequence > 0 && m.sequence === directRoom.stoppedThroughSequence)}
+                  />
                 ))}
+                {directRoom?.busy && !currentRoomStopped ? (
+                  <BotChatBusyIndicator label={`正在等 ${activeBot.name} 回复…`} onStop={() => void handleStop()} />
+                ) : null}
               </div>
+              {unseenBelow > 0 ? (
+                <button type="button" className="bot-side-jump-latest" data-testid="bot-side-jump-latest-btn" onClick={jumpToLatest}>
+                  <ArrowDown size={12.5} aria-hidden="true" />
+                  <span>回到最新{unseenBelow > 1 ? ` · ${unseenBelow}` : ""}</span>
+                </button>
+              ) : null}
               {directError ? <div className="bot-side-busy-banner" data-testid="bot-direct-error-banner" role="alert"><AlertCircle size={13} aria-hidden="true" /><span>{directError}</span></div> : null}
               {busyNotice ? <div className="bot-side-busy-banner" data-testid="bot-direct-busy-banner" role="alert"><AlertCircle size={13} aria-hidden="true" /><span>{busyNotice}</span></div> : null}
-              <BotSideComposer
+              <BotChatComposer
                 draft={draft} placeholder={`发消息给 ${activeBot.name}…`} busy={Boolean(directRoom?.busy)} stopped={currentRoomStopped}
                 sending={sending} testPrefix="bot-direct"
                 onChange={(v) => { setBusyNotice(null); setDirectError(null); setBotSideDraft(draftKey, v); }}
@@ -477,8 +556,23 @@ export const BotSidePanel = memo(function BotSidePanel({
   }
 
   return (
-    <div className="bot-side-panel" data-testid="bot-side-panel" data-mode="room">
-      <div className="bot-side-head" data-testid="bot-room-side-head">
+    <div
+      className={`bot-side-panel${swipeDx > 0 ? " is-swiping" : ""}`}
+      style={panelStyle}
+      data-testid="bot-side-panel"
+      data-mode="room"
+      onKeyDown={handlePanelKeyDown}
+      onPointerDown={onPanelPointerDown}
+      onPointerMove={onPanelPointerMove}
+      onPointerUp={(e) => finishPanelSwipe(e, false)}
+      onPointerCancel={(e) => finishPanelSwipe(e, true)}
+    >
+      <div
+        key={`room-head:${openRequestSeq}:${activeGroupRoom?.roomId ?? "none"}`}
+        className={`bot-side-head${originGlidePx > 0 ? " has-origin-glide" : ""}`}
+        style={headStyle}
+        data-testid="bot-room-side-head"
+      >
         <button type="button" className="v3-dot-tea-back-btn" data-testid="bot-side-back-btn" onClick={goBackBotSideSurface}>
           <ArrowLeft size={14} aria-hidden="true" /><span>返回</span>
         </button>
@@ -570,15 +664,35 @@ export const BotSidePanel = memo(function BotSidePanel({
                 </div>
               </div>
             ) : null}
-            <div ref={feedRef} className="bot-side-feed" data-testid="bot-room-side-messages" onScroll={(e) => setBotSideScrollTop(draftKey, e.currentTarget.scrollTop)}>
+            <div ref={feedRef} className="bot-side-feed" data-testid="bot-room-side-messages" onScroll={(e) => handleFeedScroll(e.currentTarget)}>
               {displayedMessages.length === 0 ? (
                 <div className="bot-side-empty">暂无消息，输入讨论内容或点上方 @成员名 交接任务。</div>
-              ) : displayedMessages.map((m) => (
-                <BotMessageBubble key={m.messageId || m.id} msg={m} bots={bots} stopBoundary={Boolean(activeGroupRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeGroupRoom.stoppedThroughSequence)} />
-              ))}
+              ) : displayedMessages.map((m, idx) => {
+                const prev = idx > 0 ? displayedMessages[idx - 1] : null;
+                const sameSpeaker = Boolean(prev && prev.role === "bot" && m.role === "bot" && prev.botId && prev.botId === m.botId && prev.runStatus !== "failed");
+                return (
+                  <BotChatMessageRow
+                    key={botChatMessageReactKey(m)}
+                    msg={m}
+                    bots={bots}
+                    conversationKind="group"
+                    sameSpeakerAsPrev={sameSpeaker}
+                    stopBoundary={Boolean(activeGroupRoom.stoppedThroughSequence && m.sequence > 0 && m.sequence === activeGroupRoom.stoppedThroughSequence)}
+                  />
+                );
+              })}
+              {activeGroupRoom.busy && !currentRoomStopped ? (
+                <BotChatBusyIndicator label="协作助理正在处理回复…" onStop={() => void handleStop()} />
+              ) : null}
             </div>
+            {unseenBelow > 0 ? (
+              <button type="button" className="bot-side-jump-latest" data-testid="bot-side-jump-latest-btn" onClick={jumpToLatest}>
+                <ArrowDown size={12.5} aria-hidden="true" />
+                <span>回到最新{unseenBelow > 1 ? ` · ${unseenBelow}` : ""}</span>
+              </button>
+            ) : null}
             {busyNotice ? <div className="bot-side-busy-banner" role="alert"><AlertCircle size={13} aria-hidden="true" /><span>{busyNotice}</span></div> : null}
-            <BotSideComposer
+            <BotChatComposer
               draft={draft} placeholder="发送讨论内容，支持 @助理名…" busy={Boolean(activeGroupRoom.busy)} stopped={currentRoomStopped}
               sending={sending} testPrefix="bot-room-side"
               onChange={(v) => { setBusyNotice(null); setBotSideDraft(draftKey, v); }}

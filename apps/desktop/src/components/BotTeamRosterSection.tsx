@@ -21,9 +21,10 @@ import {
   BOT_ROLE_KIND_LABELS,
   CUSTOM_SPACE_BINDING_VALUE,
   botCollaborationStore,
+  buildBotBindingPatch,
   buildSpaceBindingChoices,
 } from "../lib/botCollaborationClient";
-import { openBotDirectSideSurface, openBotRoomSideSurface } from "../lib/botLifecycle";
+import { botSideSurfaceStore, openBotDirectSideSurface, openBotRoomSideSurface, setBotRosterShowAll, type BotSideTransitionOrigin } from "../lib/botLifecycle";
 import {
   COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT,
   selectCompanionTeamPreview,
@@ -31,7 +32,7 @@ import {
 } from "../lib/assistantStageState";
 import { assetUrl } from "../lib/bridge";
 import { createProjectBot, projectBotStore, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
-import { liveStore } from "../lib/store";
+import { liveStore, relTime } from "../lib/store";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
 
@@ -196,6 +197,22 @@ export interface BotTeamRosterSectionProps {
 
 interface RosterMemberItem extends CompanionTeamSortableEntry {
   bot: ExtendedProjectBotRecord;
+  recentAt: number | null;
+}
+
+function stripInlineMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*_~]+/g, "")
+    .replace(/(^|\s)#+\s*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function formatRosterRecency(ts: number): string {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return "刚刚";
+  return relTime(ts);
 }
 
 export const BotTeamRosterSection = memo(function BotTeamRosterSection({
@@ -221,8 +238,22 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
     [spaceChoices],
   );
 
+  const showAll = botSideSurfaceStore.use((s) => s.rosterShowAll);
+  const anchorBotId = botSideSurfaceStore.use((s) => s.rosterAnchorBotId);
+  const returnPulseSeq = botSideSurfaceStore.use((s) => s.returnPulseSeq);
   const [creating, setCreating] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+
+  const captureRowOrigin = (target: HTMLElement | null, botId?: string | null): BotSideTransitionOrigin => {
+    const card = target?.closest<HTMLElement>(".v3-dot-card") ?? null;
+    if (!target || !card) return { anchorBotId: botId ?? null };
+    const cardRect = card.getBoundingClientRect();
+    const rowRect = target.getBoundingClientRect();
+    return {
+      rosterScrollTop: card.scrollTop,
+      originOffsetY: Math.max(0, Math.round(rowRect.top - cardRect.top)),
+      anchorBotId: botId ?? null,
+    };
+  };
   const [templateId, setTemplateId] = useState<BotTemplateId>("project_pm");
   const [roleKind, setRoleKind] = useState<BotRoleKind>("project");
   const [name, setName] = useState("");
@@ -238,22 +269,29 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
       const feedNeeds = needsItems.filter((it) => it.botId === bot.projectId && it.urgency === "now").length;
       const needsCount = Math.max(entry.counts?.needs_you ?? 0, feedNeeds);
       const workingCount = entry.counts?.working ?? 0;
-      const directBusy = rooms.some((r) => r.kind === "direct" && r.directBotId === bot.projectId && r.busy);
+      const directRoom = rooms.find((r) => r.kind === "direct" && r.directBotId === bot.projectId);
+      const directBusy = Boolean(directRoom?.busy);
+      const lastDirectMsg = directRoom?.messages?.at(-1);
+      const lastDirectLine = lastDirectMsg?.text ? stripInlineMarkdownPreview(lastDirectMsg.text) : "";
       const roleLabel = bot.roleKind ? (BOT_ROLE_KIND_LABELS[bot.roleKind] ?? bot.roleKind) : "协作助理";
       const taskLine =
         entry.latestNeedsYouItem?.title?.trim() ||
+        lastDirectLine ||
+        bot.spaceName?.trim() ||
         bot.specialty?.trim() ||
         bot.soulSummary?.trim() ||
         roleLabel;
+      const recentAt = lastDirectMsg?.createdAt ?? (entry.latestUpdatedAt && entry.latestUpdatedAt > 1_000_000_000_000 ? entry.latestUpdatedAt : null);
       return {
         projectId: bot.projectId,
         name: bot.name,
         needsCount,
         workingCount,
         directBusy,
-        latestUpdatedAt: entry.latestUpdatedAt ?? bot.updatedAt ?? 0,
+        latestUpdatedAt: Math.max(entry.latestUpdatedAt ?? 0, lastDirectMsg?.createdAt ?? 0, bot.updatedAt ?? 0),
         taskLine,
         bot,
+        recentAt,
       };
     });
   }, [entries, needsYou, rooms]);
@@ -282,9 +320,13 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
   const handleCreate = async () => {
     const cleanName = name.trim();
     const chosen = spaceChoices.find((c) => c.value === binding);
-    const cleanPath = (chosen && chosen.value !== CUSTOM_SPACE_BINDING_VALUE ? chosen.repoPath : repoPath).trim() || "/workspace/default";
+    const cleanPath = (chosen && chosen.value !== CUSTOM_SPACE_BINDING_VALUE && chosen.repoPath ? chosen.repoPath : repoPath).trim();
     if (!cleanName) {
       toast("请先填写协作助理名称", true);
+      return;
+    }
+    if (!cleanPath) {
+      toast("请先填写工作空间本地路径", true);
       return;
     }
     setSubmitting(true);
@@ -299,9 +341,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
         specialty: tpl?.specialty,
         soulSummary: tpl?.soulSummary,
         color: tpl?.color,
-        ...(chosen && chosen.value !== CUSTOM_SPACE_BINDING_VALUE
-          ? { deviceId: chosen.deviceId, spaceId: chosen.spaceId, spaceName: chosen.spaceName, boundAgentKey: chosen.boundAgentKey }
-          : {}),
+        ...buildBotBindingPatch({ mode: "create", choice: chosen, repoPath: cleanPath }),
       });
       setName("");
       setCreating(false);
@@ -388,7 +428,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
               if (hit && v !== CUSTOM_SPACE_BINDING_VALUE) setRepoPath(hit.repoPath);
             }}
           />
-          {binding === CUSTOM_SPACE_BINDING_VALUE ? (
+          {binding === CUSTOM_SPACE_BINDING_VALUE || !(spaceChoices.find((c) => c.value === binding)?.repoPath) ? (
             <PocketInput mono value={repoPath} placeholder="本地空间目录（如：/workspace/demo）" onChange={(e) => setRepoPath(e.target.value)} />
           ) : null}
           <div className="bot-team-picker-label">选择萌系头像（24 款）</div>
@@ -436,12 +476,13 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
                 key={bot.projectId}
                 type="button"
                 role="listitem"
-                className="bot-team-row"
+                className={`bot-team-row${returnPulseSeq > 0 && anchorBotId === bot.projectId ? " is-anchor-restored" : ""}`}
                 style={{ "--stagger-i": idx } as CSSProperties}
                 data-testid={`bot-team-item-${bot.projectId}`}
                 data-status={status}
+                data-roster-anchor={returnPulseSeq > 0 && anchorBotId === bot.projectId ? "true" : undefined}
                 title={bot.specialty ? `${bot.name} · ${bot.specialty}` : bot.name}
-                onClick={() => openBotDirectSideSurface(bot.projectId, "chat")}
+                onClick={(e) => openBotDirectSideSurface(bot.projectId, "chat", captureRowOrigin(e.currentTarget, bot.projectId))}
               >
                 <BotAvatarImg bot={bot} size={28} status={status} alt={bot.name} className="is-still" />
                 <span className="bot-team-row-meta">
@@ -454,7 +495,11 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
                     className={`bot-team-status-text${needsCount > 0 ? " is-needs" : ""}`}
                     data-testid={needsCount > 0 ? `bot-team-needs-${bot.projectId}` : undefined}
                   >
-                    {needsCount > 1 ? `${statusLabel} ${needsCount}` : statusLabel}
+                    {needsCount > 1
+                      ? `${statusLabel} ${needsCount}`
+                      : status === "idle" && entry.recentAt
+                        ? formatRosterRecency(entry.recentAt)
+                        : statusLabel}
                   </span>
                 </span>
               </button>
@@ -465,7 +510,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
               type="button"
               className="bot-team-show-all-btn"
               data-testid="bot-team-show-all-btn"
-              onClick={() => setShowAll((v) => !v)}
+              onClick={() => setBotRosterShowAll(!showAll)}
             >
               <span>{showAll ? "收起" : `查看全部（${preview.totalCount}）`}</span>
               <ChevronRight size={13} className={showAll ? "is-rotated" : undefined} aria-hidden="true" />
@@ -479,7 +524,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
           type="button"
           className="bot-team-rooms-row"
           data-testid="bot-team-rooms-entry"
-          onClick={() => openBotRoomSideSurface(groupRooms[0]?.roomId ?? null)}
+          onClick={(e) => openBotRoomSideSurface(groupRooms[0]?.roomId ?? null, captureRowOrigin(e.currentTarget, null))}
         >
           <MessagesSquare size={14} aria-hidden="true" />
           <span className="truncate">协作房间 ({groupRooms.length})</span>

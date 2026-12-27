@@ -53,6 +53,7 @@ export interface AssistantProjectProxyCardProps {
   activeSessionKey?: string;
   activeAgentKey?: string;
   onEnterProject?: (bot: ProjectBotRecord) => void;
+  onSettled?: (bot: ProjectBotRecord, item: ProjectItemRecord) => void;
   defaultCollapsed?: boolean;
 }
 
@@ -82,6 +83,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
   activeSessionKey,
   activeAgentKey,
   onEnterProject,
+  onSettled,
   defaultCollapsed = false,
 }: AssistantProjectProxyCardProps) {
   const toast = useToast();
@@ -129,6 +131,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
         nextStatus: "working",
       });
       setReplyOpen(false);
+      onSettled?.(bot, { ...item, status: "working" });
       toast(`已通知「${bot.name}」协作助理开始执行`);
     } catch (err) {
       setErrorMsg((err as Error).message || "提交确认失败");
@@ -158,6 +161,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
       });
       setReplyText("");
       setReplyOpen(false);
+      onSettled?.(bot, { ...item, status: "working" });
       toast(`已回传至「${bot.name}」协作助理`);
     } catch (err) {
       setErrorMsg((err as Error).message || "自定义回复未通过校验");
@@ -488,5 +492,5 @@ export const AssistantInlineProjectProxyReceipt = memo(function AssistantInlineP
       </div>
     ) : null;
   }
-  return <AssistantProjectProxyCard bot={entry.bot} item={item} />;
+  return <AssistantProjectProxyCard bot={entry.bot} item={item} defaultCollapsed={item.status !== "needs_you"} />;
 });

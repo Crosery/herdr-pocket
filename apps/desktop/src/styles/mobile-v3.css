@@ -11,7 +11,7 @@
 }
 
 .mp-shell.is-v3 .assistant-pane-root .composer-card {
-  margin-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 78px);
+  margin-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 88px);
 }
 
 html[data-kb-open="true"] .mp-shell.is-v3 .assistant-pane-root .composer-card {
@@ -709,7 +709,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   display: flex;
   justify-content: center;
   pointer-events: none;
-  margin-bottom: -28px;
+  margin-bottom: 6px;
 }
 
 .mp-exp-queue-pill {
@@ -772,6 +772,12 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   padding: 0 4px;
   cursor: pointer;
   text-align: left;
+}
+
+.mp-exp-asst-center .xiaoyang-orb {
+  background-color: transparent !important;
+  border-radius: 50%;
+  overflow: hidden;
 }
 
 .mp-exp-asst-meta {
@@ -868,9 +874,13 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 82px);
+  padding: 8px 12px calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 88px);
   background: var(--surface);
   border-top: 1px solid var(--divider);
+}
+
+html[data-kb-open="true"] .mp-exp-room-composer {
+  padding-bottom: 10px;
 }
 
 .mp-exp-modal-item {

@@ -93,7 +93,7 @@
 }
 
 .mp-scroll.has-fab {
-  padding-bottom: 92px;
+  padding-bottom: calc(var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 96px);
 }
 
 .mp-page-title {
