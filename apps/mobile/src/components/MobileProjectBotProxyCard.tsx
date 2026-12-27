@@ -85,8 +85,8 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
   const kindLabel = PROJECT_CARD_KIND_LABELS[item.cardKind] ?? "需求对齐";
   const busy = busyAction !== null;
   const decisionBusy = busyAction === "accept_all" || busyAction === "custom_reply";
-  const inputsEditable = !decisionBusy;
-  const acceptLocked = status === "working" || status === "done" || status === "canceled";
+  const decisionSettled = status === "working" || status === "done" || status === "canceled";
+  const inputsEditable = !decisionBusy && !decisionSettled;
   const acceptLabel =
     status === "working" ? "已采纳执行中" : status === "done" ? "已完成" : status === "canceled" ? "已取消" : "全采纳";
   const hasUnsubmittedDraft =
@@ -100,10 +100,11 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
     setReplyText("");
     setDraftAlignment({ ...safeAlignment });
     setErrorMsg(null);
+    if (decisionSettled) setReplyOpen(false);
   };
 
   const submitDecision = async (mode: "accept_all" | "custom_reply") => {
-    if (submitInFlightRef.current || decisionBusy || (mode === "accept_all" && acceptLocked)) return;
+    if (submitInFlightRef.current || decisionBusy || decisionSettled) return;
     setErrorMsg(null);
     const trimmedReply = replyText.trim();
     if (mode === "accept_all" && hasUnsubmittedDraft) {
@@ -253,25 +254,29 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
             <Pressable
               testID="mobile-proxy-accept-btn"
               accessibilityRole="button"
-              accessibilityState={{ disabled: busy || acceptLocked }}
-              disabled={busy || acceptLocked}
+              accessibilityState={{ disabled: busy || decisionSettled }}
+              disabled={busy || decisionSettled}
               onPress={() => void submitDecision("accept_all")}
-              style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: p.primary, opacity: pressed || busy || acceptLocked ? 0.56 : 1 })}
+              style={({ pressed }) => ({ paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: p.primary, opacity: pressed || busy || decisionSettled ? 0.56 : 1 })}
             >
               <Text style={{ fontSize: 12.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
                 {acceptLabel}
               </Text>
             </Pressable>
 
-            <Pressable
-              testID="mobile-proxy-custom-btn"
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={() => setReplyOpen((v) => !v)}
-              style={({ pressed }) => ({ paddingHorizontal: 11, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
-            >
-              <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.ink }}>{replyOpen ? "收起回复" : "自定义回复"}</Text>
-            </Pressable>
+            {!decisionSettled || hasUnsubmittedDraft ? (
+              <Pressable
+                testID="mobile-proxy-custom-btn"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => setReplyOpen((v) => !v)}
+                style={({ pressed }) => ({ paddingHorizontal: 11, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}
+              >
+                <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.ink }}>
+                  {decisionSettled ? (replyOpen ? "收起草稿" : "查看本地草稿") : replyOpen ? "收起回复" : "自定义回复"}
+                </Text>
+              </Pressable>
+            ) : null}
 
             {bot.advisorEnabled ? (
               <Pressable
@@ -309,8 +314,13 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
             ) : null}
           </View>
 
-          {replyOpen ? (
+          {replyOpen && (!decisionSettled || hasUnsubmittedDraft) ? (
             <View testID="mobile-proxy-reply-form" style={{ gap: 6, padding: space.sm, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
+              {decisionSettled ? (
+                <Text testID="mobile-proxy-settled-draft-note" style={{ fontSize: 11.5, color: p.muted }}>
+                  该事项已推进或结束，以下本地草稿仅供复制留存，不可再提交。
+                </Text>
+              ) : null}
               {PROJECT_ALIGNMENT_REQUIRED_FIELDS.map((field) => (
                 <View key={field} style={{ gap: 3 }}>
                   <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: field === "outOfScope" ? p.primary : p.muted }}>
@@ -319,9 +329,10 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
                   <TextInput
                     testID={field === "outOfScope" ? "mobile-proxy-outofscope-input" : `mobile-proxy-field-${field}`}
                     editable={inputsEditable}
+                    selectTextOnFocus={decisionSettled}
                     value={draftAlignment[field] ?? ""}
                     onChangeText={(v) => {
-                      if (submitInFlightRef.current || decisionBusy) return;
+                      if (submitInFlightRef.current || decisionBusy || decisionSettled) return;
                       setDraftAlignment((prev) => ({ ...prev, [field]: v }));
                     }}
                     placeholder={`填写明确的${PROJECT_ALIGNMENT_FIELD_LABELS[field]}`}
@@ -333,9 +344,10 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
               <TextInput
                 testID="mobile-proxy-reply-input"
                 editable={inputsEditable}
+                selectTextOnFocus={decisionSettled}
                 value={replyText}
                 onChangeText={(v) => {
-                  if (submitInFlightRef.current || decisionBusy) return;
+                  if (submitInFlightRef.current || decisionBusy || decisionSettled) return;
                   setReplyText(v);
                 }}
                 placeholder="补充拍板意见（禁止「随便 / 看着办 / 都行」）"
@@ -355,18 +367,20 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
                     <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>放弃草稿</Text>
                   </Pressable>
                 ) : null}
-                <Pressable
-                  testID="mobile-proxy-submit-reply-btn"
-                  accessibilityRole="button"
-                  accessibilityState={{ disabled: decisionBusy }}
-                  disabled={decisionBusy}
-                  onPress={() => void submitDecision("custom_reply")}
-                  style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: p.primary, opacity: decisionBusy ? 0.56 : 1 }}
-                >
-                  <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
-                    {busyAction === "custom_reply" ? "提交中…" : "提交回复"}
-                  </Text>
-                </Pressable>
+                {!decisionSettled ? (
+                  <Pressable
+                    testID="mobile-proxy-submit-reply-btn"
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: decisionBusy }}
+                    disabled={decisionBusy}
+                    onPress={() => void submitDecision("custom_reply")}
+                    style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: p.primary, opacity: decisionBusy ? 0.56 : 1 }}
+                  >
+                    <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
+                      {busyAction === "custom_reply" ? "提交中…" : "提交回复"}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             </View>
           ) : null}
@@ -388,13 +402,13 @@ export const MobileProjectBotProxyCard = memo(function MobileProjectBotProxyCard
                 <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.ink, flex: 1 }}>
                   倾向建议：{liveAdvisor.preferredOption || advisorRows[0]?.option || "待补充"}
                 </Text>
-                {liveAdvisor.preferredOption ? (
+                {liveAdvisor.preferredOption && !decisionSettled ? (
                   <Pressable
                     testID="mobile-advisor-adopt-btn"
                     accessibilityRole="button"
                     disabled={decisionBusy}
                     onPress={() => {
-                      if (submitInFlightRef.current || decisionBusy) return;
+                      if (submitInFlightRef.current || decisionBusy || decisionSettled) return;
                       setReplyOpen(true);
                       setReplyText(`采纳顾问倾向方案：${liveAdvisor.preferredOption}`);
                     }}
