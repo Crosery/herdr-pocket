@@ -7,7 +7,6 @@ import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, openAgent, SpaceBadge } from "./agents";
-import { MobileStatusCornerBadge } from "./MobileSessionRow";
 import { StatusIndicatorGlyph } from "./StatusIndicatorGlyph";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "./ui";
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
@@ -120,7 +119,8 @@ const V3TaskRow = memo(function V3TaskRow({
       })}
     >
       <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
-        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={34} /><MobileStatusCornerBadge status={statusKey} palette={p} />
+        <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={34} />
+        <View style={{ position: "absolute", right: -1.5, bottom: -1.5, width: 10, height: 10, borderRadius: 5, backgroundColor: statusStyle.dot, borderWidth: 1.5, borderColor: p.surface }} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 5, overflow: "hidden" }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
