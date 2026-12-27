@@ -11,7 +11,7 @@
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowUp, Check, Copy, Square } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import type { Agent, BotRoomLiveReply } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { RichMarkdown } from "../lib/markdown";
@@ -213,6 +213,83 @@ export const BotChatBusyIndicator = memo(function BotChatBusyIndicator({
           停止
         </button>
       ) : null}
+    </div>
+  );
+});
+
+const LIVE_PHASE_LABELS: Record<BotRoomLiveReply["phase"], string> = {
+  thinking: "正在思考…",
+  reading_project: "正在查看项目状态…",
+  responding: "正在整理回复…",
+};
+
+/**
+ * Restricted plain-text-only transient preview row for Room 3a live replies.
+ * Keyed strictly by `runId` by caller; never renders Markdown, links, or external images,
+ * never claims completion, and never steals scroll focus.
+ */
+export const BotChatLiveReplyRow = memo(function BotChatLiveReplyRow({
+  reply,
+  bots,
+  conversationKind,
+  density = "desktop",
+  onStop,
+}: {
+  reply: BotRoomLiveReply;
+  bots: readonly ExtendedProjectBotRecord[];
+  conversationKind: "direct" | "group";
+  density?: "desktop" | "mobile";
+  onStop?: () => void;
+}) {
+  const botMeta = bots.find((b) => b.projectId === reply.botId);
+  const senderLabel = botMeta?.name || "协作助理";
+  const hasRealText = reply.phase === "responding" && typeof reply.text === "string" && reply.text.length > 0;
+  const phaseLabel = LIVE_PHASE_LABELS[reply.phase] ?? LIVE_PHASE_LABELS.thinking;
+
+  if (!hasRealText) {
+    return (
+      <div
+        className={`bot-chat-row is-assistant is-${density}`}
+        data-testid="bot-chat-live-row"
+        data-run-id={reply.runId}
+        data-phase={reply.phase}
+      >
+        <BotChatBusyIndicator
+          label={conversationKind === "group" ? `${senderLabel} · ${phaseLabel}` : phaseLabel}
+          onStop={onStop}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`bot-chat-row is-assistant is-${density}${conversationKind === "group" ? " has-speaker" : ""}`}
+      data-testid="bot-chat-live-row"
+      data-run-id={reply.runId}
+      data-phase={reply.phase}
+    >
+      {conversationKind === "group" ? (
+        <div className="bot-chat-speaker-head">
+          <BotAvatarImg bot={botMeta} size={20} alt={senderLabel} className="is-still" />
+          <strong className="truncate">{senderLabel}</strong>
+        </div>
+      ) : null}
+      <div
+        className="bot-chat-prose asst-prose-body"
+        data-testid="bot-chat-live-text"
+        style={{ whiteSpace: "pre-wrap" }}
+      >
+        {reply.text}
+      </div>
+      <div className="bot-chat-meta is-assistant" role="status" aria-live="polite">
+        <span className="bot-chat-meta-time">{reply.truncated ? "预览，完成后显示全文" : "实时预览"}</span>
+        {onStop ? (
+          <button type="button" className="bot-chat-busy-stop" onClick={onStop}>
+            停止
+          </button>
+        ) : null}
+      </div>
     </div>
   );
 });

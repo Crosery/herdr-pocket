@@ -10,11 +10,11 @@ import {
 import type { Agent } from "@herdr-pocket/protocol";
 import { resolveBotAvatarId, type BotAvatarId } from "../lib/botAvatars";
 import {
-  BOT_REPLY_MODE_OPTIONS, BOT_ROLE_KIND_LABELS, BOT_ROOM_BUSY_MESSAGE,
-  NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS, botCollaborationStore,
+  BOT_REPLY_MODE_OPTIONS, BOT_ROLE_KIND_LABELS, BOT_ROOM_BUSY_MESSAGE, EMPTY_BOT_ROOM_LIVE_REPLIES,
+  NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS, botCollaborationStore, botRoomLiveStore,
   createBotRoom, createBotRoomMessageRequestId, deleteBotRoom, isBotRoomBusyError,
-  isBotRoomStopped, loadBotRoomMessages, matchLiveAgentsForBot, openDirectBotRoom,
-  sendBotRoomMessage, startBotRoomMessageSync, stopBotRoom,
+  isBotRoomStopped, loadBotRoomMessages, matchLiveAgentsForBot, notifyBotRoomChanged, openDirectBotRoom,
+  sendBotRoomMessage, startBotRoomMessageSync, stopBotRoom, subscribeOpenBotRoom,
   type BotRoomMessage, type BotRoomReplyMode, type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import {
@@ -29,7 +29,7 @@ import { agentSpace, liveStore } from "../lib/store";
 import { canUseChatUi } from "../shell/agentInfo";
 import { openAgentTab, setSelectedSpace, setWorkbenchMode } from "../shell/shellStore";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
-import { BotChatBusyIndicator, BotChatComposer, BotChatMessageRow, botChatMessageReactKey } from "./BotChatSurface";
+import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow, botChatMessageReactKey } from "./BotChatSurface";
 import {
   BotAvatarImg, BotAvatarPickerGrid, BotSpawnInlineCard,
   type BotAvatarVisualState, type BotSpawnInlineCardProps, type BotSpawnObservedStatus,
@@ -89,6 +89,8 @@ export const BotSidePanel = memo(function BotSidePanel({
   );
 
   const currentRoom = mode === "bot" ? directRoom : activeGroupRoom;
+  const currentRoomId = currentRoom?.roomId ?? null;
+  const currentLiveReplies = botRoomLiveStore.use((s) => (currentRoomId ? s.byRoom[currentRoomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES : EMPTY_BOT_ROOM_LIVE_REPLIES));
   const draftKey = mode === "bot" ? `direct:${activeBot?.projectId ?? "none"}` : `room:${activeGroupRoom?.roomId ?? "none"}`;
   const draft = draftByKey[draftKey] ?? "";
 
@@ -155,12 +157,17 @@ export const BotSidePanel = memo(function BotSidePanel({
     prevMsgCountRef.current = 0;
   }, [mode, activeBot?.projectId, activeGroupRoom?.roomId]);
 
+  useEffect(() => subscribeOpenBotRoom(currentRoomId), [currentRoomId]);
+
   useEffect(() => {
     if (mode !== "bot" || !activeBot) return;
     let cancelled = false;
     void openDirectBotRoom(activeBot.projectId)
       .then((room) => {
-        if (!cancelled && room) setDirectError(null);
+        if (!cancelled && room) {
+          setDirectError(null);
+          if (room.busy && !isBotRoomStopped(room)) notifyBotRoomChanged(room.roomId);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -178,9 +185,10 @@ export const BotSidePanel = memo(function BotSidePanel({
 
   const currentRoomStopped = useMemo(() => isBotRoomStopped(currentRoom), [currentRoom]);
   useEffect(() => {
-    if (!currentRoom?.roomId || !currentRoom.busy || currentRoomStopped) return undefined;
-    return startBotRoomMessageSync(currentRoom.roomId);
-  }, [currentRoom?.roomId, currentRoom?.busy, currentRoom?.sequence, currentRoom?.runRevision, currentRoomStopped]);
+    if (!currentRoomId || !currentRoom?.busy || currentRoomStopped) return undefined;
+    if (mode === "bot") notifyBotRoomChanged(currentRoomId);
+    return startBotRoomMessageSync(currentRoomId);
+  }, [mode, currentRoomId, currentRoom?.busy, currentRoom?.sequence, currentRoom?.runRevision, currentRoomStopped]);
 
   useEffect(() => {
     const el = feedRef.current;
@@ -485,7 +493,16 @@ export const BotSidePanel = memo(function BotSidePanel({
                     stopBoundary={Boolean(directRoom?.stoppedThroughSequence && m.sequence > 0 && m.sequence === directRoom.stoppedThroughSequence)}
                   />
                 ))}
-                {directRoom?.busy && !currentRoomStopped ? (
+                {currentLiveReplies.map((live) => (
+                  <BotChatLiveReplyRow
+                    key={`live:${live.roomId}:${live.runId}`}
+                    reply={live}
+                    bots={bots}
+                    conversationKind="direct"
+                    onStop={() => void handleStop()}
+                  />
+                ))}
+                {directRoom?.busy && !currentRoomStopped && currentLiveReplies.length === 0 ? (
                   <BotChatBusyIndicator label={`正在等 ${activeBot.name} 回复…`} onStop={() => void handleStop()} />
                 ) : null}
               </div>
@@ -676,7 +693,16 @@ export const BotSidePanel = memo(function BotSidePanel({
                   />
                 );
               })}
-              {activeGroupRoom.busy && !currentRoomStopped ? (
+              {currentLiveReplies.map((live) => (
+                <BotChatLiveReplyRow
+                  key={`live:${live.roomId}:${live.runId}`}
+                  reply={live}
+                  bots={bots}
+                  conversationKind="group"
+                  onStop={() => void handleStop()}
+                />
+              ))}
+              {activeGroupRoom.busy && !currentRoomStopped && currentLiveReplies.length === 0 ? (
                 <BotChatBusyIndicator label="协作助理正在处理回复…" onStop={() => void handleStop()} />
               ) : null}
             </div>

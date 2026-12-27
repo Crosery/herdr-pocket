@@ -109,6 +109,7 @@ import {
 export type { NoticeCompletionMember };
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
+import { notifyBotRoomChanged } from "./botRoomLiveSync";
 import { logger, registerWebLogUploader } from "./log";
 import { clientConfigStore } from "./config";
 import { clearLocalHostCoUpgradeEntry, maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
@@ -1636,11 +1637,8 @@ class SocketClient {
         logger.warn("relay", `server error ${f.error.code}: ${f.error.message}`);
         if (f.error.code === "unauthorized") setLink("unauthorized", "server said unauthorized");
         break;
-      case "assistant_memories":
-        onAssistantFrame(f);
-        break;
-      default:
-        onAssistantFrame(f);
+      case "bot_room_changed": notifyBotRoomChanged(f.roomId); break;
+      default: onAssistantFrame(f);
     }
   }
 

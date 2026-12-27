@@ -8,14 +8,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
 import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
-import { BotChatBusyIndicator, BotChatComposer, BotChatMessageRow } from "../components/BotChatSurface";
+import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, fs, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
 import {
+  EMPTY_BOT_ROOM_LIVE_REPLIES,
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
   botCollaborationStore,
+  botRoomLiveStore,
   buildLocalNeedsYouFallback,
   createBotRoom,
   deleteBotRoom,
@@ -27,6 +29,7 @@ import {
   setWebActiveBotRoomId,
   startBotRoomMessageSync,
   stopBotRoom,
+  subscribeOpenBotRoom,
   type BotRoomRecord,
   type NeedsYouItem,
 } from "../lib/botCollaborationClient";
@@ -106,10 +109,13 @@ export function ExperimentalAssistantHubWeb({
   const activeRoom = activeRoomId ? rooms.find((r) => r.roomId === activeRoomId) ?? null : null;
   const activeMessages = activeRoom?.messages ?? [];
   const activeRoomStopped = isBotRoomStopped(activeRoom);
+  const activeLiveReplies = botRoomLiveStore.use((s) => (activeRoom?.roomId ? s.byRoom[activeRoom.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES : EMPTY_BOT_ROOM_LIVE_REPLIES));
   const knownBots = useMemo<ExtendedProjectBotRecord[]>(
     () => (projectOverview?.projects ?? []).map((p) => p.bot as ExtendedProjectBotRecord),
     [projectOverview],
   );
+
+  useEffect(() => subscribeOpenBotRoom(activeRoom?.roomId), [activeRoom?.roomId]);
 
   useEffect(() => {
     if (activeRoom?.roomId) void loadBotRoomMessages(activeRoom.roomId);
@@ -327,7 +333,17 @@ export function ExperimentalAssistantHubWeb({
                   />
                 );
               })}
-              {activeRoom.busy && !activeRoomStopped ? (
+              {activeLiveReplies.map((live) => (
+                <BotChatLiveReplyRow
+                  key={`live:${live.roomId}:${live.runId}`}
+                  reply={live}
+                  bots={knownBots}
+                  conversationKind={activeRoom.kind === "direct" ? "direct" : "group"}
+                  density="mobile"
+                  onStop={() => void handleStopRoom(activeRoom.roomId)}
+                />
+              ))}
+              {activeRoom.busy && !activeRoomStopped && activeLiveReplies.length === 0 ? (
                 <BotChatBusyIndicator label="正在等待协作助理回复…" onStop={() => void handleStopRoom(activeRoom.roomId)} />
               ) : null}
             </div>
