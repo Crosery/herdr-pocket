@@ -1,4 +1,4 @@
-import { BulkLane } from "./bulkLane.ts";
+import { BulkLane, extractWebRtcStreamId, shouldPinStreamToBulk, trackBulkStreamDc } from "./bulkLane.ts";
 import { randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import {
@@ -1221,6 +1221,7 @@ interface ActivePeer {
   peer: DirectPeer | null;
   fastRpcIds: Set<string>;
   bulkLane?: BulkLane;
+  dropBulkStream?: (streamId: string) => void;
   disposePortalBackpressure?: () => void;
   lastActiveAt: number;
   closed: boolean;
@@ -1679,25 +1680,24 @@ export class WebRtcDirectServer {
     const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () =>
       active.cleanup("bulk send budget exceeded or stalled", true),
     );
+    const bulkStreamDcs = new Map<string, RTCDataChannel>();
     active.bulkLane = bulkLane;
+    active.dropBulkStream = (streamId: string) => {
+      bulkStreamDcs.delete(streamId);
+      bulkLane.dropStream(streamId);
+    };
 
     const clearPortalBackpressure = () => {
       pendingPortalFrames.clear();
+      bulkStreamDcs.clear();
       const sctp = (active.pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp;
       if (sctp) sctp.__hpOnBulkResume = undefined;
-      if (portalDrainTimer) {
-        clearInterval(portalDrainTimer);
-        portalDrainTimer = null;
-      }
+      if (portalDrainTimer) { clearInterval(portalDrainTimer); portalDrainTimer = null; }
     };
     active.disposePortalBackpressure = clearPortalBackpressure;
 
-    const pickOpen = (...dcs: Array<RTCDataChannel | null>): RTCDataChannel | null => {
-      for (const candidate of dcs) {
-        if (candidate && candidate.readyState === "open") return candidate;
-      }
-      return null;
-    };
+    const pickOpen = (...dcs: Array<RTCDataChannel | null>): RTCDataChannel | null =>
+      dcs.find((candidate): candidate is RTCDataChannel => Boolean(candidate && candidate.readyState === "open")) ?? null;
 
     const resolvePortalTargetDc = (reliable: boolean): RTCDataChannel | null => {
       const portal = active.portalDc;
@@ -1807,16 +1807,10 @@ export class WebRtcDirectServer {
     };
 
     const readQueueStats = (): DirectQueueStats => {
-      // Interactive queue telemetry strictly measures control channels (`hp-fast` / `hp-rpc`),
-      // excluding `bulkLane`, `hp-bulk`, and `hp-portal` so healthy file/media transfers never
-      // pollute Desktop's 32 KiB interactive congestion gate.
-      const interactiveChannels = [active.fastDc, active.rpcDc].filter(
-        (c): c is RTCDataChannel => Boolean(c && c.readyState === "open"),
-      );
+      // Interactive queue telemetry strictly measures control channels (`hp-fast` / `hp-rpc`), excluding bulk/portal.
+      const interactiveChannels = [active.fastDc, active.rpcDc].filter((c): c is RTCDataChannel => Boolean(c && c.readyState === "open"));
       const bufferedBytes = interactiveChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), 0);
-      const bulkChannels = [active.bulkDc, active.portalDc].filter(
-        (c): c is RTCDataChannel => Boolean(c && c.readyState === "open"),
-      );
+      const bulkChannels = [active.bulkDc, active.portalDc].filter((c): c is RTCDataChannel => Boolean(c && c.readyState === "open"));
       const bulkQueueBytes = bulkChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), bulkLane.bytes);
       const sctpTransport = (active.pc as unknown as { sctpTransport?: WeriftSctpTransportInternals }).sctpTransport;
       const sctp = sctpTransport?.sctp;
@@ -1838,48 +1832,49 @@ export class WebRtcDirectServer {
         if (active.closed) return;
         const json = JSON.stringify(frame);
         const rec = frame as Record<string, unknown>;
-        const fast = isInteractiveFrame(rec, json.length);
-        let targetDc: RTCDataChannel | null;
-        if (rec.type === "pong" && typeof rec.ch === "string") {
-          targetDc =
-            rec.ch === WEBRTC_BULK_CHANNEL
+        const streamId = rec.type === "stream_event" || rec.type === "stream_open" ? extractWebRtcStreamId(rec) : undefined;
+        if (rec.type === "stream_open" && rec.error !== undefined && streamId) {
+          bulkStreamDcs.delete(streamId);
+          bulkLane.dropStream(streamId);
+        }
+        const fastDcCandidate = pickOpen(active.fastDc, active.rpcDc, active.bulkDc);
+        const sctpTransport = (active.pc as unknown as { sctpTransport?: WeriftSctpTransportInternals }).sctpTransport;
+        const fast =
+          isInteractiveFrame(rec, json.length) &&
+          !shouldPinStreamToBulk(streamId, bulkLane, bulkStreamDcs, fastDcCandidate, sctpTransport);
+        const targetDc =
+          rec.type === "pong" && typeof rec.ch === "string"
+            ? rec.ch === WEBRTC_BULK_CHANNEL
               ? pickOpen(active.bulkDc, active.rpcDc, active.fastDc)
               : rec.ch === WEBRTC_RPC_CHANNEL
                 ? pickOpen(active.rpcDc, active.fastDc, active.bulkDc)
-                : pickOpen(active.fastDc, active.rpcDc, active.bulkDc);
-        } else {
-          targetDc = fast
-            ? pickOpen(active.fastDc, active.rpcDc, active.bulkDc)
-            : pickOpen(active.bulkDc, active.rpcDc, active.fastDc);
-        }
+                : fastDcCandidate
+            : fast
+              ? fastDcCandidate
+              : pickOpen(active.bulkDc, active.rpcDc, active.fastDc);
         if (!targetDc) return;
         if (!fast) {
           const dc = targetDc;
+          if (streamId) trackBulkStreamDc(bulkStreamDcs, streamId, dc);
           function* packets() {
             const parts = splitWebRtcRpcPayload(json);
             if (parts.length === 1) { yield parts[0]!; return; }
             const id = randomBytes(6).toString("hex");
-            for (let idx = 0; idx < parts.length; idx++)yield JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
+            for (let idx = 0; idx < parts.length; idx++) yield JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
           }
           bulkLane.push(packets(), Buffer.byteLength(json), packet => dc.send(packet), async () => {
             while (dc.readyState === "open" && dc.bufferedAmount > DC_HIGH_WATER) {
-              const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER);
-              if (!drained) return false;
+              if (!(await waitBufferedAmountBelow(dc, DC_LOW_WATER))) return false;
             }
             return dc.readyState === "open" && dc.bufferedAmount <= DC_HIGH_WATER;
-          });
+          }, streamId);
           return;
         }
         const parts = splitWebRtcRpcPayload(json);
         try {
-          if (parts.length === 1) {
-            targetDc.send(parts[0]!);
-            return;
-          }
+          if (parts.length === 1) { targetDc.send(parts[0]!); return; }
           const id = randomBytes(6).toString("hex");
-          for (let idx = 0; idx < parts.length; idx++) {
-            targetDc.send(JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] }));
-          }
+          for (let idx = 0; idx < parts.length; idx++) targetDc.send(JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] }));
         } catch {
           if (targetDc === active.rpcDc) onDone();
         }
@@ -2084,6 +2079,10 @@ export class WebRtcDirectServer {
       ) {
         if (active.fastRpcIds.size > 512) active.fastRpcIds.clear();
         active.fastRpcIds.add(frame.id);
+      }
+      if (frame.type === "stream_unsubscribe") {
+        const sid = extractWebRtcStreamId(frame);
+        if (sid) active.dropBulkStream?.(sid);
       }
       this.opts.onFrame(peer, frame);
     });

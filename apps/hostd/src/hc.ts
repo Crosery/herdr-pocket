@@ -1530,10 +1530,7 @@ export class HcAdapter extends EventEmitter {
     this.child = child;
     this.lastLine = Date.now();
     child.stdin?.on("error", () => {});
-    child.stdout!.on(
-      "data",
-      lineSplitter((line) => this.onLine(line)),
-    );
+    child.stdout!.on("data", lineSplitter((line) => this.onLine(line)));
     child.stderr!.on("data", () => {});
     child.on("exit", () => {
       this.child = null;
@@ -1611,14 +1608,22 @@ export class HcAdapter extends EventEmitter {
         const addr = typeof p.terminal === "string" ? p.terminal : "";
         if (addr) {
           this.ignoredStaleSeen.delete(addr);
-          if (this.terminals.delete(addr)) {
-            this.emit("change");
-          }
+          if (this.terminals.delete(addr)) this.emit("change");
         }
         this.scheduleImmediateResync();
         return;
       }
       const t = typeof p.terminal === "string" ? this.terminals.get(p.terminal) : undefined;
+      if (p.type === "size") {
+        const addr = typeof p.terminal === "string" ? p.terminal : "";
+        const cols = typeof p.data?.cols === "number" ? p.data.cols : 0;
+        const rows = typeof p.data?.rows === "number" ? p.data.rows : 0;
+        if (addr && cols > 0 && rows > 0) {
+          if (t) { t.cols = cols; t.rows = rows; }
+          this.screens.notifySize?.(addr, cols, rows);
+        }
+        return;
+      }
       if (p.type === "title" && t) {
         // Spinner frames arrive many times per second; only the human part matters.
         const before = cleanTitle(t.title);
@@ -1628,32 +1633,19 @@ export class HcAdapter extends EventEmitter {
       }
       if (p.type === "status" && p.data && "status" in p.data) {
         const next = p.data.status ?? null;
-        // A finished turn waits for the list: the event carries no turn number,
-        // and with the old one the turn would read as already seen (idle).
-        // Schedule a non-starvable immediate resync so `done` is never delayed or swallowed.
-        if (normalizeStatus(next?.state) === "done") {
-          this.scheduleImmediateResync();
-          return;
-        }
+        // A finished turn waits for the list: schedule a non-starvable immediate resync.
+        if (normalizeStatus(next?.state) === "done") { this.scheduleImmediateResync(); return; }
         if (t) {
-          // Applied at once: the phone must not wait for a full list. Only a change
-          // of state, agent presence (exit to shell / launch from shell), or app matters.
-          const before = HcAdapter.status(t);
-          const kindBefore = HcAdapter.statusKind(t);
-          const noteBefore = HcAdapter.note(t);
-          const hadStatusBefore = Boolean(t.status);
-          const appBefore = t.status?.app ?? null;
+          const before = HcAdapter.status(t), kindBefore = HcAdapter.statusKind(t), noteBefore = HcAdapter.note(t);
+          const hadStatusBefore = Boolean(t.status), appBefore = t.status?.app ?? null;
           t.status = next;
-          const hasStatusAfter = Boolean(t.status);
-          const appAfter = t.status?.app ?? null;
-          if (hadStatusBefore !== hasStatusAfter || appBefore !== appAfter) {
+          if (hadStatusBefore !== Boolean(t.status) || appBefore !== (t.status?.app ?? null)) {
             t.status_ms = Date.now();
             this.emit("change");
             this.scheduleImmediateResync();
             return;
           }
           if (HcAdapter.status(t) === before) {
-            // Same state; a new error, kind change, or question still has to reach the phone.
             if (HcAdapter.note(t) !== noteBefore || HcAdapter.statusKind(t) !== kindBefore) this.emit("change");
             return;
           }
@@ -2000,10 +1992,11 @@ export class HcAdapter extends EventEmitter {
       };
       next.set(t.address, merged);
     }
-    for (const addr of this.ignoredStaleSeen.keys()) {
-      if (!next.has(addr)) this.ignoredStaleSeen.delete(addr);
-    }
+    for (const addr of this.ignoredStaleSeen.keys()) if (!next.has(addr)) this.ignoredStaleSeen.delete(addr);
     this.terminals = next;
+    for (const [addr, term] of next) {
+      if (typeof term.cols === "number" && term.cols > 0 && typeof term.rows === "number" && term.rows > 0) this.screens.notifySize?.(addr, term.cols, term.rows);
+    }
     if (HcAdapter.terminalsSig(next) !== before) this.emit("change");
   }
 

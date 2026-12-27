@@ -14,12 +14,8 @@ import { setConfig, useClientConfig } from "../lib/config";
 import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
 import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
-import {
-  shouldReportTerminalLayoutJump,
-  trackTerminalImeEvent,
-  trackTerminalLayoutJump,
-  trackTerminalReveal,
-} from "../lib/uiTelemetry";
+import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
+import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
 import {
   findLinkAtCell,
   findTerminalLinksForBufferLine,
@@ -3842,7 +3838,7 @@ export function TerminalSurface({
     const writeFallbackScreen = (lines: string[]) => {
       if (sawRaw) return;
       fallbackLines = lines;
-      term.write(`\x1b[2J\x1b[H${lines.join("\r\n")}`, () => {
+      term.write(formatFallbackScreenWrite(lines), () => {
         if (!alive || termRef.current !== term) return;
         if (!initialReadyDone || wasAtBottomRef.current) {
           wasAtBottomRef.current = true;
@@ -4160,8 +4156,8 @@ export function TerminalSurface({
           if (!alive || !ev) return;
           if (ev.kind === "terminal_data" && typeof ev.data === "string") {
             if (typeof ev.seq === "number") {
-              if (lastRawSeq !== null && ev.seq > lastRawSeq + 1) {
-                logger.warn("term", `terminal_data seq gap (${lastRawSeq} -> ${ev.seq}); triggering full resync`);
+              if (isRawTerminalSeqOutOfOrder(lastRawSeq, ev.seq)) {
+                logger.warn("term", `terminal_data seq gap/out-of-order (${lastRawSeq} -> ${ev.seq}); triggering full resync`);
                 if (unsubRelay) {
                   const oldUnsub = unsubRelay;
                   unsubRelay = null;

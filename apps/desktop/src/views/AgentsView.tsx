@@ -218,7 +218,7 @@ import {
   type ChatPasteInsertRange,
 } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
-import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import { invalidateModelCatalogCache, updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
 import {
   formatModelSwitchReason,
   getRememberedModelEffort,
@@ -1158,8 +1158,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.isShell, modelMeta.canSwitchThinking, modelMeta.thinkingLevels]);
   const modelSwitchSeq = useRef(0), [modelSwitchRefresher] = useState(() => createPostSwitchModelRefresher()), modelMetaRefreshRef = useRef(modelMeta.refresh); modelMetaRefreshRef.current = modelMeta.refresh;
   useEffect(() => () => { modelSwitchSeq.current++; modelSwitchRefresher.clear(); }, [agent.key, agent.sessionKey, agent.programPid, modelSwitchRefresher]);
-  const applyModelMetaOverride = modelMeta.applyOverride;
-  const clearModelMetaOverride = modelMeta.clearOverride;
+  const { applyOverride: applyModelMetaOverride, clearOverride: clearModelMetaOverride, syncFetched: syncModelMetaFetched } = modelMeta;
   const [btwTurnsByAgent, setBtwTurnsByAgent] = useState<Record<string, BtwTurn[]>>({});
   const dismissBtwTurn = useCallback((agentKey: string, turnId?: string) => {
     setBtwTurnsByAgent((prev) => {
@@ -3861,7 +3860,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (switchingModelRef.current) return;
       if (!pendingSwitch && isModelSelectionCurrent(opts, {
         currentModel: effectiveModel,
-        currentThinking: modelMeta.currentThinking || agent.thinkingLevel,
+        currentThinking: modelMeta.loaded ? modelMeta.currentThinking : (modelMeta.currentThinking || agent.thinkingLevel),
       })) return;
       if (pendingSwitch && !pendingSwitch.failure && isModelSelectionCurrent(opts, {
         currentModel: pendingSwitch.modelId, currentThinking: pendingSwitch.thinkingLevel,
@@ -3870,9 +3869,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       let thinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
       if (!modelId && !thinkingLevel) return;
 
-      if (thinkingLevel) {
-        rememberModelEffort(modelId ?? effectiveModel, thinkingLevel);
-      } else if (modelId) {
+      if (!thinkingLevel && modelId) {
         const targetLevels = resolveThinkingLevelsForModel(
           { harness: agent.harness, models: modelMeta.models ?? [], currentModel: modelId, modelRoles: modelMeta.modelRoles, hasReasoningEvents },
           modelId,
@@ -3904,9 +3901,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       switchingModelRef.current = true;
       setSwitchingModel(true);
       setSending(true);
-      const refreshModelsFresh = () => {
+      const refreshModelsFresh = (keepOverride = false) => {
         readCoalescer.clearMethod(agent.deviceId, "agent.models");
-        modelMetaRefreshRef.current();
+        modelMetaRefreshRef.current(keepOverride ? { keepOverride: true } : undefined);
       };
       try {
         const res = (await rpcCall(agent.deviceId, "agent.setModel", {
@@ -3935,8 +3932,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           } else {
             clearModelMetaOverride();
           }
-          if (outcome.appliedEffort) rememberModelEffort(outcome.appliedModel ?? modelId ?? effectiveModel, outcome.appliedEffort);
-          refreshModelsFresh();
+          const confirmedEffort = outcome.appliedEffort || (outcome.status === "confirmed" ? thinkingLevel : undefined);
+          if (confirmedEffort) rememberModelEffort(outcome.appliedModel ?? modelId ?? effectiveModel, confirmedEffort);
+          refreshModelsFresh(true);
         } else {
           clearModelMetaOverride();
         }
@@ -3952,8 +3950,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           });
           if (seq !== modelSwitchSeq.current) return;
           if (rec.outcome === "confirmed") {
+            syncModelMetaFetched(rec.observed);
             applyModelMetaOverride({ ...(rec.observed.currentModel ? { currentModel: rec.observed.currentModel } : {}), ...(rec.observed.currentThinking ? { currentThinking: rec.observed.currentThinking } : {}) });
-            refreshModelsFresh();
+            const confirmedEffort = rec.observed.currentThinking || thinkingLevel;
+            if (confirmedEffort) rememberModelEffort(rec.observed.currentModel ?? modelId ?? effectiveModel, confirmedEffort);
             showModelSwitchBadge("confirmed", "已确认");
             toast(`已确认切换：${labelDesc}`);
           } else {
@@ -3990,7 +3990,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, hasReasoningEvents, isPlainShellChat, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, showModelSwitchBadge, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, effectiveModel, hasReasoningEvents, isPlainShellChat, isTurnBusy, modelMeta, modelSwitchRefresher, pendingSwitch, showModelSwitchBadge, syncModelMetaFetched, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -4025,10 +4025,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   const onModelsLoaded = useCallback((res: AgentModelsResult) => {
-    if (res.modelRoles) {
-      applyModelMetaOverride({ modelRoles: res.modelRoles });
-    }
-  }, [applyModelMetaOverride]);
+    syncModelMetaFetched(res);
+    if (res.modelRoles) applyModelMetaOverride({ modelRoles: res.modelRoles });
+  }, [syncModelMetaFetched, applyModelMetaOverride]);
 
   const runBtwQuestion = useCallback(
     async (question: string) => {
@@ -7437,7 +7436,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         aria-label={effectiveModel || "切换模型"}
                         onClick={() => {
                           if (switchingModel) return;
-                          readCoalescer.clearMethod(agent.deviceId, "agent.models");
+                          invalidateModelCatalogCache(agent.key); readCoalescer.clearMethod(agent.deviceId, "agent.models");
                           setSlashDismissedFor(text);
                           setModelMenuOmpTab("session");
                           setModelMenuMode((v) => (v === "model" ? null : "model"));
@@ -7473,7 +7472,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           title={displayThinking ? `思考等级：${formatEffortLabel(displayThinking)}（点击切换 · ${shortcutText("openThinkingPicker")}）` : `切换思考等级（${shortcutText("openThinkingPicker")}）`}
                           onClick={() => {
                             if (switchingModel) return;
-                            readCoalescer.clearMethod(agent.deviceId, "agent.models");
+                            invalidateModelCatalogCache(agent.key); readCoalescer.clearMethod(agent.deviceId, "agent.models");
                             setSlashDismissedFor(text);
                             setModelMenuMode((v) => (v === "thinking" ? null : "thinking"));
                           }}

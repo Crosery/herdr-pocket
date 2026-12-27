@@ -128,10 +128,16 @@ export function resolveModelSwitchOutcome(
   }
 }
 
-const HYPHEN_EFFORT_SUFFIX_RE = /-(?:minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+const CONTEXT_BRACKET_RE = /\s*\[[0-9.]+[km]\]/gi;
+const HYPHEN_EFFORT_SUFFIX_RE = /-(?:off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
+
+function normalizeStorageModelKey(raw?: string | null): string {
+  const noBrackets = (raw ?? "").replace(CONTEXT_BRACKET_RE, "");
+  return stripModelEffortSuffix(noBrackets).trim().replace(CONTEXT_BRACKET_RE, "").replace(HYPHEN_EFFORT_SUFFIX_RE, "").toLowerCase();
+}
 
 function canonicalBaseModelId(raw?: string | null): string {
-  return stripModelEffortSuffix(raw ?? "").trim().replace(HYPHEN_EFFORT_SUFFIX_RE, "").toLowerCase();
+  return normalizeStorageModelKey(raw).replace(/(?<=\d)\.(?=\d)/g, "-");
 }
 
 /**
@@ -157,7 +163,7 @@ const MAX_REMEMBERED_MODELS = 128;
 let memoryValuesByModel: Record<string, string> | null = null;
 
 function normalizeEffortModelKey(modelId?: string | null): string {
-  return canonicalBaseModelId(modelId);
+  return normalizeStorageModelKey(modelId);
 }
 
 function readValuesByModel(): Record<string, string> {
@@ -201,12 +207,13 @@ export function rememberModelEffort(modelId?: string | null, effort?: string | n
   const key = normalizeEffortModelKey(modelId);
   const val = (effort ?? "").trim().toLowerCase();
   if (!key || !val) return;
-  const cur = { ...readValuesByModel(), [key]: val };
-  const slash = key.lastIndexOf("/");
-  if (slash >= 0) {
-    const leaf = key.slice(slash + 1);
-    if (leaf) cur[leaf] = val;
+  const canonical = canonicalBaseModelId(key);
+  const cur: Record<string, string> = {};
+  for (const [k, v] of Object.entries(readValuesByModel())) {
+    if (canonicalBaseModelId(k) === canonical && k !== key) continue;
+    cur[k] = v;
   }
+  cur[key] = val;
   writeValuesByModel(cur);
 }
 
@@ -216,12 +223,10 @@ export function getRememberedModelEffort(modelId?: string | null, allowedLevels?
   const map = readValuesByModel();
   let stored = map[key];
   if (!stored) {
-    const slash = key.lastIndexOf("/");
-    if (slash >= 0) stored = map[key.slice(slash + 1)];
-    else {
-      for (const [k, v] of Object.entries(map)) {
-        if (areEquivalentModelIds(k, key)) { stored = v; break; }
-      }
+    const entries = Object.entries(map);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [k, v] = entries[i]!;
+      if (areEquivalentModelIds(k, key)) { stored = v; break; }
     }
   }
   if (!stored) return undefined;

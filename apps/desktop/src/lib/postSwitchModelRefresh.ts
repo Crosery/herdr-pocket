@@ -17,7 +17,8 @@ const MODEL_SWITCH_TIMEOUT_RE = /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\babo
 const TRANSIENT_EVENTS_ERROR_RE =
   /\btimed?\s*out\b|\btimeout\b|\bdeadline\b|\baborterror\b|\beconnreset\b|\beconnrefused\b|\bfetch\s+failed\b|\bnetwork\b|(?::\s*5\d\d(?:\s|$)|\bHTTP\s+5\d\d\b)|请求超时|超时|没有及时回应/i;
 const COOLDOWN_EVENTS_ERROR_RE = /\buniflo\s+events\s+cooldown\b|\bevents\s+cooldown\b/i;
-const MODEL_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+const CONTEXT_BRACKET_RE = /\s*\[[0-9.]+[km]\]/gi;
+const MODEL_EFFORT_SUFFIX_RE = /^(.+)-(off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i;
 
 export interface PostSwitchModelRefreshTimers<T = ReturnType<typeof setTimeout>> {
   setTimeout: (fn: () => void, ms: number) => T;
@@ -51,9 +52,19 @@ function modelLeaf(id: string): string {
   return slash >= 0 ? id.slice(slash + 1) : id;
 }
 
+function canonicalComparableModel(raw: string): string {
+  return raw
+    .trim()
+    .replace(CONTEXT_BRACKET_RE, "")
+    .replace(/:(?:off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i, "")
+    .replace(/-(?:off|none|auto)$/i, "")
+    .replace(/(?<=\d)\.(?=\d)/g, "-")
+    .toLowerCase();
+}
+
 function modelsMatchTarget(requestedModel: string, observedModel: string): boolean {
-  const req = normalizeModelToken(requestedModel);
-  const obs = normalizeModelToken(observedModel);
+  const req = canonicalComparableModel(requestedModel);
+  const obs = canonicalComparableModel(observedModel);
   if (!req || !obs) return false;
   if (req === obs) return true;
   if (!req.includes("/") || !obs.includes("/")) {
