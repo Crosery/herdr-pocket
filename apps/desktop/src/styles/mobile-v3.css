@@ -707,6 +707,14 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   animation: mpExpPanelIn 160ms ease-out;
 }
 
+html[data-app-focused="false"] .mp-exp-scope-panel.is-open,
+:root[data-idle] .mp-exp-scope-panel.is-open,
+:root[data-calm] .mp-exp-scope-panel.is-open,
+:root[data-blurred] .mp-exp-scope-panel.is-open,
+:root[data-user-idle] .mp-exp-scope-panel.is-open {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mp-exp-scope-panel.is-open {
     animation: none;
@@ -725,6 +733,7 @@ html[data-kb-open="true"] .mp-shell.is-v3 .mp-exp-tabbar {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-height: 0;
   max-height: min(56vh, 420px);
   overflow-y: auto;
   overscroll-behavior: contain;
