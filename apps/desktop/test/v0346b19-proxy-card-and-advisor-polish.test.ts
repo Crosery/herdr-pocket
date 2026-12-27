@@ -201,7 +201,7 @@ function makeAdvisorTable(preferred = "方案 A：最小增量闭环"): AdvisorR
     badgeLabel: ADVISOR_READ_ONLY_BADGE_LABEL,
     trigger: "pm_tradeoff",
     preferredOption: preferred,
-    plainLanguageSummary: "建议优先采用方案 A，回归面可控且兼容现有契约。",
+    plainLanguageSummary: "建议优先采用方案 A，风险可控且与现有受保护协议完全兼容。",
     tokenEstimate: 110,
     rows: [
       {
@@ -1184,6 +1184,66 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       assert.equal(narrowMetrics.thCount, 5);
       assert.equal(narrowMetrics.cardOverflow, false);
       assert.equal(narrowMetrics.tableOverflow, false);
+
+      // Phase D: Per-character DOM Range line-wrap audit for Advisor CJK copy across 1440@1, 1440@1.25, and 960@1.6
+      for (const vp of [
+        { label: "1440@1", width: 1440, height: 900, scale: 1 },
+        { label: "1440@1.25", width: 1440, height: 900, scale: 1.25 },
+        { label: "960@1.6", width: 960, height: 720, scale: 1.6 },
+      ]) {
+        await loadApp(vp.width, vp.height, vp.scale);
+        await evalJs(`document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-consult-advisor-btn"]')?.click()`);
+        await waitUntil(`Boolean(document.querySelector('[data-testid="project-overview-strip"] [data-testid="advisor-five-col-table"]'))`, `advisor expanded at ${vp.label}`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))`);
+        const rangeAudit = await evalJs<{ orphans: Array<{ sel: string; lastLine: string }>; overflowX: boolean; charCount: number }>(`(() => {
+          const card = document.querySelector('[data-testid="project-overview-strip"] [data-testid="assistant-project-proxy-card"]');
+          const targets = [
+            card.querySelector('.asst-adv-lead-headline'),
+            card.querySelector('.asst-adv-lead-reason'),
+            ...card.querySelectorAll('.asst-adv-table tbody td'),
+          ].filter(Boolean);
+          const orphans = [];
+          let charCount = 0;
+          for (const el of targets) {
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            const lines = [];
+            let node;
+            while ((node = walker.nextNode())) {
+              const txt = node.nodeValue || "";
+              for (let i = 0; i < txt.length; i++) {
+                const ch = txt[i];
+                if (/\\s/.test(ch)) continue;
+                charCount++;
+                const rng = document.createRange();
+                rng.setStart(node, i);
+                rng.setEnd(node, i + 1);
+                const r = rng.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) continue;
+                let bucket = lines.find((ln) => Math.abs(ln.y - r.top) <= 4);
+                if (!bucket) { bucket = { y: r.top, chars: "" }; lines.push(bucket); }
+                bucket.chars += ch;
+              }
+            }
+            lines.sort((a, b) => a.y - b.y);
+            if (lines.length >= 2) {
+              const last = lines[lines.length - 1].chars;
+              const effectiveCjk = last.replace(/[\\p{P}\\p{S}\\s]/gu, "");
+              if (effectiveCjk.length === 1 && /[\\u4e00-\\u9fff]/.test(effectiveCjk)) {
+                orphans.push({ sel: el.className || el.tagName, lastLine: last });
+              }
+            }
+          }
+          const table = card.querySelector('[data-testid="advisor-five-col-table"]');
+          return {
+            orphans,
+            overflowX: card.scrollWidth > card.clientWidth + 1 || (table ? table.scrollWidth > card.clientWidth + 1 : false),
+            charCount,
+          };
+        })()`);
+        assert.deepEqual(rangeAudit.orphans, [], `${vp.label}: single-CJK orphan trailing lines detected: ${JSON.stringify(rangeAudit.orphans)}`);
+        assert.equal(rangeAudit.overflowX, false, `${vp.label}: horizontal overflow detected`);
+        assert.ok(rangeAudit.charCount >= 120, `${vp.label}: expected full Advisor text rendered, got ${rangeAudit.charCount} chars`);
+      }
 
       assert.deepEqual(pageErrors, [], `pageErrors: ${JSON.stringify(pageErrors)}`);
       assert.deepEqual(consoleErrors, [], `consoleErrors: ${JSON.stringify(consoleErrors)}`);
