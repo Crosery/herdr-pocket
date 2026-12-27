@@ -2,9 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type Component
 import {
   AccessibilityInfo,
   ActivityIndicator,
-  Animated as RNAnimated,
   AppState,
-  Easing,
   FlatList,
   Image,
   Keyboard,
@@ -1815,11 +1813,11 @@ function Thinking({ label, name }: { label: string | null; name: string }) {
 }
 
 /**
- * Borderless living thinking indicator (zero boxy capsule border, zero bouncing dots):
- * - Left: 32px living circular `MobileLivingCompanion` locked to `mood="thinking"` with a soft
- *   native-driver breathing ambient aura halo (never swaps clip mid-turn).
- * - Middle: Crisp live phrase (`正在思考` or real phase label) with native-driver light-breath shimmer.
- * - Right: Subtle monospace elapsed seconds shown after `ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC` (3s).
+ * Clean borderless living thinking indicator (zero outer ring/glow, zero bouncing dots, zero text breathing):
+ * - Left: 32px constant-box `MobileLivingCompanion` locked to `mood="thinking"` (never swaps clip mid-turn).
+ * - Middle: Single factual status phrase (`正在思考` or real phase label) on a constant baseline.
+ * - Right: Subtle monospace elapsed seconds shown after `ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC` (3s),
+ *   ticking only while focused and active.
  */
 const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   label,
@@ -1835,10 +1833,6 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   const elapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(false);
-
-  const [auraOpacity] = useState(() => new RNAnimated.Value(0.14));
-  const [auraScale] = useState(() => new RNAnimated.Value(1));
-  const [textShimmer] = useState(() => new RNAnimated.Value(1));
 
   useEffect(() => {
     const appSub = AppState.addEventListener("change", (next) => {
@@ -1861,125 +1855,76 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   }, []);
 
   useEffect(() => {
+    if (!appActive || !isFocused) return;
     const startedAt = Date.now();
     const timer = setInterval(() => {
       const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       setElapsedState({ phrase, sec });
     }, 1000);
     return () => clearInterval(timer);
-  }, [phrase]);
+  }, [appActive, isFocused, phrase]);
 
-  const animate = appActive && isFocused && !reducedMotion;
-
-  useEffect(() => {
-    if (!animate) {
-      auraOpacity.stopAnimation();
-      auraScale.stopAnimation();
-      textShimmer.stopAnimation();
-      auraOpacity.setValue(0.14);
-      auraScale.setValue(1);
-      textShimmer.setValue(1);
-      return;
-    }
-    const loop = RNAnimated.loop(
-      RNAnimated.parallel([
-        RNAnimated.sequence([
-          RNAnimated.timing(auraOpacity, {
-            toValue: 0.36,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(auraOpacity, {
-            toValue: 0.1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-        RNAnimated.sequence([
-          RNAnimated.timing(auraScale, {
-            toValue: 1.18,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(auraScale, {
-            toValue: 1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-        RNAnimated.sequence([
-          RNAnimated.timing(textShimmer, {
-            toValue: 0.56,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-          RNAnimated.timing(textShimmer, {
-            toValue: 1,
-            duration: 900,
-            easing: Easing.inOut(Easing.sin),
-            useNativeDriver: true,
-          }),
-        ]),
-      ]),
-    );
-    loop.start();
-    return () => {
-      loop.stop();
-      auraOpacity.setValue(0.14);
-      auraScale.setValue(1);
-      textShimmer.setValue(1);
-    };
-  }, [animate, auraOpacity, auraScale, textShimmer]);
-
-  return (
-    <Animated.View
-      entering={FadeIn.duration(ASSISTANT_THINKING_FADE_MS)}
-      accessibilityLiveRegion="polite"
-      accessibilityLabel={`${name}${phrase}`}
-      style={{
-        alignSelf: "flex-start",
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 2,
-        paddingVertical: 6,
-      }}
-    >
-      <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
-        <RNAnimated.View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            width: 34,
-            height: 34,
-            borderRadius: 17,
-            backgroundColor: p.primary,
-            opacity: auraOpacity,
-            transform: [{ scale: auraScale }],
-          }}
-        />
+  const rowStyle = {
+    alignSelf: "flex-start" as const,
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: 10,
+    paddingHorizontal: 2,
+    paddingVertical: 6,
+    minHeight: 44,
+  };
+  const inner = (
+    <>
+      <View style={{ width: 32, height: 32, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         <MobileLivingCompanion mood="thinking" busy pauseWhenIdle={false} size={32} />
       </View>
-      <RNAnimated.Text
+      <Text
+        testID="mobile-assistant-thinking-label"
         numberOfLines={1}
         style={{
           flexShrink: 1,
+          minWidth: 0,
           color: p.muted,
           fontSize: 13.5,
+          lineHeight: 20,
           fontFamily: fonts.bodySemi,
-          opacity: textShimmer,
         }}
       >
         {phrase}
-      </RNAnimated.Text>
+      </Text>
       {elapsedSec >= ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC ? (
-        <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.mono }}>{elapsedSec}s</Text>
+        <Text
+          testID="mobile-assistant-thinking-elapsed"
+          style={{ flexShrink: 0, color: p.faint, fontSize: 11.5, lineHeight: 20, fontFamily: fonts.mono }}
+        >
+          {elapsedSec}s
+        </Text>
       ) : null}
+    </>
+  );
+
+  if (reducedMotion) {
+    return (
+      <View
+        testID="mobile-assistant-thinking-orb"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={`${name}${phrase}`}
+        style={rowStyle}
+      >
+        {inner}
+      </View>
+    );
+  }
+
+  return (
+    <Animated.View
+      testID="mobile-assistant-thinking-orb"
+      entering={FadeIn.duration(ASSISTANT_THINKING_FADE_MS)}
+      accessibilityLiveRegion="polite"
+      accessibilityLabel={`${name}${phrase}`}
+      style={rowStyle}
+    >
+      {inner}
     </Animated.View>
   );
 });

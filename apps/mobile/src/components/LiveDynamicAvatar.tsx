@@ -37,7 +37,6 @@ import {
   type MobileLiveAvatarLayerSpec,
 } from "../lib/liveAvatarPresets";
 import type { MobileCompanionMood } from "../lib/mobileCompanion";
-import { usePalette } from "../theme/theme";
 
 const LIVE_BG_WHITE = "#FFFFFF";
 export const MOBILE_STATIC_AVATAR_MAX_PX = 44;
@@ -241,7 +240,6 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
   onPress,
   accessibilityLabel,
 }: Omit<LiveDynamicAvatarProps, "staticOnly">) {
-  const p = usePalette();
   const isFocused = useIsFocused();
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -374,8 +372,6 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
         height: size,
         borderRadius: radiusPx,
         backgroundColor: LIVE_BG_WHITE,
-        borderWidth: busy ? 1.5 : 1,
-        borderColor: busy ? p.primary : p.divider,
         overflow: "hidden",
       }}
     >
@@ -434,13 +430,11 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar(props: LiveDyna
   const {
     rig,
     size = 64,
-    busy = false,
     staticOnly = false,
     shape = "circle",
     onPress,
     accessibilityLabel,
   } = props;
-  const p = usePalette();
 
   if (staticOnly || size <= MOBILE_STATIC_AVATAR_MAX_PX) {
     const manifest = resolveMobileLiveAvatarPreset(rig.presetId);
@@ -454,8 +448,6 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar(props: LiveDyna
           height: size,
           borderRadius: radiusPx,
           backgroundColor: LIVE_BG_WHITE,
-          borderWidth: busy ? 1.5 : 1,
-          borderColor: busy ? p.primary : p.divider,
           overflow: "hidden",
         }}
       >

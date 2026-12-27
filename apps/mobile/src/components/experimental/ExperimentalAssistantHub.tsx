@@ -301,7 +301,7 @@ export function ExperimentalAssistantHub({
                 </Text>
                 <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
               </View>
-              {activeRoom || needsYouItems.length > 0 || busy ? (
+              {activeRoom || needsYouItems.length > 0 ? (
                 <View style={styles.statusSubLine}>
                   <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: needsYouItems.length > 0 ? p.primary : p.accentText }} />
                   <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.body, fontSize: 11.5, lineHeight: 15, color: needsYouItems.length > 0 ? p.accentText : p.muted }}>
