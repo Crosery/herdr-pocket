@@ -1,10 +1,13 @@
 /**
- * Read-only Advisor consultation card rendering the mandatory 5-column conditional
- * recommendation table, preferred option highlight, and explicit read-only badge.
- * Defensively handles null/partial/malformed payloads with zero crashes.
+ * Read-only Advisor consultation surface rendered as a flat editorial continuation
+ * inside `AssistantProjectProxyCard` (zero nested card frame or loud colored banner).
+ * - Preserves the exact 5-column `<thead>` contract, read-only attribution, and 0 time estimates.
+ * - Adapts seamlessly via `@container proxy-card` from a hairline horizontal 5-column table on wide
+ *   screens to readable inline key-value option stacks on narrow / 1.6x viewports.
+ * - Defensively handles null/partial/malformed payloads with zero crashes.
  */
 import { memo, useState } from "react";
-import { Check, ChevronDown, ChevronUp, Scale, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 import {
   ADVISOR_COLUMN_LABELS,
   ADVISOR_READ_ONLY_BADGE_LABEL,
@@ -12,17 +15,18 @@ import {
   type AdvisorOptionRow,
   type AdvisorRecommendationTable,
 } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, fs } from "./PocketUI";
 
 export interface AdvisorConsultCardProps {
   table: AdvisorRecommendationTable | null | undefined;
   onAdoptOption?: (optionLabel: string) => void;
+  onCollapse?: () => void;
   defaultCollapsed?: boolean;
 }
 
 export const AdvisorConsultCard = memo(function AdvisorConsultCard({
   table,
   onAdoptOption,
+  onCollapse,
   defaultCollapsed = false,
 }: AdvisorConsultCardProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
@@ -46,153 +50,80 @@ export const AdvisorConsultCard = memo(function AdvisorConsultCard({
 
   if (!safeTable) {
     return (
-      <div
-        data-testid="advisor-consult-card"
-        style={{
-          marginTop: 10,
-          borderRadius: 12,
-          border: "1px solid var(--divider)",
-          background: "var(--surface-2)",
-          padding: "10px 12px",
-          fontSize: fs(12),
-          color: "var(--muted)",
-        }}
-      >
+      <div data-testid="advisor-consult-card" className="asst-adv-flat is-empty">
         暂无顾问对比数据
       </div>
     );
   }
 
+  const handleToggleCollapse = () => {
+    if (onCollapse) {
+      onCollapse();
+      return;
+    }
+    setCollapsed((v) => !v);
+  };
+
+  const isExpanded = onCollapse ? true : !collapsed;
+
   return (
-    <div
-      data-testid="advisor-consult-card"
-      style={{
-        marginTop: 10,
-        borderRadius: 12,
-        border: "1px solid var(--divider)",
-        background: "var(--surface-2)",
-        padding: "10px 12px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        minWidth: 0,
-        maxWidth: "100%",
-        boxSizing: "border-box",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-          minWidth: 0,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-          <Scale size={14} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-          <strong style={{ fontSize: fs(12.5), color: "var(--ink)" }}>方案选型对比</strong>
-          <span data-testid="advisor-readonly-badge">
-            <PocketBadge tone="pink">
-              <ShieldCheck size={11} style={{ marginRight: 3, verticalAlign: "-1px" }} />
-              <span>{badgeLabel}</span>
-            </PocketBadge>
+    <div data-testid="advisor-consult-card" className="asst-adv-flat">
+      <div className="asst-adv-head">
+        <div className="asst-adv-title-group">
+          <strong className="asst-adv-title">方案对比</strong>
+          <span data-testid="advisor-readonly-badge" className="asst-adv-readonly">
+            <ShieldCheck size={12} aria-hidden="true" />
+            <span>{badgeLabel}</span>
           </span>
         </div>
-        <PocketButton
-          size="sm"
-          variant="ghost"
+        <button
+          type="button"
+          className="asst-proxy-text-act asst-adv-collapse-btn"
           data-testid="advisor-card-collapse-btn"
-          onClick={() => setCollapsed((v) => !v)}
+          onClick={handleToggleCollapse}
         >
-          {collapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-          <span>{collapsed ? "展开对比表" : "收起对比表"}</span>
-        </PocketButton>
+          {isExpanded ? <ChevronUp size={12.5} aria-hidden="true" /> : <ChevronDown size={12.5} aria-hidden="true" />}
+          <span>{isExpanded ? "收起对比" : "展开对比"}</span>
+        </button>
       </div>
 
-      <div
-        data-testid="advisor-preferred-strip"
-        style={{
-          borderRadius: 8,
-          background: "var(--accent-soft)",
-          border: "1px solid var(--line-pink)",
-          padding: "7px 10px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-          minWidth: 0,
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-          <span style={{ fontSize: fs(12), fontWeight: 600, color: "var(--accent-text)", overflowWrap: "anywhere" }}>
+      <div data-testid="advisor-preferred-strip" className="asst-adv-lead">
+        <div className="asst-adv-lead-copy">
+          <div className="asst-adv-lead-headline">
             倾向建议：{preferredOption || "待补充"}
-          </span>
-          <span style={{ fontSize: fs(11.5), color: "var(--ink)", overflowWrap: "anywhere" }}>
-            {plainLanguageSummary}
-          </span>
+          </div>
+          <div className="asst-adv-lead-reason">{plainLanguageSummary}</div>
         </div>
         {onAdoptOption && preferredOption ? (
-          <PocketButton
-            size="sm"
-            variant="soft"
+          <button
+            type="button"
+            className="asst-adv-adopt-btn"
             data-testid="advisor-adopt-preferred-btn"
             onClick={() => onAdoptOption(preferredOption)}
           >
-            <Check size={12} />
+            <Check size={12} aria-hidden="true" />
             <span>采纳此倾向</span>
-          </PocketButton>
+          </button>
         ) : null}
       </div>
 
-      {!collapsed ? (
+      {isExpanded ? (
         rows.length === 0 ? (
-          <div style={{ fontSize: fs(11.5), color: "var(--muted)", padding: "6px 2px" }}>
-            当前没有可对比的备选方案。
-          </div>
+          <div className="asst-adv-empty">当前没有可对比的备选方案。</div>
         ) : (
-          <div
-            style={{
-              width: "100%",
-              maxWidth: "100%",
-              overflowX: "auto",
-              borderRadius: 8,
-              border: "1px solid var(--divider)",
-              background: "var(--surface)",
-            }}
-          >
-            <table
-              data-testid="advisor-five-col-table"
-              style={{
-                width: "100%",
-                minWidth: 560,
-                borderCollapse: "collapse",
-                tableLayout: "fixed",
-                fontSize: fs(11.5),
-              }}
-            >
+          <div className="asst-adv-table-wrap">
+            <table data-testid="advisor-five-col-table" className="asst-adv-table">
               <colgroup>
-                <col style={{ width: "17%" }} />
-                <col style={{ width: "21%" }} />
-                <col style={{ width: "21%" }} />
-                <col style={{ width: "20%" }} />
-                <col style={{ width: "21%" }} />
+                <col className="asst-adv-col-option" />
+                <col className="asst-adv-col-pros" />
+                <col className="asst-adv-col-cons" />
+                <col className="asst-adv-col-blast" />
+                <col className="asst-adv-col-rec" />
               </colgroup>
               <thead>
-                <tr style={{ background: "var(--surface-2)", borderBottom: "1px solid var(--divider)" }}>
+                <tr>
                   {ADVISOR_TABLE_COLUMNS.map((col) => (
-                    <th
-                      key={col}
-                      style={{
-                        textAlign: "left",
-                        padding: "7px 8px",
-                        color: "var(--muted)",
-                        fontWeight: 600,
-                        verticalAlign: "top",
-                      }}
-                    >
+                    <th key={col} scope="col">
                       {ADVISOR_COLUMN_LABELS[col]}
                     </th>
                   ))}
@@ -204,22 +135,14 @@ export const AdvisorConsultCard = memo(function AdvisorConsultCard({
                   return (
                     <tr
                       key={`${row.option ?? "opt"}-${idx}`}
-                      style={{
-                        borderTop: idx > 0 ? "1px solid var(--divider)" : undefined,
-                        background: isPreferred ? "var(--accent-soft)" : "transparent",
-                      }}
+                      className={isPreferred ? "is-preferred" : undefined}
                     >
                       {ADVISOR_TABLE_COLUMNS.map((col) => (
                         <td
                           key={col}
-                          style={{
-                            padding: "7px 8px",
-                            color: "var(--ink)",
-                            verticalAlign: "top",
-                            overflowWrap: "anywhere",
-                            lineHeight: 1.45,
-                            fontWeight: col === "option" ? 600 : 400,
-                          }}
+                          data-col={col}
+                          data-label={ADVISOR_COLUMN_LABELS[col]}
+                          className={col === "option" ? "is-option-cell" : "is-detail-cell"}
                         >
                           {typeof row[col] === "string" ? row[col] : ""}
                         </td>

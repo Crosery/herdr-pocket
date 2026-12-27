@@ -57,6 +57,7 @@ import {
   openBotActivityPanel,
 } from "../lib/botCollaborationClient";
 import { toAnchoredPopoverStyle, useAnchoredPopoverPosition } from "../lib/anchoredPopover";
+import { resolveAssistantPinnedScrollTop } from "../lib/proxyCardState";
 import { openBotDirectSideSurface } from "../lib/botLifecycle";
 import {
   applyStartSuggestionDraft,
@@ -1212,16 +1213,18 @@ export function AssistantView({
   const lastTouchYRef = useRef<number | null>(null);
 
   const pinScrollerInstant = useCallback((el: HTMLDivElement) => {
+    const target = resolveAssistantPinnedScrollTop(el);
+    if (Math.abs(el.scrollTop - target) <= 0.5) {
+      lastThreadScrollTopRef.current = el.scrollTop;
+      return;
+    }
     scrollIntentRef.current.programmaticScrollDepth += 1;
     try {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = target;
       lastThreadScrollTopRef.current = el.scrollTop;
     } finally {
       queueMicrotask(() => {
-        scrollIntentRef.current.programmaticScrollDepth = Math.max(
-          0,
-          scrollIntentRef.current.programmaticScrollDepth - 1,
-        );
+        scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1);
       });
     }
   }, []);
@@ -1252,7 +1255,7 @@ export function AssistantView({
       const timer = window.setTimeout(release, SMOOTH_SCROLL_SETTLE_MS);
       el.addEventListener("scrollend", release, { once: true });
       smoothScrollCleanupRef.current = release;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: resolveAssistantPinnedScrollTop(el), behavior: "smooth" });
     } else {
       pinScrollerInstant(el);
     }
@@ -1368,20 +1371,16 @@ export function AssistantView({
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      scrollIntentRef.current.programmaticScrollDepth += 1;
-      try {
-        el.scrollTop = items.length || busy ? el.scrollHeight : 0;
-        lastThreadScrollTopRef.current = el.scrollTop;
-      } finally {
-        queueMicrotask(() => {
-          scrollIntentRef.current.programmaticScrollDepth = Math.max(
-            0,
-            scrollIntentRef.current.programmaticScrollDepth - 1,
-          );
-        });
+      if (items.length || busy) {
+        pinScrollerInstant(el);
+      } else {
+        scrollIntentRef.current.programmaticScrollDepth += 1;
+        try { el.scrollTop = 0; lastThreadScrollTopRef.current = 0; } finally {
+          queueMicrotask(() => { scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1); });
+        }
       }
     }
-  }, [threadSig, hasThread, items.length, busy]);
+  }, [threadSig, hasThread, items.length, busy, pinScrollerInstant]);
 
   // Re-pin smoothly when streaming markdown, tool chains, images, composer growth, or window resize change layout.
   useEffect(() => {
