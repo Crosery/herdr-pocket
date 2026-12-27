@@ -49,6 +49,7 @@ const {
   bindThinkingVideoPlayback,
   mountThinkingFallbackPoseLoop,
 } = await import("../src/components/AssistantThinkingOrb");
+const { AssistantUnifiedModelPopover } = await import("../src/components/AssistantUnifiedModelPopover");
 const { createXiaoyangRig } = await import("../src/lib/xiaoyangMotionEngine");
 const { TraceShimmerText } = await import("../src/components/CompactTraceViewport");
 const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -144,6 +145,48 @@ describe("Desktop β19 3-item polish: model menu anchor & button, ring-free avat
     const collabCss = readCss("src/styles/bot-collaboration.css");
     assert.match(collabCss, /\.asst-popover-portal\s+\.asst-driver-popover\.is-unified/);
     assert.match(collabCss, /width:\s*var\(--asst-popover-width,\s*100%\)/);
+  });
+
+  test("1c. Narrow 1.6x model menu allows header/row wrap with primary model title priority, full accessible title tooltip, and internal list scrolling", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AssistantUnifiedModelPopover, {
+        cfg: {
+          rev: 1,
+          name: "小羊",
+          executionMode: "model",
+          onboardingCompleted: true,
+          providers: [{ id: "custom", label: "custom", protocol: "openai", baseUrl: "https://api.example.com/v1", hasKey: true }],
+          models: [
+            { provider: "custom", model: "gpt-5.4", effort: "xhigh" },
+            { provider: "custom", model: "gpt-5.4-mini", effort: "high" },
+            { provider: "custom", model: "claude-sonnet-4-6-20250929-extended", effort: "medium" },
+          ],
+          acp: { harness: "claude", model: "", effort: "high" },
+          connectors: [],
+          plugins: {},
+        },
+        harnesses: [],
+        driverMode: "model",
+        activeAgentKey: null,
+        onSelectAcp: () => {},
+        onSelectHttpModel: () => {},
+      }),
+    );
+    assert.match(html, /class="v3-ump-row-title truncate" title="gpt-5\.4">GPT-5\.4</);
+    assert.match(html, /class="v3-ump-row-title truncate" title="gpt-5\.4-mini">GPT-5\.4 Mini</);
+    assert.match(html, /title="claude-sonnet-4-6-20250929-extended"/);
+
+    const callCss = readCss("src/styles/assistant-call.css");
+    const hdBlock = callCss.match(/\.v3-ump-pane-hd\s*\{([^}]*)\}/)?.[1] ?? "";
+    const titleBlock = callCss.match(/\.v3-ump-pane-title\s*\{([^}]*)\}/)?.[1] ?? "";
+    const rowMainBlock = callCss.match(/\.v3-ump-row-main\s*\{([^}]*)\}/)?.[1] ?? "";
+    const rowTitleBlock = callCss.match(/\.v3-ump-row-title\s*\{([^}]*)\}/)?.[1] ?? "";
+    const rowDetailBlock = callCss.match(/\.v3-ump-row-detail\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.match(hdBlock, /flex-wrap:\s*wrap/);
+    assert.match(titleBlock, /white-space:\s*nowrap/);
+    assert.match(rowMainBlock, /flex-wrap:\s*wrap/);
+    assert.match(rowTitleBlock, /flex:\s*0 0 auto/);
+    assert.doesNotMatch(rowDetailBlock, /max-width:\s*46%/);
   });
 
   test("2. All assistant avatars eliminate outer breathing aura, stroke, and drop-shadow while keeping real circular clip container and live status text", () => {
