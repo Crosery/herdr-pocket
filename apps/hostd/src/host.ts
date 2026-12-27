@@ -4783,14 +4783,12 @@ export class Host {
         const wasWorking = liveA.status === "working";
         if (liveA.source === "hc") {
           if (liveA.isShell || isExitedToShell(liveA)) throw new Error("agent exited to shell");
+          const getCur = () => this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key);
           await this.hc.send(liveA.localId, item.text, item.enter, {
             harness: liveA.harness,
-            checkTarget: () => {
-              const cur = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key);
-              if (cur && (cur.isShell || isExitedToShell(cur))) {
-                throw new Error("agent exited to shell");
-              }
-            },
+            dismissSubscreens: true,
+            getStatus: () => (getCur() ?? liveA).status,
+            checkTarget: () => { const cur = getCur(); if (cur && (cur.isShell || isExitedToShell(cur))) throw new Error("agent exited to shell"); },
           });
           if (item.enter && item.delivery === "steer" && wasWorking) {
             const cap = getHarnessPeerSteerCapability(liveA.harness);
@@ -7382,7 +7380,7 @@ export class Host {
         });
         if (live.source === "hc") {
           if (wake) await this.sendAwoken(wake, p.text, true);
-          else await this.hc.send(live.localId, p.text, true, {harness:live.harness});
+          else await this.hc.send(live.localId, p.text, true, {harness:live.harness,getStatus:()=>live.status});
         } else if (live.source === "herdr") await this.herdr.send(live.localId, p.text, true);
         else throw new RpcFailure("unsupported", "目标会话不可写");
       });
@@ -7449,7 +7447,7 @@ export class Host {
               try {
                 if (wake) await this.sendAwoken(wake, replyPayload, true, checkTarget);
                 else if (target.source === "hc") {
-                  await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget });
+                  await this.hc.send(target.localId, replyPayload, true, { harness: target.harness, checkTarget, getStatus: () => target.status });
                   if (deliveryMode === "steer_active" && cap.steerKey) {
                     await this.steerHcTerminalActive(checkTarget, cap.steerKey);
                   }
@@ -7514,7 +7512,7 @@ export class Host {
           try {
             if (wake) await this.sendAwoken(wake, envelope, true, checkTarget);
             else if (target.source === "hc") {
-              await this.hc.send(target.localId, envelope, true, { harness: target.harness, checkTarget });
+              await this.hc.send(target.localId, envelope, true, { harness: target.harness, checkTarget, getStatus: () => target.status });
               if (deliveryMode === "steer_active" && cap.steerKey) {
                 const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
                 steered = steerOutcome.steered;
