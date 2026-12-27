@@ -23,6 +23,8 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "..
 
 export type SessionDetailTab = "chat" | "terminal" | "files" | "subs" | "info";
 
+/** Solid touch target size (dp) used for compact header icon buttons so zero hitSlop overlap is needed. */
+const HEADER_TOUCH_BOX_DP = 44;
 /** Minimum readable title lane (dp) preserved before yielding secondary header labels. */
 const HEADER_MIN_READABLE_TITLE_DP = 132;
 
@@ -33,8 +35,8 @@ export interface ExperimentalHeaderChromeBudget {
 }
 
 /**
- * Computes progressive header label yielding from actual viewport width and font scale.
- * Order of yielding:
+ * Computes progressive header label yielding from actual viewport width, real edge insets, and font scale.
+ * Matches the solid 44×44dp transparent hit-box layout (zero horizontal hitSlop / zero inter-button gaps):
  * 1. Yield `终端 / 对话` text label first (keeps crisp hairline icon + full a11y label).
  * 2. Yield `新回复` text label second (keeps recognizable message icon + status accent dot + full a11y label).
  * 3. NEVER drop the 20dp `HarnessAvatar` or any 1-tap primary action (Back / Switcher / Files / More).
@@ -58,16 +60,18 @@ export function resolveExperimentalHeaderChromeBudget({
 }): ExperimentalHeaderChromeBudget {
   const safeWidth = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 375;
   const safeScale = Number.isFinite(effectiveFontScale) && effectiveFontScale > 0 ? effectiveFontScale : 1;
-  const hPad = Math.max(8, padLeft - 6) + Math.max(8, padRight - 6);
-  // Fixed chrome: Back (40) + Files (38) + More (38) + title leading HarnessAvatar (20 + 7 gap)
-  // + horizontal gaps (~20) + optional switcher chevron (19).
-  const fixedChrome = hPad + 40 + 38 + 38 + 27 + 20 + (hasSwitcherChevron ? 19 : 0);
-  const modeIconW = chatAllowed ? 36 : 0;
-  // Measured width of `终端/对话` pill: paddingHorizontal 9*2 + icon 17 + gap 4 + 2 CJK chars (~24 * scale).
-  const modeFullW = chatAllowed ? Math.ceil(39 + 24 * safeScale) : 0;
-  const nextCompactW = hasNextReply ? 34 : 0;
-  // Measured width of `新回复` pill: paddingHorizontal 8*2 + dot 6 + gap 4 + 3 CJK chars (~34.5 * scale).
-  const nextFullW = hasNextReply ? Math.ceil(26 + 34.5 * safeScale) : 0;
+  const edgeLeft = Math.max(4, padLeft - space.lg + 4);
+  const edgeRight = Math.max(4, padRight - space.lg + 4);
+  // Fixed outer slots (zero outer/inner gaps, zero hitSlop):
+  // Back (44) + Files (44) + More (44) + title hPad (2) + leading HarnessAvatar (20 + 7 gap) + switcher (14 + 4).
+  const fixedChrome =
+    edgeLeft + edgeRight + HEADER_TOUCH_BOX_DP * 3 + 2 + 27 + (hasSwitcherChevron ? 18 : 0);
+  const modeIconW = chatAllowed ? HEADER_TOUCH_BOX_DP : 0;
+  // Labeled `终端/对话` outer slot: outer hPad 8 + inner hPad 18 + icon 17 + gap 4 + 2 CJK chars (~24 * scale).
+  const modeFullW = chatAllowed ? Math.max(HEADER_TOUCH_BOX_DP, Math.ceil(47 + 24 * safeScale)) : 0;
+  const nextCompactW = hasNextReply ? HEADER_TOUCH_BOX_DP : 0;
+  // Labeled `新回复` outer slot: outer hPad 8 + inner hPad 16 + dot 6 + gap 4 + 3 CJK chars (~34.5 * scale).
+  const nextFullW = hasNextReply ? Math.max(HEADER_TOUCH_BOX_DP, Math.ceil(34 + 34.5 * safeScale)) : 0;
 
   let showModeLabel = chatAllowed;
   let showNextReplyLabel = hasNextReply;
@@ -216,6 +220,9 @@ export function ExperimentalSessionChrome({
     }
   };
 
+  const edgeLeft = Math.max(4, padLeft - space.lg + 4);
+  const edgeRight = Math.max(4, padRight - space.lg + 4);
+
   return (
     <>
       <View
@@ -223,34 +230,46 @@ export function ExperimentalSessionChrome({
         style={{
           flexShrink: 0,
           paddingTop: topInset + 4,
-          paddingBottom: 8,
-          paddingLeft: Math.max(8, padLeft - 6),
-          paddingRight: Math.max(8, padRight - 6),
+          paddingBottom: 6,
+          paddingLeft: edgeLeft,
+          paddingRight: edgeRight,
           minHeight: topInset + 52,
           flexDirection: "row",
           alignItems: "center",
-          gap: 4,
+          gap: 0,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: p.divider,
           backgroundColor: p.pageTop,
         }}
       >
-        {/* Left: Clean borderless Back (48dp touch zone) + quiet 新回复 quick-jump dot pill when unread/blocked sibling exists */}
+        {/* Left: Solid 44×44 transparent hit-box Back (zero hitSlop overlap) + progressive 新回复 button */}
         <Pressable
+          testID="experimental-session-back-btn"
           accessibilityRole="button"
           accessibilityLabel="返回"
-          hitSlop={4}
           onPress={navigateBack}
-          style={({ pressed }) => ({
-            width: 40,
-            height: 40,
-            borderRadius: 20,
+          style={{
+            width: HEADER_TOUCH_BOX_DP,
+            height: HEADER_TOUCH_BOX_DP,
+            flexShrink: 0,
             alignItems: "center",
             justifyContent: "center",
-            backgroundColor: pressed ? p.surface2 : "transparent",
-          })}
+          }}
         >
-          <MaterialCommunityIcons name="chevron-left" size={24} color={p.ink} />
+          {({ pressed }) => (
+            <View
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 17,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface2 : "transparent",
+              }}
+            >
+              <MaterialCommunityIcons name="chevron-left" size={24} color={p.ink} />
+            </View>
+          )}
         </Pressable>
 
         {nextReply ? (
@@ -258,45 +277,57 @@ export function ExperimentalSessionChrome({
             testID="experimental-next-reply-pill"
             accessibilityRole="button"
             accessibilityLabel={`跳转到新回复：${agentTitle(nextReply)}`}
-            hitSlop={headerBudget.showNextReplyLabel ? 4 : 5}
             onPress={() =>
               router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(nextReply.key) } })
             }
-            style={({ pressed }) => ({
-              height: headerBudget.showNextReplyLabel ? 30 : 34,
+            style={{
+              height: HEADER_TOUCH_BOX_DP,
               ...(headerBudget.showNextReplyLabel
-                ? { paddingHorizontal: 8 }
-                : { width: 34, justifyContent: "center" as const }),
-              borderRadius: radius.pill,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              backgroundColor: pressed ? p.accentPressed : p.accentContainer,
+                ? { minWidth: HEADER_TOUCH_BOX_DP, paddingHorizontal: 4 }
+                : { width: HEADER_TOUCH_BOX_DP }),
               flexShrink: 0,
-            })}
+              alignItems: "center",
+              justifyContent: "center",
+            }}
           >
-            {headerBudget.showNextReplyLabel ? (
-              <>
-                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.primary }} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: p.accentText }}>新回复</Text>
-              </>
-            ) : (
-              <View style={{ position: "relative", alignItems: "center", justifyContent: "center" }}>
-                <MaterialCommunityIcons name="message-reply-text-outline" size={17} color={p.accentText} />
-                <View
-                  testID="experimental-next-reply-dot"
-                  style={{
-                    position: "absolute",
-                    top: -2,
-                    right: -3,
-                    width: 7,
-                    height: 7,
-                    borderRadius: 3.5,
-                    backgroundColor: p.primary,
-                    borderWidth: 1.5,
-                    borderColor: p.accentContainer,
-                  }}
-                />
+            {({ pressed }) => (
+              <View
+                style={{
+                  height: headerBudget.showNextReplyLabel ? 30 : 34,
+                  ...(headerBudget.showNextReplyLabel
+                    ? { paddingHorizontal: 8 }
+                    : { width: 34, justifyContent: "center" as const }),
+                  borderRadius: radius.pill,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  backgroundColor: pressed ? p.accentPressed : p.accentContainer,
+                }}
+              >
+                {headerBudget.showNextReplyLabel ? (
+                  <>
+                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.primary }} />
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: p.accentText }}>新回复</Text>
+                  </>
+                ) : (
+                  <View style={{ position: "relative", alignItems: "center", justifyContent: "center" }}>
+                    <MaterialCommunityIcons name="message-reply-text-outline" size={17} color={p.accentText} />
+                    <View
+                      testID="experimental-next-reply-dot"
+                      style={{
+                        position: "absolute",
+                        top: -2,
+                        right: -3,
+                        width: 7,
+                        height: 7,
+                        borderRadius: 3.5,
+                        backgroundColor: p.primary,
+                        borderWidth: 1.5,
+                        borderColor: p.accentContainer,
+                      }}
+                    />
+                  </View>
+                )}
               </View>
             )}
           </Pressable>
@@ -311,10 +342,11 @@ export function ExperimentalSessionChrome({
           style={({ pressed }) => ({
             flex: 1,
             minWidth: 0,
+            minHeight: HEADER_TOUCH_BOX_DP,
             flexDirection: "row",
             alignItems: "center",
             gap: 7,
-            paddingHorizontal: 4,
+            paddingHorizontal: 1,
             paddingVertical: 2,
             borderRadius: radius.sm,
             backgroundColor: pressed ? p.surface2 : "transparent",
@@ -338,7 +370,7 @@ export function ExperimentalSessionChrome({
                 {agentTitle(agent)}
               </Text>
               {switcherCount > 1 ? (
-                switcherIcon ?? <MaterialCommunityIcons name="chevron-down" size={15} color={p.faint} />
+                switcherIcon ?? <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
               ) : null}
             </View>
             {subtitle ? (
@@ -349,35 +381,49 @@ export function ExperimentalSessionChrome({
           </View>
         </Pressable>
 
-        {/* Right: 1-tap 对话/终端 + 1-tap 文件 + clean borderless ⋯ Workspace Drawer */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+        {/* Right: Solid 44×44 transparent hit-boxes (zero hitSlop overlap) for 对话/终端 + 文件 + ⋯ */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 0, flexShrink: 0 }}>
           {chatAllowed ? (
             <Pressable
               testID="experimental-mode-toggle"
               accessibilityRole="button"
               accessibilityLabel={isTerminal ? "切回对话视图" : "切到终端视图"}
-              hitSlop={headerBudget.showModeLabel ? 4 : 5}
               onPress={() => onSelectTab(isTerminal ? "chat" : "terminal")}
-              style={({ pressed }) => ({
-                height: 36,
-                ...(headerBudget.showModeLabel ? { paddingHorizontal: 9 } : { width: 36, justifyContent: "center" as const }),
-                borderRadius: radius.pill,
-                flexDirection: "row",
+              style={{
+                height: HEADER_TOUCH_BOX_DP,
+                ...(headerBudget.showModeLabel
+                  ? { minWidth: HEADER_TOUCH_BOX_DP, paddingHorizontal: 4 }
+                  : { width: HEADER_TOUCH_BOX_DP }),
                 alignItems: "center",
-                gap: 4,
-                backgroundColor: isTerminal ? p.accentContainer : pressed ? p.surface2 : "transparent",
-              })}
+                justifyContent: "center",
+              }}
             >
-              <MaterialCommunityIcons
-                name={isTerminal ? "message-text-outline" : "console"}
-                size={headerBudget.showModeLabel ? 17 : 19}
-                color={isTerminal ? p.accentText : p.ink}
-              />
-              {headerBudget.showModeLabel ? (
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: isTerminal ? p.accentText : p.ink }}>
-                  {isTerminal ? "对话" : "终端"}
-                </Text>
-              ) : null}
+              {({ pressed }) => (
+                <View
+                  style={{
+                    height: 34,
+                    ...(headerBudget.showModeLabel
+                      ? { paddingHorizontal: 9 }
+                      : { width: 34, justifyContent: "center" as const }),
+                    borderRadius: radius.pill,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    backgroundColor: isTerminal ? p.accentContainer : pressed ? p.surface2 : "transparent",
+                  }}
+                >
+                  <MaterialCommunityIcons
+                    name={isTerminal ? "message-text-outline" : "console"}
+                    size={headerBudget.showModeLabel ? 17 : 19}
+                    color={isTerminal ? p.accentText : p.ink}
+                  />
+                  {headerBudget.showModeLabel ? (
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: isTerminal ? p.accentText : p.ink }}>
+                      {isTerminal ? "对话" : "终端"}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
             </Pressable>
           ) : null}
 
@@ -385,40 +431,60 @@ export function ExperimentalSessionChrome({
             testID="experimental-files-toggle"
             accessibilityRole="button"
             accessibilityLabel={isFiles ? "返回对话" : "打开工作区文件"}
-            hitSlop={4}
             onPress={() => onSelectTab(isFiles ? (chatAllowed ? "chat" : "terminal") : "files")}
-            style={({ pressed }) => ({
-              width: 38,
-              height: 38,
-              borderRadius: 19,
+            style={{
+              width: HEADER_TOUCH_BOX_DP,
+              height: HEADER_TOUCH_BOX_DP,
               alignItems: "center",
               justifyContent: "center",
-              backgroundColor: isFiles ? p.accentContainer : pressed ? p.surface2 : "transparent",
-            })}
+            }}
           >
-            <MaterialCommunityIcons
-              name={isFiles ? "folder-open-outline" : "folder-outline"}
-              size={19}
-              color={isFiles ? p.accentText : p.ink}
-            />
+            {({ pressed }) => (
+              <View
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: isFiles ? p.accentContainer : pressed ? p.surface2 : "transparent",
+                }}
+              >
+                <MaterialCommunityIcons
+                  name={isFiles ? "folder-open-outline" : "folder-outline"}
+                  size={19}
+                  color={isFiles ? p.accentText : p.ink}
+                />
+              </View>
+            )}
           </Pressable>
 
           <Pressable
             testID="experimental-workspace-drawer-btn"
             accessibilityRole="button"
             accessibilityLabel="工作区抽屉（文件、Git、信息、远程桌面、结束）"
-            hitSlop={4}
             onPress={() => setDrawerOpen(true)}
-            style={({ pressed }) => ({
-              width: 38,
-              height: 38,
-              borderRadius: 19,
+            style={{
+              width: HEADER_TOUCH_BOX_DP,
+              height: HEADER_TOUCH_BOX_DP,
               alignItems: "center",
               justifyContent: "center",
-              backgroundColor: pressed ? p.surface2 : "transparent",
-            })}
+            }}
           >
-            {menuIcon ?? <MaterialCommunityIcons name="dots-horizontal" size={20} color={p.ink} />}
+            {({ pressed }) => (
+              <View
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed ? p.surface2 : "transparent",
+                }}
+              >
+                {menuIcon ?? <MaterialCommunityIcons name="dots-horizontal" size={20} color={p.ink} />}
+              </View>
+            )}
           </Pressable>
         </View>
       </View>

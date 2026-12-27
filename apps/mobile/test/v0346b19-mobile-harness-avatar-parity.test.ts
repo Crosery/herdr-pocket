@@ -556,6 +556,50 @@ describe("v0.3.46-beta.19 Mobile HarnessAvatar Parity (5 Real-Render Paths + Pro
     const nextDot = (findNodes([nextPill], (n: VNode) => n.props.testID === "experimental-next-reply-dot") as VNode[])[0];
     assert.ok(nextMsgIcon, "compact next-reply uses recognizable message icon (not a bare dot)");
     assert.ok(nextDot, "compact next-reply overlays accent status dot on message icon");
+
+    // Verify ACTUAL rendered Pressable touch boxes across the full header (zero hitSlop overlap, >=44×44 solid boxes,
+    // and real remaining title text width >= 100dp at 375pt including 20dp avatar + 7dp gap + 18dp switcher).
+    const headerNode = (findNodes(tree, (n: VNode) => n.props.testID === "experimental-session-header") as VNode[])[0];
+    assert.ok(headerNode, "header root node must exist");
+    const headerStyle = flattenStyle(headerNode.props.style);
+    const padL = Number(headerStyle.paddingLeft ?? 0);
+    const padR = Number(headerStyle.paddingRight ?? 0);
+    assert.ok(padL >= 4 && padR >= 4, `edge padding must be >= 4dp, got L=${padL} R=${padR}`);
+
+    const orderedButtonIds = [
+      "experimental-session-back-btn",
+      "experimental-next-reply-pill",
+      "experimental-session-title-btn",
+      "experimental-mode-toggle",
+      "experimental-files-toggle",
+      "experimental-workspace-drawer-btn",
+    ];
+    const buttons = orderedButtonIds.map((id) => {
+      const node = (findNodes([headerNode], (n: VNode) => n.props.testID === id) as VNode[])[0];
+      assert.ok(node, `header button ${id} must render`);
+      return node;
+    });
+
+    let fixedButtonsWidth = 0;
+    for (const btn of buttons) {
+      const st = flattenStyle(btn.props.style);
+      const slop = btn.props.hitSlop as number | { left?: number; right?: number } | undefined;
+      const slopL = typeof slop === "number" ? slop : Number(slop?.left ?? 0);
+      const slopR = typeof slop === "number" ? slop : Number(slop?.right ?? 0);
+      assert.equal(slopL, 0, `${String(btn.props.testID)} must have 0 horizontal hitSlop left`);
+      assert.equal(slopR, 0, `${String(btn.props.testID)} must have 0 horizontal hitSlop right`);
+      const h = Number(st.height ?? st.minHeight ?? 0);
+      assert.ok(h >= 44, `${String(btn.props.testID)} touch height must be >= 44dp, got ${h}`);
+      if (btn.props.testID !== "experimental-session-title-btn") {
+        const w = Number(st.width ?? st.minWidth ?? 0);
+        assert.ok(w >= 44, `${String(btn.props.testID)} solid touch width must be >= 44dp, got ${w}`);
+        fixedButtonsWidth += w;
+      }
+    }
+    const titleSt = flattenStyle(buttons[2].props.style);
+    const titleInnerPad = Number(titleSt.paddingHorizontal ?? 0) * 2;
+    const realTitleTextWidth = 375 - padL - padR - fixedButtonsWidth - titleInnerPad - 27 - 18;
+    assert.ok(realTitleTextWidth >= 100, `real 375pt title text width must be >= 100dp, got ${realTitleTextWidth}`);
   });
 
   test("3 & 4. AgentDetail restores real 28dp HarnessAvatar on Classic header and 42dp HarnessAvatar (me?.harness ?? agent.harness) on SubDetail", () => {
