@@ -728,7 +728,9 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
 
       const isHeadlessShell = path.basename(chromePath).includes("headless-shell");
       chromeProc = spawn(chromePath, [
-        isHeadlessShell ? "--headless" : "--headless=new", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
+        isHeadlessShell ? "--headless" : "--headless=new",
+        ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+        "--no-first-run", "--use-mock-keychain", "--password-store=basic",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
         "--disable-gpu", "--disable-dev-shm-usage", "--no-default-browser-check", "--mute-audio",
         "--disable-background-networking", "--disable-extensions", "--remote-debugging-port=0",

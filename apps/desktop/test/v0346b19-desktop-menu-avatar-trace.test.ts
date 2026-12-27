@@ -625,8 +625,11 @@ describe("Desktop β19 3-item polish: model menu anchor & button, ring-free avat
     const addr = server.address();
     const url = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}/`;
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-b19-pause-bubble-"));
+    const isHeadlessShell = path.basename(chromeBin).includes("headless-shell");
     const proc = spawn(chromeBin, [
-      "--headless=new", "--no-first-run", "--use-mock-keychain", "--password-store=basic",
+      isHeadlessShell ? "--headless" : "--headless=new",
+      ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+      "--no-first-run", "--use-mock-keychain", "--password-store=basic",
       "--disable-gpu", "--disable-dev-shm-usage", "--mute-audio", "--disable-extensions",
       "--remote-debugging-port=0", `--user-data-dir=${userDataDir}`, "about:blank",
     ], { stdio: ["ignore", "ignore", "pipe"] });
