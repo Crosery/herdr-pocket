@@ -144,10 +144,23 @@ export function doesMobileObservedModelMatchTarget(
   return true;
 }
 
+function canonicalMobileComparable(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\s*\[[0-9.]+[km]\]/gi, "")
+    .replace(/:(?:off|none|auto|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i, "")
+    .replace(/-(?:off|none|auto)$/i, "")
+    .replace(/(?<=\d)\.(?=\d)/g, "-")
+    .toLowerCase();
+}
+
 function reqEquals(wantModel: string, obsModel: string): boolean {
-  if (wantModel === obsModel) return true;
-  if (!wantModel.includes("/") || !obsModel.includes("/")) {
-    return mobileModelLeaf(wantModel) === mobileModelLeaf(obsModel);
+  const req = canonicalMobileComparable(wantModel);
+  const obs = canonicalMobileComparable(obsModel);
+  if (!req || !obs) return false;
+  if (req === obs) return true;
+  if (!req.includes("/") || !obs.includes("/")) {
+    return mobileModelLeaf(req) === mobileModelLeaf(obs);
   }
   return false;
 }

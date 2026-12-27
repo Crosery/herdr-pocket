@@ -24,7 +24,10 @@ export function projectModelReadback(result: AgentModelsResult, active: Agent, o
   const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
   return {
     ...result, stale: !fresh, pending: !fresh && result.canSwitch,
-    currentModel: active.model, currentThinking: fresh ? observed.currentThinking : active.thinkingLevel,
+    currentModel: active.model,
+    currentThinking: fresh
+      ? (observed.currentThinking ?? result.currentThinking ?? (normalizeSwitchHarness(active.harness) === "codex" ? undefined : active.thinkingLevel))
+      : active.thinkingLevel,
     models: current ? [{ ...current, source: "current" as const }, ...rest] : rest,
   };
 }
@@ -54,10 +57,20 @@ function modelProviderPrefix(id: string | undefined): string | undefined {
   return idx > 0 ? clean.slice(0, idx).toLowerCase() : undefined;
 }
 
+const CONTEXT_BRACKET_RE = /\s*\[[0-9.]+[km]\]/gi;
+
+function normalizeComparableRawModel(id: string): string {
+  return stripModelEffortSuffix(id.replace(CONTEXT_BRACKET_RE, ""))
+    .trim()
+    .replace(CONTEXT_BRACKET_RE, "")
+    .replace(/(?<=\d)\.(?=\d)/g, "-")
+    .toLowerCase();
+}
+
 function isSameRawModel(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
-  const ca = stripModelEffortSuffix(a).toLowerCase();
-  const cb = stripModelEffortSuffix(b).toLowerCase();
+  const ca = normalizeComparableRawModel(a);
+  const cb = normalizeComparableRawModel(b);
   if (!ca || !cb) return false;
   if (ca === cb) return true;
   if (!sameModelLeaf(ca, cb)) return false;
@@ -68,8 +81,8 @@ function isSameRawModel(a: string | undefined, b: string | undefined): boolean {
 
 export function sameModelLeaf(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
-  const la = modelLeafId(a).toLowerCase();
-  const lb = modelLeafId(b).toLowerCase();
+  const la = modelLeafId(normalizeComparableRawModel(a));
+  const lb = modelLeafId(normalizeComparableRawModel(b));
   return Boolean(la) && la === lb;
 }
 
