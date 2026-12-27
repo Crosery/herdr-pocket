@@ -30,6 +30,34 @@ export function reasonOf(error: unknown): AcpFailureReason {
   return error instanceof Failure ? error.reason : "rpc_error";
 }
 
+/**
+ * Once the primary candidate already failed with a retryable reason and entered fallback,
+ * a broken secondary candidate's opaque rpc_error/protocol_error must not abort remaining
+ * backups or suppress relay-model fallback.
+ */
+export function canSkipBrokenFallbackFailure(
+  attemptedCount: number,
+  fallbackReason: AcpFailureReason | undefined,
+  reason: AcpFailureReason,
+): boolean {
+  return (
+    attemptedCount > 1 &&
+    fallbackReason !== undefined &&
+    (reason === "rpc_error" || reason === "protocol_error")
+  );
+}
+
+/** Preserves the primary retryable failure reason when the final backup failed with an opaque adapter error. */
+export function resolveExhaustedFallbackReason(
+  lastReason: AcpFailureReason | undefined,
+  fallbackReason: AcpFailureReason | undefined,
+): AcpFailureReason {
+  const effectiveLast = lastReason ?? "harness_unavailable";
+  return (effectiveLast === "rpc_error" || effectiveLast === "protocol_error") && fallbackReason
+    ? fallbackReason
+    : effectiveLast;
+}
+
 export function resumeFailure(stage: ResumeDiagnostic["stage"], issue: ResumeIssue, code?: number): Failure {
   return new Failure("resume_failed", code, { stage, issue, ...(code !== undefined ? { code } : {}) });
 }
@@ -50,8 +78,7 @@ export function rpcFailure(error: Json, method: string, expectedId?: string): Fa
   const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
   const data = error.data && typeof error.data === "object" && !Array.isArray(error.data) ? error.data as Json : {};
   const restoring = method === "session/load" || method === "session/resume";
-  const fields = [error.message, data.code, data.status, data.message, data.type, typeof error.data === "string" ? error.data : undefined];
-  if (restoring) fields.push(data.details);
+  const fields = [error.message, data.code, data.status, data.message, data.type, data.details, typeof error.data === "string" ? error.data : undefined];
   // A saved id is opaque. Strip only an exact, positively identified missing-session
   // field, not any separate service/permission diagnostic in the same response.
   const signals = restoring ? fields.map(value => missingSignal(value, expectedId)) : [];
@@ -60,8 +87,8 @@ export function rpcFailure(error: Json, method: string, expectedId?: string): Fa
   if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) return new Failure("rate_limit", code);
   if (/quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details)) return new Failure("quota", code);
   if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
-  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported) model/i.test(details)) return new Failure("model_unavailable", code);
-  if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required/i.test(details)) return new Failure("auth_required", code);
+  if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required|use\s+\/login|no\s+api\s+key\s+found|token\s+has\s+been\s+expired|oauth\s+refresh\s+failed/i.test(details)) return new Failure("auth_required", code);
+  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported)(?:\s+acp)?\s+model|no\s+model\s+selected/i.test(details)) return new Failure("model_unavailable", code);
   if (/\b50[0234]\b|overloaded|service unavailable/i.test(details)) return new Failure("upstream_unavailable", code);
   if (restoring) {
     if (code === undefined || !expectedId || typeof error.message !== "string" ||

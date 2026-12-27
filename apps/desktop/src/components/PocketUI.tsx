@@ -26,9 +26,10 @@ import { recordControlChange } from "../lib/actionTelemetry";
 import { logger } from "../lib/log";
 import { getCurrentPageContext, popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { createStore } from "../lib/store";
+import { overlayStore } from "../lib/overlayStore";
 
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
-export const overlayStore = createStore<{ open: number }>({ open: 0 });
+export { overlayStore };
 
 /**
  * Overlay depth inherited by children inside an active `<PocketModal>` (0 outside any modal,

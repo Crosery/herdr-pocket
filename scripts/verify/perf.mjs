@@ -13,7 +13,8 @@
  *   node scripts/verify/perf.mjs [options]
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { evaluateEvidence, verifyBudgetChange } from "./perf-proof.mjs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
@@ -41,6 +42,7 @@ Options:
   --report-only       Capture and display baseline metrics table and exit 0
                       even when performance budgets currently fail
   --suite <name>      Suite to run: all (default), bugs, or portal
+  --base-budgets <path> Reject removed metrics or weaker limits against a base revision
   --filter <pattern>  Run only matching scenario(s) (forwarded to --test-name-pattern)
   --json              Emit machine-readable JSON benchmark report to stdout
   -h, --help          Show this help message
@@ -88,13 +90,16 @@ export function runPerfBenchmarks(options = {}) {
     }
     suites.push(PERF_SUITE_REL);
   }
-  if ((suite === "all" || suite === "portal") && existsSync(join(REPO_ROOT, PORTAL_BENCH_SUITE_REL))) {
+  if (suite === "all" || suite === "portal") {
+    if (!existsSync(join(REPO_ROOT, PORTAL_BENCH_SUITE_REL))) {
+      throw new Error("Performance suite not found: " + PORTAL_BENCH_SUITE_REL);
+    }
     suites.push(PORTAL_BENCH_SUITE_REL);
   }
   if (suites.length === 0) {
     throw new Error(`Unknown or missing performance suite: ${suite}`);
   }
-  const nodeArgs = ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", "--test-reporter=tap"];
+  const nodeArgs = ["--import", WORKSPACE_RESOLVE_HOOK_IMPORT, "--test", "--test-concurrency=1", "--test-reporter=tap"];
   if (filter) {
     nodeArgs.push("--test-name-pattern", filter);
   }
@@ -114,25 +119,14 @@ export function runPerfBenchmarks(options = {}) {
   const scenarios = parsePerfResults(combined);
   const rawExit = typeof res.status === "number" ? res.status : 1;
 
-  const flatMetrics = [];
-  for (const sc of scenarios) {
-    for (const m of sc.metrics) {
-      flatMetrics.push({
-        scenario: sc.id,
-        title: sc.title,
-        metric: m.metric,
-        measured: m.measured,
-        unit: m.unit,
-        budget: m.budget,
-        pass: Boolean(m.pass),
-      });
-    }
-  }
-
+  const { metrics: flatMetrics, gaps } = evaluateEvidence({
+    scenarios, suite, filtered: Boolean(filter), summary: testSummary,
+    markers: combined.split(PERF_MARKER).length - 1,
+  });
   const passedMetrics = flatMetrics.filter((m) => m.pass).length;
   const failedMetrics = flatMetrics.length - passedMetrics;
-  const suiteExecuted = Boolean(!res.error && !res.signal && scenarios.length > 0);
-  const allBudgetsPass = suiteExecuted && rawExit === 0 && failedMetrics === 0;
+  const suiteExecuted = Boolean(!res.error && !res.signal && !gaps.length && flatMetrics.length > 0);
+  const allBudgetsPass = suiteExecuted && rawExit === 0 && testSummary?.fail === 0 && failedMetrics === 0;
   const ok = reportOnly ? suiteExecuted : allBudgetsPass;
   const exitCode = ok ? 0 : 1;
 
@@ -144,6 +138,7 @@ export function runPerfBenchmarks(options = {}) {
     allBudgetsPass,
     exitCode,
     durationMs,
+    gaps,
     testSummary: testSummary ?? { tests: 0, pass: 0, fail: 0, skipped: 0 },
     counts: {
       scenarios: scenarios.length,
@@ -165,6 +160,7 @@ export function runPerfBenchmarks(options = {}) {
     `=== Herdr Pocket Performance Benchmarks (${reportOnly ? "Baseline Report" : "Budget Gate"}) ===\n`,
   );
 
+  for (const gap of gaps) process.stderr.write("ERROR: " + gap + "\n");
   if (flatMetrics.length > 0) {
     const rows = flatMetrics.map((m) => [
       m.scenario,
@@ -210,6 +206,7 @@ function main() {
       options: {
         "report-only": { type: "boolean", default: false },
         suite: { type: "string", default: "all" },
+        "base-budgets": { type: "string" },
         filter: { type: "string", default: "" },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -227,6 +224,7 @@ function main() {
   }
 
   try {
+    if (values["base-budgets"]) verifyBudgetChange(JSON.parse(readFileSync(values["base-budgets"], "utf8")));
     const report = runPerfBenchmarks({
       reportOnly: values["report-only"],
       suite: values.suite,

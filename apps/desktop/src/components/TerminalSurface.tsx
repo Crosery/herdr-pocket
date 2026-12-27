@@ -39,7 +39,7 @@ import {
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../lib/terminalCommandExtract";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
-import { overlayStore } from "./PocketUI";
+import { overlayStore } from "../lib/overlayStore";
 
 /** Debounce interval for recomputing terminal search matches while live PTY output streams. */
 const TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS = 150;

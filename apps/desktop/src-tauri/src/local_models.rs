@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "local_models_jsonl.rs"]
+mod local_models_jsonl;
+
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CLI_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_MODELS: usize = 500;
@@ -2060,36 +2063,10 @@ fn read_codex_turn(path: &Path) -> std::io::Result<(Option<String>, Option<Strin
 }
 
 fn read_jsonl_tail(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(mut file) = File::open(path) else {
-        return (None, None);
-    };
-    let Ok(meta) = file.metadata() else {
-        return (None, None);
-    };
-    let size = meta.len();
-    if size == 0 {
-        return (None, None);
-    }
-    let start = size.saturating_sub(SESSION_TAIL_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return (None, None);
-    }
-    let mut buf = Vec::with_capacity((size - start) as usize);
-    if file.read_to_end(&mut buf).is_err() {
-        return (None, None);
-    }
-    let slice = if start > 0 {
-        match buf.iter().position(|&b| b == b'\n') {
-            Some(nl) => &buf[nl + 1..],
-            None => return (None, None),
-        }
-    } else {
-        &buf[..]
-    };
-    parse_session_lines(&String::from_utf8_lossy(slice), false)
+    local_models_jsonl::read_jsonl_tail_with_fallback(path, parse_session_lines)
 }
 
-fn parse_session_lines(text: &str, codex: bool) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_session_lines(text: &str, codex: bool) -> (Option<String>, Option<String>) {
     let mut model: Option<String> = None;
     let mut thinking: Option<String> = None;
 

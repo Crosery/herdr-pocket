@@ -163,6 +163,10 @@ export class ConnectorQuickAuthManager {
     return a.status === "starting" || a.status === "pending" || a.status === "slow_down" || a.status === "saving";
   }
 
+  private isAbortedOrClosed(a: InternalQuickAuthAttempt): boolean {
+    return a.controller.signal.aborted || !this.isOpen(a);
+  }
+
   private evict(): void {
     const now = this.now();
     for (const [id, a] of this.attempts) {
@@ -365,6 +369,7 @@ export class ConnectorQuickAuthManager {
 
     try {
       const begin = await postForm<GithubDeviceCodeResponse>(deviceCodeUrl, { client_id: clientId, scope: "read:user repo" });
+      if (this.isAbortedOrClosed(attempt)) return;
       if (!begin.ok || !begin.data || begin.data.error || !begin.data.device_code) {
         attempt.status = "failed"; attempt.errorCode = sanitizeErrorCode(begin.data?.error, `http_${begin.status}`);
         attempt.error = sanitizeSafeError(begin.data?.error_description, secretBag, "无法向 GitHub 申请授权码，请稍后重试");
@@ -395,6 +400,7 @@ export class ConnectorQuickAuthManager {
         const polled = await postForm<GithubTokenResponse>(tokenUrl, {
           client_id: clientId, device_code: begin.data.device_code, grant_type: "urn:ietf:params:oauth:grant-type:device_code",
         });
+        if (this.isAbortedOrClosed(attempt)) return;
         if (!polled.data) {
           attempt.status = "failed"; attempt.errorCode = "invalid_response";
           attempt.error = "GitHub 授权轮询返回了无法解析的数据"; attempt.statusText = attempt.error;
