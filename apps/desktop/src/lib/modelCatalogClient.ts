@@ -20,6 +20,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { isTauri } from "./bridge";
 import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
+import { areEquivalentModelIds } from "./modelSwitchStatus";
 import { liveStore } from "./store";
 
 const CACHE_TTL_MS = 60_000;
@@ -282,9 +283,10 @@ function mergeAgentModelsResults(primary: AgentModelsResult, secondary: AgentMod
               },
               currentModel,
             );
+  const eqModel = normalizeSwitchHarness(harness) === "codex" ? sameModelId : areEquivalentModelIds;
   const currentThinking = clampThinkingLevel(
     thinkingLevels,
-    primary.currentThinking ?? (secondary.currentModel === currentModel ? secondary.currentThinking : undefined),
+    primary.currentThinking ?? (eqModel(secondary.currentModel, currentModel) ? secondary.currentThinking : undefined),
   );
   return {
     ...primary,
@@ -328,8 +330,8 @@ function normalizeLocalResultForAgent(
         ? { ...item, thinkingLevels: item.thinkingLevels.filter(level => level !== "persistent") } : item;
     });
     const inferred =
-      safeAgentModel || agent.thinkingLevel
-        ? inferAgentModelAndThinking(agent.harness, safeAgentModel, { thinkingLevel: agent.thinkingLevel })
+      safeAgentModel
+        ? inferAgentModelAndThinking(agent.harness, safeAgentModel)
         : undefined;
     const nextModel = inferred?.currentModel;
     const nextLevels = nextModel
@@ -345,7 +347,7 @@ function normalizeLocalResultForAgent(
       : [];
     const nextThinking = clampThinkingLevel(
       nextLevels,
-      inferred?.currentThinking ?? agent.thinkingLevel,
+      inferred?.currentThinking,
       safeAgentModel,
     );
     return {
@@ -363,8 +365,7 @@ function normalizeLocalResultForAgent(
   }
 
   const nextLevels = raw.thinkingLevels ?? [];
-  const useAgentEffort = normalizeSwitchHarness(agent.harness) !== "codex" || sameModelId(safeAgentModel, safeRawCurrentModel);
-  const nextThinking = raw.currentThinking ?? (nextLevels.length && useAgentEffort ? clampThinkingLevel(nextLevels, agent.thinkingLevel, safeAgentModel) : undefined);
+  const nextThinking = raw.currentThinking;
   return {
     ...rest,
     models,
@@ -507,6 +508,16 @@ async function enrichResultFromTerminalTail(
   });
 }
 
+async function finalizeModelsResult(
+  base: AgentModelsResult,
+  agent: Agent,
+  deps: ModelCatalogDeps,
+  hasReasoningEvents?: boolean,
+): Promise<AgentModelsResult> {
+  const enriched = await enrichResultFromTerminalTail(base, agent, deps, hasReasoningEvents);
+  return applyReasoningEventsFallback(enriched, agent, hasReasoningEvents);
+}
+
 /**
  * Fetches an agent's model catalog & live thinking state with full multi-layer fallback:
  * 1. Remote/host `agent.models` RPC
@@ -557,9 +568,8 @@ export async function fetchAgentModelsWithFallback(
   let usedTransientLocal = false;
 
   const task = (async (): Promise<AgentModelsResult> => {
-    const synth = synthesizeFallbackAgentModels(agent, peerModels, {
+    const synth = synthesizeFallbackAgentModels({ ...agent, thinkingLevel: undefined }, peerModels, {
       hasReasoningEvents: opts.hasReasoningEvents,
-      thinkingLevel: agent.thinkingLevel,
     });
     const rpcPromise = deps.rpcCall(agent.deviceId, agent.key, { force: opts.force });
 
@@ -567,11 +577,7 @@ export async function fetchAgentModelsWithFallback(
       let base: AgentModelsResult;
       try {
         const rpcRes = normalizeAgentModelsResult(await rpcPromise, agent);
-        base = applyReasoningEventsFallback(
-          rpcRes.models.length === 0 ? mergeAgentModelsResults(rpcRes, synth) : rpcRes,
-          agent,
-          opts.hasReasoningEvents,
-        );
+        base = rpcRes.models.length === 0 ? mergeAgentModelsResults(rpcRes, synth) : rpcRes;
       } catch (err) {
         if (!isUnsupportedRpcError(err)) {
           usedTransientLocal = true;
@@ -579,7 +585,7 @@ export async function fetchAgentModelsWithFallback(
         }
         base = synth;
       }
-      return enrichResultFromTerminalTail(base, agent, deps, opts.hasReasoningEvents);
+      return finalizeModelsResult(base, agent, deps, opts.hasReasoningEvents);
     }
 
     const localId = await deps.getLocalHostId().catch(() => null);
@@ -613,12 +619,7 @@ export async function fetchAgentModelsWithFallback(
       }
 
       if (rpcRes && rpcRes.models.length > 0) {
-        return enrichResultFromTerminalTail(
-          applyReasoningEventsFallback(rpcRes, agent, opts.hasReasoningEvents),
-          agent,
-          deps,
-          opts.hasReasoningEvents,
-        );
+        return finalizeModelsResult(rpcRes, agent, deps, opts.hasReasoningEvents);
       }
 
       const localNorm = await loadLocalNormalized();
@@ -629,12 +630,7 @@ export async function fetchAgentModelsWithFallback(
         : localNorm
           ? mergeAgentModelsResults(localNorm, synth)
           : synth;
-      return enrichResultFromTerminalTail(
-        applyReasoningEventsFallback(base, agent, opts.hasReasoningEvents),
-        agent,
-        deps,
-        opts.hasReasoningEvents,
-      );
+      return finalizeModelsResult(base, agent, deps, opts.hasReasoningEvents);
     }
 
     type RpcOutcome = { kind: "ok"; res: AgentModelsResult } | { kind: "err"; err: unknown } | { kind: "timeout" };
@@ -652,12 +648,7 @@ export async function fetchAgentModelsWithFallback(
     });
 
     if (outcome.kind === "ok" && outcome.res.models.length > 0) {
-      return enrichResultFromTerminalTail(
-        applyReasoningEventsFallback(outcome.res, agent, opts.hasReasoningEvents),
-        agent,
-        deps,
-        opts.hasReasoningEvents,
-      );
+      return finalizeModelsResult(outcome.res, agent, deps, opts.hasReasoningEvents);
     }
 
     if (outcome.kind === "err" && !isUnsupportedRpcError(outcome.err)) {
@@ -671,30 +662,16 @@ export async function fetchAgentModelsWithFallback(
       const winner = await Promise.race([rpcSettled, localPromise]);
 
       if (winner.kind === "ok" && winner.res.models.length > 0) {
-        return enrichResultFromTerminalTail(
-          applyReasoningEventsFallback(winner.res, agent, opts.hasReasoningEvents),
-          agent,
-          deps,
-          opts.hasReasoningEvents,
-        );
+        return finalizeModelsResult(winner.res, agent, deps, opts.hasReasoningEvents);
       }
 
       const localNorm = winner.kind === "local" ? winner.localNorm : await loadLocalNormalized();
-      const baseResult = localNorm
-        ? applyReasoningEventsFallback(mergeAgentModelsResults(localNorm, synth), agent, opts.hasReasoningEvents)
-        : synth;
+      const rawTimeoutBase = localNorm ? mergeAgentModelsResults(localNorm, synth) : synth;
+      const baseResult = await finalizeModelsResult(rawTimeoutBase, agent, deps, opts.hasReasoningEvents);
 
       void rpcSettled.then(async (late) => {
-        const mergedLate =
-          late.kind === "ok"
-            ? applyReasoningEventsFallback(
-                mergeAgentModelsResults(late.res, baseResult),
-                agent,
-                opts.hasReasoningEvents,
-              )
-            : baseResult;
-        const finalLate = await enrichResultFromTerminalTail(mergedLate, agent, deps, opts.hasReasoningEvents);
-        if (late.kind !== "ok" && finalLate === baseResult) return;
+        if (late.kind !== "ok") return;
+        const finalLate = await finalizeModelsResult(mergeAgentModelsResults(late.res, baseResult), agent, deps, opts.hasReasoningEvents);
         if (useDefaultDeps) {
           modelsCache.set(agent.key, {
             at: Date.now(),
@@ -718,12 +695,7 @@ export async function fetchAgentModelsWithFallback(
         ? mergeAgentModelsResults(outcome.res, synth)
         : synth;
 
-    return enrichResultFromTerminalTail(
-      applyReasoningEventsFallback(base, agent, opts.hasReasoningEvents),
-      agent,
-      deps,
-      opts.hasReasoningEvents,
-    );
+    return finalizeModelsResult(base, agent, deps, opts.hasReasoningEvents);
   })();
 
   if (useDefaultDeps) {
@@ -757,9 +729,10 @@ export interface AutoAgentModelMeta {
   canSwitch?: boolean;
   canSwitchThinking?: boolean;
   loaded: boolean;
-  refresh: () => void;
+  refresh: (opts?: { keepOverride?: boolean }) => void;
   applyOverride: (patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> }) => void;
   clearOverride: () => void;
+  syncFetched: (res: AgentModelsResult) => void;
 }
 
 const noopMeta = () => {};
@@ -780,14 +753,16 @@ export function computeAutoAgentModelMeta(
     hasReasoningEvents?: boolean;
     thinkingLevel?: string;
     transcriptTurnModel?: string;
-    refresh?: () => void;
+    refresh?: AutoAgentModelMeta["refresh"];
     applyOverride?: AutoAgentModelMeta["applyOverride"];
     clearOverride?: AutoAgentModelMeta["clearOverride"];
+    syncFetched?: AutoAgentModelMeta["syncFetched"];
   } = {},
 ): AutoAgentModelMeta {
   const refresh = opts.refresh ?? noopMeta;
   const applyOverride = opts.applyOverride ?? noopMeta;
   const clearOverride = opts.clearOverride ?? noopMeta;
+  const syncFetched = opts.syncFetched ?? noopMeta;
 
   if (agent.isShell) {
     return {
@@ -798,6 +773,7 @@ export function computeAutoAgentModelMeta(
       refresh,
       applyOverride,
       clearOverride,
+      syncFetched,
     };
   }
 
@@ -843,11 +819,12 @@ export function computeAutoAgentModelMeta(
     modelRoles,
   });
 
+  const eqModel = normalizeSwitchHarness(agent.harness) === "codex" ? sameModelId : areEquivalentModelIds;
   const sameModel = safeAgentModel
-    ? sameModelId(safeAgentModel, currentModel)
-    : Boolean(currentModel && safeTranscriptModel && sameModelId(safeTranscriptModel, currentModel));
+    ? eqModel(safeAgentModel, currentModel)
+    : Boolean(currentModel && safeTranscriptModel && eqModel(safeTranscriptModel, currentModel));
   const activeThinking = activeOverride?.currentThinking ||
-    (currentModel === activeFetched?.currentModel ? activeFetched?.currentThinking : undefined) ||
+    (eqModel(currentModel, activeFetched?.currentModel) ? activeFetched?.currentThinking : undefined) ||
     (sameModel ? explicitThinkingLevel : undefined);
   const thinkingLevels = activeFetched
     ? resolveThinkingLevelsForModel(
@@ -870,8 +847,8 @@ export function computeAutoAgentModelMeta(
         ? clampThinkingLevel(thinkingLevels, activeOverride.currentThinking)
         : clampThinkingLevel(
             thinkingLevels,
-            activeOverride?.fallbackThinkingCandidate ||
-              activeThinking ||
+            activeThinking ||
+              activeOverride?.fallbackThinkingCandidate ||
               (sameModel ? inferred.currentThinking : undefined),
             activeOverride?.currentModel,
           );
@@ -892,6 +869,7 @@ export function computeAutoAgentModelMeta(
     refresh,
     applyOverride,
     clearOverride,
+    syncFetched,
   };
 }
 
@@ -976,11 +954,22 @@ export function useAutoAgentModelMeta(
     return () => { alive = false; };
   }, [binding, agent.key, agent.deviceId, agent.harness, agent.model, agent.thinkingLevel, agent.sessionKey, agent.source, agent.isShell, enabled, hasReasoningEvents, rev]);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((refreshOpts?: { keepOverride?: boolean }) => {
     invalidateModelCatalogCache(agent.key);
-    setOverride((prev) => (prev?.key === binding ? null : prev));
+    if (!refreshOpts?.keepOverride) setOverride((prev) => (prev?.key === binding ? null : prev));
     setRev((n) => n + 1);
   }, [agent.key, binding]);
+
+  const syncFetched = useCallback((res: AgentModelsResult) => {
+    const normalized = normalizeAgentModelsResult(res, agent);
+    setFetched({ key: binding, res: normalized });
+    modelsCache.set(agent.key, {
+      at: Date.now(),
+      ttl: normalized.models.length > 0 ? CACHE_TTL_MS : TRANSIENT_FALLBACK_TTL_MS,
+      binding,
+      res: normalized,
+    });
+  }, [binding, agent]);
 
   const applyOverride = useCallback(
     (patch: { currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string> }) => {
@@ -1026,5 +1015,6 @@ export function useAutoAgentModelMeta(
     refresh,
     applyOverride,
     clearOverride,
+    syncFetched,
   });
 }
