@@ -1095,7 +1095,8 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       assert.ok(hist420.cardW >= 260, `420px 1.6x historical card must fill full column width, got ${hist420.cardW}px`);
       assert.ok(hist420.proseW >= 220, `420px 1.6x historical prose must be readable width, got ${hist420.proseW}px`);
 
-      // Scroll down to 更多 at 420x640 @ 1.6x, open 更多 -> tray items MUST stay inside viewport & clickable (no snap-back to card top!)
+      // Scroll down to 更多 at 420x640 @ 1.6x, open 更多 -> tray items MUST stay inside viewport & clickable,
+      // progress chevron stays on the same line as progress count, and 更多 button stays on the same row as 全采纳!
       await evalJs(`(() => {
         const b = document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-btn"]');
         b.scrollIntoView({ block: "center" });
@@ -1103,11 +1104,19 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       })()`);
       await waitUntil(`Boolean(document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-tray"]'))`, "420 1.6x more tray opened");
       await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => r(1)))))`);
-      const more420 = await evalJs<{ clipped: string[]; missed: string[] }>(`(() => {
+      const more420 = await evalJs<{
+        clipped: string[]; missed: string[];
+        chevronRowDeltaY: number; moreRowDeltaY: number;
+      }>(`(() => {
         const strip = document.querySelector('[data-testid="project-overview-strip"]');
         const scR = document.querySelector('.asst-chat-scroll').getBoundingClientRect();
+        const countR = strip.querySelector('.asst-proxy-progress-count').getBoundingClientRect();
+        const chevR = strip.querySelector('[data-testid="proxy-details-toggle-btn"] svg').getBoundingClientRect();
+        const acceptR = strip.querySelector('[data-testid="proxy-accept-all-btn"]').getBoundingClientRect();
+        const moreBtn = strip.querySelector('[data-testid="proxy-more-actions-btn"]');
+        const moreBtnR = moreBtn.getBoundingClientRect();
         const btns = [
-          strip.querySelector('[data-testid="proxy-more-actions-btn"]'),
+          moreBtn,
           ...strip.querySelectorAll('[data-testid="proxy-more-actions-tray"] button'),
         ].filter(Boolean);
         const clipped = [], missed = [];
@@ -1118,12 +1127,24 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
           const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           if (!hit || !b.contains(hit)) missed.push(nm);
         }
-        return { clipped, missed };
+        return {
+          clipped,
+          missed,
+          chevronRowDeltaY: Math.abs((chevR.top + chevR.height / 2) - (countR.top + countR.height / 2)),
+          moreRowDeltaY: Math.abs((moreBtnR.top + moreBtnR.height / 2) - (acceptR.top + acceptR.height / 2)),
+        };
       })()`);
       assert.deepEqual(more420.clipped, [], `420x640 1.6x 更多 & tray clipped: ${more420.clipped.join(", ")}`);
       assert.deepEqual(more420.missed, [], `420x640 1.6x 更多 & tray missed hit-test: ${more420.missed.join(", ")}`);
+      assert.ok(more420.chevronRowDeltaY <= 5, `progress chevron dropped onto separate row (deltaY=${more420.chevronRowDeltaY})`);
+      assert.ok(more420.moreRowDeltaY <= 6, `更多 button wrapped off primary action row when tray opened (deltaY=${more420.moreRowDeltaY})`);
       await evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
       await waitUntil(`!document.querySelector('[data-testid="project-overview-strip"] [data-testid="proxy-more-actions-tray"]')`, "420 1.6x more closed on Escape");
+      assert.equal(
+        await evalJs<string | null>(`document.activeElement?.getAttribute("data-testid") ?? null`),
+        "proxy-more-actions-btn",
+        "Escape at 420x640 1.6x must return focus to 更多 button",
+      );
       holdNextAdvisor = true;
       await evalJs(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.click()`);
       await waitUntil(`document.querySelector('[data-testid="proxy-consult-advisor-btn"]')?.textContent?.includes("对比中")`, "item A advisor in-flight");

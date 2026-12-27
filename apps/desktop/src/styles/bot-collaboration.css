@@ -337,7 +337,15 @@
 }
 
 .asst-proxy-progress-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
   color: var(--muted);
+}
+
+.asst-proxy-hint-compact {
+  display: none;
 }
 
 .asst-proxy-missing-note {
@@ -850,6 +858,10 @@
     display: inline;
   }
 
+  .asst-proxy-more-wrap {
+    display: contents;
+  }
+
   .asst-proxy-more-btn {
     min-width: 30px;
     justify-content: center;
@@ -858,6 +870,14 @@
 }
 
 @container proxy-card (max-width: 22em) {
+  .asst-proxy-hint-full {
+    display: none;
+  }
+
+  .asst-proxy-hint-compact {
+    display: inline;
+  }
+
   .asst-proxy-fact-row,
   .asst-proxy-kv-item {
     grid-template-columns: minmax(0, 1fr);

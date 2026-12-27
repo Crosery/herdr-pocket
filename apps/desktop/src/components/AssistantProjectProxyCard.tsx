@@ -528,6 +528,7 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                   className="asst-proxy-disclosure-btn"
                   data-testid="proxy-details-toggle-btn"
                   aria-expanded={activePanel === "details"}
+                  aria-label={`方案确认进度：${serverValidation.completedCount}/${serverValidation.totalCount}，${activePanel === "details" ? `收起其余 ${extraFields.length} 项` : `查看其余 ${hiddenFactCountInAdvisor} 项`}`}
                   disabled={isConfirmWritePending}
                   onClick={() => {
                     if (isConfirmWritePending) return;
@@ -541,11 +542,18 @@ export const AssistantProjectProxyCard = memo(function AssistantProjectProxyCard
                     方案确认进度：{serverValidation.completedCount}/{serverValidation.totalCount}
                   </span>
                   <span className="asst-proxy-progress-hint">
-                    {activePanel === "details"
-                      ? `收起其余 ${extraFields.length} 项`
-                      : `查看其余 ${hiddenFactCountInAdvisor} 项`}
+                    <span className="asst-proxy-hint-full">
+                      {activePanel === "details"
+                        ? `收起其余 ${extraFields.length} 项`
+                        : `查看其余 ${hiddenFactCountInAdvisor} 项`}
+                    </span>
+                    <span className="asst-proxy-hint-compact" aria-hidden="true">
+                      {activePanel === "details"
+                        ? `收起 ${extraFields.length} 项`
+                        : `其余 ${hiddenFactCountInAdvisor} 项`}
+                    </span>
+                    {activePanel === "details" ? <ChevronUp size={12.5} aria-hidden="true" /> : <ChevronDown size={12.5} aria-hidden="true" />}
                   </span>
-                  {activePanel === "details" ? <ChevronUp size={12.5} aria-hidden="true" /> : <ChevronDown size={12.5} aria-hidden="true" />}
                 </button>
               ) : (
                 <span className="asst-proxy-progress-count">
