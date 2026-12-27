@@ -803,6 +803,7 @@ describe("v0.3.46-beta.19 Track B Mobile Craft", () => {
     const filteredText = collectText(tree);
     assert.ok(filteredText.includes("离线服务器"), "header title switches to selected offline host name");
     assert.ok(filteredText.includes("确认发布分支"), "需要你 MUST stay global and not be silently narrowed by host filter");
+    assert.ok(filteredText.includes("我的 MacBook"), "cross-host urgent items in 需要你 must keep their real host name when filtered to another host");
     assert.ok(filteredText.includes("离线日志分析"), "selected offline host session remains visible");
     assert.equal(filteredText.includes("运行单元测试"), false, "non-selected host working session is filtered out");
 

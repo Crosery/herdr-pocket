@@ -304,7 +304,10 @@ export function ExperimentalSessionsHub() {
 
   const renderSessionRow = (agent: Agent, showDivider: boolean, inNeedsYouSection = false) => {
     const online = isOnline(agent);
-    const hostName = !hostFilter && hosts.length > 1 ? devices[agent.deviceId]?.name : null;
+    const hostName =
+      hosts.length > 1 && (!hostFilter || agent.deviceId !== hostFilter)
+        ? devices[agent.deviceId]?.name
+        : null;
     return (
       <MobileSessionRow
         key={agent.key}
