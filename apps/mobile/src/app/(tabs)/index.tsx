@@ -1829,8 +1829,11 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
   const p = usePalette();
   const isFocused = useIsFocused();
   const phrase = normalizeMobileThinkingLabel(label);
+  const startedAtRef = useRef<{ phrase: string; startedAt: number }>({ phrase, startedAt: Date.now() });
+  if (startedAtRef.current.phrase !== phrase) {
+    startedAtRef.current = { phrase, startedAt: Date.now() };
+  }
   const [elapsedState, setElapsedState] = useState<{ phrase: string; sec: number }>(() => ({ phrase, sec: 0 }));
-  const elapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const reducedMotion = useReducedMotionFlag();
   // Lock initial enter fade decision at mount so offscreen/background/reduced-motion/unknown never enters with FadeIn,
@@ -1851,13 +1854,18 @@ const MobileAssistantThinkingOrb = memo(function MobileAssistantThinkingOrb({
 
   useEffect(() => {
     if (!appActive || !isFocused) return;
-    const startedAt = Date.now();
-    const timer = setInterval(() => {
-      const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-      setElapsedState({ phrase, sec });
-    }, 1000);
+    const syncElapsed = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - startedAtRef.current.startedAt) / 1000));
+      setElapsedState((prev) => (prev.phrase === phrase && prev.sec >= sec ? prev : { phrase, sec }));
+    };
+    syncElapsed();
+    const timer = setInterval(syncElapsed, 1000);
     return () => clearInterval(timer);
   }, [appActive, isFocused, phrase]);
+
+  const liveElapsedSec = Math.max(0, Math.floor((Date.now() - startedAtRef.current.startedAt) / 1000));
+  const prevElapsedSec = elapsedState.phrase === phrase ? elapsedState.sec : 0;
+  const elapsedSec = appActive && isFocused ? Math.max(prevElapsedSec, liveElapsedSec) : prevElapsedSec;
 
   const rowStyle = {
     alignSelf: "flex-start" as const,

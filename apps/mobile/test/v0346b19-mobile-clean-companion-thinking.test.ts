@@ -605,6 +605,120 @@ describe("v0.3.46-beta.19 Clean Mobile Companion & Thinking Indicator", () => {
     }
   });
 
+  test("1c. ThinkingOrb elapsed anchor preserves startedAt across offscreen/background (13s + 21s -> 34s -> 35s), never regresses, resets on phrase change & new turn", async () => {
+    const RenderScreen = AssistantScreenMod.default as unknown as (props: Record<string, unknown>) => unknown;
+    const nativeNow = Date.now;
+    const nativeSet = globalThis.setInterval;
+    const nativeClear = globalThis.clearInterval;
+    let fakeNow = nativeNow();
+    let nextTimerId = 0;
+    const activeClocks = new Map<number, () => void>();
+    Date.now = () => fakeNow;
+    globalThis.setInterval = ((cb: () => void, ms?: number) => {
+      if (ms === 1000) {
+        const id = ++nextTimerId;
+        activeClocks.set(id, cb);
+        return id;
+      }
+      return nativeSet(cb, ms);
+    }) as unknown as typeof setInterval;
+    globalThis.clearInterval = ((id: number) => {
+      if (!activeClocks.delete(id)) nativeClear(id);
+    }) as unknown as typeof clearInterval;
+
+    try {
+      for (const mobileUiV3 of [true, false]) {
+        for (const mode of ["blur", "bg"] as const) {
+          host.reset();
+          resetRuntimeState();
+          host.setDark(false);
+          activeClocks.clear();
+          storeMod.useSettings.setState({
+            mobileUiV3,
+            textScale: 1,
+            server: "https://pocket.example.com",
+            assistantCustomName: "小羊",
+          });
+          storeMod.useLive.setState({
+            link: "online",
+            devices: { h1: { id: "h1", name: "MacBook", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 } },
+            agents: { h1: [] },
+          });
+          assistantMod.useAssistant.setState({
+            loaded: true,
+            busy: true,
+            busyLabel: "正在读取项目",
+            error: null,
+            items: [{ id: "u1", role: "user", text: "查看项目", ts: fakeNow }],
+          });
+
+          const renderElapsed = () => {
+            const tree = host.render(RenderScreen, {});
+            host.flushEffects();
+            const n = findNodes(tree, (x) => x.props.testID === "mobile-assistant-thinking-elapsed")[0];
+            return n ? collectText([n]) : "--";
+          };
+          const advance = (sec: number) => {
+            fakeNow += sec * 1000;
+            for (const cb of [...activeClocks.values()]) cb();
+            return renderElapsed();
+          };
+          const setVisible = (active: boolean) => {
+            if (mode === "blur") {
+              rtState.focused = active;
+            } else {
+              rtState.appState = active ? "active" : "background";
+              for (const cb of rtState.appListeners) cb(rtState.appState);
+            }
+            return renderElapsed();
+          };
+
+          assert.equal(renderElapsed(), "--");
+          await flushMicrotasks();
+          assert.equal(advance(13), "13s", `v3=${mobileUiV3} ${mode}: 13s before hiding`);
+
+          // Hide (blur or background): zero running 1s timers, origin stays preserved
+          setVisible(false);
+          assert.equal(activeClocks.size, 0, `v3=${mobileUiV3} ${mode}: zero active timers while hidden`);
+
+          // 21s pass while hidden -> return settles immediately at 34s, first tick at 35s
+          advance(21);
+          assert.equal(setVisible(true), "34s", `v3=${mobileUiV3} ${mode}: must settle immediately at 13+21=34s on return`);
+          assert.equal(activeClocks.size, 1, `v3=${mobileUiV3} ${mode}: resumes single 1s interval on return`);
+          assert.equal(advance(1), "35s", `v3=${mobileUiV3} ${mode}: first tick advances cleanly to 35s`);
+          assert.equal(advance(4), "39s");
+
+          // Clock jitter backwards must NEVER regress displayed elapsed seconds
+          fakeNow -= 5000;
+          for (const cb of [...activeClocks.values()]) cb();
+          assert.equal(renderElapsed(), "39s", `v3=${mobileUiV3} ${mode}: wall-clock skew must never regress elapsed time`);
+          fakeNow += 5000;
+
+          // Changing phase resets startedAt cleanly
+          assistantMod.useAssistant.setState({ busyLabel: "正在整理发布说明" });
+          assert.equal(renderElapsed(), "--", `v3=${mobileUiV3} ${mode}: new phase resets elapsed below 3s threshold`);
+          assert.equal(advance(3), "3s", `v3=${mobileUiV3} ${mode}: new phase counts from its own start`);
+
+          // Finishing turn and starting a brand-new turn resets elapsed cleanly
+          assistantMod.useAssistant.setState({ busy: false, busyLabel: null });
+          renderElapsed();
+          fakeNow += 10_000;
+          assistantMod.useAssistant.setState({ busy: true, busyLabel: "正在读取项目" });
+          assert.equal(renderElapsed(), "--", `v3=${mobileUiV3} ${mode}: new turn starts fresh at 0s`);
+          assert.equal(advance(4), "4s");
+          host.reset();
+        }
+      }
+    } finally {
+      host.reset();
+      Date.now = nativeNow;
+      globalThis.setInterval = nativeSet;
+      globalThis.clearInterval = nativeClear;
+      storeMod.useSettings.setState({ mobileUiV3: false, textScale: 1.0 });
+      assistantMod.useAssistant.setState({ loaded: false, busy: false, busyLabel: null, items: [] });
+    }
+  });
+
   test("2. Real <AssistantScreen /> (Classic & V3, Light & Dark, 1.0x & 1.6x): zero thinking aura ring, single real status phrase on stable baseline, zero offscreen/bg timers, preserved tool corner badge", () => {
     const RenderScreen = AssistantScreenMod.default as unknown as (props: Record<string, unknown>) => unknown;
     try {
