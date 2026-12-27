@@ -596,7 +596,9 @@ describe("v0.3.46-beta.19 Mobile HarnessAvatar Parity (5 Real-Render Paths + Pro
         fixedButtonsWidth += w;
       }
     }
-    const titleSt = flattenStyle(buttons[2].props.style);
+    const titleBtnNode = buttons[2];
+    assert.ok(titleBtnNode, "title button must exist");
+    const titleSt = flattenStyle(titleBtnNode.props.style);
     const titleInnerPad = Number(titleSt.paddingHorizontal ?? 0) * 2;
     const realTitleTextWidth = 375 - padL - padR - fixedButtonsWidth - titleInnerPad - 27 - 18;
     assert.ok(realTitleTextWidth >= 100, `real 375pt title text width must be >= 100dp, got ${realTitleTextWidth}`);
