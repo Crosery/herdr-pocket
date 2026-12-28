@@ -127,6 +127,65 @@
   bottom: 34px;
 }
 
+/* Assistant mode quota alert dock: anchor cleanly in upper-right margin below collab header (y=106) so it never covers header buttons or centered avatar. */
+@media (min-width: 960px) {
+  .pk-quota-alert-dock.is-assistant {
+    top: 114px;
+    right: 18px;
+    left: auto;
+    transform: none;
+    max-width: min(380px, calc(100vw - var(--v3-sidebar-effective, 248px) - 36px));
+  }
+}
+
+/* Mobile / H5 quota alert dock: never cover the 72px centered hero avatar or Settings top card; float cleanly above composer. */
+.pk-quota-alert-dock.is-mobile {
+  top: auto;
+  bottom: calc(184px + var(--safe-bottom, 0px));
+}
+
+/* Unified calm monochrome composer model + effort pills & Collab profile accordion icons (eliminate mismatched royal-blue outlines). */
+.assistant-pane-root[data-conversation] .composer-tools :is(.composer-model-combo, .cb-model-combo)::before {
+  inset: 6px 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--divider);
+}
+
+.assistant-pane-root[data-conversation] .composer-tools :is(.composer-effort-btn, .cb-model-trigger.is-effort) {
+  color: var(--ink-soft);
+  position: relative;
+}
+
+.assistant-pane-root[data-conversation] .composer-tools :is(.composer-effort-btn, .cb-model-trigger.is-effort)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 1px;
+  height: 14px;
+  transform: translateY(-50%);
+  background: var(--divider);
+  pointer-events: none;
+}
+
+.assistant-pane-root[data-conversation] .composer-tools :is(.composer-model-btn, .cb-model-trigger):is(:hover, .open, [data-state="open"]) {
+  color: var(--ink);
+}
+
+.cb-modal .cb-section {
+  border: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.cb-modal .cb-section-label > svg {
+  color: var(--muted);
+  transition: color 140ms ease;
+}
+
+.cb-modal .cb-section-label:hover > svg {
+  color: var(--ink);
+}
+
 /* T-038: Calm borderless editorial fallback notice (eliminate bulky boxed card + loud filled pill in assistant chat). */
 .assistant-pane-root .bubble-row.assistant.is-card > .pk-card.soft {
   background: transparent;
@@ -214,7 +273,7 @@ html[data-app-focused="false"] .pk-toast-hud .toast-item,
   :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud,
   :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.has-top-banner,
   :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.is-assistant-banner {
-    bottom: calc(96px + var(--safe-bottom, 0px));
+    bottom: calc(188px + var(--safe-bottom, 0px));
     max-width: calc(100vw - 28px);
   }
 }
@@ -228,13 +287,35 @@ html[data-app-focused="false"] .pk-toast-hud .toast-item,
   -webkit-backdrop-filter: blur(8px) saturate(1.1);
 }
 
-.pk-dialog:not(.is-portal):not(.is-immersive) {
+.pk-dialog:not(.is-portal):not(.is-immersive):not(.hp-identity-modal) {
   border-radius: 20px;
   border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
   padding: 22px 24px;
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, var(--surface) 55%, transparent),
     var(--shadow-lg);
+}
+
+/* T-030 + Energy Care guard: never freeze PhoneIdentityWeb entrance at opacity:0 when window is unfocused/headless. */
+html[data-app-focused="false"] .hp-identity-modal,
+html[data-app-focused="false"] .hp-identity-modal .hp-card::before,
+html[data-app-focused="false"] .hp-identity-modal .hp-card > *,
+html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait,
+:root[data-blurred] .hp-identity-modal,
+:root[data-blurred] .hp-identity-modal .hp-card::before,
+:root[data-blurred] .hp-identity-modal .hp-card > *,
+:root[data-blurred] .hp-identity-modal .hp-destination > .hp-portrait,
+:root[data-idle] .hp-identity-modal,
+:root[data-idle] .hp-identity-modal .hp-card::before,
+:root[data-idle] .hp-identity-modal .hp-card > *,
+:root[data-calm] .hp-identity-modal,
+:root[data-calm] .hp-identity-modal .hp-card::before,
+:root[data-calm] .hp-identity-modal .hp-card > *,
+:root[data-user-idle] .hp-identity-modal,
+:root[data-user-idle] .hp-identity-modal .hp-card::before,
+:root[data-user-idle] .hp-identity-modal .hp-card > * {
+  animation: none !important;
+  opacity: 1 !important;
 }
 
 .pk-dialog-head {
