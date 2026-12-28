@@ -7,9 +7,9 @@
  * memoized session rows (`sameAgentRowFields`), and virtualized `FlatList` so volatile CPU/RSS/runtime
  * heartbeats and large session counts never stall mobile tap latency.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import * as ReactNative from "react-native";
-import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type FlatList as FlatListType, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type FlatList as FlatListType } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
@@ -31,26 +31,22 @@ import {
   ExperimentalSessionPreviewSheet,
   ExperimentalSessionsScopeSheet,
 } from "./ExperimentalSessionsSheets";
-import { useAssistant } from "../../lib/assistant";
-import {
-  selectExperimentalSessionsHubSig,
-  selectPendingAssistantActionListSig,
-} from "../../lib/experimentalRenderSelectors";
+import { sessionPreview } from "../../lib/sessionAttention";
+import { reviewSchedule, useInboxSnapshot, useSessionInbox } from "./useSessionInbox";
+import { useSessionListPosition } from "./useSessionListPosition";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
-import { shouldCondenseNeedsYouHeader, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
+import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
-  buildLocalNeedsYouFallback,
   loadMobileBotRooms,
   loadMobileNeedsYou,
-  useMobileBotCollaboration,
   type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
-import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
 import { call, pingNow } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
@@ -79,7 +75,7 @@ export function partitionSessionsTriage(agents: readonly Agent[], isOnline: (a: 
   for (const a of agents) {
     if (!isOnline(a)) { rest.push(a); continue; }
     const st = effectiveAgentStatus(a);
-    if (st === "blocked") needsYou.push(a);
+    if (st === "blocked" && !a.isShell && !a.exitedToShell && !a.dormant) needsYou.push(a);
     else if (st === "working") working.push(a);
     else rest.push(a);
   }
@@ -114,47 +110,21 @@ export function ExperimentalSessionsHub() {
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   const setSettings = useSettings((s) => s.set);
   const link = useLive((s) => s.link);
-  const liveSnapshotRef = useRef<{ agentsByHost: Record<string, Agent[]>; devices: Record<string, Device> }>({
-    agentsByHost: {},
-    devices: {},
-  });
-  const assistantItemsRef = useRef<readonly import("@herdr-pocket/protocol").AssistantItem[]>([]);
-  const hubLiveSig = useLive((s) => {
-    liveSnapshotRef.current = { agentsByHost: s.agents, devices: s.devices };
-    return selectExperimentalSessionsHubSig(s.agents, s.devices, showShells);
-  });
-  const pendingActionsSig = useAssistant((s) => {
-    assistantItemsRef.current = s.items;
-    return selectPendingAssistantActionListSig(s.items);
-  });
-  const projectOverview = useMobileProjectBots((s) => s.overview);
-  const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
+  const liveSnapshot = useInboxSnapshot(showShells);
   const qc = useQueryClient();
   const minuteBucket = useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
 
-  const liveSnapshot = useMemo(() => liveSnapshotRef.current, [hubLiveSig]);
   const { agentsByHost, devices } = liveSnapshot;
-  const assistantItems = useMemo(() => assistantItemsRef.current, [pendingActionsSig]);
-
-  const flatListRef = useRef<FlatListType<HubListItem>>(null);
-  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const lastScrollYRef = useRef(0);
-  const pendingScrollRestoreRef = useRef<number | null>(null);
-  const prevQueryActiveRef = useRef(false);
-  const needsYouBottomRef = useRef<number | null>(null);
   const prevScopeKeyRef = useRef<string | null>(null);
   const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
-  const titleFadeRef = useRef<ReactNative.Animated.Value | null>(null);
-  const titleShiftRef = useRef<ReactNative.Animated.Value | null>(null);
-  if (!titleFadeRef.current && AnimatedApi?.Value) titleFadeRef.current = new AnimatedApi.Value(1);
-  if (!titleShiftRef.current && AnimatedApi?.Value) titleShiftRef.current = new AnimatedApi.Value(0);
+  const [titleFade] = useState(() => AnimatedApi?.Value ? new AnimatedApi.Value(1) : null);
+  const [titleShift] = useState(() => AnimatedApi?.Value ? new AnimatedApi.Value(0) : null);
   const { height: winHeight } = useWindowDimensions();
   const { keyboardOpen, keyboardHeight, keyboardScreenY } = useKeyboardState();
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [showQueuePill, setShowQueuePill] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [previewAgent, setPreviewAgent] = useState<Agent | null>(null);
   const [hostSheet, setHostSheet] = useState<Device | null>(null);
@@ -202,8 +172,8 @@ export function ExperimentalSessionsHub() {
     if (prevScopeKeyRef.current === scopeKey) return;
     prevScopeKeyRef.current = scopeKey;
     const dur = resolveMotionDuration(POCKET_MOTION_MS.swap, reducedMotion);
-    const fade = titleFadeRef.current;
-    const shift = titleShiftRef.current;
+    const fade = titleFade;
+    const shift = titleShift;
     if (!AnimatedApi || !fade || !shift) return;
     if (dur === 0) {
       fade.setValue(1);
@@ -216,7 +186,7 @@ export function ExperimentalSessionsHub() {
       AnimatedApi.timing(fade, { toValue: 1, duration: dur, useNativeDriver: true }),
       AnimatedApi.timing(shift, { toValue: 0, duration: dur, useNativeDriver: true }),
     ]).start();
-  }, [AnimatedApi, hostFilter, reducedMotion]);
+  }, [AnimatedApi, hostFilter, reducedMotion, titleFade, titleShift]);
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
   const all = useMemo(() => allAgents(agentsByHost).filter((a) => showShells || !a.isShell), [agentsByHost, showShells]);
   const scoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
@@ -233,13 +203,7 @@ export function ExperimentalSessionsHub() {
     return map;
   }, [all]);
 
-  const extraNeedsYou = useMemo<NeedsYouItem[]>(() => {
-    const blockedKeys = new Set(triage.needsYou.map((a) => a.key));
-    const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems, projectOverview });
-    const base = remoteNeedsYou && !remoteNeedsYou.fromFallback ? remoteNeedsYou.items : local.items;
-    return base.filter((item) => !(item.source === "agent_blocked" && item.agentKey && blockedKeys.has(item.agentKey)));
-  }, [agentsByHost, devices, assistantItems, projectOverview, remoteNeedsYou, triage.needsYou]);
-  const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
+  const { extras: extraNeedsYou, count: totalNeedsYou } = useSessionInbox(liveSnapshot);
 
   const groupedRest = useMemo(() => {
     if (grouping !== "space") return null;
@@ -292,35 +256,16 @@ export function ExperimentalSessionsHub() {
     void Promise.all([loadMobileNeedsYou(), loadMobileBotRooms(), loadMobileProjectBotOverview()]).finally(() => setTimeout(() => setRefreshing(false), 450));
   }, []);
 
-  const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const y = e.nativeEvent.contentOffset.y;
-    if (Number.isFinite(y) && y >= 0) lastScrollYRef.current = y;
-    const shouldShow = shouldCondenseNeedsYouHeader({
-      totalNeedsYou,
-      scrollOffsetY: y,
-      needsYouSectionBottomY: needsYouBottomRef.current,
-    });
-    setShowQueuePill((prev) => (prev === shouldShow ? prev : shouldShow));
-  }, [totalNeedsYou]);
+  const {
+    flatListRef, scrollRef, handleScroll, scrollToTop, showQueuePill, CellRenderer,
+    onContentSizeChange, onListLayout, onScrollBeginDrag, measureQueueEnd,
+  } = useSessionListPosition<HubListItem>(Boolean(q), totalNeedsYou);
 
-  // Restore prior scroll offset cleanly when returning from search results instead of snapping to top.
-  useEffect(() => {
-    const active = Boolean(q);
-    const wasActive = prevQueryActiveRef.current;
-    prevQueryActiveRef.current = active;
-    if (wasActive && !active && lastScrollYRef.current > 0) {
-      const targetY = lastScrollYRef.current;
-      pendingScrollRestoreRef.current = targetY;
-      const restore = () => {
-        if (pendingScrollRestoreRef.current === null) return;
-        const y = pendingScrollRestoreRef.current;
-        pendingScrollRestoreRef.current = null;
-        scrollRef.current?.scrollTo({ y, animated: false });
-      };
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
-      else restore();
-    }
-  }, [q]);
+  const openExtra = useCallback((item: NeedsYouItem, agent?: Agent) => {
+    void reviewSchedule(item, setToast);
+    if (agent) openSession(agent);
+    else router.navigate("/(tabs)");
+  }, [openSession]);
 
   const nextAttentionTarget = useMemo(() => {
     if (triage.needsYou.length > 0) {
@@ -334,17 +279,12 @@ export function ExperimentalSessionsHub() {
       const first = extraNeedsYou[0]!;
       const targetAgent = first.agentKey ? all.find((a) => a.key === first.agentKey) : undefined;
       return {
-        label: first.title,
-        jump: () => (targetAgent ? openSession(targetAgent) : router.navigate("/(tabs)")),
+        label: sessionPreview(first.title),
+        jump: () => openExtra(first, targetAgent),
       };
     }
     return null;
-  }, [all, extraNeedsYou, openSession, triage.needsYou]);
-
-  const scrollToTop = useCallback(() => {
-    if (flatListRef.current) flatListRef.current.scrollToOffset({ offset: 0, animated: true });
-    else scrollRef.current?.scrollTo({ y: 0, animated: true });
-  }, []);
+  }, [all, extraNeedsYou, openExtra, openSession, triage.needsYou]);
 
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
@@ -479,12 +419,13 @@ export function ExperimentalSessionsHub() {
         </View>
       );
     }
-    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.item.source];
+    const sourceLabel = item.item.source === "schedule" ? "会话提醒" : NEEDS_YOU_SOURCE_LABELS[item.item.source];
     const actionLabel = item.item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.item.source];
     return (
       <Pressable
+        accessibilityRole="button"
         testID={`experimental-extra-needs-you-${item.item.id}`}
-        onPress={() => (item.targetAgent ? openSession(item.targetAgent) : router.navigate("/(tabs)"))}
+        onPress={() => openExtra(item.item, item.targetAgent)}
         style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderLeftColor: p.accentBorder, borderRightColor: p.accentBorder, borderTopWidth: item.firstInCard ? StyleSheet.hairlineWidth : item.showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: item.firstInCard ? p.accentBorder : p.divider, borderBottomWidth: item.lastInCard ? StyleSheet.hairlineWidth : 0, borderBottomColor: p.accentBorder, borderTopLeftRadius: item.firstInCard ? radius.card : 0, borderTopRightRadius: item.firstInCard ? radius.card : 0, borderBottomLeftRadius: item.lastInCard ? radius.card : 0, borderBottomRightRadius: item.lastInCard ? radius.card : 0, marginBottom: item.lastInCard ? space.md : 0 }]}
       >
         {item.targetAgent ? (
@@ -497,16 +438,16 @@ export function ExperimentalSessionsHub() {
         )}
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{item.item.title}</Text>
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{sessionPreview(item.item.title)}</Text>
             <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
           </View>
-          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{item.item.summary || item.item.subtitle || actionLabel}</Text>
+          <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{sessionPreview(item.item.summary || item.item.subtitle) || actionLabel}</Text>
         </View>
         <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
         <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
       </Pressable>
     );
-  }, [copySessionPath, minuteBucket, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);
+  }, [copySessionPath, minuteBucket, openExtra, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);
 
   const listContentStyle = useMemo(
     () => ({ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: bottomBoundary.listTailPadding }),
@@ -552,7 +493,7 @@ export function ExperimentalSessionsHub() {
               onPress={() => setScopeSheetOpen(true)}
               style={({ pressed }) => [styles.scopeTitleBtn, { opacity: pressed ? 0.68 : 1 }]}
             >
-              {AnimatedApi?.View && titleFadeRef.current && titleShiftRef.current ? (
+              {AnimatedApi?.View && titleFade && titleShift ? (
                 <AnimatedApi.View
                   style={{
                     flexDirection: "row",
@@ -560,8 +501,8 @@ export function ExperimentalSessionsHub() {
                     gap: 4,
                     flexShrink: 1,
                     minWidth: 0,
-                    opacity: titleFadeRef.current,
-                    transform: [{ translateY: titleShiftRef.current }],
+                    opacity: titleFade,
+                    transform: [{ translateY: titleShift }],
                   }}
                 >
                   <Text
@@ -642,6 +583,15 @@ export function ExperimentalSessionsHub() {
               >
                 <MaterialCommunityIcons name="plus" size={20} color={p.onPrimary} />
               </Pressable>
+              <Pressable
+                testID="experimental-sessions-settings"
+                accessibilityRole="button"
+                accessibilityLabel="设置"
+                onPress={() => router.navigate("/(tabs)/settings")}
+                style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}
+              >
+                <MaterialCommunityIcons name="cog-outline" size={22} color={p.ink} />
+              </Pressable>
             </View>
           </>
         )}
@@ -683,7 +633,11 @@ export function ExperimentalSessionsHub() {
               data={listItems}
               keyExtractor={extractHubItemKey}
               renderItem={renderHubItem}
+              CellRendererComponent={CellRenderer}
               onScroll={handleScroll}
+              onLayout={onListLayout}
+              onScrollBeginDrag={onScrollBeginDrag}
+              onContentSizeChange={onContentSizeChange}
               scrollEventThrottle={32}
               initialNumToRender={16}
               maxToRenderPerBatch={12}
@@ -697,13 +651,16 @@ export function ExperimentalSessionsHub() {
             <ScrollView
               ref={scrollRef}
               onScroll={handleScroll}
+              onLayout={onListLayout}
+              onScrollBeginDrag={onScrollBeginDrag}
+              onContentSizeChange={onContentSizeChange}
               scrollEventThrottle={32}
               style={{ flex: 1 }}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
               scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
               contentContainerStyle={listContentStyle}
             >
-              {listItems.map((item) => (<View key={item.id}>{renderHubItem({ item })}</View>))}
+              {listItems.map((item, index) => (<View key={item.id} onLayout={totalNeedsYou > 0 && index === totalNeedsYou ? measureQueueEnd : undefined}>{renderHubItem({ item })}</View>))}
             </ScrollView>
           )}
         </View>

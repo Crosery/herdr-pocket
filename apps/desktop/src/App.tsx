@@ -748,6 +748,7 @@ function PocketAppShell() {
         setBoot("ready");
         return;
       }
+      startLocalDirectOnly();
       setBoot("auto");
       try {
         await pairWithLocalHostWithin(8000);
@@ -759,8 +760,7 @@ function PocketAppShell() {
         if (!alive) return;
         const msg = (err as Error).message;
         logger.warn("startup", `automatic local login failed: ${msg}`);
-        startLocalDirectOnly();
-        setAutoError(msg);
+        startLocalDirectOnly(); setAutoError(msg);
       } finally {
         if (alive) setBoot("ready");
       }

@@ -59,6 +59,14 @@ export interface MobilePortalControlsBarProps {
   onSelectRoutePreference: (pref: DirectRoutePreference) => void;
   freezeBanner?: MobileFreezeBannerState | null;
   onManualRebuild?: () => void;
+  isAndroidTarget?: boolean;
+  cuSummary?: string | null;
+  cuOwnership?: "agentWorking" | "agentHandoff" | "user" | "stoppedByPerson" | null;
+  cuHandoffReason?: string | null;
+  cuActionBusy?: "takeover" | "resume" | "stop" | null;
+  onCuTakeover?: () => void;
+  onCuResume?: () => void;
+  onCuStop?: () => void;
 }
 
 const ZOOM_MODES: readonly PortalMobileZoomMode[] = ["fit", "fill", "native"];
@@ -84,6 +92,14 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
     onSelectRoutePreference,
     freezeBanner,
     onManualRebuild,
+    isAndroidTarget,
+    cuSummary,
+    cuOwnership,
+    cuHandoffReason,
+    cuActionBusy,
+    onCuTakeover,
+    onCuResume,
+    onCuStop,
   } = props;
 
   return (
@@ -99,6 +115,73 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
         borderColor: p.divider,
       }}
     >
+      {insideFullscreen && cuOwnership ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 6,
+            paddingHorizontal: 8,
+            paddingVertical: 5,
+            borderRadius: 8,
+            backgroundColor: p.surface2,
+            borderWidth: 1,
+            borderColor: p.divider,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 100 }}>
+            <Text numberOfLines={1} style={{ fontSize: 11.5, fontWeight: "700", color: p.ink }}>
+              {cuSummary || "桌面操控"}
+            </Text>
+            {cuHandoffReason ? (
+              <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
+                {cuHandoffReason}
+              </Text>
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {(cuOwnership === "agentWorking" || cuOwnership === "agentHandoff") && onCuTakeover ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="接管控制权"
+                disabled={cuActionBusy !== null}
+                onPress={onCuTakeover}
+                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: p.primary, opacity: cuActionBusy ? 0.5 : 1 }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.onPrimary }}>接管</Text>
+              </Pressable>
+            ) : null}
+            {(cuOwnership === "user" || cuOwnership === "agentHandoff") && onCuResume ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={cuOwnership === "agentHandoff" ? "继续执行" : "交还 AI"}
+                disabled={cuActionBusy !== null}
+                onPress={onCuResume}
+                style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: p.accentContainer, borderWidth: 1, borderColor: p.primary, opacity: cuActionBusy ? 0.5 : 1 }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.accentText }}>
+                  {cuOwnership === "agentHandoff" ? "继续执行" : "交还 AI"}
+                </Text>
+              </Pressable>
+            ) : null}
+            {cuOwnership !== "stoppedByPerson" && onCuStop ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="紧急停止"
+                disabled={cuActionBusy !== null}
+                onPress={onCuStop}
+                style={{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 999, backgroundColor: p.surface3, borderWidth: 1, borderColor: p.divider, opacity: cuActionBusy ? 0.5 : 1 }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.ink }}>停止</Text>
+              </Pressable>
+            ) : (
+              <Text style={{ fontSize: 11, fontWeight: "600", color: p.muted }}>已人工急停，需重新发起</Text>
+            )}
+          </View>
+        </View>
+      ) : null}
       {freezeBanner ? (
         <View
           accessibilityRole="alert"
@@ -262,83 +345,124 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
       </ScrollView>
 
       {keyboardOpen && !readOnlySpace ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <TextInput
-            value={textInput}
-            onChangeText={onChangeText}
-            editable={cuInteractive}
-            autoFocus={!insideFullscreen}
-            returnKeyType="send"
-            onSubmitEditing={() => onSendText(false)}
-            placeholder={cuInteractive ? "本地输入中文后发送到远端…" : "请先点击「接管」后再输入"}
-            placeholderTextColor={p.faint}
-            style={{
-              flex: 1,
-              height: 38,
-              paddingHorizontal: 12,
-              borderRadius: 8,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              color: p.ink,
-              fontSize: 13.5,
-            }}
-          />
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="发送文字"
-            disabled={!cuInteractive || !textInput}
-            onPress={() => onSendText(false)}
-            style={{
-              paddingHorizontal: 10,
-              height: 36,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: p.primary,
-              opacity: cuInteractive && textInput ? 1 : 0.45,
-            }}
-          >
-            <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.onPrimary }}>发送</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="发送并回车"
-            disabled={!cuInteractive || !textInput}
-            onPress={() => onSendText(true)}
-            style={{
-              paddingHorizontal: 10,
-              height: 36,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: p.accentContainer,
-              borderWidth: 1,
-              borderColor: p.primary,
-              opacity: cuInteractive && textInput ? 1 : 0.45,
-            }}
-          >
-            <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.accentText }}>发送并回车</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="退格"
-            disabled={!cuInteractive}
-            onPress={() => onSendQuickKey("Backspace")}
-            style={{
-              paddingHorizontal: 9,
-              height: 36,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              opacity: cuInteractive ? 1 : 0.45,
-            }}
-          >
-            <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>退格</Text>
-          </Pressable>
+        <View style={{ gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <TextInput
+              value={textInput}
+              onChangeText={onChangeText}
+              editable={cuInteractive}
+              autoFocus={!insideFullscreen}
+              returnKeyType="send"
+              onSubmitEditing={() => onSendText(false)}
+              placeholder={cuInteractive ? "本地输入中文后发送到远端…" : "请先点击「接管」后再输入"}
+              placeholderTextColor={p.faint}
+              style={{
+                flex: 1,
+                height: 38,
+                paddingHorizontal: 12,
+                borderRadius: 8,
+                backgroundColor: p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+                color: p.ink,
+                fontSize: 13.5,
+              }}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="发送文字"
+              disabled={!cuInteractive || !textInput}
+              onPress={() => onSendText(false)}
+              style={{
+                paddingHorizontal: 10,
+                height: 36,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: p.primary,
+                opacity: cuInteractive && textInput ? 1 : 0.45,
+              }}
+            >
+              <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.onPrimary }}>发送</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="发送并回车"
+              disabled={!cuInteractive || !textInput}
+              onPress={() => onSendText(true)}
+              style={{
+                paddingHorizontal: 10,
+                height: 36,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: p.accentContainer,
+                borderWidth: 1,
+                borderColor: p.primary,
+                opacity: cuInteractive && textInput ? 1 : 0.45,
+              }}
+            >
+              <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.accentText }}>发送并回车</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="退格"
+              disabled={!cuInteractive}
+              onPress={() => onSendQuickKey("Backspace")}
+              style={{
+                paddingHorizontal: 9,
+                height: 36,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+                opacity: cuInteractive ? 1 : 0.45,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>退格</Text>
+            </Pressable>
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {(
+              [
+                { key: "Enter", label: "回车" },
+                { key: "Delete", label: "Delete" },
+                { key: "ArrowLeft", label: "左" },
+                { key: "ArrowUp", label: "上" },
+                { key: "ArrowDown", label: "下" },
+                { key: "ArrowRight", label: "右" },
+                ...(isAndroidTarget
+                  ? [
+                      { key: "Back", label: "返回" },
+                      { key: "Home", label: "主页" },
+                    ]
+                  : []),
+              ] as const
+            ).map((btn) => (
+              <Pressable
+                key={btn.key}
+                accessibilityRole="button"
+                accessibilityLabel={`发送按键 ${btn.label}`}
+                disabled={!cuInteractive}
+                onPress={() => onSendQuickKey(btn.key)}
+                style={{
+                  paddingHorizontal: 9,
+                  height: 30,
+                  borderRadius: 8,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  opacity: cuInteractive ? 1 : 0.45,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>{btn.label}</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
         </View>
       ) : null}
     </View>

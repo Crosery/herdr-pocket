@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { AssistantItem, AssistantSubagentJob, ProjectBotRecord, ProjectItemRecord, ProjectItemReply } from "@herdr-pocket/protocol";
+import { type AssistantItem, type AssistantSubagentJob, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
 import type { AssistantHost } from "./assistant.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
+import { collabBotModel, MODEL_ERRORS, safeModelError, type CollabBotModels, type DirectInputs } from "./collabBotModelResolver.ts";
+import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
@@ -17,6 +19,8 @@ export interface CollaborationServices {
   publishAnswer?: (item: AssistantItem) => void;
   onRoomChange?: (roomId: string) => void;
   runner?: SubagentRunnerFn;
+  models?: CollabBotModels;
+  onClose?: () => void;
 }
 
 /** Both channels carry the same untrusted data envelope; never interpolate profile text into system instructions. */
@@ -33,6 +37,9 @@ export function resultOf(job: AssistantSubagentJob): { answer?: string; error?: 
   // Summary-only runners are supported, but diagnostics must never replace an explicit empty output.
   const answer = (job.output ?? job.summary)?.trim();
   if (job.status === "completed" && answer) return { answer };
+  if (job.phase === "timeout") return { error: MODEL_ERRORS.timeout };
+  const error = safeModelError(job.error) ?? safeModelError(job.blockerReason);
+  if (error) return { error };
   return { error: job.status === "blocked" ? "后台任务遇阻，请检查可用模型或任务要求" : "后台任务未能返回结果" };
 }
 
@@ -52,25 +59,37 @@ export class BotExecutionBridge {
     this.now = now;
     this.engine = new AssistantSubagentEngine({
       now,
-      runner: services.runner && (async (job, signal, progress) => {
+      runner: (services.models || services.runner) && (async (job, signal, progress) => {
         // A queued job may have waited past revocation or stop; re-check before invoking the model.
         const db = this.projects.collaboration;
         const runId = String(job.meta?.runId);
+        let bot: ProjectBotRecord | null = null;
+        let direct: DirectInputs | undefined;
+        let blocked: string | undefined;
         const live = db.atomic(() => {
           if (this.closed || signal.aborted) conflict("任务已中止");
           if (job.kind === "bot_peer") {
             const run = db.handoff(runId);
             if (!run || !["queued", "running"].includes(run.status)) conflict("转交已结束");
+            bot = this.projects.getBot(run.toBotId);
+            if (!bot) conflict("协作助理不存在");
             const room = run.roomId ? db.room(run.roomId) : undefined;
             if (room && room.stoppedThroughSequence >= run.sequence) conflict("房间已暂停");
             const turn = room && roomTurn(runId);
             if (room && (!turn || !room.memberBotIds.includes(run.toBotId))) forbidden("房间授权已失效");
+            if (room?.kind === "group") {
+              try { db.archives.reserve(run.toBotId, this.now()); }
+              catch (error) {
+                blocked = error instanceof Error ? safeModelError(error.message) : undefined;
+                if (!blocked) throw error;
+                return;
+              }
+            }
             if (room?.kind === "direct") {
               if (room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
-              const bot = this.projects.getBot(run.toBotId);
-              if (!bot) conflict("直聊成员已变更");
+              direct = { profile: db.archives.read(run.toBotId), images: db.images.forModel(room.roomId, runId) };
               bindDirectContext(job, bot, run.text, db.directHistory(run));
-              bindProjectReader(job, bot, this.projects, services.host,
+              if (bot.allowedTools?.includes("read_project_progress") !== false) bindProjectReader(job, bot, this.projects, services.host,
                 () => !signal.aborted && !this.closed && roomTurn(runId) === turn && db.activeRunId(room.roomId) === runId);
             }
             if (run.status === "queued") db.updateHandoff({ ...run, status: "running" });
@@ -79,11 +98,27 @@ export class BotExecutionBridge {
           } else {
             const run = db.execution(String(job.meta?.itemId));
             if (!run || run.runId !== runId || !["queued", "running"].includes(run.status)) conflict("任务已结束");
+            bot = this.projects.getBot(run.projectId);
             if (run.status === "queued") db.updateExecution({ ...run, status: "running" });
           }
         });
-        const result = await raceWithAbortSignal(services.runner!(job, signal, progress), signal);
-        if (live && !signal.aborted && result.status !== "blocked") live.answer = (result.output ?? result.summary)?.trim();
+        const member = bot as ProjectBotRecord | null;
+        if (!member || member.enabled === false || blocked) {
+          const reason = blocked ?? MODEL_ERRORS.disabled;
+          return { status: "blocked", summary: reason, blockerReason: reason };
+        }
+        const models = services.models;
+        if (!models && member.executionMode && member.executionMode !== "follow_main") throw new Error(MODEL_ERRORS.missing);
+        const runner = models
+          ? createLlmSubagentRunner(() => collabBotModel(member, models, runId, direct), models.vault)
+          : services.runner!;
+        const result = await raceWithAbortSignal(runner(job, signal, progress), signal);
+        if (live && !signal.aborted && !this.closed && db.open && result.status !== "blocked") {
+          live.answer = (result.output ?? result.summary)?.trim();
+          const run = direct && db.handoff(runId);
+          if (run?.roomId && feed.read(db.room(run.roomId), id => db.handoff(id))
+            .some(entry => entry.runId === runId && entry.phase === "reading_project")) db.recordProjectRead(runId);
+        }
         return result;
       }),
       onDeliver: ({ job }) => {
@@ -241,6 +276,7 @@ export class BotExecutionBridge {
 
   close(): void {
     if (this.closed) return;
+    this.services.onClose?.();
     this.engine.close();
     this.receipts.clear();
     if (this.projects.collaboration.open) this.recover();

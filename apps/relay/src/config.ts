@@ -9,6 +9,25 @@ import type { LiveConfig } from "./assistant/live.ts";
 import { MOSS_DEFAULTS, REALTIME_DEFAULTS, TEXT_PRESETS, VOICE_PROVIDERS, type VoiceProvider } from "./assistant/providers.ts";
 import { DEFAULT_TIME_ZONE, validTimeZone } from "./assistant/timezone.ts";
 import { loadWebSearchConfigFromEnv, type WebSearchConfig } from "./assistant/websearch.ts";
+import { loadMediaOffloadConfig, type MediaOffloadConfig } from "./mediaOffload.ts";
+import { loadOAuthConfig, type OAuthConfig } from "./oauthAccounts.ts";
+
+export interface OfficialServerEnvConfig {
+  readonly oss: MediaOffloadConfig;
+  readonly oauth: OAuthConfig;
+  readonly tenantMaxBytesPerSec?: number;
+}
+
+/** Loads official server hardening settings (OSS CDN offload, OAuth 2.0, per-tenant relay bitrate cap). */
+export function loadOfficialServerEnvConfig(env: Env): OfficialServerEnvConfig {
+  const rawBps = Number(env.RELAY_TENANT_RELAY_BITRATE_BPS ?? "");
+  const tenantMaxBytesPerSec = Number.isFinite(rawBps) && rawBps > 0 ? Math.floor(rawBps) : undefined;
+  return {
+    oss: loadMediaOffloadConfig(env),
+    oauth: loadOAuthConfig(env),
+    ...(tenantMaxBytesPerSec !== undefined ? { tenantMaxBytesPerSec } : {}),
+  };
+}
 
 export interface AssistantSetup {
   targets: LlmTarget[];

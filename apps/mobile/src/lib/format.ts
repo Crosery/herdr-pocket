@@ -1,3 +1,4 @@
+import { sessionPreview } from "./sessionAttention.ts";
 import type { Agent } from "@herdr-pocket/protocol";
 import { unwrapEnvelopeTitle } from "../../../../packages/protocol/src/peerTimeline.ts";
 
@@ -81,10 +82,10 @@ export function stripActionRequiredPrefix(raw: string | null | undefined): strin
 }
 
 export function agentTitle(a: Agent): string {
-  const title = unwrapEnvelopeTitle(a.title);
+  const title = sessionPreview(unwrapEnvelopeTitle(a.title));
   const cleanTitle = stripActionRequiredPrefix(title);
   if (cleanTitle) return cleanTitle;
-  const preview = unwrapEnvelopeTitle(a.preview);
+  const preview = sessionPreview(unwrapEnvelopeTitle(a.preview));
   const cleanPreview = stripActionRequiredPrefix(preview);
   if (cleanPreview) return cleanPreview;
   return basename(a.cwd) || title || preview || a.localId;

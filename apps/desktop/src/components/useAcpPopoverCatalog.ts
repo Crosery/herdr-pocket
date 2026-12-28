@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  acpCatalogIssue,
   formatAcpProbeStatus,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -11,7 +12,7 @@ import {
   getAcpModelsRetryAfterMs,
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
-  subscribeAcpCatalogCache,
+  useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog, type MergedAcpHarnessOption } from "./AcpHarnessGridPicker";
 
@@ -26,7 +27,7 @@ function retryScopeKey(deviceId: string | undefined, harnessId: string): string 
 
 function isNonRetryableUnavailable(target: MergedAcpHarnessOption | null | undefined): boolean {
   if (!target) return false;
-  if (target.authRequired || target.probeStatus === "auth_required") return true;
+  if (acpCatalogIssue(target)) return true;
   if (target.probed && !target.available && formatAcpProbeStatus(target).isMissing) return true;
   return false;
 }
@@ -37,69 +38,39 @@ export function useAcpPopoverCatalog(opts: {
   activePaneHarnessId: string | null;
 }) {
   const { harnesses, activeDeviceId, activePaneHarnessId } = opts;
-  const [cachedHarnesses, setCachedHarnesses] = useState<AcpHarnessInfoView[]>(() =>
-    getCachedAcpHarnesses(activeDeviceId),
-  );
-  const [probedModelsByHarness, setProbedModelsByHarness] = useState<Record<string, AcpModelOptionView[]>>(() =>
-    getCachedAcpModelsMap(activeDeviceId),
-  );
+  // The shared directory is the only live model source. Mirroring just the
+  // non-empty rows in local state used to resurrect expired search results.
+  const version = useAcpModelsCacheVersion();
+  const generation = getAcpCatalogClearGen();
+  const scope = useMemo(() => ({activeDeviceId, generation}), [activeDeviceId, generation]);
+  const committed = useRef<typeof scope | null>(null);
+  const cachedHarnesses = useMemo(() => getCachedAcpHarnesses(activeDeviceId), [activeDeviceId, version]);
+  const probedModelsByHarness = useMemo(() => getCachedAcpModelsMap(activeDeviceId), [activeDeviceId, version]);
   const [loadingModelsFor, setLoadingModelsFor] = useState<string | null>(null);
   const [emptyRetryNonce, setEmptyRetryNonce] = useState(0);
   const reqSeq = useRef(0);
-  const lastScopeRef = useRef({ deviceId: activeDeviceId, clearGen: getAcpCatalogClearGen() });
   const lastEmptyAtRef = useRef<Record<string, number>>({});
   const emptyRetryCountRef = useRef<Record<string, number>>({});
 
-  useEffect(() => {
-    const syncFromCache = () => {
-      const curClearGen = getAcpCatalogClearGen();
-      const clearGenChanged = lastScopeRef.current.clearGen !== curClearGen;
-      const scopeChanged = lastScopeRef.current.deviceId !== activeDeviceId || clearGenChanged;
-      const latestHarnesses = getCachedAcpHarnesses(activeDeviceId);
-      const cachedModels = getCachedAcpModelsMap(activeDeviceId);
-
-      if (scopeChanged) {
-        lastScopeRef.current = { deviceId: activeDeviceId, clearGen: curClearGen };
-        reqSeq.current += 1;
-        setLoadingModelsFor(null);
-        setCachedHarnesses(latestHarnesses);
-        setProbedModelsByHarness(cachedModels);
-        if (clearGenChanged) {
-          lastEmptyAtRef.current = {};
-          emptyRetryCountRef.current = {};
-        }
-        return;
-      }
-
-      if (latestHarnesses.length > 0) {
-        setCachedHarnesses(latestHarnesses);
-      }
-      setProbedModelsByHarness((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const [id, models] of Object.entries(cachedModels)) {
-          if (models.length > 0 && prev[id] !== models) {
-            next[id] = models;
-            const sKey = retryScopeKey(activeDeviceId, id);
-            delete lastEmptyAtRef.current[sKey];
-            delete emptyRetryCountRef.current[sKey];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
+  useLayoutEffect(() => {
+    committed.current = scope;
+    setLoadingModelsFor(null);
+    lastEmptyAtRef.current = {};
+    emptyRetryCountRef.current = {};
+    return () => {
+      committed.current = null;
+      reqSeq.current++;
     };
-    syncFromCache();
-    return subscribeAcpCatalogCache(syncFromCache);
-  }, [activeDeviceId]);
+  }, [scope]);
 
   const effectiveHarnesses = useMemo<readonly AcpHarnessInfoView[]>(() => {
     if (harnesses.length === 0) return cachedHarnesses;
     if (cachedHarnesses.length === 0) return harnesses;
     const cachedById = new Map(cachedHarnesses.map((h) => [h.id, h]));
     return harnesses.map((h) => {
-      if ((h.models?.length ?? 0) > 0 || !h.available) return h;
       const hit = cachedById.get(h.id);
+      if (hit && (acpCatalogIssue(hit) || hit.health === "healthy")) return hit;
+      if ((h.models?.length ?? 0) > 0 || !h.available || acpCatalogIssue(h)) return h;
       return hit?.models?.length ? { ...h, models: hit.models } : h;
     });
   }, [cachedHarnesses, harnesses]);
@@ -108,14 +79,23 @@ export function useAcpPopoverCatalog(opts: {
 
   const effectiveLiveModelsByHarness = useMemo(() => {
     const map: Record<string, readonly AcpModelOptionView[]> = {};
-    for (const h of effectiveHarnesses) {
-      if (h.models && h.models.length > 0) map[h.id] = h.models;
-    }
+    // A menu can receive a richer live list (including per-model effort)
+    // than a passive scan. Only a verified replacement above may supersede it.
     for (const [id, models] of Object.entries(probedModelsByHarness)) {
       if (models.length > 0) map[id] = models;
     }
+    for (const h of effectiveHarnesses) {
+      if (acpCatalogIssue(h)) delete map[h.id];
+      else if (h.models?.length) map[h.id] = h.models;
+    }
     return map;
   }, [effectiveHarnesses, probedModelsByHarness]);
+
+  const canSelectAcp = useCallback((id: string) => committed.current === scope &&
+    generation === getAcpCatalogClearGen() &&
+    !acpCatalogIssue(mergedHarnesses.find(h => h.id === id)) &&
+    !acpCatalogIssue(getCachedAcpHarnesses(activeDeviceId).find(h => h.id === id)),
+  [scope, generation, activeDeviceId, mergedHarnesses]);
 
   const activePaneHarness = useMemo<MergedAcpHarnessOption | null>(
     () => (activePaneHarnessId ? mergedHarnesses.find((h) => h.id === activePaneHarnessId) ?? null : null),
@@ -139,7 +119,6 @@ export function useAcpPopoverCatalog(opts: {
         if (res.models.length > 0) {
           delete lastEmptyAtRef.current[sKey];
           delete emptyRetryCountRef.current[sKey];
-          setProbedModelsByHarness((prev) => ({ ...prev, [harnessId]: res.models }));
         } else {
           lastEmptyAtRef.current[sKey] = Date.now();
           setEmptyRetryNonce((n) => n + 1);
@@ -181,6 +160,7 @@ export function useAcpPopoverCatalog(opts: {
 
   return {
     mergedHarnesses,
+    canSelectAcp,
     activePaneHarness,
     effectiveLiveModelsByHarness,
     loadingModelsFor,

@@ -163,6 +163,20 @@ export function assertCodexComposer(snapshot: ScreenSnapshot | null, expected = 
   return input;
 }
 
+/** Rollback is not permission to submit. A warning can own the visual
+ * cursor while the whole line still belongs to our failed command. */
+export function ownsCodexModelLine(snapshot: ScreenSnapshot, command: string): boolean {
+  const input = composer(snapshot.text);
+  const { cursor } = snapshot;
+  const lines = snapshot.text.split(/\r?\n/);
+  const raw = lines[input.row] ?? "";
+  if (!command.startsWith("/") || input.prompt.includes("\n") ||
+      raw.replace(/^ *[›»❯] /u, "") !== command ||
+      endsInPanel(snapshot.text) || hasActiveInterruptHint(snapshot.text, input.row)) return false;
+  if (cursor?.y === input.row) return cursor.x === raw.length;
+  return Boolean(cursor && cursor.y > input.row && /(?:⚠\s*\d+\s+warnings?\b|f2 to view\b)/i.test(lines[cursor.y] ?? ""));
+}
+
 export async function switchCodexEffort(
   agent: Agent,
   effort: string,

@@ -1,6 +1,6 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
 import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
-import { resolveRelayAcpHarnesses, resolveRelayAcpModels, setBoundedRelayAcpCache, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
+import { resolveRelayAcpHarnesses, resolveRelayAcpModels, acceptRelayAcpCatalog, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import QRCode from "qrcode";
 import {
-  ACP_DISCOVERY_HTTP_TIMEOUT_MS,
+  ACP_DISCOVERY_HTTP_TIMEOUT_MS, ACP_ZERO_STATE_CACHE_TTL_MS, beginAcpDiscovery,
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
   ASSISTANT_MEDIA_ASSET_ID_RE,
@@ -105,15 +105,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import {
-  authenticateRequest,
-  sameViewer,
-  canMutateTeaFederationConfig,
-  readHttpBody as readBody,
-  readHttpJson as readJson,
-  safeEqual,
-  toLegacyAuth,
-} from "./httpAuth.ts";
+import { authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
+import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
@@ -275,9 +268,10 @@ export interface RelayOptions {
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn; githubOAuthClientId?: string; connectorQuickAuthFetch?: typeof fetch; connectorQuickAuthLookup?: LookupFn; connectorQuickAuthPollIntervalMs?: number;
   socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
   pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
+  /** Official server hardening options (OSS CDN offload, OAuth 2.0 login, E2EE vault, fast file transfer). */
+  official?: OfficialServerOptions;
   /** Isolated SDK transport for integration tests, never read from settings or the environment. */
-  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> };
-}
+  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> }; }
 
 interface Conn {
   ws: WebSocket;
@@ -644,6 +638,7 @@ export class Relay {
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
+  readonly official: OfficialServerController;
   private readonly teaFedRateLimiter: TeaFederationRateLimiter;
   private readonly teaFedPullLastAt = new Map<string, number>();
   private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
@@ -740,6 +735,7 @@ export class Relay {
       dbPath: opts.dbPath,
     });
     this.tea = this.store.tea(sealer);
+    this.official = new OfficialServerController({ db: this.store.database(), getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), ...opts.official });
     this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -783,15 +779,15 @@ export class Relay {
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
-      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey,
-      confirm: opts.assistantConfirm, ...opts.assistantTiming,
+      collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
+      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
       host: {
         devices: () => this.devices(), agents: () => this.allAgents(),
         call: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs),
         toViewers: (frame) => this.toViewers(frame), log: this.log,
         event: (e) => this.events.record(e), logs: (q) => this.events.query(q),
         acpHarnesses: (deviceId) => this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses,
-        resolveAcpHarnesses: (deviceId) => this.resolveOrProbeAcpHarnesses(deviceId),
+        resolveAcpHarnesses: (deviceId, recheck) => this.resolveOrProbeAcpHarnesses(deviceId, recheck),
       },
     });
     this.socialProvisioner = this.buildSocialProvisioner(opts);
@@ -1305,9 +1301,9 @@ export class Relay {
    * on a cold cache (e.g. right after Relay restart or re-enabling Auto without opening Settings).
    * Single-flight deduplicated and bounded by `ACP_AUTO_FAILOVER_LAZY_PROBE_TIMEOUT_MS`.
    */
-  private async resolveOrProbeAcpHarnesses(deviceId: string): Promise<readonly AcpHarnessInfoView[]> {
-    const cached = this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses;
-    if (cached && cached.length > 0) return cached;
+  private async resolveOrProbeAcpHarnesses(deviceId: string, recheck = false): Promise<readonly AcpHarnessInfoView[]> {
+    const cached = this.lastAcpHarnessesByDevice.get(deviceId);
+    if (!recheck && cached?.scannedAt && Date.now() - cached.scannedAt < ACP_ZERO_STATE_CACHE_TTL_MS) return cached.harnesses;
     const pending = this.acpHarnessProbeInFlight.get(deviceId);
     if (pending) return pending;
     const lastEmptyAt = this.acpHarnessEmptyProbeAt.get(deviceId) ?? 0;
@@ -1316,6 +1312,7 @@ export class Relay {
     }
     const dev = this.devices().find((d) => d.id === deviceId && d.kind === "host" && d.online);
     if (!dev) return [];
+    const read = beginAcpDiscovery(this.lastAcpHarnessesByDevice);
     const probe = this.callHost(
       deviceId,
       "acp.harnesses",
@@ -1325,13 +1322,8 @@ export class Relay {
       .then((result) => {
         if (Array.isArray(result?.harnesses) && result.harnesses.length > 0) {
           this.acpHarnessEmptyProbeAt.delete(deviceId);
-          setBoundedRelayAcpCache(this.lastAcpHarnessesByDevice, deviceId, {
-            deviceId: dev.id,
-            deviceName: dev.name,
-            harnesses: result.harnesses,
-            updatedAt: Date.now(),
-          });
-          return result.harnesses;
+          if (!this.devices().some(d => d.id === dev.id && d.online && d.createdAt === dev.createdAt)) return [];
+          return acceptRelayAcpCatalog(this.lastAcpHarnessesByDevice, dev, result.harnesses, false, read);
         }
         this.acpHarnessEmptyProbeAt.set(deviceId, Date.now());
         return [] as readonly AcpHarnessInfoView[];
@@ -1341,7 +1333,8 @@ export class Relay {
         return [] as readonly AcpHarnessInfoView[];
       })
       .finally(() => {
-        this.acpHarnessProbeInFlight.delete(deviceId);
+        read.finish();
+        if (this.acpHarnessProbeInFlight.get(deviceId) === probe) this.acpHarnessProbeInFlight.delete(deviceId);
       });
     this.acpHarnessProbeInFlight.set(deviceId, probe);
     return probe;
@@ -1715,6 +1708,8 @@ export class Relay {
         sendError(res, 400, "bad_request", "无效的下载地址");
         return;
       }
+      const cdnUrl = this.official.mediaOffload.resolvePublicReleaseCdnUrl(tag, asset);
+      if (cdnUrl) { res.writeHead(302, { Location: cdnUrl, "Cache-Control": "public, max-age=300" }).end(); return; }
       await this.releases.handleDownload(req, res, tag, asset);
       return;
     }
@@ -1992,6 +1987,7 @@ export class Relay {
       return;
     }
 
+    if (await this.official.handleHttp(req, res, path, url)) return;
     // Everything below needs a device token (or the admin token where noted).
     const auth = this.authenticate(req, url);
 

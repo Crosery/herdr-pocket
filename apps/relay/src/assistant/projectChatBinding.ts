@@ -27,7 +27,7 @@ function cleanField(value: unknown, limit: number = PROJECT_BOT_LIMITS.maxFieldC
     && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value);
 }
 
-function selectDevice(host: Host, selector?: string, exactId?: string) {
+export function selectDevice(host: Host, selector?: string, exactId?: string) {
   const devices = host.devices().filter(d => d.kind === "host" &&
     (!selector || selector === d.id || selector === d.name) && (!exactId || exactId === d.id));
   if (devices.length > 1) refuse("有多台电脑符合条件。请指定电脑名和工作区；同名电脑请用设备 ID。");

@@ -36,9 +36,43 @@ function only(matches: Agent[], source: string): Agent {
   return matches[0]!;
 }
 
+const CODEX_INTERNAL_HELPER_RE = /^(?:app-server|sandbox|exec-server|mcp|--codex-run-as-[\w-]+)$/i;
+const CODEX_APP_SERVER_PATH_RE = /(?:^|[\\/])app-server-daemon(?:[\\/]|$)/i;
+const CODEX_VENDOR_BIN_PATH_RE = /@openai[\\/]codex[^\\/]*[\\/]vendor[\\/]/i;
+
+/**
+ * Returns true ONLY for verified internal Codex runtime helper subprocesses (such as
+ * `codex app-server`, `codex sandbox`, `codex exec-server`, `codex mcp`, `codex --codex-run-as-*`,
+ * or the direct vendor binary spawned by Codex's Node/Bun CLI wrapper) that execute tool shells
+ * on behalf of an already-bound parent Codex TUI.
+ * Never matches bare `codex`, `codex resume`, `codex exec`, `codex review`, or any other harness.
+ */
+export function isInternalHarnessHelper(
+  row: ProcessInfo,
+  parentAgentHarness?: string,
+  parentRow?: ProcessInfo,
+  parentPid?: number,
+): boolean {
+  if (row.name.replace(/\.exe$/i, "").toLowerCase() !== "codex") return false;
+  if (parentAgentHarness && parentAgentHarness !== "codex") return false;
+  if (row.helperToken && CODEX_INTERNAL_HELPER_RE.test(row.helperToken)) return true;
+  if (row.commPath && CODEX_APP_SERVER_PATH_RE.test(row.commPath)) return true;
+  if (
+    parentRow &&
+    parentPid !== undefined &&
+    row.ppid === parentPid &&
+    /^(?:node|bun)(?:\.exe)?$/i.test(parentRow.name) &&
+    row.commPath &&
+    CODEX_VENDOR_BIN_PATH_RE.test(row.commPath)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<number, ProcessInfo>): Agent | undefined {
   const seen = new Set<number>();
-  let crossedHarness = false;
+  const crossedHarnesses: ProcessInfo[] = [];
   while (pid > 1 && !seen.has(pid)) {
     seen.add(pid);
     const row = rows.get(pid);
@@ -46,11 +80,14 @@ function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<numbe
     if (/^(?:ssh|sshd|sshd-session|mosh|mosh-server)$/i.test(row.name)) return unbound("remote shell");
     const candidates = agents.filter(a => a.programPid === pid);
     if (candidates.length) {
-      if (crossedHarness) return unbound("nested agent is not bound");
-      return only(candidates, "process");
+      const matched = only(candidates, "process");
+      if (crossedHarnesses.some(h => !isInternalHarnessHelper(h, matched.harness, row, pid))) {
+        return unbound("nested agent is not bound");
+      }
+      return matched;
     }
     // A separate unindexed harness is a child session, not proof of its parent.
-    crossedHarness ||= isKnownAgentHarness(row.name);
+    if (isKnownAgentHarness(row.name)) crossedHarnesses.push(row);
     pid = row.ppid;
   }
 }
@@ -170,11 +207,17 @@ export class SessionBindings {
       if (!isLaunchGeneration(hint.generation)) return unbound("invalid launch generation");
       const matches = local.filter(a => a.source === "hc" && this.launches.get(a.localId)?.generation === hint.generation);
       // An in-place wake has no wrapper in the retained PTY's original argv.
-      // On a daemon restart, only discovery with independent live evidence may
-      // reconstruct its lost receipt. Never recover a superseded marker.
-      if (!matches.length && !writing && parent?.source === "hc" && hint.nativeSession && !this.launches.has(parent.localId)) {
+      // On a daemon restart, only discovery with independent live evidence (native thread
+      // or matching PTY owner / explicit terminal marker alongside live foreground ancestry)
+      // may reconstruct its lost receipt. Never recover a superseded marker.
+      if (!matches.length && !writing && parent?.source === "hc" && !this.launches.has(parent.localId)) {
         const term = terminals.get(parent.localId);
-        if (term?.pid && term.foreground?.pid === parent.programPid && term.state !== "finished" &&
+        const hasIndependentAnchor = Boolean(
+          hint.nativeSession ||
+          (term?.pid && hint.ptyOwner && String(term.pid) === hint.ptyOwner) ||
+          (hint.terminal && (hint.terminal === parent.localId || hint.terminal === parent.key)),
+        );
+        if (hasIndependentAnchor && term?.pid && term.foreground?.pid === parent.programPid && term.state !== "finished" &&
             !parent.isShell && !parent.exitedToShell && !parent.dormant && !ptyLaunchGeneration(term)) {
           this.attach(parent.localId, hint.generation, term);
           matches.push(parent);
@@ -198,13 +241,32 @@ export class SessionBindings {
     if (hint.generation) {
       const launch = this.launches.get(a.localId)!;
       if (!this.matches(launch, term, a)) {
-        // A reset can preserve the PTY and process. Admit the *new* thread
-        // only when the host also observed the reset, and only on discovery.
+        // A reset, compaction, or session re-index can preserve the exact same PTY and foreground process.
+        // Admit the new session ref only on discovery with verified live process ancestry (never on stale writes).
         const old = launch.ref;
-        if (writing || !parent || !hint.nativeSession || !old || old.programPid !== a.programPid ||
-            !a.sessionClearedAt || a.sessionClearedAt <= (old.sessionClearedAt ?? 0) ||
-            a.sessionKey === old.sessionKey || !term?.pid || term.pid !== launch.owner ||
-            term.created_ms !== launch.created || term.foreground?.pid !== a.programPid) {
+        const sameLiveForeground = Boolean(
+          !writing &&
+          parent &&
+          old &&
+          old.programPid === a.programPid &&
+          term?.pid &&
+          term.pid === launch.owner &&
+          term.created_ms === launch.created &&
+          term.foreground?.pid === a.programPid &&
+          !a.isShell &&
+          !a.exitedToShell &&
+          !a.dormant,
+        );
+        const clearedAfterSeal = Boolean(a.sessionClearedAt && a.sessionClearedAt > (old?.sessionClearedAt ?? 0));
+        const sessionChanged = a.sessionKey !== old?.sessionKey;
+        const canRebindCodex = Boolean(hint.nativeSession && clearedAfterSeal && sessionChanged);
+        const hasNonCodexAnchor = Boolean(
+          !hint.nativeSession &&
+          ((term?.pid && hint.ptyOwner && String(term.pid) === hint.ptyOwner) ||
+            (hint.terminal && (hint.terminal === a.localId || hint.terminal === a.key))),
+        );
+        const canRebindNonCodex = Boolean(hasNonCodexAnchor && (clearedAfterSeal || sessionChanged));
+        if (!sameLiveForeground || (!canRebindCodex && !canRebindNonCodex)) {
           return unbound("launch instance changed");
         }
         launch.ref = peerRef(a);

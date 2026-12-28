@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { BotHandoffRecord, BotRoomMessage, BotRoomRecord } from "@herdr-pocket/protocol";
+import { botModelToChat, type BotHandoffRecord, type BotRoomMessage, type BotRoomRecord } from "@herdr-pocket/protocol";
 import { conflict } from "./botCollaborationProfile.ts";
 
 // A relay DB has exactly one owner. Its paired viewer devices and administrator
@@ -34,9 +34,14 @@ export function installRoomSchema(db: DatabaseSync): void {
     OR (kind='direct' AND mode='lead' AND lead=direct_bot_id
       AND COALESCE(length(trim(owner_scope)),0)>0 AND COALESCE(length(trim(bot_generation)),0)>0
       AND COALESCE(length(trim(direct_bot_id)),0)>0))`);
+  // Empty topic is the original direct conversation, including all pre-upgrade rows.
+  if (!columns.has("topic_id")) {
+    add("topic_id", "TEXT NOT NULL DEFAULT '' CHECK (kind='direct' OR topic_id='')");
+    db.exec("DROP INDEX IF EXISTS bot_room_direct_identity");
+  }
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS bot_room_direct_identity
-      ON bot_rooms(owner_scope,direct_bot_id,bot_generation) WHERE kind='direct';
+      ON bot_rooms(owner_scope,direct_bot_id,bot_generation,topic_id) WHERE kind='direct';
     CREATE INDEX IF NOT EXISTS bot_room_completed_history
       ON bot_handoffs(room_id,target,sequence DESC) WHERE status='answered';
     CREATE TRIGGER IF NOT EXISTS bot_direct_member BEFORE INSERT ON bot_room_members
@@ -69,16 +74,20 @@ export function installRoomSchema(db: DatabaseSync): void {
 
 // Use the same projection for lists, create-or-get and message pages.
 export const ROOM_QUERY = `SELECT r.*,
-  (SELECT b.name FROM project_bots b WHERE b.project_id=r.direct_bot_id) AS direct_name,
+  p.name AS direct_name, p.collaboration_json AS direct_execution,
   (SELECT json_group_array(m.bot_id ORDER BY m.rowid) FROM bot_room_members m WHERE m.room_id=r.room_id) AS members,
   EXISTS(SELECT 1 FROM bot_handoffs h WHERE h.room_id=r.room_id AND h.status IN ('queued','running')) AS busy
-  FROM bot_rooms r`;
+  FROM bot_rooms r LEFT JOIN project_bots p ON p.project_id=r.direct_bot_id AND p.generation=r.bot_generation`;
 
 export function readRoom(row: Record<string, unknown>): BotRoomRecord {
   return {
     roomId: String(row.room_id), name: String(row.direct_name ?? row.name),
     replyMode: row.mode as BotRoomRecord["replyMode"], leadBotId: String(row.lead),
-    ...(row.kind === "direct" ? { kind: "direct", directBotId: String(row.direct_bot_id) } : { kind: "group" }),
+    ...(row.kind === "direct" ? {
+      kind: "direct", directBotId: String(row.direct_bot_id),
+      chatModel: botModelToChat(JSON.parse(String(row.direct_execution ?? "{}"))),
+      ...(row.topic_id ? { topicName: String(row.name) } : {}),
+    } : { kind: "group" }),
     runRevision: Number(row.run_revision), memberBotIds: JSON.parse(String(row.members)), busy: Boolean(row.busy),
     sequence: Number(row.sequence), stoppedThroughSequence: Number(row.stopped),
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),

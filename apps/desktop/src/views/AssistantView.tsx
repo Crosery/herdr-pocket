@@ -7,33 +7,22 @@ import {
   Image as ImageIcon, Moon, PauseCircle, Phone, Plus, Settings, Sparkles, Upload, X,
 } from "lucide-react";
 import {
-  COMMON_ACP_HARNESS_CATALOG,
-  clampAcpModelEffort,
-  clampThinkingLevel,
-  formatAcpHarnessLabel,
-  formatEffortLabel,
-  formatUserModelDisplayName,
-  getCommonAcpHarnessEntry,
-  inferAgentModelAndThinking,
-  mergeAcpHarnessModelChoices,
-  normalizeAcpFallbacksOnPrimarySwitch,
-  resolveAcpModelThinkingLevels,
-  resolveHttpModelThinkingLevels,
-  sanitizeAssistantBusyLabel,
-  stripRedundantChannelPrefix,
-  type AcpHarnessInfoView,
-  type Agent,
-  type AssistantAcpConfig,
-  type AssistantExecutionMode,
-  type AssistantItem,
-  type ModelRef,
-  type Notice,
-  type Reminder,
+  COMMON_ACP_HARNESS_CATALOG, clampAcpModelEffort, clampThinkingLevel, formatAcpHarnessLabel, formatEffortLabel,
+  formatUserModelDisplayName, getCommonAcpHarnessEntry, inferAgentModelAndThinking, mergeAcpHarnessModelChoices,
+  normalizeAcpFallbacksOnPrimarySwitch, resolveAcpModelThinkingLevels, resolveHttpModelThinkingLevels,
+  sanitizeAssistantBusyLabel, stripRedundantChannelPrefix,
+  type AcpHarnessInfoView, type Agent, type AssistantAcpConfig, type AssistantExecutionMode,
+  type AssistantItem, type ModelRef, type Notice, type Reminder,
 } from "@herdr-pocket/protocol";
 import { AssistantUnifiedModelPopover } from "../components/AssistantUnifiedModelPopover";
 import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, fs, overlayStore, useToast } from "../components/PocketUI";
-import { AssistantThinkingOrb } from "../components/AssistantThinkingOrb";
+import { AssistantThinkingOrb, conversationPresence } from "../components/ConversationPresence";
+import { CollabConversationRouter, type DirectTurn } from "../components/CollabBotDirectStage";
+import { CollabBotModelControls } from "../components/CollabBotModelControls";
+import { collabImageSource } from "../components/collabBotClient";
+import { CollabRosterButton } from "../components/CollabBotRoster";
+import { PocketComposerArrival, PocketMotionScope, PocketTraceMotion } from "../components/PocketMotion";
 import { AssistantAvatarChooser } from "../components/AssistantAvatarChooser";
 import { AssistantMediaAttachments } from "../components/AssistantMediaAttachments";
 import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
@@ -73,7 +62,7 @@ import {
 } from "../lib/assistantStageState";
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { projectBotStore } from "../lib/projectBotClient";
-import { assistantAvatarStore, deriveCompanionExpression, deriveCompanionMood, moodToCompanionExpression, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
+import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
 import { buildAssistantActivityGroupRow, findLatestPendingAssistantItemId, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
@@ -96,7 +85,8 @@ import {
   isScopedPanePasteEligible, refreshComposerSelectionSnapshot, resolveDeferredInsertionSelection,
   shouldRestoreComposerFocus, tryHandleAssistantNativeClipboardPaste, type ComposerSelectionSnapshot,
 } from "../lib/chatPasteBridge";
-import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch, ackAssistantIncident, assistantActionError, assistantConfigStore,
@@ -180,19 +170,7 @@ function fmtClock(ts: number): string {
 
 const EMPTY_REMINDERS: Reminder[] = [];
 
-export function AssistantView({
-  onOpenAgent,
-  initialCallExpanded = true,
-  fullStage = false,
-  blockedCount = 0,
-  workingCount = 0,
-  onOpenSources,
-  onOpenMemories,
-  onOpenConfig,
-  onOpenOnboarding,
-  onToggleProfile,
-  profileOpen,
-}: {
+interface AssistantViewProps {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
   fullStage?: boolean;
@@ -204,20 +182,30 @@ export function AssistantView({
   onOpenOnboarding?: () => void;
   onToggleProfile?: () => void;
   profileOpen?: boolean;
-}) {
+}
+
+export function AssistantView(props: AssistantViewProps) {
+  return <CollabConversationRouter stage={props.fullStage} profileOpen={props.profileOpen} toggle={props.onToggleProfile}
+    render={scope => <AssistantConversation {...props} {...scope} />} />;
+}
+
+function AssistantConversation({
+  onOpenAgent, initialCallExpanded = true, fullStage = false, blockedCount = 0, workingCount = 0, onOpenSources,
+  onOpenMemories, onOpenConfig, onOpenOnboarding, onToggleProfile, profileOpen, direct, parked, openRoster,
+}: AssistantViewProps & { direct?: DirectTurn; parked?: boolean; openRoster: () => void }) {
   const toast = useToast();
-  const relayItems = assistantStore.use((s) => s.items);
-  const relayBusy = assistantStore.use((s) => s.busy);
-  const rawBusyLabel = assistantStore.use((s) => s.busyLabel);
+  const relayItems = assistantStore.use((s) => direct?.items ?? s.items);
+  const relayBusy = assistantStore.use((s) => direct?.busy ?? s.busy);
+  const rawBusyLabel = assistantStore.use((s) => direct ? direct.label : s.busyLabel);
   const busyLabel = useMemo(
     () => (rawBusyLabel ? sanitizeAssistantBusyLabel(rawBusyLabel) : null),
     [rawBusyLabel],
   );
   const resetSeq = assistantStore.use((s) => s.resetSeq);
-  const ready = assistantStore.use((s) => s.ready);
-  const voice = assistantStore.use((s) => s.voice);
-  const loaded = assistantStore.use((s) => s.loaded);
-  const assistantError = assistantStore.use((s) => s.error);
+  const ready = assistantStore.use((s) => direct ? true : s.ready);
+  const voice = assistantStore.use((s) => !direct && s.voice);
+  const loaded = assistantStore.use((s) => direct ? true : s.loaded);
+  const assistantError = assistantStore.use((s) => direct ? null : s.error);
   const rawReminders = assistantStore.use((s) => s.reminders);
   const reminders = Array.isArray(rawReminders) ? rawReminders : EMPTY_REMINDERS;
   const needsYouSnapshot = botCollaborationStore.use((s) => s.needsYou);
@@ -235,7 +223,7 @@ export function AssistantView({
   const callStatus = voiceCallStore.use((s) => s.status);
   const callMuted = voiceCallStore.use((s) => s.muted);
   const callStartedAt = voiceCallStore.use((s) => (s as CallStateView).startedAt ?? null);
-  const driverMode = assistantDriverStore.use((s) => s.mode);
+  const driverMode = assistantDriverStore.use((s) => direct ? "model" : s.mode);
   const driverAgentKey = assistantDriverStore.use((s) => s.agentKey);
   const driverMessages = assistantDriverStore.use((s) => s.messages);
   const driverBusy = assistantDriverStore.use((s) => s.busy);
@@ -269,7 +257,7 @@ export function AssistantView({
   useEffect(() => { if (!assistantCfg && (link === "online" || isMockServer(server))) void loadAssistantConfig(); }, [assistantCfg, link, server]);
 
   const primaryModel = assistantCfg?.models?.[0] ?? null;
-  const shouldProbeHarnesses = driverMenuOpen || assistantCfg?.executionMode === "acp" || Boolean(assistantCfg && !primaryModel);
+  const shouldProbeHarnesses = !direct && (driverMenuOpen || assistantCfg?.executionMode === "acp" || Boolean(assistantCfg && !primaryModel));
 
   const refreshAcpHarnesses = useCallback(async (force = false) => {
     if (!(link === "online" || isMockServer(server))) return;
@@ -305,6 +293,7 @@ export function AssistantView({
     return () => { cancelled = true; };
   }, [assistantCfg?.acp?.deviceId, link, server, shouldProbeHarnesses]);
 
+  useLayoutEffect(() => { if (parked) setDriverMenuMode(null); }, [parked]);
   const activePopoverAnchorRef = driverMenuMode === "thinking" ? effortTriggerRef : driverTriggerRef;
   const popoverBox = useAnchoredPopoverPosition({
     mode: driverMenuMode,
@@ -326,11 +315,14 @@ export function AssistantView({
   const activeAcpHarness = assistantCfg?.acp?.harness || "claude";
 
   const activeAcpDisplayLabel = useMemo(() => {
-    const base = formatAcpHarnessLabel(activeAcpHarness);
-    const rawModel = assistantCfg?.acp?.model?.trim();
-    if (!rawModel) return base;
-    return formatUserModelDisplayName(rawModel, { harnessId: activeAcpHarness, fallback: base });
-  }, [activeAcpHarness, assistantCfg?.acp?.model]);
+    const live = acpHarnesses.find((h) => h.id === activeAcpHarness);
+    return resolveCleanHarnessDisplayLabel({
+      id: activeAcpHarness,
+      label: live?.label,
+      model: assistantCfg?.acp?.model,
+      models: live?.models,
+    });
+  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model]);
 
   const readyZeroStateHarnesses = useMemo(() => {
     void COMMON_ACP_HARNESS_CATALOG;
@@ -381,7 +373,7 @@ export function AssistantView({
   const acpModelsCacheVersion = useAcpModelsCacheVersion();
 
   useEffect(() => {
-    if (driverMode === "agent") return;
+    if (direct || driverMode === "agent") return;
     if (effectiveThinkingTarget.kind !== "acp") return;
     const targetHarness = effectiveThinkingTarget.harnessId;
     if (!targetHarness) return;
@@ -733,7 +725,8 @@ export function AssistantView({
     [driverAgentKey, onlineAgents],
   );
 
-  const [text, setText] = useState("");
+  const [text, setText] = useState(direct?.initialDraft ?? "");
+  useEffect(() => { direct?.changeDraft(text); }, [text]);
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
@@ -1082,7 +1075,7 @@ export function AssistantView({
         return;
       }
       if (native.available()) {
-        const osItems = await readOsDraggedPaths();
+        const osItems = filterTrustedOsDraggedItems(snap, await readOsDraggedPaths());
         if (osItems.length > 0) {
           const built = osItems
             .slice(0, ASSISTANT_MAX_ATTACHMENTS)
@@ -1124,7 +1117,7 @@ export function AssistantView({
   };
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (parked || typeof window === "undefined") return;
     const onScopedPanePaste = (e: globalThis.ClipboardEvent) => {
       if (e.defaultPrevented) return;
       const root = paneRootRef.current;
@@ -1182,12 +1175,12 @@ export function AssistantView({
     };
     window.addEventListener("paste", onScopedPanePaste);
     return () => window.removeEventListener("paste", onScopedPanePaste);
-  }, [attachBrowserFiles, attachNativeClipboardItems, fullStage, insertClipboardFallbackText]);
+  }, [attachBrowserFiles, attachNativeClipboardItems, fullStage, insertClipboardFallbackText, parked]);
 
-  useEffect(() => acquireAssistantWatch(), []);
+  useEffect(() => direct ? undefined : acquireAssistantWatch(), []);
 
   useEffect(() => {
-    if (link === "online" || isMockServer(server)) {
+    if (!direct && (link === "online" || isMockServer(server))) {
       const controller = new AbortController();
       void loadAssistant({ force: true, signal: controller.signal });
       return () => controller.abort();
@@ -1436,7 +1429,7 @@ export function AssistantView({
     };
   }, [hasThread, pinScrollerInstant]);
 
-  const inCall = callStatus === "connecting" || callStatus === "ready";
+  const inCall = !direct && !parked && (callStatus === "connecting" || callStatus === "ready");
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
   const sendLockRef = useRef(false);
   const sendSeqRef = useRef(0);
@@ -1451,7 +1444,7 @@ export function AssistantView({
   }, [server, resetSeq]);
 
   const send = async (raw: string) => {
-    if (!canSendStageRef.current) return;
+    if (parked || !canSendStageRef.current) return;
     const activeAttachments = attachmentsRef.current;
     const submission = buildAssistantMultimodalSubmission(raw, activeAttachments);
     const t = submission.text.trim();
@@ -1488,7 +1481,22 @@ export function AssistantView({
     };
 
     try {
-      // Instant task capture directly from Xiaoyang chat (`/task ...` or natural Chinese)
+      if (direct) {
+        // Only an explicit task shortcut leaves a direct conversation; regular prose stays private.
+        const shortcut = !activeAttachments.length && /^\/task\s+/i.test(t) ? parseAssistantQuickTaskCommand(t) : null;
+        if (shortcut) {
+          createTaskFromAssistant(shortcut.title, { dateKey: shortcut.dateKey, priority: shortcut.priority });
+          clearInputs();
+          toast("已添加到任务");
+          return;
+        }
+        clearInputs();
+        requestAnimationFrame(() => scrollToLatest(false));
+        await direct.send(t, submission.images);
+        if (activeAttachments.length) revokeAttachmentPreviews(activeAttachments);
+        return;
+      }
+      // Capture quick tasks from the main conversation.
       const parsedTask = t ? parseAssistantQuickTaskCommand(t) : null;
       if (parsedTask) {
         const created = createTaskFromAssistant(parsedTask.title, {
@@ -1544,7 +1552,7 @@ export function AssistantView({
       }
       if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
     } catch (e) {
-      const sameContext =
+      const sameContext = mountedRef.current &&
         settingsStore.get().server === sendServer &&
         assistantStore.get().resetSeq === sendResetSeq;
       const composerUntouched =
@@ -1597,8 +1605,8 @@ export function AssistantView({
   };
 
   const customAssistantName = assistantAvatarStore.use((s) => s.customName);
-  const assistantName = resolveAssistantDisplayName(customAssistantName, assistantCfg?.name);
-  const stageState = useMemo(
+  const assistantName = direct?.settings.bot.name ?? resolveAssistantDisplayName(customAssistantName, assistantCfg?.name);
+  const mainStage = useMemo(
     () =>
       resolveAssistantStageState({
         items,
@@ -1630,6 +1638,7 @@ export function AssistantView({
       server,
     ],
   );
+  const stageState = direct?.stage ?? mainStage;
   const isStartLayout = stageState.isStartLayout;
   canSendStageRef.current = stageState.canSend;
   isStartLayoutRef.current = isStartLayout;
@@ -1756,48 +1765,14 @@ export function AssistantView({
     [attachments],
   );
   const convoCtx = useMemo(() => selectLatestConversationContext(items), [items]);
-  const liveMood = useMemo(
-    () =>
-      deriveCompanionMood({
-        busy,
-        busyLabel,
-        userTyping: text.trim().length > 0,
-        draftText: text,
-        blockedCount,
-        hasError: convoCtx.latestHasError,
-        lastConversationRole:
-          convoCtx.lastConversation?.role === "user"
-            ? "user"
-            : convoCtx.lastConversation
-              ? "assistant"
-              : null,
-        lastConversationText: convoCtx.lastConversation?.text ?? null,
-        lastNoticeText: convoCtx.lastNotice?.notice?.title || convoCtx.lastNotice?.text || null,
-      }),
-    [busy, busyLabel, text, blockedCount, convoCtx],
-  );
-  const liveExpression = useMemo(
-    () =>
-      deriveCompanionExpression({
-        busy,
-        userTyping: text.trim().length > 0,
-        blockedCount,
-        hasError: convoCtx.latestHasError,
-        lastMessageRole:
-          convoCtx.lastConversation?.role === "user"
-            ? "user"
-            : convoCtx.lastConversation
-              ? "assistant"
-              : convoCtx.lastNotice
-                ? "notice"
-                : null,
-        lastMessageText: convoCtx.lastConversation?.text ?? convoCtx.lastNotice?.text ?? null,
-      }) || moodToCompanionExpression(liveMood),
-    [busy, text, blockedCount, convoCtx, liveMood],
-  );
+  const presence = useMemo(() => conversationPresence({
+    busy, busyLabel, text, blockedCount: direct?.blockedCount ?? blockedCount, context: convoCtx,
+  }), [busy, busyLabel, text, blockedCount, convoCtx, direct?.blockedCount]);
+  const { liveMood, liveExpression } = presence;
 
   return (
-    <div
+    <PocketMotionScope anchor={paneRootRef}>
+    <div inert={parked} style={parked ? { display: "none" } : undefined} data-conversation={direct ? "direct" : "main"}
       ref={paneRootRef}
       className={`${fullStage ? "assistant-pane-root is-full-stage is-dot-stage" : "assistant-pane-root"}${dragOver ? " is-drag-over" : ""}`}
       data-chatui-parity="1"
@@ -1844,7 +1819,7 @@ export function AssistantView({
         </div>
       ) : null}
 
-      {onToggleProfile ? (
+      {direct ? null : onToggleProfile ? (
         <AssistantAvatarChooser variant="stage" assistantName={assistantName} busy={busy} mood={liveMood}
           expression={liveExpression} onToggleProfile={onToggleProfile} profileOpen={profileOpen} />
       ) : fullStage ? (
@@ -1967,6 +1942,7 @@ export function AssistantView({
         data-stage-state={stageState.kind}
         data-testid="assistant-stage-lower"
       >
+      {direct?.header(presence)}
       {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2001,7 +1977,7 @@ export function AssistantView({
         onWheel={handleThreadWheel}
       >
         <div ref={columnRef} className={`asst-chat-column${isStartLayout ? " is-welcome" : ""}${firstMsgEntering ? " is-first-msg-entering" : ""}`}>
-          {isStartLayout ? (
+          {isStartLayout && direct ? (direct.startHero ? direct.startHero(presence) : direct.before) : isStartLayout ? (
             <AssistantStartHeader
               stageState={stageState}
               assistantName={assistantName}
@@ -2028,9 +2004,10 @@ export function AssistantView({
             />
           ) : (
             <>
+              {direct?.before}
               <AssistantMessages
                 items={items}
-                busy={busy}
+                busy={direct?.busy ?? busy}
                 busyLabel={busyLabel}
                 onOpenAgent={onOpenAgent}
                 onOpenConfig={onOpenConfig}
@@ -2039,8 +2016,8 @@ export function AssistantView({
                   window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
                 }}
               />
-              <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />
-              {!busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
+              {direct ? direct.after : <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />}
+              {!direct && !busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
                 <AssistantReplyErrorRecoveryBar
                   executionMode={assistantCfg?.executionMode}
                   onPrimary={(isAcp) => {
@@ -2137,6 +2114,7 @@ export function AssistantView({
               >
                 <ImageIcon size={14} />
               </button>
+              {direct ? <CollabBotModelControls settings={direct.settings} save={direct.save} disabled={busy} /> :
               <div className="asst-driver-picker-wrap" ref={driverMenuRef}>
                 <div className="composer-model-combo" data-testid="assistant-composer-model-combo">
                   <button
@@ -2180,7 +2158,7 @@ export function AssistantView({
                     ) : !primaryModel && firstReadyZeroStateHarness ? (
                       <>
                         <VendorIcon harness={firstReadyZeroStateHarness.id} isShell={false} size={13} />
-                        <span className="composer-model-label truncate">{firstReadyZeroStateHarness.label}</span>
+                        <span className="composer-model-label truncate">{resolveCleanHarnessDisplayLabel({ id: firstReadyZeroStateHarness.id, label: firstReadyZeroStateHarness.label, models: firstReadyZeroStateHarness.models })}</span>
                       </>
                     ) : (
                       <>
@@ -2210,6 +2188,7 @@ export function AssistantView({
                         data-testid="assistant-effort-switcher"
                         aria-haspopup="dialog"
                         aria-expanded={effortMenuOpen}
+                        aria-label={`选择推理强度，当前${effectiveCurrentThinking ? formatEffortLabel(effectiveCurrentThinking) : "默认"}`}
                         className={`composer-model-btn composer-effort-btn${effortMenuOpen ? " open" : ""}${isPersistent ? " is-persistent" : isElevated ? " is-elevated" : ""}`}
                         title={effectiveCurrentThinking ? `思考等级：${formatEffortLabel(effectiveCurrentThinking)}（点击切换）` : "思考等级：默认（点击切换）"}
                         onClick={() => setDriverMenuMode((v) => (v === "thinking" ? null : "thinking"))}
@@ -2228,9 +2207,9 @@ export function AssistantView({
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={toAnchoredPopoverStyle(popoverBox)}
+                        style={{ ...toAnchoredPopoverStyle(popoverBox), ["--composer-portal-left" as string]: popoverBox.left + "px" }}
                       >
-                        <div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
+                        <PocketComposerArrival trigger={effortTriggerRef}><div className="model-pop is-effort-slider asst-effort-popover" role="dialog" aria-label="切换思考等级" data-testid="assistant-effort-popover">
                           <EffortSliderControl
                             levels={effectiveThinkingLevels}
                             currentLevel={effectiveCurrentThinking || ""}
@@ -2258,7 +2237,7 @@ export function AssistantView({
                               </button>
                             ) : null}
                           </div>
-                        </div>
+                        </div></PocketComposerArrival>
                       </div>,
                       document.body,
                     )
@@ -2269,9 +2248,9 @@ export function AssistantView({
                       <div
                         ref={popoverPortalRef}
                         className="asst-popover-portal"
-                        style={toAnchoredPopoverStyle(popoverBox)}
+                        style={{ ...toAnchoredPopoverStyle(popoverBox), ["--composer-portal-left" as string]: popoverBox.left + "px" }}
                       >
-                        <div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
+                        <PocketComposerArrival trigger={driverTriggerRef}><div className="asst-driver-popover is-unified" role="dialog" aria-label="选择回复模型" data-testid="assistant-driver-acp-section">
                           <AssistantUnifiedModelPopover
                             cfg={assistantCfg}
                             harnesses={acpHarnesses}
@@ -2290,13 +2269,13 @@ export function AssistantView({
                             onOpenProviderSettings={() => { setDriverMenuMode(null); if (onOpenConfig) onOpenConfig(); else openSettingsFrame("assistant", "models"); }}
                             testId="composer-unified-model-popover"
                           />
-                        </div>
+                        </div></PocketComposerArrival>
                       </div>,
                       document.body,
                     )
                   : null}
-              </div>
-
+              </div>}
+              {!direct && <CollabRosterButton onClick={openRoster} />}
               <button
                 type="button"
                 className="asst-quick-task-chip"
@@ -2334,7 +2313,7 @@ export function AssistantView({
               ) : null}
               {busy ? (
                 <>
-                  {canSendNow ? (
+                  {!direct && canSendNow ? (
                     <PocketButton
                       size="sm"
                       className="composer-send is-dot-action"
@@ -2354,6 +2333,7 @@ export function AssistantView({
                     aria-label="停止当前回复"
                     title="停止当前回复"
                     onClick={() => {
+                      if (direct) { void direct.stop(); return; }
                       if (driverMode === "agent") {
                         const tasks: Array<Promise<unknown>> = [stopAgentDriverTurn(effectiveDriverAgent)];
                         if (relayBusy) {
@@ -2374,7 +2354,7 @@ export function AssistantView({
                     </svg>
                   </button>
                 </>
-              ) : !canSendNow && stageState.canSend && (voice || isMockServer(server)) && !inCall ? (
+              ) : !direct && !canSendNow && stageState.canSend && (voice || isMockServer(server)) && !inCall ? (
                 <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
@@ -2395,7 +2375,7 @@ export function AssistantView({
           </div>
         </div>
       </div>
-      {isStartLayout ? (
+      {isStartLayout && !direct ? (
         <AssistantStartFooter
           stageState={stageState}
           hasPriorContext={hasPriorContext}
@@ -2429,6 +2409,7 @@ export function AssistantView({
         }
       />
     </div>
+    </PocketMotionScope>
   );
 }
 
@@ -2630,7 +2611,7 @@ export function AssistantTurnProgressPreview({
         data-testid="assistant-exec-chain"
         data-turn-active={effectiveActive ? "1" : "0"}
       >
-        <CompactTraceViewport
+        <PocketTraceMotion><CompactTraceViewport
           mode="deepseek"
           row={row}
           groupActive={effectiveActive}
@@ -2641,7 +2622,7 @@ export function AssistantTurnProgressPreview({
           )}
           headerBtnClassName="asst-exec-head"
           viewportClassName="asst-exec-steps"
-        />
+        /></PocketTraceMotion>
       </div>
     </div>
   );
@@ -2915,7 +2896,7 @@ const AssistantBubble = memo(function AssistantBubble({
     return imgs.map((att) => ({
       id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
       src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
-      loadSrc: () => loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
+      loadSrc: () => collabImageSource(att) ?? loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
       onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
     }));
   }, [item.attachments, server, attachmentCacheEpoch]);

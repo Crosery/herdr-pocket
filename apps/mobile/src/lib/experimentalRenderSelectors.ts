@@ -241,15 +241,21 @@ export function parseExperimentalAssistantActionSig(sig: string): ExperimentalAs
 }
 
 /**
- * Primitive signature of pending assistant approval items for `ExperimentalSessionsHub`.
+ * Primitive signature of reminder states and pending assistant approvals for `ExperimentalSessionsHub`.
  * Keeps `ExperimentalSessionsHub` completely insulated from assistant chat streaming churn.
  */
 export function selectPendingAssistantActionListSig(items: readonly AssistantItem[]): string {
   let sig = "";
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i]!;
+    if (it.notice?.kind === "reminder") {
+      const notice = it.notice;
+      const actionable = !!(notice.urgent || notice.actions?.length || it.actions?.length);
+      sig += `notice:${it.id}:${notice.taskId}:${notice.verdict}:${it.triageTier ?? notice.triageTier}:${actionable}:${!!(it.acknowledged || notice.acknowledged)}|`;
+    }
     if (it.action?.state !== "pending") continue;
-    sig += `${it.action.id}:${it.action.summary ?? ""}:${it.text ?? ""}|`;
+    const action = it.action;
+    sig += `${it.id}:${action.id}:${action.agent}:${action.device}:${action.kind}:${action.summary ?? ""}:${it.text ?? ""}|`;
   }
   return sig;
 }
@@ -341,7 +347,7 @@ export function selectExperimentalSessionsHubSig(
         `${a.key}\x1f${a.deviceId}\x1f${a.localId}\x1f${a.title ?? ""}\x1f${a.name ?? ""}` +
         `\x1f${a.where ?? ""}\x1f${a.cwd ?? ""}\x1f${a.harness ?? ""}\x1f${a.isShell ? 1 : 0}` +
         `\x1f${ax.exitedToShell ? 1 : 0}\x1f${ax.dormant ? 1 : 0}\x1f${a.status}` +
-        `\x1f${a.statusKind ?? ""}\x1f${a.statusNote ?? ""}\x1f${a.errored ? 1 : 0}` +
+        `\x1f${a.statusKind ?? ""}\x1f${a.statusNote ?? ""}\x1f${a.errored ? 1 : 0}\x1f${a.interaction ? 1 : 0}` +
         `\x1f${a.turn ?? ""}\x1f${tsField}\x1f${previewField}\x1f${a.sessionKey ?? ""}` +
         `\x1f${a.subagents ?? 0}\x1f${a.subagentsWorking ?? 0}\x1f${a.queued ?? 0}\x1f${portField}\x1e`;
     }

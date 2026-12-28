@@ -1,6 +1,6 @@
-# Herdr Pocket for a Windows computer: installs the `hrp` command (with `herdr-pocket`
-# compatibility alias), registers this computer with your relay and keeps it online in the
-# background (starts hidden at logon).
+# Herdr Pocket / Atmamis for a Windows computer: installs the `hrp`, `atma`, and `herdr-pocket`
+# commands (all pointing to the same CLI), registers this computer with your relay and keeps it
+# online in the background (starts hidden at logon).
 # Runs as your user; no administrator rights. Windows 10 1809+ or 11, x64 or ARM64.
 #
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
@@ -26,7 +26,7 @@
 # (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, fetch the script itself through a mirror too:
 #   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
-# Later: `hrp update` installs new releases, `hrp status` shows the state (`herdr-pocket` alias also works).
+# Later: `hrp update` / `atma update` installs new releases, `hrp status` / `atma status` shows the state (`herdr-pocket` alias also works).
 
 [CmdletBinding()]
 param(
@@ -64,6 +64,18 @@ function Fetch([string]$url, [string]$out) {
   }
 }
 
+# Resolve settings folder matching packages/update/src/paths.ts:
+# HERDR_POCKET_HOME > existing %APPDATA%\herdr-pocket > ATMA_HOME / ATMAMIS_HOME > %APPDATA%\herdr-pocket.
+function ResolveConfigDir {
+  if ($env:HERDR_POCKET_HOME) { return $env:HERDR_POCKET_HOME }
+  $legacy = Join-Path $env:APPDATA "herdr-pocket"
+  $atmaHome = if ($env:ATMA_HOME) { $env:ATMA_HOME } elseif ($env:ATMAMIS_HOME) { $env:ATMAMIS_HOME } else { "" }
+  if ($atmaHome -and -not (Test-Path -LiteralPath (Join-Path $legacy "hostd.json")) -and -not (Test-Path -LiteralPath (Join-Path $legacy "config.json"))) {
+    return $atmaHome
+  }
+  return $legacy
+}
+
 # Mainland China by the time zone; HERDR_POCKET_MIRROR forces it either way, then `update.region`
 # in config.json (the same order as `herdr-pocket`, docs/config.md).
 function InChina {
@@ -71,7 +83,7 @@ function InChina {
     "^(1|true|on|yes|cn)$" { $script:RegionWhy = "HERDR_POCKET_MIRROR"; return $true }
     "^(0|false|off|no|global)$" { $script:RegionWhy = "HERDR_POCKET_MIRROR"; return $false }
   }
-  $cfgDir = if ($env:HERDR_POCKET_HOME) { $env:HERDR_POCKET_HOME } else { Join-Path $env:APPDATA "herdr-pocket" }
+  $cfgDir = ResolveConfigDir
   $cfg = Join-Path $cfgDir "config.json"
   if (Test-Path -LiteralPath $cfg) {
     try {
@@ -342,16 +354,19 @@ $Node = PrivateNode
 $Installed = InstallBundle
 Say "Herdr Pocket $Installed is in $Dir"
 
-# The primary command (`hrp.cmd`) and compatibility alias (`herdr-pocket.cmd`), with paths
-# relative to themselves (any user name works).
+# Primary commands (`hrp.cmd`, `atma.cmd`) and compatibility alias (`herdr-pocket.cmd`), with paths
+# relative to themselves (any user name works) and HRP_INVOKED_AS preserved per command.
 $Bin = Join-Path $Dir "bin"
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
-$Cmd = Join-Path $Bin "hrp.cmd"
-$shim = "@echo off`r`nrem Written by install-host.ps1. Update with: hrp update`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
-[IO.File]::WriteAllText($Cmd, $shim, [Text.Encoding]::ASCII)
-$LegacyCmd = Join-Path $Bin "herdr-pocket.cmd"
-$legacyShim = "@echo off`r`nrem Written by install-host.ps1 (compatibility alias for hrp). Update with: hrp update`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
-[IO.File]::WriteAllText($LegacyCmd, $legacyShim, [Text.Encoding]::ASCII)
+foreach ($entry in @(
+  @{ Name = "hrp"; Note = "Update with: hrp update" },
+  @{ Name = "atma"; Note = "Atmamis CLI shim. Update with: atma update" },
+  @{ Name = "herdr-pocket"; Note = "Compatibility alias for hrp. Update with: hrp update" }
+)) {
+  $shimPath = Join-Path $Bin "$($entry.Name).cmd"
+  $shim = "@echo off`r`nsetlocal`r`nrem Written by install-host.ps1 ($($entry.Note))`r`nif not defined HRP_INVOKED_AS set `"HRP_INVOKED_AS=$($entry.Name)`"`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
+  [IO.File]::WriteAllText($shimPath, $shim, [Text.Encoding]::ASCII)
+}
 AddToPath $Bin
 
 $hc = Get-Command hc -ErrorAction SilentlyContinue
@@ -360,7 +375,7 @@ if (-not $hc -and -not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Pro
 }
 
 # Register unless this computer already is (with the same relay).
-$homeDir = if ($env:HERDR_POCKET_HOME) { $env:HERDR_POCKET_HOME } else { Join-Path $env:APPDATA "herdr-pocket" }
+$homeDir = ResolveConfigDir
 $config = Join-Path $homeDir "hostd.json"
 $registered = $false
 if ((Test-Path -LiteralPath $config) -and -not ($Link + $Code)) {
@@ -394,7 +409,7 @@ if ($NoService -or -not $registered) {
   Write-Host "Next"
   Write-Host "  hrp up$s     register (if needed) and keep this computer online"
   Write-Host "  hrp service install   start it hidden at logon"
-  Write-Host "  hrp update            install new releases (alias: herdr-pocket)"
+  Write-Host "  hrp update            install new releases (aliases: atma, herdr-pocket)"
   return
 }
 
@@ -419,4 +434,4 @@ Write-Host "  Logs     $log"
 Write-Host "  Update   hrp update"
 Write-Host "  Invite   hrp pair     (QR code for a phone or another computer)"
 Write-Host "  Stop     hrp service remove"
-Write-Host "  Alias    herdr-pocket (compatibility shim)"
+Write-Host "  Aliases  atma, herdr-pocket (compatibility shims)"

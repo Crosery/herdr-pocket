@@ -18,10 +18,12 @@ import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
 import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
-import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, matchesPty, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
+import { interactiveAgentPtyArgv, launcherName, LAUNCHER_LABEL, observePty, ptyLauncher, returnedShell, RUNTIMES, waitingForAgent } from "./agentPty.ts";
 import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPtyTermios } from "./ptyTermios.ts";
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
-import { runVerifiedHcPaste, type HcSendOptions } from "./pasteEnterGuard.ts";
+import { findAntigravityReviewComposerRange, hasAntigravityNonWorkingFooter } from "./agyReviewBlockGate.ts";
+import { guardAgentPaste, type AgentPasteOptions } from "./hcWriteGuard.ts";
+import { runVerifiedHcPaste } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
   INTERACTIVE_APPROVAL_TAIL_LINES, INTERACTIVE_PROMPT_TAIL_BASE_RE, INTERACTIVE_PROMPT_TAIL_LINES,
@@ -57,7 +59,6 @@ export interface HcTerminal {
   rows?: number;
 }
 
-type AgentPasteOptions = HcSendOptions & { checkInspected?: (current: HcTerminal) => void };
 const VIEWER_SUBSCREEN_TAIL_PATTERNS: readonly RegExp[] = [
   /\btab\s+switch\s+pane\b.*\besc\s+back\b/i,
   /\besc\b[^\n]{0,16}?\b(?:to\s+)?(?:go\s+back|back|close|exit|return)\b/i,
@@ -1132,11 +1133,7 @@ export function isFalseWorkingState(opts: {
  * approval dialog, NO question prompt, and NO selectable terminal choice menu.
  */
 export function isFalseAntigravityReviewBlock(opts: {
-  harness: string;
-  status: AgentStatus;
-  statusKind?: Agent["statusKind"];
-  statusNote?: string;
-  screen: string;
+  harness: string; status: AgentStatus; statusKind?: Agent["statusKind"]; statusNote?: string; screen: string;
 }): boolean {
   if (!isAntigravityReviewBlockCandidate(opts)) return false;
 
@@ -1144,30 +1141,24 @@ export function isFalseAntigravityReviewBlock(opts: {
   const nonEmpty = rawLines.map((l) => l.trim()).filter(Boolean);
   if (nonEmpty.length === 0) return false;
 
-  const tail16 = nonEmpty.slice(-16);
-  const hasReviewFooter =
-    tail16.some((l) => AGY_REVIEW_STATUS_RE.test(l)) ||
-    tail16.some((l) => AGY_ARTIFACT_HINT_RE.test(l));
-  if (!hasReviewFooter) return false;
-
-  let promptIdx = -1;
-  for (let i = tail16.length - 1; i >= 0; i -= 1) {
-    if (AGY_IDLE_PROMPT_LINE_RE.test(tail16[i]!)) {
-      promptIdx = i;
-      break;
-    }
-  }
-  if (promptIdx <= 0 || promptIdx + 1 >= tail16.length) return false;
-
-  const hasUpperRule = AGY_BORDER_LINE_RE.test(tail16[promptIdx - 1]!);
-  const hasLowerRule = AGY_BORDER_LINE_RE.test(tail16[promptIdx + 1]!);
-  if (!hasUpperRule || !hasLowerRule) return false;
-
-  // Hard vetoes: never demote if a real interactive menu or approval prompt is on screen.
+  // Hard vetoes: never demote if a real interactive menu, auth modal, or approval prompt is on screen.
   if (parseTerminalChoices(rawLines).length > 0) return false;
-  if (isInteractiveApprovalOrQuestion(tail16.slice(promptIdx - 1).join("\n"))) return false;
-  const aboveComposer = tail16.slice(Math.max(0, promptIdx - 4), promptIdx - 1);
-  if (aboveComposer.some((l) => matchesStrictInteractivePromptLine(l, AGY_MODAL_APPROVAL_BASE_RE))) return false;
+  if (detectScreenInteraction(opts.screen, { harness: opts.harness, rawStatusKind: opts.statusKind })) return false;
+
+  const tail24 = nonEmpty.slice(-24);
+  if (filterScannablePromptLines(nonEmpty.slice(-16)).some((l) => AUTH_MODAL_RE.test(l))) return false;
+
+  const composer = findAntigravityReviewComposerRange(tail24, isInteractiveApprovalOrQuestion);
+  if (!composer) return false;
+  if (!hasAntigravityNonWorkingFooter(tail24, composer.end, { requireReviewOrBg: true })) return false;
+
+  const aboveLines = tail24.slice(Math.max(0, composer.start - 12), composer.start);
+  const aboveRecent = tail24.slice(Math.max(0, composer.start - 5), composer.start);
+  const belowComposer = tail24.slice(composer.end + 1);
+  if (aboveLines.some((l) => AGY_ACTIVE_SPINNER_RE.test(l))) return false;
+  if (isInteractiveApprovalOrQuestion(belowComposer.join("\n"))) return false;
+  if (aboveRecent.some((l) => matchesStrictInteractivePromptLine(l, AGY_MODAL_APPROVAL_BASE_RE))) return false;
+  if (belowComposer.some((l) => MODAL_PICKER_TAIL_PATTERNS.some((re) => re.test(l)))) return false;
 
   return true;
 }
@@ -1222,46 +1213,42 @@ export function isFalseBlockedState(opts: {
   if (filterScannablePromptLines(tail16).some((l) => AUTH_MODAL_RE.test(l))) return false;
 
   const harness = opts.harness.toLowerCase();
-  let promptIdx = -1;
+  const isAgyReviewCandidate = isAntigravityReviewBlockCandidate(opts);
+  let promptIdx = -1, composerStart = -1, composerEnd = -1;
 
   if (harness === "antigravity") {
-    const footerLines = tail24.slice(-3);
-    if (footerLines.some((l) => AGY_WORKING_FOOTER_RE.test(l))) return false;
-    const hasNonWorkingFooter = tail24.some((l) => AGY_NON_WORKING_FOOTER_RE.test(l) || AGY_ARTIFACT_HINT_RE.test(l));
-    if (!hasNonWorkingFooter) return false;
-
-    for (let i = tail24.length - 1; i >= 1; i -= 1) {
-      if (
-        AGY_IDLE_PROMPT_LINE_RE.test(tail24[i]!) &&
-        AGY_BORDER_LINE_RE.test(tail24[i - 1]!) &&
-        i + 1 < tail24.length &&
-        AGY_BORDER_LINE_RE.test(tail24[i + 1]!)
-      ) {
-        promptIdx = i;
-        break;
+    if (isAgyReviewCandidate) {
+      if (detectScreenInteraction(opts.screen, { harness: opts.harness, rawStatusKind: opts.statusKind })) return false;
+      const composer = findAntigravityReviewComposerRange(tail24, isInteractiveApprovalOrQuestion);
+      if (!composer || !hasAntigravityNonWorkingFooter(tail24, composer.end)) return false;
+      promptIdx = composer.promptIdx; composerStart = composer.start; composerEnd = composer.end;
+    } else {
+      for (let i = tail24.length - 1; i >= 1; i -= 1) {
+        if (AGY_IDLE_PROMPT_LINE_RE.test(tail24[i]!) && AGY_BORDER_LINE_RE.test(tail24[i - 1]!) &&
+            i + 1 < tail24.length && AGY_BORDER_LINE_RE.test(tail24[i + 1]!)) {
+          promptIdx = i; composerStart = i - 1; composerEnd = i + 1;
+          break;
+        }
       }
+      if (promptIdx < 1 || !hasAntigravityNonWorkingFooter(tail24, composerEnd)) return false;
     }
-    if (promptIdx < 1) return false;
   } else {
     const minPromptIdx = Math.max(0, tail24.length - 8);
     for (let i = tail24.length - 1; i >= minPromptIdx; i -= 1) {
-      if (IDLE_PROMPT_GLYPH_RE.test(tail24[i]!)) {
-        promptIdx = i;
-        break;
-      }
+      if (IDLE_PROMPT_GLYPH_RE.test(tail24[i]!)) { promptIdx = i; break; }
     }
     if (promptIdx < 0) return false;
-
     const belowPrompt = tail24.slice(promptIdx + 1);
     if (belowPrompt.length === 0) return false;
     if (belowPrompt.some((l) => WORKING_INLINE_HINT_RE.test(l) || AGY_WORKING_FOOTER_RE.test(l))) return false;
     if (!belowPrompt.some((l) => IDLE_COMPOSER_FOOTER_RE.test(l))) return false;
   }
 
-  const aboveEnd = promptIdx > 0 && AGY_BORDER_LINE_RE.test(tail24[promptIdx - 1]!) ? promptIdx - 1 : promptIdx;
+  const aboveEnd = composerStart >= 0 ? composerStart : promptIdx > 0 && AGY_BORDER_LINE_RE.test(tail24[promptIdx - 1]!) ? promptIdx - 1 : promptIdx;
+  const belowLines = composerEnd >= 0 ? tail24.slice(composerEnd + 1) : tail24.slice(promptIdx + 1);
   const aboveComposerLines = tail24.slice(Math.max(0, aboveEnd - 12), aboveEnd);
   const aboveComposerRecent = tail24.slice(Math.max(0, aboveEnd - 5), aboveEnd);
-  const fromComposer = tail24.slice(Math.max(0, promptIdx - 1)).join("\n");
+  const fromComposer = isAgyReviewCandidate ? belowLines.join("\n") : tail24.slice(Math.max(0, promptIdx - 1)).join("\n");
 
   // Hard Veto: active spinner / foreground `Running` / interrupt hint above composer.
   if (aboveComposerLines.some((l) => AGY_ACTIVE_SPINNER_RE.test(l))) return false;
@@ -1269,7 +1256,7 @@ export function isFalseBlockedState(opts: {
   // Hard Veto: approval / question / confirmation / `[y/n]` / modal picker UI.
   if (isInteractiveApprovalOrQuestion(fromComposer)) return false;
   if (aboveComposerRecent.some((l) => matchesStrictInteractivePromptLine(l, AGY_MODAL_APPROVAL_BASE_RE))) return false;
-  if (tail24.slice(promptIdx + 1).some((l) => MODAL_PICKER_TAIL_PATTERNS.some((re) => re.test(l)))) return false;
+  if (belowLines.some((l) => MODAL_PICKER_TAIL_PATTERNS.some((re) => re.test(l)))) return false;
 
   // Hard Veto: for `statusKind === "question"`, also reject active `? ...` / `☐ ...` question headers above composer.
   if (opts.statusKind === "question" && aboveComposerRecent.some((l) => QUESTION_HEADER_LINE_RE.test(l))) {
@@ -2265,11 +2252,13 @@ export class HcAdapter extends EventEmitter {
   }
 
   /** Shell commands are literal terminal input. `hc send` may add a peer envelope. */
-  async sendShell(address: string, text: string, enter = true): Promise<void> {
+  async sendShell(address: string, text: string, enter = true,
+    guard?: Pick<PasteOptions, "verifyForeground" | "checkTarget" | "beforeEnter">): Promise<void> {
     const initial = this.terminals.get(address);
     const pid = initial?.foreground?.pid ?? initial?.pid;
     let started = false;
     const checkShell = () => {
+      guard?.checkTarget?.();
       const live = this.terminals.get(address);
       if (!live || !this.isShell(address) || (live.foreground?.pid ?? live.pid) !== pid) {
         throw Object.assign(new Error("shell foreground changed"), { beforeSend: !started });
@@ -2284,12 +2273,13 @@ export class HcAdapter extends EventEmitter {
           checkShell();
           started = true;
         },
-        beforeEnter: () => this.list(),
+        verifyForeground: guard?.verifyForeground,
+        beforeEnter: async () => { await this.list(); await guard?.beforeEnter?.(); },
       });
     } catch (err) {
       // Once the paste may have started, replaying even part of it is unsafe.
       // Named keys cannot preserve control bytes or multiline paste semantics.
-      if (started || (err as { beforeSend?: unknown })?.beforeSend === true || /[\x00-\x1f\x7f]/.test(text)) throw err;
+      if (guard || started || (err as { beforeSend?: unknown })?.beforeSend === true || /[\x00-\x1f\x7f]/.test(text)) throw err;
       await this.list();
       checkShell();
       // hc normalizes key names to lowercase, including single letters.
@@ -2311,39 +2301,10 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
-  /** A subscribed terminal can lag a PTY ownership change. A cached match is
-   * only a veto check; each write also needs its own affirmative core reply. */
-  private guardAgentPaste(address: string, target: HcTerminal, opts: AgentPasteOptions, requested?: string): void {
-    const { pid, created_ms, foreground } = target;
-    const { pid: agentPid, argv: [executable] = [] } = foreground ?? {};
-    const check = (current?: HcTerminal) => {
-      if (
-        !pid || !agentPid || agentPid === pid || !executable ||
-        SHELL_HARNESSES.has(launcherName(executable).toLowerCase()) ||
-        current?.address !== address || current.state !== "live" ||
-        current.pid !== pid || current.created_ms !== created_ms || !matchesPty(current, target, requested) ||
-        current.foreground?.pid !== agentPid || current.foreground.argv?.[0] !== executable
-      ) throw new Error("agent foreground changed");
-      opts.checkInspected?.(current);
-    };
-    const { checkTarget, verifyForeground } = opts;
-    opts.verifyForeground = async () => {
-      if (verifyForeground) await verifyForeground();
-      const reply = await this.oneShot("terminal.get", { terminal: address });
-      check(reply?.error ? undefined : reply?.result);
-    };
-    opts.checkTarget = () => {
-      check(this.terminals.get(address));
-      checkTarget?.();
-      // Even a new terminal.get can briefly describe a reaped foreground.
-      // Signal 0 probes existence only. Do not yield again before the write.
-      if (!agentPid || agentPid < 1 || !Number.isSafeInteger(agentPid)) throw new Error("agent foreground unknown");
-      try {
-        process.kill(agentPid, 0);
-      } catch {
-        throw new Error("agent foreground unavailable");
-      }
-    };
+  /** Owner-fresh check without publishing or waiting for a full terminal.list. */
+  async inspectTerminal(address: string): Promise<HcTerminal | undefined> {
+    const reply = await this.oneShot("terminal.get", { terminal: address });
+    return reply?.error ? undefined : reply?.result;
   }
 
   async send(address: string, text: string, enter = true, opts?: AgentPasteOptions, inspected?: HcTerminal): Promise<void> {
@@ -2358,7 +2319,7 @@ export class HcAdapter extends EventEmitter {
     const wrapped = target && ptyLauncher(target);
     const guarded = wrapped || (inspected && (inspected.pid || inspected.foreground?.pid));
     const pasteOpts: AgentPasteOptions = { ...opts };
-    if (target && guarded) this.guardAgentPaste(address, target, pasteOpts, inspected ? opts?.harness : undefined);
+    if (target && guarded) guardAgentPaste(this, address, target, pasteOpts, inspected ? opts?.harness : undefined);
     if (enter && (opts?.dismissSubscreens || !opts?.checkTarget)) {
       opts?.checkTarget?.();
       const dismissGuard = opts?.dismissSubscreens && guarded ? async () => { await pasteOpts.verifyForeground?.(); pasteOpts.checkTarget?.(); } : undefined;
@@ -2376,7 +2337,9 @@ export class HcAdapter extends EventEmitter {
       getTerminal: () => { const cur = this.terminals.get(address); return { isLive: cur?.state === "live", isShell: this.isShell(address), rawStatus: cur ? HcAdapter.status(cur) : "unknown", cols: cur?.cols, rows: cur?.rows }; },
       paste: (cols, rows) => this.screens.paste(address, text, cols, rows, enter, pasteOpts),
       snapshot: async () => (await this.screens.snapshot(address, 0).catch(() => null))?.text ?? null,
-      sendRawEnter: (cols, rows) => this.screens.input(address, "\r", cols, rows, false),
+      sendRawEnter: (cols, rows) => pasteOpts.restartEcho
+        ? this.screens.paste(address, "", cols, rows, true, pasteOpts)
+        : this.screens.input(address, "\r", cols, rows, false),
       detectInteraction: (s) => Boolean(detectScreenInteraction(s, { harness })), isApprovalOrQuestion: isInteractiveApprovalOrQuestion, endsInPanel,
     })) return;
     if (this.isShell(address)) throw new Error("agent exited to shell");
@@ -2524,9 +2487,9 @@ export class HcAdapter extends EventEmitter {
   }
 
   /** Types raw text at once (see HcScreens.input); the terminal keeps its size. */
-  async input(address: string, data: string, auto = false): Promise<void> {
+  async input(address: string, data: string, auto = false, guard?: Pick<PasteOptions, "verifyForeground" | "checkTarget">): Promise<void> {
     const t = this.terminals.get(address);
-    await this.screens.input(address, data, t?.cols, t?.rows, auto);
+    await this.screens.input(address, data, t?.cols, t?.rows, auto, guard);
   }
 
   async keys(address: string, keys: string[]): Promise<void> {

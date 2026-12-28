@@ -51,11 +51,13 @@ function buildError(
  * Throws a descriptive error distinguishing blocked state vs foreground PID change.
  */
 export function assertHcTargetAcceptsInput(
-  live: Pick<Agent, "source" | "status" | "interaction" | "subscreen" | "programPid">,
+  live: Pick<Agent, "source" | "status" | "interaction" | "subscreen" | "programPid" | "errored" | "statusKind">,
   terminal: Pick<HcTerminal, "foreground"> | undefined,
   opts?: AssertHcTargetOptions,
 ): void {
-  if (live.status === "blocked" || live.interaction || live.subscreen) {
+  // A past error is not a request for input. A positive interaction
+  // signal (including a structured kind before details arrive) still wins.
+  if ((live.status === "blocked" && (!live.errored || live.statusKind)) || live.interaction || live.subscreen) {
     throw buildError("blocked", HC_TARGET_BLOCKED_MESSAGE, opts?.makeError);
   }
   if (live.status === "unknown") {

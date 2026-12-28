@@ -1,6 +1,28 @@
 //! Plain text only. Never select a second large document on the WebKit UI thread.
 use tauri::ipc::{InvokeBody, Request};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
+// The legacy dictation inserter isn't enabled in the call runtime. Keep its OS boundary
+// type-checked on Mac so it can't silently drift back to unsafe clipboard access.
+#[cfg(all(target_os = "macos", test))]
+#[allow(dead_code)]
+#[path = "voice/insert.rs"]
+mod legacy_insert;
+
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "macos")]
+static LATEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_os = "macos", test))]
+fn if_current(latest: &AtomicU64, generation: u64, write: impl FnOnce() -> bool) -> bool {
+    // Superseded requests must succeed silently: a failure retries through the webview.
+    latest.load(Ordering::Acquire) != generation || write()
+}
+
 // Keep the one clipboard job within the desktop's 16 MiB transient buffer budget.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(target_os = "macos")]
@@ -27,41 +49,28 @@ pub async fn write_plain_clipboard(
     let text = clipboard_text(webview.label(), request.body())?;
     #[cfg(target_os = "macos")]
     {
-        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-        use objc2_foundation::NSString;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
-        // Serialize pasteboard writes with latest-wins superseding so rapid Cmd+C bursts never
-        // reject with "clipboard busy" and fall back to slow WebKit execCommand("copy").
+        // Don't queue multiple large copies on the event loop. Only the newest waiting
+        // generation owns a transfer buffer; recheck at the actual main-thread write.
         static WRITER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        static LATEST_GEN: AtomicU64 = AtomicU64::new(0);
-        let my_gen = LATEST_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-        let permit = tokio::time::timeout(
+        let generation = LATEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let lock = tokio::time::timeout(
             Duration::from_millis(CLIPBOARD_LOCK_WAIT_MS),
             WRITER.acquire(),
         )
-        .await
-        .map_err(|_| "clipboard busy".to_owned())?
-        .map_err(|_| "clipboard unavailable".to_owned())?;
-        if LATEST_GEN.load(Ordering::Acquire) != my_gen {
+        .await;
+        if LATEST_GEN.load(Ordering::Acquire) != generation {
             return Ok(true);
         }
+        let permit = lock
+            .map_err(|_| "clipboard busy".to_owned())?
+            .map_err(|_| "clipboard unavailable".to_owned())?;
         let owned = text.to_owned();
-        tokio::task::spawn_blocking(move || {
+        macos::perform(move |lane| {
             let _permit = permit;
-            if LATEST_GEN.load(Ordering::Acquire) != my_gen {
-                return true;
-            }
-            objc2::rc::autoreleasepool(|_| {
-                let string = NSString::from_str(&owned);
-                let pb = NSPasteboard::generalPasteboard();
-                pb.clearContents();
-                // SAFETY: the system-provided constant is the public plain text type.
-                unsafe { pb.setString_forType(&string, NSPasteboardTypeString) }
-            })
+            if_current(&LATEST_GEN, generation, || lane.set_text(&owned).is_some())
         })
         .await
-        .map_err(|_| "clipboard worker failed".into())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -85,5 +94,31 @@ mod tests {
             clipboard_text("main", &InvokeBody::Raw(vec![0; MAX_CLIPBOARD_BYTES + 1])).is_err()
         );
         assert!(clipboard_text("main", &InvokeBody::Json(serde_json::Value::Null)).is_err());
+    }
+
+    #[test]
+    fn a_queued_copy_that_loses_ownership_does_not_write_or_request_fallback() {
+        let latest = AtomicU64::new(0);
+        let next = || latest.fetch_add(1, Ordering::AcqRel) + 1;
+        let first = next();
+        let last = next();
+        let mut writes = Vec::new();
+        for generation in [last, first] {
+            assert!(if_current(&latest, generation, || {
+                writes.push(generation);
+                true
+            }));
+        }
+        assert_eq!(writes, [last]);
+        assert!(!if_current(&latest, last, || false));
+    }
+
+    #[test]
+    fn utf8_limit_is_inclusive_and_counted_in_bytes() {
+        let exact = InvokeBody::Raw("é".repeat(MAX_CLIPBOARD_BYTES / 2).into_bytes());
+        assert_eq!(
+            clipboard_text("main", &exact).unwrap().len(),
+            MAX_CLIPBOARD_BYTES
+        );
     }
 }

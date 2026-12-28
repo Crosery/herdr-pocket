@@ -92,6 +92,7 @@ export async function runHostActionChain(
       windowId: normalized.target.windowId,
       target: normalized.target.target,
       coordSpace: opts.coordSpace,
+      nonFocusStealing: true,
     });
   } else if (opts.capture) {
     driver = new NativeDesktopActionDriver({

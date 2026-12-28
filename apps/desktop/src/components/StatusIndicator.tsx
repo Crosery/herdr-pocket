@@ -236,6 +236,30 @@ export interface StatusIndicatorGlyphProps {
   className?: string;
 }
 
+// One observer for all clipped working glyphs. The glyph is still present
+// (including keyboard/assistive names); only its offscreen motion is removed.
+let motionObserver: IntersectionObserver | null = null;
+const watchedGlyphs = new Set<Element>();
+function watchWorkingGlyph(node: HTMLSpanElement | null) {
+  if (!node || typeof IntersectionObserver === "undefined") return;
+  motionObserver ??= new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (watchedGlyphs.has(target)) target.toggleAttribute("data-motion-clipped", !isIntersecting);
+    }
+  });
+  watchedGlyphs.add(node);
+  motionObserver.observe(node);
+  return () => {
+    watchedGlyphs.delete(node);
+    motionObserver?.unobserve(node);
+    node.removeAttribute("data-motion-clipped");
+    if (!watchedGlyphs.size) {
+      motionObserver?.disconnect();
+      motionObserver = null;
+    }
+  };
+}
+
 export function StatusIndicatorGlyph({
   kind,
   skin,
@@ -282,6 +306,7 @@ export function StatusIndicatorGlyph({
     <span
       className={classes}
       data-status-skin={activeSkin}
+      ref={kind === "working" ? watchWorkingGlyph : undefined}
       data-status-kind={kind}
       aria-hidden={decorative ? "true" : undefined}
       aria-label={decorative ? undefined : resolvedLabel}

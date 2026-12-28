@@ -1,6 +1,6 @@
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import * as ReactNative from "react-native";
-import { Animated, AppState, Dimensions, Easing, Image, Linking, Modal, PanResponder, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Animated, AppState, Dimensions, Easing, Image, Linking, Modal, PanResponder, Pressable, ScrollView, StyleSheet, TextInput, View, type ViewProps } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -16,12 +16,15 @@ import {
   type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
+import { resolvePortalRotateTransform } from "../lib/portalRotateTransform";
 import { MobilePortalFreezeWatch, MobilePortalInputWatch, type MobileFreezeBannerState } from "../lib/portalFreezeWatch";
 import {
   MobileFastReprobeScheduler, computeMobileZoomScale, enforceMobileRoutePreferenceOnActiveLink,
   evictMobileDirectLinkForBypass, mobileRouteMemory,
 } from "../lib/routeMemory";
 import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
+import { MobileAiCursorOverlay as MobileAiCursorOverlayView, type MobileAiCursorOverlayProps } from "./MobileAiCursorOverlay";
+import { computeMobileContainedBox, mapMobileContainedTap, stepMobileTrackpadCursor } from "../lib/portalCursorMath";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import {
@@ -56,7 +59,10 @@ import { friendlyError } from "../lib/session";
 import { useLive, useSettings, type MobilePortalControlMode } from "../lib/store";
 import {
   MOBILE_TRACKPAD_HINT_COPY,
+  buildMobileKeyOrTextInput,
+  mergeMobilePortalItemPatch,
   normalizeMobilePortalControlMode,
+  reconcileMobilePortalSelection,
   resolveMobilePortalBannerState,
   resolveMobilePortalControlState,
   shouldShowMobileTrackpadHint,
@@ -1005,6 +1011,34 @@ export function isFreshAiCursor(
   return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
 }
 
+function MobileAiCursorOverlay({
+  cursor,
+  ownership,
+  persistWhileWorking = true,
+  ...rest
+}: MobileAiCursorOverlayProps) {
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (persistWhileWorking || !cursor || ownership !== "agentWorking") return;
+    const now = Date.now();
+    setNowTick(now);
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
+    return () => clearTimeout(timer);
+  }, [cursor?.at, ownership, persistWhileWorking]);
+
+  return (
+    <MobileAiCursorOverlayView
+      {...rest}
+      cursor={cursor}
+      ownership={ownership}
+      persistWhileWorking={persistWhileWorking}
+      nowTickOverride={nowTick}
+    />
+  );
+}
+
 export interface MobileCursorClockEntry {
   sig: string;
   normalizedAt: number;
@@ -1108,317 +1142,10 @@ export function isPortalVisibleForMobileAgent(
   return Boolean(item.computerUse && !item.agentKey);
 }
 
-function MobileAiCursorOverlay({
-  portalId,
-  cursor,
-  ownership,
-  boxW,
-  boxH,
-  imgW,
-  imgH,
-  zoom,
-  panOffsetX,
-  panOffsetY,
-  onActiveChange,
-  persistWhileWorking = true,
-}: {
-  portalId: string;
-  cursor?: BrowserCursorOverlay;
-  ownership?: string;
-  boxW: number;
-  boxH: number;
-  imgW?: number;
-  imgH?: number;
-  zoom: number;
-  panOffsetX: number;
-  panOffsetY: number;
-  onActiveChange?: (active: boolean) => void;
-  /** Keep the virtual cursor persistently rendered across thinking gaps while `ownership === "agentWorking"` (default `true`). */
-  persistWhileWorking?: boolean;
-}) {
-  const p = usePalette();
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [ripplePos, setRipplePos] = useState<{ x: number; y: number } | null>(null);
-
-  const animX = useRef(new Animated.Value(0)).current;
-  const animY = useRef(new Animated.Value(0)).current;
-  const opacityAnim = useRef(new Animated.Value(0)).current;
-  const pressScale = useRef(new Animated.Value(1)).current;
-  const ripple1Scale = useRef(new Animated.Value(0.35)).current;
-  const ripple1Opacity = useRef(new Animated.Value(0)).current;
-  const ripple2Scale = useRef(new Animated.Value(0.35)).current;
-  const ripple2Opacity = useRef(new Animated.Value(0)).current;
-
-  const hasMountedPosRef = useRef(false);
-  const lastPortalIdRef = useRef(portalId);
-  const lastRippleSigRef = useRef("");
-
-  useEffect(() => {
-    if (persistWhileWorking || !cursor || ownership !== "agentWorking") return;
-    const now = Date.now();
-    setNowTick(now);
-    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
-    if (remaining <= 0) return;
-    const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
-    return () => clearTimeout(timer);
-  }, [cursor?.at, ownership, persistWhileWorking]);
-
-  const visible = isFreshAiCursor(cursor, ownership, nowTick, persistWhileWorking) && boxW > 0 && boxH > 0;
-
-  useEffect(() => {
-    onActiveChange?.(visible);
-    return () => {
-      onActiveChange?.(false);
-    };
-  }, [onActiveChange, visible]);
-
-  const projected = useMemo(() => {
-    if (!visible || !cursor) return null;
-    const box = computeContainedBox(boxW, boxH, imgW, imgH);
-    const vw = Number.isFinite(cursor.viewportW) && cursor.viewportW > 0 ? cursor.viewportW : imgW || box.drawW;
-    const vh = Number.isFinite(cursor.viewportH) && cursor.viewportH > 0 ? cursor.viewportH : imgH || box.drawH;
-    const nx = Math.min(1, Math.max(0, cursor.x / Math.max(1, vw)));
-    const ny = Math.min(1, Math.max(0, cursor.y / Math.max(1, vh)));
-    const rawX = boxW / 2 + panOffsetX + (box.drawX + nx * box.drawW - boxW / 2) * zoom;
-    const rawY = boxH / 2 + panOffsetY + (box.drawY + ny * box.drawH - boxH / 2) * zoom;
-    const x = Math.min(boxW, Math.max(0, rawX));
-    const y = Math.min(boxH, Math.max(0, rawY));
-
-    let targetBox: { left: number; top: number; width: number; height: number } | undefined;
-    if (
-      cursor.box &&
-      Number.isFinite(cursor.box.x) &&
-      Number.isFinite(cursor.box.y) &&
-      Number.isFinite(cursor.box.width) &&
-      Number.isFinite(cursor.box.height) &&
-      cursor.box.width > 0 &&
-      cursor.box.height > 0
-    ) {
-      const bx0 = Math.min(1, Math.max(0, cursor.box.x / Math.max(1, vw)));
-      const by0 = Math.min(1, Math.max(0, cursor.box.y / Math.max(1, vh)));
-      const bx1 = Math.min(1, Math.max(0, (cursor.box.x + cursor.box.width) / Math.max(1, vw)));
-      const by1 = Math.min(1, Math.max(0, (cursor.box.y + cursor.box.height) / Math.max(1, vh)));
-      const left = boxW / 2 + panOffsetX + (box.drawX + bx0 * box.drawW - boxW / 2) * zoom;
-      const top = boxH / 2 + panOffsetY + (box.drawY + by0 * box.drawH - boxH / 2) * zoom;
-      const right = boxW / 2 + panOffsetX + (box.drawX + bx1 * box.drawW - boxW / 2) * zoom;
-      const bottom = boxH / 2 + panOffsetY + (box.drawY + by1 * box.drawH - boxH / 2) * zoom;
-      targetBox = {
-        left: Math.max(0, left),
-        top: Math.max(0, top),
-        width: Math.max(8, Math.min(boxW, right) - Math.max(0, left)),
-        height: Math.max(8, Math.min(boxH, bottom) - Math.max(0, top)),
-      };
-    }
-
-    return {
-      x,
-      y,
-      opKind: classifyMobileCursorOp(cursor.op),
-      label: sanitizeCursorLabel(cursor.label),
-      targetBox,
-    };
-  }, [boxH, boxW, cursor, imgH, imgW, panOffsetX, panOffsetY, visible, zoom]);
-
-  useEffect(() => {
-    if (lastPortalIdRef.current !== portalId) {
-      lastPortalIdRef.current = portalId;
-      hasMountedPosRef.current = false;
-      lastRippleSigRef.current = "";
-      setRipplePos(null);
-    }
-    if (!visible || !projected || !cursor) {
-      hasMountedPosRef.current = false;
-      opacityAnim.setValue(0);
-      ripple1Opacity.setValue(0);
-      ripple2Opacity.setValue(0);
-      setRipplePos(null);
-      return;
-    }
-
-    if (!hasMountedPosRef.current) {
-      hasMountedPosRef.current = true;
-      animX.setValue(projected.x);
-      animY.setValue(projected.y);
-      Animated.timing(opacityAnim, {
-        toValue: 1,
-        duration: 130,
-        easing: Easing.out(Easing.quad),
-        useNativeDriver: true,
-      }).start();
-    } else {
-      Animated.parallel([
-        Animated.timing(animX, {
-          toValue: projected.x,
-          duration: 190,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.timing(animY, {
-          toValue: projected.y,
-          duration: 190,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-      ]).start();
-    }
-
-    if (projected.opKind === "click" || projected.opKind === "dblclick") {
-      const sig = `${portalId}:${cursor.at}:${projected.opKind}`;
-      if (lastRippleSigRef.current !== sig) {
-        lastRippleSigRef.current = sig;
-        setRipplePos({ x: projected.x, y: projected.y });
-
-        pressScale.setValue(1);
-        Animated.sequence([
-          Animated.timing(pressScale, { toValue: 0.84, duration: 75, easing: Easing.out(Easing.quad), useNativeDriver: true }),
-          Animated.timing(pressScale, { toValue: 1, duration: 135, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
-        ]).start();
-
-        ripple1Scale.setValue(0.35);
-        ripple1Opacity.setValue(0.88);
-        Animated.parallel([
-          Animated.timing(ripple1Scale, { toValue: 1.85, duration: 430, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
-          Animated.timing(ripple1Opacity, { toValue: 0, duration: 430, easing: Easing.out(Easing.quad), useNativeDriver: true }),
-        ]).start();
-
-        if (projected.opKind === "dblclick") {
-          ripple2Scale.setValue(0.35);
-          ripple2Opacity.setValue(0);
-          Animated.sequence([
-            Animated.delay(110),
-            Animated.parallel([
-              Animated.timing(ripple2Scale, { toValue: 2.05, duration: 440, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
-              Animated.sequence([
-                Animated.timing(ripple2Opacity, { toValue: 0.8, duration: 40, useNativeDriver: true }),
-                Animated.timing(ripple2Opacity, { toValue: 0, duration: 400, easing: Easing.out(Easing.quad), useNativeDriver: true }),
-              ]),
-            ]),
-          ]).start();
-        }
-      }
-    }
-  }, [
-    animX,
-    animY,
-    cursor,
-    opacityAnim,
-    portalId,
-    pressScale,
-    projected,
-    ripple1Opacity,
-    ripple1Scale,
-    ripple2Opacity,
-    ripple2Scale,
-    visible,
-  ]);
-
-  if (!visible || !projected || ownership !== "agentWorking") return null;
-
-  const flipPillLeft = projected.x > boxW - 116;
-
-  return (
-    <View pointerEvents="none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, overflow: "hidden" }}>
-      {projected.targetBox ? (
-        <View
-          style={{
-            position: "absolute",
-            left: projected.targetBox.left,
-            top: projected.targetBox.top,
-            width: projected.targetBox.width,
-            height: projected.targetBox.height,
-            borderRadius: 6,
-            borderWidth: 1.5,
-            borderColor: p.primary,
-            backgroundColor: p.accentContainer,
-            opacity: 0.24,
-          }}
-        />
-      ) : null}
-
-      {ripplePos ? (
-        <>
-          <Animated.View
-            style={{
-              position: "absolute",
-              left: ripplePos.x - 18,
-              top: ripplePos.y - 18,
-              width: 36,
-              height: 36,
-              borderRadius: 18,
-              borderWidth: 2,
-              borderColor: p.primary,
-              backgroundColor: p.accentContainer,
-              opacity: ripple1Opacity,
-              transform: [{ scale: ripple1Scale }],
-            }}
-          />
-          <Animated.View
-            style={{
-              position: "absolute",
-              left: ripplePos.x - 18,
-              top: ripplePos.y - 18,
-              width: 36,
-              height: 36,
-              borderRadius: 18,
-              borderWidth: 1.5,
-              borderColor: p.accentText,
-              opacity: ripple2Opacity,
-              transform: [{ scale: ripple2Scale }],
-            }}
-          />
-        </>
-      ) : null}
-
-      <Animated.View
-        style={{
-          position: "absolute",
-          left: 0,
-          top: 0,
-          opacity: opacityAnim,
-          transform: [{ translateX: animX }, { translateY: animY }],
-        }}
-      >
-        <Animated.View
-          style={{
-            marginLeft: -2.5,
-            marginTop: -1.8,
-            transform: [{ scale: pressScale }],
-          }}
-        >
-          <Svg width={20} height={22} viewBox="0 0 20 22" fill="none">
-            <Path
-              d="M2.5 1.8L17.4 10.6L10.3 12.1L7.3 19.2L2.5 1.8Z"
-              fill={p.primary}
-              stroke={p.surface}
-              strokeWidth={1.6}
-              strokeLinejoin="round"
-            />
-          </Svg>
-        </Animated.View>
-        {projected.label ? (
-          <View
-            style={{
-              position: "absolute",
-              top: 18,
-              ...(flipPillLeft ? { right: 6 } : { left: 14 }),
-              maxWidth: 112,
-              paddingHorizontal: 7,
-              paddingVertical: 2,
-              borderRadius: radius.pill,
-              backgroundColor: p.primary,
-              borderWidth: 1,
-              borderColor: p.surface,
-            }}
-          >
-            <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
-              {projected.label}
-            </Text>
-          </View>
-        ) : null}
-      </Animated.View>
-    </View>
-  );
-}
+const SafeKeyboardAvoidingView: ComponentType<ViewProps & { behavior?: "padding" | "height" | "position" }> =
+  (ReactNative as unknown as { KeyboardAvoidingView?: ComponentType<ViewProps & { behavior?: "padding" | "height" | "position" }> }).KeyboardAvoidingView ?? View;
+const IS_IOS_PLATFORM =
+  (ReactNative as unknown as { Platform?: { OS?: string } }).Platform?.OS === "ios";
 
 function egoPhaseText(phase?: string): string {
   switch (phase) {
@@ -1441,63 +1168,11 @@ function computeContainedBox(boxW: number, boxH: number, imgW?: number, imgH?: n
   drawW: number;
   drawH: number;
 } {
-  if (boxW <= 0 || boxH <= 0) return { drawX: 0, drawY: 0, drawW: 1, drawH: 1 };
-  let drawX = 0;
-  let drawY = 0;
-  let drawW = boxW;
-  let drawH = boxH;
-  if (imgW && imgH && imgW > 0 && imgH > 0) {
-    const imgAspect = imgW / imgH;
-    const boxAspect = boxW / boxH;
-    if (boxAspect > imgAspect) {
-      drawH = boxH;
-      drawW = boxH * imgAspect;
-      drawX = (boxW - drawW) / 2;
-    } else {
-      drawW = boxW;
-      drawH = boxW / imgAspect;
-      drawY = (boxH - drawH) / 2;
-    }
-  }
-  return { drawX, drawY, drawW: Math.max(1, drawW), drawH: Math.max(1, drawH) };
+  return computeMobileContainedBox(boxW, boxH, imgW, imgH);
 }
 
-function mapContainedTap(opts: {
-  locationX: number;
-  locationY: number;
-  boxW: number;
-  boxH: number;
-  imgW?: number;
-  imgH?: number;
-  zoom?: number;
-  panX?: number;
-  panY?: number;
-}): { nx: number; ny: number } {
-  const { locationX, locationY, boxW, boxH, imgW, imgH, zoom = 1, panX = 0, panY = 0 } = opts;
-  const { drawX, drawY, drawW, drawH } = computeContainedBox(boxW, boxH, imgW, imgH);
-  const z = Math.max(1, zoom);
-  const ux = (locationX - boxW / 2 - panX) / z + boxW / 2;
-  const uy = (locationY - boxH / 2 - panY) / z + boxH / 2;
-  return {
-    nx: Math.min(1, Math.max(0, (ux - drawX) / drawW)),
-    ny: Math.min(1, Math.max(0, (uy - drawY) / drawH)),
-  };
-}
-
-function stepMobileCursor(
-  cur: { nx: number; ny: number },
-  dx: number,
-  dy: number,
-  boxW: number,
-  boxH: number,
-): { nx: number; ny: number } {
-  const speed = Math.hypot(dx, dy);
-  const gain = speed > 14 ? 1.85 : speed > 5 ? 1.35 : 1.05;
-  return {
-    nx: Math.min(1, Math.max(0, cur.nx + (dx * gain) / Math.max(180, boxW))),
-    ny: Math.min(1, Math.max(0, cur.ny + (dy * gain) / Math.max(140, boxH))),
-  };
-}
+export const mapContainedTap = mapMobileContainedTap;
+export const stepMobileCursor = stepMobileTrackpadCursor;
 
 const unsupportedPortalHosts = new Map<string, string>();
 
@@ -1795,6 +1470,8 @@ function MobilePortalModalContent({
   }, [savedControlMode]);
   const [presetId, setPresetId] = useState<MobilePortalPreset["id"]>(DEFAULT_MOBILE_PORTAL_PRESET_ID);
   const [sharpHoldActive, setSharpHoldActive] = useState(false);
+  const sharpHoldActiveRef = useRef(sharpHoldActive);
+  sharpHoldActiveRef.current = sharpHoldActive;
   const [zoomMode, setZoomMode] = useState<PortalMobileZoomMode>("fit");
   const [hideRemoteCursor, setHideRemoteCursor] = useState(false);
   const [routePref, setRoutePref] = useState<DirectRoutePreference>(() => mobileRouteMemory.getRoutePreference());
@@ -1835,13 +1512,18 @@ function MobilePortalModalContent({
   const previewLoadAbortRef = useRef<AbortController | null>(null);
   const lastRawCursorByKeyRef = useRef<Map<string, MobileCursorClockEntry>>(new Map());
   const autoOpenedForRef = useRef<string | null>(null);
+  const appliedInitialIdRef = useRef<string | null>(null);
+  const pendingOpenedIdRef = useRef<string | null>(null);
   const gestureClassifierRef = useRef<PortalGestureClassifier>(new PortalGestureClassifier());
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastWheelSentAtRef = useRef(0);
   const pendingWheelDeltaYRef = useRef(0);
+  const lastWheelMidRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
 
   const resetViewport = useCallback(() => {
     const next = gestureClassifierRef.current.setViewport(INITIAL_VIEWPORT);
+    setZoomMode("fit");
     setViewport(next);
   }, []);
 
@@ -1860,10 +1542,24 @@ function MobilePortalModalContent({
   }, []);
 
   useEffect(() => {
-    if (!visible) return;
-    if (initialItem) setSelectedId(initialItem.id);
-    else if (!selectedId || !items.some((x) => x.id === selectedId)) setSelectedId(items[0]?.id ?? null);
-  }, [initialItem, items, selectedId, visible]);
+    if (!visible) {
+      appliedInitialIdRef.current = null;
+      pendingOpenedIdRef.current = null;
+      return;
+    }
+    const nextSel = reconcileMobilePortalSelection({
+      items,
+      selectedId,
+      initialItemId: initialItem?.id ?? null,
+      appliedInitialId: appliedInitialIdRef.current,
+      pendingOpenedId: pendingOpenedIdRef.current,
+    });
+    appliedInitialIdRef.current = nextSel.nextAppliedInitialId;
+    pendingOpenedIdRef.current = nextSel.nextPendingOpenedId;
+    if (nextSel.nextSelectedId !== selectedId) {
+      setSelectedId(nextSel.nextSelectedId);
+    }
+  }, [initialItem?.id, items, selectedId, visible]);
 
   useEffect(() => {
     if (!visible || !deviceId) return;
@@ -1894,7 +1590,11 @@ function MobilePortalModalContent({
         if (autoOpenScreen && autoOpenedForRef.current !== openKey) {
           autoOpenedForRef.current = openKey;
           const existingScreen = listed.find(
-            (it) => it.kind === "window" && (it.windowId || DIRECT_REMOTE_DESKTOP_WINDOW_ID) === targetWindowId && !it.agentKey,
+            (it) =>
+              it.kind === "window" &&
+              (it.windowId || DIRECT_REMOTE_DESKTOP_WINDOW_ID) === targetWindowId &&
+              !it.agentKey &&
+              !it.computerUse,
           );
           if (existingScreen) {
             setSelectedId(existingScreen.id);
@@ -1959,7 +1659,7 @@ function MobilePortalModalContent({
   }, [autoOpenScreen, deviceId, hostName, initialWindowId, onChanged, propItems, visible]);
 
   const baseActive = items.find((x) => x.id === selectedId) ?? items[0] ?? null;
-  const active = baseActive && itemPatch && itemPatch.id === baseActive.id ? itemPatch : baseActive;
+  const active = mergeMobilePortalItemPatch(baseActive, itemPatch);
 
   const activePreset = MOBILE_PRESETS.find((x) => x.id === presetId) ?? MOBILE_PRESETS[0]!;
   const presetRef = useRef<MobilePortalPreset>(activePreset);
@@ -2029,11 +1729,11 @@ function MobilePortalModalContent({
     const reqDeviceId = deviceId;
     const reqPortalId = active.id;
     try {
-      const cfg = presetRef.current;
+      const cfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       const res = await call(
         reqDeviceId,
         "portal.frame",
-        { portalId: reqPortalId, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
+        { portalId: reqPortalId, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: !hideRemoteCursorRef.current },
         PORTAL_FRAME_CAPTURE_TIMEOUT_MS,
       );
       if (
@@ -2051,11 +1751,12 @@ function MobilePortalModalContent({
         return;
       }
       if (res.item && res.item.id === reqPortalId) {
-        setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
+        setItemPatch((prev) =>
+          mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)),
+        );
       }
       if (res.frame && res.frame.portalId === reqPortalId && (res.frame.data || res.frame.rawBytes?.byteLength)) {
         lastFrameRef.current = res.frame;
-        frameSizeRef.current = { width: res.frame.width, height: res.frame.height };
         stageRef.current?.pushFrame(res.frame);
       }
     } catch (e) {
@@ -2102,10 +1803,15 @@ function MobilePortalModalContent({
   }, [active?.id, active?.kind, recomputeMetrics, visible]);
 
   useEffect(() => {
+    if (visible && active?.url !== undefined) {
+      setUrlInput(active.url ?? "");
+    }
+  }, [active?.id, active?.url, visible]);
+
+  useEffect(() => {
     if (!visible || !active || !deviceId) return;
     setErr(null);
     setItemPatch(null);
-    setUrlInput(active.url ?? "");
     if (active.kind !== "browser" && active.kind !== "window") {
       stageRef.current?.reset();
       setHasFrame(false);
@@ -2141,8 +1847,7 @@ function MobilePortalModalContent({
     const capture = () => {
       if (capturing || !alive) return;
       capturing = true;
-      // Always read the latest presetRef so idle tail repairs never revert to the initial preset.
-      const latestCfg = presetRef.current;
+      const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       void call(
         deviceId,
         "portal.frame",
@@ -2151,7 +1856,11 @@ function MobilePortalModalContent({
       )
         .then((res) => {
           if (!alive) return;
-          if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
+          if (res.item) {
+            setItemPatch((prev) =>
+              mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)),
+            );
+          }
           if (
             res.frame &&
             res.frame.portalId === active.id &&
@@ -2159,7 +1868,6 @@ function MobilePortalModalContent({
             progress.accept(res.frame.seq)
           ) {
             lastFrameRef.current = res.frame;
-            frameSizeRef.current = { width: res.frame.width, height: res.frame.height };
             stageRef.current?.pushFrame(res.frame);
           }
         })
@@ -2171,7 +1879,7 @@ function MobilePortalModalContent({
     capture();
 
     const buildStreamParams = () => {
-      const latestCfg = presetRef.current;
+      const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       return {
         portalId: active.id, fps: latestCfg.fps, maxWidth: latestCfg.maxWidth, quality: latestCfg.quality,
         showCursor: !hideRemoteCursorRef.current, binaryFrames: true,
@@ -2218,7 +1926,9 @@ function MobilePortalModalContent({
           if (ev.action === "opened" || ev.action === "closed") {
             lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`); lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
           }
-          setItemPatch(normalizeIncomingPortalItemCursor(ev.item, lastRawCursorByKeyRef.current));
+          setItemPatch((prev) =>
+            mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(ev.item!, lastRawCursorByKeyRef.current)),
+          );
         } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
           fw.recordHeartbeat();
           setHeartbeat(ev as PortalHeartbeatPayload);
@@ -2227,7 +1937,7 @@ function MobilePortalModalContent({
           const f = ev as PortalFramePayload;
           fw.recordPacketReceived();
           if (!progress.accept(f.seq)) return;
-          lastFrameRef.current = f; frameSizeRef.current = { width: f.width, height: f.height };
+          lastFrameRef.current = f;
           stageRef.current?.pushFrame(f);
         }
       },
@@ -2238,7 +1948,7 @@ function MobilePortalModalContent({
       freezeWatchRef.current = null; inputWatchRef.current = null; setFreezeBanner(null);
       ackSinkRef.current = null; streamSubRef.current = null; unsub();
     };
-  }, [active?.id, active?.kind, active?.url, deviceId, visible]);
+  }, [active?.id, active?.kind, deviceId, visible]);
 
   const loadPreviewFile = useCallback(
     async (relOrAbs: string) => {
@@ -2363,6 +2073,8 @@ function MobilePortalModalContent({
         if (propItems === undefined) {
           const norm = normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current);
           setHostItems((prev) => [norm, ...prev.filter((x) => x.id !== norm.id)]);
+        } else {
+          pendingOpenedIdRef.current = res.item.id;
         }
         setSelectedId(res.item.id);
         setMoreSheetOpen(false);
@@ -2405,7 +2117,8 @@ function MobilePortalModalContent({
         if (!base.computerUse) return base;
         return {
           ...base,
-          computerUse: { ...base.computerUse, ownership: res.ownership, cursor: undefined },
+          updatedAt: Date.now(),
+          computerUse: { ...base.computerUse, ownership: res.ownership, handoffReason: undefined, cursor: undefined },
         };
       });
       if (controlMode === "view") {
@@ -2422,7 +2135,8 @@ function MobilePortalModalContent({
 
   const handleCuResume = useCallback(async () => {
     const cu = active?.computerUse;
-    if (!active || !deviceId || !cu || cuActionBusy || cu.ownership !== "user") return;
+    if (!active || !deviceId || !cu || cuActionBusy) return;
+    if (cu.ownership !== "user" && cu.ownership !== "agentHandoff") return;
     setCuActionBusy("resume");
     setErr(null);
     try {
@@ -2432,7 +2146,8 @@ function MobilePortalModalContent({
         if (!base.computerUse) return base;
         return {
           ...base,
-          computerUse: { ...base.computerUse, ownership: res.ownership },
+          updatedAt: Date.now(),
+          computerUse: { ...base.computerUse, ownership: res.ownership, handoffReason: undefined },
         };
       });
       setStatusNotice("已交还 AI 继续执行");
@@ -2456,6 +2171,7 @@ function MobilePortalModalContent({
         if (!base.computerUse) return base;
         return {
           ...base,
+          updatedAt: Date.now(),
           computerUse: {
             ...base.computerUse,
             ownership: res.ownership ?? "stoppedByPerson",
@@ -2549,20 +2265,22 @@ function MobilePortalModalContent({
 
   const readOnlySpace = Boolean(active?.egoSpace && (!active.canInteract || active.egoSpace.pagePreview));
   const cuOwnedByUser = !active?.computerUse || active.computerUse.ownership === "user";
+  const cuPlatform = active?.computerUse?.platform ?? null;
   const inputBanner = useMemo(
-    () => resolveMobilePortalBannerState(caps, active?.kind ?? null),
-    [active?.kind, caps],
+    () => resolveMobilePortalBannerState(caps, active?.kind ?? null, cuPlatform),
+    [active?.kind, caps, cuPlatform],
   );
   const portalControlState = useMemo(
     () =>
       resolveMobilePortalControlState({
         caps,
         activeKind: active?.kind ?? null,
+        computerUsePlatform: cuPlatform,
         preferredMode: controlMode,
         readOnlySpace,
         cuOwnedByUser,
       }),
-    [active?.kind, caps, controlMode, cuOwnedByUser, readOnlySpace],
+    [active?.kind, caps, controlMode, cuOwnedByUser, cuPlatform, readOnlySpace],
   );
   const cuInteractive = portalControlState.canInteract;
   const effectiveControlMode: MobilePortalControlMode = portalControlState.effectiveMode;
@@ -2678,9 +2396,9 @@ function MobilePortalModalContent({
       });
     };
 
-    const resolveTargetNxNy = (x: number, y: number): { nx: number; ny: number } => {
+    const resolveTargetNxNy = (x: number, y: number): { nx: number; ny: number; inside: boolean } => {
       if (controlModeRef.current === "trackpad") {
-        return cursorRef.current;
+        return { ...cursorRef.current, inside: true };
       }
       const geom = stageGeomRef.current;
       const vp = viewportRef.current;
@@ -2698,9 +2416,17 @@ function MobilePortalModalContent({
       });
     };
 
+    const stepTrackpadRelative = (dx: number, dy: number): { nx: number; ny: number } => {
+      const geom = stageGeomRef.current;
+      const fs = frameSizeRef.current;
+      const box = computeContainedBox(geom.width, geom.height, fs.width, fs.height);
+      return stepMobileCursor(cursorRef.current, dx, dy, box.drawW, box.drawH, viewportRef.current.zoom);
+    };
+
     const emitWheel = (deltaY: number, x: number, y: number) => {
       if (controlModeRef.current === "view") return;
       pendingWheelDeltaYRef.current += deltaY;
+      lastWheelMidRef.current = { x, y };
       const now = Date.now();
       if (now - lastWheelSentAtRef.current < WHEEL_FLUSH_INTERVAL_MS) return;
       const dy = pendingWheelDeltaYRef.current;
@@ -2742,8 +2468,9 @@ function MobilePortalModalContent({
             const lp = gestureClassifierRef.current.checkLongPress(Date.now());
             if (lp.kind === "drag_start") {
               const pt = resolveTargetNxNy(lp.x, lp.y);
-              cursorRef.current = pt;
-              setCursorNxNy(pt);
+              if (!pt.inside) return;
+              cursorRef.current = { nx: pt.nx, ny: pt.ny };
+              setCursorNxNy({ nx: pt.nx, ny: pt.ny });
               setLongPressDragging(true);
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
               void sendInputRef.current({
@@ -2797,8 +2524,9 @@ function MobilePortalModalContent({
             clearLongPressTimer();
             if (controlModeRef.current === "view") break;
             const pt = resolveTargetNxNy(decision.x, decision.y);
-            cursorRef.current = pt;
-            setCursorNxNy(pt);
+            if (!pt.inside) break;
+            cursorRef.current = { nx: pt.nx, ny: pt.ny };
+            setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             setLongPressDragging(true);
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
             void sendInputRef.current({
@@ -2814,16 +2542,10 @@ function MobilePortalModalContent({
             if (controlModeRef.current === "view") break;
             const next =
               controlModeRef.current === "trackpad"
-                ? stepMobileCursor(
-                    cursorRef.current,
-                    decision.dx,
-                    decision.dy,
-                    stageGeomRef.current.width,
-                    stageGeomRef.current.height,
-                  )
+                ? stepTrackpadRelative(decision.dx, decision.dy)
                 : resolveTargetNxNy(decision.x, decision.y);
-            cursorRef.current = next;
-            setCursorNxNy(next);
+            cursorRef.current = { nx: next.nx, ny: next.ny };
+            setCursorNxNy({ nx: next.nx, ny: next.ny });
             pendingMoveRef.current = { action: "drag", nx: next.nx, ny: next.ny };
             flushTrackpadMoveRef.current();
             break;
@@ -2837,13 +2559,7 @@ function MobilePortalModalContent({
           }
           case "move": {
             if (controlModeRef.current === "trackpad") {
-              const next = stepMobileCursor(
-                cursorRef.current,
-                decision.dx,
-                decision.dy,
-                stageGeomRef.current.width,
-                stageGeomRef.current.height,
-              );
+              const next = stepTrackpadRelative(decision.dx, decision.dy);
               cursorRef.current = next;
               setCursorNxNy(next);
               pendingMoveRef.current = {
@@ -2851,6 +2567,13 @@ function MobilePortalModalContent({
                 nx: next.nx,
                 ny: next.ny,
               };
+              flushTrackpadMoveRef.current();
+            } else if (controlModeRef.current === "touch" && dragLockRef.current) {
+              const next = resolveTargetNxNy(decision.x, decision.y);
+              if (!next.inside) break;
+              cursorRef.current = { nx: next.nx, ny: next.ny };
+              setCursorNxNy({ nx: next.nx, ny: next.ny });
+              pendingMoveRef.current = { action: "drag", nx: next.nx, ny: next.ny };
               flushTrackpadMoveRef.current();
             }
             break;
@@ -2865,10 +2588,13 @@ function MobilePortalModalContent({
         if (pendingWheelDeltaYRef.current !== 0 && controlModeRef.current !== "view") {
           const dy = pendingWheelDeltaYRef.current;
           pendingWheelDeltaYRef.current = 0;
+          const mid = lastWheelMidRef.current;
+          lastWheelMidRef.current = null;
+          const pt = mid ? resolveTargetNxNy(mid.x, mid.y) : cursorRef.current;
           void sendInputRef.current({
             type: "wheel",
-            nx: cursorRef.current.nx,
-            ny: cursorRef.current.ny,
+            nx: pt.nx,
+            ny: pt.ny,
             deltaX: 0,
             deltaY: dy,
           });
@@ -2889,8 +2615,9 @@ function MobilePortalModalContent({
         if (decision.kind === "right_click") {
           if (controlModeRef.current !== "view") {
             const pt = resolveTargetNxNy(decision.x, decision.y);
-            cursorRef.current = pt;
-            setCursorNxNy(pt);
+            if (!pt.inside) return;
+            cursorRef.current = { nx: pt.nx, ny: pt.ny };
+            setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             const mods = latchedModsRef.current;
             void sendInputRef.current({
               type: "pointer",
@@ -2908,12 +2635,21 @@ function MobilePortalModalContent({
           if (controlModeRef.current !== "view") {
             pendingMoveRef.current = null;
             const pt = resolveTargetNxNy(decision.x, decision.y);
-            cursorRef.current = pt;
-            setCursorNxNy(pt);
+            if (!pt.inside) return;
+            const nowMs = Date.now();
+            const prevTap = lastTapRef.current;
+            const isDoubleTap = Boolean(
+              prevTap &&
+                nowMs - prevTap.at <= 280 &&
+                Math.hypot(decision.x - prevTap.x, decision.y - prevTap.y) <= 18,
+            );
+            lastTapRef.current = isDoubleTap ? null : { at: nowMs, x: decision.x, y: decision.y };
+            cursorRef.current = { nx: pt.nx, ny: pt.ny };
+            setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             const mods = latchedModsRef.current;
             void sendInputRef.current({
               type: "pointer",
-              action: "click",
+              action: isDoubleTap ? "dblclick" : "click",
               nx: pt.nx,
               ny: pt.ny,
               button: "left",
@@ -2954,7 +2690,8 @@ function MobilePortalModalContent({
     stageGeom.width / 2 + panOffsetX + (containedBox.drawX + cursorNxNy.nx * containedBox.drawW - stageGeom.width / 2) * zoom;
   const cursorBoxY =
     stageGeom.height / 2 + panOffsetY + (containedBox.drawY + cursorNxNy.ny * containedBox.drawH - stageGeom.height / 2) * zoom;
-  const isRemoteMac = caps?.sessionType === "macos" || host?.platform === "darwin";
+  const isAndroidCu = active?.computerUse?.platform === "android";
+  const isRemoteMac = !isAndroidCu && (caps?.sessionType === "macos" || host?.platform === "darwin");
   const primaryCopyMod = isRemoteMac ? ["meta"] : ["ctrl"];
   const transport = getDirectTransportInfo(deviceId);
   const effectiveRtt = transport.rttMs ?? (typeof relayRttMs === "number" ? relayRttMs : null);
@@ -3005,7 +2742,11 @@ function MobilePortalModalContent({
 
   const handleSelectZoomMode = (mode: PortalMobileZoomMode) => {
     setZoomMode(mode);
-    const nextZoom = computeMobileZoomScale(mode, frameDims, boxSize);
+    const logicalFrame = {
+      width: active?.logicalWidth ?? frameDims.width,
+      height: active?.logicalHeight ?? frameDims.height,
+    };
+    const nextZoom = computeMobileZoomScale(mode, logicalFrame, stageGeom);
     const clamped = gestureClassifierRef.current.setViewport({ zoom: nextZoom, panX: 0, panY: 0 });
     viewportRef.current = clamped; setViewport(clamped);
   };
@@ -3037,10 +2778,13 @@ function MobilePortalModalContent({
     return () => sched.stop();
   }, [deviceId, routePref, transport.isDirect, visible]);
   const sendTypedText = (appendEnter = false) => {
-    if (!canSendMobilePortalInput(active, { type: "text" })) return;
-    const txt = textInput; if (!txt) return;
+    const payload = buildMobileKeyOrTextInput(textInput, latchedMods);
+    if (!payload || !canSendMobilePortalInput(active, payload)) return;
     setTextInput("");
-    void sendInput({ type: "text", text: txt }).then(() => { if (appendEnter) void sendInput({ type: "key", key: "Enter", action: "press" }); });
+    if (payload.type === "key" && latchedMods.length) setLatchedMods([]);
+    void sendInput(payload).then(() => {
+      if (appendEnter) void sendInput({ type: "key", key: "Enter", action: "press" });
+    });
   };
 
   const renderRemoteStageSurface = (isFull: boolean) => {
@@ -3070,12 +2814,13 @@ function MobilePortalModalContent({
             height: stageGeom.height,
             position: "relative",
             overflow: "hidden",
-            transform: rotated ? [{ rotate: "90deg" }] : undefined,
+            transform: resolvePortalRotateTransform(rotated),
           }}
         >
           <PortalFrameStage key={surfaceEpoch} ref={stageRef} deviceId={deviceId} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onAckFrame={handleStageAckFrame} onFrameVisualReady={handleStageVisualReady} />
           {hasFrame && active ? (
             <MobileAiCursorOverlay
+              palette={p}
               portalId={active.id}
               cursor={activeAiCursor}
               ownership={activeAiOwnership}
@@ -3088,6 +2833,11 @@ function MobilePortalModalContent({
               panOffsetY={panOffsetY}
               onActiveChange={setAiCursorActive}
               persistWhileWorking
+              classifyOp={classifyMobileCursorOp}
+              sanitizeLabel={sanitizeCursorLabel}
+              isFreshCursor={isFreshAiCursor}
+              labelFontFamily={fonts.bodyBold}
+              pillRadius={radius.pill}
             />
           ) : null}
           {hasFrame && effectiveControlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
@@ -3217,7 +2967,21 @@ function MobilePortalModalContent({
       sharpHoldActive={sharpHoldActive} onToggleSharpHold={handleToggleSharpHold}
       routePreference={routePref} onSelectRoutePreference={handleSelectRoutePref}
       freezeBanner={freezeBanner}
-      onManualRebuild={() => { setSurfaceEpoch((e) => e + 1); stageRef.current?.reset(); void sendInput({ type: "config", keyframe: true }); }}
+      onManualRebuild={() => {
+        setFreezeBanner(null);
+        setSurfaceEpoch((e) => e + 1);
+        stageRef.current?.reset();
+        void sendInput({ type: "config", keyframe: true });
+        void fetchFrameOnce();
+      }}
+      isAndroidTarget={isAndroidCu}
+      cuSummary={activeCu ? `${cuPlatformModeLabel(activeCu)} · ${cuOwnershipLabel(activeCu.ownership)}` : null}
+      cuOwnership={activeCu?.ownership ?? null}
+      cuHandoffReason={activeCu?.consentPending ? `待授权 · ${activeCu.consentPending.app}` : activeCu?.handoffReason ?? null}
+      cuActionBusy={cuActionBusy}
+      onCuTakeover={() => void handleCuTakeover()}
+      onCuResume={() => void handleCuResume()}
+      onCuStop={() => void handleCuStop()}
     />
   );
 
@@ -3261,7 +3025,10 @@ function MobilePortalModalContent({
       }}
     >
       {showFullscreen ? (
-        <View style={{ flex: 1, backgroundColor: p.termBg }}>
+        <SafeKeyboardAvoidingView
+          behavior={IS_IOS_PLATFORM ? "padding" : undefined}
+          style={{ flex: 1, backgroundColor: p.termBg }}
+        >
           {renderRemoteStageSurface(true)}
 
           <View
@@ -3516,9 +3283,10 @@ function MobilePortalModalContent({
               </View>
             </View>
           ) : null}
-        </View>
+        </SafeKeyboardAvoidingView>
       ) : (
         <PageBackground>
+          <SafeKeyboardAvoidingView behavior={IS_IOS_PLATFORM ? "padding" : undefined} style={{ flex: 1 }}>
           {/* Clean Apple-grade Top Bar: Crisp Title + Truthful Transport Pill + Close */}
           <View
             style={{
@@ -3849,16 +3617,16 @@ function MobilePortalModalContent({
                         接管
                       </PocketButton>
                     ) : null}
-                    {activeCu.ownership === "user" ? (
+                    {activeCu.ownership === "user" || activeCu.ownership === "agentHandoff" ? (
                       <PocketButton
                         size="sm"
-                        variant="primary"
+                        variant={activeCu.ownership === "agentHandoff" ? "soft" : "primary"}
                         icon="play-circle-outline"
                         loading={cuActionBusy === "resume"}
                         disabled={cuActionBusy !== null}
                         onPress={() => void handleCuResume()}
                       >
-                        交还 AI
+                        {activeCu.ownership === "agentHandoff" ? "继续执行" : "交还 AI"}
                       </PocketButton>
                     ) : null}
                     {activeCu.ownership !== "stoppedByPerson" ? (
@@ -3872,7 +3640,11 @@ function MobilePortalModalContent({
                       >
                         停止
                       </PocketButton>
-                    ) : null}
+                    ) : (
+                      <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.error }}>
+                        已人工急停，需重新发起
+                      </Text>
+                    )}
                   </View>
                 </View>
               ) : null}
@@ -4581,6 +4353,7 @@ function MobilePortalModalContent({
               ) : null}
             </View>
           </PortalDrawerSheet>
+          </SafeKeyboardAvoidingView>
         </PageBackground>
       )}
     </Modal>

@@ -263,7 +263,7 @@ describe("v0.3.47-beta.1 Experimental H5 / HarmonyOS Mobile Web Parity", () => {
       );
       assert.match(expAgentsHtml, /data-testid="experimental-mobile-tabbar"/);
       assert.match(expAgentsHtml, /data-testid="experimental-sessions-hub-web"/);
-      assert.match(expAgentsHtml, /data-testid="mp-exp-badge-agents">4</);
+      assert.match(expAgentsHtml, /data-testid="mp-exp-badge-agents">2</);
 
       // Experimental mode: agent detail auto-hides tabbar (`no-tabs`)
       const expDetailHtml = renderWithToast(

@@ -1636,7 +1636,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           }}
         />
       ) : null}
-      <div className="v3-brand" data-tauri-drag-region="deep">
+      <div className={`v3-brand${collapsed && !canToggle ? " is-solo-search" : ""}`} data-tauri-drag-region="deep">
         {collapsed ? null : (
           <div className="v3-brand-name">
             <ProductBrandAvatar size={20} radius={5} testId="sidebar-product-brand-avatar" />

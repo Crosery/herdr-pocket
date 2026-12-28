@@ -14,7 +14,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
-  ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS,
   ASSISTANT_INITIAL_SYNC_LIMIT,
   ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEMORY_LIMITS,
@@ -192,7 +191,8 @@ import {
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
 import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
-import { createAcpBackedLlm } from "./acpLlmBridge.ts";
+import { AcpDeviceRouter, AcpRouteFailure, discoverAcpDefault, sameAcpOwner } from "./acpDeviceRouter.ts";
+import { createAcpBackedLlm, type AcpBackedLlmDeps } from "./acpLlmBridge.ts";
 import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
 import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
 import {
@@ -254,6 +254,7 @@ import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { desktopDestination, checkDesktopHost, desktopDecision } from "./computerUseTarget.ts";
 import { ASSISTANT_CU_AGENT_KEY, computerUseRecovery, describeOpenCuHost } from "./computerUse.ts";
 import { ProjectBotRuntime } from "./projectBotRuntime.ts";
+import { collabModels, type CollabTargets } from "./collabBotCrudTools.ts";
 import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 import {
   createDeltaBuffer,
@@ -312,7 +313,7 @@ import {
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
-import { evaluateToolSafetyBoundaryForTurn, createLlmSubagentRunner, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
+import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
@@ -389,11 +390,12 @@ export interface AssistantHost {
   /** Optional cached probed local engines for automatic backup failover selection. */
   acpHarnesses?(deviceId: string): readonly AcpHarnessInfoView[] | undefined;
   /** Optional lazy single-flight host probe when Auto failover is ON and cache is cold. */
-  resolveAcpHarnesses?(deviceId: string): Promise<readonly AcpHarnessInfoView[]>;
+  resolveAcpHarnesses?(deviceId: string, recheck?: boolean): Promise<readonly AcpHarnessInfoView[]>;
 }
 
 export interface AssistantOptions {
   store: Store;
+  collabTargets?: CollabTargets;
   sealer?: Sealer;
   host: AssistantHost;
   /** Shared sealed calendar & sources workspace store. */
@@ -795,10 +797,11 @@ export class Assistant {
   private executionMode: AssistantExecutionMode;
   private autoFailover: boolean;
   private acpConfig?: AssistantAcpConfig;
-  private readonly acpStreams = new Map<
-    string,
-    { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }
-  >();
+  private readonly acpStreams = new Map<string, { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }>();
+  private readonly registerAcpStream: NonNullable<AcpBackedLlmDeps["registerStream"]> = (streamId, deviceId, onEvent) => {
+    this.acpStreams.set(streamId, { deviceId, onEvent });
+    return () => { this.acpStreams.delete(streamId); };
+  };
   private readonly statefulAcpSessions = new Set<string>();
   /** Set when user explicitly switches ACP engine/model/mode so the next prompt clears stale hostd cooldown. */
   private acpCooldownResetPending = false;
@@ -858,12 +861,16 @@ export class Assistant {
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
+    const owner = { host: this.host, items: () => this.items };
     this.projectBots = new ProjectBotRuntime({
       store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm,
-      collaboration: { host: this.host, items: () => this.items, publishAnswer: item => this.put(item),
+      collaboration: { ...owner, publishAnswer: item => this.put(item),
         onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
-        runner: createLlmSubagentRunner(() => this.subLlm ?? this.llm, this.fiveLayer.vault) },
+        models: collabModels(this.host, { ...opts.collabTargets, vault: this.fiveLayer.vault, registerStream: this.registerAcpStream,
+          main: () => this.executionMode === "acp" && this.acpConfig?.harness
+            ? { acp: this.acpConfig, host: this.host.devices().find((d) => d.kind === "host" && d.online && (!this.acpConfig?.deviceId || d.id === this.acpConfig.deviceId)) } : { llm: this.llm ?? this.subLlm } }) },
     });
+    this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -1150,6 +1157,7 @@ export class Assistant {
       onAcpToolStep?: (step: AssistantTraceStep) => void;
       onSessionRotated?: (info: { harness: string; reason?: string }) => void;
       shouldDeferFallbackOnStaleTimeout?: () => boolean;
+      onResolved?: (device: Device, cfg: AssistantAcpConfig) => void;
     },
   ): Llm | undefined {
     const explicitConfig = opts?.acpConfigOverride;
@@ -1172,22 +1180,21 @@ export class Assistant {
       }
       return next;
     };
+    const route = new AcpDeviceRouter(this.host, !opts?.lightweight);
     return createAcpBackedLlm({
       sessionKey,
       timeoutMs: opts?.timeoutMs ?? (opts?.lightweight ? ACP_SUB_ASSISTANT_RPC_TIMEOUT_MS : ACP_PROMPT_RPC_TIMEOUT_MS),
       getAcpConfig: resolveConfig,
-      resolveHostDevice: () => this.resolveAcpHostDevice(),
+      resolveHostDevice: async (cfg, signal) => {
+        const destination = await route.resolve(cfg, signal);
+        if (destination && "id" in destination) opts?.onResolved?.(destination, cfg);
+        return destination;
+      },
+      currentOwner: (device, cfg) => route.valid(device, cfg, resolveConfig()),
       callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
       callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
         this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
-      registerStream: opts?.lightweight
-        ? undefined
-        : (streamId, deviceId, onEvent) => {
-            this.acpStreams.set(streamId, { deviceId, onEvent });
-            return () => {
-              this.acpStreams.delete(streamId);
-            };
-          },
+      registerStream: opts?.lightweight ? undefined : this.registerAcpStream,
       hasStatefulSession: opts?.lightweight
         ? undefined
         : (deviceId, sk, harness) => this.statefulAcpSessions.has(`${deviceId}:${sk}:${harness}`),
@@ -1211,7 +1218,7 @@ export class Assistant {
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
       isAutoFailoverEnabled: () => this.autoFailover,
       resolveAutoFallbacks: async (deviceId, primaryHarness) => {
-        const cached = this.host.acpHarnesses?.(deviceId);
+        const cached = route.directory(deviceId) ?? this.host.acpHarnesses?.(deviceId);
         const harnesses =
           cached && cached.length > 0
             ? cached
@@ -3231,7 +3238,7 @@ export class Assistant {
             ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
           },
         });
-        const failReply = formatUserFacingAssistantError(e, {
+        const failReply = e instanceof AcpRouteFailure ? e.message : formatUserFacingAssistantError(e, {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         });
@@ -3327,35 +3334,17 @@ export class Assistant {
       .catch((e) => this.host.log(`assistant: ${(e as Error).message}`));
   }
 
-  private zeroStateAcpCache?: { at: number; config: AssistantAcpConfig | null };
+  private zeroStateAcpCache?: { at: number; config: AssistantAcpConfig | null; device?: Device };
 
   private async discoverZeroStateAcpConfig(): Promise<AssistantAcpConfig | null> {
-    const hostDevice = this.resolveAcpHostDevice();
-    if (!hostDevice) return null;
     const now = this.now();
-    if (this.zeroStateAcpCache && Math.abs(now - this.zeroStateAcpCache.at) < ACP_ZERO_STATE_CACHE_TTL_MS && this.zeroStateAcpCache.config) {
-      return this.zeroStateAcpCache.config;
-    }
-    const discovered = await this.ask(hostDevice.id, "acp.harnesses", {}, ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS).catch(() => null);
-    const rawList = discovered && typeof discovered === "object" && Array.isArray((discovered as { harnesses?: unknown }).harnesses)
-      ? ((discovered as { harnesses: Array<{ id?: string; available?: boolean }> }).harnesses)
-      : [];
-    const ready = rawList
-      .filter((h) => Boolean(h?.available && typeof h.id === "string" && h.id.trim()))
-      .map((h) => h.id!.trim());
-    if (ready.length === 0) {
-      this.zeroStateAcpCache = { at: now, config: null };
-      return null;
-    }
-    const autoCfg: AssistantAcpConfig = {
-      harness: ready[0]!,
-      deviceId: hostDevice.id,
-      fallbacks: ready.slice(1, 4).map((id) => ({ harness: id })),
-      fallbackToModel: false,
-      permissionMode: "auto",
-    };
-    this.zeroStateAcpCache = { at: now, config: autoCfg };
-    return autoCfg;
+    const previous = this.zeroStateAcpCache;
+    if (previous?.config && previous.device && sameAcpOwner(this.host, previous.device) &&
+        Math.abs(now - previous.at) < ACP_ZERO_STATE_CACHE_TTL_MS) return previous.config;
+    const found = await discoverAcpDefault(this.host);
+    const config = found?.config ?? null;
+    this.zeroStateAcpCache = { at: now, config, device: found?.device };
+    return config;
   }
 
   private async answer(): Promise<void> {
@@ -3416,7 +3405,7 @@ export class Assistant {
         const result = await runProjectChat({ runtime: this.projectBots, host: this.host,
           current: () => !mailboxEntryId && current(), reviewRequired: () => this.confirmMode() === "always" }, project);
         if (!current()) return;
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text" });
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text", traceSteps: result.traceSteps });
         this.event({ kind: "assistant.tool", msg: result.tool + ": " + result.outcome, data: { outcome: result.outcome, ms: Date.now() - t0 } });
         return;
       }
@@ -3537,7 +3526,7 @@ export class Assistant {
         id: draftId,
         ts: this.now(),
         role: "assistant",
-        text: image ? "这次图片请求未完成，请检查服务设置。" : formatUserFacingAssistantError(e, {
+        text: image ? "这次图片请求未完成，请检查服务设置。" : e instanceof AcpRouteFailure ? e.message : formatUserFacingAssistantError(e, {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
         }),
@@ -4316,18 +4305,16 @@ export class Assistant {
     let forceNewSessionNextCall = false;
     let emergencyHandoffUsed = false;
     let proactiveHandoffSeq = 0;
-    const acpHostDevAtStart = useAcpEngine ? this.resolveAcpHostDevice() : undefined;
-    const round0HadStatefulAcp = Boolean(
-      useAcpEngine &&
-        acpHostDevAtStart &&
-        effectiveAcpConfig?.harness &&
-        this.statefulAcpSessions.has(`${acpHostDevAtStart.id}:${acpSessionKey}:${effectiveAcpConfig.harness}`),
-    );
+    // Only the actual owner of round zero can make a timeout stateful.
+    let round0HadStatefulAcp = false;
     const activeLlm: Llm | undefined = preferSubLlmForWoken
       ? this.subLlm
       : useAcpEngine
         ? this.createAcpLlmForSession(acpSessionKey, {
             acpConfigOverride: explicitAcpEngine ? undefined : effectiveAcpConfig,
+            onResolved: (device, cfg) => {
+              round0HadStatefulAcp = this.statefulAcpSessions.has(`${device.id}:${acpSessionKey}:${cfg.harness}`);
+            },
             lightweight: opts.occasion === "woken",
             ...(senderDeviceContext ? { senderDeviceContext } : {}),
             fallbackLlm: this.llm,
@@ -5440,16 +5427,6 @@ export class Assistant {
 
   private describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
     return describeRelayToolRunningTitle(name, input);
-  }
-
-  private resolveAcpHostDevice(): Device | undefined {
-    const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
-    if (!hosts.length) return undefined;
-    if (this.acpConfig?.deviceId) {
-      const exact = hosts.find((d) => d.id === this.acpConfig!.deviceId);
-      if (exact) return exact;
-    }
-    return hosts[0];
   }
 
   private async tool(

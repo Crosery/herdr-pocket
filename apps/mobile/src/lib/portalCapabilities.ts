@@ -4,8 +4,11 @@
  * Node.js mobile tests execute the exact same source of truth directly.
  */
 import type {
+  ComputerUsePlatform,
   HostPortalCapabilities,
+  PortalInputAction,
   PortalInputBannerState,
+  PortalItem,
   PortalKind,
 } from "@herdr-pocket/protocol";
 
@@ -35,8 +38,13 @@ export function normalizeMobilePortalControlMode(raw: unknown): MobilePortalCont
 export function resolveMobilePortalBannerState(
   caps: HostPortalCapabilities | null | undefined,
   activeKind?: PortalKind | null,
+  computerUsePlatform?: ComputerUsePlatform | null,
 ): PortalInputBannerState {
   if (!caps) return { kind: "none" };
+  // Android OpenCU routes takeover inputs via ADB directly, independent of host OS input tools.
+  if (computerUsePlatform === "android") {
+    return { kind: "none" };
+  }
   if (activeKind && activeKind !== "window") {
     return { kind: "none" };
   }
@@ -80,6 +88,7 @@ export function resolveMobilePortalBannerState(
 export function resolveMobilePortalControlState(opts: {
   caps: HostPortalCapabilities | null | undefined;
   activeKind?: PortalKind | null;
+  computerUsePlatform?: ComputerUsePlatform | null;
   preferredMode: MobilePortalControlMode;
   readOnlySpace: boolean;
   cuOwnedByUser: boolean;
@@ -90,7 +99,7 @@ export function resolveMobilePortalControlState(opts: {
   statusBadgeLabel: string | null;
   controlActionLabel: string;
 } {
-  const banner = resolveMobilePortalBannerState(opts.caps, opts.activeKind);
+  const banner = resolveMobilePortalBannerState(opts.caps, opts.activeKind, opts.computerUsePlatform);
   const isMissingInputComponent = banner.kind === "missing_input_component";
   const canInteract = !opts.readOnlySpace && opts.cuOwnedByUser && !isMissingInputComponent;
   const effectiveMode: MobilePortalControlMode = canInteract ? opts.preferredMode : "view";
@@ -130,4 +139,96 @@ export function shouldShowMobileTrackpadHint(opts: {
     !opts.hintSeen &&
     !opts.isMissingInputComponent
   );
+}
+
+/**
+ * Reconciles selected mobile portal ID without locking the user onto `initialItem.id`
+ * when switching sessions or opening a new window before `propItems` asynchronously refreshes.
+ */
+export function reconcileMobilePortalSelection(opts: {
+  items: ReadonlyArray<{ id: string }>;
+  selectedId: string | null;
+  initialItemId: string | null;
+  appliedInitialId: string | null;
+  pendingOpenedId: string | null;
+}): {
+  nextSelectedId: string | null;
+  nextAppliedInitialId: string | null;
+  nextPendingOpenedId: string | null;
+} {
+  const { items, selectedId, initialItemId, appliedInitialId, pendingOpenedId } = opts;
+  if (initialItemId && initialItemId !== appliedInitialId) {
+    return {
+      nextSelectedId: initialItemId,
+      nextAppliedInitialId: initialItemId,
+      nextPendingOpenedId: null,
+    };
+  }
+  if (pendingOpenedId) {
+    if (items.some((x) => x.id === pendingOpenedId)) {
+      return {
+        nextSelectedId: pendingOpenedId,
+        nextAppliedInitialId: appliedInitialId,
+        nextPendingOpenedId: null,
+      };
+    }
+    return {
+      nextSelectedId: selectedId ?? pendingOpenedId,
+      nextAppliedInitialId: appliedInitialId,
+      nextPendingOpenedId: pendingOpenedId,
+    };
+  }
+  if (selectedId && items.some((x) => x.id === selectedId)) {
+    return {
+      nextSelectedId: selectedId,
+      nextAppliedInitialId: appliedInitialId,
+      nextPendingOpenedId: null,
+    };
+  }
+  return {
+    nextSelectedId: items[0]?.id ?? null,
+    nextAppliedInitialId: appliedInitialId,
+    nextPendingOpenedId: null,
+  };
+}
+
+/**
+ * Monotonically merges a live `itemPatch` (from `portal.frame` / `portal_event` / optimistic CU RPC)
+ * with the current `base` item so stale responses never rewind ownership, controlEpoch, or newer cursors.
+ */
+export function mergeMobilePortalItemPatch(
+  base: PortalItem | null,
+  patch: PortalItem | null,
+): PortalItem | null {
+  if (!base) return null;
+  if (!patch || patch.id !== base.id) return base;
+  const baseEpoch = base.controlEpoch ?? 0;
+  const patchEpoch = patch.controlEpoch ?? 0;
+  if (patchEpoch < baseEpoch) return base;
+  if (patchEpoch === baseEpoch && (patch.updatedAt ?? 0) < (base.updatedAt ?? 0)) {
+    const baseCursorAt = base.computerUse?.cursor?.at ?? base.aiBrowserCursor?.at ?? 0;
+    const patchCursorAt = patch.computerUse?.cursor?.at ?? patch.aiBrowserCursor?.at ?? 0;
+    if (patchCursorAt <= baseCursorAt) return base;
+  }
+  return patch;
+}
+
+/**
+ * Resolves text-bar submission into either a chorded key press (when latched modifiers are active
+ * on a single character) or a Unicode text payload.
+ */
+export function buildMobileKeyOrTextInput(
+  text: string,
+  latchedMods: readonly string[],
+): PortalInputAction | null {
+  if (!text) return null;
+  if (latchedMods.length > 0 && [...text].length === 1) {
+    return {
+      type: "key",
+      key: text,
+      action: "press",
+      modifiers: [...latchedMods],
+    };
+  }
+  return { type: "text", text };
 }

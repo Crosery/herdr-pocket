@@ -3,6 +3,7 @@
  * shared by `botCollaborationClient.ts` (zero store side-effects).
  */
 import {
+  ASSISTANT_ATTACHMENT_LIMITS, botModelToChat, type AssistantImageUploadInput, type AssistantItemAttachment, type BotChatModel,
   ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES as PROTOCOL_BOT_PRESET_TEMPLATES,
   BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX, PROJECT_BOT_DEFAULT_COLORS,
   type Agent, type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
@@ -157,6 +158,41 @@ export interface BotCollaborationState {
 }
 
 export function isValidBotReplyMode(v: unknown): v is BotRoomReplyMode { return v === "lead" || v === "all" || v === "mentions"; }
+/** Room metadata is for display only. Strip unknown fields (including provider secrets)
+ * and never turn a malformed explicit target into an implicit main-model selection. */
+export function normalizeRoomModel(raw: unknown): BotChatModel | undefined {
+  const rec = asRecord(raw);
+  if (!rec || typeof rec.executionMode !== "string" || typeof rec.enabled !== "boolean") return;
+  try { return botModelToChat(rec); } catch { return; }
+}
+
+/** Only the local mock composer may supply an inline preview. */
+export function localBotPreviews(roomId: string, images: AssistantImageUploadInput[]): AssistantItemAttachment[] {
+  return images.map(image => ({
+    id: createBotRoomMessageRequestId(roomId), kind: "image", name: image.name, mime: image.mime,
+    size: atob(image.data.split(",").at(-1)!).length,
+    previewUrl: image.data.startsWith("data:") ? image.data : "data:" + image.mime + ";base64," + image.data,
+  }));
+}
+
+export function normalizeRoomExtras(raw: Record<string, unknown>, role: BotRoomMessage["role"]) {
+  if (role === "bot" && raw.step === "read_project_progress") return { step: raw.step as "read_project_progress" };
+  if (role !== "user" || !Array.isArray(raw.attachments)) return {};
+  const attachments: AssistantItemAttachment[] = [];
+  const limits = ASSISTANT_ATTACHMENT_LIMITS;
+  for (const item of raw.attachments.slice(0, limits.maxImages)) {
+    const image = asRecord(item);
+    if (!image || image.kind !== "image") continue;
+    const id = nonEmpty(image.id), mime = nonEmpty(image.mime), name = nonEmpty(image.name);
+    const size = finiteNum(image.size), width = finiteNum(image.width), height = finiteNum(image.height);
+    if (!/^[\w-]+$/u.test(id) || !limits.allowedImageMimes.some(m => m === mime)
+        || !name || name.length > limits.maxNameChars || !size || !Number.isSafeInteger(size) || size <= 0 || size > limits.maxImageBytes) continue;
+    // The authenticated topic supplies its own image loader. A payload cannot provide a URL.
+    attachments.push({ id, kind: "image", mime, name, size, ...(width && height && width > 0 && height > 0 ? { width, height } : {}) });
+  }
+  return attachments.length ? { attachments } : {};
+}
+
 export function normalizeBotRoomKind(v: unknown): BotRoomKind | undefined { return v === "direct" || v === "group" ? v : undefined; }
 export function normalizeBotRoomRunStatus(v: unknown): BotRoomRunStatus | undefined {
   return v === "sent" || v === "answered" || v === "failed" || v === "stopped" || v === "unverified" ? v : undefined;

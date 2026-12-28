@@ -658,9 +658,7 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
 .v3-block-head {
   height: 32px;
   flex: none;
-  display: flex;
-  align-items: center;
-  gap: 5px;
+  display: flex; align-items: center; gap: 5px;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -671,26 +669,20 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
 }
 
 .v3-block-head.is-toggle {
-  cursor: pointer;
-  user-select: none;
+  cursor: pointer; user-select: none;
 }
 
-.v3-block-head.is-toggle:hover {
-  color: var(--v3-fg);
-}
+.v3-block-head.is-toggle:hover { color: var(--v3-fg); }
 
 .v3-block-caret {
-  width: 14px;
-  height: 14px;
-  display: inline-grid;
-  place-items: center;
+  width: 14px; height: 14px;
+  display: inline-grid; place-items: center;
   flex: none;
   color: var(--v3-dim);
 }
 
 .v3-sec-count {
-  flex: none;
-  white-space: nowrap;
+  flex: none; white-space: nowrap;
   font-size: calc(10.5px * var(--ts, 1));
   opacity: 0.8;
 }
@@ -705,15 +697,23 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
   mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 10px), transparent 100%);
 }
 
+.v3-block-agents .v3-block-head {
+  --v3-dim: var(--muted);
+  position: relative; z-index: 5;
+  background: var(--v3-sidebar-bg, var(--surface));
+}
+
+.v3-block-agents .v3-block-head .v3-sec-count { opacity: 1; }
+
 .v3-block-agents .v3-block-body {
-  padding-top: 4px;
+  --agent-gutter: 8px;
+  padding-inline: var(--agent-gutter);
+  padding-top: 0;
   scroll-padding-top: 32px;
   overscroll-behavior-y: contain;
 }
 
-.v3-block-agents .v3-block-body > div:first-child > .v3-group-head {
-  margin-top: 0;
-}
+.v3-block-agents .v3-block-body > div + div { margin-top: 4px; }
 
 .v3.collapsed .v3-block-body {
   padding: 6px 4px;
@@ -1174,12 +1174,9 @@ button.v3-row {
 }
 
 .v3-group-head {
-  width: 100%;
-  height: 26px;
-  margin-top: 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  width: 100%; height: 26px;
+  margin-top: 0;
+  display: flex; align-items: center; gap: 6px;
   padding: 0 8px;
   border: 0;
   background: transparent;
@@ -1190,15 +1187,18 @@ button.v3-row {
   cursor: pointer;
 }
 
-.v3-group-head:hover {
-  color: var(--v3-fg);
-}
+.v3-group-head:hover { color: var(--v3-fg); }
 
 .v3-block-agents .v3-group-head {
-  position: sticky;
-  top: 0;
-  z-index: 4;
+  --v3-dim: var(--muted);
+  position: sticky; top: 0; z-index: 4;
+  /* Cover both row gutters without moving the label. Seal fractional scroll edges. */
+  width: calc(100% + 2 * var(--agent-gutter));
+  margin-inline: calc(-1 * var(--agent-gutter));
+  padding-inline: calc(8px + var(--agent-gutter));
+  border-radius: 0;
   background: var(--v3-sidebar-bg, var(--surface));
+  box-shadow: 0 -1px 0 var(--v3-sidebar-bg, var(--surface));
 }
 
 .v3-block-agents .v3-group-head::after {
@@ -5432,7 +5432,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   transition: opacity 110ms ease-out;
 }
 
-:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint:has(> .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"])) > :first-child {
+:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint:has(> .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"])) > :is(svg, .composer-effort-label):first-child {
   opacity: 0.12;
   transition: opacity 110ms ease-out;
 }

@@ -27,8 +27,8 @@ import { isPasskeySupported, recognizeWebDevice, registerDevicePasskey } from ".
 import { readBrowserAutoCookieConfig } from "../../lib/autoCookieSync";
 import { native, type CookieSource, type HrpCliStatus, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
 import {
-  getCachedSoundCatalog,
-  loadSoundCatalog,
+  getCachedSoundCatalog, loadSoundCatalog,
+  LONG_TASK_ALERT_THRESHOLD_MS,
   notifyWithSelectedSound,
 } from "../../lib/alertSound";
 import { refreshH5Bundle } from "../../lib/pwa";
@@ -535,7 +535,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
   }, [alertSound, platformName, refreshPermissionStatus, toast]);
 
   return (
-    <div className="pane">
+    <div className="pane notification-settings">
       <PaneTitle title="通知与提示音" />
       <ConfigSwitch
         k="general.notifications"
@@ -547,7 +547,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
       />
       <SetRow
         title="窗口聚焦时静默系统通知"
-        about="正在查看 Herdr Pocket 时仅保留窗口内提醒，切到其他应用时再弹系统横幅；关闭后前台也会弹出"
+        about="开启后，窗口在前台时隐藏系统横幅。正在查看的会话不响，其他会话仍按设置响铃。"
       >
         <PocketSwitch
           checked={notifySuppressWhenFocused}
@@ -610,7 +610,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
         <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="启用提示音" />
       </SetRow>
       <NotificationSoundGallery catalog={catalog} disabled={!alertSound} platformName={platformName} />
-      <SetRow title="仅长耗时任务完成时响铃" about="超过 45 秒完成的任务才播放完成提示音（审批、提问与报错始终提醒）">
+      <SetRow title="仅长耗时任务完成时响铃" about={`任务用时满 ${LONG_TASK_ALERT_THRESHOLD_MS / 1000} 秒才播放完成提示音。审批、提问和报错不受时长限制。`}>
         <PocketSwitch
           checked={alertChimeOnlyLongTasks}
           disabled={!alertSound}

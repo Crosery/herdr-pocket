@@ -226,7 +226,7 @@ test("zero-inference inbox includes five sources, ignores offline and acknowledg
   const items: AssistantItem[] = [
     { id: "expired", ts, role: "assistant", text: "过期", action: { id: "expired", state: "pending", kind: "send", summary: "过期", createdAt: ts, expiresAt: ts } },
     { id: "confirm", ts, role: "assistant", text: "核对", action: { id: "approval", state: "pending", kind: "send", summary: "核对", createdAt: ts } },
-    { id: "finding", ts, role: "notice", text: "报告", notice: { id: "daily", title: "检查", body: "报告", kind: "reminder", taskId: "daily", verdict: "ok", triageTier: 1, ts } },
+    { id: "finding", ts, role: "notice", text: "报告", notice: { id: "daily", title: "检查", body: "报告", kind: "reminder", taskId: "daily", verdict: "warn", triageTier: 1, ts } },
   ];
   let calls = 0;
   const { runtime, c } = fixture(t, {

@@ -19,6 +19,7 @@ import {
   NOTIFY_OWNER_TOOL_NAME,
   SEARCH_TOOLS_TOOL_NAME,
 } from "./channelTools.ts";
+import { COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
 import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
@@ -647,6 +648,8 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
 }
 
 export function describeRelayToolRunningTitle(name: string, input: Record<string, unknown>): string {
+  const ownerTool = COLLAB_BOT_TOOLS.find(tool => tool.name === name);
+  if (ownerTool) return ownerTool.runningTitle;
   if (name === DIAGNOSE_PLUGIN) return "检查插件配置";
   if (name === SETUP_PLUGIN) return "核对插件设置";
   const dev = typeof input.device === "string" && input.device.trim() ? `（${clip(oneLine(input.device), 20)}）` : "";

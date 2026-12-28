@@ -60,6 +60,7 @@ import {
   rankHarnessesByUsage,
   type OnboardingUsageSample,
   matchesSwitchTarget,
+  hasVerifiedModelHandoff,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
   WEBRTC_GATHER_BUDGET_MS,
@@ -113,21 +114,12 @@ import {
   type TerminalRowsEvent,
 } from "@herdr-pocket/protocol";
 import {
-  HcAdapter,
-  endsInPanel,
-  demotedFinishedStatus,
-  detectScreenInlineQuotaError,
-  detectScreenInteraction,
-  hasIdleComposerScreen,
-  isFalseAntigravityWorkingState,
-  isFalseWorkingCandidateHarness,
-  isFalseWorkingState,
-  isFalseBlockedCandidate,
-  isFalseBlockedState,
-  type AppNames,
-  type HcTerminal,
-  type ScreenInlineQuotaError,
+  HcAdapter, endsInPanel, demotedFinishedStatus, detectScreenInlineQuotaError, detectScreenInteraction,
+  hasIdleComposerScreen, isAntigravityReviewBlockCandidate, isFalseAntigravityWorkingState,
+  isFalseWorkingCandidateHarness, isFalseWorkingState, isFalseBlockedCandidate, isFalseBlockedState,
+  type AppNames, type HcTerminal, type ScreenInlineQuotaError,
 } from "./hc.ts";
+import { AgyReviewBlockGate } from "./agyReviewBlockGate.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
 import { CloseTargetError, closeHerdrPane } from "./closeTargets.ts";
@@ -221,13 +213,17 @@ import {
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
 import { HotRead } from "./hotRead.ts";
+import { BoundedUnifloSemaphore } from "./unifloTransport.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
 import { modelSwitchReceipt, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
 import { checkModelComposer } from "./modelComposer.ts";
 import { modelCatalogCache, supportsCatalogProbe } from "./modelCatalogCache.ts";
-import { observedReceipt, verifyModelSwitch } from "./modelSwitchVerifier.ts";
-import { switchCodexEffort } from "./codexEffort.ts";
+import { observedReceipt } from "./modelSwitchVerifier.ts";
+import { verifyPtyModelSwitch } from "./modelCommandTransaction.ts";
+import { applyModelSwitch, fromTypedSlash } from "./modelSwitchOrchestrator.ts";
+import { idleComposerText } from "./agyIdleComposer.ts";
+import { ModelHandoffs } from "./modelHandoffs.ts";
 import {
   getAgentModels,
   getHarnessModels,
@@ -775,6 +771,8 @@ export class Host {
   private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
   private falseReviewBlockedByAgent = new Map<string, string>();
+  /** Verification gate preventing unverified Antigravity `Approve plan` blocks from flashing before screen scan. */
+  private agyReviewBlockGate = new AgyReviewBlockGate();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
   private falseWorkingByAgent = new Map<string, string>();
   /** Idle-epoch telemetry latch so `hc.false_working` logs once per genuine work epoch instead of repeating on TUI footer drift. */
@@ -849,6 +847,7 @@ export class Host {
   private dismissedDefaultHomeSpace = false;
   private peerTimeline = new PeerTimeline();
   private peerInbox = new PeerInbox();
+  private modelHandoffs = new ModelHandoffs();
   private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS);
   private get hrpEnabled(): boolean {
     return canSyncSkillSettings(this.settings) && this.settings.config.experimental?.hrpAutoCollab !== false;
@@ -910,6 +909,8 @@ export class Host {
   private snapshotBudget = new RuntimeSnapshotBudget();
   private runtimeDemand = new Set<string>(); // one entry per active binding, pruned when it disappears
   private backgroundRuntimeBusy = false;
+  private readonly bgRpcSem = new BoundedUnifloSemaphore(4);
+  private async withBgRpc<T>(fn: () => Promise<T>): Promise<T> { const rel = await this.bgRpcSem.acquire(new AbortController().signal); try { return await fn(); } finally { rel(); } }
   private todoBackfillActive = 0;
   private todoBackfillWaiters: Array<() => void> = [];
   private async runWithTodoBackfillSlot<T>(fn: () => Promise<T>): Promise<T> {
@@ -1370,8 +1371,8 @@ export class Host {
         const shell = term ? HcAdapter.harness(term).toLowerCase() : "";
         return this.hc.sendShell(addr, this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term));
       },
-      sendContinuePrompt: (addr, text, harness, { target, checkTarget, verifyForeground }) =>
-        this.hc.send(addr, text, true, { harness, checkTarget, verifyForeground }, target),
+      sendContinuePrompt: (addr, text, harness, { target, ...guard }) =>
+        this.hc.send(addr, text, true, { harness, ...guard }, target),
       closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
       // A visible-only editor probe needs the rendered attributes to distinguish hints from drafts.
       snapshotTerminalTail: async (addr, lines = 6) => lines === 0
@@ -1412,6 +1413,7 @@ export class Host {
         this.sources.includes("uniflo") ? this.uniflo.resume(key).catch(() => null) : Promise.resolve(null),
       installedLaunchers: () => this.installed(),
       collectAgents: () => this.collect(),
+      publishedAgents: () => this.agents,
       log: (level, msg, data) => this.note(level, "restore", msg, data),
     });
   }
@@ -1909,7 +1911,10 @@ export class Host {
       // A retained shell owner is not the program that wrote the conversation.
       const pid = a.isShell || a.exitedToShell ? undefined : t.foreground?.pid;
       const resetPid = this.sessionClearedByAgent.get(a.key)?.pid;
-      if (resetPid && pid && resetPid !== pid) {
+      const continuation = pid ? this.modelHandoffs.continuation(a.key, t) : undefined;
+      if (resetPid && pid && resetPid !== pid && continuation) {
+        this.sessionClearedByAgent.get(a.key)!.pid = pid;
+      } else if (resetPid && pid && resetPid !== pid) {
         this.sessionClearedByAgent.delete(a.key);
         this.sessionHints.clearSessionReset(a.key);
       }
@@ -1929,7 +1934,7 @@ export class Host {
             agentKey: a.key, processStartedAt: born,
             screenSessionKey: screenHint && screenHint.signature === this.codexScreenSignature(a) ? screenHint.sessionKey : undefined,
           });
-      if (hint) hints.set(a.key, hint);
+      if (hint || continuation) hints.set(a.key, hint ?? continuation!);
       if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
         argvByAgent.set(a.key, argv);
       }
@@ -1984,8 +1989,7 @@ export class Host {
         return withClear;
       });
     if (
-      this.subscreenByAgent.size ||
-      this.falseReviewBlockedByAgent.size ||
+      this.subscreenByAgent.size || this.falseReviewBlockedByAgent.size || this.agyReviewBlockGate.size ||
       this.falseWorkingByAgent.size ||
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
@@ -2007,6 +2011,7 @@ export class Host {
       for (const k of [...this.falseReviewBlockedByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseReviewBlockedByAgent.delete(k);
       }
+      this.agyReviewBlockGate.prune(liveKeys);
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
       }
@@ -2109,6 +2114,7 @@ export class Host {
       if (inlineQuotaErr) {
         if (inlineQuotaErr.rawSig === rawSig) {
           this.falseReviewBlockedByAgent.delete(next.key);
+          this.agyReviewBlockGate.clear(next.key);
           this.falseWorkingByAgent.delete(next.key);
           this.activeInteractionByAgent.delete(next.key);
           this.liveQuestionToolByAgent.delete(next.key);
@@ -2135,26 +2141,23 @@ export class Host {
       if (active && active.rawSig !== rawSig) this.activeInteractionByAgent.delete(next.key);
       const projected = this.liveQuestionToolByAgent.project(next, now, active?.rawSig === rawSig ? active.interaction : undefined);
       if (projected) {
-        this.falseReviewBlockedByAgent.delete(next.key);
-        this.falseWorkingByAgent.delete(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
         return projected;
       }
 
       // Priority 3: Screen-verified false-block / false-working demotion bound to CAS raw signature.
       if (isFalseBlockedCandidate(next)) {
         const demotedSig = this.falseReviewBlockedByAgent.get(next.key);
-        if (demotedSig === rawSig) {
-          next = {
-            ...next,
-            status: demotedFinishedStatus(rawTerm),
-            statusKind: undefined,
-            statusNote: undefined,
-          };
+        const holdUnverifiedReviewBlock =
+          isAntigravityReviewBlockCandidate(next) && this.agyReviewBlockGate.shouldHoldUnverified(next.key, rawSig);
+        if (!isAntigravityReviewBlockCandidate(next)) this.agyReviewBlockGate.clear(next.key);
+        if (demotedSig === rawSig || holdUnverifiedReviewBlock) {
+          next = { ...next, status: demotedFinishedStatus(rawTerm), statusKind: undefined, statusNote: undefined };
         } else if (demotedSig !== undefined) {
           this.falseReviewBlockedByAgent.delete(next.key);
         }
       } else {
-        this.falseReviewBlockedByAgent.delete(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key);
       }
       if (next.status === "working" && isFalseWorkingCandidateHarness(next.harness)) {
         if (this.hasActiveForegroundTurn(next.key, next.sessionKey)) {
@@ -2254,7 +2257,7 @@ export class Host {
           return { cwd: meta.cwd, parent: meta.parent, source: meta.source };
         },
         resolveCandidateTailTexts: async (candidateKey) => {
-          const page = await this.uniflo.events(candidateKey, CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT);
+          const page = await this.uniflo.events(candidateKey, CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT, undefined, { priority: "background" });
           const texts: string[] = [];
           for (const ev of page.events) {
             if (
@@ -2353,7 +2356,7 @@ export class Host {
           entry.openToolCallIds.delete(ev.call_id);
         }
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
-        const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
+        const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key) || this.agyReviewBlockGate.clear(agent.key);
         const clearedInlineQuota = !this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key);
         if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
           this.publish();
@@ -2566,20 +2569,21 @@ export class Host {
       }
       void this.refreshDarwinFdHints(this.agents);
     }
-    this.reconcileStreams(prevAgents, this.agents);
+    const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
+    this.reconcileStreams(prevAgents, published);
     if (this.sources.includes("hc")) {
-      this.sessionRestorer.observe(this.hc.terminals, this.agents);
+      this.sessionRestorer.observe(this.hc.terminals, published);
     }
-    const data = measureHostStage("snapshotJSON", () => JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 }))));
+    const data = measureHostStage("snapshotJSON", () => JSON.stringify(published.map((a) => ({ ...a, updatedAt: 0 }))));
     if (data === this.lastPublished) return;
     this.lastPublished = data;
-    this.send({ type: "agents", agents: this.agents });
+    this.send({ type: "agents", agents: published });
     const now = Date.now();
     const needsImmediateScan = this.agents.some((a) => {
       if (a.source !== "hc" || a.dormant || a.isShell || isExitedToShell(a)) return false;
       const sig = this.rawHcSig(a.localId, a);
       if (this.activeInteractionByAgent.get(a.key)?.rawSig === sig) return false;
-      if (isFalseBlockedCandidate(a)) return true;
+      if (this.needsReviewBlockScan(a, sig) || isFalseBlockedCandidate(a)) return true;
       if (this.liveQuestionToolByAgent.has(a.key)) return true;
       if (a.status === "idle") {
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
@@ -3100,7 +3104,7 @@ export class Host {
     if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) {
       await this.refreshHcAgentsOnce();
     }
-    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents() : this.readProcessTable()) : undefined;
+    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents(process.platform, { targetPid: hint.pid }) : this.readProcessTable()) : undefined;
     return this.sessionBindings.locate({
       hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
       paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,
@@ -4530,7 +4534,11 @@ export class Host {
         const boundPid = meta.programPid ?? prev?.programPid;
         const sessionDropped = !next.sessionKey;
         const sessionRotated = Boolean(boundSession && next.sessionKey && next.sessionKey !== boundSession);
-        const pidChanged = Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
+        const handed = !sessionRotated && !sessionDropped && hasVerifiedModelHandoff({
+          programPid: boundPid, sessionKey: boundSession, sessionClearedAt: prev?.sessionClearedAt,
+        }, next);
+        if (handed) meta.programPid = next.programPid;
+        const pidChanged = !handed && Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
         if (exited || pidChanged) {
           this.closeStreamWithError(id, {
             code: "not_found",
@@ -4834,7 +4842,7 @@ export class Host {
           }
           return text;
         };
-        if (await this.waits.settle(this.agents, async (key) => (await this.uniflo.events(key, 15)).events, Date.now(), screen)) this.publish();
+        if (await this.waits.settle(this.agents, async (key) => (await this.uniflo.events(key, 15, undefined, { priority: "background" })).events, Date.now(), screen)) this.publish();
       } finally {
         busy = false;
       }
@@ -4844,6 +4852,13 @@ export class Host {
       }
     }, 3000);
     this.waitTimer.unref?.();
+  }
+
+  private needsReviewBlockScan(a: Agent, rawSig: string): boolean {
+    const t = a.source === "hc" ? this.hc.terminals.get(a.localId) : undefined;
+    return Boolean(t && !HcAdapter.errored(t) && isAntigravityReviewBlockCandidate({
+      harness: HcAdapter.harness(t), status: HcAdapter.status(t), statusKind: HcAdapter.statusKind(t), statusNote: HcAdapter.note(t),
+    }) && this.agyReviewBlockGate.needsScan(a.key, rawSig));
   }
 
   /** Scans working/blocked/recently-idle TUI screens so Ask menus, false-block/working demotions, queues, and subscreens stay synced to Chat UI. */
@@ -4884,6 +4899,7 @@ export class Host {
         (a.queued ?? 0) > 0 ||
         this.subscreenByAgent.has(a.key) ||
         this.falseReviewBlockedByAgent.has(a.key) ||
+        this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a)) ||
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
         this.inlineQuotaErrorByAgent.has(a.key) ||
@@ -4943,8 +4959,8 @@ export class Host {
           const beforeRawSig = this.rawHcSig(a.localId, a);
           const beforeForegroundGen = this.liveForegroundGenByAgent.get(a.key) ?? 0;
           const modelVersion = this.observedModels.version(a);
-          const snap = await this.hc.snapshotWithMeta(a.localId, 60);
-          const text = snap?.text ?? (await this.hc.read(a.localId, 60)).text;
+          const history = 60, snap = await this.hc.snapshotWithMeta(a.localId, history);
+          const text = snap?.text ?? (await this.hc.read(a.localId, history)).text;
           const rawTerm = this.hc.terminals.get(a.localId);
           if (!rawTerm) return;
           const afterRawSig = this.rawHcSig(a.localId, a);
@@ -4973,6 +4989,7 @@ export class Host {
             } else {
               if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
               if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+              this.agyReviewBlockGate.clear(a.key);
               if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               this.falseWorkingNotedByAgent.delete(a.key);
               if (this.activeInteractionByAgent.delete(a.key)) changed = true;
@@ -5010,7 +5027,8 @@ export class Host {
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
           const detected = this.liveQuestionToolByAgent.screen(a, beforeRawSig, rawErrored
             ? null : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind }));
-          const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
+          const idleText = snap ? idleComposerText(rawHarness, snap, history) : text;
+          const screenSettled = Boolean(detected) || hasIdleComposerScreen(idleText, rawHarness);
           if (rawStatus === "idle" || rawStatus === "done") {
             this.scannedIdleSigByAgent.set(a.key, {
               sig: beforeRawSig,
@@ -5022,6 +5040,10 @@ export class Host {
             }
           }
           if (detected) {
+            const isReviewBlockCand = !rawErrored && isAntigravityReviewBlockCandidate({
+              harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+            });
+            if (isReviewBlockCand && this.agyReviewBlockGate.confirmRealBlock(a.key, beforeRawSig)) changed = true;
             if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
             if (this.falseWorkingByAgent.delete(a.key)) changed = true;
             if (this.subscreenByAgent.delete(a.key)) changed = true;
@@ -5045,46 +5067,39 @@ export class Host {
             if (this.activeInteractionByAgent.delete(a.key)) changed = true;
             const pending = this.liveQuestionToolByAgent.get(a.key);
             if (pending && (!pending.async || (rawStatus !== "working" && rawStatus !== "blocked")) &&
-                !scanStaleByForeground && hasIdleComposerScreen(text, rawHarness)) {
+                !scanStaleByForeground && hasIdleComposerScreen(idleText, rawHarness)) {
               this.liveQuestionToolByAgent.delete(a.key);
               changed = true;
             }
-            if (
-              isFalseBlockedCandidate({
-                harness: rawHarness,
-                status: rawStatus,
-                statusKind: rawStatusKind,
-                errored: rawErrored,
-                isShell: a.isShell,
-              })
-            ) {
+            const isReviewBlockCand = !rawErrored && isAntigravityReviewBlockCandidate({
+              harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+            });
+            if (isFalseBlockedCandidate({ harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, errored: rawErrored, isShell: a.isShell })) {
               const isFalseBlock = isFalseBlockedState({
-                harness: rawHarness,
-                status: rawStatus,
-                statusKind: rawStatusKind,
-                statusNote: rawStatusNote,
-                errored: rawErrored,
-                isShell: a.isShell,
-                screen: text,
+                harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+                errored: rawErrored, isShell: a.isShell, screen: idleText,
               });
               if (isFalseBlock) {
                 if (scanStaleByForeground) {
                   this.scheduleInteractionRescan(300);
-                } else if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
-                  this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
-                  changed = true;
-                  this.note(
-                    "info",
-                    "hc.false_block",
-                    `demoted false ${rawHarness} blocked state on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
-                    { agent: a.key },
-                  );
+                } else {
+                  if (isReviewBlockCand) this.agyReviewBlockGate.markDemoted(a.key, beforeRawSig);
+                  if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
+                    this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
+                    changed = true;
+                    this.note("info", "hc.false_block", `demoted false ${rawHarness} blocked state on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`, { agent: a.key });
+                  }
                 }
-              } else if (this.falseReviewBlockedByAgent.delete(a.key)) {
-                changed = true;
+              } else {
+                if (isReviewBlockCand) {
+                  if (scanStaleByForeground) this.scheduleInteractionRescan(300);
+                  else if (this.agyReviewBlockGate.confirmRealBlock(a.key, beforeRawSig)) changed = true;
+                }
+                if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
               }
-            } else if (this.falseReviewBlockedByAgent.delete(a.key)) {
-              changed = true;
+            } else {
+              this.agyReviewBlockGate.clear(a.key);
+              if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
             }
             if (rawStatus === "working" && isFalseWorkingCandidateHarness(rawHarness)) {
               const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
@@ -5154,7 +5169,7 @@ export class Host {
             }
           }
         } catch {
-          /* ignore transient read errors for closing terminals */
+          if (this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a))) this.scheduleInteractionRescan(500);
         }
       }),
     );
@@ -5952,7 +5967,8 @@ export class Host {
   private handlers: { [M in RpcMethod]: Handler<M> } = {
     "agents.list": async (p) => {
       this.agents = this.collect();
-      return { agents: p.includeShells === false ? this.agents.filter((a) => !a.isShell) : this.agents };
+      const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
+      return { agents: p.includeShells === false ? published.filter(a => !a.isShell) : published };
     },
     "terminal.read": async (p) => {
       const a = this.resolve(p.agent);
@@ -6046,10 +6062,10 @@ export class Host {
         const modelId = normalizeSwitchHarness(a.harness) === "gemini" ? parsedSlash.args.replace(/^set\s+/i, "") : parsedSlash.args;
         if (!/\s/.test(modelId) && !modelId.startsWith("-")) {
           const choice = normalizeSwitchHarness(a.harness) === "codex" ? parseModelSwitchText(p.text.trim()) : null;
-          const result = await this.handlers["agent.setModel"]({
+          const result = await this.handlers["agent.setModel"](fromTypedSlash({
             agent: a.key,
             ...(choice?.thinking ? { thinkingLevel: choice.thinking, modelId: choice.model } : { modelId }),
-          }, from);
+          }), from);
           return { ok: true as const, agentStatus: status, waiting: false, ...causalWatermark, commandCapture: { command: p.text, output: result.note } };
         }
       }
@@ -6909,7 +6925,7 @@ export class Host {
                   if (!fg || fg.pid !== target?.foreground?.pid) throw new Error("会话已更换");
                 };
                 const request = { modelId: modelPlan.postStartModel, thinkingLevel: modelPlan.postStartEffort };
-                const switched = await verifyModelSwitch(createdAgent, request, { hc: this.hc, herdr: this.herdr, assertForeground });
+                const switched = await verifyPtyModelSwitch(createdAgent, request, { hc: this.hc, herdr: this.herdr, assertForeground });
                 modelOutcome = switched.outcome;
                 // The command-only launcher has no model readback. Keep its legacy dispatch
                 // contract but expose lack of verification separately from task delivery.
@@ -7172,7 +7188,7 @@ export class Host {
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
       const [commands, agyVersion] = await Promise.all([
-        this.commandsReads.get(cacheKey, () => scanAgentSlashCommands(a.harness, a.cwd)), this.agyVersion(a),
+        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => scanAgentSlashCommands(a.harness, a.cwd))), this.agyVersion(a),
       ]);
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
@@ -7181,12 +7197,7 @@ export class Host {
       const key = (await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey;
       const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}:${getUsageQuotaRevision()}`;
       return this.usageReads.get(cacheKey, () =>
-        getAgentUsageReport(a, {
-          uniflo: this.uniflo,
-          unifloReady: this.sources.includes("uniflo"),
-          sessionKey: key ?? undefined,
-          lite: p.lite === true,
-        }),
+        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"), sessionKey: key ?? undefined, lite: p.lite === true })),
       );
     },
     "host.quotas": async (p) => {
@@ -7574,7 +7585,7 @@ export class Host {
       }
       const recentEvents =
         a.sessionKey && this.sources.includes("uniflo")
-          ? (await this.uniflo.events(a.sessionKey).catch(() => undefined))?.events ?? []
+          ? (await this.uniflo.events(a.sessionKey, 80, undefined, { priority: "background" }).catch(() => undefined))?.events ?? []
           : [];
       const readTerminalTail = a.localId
         ? async () =>
@@ -7597,7 +7608,7 @@ export class Host {
       const readModelsOnce = async (allowRetry: boolean): Promise<AgentModelsResult> => {
         const a = this.resolve(p.agent), key = this.modelReadKey(a);
         try {
-          return await this.modelReads.get(key, async () => {
+          return await this.modelReads.get(key, () => this.withBgRpc(async () => {
             const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
             let observed: { currentModel?: string; currentThinking?: string } = {};
             const result = await getAgentModels(a, {
@@ -7611,7 +7622,7 @@ export class Host {
             const current = this.modelReadKey(after) === key && version === this.observedModels.version(a);
             if (current && this.observedModels.observe(a, observed, version)) this.publishNow();
             return projectModelReadback(result, this.resolve(p.agent), current ? observed : {});
-          });
+          }));
         } catch (err) {
           // Transient sessionKey/PID bind mid-fetch: retry once against the fresh agent binding before failing.
           if (allowRetry && err instanceof RpcFailure && err.code === "conflict") {
@@ -7670,8 +7681,9 @@ export class Host {
             canSwitchStatus = true;
           }
         }
-        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !canSwitchStatus)
-          throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
+        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.statusKind || current.subscreen || !canSwitchStatus)
+          throw new RpcFailure("bad_request", current.status === "working"
+            ? "当前轮次仍在运行，可排队等到空闲时切换模型" : "请在同一 Agent 的空闲输入框中切换模型");
         const codex = normalizeSwitchHarness(current.harness) === "codex";
         const hc = current.source === "hc" || (current.source === "herdr" && this.hc.terminals.has(current.localId));
         if (hc && (!current.sessionKey || (current.turn ?? 0) === 0)) {
@@ -7695,14 +7707,14 @@ export class Host {
           const statusSwitchable =
             ["idle", "done"].includes(live.status) ||
             (live.status === "blocked" && Boolean(live.errored) && !live.interaction);
-          if (!codex || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
+          if (this.stopped || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
               (hc && live.programPid && foreground?.pid !== live.programPid) ||
-              live.model !== current.model || live.interaction || live.subscreen ||
-              !statusSwitchable || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
+              live.model !== current.model || live.interaction || live.statusKind || live.subscreen || live.turn !== current.turn ||
+              !(statusSwitchable || (canSwitchStatus && current.status === "working" && live.status === "working")) || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
             throw new RpcFailure("conflict", "会话或状态已更换，请刷新后重试");
           }
         };
-        if (p.target || codex) checkTarget();
+        checkTarget();
         const previousModel = current.model;
         const previousThinking = current.thinkingLevel;
         const selection = { currentModel: previousModel, currentThinking: previousThinking };
@@ -7714,54 +7726,37 @@ export class Host {
         this.postSwitchModelRechecks.clear(current.key);
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
-        if (codex && p.thinkingLevel && !p.roleSlot &&
-            (!p.modelId || isModelSelectionCurrent({ modelId: p.modelId }, selection))) {
-          if (!hc && current.source !== "herdr") throw new RpcFailure("bad_request", "只读会话不能切换思考等级");
-          const argv = hc ? this.hc.terminals.get(current.localId)?.foreground?.argv : undefined;
-          try {
-            const observed = await switchCodexEffort(current, p.thinkingLevel, {
-              checkTarget,
-              standalone: Boolean(argv?.some(arg => /^--(?:no-daemon|remote)(?:=|$)/.test(arg))),
-              read: () => this.hc.snapshotText(current.localId, 0),
-              snapshot: async () => {
-                if (!hc) throw new RpcFailure("unsupported", "当前终端无法核实草稿，请在原终端中切换");
-                return this.hc.snapshotWithMeta(current.localId, 0);
-              },
-              send: (line, beforeEnter) => this.hc.send(current.localId, line, true, { checkTarget, beforeEnter, bracketedPaste: false }),
-            });
-            checkTarget();
-            this.observedModels.invalidate(current);
-            const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
-            this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
-            if (!observed) {
-              if (clearedInlineQuota) this.publishNow();
-              this.postSwitchModelRechecks.schedule({ agent: current, originalBinding, version: this.observedModels.version(current), requested: { modelId: p.modelId ?? previousModel, thinkingLevel: p.thinkingLevel }, requestedModel: p.modelId, requestedThinking: p.thinkingLevel, previousModel, previousThinking, exactProvider: true });
-              return { ok: true as const, application: "submitted" as const, ...modelSwitchReceipt({ status: "dispatched_unconfirmed", ok: false, requestedModel: p.modelId, requestedEffort: p.thinkingLevel }) };
-            }
-            if (this.observedModels.observe(current, observed) || clearedInlineQuota) this.publishNow();
-            return { ok: true as const, application: "observed" as const, ...observed, ...observedReceipt(p, observed) };
-          } finally {
-            this.modelReads.drop(this.modelReadKey(current));
-          }
-        }
-        const assertForeground = () => {
-          const live = this.resolve(p.agent), fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
-          if (binding(live) !== originalBinding || live.isShell || isExitedToShell(live) || (hc && current.programPid && fg?.pid !== current.programPid)) throw new RpcFailure("not_found", "会话已更换");
-        };
-        const { modelRoles, requested, outcome, note } = await verifyModelSwitch(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
-        assertForeground();
-        this.modelReads.drop(this.modelReadKey(current));
-        if (modelRoles || !outcome) return { ok: true as const, application: "configured" as const, modelRoles, note };
+        const result = await applyModelSwitch(current, p, {
+          hc: this.hc, herdr: this.herdr, archive: this.uniflo, modelHandoffs: this.modelHandoffs,
+          installed: async () => (await this.launchers).map(l => l.id),
+          liveHint: () => this.sessionHints.key(harnessId(current.harness), undefined, current.programPid, { agentKey: current.key }),
+          active: () => this.resolve(p.agent), publish: () => this.publishNow(), checkTarget,
+          ensureRunning: () => { if (this.stopped) throw new RpcFailure("conflict", "服务已关闭"); },
+          wrap: (cmd, shell, term) => this.sessionBindings.resume(current.localId, cmd, this.hrpEnabled, shell, term),
+          assertForeground: () => {
+            const live = this.resolve(p.agent), fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+            if (this.stopped || binding(live) !== originalBinding || live.isShell || isExitedToShell(live) ||
+                live.turn !== current.turn || live.statusKind || (hc && current.programPid && fg?.pid !== current.programPid))
+              throw new RpcFailure("not_found", "会话已更换");
+          },
+        }).finally(() => this.modelReads.drop(this.modelReadKey(current)));
+        if (result.kind === "terminal" && (result.modelRoles || !result.outcome))
+          return { ok: true as const, application: "configured" as const, modelRoles: result.modelRoles, note: result.note };
+        const active = result.kind === "observed" ? result.active : this.resolve(p.agent);
+        const { requested, outcome } = result;
+        if (!outcome) throw new RpcFailure("conflict", "无法核实模型设置结果");
         if (outcome.status === "rejected" || outcome.status === "failed") throw new RpcFailure("bad_request", outcome.reason || "终端拒绝了模型切换");
         const cleared = this.inlineQuotaErrorByAgent.delete(current.key);
         this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
         const matched = outcome.status === "confirmed";
-        if ((matched && this.observedModels.observe(a, { currentModel: outcome.appliedModel, currentThinking: outcome.appliedEffort })) || cleared) this.publishNow();
-        const active = this.resolve(p.agent);
+        if (result.kind === "observed") this.observedModels.invalidate(active);
+        if ((matched && this.observedModels.observe(active, { currentModel: outcome.appliedModel, currentThinking: outcome.appliedEffort })) || cleared) this.publishNow();
         if (!matched) this.postSwitchModelRechecks.schedule({ agent: active, originalBinding, version: this.observedModels.version(active), requested, requestedModel: requested.modelId, requestedThinking: requested.thinkingLevel, previousModel, previousThinking, exactProvider: codex });
+        const live = this.resolve(p.agent);
         return {
           ok: true as const, application: matched ? "observed" as const : "submitted" as const, ...modelSwitchReceipt(outcome),
-          currentModel: active.model, currentThinking: active.thinkingLevel, note: matched ? undefined : "命令已提交；当前模型以终端或会话的实际回报为准",
+          currentModel: matched ? outcome.appliedModel ?? live.model : live.model, currentThinking: matched ? outcome.appliedEffort ?? live.thinkingLevel : live.thinkingLevel,
+          note: matched ? undefined : "命令已提交；当前模型以终端或会话的实际回报为准",
         };
       });
     },
@@ -8713,11 +8708,12 @@ export class Host {
         return {
           harness,
           models: probed?.models ?? [],
+          ...(probed?.health ? { health: probed.health } : {}),
           ...(!refresh && !probed?.models?.length && !probed?.probeError ? { pending: true } : {}),
           ...(probed?.probeError ? { error: probed.probeError } : {}),
         };
-      } catch (err) {
-        return { harness, models: [], error: (err as Error).message };
+      } catch {
+        return { harness, models: [], error: "probe_failed" };
       }
     },
     "acp.prompt": async (p) => {

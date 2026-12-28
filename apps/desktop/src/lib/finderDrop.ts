@@ -1,6 +1,7 @@
 import { detectPlatform, isTauri } from "./bridge";
 import { dropKindOf, mediaTypeFor, shouldSkipVideoPreview, type DropKind, type StagedAttachment } from "./dropPreview";
 import { native } from "./native";
+export { filterTrustedOsDraggedItems, shouldTrustOsDraggedItems } from "./osDragMatch";
 
 export interface DraggedOsItem {
   path: string;

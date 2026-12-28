@@ -15,7 +15,7 @@ import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS,
   ACP_INLINE_SEARCH_THRESHOLD,
   ACP_PICKER_PAGE_INCREMENT,
-  clampAcpModelEffort,
+  acpCatalogIssue, acpIssueLabel, clampAcpModelEffort,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
@@ -82,13 +82,13 @@ export default function ModelsScreen() {
   const [acpModelVisibleLimit, setAcpModelVisibleLimit] = useState<number>(ACP_INLINE_INITIAL_VISIBLE_MODELS);
   const [showAllHarnesses, setShowAllHarnesses] = useState(false);
   const onScanToast = useCallback((text: string) => setToast({ text }), []);
-  const { acpHarnesses, acpLiveModels, scanningAcp, loadingAcpModels, scanAcpHarnesses } = useMobileAcpCatalog({
+  const { acpIssue, canSelectAcp, acpHarnesses, acpLiveModels, scanningAcp, loadingAcpModels, scanAcpHarnesses } = useMobileAcpCatalog({
     enabled: config?.executionMode === "acp",
     activeDeviceId: activeAcpDeviceId,
     activeHarness: activeAcpHarness,
     onScanToast,
   });
-  useEffect(() => { setAcpModelSearch(""); setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS); }, [activeAcpHarness]);
+  useEffect(() => { setAcpModelSearch(""); setAcpModelVisibleLimit(ACP_INLINE_INITIAL_VISIBLE_MODELS); }, [activeAcpHarness, activeAcpDeviceId]);
 
   const mergedAcpHarnesses = useMemo(() => mergeMobileAcpHarnesses(acpHarnesses), [acpHarnesses]);
   const readyAcpHarnesses = useMemo(() => mergedAcpHarnesses.filter((h) => h.available), [mergedAcpHarnesses]);
@@ -101,8 +101,8 @@ export default function ModelsScreen() {
   }, [activeAcpHarness, mergedAcpHarnesses, readyAcpHarnesses.length, showAllHarnesses]);
   const hiddenAcpCount = Math.max(0, mergedAcpHarnesses.length - visibleAcpHarnesses.length);
   const acpModelChoices = useMemo(
-    () => mergeAcpHarnessModelChoices(activeAcpHarness, acpLiveModels, activeAcpModel),
-    [activeAcpHarness, activeAcpModel, acpLiveModels],
+    () => acpIssue ? [] : mergeAcpHarnessModelChoices(activeAcpHarness, acpLiveModels, activeAcpModel),
+    [acpIssue, activeAcpHarness, activeAcpModel, acpLiveModels],
   );
   const windowedAcpModels = useMemo(
     () =>
@@ -118,14 +118,14 @@ export default function ModelsScreen() {
     [activeAcpHarness, mergedAcpHarnesses],
   );
   const acpEffortLevels = useMemo(
-    () =>
+    () => acpIssue ? [] :
       resolveAcpModelThinkingLevels({
         harnessId: activeAcpHarness,
         modelId: activeAcpModel,
         models: acpModelChoices,
         supportsEffort: activeAcpHarnessInfo?.supportsEffort,
       }),
-    [acpModelChoices, activeAcpHarness, activeAcpHarnessInfo?.supportsEffort, activeAcpModel],
+    [acpIssue, acpModelChoices, activeAcpHarness, activeAcpHarnessInfo?.supportsEffort, activeAcpModel],
   );
 
   useEffect(
@@ -269,7 +269,7 @@ export default function ModelsScreen() {
                     : scanningAcp
                       ? "正在检测电脑上的智能体…"
                       : `当前：${formatAcpHarnessLabel(activeAcpHarness)}`}
-                  {activeAcpModel
+                  {!acpIssue && activeAcpModel
                     ? ` · ${formatUserModelDisplayName(activeAcpModel, { harnessId: activeAcpHarness })}`
                     : ""}
                 </Text>
@@ -287,10 +287,10 @@ export default function ModelsScreen() {
                   return (
                     <Pressable
                       key={item.id}
-                      disabled={busy}
+                      disabled={busy || Boolean(acpCatalogIssue(item))}
                       accessibilityRole="radio"
                       accessibilityState={{ checked: active }}
-                      onPress={() =>
+                      onPress={() => canSelectAcp(item.id) &&
                         void (async () => {
                           setBusy(true);
                           try {
@@ -370,7 +370,7 @@ export default function ModelsScreen() {
                 ) : null}
               </ScrollView>
 
-              <View style={{ gap: 6 }}>
+              {acpIssue ? <Text style={{ fontSize: 12, color: p.muted }}>{acpIssueLabel(acpIssue)}</Text> : <View style={{ gap: 6 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                   <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.muted }}>
                     本机智能体模型{acpModelChoices.length > 0 ? `（${acpModelChoices.length}）` : ""}
@@ -399,7 +399,7 @@ export default function ModelsScreen() {
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   <Pressable
                     disabled={busy}
-                    onPress={() =>
+                    onPress={() => canSelectAcp() &&
                       void (async () => {
                         setBusy(true);
                         try {
@@ -442,7 +442,7 @@ export default function ModelsScreen() {
                       <Pressable
                         key={m.id}
                         disabled={busy}
-                        onPress={() =>
+                        onPress={() => canSelectAcp() &&
                           void (async () => {
                             setBusy(true);
                             try {
@@ -500,7 +500,7 @@ export default function ModelsScreen() {
                     </Pressable>
                   ) : null}
                 </View>
-              </View>
+              </View>}
 
               {acpEffortLevels.length >= 2 ? (
                 <View style={{ gap: 6 }}>
@@ -515,7 +515,7 @@ export default function ModelsScreen() {
                         <Pressable
                           key={lvl || "default"}
                           disabled={busy}
-                          onPress={() =>
+                          onPress={() => canSelectAcp() &&
                             void (async () => {
                               setBusy(true);
                               try {

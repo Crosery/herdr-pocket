@@ -1,7 +1,7 @@
 import http from "node:http";
-import { Worker } from "node:worker_threads";
 import { parseLiveFrame, type LiveFrame, type LiveMessage } from "./unifloStream.ts";
 import { measureHostStage, queuedHostOperation, type QueueStage } from "./hostStages.ts";
+import { defaultUnifloWorkerPool, type UnifloDecodePriority } from "./unifloJsonWorkerPool.ts";
 
 /** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
 const NATIVE_FETCH = globalThis.fetch;
@@ -33,6 +33,56 @@ export function shouldUseKeepAliveHttp(url: string): boolean {
   return url.startsWith("http://") && globalThis.fetch === NATIVE_FETCH;
 }
 
+/** True ONLY for local loopback Uniflo HTTP endpoints (`127.0.0.1`, `localhost`, `[::1]`). */
+export function isLoopbackHttpBase(base: string): boolean {
+  try {
+    const u = new URL(base);
+    if (u.protocol !== "http:") return false;
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+const UNIFLO_SESSION_EVENTS_PATH_RE = /^\/v1\/sessions\/[^/?]+\/events(?:$|\?)/;
+const UNIFLO_BACKGROUND_PATH_RE =
+  /^\/v1\/(?:usage(?:$|\?)|sessions\/[^/?]+\/usage(?:$|\?)|sessions\?(?:.*&)?q=is:(?:root|sub)(?:&|$))/;
+
+/** Loopback interactive `session.events` timeout budget (prevents false 5s aborts during 54-agent bursts). */
+export const UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS = 15_000;
+/** Dedicated concurrency cap for background Uniflo polls so they never crowd interactive `session.events`. */
+export const UNIFLO_BACKGROUND_GATE_LIMIT = 3;
+const DEFAULT_UNIFLO_GET_TIMEOUT_MS = 5_000;
+
+export function isUnifloSessionEventsPath(path: string): boolean {
+  return UNIFLO_SESSION_EVENTS_PATH_RE.test(path);
+}
+
+/** Forces background-only Uniflo endpoints (`/v1/usage`, `/sessions/<k>/usage`, periodic `is:root`/`is:sub` sweeps) onto the background lane. */
+export function resolveUnifloRequestPriority(path: string, requested?: Priority): Priority {
+  if (requested === "background" || UNIFLO_BACKGROUND_PATH_RE.test(path)) return "background";
+  return "interactive";
+}
+
+/** Gives local loopback interactive `session.events` a 15s floor when using the default 5s budget, while honoring explicit custom timeouts. */
+export function resolveEffectiveUnifloTimeoutMs(
+  base: string,
+  path: string,
+  priority: Priority,
+  requestedTimeoutMs?: number,
+): number | undefined {
+  if (
+    priority === "interactive" &&
+    isUnifloSessionEventsPath(path) &&
+    isLoopbackHttpBase(base) &&
+    (requestedTimeoutMs === undefined || requestedTimeoutMs === DEFAULT_UNIFLO_GET_TIMEOUT_MS)
+  ) {
+    return UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
+  }
+  return requestedTimeoutMs;
+}
+
 export function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: string): void {
   let prefix: string | null = null;
   try {
@@ -51,6 +101,9 @@ export function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: s
         sock.destroy();
       }
     }
+  }
+  if (agent === LOOPBACK_HTTP_AGENT) {
+    defaultUnifloWorkerPool.drainIdle();
   }
 }
 
@@ -98,11 +151,12 @@ async function withDeadline<T>(opts: RequestOptions, task: (deadline: Deadline) 
 }
 
 type Release = () => void;
-/** Bounded FIFO semaphore. A cancelled waiter never consumes a future permit. */
+/** Bounded priority-aware FIFO semaphore. A cancelled waiter never consumes a future permit. */
 export class BoundedUnifloSemaphore {
   private readonly limit: number;
   private readonly metric: QueueStage;
   private active = 0;
+  private readonly highQueue: Array<() => void> = [];
   private readonly queue: Array<() => void> = [];
 
   constructor(limit: number, metric: QueueStage = "httpWait") {
@@ -112,14 +166,15 @@ export class BoundedUnifloSemaphore {
 
   get inFlight(): number { return this.active; }
 
-  async acquire(signal: AbortSignal): Promise<Release> {
+  async acquire(signal: AbortSignal, priority: "high" | "normal" = "normal"): Promise<Release> {
     signal.throwIfAborted();
     if (this.active < this.limit) {
       this.active++;
       return this.makeRelease();
     }
+    const bucket = priority === "high" ? this.highQueue : this.queue;
     return new Promise((resolve, reject) => {
-      const finish = queuedHostOperation(this.metric, this.queue.length + 1);
+      const finish = queuedHostOperation(this.metric, this.highQueue.length + this.queue.length + 1);
       const grant = () => {
         finish();
         signal.removeEventListener("abort", cancel);
@@ -127,11 +182,11 @@ export class BoundedUnifloSemaphore {
       };
       const cancel = () => {
         finish();
-        const index = this.queue.indexOf(grant);
-        if (index >= 0) this.queue.splice(index, 1);
+        const index = bucket.indexOf(grant);
+        if (index >= 0) bucket.splice(index, 1);
         reject(signal.reason);
       };
-      this.queue.push(grant);
+      bucket.push(grant);
       signal.addEventListener("abort", cancel, { once: true });
     });
   }
@@ -141,11 +196,27 @@ export class BoundedUnifloSemaphore {
     return () => {
       if (released) return;
       released = true;
-      const next = this.queue.shift();
+      const next = this.highQueue.shift() ?? this.queue.shift();
       if (next) next();
       else this.active--;
     };
   }
+}
+
+const isolatedBackgroundSemaphores = new WeakMap<BoundedUnifloSemaphore, BoundedUnifloSemaphore>();
+
+function resolveEffectiveSemaphore(
+  semaphore: BoundedUnifloSemaphore,
+  requestedPriority: Priority | undefined,
+  effectivePriority: Priority,
+): BoundedUnifloSemaphore {
+  if (effectivePriority !== "background" || requestedPriority === "background") return semaphore;
+  let bg = isolatedBackgroundSemaphores.get(semaphore);
+  if (!bg) {
+    bg = new BoundedUnifloSemaphore(UNIFLO_BACKGROUND_GATE_LIMIT, "httpWait");
+    isolatedBackgroundSemaphores.set(semaphore, bg);
+  }
+  return bg;
 }
 
 type RawResponse = { ok: boolean; status: number; body: Buffer[] | string };
@@ -235,13 +306,12 @@ export function httpGetText(url: string, opts: RequestOptions): Promise<{ ok: bo
   });
 }
 
-// Large escaped transcript pages reached a frame's worth of UTF-8 decode + parse work around
-// 8 MiB in local probes. Below that, avoid the much higher startup cost of a worker.
-export const UNIFLO_JSON_WORKER_BYTES = 8 * 1024 * 1024;
-// One transient parser per process bounds peak heap amplification across all adapters.
-const parser = new BoundedUnifloSemaphore(1, "parserWait");
+// Offload >= 256 KiB Uniflo JSON/SSE payloads to the resident worker pool.
+// Real 54-agent / 3-split bursts return 512 KiB–2 MiB pages; below 256 KiB inline V8 parse
+// stays < 3ms with zero copy overhead, while >= 256 KiB leaves the main event loop immediately.
+export const UNIFLO_JSON_WORKER_BYTES = 256 * 1024;
 
-/** Small live records stay synchronous. Larger ones share the HTTP parser slot
+/** Small live records stay synchronous. Larger ones share the resident worker pool
  * rather than starting an independent, unbounded set of workers on reconnect. */
 export function parseStreamRecord(frame: Extract<LiveFrame, { kind: "frame" }>, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -251,65 +321,52 @@ export function parseStreamRecord(frame: Extract<LiveFrame, { kind: "frame" }>, 
       return parseLiveFrame(b.toString("utf8"));
     }, frame.length);
   }
-  return parseResponse(frame.parts, { signal, check: () => signal.throwIfAborted() }, true) as Promise<LiveMessage | undefined>;
+  return parseResponse(frame.parts, { signal, check: () => signal.throwIfAborted() }, true, "interactive") as Promise<LiveMessage | undefined>;
 }
 
-async function parseResponse(body: RawResponse["body"], deadline: Deadline, stream = false): Promise<unknown> {
+async function parseResponse(
+  body: RawResponse["body"],
+  deadline: Deadline,
+  stream = false,
+  priority: UnifloDecodePriority = "interactive",
+): Promise<unknown> {
   deadline.check();
   const size = typeof body === "string" ? Buffer.byteLength(body) : body.reduce((n, b) => n + b.length, 0);
   if (size < UNIFLO_JSON_WORKER_BYTES) return measureHostStage("pageDecode", () => JSON.parse(asText(body)), size);
-  const release = await parser.acquire(deadline.signal);
-  let worker: Worker;
-  try {
-    deadline.check();
-    // Copy into an owned buffer once. Never transfer pooled network slabs or duplicate a giant UTF-16 string.
-    const bytes = measureHostStage("workerCopy", () => {
-      const data = new Uint8Array(size);
-      if (typeof body === "string") new TextEncoder().encodeInto(body, data);
-      else {
-        let offset = 0;
-        for (const block of body) {
-          data.set(block, offset);
-          offset += block.length;
-        }
+  // Copy into an owned buffer once. Never transfer pooled network slabs or duplicate a giant UTF-16 string.
+  const bytes = measureHostStage("workerCopy", () => {
+    const data = new Uint8Array(size);
+    if (typeof body === "string") new TextEncoder().encodeInto(body, data);
+    else {
+      let offset = 0;
+      for (const block of body) {
+        data.set(block, offset);
+        offset += block.length;
       }
-      return data;
-    }, size);
-    deadline.check();
-    worker = new Worker(new URL("./unifloJsonWorker.ts", import.meta.url), {
-      workerData: stream ? { stream: bytes.buffer } : bytes.buffer, transferList: [bytes.buffer], execArgv: [], env: {},
-    });
-  } catch (err) {
-    release();
-    throw err;
-  }
-  const { signal } = deadline;
-  return new Promise((resolve, reject) => {
-    const cancel = () => {
-      void worker.terminate().catch(() => {});
-      reject(signal.reason);
-    };
-    signal.addEventListener("abort", cancel, { once: true });
-    let delivered = false;
-    worker.once("message", (value) => { delivered = true; resolve(value); });
-    worker.once("error", reject);
-    worker.once("exit", () => {
-      signal.removeEventListener("abort", cancel);
-      release();
-      if (!delivered) reject(new Error("Uniflo JSON worker exited without a response"));
-    });
-  });
+    }
+    return data;
+  }, size);
+  deadline.check();
+  return defaultUnifloWorkerPool.parse(bytes.buffer, { stream, priority, signal: deadline.signal });
 }
 
 export function getUnifloJson(
   base: string, path: string, semaphore: BoundedUnifloSemaphore, opts: RequestOptions,
 ): Promise<unknown> {
-  return withDeadline(opts, async (deadline) => {
-    const release = await semaphore.acquire(deadline.signal);
+  const effectivePriority = resolveUnifloRequestPriority(path, opts.priority);
+  const effectiveSem = resolveEffectiveSemaphore(semaphore, opts.priority, effectivePriority);
+  const semPriority = effectivePriority === "interactive" && isUnifloSessionEventsPath(path) ? "high" : "normal";
+  const effectiveOpts: RequestOptions = {
+    ...opts,
+    priority: effectivePriority,
+    timeoutMs: resolveEffectiveUnifloTimeoutMs(base, path, effectivePriority, opts.timeoutMs),
+  };
+  return withDeadline(effectiveOpts, async (deadline) => {
+    const release = await effectiveSem.acquire(deadline.signal, semPriority);
     try {
-      const res = await requestBody(base + path, opts, deadline);
+      const res = await requestBody(base + path, effectiveOpts, deadline);
       if (!res.ok) throw Object.assign(new Error(`uniflo ${path}: ${res.status}`), { status: res.status });
-      return await parseResponse(res.body, deadline);
+      return await parseResponse(res.body, deadline, false, effectivePriority);
     } finally {
       release();
     }

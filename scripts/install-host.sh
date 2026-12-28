@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Herdr Pocket for a computer (macOS or Linux): installs the `hrp` command (with `herdr-pocket`
-# compatibility alias), registers this computer with your relay and keeps it online in the
-# background (launchd, or systemd --user).
+# Herdr Pocket / Atmamis for a computer (macOS or Linux): installs the `hrp`, `atma`, and
+# `herdr-pocket` commands (all pointing to the same CLI), registers this computer with your relay
+# and keeps it online in the background (launchd, or systemd --user).
 # Runs as your user; no sudo.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
@@ -25,7 +25,7 @@
 # From China, the script itself also comes through a mirror:
 #   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- ...
 #
-# Later: `hrp update` installs new releases, `hrp status` shows the state (`herdr-pocket` alias also works).
+# Later: `hrp update` / `atma update` installs new releases, `hrp status` / `atma status` shows the state (`herdr-pocket` alias also works).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
@@ -48,12 +48,29 @@ latest_tag() {
   case "$url" in */releases/tag/*) echo "${url##*/}" ;; *) echo "" ;; esac
 }
 
+# Resolve settings folder matching packages/update/src/paths.ts:
+# HERDR_POCKET_HOME > existing ~/.config/herdr-pocket > ATMA_HOME / ATMAMIS_HOME > ~/.config/herdr-pocket.
+resolve_config_dir() {
+  if [ -n "${HERDR_POCKET_HOME:-}" ]; then
+    printf '%s\n' "$HERDR_POCKET_HOME"
+    return
+  fi
+  local legacy="$HOME/.config/herdr-pocket"
+  local atma_home="${ATMA_HOME:-${ATMAMIS_HOME:-}}"
+  if [ -n "$atma_home" ] && [ ! -f "$legacy/hostd.json" ] && [ ! -f "$legacy/config.json" ]; then
+    printf '%s\n' "$atma_home"
+    return
+  fi
+  printf '%s\n' "$legacy"
+}
+
 # Mainland China by the time zone (TZ, /etc/localtime, /etc/timezone); HERDR_POCKET_MIRROR forces
 # it, then `update.region` in config.json (the same order as `herdr-pocket`, docs/config.md).
 in_china() {
   REGION_WHY="HERDR_POCKET_MIRROR"
   case "${HERDR_POCKET_MIRROR:-}" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
-  local cfg="${HERDR_POCKET_HOME:-$HOME/.config/herdr-pocket}/config.json" region=""
+  local cfg region=""
+  cfg="$(resolve_config_dir)/config.json"
   [ -f "$cfg" ] && region=$(tr -d '\n' <"$cfg" | sed -n 's/.*"region"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
   REGION_WHY="config.json update.region"
   case "$region" in cn) return 0 ;; global) return 1 ;; esac
@@ -288,8 +305,8 @@ NODE=$(find_node)
 install_bundle
 say "Herdr Pocket $INSTALLED is in $DIR (Node: $NODE)"
 
-# The primary command (`hrp`) and compatibility alias (`herdr-pocket`), with fixed paths
-# so they work without Node on PATH.
+# Primary commands (`hrp`, `atma`) and compatibility alias (`herdr-pocket`), with fixed paths
+# so they work without Node on PATH and preserve the invoked CLI name via HRP_INVOKED_AS.
 CMD="$BIN_DIR/hrp"
 if [ -e "$CMD" ] && ! [ -L "$CMD" ] && ! grep -q "install-host.sh" "$CMD" 2>/dev/null; then
   mv "$CMD" "$CMD.bak"
@@ -297,17 +314,20 @@ if [ -e "$CMD" ] && ! [ -L "$CMD" ] && ! grep -q "install-host.sh" "$CMD" 2>/dev
 fi
 cat >"$CMD" <<EOF
 #!/bin/sh
-# Written by install-host.sh. Update with: hrp update
+# Written by install-host.sh. Update with: hrp update (or: atma update)
+export HRP_INVOKED_AS="\${HRP_INVOKED_AS:-\$(basename "\$0")}"
 exec "$NODE" --no-warnings "$DIR/current/apps/hostd/src/cli.ts" "\$@"
 EOF
 chmod 755 "$CMD"
 
-LEGACY_CMD="$BIN_DIR/herdr-pocket"
-if [ -e "$LEGACY_CMD" ] && ! [ -L "$LEGACY_CMD" ] && ! grep -q "install-host.sh" "$LEGACY_CMD" 2>/dev/null; then
-  mv "$LEGACY_CMD" "$LEGACY_CMD.bak"
-  warn "moved the previous $LEGACY_CMD to $LEGACY_CMD.bak"
-fi
-ln -sfn "hrp" "$LEGACY_CMD"
+for alias_name in herdr-pocket atma; do
+  ALIAS_CMD="$BIN_DIR/$alias_name"
+  if [ -e "$ALIAS_CMD" ] && ! [ -L "$ALIAS_CMD" ] && ! grep -q "install-host.sh" "$ALIAS_CMD" 2>/dev/null; then
+    mv "$ALIAS_CMD" "$ALIAS_CMD.bak"
+    warn "moved the previous $ALIAS_CMD to $ALIAS_CMD.bak"
+  fi
+  ln -sfn "hrp" "$ALIAS_CMD"
+done
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH: add  export PATH=\"$BIN_DIR:\$PATH\"  to your shell profile" ;; esac
 
 # The agents come from herdr: without it this computer comes online with none.
@@ -317,7 +337,7 @@ for tool in herdr hc; do have "$tool" || [ -x "$BIN_DIR/$tool" ] || missing="$mi
 have uniflo || warn "optional: Uniflo is not installed; install and start it to see full conversation history"
 
 # Register unless this computer already is (with the same relay).
-config="${HERDR_POCKET_HOME:-$HOME/.config/herdr-pocket}/hostd.json"
+config="$(resolve_config_dir)/hostd.json"
 registered=0
 if [ -f "$config" ] && [ -z "$LINK$CODE" ]; then
   current_server=$("$NODE" -p "try{require('$config').server||''}catch{''}")
@@ -351,7 +371,7 @@ if [ "$NO_SERVICE" = 1 ] || [ "$registered" = 0 ]; then
 
 Next
   hrp up${SERVER:+ --server $SERVER}     register (if needed) and keep this computer online
-  hrp update                  install new releases (alias: herdr-pocket)
+  hrp update                  install new releases (aliases: atma, herdr-pocket)
 EOF
   exit 0
 fi
@@ -435,5 +455,5 @@ Herdr Pocket runs in the background and starts with your session.
   Logs     $logs
   Update   hrp update
   Invite   hrp pair     (QR code for a phone or another computer)
-  Alias    herdr-pocket (compatibility symlink -> hrp)
+  Aliases  atma, herdr-pocket (compatibility symlinks -> hrp)
 EOF

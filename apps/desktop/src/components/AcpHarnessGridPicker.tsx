@@ -1,24 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  Brain,
-  Calendar,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Cpu,
-  ExternalLink,
-  KeyRound,
-  Laptop,
-  Layers,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
+  ArrowLeft, Brain, Calendar, Check, ChevronDown, ChevronRight, Cpu,
+  ExternalLink, KeyRound, Laptop, Layers, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2,
 } from "lucide-react";
+import { isGenericLocalEngineLabel, resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import {
   COMMON_ACP_HARNESS_CATALOG,
+  acpCatalogIssue,
+  acpRefreshNotice,
+  invalidateAcpHarness,
   clampAcpModelEffort,
   formatAcpHarnessLabel,
   formatAcpProbeStatus,
@@ -44,7 +34,6 @@ import {
   getCachedAcpHarnesses,
   getCachedAcpModelsMap,
   saveAssistantConfigWithRevRetry,
-  subscribeAcpCatalogCache,
   useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { assistantDriverStore, setAssistantDriverMode } from "../lib/assistantDriver";
@@ -53,6 +42,7 @@ import { openSettingsFrame } from "../shell/shellStore";
 import { ModelsSection } from "../views/settings/ModelsSection";
 import { ProviderEditor } from "../views/settings/ProvidersSection";
 import { PROTOCOL_LABEL, keyState, providerName } from "../views/settings/modelTests";
+import { AcpDevicePicker, switchAcpDevice } from "./AcpDevicePicker";
 import { AssistantUnifiedModelPopover } from "./AssistantUnifiedModelPopover";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -82,14 +72,18 @@ export interface MergedAcpHarnessOption {
   probeError?: string;
 }
 
-export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[]): MergedAcpHarnessOption[] {
+export function mergeAcpHarnessCatalog(incoming: readonly AcpHarnessInfoView[]): MergedAcpHarnessOption[] {
+  const harnesses = incoming.map(h => {
+    const issue = acpCatalogIssue(h);
+    return issue ? invalidateAcpHarness(h, issue) : h;
+  });
   const liveById = new Map(harnesses.map((h) => [h.id, h]));
   const hasLive = harnesses.length > 0;
   const merged: MergedAcpHarnessOption[] = COMMON_ACP_HARNESS_CATALOG.map((meta) => {
     const live = liveById.get(meta.id);
     return {
       id: meta.id,
-      label: live?.label || meta.label,
+      label: live?.label && !isGenericLocalEngineLabel(live.label) ? live.label : meta.label,
       shortLabel: meta.shortLabel,
       cmdHint: meta.cmdHint,
       tagline: meta.tagline,
@@ -106,10 +100,11 @@ export function mergeAcpHarnessCatalog(harnesses: readonly AcpHarnessInfoView[])
   });
   for (const live of harnesses) {
     if (!merged.some((m) => m.id === live.id)) {
+      const cleanLabel = resolveCleanHarnessDisplayLabel({ id: live.id, label: live.label, models: live.models, fallback: live.id });
       merged.push({
         id: live.id,
-        label: live.label || live.id,
-        shortLabel: live.label || live.id,
+        label: cleanLabel,
+        shortLabel: cleanLabel,
         cmdHint: live.command || live.id,
         tagline: live.command,
         featured: false,
@@ -265,15 +260,16 @@ export function AssistantReplyEnginePanel({
   const cfg = assistantConfigStore.use((s) => s.config);
   const devicesMap = liveStore.use((s) => s.devices);
   const driverMode = assistantDriverStore.use((s) => s.mode);
-  const _acpModelsCacheVersion = useAcpModelsCacheVersion();
-  void _acpModelsCacheVersion;
+  const catalogVersion = useAcpModelsCacheVersion();
+  const clearGen = getAcpCatalogClearGen();
 
-  const [mode, setMode] = useState<AssistantExecutionMode>("acp");
+  const [mode, setMode] = useState<AssistantExecutionMode>(cfg?.executionMode ?? "model");
   const [acp, setAcp] = useState<AssistantAcpConfig>({
     harness: "claude",
     fallbackToModel: true,
     permissionMode: "auto",
     fallbacks: [],
+    ...cfg?.acp,
   });
   const [subCfg, setSubCfg] = useState<AssistantSubAssistantConfig>({
     enabled: true,
@@ -282,7 +278,7 @@ export function AssistantReplyEnginePanel({
     autoCalendar: true,
     autoWake: true,
   });
-  const [harnesses, setHarnesses] = useState<AcpHarnessInfoView[]>(() => getCachedAcpHarnesses(cfg?.acp?.deviceId));
+  const harnesses = useMemo(() => getCachedAcpHarnesses(acp.deviceId), [acp.deviceId, catalogVersion, clearGen]);
   const [loadingHarnesses, setLoadingHarnesses] = useState(false);
   const [savingEngine, setSavingEngine] = useState(false);
   const [fallbacksOpen, setFallbacksOpen] = useState(false);
@@ -319,40 +315,30 @@ export function AssistantReplyEnginePanel({
     syncLocalFromConfig(cfg);
   }, [cfg, syncLocalFromConfig]);
 
-  const onlineHosts = useMemo(
-    () => Object.values(devicesMap).filter((d): d is Device => d.kind === "host" && d.online),
+  const hosts = useMemo(
+    () => Object.values(devicesMap).filter((d): d is Device => d.kind === "host"),
     [devicesMap],
   );
-
+  const offline = !!acp.deviceId && !hosts.some(d => d.id === acp.deviceId && d.online);
+  const unlocking = acp.deviceId === "" && !!cfg?.acp?.deviceId;
   const harnessRequest = useRef(0);
-  const harnessScopeRef = useRef({ deviceId: cfg?.acp?.deviceId, clearGen: getAcpCatalogClearGen() });
   const loadHarnesses = useCallback(async (refresh = false) => {
     const request = ++harnessRequest.current;
     setLoadingHarnesses(true);
     try {
       const res = await fetchAcpHarnesses(acp.deviceId, refresh);
-      if (request !== harnessRequest.current) return;
-      if (res.harnesses.length > 0) setHarnesses(res.harnesses);
+      if (request !== harnessRequest.current || clearGen !== getAcpCatalogClearGen()) return;
       if (refresh) {
-        const readyCount = res.harnesses.filter((h) => h.available).length;
-        toast(readyCount > 0 ? `已检测到 ${readyCount} 款可用智能体` : "暂未检测到已安装的本地智能体");
+        const latest = getCachedAcpHarnesses(acp.deviceId);
+        toast(acpRefreshNotice(res, latest, acp.harness));
       }
     } finally { if (request === harnessRequest.current) setLoadingHarnesses(false); }
-  }, [acp.deviceId, toast]);
+  }, [acp.deviceId, acp.harness, clearGen, toast]);
 
   useEffect(() => {
-    const sync = () => {
-      const clearGen = getAcpCatalogClearGen();
-      const latest = getCachedAcpHarnesses(acp.deviceId);
-      const reset = harnessScopeRef.current.deviceId !== acp.deviceId || harnessScopeRef.current.clearGen !== clearGen;
-      if (reset) { harnessScopeRef.current = { deviceId: acp.deviceId, clearGen }; setHarnesses(latest); return; }
-      if (latest.length > 0) setHarnesses(latest);
-    };
-    sync();
-    return subscribeAcpCatalogCache(sync);
-  }, [acp.deviceId]);
-
-  useEffect(() => { void loadHarnesses(false); return () => { harnessRequest.current++; }; }, [loadHarnesses]);
+    if (mode === "acp" && !offline && !unlocking) void loadHarnesses(false);
+    return () => { harnessRequest.current++; };
+  }, [mode, offline, unlocking, loadHarnesses]);
 
   const harnessSelectOptions = useMemo(() => {
     const merged = mergeAcpHarnessCatalog(harnesses);
@@ -473,7 +459,7 @@ export function AssistantReplyEnginePanel({
           >
             <span className="v3-engine-mode-title">
               <strong>电脑智能体</strong>
-              <span className="v3-engine-mode-tag">免填密钥</span>
+              <span className="v3-engine-mode-tag">本机直连</span>
             </span>
             <small>复用电脑已登录的 Claude Code、Codex 等账号</small>
           </button>
@@ -494,7 +480,19 @@ export function AssistantReplyEnginePanel({
 
         {mode === "acp" ? (
           <>
-            <AssistantUnifiedModelPopover
+            <AcpDevicePicker
+              hosts={hosts}
+              selected={acp.deviceId ?? ""}
+              harness={acp.harness}
+              disabled={savingEngine || !cfg}
+              onSelect={(id) => {
+                const next = switchAcpDevice(acp, id, getCachedAcpHarnesses);
+                setAcp(next);
+                void persistPatch(mode, next, subCfg, acp.model && next.model === "" ? "已切换电脑，原模型不再适用" : undefined);
+              }}
+            />
+            {!offline && !unlocking ? <AssistantUnifiedModelPopover
+              key={JSON.stringify([acp.deviceId, clearGen])}
               embedded
               cfg={
                 cfg
@@ -650,34 +648,9 @@ export function AssistantReplyEnginePanel({
               }}
               onOpenProviderSettings={onOpenModelsTab}
               testId="drawer-acp-harness-grid"
-            />
+            /> : null}
 
             <div className="v3-inset-group">
-              <div className="v3-inset-row" data-row-icon="">
-                <span className="v3-inset-ic">
-                  <Laptop size={14.5} />
-                </span>
-                <div className="v3-inset-text">
-                  <span className="v3-inset-title">运行电脑</span>
-                  <span className="v3-inset-detail">执行智能体与读写工作区的设备</span>
-                </div>
-                <div className="v3-inset-end is-select">
-                  <PocketSelect
-                    ariaLabel="运行电脑"
-                    value={acp.deviceId || ""}
-                    onValueChange={(v) => {
-                      const nextAcp = { ...acp, deviceId: v || undefined };
-                      setAcp(nextAcp);
-                      void persistPatch(mode, nextAcp, subCfg);
-                    }}
-                    options={[
-                      { value: "", label: "自动选择在线电脑" },
-                      ...onlineHosts.map((h) => ({ value: h.id, label: h.name })),
-                    ]}
-                  />
-                </div>
-              </div>
-
               <div className="v3-inset-row" data-row-icon="">
                 <span className="v3-inset-ic">
                   <ShieldCheck size={14.5} />
@@ -1121,7 +1094,7 @@ export function AssistantDrawerModelsQuickPanel({
           <div className="v3-inset-text">
             <span className="v3-inset-title">
               {isAcp
-                ? `当前由 ${formatAcpHarnessLabel(activeHarness)} 免密钥回复`
+                ? `当前由 ${formatAcpHarnessLabel(activeHarness)} 直接回复`
                 : cfg.models[0]
                   ? `当前主用：${cfg.models[0].model}`
                   : "当前尚未选择主模型"}
@@ -1129,7 +1102,7 @@ export function AssistantDrawerModelsQuickPanel({
             <span className="v3-inset-detail">
               {isAcp
                 ? "下方 API 模型队列作为电脑离线时的自动备用"
-                : "你也可以免填密钥，直接改用电脑上已登录的智能体"}
+                : "也可以直接切换为电脑上已登录的智能体"}
             </span>
           </div>
           <div className="v3-inset-end" style={{ gap: 6 }}>

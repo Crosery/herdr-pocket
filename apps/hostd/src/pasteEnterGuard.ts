@@ -43,7 +43,15 @@ const MODAL_HARD_VETO_RE =
 
 export type PasteSubmitScreenState = "empty" | "working" | "pending_paste" | "veto" | "unknown";
 
+/** Positive proof local to a claimed restart, not a waiver for other guarded sends. */
+export interface RestartEchoGuard {
+  read: () => Promise<string>;
+  owns: (screen: string) => boolean;
+  sleep?: (ms: number) => Promise<void>;
+}
+
 export interface HcSendOptions extends PasteOptions {
+  restartEcho?: RestartEchoGuard;
   /** Live effective/calibrated status (e.g. Host after falseWorking / falseReviewBlocked demotion). */
   getStatus?: () => string;
   /** Explicitly allow `dismissSubscreens` when `checkTarget` is supplied (e.g. ChatUI send queue). */
@@ -409,6 +417,7 @@ export function inspectPasteSubmitScreen(
 }
 
 export interface ConfirmPasteSubmittedDeps {
+  ownsRestartEcho?: RestartEchoGuard["owns"];
   text: string;
   harness?: string;
   beforeText?: string;
@@ -457,7 +466,8 @@ export async function confirmPasteSubmitted(
 ): Promise<ConfirmPasteSubmittedResult> {
   const delays = deps.retryDelaysMs ?? DEFAULT_PASTE_ENTER_RETRY_DELAYS_MS;
   const wait = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const inspect = (screen: string) =>
+  const inspect = (screen: string): PasteSubmitScreenState =>
+    deps.ownsRestartEcho ? (deps.ownsRestartEcho(screen) ? "pending_paste" : "unknown") :
     inspectPasteSubmitScreen(screen, deps.text, {
       harness: deps.harness,
       beforeText: deps.beforeText,
@@ -544,15 +554,17 @@ export interface RunVerifiedHcPasteDeps {
  */
 export async function runVerifiedHcPaste(deps: RunVerifiedHcPasteDeps): Promise<boolean> {
   const initial = deps.getTerminal();
+  const restart = deps.inspected && deps.opts?.verifyForeground && deps.opts.checkTarget &&
+    deps.pasteOpts.verifyForeground && deps.pasteOpts.checkTarget ? deps.opts.restartEcho : undefined;
   const verify = shouldVerifyPasteSubmit({
     enter: deps.enter,
     text: deps.text,
     status: deps.initialEffectiveStatus,
-    hasVerifyForeground: Boolean(deps.opts?.verifyForeground || deps.inspected),
+    hasVerifyForeground: !restart && Boolean(deps.opts?.verifyForeground || deps.inspected),
     isShell: initial.isShell,
   });
   const beforeText =
-    verify && initial.isLive && shouldCapturePasteBeforeText(deps.text)
+    verify && !restart && initial.isLive && shouldCapturePasteBeforeText(deps.text)
       ? ((await deps.snapshot()) ?? undefined)
       : undefined;
 
@@ -581,9 +593,13 @@ export async function runVerifiedHcPaste(deps: RunVerifiedHcPasteDeps): Promise<
             effectiveStatus: deps.opts?.getStatus?.(),
           });
         },
-        snapshot: deps.snapshot,
+        snapshot: restart?.read ?? deps.snapshot,
+        ownsRestartEcho: restart?.owns,
+        sleep: restart?.sleep,
         sendEnter: async () => {
-          await deps.pasteOpts.verifyForeground?.();
+          // A claimed retry goes through the same serialized guarded editor
+          // as the original paste; the final foreground check runs inside it.
+          if (!restart) await deps.pasteOpts.verifyForeground?.();
           deps.pasteOpts.checkTarget?.();
           const cur = deps.getTerminal();
           await deps.sendRawEnter(cur.cols, cur.rows);

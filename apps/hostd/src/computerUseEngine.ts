@@ -49,6 +49,26 @@ import { notifySharedOpenCuSessionsIdle } from "./openCuUpdater.ts";
 import { readComputerUseStatus } from "./openCuStatus.ts";
 import { APP_INPUT_TOOLS, normalizeOpenCuToolInvocation } from "./openCuInvocation.ts";
 export { normalizeOpenCuToolInvocation, type NormalizedOpenCuToolCall } from "./openCuInvocation.ts";
+import {
+  OPENCU_DESKTOP_TOOLS,
+  OPENCU_EMPTY_AX_VISUAL_HINT,
+  OPENCU_SET_VALUE_VISUAL_HINT,
+  formatOpenCuDiagnosticHint,
+  isEmptyAccessibilityTreeResponse,
+} from "./openCuDiagnostics.ts";
+export {
+  OPENCU_DESKTOP_TOOLS,
+  OPENCU_EMPTY_AX_VISUAL_HINT,
+  OPENCU_SET_VALUE_VISUAL_HINT,
+  formatOpenCuDiagnosticHint,
+  isEmptyAccessibilityTreeResponse,
+} from "./openCuDiagnostics.ts";
+import {
+  buildActionDoneCursor,
+  extractOcrTargetBoxes,
+  synthesizeOpenCuPreActionCursor,
+  type CuOcrBoxEntry,
+} from "./openCuCursor.ts";
 import { detectActivePortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
@@ -80,12 +100,6 @@ const MUTATION_TOOLS = new Set([
 
 const OBSERVATION_TOOLS = new Set(["get_app_state", "list_apps", "agent_desktop", "get_screen_state", "observe", "wait_for_change"]);
 
-export const OPENCU_DESKTOP_TOOLS = [
-  "list_apps", "get_app_state", "wait_for_change", "activate_app",
-  "click", "drag", "type_text", "paste", "press_key", "scroll",
-  "set_value", "select_text", "perform_secondary_action", "run_actions", "agent_desktop",
-] as const;
-
 interface OpenCuToolResult {
   content?: RpcResult<"cu.act">["content"];
   isError?: boolean;
@@ -112,16 +126,6 @@ function changedNavigationTarget(before: OpenCuToolResult, after: OpenCuToolResu
     return a != null && b != null && String(a) !== String(b);
   });
 }
-
-export const OPENCU_EMPTY_AX_VISUAL_HINT =
-  "[OpenCU 视觉模式提示] 当前窗口未暴露可交互的无障碍控件树（常见于云电脑、游戏、GPU/Canvas/Metal/WebGL 或自绘界面）。" +
-  "请改用视觉操作：1) 调用 get_app_state 并传 { includeScreenshot: true } 获取实时画面截图；" +
-  "2) 依据截图使用视觉坐标 (x, y) 调用 click / drag / scroll，配合 type_text / paste / press_key 完成操作；" +
-  "3) 若任务目标为网页浏览/填写，请改用 AI 浏览器工具。";
-
-export const OPENCU_SET_VALUE_VISUAL_HINT =
-  "[OpenCU 视觉模式提示] 当前应用不支持通过无障碍树直接执行 set_value（常见于 GPU/Canvas/云桌面/自绘控件）。" +
-  "请先调用 get_app_state({ includeScreenshot: true }) 获取截图，再用视觉坐标 (x, y) 执行 click 聚焦目标区域，配合 type_text / paste / press_key 输入（若目标为网页请改用 AI 浏览器）。";
 
 function normalizeAppAliasKey(raw: string | undefined): string {
   if (typeof raw !== "string") return "";
@@ -204,67 +208,6 @@ function extractAliasesFromMetaAndContent(
     }
   }
   return groups;
-}
-
-export function isEmptyAccessibilityTreeResponse(
-  content: Array<{ type: string; text?: string }>,
-  meta?: Record<string, unknown>,
-): boolean {
-  if (Array.isArray(meta?.["opencu/elements"]) && meta["opencu/elements"].length > 0) {
-    return false;
-  }
-  const textParts = content
-    .filter((c) => c.type === "text" && typeof c.text === "string")
-    .map((c) => c.text!.trim())
-    .filter(Boolean);
-  if (textParts.length === 0) return true;
-  const combined = textParts.join("\n");
-  if (
-    /(?:no\s+(?:accessibility|ax|ui|interactive)\s+(?:elements|nodes|controls)|empty\s+(?:ax|accessibility)\s+tree|\b0\s+(?:elements|nodes|controls)\b|accessibility\s+tree\s+(?:is\s+)?empty|无障碍树为空|未检测到可交互控件|"(?:elements|children|nodes|tree)"\s*:\s*\[\s*\])/i.test(
-      combined,
-    )
-  ) {
-    return true;
-  }
-  // Detect AX tree dumps that only expose root container nodes (AXApplication / AXWindow / AXGroup)
-  // with zero interactive/leaf accessibility elements (typical of Metal/WebGL/Canvas/cloud-PC windows).
-  if (/\b(?:AXApplication|AXWindow)\b/.test(combined)) {
-    const hasInteractiveAx =
-      /\b(?:AXButton|AXTextField|AXTextArea|AXStaticText|AXLink|AXMenuItem|AXCheckBox|AXRadioButton|AXPopUpButton|AXComboBox|AXImage|AXWebArea|AXList|AXTable|AXToolbar|AXTabGroup|AXSearchField|AXSecureTextField)\b/i.test(
-        combined,
-      ) || /\[e\d+\]|@e\d+|\bref\s*=|\bindex\s*=/i.test(combined);
-    if (!hasInteractiveAx) return true;
-  }
-  return false;
-}
-
-export function formatOpenCuDiagnosticHint(
-  errorCode: string | undefined,
-  errorMessage: string | undefined,
-  platform: ComputerUsePlatform,
-  tool?: string,
-): string | undefined {
-  const recovery = openCuRecoveryHint(errorCode, tool);
-  if (recovery) return recovery;
-  const combined = `${errorCode ?? ""} ${errorMessage ?? ""}`;
-  if (/unknown tool|tool\b.*\bnot found|工具不存在/i.test(combined)) {
-    return `可用 OpenCU 工具：${OPENCU_DESKTOP_TOOLS.join(", ")}（打开应用请调用 get_app_state 并传 { app: "Google Chrome" }，截图传 includeScreenshot: true）`;
-  }
-  if (/accessibility|辅助功能|ax_permission|permission_denied|not trusted/i.test(combined)) {
-    return platform === "macos"
-      ? "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」中勾选 Herdr Pocket 与 OpenCU，授权后即可正常操控。"
-      : "当前系统缺少桌面操控或录屏权限，请在系统安全设置中授予权限后重试。";
-  }
-  if (/screen.?record|屏幕录制/i.test(combined)) {
-    return "请在 macOS「系统设置 → 隐私与安全性 → 屏幕录制」中开启授权，然后重启 Herdr Pocket 生效。";
-  }
-  if (/consent|授权窗口|agent.?desktop.*approv/i.test(combined)) {
-    return "macOS 正在等待你在桌面弹窗中点击同意授权该应用加入虚拟桌面（系统安全机制不支持绕过弹窗自动点击同意）。";
-  }
-  if (/set_value|not\s+writable|cannot\s+set\s+value|no\s+(?:ax|accessibility|ui)\s+elements|empty\s+ax/i.test(combined)) {
-    return OPENCU_SET_VALUE_VISUAL_HINT;
-  }
-  return undefined;
 }
 
 export type ComputerUseLogFn = (
@@ -423,6 +366,7 @@ interface CuSession {
   androidDragSwiped?: boolean;
   androidLastPointer?: { x: number; y: number };
   androidElements: Map<number, ElementBox>;
+  ocrBoxes?: CuOcrBoxEntry[];
   lastObservedImageDims?: { width: number; height: number };
   statusText?: string;
   handoffReason?: string;
@@ -1043,8 +987,9 @@ function extractAgentDesktopRunningState(
     for (const key of ["running", "active", "enabled", "started"] as const) {
       if (typeof obj[key] === "boolean") return obj[key] as boolean;
     }
-    if (typeof obj.status === "string") {
-      const low = obj.status.trim().toLowerCase();
+    const stateVal = typeof obj.status === "string" ? obj.status : typeof obj.state === "string" ? obj.state : undefined;
+    if (stateVal) {
+      const low = stateVal.trim().toLowerCase();
       if (low === "running" || low === "active" || low === "ready") return true;
       if (low === "stopped" || low === "inactive" || low === "not_running" || low === "idle") return false;
     }
@@ -1665,11 +1610,7 @@ export class ComputerUseEngine {
         const doneLabel = ev.action?.kind ? sanitizeCuActionLabel(ev.action.kind) : s.statusText;
         s.statusText = doneLabel;
         if (s.cursor) {
-          s.cursor = {
-            ...s.cursor,
-            ...(ev.action?.kind ? { op: ev.action.kind, label: doneLabel || s.cursor.label } : {}),
-            at: Date.now(),
-          };
+          s.cursor = buildActionDoneCursor(s.cursor, doneLabel);
         }
       }
       this.emitChanged(s);
@@ -2198,113 +2139,23 @@ export class ComputerUseEngine {
   }
 
   private synthesizePreActionCursor(s: CuSession, tool: string, args: Record<string, unknown>): void {
-    const label = sanitizeCuActionLabel(tool, args);
-
-    // 1. Coordinate-based actions (`x, y` or `from_x, from_y, to_x, to_y`)
-    // NEVER fabricate a 1280x800 fallback when window/screenshot geometry is unknown.
-    const refW =
-      s.lastObservedImageDims?.width ??
-      s.androidScreenshotDims?.width ??
-      (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.width : undefined) ??
-      s.windowBounds?.width ??
-      s.lastWindowBounds?.width ??
-      s.lastFrame?.width ??
-      s.displayBounds?.width ??
-      s.androidScreen?.imageWidth ??
-      s.androidScreen?.width;
-    const refH =
-      s.lastObservedImageDims?.height ??
-      s.androidScreenshotDims?.height ??
-      (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.height : undefined) ??
-      s.windowBounds?.height ??
-      s.lastWindowBounds?.height ??
-      s.lastFrame?.height ??
-      s.displayBounds?.height ??
-      s.androidScreen?.imageHeight ??
-      s.androidScreen?.height;
-
-    if (typeof refW === "number" && refW > 0 && typeof refH === "number" && refH > 0) {
-      if (typeof args.to_x === "number" && typeof args.to_y === "number") {
-        const cursor = normalizeCuCursor({
-          x: args.to_x,
-          y: args.to_y,
-          fromX: typeof args.from_x === "number" ? args.from_x : undefined,
-          fromY: typeof args.from_y === "number" ? args.from_y : undefined,
-          refWidth: refW,
-          refHeight: refH,
-          op: tool,
-          label,
-        });
-        if (cursor) {
-          s.cursor = cursor;
-          s.statusText = label;
-          this.emitChanged(s);
-          return;
-        }
-      }
-
-      if (typeof args.x === "number" && typeof args.y === "number") {
-        const cursor = normalizeCuCursor({
-          x: args.x,
-          y: args.y,
-          refWidth: refW,
-          refHeight: refH,
-          op: tool,
-          label,
-        });
-        if (cursor) {
-          s.cursor = cursor;
-          s.statusText = label;
-          this.emitChanged(s);
-          return;
-        }
-      }
-    } else if (
-      (typeof args.x === "number" && typeof args.y === "number") ||
-      (typeof args.to_x === "number" && typeof args.to_y === "number")
-    ) {
-      // Geometry completely unknown: preserve any existing cursor freshness without guessing bogus coordinates.
-      if (s.cursor) {
-        s.cursor = {
-          ...s.cursor,
-          op: tool,
-          label,
-          at: Date.now(),
-        };
-      }
-      s.statusText = label;
-      this.emitChanged(s);
-      return;
-    }
-
-    // 2. Indexed element actions using observed element bounds (e.g. Android `_meta["opencu/elements"]`)
-    const elemIdx = Number(args.element_index ?? args.index);
-    if (Number.isInteger(elemIdx) && s.androidElements.has(elemIdx)) {
-      const cursor = synthesizeAndroidElementCursor({
-        elementIndex: elemIdx,
-        elements: s.androidElements,
-        screen: s.androidScreen,
-        tool,
-        args,
-      });
-      if (cursor) {
-        s.cursor = cursor;
-        s.statusText = label;
-        this.emitChanged(s);
-        return;
-      }
-    }
-
-    // 3. Non-coordinate actions (type_text, paste, press_key, etc.): keep last cursor location with safe label
-    if (s.cursor) {
-      s.cursor = {
-        ...s.cursor,
-        op: tool,
-        label,
-        at: Date.now(),
-      };
-    }
-    s.statusText = label;
+    const out = synthesizeOpenCuPreActionCursor({
+      session: s,
+      tool,
+      args,
+      sanitizeLabel: sanitizeCuActionLabel,
+      normalizeCursor: normalizeCuCursor,
+      synthesizeAndroidElement: (elementIndex, op, a) =>
+        synthesizeAndroidElementCursor({
+          elementIndex,
+          elements: s.androidElements,
+          screen: s.androidScreen,
+          tool: op,
+          args: a,
+        }),
+    });
+    if (out.cursor) s.cursor = out.cursor;
+    s.statusText = out.statusText;
     this.emitChanged(s);
   }
 
@@ -2729,6 +2580,8 @@ export class ComputerUseEngine {
         }
         if (androidGeo.elements.size > 0) s.androidElements = androidGeo.elements;
         if (androidGeo.displayId) s.displayId = androidGeo.displayId;
+        const ocrBoxes = extractOcrTargetBoxes(meta);
+        if (ocrBoxes.length > 0) s.ocrBoxes = ocrBoxes;
 
         // Extract desktop window / display / consentPending metadata if provided
         if (meta) {
@@ -2876,7 +2729,10 @@ export class ComputerUseEngine {
             const rawBytes = Buffer.from(item.data, "base64");
             const dims = detectImageDimensions(rawBytes, mime);
             if (dims) {
-              s.lastObservedImageDims = dims;
+              // Cropped region screenshots must not overwrite the full-window observed coordinate space.
+              if (!args.region) {
+                s.lastObservedImageDims = dims;
+              }
               const frame: ComputerUseFrameEvent = {
                 mime,
                 data: item.data,
@@ -3089,6 +2945,8 @@ export class ComputerUseEngine {
               : `${sanitizeCuActionLabel(tool, args)}出错`;
           this.emitChanged(s);
         }
+        const catchHint = formatOpenCuDiagnosticHint(code, msg, s.platform, tool);
+        const catchMessage = catchHint && !msg.includes(catchHint) ? `${msg}\n${catchHint}` : msg;
         return {
           ok: false,
           sessionId: s.sessionId,
@@ -3099,7 +2957,7 @@ export class ComputerUseEngine {
           tool,
           isError: true,
           errorCode: code,
-          errorMessage: openCuRecoveryHint(code, tool) ?? msg,
+          errorMessage: openCuRecoveryHint(code, tool) ?? catchMessage,
           durationMs: Date.now() - t0,
         };
       } finally {
@@ -3315,6 +3173,25 @@ export class ComputerUseEngine {
   }
 
   /**
+   * Syncs OS window binding and logical bounds resolved by `PortalManager` back into the session
+   * when OpenCU omits `_meta["opencu/window"]`, enabling human takeover input and accurate cursors.
+   */
+  syncResolvedWindow(
+    sessionId: string,
+    win: { id?: string; bounds?: ElementBox | null },
+  ): void {
+    const s = this.sessionsById.get(sessionId);
+    if (!s || s.platform === "android") return;
+    if (win.id && win.id !== "screen:0" && !s.windowId && !(s.platform === "macos" && s.mode === "agent-desktop")) {
+      s.windowId = win.id;
+    }
+    if (win.bounds && win.bounds.width > 0 && win.bounds.height > 0) {
+      s.windowBounds = { ...win.bounds };
+      s.lastWindowBounds = { ...win.bounds };
+    }
+  }
+
+  /**
    * Forwards remote human takeover input from Portal viewers:
    * - Android: injects via `adb -s <serial> shell input [-d <displayId>] tap|swipe|text|keyevent`.
    * - Desktop OSes: signals PortalManager to route via `osCapture.injectInput`.
@@ -3322,6 +3199,7 @@ export class ComputerUseEngine {
   async dispatchPortalInput(
     sessionId: string,
     input: PortalInputAction,
+    fallbackWindowId?: string,
   ): Promise<{ handled: boolean; delegateToOsCapture?: boolean; targetWindowId?: string }> {
     const s = this.sessionsById.get(sessionId);
     if (!s) throw new Error(`Computer Use 会话 ${sessionId} 不存在或已关闭`);
@@ -3337,10 +3215,13 @@ export class ComputerUseEngine {
           targetWindowId: `display:${s.displayId.replace(/^display:/, "")}`,
         };
       }
-      if (!s.windowId) {
+      const cleanFallback = fallbackWindowId && fallbackWindowId !== "screen:0" ? fallbackWindowId : undefined;
+      const effectiveWinId = s.windowId || cleanFallback;
+      if (!effectiveWinId) {
         throw new Error("目标窗口未绑定或已失联，拒绝将输入扩大到整屏");
       }
-      return { handled: false, delegateToOsCapture: true, targetWindowId: s.windowId };
+      if (!s.windowId && cleanFallback) s.windowId = cleanFallback;
+      return { handled: false, delegateToOsCapture: true, targetWindowId: effectiveWinId };
     }
 
     if (!s.androidSerial) {
@@ -3452,14 +3333,17 @@ export class ComputerUseEngine {
       }
       if (input.action === "drag") {
         const rawInput = input as { fromNx?: number; fromNy?: number; durationMs?: number };
-        const fromPt =
-          typeof rawInput.fromNx === "number" && typeof rawInput.fromNy === "number"
-            ? toPx(rawInput.fromNx, rawInput.fromNy)
-            : s.androidDragStart
-              ? { x: s.androidDragStart.x, y: s.androidDragStart.y }
-              : s.androidLastPointer
-                ? { x: s.androidLastPointer.x, y: s.androidLastPointer.y }
-                : { x: pt.x, y: pt.y };
+        const hasExplicitFrom = typeof rawInput.fromNx === "number" && typeof rawInput.fromNy === "number";
+        if (!hasExplicitFrom && s.androidDragStart) {
+          // Coalesce incremental live drag ticks between `down` and `up` into one smooth swipe on `up`.
+          s.androidLastPointer = pt;
+          return { handled: true };
+        }
+        const fromPt = hasExplicitFrom
+          ? toPx(rawInput.fromNx!, rawInput.fromNy!)
+          : s.androidLastPointer
+            ? { x: s.androidLastPointer.x, y: s.androidLastPointer.y }
+            : { x: pt.x, y: pt.y };
         const durMs =
           typeof rawInput.durationMs === "number" && Number.isFinite(rawInput.durationMs)
             ? Math.max(80, Math.min(2000, Math.round(rawInput.durationMs)))

@@ -103,15 +103,20 @@ describe("v0.3.13 B-PERF-01: Millisecond zero-reload / zero-flash ChatUI, Termin
     const termSrc = readRepo("apps/desktop/src/components/TerminalSurface.tsx");
     assert.match(
       termSrc,
-      /if \(sameBox\)[\s\S]{0,360}ptySizeRef\.current\.cols !== term\.cols[\s\S]{0,160}if \(ptyMismatch\)\s*\{\s*flushPtyResize\(term,\s*focusedRef\.current\);/,
+      /if \(sameBox\)[\s\S]{0,360}ptySizeRef\.current\.cols !== term\.cols[\s\S]{0,160}if \(ptyMismatch\)\s*\{\s*flushPtyResize\(term(?:,\s*focusedRef\.current)?\);/,
       "sameBox activation must not force-reclaim PTY size (SIGWINCH) when cols/rows already match",
     );
   });
 
   test("AgentsView, ShellSidebar, ShellWork, InstanceRuntimePopover & MobileAgentDetail eliminate click-reload flashes", () => {
     const agentsSrc = readRepo("apps/desktop/src/views/AgentsView.tsx");
+    const ledgerSrc = readRepo("apps/desktop/src/lib/chatThreadLedger.ts");
     assert.match(agentsSrc, /const hostSourcesKey = liveStore\.use\(/, "hostSources must use primitive selector key");
-    assert.match(agentsSrc, /areConvEventListsEquivalent\(prev\.events,\s*nextEvents\)/);
+    assert.ok(
+      /areConvEventListsEquivalent\(prev\.events,\s*nextEvents\)/.test(agentsSrc) ||
+        (/advanceChatThread\(/.test(agentsSrc) && /areConvEventListsEquivalent\(prev\.events,\s*events\)/.test(ledgerSrc)),
+      "AgentsView (or chatThreadLedger.advanceChatThread) must short-circuit identical event lists via areConvEventListsEquivalent",
+    );
     assert.match(agentsSrc, /CHAT_DOM_HIBERNATE_MIN_EVENTS/);
     assert.match(agentsSrc, /STREAM_HIBERNATE_IDLE_MS/);
 

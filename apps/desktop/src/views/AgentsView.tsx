@@ -9,7 +9,10 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
-import { ChatTurnRail, extractChatTurnRailItems } from "../components/ChatTurnRail";
+import { ChatTurnRail } from "../components/ChatTurnRail";
+import { hasMultipleTurns } from "../lib/chatTurnGeometry";
+import { advanceChatThread, seedChatThread, advanceSendKeys, segmentThread, type ChatThread, type SendKeys, type ThreadSegment } from "../lib/chatThreadLedger";
+import { useChatWindow } from "../lib/useChatWindow";
 import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
 import { AUTO_RESUME_MAX_RETRIES, AUTO_RESUME_PROMPT, autoResumeStore, computeAutoResumeDelayMs, detectAutoResumeCandidate, setAgentAutoResumeEnabled } from "../lib/autoResume";
 import { useClientConfig } from "../lib/config";
@@ -21,7 +24,7 @@ import { ChatRuntimePinBar, extractClientFallbackTodoList, type ChatRuntimePinBa
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import { clearClientFallbackTodoList, publishClientFallbackTodoList, syncClientFallbackTodoScope } from "../lib/floatingDock";
-import { ChatInlineImageThumb, ChatInlineVideoCard, ChatTimelineRows, CommandResultCard, InlineImageStrip, InlineVideoStrip, clockStr, collectDesktopLiveArrivalItems } from "../components/ChatTimeline";
+import { ChatInlineImageThumb, ChatInlineVideoCard, ChatTimelineRows, UserRowItem, CommandResultCard, InlineImageStrip, InlineVideoStrip, clockStr, collectDesktopLiveArrivalItems } from "../components/ChatTimeline";
 import { createLiveArrivalTracker, updateLiveArrivalTracker } from "../lib/smoothStream";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
@@ -55,6 +58,7 @@ import {
   type PaneFindOptions,
 } from "../lib/paneFind";
 import { searchChatEvents, resolveInitialChatMatchIndex } from "../lib/chatSearch";
+import { fetchOlderHistoryPageWithRetry } from "../lib/olderHistoryResilience";
 import {
   buildAskQuestionDeck, buildChoiceSelectKeys, createChoiceReader,
   findOpenQuestionToolCallWithId, isQuestionToolName,
@@ -78,7 +82,6 @@ import {
   splitComposerAttachmentTokens,
 } from "../lib/chatImages";
 import {
-  areConvEventListsEquivalent,
   createBufferedEventMerger,
   foldConvEvents,
   foldConvEventsIncremental,
@@ -170,13 +173,11 @@ import {
   steerQueuedPromptNow,
   subscribeCommandEffect,
   useAgentChatQueue,
-  type CapturedCommandEntry,
   type OutgoingSend,
 } from "../lib/chatQueue";
 import {
   dedupeCapturedAgainstRows,
   filterTerminalQueuedItems,
-  interleaveOptimisticSends,
   isAgentTurnBusy,
   reconcileOutgoingGated,
 } from "../lib/chatQueueLogic";
@@ -207,7 +208,7 @@ import {
   type ComposerHistoryState,
 } from "../lib/composerHistory";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
-import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
+import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
 import {
   computeCaretAfterTokenRemoval,
   extractClipboardDataFiles,
@@ -718,23 +719,6 @@ const CHAT_FIND_HIGHLIGHT_RADIUS = "10px";
 const CHAT_FIND_HIGHLIGHT_SHADOW = "var(--ring-focus)";
 const CHAT_FIND_MATCH_ATTR = "data-chat-find-active";
 
-function chatRowContainsEventId(row: ChatRow, eventId: string): boolean {
-  if (row.id === eventId || row.id.startsWith(`${eventId}:`)) return true;
-  if (row.kind === "tool") {
-    return row.step.id === eventId || row.step.result?.id === eventId;
-  }
-  if (row.kind === "activity_group") {
-    if (row.tools.some((t) => t.id === eventId || t.result?.id === eventId)) return true;
-    return row.entries.some(
-      (entry) =>
-        entry.id === eventId ||
-        entry.id.startsWith(`${eventId}:`) ||
-        (entry.kind === "tool" && (entry.step.id === eventId || entry.step.result?.id === eventId)),
-    );
-  }
-  return false;
-}
-
 function escapeCssAttrValue(value: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(value);
@@ -948,13 +932,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.clearTimeout(timer);
   }, [activeMode, agent, hostSources, visible]);
 
-  const [eventsState, setEventsState] = useState<{ sessionKey: string | null; events: ConvEvent[] }>(() => {
-    const cached = getCachedSessionEvents(agent.key, agent.sessionKey);
-    return {
-      sessionKey: agent.sessionKey ?? null,
-      events: cached?.events ?? [],
-    };
-  });
+  const [eventsState, setEventsState] = useState<ChatThread>(() =>
+    seedChatThread(agent.sessionKey ?? null, getCachedSessionEvents(agent.key, agent.sessionKey)?.events),
+  );
   const events = eventsState.events;
   const hydratedFromSwrRef = useRef(eventsState.events.length > 0);
   const activeMergerRef = useRef<BufferedEventMerger | null>(null);
@@ -1240,6 +1220,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const stickRef = useRef(true);
   const initialPositionedRef = useRef(false);
   const readingAnchorRef = useRef<ReadingAnchor | null>(null);
+  const peerExpandAnchorRef = useRef<{ rowId: string; locked: boolean } | null>(null);
   const historyInputRef = useRef(false);
   const inFlightCursorRef = useRef<string | null>(null);
   const prevScrollTopRef = useRef(0);
@@ -1322,7 +1303,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               if (prev.sessionKey !== sid || prev.events.length <= 160) return prev;
               const sliced = sliceTailAtPosBoundary(prev.events, 120);
               if (sliced.length >= prev.events.length || !(typeof sliced[0]?.pos === "string" && sliced[0].pos.trim())) return prev;
-              return { sessionKey: prev.sessionKey, events: sliced };
+              return { ...prev, events: sliced };
             });
             setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? nextOlderPos : prev));
           }, CHAT_DOM_HIBERNATE_IDLE_MS)
@@ -1375,19 +1356,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const notFoundStreamDropRef = useRef(false);
   const cachedFoldedRef = useRef<ChatRow[]>([]);
   const foldCacheRef = useRef<IncrementalFoldCache | null>(null);
-  const cachedSegmentsRef = useRef<
-    Array<
-      | { kind: "rows"; id: string; rows: ChatRow[] }
-      | { kind: "outgoing"; send: OutgoingSend }
-      | { kind: "captured"; cap: CapturedCommandEntry }
-    >
-  >([]);
+  const foldInputRef = useRef<ConvEvent[] | null>(null);
+  const bubbleKeysRef = useRef<SendKeys | null>(null);
+  const cachedSegmentsRef = useRef<ThreadSegment[]>([]);
 
   const resetSessionViewState = useCallback(
     (opts?: { resetShellAndSlash?: boolean; clearAgentTransientState?: boolean; preserveOutgoing?: boolean }) => {
       eventsLenRef.current = 0;
       cachedFoldedRef.current = [];
       foldCacheRef.current = null;
+      foldInputRef.current = null;
+      bubbleKeysRef.current = null;
       cachedSegmentsRef.current = [];
       setEventsState({ sessionKey: eventsOwnerRef.current.sessionKey ?? null, events: [] });
       setOlderCursor(null); setLoadingOlder(false); setLoadOlderError(false); setHasLoadedOlder(false);
@@ -1530,7 +1509,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             if (verdict.olderCursor !== undefined) setOlderCursor(verdict.olderCursor);
             const filtered = filterByClearBoundary(res.events);
             if (filtered.length > 0) {
-              setEventsState((prev) => ({ sessionKey: verdict.nextOwner.sessionKey, events: mergeConvEvents(prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [], filtered) }));
+              setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filtered));
             }
           })
           .catch((err) => {
@@ -1599,25 +1578,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           sessionKey: verdict.nextOwner.sessionKey,
           clearBoundaryTs: clearBoundaryTsRef.current,
         });
-      } else if (verdict.action === "replace") {
-        activeMergerRef.current?.reset();
-        const nextEvents = filteredEvents.length ? mergeConvEvents([], filteredEvents) : [];
-        const nextSessionKey = verdict.nextOwner.sessionKey;
-        setEventsState((prev) =>
-          prev.sessionKey === nextSessionKey && areConvEventListsEquivalent(prev.events, nextEvents)
-            ? prev
-            : { sessionKey: nextSessionKey, events: nextEvents },
-        );
       } else {
-        const nextSessionKey = verdict.nextOwner.sessionKey;
-        setEventsState((prev) => {
-          const base = prev.sessionKey === nextSessionKey ? prev.events : [];
-          const nextEvents = mergeConvEvents(base, filteredEvents);
-          if (prev.sessionKey === nextSessionKey && (nextEvents === prev.events || areConvEventListsEquivalent(prev.events, nextEvents))) {
-            return prev;
-          }
-          return { sessionKey: nextSessionKey, events: nextEvents };
-        });
+        const mode = verdict.action === "replace" ? "page" : "merge";
+        setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, mode));
       }
     },
     [filterByClearBoundary, resetSessionViewState],
@@ -1718,7 +1681,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (swrHit && swrHit.events.length > 0) {
         hydratedFromSwrRef.current = true;
         eventsLenRef.current = swrHit.events.length;
-        setEventsState({ sessionKey: agent.sessionKey ?? null, events: swrHit.events });
+        setEventsState(seedChatThread(agent.sessionKey ?? null, swrHit.events));
         setOlderCursor(swrHit.olderCursor);
       } else {
         hydratedFromSwrRef.current = false;
@@ -1765,7 +1728,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       // `sessionTrackRef` initialized while in Terminal mode — still hydrate synchronously on Frame 0 (<1ms).
       hydratedFromSwrRef.current = true;
       eventsLenRef.current = currentSwrHit.events.length;
-      setEventsState({ sessionKey: agent.sessionKey ?? null, events: currentSwrHit.events });
+      setEventsState(seedChatThread(agent.sessionKey ?? null, currentSwrHit.events));
       setOlderCursor(currentSwrHit.olderCursor);
     }
 
@@ -1849,23 +1812,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (!alive) return;
       const filtered = filterByClearBoundary(batch);
       const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey ?? null;
-      if (options?.replace) {
-        const nextEvents = filtered.length ? mergeConvEvents([], filtered) : [];
-        setEventsState((prev) =>
-          prev.sessionKey === ownerSession && areConvEventListsEquivalent(prev.events, nextEvents)
-            ? prev
-            : { sessionKey: ownerSession, events: nextEvents },
-        );
-      } else if (filtered.length > 0) {
-        setEventsState((prev) => {
-          const base = prev.sessionKey === ownerSession ? prev.events : [];
-          const nextEvents = mergeConvEvents(base, filtered);
-          if (prev.sessionKey === ownerSession && (nextEvents === prev.events || areConvEventListsEquivalent(prev.events, nextEvents))) {
-            return prev;
-          }
-          return { sessionKey: ownerSession, events: nextEvents };
-        });
-      }
+      setEventsState(prev => advanceChatThread(prev, ownerSession, filtered, options?.replace ? "page" : "merge"));
     });
     activeMergerRef.current = merger;
     if (!sessionSwitched && eventsLenRef.current > 0) {
@@ -2611,7 +2558,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const foldedRows = useMemo(() => {
     if (isPlainShellChat) return [];
     if (activeMode !== "chat") return cachedFoldedRef.current;
+    if (foldInputRef.current === displayedEvents && foldCacheRef.current?.mode === chatDisplayMode) return cachedFoldedRef.current;
     const res = foldConvEventsIncremental(foldCacheRef.current, displayedEvents, chatDisplayMode);
+    foldInputRef.current = displayedEvents;
     foldCacheRef.current = res.cache;
     cachedFoldedRef.current = res.rows;
     return res.rows;
@@ -2893,62 +2842,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [activeSub, captured, foldedRows, isPlainShellChat],
   );
 
-  const timelineSegments = useMemo(() => {
+  const threadScope = liveArrivalScopeKey + ":" + sessionEpochRef.current;
+  const bubbleKeys = useMemo(() => advanceSendKeys(bubbleKeysRef.current, threadScope, foldedRows,
+    isPlainShellChat || activeSub ? undefined : convReconciled.matchedRowIdx),
+    [threadScope, foldedRows, isPlainShellChat, activeSub, convReconciled.matchedRowIdx]);
+  useLayoutEffect(() => { bubbleKeysRef.current = bubbleKeys; }, [bubbleKeys]);
+  const allSegments = useMemo(() => {
+    if (isPlainShellChat) return [];
     if (activeMode !== "chat") return cachedSegmentsRef.current;
-    // A prepended page changes the first row, not the identity of the surviving rows.
-    const head = `seg-${liveArrivalScopeKey}`;
-    if (reconciled.unmatched.length === 0 && dedupedCaptured.length === 0) {
-      const fastSegs = foldedRows.length
-        ? [{ kind: "rows" as const, id: head, rows: foldedRows }]
-        : [];
-      cachedSegmentsRef.current = fastSegs;
-      return fastSegs;
-    }
-    const items = interleaveOptimisticSends(
-      foldedRows,
-      reconciled.unmatched,
-      reconciled.claimedRowIds,
-      hostClockOffsetMs,
-    );
-    const sortedCaps = dedupedCaptured.length > 1 ? [...dedupedCaptured].sort((a, b) => a.ts - b.ts) : dedupedCaptured;
-    const segs: Array<
-      | { kind: "rows"; id: string; rows: ChatRow[] }
-      | { kind: "outgoing"; send: OutgoingSend }
-      | { kind: "captured"; cap: CapturedCommandEntry }
-    > = [];
-    const rowEndTs = (r: ChatRow) => (r.kind === "activity_group" ? r.endTs : r.ts);
-    let cIdx = 0;
-    const pushRow = (row: ChatRow) => {
-      const last = segs[segs.length - 1];
-      if (last?.kind === "rows") last.rows.push(row);
-      else {
-        const id = !last ? head : last.kind === "captured" ? `${head}:cap:${last.cap.id}` : `${head}:out:${last.send.id}`;
-        segs.push({ kind: "rows", id, rows: [row] });
-      }
-    };
-    for (const item of items) {
-      const itemTs = item.kind === "outgoing" ? item.send.ts : rowEndTs(item.row);
-      while (cIdx < sortedCaps.length && (itemTs === 0 || sortedCaps[cIdx]!.ts <= itemTs)) {
-        segs.push({ kind: "captured", cap: sortedCaps[cIdx]! });
-        cIdx += 1;
-      }
-      if (item.kind === "outgoing") {
-        segs.push(item);
-      } else {
-        pushRow(item.row);
-      }
-    }
-    while (cIdx < sortedCaps.length) {
-      segs.push({ kind: "captured", cap: sortedCaps[cIdx]! });
-      cIdx += 1;
-    }
-    cachedSegmentsRef.current = segs;
-    return segs;
-  }, [activeMode, dedupedCaptured, foldedRows, hostClockOffsetMs, liveArrivalScopeKey, reconciled.claimedRowIds, reconciled.unmatched]);
+    return cachedSegmentsRef.current = segmentThread(foldedRows, reconciled, dedupedCaptured, hostClockOffsetMs, bubbleKeys);
+  }, [activeMode, isPlainShellChat, dedupedCaptured, foldedRows, hostClockOffsetMs, reconciled, bubbleKeys]);
+  const chatSearchResult = useMemo(
+    () => (findOpen && findQuery.trim() ? searchChatEvents(displayedEvents, findQuery, findOpts) : null),
+    [displayedEvents, findOpen, findOpts, findQuery],
+  );
+
+  const chatSearchMatches = chatSearchResult?.matches ?? [];
+  const activeChatMatch =
+    findOpen && chatSearchMatches.length > 0
+      ? chatSearchMatches[((findIdx % chatSearchMatches.length) + chatSearchMatches.length) % chatSearchMatches.length]
+      : undefined;
+
+  const { page, before, after, reveal, shift } = useChatWindow(allSegments, threadScope, atBottom, activeChatMatch?.eventId, isChatVisible, chatScrollRef);
+  const timelineSegments = page.segments;
   const hasPeerTurnRow = useMemo(() => foldedRows.some((r) => r.kind === "peer"), [foldedRows]);
   const turnRailAgents = liveStore.use((s) => (turnRailEnabled && hasPeerTurnRow ? s.agents : undefined));
   const turnRailSplitRoot = shellStore.use((s) => { const t = turnRailEnabled && hasPeerTurnRow && !mobile ? s.tabs.find((x) => x.id === s.active) : undefined; return t?.split && !t.split.zoomedPaneId ? t.split.root : undefined; });
-  const chatTurnRailItems = useMemo(() => (turnRailEnabled && !activeSub && !isPlainShellChat ? extractChatTurnRailItems(foldedRows) : []), [activeSub, foldedRows, isPlainShellChat, turnRailEnabled]);
+  const showRail = useMemo(() => turnRailEnabled && !activeSub && !isPlainShellChat && hasMultipleTurns(foldedRows),
+    [activeSub, foldedRows, isPlainShellChat, turnRailEnabled]);
+  const beforeJump = useCallback(() => {
+    stickRef.current = false;
+    readingAnchorRef.current = null;
+    peerExpandAnchorRef.current = null;
+    setAtBottom(false);
+  }, []);
   const lastRowsSegIdx = useMemo(() => {
     for (let i = timelineSegments.length - 1; i >= 0; i -= 1) {
       if (timelineSegments[i]?.kind === "rows") return i;
@@ -3176,13 +3103,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setEventsState((prev) => {
       if (prev.sessionKey !== sid || prev.events.length <= maxEvents) return prev;
       if (prev.events === cur.events) {
-        return { sessionKey: prev.sessionKey, events: bounded.events };
+        return { ...prev, events: bounded.events };
       }
       const idx = prev.events.findIndex(
         (ev) => typeof ev.pos === "string" && ev.pos.trim() === targetCursor,
       );
       if (idx <= 0) return prev;
-      return { sessionKey: prev.sessionKey, events: prev.events.slice(idx) };
+      return { ...prev, events: prev.events.slice(idx) };
     });
     setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? targetCursor : prev));
     return true;
@@ -3285,7 +3212,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   // Correct only displacement above the reader; keep unprocessed wheel movement intact.
   const syncReadingPosition = useCallback((el: HTMLElement, refresh = false) => {
     const column = chatColumnRef.current;
-    if (!column || stickRef.current || hasChatSelectionInside(el)) {
+    if (!column || stickRef.current) {
       readingAnchorRef.current = null;
       return;
     }
@@ -3296,7 +3223,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (refresh || !anchor || !column.contains(anchor.row)) {
       readingAnchorRef.current = captureReadingAnchor(el, column, anchor);
     }
-  }, [hasChatSelectionInside, markProgrammaticScroll]);
+  }, [markProgrammaticScroll]);
 
   const clampAndPinBottom = useCallback((el: HTMLDivElement, allowNonZero = true) => {
     readingAnchorRef.current = null;
@@ -3305,8 +3232,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     el.scrollTop = target;
     prevScrollTopRef.current = el.scrollTop;
   }, [markProgrammaticScroll]);
-
-  const peerExpandAnchorRef = useRef<{ rowId: string; locked: boolean } | null>(null);
 
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -3339,14 +3264,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setUnreadCount(0);
     const el = chatScrollRef.current;
     if (!el) return;
-    if (smooth) {
+    if (smooth && !after.current) {
       smoothScrollUntilRef.current = Date.now() + CHAT_SMOOTH_SCROLL_SETTLE_MS;
       el.scrollTo({ top: computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight), behavior: "smooth" });
     } else {
       smoothScrollUntilRef.current = 0;
       clampAndPinBottom(el, hasAnyRenderedRowsRef.current);
     }
-  }, [clampAndPinBottom]);
+  }, [after, clampAndPinBottom]);
 
   // Only callbacks from the current page may start a read. An auto-fill burst
   // owns all its intermediate cursors, including after a partial paint.
@@ -3357,43 +3282,35 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
-      historyInputRef.current = false;
-      stickRef.current = false;
-      setAtBottom(false);
+      historyInputRef.current = false; stickRef.current = false; setAtBottom(false);
       if (chatScrollRef.current) syncReadingPosition(chatScrollRef.current, true);
     }
-    const reqEpoch = sessionEpochRef.current;
-    const reqAgentKey = agent.key;
-    const reqSessionKey =
-      eventsOwnerRef.current.sessionKey ?? sessionTrackRef.current.sessionKey ?? agent.sessionKey ?? null;
-    setLoadingOlder(true);
-    setLoadOlderError(false);
+    const reqEpoch = sessionEpochRef.current, reqAgentKey = agent.key;
+    const reqSessionKey = eventsOwnerRef.current.sessionKey ?? sessionTrackRef.current.sessionKey ?? agent.sessionKey ?? null;
+    setLoadingOlder(true); setLoadOlderError(false);
+    let accumulated: ConvEvent[] = [];
     try {
       const pageLimit = isAutoFill ? 300 : 200;
       const maxBurstPages = isAutoFill ? 4 : 1;
       let curCursor: string | null = startCursor;
       let latestOwner = eventsOwnerRef.current;
-      let accumulated: ConvEvent[] = [];
 
       for (let page = 0; page < maxBurstPages && curCursor; page += 1) {
-        const res = await rpcCall(agent.deviceId, "session.events", {
-          agent: agent.key,
-          before: curCursor,
-          limit: pageLimit,
-        });
-        if (reqEpoch !== sessionEpochRef.current) return;
+        const reqCursor = curCursor;
+        const fetched = typeof fetchOlderHistoryPageWithRetry === "function"
+          ? await fetchOlderHistoryPageWithRetry({
+              isAutoFill,
+              isStale: () => reqEpoch !== sessionEpochRef.current,
+              fetchPage: (limit) => rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit }),
+            })
+          : { stale: false as const, result: await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit: pageLimit }) };
+        if (fetched.stale || reqEpoch !== sessionEpochRef.current) return;
+        const res = fetched.result;
         const verdict = reconcileSessionEventsBatch({
-          kind: "older",
-          prevEvents: [],
-          owner: latestOwner,
-          track: sessionTrackRef.current,
-          requestAgentKey: reqAgentKey,
-          requestSessionKey: reqSessionKey,
-          responseSessionKey: res.sessionKey,
-          responseEvents: res.events,
-          more: res.more,
-          nextBefore: res.nextBefore,
-          beforeCursor: curCursor,
+          kind: "older", prevEvents: [], owner: latestOwner, track: sessionTrackRef.current,
+          requestAgentKey: reqAgentKey, requestSessionKey: reqSessionKey,
+          responseSessionKey: res.sessionKey, responseEvents: res.events,
+          more: res.more, nextBefore: res.nextBefore, beforeCursor: curCursor,
         });
         if (verdict.action === "discard") return;
         latestOwner = verdict.nextOwner;
@@ -3405,30 +3322,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
             : res.events;
           // Flush each page incrementally so autoFill fills the viewport immediately.
-          const pageEvents = res.events;
-          const committedSessionKey = latestOwner.sessionKey;
-          setEventsState((prev) => {
-            const base = prev.sessionKey === committedSessionKey ? prev.events : [];
-            const nextEvents = mergeConvEvents(base, pageEvents, { maxEvents: Math.max(4000, base.length + pageEvents.length) });
-            return prev.sessionKey === committedSessionKey && nextEvents === base ? prev : { sessionKey: committedSessionKey, events: nextEvents };
-          });
+          const pageEvents = res.events, committedSessionKey = latestOwner.sessionKey;
+          setEventsState((prev) => advanceChatThread(prev, committedSessionKey, pageEvents, "older"));
         }
-        olderCursorRef.current = curCursor;
-        setOlderCursor(curCursor);
+        olderCursorRef.current = curCursor; setOlderCursor(curCursor);
         if (res.events.length === 0) break;
-        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) {
-          break;
-        }
+        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) break;
       }
     } catch (e) {
+      if (isAutoFill && accumulated.length > 0) return;
       if (reqEpoch === sessionEpochRef.current && sessionTrackRef.current.agentKey === reqAgentKey && (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)) {
         if (typeof isSessionEventsGoneError === "function" && isSessionEventsGoneError(e) && reqSessionKey && typeof goneSessionRef !== "undefined" && typeof invalidateCachedSession === "function") { goneSessionRef.current = `${reqAgentKey}\0${reqSessionKey}`; invalidateCachedSession(reqAgentKey, reqSessionKey); }
         setLoadOlderError(true); toast((e as Error).message, true);
       }
     } finally {
       if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
-        inFlightCursorRef.current = null;
-        setLoadingOlder(false);
+        inFlightCursorRef.current = null; setLoadingOlder(false);
       }
     }
   }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
@@ -3580,6 +3489,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     agent.status,
     captured,
     foldedRows,
+    page,
     hasAnyRenderedRows,
     hasChatSelectionInside,
     syncReadingPosition,
@@ -3641,6 +3551,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     syncReadingPosition(el, true);
     setAtBottom(verdict.nextStickToBottom);
     if (verdict.nextStickToBottom) setUnreadCount(0);
+    if (!verdict.nextStickToBottom) shift(el);
     if (
       !activeSub &&
       !isPlainShellChat &&
@@ -3652,7 +3563,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     ) {
       void loadOlderEvents();
     }
-  }, [activeMode, activeSub, hasChatSelectionInside, isPlainShellChat, loadOlderError, loadOlderEvents, loadingOlder, olderCursor, syncReadingPosition]);
+  }, [shift, activeMode, activeSub, hasChatSelectionInside, isPlainShellChat, loadOlderError, loadOlderEvents, loadingOlder, olderCursor, syncReadingPosition]);
 
   const onChatScroll = useCallback(() => {
     if (chatScrollRafRef.current) return;
@@ -5388,7 +5299,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (native.available()) {
         const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
         if (localId && localId === agent.deviceId) {
-          const osItems = await readOsDraggedPaths();
+          const osItems = filterTrustedOsDraggedItems(snap, await readOsDraggedPaths());
           if (osItems.length > 0) {
             const res = stageOsDraggedItems(attachmentsRef.current, osItems, PUT_LIMITS.files);
             if (res.added.length > 0) {
@@ -5709,17 +5620,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     else el.setAttribute(CHAT_FIND_MATCH_ATTR, prevAttr);
   }, []);
 
-  const chatSearchResult = useMemo(
-    () => (findOpen && findQuery.trim() ? searchChatEvents(displayedEvents, findQuery, findOpts) : null),
-    [displayedEvents, findOpen, findOpts, findQuery],
-  );
-
-  const chatSearchMatches = chatSearchResult?.matches ?? [];
-  const activeChatMatch =
-    findOpen && chatSearchMatches.length > 0
-      ? chatSearchMatches[((findIdx % chatSearchMatches.length) + chatSearchMatches.length) % chatSearchMatches.length]
-      : undefined;
-
   useEffect(() => {
     if (!findOpen || !chatSearchResult || chatSearchResult.matches.length === 0) {
       if (findIdx !== 0) setFindIdx(0);
@@ -5836,8 +5736,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
   }, [activeMode, visible]);
 
-  // Scroll the active chat search match smoothly into view and apply a non-destructive focus ring.
-  useEffect(() => {
+  // Position a newly mounted match before paint. A live tail must not steal the reader back.
+  useLayoutEffect(() => {
     if (!findOpen || !visible || activeMode !== "chat" || !activeChatMatch) {
       clearActiveChatFindHighlight();
       return;
@@ -5850,32 +5750,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     );
 
     if (!targetEl && !isPlainShellChat && !showEmptyState && !(chatDomHibernated && !visible && stickRef.current)) {
-      const hasTopStatusChild =
-        !activeSub &&
-        !isPlainShellChat &&
-        (loadingOlder ||
-          (loadOlderError && Boolean(olderCursor)) ||
-          (!olderCursor && hasLoadedOlder && foldedRows.length > 0));
-      const hasClearedNoticeChild = !activeSub && Boolean(sessionClearedNotice) && !sessionEnded;
-      const hasEndedBarChild =
-        !activeSub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) && !showEmptyState;
-      let childIdx =
-        (hasTopStatusChild ? 1 : 0) + (hasClearedNoticeChild ? 1 : 0) + (hasEndedBarChild ? 1 : 0);
-
-      outer: for (const seg of timelineSegments) {
-        if (seg.kind === "rows") {
-          for (const row of seg.rows) {
-            if (row.kind === "turn_end") continue;
-            if (chatRowContainsEventId(row, activeChatMatch.eventId)) {
-              const cand = columnEl.children[childIdx];
-              if (cand instanceof HTMLElement) targetEl = cand;
-              break outer;
-            }
-            childIdx += 1;
-          }
-        } else {
-          childIdx += 1;
-        }
+      // Find results index all loaded events; the painted column holds a
+      // contiguous slice. Count only rendered siblings of the first live row.
+      const first = columnEl.querySelector<HTMLElement>("[data-chat-spacer=before]");
+      const offset = first ? Array.prototype.indexOf.call(columnEl.children, first) + 1
+        : Number(!activeSub && (loadingOlder || (loadOlderError && Boolean(olderCursor)) ||
+          (!olderCursor && hasLoadedOlder && foldedRows.length > 0))) +
+          Number(!activeSub && Boolean(sessionClearedNotice) && !sessionEnded) +
+          Number(!activeSub && isDormantAgent && wakingDormant) +
+          Number(!activeSub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)));
+      if (page.match >= 0) {
+        const candidate = columnEl.children[offset + page.match];
+        if (candidate instanceof HTMLElement) targetEl = candidate;
       }
     }
 
@@ -5895,6 +5781,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
     }
 
+    if (targetEl && activeFindHighlightRef.current?.el === targetEl) return;
     clearActiveChatFindHighlight();
     if (!targetEl) return;
 
@@ -5907,8 +5794,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (targetEl instanceof HTMLDetailsElement && !targetEl.open) {
       targetEl.open = true;
     }
-    if (typeof targetEl.scrollIntoView === "function") {
-      targetEl.scrollIntoView({ block: "center", behavior: "smooth" });
+    const scroll = chatScrollRef.current;
+    if (scroll) {
+      const frame = scroll.getBoundingClientRect(), rect = targetEl.getBoundingClientRect();
+      markProgrammaticScroll();
+      scroll.scrollTop += rect.top - frame.top - Math.max(0, (frame.height - rect.height) / 2);
+      prevScrollTopRef.current = scroll.scrollTop;
+      syncReadingPosition(scroll, true);
     }
     activeFindHighlightRef.current = {
       el: targetEl,
@@ -5924,7 +5816,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     targetEl.style.borderRadius = CHAT_FIND_HIGHLIGHT_RADIUS;
     targetEl.style.boxShadow = CHAT_FIND_HIGHLIGHT_SHADOW;
   }, [
-    activeChatMatch,
+    activeChatMatch, page, isDormantAgent, wakingDormant, syncReadingPosition, markProgrammaticScroll,
     activeMode,
     activeSub,
     agent.sessionKey,
@@ -6180,10 +6072,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         </div>
       ) : null}
       <PeerReturn agentKey={agent.key} />
-      <div className={`chat-scroll-wrap${chatTurnRailItems.length >= 2 ? " has-turn-rail" : ""}`}>
-        {turnRailEnabled && !activeSub && !isPlainShellChat ? (
-          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} agents={turnRailAgents} origin={agent.key} splitRoot={turnRailSplitRoot} onBeforeJump={() => { stickRef.current = false; setAtBottom(false); }} />
-        ) : null}
+      <div className={`chat-scroll-wrap${showRail ? " has-turn-rail" : ""}`}>
+        {showRail && (
+          <ChatTurnRail rows={foldedRows} scrollRef={chatScrollRef} agents={turnRailAgents} origin={agent.key} splitRoot={turnRailSplitRoot}
+            preceding={page.preceding} onRevealTurn={reveal} onBeforeJump={beforeJump} />
+        )}
         <div
           ref={chatScrollRef}
           className="chat-scroll agent-chat"
@@ -6300,6 +6193,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             )
           ) : (
             <>
+              {page.before > 0 && <div ref={before} data-chat-spacer="before" aria-hidden="true" style={{ height: page.before, flex: "none" }} />}
               {isPlainShellChat && shellChat ? (
                 <PlainShellChatTimeline preambleLines={shellChat.preambleLines} turns={shellChat.turns} unmatched={reconciled.unmatched} formatClock={clockStr} clipText={clip} onRetrySend={(id) => void retryFailedSend(id, agent.key)} onDismissSend={(id) => dismissOutgoingSend(agent.key, id)} />
               ) : (
@@ -6309,10 +6203,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       key={seg.id}
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
-                      isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
+                      isWorking={page.tail && (activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
                       agentErrored={Boolean(!activeSub && agent.errored)}
                       isVisible={isChatVisible}
-                      isTailSegment={segIdx === lastRowsSegIdx}
+                      isTailSegment={page.tail && segIdx === lastRowsSegIdx}
                       activeQuestionCallId={questionDeck?.callId ?? null}
                       sessionScopeKey={liveArrivalScopeKey}
                       freshLiveIds={freshLiveIds}
@@ -6326,6 +6220,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       onDismissCommandPanel={handleTimelineDismissCommandPanel}
                       onRewindToMessage={!agent.isShell && !activeSub ? handleRewindToMessage : undefined}
                     />
+                  ) : seg.kind === "receipt" ? (
+                    <div key={seg.sendKey} data-send-key={seg.sendKey} data-chat-pos={seg.row.pos} data-turn-row-id={seg.row.id} className="bubble-row user">
+                      <UserRowItem row={seg.row} agentKey={agent.key} deviceId={agent.deviceId} cwd={agent.cwd}
+                        isWorking={isTurnBusy} onOpenFile={handleTimelineOpenFile}
+                        onRewindToMessage={!agent.isShell && !activeSub ? handleRewindToMessage : undefined} />
+                    </div>
                   ) : seg.kind === "captured" ? (
                     <CommandResultCard
                       key={seg.cap.id}
@@ -6457,7 +6357,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       </div>
                     );
                     return (
-                      <div key={seg.send.id} className="bubble-row user">
+                      <div key={seg.send.id} data-send-key={seg.send.id} className="bubble-row user">
                         {hasTextSegment ? (
                           <div className="bubble user">
                             <div className="user-msg-body">
@@ -6590,6 +6490,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   })(),
                 )
               )}
+              {page.after > 0 && <div ref={after} data-chat-spacer="after" aria-hidden="true" style={{ height: page.after, flex: "none" }} />}
             </>
           )}
 

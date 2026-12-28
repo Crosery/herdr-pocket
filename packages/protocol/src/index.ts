@@ -4,7 +4,7 @@ export * from "./projectStatus.ts";
 export * from "./projectHandoff.ts";
 export * from "./guardedIdleClose.ts";
 export * from "./pluginSetup.ts";
-import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome } from "./modelSwitch.ts";
+import type { AgentModelOption, AgentModelsResult, ModelSwitchReceipt, ModelSwitchOutcome, ModelSwitchHandoff } from "./modelSwitch.ts";
 export * from "./modelSwitch.ts";
 export * from "./botCollaboration.ts";
 export * from "./chatLedger.ts";
@@ -18,6 +18,9 @@ import type { AcpProbeStatus } from "./acpCatalog.ts";
 import type { AcpPromptParams, AcpPermissionMode, AcpFallbackCandidate } from "./acpPrompt.ts";
 export * from "./acpPrompt.ts";
 export * from "./acpCatalog.ts";
+export * from "./acpHealth.ts";
+export * from "./acpViewerCatalog.ts";
+import type { AcpHarnessHealth } from "./acpHealth.ts";
 import type {
   ActionChainDiscoverResult,
   ActionChainProbeParams,
@@ -253,6 +256,7 @@ export interface Agent {
    * apps then show that program's conversation, never the previous one's (`isOtherProgram`).
    */
   programPid?: number;
+  modelHandoff?: ModelSwitchHandoff;
   model?: string;
   /** Current thinking/reasoning effort inferred from the matched session, when known. */
   thinkingLevel?: string;
@@ -2564,6 +2568,7 @@ export interface RpcMethods {
     result: {
       harness: string;
       models: AcpModelOptionView[];
+      health?: AcpHarnessHealth;
       stale?: boolean;
       pending?: boolean;
       error?: string;
@@ -4233,6 +4238,7 @@ export interface AcpModelOptionView {
 }
 
 export interface AcpHarnessInfoView {
+  health?: AcpHarnessHealth;
   id: string;
   label: string;
   available: boolean;
@@ -4254,7 +4260,7 @@ export interface AcpHarnessInfoView {
 }
 
 export interface AssistantAcpConfig {
-  /** Target host device id running the ACP harness; omitted picks the first online host. */
+  /** Target host device id running the ACP harness; omitted prefers an online host with a healthy matching catalog. */
   deviceId?: string;
   /** Primary ACP harness id (e.g. "omp", "claude", "codex", "opencode", "gemini", "cursor"). */
   harness: string;
@@ -9315,23 +9321,6 @@ export function shouldQueueChatPrompt(busy: boolean, pending?: PendingSwitchStat
   return busy || Boolean(pending?.target || pending?.applying || pending?.failure);
 }
 
-/** A queued prompt follows its thread even when that thread intentionally changes model. */
-export function matchesSwitchRecipient(target: ModelSwitchTarget, agent?: Partial<Agent>): boolean {
-  return Boolean(agent && normalizeSwitchHarness(agent.harness ?? "") === "codex" && !agent.isShell && !agent.exitedToShell &&
-    target.sessionKey === agent.sessionKey && target.programPid === agent.programPid && target.sessionClearedAt === agent.sessionClearedAt);
-}
-
-export function matchesSwitchTarget(target: ModelSwitchTarget, agent: ModelSwitchTarget): boolean {
-  return target.sessionKey === agent.sessionKey && target.programPid === agent.programPid &&
-    target.sessionClearedAt === agent.sessionClearedAt && (!target.model || sameModelId(target.model, agent.model));
-}
-
-/** Both the initial binding and the receipt belong to a live pane. Never trust the original render after awaiting. */
-export function ownsSwitchReceipt(sw: {target?: ModelSwitchTarget; modelId?: string; deviceId: string}, agent?: Partial<Agent>): boolean {
-  return Boolean(sw.target && agent && sw.deviceId === agent.deviceId && matchesSwitchRecipient(sw.target, agent) &&
-    (matchesSwitchTarget(sw.target, agent) || (sw.modelId && sameModelId(sw.modelId, agent.model))));
-}
-
 /** Coalesce queued changes without carrying an opt-in mode over to a different model. */
 export function mergeQueuedModelSwitch(
   prev: { modelId?: string; thinkingLevel?: string } | undefined,
@@ -9565,4 +9554,4 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts";
