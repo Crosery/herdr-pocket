@@ -781,25 +781,24 @@ export async function fetchMobileMediaViaRelayChunks(options: {
   signal?: AbortSignal;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onProgress?: (progress: MobileRelayMediaProgress) => void;
+  /** Optional WebRTC `hp-get` fast-path hook tried before falling back to Relay chunks. */
+  rtcStreamToCache?: () => Promise<{ cachedName: string; size: number; mime: string } | null>;
 }): Promise<{ cachedName: string; size: number; mime: string; mtime: number; peakInFlight: number; retries: number }> {
   const {
-    readChunk,
-    writeChunk,
-    commitFile,
-    chunkBytes = MOBILE_RELAY_MEDIA_CHUNK_BYTES,
-    maxBytes = MOBILE_RELAY_MEDIA_MAX_BYTES,
-    expectedSize,
-    concurrency = MOBILE_RELAY_MEDIA_CONCURRENCY,
-    maxRetriesPerChunk = MOBILE_RELAY_MEDIA_CHUNK_MAX_RETRIES,
-    baseRetryDelayMs = MOBILE_RELAY_MEDIA_RETRY_BASE_MS,
-    signal,
-    sleep = defaultMediaSleep,
-    onProgress,
+    readChunk, writeChunk, commitFile, chunkBytes = MOBILE_RELAY_MEDIA_CHUNK_BYTES,
+    maxBytes = MOBILE_RELAY_MEDIA_MAX_BYTES, expectedSize, concurrency = MOBILE_RELAY_MEDIA_CONCURRENCY,
+    maxRetriesPerChunk = MOBILE_RELAY_MEDIA_CHUNK_MAX_RETRIES, baseRetryDelayMs = MOBILE_RELAY_MEDIA_RETRY_BASE_MS,
+    signal, sleep = defaultMediaSleep, onProgress, rtcStreamToCache,
   } = options;
 
   if (signal?.aborted) throw makeAbortError();
   if (expectedSize !== undefined && expectedSize > maxBytes) {
     throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+  }
+  if (rtcStreamToCache) {
+    const rtcHit = await rtcStreamToCache().catch(() => null);
+    if (rtcHit) return { ...rtcHit, mtime: 0, peakInFlight: 1, retries: 0 };
+    if (signal?.aborted) throw makeAbortError();
   }
 
   const reqLen = Math.min(

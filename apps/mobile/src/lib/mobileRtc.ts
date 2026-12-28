@@ -17,6 +17,17 @@ import {
   type WebRtcStunPool,
 } from "@herdr-pocket/protocol";
 import { bytesToBase64, decodeBase64ToBytes } from "./filePreview";
+import {
+  createNativeDynamicChannelRegistry,
+  executeMobileRtcGetFile,
+  executeMobileRtcPutFile,
+  type MobileRtcDynamicChannel,
+  type MobileRtcGetFileOptions,
+  type MobileRtcGetFileRequest,
+  type MobileRtcGetFileResult,
+  type MobileRtcPutFileOptions,
+  type MobileRtcPutFileSource,
+} from "./mobileRtcFileTransfer";
 import type { PocketRtcEvent } from "../../modules/pocket-native";
 
 // Mirror hostd's incomplete RPC budget. Both lanes share it, including out-of-order images.
@@ -49,6 +60,21 @@ function parseFrame(text: string): Frame | null {
   }
 }
 
+function encodePortalBytesBase64Fast(bytes: Uint8Array): string {
+  const nativeFn = (
+    globalThis as { expo?: { modules?: { PocketNative?: { bytesToBase64?: (b: Uint8Array) => string } } } }
+  ).expo?.modules?.PocketNative?.bytesToBase64;
+  if (typeof nativeFn === "function") {
+    try {
+      const out = nativeFn(bytes);
+      if (typeof out === "string" && out.length > 0) return out;
+    } catch {
+      // fall back to pure JS encoder
+    }
+  }
+  return bytesToBase64(bytes);
+}
+
 function portalFrame(packet: Uint8Array): Frame | null {
   const decoded = decodeBinaryPortalStreamFrame(packet);
   if (
@@ -56,11 +82,28 @@ function portalFrame(packet: Uint8Array): Frame | null {
     (decoded.meta.byteLength !== undefined && decoded.meta.byteLength !== decoded.bytes.length)
   )
     return null;
-  // The existing native Image consumes a data URI. Only convert after complete binary delivery.
+  // Pass rawBytes zero-copy so MobilePortalModal can coalesce bursts and encode only the winning frame
+  // via native Base64; keep a lazy cached `data` getter for backward-compatible callers and tests.
+  let cachedBase64: string | undefined;
+  const event: Record<string, unknown> = {
+    ...decoded.meta,
+    kind: "portal_frame",
+    rawBytes: decoded.bytes,
+    byteLength: decoded.bytes.byteLength,
+    transport: "webrtc-p2p",
+  };
+  Object.defineProperty(event, "data", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedBase64 === undefined) cachedBase64 = encodePortalBytesBase64Fast(decoded.bytes);
+      return cachedBase64;
+    },
+  });
   return {
     type: "stream_event",
     id: decoded.id,
-    event: { ...decoded.meta, kind: "portal_frame", data: bytesToBase64(decoded.bytes) },
+    event,
   };
 }
 
@@ -194,10 +237,14 @@ interface Peer {
   onicegatheringstatechange: (() => void) | null;
   onconnectionstatechange: (() => void) | null;
   createDataChannel(label: string, options: { ordered: boolean }): Channel;
+  /** Optional dynamic ordered binary DataChannel factory (`hp-get` / `hp-put`). Absent on older binaries. */
+  createDynamicChannel?(label: string, options: { ordered: boolean }): MobileRtcDynamicChannel | null;
   createOffer(): Promise<{ type: "offer"; sdp: string }>;
   setLocalDescription(offer: { type: "offer"; sdp: string }): Promise<void>;
   setRemoteDescription(answer: { type: "answer"; sdp: string }): Promise<void>;
   getStats?(): Promise<{ forEach: (cb: (stat: unknown) => void) => void }>;
+  /** Direct structured ICE stats from native `PocketRtc.stats` when available. */
+  getNativeIceStats?(): Promise<MobileRtcIceStats | null>;
   close(): void;
 }
 type CreatePeer = (config: { iceServers: { urls: string }[] }) => Peer;
@@ -223,11 +270,35 @@ async function loadPeerFactory(): Promise<CreatePeer> {
   return (config) => {
     const id = `p${++peerSerial}`;
     let closed = false,
-      received = 0;
+      received = 0,
+      rpcSctpBuffered = 0;
     let local: ((offer: { type: "offer"; sdp: string }) => void) | undefined;
-    const makeChannel = (): Channel => ({
+    const dynRegistry =
+      typeof PocketNative.rtcOpenChannel === "function" &&
+      typeof PocketNative.rtcSendChannel === "function" &&
+      typeof PocketNative.rtcCloseChannel === "function"
+        ? createNativeDynamicChannelRegistry(
+            id,
+            {
+              rtcOpenChannel: PocketNative.rtcOpenChannel.bind(PocketNative),
+              rtcSendChannel: PocketNative.rtcSendChannel.bind(PocketNative),
+              rtcCloseChannel: PocketNative.rtcCloseChannel.bind(PocketNative),
+              rtcChannelConsumed: PocketNative.rtcChannelConsumed?.bind(PocketNative),
+            },
+            encodePortalBytesBase64Fast,
+            ACK_BATCH,
+            () => closed,
+          )
+        : null;
+    let rpcPendingNative = 0;
+    const makeChannel = (isRpc: boolean): Channel => ({
       readyState: "connecting",
-      bufferedAmount: 0,
+      get bufferedAmount() {
+        return isRpc ? rpcPendingNative + rpcSctpBuffered : 0;
+      },
+      set bufferedAmount(v: number) {
+        if (isRpc) rpcPendingNative = Math.max(0, v);
+      },
       binaryType: "arraybuffer",
       onmessage: null,
       onerror: null,
@@ -235,11 +306,11 @@ async function loadPeerFactory(): Promise<CreatePeer> {
       onsent: null,
       send(text) {
         const bytes = payloadBytes(text);
-        this.bufferedAmount += bytes;
+        rpcPendingNative += bytes;
         try {
           PocketNative.rtcSend!(id, text);
         } catch (error) {
-          this.bufferedAmount -= bytes;
+          rpcPendingNative = Math.max(0, rpcPendingNative - bytes);
           throw error;
         }
       },
@@ -247,8 +318,28 @@ async function loadPeerFactory(): Promise<CreatePeer> {
         this.readyState = "closed";
       },
     });
-    const rpc = makeChannel(),
-      portal = makeChannel();
+    const rpc = makeChannel(true),
+      portal = makeChannel(false);
+    const getNativeIceStats =
+      typeof PocketNative.rtcStats === "function"
+        ? async (): Promise<MobileRtcIceStats | null> => {
+            if (closed) return null;
+            try {
+              const s = await PocketNative.rtcStats!(id);
+              if (!s) return null;
+              return {
+                localCandidateType: typeof s.localCandidateType === "string" ? s.localCandidateType : null,
+                remoteCandidateType: typeof s.remoteCandidateType === "string" ? s.remoteCandidateType : null,
+                localIp: typeof s.localIp === "string" ? s.localIp : null,
+                remoteIp: typeof s.remoteIp === "string" ? s.remoteIp : null,
+                iceRttMs: typeof s.iceRttMs === "number" && Number.isFinite(s.iceRttMs) ? s.iceRttMs : null,
+                udpLossRate: typeof s.udpLossRate === "number" && Number.isFinite(s.udpLossRate) ? s.udpLossRate : null,
+              };
+            } catch {
+              return null;
+            }
+          }
+        : undefined;
     const peer: Peer = {
       connectionState: "new",
       iceGatheringState: "new",
@@ -257,6 +348,8 @@ async function loadPeerFactory(): Promise<CreatePeer> {
       onconnectionstatechange: null,
       onicegatheringstatechange: null,
       createDataChannel: (label) => (label === WEBRTC_RPC_CHANNEL ? rpc : portal),
+      ...(dynRegistry ? { createDynamicChannel: (label, opts) => dynRegistry.open(label, opts.ordered) } : {}),
+      ...(getNativeIceStats ? { getNativeIceStats } : {}),
       createOffer: () =>
         new Promise((resolve) => {
           local = resolve;
@@ -277,6 +370,7 @@ async function loadPeerFactory(): Promise<CreatePeer> {
       close() {
         if (closed) return;
         closed = true;
+        dynRegistry?.closeAll();
         nativePeers.delete(id);
         if (!nativePeers.size) {
           nativeListener?.remove();
@@ -289,7 +383,8 @@ async function loadPeerFactory(): Promise<CreatePeer> {
     nativeListener ??= PocketNative.addListener("onRtc", (event) => nativePeers.get(event.id)?.(event));
     nativePeers.set(id, (event) => {
       if (closed) return;
-      const { kind, data } = event;
+      if (dynRegistry?.handleEvent(event)) return;
+      const { kind, data, buffered } = event;
       switch (kind) {
         case "local":
           local?.({ type: "offer", sdp: data });
@@ -303,14 +398,22 @@ async function loadPeerFactory(): Promise<CreatePeer> {
           peer.onicegatheringstatechange?.();
           break;
         case "closed":
+          dynRegistry?.closeAll();
           peer.connectionState = "closed";
           peer.onconnectionstatechange?.();
           break;
         case "sent": {
           const bytes = Number(data);
-          if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > rpc.bufferedAmount) break;
-          rpc.bufferedAmount -= bytes;
-          rpc.onsent?.(bytes);
+          if (Number.isSafeInteger(bytes) && bytes > 0 && bytes <= rpcPendingNative) {
+            rpcPendingNative -= bytes;
+            rpc.onsent?.(bytes);
+          }
+          if (typeof buffered === "number" && Number.isFinite(buffered) && buffered >= 0) rpcSctpBuffered = buffered;
+          break;
+        }
+        case "buffered": {
+          const nextBuf = typeof buffered === "number" && Number.isFinite(buffered) ? buffered : Number(data);
+          if (Number.isFinite(nextBuf) && nextBuf >= 0) rpcSctpBuffered = nextBuf;
           break;
         }
         case "text":
@@ -369,9 +472,51 @@ export class MobileRtc {
     return !this.closed && this.rpc.readyState === "open";
   }
 
+  /** True when the underlying Peer exposes dynamic ordered DataChannels (`hp-get` / `hp-put`). */
+  get supportsFileTransfer(): boolean {
+    return this.open && typeof this.pc.createDynamicChannel === "function";
+  }
+
+  /** Downloads a file or byte range directly over a dedicated `hp-get` DataChannel. */
+  async getFile(
+    req: MobileRtcGetFileRequest,
+    opts: MobileRtcGetFileOptions = {},
+  ): Promise<MobileRtcGetFileResult | null> {
+    if (!this.supportsFileTransfer) return null;
+    return executeMobileRtcGetFile(
+      (label, ordered) => (this.open ? this.pc.createDynamicChannel?.(label, { ordered }) ?? null : null),
+      req,
+      { ...opts, traffic: opts.traffic ?? this.traffic },
+    );
+  }
+
+  /** Uploads a file directly over a dedicated `hp-put` DataChannel. */
+  async putFile(
+    token: string,
+    source: MobileRtcPutFileSource,
+    opts: MobileRtcPutFileOptions = {},
+  ): Promise<boolean> {
+    if (!this.supportsFileTransfer) return false;
+    return executeMobileRtcPutFile(
+      (label, ordered) => (this.open ? this.pc.createDynamicChannel?.(label, { ordered }) ?? null : null),
+      token,
+      source,
+      { ...opts, traffic: opts.traffic ?? this.traffic },
+    );
+  }
+
   /** Samples selected candidate-pair IP/type/RTT/loss stats when supported by the underlying Peer. */
   async sampleIceStats(): Promise<MobileRtcIceStats | null> {
-    if (this.closed || typeof this.pc.getStats !== "function") return null;
+    if (this.closed) return null;
+    if (typeof this.pc.getNativeIceStats === "function") {
+      try {
+        const nativeStats = await this.pc.getNativeIceStats();
+        if (nativeStats) return nativeStats;
+      } catch {
+        // fall through to getStats if provided
+      }
+    }
+    if (typeof this.pc.getStats !== "function") return null;
     try {
       const report = await this.pc.getStats();
       let selected: Record<string, unknown> | null = null;

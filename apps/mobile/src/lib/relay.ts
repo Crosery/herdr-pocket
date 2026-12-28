@@ -60,6 +60,17 @@ import {
 } from "./direct";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
 import {
+  augmentMobilePortalStreamParams,
+  MobileRelayPortalFrameCoalescer,
+} from "./mobileRelayBinaryPortal";
+import type {
+  MobileRtcGetFileOptions,
+  MobileRtcGetFileRequest,
+  MobileRtcGetFileResult,
+  MobileRtcPutFileOptions,
+  MobileRtcPutFileSource,
+} from "./mobileRtcFileTransfer";
+import {
   FOREGROUND_RESUME_PROBE_TIMEOUT_MS,
   mobileLinkPriority,
   type MobileSocketReadyState,
@@ -120,120 +131,60 @@ function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"
 export function shallowEqualAgent(a: Agent, b: Agent): boolean {
   if (a === b) return true;
   if (
-    a.key !== b.key ||
-    a.deviceId !== b.deviceId ||
-    a.source !== b.source ||
-    a.localId !== b.localId ||
-    a.status !== b.status ||
-    a.statusKind !== b.statusKind ||
-    a.statusSince !== b.statusSince ||
-    a.statusNote !== b.statusNote ||
-    a.subscreen !== b.subscreen ||
-    a.errored !== b.errored ||
-    a.turn !== b.turn ||
-    a.title !== b.title ||
-    a.name !== b.name ||
-    a.where !== b.where ||
-    a.cwd !== b.cwd ||
-    a.model !== b.model ||
-    a.thinkingLevel !== b.thinkingLevel ||
-    a.preview !== b.preview ||
-    a.costUsd !== b.costUsd ||
-    a.contextTokens !== b.contextTokens ||
-    a.contextLimit !== b.contextLimit ||
-    a.cacheHitPct !== b.cacheHitPct ||
-    a.subagents !== b.subagents ||
-    a.subagentsWorking !== b.subagentsWorking ||
-    a.queued !== b.queued ||
-    a.queuedText !== b.queuedText ||
-    a.queuedSince !== b.queuedSince ||
-    a.sessionKey !== b.sessionKey ||
-    a.sessionClearedAt !== b.sessionClearedAt ||
-    a.harness !== b.harness ||
-    a.isShell !== b.isShell ||
-    a.exitedToShell !== b.exitedToShell ||
-    a.programPid !== b.programPid ||
-    a.runtimeRevision !== b.runtimeRevision ||
-    a.updatedAt !== b.updatedAt
+    a.key !== b.key || a.deviceId !== b.deviceId || a.source !== b.source || a.localId !== b.localId ||
+    a.status !== b.status || a.statusKind !== b.statusKind || a.statusSince !== b.statusSince ||
+    a.statusNote !== b.statusNote || a.subscreen !== b.subscreen || a.errored !== b.errored ||
+    a.turn !== b.turn || a.title !== b.title || a.name !== b.name || a.where !== b.where ||
+    a.cwd !== b.cwd || a.model !== b.model || a.thinkingLevel !== b.thinkingLevel ||
+    a.preview !== b.preview || a.costUsd !== b.costUsd || a.contextTokens !== b.contextTokens ||
+    a.contextLimit !== b.contextLimit || a.cacheHitPct !== b.cacheHitPct ||
+    a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking ||
+    a.queued !== b.queued || a.queuedText !== b.queuedText || a.queuedSince !== b.queuedSince ||
+    a.sessionKey !== b.sessionKey || a.sessionClearedAt !== b.sessionClearedAt ||
+    a.harness !== b.harness || a.isShell !== b.isShell || a.exitedToShell !== b.exitedToShell ||
+    a.programPid !== b.programPid || a.runtimeRevision !== b.runtimeRevision || a.updatedAt !== b.updatedAt
   ) {
     return false;
   }
   if (a.runtime !== b.runtime) {
     if (!a.runtime || !b.runtime) return false;
-    const at = a.runtime.todoList;
-    const bt = b.runtime.todoList;
+    const at = a.runtime.todoList, bt = b.runtime.todoList;
     if (
       a.runtime.processes.length !== b.runtime.processes.length ||
-      at?.updatedAt !== bt?.updatedAt ||
-      at?.source !== bt?.source ||
-      at?.harness !== bt?.harness ||
-      at?.summary.total !== bt?.summary.total ||
-      at?.summary.completed !== bt?.summary.completed ||
-      at?.summary.inProgress !== bt?.summary.inProgress ||
-      at?.summary.pending !== bt?.summary.pending ||
+      at?.updatedAt !== bt?.updatedAt || at?.source !== bt?.source || at?.harness !== bt?.harness ||
+      at?.summary.total !== bt?.summary.total || at?.summary.completed !== bt?.summary.completed ||
+      at?.summary.inProgress !== bt?.summary.inProgress || at?.summary.pending !== bt?.summary.pending ||
       (at?.items.length ?? 0) !== (bt?.items.length ?? 0)
     ) {
       return false;
     }
     if (at && bt && at !== bt) {
       for (let i = 0; i < at.items.length; i += 1) {
-        const ai = at.items[i]!;
-        const bi = bt.items[i]!;
-        if (
-          ai.id !== bi.id ||
-          ai.status !== bi.status ||
-          ai.content !== bi.content ||
-          ai.priority !== bi.priority ||
-          ai.activeForm !== bi.activeForm
-        ) {
+        const ai = at.items[i]!, bi = bt.items[i]!;
+        if (ai.id !== bi.id || ai.status !== bi.status || ai.content !== bi.content || ai.priority !== bi.priority || ai.activeForm !== bi.activeForm) {
           return false;
         }
       }
     }
     for (let i = 0; i < a.runtime.processes.length; i += 1) {
-      const x = a.runtime.processes[i]!;
-      const y = b.runtime.processes[i]!;
-      if (
-        x.pid !== y.pid ||
-        x.ppid !== y.ppid ||
-        x.name !== y.name ||
-        x.command !== y.command ||
-        x.state !== y.state ||
-        x.cpuPct !== y.cpuPct ||
-        x.rssKb !== y.rssKb
-      ) {
+      const x = a.runtime.processes[i]!, y = b.runtime.processes[i]!;
+      if (x.pid !== y.pid || x.ppid !== y.ppid || x.name !== y.name || x.command !== y.command || x.state !== y.state || x.cpuPct !== y.cpuPct || x.rssKb !== y.rssKb) {
         return false;
       }
     }
   }
-  if (!shallowEqualInteraction(a.interaction, b.interaction)) {
-    return false;
-  }
-  const aq = a.queuedItems;
-  const bq = b.queuedItems;
+  if (!shallowEqualInteraction(a.interaction, b.interaction)) return false;
+  const aq = a.queuedItems, bq = b.queuedItems;
   if (aq !== bq) {
     if (!aq || !bq || aq.length !== bq.length) return false;
-    for (let i = 0; i < aq.length; i += 1) {
-      if (aq[i] !== bq[i]) return false;
-    }
+    for (let i = 0; i < aq.length; i += 1) if (aq[i] !== bq[i]) return false;
   }
-  const ap = a.listeningPorts;
-  const bp = b.listeningPorts;
+  const ap = a.listeningPorts, bp = b.listeningPorts;
   if (ap === bp) return true;
   if (!ap || !bp || ap.length !== bp.length) return false;
   for (let i = 0; i < ap.length; i += 1) {
-    const x = ap[i]!;
-    const y = bp[i]!;
-    if (
-      x.port !== y.port ||
-      x.pid !== y.pid ||
-      x.processName !== y.processName ||
-      x.host !== y.host ||
-      x.protocol !== y.protocol ||
-      x.title !== y.title ||
-      x.url !== y.url ||
-      x.source !== y.source
-    ) {
+    const x = ap[i]!, y = bp[i]!;
+    if (x.port !== y.port || x.pid !== y.pid || x.processName !== y.processName || x.host !== y.host || x.protocol !== y.protocol || x.title !== y.title || x.url !== y.url || x.source !== y.source) {
       return false;
     }
   }
@@ -597,7 +548,8 @@ class SocketLink implements Link {
   private wasDirectDeferred = false;
   private closed = false;
   /** Set once the relay greets this socket; a close before that may mean a rejected token. */
-  private welcomed = false; private relayStunUrls: string[] = [];
+  private welcomed = false; private relayStunUrls: string[] = []; private relayBinaryPortal = false;
+  private portalCoalescer: MobileRelayPortalFrameCoalescer;
   /** True once any inbound frame has arrived on the current socket. */
   private hasReceivedFrame = false;
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
@@ -614,6 +566,7 @@ class SocketLink implements Link {
   constructor(server: string, token: string) {
     this.server = server;
     this.token = token;
+    this.portalCoalescer = new MobileRelayPortalFrameCoalescer({ onFrame: (frame) => this.onFrame(frame) });
     this.rttTracker = createMobileRttTracker({
       windowSize: RTT_MEDIAN_WINDOW,
       maxProbeDurationMs: PONG_WAIT_MS,
@@ -754,7 +707,8 @@ class SocketLink implements Link {
   private open() {
     if (this.closed) return;
     useLive.setState({ link: "connecting", hasSnapshot: false });
-    this.welcomed = false; this.relayStunUrls = [];
+    this.welcomed = false; this.relayStunUrls = []; this.relayBinaryPortal = false;
+    this.portalCoalescer.reset();
     this.hasReceivedFrame = false;
     mobileLinkPriority.onSocketConnecting();
     // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
@@ -762,6 +716,7 @@ class SocketLink implements Link {
     try {
       // The token rides in a header (React Native's third argument): a URL ends up in reverse-proxy access logs.
       ws = new (WebSocket as unknown as RNWebSocket)(this.url(), null, { headers: { Authorization: `Bearer ${this.token}` } });
+      ws.binaryType = "arraybuffer";
     } catch (e) {
       applog("warn", "link", `WebSocket construction failed: ${(e as Error)?.message ?? String(e)}`);
       useLive.setState({ link: "offline" });
@@ -795,10 +750,12 @@ class SocketLink implements Link {
       for (const s of [...this.streams.values()]) {
         if (s.via) continue;
         if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) continue;
+        this.portalCoalescer.dropStream(s.id);
         this.streams.delete(s.id);
         s.id = this.streamId();
         this.streams.set(s.id, s);
-        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.resolveStreamParams(s) });
+        const params = this.formatPortalStreamParams(s, undefined);
+        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params });
       }
       // Baseline ping is intentionally deferred until after welcome / first snapshot hydration completes
       // so cold-start state hydration never inflates initial Relay RTT.
@@ -806,9 +763,14 @@ class SocketLink implements Link {
     ws.onmessage = (ev) => {
       if (this.closed || this.ws !== ws) return;
       this.hasReceivedFrame = true;
-      this.traffic.add("relay", "rx", ev.data);
       this.hb.onInboundActivity();
       mobileLinkPriority.onInboundActivity();
+      if (typeof ev.data !== "string") {
+        this.rttTracker.cancelPendingPing();
+        this.portalCoalescer.ingestBinary(ev.data, (bytes) => this.traffic.add("relay", "rx", bytes));
+        return;
+      }
+      this.traffic.add("relay", "rx", ev.data);
       let frame: ServerFrame;
       try {
         const parsed = JSON.parse(String(ev.data)) as unknown;
@@ -940,6 +902,7 @@ class SocketLink implements Link {
     switch (f.type) {
       case "welcome": {
         this.welcomed = true; this.relayStunUrls = normalizeStunUrlList(f.relayStunUrls);
+        this.relayBinaryPortal = (f as { binaryPortal?: boolean }).binaryPortal === true;
         mobileLinkPriority.onSocketWelcome();
         const mergedTutorial =
           f.tutorialStatus !== undefined
@@ -1189,6 +1152,7 @@ class SocketLink implements Link {
     this.openStream(entry);
     if (!entry.via) this.tryDirect(to, false);
     const unsub: StreamSubscription = () => {
+      this.portalCoalescer.dropStream(entry.id);
       if (this.streams.get(entry.id) === entry) this.streams.delete(entry.id);
       const attempt = this.directTry.get(to);
       if (attempt?.retry && !this.subscribed(to)) {
@@ -1243,20 +1207,22 @@ class SocketLink implements Link {
     };
   }
 
+  private formatPortalStreamParams(s: Stream, via?: DirectLink): unknown {
+    const rawParams = this.resolveStreamParams(s);
+    if (s.stream !== "portal") return rawParams;
+    const relaySupportsBinary = !this.welcomed || this.relayBinaryPortal;
+    return augmentMobilePortalStreamParams(rawParams, via, relaySupportsBinary);
+  }
+
   private openStream(s: Stream) {
     if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) return;
-    const rawParams = this.resolveStreamParams(s);
-    const withTransport = (via?: DirectLink) =>
-      s.stream === "portal" && rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
-        ? { ...(rawParams as Record<string, unknown>), transport: via ? (via.kind === "local" ? "local" : "p2p") : "relay" }
-        : rawParams;
     if (s.via) {
       const id = s.id;
-      if (s.via.subscribe(id, s.stream, withTransport(s.via))) return;
+      if (s.via.subscribe(id, s.stream, this.formatPortalStreamParams(s, s.via))) return;
       if (this.streams.get(id) !== s) return;
       s.via = undefined;
     }
-    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: withTransport(undefined) });
+    const sent = this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.formatPortalStreamParams(s, undefined) });
     if (!sent) s.onState?.({ status: "error", message: "还没连上服务器" });
   }
 
@@ -1269,6 +1235,7 @@ class SocketLink implements Link {
       if (s.to !== to) continue;
       const target = link?.open && (!relayOpen || link.canHostStream(s.stream, relayRtt)) ? link : undefined;
       if (s.via === target) continue;
+      this.portalCoalescer.dropStream(s.id);
       if (s.via) s.via.unsubscribe(s.id);
       else this.send({ type: "stream_unsubscribe", id: s.id, to });
       this.streams.delete(s.id);
@@ -1723,6 +1690,7 @@ class SocketLink implements Link {
 
   close() {
     this.closed = true;
+    this.portalCoalescer.reset();
     this.clearPongWait();
     this.clearPingScheduleTimers();
     this.rttTracker.reset();
@@ -1848,6 +1816,38 @@ export function getDirectEndpoint(to: string): { addr: string; port: number } | 
 export function ensureDirectLinkNow(to: string): void {
   if (!to || !(current instanceof SocketLink)) return;
   current.forceDirectNow(to);
+}
+
+/** True when `to` has an active, non-degraded WebRTC direct link supporting file channels. */
+export function hasDirectRtcFileTransfer(to: string): boolean {
+  if (!to || !(current instanceof SocketLink)) return false;
+  const link = current.directLink(to);
+  return Boolean(link?.supportsRtcFileTransfer && !link.isDegradedForFileTransfer(useLive.getState().rttMs));
+}
+
+/** Downloads a file or byte range directly over WebRTC (`hp-get`); returns `null` when unavailable. */
+export async function directRtcGetFile(
+  to: string,
+  req: MobileRtcGetFileRequest,
+  opts?: MobileRtcGetFileOptions,
+): Promise<MobileRtcGetFileResult | null> {
+  if (!to || !(current instanceof SocketLink)) return null;
+  const link = current.directLink(to);
+  if (!link?.supportsRtcFileTransfer || link.isDegradedForFileTransfer(useLive.getState().rttMs)) return null;
+  return link.getFile(req, opts);
+}
+
+/** Uploads a file directly over WebRTC (`hp-put`); returns `false` when unavailable or failed. */
+export async function directRtcPutFile(
+  to: string,
+  token: string,
+  source: MobileRtcPutFileSource,
+  opts?: MobileRtcPutFileOptions,
+): Promise<boolean> {
+  if (!to || !(current instanceof SocketLink)) return false;
+  const link = current.directLink(to);
+  if (!link?.supportsRtcFileTransfer || link.isDegradedForFileTransfer(useLive.getState().rttMs)) return false;
+  return link.putFile(token, source, opts);
 }
 
 export function getDirectTransportInfo(to: string): {

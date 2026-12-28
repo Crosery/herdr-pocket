@@ -14,6 +14,7 @@ import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
 import { fetchMobileFileChunksConcurrent } from "../lib/chunkedBinaryFetch";
+import { downloadMobileBinaryPreviewWithRtcOrRelay, downloadMobileMediaCacheWithRtcOrRelay } from "../lib/mobileRtcFileBridge.ts";
 import type { ParsedFileTarget } from "../lib/fileLinks";
 import {
   MOBILE_BINARY_CHUNK_REQUEST_BYTES,
@@ -54,6 +55,7 @@ import {
 } from "../lib/filePreview";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { horizontalPad } from "../lib/layoutMetrics";
+import * as relayLink from "../lib/relay";
 import { call, ensureDirectLinkNow, getDirectEndpoint } from "../lib/relay";
 import {
   makeMobileDirSwrKey,
@@ -61,17 +63,9 @@ import {
   withMobileFolderPriority,
 } from "../lib/mediaReadQueue";
 import {
-  MOBILE_RELAY_MEDIA_MAX_BYTES,
-  buildMobileMediaCacheKey,
-  fetchMobileMediaViaRelayChunks,
-  inferMobileMediaMime,
-  isMobileAudioPath,
-  isMobileStreamableMediaPath,
-  isMobileVideoPath,
-  resolveMobileDirectMediaStreamUrl,
-  resolveMobileMediaStreamSource,
-  shouldAutoLoadMobileMediaViaRelay,
-  type MobileMediaStreamSource,
+  MOBILE_RELAY_MEDIA_MAX_BYTES, buildMobileMediaCacheKey, inferMobileMediaMime, isMobileAudioPath,
+  isMobileStreamableMediaPath, isMobileVideoPath, resolveMobileDirectMediaStreamUrl,
+  resolveMobileMediaStreamSource, shouldAutoLoadMobileMediaViaRelay, type MobileMediaStreamSource,
 } from "../lib/videoAttachments";
 import { loadToken } from "../lib/auth";
 import sessionTelemetryBridge, { friendlyError } from "../lib/session";
@@ -1548,24 +1542,17 @@ export function MobileFileViewerModal({
       setProgress({ loadedBytes: 0, totalBytes: meta.size, chunksLoaded: 0 });
 
       try {
-        const loaded = await fetchMobileMediaViaRelayChunks({
-          expectedSize: meta.size,
-          signal: ctrl.signal,
-          readChunk: ({ offset, length }) =>
-            call(agent.deviceId, "files.readChunk", {
-              agent: agent.key,
-              path: activeTarget.path,
-              offset,
-              length,
-            }),
-          writeChunk: (offset, base64, truncate) =>
-            writeChunk(meta.cacheKey, meta.fileName, offset, base64, truncate),
+        const loaded = await downloadMobileMediaCacheWithRtcOrRelay({
+          expectedSize: meta.size, signal: ctrl.signal, hasDirectRtc: Boolean(relayLink.hasDirectRtcFileTransfer?.(agent.deviceId)),
+          getTicket: () => call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: activeTarget.path }),
+          rtcGetFile: (req, getOpts) => relayLink.directRtcGetFile ? relayLink.directRtcGetFile(agent.deviceId, req, getOpts) : Promise.resolve(null),
+          readChunk: ({ offset, length }) => call(agent.deviceId, "files.readChunk", { agent: agent.key, path: activeTarget.path, offset, length }),
+          writeChunk: (offset, base64, truncate) => writeChunk(meta.cacheKey, meta.fileName, offset, base64, truncate),
           commitFile: (expectedSize) => commitFile(meta.cacheKey, meta.fileName, expectedSize),
-          onProgress: (prog) => {
-            if (!ctrl.signal.aborted) setProgress(prog);
-          },
+          onProgress: (prog) => { if (!ctrl.signal.aborted) setProgress(prog); },
         });
         if (ctrl.signal.aborted) return;
+        if (loaded.route === "webrtc") setPreviewRoute("webrtc");
         const nextMime = inferMobileMediaMime(activeTarget.path, loaded.mime || meta.mime);
         const readyMeta = {
           ...meta,
@@ -1732,13 +1719,14 @@ export function MobileFileViewerModal({
         else if (res.stalled) setLoadNotice(`已加载 ${humanBytes(res.loadedBytes)}，后续分片未返回更多字节`);
 
         const kindGuess = detectMobilePreviewKind(targetPath, { mime: res.slice.mime, language: res.slice.language, binary: res.slice.binary, kind: res.slice.kind });
-
+        let ticketPromise: Promise<RpcResult<"portal.fileTicket"> | null> | null = null;
         if (res.slice.binary || kindGuess === "html" || kindGuess === "pdf" || kindGuess === "image") {
           const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, res.slice.size);
           if (PocketNative?.mediaCacheHas?.(cacheKey, targetName, res.slice.size)) setBinaryCachedReady(true);
-          void call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath })
+          ticketPromise = call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath }).catch(() => null);
+          void ticketPromise
             .then((ticket) =>
-              ctrl.signal.aborted ? null : resolveMobileDirectMediaStreamUrl({
+              !ticket || ctrl.signal.aborted ? null : resolveMobileDirectMediaStreamUrl({
                 endpoint: getDirectEndpoint(agent.deviceId), ticket, prefix: DIRECT_PORTAL_FS_PREFIX,
                 timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS, signal: ctrl.signal, onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
               }),
@@ -1747,21 +1735,28 @@ export function MobileFileViewerModal({
             .catch(() => {});
         }
 
+        let resolvedRoute: FileTransferRoute = "relay-rpc";
         if (shouldChunkFetchBinaryPreview(res.slice, targetPath, { mime: res.slice.mime, kind: res.slice.kind })) {
           const totalSize = Math.max(0, res.slice.size);
           setProgress({ loadedBytes: 0, totalBytes: totalSize, chunksLoaded: 0 });
-          const downloaded = await fetchMobileFileChunksConcurrent({
+          const downloaded = await downloadMobileBinaryPreviewWithRtcOrRelay({
             totalSize, maxTotalBytes: MOBILE_BINARY_PREVIEW_MAX_BYTES, initialChunkBytes: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
             signal: ctrl.signal, decodeBase64: decodeBase64ToBytes, onProgress: (prog) => setProgress(prog),
+            hasDirectRtc: Boolean(relayLink.hasDirectRtcFileTransfer?.(agent.deviceId)),
+            getTicket: () => ticketPromise ?? call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath }).catch(() => null),
+            rtcGetFile: (req, getOpts) => relayLink.directRtcGetFile ? relayLink.directRtcGetFile(agent.deviceId, req, getOpts) : Promise.resolve(null),
             readChunk: (offset, length) => call(agent.deviceId, "files.readChunk", { agent: agent.key, path: targetPath, offset, length }),
+            fetchChunksFallback: fetchMobileFileChunksConcurrent,
           });
           if (ctrl.signal.aborted) return;
           if (downloaded.loadedBytes !== totalSize) throw new Error("文件未完整加载，请重试");
+          resolvedRoute = downloaded.route;
+          if (downloaded.route === "webrtc") setPreviewRoute("webrtc");
           if (downloaded.bytes.byteLength > 0) setBinaryBytes(downloaded.bytes);
         } else if (res.slice.base64 && !res.slice.truncated) {
           try { setBinaryBytes(decodeBase64ToBytes(res.slice.base64)); } catch { /* ignore */ }
         }
-        trace.ready("relay-rpc", { bytes: res.slice.size });
+        trace.ready(resolvedRoute, { bytes: res.slice.size });
       } catch (e) {
         if (ctrl.signal.aborted || isAbortError(e)) return;
         trace.error("relay-rpc", "fetch_start", e, true);
@@ -1993,22 +1988,14 @@ export function MobileFileViewerModal({
           const ctrl = new AbortController();
           relayAbortRef.current = ctrl;
           setProgress({ loadedBytes: 0, totalBytes: size, chunksLoaded: 0 });
-          const loaded = await fetchMobileMediaViaRelayChunks({
-            expectedSize: size,
-            signal: ctrl.signal,
-            readChunk: ({ offset, length }) =>
-              call(agent.deviceId, "files.readChunk", {
-                agent: agent.key,
-                path: activeTarget.path,
-                offset,
-                length,
-              }),
-            writeChunk: (offset, base64, truncate) =>
-              writeChunk(cacheKey, fileName, offset, base64, truncate),
+          const loaded = await downloadMobileMediaCacheWithRtcOrRelay({
+            expectedSize: size, signal: ctrl.signal, hasDirectRtc: Boolean(relayLink.hasDirectRtcFileTransfer?.(agent.deviceId)),
+            getTicket: () => call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: activeTarget.path }),
+            rtcGetFile: (req, getOpts) => relayLink.directRtcGetFile ? relayLink.directRtcGetFile(agent.deviceId, req, getOpts) : Promise.resolve(null),
+            readChunk: ({ offset, length }) => call(agent.deviceId, "files.readChunk", { agent: agent.key, path: activeTarget.path, offset, length }),
+            writeChunk: (offset, base64, truncate) => writeChunk(cacheKey, fileName, offset, base64, truncate),
             commitFile: (expectedSize) => commitFile(cacheKey, fileName, expectedSize),
-            onProgress: (prog) => {
-              if (!ctrl.signal.aborted) setProgress(prog);
-            },
+            onProgress: (prog) => { if (!ctrl.signal.aborted) setProgress(prog); },
           });
           if (ctrl.signal.aborted) return;
           setBinaryCachedReady(true);
