@@ -8048,9 +8048,9 @@ export function AgentsView({
             link !== "online"
               ? "连上以后，各台电脑上的 agent 会出现在这里。"
               : hosts.length === 0
-                ? "在电脑上运行 hrp up，再到“设备”页扫码或配对。"
+                ? "在电脑上运行 atma up，再到“设备”页扫码或配对。"
                 : onlyOfflineHosts
-                  ? "确认那台电脑开着、hrp 在运行；它重新上线后，agent 会自动出现在这里。"
+                  ? "确认那台电脑开着、atma 后台在运行；它重新上线后，agent 会自动出现在这里。"
                   : q || statusFilter || activeSpace
                     ? "换个筛选条件试试。"
                     : "点“新建”在某台电脑上开一个 agent。"

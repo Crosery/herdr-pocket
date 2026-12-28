@@ -474,7 +474,7 @@ export function MobileAgentsTabV3({
                   ? "换个状态或关键词试试。"
                   : hosts.some((h) => h.online)
                     ? "点右上角“+”在电脑上启动一个 Agent。"
-                    : "先在电脑上运行 hrp up 并连上同一个中转服务器。"
+                    : "先在电脑上运行 atma up 并连上同一个中转服务器。"
               }
               action={
                 hosts.some((h) => h.online) ? (

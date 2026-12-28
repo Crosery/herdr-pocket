@@ -69,9 +69,9 @@ export function MachinesGraduatedSection() {
           } finally {
             setSyncing(false);
           }
-          toast("已开启 HRP 自动跨会话协作并同步本机 AI 工具技能目录");
+          toast("已开启 Atma 自动跨会话协作并同步本机 AI 工具技能目录");
         } else {
-          toast(checked ? "已开启 HRP 自动跨会话协作" : "已关闭 HRP 自动跨会话协作");
+          toast(checked ? "已开启 Atma 自动跨会话协作" : "已关闭 Atma 自动跨会话协作");
         }
       } catch (err) {
         toast((err as Error).message || "更新开关失败", true);
@@ -82,7 +82,7 @@ export function MachinesGraduatedSection() {
 
   const handleSyncNow = useCallback(async () => {
     if (!inTauri) {
-      toast("请在桌面客户端或终端执行 `hrp skill install` 完成同步");
+      toast("请在桌面客户端或终端执行 `atma skill install` 完成同步");
       return;
     }
     setSyncing(true);
@@ -90,7 +90,7 @@ export function MachinesGraduatedSection() {
       const next = await native.hrpSkillAction("install");
       if (next) setStatus(next);
       else await refreshStatus();
-      toast("已同步 HRP 跨会话协作技能到所有已检测 AI 工具");
+      toast("已同步 Atma 跨会话协作技能到所有已检测 AI 工具");
     } catch (err) {
       toast((err as Error).message || "同步失败", true);
     } finally {
@@ -115,7 +115,7 @@ export function MachinesGraduatedSection() {
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <Waypoints size={14} />
-              <span>HRP 自动跨会话协作</span>
+              <span>Atma 自动跨会话协作</span>
               <PocketBadge tone={hrpAutoCollab ? "mint" : "neutral"}>
                 {hrpAutoCollab ? "已开启" : "已关闭"}
               </PocketBadge>
@@ -141,7 +141,7 @@ export function MachinesGraduatedSection() {
             <PocketSwitch
               checked={hrpAutoCollab}
               onCheckedChange={(v) => void handleToggleHrpAutoCollab(v)}
-              label="HRP 自动跨会话协作"
+              label="Atma 自动跨会话协作"
               data-testid="machines-hrp-auto-collab-switch"
             />
           </div>

@@ -643,7 +643,7 @@ export function AgentsHubV3() {
             return link !== "online" ? (
               <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 agent 会出现在这里。" />
             ) : hosts.length === 0 ? (
-              <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页扫码配对。" />
+              <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 atma up，再到“设备”页扫码配对。" />
             ) : (
               <EmptyState mood="sleepy" title={statusFilter || q ? "这里空空的" : "还没有 agent"} body={statusFilter || q ? "换个筛选条件试试。" : "点右上角的“+”开一个。"} />
             );

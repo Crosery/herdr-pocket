@@ -47,7 +47,14 @@ export {
 
 function nextPastQueueState(scroll: HTMLElement, queue: HTMLElement | null, prevVisible: boolean): boolean {
   if (!queue) return false;
-  return evaluateQueuePillVisibility(prevVisible, queue.getBoundingClientRect().bottom, scroll.getBoundingClientRect().top);
+  // Mount as soon as the queue exits the scrollport (0px show offset) while keeping the
+  // 24px hide hysteresis band so small upward reversals never strobe the queue pill.
+  return evaluateQueuePillVisibility(
+    prevVisible,
+    queue.getBoundingClientRect().bottom,
+    scroll.getBoundingClientRect().top,
+    0,
+  );
 }
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;

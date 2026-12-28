@@ -56,7 +56,7 @@ export const PRIORITY_META: Readonly<Record<TaskPriority, { code: string; label:
 export const SOURCE_META: Readonly<Record<TaskSource, { label: string }>> = {
   assistant: { label: "助理创建" },
   manual: { label: "手动创建" },
-  hrp: { label: "HRP 派发" },
+  hrp: { label: "Atma 派发" },
   upstream: { label: "上游订阅" },
 };
 
@@ -339,7 +339,7 @@ export interface TaskTimelineEntry {
 }
 
 const TRACE_ROLE_LABEL: Readonly<Record<string, string>> = {
-  hrp: "HRP 派发",
+  hrp: "Atma 派发",
   assistant: "小羊助理",
   result: "AI 产出",
   user: "用户补充",
@@ -371,8 +371,8 @@ export function buildTaskTimelineEntries(task: TaskCard): TaskTimelineEntry[] {
     entries.push({
       id: `sys-dispatched-${task.dispatchedAt}`,
       kind: "dispatch",
-      roleLabel: "HRP 派发",
-      text: task.assigneeLabel ? `已通过 HRP 派发给 ${task.assigneeLabel}` : "已通过 HRP 派发给在线 Agent",
+      roleLabel: "Atma 派发",
+      text: task.assigneeLabel ? `已通过 Atma 派发给 ${task.assigneeLabel}` : "已通过 Atma 派发给在线 Agent",
       ts: task.dispatchedAt,
     });
   }

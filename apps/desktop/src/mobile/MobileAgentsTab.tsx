@@ -448,7 +448,7 @@ export function MobileAgentsTab({
             <EmptyState
               mood="hello"
               title="还没有运行的 Agent"
-              body={hosts.some((h) => h.online) ? "点右上角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上运行 hrp up 并连上同一个中转服务器。"}
+              body={hosts.some((h) => h.online) ? "点右上角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上运行 atma up 并连上同一个中转服务器。"}
               action={
                 hosts.some((h) => h.online) ? (
                   <PocketButton variant="primary" onClick={() => openCreate(hostFilter, activeSpace)}>

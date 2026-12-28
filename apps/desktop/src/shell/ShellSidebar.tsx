@@ -2106,7 +2106,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               );
             })}
             {!machines.length && server && link === "online" && !collapsed ? (
-              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 hrp up，或在 设置 › 电脑与中继 里添加电脑。</div>
+              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 atma up，或在 设置 › 电脑与中继 里添加电脑。</div>
             ) : null}
             {machines.length > 0 && visibleMachines.length === 0 && !collapsed ? (
               <div className="v3-empty-line">

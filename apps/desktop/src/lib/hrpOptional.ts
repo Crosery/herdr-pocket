@@ -38,32 +38,32 @@ export interface HrpCommandSnippet {
 export const AI_BROWSER_HRP_SNIPPETS: readonly HrpCommandSnippet[] = [
   {
     id: "cli-install",
-    label: "按需安装 hrp CLI",
+    label: "按需安装 atma CLI",
     command: HRP_NO_SERVICE_INSTALL_POSIX,
-    note: "仅安装 hrp 命令（保留 herdr-pocket 兼容别名），不会强制注册后台服务",
+    note: "仅安装 atma 命令（保留 hrp / herdr-pocket 兼容别名），不会强制注册后台服务",
   },
   {
     id: "skill-install",
     label: "按需安装命令行技能",
-    command: "hrp skill install",
-    note: "安装技能入口，仅在使用 hrp 或已启用插件时触发",
+    command: "atma skill install # 兼容 hrp skill install",
+    note: "安装技能入口，仅在使用 atma / hrp 或已启用插件时触发",
   },
   {
     id: "skill-sync",
     label: "同步命令行技能",
-    command: "hrp skill sync",
+    command: "atma skill sync",
     note: "插件开关变更后，刷新已安装的技能文件（不会自动安装）",
   },
   {
     id: "browser-status",
     label: "查看浏览器插件总览与状态",
-    command: "hrp plugin browser && hrp plugin browser status",
-    note: "查看 AI 浏览器命令清单、当前空间、页签与内核状态",
+    command: "atma plugin browser && atma plugin browser status",
+    note: "查看 AI 浏览器命令清单、当前空间、页签与内核状态（兼容 hrp）",
   },
   {
     id: "browser-open-snapshot",
     label: "打开并获取页面快照",
-    command: "hrp plugin browser open https://example.com && hrp plugin browser snapshot",
+    command: "atma plugin browser open https://example.com && atma plugin browser snapshot",
     note: "通过终端驱动与桌面端共享的同一浏览器空间",
   },
 ];

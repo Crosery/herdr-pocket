@@ -433,7 +433,7 @@
   background: color-mix(in srgb, var(--blush-soft) 72%, transparent);
 }
 
-/* Single-layer trace text: 100% concrete glyphs once + quiet 1.5px bottom light-silk step sweep */
+/* Single-layer trace text: 100% concrete glyphs once with zero bottom underline rule inside the pill */
 .is-shimmer,
 .ctv-shimmer-root {
   position: relative;
@@ -474,10 +474,11 @@
   left: 0;
   right: 0;
   bottom: 0;
-  height: 1.5px;
+  height: 0;
   overflow: clip;
   pointer-events: none;
   user-select: none;
+  opacity: 0;
   contain: layout paint style;
 }
 
@@ -509,16 +510,13 @@
   width: 100%;
   height: 100%;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--primary) 52%, var(--ctv-muted));
+  background: transparent;
 }
 
 @keyframes ctvShimmerSweep {
   0% {
     transform: translate3d(-100%, 0, 0);
-    opacity: 0.72;
-  }
-  70% {
-    opacity: 0.5;
+    opacity: 0;
   }
   100% {
     transform: translate3d(100%, 0, 0);

@@ -53,7 +53,7 @@ export const MOBILE_BUILTIN_COMPUTER_USE_PACK: PluginPackV1 = {
   name: "Computer Use (OpenCU)",
   nameZh: "跨端桌面操控 (OpenCU)",
   version: "1.0.0",
-  author: { name: "Herdr Pocket" },
+  author: { name: "Atmamis" },
   upstream: OPENCU_UPSTREAM_ATTRIBUTION,
   license: "AGPL-3.0-only",
   category: "capability",
@@ -65,7 +65,7 @@ export const MOBILE_BUILTIN_COMPUTER_USE_PACK: PluginPackV1 = {
   optional: true,
   capability: {
     pocketPluginId: "computer-use",
-    cli: "hrp plugin computer-use",
+    cli: "atma plugin computer-use",
   },
 };
 

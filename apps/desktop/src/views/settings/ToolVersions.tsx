@@ -334,7 +334,7 @@ export function HostToolCard({
     } catch (e) {
       const msg = (e as Error).message || "更新失败";
       if (/unknown method|unsupported/i.test(msg)) {
-        toast("该电脑的 hrp 后台版本较旧，请先在该电脑运行一次 hrp update", true);
+        toast("该电脑的 atma 后台版本较旧，请先在该电脑运行一次 atma update", true);
       } else {
         toast(msg, true);
       }
@@ -524,10 +524,10 @@ export function HostToolCard({
 
   const handleCopyManualUpgradeCmd = async () => {
     try {
-      await navigator.clipboard?.writeText("hrp update");
-      toast(`已复制 hrp update，可在「${host.name}」终端粘贴运行`);
+      await navigator.clipboard?.writeText("atma update");
+      toast(`已复制 atma update，可在「${host.name}」终端粘贴运行`);
     } catch {
-      toast(`请在「${host.name}」终端运行：hrp update`);
+      toast(`请在「${host.name}」终端运行：atma update`);
     }
   };
 
@@ -682,7 +682,7 @@ export function HostToolCard({
               disabled={Boolean(job?.running) || hostUpgradeActive || fleetRunning || !guardView.supported}
               title={
                 !guardView.supported
-                  ? "旧版后台不支持安全批量更新，请先手动更新「Atmamis 后台」或在本机运行 hrp update"
+                  ? "旧版后台不支持安全批量更新，请先手动更新「Atmamis 后台」或在本机运行 atma update（兼容 hrp update）"
                   : `通过安全批量队列更新 ${outdatedIds.length} 个过期组件`
               }
               onClick={() => void runHostBatchUpdate()}
@@ -749,7 +749,7 @@ export function HostToolCard({
               onClick={() => void handleCopyManualUpgradeCmd()}
             >
               <Copy size={11.5} />
-              <span>复制 hrp update</span>
+              <span>复制 atma update</span>
             </PocketButton>
           </div>
         </div>
@@ -760,7 +760,7 @@ export function HostToolCard({
           <AlertTriangle size={12.5} />
           <span>
             该电脑后台版本较旧，不支持安全批量更新与回执核验。请先手动点击下方「Atmamis 后台」更新，或在该电脑运行{" "}
-            <span className="mono">hrp update</span>。
+            <span className="mono">atma update</span>。
           </span>
         </div>
       ) : null}

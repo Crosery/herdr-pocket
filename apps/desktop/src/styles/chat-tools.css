@@ -105,11 +105,7 @@
 .t3-chat-column[data-chat-windowed="true"] > .bubble-row,
 .t3-chat-column[data-chat-windowed="true"] > .act-group,
 .t3-chat-column[data-chat-windowed="true"] > .t3-inline-thought,
-.t3-chat-column[data-chat-windowed="true"] > .chat-cmd-card,
-.t3-chat-column:has(> [data-chat-spacer]) > .bubble-row,
-.t3-chat-column:has(> [data-chat-spacer]) > .act-group,
-.t3-chat-column:has(> [data-chat-spacer]) > .t3-inline-thought,
-.t3-chat-column:has(> [data-chat-spacer]) > .chat-cmd-card {
+.t3-chat-column[data-chat-windowed="true"] > .chat-cmd-card {
   content-visibility: visible;
   contain-intrinsic-size: none;
 }

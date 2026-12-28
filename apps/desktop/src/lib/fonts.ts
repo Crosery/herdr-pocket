@@ -314,7 +314,7 @@ export function detectInstalledUiFonts(): string[] {
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d");
     if (!ctx) return [];
-    const sample = "Herdr Pocket 简体中文 012345 ABCDE";
+    const sample = "Atmamis 简体中文 012345 ABCDE";
     ctx.font = "48px sans-serif";
     const baseSans = ctx.measureText(sample).width;
     ctx.font = "48px monospace";

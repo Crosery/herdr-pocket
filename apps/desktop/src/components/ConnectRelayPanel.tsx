@@ -207,7 +207,7 @@ export function ConnectRelayPanel({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!server.trim()) return setError("先填服务器地址，例如 https://pocket.example.com");
-    if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 hrp invite 生成");
+    if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 atma invite 生成");
     setBusy("manual");
     setError(null);
     try {
@@ -220,7 +220,7 @@ export function ConnectRelayPanel({
       const msg = (err as Error)?.message ?? "";
       fail(
         /code|配对码|expired|过期|not found|bad_request/i.test(msg)
-          ? `配对码不对或已过期：在已登录的设备上点“扫码连接手机”或运行 hrp invite 生成新码。（${msg}）`
+          ? `配对码不对或已过期：在已登录的设备上点“扫码连接手机”或运行 atma invite 生成新码。（${msg}）`
           : err,
       );
     } finally {

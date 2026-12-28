@@ -1502,7 +1502,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                 >
                   {vaultSummary.deviceLabel
                     ? `打开已登录的「${vaultSummary.deviceLabel}」即可自动完成同步，无需手动操作。`
-                    : "打开任意一台已登录 Herdr Pocket 的设备即可自动完成同步，无需手动操作。"}
+                    : "打开任意一台已登录 Atmamis 的设备即可自动完成同步，无需手动操作。"}
                 </Text>
               </View>
               {!vaultSummary.isEmptyShell ? (
@@ -2715,7 +2715,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                   </View>
 
                   <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.muted }}>
-                    发给好友即可直接点击打开 Herdr Pocket，单次有效，超时或添加后自动失效。
+                    发给好友即可直接点击打开 Atmamis，单次有效，超时或添加后自动失效。
                   </Text>
 
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
@@ -2745,7 +2745,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
                         onPress={() =>
                           void shareInviteUrl(
                             activeInvite.url,
-                            "来 Herdr Pocket 伙伴一起聊聊：",
+                            "来 Atmamis 伙伴一起聊聊：",
                           )
                         }
                       >
@@ -3091,7 +3091,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
           ) : null}
 
           <Text style={{ fontFamily: fonts.body, fontSize: 12, lineHeight: 17, color: p.muted }}>
-            发给好友即可直接点击打开 Herdr Pocket，单次有效。
+            发给好友即可直接点击打开 Atmamis，单次有效。
           </Text>
 
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm, paddingTop: 2 }}>
@@ -3116,7 +3116,7 @@ export const MobileTeaHouseView = memo(function MobileTeaHouseView({
               disabled={!activeInvite || inviteBusy || inviteExpired}
               onPress={() => {
                 if (activeInvite) {
-                  void shareInviteUrl(activeInvite.url, "来 Herdr Pocket 伙伴一起聊聊：");
+                  void shareInviteUrl(activeInvite.url, "来 Atmamis 伙伴一起聊聊：");
                 }
               }}
             >

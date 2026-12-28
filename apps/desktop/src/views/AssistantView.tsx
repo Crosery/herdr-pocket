@@ -1358,15 +1358,13 @@ function AssistantConversation({
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      const hasContent = Boolean(items.length || busy);
-      if (hasContent && resolveAssistantPinnedScrollTop(el) < Math.max(0, el.scrollHeight - el.clientHeight)) {
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if ((items.length || busy) && resolveAssistantPinnedScrollTop(el) < maxTop) {
         pinScrollerInstant(el, false);
-      } else if (hasContent) {
-        pinScrollerInstant(el, true);
       } else {
-        beginInstantProgrammaticScroll(scrollIntentRef.current, 0);
-        el.scrollTop = 0;
-        lastThreadScrollMetricsRef.current = { top: 0, height: el.scrollHeight, client: el.clientHeight };
+        const target = items.length || busy ? maxTop : 0;
+        if (Math.abs(el.scrollTop - target) > 0.5) { beginInstantProgrammaticScroll(scrollIntentRef.current, target); el.scrollTop = items.length || busy ? el.scrollHeight : 0; }
+        lastThreadScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
       }
     }
   }, [threadSig, hasThread, items.length, busy, pinScrollerInstant]);

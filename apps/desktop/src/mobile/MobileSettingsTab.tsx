@@ -276,7 +276,7 @@ export function MobileSettingsTab({
             <FlaskConical size={17} style={{ color: "var(--mp-accent-text)", flexShrink: 0 }} />
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 700, fontSize: fs(14) }}>实验性功能</div>
-              <div className="faint truncate" style={{ fontSize: fs(12) }}>HRP 自动跨会话协作、蜂群与特殊模式适配</div>
+              <div className="faint truncate" style={{ fontSize: fs(12) }}>Atma 自动跨会话协作、蜂群与特殊模式适配</div>
             </div>
           </div>
           <ChevronRight size={16} className="faint" />

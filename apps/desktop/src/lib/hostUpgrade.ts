@@ -84,7 +84,7 @@ export function formatHostdUpgradeError(raw: string, fromVersion?: string): stri
   const clean = raw.trim();
   if (/当前有活跃任务或操控会话/.test(clean)) {
     const ver = bareVersion(fromVersion);
-    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可点击下方重试或本机直连升级，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可点击下方重试或本机直连升级，或在该电脑终端运行 atma update（兼容 hrp update）升级至最新版后彻底修复`;
   }
   return clean || "升级失败";
 }
@@ -140,7 +140,7 @@ export function evaluateHostUpgradeDevice(
         };
       }
       if (now - entry.reconnectedOldAt >= RECONNECT_SAME_VERSION_GRACE_MS) {
-        const msg = `重启后版本仍为 v${liveBare}，升级未生效，请在该电脑手动运行 hrp update（旧别名 herdr-pocket update）`;
+        const msg = `重启后版本仍为 v${liveBare}，升级未生效，请在该电脑手动运行 atma update（兼容 hrp update）`;
         return {
           next: { ...entry, phase: "failed", message: msg, updatedAt: now },
           toast: { text: `${entry.hostName}：${msg}`, isError: true },
@@ -164,7 +164,7 @@ export function evaluateHostUpgradeDevice(
   }
 
   if (now - entry.startedAt >= HOST_UPGRADE_TIMEOUT_MS) {
-    const msg = `升级等待超时（当前仍为 ${fromBare ? `v${fromBare}` : "旧版本"}），请在该电脑检查网络或运行 hrp update`;
+    const msg = `升级等待超时（当前仍为 ${fromBare ? `v${fromBare}` : "旧版本"}），请在该电脑检查网络或运行 atma update（兼容 hrp update）`;
     return {
       next: { ...entry, phase: "failed", message: msg, updatedAt: now },
       toast: { text: `${entry.hostName}：${msg}`, isError: true },
@@ -750,7 +750,7 @@ export async function startHostdUpgrade(
     stopPoll(hostId);
     const raw = (err as Error)?.message || "升级请求失败";
     const msg = /unsupported|unknown/i.test(raw)
-      ? "当前主机 hrp 版本过旧，不支持远程升级，请在该电脑运行 hrp update"
+      ? "当前主机后台版本过旧，不支持远程升级，请在该电脑运行 atma update（兼容 hrp update）"
       : raw;
     patchEntry(hostId, {
       hostId,
