@@ -1,3 +1,5 @@
+import { joinImageBoundaryText } from "./chatImageBoundary";
+
 const INLINE_IMAGE_LIMIT = 24;
 const INLINE_VIDEO_LIMIT = 12;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
@@ -5,11 +7,11 @@ const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?:[^a-z0-9]|$)/i;
 export const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
 const MAYBE_VIDEO_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[^a-z0-9]|$)/i;
 
-function hasPotentialImageExt(text: string): boolean {
+export function hasPotentialImageExt(text: string): boolean {
   return text.indexOf(".") !== -1 && MAYBE_IMAGE_RE.test(text);
 }
 
-function hasPotentialVideoExt(text: string): boolean {
+export function hasPotentialVideoExt(text: string): boolean {
   return text.indexOf(".") !== -1 && MAYBE_VIDEO_RE.test(text);
 }
 const ESCAPED_VIDEO_PATH_RE =
@@ -1306,22 +1308,19 @@ export function parseMessageImageSegments(
   const seenAll = new Set<string>();
   let textBuf: string[] = [];
 
-  const flushText = () => {
+  const flushText = (beforeImage = false) => {
     if (!textBuf.length) return;
     // Trim leading/trailing empty boundary lines around inserted image strips,
     // while keeping intentional inner blank lines intact.
-    let start = 0;
-    let end = textBuf.length;
+    let start = 0, end = textBuf.length;
     while (start < end && !textBuf[start]!.trim()) start += 1;
     while (end > start && !textBuf[end - 1]!.trim()) end -= 1;
     if (start < end) {
-      const joined = textBuf.slice(start, end).join("\n");
-      const prev = segments[segments.length - 1];
-      if (prev?.kind === "text") {
-        prev.text = `${prev.text}\n${joined}`;
-      } else {
-        segments.push({ kind: "text", text: joined });
-      }
+      const prev = segments.at(-1), lines = textBuf.slice(start, end);
+      const joined = respectCodeFences && !splitInlinePaths && (beforeImage || prev?.kind === "images")
+        ? joinImageBoundaryText(lines) : lines.join("\n");
+      if (prev?.kind === "text") prev.text += "\n" + joined;
+      else segments.push({ kind: "text", text: joined });
     }
     textBuf = [];
   };
@@ -1368,7 +1367,7 @@ export function parseMessageImageSegments(
       // Only replace standalone line if we still have room under the cap; otherwise leave text untouched.
       const hasRoom = targets.some((t) => !seenAll.has(t) && allTargets.length < limit);
       if (hasRoom) {
-        flushText();
+        flushText(true);
         pushImages(targets, true);
       } else if (targets.every((t) => seenAll.has(t))) {
         // Duplicate of an already-emitted image on a standalone line: keep order without double-showing path.
@@ -1417,7 +1416,7 @@ export function parseMessageImageSegments(
       }
     } else {
       textBuf.push(line);
-      flushText();
+      flushText(true);
       pushImages(targets, false);
     }
   }

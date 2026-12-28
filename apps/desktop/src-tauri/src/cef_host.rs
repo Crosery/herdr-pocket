@@ -1170,8 +1170,7 @@ mod mac_surface {
     use objc2::runtime::{AnyClass, AnyObject, Sel};
     use objc2::{define_class, msg_send, sel, DeclaredClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSOpenPanel, NSPasteboard,
-        NSPasteboardTypeString, NSSavePanel, NSTextInputClient, NSTrackingArea,
+        NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSOpenPanel, NSSavePanel, NSTextInputClient, NSTrackingArea,
         NSTrackingAreaOptions, NSView, NSWindow,
     };
     use objc2_foundation::{
@@ -2100,8 +2099,8 @@ mod mac_surface {
             let mut body = json!({ "id": ctx.prompt_id, "cancel": true });
             let mut inspect = None;
             match tag {
-                Some(TAG_COPY_LINK) => copy_text(&ctx.link_url),
-                Some(TAG_COPY_IMAGE) => copy_text(&ctx.src_url),
+                Some(TAG_COPY_LINK) => crate::plain_clipboard::macos::copy_link(self.mtm(), &ctx.link_url),
+                Some(TAG_COPY_IMAGE) => crate::plain_clipboard::macos::copy_link(self.mtm(), &ctx.src_url),
                 Some(TAG_INSPECT) => inspect = Some(json!({ "x": ctx.x, "y": ctx.y })),
                 Some(cmd) if cmd > 0 => body = json!({ "id": ctx.prompt_id, "commandId": cmd }),
                 _ => {}
@@ -2138,15 +2137,6 @@ mod mac_surface {
             // 13 (`none`) keeps the arrow: hiding needs balanced unhide calls across views.
             _ => NSCursor::arrowCursor(),
         }
-    }
-
-    fn copy_text(text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
     }
 
     /// One request on the engine's control API using the cached bridge (no engine start).

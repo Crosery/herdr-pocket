@@ -59,6 +59,7 @@ import {
   type ActivityGroupRow,
   type TraceActionIconKind,
 } from "../lib/compactTraceMode";
+import { resolveNextCompactTraceOpen, resolveNextSingleThinkingDetailOpen } from "../lib/activityGroupOpenState";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
 import { normalizeReasoningText } from "../lib/smoothStream";
 
@@ -369,6 +370,8 @@ export interface CompactTraceViewportProps {
   mode: "deepseek" | "t3";
   row: ActivityGroupRow;
   groupActive: boolean;
+  /** True while the enclosing turn is still actively working on this unsettled group. */
+  turnWorking?: boolean;
   isVisible?: boolean;
   onOpenFile?: (target: string) => void;
   renderThinkingBody?: (text: string, streaming: boolean) => ReactNode;
@@ -387,15 +390,8 @@ export interface CompactTraceViewportProps {
  *   and elapsed duration that expands into crisp stepped cards.
  */
 export const CompactTraceViewport = memo(function CompactTraceViewport({
-  mode,
-  row,
-  groupActive,
-  isVisible = true,
-  onOpenFile,
-  renderThinkingBody,
-  renderExtras,
-  headerBtnClassName = "",
-  viewportClassName = "",
+  mode, row, groupActive, turnWorking = false, isVisible = true,
+  onOpenFile, renderThinkingBody, renderExtras, headerBtnClassName = "", viewportClassName = "",
 }: CompactTraceViewportProps) {
   const entries = useMemo<TurnEntry[]>(() => {
     if (row.entries && row.entries.length > 0) return row.entries;
@@ -418,34 +414,31 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   // The fixed-height stream opens while active or awaiting a reply. Grouped steps honor defaultOpen.
   const [open, setOpen] = useState<boolean>(() =>
     mode === "deepseek"
-      ? Boolean(groupActive || row.defaultOpen || !row.hasFollowingAssistant)
+      ? Boolean(groupActive || turnWorking || row.defaultOpen || !row.hasFollowingAssistant)
       : Boolean(row.defaultOpen),
   );
   const userToggledRef = useRef(false);
 
   useEffect(() => {
-    if (userToggledRef.current) return;
-    if (mode === "deepseek") {
-      if (groupActive || row.defaultOpen) setOpen(true);
-      else if (row.hasFollowingAssistant) setOpen(false);
-    } else {
-      setOpen(Boolean(row.defaultOpen));
-    }
-  }, [groupActive, mode, row.defaultOpen, row.hasFollowingAssistant]);
+    setOpen((prev) => resolveNextCompactTraceOpen({
+      mode, prevOpen: prev, userToggled: userToggledRef.current, groupActive, turnWorking,
+      defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant),
+    }));
+  }, [groupActive, mode, row.defaultOpen, row.hasFollowingAssistant, turnWorking]);
 
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const [singleDetailOpen, setSingleDetailOpen] = useState<boolean>(() =>
-    Boolean(!groupActive && row.defaultOpen && !row.hasFollowingAssistant),
+    Boolean(!groupActive && !turnWorking && row.defaultOpen && !row.hasFollowingAssistant),
   );
   const singleUserToggledRef = useRef(false);
 
   useEffect(() => {
-    if (singleUserToggledRef.current) return;
-    if (groupActive) setSingleDetailOpen(false);
-    else if (row.hasFollowingAssistant) setSingleDetailOpen(false);
-    else setSingleDetailOpen(Boolean(row.defaultOpen));
-  }, [groupActive, row.defaultOpen, row.hasFollowingAssistant]);
+    setSingleDetailOpen((prev) => resolveNextSingleThinkingDetailOpen({
+      prevOpen: prev, userToggled: singleUserToggledRef.current, groupActive, turnWorking,
+      defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant),
+    }));
+  }, [groupActive, row.defaultOpen, row.hasFollowingAssistant, turnWorking]);
 
   const elapsedSec = useTraceElapsedSeconds(row, groupActive, isVisible);
 

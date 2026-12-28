@@ -55,6 +55,7 @@ export {
   type WebRtcStallEvictionBackoffInput,
 };
 import { createIdentityProof } from "./h5Identity";
+import { canFailoverDirectToRelayNow, computeLocalDirectWaitCapMs } from "./olderHistoryResilience";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
 import {
@@ -738,8 +739,6 @@ export function remoteDirectRetryBackoffMs(fails: number): number {
   const idx = Math.max(0, Math.min(REMOTE_DIRECT_BACKOFF_STEPS_MS.length - 1, Math.floor(fails) - 1));
   return REMOTE_DIRECT_BACKOFF_STEPS_MS[idx]!;
 }
-
-const LOCAL_DIRECT_WAIT_MS = 350;
 
 export interface PongDeadlineInput {
   /** When the ping went out. */
@@ -2524,16 +2523,11 @@ class SocketClient {
     const localId = localHostIdStore.get();
     const isLocalTarget = localId !== null && localId === to;
     if (isLocalTarget && native.available() && !signalingMethod && !this.direct.get(to)?.open) {
-      // Wait briefly (typically 2-8ms) for the 127.0.0.1 loopback link so startup local RPCs never race onto remote relay.
-      const waitCap = Math.min(LOCAL_DIRECT_WAIT_MS, Math.max(50, Math.floor(timeoutMs / 4)));
+      // Wait for 127.0.0.1 loopback (brief when relay is up, generous when offline/localOnly) so local RPCs never fail on unreachable relay.
+      const waitCap = computeLocalDirectWaitCapMs({ relayReady: this.ws?.readyState === WebSocket.OPEN, localOnly: this.localOnly, timeoutMs });
       const dial = this.tryDirect(to, true);
       let waitTimer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([
-        dial.catch(() => null),
-        new Promise<null>((resolve) => {
-          waitTimer = setTimeout(() => resolve(null), waitCap);
-        }),
-      ]);
+      await Promise.race([dial.catch(() => null), new Promise<null>((resolve) => { waitTimer = setTimeout(() => resolve(null), waitCap); })]);
       if (waitTimer) clearTimeout(waitTimer);
     }
     const link = this.direct.get(to);
@@ -2615,13 +2609,13 @@ class SocketClient {
         throw err;
       }
       if (
-        shouldFailoverDirectErrorToRelay({
-          linkKind: link.linkKind,
-          linkOpen: link.open,
-          method,
-          errCode: err.code,
-          errUncertain: err.uncertain,
-          safeToRetry: isSafeToRetryOnRelay(method, params),
+        canFailoverDirectToRelayNow({
+          relayReady: this.ws?.readyState === WebSocket.OPEN,
+          localOnly: this.localOnly,
+          shouldFailover: shouldFailoverDirectErrorToRelay({
+            linkKind: link.linkKind, linkOpen: link.open, method,
+            errCode: err.code, errUncertain: err.uncertain, safeToRetry: isSafeToRetryOnRelay(method, params),
+          }),
         })
       ) {
         const failoverTimeoutMs = computeRelayFailoverTimeoutMs({

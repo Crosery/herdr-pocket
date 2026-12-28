@@ -67,7 +67,7 @@ export function shouldPageHistory(top: number, prevTop: number, pinned: boolean,
 
 // Matches the measured :nth-last-child tail in chat-tools.css. When a live append
 // moves a bubble into content-visibility:auto, WebKit otherwise substitutes 44px.
-const CHAT_MEASURED_TAIL_ROWS = 48;
+export const CHAT_MEASURED_TAIL_ROWS = 48;
 
 export function rememberChatTailSizes(column: HTMLElement): void {
   const rows = column.children;
@@ -96,7 +96,7 @@ export function captureReadingAnchor(
 ): ReadingAnchor | null {
   const top = el.getBoundingClientRect().top;
   const row = column.children[Math.max(0, rowAt(column, top + el.clientHeight / 2))];
-  if (!row) return null;
+  if (!row || (row as HTMLElement).dataset?.chatSpacer) return null;
   const remainder = previous && column.contains(previous.row) ? previous.remainder : 0;
   return { row, contentTop: row.getBoundingClientRect().top - top + el.scrollTop, remainder };
 }

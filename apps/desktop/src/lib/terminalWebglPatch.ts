@@ -41,6 +41,8 @@ export interface PatchedGlyphRenderer {
 }
 
 export interface PatchedWebglRenderer {
+  _gl?: WebGL2RenderingContext;
+  _setCanvasDevicePixelDimensions?: (width: number, height: number) => void;
   _terminal?: { cols?: number; rows?: number };
   _charAtlas?: PatchedTextureAtlas;
   _glyphRenderer?: { value?: PatchedGlyphRenderer };
@@ -262,6 +264,21 @@ export function patchWebglAddonInstance(addon: unknown): void {
   if (renderer.__pocketPatched) return;
   renderer.__pocketPatched = true;
 
+  // The device-pixel-content-box observer can resize the backing store
+  // without a grid resize. Resizing a canvas does not update GL's viewport.
+  // Leave the cell metrics and glyph offsets in their original grid units;
+  // only the final projection needs to cover the new physical pixels.
+  const resizeBuffer = renderer._setCanvasDevicePixelDimensions;
+  if (typeof resizeBuffer === "function") {
+    renderer._setCanvasDevicePixelDimensions = function (this: PatchedWebglRenderer, width: number, height: number) {
+      resizeBuffer.call(this, width, height);
+      const gl = this._gl;
+      if (gl && !gl.isContextLost() && gl.drawingBufferWidth && gl.drawingBufferHeight) {
+        gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      }
+    };
+  }
+
   const origRefreshCharAtlas = renderer._refreshCharAtlas;
   if (typeof origRefreshCharAtlas === "function") {
     renderer._refreshCharAtlas = function patchedRefreshCharAtlas(this: PatchedWebglRenderer) {
@@ -342,9 +359,12 @@ export function unregisterWebglAddonInstance(addon: unknown): void {
 }
 
 /** Invalidates cached GL cell UVs when reactivating a warm WebGL terminal from a background tab. */
-export function refreshWarmWebglAddon(addon: unknown): void {
+export function refreshWarmWebglAddon(addon: unknown, options?: { deferUntilRender: boolean }): void {
   const renderer = (addon as WebglAddonLike | null | undefined)?._renderer;
   if (!renderer) return;
+  // A hidden canvas can still be frozen here. Patched renderRows already
+  // checks the atlas epoch and invalidates UVs inside the next real draw.
+  if (options?.deferUntilRender && renderer.__pocketPatched) return;
   if (renderer._charAtlas) {
     patchTextureAtlas(renderer._charAtlas);
     renderer.__pocketSeenAtlasEpoch = renderer._charAtlas.__pocketEpoch ?? 1;

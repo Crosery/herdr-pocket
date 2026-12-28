@@ -773,8 +773,7 @@ mod mac_drag {
     use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-        NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSPasteboardItem,
-        NSPasteboardTypeFileURL, NSWindow, NSWorkspace,
+        NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType, NSWindow, NSWorkspace,
     };
     use objc2_foundation::{
         NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
@@ -847,11 +846,7 @@ mod mac_drag {
         let ns_path = NSString::from_str(bundle_str);
         let file_url = NSURL::fileURLWithPath(&ns_path);
         let drag_item = if let Some(abs_url) = file_url.absoluteString() {
-            let pb_item = NSPasteboardItem::new();
-            let file_url_uti = NSString::from_str("public.file-url");
-            if !pb_item.setString_forType(&abs_url, &file_url_uti) {
-                let _ = unsafe { pb_item.setString_forType(&abs_url, NSPasteboardTypeFileURL) };
-            }
+            let pb_item = crate::plain_clipboard::macos::drag_item(mtm, &abs_url);
             NSDraggingItem::initWithPasteboardWriter(
                 mtm.alloc(),
                 ProtocolObject::from_ref(&*pb_item),

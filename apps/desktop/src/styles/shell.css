@@ -5432,7 +5432,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   transition: opacity 110ms ease-out;
 }
 
-:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint:has(> .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"])) > :first-child {
+:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint:has(> .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"])) > :is(svg, .composer-effort-label):first-child {
   opacity: 0.12;
   transition: opacity 110ms ease-out;
 }

@@ -1612,8 +1612,16 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
   border: 1px solid var(--divider);
 }
 
+.md-code-link,
+.md-code-link > code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .md-pre-head {
   display: flex;
+  gap: 2px;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 5px 10px;
@@ -1623,8 +1631,19 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
   color: var(--muted);
 }
 
+.md-pre-lang {
+  min-width: 0;
+  flex: 1 1 2em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-pre-open,
 .md-pre-copy {
   display: inline-flex;
+  min-height: 24px;
+  white-space: nowrap;
   align-items: center;
   gap: 4px;
   border: 0;
@@ -1636,9 +1655,23 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] *::after {
   cursor: pointer;
 }
 
+.md-pre-open {
+  color: var(--accent-text);
+}
+
+.md-pre-open:hover,
+.md-pre-open:focus-visible,
+.md-pre-copy:focus-visible,
 .md-pre-copy:hover {
   background: var(--surface);
   color: var(--ink);
+}
+
+@media (pointer: coarse) {
+  .md-pre-open, .md-pre-copy {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }
 
 .md-pre {

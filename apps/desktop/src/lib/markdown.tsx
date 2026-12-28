@@ -8,10 +8,10 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { AlertCircle, Check, Copy, FileText, Info, Sparkles } from "lucide-react";
+import { AlertCircle, Check, FileText, Info, Sparkles } from "lucide-react";
 import { Marked } from "marked";
 import { parseTerminalChoices, type TerminalChoiceOption } from "@herdr-pocket/protocol";
-import { copyToClipboard, openExternalUrl } from "./bridge";
+import { openExternalUrl } from "./bridge";
 import { useActiveColorScheme } from "./colorScheme";
 import { MermaidDiagramBlock } from "../components/MermaidDiagramBlock";
 import { isMarkdownFenceClosed, isMermaidFenceLanguage } from "./mermaidRenderer";
@@ -25,7 +25,10 @@ import {
   type HtmlElementNode,
 } from "./markdownHtmlAst";
 import { hasFileJumpModifier, looksLikeClickableFilePath } from "./openFileTarget";
-import { HighlightedCodeBlock } from "./syntaxHighlight";
+import { CodeLink, StandardCodeFence, literalWebAddress } from "./MarkdownCode";
+import { createMarkdownBlocks, matchFenceOpen, isFenceClose, type FenceMarker, type HeadingIds } from "./markdownStreamingBlocks";
+import { renderMarkdownSlots } from "./MarkdownStreamSlots";
+import { closeStreamingMarkdown } from "./streamingMarkdownHelper";
 
 export { hasFileJumpModifier, resolveRelativeRepoPath };
 
@@ -48,34 +51,8 @@ export interface RichMarkdownProps {
   variant?: "chat" | "document";
   /** True while the enclosing message is actively streaming tokens. */
   streaming?: boolean;
-}
-
-function StandardCodeFence({ lang, code }: { lang: string; code: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="md-pre-wrap">
-      <div className="md-pre-head">
-        <span className="md-pre-lang mono">{lang || "text"}</span>
-        <button
-          type="button"
-          className="md-pre-copy"
-          aria-label="复制代码"
-          title="复制代码"
-          onClick={() => {
-            void copyToClipboard(code).then((ok) => {
-              if (!ok) return;
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1400);
-            });
-          }}
-        >
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-          <span>{copied ? "已复制" : "复制"}</span>
-        </button>
-      </div>
-      <HighlightedCodeBlock code={code} language={lang} className="md-pre mono" />
-    </div>
-  );
+  /** Balance incomplete live inline syntax only in the active block. */
+  settleTail?: boolean;
 }
 
 function CodeFence({
@@ -93,7 +70,7 @@ function CodeFence({
     // a finalized message (`streaming === false`) with a truncated unclosed fence must degrade cleanly.
     return <MermaidDiagramBlock code={code} streaming={Boolean(streaming)} />;
   }
-  return <StandardCodeFence lang={lang} code={code} />;
+  return <StandardCodeFence lang={lang} code={code} active={streaming} />;
 }
 
 function isRelativeAssetSrc(rawSrc: string): boolean {
@@ -280,35 +257,6 @@ function MarkdownPicture({
 }
 
 const TRUNCATED_MARKER_RE = /^\s*<truncated\s+(\d+)\s+bytes>\s*$/i;
-const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})([^\r\n]*)$/;
-
-interface FenceMarker {
-  char: "`" | "~";
-  len: number;
-  lang: string;
-}
-
-function matchFenceOpen(line: string): FenceMarker | null {
-  const m = FENCE_OPEN_RE.exec(line);
-  if (!m) return null;
-  const marker = m[1]!;
-  const info = (m[2] ?? "").trim();
-  const char = marker[0] as "`" | "~";
-  // Per CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` false opens).
-  if (char === "`" && info.includes("`")) return null;
-  const lang = info ? (info.split(/\s+/)[0] ?? "") : "";
-  return { char, len: marker.length, lang };
-}
-
-function isFenceClose(line: string, open: FenceMarker): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < open.len) return false;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] !== open.char) return false;
-  }
-  return true;
-}
-
 /**
  * Rejoins hard terminal line-wraps inside Markdown `[label](url\nmore)` links outside fenced
  * code blocks and strips leaked TUI footer hints so links like `file:///.../antigravity-\ncli/...`
@@ -1135,10 +1083,10 @@ interface RenderContext {
   streaming: boolean;
   insideAnchor: boolean;
   insideInlineContainer: boolean;
-  usedIds: Set<string>;
+  usedIds: HeadingIds;
 }
 
-function uniqueSlug(base: string, used: Set<string>): string {
+function uniqueSlug(base: string, used: HeadingIds): string {
   const clean = base || "section";
   if (!used.has(clean)) {
     used.add(clean);
@@ -1226,6 +1174,9 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   // 3. Inline code (preserve clickable file chips!)
   if (tag === "code") {
     const innerText = extractPlainText(children);
+    if (!ctx.insideAnchor && !ctx.streaming && literalWebAddress(innerText)) {
+      return <CodeLink key={key} href={innerText} />;
+    }
     if (!ctx.insideAnchor && ctx.onOpenFile && looksLikeClickableFilePath(innerText)) {
       return renderFileChip(innerText, innerText, key, ctx.onOpenFile, false);
     }
@@ -1631,24 +1582,7 @@ function createSharedRichMarked(breaks: boolean): Marked {
 const sharedChatMarked = createSharedRichMarked(true);
 const sharedDocumentMarked = createSharedRichMarked(false);
 
-function parseRichMarkdownCached(text: string, variant: "chat" | "document"): ParsedRichMarkdownEntry {
-  const canCache = text.length <= MARKDOWN_PARSE_CACHE_MAX_CHARS;
-  const cacheKey = `${variant}\u0000${text}`;
-  if (canCache) {
-    const hit = markdownParseCache.get(cacheKey);
-    if (hit) {
-      markdownParseCacheHits += 1;
-      // Refresh LRU recency in O(1).
-      markdownParseCache.delete(cacheKey);
-      markdownParseCache.set(cacheKey, hit);
-      return hit.entry;
-    }
-  } else if (largeMarkdownDocMemo && largeMarkdownDocMemo.key === cacheKey) {
-    markdownParseCacheHits += 1;
-    return largeMarkdownDocMemo.entry;
-  }
-  markdownParseCacheMisses += 1;
-
+function parseRichMarkdown(text: string, variant: "chat" | "document", nodeCounter?: {count: number}): ParsedRichMarkdownEntry {
   const nonce = createInternalNonce(text);
   const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce);
   const fences: Array<{ lang: string; code: string; closed: boolean }> = [];
@@ -1675,8 +1609,29 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
   }
 
   const htmlWithCells = typeof rawHtml === "string" ? renderMarkdownInsideHtmlTableCells(rawHtml) : "";
-  const ast = parseSafeHtml(htmlWithCells, { internalNonce: nonce });
-  const entry: ParsedRichMarkdownEntry = { ast, fences, footnotes: parsedFootnotes };
+  const ast = parseSafeHtml(htmlWithCells, { internalNonce: nonce, nodeCounter });
+  return { ast, fences, footnotes: parsedFootnotes };
+}
+
+function parseRichMarkdownCached(text: string, variant: "chat" | "document"): ParsedRichMarkdownEntry {
+  const canCache = text.length <= MARKDOWN_PARSE_CACHE_MAX_CHARS;
+  const cacheKey = `${variant}\u0000${text}`;
+  if (canCache) {
+    const hit = markdownParseCache.get(cacheKey);
+    if (hit) {
+      markdownParseCacheHits += 1;
+      // Refresh LRU recency in O(1).
+      markdownParseCache.delete(cacheKey);
+      markdownParseCache.set(cacheKey, hit);
+      return hit.entry;
+    }
+  } else if (largeMarkdownDocMemo && largeMarkdownDocMemo.key === cacheKey) {
+    markdownParseCacheHits += 1;
+    return largeMarkdownDocMemo.entry;
+  }
+  markdownParseCacheMisses += 1;
+
+  const entry = parseRichMarkdown(text, variant);
 
   if (canCache) {
     const bytes = entryBytes(cacheKey, entry);
@@ -1738,6 +1693,47 @@ export function clearMarkdownParseCacheForTest(): void {
   markdownParseCacheMisses = 0;
 }
 
+type MarkdownActions = Pick<RichMarkdownProps, "onOpenFile" | "resolveAssetUrl" | "loadRelativeAsset" | "basePath">;
+
+function renderEntry(
+  { ast, fences, footnotes }: ParsedRichMarkdownEntry,
+  actions: MarkdownActions,
+  usedIds: HeadingIds,
+  streaming: boolean,
+) {
+  const ctx: RenderContext = { ...actions, fences, streaming, insideAnchor: false, insideInlineContainer: false, usedIds };
+  const mainNodes = renderAstNodes(ast, ctx, "md");
+
+  if (footnotes.length === 0) return mainNodes;
+
+  const footnoteItems = footnotes.map((fn) => {
+    const safeId = slugifyHeading(fn.id) || String(fn.num);
+    return (
+      <li key={`fn-${fn.num}`} id={`md-fn-${safeId}`} className="md-li md-fn-item">
+        {renderAstNodes(fn.ast, ctx, `fn-${fn.num}`)}
+      </li>
+    );
+  });
+
+  return (
+    <>
+      {mainNodes}
+      <section className="md-footnotes" aria-label="脚注">
+        <hr className="md-hr" />
+        <ol className="md-ol md-fn-list">{footnoteItems}</ol>
+      </section>
+    </>
+  );
+}
+
+export function createStreamingMarkdownRenderer(actions: MarkdownActions, settleTail = false) {
+  const advance = createMarkdownBlocks<ReactNode>((text, ids, budget, open) => {
+    const source = open && settleTail ? closeStreamingMarkdown(text) : text;
+    return renderEntry(parseRichMarkdown(source, "chat", budget), actions, ids, open);
+  });
+  return (text: string, live = true) => renderMarkdownSlots(advance(text, live));
+}
+
 export const RichMarkdown = memo(function RichMarkdown({
   text,
   onOpenFile,
@@ -1746,46 +1742,21 @@ export const RichMarkdown = memo(function RichMarkdown({
   basePath,
   variant = "chat",
   streaming = false,
+  settleTail = false,
 }: RichMarkdownProps) {
-  const rendered = useMemo(() => {
-    if (!text) return null;
-    const { ast, fences, footnotes } = parseRichMarkdownCached(text, variant);
-
-    const ctx: RenderContext = {
-      fences,
-      onOpenFile,
-      resolveAssetUrl,
-      loadRelativeAsset,
-      basePath,
-      streaming,
-      insideAnchor: false,
-      insideInlineContainer: false,
-      usedIds: new Set<string>(),
+  const actions = useMemo(() => ({ basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl }),
+    [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl]);
+  // Preserve this message's block identities across the final receipt.
+  // Messages that never streamed still share the document LRU.
+  const render = useMemo(() => {
+    let stream: ReturnType<typeof createStreamingMarkdownRenderer> | undefined;
+    return (value: string, live: boolean) => {
+      if (live && variant === "chat") stream ??= createStreamingMarkdownRenderer(actions, settleTail);
+      if (stream) return stream(value, live);
+      return value ? renderEntry(parseRichMarkdownCached(value, variant), actions, new Set<string>(), live) : null;
     };
-
-    const mainNodes = renderAstNodes(ast, ctx, "md");
-
-    if (footnotes.length === 0) return mainNodes;
-
-    const footnoteItems = footnotes.map((fn) => {
-      const safeId = slugifyHeading(fn.id) || String(fn.num);
-      return (
-        <li key={`fn-${fn.num}`} id={`md-fn-${safeId}`} className="md-li md-fn-item">
-          {renderAstNodes(fn.ast, ctx, `fn-${fn.num}`)}
-        </li>
-      );
-    });
-
-    return (
-      <>
-        {mainNodes}
-        <section className="md-footnotes" aria-label="脚注">
-          <hr className="md-hr" />
-          <ol className="md-ol md-fn-list">{footnoteItems}</ol>
-        </section>
-      </>
-    );
-  }, [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl, streaming, text, variant]);
+  }, [actions, settleTail, variant]);
+  const rendered = useMemo(() => render(text, streaming), [render, streaming, text]);
 
   return <div className={variant === "document" ? "md-root md-doc" : "md-root"}>{rendered}</div>;
 });

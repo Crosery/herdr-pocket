@@ -537,7 +537,7 @@ function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean 
 export interface ReconcileOutgoingResult<T extends OutgoingSendLike> {
   unmatched: T[];
   matchedIds: string[];
-  expiredIds: string[];
+  expiredIds: string[]; matchedRowIdx?: ReadonlyMap<string, number>;
   /** Persisted user row IDs already matched 1:1 to a send in this pass (prevents double-claiming on intentional repeats). */
   claimedRowIds?: string[];
   /** Per-row claimed normalized character spans for partially or coalesced-claimed persisted user rows. */
@@ -943,8 +943,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   }
   return {
     unmatched,
-    matchedIds,
-    expiredIds,
+    matchedIds, expiredIds, matchedRowIdx,
     claimedRowIds,
     ...(hasClaimedSpans ? { claimedSpansByRow: claimedSpansByRowId } : {}),
     awaitingReply,

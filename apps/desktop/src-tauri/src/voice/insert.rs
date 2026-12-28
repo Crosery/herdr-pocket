@@ -66,8 +66,14 @@ fn fallback(text: &str, why: String) -> Outcome {
 }
 
 fn paste(text: &str) -> Outcome {
-    let saved = platform::snapshot();
-    let Some(ours) = platform::set_text(text) else {
+    #[cfg(target_os = "macos")]
+    let replacement = platform::replace_for_paste(text);
+    #[cfg(not(target_os = "macos"))]
+    let replacement = {
+        let saved = platform::snapshot();
+        platform::set_text(text).map(|ours| (saved, ours))
+    };
+    let Some((saved, ours)) = replacement else {
         return Outcome {
             method: "clipboard",
             note: Some("无法写入剪贴板".into()),
@@ -75,10 +81,21 @@ fn paste(text: &str) -> Outcome {
     };
     // Give the pasteboard server a moment before the keystroke reads it.
     std::thread::sleep(Duration::from_millis(30));
+    #[cfg(target_os = "macos")]
+    if !platform::paste_if_current(ours) {
+        return Outcome {
+            method: "clipboard",
+            note: Some("剪贴板内容已更改，未粘贴".into()),
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
     platform::paste_keystroke();
     std::thread::spawn(move || {
         std::thread::sleep(RESTORE_AFTER);
         // Someone copied something else meanwhile: leave theirs.
+        #[cfg(target_os = "macos")]
+        platform::restore_if_current(saved, ours);
+        #[cfg(not(target_os = "macos"))]
         if platform::change_count() == Some(ours) {
             platform::restore(saved);
         }
@@ -91,14 +108,9 @@ fn paste(text: &str) -> Outcome {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use crate::plain_clipboard::macos::{with_main, Snapshot};
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-    use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::{
-        NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
-    };
-    use objc2_foundation::{NSArray, NSData, NSString};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -108,9 +120,6 @@ mod platform {
     /// kVK_ANSI_V: the V key on a US layout (Command+V follows the physical key on most layouts).
     const KEY_V: u16 = 9;
 
-    /// Every item with every type it offers, as bytes.
-    pub type Snapshot = Vec<Vec<(String, Vec<u8>)>>;
-
     pub fn can_send_input() -> Result<(), String> {
         if unsafe { AXIsProcessTrusted() } {
             Ok(())
@@ -119,63 +128,26 @@ mod platform {
         }
     }
 
-    pub fn change_count() -> Option<isize> {
-        Some(NSPasteboard::generalPasteboard().changeCount())
-    }
-
-    pub fn snapshot() -> Snapshot {
-        let pb = NSPasteboard::generalPasteboard();
-        let mut out = Vec::new();
-        let mut total = 0usize;
-        if let Some(items) = pb.pasteboardItems() {
-            for item in items.iter() {
-                let mut entry = Vec::new();
-                for t in item.types().iter() {
-                    if let Some(data) = item.dataForType(&t) {
-                        let bytes = data.to_vec();
-                        total += bytes.len();
-                        // Very large clipboards (videos, huge images) are not worth holding twice.
-                        if total > 64 * 1024 * 1024 {
-                            return Vec::new();
-                        }
-                        entry.push((t.to_string(), bytes));
-                    }
-                }
-                if !entry.is_empty() {
-                    out.push(entry);
-                }
-            }
-        }
-        out
-    }
-
-    pub fn restore(saved: Snapshot) {
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        if saved.is_empty() {
-            return;
-        }
-        let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
-        for entry in saved {
-            let item = NSPasteboardItem::new();
-            for (t, bytes) in entry {
-                let data = NSData::with_bytes(&bytes);
-                let ty = NSString::from_str(&t);
-                item.setData_forType(&data, &ty);
-            }
-            items.push(ProtocolObject::from_retained(item));
-        }
-        let array = NSArray::from_retained_slice(&items);
-        pb.writeObjects(&array);
-    }
-
-    /// Puts `text` on the clipboard; returns the clipboard's change count afterwards.
     pub fn set_text(text: &str) -> Option<isize> {
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        let s = NSString::from_str(text);
-        let ok = unsafe { pb.setString_forType(&s, NSPasteboardTypeString) };
-        ok.then(|| pb.changeCount())
+        with_main(|lane| lane.set_text(text))
+    }
+
+    pub fn replace_for_paste(text: &str) -> Option<(Snapshot, isize)> {
+        with_main(|lane| lane.replace_for_paste(text))
+    }
+
+    pub fn paste_if_current(ours: isize) -> bool {
+        with_main(|lane| {
+            if !lane.still_ours(ours) {
+                return false;
+            }
+            paste_keystroke();
+            true
+        })
+    }
+
+    pub fn restore_if_current(saved: Snapshot, ours: isize) {
+        with_main(move |lane| lane.restore_if_current(saved, ours));
     }
 
     fn key(code: u16, down: bool, flags: CGEventFlags) {
