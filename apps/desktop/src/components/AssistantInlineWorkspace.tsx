@@ -565,7 +565,7 @@ export function AssistantInlineOnboarding({
         <span className="v3-onboarding-eyebrow">
           {step === 1 ? "步骤 1 / 2 · 回复引擎" : "步骤 2 / 2 · 日常习惯"}
         </span>
-        <h2>{step === 1 ? "无需填写密钥，用本机智能体直接对话" : "让小羊在后台安静替你整理"}</h2>
+        <h2>{step === 1 ? "用本机已登录智能体直接开始对话" : "让小羊在后台安静替你整理"}</h2>
         <p>
           {step === 1
             ? "直接复用本机已登录的智能体，后续可在输入框左下角随时切换。"
@@ -589,7 +589,7 @@ export function AssistantInlineOnboarding({
                   <Laptop size={14} />
                   <span>本机智能体</span>
                 </span>
-                <span className="v3-engine-mode-pill">免填密钥</span>
+                <span className="v3-engine-mode-pill">本机直连</span>
               </div>
               <span className="v3-engine-mode-desc">
                 复用电脑里已登录的本地智能体，兼顾对话与查机器状态

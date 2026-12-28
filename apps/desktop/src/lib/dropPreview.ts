@@ -190,6 +190,15 @@ export function serializeAttachment(item: StagedAttachment): SerializedAttachmen
   };
 }
 
+function localMediaPreviewUrl(kind: DropKind, isDir: boolean | undefined, hostRef: string | undefined): string | undefined {
+  if (isDir || !hostRef?.startsWith("/")) return undefined;
+  if (kind !== "image" && kind !== "video") return undefined;
+  return (
+    native.localFileStreamUrl(hostRef) ??
+    `pocket-local://localhost/file?${new URLSearchParams({ path: hostRef }).toString()}`
+  );
+}
+
 /** Restores a serialized attachment, recreating a `previewUrl` Object URL from base64 `put.data` when needed. */
 export function hydrateAttachment(s: SerializedAttachment): StagedAttachment {
   const seqMatch = /^att-(\d+)$/.exec(s.id);
@@ -213,10 +222,8 @@ export function hydrateAttachment(s: SerializedAttachment): StagedAttachment {
       previewUrl = undefined;
     }
   }
-  if (!previewUrl && (s.kind === "image" || s.kind === "video") && !s.isDir && s.hostRef?.startsWith("/")) {
-    previewUrl =
-      native.localFileStreamUrl(s.hostRef) ??
-      `pocket-local://localhost/file?${new URLSearchParams({ path: s.hostRef }).toString()}`;
+  if (!previewUrl) {
+    previewUrl = localMediaPreviewUrl(s.kind, s.isDir, s.hostRef);
   }
   return {
     ...s,
@@ -227,18 +234,22 @@ export function hydrateAttachment(s: SerializedAttachment): StagedAttachment {
 
 export function stageWorkspaceDragItem(item: WorkspaceDragItem, targetHostId: string): StagedAttachment {
   const hostRef = resolveDropPath(item, targetHostId);
-  const mime = item.kind === "dir" ? "inode/directory" : mediaTypeFor(item.name) || "application/octet-stream";
+  const isDir = item.kind === "dir";
+  const mime = isDir ? "inode/directory" : mediaTypeFor(item.name) || "application/octet-stream";
+  const kind: DropKind = isDir ? "file" : dropKindOf(item.name, mime);
+  const previewUrl = localMediaPreviewUrl(kind, isDir, hostRef);
   return {
     id: `att-${++seq}`,
     sig: `ws:${item.agentKey}:${item.kind}:${item.relPath}`,
     name: item.name,
     mime,
     size: 0,
-    kind: item.kind === "dir" ? "file" : dropKindOf(item.name, mime),
+    kind,
     hostRef,
-    isDir: item.kind === "dir",
+    isDir,
     openPath: item.relPath,
     openAgentKey: item.agentKey,
+    ...(previewUrl ? { previewUrl } : {}),
   };
 }
 

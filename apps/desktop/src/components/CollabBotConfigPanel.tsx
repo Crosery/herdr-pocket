@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, CalendarClock, Check, CircleUser, Clock3, Fingerprint, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
+import { AlertTriangle, BookOpen, CalendarClock, Check, CircleUser, Clock3, Fingerprint, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
 import { BOT_DAILY_TIME_RE, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS as limits } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSwitch, PocketTextarea, useToast } from "./PocketUI";
 import { PocketArrival, PocketDisclosure, PocketMotionScope } from "./PocketMotion";
@@ -23,16 +23,40 @@ function ConfirmChange({ intent, name, busy, cancel, approve }: {
   intent: Confirm; name: string; busy: boolean; cancel: () => void; approve: () => void;
 }) {
   const [value, setValue] = useState("");
-  const [title, subtitle, action] = descriptions[typeof intent === "string" ? intent : "routine"];
-  return <PocketModal open title={title} subtitle={subtitle} width={420} className="cb-modal"
-    onOpenChange={open => { if (!open && !busy) cancel(); }}>
-    {intent === "delete" && <label className="cb-field">
-      <span>请输入「{name}」确认删除</span>
-      <PocketInput aria-label="确认助理名称" autoComplete="off" value={value} onChange={e => setValue(e.currentTarget.value)} />
-    </label>}
-    <div className="cb-actions">
+  const intentKey = typeof intent === "string" ? intent : "routine";
+  const [title, subtitle, action] = descriptions[intentKey];
+  const isDelete = intent === "delete";
+  const isDangerTone = isDelete || intent === "forget";
+  return <PocketModal
+    open
+    title={title}
+    subtitle={isDelete ? undefined : subtitle}
+    icon={isDelete ? <Trash2 size={18} /> : <AlertTriangle size={18} />}
+    tone={isDangerTone ? "danger" : "warn"}
+    width={440}
+    className="cb-modal cb-confirm-modal"
+    onOpenChange={open => { if (!open && !busy) cancel(); }}
+  >
+    {isDelete && <>
+      <div className="cb-confirm-impact" role="note">
+        <strong>此操作不可撤销</strong>
+        <span>将永久删除全部话题、专属记忆、工作笔记、巡检与绑定；已经投递到其他会话的任务不会撤回。</span>
+      </div>
+      <label className="cb-field">
+        <span>请输入<code className="cb-confirm-token">{name}</code>确认删除</span>
+        <PocketInput
+          aria-label="确认助理名称"
+          autoComplete="off"
+          autoFocus
+          placeholder={`输入「${name}」`}
+          value={value}
+          onChange={e => setValue(e.currentTarget.value)}
+        />
+      </label>
+    </>}
+    <div className="cb-actions cb-confirm-actions">
       <PocketButton variant="ghost" disabled={busy} onClick={cancel}>取消</PocketButton>
-      <PocketButton variant="danger" disabled={busy || (intent === "delete" && !confirmsName(value, name))} onClick={approve}>{action}</PocketButton>
+      <PocketButton variant="danger" disabled={busy || (isDelete && !confirmsName(value, name))} onClick={approve}>{action}</PocketButton>
     </div>
   </PocketModal>;
 }
@@ -131,7 +155,7 @@ export function CollabProfileFields({ draft, update, addRoutine, setConfirm }: {
       <Toggle title="允许读取项目进度" checked={draft.read} change={read => update({ read })}
         description="只读，不会授权操作终端或其他电脑。" />
     </PocketDisclosure>
-    <PocketDisclosure title="工作原则与技能" icon={<Fingerprint size={18} />} description="SOUL · Skills">
+    <PocketDisclosure title="工作原则与技能" sectionId="SOUL" icon={<Fingerprint size={18} />} description="性格与擅长 · 决定回复风格与专长">
       <label className="cb-field"><span>工作原则与回复风格</span>
         <PocketTextarea rows={4} aria-label="工作原则与回复风格" maxLength={limits.maxSummaryChars} value={draft.soul}
           placeholder="例如：先给结论，再列出证据和不确定的部分。" onChange={e => update({ soul: e.currentTarget.value })} />
@@ -141,7 +165,7 @@ export function CollabProfileFields({ draft, update, addRoutine, setConfirm }: {
         <small>描述技能不会额外授予工具权限。</small>
       </label>
     </PocketDisclosure>
-    <PocketDisclosure title="专属记忆与笔记" icon={<BookOpen size={18} />} description="MEMORY · 只在这位助理的直聊中使用">
+    <PocketDisclosure title="专属记忆与笔记" sectionId="MEMORY" icon={<BookOpen size={18} />} description="专属记忆 · 只在这位助理的直聊中使用">
       {(["memory", "notes"] as const).map(key => {
         const label = key === "memory" ? "长期记忆" : "工作笔记";
         return <div className="cb-field" key={key}>
@@ -155,7 +179,7 @@ export function CollabProfileFields({ draft, update, addRoutine, setConfirm }: {
       })}
       <small>清空后保存时会再次确认。不要在这里填写密码或密钥。</small>
     </PocketDisclosure>
-    <PocketDisclosure title="每日巡检" icon={<CalendarClock size={18} />} description="Routines · 报告单独保留在话题里">
+    <PocketDisclosure title="每日巡检" sectionId="Routines" icon={<CalendarClock size={18} />} description="定时巡检 · 报告单独保留在话题里">
       {draft.routines.map(r => <RoutineEditor key={r.id} routine={r}
         update={patch => update({ routines: draft.routines.map(old => old.id === r.id ? { ...old, ...patch } : old) })}
         remove={() => setConfirm({ removeRoutine: r.id })} />)}

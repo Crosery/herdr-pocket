@@ -101,7 +101,8 @@ import {
   isScopedPanePasteEligible, refreshComposerSelectionSnapshot, resolveDeferredInsertionSelection,
   shouldRestoreComposerFocus, tryHandleAssistantNativeClipboardPaste, type ComposerSelectionSnapshot,
 } from "../lib/chatPasteBridge";
-import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
   acquireAssistantWatch, ackAssistantIncident, assistantActionError, assistantConfigStore,
@@ -330,11 +331,14 @@ function AssistantConversation({
   const activeAcpHarness = assistantCfg?.acp?.harness || "claude";
 
   const activeAcpDisplayLabel = useMemo(() => {
-    const base = formatAcpHarnessLabel(activeAcpHarness);
-    const rawModel = assistantCfg?.acp?.model?.trim();
-    if (!rawModel) return base;
-    return formatUserModelDisplayName(rawModel, { harnessId: activeAcpHarness, fallback: base });
-  }, [activeAcpHarness, assistantCfg?.acp?.model]);
+    const live = acpHarnesses.find((h) => h.id === activeAcpHarness);
+    return resolveCleanHarnessDisplayLabel({
+      id: activeAcpHarness,
+      label: live?.label,
+      model: assistantCfg?.acp?.model,
+      models: live?.models,
+    });
+  }, [acpHarnesses, activeAcpHarness, assistantCfg?.acp?.model]);
 
   const readyZeroStateHarnesses = useMemo(() => {
     void COMMON_ACP_HARNESS_CATALOG;
@@ -1087,7 +1091,7 @@ function AssistantConversation({
         return;
       }
       if (native.available()) {
-        const osItems = await readOsDraggedPaths();
+        const osItems = filterTrustedOsDraggedItems(snap, await readOsDraggedPaths());
         if (osItems.length > 0) {
           const built = osItems
             .slice(0, ASSISTANT_MAX_ATTACHMENTS)
@@ -1989,7 +1993,7 @@ function AssistantConversation({
         onWheel={handleThreadWheel}
       >
         <div ref={columnRef} className={`asst-chat-column${isStartLayout ? " is-welcome" : ""}${firstMsgEntering ? " is-first-msg-entering" : ""}`}>
-          {isStartLayout && direct ? direct.before : isStartLayout ? (
+          {isStartLayout && direct ? (direct.startHero ? direct.startHero(presence) : direct.before) : isStartLayout ? (
             <AssistantStartHeader
               stageState={stageState}
               assistantName={assistantName}
@@ -2170,7 +2174,7 @@ function AssistantConversation({
                     ) : !primaryModel && firstReadyZeroStateHarness ? (
                       <>
                         <VendorIcon harness={firstReadyZeroStateHarness.id} isShell={false} size={13} />
-                        <span className="composer-model-label truncate">{firstReadyZeroStateHarness.label}</span>
+                        <span className="composer-model-label truncate">{resolveCleanHarnessDisplayLabel({ id: firstReadyZeroStateHarness.id, label: firstReadyZeroStateHarness.label, models: firstReadyZeroStateHarness.models })}</span>
                       </>
                     ) : (
                       <>

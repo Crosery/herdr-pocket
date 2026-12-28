@@ -207,7 +207,7 @@ import {
   type ComposerHistoryState,
 } from "../lib/composerHistory";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
-import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
+import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
 import {
   computeCaretAfterTokenRemoval,
   extractClipboardDataFiles,
@@ -5388,7 +5388,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (native.available()) {
         const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
         if (localId && localId === agent.deviceId) {
-          const osItems = await readOsDraggedPaths();
+          const osItems = filterTrustedOsDraggedItems(snap, await readOsDraggedPaths());
           if (osItems.length > 0) {
             const res = stageOsDraggedItems(attachmentsRef.current, osItems, PUT_LIMITS.files);
             if (res.added.length > 0) {

@@ -147,7 +147,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const viewportCls = `toast-viewport${topBanner.active ? " has-top-banner" : ""}${topBanner.active && topBanner.assistantMode ? " is-assistant-banner" : ""}`;
+  const viewportCls = `toast-viewport pk-toast-hud${topBanner.active ? " has-top-banner" : ""}${topBanner.active && topBanner.assistantMode ? " is-assistant-banner" : ""}`;
 
   return (
     <Tooltip.Provider delayDuration={240}>
@@ -550,6 +550,8 @@ export function PocketModal({
   onOpenChange,
   title,
   subtitle,
+  icon,
+  tone,
   width = 520,
   className = "",
   overlayClassName = "",
@@ -562,6 +564,8 @@ export function PocketModal({
   onOpenChange: (v: boolean) => void;
   title: string;
   subtitle?: string;
+  icon?: ReactNode;
+  tone?: "danger" | "warn";
   width?: number;
   className?: string;
   /** Extra class on the backdrop, so layered modals can pin an explicit z-index pair. */
@@ -652,6 +656,11 @@ export function PocketModal({
             </>
           ) : (
             <div className="between pk-dialog-head">
+              {icon ? (
+                <span className={`pk-dialog-badge${tone ? ` is-${tone}` : ""}`} aria-hidden="true">
+                  {icon}
+                </span>
+              ) : null}
               <div className="pk-dialog-head-copy">
                 <Dialog.Title className="pk-dialog-title truncate">{title}</Dialog.Title>
                 {subtitle ? <Dialog.Description className="pk-dialog-subtitle faint">{subtitle}</Dialog.Description> : null}
