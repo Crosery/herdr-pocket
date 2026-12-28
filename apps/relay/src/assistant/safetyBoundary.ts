@@ -608,27 +608,48 @@ export class RuntimeVaultInjector {
         secrets.push(value);
       }
       const variants = buildSecretVariants(secrets);
-      let end = text.length;
-      if (partial) {
-        for (const variant of variants) {
-          // Scan the bounded preview, not the (potentially much larger) secret.
-          const start = Math.max(0, text.length - variant.length + 1);
-          for (let i = text.indexOf(variant[0]!, start); i >= 0 && i < end; i = text.indexOf(variant[0]!, i + 1)) {
-            if (variant.startsWith(text.slice(i))) { end = i; break; }
+      type Piece = { raw: true; text: string; offset: number } | { raw: false };
+      let pieces: Piece[] = [{ raw: true, text, offset: 0 }];
+      for (const variant of variants) {
+        const next: Piece[] = [];
+        for (const piece of pieces) {
+          if (!piece.raw || !piece.text.includes(variant)) {
+            next.push(piece);
+            continue;
+          }
+          let cursor = 0;
+          let at = piece.text.indexOf(variant, cursor);
+          while (at >= 0) {
+            if (at > cursor) next.push({ raw: true, text: piece.text.slice(cursor, at), offset: piece.offset + cursor });
+            next.push({ raw: false });
+            cursor = at + variant.length;
+            at = piece.text.indexOf(variant, cursor);
+          }
+          if (cursor < piece.text.length) {
+            next.push({ raw: true, text: piece.text.slice(cursor), offset: piece.offset + cursor });
           }
         }
-        // A held suffix may overlap an earlier complete secret. Do not release
-        // that secret's leading fragment on the other side of the cut.
-        if (end < text.length) {
+        pieces = next;
+      }
+      if (partial && pieces.length > 0) {
+        const last = pieces[pieces.length - 1]!;
+        if (last.raw) {
+          let cut = text.length;
           for (const variant of variants) {
-            const at = text.indexOf(variant, Math.max(0, end - variant.length + 1));
-            if (at >= 0 && at < end) end = at;
+            // Scan the bounded preview tail against raw text so REDACTED_SECRET_MARKER is never mistaken for raw input.
+            const start = Math.max(0, text.length - variant.length + 1);
+            for (let i = text.indexOf(variant[0]!, start); i >= 0 && i < cut; i = text.indexOf(variant[0]!, i + 1)) {
+              if (variant.startsWith(text.slice(i))) { cut = i; break; }
+            }
+          }
+          if (cut < text.length) {
+            const keep = Math.max(0, cut - last.offset);
+            if (keep === 0) pieces.pop();
+            else pieces[pieces.length - 1] = { raw: true, text: last.text.slice(0, keep), offset: last.offset };
           }
         }
       }
-      let visible = text.slice(0, end);
-      for (const variant of variants) visible = visible.split(variant).join(REDACTED_SECRET_MARKER);
-      return visible;
+      return pieces.map((p) => (p.raw ? p.text : REDACTED_SECRET_MARKER)).join("");
     };
   }
 

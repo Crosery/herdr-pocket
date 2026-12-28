@@ -3,7 +3,7 @@
  * "line / notes" hand-over to the voice and the wake-up verdict. No model, no
  * state. Design: docs/design/assistant-persona-harness.md (4.2, 4.6, 4.7).
  */
-import { clipCodePoints as clip, stripEmojiText, type AssistantMemoryTemporalKind, type NoticeVerdict } from "@herdr-pocket/protocol";
+import { clipCodePoints as clip, stripEmojiText, stripModelToolCallMarkup, type AssistantMemoryTemporalKind, type NoticeVerdict } from "@herdr-pocket/protocol";
 import { timeZone, zonedParts } from "./timezone.ts";
 
 export const MAX_SAY = 90;
@@ -154,7 +154,7 @@ export function noEmoji(s: string): string {
 }
 
 export function stripMd(s: string): string {
-  return s.replace(/```[\s\S]*?```/g, " ").replace(/[*_`#>|]/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  return stripModelToolCallMarkup(s).replace(/```[\s\S]*?```/g, " ").replace(/[*_`#>|]/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
 }
 
 const OPENER = /^(好的|好嘞|收到|没问题|明白了?|了解了?)[，,！!。]\s*/;
@@ -243,7 +243,7 @@ function atSeparator(raw: string): [string, string] {
  * voice silently so it can answer follow-ups without another round.
  */
 export function splitScript(raw: string, maxSay = MAX_SAY, maxKeep = MAX_KEEP): { say: string; keep: string } {
-  let [line, notes] = atSeparator(raw);
+  let [line, notes] = atSeparator(stripModelToolCallMarkup(raw));
   if (!line.trim() && notes.trim()) {
     const rest = notes.split("\n").filter((l) => l.trim());
     line = rest.shift() ?? "";
@@ -303,7 +303,7 @@ export interface ParsedWakeWithMemories extends ParsedWakeResult {
 }
 
 export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
-  const normalizedRaw = noEmoji(raw).replace(/\r/g, "");
+  const normalizedRaw = noEmoji(stripModelToolCallMarkup(raw)).replace(/\r/g, "");
   const markers: Array<{ kind: "memory" | "task"; index: number; len: number }> = [];
   const memMatch = WAKE_MEMORY_MARKER_RE.exec(normalizedRaw);
   if (memMatch) markers.push({ kind: "memory", index: memMatch.index, len: memMatch[0].length });

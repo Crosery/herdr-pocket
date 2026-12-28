@@ -867,8 +867,10 @@ export class Assistant {
       collaboration: { ...owner, publishAnswer: item => this.put(item),
         onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
         models: collabModels(this.host, { ...opts.collabTargets, vault: this.fiveLayer.vault, registerStream: this.registerAcpStream,
-          main: () => this.executionMode === "acp" && this.acpConfig?.harness
-            ? { acp: this.acpConfig, host: this.host.devices().find((d) => d.kind === "host" && d.online && (!this.acpConfig?.deviceId || d.id === this.acpConfig.deviceId)) } : { llm: this.llm ?? this.subLlm } }) },
+          main: () => {
+            const acp = this.executionMode === "acp" && this.acpConfig?.harness ? this.acpConfig : !this.llm ? this.zeroStateAcpCache?.config : undefined;
+            return acp?.harness ? { acp, autoFailover: this.autoFailover, fallbackLlm: this.llm ?? this.subLlm } : { llm: this.llm ?? this.subLlm };
+          } }) },
     });
     this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
@@ -4846,28 +4848,23 @@ export class Assistant {
         }
       }
       if (!calls.length) {
-        if (
-          round < rounds - 1 &&
-          !nudged &&
-          used.length === 0 &&
-          (opts.occasion === "text" || opts.occasion === "woken") &&
-          tools.length > 0 &&
-          promisesLookWithoutTools(text)
-        ) {
+        const emptyMarkup = !text.trim();
+        if (round < rounds - 1 && !nudged && (opts.occasion === "text" || opts.occasion === "woken") &&
+          (emptyMarkup || (used.length === 0 && tools.length > 0 && promisesLookWithoutTools(text)))) {
           nudged = true;
           this.event({
-            kind: "guard",
-            level: "info",
-            msg: `${opts.occasion}: model promised a look without calling tools ("${clip(oneLine(text), 80)}"), nudging once`,
+            kind: "guard", level: "info",
+            msg: emptyMarkup ? `${opts.occasion}: model emitted empty/disallowed tool markup, nudging once`
+              : `${opts.occasion}: model promised a look without calling tools ("${clip(oneLine(text), 80)}"), nudging once`,
           });
-          const nudge =
-            opts.occasion === "woken"
+          const nudge = emptyMarkup
+            ? opts.occasion === "woken"
+              ? "（刚才的工具调用标签不可用，未执行。请只用已声明的可用工具，或直接按“成了 / 要你定 / 没成 / 不用说”格式给出中文结论，不要输出 DSML/XML 工具标签。）"
+              : "（刚才输出了不可用的工具调用标签，未执行。请只使用已声明的可用工具，或直接用中文回复结果，不要输出 DSML/XML 工具标签。）"
+            : opts.occasion === "woken"
               ? "（你刚才还没有调用工具。现在直接调用 read_agent 查看对话或终端，拿到结果后按“成了 / 要你定 / 没成 / 不用说”格式回。）"
               : "（你刚才只说了要去查看，还没有调用任何工具。现在直接并行调用工具（如 read_agent / list_agents / browser_act），拿到结果后再回答我。）";
-          messages.push(
-            { role: "assistant", content: text, ...(res.reasoning ? { reasoning: res.reasoning } : {}) },
-            { role: "user", content: nudge },
-          );
+          messages.push({ role: "assistant", content: text || "（无有效输出）", ...(res.reasoning ? { reasoning: res.reasoning } : {}) }, { role: "user", content: nudge });
           continue;
         }
         if (goalLedger) {
@@ -5522,7 +5519,7 @@ export class Assistant {
       case "read_agent": {
         const a = this.resolveAgent(input.agent);
         turn.facts.reads.push({ agent: a.key, seq: ++turn.facts.seq });
-        const what = input.what === "terminal" || !a.sessionKey ? "terminal" : "conversation";
+        const what = /^(?:term|terminal)$/i.test(String(input.what ?? "").trim()) || !a.sessionKey ? "terminal" : "conversation";
         if (what === "terminal") {
           const lines = Math.min(Math.max(Number(input.lines ?? 60) || 60, 10), 300);
           const r = await this.host.call(a.deviceId, "terminal.read", { agent: a.key, lines }, 15_000);
@@ -8140,6 +8137,7 @@ export class Assistant {
       }
       if (!run.text.trim()) return null;
       const out = parseWakeWithMemories(run.text);
+      if (out.verdict !== "skip" && !out.say.trim()) return null;
       this.event({
         kind: "wake",
         msg: `woke ${Date.now() - t0}ms verdict=${out.verdict}${usageLogSuffix(run.usage)}: ${clip(out.say, 120)}`,

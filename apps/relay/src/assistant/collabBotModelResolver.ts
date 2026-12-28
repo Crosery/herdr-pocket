@@ -6,12 +6,30 @@ import { createAcpBackedLlm, type AcpBackedLlmDeps } from "./acpLlmBridge.ts";
 import { makeLlm, type ContentBlock, type Llm, type LlmRequest, type LlmTarget } from "./llm.ts";
 import type { RuntimeVaultInjector } from "./safetyBoundary.ts";
 
+export interface CollabBotMainState {
+  llm?: Llm;
+  acp?: AssistantAcpConfig;
+  host?: Device;
+  autoFailover?: boolean;
+  fallbackLlm?: Llm;
+}
+
+export interface CollabBotMainAcpRouter {
+  resolveHostDevice: AcpBackedLlmDeps["resolveHostDevice"];
+  currentOwner?: AcpBackedLlmDeps["currentOwner"];
+  resolveAutoFallbacks?: AcpBackedLlmDeps["resolveAutoFallbacks"];
+}
+
 export interface CollabBotModels {
   /** Read on every turn so provider/key rotation and main engine changes are immediate. */
-  main: () => { llm?: Llm; acp?: AssistantAcpConfig; host?: Device };
+  main: () => CollabBotMainState;
   target?: (providerId: string, model: string) => LlmTarget;
   providerLabels?: () => readonly { id: string; label?: string }[];
   devices: () => readonly Device[];
+  createMainAcpRouter?: (
+    resolveConfig: () => AssistantAcpConfig | undefined,
+    isAutoFailoverEnabled: () => boolean,
+  ) => CollabBotMainAcpRouter;
   acp: Pick<AcpBackedLlmDeps, "timeoutMs" | "callAcpPrompt" | "callAcpCancel" | "registerStream">;
   vault: RuntimeVaultInjector;
 }
@@ -43,12 +61,14 @@ export function modelFailure(error: unknown, local: boolean): string {
   if (/\b404\b/u.test(raw)) return MODEL_ERRORS.unknown;
   if (/\b429\b|rate.limit|quota/iu.test(raw)) return MODEL_ERRORS.limited;
   if (/timed? ?out|超时/iu.test(raw)) return MODEL_ERRORS.timeout;
+  if (local && /没有在线的电脑|已离线/u.test(raw)) return MODEL_ERRORS.offline;
   return local ? MODEL_ERRORS.local : MODEL_ERRORS.cloud;
 }
 
 type Local = Pick<AssistantAcpConfig, "harness" | "model" | "effort" | "deviceId">;
 
-function localModel(deps: CollabBotModels, cfg: Local, runId: string): Llm {
+/** Strict pinned-computer ACP route for explicit `executionMode === "acp"` (zero reroute, zero silent fallback). */
+function pinnedLocalModel(deps: CollabBotModels, cfg: Local, runId: string): Llm {
   const device = () => deps.devices().find(d => d.kind === "host" && d.online && d.id === cfg.deviceId);
   if (!device() || !cfg.harness) throw new Error(MODEL_ERRORS.offline);
   const llm = createAcpBackedLlm({
@@ -72,10 +92,53 @@ function localModel(deps: CollabBotModels, cfg: Local, runId: string): Llm {
   return req => llm({ ...req, forceNewSession: true });
 }
 
+/**
+ * Main-assistant parity ACP route for `executionMode === "follow_main"`:
+ * mirrors healthy host routing (`AcpDeviceRouter`), `autoFailover`, `fallbacks`,
+ * `resolveAutoFallbacks`, `fallbackToModel`, `fallbackLlm`, and Main's effort while
+ * strictly preserving collab room isolation (`sessionKey`, `disableNativeTools`, `forceNewSession`).
+ */
+function followMainAcpModel(deps: CollabBotModels, botEffort: string | undefined, runId: string): Llm {
+  const resolveConfig = (): AssistantAcpConfig | undefined => {
+    const acp = deps.main().acp;
+    if (!acp?.harness) return undefined;
+    return { ...acp, permissionMode: "ask", effort: botEffort ?? acp.effort };
+  };
+  const isAutoFailoverEnabled = () => deps.main().autoFailover !== false;
+  const router = deps.createMainAcpRouter?.(resolveConfig, isAutoFailoverEnabled);
+  const initialMain = deps.main();
+  const baseFallback = initialMain.fallbackLlm;
+  const fallbackLlm: Llm | undefined = baseFallback
+    ? (botEffort ? req => baseFallback({ ...req, reasoningEffortOverride: botEffort }) : baseFallback)
+    : undefined;
+  const llm = createAcpBackedLlm({
+    ...deps.acp,
+    sessionKey: "assistant:collab:" + runId,
+    getAcpConfig: resolveConfig,
+    resolveHostDevice: router
+      ? (cfg, signal) => router.resolveHostDevice(cfg, signal)
+      : cfg => {
+          const liveMain = deps.main();
+          if (liveMain.host?.online && (!cfg.deviceId || liveMain.host.id === cfg.deviceId)) return liveMain.host;
+          return deps.devices().find(d => d.kind === "host" && d.online && (!cfg.deviceId || d.id === cfg.deviceId));
+        },
+    ...(router?.currentOwner ? { currentOwner: router.currentOwner } : {}),
+    isAutoFailoverEnabled,
+    ...(router?.resolveAutoFallbacks ? { resolveAutoFallbacks: router.resolveAutoFallbacks } : {}),
+    ...(fallbackLlm ? { fallbackLlm } : {}),
+    callAcpPrompt: async (id, params, timeout) => {
+      const receipt = await deps.acp.callAcpPrompt(id, { ...params, disableNativeTools: true, forceNewSession: true }, timeout);
+      if (receipt.ok && !receipt.text?.trim()) throw new Error(MODEL_ERRORS.local);
+      return receipt;
+    },
+  });
+  return req => llm({ ...req, forceNewSession: true });
+}
+
 function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { local: boolean; llm: Llm } {
   const effort = model.thinkingEffort === "default" ? undefined : model.thinkingEffort;
   if (model.executionMode === "acp") {
-    return { local: true, llm: localModel(deps, {
+    return { local: true, llm: pinnedLocalModel(deps, {
       deviceId: model.acpDeviceId, harness: model.acpHarness, model: model.acpModel, effort,
     }, runId) };
   }
@@ -93,9 +156,8 @@ function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { l
     cloud = makeLlm({ targets: [{ ...target, extraBody, ...(effort && { reasoningEffort: effort }) }] });
   } else {
     const main = deps.main();
-    if (main.acp) {
-      const { deviceId, harness, model, effort: base } = main.acp;
-      return { local: true, llm: localModel(deps, { harness, model, deviceId: deviceId || main.host?.id, effort: effort ?? base }, runId) };
+    if (main.acp?.harness) {
+      return { local: true, llm: followMainAcpModel(deps, effort, runId) };
     }
     cloud = main.llm;
   }

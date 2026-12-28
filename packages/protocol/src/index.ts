@@ -9554,4 +9554,4 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts";

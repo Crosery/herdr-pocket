@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { AcpRouteFailure, type AcpDestination } from "./acpDeviceRouter.ts";
-import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
+import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, computeSafeToolMarkupStreamPrefix, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, parseTextualToolCalls, stripModelToolCallMarkup, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
@@ -99,55 +99,44 @@ export function parseAcpStructuredToolCalls(
   seqPrefix = "acp_call",
 ): ParsedAcpToolCalls {
   const trimmed = rawText.trim();
-  if (!trimmed || !trimmed.includes("tool_calls") || allowedToolNames.size === 0) {
-    return { calls: [], cleanText: rawText };
-  }
-
-  // 1. Direct JSON body
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    const direct = tryExtractToolCallsFromJsonCandidate(trimmed, allowedToolNames, seqPrefix);
-    if (direct) {
-      return { calls: direct, cleanText: "" };
+  if (!trimmed) return { calls: [], cleanText: rawText };
+  if (trimmed.includes("tool_calls") && allowedToolNames.size > 0) {
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      const direct = tryExtractToolCallsFromJsonCandidate(trimmed, allowedToolNames, seqPrefix);
+      if (direct) return { calls: direct, cleanText: "" };
     }
-  }
-
-  // 2. Fenced ```json ... ``` or ``` ... ``` block
-  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRe.exec(rawText)) !== null) {
-    const inner = (match[1] ?? "").trim();
-    if (!inner.includes("tool_calls")) continue;
-    const fencedCalls = tryExtractToolCallsFromJsonCandidate(inner, allowedToolNames, seqPrefix);
-    if (fencedCalls) {
-      const stripped = `${rawText.slice(0, match.index)}${rawText.slice(match.index + match[0].length)}`.trim();
-      return { calls: fencedCalls, cleanText: stripped };
-    }
-  }
-
-  // 3. Balanced JSON object containing "tool_calls" (string/escape aware; safe with trailing `}` in prose)
-  let searchPos = 0;
-  while (searchPos < rawText.length) {
-    const markerIdx = rawText.indexOf('"tool_calls"', searchPos);
-    if (markerIdx < 0) break;
-    let braceCursor = markerIdx - 1;
-    while (braceCursor >= 0) {
-      const braceStart = rawText.lastIndexOf("{", braceCursor);
-      if (braceStart < 0) break;
-      const braceEnd = findBalancedJsonObjectEnd(rawText, braceStart);
-      if (braceEnd > markerIdx) {
-        const slice = rawText.slice(braceStart, braceEnd + 1).trim();
-        const sliceCalls = tryExtractToolCallsFromJsonCandidate(slice, allowedToolNames, seqPrefix);
-        if (sliceCalls) {
-          const stripped = `${rawText.slice(0, braceStart)}${rawText.slice(braceEnd + 1)}`.trim();
-          return { calls: sliceCalls, cleanText: stripped };
-        }
+    const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let match: RegExpExecArray | null;
+    while ((match = fenceRe.exec(rawText)) !== null) {
+      const inner = (match[1] ?? "").trim();
+      if (!inner.includes("tool_calls")) continue;
+      const fencedCalls = tryExtractToolCallsFromJsonCandidate(inner, allowedToolNames, seqPrefix);
+      if (fencedCalls) {
+        return { calls: fencedCalls, cleanText: `${rawText.slice(0, match.index)}${rawText.slice(match.index + match[0].length)}`.trim() };
       }
-      braceCursor = braceStart - 1;
     }
-    searchPos = markerIdx + '"tool_calls"'.length;
+    let searchPos = 0;
+    while (searchPos < rawText.length) {
+      const markerIdx = rawText.indexOf('"tool_calls"', searchPos);
+      if (markerIdx < 0) break;
+      let braceCursor = markerIdx - 1;
+      while (braceCursor >= 0) {
+        const braceStart = rawText.lastIndexOf("{", braceCursor);
+        if (braceStart < 0) break;
+        const braceEnd = findBalancedJsonObjectEnd(rawText, braceStart);
+        if (braceEnd > markerIdx) {
+          const sliceCalls = tryExtractToolCallsFromJsonCandidate(rawText.slice(braceStart, braceEnd + 1).trim(), allowedToolNames, seqPrefix);
+          if (sliceCalls) {
+            return { calls: sliceCalls, cleanText: `${rawText.slice(0, braceStart)}${rawText.slice(braceEnd + 1)}`.trim() };
+          }
+        }
+        braceCursor = braceStart - 1;
+      }
+      searchPos = markerIdx + '"tool_calls"'.length;
+    }
   }
-
-  return { calls: [], cleanText: rawText };
+  const textual = parseTextualToolCalls(rawText, allowedToolNames, seqPrefix);
+  return { calls: textual.calls, cleanText: textual.cleanText };
 }
 
 /**
@@ -178,7 +167,7 @@ export function computeSafeStreamedTextPrefix(rawStreamed: string): string {
     }
   }
 
-  const candidate = rawStreamed.slice(0, cutAt);
+  const candidate = computeSafeToolMarkupStreamPrefix(rawStreamed.slice(0, cutAt));
   // Hold back ambiguous trailing partial prefix of ````json{"tool_calls"` or `{"tool_calls"`
   const tailWindow = candidate.slice(Math.max(0, candidate.length - 36));
   const fenceStart = tailWindow.indexOf("`");
@@ -1037,36 +1026,21 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       }
 
       if (res.text.trim()) {
-        const parsed =
-          req.toolChoice === "none"
-            ? { calls: [], cleanText: res.text }
-            : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
-
+        const parsed = req.toolChoice === "none"
+          ? { calls: [], cleanText: stripModelToolCallMarkup(res.text) }
+          : parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`);
         if (parsed.calls.length > 0) {
-          const content: ContentBlock[] = [];
-          if (parsed.cleanText.trim()) {
-            content.push({ type: "text", text: parsed.cleanText.trim() });
-          }
-          content.push(...parsed.calls);
-          return {
-            model: usedModelLabel,
-            stopReason: "tool_use",
-            ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-            content,
-          };
+          const content: ContentBlock[] = parsed.cleanText.trim()
+            ? [{ type: "text", text: parsed.cleanText.trim() }, ...parsed.calls] : parsed.calls;
+          return { model: usedModelLabel, stopReason: "tool_use", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content };
         }
-
-        if (emittedSafeLen === 0) {
-          req.onText?.(res.text);
-        } else if (res.text.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && res.text.length > emittedSafeLen) {
-          req.onText?.(res.text.slice(emittedSafeLen));
+        const cleanOut = parsed.cleanText;
+        if (!cleanOut.trim()) {
+          return { model: usedModelLabel, stopReason: "end_turn", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [] };
         }
-        return {
-          model: usedModelLabel,
-          stopReason: "end_turn",
-          ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
-          content: [{ type: "text", text: res.text }],
-        };
+        if (emittedSafeLen === 0) req.onText?.(cleanOut);
+        else if (cleanOut.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && cleanOut.length > emittedSafeLen) req.onText?.(cleanOut.slice(emittedSafeLen));
+        return { model: usedModelLabel, stopReason: "end_turn", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [{ type: "text", text: cleanOut }] };
       }
 
       // Graceful empty-text completion: when native or Relay tool steps completed (or turn settled ok),
