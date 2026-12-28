@@ -63,7 +63,7 @@ import {
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
-import { computeAssistantThreadSignature, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
+import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAssistantThreadSignature, consumeProgrammaticScrollEcho, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, isPointerInScrollbarTrack, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
 import { buildAssistantActivityGroupRow, findLatestPendingAssistantItemId, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
@@ -1200,34 +1200,31 @@ function AssistantConversation({
   );
 
   const composerWrapRef = useRef<HTMLDivElement>(null);
-  const lastThreadScrollTopRef = useRef(0);
+  const lastThreadScrollMetricsRef = useRef({ top: 0, height: 0, client: 0 });
   const scrollIntentRef = useRef<ScrollIntentSnapshot>(createInitialScrollIntentSnapshot());
   const lastTouchYRef = useRef<number | null>(null);
 
-  const pinScrollerInstant = useCallback((el: HTMLDivElement) => {
-    const target = resolveAssistantPinnedScrollTop(el);
+  const pinScrollerInstant = useCallback((el: HTMLDivElement, toAbsoluteBottom = false) => {
+    const rawTarget = toAbsoluteBottom ? el.scrollHeight : resolveAssistantPinnedScrollTop(el);
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const target = Math.max(0, Math.min(rawTarget, maxTop));
     if (Math.abs(el.scrollTop - target) <= 0.5) {
-      lastThreadScrollTopRef.current = el.scrollTop;
+      lastThreadScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
       return;
     }
-    scrollIntentRef.current.programmaticScrollDepth += 1;
-    try {
-      el.scrollTop = target;
-      lastThreadScrollTopRef.current = el.scrollTop;
-    } finally {
-      queueMicrotask(() => {
-        scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1);
-      });
-    }
+    beginInstantProgrammaticScroll(scrollIntentRef.current, target);
+    el.scrollTop = target;
+    lastThreadScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
   }, []);
 
   const smoothScrollCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => { smoothScrollCleanupRef.current?.(); }, []);
+  useEffect(() => () => { smoothScrollCleanupRef.current?.(); clearProgrammaticScrollLatch(scrollIntentRef.current); }, []);
 
   const scrollToLatest = useCallback((smooth = false) => {
     const el = listRef.current;
     if (!el) return;
     smoothScrollCleanupRef.current?.();
+    clearProgrammaticScrollLatch(scrollIntentRef.current);
     scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
     scrollIntentRef.current.scrollbarDragging = false;
     pinnedToBottomRef.current = true;
@@ -1258,42 +1255,39 @@ function AssistantConversation({
     if (!el) return;
     if (items.length === 0 && !busy) {
       pinnedToBottomRef.current = true;
-      lastThreadScrollTopRef.current = el.scrollTop;
+      lastThreadScrollMetricsRef.current = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
       setShowJumpToLatest(false);
       return;
     }
+    const prev = lastThreadScrollMetricsRef.current;
     const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const isProgrammatic = consumeProgrammaticScrollEcho(scrollIntentRef.current, el.scrollTop);
     const transition = evaluateAssistantScrollTransition({
       wasPinned: pinnedToBottomRef.current,
-      prevScrollTop: lastThreadScrollTopRef.current,
+      prevScrollTop: prev.top,
+      prevScrollHeight: prev.height > 0 ? prev.height : el.scrollHeight,
+      prevClientHeight: prev.client > 0 ? prev.client : el.clientHeight,
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
       hasUpwardUserIntent: hasActiveUpwardUserIntent(scrollIntentRef.current, nowPerf),
-      isProgrammatic: scrollIntentRef.current.programmaticScrollDepth > 0,
+      isProgrammatic,
     });
     pinnedToBottomRef.current = transition.pinned;
-    lastThreadScrollTopRef.current = transition.nextRecordedScrollTop;
-    if (transition.shouldRestoreBottom) {
-      pinScrollerInstant(el);
-    }
-    setShowJumpToLatest(transition.showJumpToLatest && !isNearScrollBottom({
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      scrollHeight: el.scrollHeight,
-    }));
+    lastThreadScrollMetricsRef.current = { top: transition.nextRecordedScrollTop, height: el.scrollHeight, client: el.clientHeight };
+    if (transition.shouldRestoreBottom) pinScrollerInstant(el);
+    setShowJumpToLatest(transition.showJumpToLatest && !isNearScrollBottom({ scrollTop: el.scrollTop, clientHeight: el.clientHeight, scrollHeight: el.scrollHeight }));
   }, [items.length, busy, pinScrollerInstant]);
 
   const handleThreadWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (e.deltaY < -0.5) {
+    if (e.deltaY < 0) {
       smoothScrollCleanupRef.current?.();
+      clearProgrammaticScrollLatch(scrollIntentRef.current);
       scrollIntentRef.current.lastUpwardInputAtMs = nowPerf;
       const el = listRef.current;
-      if (el && el.scrollHeight > el.clientHeight + 2) {
-        pinnedToBottomRef.current = false;
-      }
-    } else if (e.deltaY > 0.5) {
+      if (el && el.scrollHeight > el.clientHeight + 2) pinnedToBottomRef.current = false;
+    } else if (e.deltaY > 0) {
       scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
     }
   }, []);
@@ -1309,15 +1303,16 @@ function AssistantConversation({
       if (y == null || lastTouchYRef.current == null) return;
       const dy = y - lastTouchYRef.current;
       lastTouchYRef.current = y;
-      if (dy > 2) {
+      if (dy > 0.5) {
+        clearProgrammaticScrollLatch(scrollIntentRef.current);
         scrollIntentRef.current.lastUpwardInputAtMs = performance.now();
-      } else if (dy < -2) {
+        if (el.scrollHeight > el.clientHeight + 2) pinnedToBottomRef.current = false;
+      } else if (dy < -0.5) {
         scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
       }
     };
     const onPointerDown = (e: PointerEvent) => {
-      const gutterWidth = el.offsetWidth - el.clientWidth;
-      if (gutterWidth > 0 && e.offsetX >= el.clientWidth) {
+      if (isPointerInScrollbarTrack(el, e.clientX, e.offsetX)) {
         scrollIntentRef.current.scrollbarDragging = true;
       }
     };
@@ -1363,16 +1358,15 @@ function AssistantConversation({
       setShowJumpToLatest(false);
     }
     if (pinnedToBottomRef.current) {
-      if ((items.length || busy) && resolveAssistantPinnedScrollTop(el) < Math.max(0, el.scrollHeight - el.clientHeight)) {
-        pinScrollerInstant(el);
+      const hasContent = Boolean(items.length || busy);
+      if (hasContent && resolveAssistantPinnedScrollTop(el) < Math.max(0, el.scrollHeight - el.clientHeight)) {
+        pinScrollerInstant(el, false);
+      } else if (hasContent) {
+        pinScrollerInstant(el, true);
       } else {
-        scrollIntentRef.current.programmaticScrollDepth += 1;
-        try {
-          el.scrollTop = items.length || busy ? el.scrollHeight : 0;
-          lastThreadScrollTopRef.current = el.scrollTop;
-        } finally {
-          queueMicrotask(() => { scrollIntentRef.current.programmaticScrollDepth = Math.max(0, scrollIntentRef.current.programmaticScrollDepth - 1); });
-        }
+        beginInstantProgrammaticScroll(scrollIntentRef.current, 0);
+        el.scrollTop = 0;
+        lastThreadScrollMetricsRef.current = { top: 0, height: el.scrollHeight, client: el.clientHeight };
       }
     }
   }, [threadSig, hasThread, items.length, busy, pinScrollerInstant]);
@@ -1428,6 +1422,11 @@ function AssistantConversation({
       ro.disconnect();
     };
   }, [hasThread, pinScrollerInstant]);
+
+  const handlePrefillPrompt = useCallback((prompt: string) => {
+    setText(prompt);
+    window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
+  }, []);
 
   const inCall = !direct && !parked && (callStatus === "connecting" || callStatus === "ready");
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
@@ -2011,10 +2010,7 @@ function AssistantConversation({
                 busyLabel={busyLabel}
                 onOpenAgent={onOpenAgent}
                 onOpenConfig={onOpenConfig}
-                onPrefillPrompt={(prompt) => {
-                  setText(prompt);
-                  window.requestAnimationFrame(() => composerApiRef.current?.textareaRef.current?.focus());
-                }}
+                onPrefillPrompt={handlePrefillPrompt}
               />
               {direct ? direct.after : <ProjectOverviewStrip activeSessionKey={effectiveDriverAgent?.sessionKey} activeAgentKey={effectiveDriverAgent?.key} />}
               {!direct && !busy && driverMode === "model" && items.at(-1)?.role === "assistant" && items.at(-1)?.error ? (
@@ -2599,27 +2595,23 @@ export function AssistantTurnProgressPreview({
     [busyLabel, effectiveActive, item],
   );
 
+  const renderThinkingBody = useCallback(
+    (text: string) => <RichMarkdown text={normalizeReasoningText(text)} streaming={effectiveActive} onOpenFile={onOpenFile} />,
+    [effectiveActive, onOpenFile],
+  );
+
   if (!hasThinking && !hasSteps) return null;
 
   return (
-    <div
-      className="asst-turn-progress-stack"
-      data-testid={hasThinking ? "assistant-thinking-trace" : undefined}
-    >
-      <div
-        className={`asst-exec-chain is-chatui${effectiveActive ? " is-running is-live" : ""}`}
-        data-testid="assistant-exec-chain"
-        data-turn-active={effectiveActive ? "1" : "0"}
-      >
-        <PocketTraceMotion><CompactTraceViewport
+    <div className="asst-turn-progress-stack" data-testid={hasThinking ? "assistant-thinking-trace" : undefined}>
+      <div className={`asst-exec-chain is-chatui${effectiveActive ? " is-running is-live" : ""}`} data-testid="assistant-exec-chain" data-turn-active={effectiveActive ? "1" : "0"}>
+        <PocketTraceMotion active={effectiveActive}><CompactTraceViewport
           mode="deepseek"
           row={row}
           groupActive={effectiveActive}
           isVisible={true}
           onOpenFile={onOpenFile}
-          renderThinkingBody={(text) => (
-            <RichMarkdown text={normalizeReasoningText(text)} streaming={effectiveActive} onOpenFile={onOpenFile} />
-          )}
+          renderThinkingBody={renderThinkingBody}
           headerBtnClassName="asst-exec-head"
           viewportClassName="asst-exec-steps"
         /></PocketTraceMotion>

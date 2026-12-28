@@ -236,24 +236,68 @@ export interface StatusIndicatorGlyphProps {
   className?: string;
 }
 
+/** Settle window (ms) before flushing offscreen `data-motion-clipped` toggles after scroll stops. */
+export const STATUS_CLIP_SETTLE_MS = 90;
+
 // One observer for all clipped working glyphs. The glyph is still present
 // (including keyboard/assistive names); only its offscreen motion is removed.
+// Initial visibility applies synchronously; subsequent scroll-time transitions are
+// coalesced in memory and flushed once scrolling settles (0 DOM mutations mid-scroll).
 let motionObserver: IntersectionObserver | null = null;
 const watchedGlyphs = new Set<Element>();
+const initializedGlyphs = new WeakSet<Element>();
+const pendingClipState = new Map<Element, boolean>();
+let clipFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function applyMotionClipped(target: Element, clipped: boolean): void {
+  if (!watchedGlyphs.has(target)) return;
+  if (target.hasAttribute("data-motion-clipped") !== clipped) {
+    target.toggleAttribute("data-motion-clipped", clipped);
+  }
+}
+
+function flushPendingMotionClipped(): void {
+  clipFlushTimer = null;
+  if (!pendingClipState.size) return;
+  for (const [target, clipped] of pendingClipState) {
+    applyMotionClipped(target, clipped);
+  }
+  pendingClipState.clear();
+}
+
 function watchWorkingGlyph(node: HTMLSpanElement | null) {
   if (!node || typeof IntersectionObserver === "undefined") return;
   motionObserver ??= new IntersectionObserver((entries) => {
+    let deferred = false;
     for (const { target, isIntersecting } of entries) {
-      if (watchedGlyphs.has(target)) target.toggleAttribute("data-motion-clipped", !isIntersecting);
+      if (!watchedGlyphs.has(target)) continue;
+      const clipped = !isIntersecting;
+      if (!initializedGlyphs.has(target)) {
+        initializedGlyphs.add(target);
+        applyMotionClipped(target, clipped);
+        continue;
+      }
+      pendingClipState.set(target, clipped);
+      deferred = true;
+    }
+    if (deferred) {
+      if (clipFlushTimer !== null) clearTimeout(clipFlushTimer);
+      clipFlushTimer = setTimeout(flushPendingMotionClipped, STATUS_CLIP_SETTLE_MS);
     }
   });
   watchedGlyphs.add(node);
   motionObserver.observe(node);
   return () => {
     watchedGlyphs.delete(node);
+    pendingClipState.delete(node);
     motionObserver?.unobserve(node);
     node.removeAttribute("data-motion-clipped");
     if (!watchedGlyphs.size) {
+      if (clipFlushTimer !== null) {
+        clearTimeout(clipFlushTimer);
+        clipFlushTimer = null;
+      }
+      pendingClipState.clear();
       motionObserver?.disconnect();
       motionObserver = null;
     }

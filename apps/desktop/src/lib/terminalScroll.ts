@@ -182,6 +182,8 @@ export interface ReconcileStickyInput {
   viewportY: number;
   hasUserScrollUpIntent: boolean;
   hasUserScrollAdjustIntent: boolean;
+  /** When false, only exact `viewportY >= baseY` re-arms `wasAtBottom` (never cancels wheel inertia at `baseY - 1`). */
+  allowNearBottomSnap?: boolean;
 }
 
 export interface ReconcileStickyResult extends StickyScrollState {
@@ -225,7 +227,8 @@ export function reconcileTerminalBottomSticky(input: ReconcileStickyInput): Reco
     };
   }
 
-  if (atExactBottom || (nearBottom && !input.hasUserScrollUpIntent && input.hasUserScrollAdjustIntent)) {
+  const allowNear = input.allowNearBottomSnap !== false;
+  if (atExactBottom || (allowNear && nearBottom && !input.hasUserScrollUpIntent && input.hasUserScrollAdjustIntent)) {
     return {
       wasAtBottom: true,
       savedOffsetFromBottom: 0,

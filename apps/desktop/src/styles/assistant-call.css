@@ -1003,6 +1003,34 @@
   mask-image: linear-gradient(to bottom, transparent 0, currentColor 28px, currentColor 100%);
 }
 
+/* Real AssistantView stage replaces full-scroller mask-image compositing with a
+   non-scrolling pointer-events:none top fade overlay on .asst-stage-lower. */
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
+  position: relative;
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] > .asst-chat-scroll:not(.is-welcome) {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.assistant-pane-root[data-chatui-parity="1"]:not([data-conversation="direct"]) .asst-stage-lower[data-stage-layout="thread"]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--asst-scroll-fade-h, 28px);
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(to bottom, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 0%, transparent 100%);
+}
+
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] > .assistant-pane-notice {
+  position: relative;
+  z-index: 4;
+}
+
 .asst-scroll-bottom-sentinel {
   width: 100%;
   height: 1px;
