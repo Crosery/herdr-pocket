@@ -1,6 +1,6 @@
 import {
   BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS, PROJECT_ID_RE,
-  isBotAvatarId, type BotCollaborationFields,
+  BOT_ALLOWED_TOOLS, BOT_EXECUTION_KEYS, botModelToChat, isBotAvatarId, type BotCollaborationFields, type BotExecutionFields,
 } from "@herdr-pocket/protocol";
 
 export class ProjectBotStoreError extends Error {
@@ -42,11 +42,16 @@ function profileFields(raw: Record<string, unknown>): BotCollaborationFields {
 
 export function profilePatch(raw: Record<string, unknown>): BotCollaborationFields {
   if (Object.hasOwn(raw, "avatarUrl") || Object.hasOwn(raw, "avatarAssetId")) invalid("请选择内置头像");
-  return profileFields(raw);
+  const execution = Object.fromEntries(BOT_EXECUTION_KEYS.filter(k => raw[k] !== undefined).map(k => [k, raw[k]]));
+  return { ...profileFields(raw), ...execution };
 }
 
 /** Unknown legacy fields are not image sources and must not escape in read models. */
 export function storedProfile(raw: BotCollaborationFields): BotCollaborationFields {
+  return { ...storedBase(raw), ...mergeBotExecution(raw, {}) };
+}
+
+function storedBase(raw: BotCollaborationFields): BotCollaborationFields {
   const out = profileFields({ ...raw });
   if (!isBotAvatarId(out.avatarId)) delete out.avatarId;
   return out;
@@ -54,7 +59,7 @@ export function storedProfile(raw: BotCollaborationFields): BotCollaborationFiel
 
 /** Explicit values override preset defaults. Never accept caller-supplied system fields. */
 export function mergeBotProfile(id: string, patch: BotCollaborationFields, previous: BotCollaborationFields = {}): BotCollaborationFields {
-  const out = storedProfile(previous);
+  const out = storedBase(previous);
   if (patch.avatarId !== undefined) {
     if (!isBotAvatarId(patch.avatarId)) invalid("请选择内置头像");
     out.avatarId = patch.avatarId;
@@ -85,5 +90,53 @@ export function mergeBotProfile(id: string, patch: BotCollaborationFields, previ
   if (out.deviceId && out.boundAgentKey?.includes("/") && !out.boundAgentKey.startsWith(out.deviceId + "/")) {
     forbidden("绑定会话不属于这台设备");
   }
-  return out;
+  return { ...out, ...mergeBotExecution(previous, patch) };
+}
+
+// Match the configured provider's model field; never silently truncate a different model id.
+const CONFIG_MODEL_LENGTH = 120;
+const transportKeys = ["providerId", "model", "acpDeviceId", "acpHarness", "acpModel"] as const;
+
+/** Validate only external references. Keep model names opaque (including slashes and colons). */
+export function mergeBotExecution(previous: BotExecutionFields, patch: BotExecutionFields): BotExecutionFields {
+  const next: BotExecutionFields = {};
+  const mode = patch.executionMode === undefined ? previous.executionMode : patch.executionMode;
+  const same = mode === previous.executionMode;
+  if (mode !== undefined) next.executionMode = mode;
+  for (const key of transportKeys) {
+    const value = patch[key] === undefined && same ? previous[key] : patch[key];
+    if (value === undefined || value === "") continue;
+    if (mode !== (key.startsWith("acp") ? "acp" : "cloud")) invalid("模型字段与执行方式不匹配");
+    const id = required(value, key === "model" ? CONFIG_MODEL_LENGTH : PROJECT_BOT_LIMITS.maxFieldChars);
+    if (/[\p{Cc}\p{Cf}]/u.test(id)) invalid("无效的模型或设备标识");
+    next[key] = id;
+  }
+  const option = <K extends keyof BotExecutionFields>(k: K) => patch[k] === undefined ? previous[k] : patch[k];
+  const enabled = option("enabled");
+  if (enabled !== undefined) {
+    if (typeof enabled !== "boolean") invalid("请指定助理是否启用");
+    next.enabled = enabled;
+  }
+  const limit = option("dailyTurnLimit");
+  if (limit !== undefined) {
+    if (!Number.isSafeInteger(limit) || limit < 0) invalid("每日轮数须为非负整数");
+    next.dailyTurnLimit = limit;
+  }
+  const tools = option("allowedTools");
+  if (tools !== undefined) {
+    if (!Array.isArray(tools) || tools.some(t => !BOT_ALLOWED_TOOLS.includes(t))) invalid("该工具不在允许范围内");
+    next.allowedTools = [...new Set(tools)];
+  }
+  const effort = option("thinkingEffort");
+  if (effort !== undefined) {
+    if (typeof effort !== "string") invalid("请选择推理强度");
+    next.thinkingEffort = effort;
+  }
+  try { botModelToChat(next); }
+  catch (e) { invalid((e as Error).message); }
+  return next;
+}
+
+export function executionChanged(a: BotExecutionFields, b: BotExecutionFields): boolean {
+  return BOT_EXECUTION_KEYS.some(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
 }

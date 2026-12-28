@@ -124,7 +124,7 @@
     "apps/desktop/src/shell/sidebarTopology.ts": 843,
     "apps/desktop/src/shell/splitTree.ts": 862,
     "apps/desktop/src/views/AgentsView.tsx": 8899,
-    "apps/desktop/src/views/AssistantView.tsx": 3044,
+    "apps/desktop/src/views/AssistantView.tsx": 3037,
     "apps/desktop/src/views/settings/AssistantMemoryPane.tsx": 2130,
     "apps/desktop/src/views/settings/FramePanes.tsx": 2085,
     "apps/desktop/src/views/settings/Panes.tsx": 1359,

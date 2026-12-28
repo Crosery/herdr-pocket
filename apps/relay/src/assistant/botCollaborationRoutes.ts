@@ -1,8 +1,9 @@
 import {
-  ASSISTANT_NEEDS_YOU_PATH, BOT_DIRECT_ROOM_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
-  type BotHandoffRequest,
+  ASSISTANT_ATTACHMENT_LIMITS, ASSISTANT_NEEDS_YOU_PATH, BOT_DIRECT_ROOM_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
+  collabBotHeader, type BotHandoffRequest,
 } from "@herdr-pocket/protocol";
-import { forbidden, invalid, required } from "./botCollaborationProfile.ts";
+import { deleteCollabBot, readCollabSettings, saveCollabSettings } from "./collabBotSettings.ts";
+import { botId, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
 import { directRequestId } from "./roomContext.ts";
 import type { ProjectBotRouteDeps } from "./projectBotRoutes.ts";
@@ -35,8 +36,8 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   const query = new URL(req.url ?? path, "http://relay").searchParams;
   const scopeKeys = ["ownerScope", "owner_scope", "ownerId", "actorName", "botGeneration", "bot_generation"];
   if (scopeKeys.some(key => query.has(key))) invalid("身份由中继服务确认");
-  const body = async () => {
-    const payload = (await readJson(req, MAX_PROJECT_BOT_BODY_BYTES)) ?? {};
+  const body = async (limit = MAX_PROJECT_BOT_BODY_BYTES) => {
+    const payload = (await readJson(req, limit)) ?? {};
     if (typeof payload !== "object" || Array.isArray(payload)) invalid("请求内容必须是对象");
     if (scopeKeys.some(key => Object.hasOwn(payload, key))) invalid("身份由中继服务确认");
     return payload;
@@ -57,6 +58,28 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     if (roomFilter !== undefined || Object.keys(payload).some(key => key !== "botId")) invalid("直聊只需指定一位协作助理");
     return ok({ room: runtime.openDirectRoom(payload.botId as string) });
   }
+  if (path.startsWith(BOT_DIRECT_ROOM_PATH + "/")) {
+    const [rawId, section, ...rest] = path.slice(BOT_DIRECT_ROOM_PATH.length + 1).split("/");
+    if (roomFilter !== undefined || rest.length) invalid("请指定一位协作助理");
+    const projectId = botId(rawId);
+    if (section === "profile") {
+      if (method === "GET") return ok(readCollabSettings(deps.runtime, projectId));
+      if (method === "PATCH") return ok(saveCollabSettings(deps.runtime, projectId, await body()));
+      if (method === "DELETE") return ok(deleteCollabBot(deps.runtime, projectId, await body()));
+      return badMethod();
+    }
+    if (section === "topics") {
+      if (method === "GET") return ok({
+        header: collabBotHeader(readCollabSettings(deps.runtime, projectId)),
+        rooms: runtime.store.listRooms("direct", projectId),
+      });
+      if (method !== "POST") return badMethod();
+      const payload = await body();
+      if (Object.keys(payload).some(k => k !== "name")) invalid("请只提供话题名称");
+      return ok({ room: runtime.store.openDirectRoom(projectId, MAX_PROJECT_BOT_BODY_BYTES, { name: required(payload.name) }) }, 201);
+    }
+    return badMethod();
+  }
   if (path === BOT_HANDOFFS_API_PREFIX) {
     if (method === "GET") {
       if (roomFilter !== undefined) collectionGuard(roomFilter);
@@ -73,6 +96,10 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     return badMethod();
   }
   const [id, action, ...extra] = child ? path.slice(BOT_ROOMS_API_PREFIX.length + 1).split("/") : [];
+  if (id && action === "images" && extra.length === 1 && method === "GET") {
+    if ((roomFilter && id !== roomFilter) || runtime.store.room(id).kind !== "direct") forbidden("无法读取该直聊图片");
+    return ok(runtime.store.images.read(id, required(extra[0])));
+  }
   if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && action !== "stop")) {
     sendError(res, 404, "not_found", "地址不存在");
     return true;
@@ -105,7 +132,8 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     return ok({ ok: true, deleted: true });
   }
   if (method !== "POST") return badMethod();
-  const payload = await body();
+  const direct = id && action === "messages" && runtime.store.room(id).kind === "direct";
+  const payload = await body(direct ? ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes : MAX_PROJECT_BOT_BODY_BYTES);
   if (rooms) {
     if ((payload.kind !== undefined && payload.kind !== "group") || payload.directBotId !== undefined) invalid("请使用直聊入口");
     return ok({ room: runtime.createRoom({
@@ -120,9 +148,14 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   const reserved = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence",
     "senderType", "senderId", "senderName", "messageId", "id", "createdAt", "runStatus", "failureReason", "replyToMessageId"];
   if (reserved.some(key => Object.hasOwn(payload, key))) invalid("房间消息不能指定发送身份或序号");
-  if (runtime.store.room(id).kind === "direct" && Object.keys(payload).some(key => key !== "text" && key !== "requestId")) {
-    invalid("直聊只接受消息内容与请求标识");
+  if (direct && Object.keys(payload).some(key => key !== "text" && key !== "requestId" && key !== "images")) {
+    invalid("直聊只接受消息内容、图片与请求标识");
   }
-  const posted = runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined, deps.authorized);
+  const post = () => runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined, deps.authorized);
+  if (!direct && payload.images !== undefined) invalid("仅支持向指定助理发送图片");
+  const requestId = direct ? directRequestId(payload.requestId) : undefined;
+  const prior = requestId ? runtime.store.findMessage(id, requestId) : undefined;
+  if (prior?.attachments?.length && payload.images === undefined) conflict("该请求标识已用于其他图片");
+  const posted = payload.images === undefined ? post() : runtime.store.images.withUpload(id, requestId!, payload.images, prior, post);
   return ok(posted, posted.deduplicated ? 200 : 201);
 }

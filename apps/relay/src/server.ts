@@ -783,8 +783,8 @@ export class Relay {
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
-      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey,
-      confirm: opts.assistantConfirm, ...opts.assistantTiming,
+      collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
+      configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
       host: {
         devices: () => this.devices(), agents: () => this.allAgents(),
         call: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs),

@@ -14,13 +14,13 @@ import {
   PROJECT_ITEM_ID_RE, RESERVED_PROJECT_IDS,
   createEmptyProjectStatusCounts, isValidProjectItemCardKind, isValidProjectItemStatus,
   type AdvisorRecommendationTable, type CreateProjectBotRequest, type UpdateProjectBotRequest, type ProjectAlignmentSpec, type ProjectBotOverviewEntry,
-  type ProjectBotOverviewSnapshot, type ProjectBotRecord, type ProjectHandoverMessage,
+  type ProjectBotOverviewSnapshot, type ProjectHandoverMessage,
   type ProjectItemCardKind, type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
+  UNBOUND_BOT_REPO, type ProjectBotRecord, type BotCollaborationFields,
 } from "@herdr-pocket/protocol";
 import { BotCollaborationStore } from "./botCollaborationStore.ts";
-import { ProjectBotStoreError, mergeBotProfile, storedProfile } from "./botCollaborationProfile.ts";
+import { ProjectBotStoreError, executionChanged, mergeBotProfile, storedProfile } from "./botCollaborationProfile.ts";
 export { ProjectBotStoreError } from "./botCollaborationProfile.ts";
-import type { BotCollaborationFields } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 
 const SQLITE_BUSY_TIMEOUT_MS = 5_000;
@@ -189,7 +189,7 @@ export class ProjectBotStore {
   /** Switches active project and immediately clears all `secretGrants` to `[]`. */
   switchActiveProject(projectId: string | null): { activeProjectId: string | null; clearedGrantCount: number } {
     if (projectId !== null && !this.getBot(projectId)) {
-      throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+      throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
     }
     const prev = this.getActiveProjectId();
     return this.withBusyRetry(() => {
@@ -224,14 +224,18 @@ export class ProjectBotStore {
     if (!PROJECT_ID_RE.test(projectId)) throw new ProjectBotStoreError(400, "bad_request", "项目标识需为 2-64 位小写字母、数字、连字符或下划线");
     if (RESERVED_PROJECT_IDS.has(projectId)) throw new ProjectBotStoreError(400, "bad_request", "项目标识不能使用系统保留名称");
     const count = Number((this.db.prepare("SELECT COUNT(*) AS n FROM project_bots").get() as { n: number }).n);
-    if (count >= PROJECT_BOT_LIMITS.maxBots) throw new ProjectBotStoreError(409, "conflict", `项目经理数量已达上限（${PROJECT_BOT_LIMITS.maxBots}）`);
+    if (count >= PROJECT_BOT_LIMITS.maxBots) throw new ProjectBotStoreError(409, "conflict", `协作助理数量已达上限（${PROJECT_BOT_LIMITS.maxBots}）`);
     if (this.getBot(projectId)) throw new ProjectBotStoreError(409, "conflict", `项目「${projectId}」已存在`);
     const color = input.color && PROJECT_HEX_COLOR_RE.test(input.color.trim())
       ? input.color.trim() : PROJECT_BOT_DEFAULT_COLORS[count % PROJECT_BOT_DEFAULT_COLORS.length]!;
     const soulSummary = (input.soulSummary ?? "").trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars);
     const memorySummary = (input.memorySummary ?? "").trim().slice(0, PROJECT_BOT_LIMITS.maxSummaryChars);
     const secretGrants = sanitizeSecretGrants(input.secretGrants);
-    const profile = mergeBotProfile(projectId, input);
+    // Both the project endpoint and the foreground command can create an independent assistant.
+    // An absent project is not a grant to inspect the first connected computer.
+    const independent = input.roleKind === "specialist" && repoPath === UNBOUND_BOT_REPO;
+    const profile = mergeBotProfile(projectId, input, independent ? { allowedTools: [] } : {});
+    const generation = randomUUID();
     const advisorEnabled = input.advisorEnabled !== false;
     const now = this.now();
 
@@ -239,7 +243,8 @@ export class ProjectBotStore {
       this.db.prepare(
         `INSERT INTO project_bots (project_id, name, repo_path, color, soul_summary, memory_summary, secret_grants_json, advisor_enabled, created_at, updated_at, collaboration_json, generation)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, name, repoPath, color, soulSummary, memorySummary, JSON.stringify(secretGrants), advisorEnabled ? 1 : 0, now, now, JSON.stringify(profile), randomUUID());
+      ).run(projectId, name, repoPath, color, soulSummary, memorySummary, JSON.stringify(secretGrants), advisorEnabled ? 1 : 0, now, now, JSON.stringify(profile), generation);
+      this.collaboration.archives.init(generation);
       if (!this.getActiveProjectId()) {
         this.clearSecretGrants(now, projectId);
         this.db.prepare("INSERT OR REPLACE INTO project_bot_meta (key, value) VALUES (?, ?)").run(META_ACTIVE_PROJECT_KEY, projectId);
@@ -254,12 +259,13 @@ export class ProjectBotStore {
 
   private patchBot(projectId: string, patch: UpdateProjectBotPatch): ProjectBotRecord {
     const cur = this.getBot(projectId);
-    if (!cur) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    if (!cur) throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
     const profile = mergeBotProfile(projectId, patch, cur);
     const nextName = patch.name !== undefined ? patch.name.trim().slice(0, PROJECT_BOT_LIMITS.maxNameChars) : cur.name;
     const nextRepo = patch.repoPath !== undefined ? patch.repoPath.trim().slice(0, PROJECT_BOT_LIMITS.maxRepoPathChars) : cur.repoPath;
     if (!nextName) throw new ProjectBotStoreError(400, "bad_request", "项目名称不能为空");
     if (!nextRepo) throw new ProjectBotStoreError(400, "bad_request", "项目仓库路径不能为空");
+    if (executionChanged(cur, profile)) this.collaboration.fenceBot(projectId);
     // Stop in-flight reads in this transaction. Changing back to the previous name/path
     // must not revive a response from the old scope (including same-millisecond updates).
     if (cur.deviceId !== profile.deviceId || cur.spaceId !== profile.spaceId ||
@@ -304,7 +310,7 @@ export class ProjectBotStore {
   }
 
   listItems(projectId: string, status?: ProjectItemStatus): ProjectItemRecord[] {
-    if (!this.getBot(projectId)) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    if (!this.getBot(projectId)) throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
     const rows = status
       ? (this.db.prepare("SELECT * FROM project_items WHERE project_id = ? AND status = ? ORDER BY updated_at DESC LIMIT ?").all(projectId, status, PROJECT_BOT_LIMITS.maxItemsPerProject) as unknown as ItemDbRow[])
       : (this.db.prepare("SELECT * FROM project_items WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?").all(projectId, PROJECT_BOT_LIMITS.maxItemsPerProject) as unknown as ItemDbRow[]);
@@ -329,7 +335,7 @@ export class ProjectBotStore {
   }
 
   createItem(projectId: string, input: CreateProjectItemInput): ProjectItemRecord {
-    if (!this.getBot(projectId)) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    if (!this.getBot(projectId)) throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
     const title = typeof input.title === "string" ? input.title.trim().slice(0, 160) : "";
     if (!title) throw new ProjectBotStoreError(400, "bad_request", "事项标题不能为空");
     const status: ProjectItemStatus = input.status ?? "needs_you";

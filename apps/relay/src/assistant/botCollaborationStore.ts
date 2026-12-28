@@ -4,7 +4,10 @@ import {
   PROJECT_BOT_LIMITS, type BotHandoffRecord, type BotRoomDetail, type BotRoomKind,
   type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type ProjectItemRecord,
 } from "@herdr-pocket/protocol";
-import { conflict, missing } from "./botCollaborationProfile.ts";
+import { CollabBotImages } from "./collabBotImages.ts";
+import { CollabBotArchives } from "./collabBotArchives.ts";
+import { safeModelError } from "./collabBotModelResolver.ts";
+import { conflict, missing, required } from "./botCollaborationProfile.ts";
 import {
   directReceipt, installRoomSchema, readRoom, DIRECT_ROOM, PUBLIC_HANDOFF, ROOM_OWNER,
   ROOM_QUERY, VISIBLE_HANDOFF, VISIBLE_ROOM,
@@ -31,11 +34,15 @@ function decode<T>(row: unknown): T {
 }
 
 export class BotCollaborationStore {
+  readonly archives: CollabBotArchives;
+  readonly images: CollabBotImages;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
 
   constructor(db: DatabaseSync, now: () => number) {
     this.db = db;
+    this.archives = new CollabBotArchives(db);
+    this.images = new CollabBotImages(db);
     this.now = now;
     this.atomic(() => {
       const columns = new Set(db.prepare("PRAGMA table_info(project_bots)").all().map(r => r.name));
@@ -75,6 +82,8 @@ export class BotCollaborationStore {
           WHERE status IN ('queued','running');
       `);
       installRoomSchema(db);
+      this.archives.install();
+      this.images.install();
     });
   }
 
@@ -119,17 +128,19 @@ export class BotCollaborationStore {
     });
   }
 
-  openDirectRoom(botId: string, byteBudget: number): BotRoomDetail {
+  openDirectRoom(botId: string, byteBudget: number, topic?: { name: string; id?: string }): BotRoomDetail {
     return this.atomic(() => {
+      const topicId = topic ? (topic.id ?? randomUUID()) : "";
+      const title = topic ? required(topic.name, PROJECT_BOT_LIMITS.maxNameChars) : undefined;
       const bot = this.db.prepare("SELECT name,generation FROM project_bots WHERE project_id=?").get(botId);
       if (!bot?.generation) missing("项目成员不存在");
       const current = this.db.prepare(`SELECT room_id FROM bot_rooms WHERE kind='direct'
-        AND owner_scope=${ROOM_OWNER} AND direct_bot_id=? AND bot_generation=?`).get(botId, bot.generation);
+        AND owner_scope=${ROOM_OWNER} AND direct_bot_id=? AND bot_generation=? AND topic_id=?`).get(botId, bot.generation, topicId);
       const id = current ? String(current.room_id) : randomUUID();
       if (!current) {
         const now = this.now();
-        this.db.prepare(`INSERT INTO bot_rooms(room_id,name,lead,mode,created_at,updated_at,kind,owner_scope,direct_bot_id,bot_generation)
-          VALUES(?,?,?,'lead',?,?,'direct',${ROOM_OWNER},?,?)`).run(id, String(bot.name), botId, now, now, botId, bot.generation);
+        this.db.prepare(`INSERT INTO bot_rooms(room_id,name,lead,mode,created_at,updated_at,kind,owner_scope,direct_bot_id,bot_generation,topic_id)
+          VALUES(?,?,?,'lead',?,?,'direct',${ROOM_OWNER},?,?,?)`).run(id, title ?? String(bot.name), botId, now, now, botId, bot.generation, topicId);
         this.db.prepare("INSERT INTO bot_room_members(room_id,bot_id) VALUES(?,?)").run(id, botId);
       }
       const { room, ...page } = this.messagePage(id, {}, byteBudget);
@@ -143,9 +154,11 @@ export class BotCollaborationStore {
     return readRoom(row);
   }
 
-  listRooms(kind: BotRoomKind | "all" = "group"): BotRoomRecord[] {
+  listRooms(kind: BotRoomKind | "all" = "group", botId?: string): BotRoomRecord[] {
     const filter = kind === "all" ? VISIBLE_ROOM : kind === "direct" ? DIRECT_ROOM : "r.kind='group'";
-    return this.db.prepare(ROOM_QUERY + " WHERE " + filter + " ORDER BY r.updated_at DESC,r.rowid DESC").all().map(readRoom);
+    const target = botId === undefined ? "" : " AND r.direct_bot_id=?";
+    return this.db.prepare(ROOM_QUERY + " WHERE (" + filter + ")" + target + " ORDER BY r.updated_at DESC,r.rowid DESC")
+      .all(...(botId === undefined ? [] : [botId])).map(readRoom);
   }
 
   messagePage(roomId: string, cursor: { before?: number; after?: number }, byteBudget: number): BotRoomMessagePage {
@@ -193,7 +206,7 @@ export class BotCollaborationStore {
   }
 
   appendMessage(input: Omit<BotRoomMessage, "messageId" | "createdAt" | "sequence">, requestId?: string): BotRoomMessage {
-    const message = { ...input, sequence: this.nextSequence(input.roomId), messageId: randomUUID(), createdAt: this.now() };
+    const message = this.images.attach({ ...input, sequence: this.nextSequence(input.roomId), messageId: randomUUID(), createdAt: this.now() });
     this.db.prepare("INSERT INTO bot_room_messages(room_id,sequence,request_id,data) VALUES(?,?,?,?)")
       .run(input.roomId, message.sequence, requestId ?? null, JSON.stringify(message));
     return message;
@@ -243,7 +256,21 @@ export class BotCollaborationStore {
     }
   }
 
+  /** Commit the fence with the profile write; engine cancellation follows COMMIT. */
+  fenceBot(id: string): void {
+    for (const run of this.activeHandoffs()) {
+      if (run.toBotId === id || run.fromBotId === id) this.updateHandoff({ ...run, status: "stopped" });
+    }
+    for (const run of this.activeExecutions()) {
+      if (run.projectId === id && !run.agentKey) this.updateExecution({ ...run, status: "stopped" });
+    }
+    this.db.prepare("UPDATE bot_rooms SET run_revision=run_revision+1,updated_at=? WHERE direct_bot_id=?")
+      .run(this.now(), id);
+  }
+
   insertHandoff(run: BotHandoffRecord): void {
+    // A disabled group participant must not roll back the other participants' submissions.
+    if (!run.roomId || this.room(run.roomId)?.kind !== "group") this.archives.reserve(run.toBotId, this.now());
     this.db.prepare(`INSERT INTO bot_handoffs(run_id,request_id,room_id,sequence,sender,target,status,data)
       VALUES(?,?,?,?,?,?,?,?)`).run(run.runId, run.requestId ?? null, run.roomId ?? null,
       run.sequence, run.fromBotId, run.toBotId, run.status, JSON.stringify(run));
@@ -288,7 +315,12 @@ export class BotCollaborationStore {
     }
   }
 
-  updateHandoff(run: BotHandoffRecord): BotHandoffRecord {
+  /** Record the existence of an observed read, never the tool output or any reasoning. */
+  recordProjectRead(runId: string) {
+    this.db.prepare("UPDATE bot_handoffs SET data=json_set(data,'$.readProgress',1) WHERE run_id=? AND status='running'").run(runId);
+  }
+
+  updateHandoff(run: BotHandoffRecord & { readProgress?: number }): BotHandoffRecord {
     return this.atomic(() => {
       const next = { ...run, updatedAt: this.now() };
       const room = run.roomId ? this.room(run.roomId) : undefined;
@@ -300,7 +332,14 @@ export class BotCollaborationStore {
         const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND sequence=?").get(room.roomId, run.sequence);
         if (!row || room.directBotId !== run.toBotId) conflict("直聊目标已变更");
         const receipt = directReceipt(next, decode<BotRoomMessage>(row));
-        if (receipt) this.appendMessage(receipt);
+        const reason = next.status === "failed" && safeModelError(next.error);
+        if (receipt) this.appendMessage({
+          ...receipt, ...(reason && { text: reason, failureReason: reason }),
+          ...(next.status === "answered" && run.readProgress === 1 && { step: "read_project_progress" as const }),
+        });
+      } else if (room && next.status === "failed" && safeModelError(next.error)) {
+        this.appendMessage({ role: "system", roomId: room.roomId, botId: next.toBotId, runId: next.runId,
+          runStatus: "failed", text: next.error!, failureReason: next.error });
       }
       return next;
     });
@@ -322,6 +361,7 @@ export class BotCollaborationStore {
   }
 
   insertExecution(run: BotExecution): void {
+    this.archives.reserve(run.projectId, this.now());
     this.db.prepare("INSERT INTO bot_executions(run_id,project_id,item_id,status,data) VALUES(?,?,?,?,?)")
       .run(run.runId, run.projectId, run.itemId, run.status, JSON.stringify(run));
   }

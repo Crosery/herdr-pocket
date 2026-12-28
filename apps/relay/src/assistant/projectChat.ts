@@ -1,19 +1,24 @@
 import { isDeepStrictEqual } from "node:util";
-import { parseAgentKey, PROJECT_HANDOFF_LEASE_MS, type AssistantItem, type ProjectBotRecord } from "@herdr-pocket/protocol";
+import {
+  parseAgentKey, PROJECT_HANDOFF_LEASE_MS, UNBOUND_BOT_REPO, type AssistantItem, type ProjectBotRecord,
+} from "@herdr-pocket/protocol";
+import { ProjectBotStoreError } from "./botCollaborationProfile.ts";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
 import type { AssistantHost } from "./assistant.ts";
 import type { ProjectBotRuntime } from "./projectBotRuntime.ts";
 import { projectReader } from "./projectProgress.ts";
 import { prepareHandoff, submittedHandoff, type HandoffReview } from "./projectHandoff.ts";
 import { consumeProjectTicket } from "./directOwnerChat.ts";
+import { collabBotOperation } from "./collabBotToolCatalog.ts";
 import { confirmationText, parseProjectRequest, PROJECT_BOT_TOOL, type ProjectAction, type ProjectRequest } from "./projectChatIntent.ts";
-import { ProjectChatRefusal, refuse, verifyProjectBinding, type VerifiedBinding } from "./projectChatBinding.ts";
+import { ProjectChatRefusal, refuse, selectDevice, verifyProjectBinding, type VerifiedBinding } from "./projectChatBinding.ts";
 
 type Stamp = ReturnType<typeof stamp>;
 type Outcome = "verified" | "needs_confirmation" | "cancelled" | "unverified";
 interface Review {
   action: ProjectAction;
   binding?: VerifiedBinding;
+  destination?: Destination;
   handoff?: HandoffReview;
   stamp?: Stamp;
   label: string;
@@ -39,7 +44,7 @@ function stamp(runtime: ProjectBotRuntime, bot: ProjectBotRecord) {
   const store = runtime.store.collaboration;
   const rooms = store.listRooms("all").filter(r => r.memberBotIds.includes(bot.projectId));
   return {
-    bot, generation: store.generation(bot.projectId),
+    bot, generation: store.generation(bot.projectId), revision: store.archives.read(bot.projectId).revision,
     rooms: rooms.map(r => [r.roomId, r.runRevision, r.sequence, r.busy, r.stoppedThroughSequence]),
     items: runtime.listItems(bot.projectId).map(i => [i.itemId, i.status, i.updatedAt]),
     active: runtime.store.getActiveProjectId(),
@@ -61,10 +66,12 @@ function proposal(action: ProjectAction, name: string, binding: VerifiedBinding 
   const review = "如确定，请回复“" + confirmationText(action, name) + "”；回复“取消”可放弃。";
   switch (action.kind) {
     case "handoff": return refuse(stale);
-    case "delete": return "删除" + label(name) + "会移除它的项目事项、直聊及房间成员身份，不能撤销。" + review;
+    case "delete": return "删除" + label(name) + "会移除它的记忆、笔记、巡检、项目事项、所有直聊话题、绑定及房间成员身份，不能撤销。" + review;
+    case "update": return "将" + label(name) + "的设置调整为：" + label(action.summary) + "。" + review;
     case "rename": return "将" + label(name) + "改名为" + label(action.next) + "。" + review;
     case "bind": return "将" + label(name) + "关联到" + scope(binding!) + "，撤销旧绑定及这位助理原有的密钥和转交授权。" + review;
-    case "create": return "为" + scope(binding!) + "创建协作助理" + label(name) + "。" + review;
+    case "create": return (binding ? "为" + scope(binding) : "") + "创建协作助理" + label(name)
+      + (action.specialty ? "，负责" + label(action.specialty) : "") + "。" + review;
   }
 }
 
@@ -89,6 +96,20 @@ function apply(runtime: ProjectBotRuntime, action: ProjectAction, binding?: Veri
     if (runtime.getBot(bot!.projectId)?.name !== action.next) refuse(stale);
     return receipt("已将" + label(bot!.name) + "改名为" + label(action.next) + "。");
   }
+  if (action.kind === "update" && bot) {
+    const { soul, ...patch } = action.patch;
+    if (patch.model && !patch.executionMode) {
+      if (bot.executionMode === "acp") { patch.acpModel = patch.model; delete patch.model; }
+      else if (bot.executionMode !== "cloud") refuse("请同时指定服务商和模型，例如：让协作助理「名字」使用云端「服务商」的「模型」。");
+    }
+    const profile = runtime.store.collaboration.archives.read(bot.projectId);
+    runtime.updateCollabBot(bot.projectId, patch, { revision: profile.revision, ...(soul !== undefined && { soul }) });
+    return receipt("已修改协作助理" + label(bot.name) + "：" + label(action.summary) + "。");
+  }
+  if (action.kind === "create" && !action.space) {
+    const created = runtime.createBot({ name: action.name, specialty: action.specialty, repoPath: UNBOUND_BOT_REPO, roleKind: "specialist", advisorEnabled: false, allowedTools: [] });
+    return receipt("已创建协作助理" + label(created.name) + "，未绑定电脑。");
+  }
   if (!binding) refuse(stale);
   const data = {
     deviceId: binding.deviceId, spaceId: binding.spaceId ?? "", spaceName: binding.spaceName ?? "",
@@ -105,9 +126,28 @@ function apply(runtime: ProjectBotRuntime, action: ProjectAction, binding?: Veri
 
 interface ProjectChatContext {
   runtime: ProjectBotRuntime;
-  host: AssistantHost;
+  host: Pick<AssistantHost, "call" | "agents" | "devices">;
   current: () => boolean;
   reviewRequired: () => boolean;
+}
+
+type Destination = { kind: "cloud"; id: string; label?: string } | { kind: "acp"; id: string; name: string; createdAt: number };
+
+/** Keep the user's selector until approval. A recycled device id or changed label
+ * must not silently change the target of an already presented proposal. */
+function destinationOf(runtime: ProjectBotRuntime, host: ProjectChatContext["host"], action: ProjectAction): Destination | undefined {
+  if (action.kind !== "update") return;
+  const { providerId, acpDeviceId } = action.patch;
+  if (acpDeviceId) {
+    const { id, name, createdAt } = selectDevice(host, acpDeviceId);
+    return { kind: "acp", id, name, createdAt };
+  }
+  if (providerId) {
+    const matches = runtime.collabProviders().filter(p => p.id === providerId || p.label === providerId);
+    if (matches.length > 1) refuse("有多个同名服务商，请指定唯一服务商 ID。");
+    // An explicit id may be configured later. The resolver still fails closed when it is unavailable.
+    return { kind: "cloud", id: matches[0]?.id ?? providerId, label: matches[0]?.label };
+  }
 }
 
 export function projectChatRequest(runtime: ProjectBotRuntime, items: readonly AssistantItem[]) {
@@ -122,14 +162,24 @@ export function projectChatRequest(runtime: ProjectBotRuntime, items: readonly A
 
 /** Foreground native tool. No model chooses a machine, grants confirmation, or
  * generates its arguments. A failed lookup never falls through to a general tool loop. */
-export async function runProjectChat(
+export async function runProjectChat(ctx: ProjectChatContext, turn: { item: AssistantItem; request: ProjectRequest }) {
+  const operation = collabBotOperation(turn.request);
+  const result = await runOwnerRequest(ctx, turn);
+  // Keep the project audit namespace stable while exposing the specific operation to callers.
+  const traceSteps = operation && result.outcome === "verified"
+    ? [{ id: operation.name, title: operation.runningTitle, kind: "project", status: "done" as const }]
+    : undefined;
+  return { ...result, traceSteps, operation: operation && { name: operation.name, runningTitle: operation.runningTitle } };
+}
+
+async function runOwnerRequest(
   { runtime, host, current, reviewRequired }: ProjectChatContext,
   { item, request }: { item: AssistantItem; request: ProjectRequest },
 ) {
   const ticket = consumeProjectTicket(item);
   const prior = reviews.get(runtime);
   reviews.delete(runtime);
-  if (!ticket || !current()) return receipt(untrusted, "unverified");
+  if (!ticket || !current() || !isDeepStrictEqual(parseProjectRequest(ticket.text, !!prior), request)) return receipt(untrusted, "unverified");
   const valid = () => current() && ticket.current();
   const check = () => { if (!valid()) refuse(stale); };
   try {
@@ -138,10 +188,11 @@ export async function runProjectChat(
     if (request.kind === "list") {
       const bots = runtime.listBots().bots;
       return receipt(bots.length ? bots.map(b => label(b.name) + (b.spaceName ? " · " + label(b.spaceName) : "")).join("\n")
-        : "还没有协作助理。告诉我要关联的工作区就能创建。");
+        : "还没有协作助理。告诉我名字就能创建，也可以指定工作区。");
     }
     if (request.kind === "progress") {
       const b = match(runtime, request.name);
+      if (b.enabled === false || b.allowedTools?.includes("read_project_progress") === false) refuse("未启用这位助理的项目进度读取权限。");
       const before = stamp(runtime, b);
       const answer = await projectReader(b, runtime.store, host, valid).read();
       check();
@@ -179,7 +230,9 @@ export async function runProjectChat(
       return receipt("将上一条任务交给" + label(handoff.deviceName) + "上" + project + "空闲会话" + label(handoff.localId) +
         "，可能消耗该会话的额度。回复“" + confirmationText(action, action.name) + "”才会投递，或回复“取消”。", "needs_confirmation");
     }
-    const binding = action.kind === "bind" || action.kind === "create"
+    const destination = destinationOf(runtime, host, action);
+    if (review && !isDeepStrictEqual(destination, review.destination)) refuse(stale);
+    const binding = action.kind === "bind" || (action.kind === "create" && action.space)
       ? await verifyProjectBinding(action, bot, host, check) : undefined;
     check();
     if (review && (review.expires <= Date.now() || !isDeepStrictEqual(binding, review.binding))) refuse(stale);
@@ -188,14 +241,18 @@ export async function runProjectChat(
       if (bot && !isDeepStrictEqual(stamp(runtime, match(runtime, action.name)), before)) refuse(stale);
       const repeat = duplicate(runtime, action, binding, bot);
       if (repeat) return receipt(repeat, "unverified");
-      if (!review && (action.kind === "delete" || action.kind === "bind" || reviewRequired() || !ticket.canWriteWithoutReview)) {
-        reviews.set(runtime, { action, binding, stamp: before, label: name, actor: ticket.actor, digest: ticket.digest,
+      if (!review && (action.kind === "delete" || action.kind === "bind" || (action.kind === "update" && action.patch.executionMode !== undefined) || reviewRequired() || !ticket.canWriteWithoutReview)) {
+        reviews.set(runtime, { action, binding, destination, stamp: before, label: name, actor: ticket.actor, digest: ticket.digest,
           request: item, expires: Date.now() + ASSISTANT_ACTION_TTL_MS });
         return receipt(proposal(action, name, binding), "needs_confirmation");
+      }
+      if (action.kind === "update" && destination) {
+        const key = destination.kind === "acp" ? "acpDeviceId" : "providerId";
+        return apply(runtime, { ...action, patch: { ...action.patch, [key]: destination.id } }, binding, bot);
       }
       return apply(runtime, action, binding, bot);
     });
   } catch (e) {
-    return receipt(e instanceof ProjectChatRefusal ? e.message : "暂时无法核实项目状态，请检查电脑连接与绑定后重试。", "unverified");
+    return receipt(e instanceof ProjectChatRefusal || e instanceof ProjectBotStoreError ? e.message : "暂时无法核实项目状态，请检查电脑连接与绑定后重试。", "unverified");
   }
 }

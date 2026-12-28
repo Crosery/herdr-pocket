@@ -192,7 +192,7 @@ import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemet
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
 import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
 import { AcpDeviceRouter, AcpRouteFailure, discoverAcpDefault, sameAcpOwner } from "./acpDeviceRouter.ts";
-import { createAcpBackedLlm } from "./acpLlmBridge.ts";
+import { createAcpBackedLlm, type AcpBackedLlmDeps } from "./acpLlmBridge.ts";
 import { refreshLiveAssistantSourceDevice } from "./sourceDevice.ts";
 import { ChannelIngressCoalescer } from "./channelCoalescer.ts";
 import {
@@ -254,6 +254,7 @@ import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { desktopDestination, checkDesktopHost, desktopDecision } from "./computerUseTarget.ts";
 import { ASSISTANT_CU_AGENT_KEY, computerUseRecovery, describeOpenCuHost } from "./computerUse.ts";
 import { ProjectBotRuntime } from "./projectBotRuntime.ts";
+import { collabModels, type CollabTargets } from "./collabBotCrudTools.ts";
 import { handleProjectBotRoutes, type ProjectBotRouteDeps } from "./projectBotRoutes.ts";
 import {
   createDeltaBuffer,
@@ -312,7 +313,7 @@ import {
 import { isDynamicConnectorToolName, resolveDynamicConnectorToolDefs, type ConnectorSetupFlow } from "./connectorSetupFlow.ts";
 import type { ConnectorReadyEvent } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
-import { evaluateToolSafetyBoundaryForTurn, createLlmSubagentRunner, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
+import { evaluateToolSafetyBoundaryForTurn, createFiveLayerRuntime, executeFiveLayerTool, FIVE_LAYER_TOOL_DEFS, type FiveLayerRuntime } from "./fiveLayerTools.ts";
 import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
@@ -394,6 +395,7 @@ export interface AssistantHost {
 
 export interface AssistantOptions {
   store: Store;
+  collabTargets?: CollabTargets;
   sealer?: Sealer;
   host: AssistantHost;
   /** Shared sealed calendar & sources workspace store. */
@@ -795,10 +797,11 @@ export class Assistant {
   private executionMode: AssistantExecutionMode;
   private autoFailover: boolean;
   private acpConfig?: AssistantAcpConfig;
-  private readonly acpStreams = new Map<
-    string,
-    { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }
-  >();
+  private readonly acpStreams = new Map<string, { deviceId: string; onEvent: (ev: AcpPromptStreamEvent) => void }>();
+  private readonly registerAcpStream: NonNullable<AcpBackedLlmDeps["registerStream"]> = (streamId, deviceId, onEvent) => {
+    this.acpStreams.set(streamId, { deviceId, onEvent });
+    return () => { this.acpStreams.delete(streamId); };
+  };
   private readonly statefulAcpSessions = new Set<string>();
   /** Set when user explicitly switches ACP engine/model/mode so the next prompt clears stale hostd cooldown. */
   private acpCooldownResetPending = false;
@@ -858,12 +861,16 @@ export class Assistant {
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
+    const owner = { host: this.host, items: () => this.items };
     this.projectBots = new ProjectBotRuntime({
       store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm,
-      collaboration: { host: this.host, items: () => this.items, publishAnswer: item => this.put(item),
+      collaboration: { ...owner, publishAnswer: item => this.put(item),
         onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
-        runner: createLlmSubagentRunner(() => this.subLlm ?? this.llm, this.fiveLayer.vault) },
+        models: collabModels(this.host, { ...opts.collabTargets, vault: this.fiveLayer.vault, registerStream: this.registerAcpStream,
+          main: () => this.executionMode === "acp" && this.acpConfig?.harness
+            ? { acp: this.acpConfig, host: this.resolveAcpHostDevice() } : { llm: this.llm ?? this.subLlm } }) },
     });
+    this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -1187,14 +1194,7 @@ export class Assistant {
       callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
       callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
         this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
-      registerStream: opts?.lightweight
-        ? undefined
-        : (streamId, deviceId, onEvent) => {
-            this.acpStreams.set(streamId, { deviceId, onEvent });
-            return () => {
-              this.acpStreams.delete(streamId);
-            };
-          },
+      registerStream: opts?.lightweight ? undefined : this.registerAcpStream,
       hasStatefulSession: opts?.lightweight
         ? undefined
         : (deviceId, sk, harness) => this.statefulAcpSessions.has(`${deviceId}:${sk}:${harness}`),
@@ -3405,7 +3405,7 @@ export class Assistant {
         const result = await runProjectChat({ runtime: this.projectBots, host: this.host,
           current: () => !mailboxEntryId && current(), reviewRequired: () => this.confirmMode() === "always" }, project);
         if (!current()) return;
-        this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text" });
+        this.put({ id: draftId, ts: this.now(), role: "assistant", text: result.text, via: "text", traceSteps: result.traceSteps });
         this.event({ kind: "assistant.tool", msg: result.tool + ": " + result.outcome, data: { outcome: result.outcome, ms: Date.now() - t0 } });
         return;
       }

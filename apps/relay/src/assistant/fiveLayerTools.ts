@@ -17,6 +17,8 @@ import type {
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import type { Sealer } from "./configstore.ts";
+import { CollabBotCrudScope } from "./collabBotCrudTools.ts";
+import { COLLAB_BOT_TOOL_NAMES, COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
 import { EventHooksStore } from "./eventHooks.ts";
 import type { Llm, ToolDef } from "./llm.ts";
 import { directProgress, projectReadTools, resolveProjectRead } from "./projectProgress.ts";
@@ -46,7 +48,7 @@ const OBJ = (properties: Record<string, unknown>, required?: string[]): Record<s
   required?.length ? { type: "object", properties, required } : { type: "object", properties };
 
 export const FIVE_LAYER_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "assistant_service_list",
+  "assistant_service_list", "collab_bot_list",
   "assistant_service_logs",
   "subagent_status",
   "subagent_collect",
@@ -59,6 +61,8 @@ export const FIVE_LAYER_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 export const FIVE_LAYER_TOOL_DEFS: readonly ToolDef[] = [
+  // The catalog describes capabilities, not authorization. Execution consumes a paired owner ticket.
+  ...COLLAB_BOT_TOOLS.map(({ name, description, input_schema }) => ({ name, description, input_schema })),
   // Layer 1: Host Managed Background Services
   {
     name: "assistant_service_list",
@@ -212,7 +216,7 @@ export const FIVE_LAYER_TOOL_DEFS: readonly ToolDef[] = [
   },
 ];
 
-export const FIVE_LAYER_TOOL_NAMES: ReadonlySet<string> = new Set(FIVE_LAYER_TOOL_DEFS.map((t) => t.name));
+export const FIVE_LAYER_TOOL_NAMES: ReadonlySet<string> = new Set(FIVE_LAYER_TOOL_DEFS.map(t => t.name));
 
 /** Real LLM-backed sub-agent runner (respects `AbortSignal`, scrubs vault secrets, never fabricates fake output). */
 export function createLlmSubagentRunner(
@@ -278,6 +282,7 @@ export function createLlmSubagentRunner(
 }
 
 export interface FiveLayerRuntime {
+  readonly collabBots?: CollabBotCrudScope;
   readonly subagents: AssistantSubagentEngine;
   readonly skills: SkillPlaybookRegistry;
   readonly eventHooks: EventHooksStore;
@@ -325,8 +330,9 @@ export function createFiveLayerRuntime(opts: CreateFiveLayerRuntimeOptions): Fiv
     { getLastRunDateKey: () => structuredMemory.getLastConsolidationDateKey() },
   );
 
+  const collabBots = new CollabBotCrudScope();
   return {
-    subagents,
+    subagents, collabBots,
     skills,
     eventHooks,
     structuredMemory,
@@ -335,7 +341,7 @@ export function createFiveLayerRuntime(opts: CreateFiveLayerRuntimeOptions): Fiv
     maybeRunNightlyConsolidation(nowMs: number): void {
       try { nightlyScheduler.tick(nowMs); } catch { /* silent background maintenance */ }
     },
-    close(): void { subagents.close(); },
+    close(): void { collabBots.close(); subagents.close(); },
   };
 }
 
@@ -399,6 +405,10 @@ export async function executeFiveLayerTool(
     name,
     rawInput,
     async (args) => {
+      if (COLLAB_BOT_TOOL_NAMES.has(name)) {
+        return await runtime.collabBots?.execute(name, args, deps.askFirst)
+          ?? { out: JSON.stringify({ error: "请由已配对的机主直接说明操作和目标，未更改任何助理。" }) };
+      }
       switch (name) {
         case "assistant_service_list": {
           const devId = deps.resolveHostDeviceId(args.device);
