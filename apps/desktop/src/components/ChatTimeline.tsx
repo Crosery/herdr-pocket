@@ -38,6 +38,7 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
+import { isActivityGroupTurnWorking, resolveActivityGroupActive, resolveActivityGroupInitialOpen, resolveNextActivityGroupOpen } from "../lib/activityGroupOpenState";
 import { createMediaProbe } from "../lib/chatImageBoundary";
 import {
   extractImageTargets,
@@ -1933,50 +1934,43 @@ const ToolStepItem = memo(function ToolStepItem({
 
 /** Group related activities under a compact, borderless work log header. */
 const ActivityGroupItem = memo(function ActivityGroupItem({
-  row,
-  isWorking = false,
-  turnActive = true,
-  isVisible = true,
-  scopeKey,
-  freshLiveIds,
-  activeQuestionCallId,
-  subsByCall,
-  agentKey,
-  deviceId,
-  cwd,
-  onOpenSub,
-  onOpenSubAside,
-  onOpenFile,
+  row, isWorking = false, isLiveTail, turnActive = true, isVisible = true,
+  scopeKey, freshLiveIds, activeQuestionCallId, subsByCall, agentKey, deviceId, cwd,
+  onOpenSub, onOpenSubAside, onOpenFile,
 }: {
   row: Extract<ChatRow, { kind: "activity_group" }>;
-  isWorking?: boolean;
-  turnActive?: boolean;
-  isVisible?: boolean;
-  scopeKey?: string;
-  freshLiveIds?: ReadonlySet<string>;
-  activeQuestionCallId?: string | null;
-  subsByCall: Map<string, SubSession>;
-  agentKey?: string;
-  deviceId?: string;
-  cwd?: string;
-  onOpenSub?: (sub: SubSession) => void;
-  onOpenSubAside?: (sub: SubSession) => void;
-  onOpenFile?: (target: string) => void;
+  isWorking?: boolean; isLiveTail?: boolean; turnActive?: boolean; isVisible?: boolean;
+  scopeKey?: string; freshLiveIds?: ReadonlySet<string>; activeQuestionCallId?: string | null;
+  subsByCall: Map<string, SubSession>; agentKey?: string; deviceId?: string; cwd?: string;
+  onOpenSub?: (sub: SubSession) => void; onOpenSubAside?: (sub: SubSession) => void; onOpenFile?: (target: string) => void;
 }) {
   const traceStyle = useCompactTraceStyle();
+  const liveTail = isLiveTail ?? isWorking;
+  const hasFollowingAssistant = Boolean(row.hasFollowingAssistant);
+  const turnWorking = isActivityGroupTurnWorking({ turnActive, isLiveTail: liveTail, hasFollowingAssistant });
   const groupStreamingThinking = Boolean(
     turnActive && (row.streamingThinking || (isWorking && !row.activeStep && row.entries.length > 0 && row.entries[row.entries.length - 1]?.kind === "thinking")),
   );
-  const groupActive = Boolean(turnActive && (row.running || groupStreamingThinking));
+  const groupActive = resolveActivityGroupActive({
+    turnActive, isLiveTail: liveTail, rowRunning: Boolean(row.running), groupStreamingThinking, hasFollowingAssistant,
+  });
   const hasPromotedOpenThought = row.entries.some(
     (en) => en.kind === "thinking" && readThinkingToggleChoice(agentKey, en.id) === true,
   );
-  const [open, setOpen] = useState(() => Boolean(groupActive || row.defaultOpen || hasPromotedOpenThought));
+  const [open, setOpen] = useState(() =>
+    resolveActivityGroupInitialOpen({
+      groupActive, turnActive, isWorking: liveTail, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant, hasPromotedOpenThought,
+    }),
+  );
   const userToggledRef = useRef(hasPromotedOpenThought);
   useEffect(() => {
-    if (userToggledRef.current) return;
-    setOpen(Boolean(groupActive || row.defaultOpen));
-  }, [groupActive, row.defaultOpen]);
+    setOpen((prev) =>
+      resolveNextActivityGroupOpen({
+        prevOpen: prev, userToggled: userToggledRef.current, groupActive, turnActive, isWorking: liveTail,
+        defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant,
+      }),
+    );
+  }, [groupActive, turnActive, liveTail, row.defaultOpen, hasFollowingAssistant]);
   const [showAll, setShowAll] = useState(false);
 
   const visibleEntries = useMemo(() => {
@@ -2052,6 +2046,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         mode={traceStyle}
         row={row}
         groupActive={groupActive}
+        turnWorking={turnWorking}
         isVisible={isVisible}
         onOpenFile={onOpenFile}
         renderThinkingBody={(text, isStreaming) => (
@@ -2969,6 +2964,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isWorking={isTail && isVisible}
+                isLiveTail={isTail}
                 turnActive={effectiveWorking}
                 isVisible={isVisible}
                 scopeKey={scopePrefix}

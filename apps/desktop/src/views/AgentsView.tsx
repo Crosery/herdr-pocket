@@ -58,6 +58,7 @@ import {
   type PaneFindOptions,
 } from "../lib/paneFind";
 import { searchChatEvents, resolveInitialChatMatchIndex } from "../lib/chatSearch";
+import { fetchOlderHistoryPageWithRetry } from "../lib/olderHistoryResilience";
 import {
   buildAskQuestionDeck, buildChoiceSelectKeys, createChoiceReader,
   findOpenQuestionToolCallWithId, isQuestionToolName,
@@ -3281,43 +3282,35 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const isAutoFill = Boolean(opts?.autoFill);
     // A later return-to-bottom must win over a slow page response.
     if (!isAutoFill) {
-      historyInputRef.current = false;
-      stickRef.current = false;
-      setAtBottom(false);
+      historyInputRef.current = false; stickRef.current = false; setAtBottom(false);
       if (chatScrollRef.current) syncReadingPosition(chatScrollRef.current, true);
     }
-    const reqEpoch = sessionEpochRef.current;
-    const reqAgentKey = agent.key;
-    const reqSessionKey =
-      eventsOwnerRef.current.sessionKey ?? sessionTrackRef.current.sessionKey ?? agent.sessionKey ?? null;
-    setLoadingOlder(true);
-    setLoadOlderError(false);
+    const reqEpoch = sessionEpochRef.current, reqAgentKey = agent.key;
+    const reqSessionKey = eventsOwnerRef.current.sessionKey ?? sessionTrackRef.current.sessionKey ?? agent.sessionKey ?? null;
+    setLoadingOlder(true); setLoadOlderError(false);
+    let accumulated: ConvEvent[] = [];
     try {
       const pageLimit = isAutoFill ? 300 : 200;
       const maxBurstPages = isAutoFill ? 4 : 1;
       let curCursor: string | null = startCursor;
       let latestOwner = eventsOwnerRef.current;
-      let accumulated: ConvEvent[] = [];
 
       for (let page = 0; page < maxBurstPages && curCursor; page += 1) {
-        const res = await rpcCall(agent.deviceId, "session.events", {
-          agent: agent.key,
-          before: curCursor,
-          limit: pageLimit,
-        });
-        if (reqEpoch !== sessionEpochRef.current) return;
+        const reqCursor = curCursor;
+        const fetched = typeof fetchOlderHistoryPageWithRetry === "function"
+          ? await fetchOlderHistoryPageWithRetry({
+              isAutoFill,
+              isStale: () => reqEpoch !== sessionEpochRef.current,
+              fetchPage: (limit) => rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit }),
+            })
+          : { stale: false as const, result: await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit: pageLimit }) };
+        if (fetched.stale || reqEpoch !== sessionEpochRef.current) return;
+        const res = fetched.result;
         const verdict = reconcileSessionEventsBatch({
-          kind: "older",
-          prevEvents: [],
-          owner: latestOwner,
-          track: sessionTrackRef.current,
-          requestAgentKey: reqAgentKey,
-          requestSessionKey: reqSessionKey,
-          responseSessionKey: res.sessionKey,
-          responseEvents: res.events,
-          more: res.more,
-          nextBefore: res.nextBefore,
-          beforeCursor: curCursor,
+          kind: "older", prevEvents: [], owner: latestOwner, track: sessionTrackRef.current,
+          requestAgentKey: reqAgentKey, requestSessionKey: reqSessionKey,
+          responseSessionKey: res.sessionKey, responseEvents: res.events,
+          more: res.more, nextBefore: res.nextBefore, beforeCursor: curCursor,
         });
         if (verdict.action === "discard") return;
         latestOwner = verdict.nextOwner;
@@ -3329,26 +3322,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
             : res.events;
           // Flush each page incrementally so autoFill fills the viewport immediately.
-          const pageEvents = res.events;
-          const committedSessionKey = latestOwner.sessionKey;
+          const pageEvents = res.events, committedSessionKey = latestOwner.sessionKey;
           setEventsState((prev) => advanceChatThread(prev, committedSessionKey, pageEvents, "older"));
         }
-        olderCursorRef.current = curCursor;
-        setOlderCursor(curCursor);
+        olderCursorRef.current = curCursor; setOlderCursor(curCursor);
         if (res.events.length === 0) break;
-        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) {
-          break;
-        }
+        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) break;
       }
     } catch (e) {
+      if (isAutoFill && accumulated.length > 0) return;
       if (reqEpoch === sessionEpochRef.current && sessionTrackRef.current.agentKey === reqAgentKey && (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)) {
         if (typeof isSessionEventsGoneError === "function" && isSessionEventsGoneError(e) && reqSessionKey && typeof goneSessionRef !== "undefined" && typeof invalidateCachedSession === "function") { goneSessionRef.current = `${reqAgentKey}\0${reqSessionKey}`; invalidateCachedSession(reqAgentKey, reqSessionKey); }
         setLoadOlderError(true); toast((e as Error).message, true);
       }
     } finally {
       if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
-        inFlightCursorRef.current = null;
-        setLoadingOlder(false);
+        inFlightCursorRef.current = null; setLoadingOlder(false);
       }
     }
   }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, olderCursor, syncReadingPosition, toast]);
