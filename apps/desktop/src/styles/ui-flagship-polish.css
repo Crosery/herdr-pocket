@@ -97,6 +97,36 @@
   border-radius: 7px;
 }
 
+/* Narrow auto-collapsed sidebar (!canToggle): keep search button centered so top-left 48x42 rail cell is never empty. */
+.v3.collapsed .v3-brand.is-solo-search .v3-brand-search {
+  display: grid;
+}
+
+/* Narrow split pane header zero-overlap guard: keep pane title readable and prevent right-side badges spilling left. */
+.v3-pane-head > .v3-pane-name {
+  flex: 1 1 56px;
+  min-width: 48px;
+}
+
+.v3-pane-head > .v3-pane-right {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+@container panehead (max-width: 500px) {
+  .v3-pane-head .v3-pane-quota-chip,
+  .v3-pane-head .port-pill-extra {
+    display: none;
+  }
+}
+
+/* Split work mode quota alert dock: anchor cleanly above bottom status bar so it never collides with portal chips or PiP windows. */
+.pk-quota-alert-dock.is-work.is-split {
+  top: auto;
+  bottom: 34px;
+}
+
 /* ---------------------------------------------------------------------------
  * T-036-1: Centered bottom frosted Toast HUD (never covers left sidebar)
  * --------------------------------------------------------------------------- */
