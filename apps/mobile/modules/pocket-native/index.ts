@@ -88,8 +88,26 @@ export interface EnrolledVoiceprint {
 
 export interface PocketRtcEvent {
   id: string;
-  kind: "local" | "candidate" | "complete" | "text" | "binary" | "sent" | "closed";
+  kind:
+    | "local"
+    | "candidate"
+    | "complete"
+    | "text"
+    | "binary"
+    | "sent"
+    | "buffered"
+    | "closed"
+    | "ch_open"
+    | "ch_text"
+    | "ch_binary"
+    | "ch_sent"
+    | "ch_buffered"
+    | "ch_closed";
   data: string;
+  /** Dynamic channel identifier for `ch_*` events (`hp-get` / `hp-put`). */
+  ch?: string;
+  /** Current native SCTP `bufferedAmount` reported alongside `ch_sent` / `ch_buffered`. */
+  buffered?: number;
 }
 
 /**
@@ -105,6 +123,20 @@ interface PocketNativeModule {
   rtcSend?(id: string, text: string): void;
   rtcClose?(id: string): void;
   rtcConsumed?(id: string, count: number): void;
+  /** Dynamic ordered binary DataChannels (`hp-get` / `hp-put`); absent on older native binaries. */
+  readonly supportsRtcChannels?: boolean;
+  rtcOpenChannel?(id: string, chId: string, label: string, ordered: boolean): void;
+  rtcSendChannel?(id: string, chId: string, data: string, binary: boolean): void;
+  rtcCloseChannel?(id: string, chId: string): void;
+  rtcChannelConsumed?(id: string, chId: string, count: number): void;
+  rtcStats?(id: string): Promise<{
+    localCandidateType?: string;
+    remoteCandidateType?: string;
+    localIp?: string;
+    remoteIp?: string;
+    iceRttMs?: number;
+    udpLossRate?: number;
+  } | null>;
   addListener(event: "onRtc", fn: (event: PocketRtcEvent) => void): EventSubscription;
   readonly supportsHtmlPreview?: boolean;
   /** Native ImageIO + CAKeyframeAnimation animated WebP/GIF/APNG view on iOS. */

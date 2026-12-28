@@ -30,6 +30,14 @@ import {
 } from "@herdr-pocket/protocol";
 import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 import {
+  runMobileWebRtcBurstProbe,
+  type MobileRtcGetFileOptions,
+  type MobileRtcGetFileRequest,
+  type MobileRtcGetFileResult,
+  type MobileRtcPutFileOptions,
+  type MobileRtcPutFileSource,
+} from "./mobileRtcFileTransfer.ts";
+import {
   computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink,
   evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory,
   registerActiveMobileDirectLink, unregisterActiveMobileDirectLink,
@@ -232,32 +240,10 @@ export const MOBILE_WEBRTC_BURST_PROBE_PERCENTILE = 0.95;
  * rather than WebRTC transport congestion (matches Desktop `WEBRTC_LONG_SERVER_METHODS`).
  */
 export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
-  "agent.create",
-  "tools.update",
-  "sessions.resume",
-  "cu.act",
-  "cu.install",
-  "cu.setup",
-  "cu.doctor",
-  "session.events",
-  "session.children",
-  "sessions.list",
-  "sessions.search",
-  "sessions.read",
-  "sessions.usage",
-  "agent.usage",
-  "agent.runtime",
-  "host.metrics", "host.quotas",
-  "host.usage",
-  "agent.models",
-  "agent.commands",
-  "spaces.list",
-  "portal.frame",
-  "files.read",
-  "files.readChunk",
-  "git.status",
-  "git.diff",
-  "git.log",
+  "agent.create", "tools.update", "sessions.resume", "cu.act", "cu.install", "cu.setup", "cu.doctor",
+  "session.events", "session.children", "sessions.list", "sessions.search", "sessions.read", "sessions.usage",
+  "agent.usage", "agent.runtime", "host.metrics", "host.quotas", "host.usage", "agent.models", "agent.commands",
+  "spaces.list", "portal.frame", "files.read", "files.readChunk", "git.status", "git.diff", "git.log",
 ]);
 
 /** Wall-clock timer overrun threshold indicating OS lockscreen/background timer suspension (matches Desktop direct.ts). */
@@ -293,6 +279,7 @@ export interface MobileWebRtcBurstProbeResult {
   proxyHairpin?: boolean;
   hairpinReason?: WebRtcProxyHairpinReason;
   samples: number[];
+  transientJitterRecovered?: boolean;
 }
 
 export interface DirectRpcTimeoutInput {
@@ -614,65 +601,72 @@ export class DirectLink {
     });
   }
 
+  /** True when this WebRTC link supports dynamic ordered file channels (`hp-get` / `hp-put`). */
+  get supportsRtcFileTransfer(): boolean {
+    return this.open && this.kind === "webrtc-p2p" && Boolean(this.rtc?.supportsFileTransfer);
+  }
+
   /**
-   * Runs a 3-packet burst ping probe before enabling/rehoming onto a WebRTC link.
-   * Rejects links with loss > 2% or p95 RTT exceeding the interactive threshold vs `relayRttMs`.
+   * File-transfer degradation gate: blocks proxy hairpins, burst-probe failure, active timeouts,
+   * and >2% loss, while keeping healthy domestic P2P eligible even when Relay RTT is very low.
    */
-  async runBurstHealthProbe(
-    relayRttMs?: number | null,
-    count = MOBILE_WEBRTC_BURST_PROBE_COUNT,
-  ): Promise<MobileWebRtcBurstProbeResult> {
-    if (this.kind !== "webrtc-p2p") {
-      return { ok: this.open, lossRate: 0, p95Ms: this.rttMs, transportFailed: !this.open, samples: [] };
-    }
-    if (!this.open) {
-      this.burstProbeFailed = true;
-      return { ok: false, lossRate: 1, p95Ms: null, transportFailed: true, samples: [] };
-    }
-    // Avoid duplicate background init ping racing the explicit burst probe.
-    if (this.initPingTimer) {
-      clearTimeout(this.initPingTimer);
-      this.initPingTimer = null;
-    }
+  isDegradedForFileTransfer(relayRttMs?: number | null): boolean {
+    if (!this.open) return true;
+    if (this.kind !== "webrtc-p2p") return this.consecutiveTimeouts > 0;
+    const now = Date.now();
+    const resolvedRelayRtt = relayRttMs !== undefined ? relayRttMs : this.handlers.getRelayRttMs?.();
+    if (this.consecutiveTimeouts > 0 || this.burstProbeFailed || this.getProxyHairpinVerdict(resolvedRelayRtt).isHairpin) return true;
+    return this.udpLossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD && (this.lastHighLossAt === 0 || now - this.lastHighLossAt < MOBILE_WEBRTC_SLOW_DECAY_MS);
+  }
+
+  /** Downloads a file or byte range directly over WebRTC (`hp-get`); returns `null` when unavailable. */
+  async getFile(req: MobileRtcGetFileRequest, opts?: MobileRtcGetFileOptions): Promise<MobileRtcGetFileResult | null> {
+    if (!this.supportsRtcFileTransfer || !this.rtc || this.isDegradedForFileTransfer()) return null;
+    return this.rtc.getFile(req, opts);
+  }
+
+  /** Uploads a file directly over WebRTC (`hp-put`); returns `false` when unavailable or failed. */
+  async putFile(token: string, source: MobileRtcPutFileSource, opts?: MobileRtcPutFileOptions): Promise<boolean> {
+    if (!this.supportsRtcFileTransfer || !this.rtc || this.isDegradedForFileTransfer()) return false;
+    return this.rtc.putFile(token, source, opts);
+  }
+
+  /**
+   * Runs a jitter-tolerant burst ping probe before enabling/rehoming onto a WebRTC link.
+   * Forgives a single isolated jitter miss when confirmed by a clean follow-up ping, while
+   * rejecting persistent loss (> 2%), proxy hairpins, or degraded p95 RTT vs `relayRttMs`.
+   */
+  async runBurstHealthProbe(relayRttMs?: number | null, count = MOBILE_WEBRTC_BURST_PROBE_COUNT): Promise<MobileWebRtcBurstProbeResult> {
+    if (this.kind !== "webrtc-p2p") return { ok: this.open, lossRate: 0, p95Ms: this.rttMs, transportFailed: !this.open, samples: [] };
+    if (!this.open) { this.burstProbeFailed = true; return { ok: false, lossRate: 1, p95Ms: null, transportFailed: true, samples: [] }; }
+    if (this.initPingTimer) { clearTimeout(this.initPingTimer); this.initPingTimer = null; }
     const probeTimeoutMs = computeMobileBurstProbeTimeoutMs(relayRttMs);
-    const samples: number[] = [];
-    let failed = 0;
-    this.burstProbeInFlight = true;
-    try {
-      for (let i = 0; i < count; i += 1) {
-        if (!this.open) { failed += count - i; break; }
-        const rtt = await this.measureRtt(probeTimeoutMs);
-        if (rtt === null) { failed += 1; break; }
-        samples.push(rtt);
-      }
-      await this.sampleWebRtcStats();
-    } finally {
-      this.burstProbeInFlight = false;
-    }
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p95Ms = sorted.length > 0 ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * MOBILE_WEBRTC_BURST_PROBE_PERCENTILE) - 1)]! : null;
-    const pingLoss = count > 0 ? failed / count : 1;
-    const lossRate = Math.max(this.udpLossRate, pingLoss);
-    const hairpin = this.getProxyHairpinVerdict(relayRttMs);
-    if (hairpin.isHairpin) {
-      const reason = hairpin.reason ?? "far_slower_than_relay";
-      this.proxyHairpinReason = reason;
-      this.burstProbeFailed = true;
-      this.notifyDegradedOnce(`proxy-hairpin:${reason}`);
-      return { ok: false, lossRate, p95Ms, transportFailed: true, portalEligible: false, proxyHairpin: true, hairpinReason: reason, samples };
-    }
     const thresholdMs = computeMobileInteractiveRttThresholdMs(relayRttMs);
-    const transportFailed = !this.open || failed > 0 || p95Ms === null || lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD;
-    const highRtt = p95Ms !== null && p95Ms > thresholdMs;
-    const portalEligible = !transportFailed && this.canHostStream("portal", relayRttMs);
-    const ok = !transportFailed && !highRtt && !this.isDegradedForInteractive(relayRttMs);
-    if (!ok && (transportFailed || !portalEligible)) {
-      this.burstProbeFailed = true;
-      if (lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) { this.udpLossRate = lossRate; this.lastHighLossAt = Date.now(); }
-      this.notifyDegradedOnce(`burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`);
-      return { ok: false, lossRate, p95Ms, transportFailed: true, portalEligible: false, samples };
+    this.burstProbeInFlight = true;
+    let outcome: MobileWebRtcBurstProbeResult;
+    try {
+      outcome = await runMobileWebRtcBurstProbe({
+        count, probeTimeoutMs, relayRttMs, thresholdMs,
+        lossDegradeThreshold: MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD, percentile: MOBILE_WEBRTC_BURST_PROBE_PERCENTILE,
+        isOpen: () => this.open, measureRtt: (ms) => this.measureRtt(ms), sampleWebRtcStats: () => this.sampleWebRtcStats(),
+        getUdpLossRate: () => this.udpLossRate, getProxyHairpinVerdict: () => this.getProxyHairpinVerdict(relayRttMs),
+        canHostPortal: () => this.canHostStream("portal", relayRttMs), isDegradedForInteractive: () => this.isDegradedForInteractive(relayRttMs),
+        onTransientSpikeNormalized: (medianMs) => { this.rttMs = medianMs; this.rollingAppRttMs = medianMs; },
+      });
+    } finally { this.burstProbeInFlight = false; }
+    if (outcome.proxyHairpin) {
+      const reason = outcome.hairpinReason ?? "far_slower_than_relay";
+      this.proxyHairpinReason = reason; this.burstProbeFailed = true;
+      this.notifyDegradedOnce(`proxy-hairpin:${reason}`);
+      return outcome;
     }
-    return { ok, lossRate, p95Ms, transportFailed: false, portalEligible, samples };
+    if (!outcome.ok && (outcome.transportFailed || !outcome.portalEligible)) {
+      this.burstProbeFailed = true;
+      if (outcome.lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) { this.udpLossRate = outcome.lossRate; this.lastHighLossAt = Date.now(); }
+      this.notifyDegradedOnce(`burst-probe-failed(loss=${(outcome.lossRate * 100).toFixed(1)}%,p95=${outcome.p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`);
+      return { ...outcome, ok: false, transportFailed: true, portalEligible: false };
+    }
+    return outcome;
   }
 
   /** Marks this direct link as stall-evicted and tears it down so SocketLink applies stall backoff. */

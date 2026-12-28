@@ -99,6 +99,14 @@ export interface MobileLargeUploadDeps {
     onProgress: (sent: number, total: number) => void,
     signal?: AbortSignal,
   ) => Promise<DirectFileUploadResult>;
+  rtcPutFile?: (
+    deviceId: string,
+    directToken: string,
+    file: MobileLargeFileSource,
+    onProgress: (sent: number, total: number) => void,
+    signal?: AbortSignal,
+  ) => Promise<boolean>;
+  hasDirectRtc?: (deviceId: string) => boolean;
   getDirectEndpoint?: (deviceId: string) => { addr: string; port: number } | null;
   ensureDirectLink?: (deviceId: string) => void;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -406,8 +414,10 @@ export async function uploadMobileLargeFile(
   const traceId = createFileTraceId("up");
   const cleanMime = sanitizeUploadMime(file.mime);
   const fileName = file.name.trim() || "file";
-  const hasDirectStart = Boolean(deps.getDirectEndpoint?.(deviceId));
-  let activeRoute: FileTransferRoute = hasDirectStart ? "http-p2p" : "relay-rpc";
+  const hasLanStart = Boolean(deps.getDirectEndpoint?.(deviceId));
+  const hasRtcStart = Boolean(deps.hasDirectRtc?.(deviceId));
+  const hasDirectStart = hasLanStart || hasRtcStart;
+  let activeRoute: FileTransferRoute = hasLanStart ? "http-p2p" : hasRtcStart ? "webrtc" : "relay-rpc";
   let uploadedBytes = 0;
   let lastPct = 0;
   let retries = 0;
@@ -539,6 +549,44 @@ export async function uploadMobileLargeFile(
             }),
           );
         }
+      }
+    }
+
+    if (!uploadedDirect && begin.directToken && deps.rtcPutFile && (!deps.hasDirectRtc || deps.hasDirectRtc(deviceId))) {
+      if (signal?.aborted) throw new MobileUploadCancelledError();
+      activeRoute = "webrtc";
+      activeMode = "direct";
+      emitProgress(0, 0, "direct");
+      const rtcOk = await deps
+        .rtcPutFile(
+          deviceId,
+          begin.directToken,
+          file,
+          (sent, total) => {
+            const denom = Math.max(1, total || file.bytes);
+            emitProgress(sent, (sent / denom) * MOBILE_UPLOAD_COMPLETE_PCT, "direct");
+          },
+          signal,
+        )
+        .catch(() => false);
+      if (signal?.aborted) throw new MobileUploadCancelledError();
+      if (rtcOk) {
+        uploadedDirect = true;
+      } else {
+        deps.log?.(
+          "warn",
+          "files.upload.fallback",
+          "mobile upload fallback webrtc -> relay-rpc",
+          buildFileUploadFallbackData({
+            traceId,
+            ext: fileName,
+            fromRoute: "webrtc",
+            toRoute: "relay-rpc",
+            ms: Date.now() - startedAt,
+            reason: { code: "webrtc_put_failed" },
+            bytes: file.bytes,
+          }),
+        );
       }
     }
 

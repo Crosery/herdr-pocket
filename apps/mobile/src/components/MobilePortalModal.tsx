@@ -541,14 +541,13 @@ export const PortalFrameStage = memo(
   ) {
     const [buf, setBuf] = useState<PortalDoubleBufferState>(() => createInitialPortalDoubleBufferState());
     const bufRef = useRef<PortalDoubleBufferState>(buf);
+    const pendingRawRef = useRef<{ frame: PortalFramePayload; deviceId?: string } | null>(null);
     const deviceIdRef = useRef(deviceId);
     const bytesBySeqRef = useRef<Map<number, number>>(new Map());
     const onAckRef = useRef(onAckFrame);
     const onVisualReadyRef = useRef(onFrameVisualReady);
     useLayoutEffect(() => {
-      deviceIdRef.current = deviceId;
-      onAckRef.current = onAckFrame;
-      onVisualReadyRef.current = onFrameVisualReady;
+      deviceIdRef.current = deviceId; onAckRef.current = onAckFrame; onVisualReadyRef.current = onFrameVisualReady;
     }, [deviceId, onAckFrame, onFrameVisualReady]);
 
     const emitAck = useCallback((seq: number | null, state: PortalDoubleBufferState) => {
@@ -559,77 +558,67 @@ export const PortalFrameStage = memo(
       onAckRef.current(seq, bytes, state.portalId, state.deviceId);
     }, []);
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        pushFrame(frame: PortalFramePayload) {
-          const uri = resolveFastMobilePortalFrameUri(frame);
-          if (!uri) return;
-          const seq = typeof frame.seq === "number" ? frame.seq : 0;
-          bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
-          const frameDims = resolveMobileFrameContentDims(frame);
-          const res = enqueuePortalBufferFrame(bufRef.current, {
-            portalId: frame.portalId,
-            deviceId: deviceIdRef.current,
-            seq,
-            uri,
-            width: frameDims.width ?? frame.width,
-            height: frameDims.height ?? frame.height,
-          });
-          prunePortalFrameBytesMap(bytesBySeqRef.current, res.state, res.ackSeq);
-          if (res.state !== bufRef.current) {
-            bufRef.current = res.state;
-            setBuf(res.state);
-          }
-          if (res.swapped) {
-            const visible = res.state.slots[res.state.frontIndex].frame;
-            if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
-          }
-          emitAck(res.ackSeq, res.state);
-        },
-        reset() {
-          bytesBySeqRef.current.clear();
-          const fresh = resetPortalDoubleBufferState(bufRef.current);
-          bufRef.current = fresh;
-          setBuf(fresh);
-        },
-      }),
-      [emitAck],
-    );
+    const applyTransition = useCallback((res: PortalBufferTransition) => {
+      let finalState = res.state, finalAck = res.ackSeq, finalSwapped = res.swapped;
+      while (finalState.loadingSlot === null && pendingRawRef.current) {
+        const next = pendingRawRef.current; pendingRawRef.current = null;
+        const uri = resolveFastMobilePortalFrameUri(next.frame);
+        if (!uri) continue;
+        const seq = typeof next.frame.seq === "number" ? next.frame.seq : 0;
+        bytesBySeqRef.current.set(seq, measurePortalFrameBytes(next.frame));
+        const dims = resolveMobileFrameContentDims(next.frame);
+        const follow = enqueuePortalBufferFrame(finalState, {
+          portalId: next.frame.portalId, deviceId: next.deviceId, seq, uri,
+          width: dims.width ?? next.frame.width, height: dims.height ?? next.frame.height,
+        });
+        finalState = follow.state;
+        finalSwapped = finalSwapped || follow.swapped;
+        finalAck = finalAck !== null && follow.ackSeq !== null ? Math.max(finalAck, follow.ackSeq) : (follow.ackSeq ?? finalAck);
+      }
+      prunePortalFrameBytesMap(bytesBySeqRef.current, finalState, finalAck);
+      if (finalState !== bufRef.current) { bufRef.current = finalState; setBuf(finalState); }
+      if (finalSwapped) {
+        const visible = finalState.slots[finalState.frontIndex].frame;
+        if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
+      }
+      emitAck(finalAck, finalState);
+    }, [emitAck]);
 
-    const handleLoad = useCallback(
-      (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
-        const res = completePortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq);
-        prunePortalFrameBytesMap(bytesBySeqRef.current, res.state, res.ackSeq);
-        if (res.state !== bufRef.current) {
-          bufRef.current = res.state;
-          setBuf(res.state);
+    useImperativeHandle(ref, () => ({
+      pushFrame(frame: PortalFramePayload) {
+        const seq = typeof frame.seq === "number" ? frame.seq : 0;
+        const cur = bufRef.current;
+        const sameTarget = cur.portalId === frame.portalId && (cur.deviceId === null || cur.deviceId === deviceIdRef.current);
+        if (cur.loadingSlot !== null && sameTarget) {
+          // Defer Base64 encoding until the back buffer is idle so superseded frames cost zero CPU.
+          if (seq <= cur.maxEnqueuedSeq || seq <= (pendingRawRef.current?.frame.seq ?? -1)) return;
+          pendingRawRef.current = { frame, deviceId: deviceIdRef.current };
+          return;
         }
-        if (res.swapped) {
-          const visible = res.state.slots[res.state.frontIndex].frame;
-          if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
-        }
-        emitAck(res.ackSeq, res.state);
+        pendingRawRef.current = null;
+        const uri = resolveFastMobilePortalFrameUri(frame);
+        if (!uri) return;
+        bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
+        const dims = resolveMobileFrameContentDims(frame);
+        applyTransition(enqueuePortalBufferFrame(cur, {
+          portalId: frame.portalId, deviceId: deviceIdRef.current, seq, uri,
+          width: dims.width ?? frame.width, height: dims.height ?? frame.height,
+        }));
       },
-      [emitAck],
-    );
+      reset() {
+        pendingRawRef.current = null; bytesBySeqRef.current.clear();
+        const fresh = resetPortalDoubleBufferState(bufRef.current);
+        bufRef.current = fresh; setBuf(fresh);
+      },
+    }), [applyTransition]);
 
-    const handleError = useCallback(
-      (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
-        const res = failPortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq);
-        prunePortalFrameBytesMap(bytesBySeqRef.current, res.state, res.ackSeq);
-        if (res.state !== bufRef.current) {
-          bufRef.current = res.state;
-          setBuf(res.state);
-        }
-        if (res.swapped) {
-          const visible = res.state.slots[res.state.frontIndex].frame;
-          if (visible) onVisualReadyRef.current({ width: visible.width, height: visible.height });
-        }
-        emitAck(res.ackSeq, res.state);
-      },
-      [emitAck],
-    );
+    const handleLoad = useCallback((slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
+      applyTransition(completePortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq));
+    }, [applyTransition]);
+
+    const handleError = useCallback((slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
+      applyTransition(failPortalBufferLoad(bufRef.current, slotIndex, generation, slotSeq));
+    }, [applyTransition]);
 
     const handleLoadEnd = useCallback(
       (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
@@ -1758,7 +1747,7 @@ function MobilePortalModalContent({
           mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)),
         );
       }
-      if (res.frame && res.frame.portalId === reqPortalId && (res.frame.data || res.frame.rawBytes?.byteLength)) {
+      if (res.frame && res.frame.portalId === reqPortalId && (res.frame.rawBytes?.byteLength || res.frame.data)) {
         lastFrameRef.current = res.frame;
         stageRef.current?.pushFrame(res.frame);
       }
@@ -1820,22 +1809,22 @@ function MobilePortalModalContent({
       setHasFrame(false);
       return;
     }
-    let alive = true;
-    let ackInFlight = false;
-    let pendingAckSeq = 0;
-    let lastAckedSeq = 0;
+    let alive = true, ackInFlight = false, ackStopped = false, pendingAckSeq = 0, lastAckedSeq = 0;
 
     const flushAck = () => {
-      if (!alive || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
+      if (!alive || ackStopped || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
       const seq = pendingAckSeq;
       ackInFlight = true;
       lastAckedSeq = seq;
       // Frame ACK is gated by PortalFrameStage onLoad so hostd paces capture to real decode speed.
       void call(deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } })
-        .catch(() => {})
+        .catch((e: unknown) => {
+          const code = (e as { code?: string } | null)?.code;
+          if (code === "not_found" || code === "forbidden") ackStopped = true;
+        })
         .finally(() => {
           ackInFlight = false;
-          if (alive && pendingAckSeq > lastAckedSeq) flushAck();
+          if (alive && !ackStopped && pendingAckSeq > lastAckedSeq) flushAck();
         });
     };
 
@@ -1867,7 +1856,7 @@ function MobilePortalModalContent({
           if (
             res.frame &&
             res.frame.portalId === active.id &&
-            (res.frame.data || res.frame.rawBytes?.byteLength) &&
+            (res.frame.rawBytes?.byteLength || res.frame.data) &&
             progress.accept(res.frame.seq)
           ) {
             lastFrameRef.current = res.frame;
@@ -1885,7 +1874,7 @@ function MobilePortalModalContent({
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       return {
         portalId: active.id, fps: latestCfg.fps, maxWidth: latestCfg.maxWidth, quality: latestCfg.quality,
-        showCursor: !hideRemoteCursorRef.current, binaryFrames: true,
+        showCursor: !hideRemoteCursorRef.current, binaryFrames: true, relayBinary: true,
       };
     };
 
@@ -1936,10 +1925,10 @@ function MobilePortalModalContent({
           fw.recordHeartbeat();
           setHeartbeat(ev as PortalHeartbeatPayload);
           if (ev.idle && !capturing && progress.requestRepair(ev.lastSentSeq)) capture();
-        } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.data) || Boolean(ev.rawBytes?.byteLength))) {
+        } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.rawBytes?.byteLength) || Boolean(ev.data))) {
           const f = ev as PortalFramePayload;
-          fw.recordPacketReceived();
           if (!progress.accept(f.seq)) return;
+          fw.recordPacketReceived();
           lastFrameRef.current = f;
           stageRef.current?.pushFrame(f);
         }
@@ -2227,7 +2216,7 @@ function MobilePortalModalContent({
     presetRef.current = next; setPresetId(next.id); setSharpHoldActive(false);
     if (!active) return;
     const showCursor = !hideRemoteCursorRef.current;
-    streamSubRef.current?.updateParams?.({ portalId: active.id, fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor, binaryFrames: true });
+    streamSubRef.current?.updateParams?.({ portalId: active.id, fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor, binaryFrames: true, relayBinary: true });
     void sendInput({ type: "config", fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor, qualityMode: "hd60" } as unknown as PortalInputAction);
     setStatusNotice(`画质已切换为「${next.label}」`);
   };
@@ -2769,7 +2758,7 @@ function MobilePortalModalContent({
     if (!active) return;
     const cfg = next ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
     const showCursor = !hideRemoteCursorRef.current;
-    streamSubRef.current?.updateParams?.({ portalId: active.id, fps: cfg.fps, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor, binaryFrames: true });
+    streamSubRef.current?.updateParams?.({ portalId: active.id, fps: cfg.fps, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor, binaryFrames: true, relayBinary: true });
     void sendInput({ type: "config", fps: cfg.fps, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor, qualityMode: next ? "sharp_hold" : "hd60" } as unknown as PortalInputAction);
   };
   const handleSelectRoutePref = (pref: DirectRoutePreference) => {

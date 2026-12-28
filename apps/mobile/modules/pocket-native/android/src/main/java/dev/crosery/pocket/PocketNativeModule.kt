@@ -24,6 +24,7 @@ class PocketNativeModule : Module() {
     Constant("supportsHtmlPreview") { true }
     Constant("supportsNativeChaCha20Poly1305") { DirectCrypto.isSupported() }
     Constant("supportsNativeCsprng") { true }
+    Constant("supportsRtcChannels") { true }
     View(PocketHtmlPreview::class) {
       Events("onPreviewError")
       Prop("html") { view: PocketHtmlPreview, html: String -> view.render(html) }
@@ -59,6 +60,21 @@ class PocketNativeModule : Module() {
     Function("rtcAnswer") { id: String, sdp: String -> rtc.answer(id, sdp) }
     Function("rtcSend") { id: String, text: String -> rtc.send(id, text) }
     Function("rtcConsumed") { id: String, count: Int -> rtc.consumed(id, count) }
+    Function("rtcOpenChannel") { id: String, chId: String, label: String, ordered: Boolean ->
+      rtc.openChannel(id, chId, label, ordered)
+    }
+    Function("rtcSendChannel") { id: String, chId: String, data: String, binary: Boolean ->
+      rtc.sendChannel(id, chId, data, binary)
+    }
+    Function("rtcCloseChannel") { id: String, chId: String ->
+      rtc.closeChannel(id, chId)
+    }
+    Function("rtcChannelConsumed") { id: String, chId: String, count: Int ->
+      rtc.channelConsumed(id, chId, count)
+    }
+    AsyncFunction("rtcStats") { id: String, promise: Promise ->
+      rtc.stats(id) { stats -> promise.resolve(stats) }
+    }
     Function("rtcClose") { id: String -> rtc.close(id) }
 
     /** Verified ChaCha20-Poly1305 AEAD & fast Base64 for direct LAN/VPN portal frames. */

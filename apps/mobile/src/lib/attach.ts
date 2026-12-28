@@ -40,6 +40,7 @@ import {
   type MobileLargeFileSource,
   type MobileUploadMode,
 } from "./mobileFileUpload";
+import * as relayLink from "./relay";
 import { call, ensureDirectLinkNow, getDirectEndpoint, RelayError } from "./relay";
 
 /** Longest side of a picture sent to an agent; vision models scale larger ones down anyway. */
@@ -584,6 +585,19 @@ export async function sendWithPictures(
             },
             readChunkBase64: readNativeOrInlineChunkBase64,
             directUpload: runNativeDirectFileUpload,
+            hasDirectRtc: (id) => Boolean(relayLink.hasDirectRtcFileTransfer?.(id)),
+            rtcPutFile: (targetDeviceId, directToken, largeFile, onProg, sig) =>
+              relayLink.directRtcPutFile
+                ? relayLink.directRtcPutFile(
+                    targetDeviceId,
+                    directToken,
+                    {
+                      bytes: largeFile.bytes,
+                      readChunkBase64: (offset, length) => readNativeOrInlineChunkBase64(largeFile, offset, length),
+                    },
+                    { onProgress: onProg, signal: sig },
+                  )
+                : Promise.resolve(false),
             getDirectEndpoint,
             ensureDirectLink: ensureDirectLinkNow,
             log: (level, kind, msg, data) => applog(level, kind, msg, data),
