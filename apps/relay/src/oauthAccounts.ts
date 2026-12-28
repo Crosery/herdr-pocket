@@ -7,11 +7,11 @@
  * - Mandatory PKCE (`S256`), cryptographically random single-use `state`, OIDC `nonce`,
  *   and strict `redirect_uri` allowlist validation (zero open redirects).
  * - Google OIDC strictly verifies `iss`, `aud`, `exp`, `nonce`, signature (rejects `alg=none`),
- *   and REJECTS unverified emails (`email_verified !== true`) from signing in or auto-merging.
+ *   uses TTL-cached JWKS with an 8s AbortController timeout, and REJECTS unverified emails.
  * - Strict control-plane vs content-plane boundary: OAuth login sessions prove account/tenant
  *   ownership ONLY (`canDecryptE2eeContent: false`) and NEVER carry or unlock E2EE keys.
- * - Third-party OAuth access/refresh/id tokens are discarded immediately after profile fetch
- *   and are NEVER written to SQLite.
+ * - Client callback redirects pass session tokens strictly in the URL `#fragment` (never query
+ *   strings or server logs), and third-party OAuth tokens are never persisted to SQLite.
  */
 import { createHash, createPublicKey, createVerify, randomBytes, timingSafeEqual, type JsonWebKey as CryptoJsonWebKey } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -19,6 +19,7 @@ import { extractBearerToken, readHttpJson } from "./httpAuth.ts";
 import {
   OAuthStore,
   OAuthStoreError,
+  hashOAuthSecret,
   type OAuthAccountRecord,
   type OAuthIdentityRecord,
   type OAuthProvider,
@@ -27,7 +28,18 @@ import {
 
 export const DEFAULT_OAUTH_STATE_TTL_MS = 10 * 60_000;
 export const DEFAULT_OAUTH_SESSION_TTL_SEC = 7 * 24 * 3_600;
-const CONTROLLED_DEEP_LINK_CALLBACK = "herdr-pocket://auth/callback";
+/** Default in-memory TTL for Google OIDC JWKS certificates (1 hour). */
+export const DEFAULT_GOOGLE_JWKS_CACHE_TTL_MS = 60 * 60_000;
+/** Hard AbortController timeout for upstream Google OIDC JWKS fetches (8 seconds). */
+export const DEFAULT_GOOGLE_JWKS_FETCH_TIMEOUT_MS = 8_000;
+/** Canonical mobile/desktop app deep-link callback registered across Info.plist, app.json, and protocol. */
+export const CANONICAL_DEEP_LINK_CALLBACK = "herdrpocket://auth/callback";
+const CONTROLLED_DEEP_LINK_CALLBACKS = new Set<string>([
+  CANONICAL_DEEP_LINK_CALLBACK,
+  "herdr-pocket://auth/callback",
+]);
+const MAX_JWKS_CACHE_ENTRIES = 16;
+const MAX_PENDING_CLIENT_REDIRECTS = 2_048;
 
 const DEFAULT_ENDPOINTS = {
   githubAuthorize: "https://github.com/login/oauth/authorize",
@@ -41,26 +53,13 @@ const DEFAULT_ENDPOINTS = {
 } as const;
 
 export interface OAuthEndpoints {
-  readonly githubAuthorize?: string;
-  readonly githubToken?: string;
-  readonly githubUser?: string;
-  readonly githubEmails?: string;
-  readonly googleAuthorize?: string;
-  readonly googleToken?: string;
-  readonly googleUserinfo?: string;
-  readonly googleJwks?: string;
+  readonly githubAuthorize?: string; readonly githubToken?: string; readonly githubUser?: string; readonly githubEmails?: string;
+  readonly googleAuthorize?: string; readonly googleToken?: string; readonly googleUserinfo?: string; readonly googleJwks?: string;
 }
 
 export interface GoogleIdTokenClaims {
-  readonly iss: string;
-  readonly aud: string;
-  readonly sub: string;
-  readonly exp: number;
-  readonly nonce?: string;
-  readonly email?: string;
-  readonly email_verified?: boolean;
-  readonly name?: string;
-  readonly picture?: string;
+  readonly iss: string; readonly aud: string; readonly sub: string; readonly exp: number;
+  readonly nonce?: string; readonly email?: string; readonly email_verified?: boolean; readonly name?: string; readonly picture?: string;
 }
 
 export type GoogleIdTokenVerifier = (
@@ -84,6 +83,8 @@ export interface OAuthAccountsOptions {
   readonly getPublicUrl: (req?: IncomingMessage) => string;
   readonly fetchImpl?: typeof fetch;
   readonly googleIdTokenVerifier?: GoogleIdTokenVerifier;
+  readonly jwksCacheTtlMs?: number;
+  readonly jwksFetchTimeoutMs?: number;
   readonly now?: () => number;
 }
 
@@ -106,10 +107,7 @@ export function loadOAuthConfig(env: Env): OAuthConfig {
   const ghSecret = env.RELAY_OAUTH_GITHUB_CLIENT_SECRET?.trim();
   const gId = env.RELAY_OAUTH_GOOGLE_CLIENT_ID?.trim();
   const gSecret = env.RELAY_OAUTH_GOOGLE_CLIENT_SECRET?.trim();
-  const rawAllowed = (env.RELAY_OAUTH_ALLOWED_REDIRECT_URIS ?? "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const rawAllowed = (env.RELAY_OAUTH_ALLOWED_REDIRECT_URIS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const rawTtl = Number(env.RELAY_OAUTH_SESSION_TTL_SEC ?? "");
   const sessionTtlSec =
     Number.isFinite(rawTtl) && rawTtl >= 300 && rawTtl <= 30 * 24 * 3_600
@@ -151,9 +149,7 @@ export function validateOAuthRedirectUri(
   if (!uri || uri.length > 512 || /[\s\\]/.test(uri) || uri.includes("..")) {
     throw new OAuthAccountError(400, "invalid_redirect_uri", "redirect_uri is malformed or contains illegal characters");
   }
-  if (uri === CONTROLLED_DEEP_LINK_CALLBACK) {
-    return uri;
-  }
+  if (CONTROLLED_DEEP_LINK_CALLBACKS.has(uri)) return uri;
   let parsed: URL;
   try {
     parsed = new URL(uri);
@@ -170,11 +166,9 @@ export function validateOAuthRedirectUri(
   if (parsed.search) {
     throw new OAuthAccountError(400, "invalid_redirect_uri", "redirect_uri must not embed query parameters");
   }
-
   for (const allowed of config.allowedRedirectUris) {
     if (normalized === allowed.trim()) return normalized;
   }
-
   if (publicUrl) {
     try {
       const pub = new URL(publicUrl);
@@ -184,7 +178,6 @@ export function validateOAuthRedirectUri(
       // ignore invalid publicUrl
     }
   }
-
   if (
     config.allowLoopbackRedirect &&
     parsed.protocol === "http:" &&
@@ -194,7 +187,6 @@ export function validateOAuthRedirectUri(
   ) {
     return normalized;
   }
-
   throw new OAuthAccountError(400, "redirect_uri_not_allowed", "redirect_uri is not in the allowlist");
 }
 
@@ -206,10 +198,61 @@ function decodeJwtPart<T>(segment: string, label: string): T {
   }
 }
 
+interface JwksCacheEntry {
+  readonly keys: Array<Record<string, unknown>>;
+  readonly expiresAt: number;
+}
+
+function parseCacheControlMaxAgeMs(header: string | null): number | null {
+  if (!header) return null;
+  const match = /\bmax-age=(\d+)\b/i.exec(header);
+  if (!match) return null;
+  const sec = Number(match[1]);
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : null;
+}
+
+async function fetchJwksKeysWithTimeout(
+  jwksUrl: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  cacheTtlMs: number,
+  nowMs: number,
+  cache: Map<string, JwksCacheEntry>,
+): Promise<Array<Record<string, unknown>>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  let jwksRes: Response;
+  try {
+    jwksRes = await fetchImpl(jwksUrl, { headers: { Accept: "application/json" }, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw new OAuthAccountError(504, "oidc_jwks_timeout", "timed out fetching Google OIDC JWKS");
+    }
+    throw new OAuthAccountError(502, "oidc_jwks_unavailable", "failed to fetch Google OIDC JWKS");
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!jwksRes.ok) throw new OAuthAccountError(502, "oidc_jwks_unavailable", "failed to fetch Google OIDC JWKS");
+  const jwks = (await jwksRes.json()) as { keys?: Array<Record<string, unknown>> };
+  const keys = Array.isArray(jwks.keys) ? jwks.keys : [];
+  const ccMaxAgeMs = parseCacheControlMaxAgeMs(jwksRes.headers.get("cache-control"));
+  const effectiveTtlMs = ccMaxAgeMs !== null ? Math.min(cacheTtlMs, ccMaxAgeMs) : cacheTtlMs;
+  if (effectiveTtlMs > 0) {
+    if (!cache.has(jwksUrl) && cache.size >= MAX_JWKS_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(jwksUrl, { keys, expiresAt: nowMs + effectiveTtlMs });
+  }
+  return keys;
+}
+
 async function verifyGoogleIdTokenWithJwks(
   idToken: string,
   jwksUrl: string,
   fetchImpl: typeof fetch,
+  opts: { cache: Map<string, JwksCacheEntry>; cacheTtlMs: number; timeoutMs: number; nowMs: number },
 ): Promise<GoogleIdTokenClaims> {
   const parts = idToken.split(".");
   if (parts.length !== 3) {
@@ -220,21 +263,23 @@ async function verifyGoogleIdTokenWithJwks(
   if (!header.alg || header.alg.toLowerCase() === "none" || header.alg !== "RS256") {
     throw new OAuthAccountError(401, "invalid_id_token", `unsupported or insecure JWT alg "${String(header.alg)}"`);
   }
-  const jwksRes = await fetchImpl(jwksUrl, { headers: { Accept: "application/json" } });
-  if (!jwksRes.ok) {
-    throw new OAuthAccountError(502, "oidc_jwks_unavailable", "failed to fetch Google OIDC JWKS");
+  const cached = opts.cache.get(jwksUrl);
+  const servedFromCache = Boolean(cached && cached.expiresAt > opts.nowMs);
+  let keys = servedFromCache
+    ? cached!.keys
+    : await fetchJwksKeysWithTimeout(jwksUrl, fetchImpl, opts.timeoutMs, opts.cacheTtlMs, opts.nowMs, opts.cache);
+  let jwk = keys.find((k) => !header.kid || k.kid === header.kid);
+  if (!jwk && servedFromCache) {
+    // Key rotation fallback: refresh JWKS once on cache kid miss.
+    keys = await fetchJwksKeysWithTimeout(jwksUrl, fetchImpl, opts.timeoutMs, opts.cacheTtlMs, opts.nowMs, opts.cache);
+    jwk = keys.find((k) => !header.kid || k.kid === header.kid);
   }
-  const jwks = (await jwksRes.json()) as { keys?: Array<Record<string, unknown>> };
-  const jwk = (jwks.keys ?? []).find((k) => !header.kid || k.kid === header.kid);
-  if (!jwk) {
-    throw new OAuthAccountError(401, "invalid_id_token", "no matching Google OIDC signing key found");
-  }
+  if (!jwk) throw new OAuthAccountError(401, "invalid_id_token", "no matching Google OIDC signing key found");
   const publicKey = createPublicKey({ key: jwk as unknown as CryptoJsonWebKey, format: "jwk" });
   const verifier = createVerify("RSA-SHA256");
   verifier.update(`${rawHeader}.${rawPayload}`);
   verifier.end();
-  const ok = verifier.verify(publicKey, Buffer.from(rawSig!, "base64url"));
-  if (!ok) {
+  if (!verifier.verify(publicKey, Buffer.from(rawSig!, "base64url"))) {
     throw new OAuthAccountError(401, "invalid_id_token", "Google id_token signature verification failed");
   }
   return decodeJwtPart<GoogleIdTokenClaims>(rawPayload!, "payload");
@@ -255,6 +300,10 @@ export class OAuthAccountsService {
   private readonly getPublicUrl: (req?: IncomingMessage) => string;
   private readonly fetchImpl: typeof fetch;
   private readonly googleIdTokenVerifier?: GoogleIdTokenVerifier;
+  private readonly jwksCacheTtlMs: number;
+  private readonly jwksFetchTimeoutMs: number;
+  private readonly jwksCache = new Map<string, JwksCacheEntry>();
+  private readonly pendingClientRedirects = new Map<string, { readonly uri: string; readonly expiresAt: number }>();
   private readonly now: () => number;
 
   constructor(opts: OAuthAccountsOptions) {
@@ -263,6 +312,8 @@ export class OAuthAccountsService {
     this.getPublicUrl = opts.getPublicUrl;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.googleIdTokenVerifier = opts.googleIdTokenVerifier;
+    this.jwksCacheTtlMs = opts.jwksCacheTtlMs ?? DEFAULT_GOOGLE_JWKS_CACHE_TTL_MS;
+    this.jwksFetchTimeoutMs = opts.jwksFetchTimeoutMs ?? DEFAULT_GOOGLE_JWKS_FETCH_TIMEOUT_MS;
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -276,14 +327,8 @@ export class OAuthAccountsService {
 
   providersSummary(): {
     readonly enabled: boolean;
-    readonly providers: {
-      readonly github: { readonly enabled: boolean };
-      readonly google: { readonly enabled: boolean };
-    };
-    readonly boundary: {
-      readonly authPlane: "control_plane";
-      readonly canDecryptE2eeContent: false;
-    };
+    readonly providers: { readonly github: { readonly enabled: boolean }; readonly google: { readonly enabled: boolean } };
+    readonly boundary: { readonly authPlane: "control_plane"; readonly canDecryptE2eeContent: false };
   } {
     const gh = this.isProviderEnabled("github");
     const gg = this.isProviderEnabled("google");
@@ -297,26 +342,14 @@ export class OAuthAccountsService {
   /** Verifies a Bearer OAuth session token from an incoming HTTP request. */
   authenticateRequest(req: IncomingMessage): VerifiedOAuthSession | null {
     const bearer = extractBearerToken(req);
-    if (!bearer) return null;
-    return this.store.verifySessionToken(bearer, this.now());
+    return bearer ? this.store.verifySessionToken(bearer, this.now()) : null;
   }
 
   /** Starts a PKCE S256 + single-use state + nonce OAuth authorization flow. */
   startAuthorization(
     provider: OAuthProvider,
-    params: {
-      readonly redirectUri?: string;
-      readonly linkAccountId?: string;
-      readonly publicUrl?: string;
-    },
-  ): {
-    readonly provider: OAuthProvider;
-    readonly authorizeUrl: string;
-    readonly state: string;
-    readonly codeChallenge: string;
-    readonly codeChallengeMethod: "S256";
-    readonly expiresAt: number;
-  } {
+    params: { readonly redirectUri?: string; readonly clientRedirectUri?: string; readonly linkAccountId?: string; readonly publicUrl?: string },
+  ): { readonly provider: OAuthProvider; readonly authorizeUrl: string; readonly state: string; readonly codeChallenge: string; readonly codeChallengeMethod: "S256"; readonly expiresAt: number } {
     if (!this.isProviderEnabled(provider)) {
       throw new OAuthAccountError(503, "oauth_provider_disabled", `OAuth provider "${provider}" is not configured`);
     }
@@ -325,6 +358,9 @@ export class OAuthAccountsService {
     const pubUrl = params.publicUrl ?? this.getPublicUrl();
     const defaultRedirect = `${pubUrl.replace(/\/+$/, "")}/v1/auth/oauth/${provider}/callback`;
     const redirectUri = validateOAuthRedirectUri(params.redirectUri ?? defaultRedirect, provider, this.config, pubUrl);
+    const validatedClientRedirect = params.clientRedirectUri
+      ? validateOAuthRedirectUri(params.clientRedirectUri, provider, this.config, pubUrl)
+      : undefined;
 
     const state = randomBytes(32).toString("base64url");
     const codeVerifier = randomBytes(32).toString("base64url");
@@ -341,6 +377,9 @@ export class OAuthAccountsService {
       linkAccountId: params.linkAccountId,
       expiresAt,
     });
+    if (validatedClientRedirect && validatedClientRedirect !== defaultRedirect) {
+      this.rememberClientRedirect(state, validatedClientRedirect, expiresAt, nowMs);
+    }
 
     const ep = this.ep();
     const authUrl = new URL(provider === "github" ? ep.githubAuthorize : ep.googleAuthorize);
@@ -348,39 +387,24 @@ export class OAuthAccountsService {
       authUrl.searchParams.set("client_id", this.config.github!.clientId);
       authUrl.searchParams.set("redirect_uri", redirectUri);
       authUrl.searchParams.set("scope", "read:user user:email");
-      authUrl.searchParams.set("state", state);
-      authUrl.searchParams.set("code_challenge", codeChallenge);
-      authUrl.searchParams.set("code_challenge_method", "S256");
     } else {
       authUrl.searchParams.set("client_id", this.config.google!.clientId);
       authUrl.searchParams.set("redirect_uri", redirectUri);
       authUrl.searchParams.set("response_type", "code");
       authUrl.searchParams.set("scope", "openid email profile");
-      authUrl.searchParams.set("state", state);
       authUrl.searchParams.set("nonce", nonce);
-      authUrl.searchParams.set("code_challenge", codeChallenge);
-      authUrl.searchParams.set("code_challenge_method", "S256");
     }
+    authUrl.searchParams.set("state", state);
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
 
-    return {
-      provider,
-      authorizeUrl: authUrl.toString(),
-      state,
-      codeChallenge,
-      codeChallengeMethod: "S256",
-      expiresAt,
-    };
+    return { provider, authorizeUrl: authUrl.toString(), state, codeChallenge, codeChallengeMethod: "S256", expiresAt };
   }
 
   /** Completes the OAuth 2.0 / OIDC callback, validates PKCE/state/nonce/email, and mints a control-plane session. */
   async completeCallback(
     provider: OAuthProvider,
-    params: {
-      readonly code: string;
-      readonly state: string;
-      readonly redirectUri?: string;
-      readonly codeVerifierCheck?: string;
-    },
+    params: { readonly code: string; readonly state: string; readonly redirectUri?: string; readonly codeVerifierCheck?: string },
   ): Promise<{
     readonly sessionToken: string;
     readonly expiresAt: number;
@@ -445,30 +469,15 @@ export class OAuthAccountsService {
     };
   }
 
-  private async exchangeGitHub(
-    code: string,
-    redirectUri: string,
-    codeVerifier: string,
-  ): Promise<{
-    providerUserId: string;
-    displayName: string;
-    email?: string;
-    emailVerified: boolean;
-    username?: string;
-    avatarUrl?: string;
+  private async exchangeGitHub(code: string, redirectUri: string, codeVerifier: string): Promise<{
+    providerUserId: string; displayName: string; email?: string; emailVerified: boolean; username?: string; avatarUrl?: string;
   }> {
     const ep = this.ep();
     const gh = this.config.github!;
     const tokenRes = await this.fetchImpl(ep.githubToken, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: gh.clientId,
-        client_secret: gh.clientSecret,
-        code,
-        redirect_uri: redirectUri,
-        code_verifier: codeVerifier,
-      }).toString(),
+      body: new URLSearchParams({ client_id: gh.clientId, client_secret: gh.clientSecret, code, redirect_uri: redirectUri, code_verifier: codeVerifier }).toString(),
     });
     const tokenJson = (await tokenRes.json().catch(() => null)) as
       | { access_token?: string; error?: string; error_description?: string }
@@ -479,24 +488,14 @@ export class OAuthAccountsService {
     }
 
     // Access token lives strictly in local scope and is never stored in SQLite.
-    const accessToken = tokenJson.access_token;
-    const userRes = await this.fetchImpl(ep.githubUser, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "herdr-pocket-relay",
-      },
-    });
-    if (!userRes.ok) {
-      throw new OAuthAccountError(502, "github_profile_failed", "failed to fetch GitHub user profile");
-    }
-    const user = (await userRes.json()) as {
-      id?: number | string;
-      login?: string;
-      name?: string;
-      email?: string | null;
-      avatar_url?: string;
+    const ghHeaders = {
+      Authorization: `Bearer ${tokenJson.access_token}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "herdr-pocket-relay",
     };
+    const userRes = await this.fetchImpl(ep.githubUser, { headers: ghHeaders });
+    if (!userRes.ok) throw new OAuthAccountError(502, "github_profile_failed", "failed to fetch GitHub user profile");
+    const user = (await userRes.json()) as { id?: number | string; login?: string; name?: string; email?: string | null; avatar_url?: string };
     if (user.id === undefined || user.id === null || String(user.id).trim() === "") {
       throw new OAuthAccountError(502, "github_profile_failed", "GitHub user profile missing id");
     }
@@ -504,13 +503,7 @@ export class OAuthAccountsService {
     let email: string | undefined;
     let emailVerified = false;
     try {
-      const emailsRes = await this.fetchImpl(ep.githubEmails, {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: "application/vnd.github+json",
-          "User-Agent": "herdr-pocket-relay",
-        },
-      });
+      const emailsRes = await this.fetchImpl(ep.githubEmails, { headers: ghHeaders });
       if (emailsRes.ok) {
         const list = (await emailsRes.json()) as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
         const primaryVerified = list.find((e) => e.primary && e.verified && e.email) ?? list.find((e) => e.verified && e.email);
@@ -522,9 +515,7 @@ export class OAuthAccountsService {
     } catch {
       // Optional fallback: if /user/emails is unreachable, keep email unverified (never auto-merged).
     }
-    if (!email && typeof user.email === "string" && user.email.trim()) {
-      email = user.email.trim();
-    }
+    if (!email && typeof user.email === "string" && user.email.trim()) email = user.email.trim();
 
     return {
       providerUserId: String(user.id),
@@ -537,31 +528,14 @@ export class OAuthAccountsService {
   }
 
   private async exchangeGoogle(
-    code: string,
-    redirectUri: string,
-    codeVerifier: string,
-    expectedNonce: string,
-    nowMs: number,
-  ): Promise<{
-    providerUserId: string;
-    displayName: string;
-    email?: string;
-    emailVerified: boolean;
-    avatarUrl?: string;
-  }> {
+    code: string, redirectUri: string, codeVerifier: string, expectedNonce: string, nowMs: number,
+  ): Promise<{ providerUserId: string; displayName: string; email?: string; emailVerified: boolean; avatarUrl?: string }> {
     const ep = this.ep();
     const gg = this.config.google!;
     const tokenRes = await this.fetchImpl(ep.googleToken, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        client_id: gg.clientId,
-        client_secret: gg.clientSecret,
-        code,
-        redirect_uri: redirectUri,
-        code_verifier: codeVerifier,
-      }).toString(),
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id: gg.clientId, client_secret: gg.clientSecret, code, redirect_uri: redirectUri, code_verifier: codeVerifier }).toString(),
     });
     const tokenJson = (await tokenRes.json().catch(() => null)) as
       | { id_token?: string; access_token?: string; error?: string; error_description?: string }
@@ -572,12 +546,13 @@ export class OAuthAccountsService {
     }
 
     const claims = this.googleIdTokenVerifier
-      ? await this.googleIdTokenVerifier(tokenJson.id_token, {
-          audience: gg.clientId,
-          nonce: expectedNonce,
+      ? await this.googleIdTokenVerifier(tokenJson.id_token, { audience: gg.clientId, nonce: expectedNonce, nowMs })
+      : await verifyGoogleIdTokenWithJwks(tokenJson.id_token, ep.googleJwks, this.fetchImpl, {
+          cache: this.jwksCache,
+          cacheTtlMs: this.jwksCacheTtlMs,
+          timeoutMs: this.jwksFetchTimeoutMs,
           nowMs,
-        })
-      : await verifyGoogleIdTokenWithJwks(tokenJson.id_token, ep.googleJwks, this.fetchImpl);
+        });
 
     if (claims.iss !== "https://accounts.google.com" && claims.iss !== "accounts.google.com") {
       throw new OAuthAccountError(401, "invalid_id_token_issuer", "Google id_token issuer mismatch");
@@ -623,7 +598,6 @@ export class OAuthAccountsService {
       const provider = startMatch[1] as OAuthProvider;
       try {
         const body = (await readHttpJson(req)) ?? {};
-        const redirectUri = typeof body.redirectUri === "string" ? body.redirectUri : undefined;
         let linkAccountId: string | undefined;
         if (body.mode === "link") {
           const session = this.authenticateRequest(req);
@@ -634,7 +608,8 @@ export class OAuthAccountsService {
           linkAccountId = session.account.id;
         }
         const started = this.startAuthorization(provider, {
-          redirectUri,
+          redirectUri: typeof body.redirectUri === "string" ? body.redirectUri : undefined,
+          clientRedirectUri: typeof body.clientRedirectUri === "string" ? body.clientRedirectUri : undefined,
           linkAccountId,
           publicUrl: this.getPublicUrl(req),
         });
@@ -649,12 +624,46 @@ export class OAuthAccountsService {
     if (cbMatch && req.method === "GET") {
       const provider = cbMatch[1] as OAuthProvider;
       try {
+        const pubUrl = this.getPublicUrl(req);
+        const sameOriginCallback = `${pubUrl.replace(/\/+$/, "")}/v1/auth/oauth/${provider}/callback`;
+        const rawState = url.searchParams.get("state") ?? "";
+        const rawRedirectParam =
+          url.searchParams.get("redirect_uri") ?? url.searchParams.get("client_redirect_uri") ?? undefined;
+        let clientRedirectTarget: string | undefined;
+        let callbackRedirectCheck: string | undefined;
+        if (rawRedirectParam !== undefined) {
+          const validated = validateOAuthRedirectUri(rawRedirectParam, provider, this.config, pubUrl);
+          if (validated === sameOriginCallback) callbackRedirectCheck = validated;
+          else clientRedirectTarget = validated;
+        }
+
         const result = await this.completeCallback(provider, {
           code: url.searchParams.get("code") ?? "",
-          state: url.searchParams.get("state") ?? "",
-          redirectUri: url.searchParams.get("redirect_uri") ?? undefined,
+          state: rawState,
+          redirectUri: callbackRedirectCheck,
           codeVerifierCheck: url.searchParams.get("code_verifier") ?? undefined,
         });
+        const pendingTarget = this.takeClientRedirect(rawState, this.now());
+        if (!clientRedirectTarget && pendingTarget) clientRedirectTarget = pendingTarget;
+
+        if (clientRedirectTarget) {
+          // Deliver session via URL fragment (#...) so tokens never appear in server access logs or Referer headers.
+          const fragment = new URLSearchParams({
+            sessionToken: result.sessionToken,
+            provider: result.provider,
+            tenantId: result.tenantId,
+            expiresAt: String(result.expiresAt),
+          });
+          res.writeHead(302, {
+            Location: `${clientRedirectTarget}#${fragment.toString()}`,
+            "Cache-Control": "no-store",
+            Pragma: "no-cache",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+          });
+          res.end();
+          return true;
+        }
         sendJson(res, 200, result);
       } catch (err) {
         this.sendError(res, err);
@@ -707,6 +716,27 @@ export class OAuthAccountsService {
     }
 
     return false;
+  }
+
+  private rememberClientRedirect(rawState: string, uri: string, expiresAt: number, nowMs: number): void {
+    for (const [k, v] of this.pendingClientRedirects) {
+      if (v.expiresAt <= nowMs) this.pendingClientRedirects.delete(k);
+    }
+    while (this.pendingClientRedirects.size >= MAX_PENDING_CLIENT_REDIRECTS) {
+      const oldest = this.pendingClientRedirects.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingClientRedirects.delete(oldest);
+    }
+    this.pendingClientRedirects.set(hashOAuthSecret(rawState), { uri, expiresAt });
+  }
+
+  private takeClientRedirect(rawState: string, nowMs: number): string | undefined {
+    const trimmed = rawState.trim();
+    if (!trimmed) return undefined;
+    const key = hashOAuthSecret(trimmed);
+    const rec = this.pendingClientRedirects.get(key);
+    this.pendingClientRedirects.delete(key);
+    return rec && rec.expiresAt > nowMs ? rec.uri : undefined;
   }
 
   private sendError(res: ServerResponse, err: unknown): void {

@@ -29,7 +29,14 @@ export interface MediaOffloadConfig {
   readonly accessKey: string;
   readonly secretKey: string;
   readonly bucket: string;
+  /** Legacy combined CDN origin (kept for backwards compatibility when `privateCdnOrigin` is unset). */
   readonly publicCdnOrigin: string;
+  /** Dedicated private E2EE bucket CDN origin (signed downloads only; NEVER used for public release 302). */
+  readonly privateCdnOrigin?: string;
+  /** Explicit public Release CDN base URL (e.g. `https://releases.example.com/releases`); enables release 302. */
+  readonly releasePublicBaseUrl?: string;
+  /** Explicit release CDN 302 switch; defaults to false when `privateCdnOrigin` is used without `releasePublicBaseUrl`. */
+  readonly releaseRedirectEnabled?: boolean;
   readonly uploadEndpoint: string;
   readonly s3Region: string;
   readonly privateDownloadTtlSec: number;
@@ -38,6 +45,7 @@ export interface MediaOffloadConfig {
   readonly maxUploadBytes: number;
   readonly tenantRateLimitPerMin: number;
   readonly tenantBandwidthBytesPerHour: number;
+  readonly maxTrackedQuotaTenants?: number;
 }
 
 export const DEFAULT_OSS_PRIVATE_DOWNLOAD_TTL_SEC = 300;
@@ -47,6 +55,10 @@ export const DEFAULT_OSS_UPLOAD_TTL_SEC = 600;
 export const DEFAULT_OSS_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const DEFAULT_OSS_TENANT_RATE_PER_MIN = 60;
 export const DEFAULT_OSS_TENANT_BANDWIDTH_PER_HOUR = 256 * 1024 * 1024;
+/** Upper bound on in-memory per-tenant quota buckets to prevent unbounded Map growth on 4 GiB hosts. */
+export const DEFAULT_OSS_MAX_QUOTA_TENANTS = 4_096;
+const QUOTA_RATE_WINDOW_MS = 60_000;
+const QUOTA_BW_WINDOW_MS = 3_600_000;
 
 const DEFAULT_QINIU_UPLOAD_ENDPOINT = "https://upload.qiniup.com";
 const DEFAULT_S3_REGION = "ap-east-1";
@@ -116,7 +128,17 @@ export function loadMediaOffloadConfig(env: Env): MediaOffloadConfig {
   const accessKey = (env.RELAY_OSS_ACCESS_KEY ?? "").trim();
   const secretKey = (env.RELAY_OSS_SECRET_KEY ?? "").trim();
   const bucket = (env.RELAY_OSS_BUCKET ?? "").trim();
-  const publicCdnOrigin = sanitizeOrigin(env.RELAY_OSS_PUBLIC_CDN_ORIGIN);
+  const privateCdnOrigin = sanitizeOrigin(env.RELAY_OSS_PRIVATE_CDN_ORIGIN);
+  const legacyPublicCdnOrigin = sanitizeOrigin(env.RELAY_OSS_PUBLIC_CDN_ORIGIN);
+  const publicCdnOrigin = privateCdnOrigin || legacyPublicCdnOrigin;
+  const releasePublicBaseUrl = sanitizeOrigin(env.RELAY_OSS_RELEASE_PUBLIC_BASE_URL);
+  const rawReleaseRedirect = env.RELAY_OSS_RELEASE_REDIRECT_ENABLED?.trim().toLowerCase();
+  const releaseRedirectEnabled =
+    rawReleaseRedirect === "0" || rawReleaseRedirect === "false"
+      ? false
+      : rawReleaseRedirect === "1" || rawReleaseRedirect === "true"
+        ? true
+        : Boolean(releasePublicBaseUrl || (!privateCdnOrigin && legacyPublicCdnOrigin));
   const uploadEndpoint =
     sanitizeOrigin(env.RELAY_OSS_UPLOAD_ENDPOINT) ||
     (provider === "qiniu" ? DEFAULT_QINIU_UPLOAD_ENDPOINT : publicCdnOrigin);
@@ -153,12 +175,22 @@ export function loadMediaOffloadConfig(env: Env): MediaOffloadConfig {
     10 * 1024 * 1024 * 1024,
   );
 
+  const maxTrackedQuotaTenants = clampInt(
+    env.RELAY_OSS_MAX_QUOTA_TENANTS,
+    DEFAULT_OSS_MAX_QUOTA_TENANTS,
+    16,
+    100_000,
+  );
+
   return {
     provider,
     accessKey,
     secretKey,
     bucket,
     publicCdnOrigin,
+    ...(privateCdnOrigin ? { privateCdnOrigin } : {}),
+    ...(releasePublicBaseUrl ? { releasePublicBaseUrl } : {}),
+    releaseRedirectEnabled,
     uploadEndpoint,
     s3Region,
     privateDownloadTtlSec,
@@ -167,6 +199,7 @@ export function loadMediaOffloadConfig(env: Env): MediaOffloadConfig {
     maxUploadBytes,
     tenantRateLimitPerMin,
     tenantBandwidthBytesPerHour,
+    maxTrackedQuotaTenants,
   };
 }
 
@@ -447,22 +480,35 @@ interface QuotaBucket {
   rateCount: number;
   bwWindowStartMs: number;
   bwBytes: number;
+  lastSeenMs: number;
 }
 
 /** Stateful tenant-isolated OSS CDN offload service with rate limiting & bandwidth caps. */
 export class MediaOffloadService {
   readonly config: MediaOffloadConfig;
   private readonly quotas = new Map<string, QuotaBucket>();
+  private readonly maxTrackedQuotaTenants: number;
 
   constructor(config: MediaOffloadConfig) {
     this.config = config;
+    const rawCap = config.maxTrackedQuotaTenants ?? DEFAULT_OSS_MAX_QUOTA_TENANTS;
+    this.maxTrackedQuotaTenants = Number.isFinite(rawCap) && rawCap >= 1 ? Math.floor(rawCap) : DEFAULT_OSS_MAX_QUOTA_TENANTS;
+  }
+
+  private get privateDownloadOrigin(): string {
+    return sanitizeOrigin(this.config.privateCdnOrigin) || sanitizeOrigin(this.config.publicCdnOrigin);
   }
 
   get enabled(): boolean {
     return (
       this.config.provider !== "none" &&
-      Boolean(this.config.accessKey && this.config.secretKey && this.config.bucket && this.config.publicCdnOrigin)
+      Boolean(this.config.accessKey && this.config.secretKey && this.config.bucket && this.privateDownloadOrigin)
     );
+  }
+
+  /** Number of per-tenant quota buckets currently held in memory (strictly bounded). */
+  get trackedQuotaTenantCount(): number {
+    return this.quotas.size;
   }
 
   /** Public status metadata safe to expose to authenticated clients (never leaks keys/secrets). */
@@ -472,28 +518,60 @@ export class MediaOffloadService {
     readonly maxUploadBytes: number;
     readonly privateDownloadTtlSec: number;
     readonly cdnOriginConfigured: boolean;
+    readonly releaseCdnRedirectEnabled: boolean;
   } {
+    const releaseCdnRedirectEnabled =
+      this.config.releaseRedirectEnabled !== false &&
+      Boolean(
+        sanitizeOrigin(this.config.releasePublicBaseUrl) ||
+          (this.enabled && !sanitizeOrigin(this.config.privateCdnOrigin) && sanitizeOrigin(this.config.publicCdnOrigin)),
+      );
     return {
       enabled: this.enabled,
       provider: this.config.provider,
       maxUploadBytes: this.config.maxUploadBytes,
       privateDownloadTtlSec: this.config.privateDownloadTtlSec,
-      cdnOriginConfigured: Boolean(this.config.publicCdnOrigin),
+      cdnOriginConfigured: Boolean(this.privateDownloadOrigin),
+      releaseCdnRedirectEnabled,
     };
   }
 
+  private evictQuotaBucketsIfNeeded(nowMs: number): void {
+    if (this.quotas.size < this.maxTrackedQuotaTenants) return;
+    // First reclaim tenants whose rate and hourly bandwidth windows have both expired.
+    for (const [tenantId, bucket] of this.quotas) {
+      if (
+        nowMs - bucket.bwWindowStartMs >= QUOTA_BW_WINDOW_MS &&
+        nowMs - bucket.rateWindowStartMs >= QUOTA_RATE_WINDOW_MS
+      ) {
+        this.quotas.delete(tenantId);
+      }
+    }
+    // If still at/above cap under sustained churn, evict least-recently-active buckets.
+    while (this.quotas.size >= this.maxTrackedQuotaTenants) {
+      const oldest = this.quotas.keys().next().value;
+      if (oldest === undefined) break;
+      this.quotas.delete(oldest);
+    }
+  }
+
   private consumeTenantQuota(ctx: TenantContext, plannedBytes: number, nowMs: number): void {
-    const b = this.quotas.get(ctx.tenantId) ?? {
+    const existing = this.quotas.get(ctx.tenantId);
+    if (!existing) {
+      this.evictQuotaBucketsIfNeeded(nowMs);
+    }
+    const b: QuotaBucket = existing ?? {
       rateWindowStartMs: nowMs,
       rateCount: 0,
       bwWindowStartMs: nowMs,
       bwBytes: 0,
+      lastSeenMs: nowMs,
     };
-    if (nowMs - b.rateWindowStartMs >= 60_000) {
+    if (nowMs - b.rateWindowStartMs >= QUOTA_RATE_WINDOW_MS) {
       b.rateWindowStartMs = nowMs;
       b.rateCount = 0;
     }
-    if (nowMs - b.bwWindowStartMs >= 3_600_000) {
+    if (nowMs - b.bwWindowStartMs >= QUOTA_BW_WINDOW_MS) {
       b.bwWindowStartMs = nowMs;
       b.bwBytes = 0;
     }
@@ -505,6 +583,9 @@ export class MediaOffloadService {
     }
     b.rateCount += 1;
     b.bwBytes += plannedBytes;
+    b.lastSeenMs = nowMs;
+    // Refresh insertion order for O(1) LRU eviction.
+    if (existing) this.quotas.delete(ctx.tenantId);
     this.quotas.set(ctx.tenantId, b);
   }
 
@@ -605,7 +686,7 @@ export class MediaOffloadService {
           ? { "x-e2ee-sha256": opts.ciphertextSha256 }
           : undefined;
       const signed = createQiniuPrivateDownloadUrl(
-        this.config,
+        { ...this.config, publicCdnOrigin: this.privateDownloadOrigin },
         verifiedKey,
         this.config.privateDownloadTtlSec,
         nowMs,
@@ -619,12 +700,15 @@ export class MediaOffloadService {
       };
     }
 
-    const presigned = createS3PresignedUrl(this.config, {
-      method: "GET",
-      objectKey: verifiedKey,
-      ttlSec: this.config.privateDownloadTtlSec,
-      nowMs,
-    });
+    const presigned = createS3PresignedUrl(
+      { ...this.config, publicCdnOrigin: this.privateDownloadOrigin },
+      {
+        method: "GET",
+        objectKey: verifiedKey,
+        ttlSec: this.config.privateDownloadTtlSec,
+        nowMs,
+      },
+    );
     return {
       provider: "s3",
       objectKey: verifiedKey,
@@ -634,15 +718,24 @@ export class MediaOffloadService {
   }
 
   /**
-   * Resolves a public CDN offload URL for official release installers (`releases/<tag>/<asset>`),
-   * keeping large APK/DMG downloads completely off the 20 Mbps Relay uplink.
+   * Resolves a public CDN offload URL for official release installers (`releases/<tag>/<asset>`).
+   * Never redirects to a private E2EE bucket (`RELAY_OSS_PRIVATE_CDN_ORIGIN`) unless an explicit
+   * public release CDN bucket (`RELAY_OSS_RELEASE_PUBLIC_BASE_URL`) is configured and enabled.
    */
   resolvePublicReleaseCdnUrl(tag: string, asset: string): string | null {
-    if (!this.enabled || !this.config.publicCdnOrigin) return null;
     if (!RELEASE_TAG_RE.test(tag) || !RELEASE_ASSET_RE.test(asset) || asset.includes("..")) {
       return null;
     }
+    if (this.config.releaseRedirectEnabled === false) return null;
+    const explicitBase = sanitizeOrigin(this.config.releasePublicBaseUrl);
+    if (explicitBase) {
+      return `${explicitBase}/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    }
+    // Legacy compatibility only when no isolated private bucket origin is configured.
+    if (!this.enabled || sanitizeOrigin(this.config.privateCdnOrigin) || !sanitizeOrigin(this.config.publicCdnOrigin)) {
+      return null;
+    }
     const prefix = this.config.keyPrefix ? `${this.config.keyPrefix}/` : "";
-    return `${this.config.publicCdnOrigin}/${prefix}releases/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
+    return `${sanitizeOrigin(this.config.publicCdnOrigin)}/${prefix}releases/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`;
   }
 }

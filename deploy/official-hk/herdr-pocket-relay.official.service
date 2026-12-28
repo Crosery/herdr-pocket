@@ -7,8 +7,14 @@ Wants=network-online.target
 Type=simple
 User=herdr-pocket
 Group=herdr-pocket
+# Requires Node.js >= 22.18 at /usr/bin/node and installed workspace deps in /opt/herdr-pocket.
 WorkingDirectory=/opt/herdr-pocket
 EnvironmentFile=/etc/herdr-pocket/relay.env
+# Align HOME with systemd StateDirectory so ProtectHome=true never blocks os.homedir()
+# paths (e.g. ~/.herdr-pocket/assistant) while keeping /home/* fully isolated.
+Environment=HOME=/var/lib/herdr-pocket
+StateDirectory=herdr-pocket
+StateDirectoryMode=0750
 ExecStart=/usr/bin/node --no-warnings apps/relay/src/main.ts
 Restart=always
 RestartSec=3
