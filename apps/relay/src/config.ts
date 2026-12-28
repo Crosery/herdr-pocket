@@ -20,8 +20,9 @@ export interface OfficialServerEnvConfig {
 
 /** Loads official server hardening settings (OSS CDN offload, OAuth 2.0, per-tenant relay bitrate cap). */
 export function loadOfficialServerEnvConfig(env: Env): OfficialServerEnvConfig {
-  const rawBps = Number(env.RELAY_TENANT_RELAY_BITRATE_BPS ?? "");
-  const tenantMaxBytesPerSec = Number.isFinite(rawBps) && rawBps > 0 ? Math.floor(rawBps) : undefined;
+  const rawBpsStr = env.RELAY_TENANT_RELAY_BITRATE_BPS?.trim();
+  const rawBps = rawBpsStr ? Number(rawBpsStr) : Number.NaN;
+  const tenantMaxBytesPerSec = Number.isFinite(rawBps) && rawBps >= 0 ? Math.floor(rawBps) : undefined;
   return {
     oss: loadMediaOffloadConfig(env),
     oauth: loadOAuthConfig(env),

@@ -33,6 +33,8 @@ export interface RelayBinaryQueueTarget {
   bufferedAmount(): number;
   sendBinary(payload: Uint8Array): void;
   terminate(): void;
+  /** Optional fast wakeup when the underlying TCP socket emits `drain`. */
+  onDrain?(cb: () => void): (() => void) | void;
 }
 
 export interface RelayBinaryQueueStats {
@@ -57,6 +59,7 @@ export class RelayBinaryPortalQueue {
   private awaitingKeyframe = false;
   private immediateHandle: ReturnType<typeof setImmediate> | null = null;
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
+  private detachDrain: (() => void) | null = null;
   private disposed = false;
 
   private enqueuedFrames = 0;
@@ -78,6 +81,10 @@ export class RelayBinaryPortalQueue {
     this.onDrop = onDrop;
   }
 
+  highWater(): number {
+    return this.highWaterBytes;
+  }
+
   enqueue(frame: Uint8Array, isKeyframe: boolean): RelayBinaryEnqueueOutcome {
     if (this.disposed || !this.target.isOpen()) return "dropped_delta";
     this.enqueuedFrames += 1;
@@ -90,7 +97,13 @@ export class RelayBinaryPortalQueue {
     }
 
     // Slow-consumer backpressure: NEVER accumulate a multi-second FIFO queue.
-    if (buffered > this.highWaterBytes) {
+    // An idle socket (`buffered === 0`) is always allowed to push a fresh keyframe/frame
+    // even if a single IDR exceeds `highWaterBytes`, whereas any non-zero queued backlog
+    // immediately engages drop-oldest / GOP-safe backpressure once it would breach low water.
+    const congested =
+      buffered > this.highWaterBytes ||
+      (buffered > 0 && buffered + this.pendingBytes + frame.byteLength > this.highWaterBytes);
+    if (congested) {
       let droppedNow = 0;
       if (this.pendingFrames.length > 0) {
         droppedNow += this.pendingFrames.length;
@@ -125,6 +138,17 @@ export class RelayBinaryPortalQueue {
         this.target.sendBinary(held);
         this.sentFrames += 1;
         this.sentBatches += 1;
+        if (!this.awaitingKeyframe) {
+          const afterHeld = this.target.bufferedAmount();
+          if (
+            afterHeld > this.highWaterBytes ||
+            (afterHeld > 0 && afterHeld + this.pendingBytes + frame.byteLength > this.highWaterBytes)
+          ) {
+            this.awaitingKeyframe = true;
+            this.recordDrop(1, afterHeld);
+            return "dropped_delta";
+          }
+        }
       }
     }
 
@@ -179,11 +203,22 @@ export class RelayBinaryPortalQueue {
     if (this.disposed || !this.target.isOpen()) return;
     const buffered = this.target.bufferedAmount();
     if (buffered > this.highWaterBytes) {
+      if (this.pendingFrames.length > 0) {
+        const stale = this.pendingFrames.length;
+        this.pendingFrames.length = 0;
+        this.pendingBytes = 0;
+        this.awaitingKeyframe = true;
+        this.recordDrop(stale, buffered);
+      }
       if (this.heldLatestKeyframe !== null) this.scheduleDrainRetry();
       return;
     }
 
     if (this.heldLatestKeyframe !== null) {
+      if (buffered > 0 && buffered + this.heldLatestKeyframe.byteLength > this.highWaterBytes) {
+        this.scheduleDrainRetry();
+        return;
+      }
       const held = this.heldLatestKeyframe;
       this.heldLatestKeyframe = null;
       this.target.sendBinary(held);
@@ -193,6 +228,19 @@ export class RelayBinaryPortalQueue {
 
     const count = this.pendingFrames.length;
     if (count === 0) return;
+
+    // Re-check socket backlog AFTER flushing any held keyframe before pushing pending delta frames.
+    const afterBuffered = this.target.bufferedAmount();
+    if (
+      afterBuffered > this.highWaterBytes ||
+      (afterBuffered > 0 && afterBuffered + this.pendingBytes > this.highWaterBytes)
+    ) {
+      this.pendingFrames.length = 0;
+      this.pendingBytes = 0;
+      this.awaitingKeyframe = true;
+      this.recordDrop(count, afterBuffered);
+      return;
+    }
 
     if (count === 1) {
       // Zero-copy single-frame pass-through.
@@ -247,7 +295,15 @@ export class RelayBinaryPortalQueue {
   }
 
   private scheduleDrainRetry(): void {
-    if (this.drainTimer !== null || this.disposed) return;
+    if (this.disposed) return;
+    if (this.detachDrain === null && this.target.onDrain) {
+      const detach = this.target.onDrain(() => {
+        this.detachDrain = null;
+        this.flushNow();
+      });
+      if (typeof detach === "function") this.detachDrain = detach;
+    }
+    if (this.drainTimer !== null) return;
     this.drainTimer = setTimeout(() => {
       this.drainTimer = null;
       this.flushNow();
@@ -263,6 +319,11 @@ export class RelayBinaryPortalQueue {
     if (this.drainTimer !== null) {
       clearTimeout(this.drainTimer);
       this.drainTimer = null;
+    }
+    if (this.detachDrain !== null) {
+      const fn = this.detachDrain;
+      this.detachDrain = null;
+      fn();
     }
   }
 }

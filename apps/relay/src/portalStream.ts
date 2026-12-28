@@ -844,7 +844,7 @@ export class PortalStreamManager {
 
   /** Handles `HEAD` / `GET /v1/portal-fs/stream/:streamToken/:fileName` with RFC 9110 Range support. */
   async handleStreamRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
-    res.setHeader("Access-Control-Expose-Headers", PORTAL_STREAM_CORS_EXPOSE_HEADERS);
+    req.socket?.setNoDelay?.(true); res.setHeader("Access-Control-Expose-Headers", PORTAL_STREAM_CORS_EXPOSE_HEADERS);
 
     if (req.method !== "GET" && req.method !== "HEAD") {
       sendStreamError(res, 405, "bad_request", "仅支持 GET 与 HEAD 请求");
