@@ -965,10 +965,10 @@ export function applySyncedAppearanceSettings(
 /**
  * Immediately pushes a local appearance change (`avatarId`, `customName`, `statusIndicatorSkin`)
  * to the Relay (`POST /v1/assistant/settings`) for instant global sync across all paired devices.
- * Best-effort: never crashes or throws when offline or unpaired.
+ * Local pickers use best effort. The profile editor requests explicit save errors.
  */
 export async function pushGlobalAppearanceSettings(
-  patch: GlobalAppearanceSettingsPatch,
+  patch: GlobalAppearanceSettingsPatch, options?: { requireSync: boolean },
 ): Promise<void> {
   const body: GlobalAppearanceSettingsPatch = {};
   if (patch.avatarId !== undefined) {
@@ -986,9 +986,8 @@ export async function pushGlobalAppearanceSettings(
     const normalizedTheme = normalizeSyncedAgentIconThemeId(patch.agentIconTheme);
     if (normalizedTheme) body.agentIconTheme = normalizedTheme;
   }
-  if (typeof patch.liveAvatarDiyEnabled === "boolean") {
-    body.liveAvatarDiyEnabled = patch.liveAvatarDiyEnabled;
-  }
+  if (typeof patch.liveAvatarDiyEnabled === "boolean") body.liveAvatarDiyEnabled = patch.liveAvatarDiyEnabled;
+
   if (patch.liveAvatarRig !== undefined) {
     const normalizedRig = normalizeLiveAvatarRigConfig(patch.liveAvatarRig);
     if (normalizedRig !== undefined) body.liveAvatarRig = normalizedRig;
@@ -999,6 +998,7 @@ export async function pushGlobalAppearanceSettings(
   liveMutationSeq += 1;
 
   const server = useSettings.getState().server;
+  if (!server && options?.requireSync) throw new Error("还没连上服务器");
   if (!server) return;
   if (isMockServer(server)) {
     mockAssistant.setAppearanceSettings(body);
@@ -1006,8 +1006,8 @@ export async function pushGlobalAppearanceSettings(
   }
   try {
     await api<AssistantSettings>("/v1/assistant/settings", { body });
-  } catch {
-    // Best-effort global sync: local preference stays persisted even if offline/unpaired.
+  } catch (error) {
+    if (options?.requireSync) throw error;
   }
 }
 

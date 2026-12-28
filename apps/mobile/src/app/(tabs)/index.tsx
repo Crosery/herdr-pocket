@@ -42,6 +42,7 @@ import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupC
 import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../components/MobilePluginSetupCard";
 import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
 import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
+import { createHeroScroll } from "../../lib/phoneHeroScroll";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
@@ -223,10 +224,7 @@ export default function AssistantScreen() {
   }, [teaHouseEnabled, rawSegment]);
 
   const segment = resolveActiveAssistantSegment(rawSegment, teaHouseEnabled);
-  const visibleSegments = useMemo(
-    () => (teaHouseEnabled ? getVisibleAssistantSegments(true) : ASSISTANT_SEGMENTS),
-    [teaHouseEnabled],
-  );
+  const visibleSegments = useMemo(() => teaHouseEnabled ? getVisibleAssistantSegments(true) : ASSISTANT_SEGMENTS, [teaHouseEnabled]);
 
   // Handle Tea House invite links (`teaInvite` param & deep links), delegating to the global deduped store flow.
   const handledInviteUrlsRef = useRef(new Set<string>());
@@ -274,6 +272,7 @@ export default function AssistantScreen() {
   const focused = useIsFocused();
   const list = useRef<FlatList<QuietNoticeGroupEntry<AssistantItem>>>(null);
   const atBottomRef = useRef(true);
+  const [heroScroll] = useState(createHeroScroll);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
   const prevScreenKbOpen = useRef(screenKeyboardOpen);
 
@@ -438,19 +437,17 @@ export default function AssistantScreen() {
     return (
       <PageBackground>
         <ExperimentalAssistantHub
-          palette={p}
-          assistantName={assistantName}
-          online={online}
-          coveredByCall={inCall && callOpen}
+          palette={p} assistantName={assistantName}
+          online={online} coveredByCall={inCall && callOpen}
           busy={busy} busyLabel={busyLabel}
           onOpenPicker={handleOpenPicker}
           onError={setToast}
-          onSendFollowUp={send}
-          renderCompanion={() => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} isTyping={false} pauseWhenIdle={false} size={28} />}
+          onSendFollowUp={send} heroScroll={heroScroll}
+          renderCompanion={size => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} size={size} />}
           renderKeyboardAvoiding={(children) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>}
           renderMarkdown={(mdText) => <Md style={asstRoomMdStyles}>{mdText}</Md>}
           renderChatBody={() => (
-            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
+            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} heroScroll={heroScroll} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
           )}
           renderComposer={() => (
             <>
@@ -845,11 +842,12 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
 
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
 export function areAssistantChatBodyPropsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
-  return a.listRef === b.listRef && a.atBottomRef === b.atBottomRef && a.scopeKey === b.scopeKey && a.chatVisible === b.chatVisible && a.sendScrollSeq === b.sendScrollSeq && a.items === b.items && a.loaded === b.loaded && a.busy === b.busy && a.busyLabel === b.busyLabel && a.voice === b.voice && a.companionName === b.companionName && a.mood === b.mood && a.padLeft === b.padLeft && a.padRight === b.padRight && a.onPickSuggestion === b.onPickSuggestion && a.onOpenPicker === b.onOpenPicker && a.onPrefillReply === b.onPrefillReply && a.onError === b.onError && Boolean(a.onOpenTask) === Boolean(b.onOpenTask);
+  return a.heroScroll === b.heroScroll && a.listRef === b.listRef && a.atBottomRef === b.atBottomRef && a.scopeKey === b.scopeKey && a.chatVisible === b.chatVisible && a.sendScrollSeq === b.sendScrollSeq && a.items === b.items && a.loaded === b.loaded && a.busy === b.busy && a.busyLabel === b.busyLabel && a.voice === b.voice && a.companionName === b.companionName && a.mood === b.mood && a.padLeft === b.padLeft && a.padRight === b.padRight && a.onPickSuggestion === b.onPickSuggestion && a.onOpenPicker === b.onOpenPicker && a.onPrefillReply === b.onPrefillReply && a.onError === b.onError && Boolean(a.onOpenTask) === Boolean(b.onOpenTask);
 }
 const AssistantChatBody = memo(function AssistantChatBody({
   listRef,
   atBottomRef,
+  heroScroll,
   scopeKey,
   chatVisible,
   sendScrollSeq,
@@ -870,6 +868,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
 }: {
   listRef: React.RefObject<FlatList<QuietNoticeGroupEntry<AssistantItem>> | null>;
   atBottomRef: React.MutableRefObject<boolean>;
+  heroScroll?: ReturnType<typeof createHeroScroll>;
   scopeKey: string;
   chatVisible: boolean;
   sendScrollSeq: number;
@@ -900,10 +899,11 @@ const AssistantChatBody = memo(function AssistantChatBody({
   const syncScrollFlow = useCallback(
     (next: MobileChatScrollFlowState) => {
       scrollFlowRef.current = next;
+      heroScroll?.update(next.scrollOffsetY);
       atBottomRef.current = next.stickToBottom;
       setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
     },
-    [atBottomRef],
+    [atBottomRef, heroScroll],
   );
 
   const freshLiveIds = useMemo(() => {
@@ -1086,7 +1086,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   }
 
   if (loaded && !data.length && !busy) {
-    return <Welcome onPick={onPickSuggestion} onOpenPicker={onOpenPicker} voice={voice} name={companionName} mood={mood} />;
+    return <Welcome onPick={onPickSuggestion} onOpenPicker={heroScroll ? undefined : onOpenPicker} voice={voice} name={companionName} mood={mood} />;
   }
 
   return (
@@ -1743,7 +1743,7 @@ function Welcome({
   mood,
 }: {
   onPick: (s: string) => void;
-  onOpenPicker: () => void;
+  onOpenPicker?: () => void;
   voice: boolean;
   name: string;
   mood: MobileCompanionMood;
@@ -1772,7 +1772,7 @@ function Welcome({
         onPress={Keyboard.dismiss}
         style={{ width: "100%", alignItems: "center", gap: layout.gap }}
       >
-        <MobileLivingCompanion mood={mood} size={layout.avatarSize} pauseWhenIdle={false} onPress={onOpenPicker} />
+        {onOpenPicker ? <MobileLivingCompanion mood={mood} size={layout.avatarSize} pauseWhenIdle={false} onPress={onOpenPicker} /> : null}
         <Text style={{ fontFamily: fonts.bodyBold, fontSize: layout.titleSize, color: p.ink, letterSpacing: -0.2 }}>我是{name}</Text>
         <Text style={{ color: p.muted, textAlign: "center", lineHeight: 20, paddingHorizontal: layout.compact ? space.xs : space.lg, fontSize: layout.compact ? 13.5 : 14 }}>
           你所有电脑上的 Agent 和日程我都盯着。问我谁在等你、谁跑完了，或者让我帮你排期{voice ? "；按麦克风可以直接说话" : ""}。

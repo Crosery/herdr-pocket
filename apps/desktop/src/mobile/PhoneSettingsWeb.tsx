@@ -6,7 +6,8 @@ import {
 import { PROTOCOL_VERSION, RELEASE_REPO } from "@herdr-pocket/protocol";
 import { phoneGroups, SETTING_LABELS, type PhoneSetting, type SettingSummary } from "../../../mobile/src/lib/phoneSettings";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, useToast } from "../components/PocketUI";
-import { ActiveAgentIconThemeRow, ActiveThemeRow } from "../components/ThemeStorePanel";
+import { PhoneAssistantSettingsWeb, PhoneColorPresets } from "../components/mobile/PhoneAssistantSettingsWeb";
+import { ActiveAgentIconThemeRow } from "../components/ThemeStorePanel";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { assistantStore } from "../lib/assistant";
 import { appVersion, isH5Web, isHarmony, openExternalUrl } from "../lib/bridge";
@@ -14,7 +15,7 @@ import { isMockServer } from "../lib/mock";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings } from "../lib/store";
 import { recordLocalAgentViewMode } from "../lib/uiStateSync";
-import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
+import { PhoneAssistantDetailWeb } from "../components/mobile/PhoneAssistantDetailWeb";
 import { ExperimentalPane } from "../views/settings/ExperimentalPane";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
@@ -31,7 +32,8 @@ const LINK = { idle: "未连接", connecting: "连接中", online: "已连接", 
 const CHAT = { compact: "精简", standard: "标准", expanded: "全展示" };
 const SCALES = { small: 0.85, normal: 1, large: 1.15, larger: 1.3 };
 const DETAILS = {
-  assistant: "助理设置", plugins: "扩展能力", quotas: "额度", labs: "更多实验", logs: "诊断日志", updates: "版本更新",
+  themes: "更多主题", "icon-themes": "更多图标",
+  assistant: "助理设置", models: "管理模型", memories: "全部记忆与关联", voice: "语音服务", plugins: "扩展能力", quotas: "额度", labs: "更多实验", logs: "诊断日志", updates: "版本更新",
 };
 type Detail = keyof typeof DETAILS;
 type Panel = Exclude<PhoneSetting, "pair" | "support"> | "disconnect";
@@ -87,7 +89,6 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
   const toast = useToast();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>("reply");
   const hosts = Object.values(devices).filter(device => device.kind === "host");
   const online = hosts.filter(device => device.online);
   const mode = s.defaultAgentMode ?? "chat";
@@ -111,14 +112,24 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
 
   function open(id: PhoneSetting) {
     if (id === "pair") onPairPhone();
+    else if (id === "assistant") { setPanel(id); setDetail(id); }
     else if (id === "support") {
       void openExternalUrl(`https://github.com/${RELEASE_REPO}/issues`).catch(() => toast("无法打开问题反馈页", true));
     } else setPanel(id);
   }
 
+  const popDetail = () => {
+    if (detail && panel === "assistant") {
+      if (detail !== "assistant") return setDetail("assistant");
+      setPanel(null);
+    }
+    if (detail) setDetail(null);
+    else onBack();
+  };
+
   return (
     <div className="phone-settings" data-testid="experimental-settings-web">
-      <Heading title={detail ? DETAILS[detail] : "设置"} back={() => detail ? setDetail(null) : onBack()} />
+      <Heading title={detail ? DETAILS[detail] : "设置"} back={popDetail} />
       <div className="mp-scroll phone-settings-scroll" hidden={!!detail}>
         <div className="phone-settings-inner">
           <section className="phone-hero phone-inset" data-testid="phone-settings-default">
@@ -155,9 +166,15 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
           ))}
         </div>
       </div>
-      {detail ? (
-        <div className="mp-scroll phone-detail" key={detail}>
-          {detail === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
+      {panel === "assistant" ? (
+        <div className="mp-scroll hp-settings-scroll" hidden={detail !== "assistant"}>
+          <PhoneAssistantSettingsWeb key={s.deviceId} more={setDetail} />
+        </div>
+      ) : null}
+      {detail && detail !== "assistant" ? (
+        <div className="mp-scroll phone-detail" data-panel={panel} key={detail}>
+          {detail === "models" || detail === "voice" || detail === "memories" ? <PhoneAssistantDetailWeb key={s.deviceId} detail={detail} /> : null}
+          {detail === "themes" || detail === "icon-themes" ? <PluginsPane embedded initialTab={detail} /> : null}
           {detail === "plugins" ? <PluginsPane embedded initialTab="all" /> : null}
           {detail === "quotas" ? <QuotasPane /> : null}
           {detail === "labs" ? <ExperimentalPane /> : null}
@@ -197,8 +214,8 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
             {panel === "appearance" ? (
               <>
                 <Choice label="明暗模式" selected={s.theme} values={THEMES} onChange={theme => updateSettings({ theme })} />
-                <ActiveThemeRow compact onOpenMarketplace={() => setDetail("plugins")} />
-                <ActiveAgentIconThemeRow compact onOpenMarketplace={() => setDetail("plugins")} />
+                <PhoneColorPresets more={() => setDetail("themes")} />
+                <ActiveAgentIconThemeRow compact onOpenMarketplace={() => setDetail("icon-themes")} />
               </>
             ) : null}
             {panel === "alerts" ? (
@@ -229,13 +246,6 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
                   set={enabled => updateSettings({ h5LayoutMode: enabled ? "mobile" : "auto" })} />
                 <p>关闭后按设备和窗口宽度自动选择布局。</p>
               </>
-            ) : null}
-            {panel === "assistant" ? (
-              <div className="phone-inset">
-                {(["assistant", "plugins", "quotas"] as const).map(id => (
-                  <MoreAction key={id} title={DETAILS[id]} open={() => setDetail(id)} />
-                ))}
-              </div>
             ) : null}
             {panel === "labs" ? (
               <>

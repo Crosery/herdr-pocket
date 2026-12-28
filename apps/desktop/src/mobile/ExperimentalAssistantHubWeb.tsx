@@ -1,16 +1,15 @@
 /**
  * Experimental Calm Single-Column Assistant & Multi-Bot Hub for H5 / HarmonyOS (`mobileUiV3`).
- * Mirrors Native `ExperimentalAssistantHub.tsx`:
- * - 3-part symmetrical header (Left `团队与对话` | Center Orb + Name + 1-line prioritized live status | Right `需要你` Bell)
- * - Compact `工作空间` live pill opening tabbed Workspace modal (`活跃会话 · 浏览器 · 桌面 · 文件`)
- * - Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
+ * Centered identity editing; team, live workspace and attention use independent actions.
+ * Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Bell, ChevronDown, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
+import { ArrowLeft, Bell, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
 import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
-import { XiaoyangOrb } from "../components/MascotAndVendor";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, fs, useToast } from "../components/PocketUI";
+import { PhoneAssistantHeroWeb } from "../components/mobile/PhoneAssistantHeroWeb";
+import "../styles/mobile-phone.css";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
 import {
   EMPTY_BOT_ROOM_LIVE_REPLIES,
@@ -166,6 +165,7 @@ export function ExperimentalAssistantHubWeb({
     [blockedAgents, busy, busyLabel, online, pendingActions, workingAgents.length],
   );
 
+  const workspace = `工作空间 · ${onlineHosts.length} 台电脑在线 · ${workingAgents.length} 个运行中`;
   const handleCreateRoom = async () => {
     const memberBotIds = (projectOverview?.projects.map((p) => p.bot.projectId) ?? []).slice(0, 3);
     const leadBotId = memberBotIds[0] ?? null;
@@ -241,43 +241,30 @@ export function ExperimentalAssistantHubWeb({
   return (
     <div className="mp-exp-asst-root" data-testid="experimental-assistant-hub-web">
       <div className="mp-exp-asst-header">
-        <div className="mp-exp-asst-row">
-          <PocketIconButton tooltip="团队与对话" active={Boolean(activeRoom)} onClick={() => setTeamOpen(true)}>
-            <Users size={18} />
-          </PocketIconButton>
-          <button type="button" className="mp-exp-asst-center" onClick={() => setTeamOpen(true)}>
-            <XiaoyangOrb mood={busy ? "working" : totalNeedsYou > 0 ? "waiting" : "hello"} size={34} />
-            <span className="mp-exp-asst-meta">
-              <span className="truncate" style={{ fontWeight: 800, fontSize: fs(15), color: "var(--ink)" }}>
-                {activeRoom ? activeRoom.name : assistantName}
-              </span>
-              <span className="truncate" style={{ fontSize: 11.5, color: totalNeedsYou > 0 ? "var(--accent-text)" : "var(--muted)" }}>
-                {activeRoom ? `${activeRoom.memberBotIds.length} 位助理 · ${REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label}` : statusLine}
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="mp-exp-bell-btn"
-            aria-label={`需要你，${totalNeedsYou} 项`}
-            data-testid="experimental-web-needs-bell"
-            onClick={() => setNeedsOpen(true)}
+        <div className="mp-exp-asst-row hp-hero-row">
+          <div className="hp-left-actions">
+            <PocketIconButton tooltip="团队与对话" active={Boolean(activeRoom)} onClick={() => setTeamOpen(true)}>
+              <Users size={20} />
+            </PocketIconButton>
+            <PocketIconButton tooltip={workspace} data-testid="experimental-web-workspace-pill" onClick={() => setWorkspaceOpen(true)}>
+              <Monitor size={20} />
+              {onlineHosts.length ? <span className="hp-station-dot" aria-hidden /> : null}
+            </PocketIconButton>
+          </div>
+          {activeRoom ? (
+            <PocketButton variant="ghost" className="hp-room" onClick={() => setTeamOpen(true)}>
+              <strong className="truncate">{activeRoom.name}</strong>
+              <small className="truncate">{activeRoom.memberBotIds.length} 位助理 · {REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label}</small>
+            </PocketButton>
+          ) : <PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} />}
+          <PocketIconButton
+            tooltip={statusLine} aria-label={`需要你，${totalNeedsYou} 项，${statusLine}`}
+            className="hp-need" data-testid="experimental-web-needs-bell" onClick={() => setNeedsOpen(true)}
           >
-            <Bell size={18} />
-            {totalNeedsYou > 0 ? <span className="mp-exp-bell-dot" /> : null}
-          </button>
+            <Bell size={20} />
+            {totalNeedsYou > 0 ? <span className="hp-need-dot" aria-hidden /> : null}
+          </PocketIconButton>
         </div>
-
-        <button
-          type="button"
-          className="mp-exp-ws-pill"
-          data-testid="experimental-web-workspace-pill"
-          onClick={() => setWorkspaceOpen(true)}
-        >
-          <span className={`mp-exp-online-dot${onlineHosts.length > 0 ? " is-online" : ""}`} />
-          <span>工作空间 · {onlineHosts.length} 台电脑在线 · {workingAgents.length} 个运行中</span>
-          <ChevronDown size={13} />
-        </button>
       </div>
 
       {activeRoom ? (

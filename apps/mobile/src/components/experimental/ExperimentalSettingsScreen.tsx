@@ -1,9 +1,11 @@
 /** Session-independent preferences; model, memory and team tools stay one level deeper. */
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import * as Native from "react-native";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
+import { PHONE_PRESETS } from "../../lib/phoneAppearance";
+import { PhoneProfileSections } from "./PhoneProfileSections";
 import { ExperimentalSettingsView } from "./ExperimentalSettingsView";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
@@ -70,6 +72,28 @@ function InlineHostRestore({ host }: { host: Device }) {
       sub={legacy ? restoreCopy.legacy : settings ? restoreCopy.about : error || "读取中…"}
       right={settings ? <Toggle label={restoreCopy.resume} value={settings.autoResume} disabled={client.disabled("autoResume")} onChange={(autoResume) => void client.save({ autoResume })} /> : null}
     />
+  );
+}
+
+/** Give each capability a single row. Keep the switch separate from a
+ * navigation target so a toggle cannot also push a screen. */
+function Capability({ title, onPress, hint, children }: {
+  title: string; onPress?: () => void; hint?: string; children: ReactNode;
+}) {
+  const p = usePalette();
+  const label = <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, flexShrink: 1 }}>{title}</Text>;
+  const line = { flexDirection: "row", minHeight: 44, alignItems: "center", gap: space.xs } as const;
+  return (
+    <View style={line}>
+      {onPress ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityHint={hint} onPress={onPress}
+          style={({ pressed }) => [line, { flex: 1, opacity: pressed ? .72 : 1 }]}>
+          {label}
+          <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+        </Pressable>
+      ) : <View style={{ flex: 1 }}>{label}</View>}
+      {children}
+    </View>
   );
 }
 
@@ -247,7 +271,14 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           <PocketSegmented value={themeMode} onChange={(v) => set({ themeMode: v })} segments={[{ value: "system", label: "跟随系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }]} />
           <View style={{ gap: 6 }}>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.muted }}>配色主题</Text>
-            {allThemes.slice(0, 8).map(({ pack }) => (
+            <View style={{ flexDirection: "row", gap: space.sm }}>
+              {PHONE_PRESETS.map(preset => (
+                <PocketButton key={preset.id} grow variant={activeThemeId === preset.id ? "primary" : "soft"} onPress={() => setActiveTheme(preset.id)}>
+                  {preset.name}
+                </PocketButton>
+              ))}
+            </View>
+            {allThemes.filter(({ pack }) => !PHONE_PRESETS.some(preset => preset.id === pack.id)).map(({ pack }) => (
               <Pressable key={pack.id} onPress={() => setActiveTheme(pack.id)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 11, borderRadius: radius.md, backgroundColor: pack.id === activeThemeId ? p.accentContainer : p.surface2, borderWidth: 1, borderColor: pack.id === activeThemeId ? p.primary : p.divider }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{pack.nameZh}</Text>
                 {pack.id === activeThemeId ? <MaterialCommunityIcons name="check" size={17} color={p.primary} /> : null}
@@ -299,80 +330,39 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </View>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "assistant"} onDismiss={() => setOpenSheet(null)} title="助理与团队">
-        <View style={{ gap: 2 }}>
-          <View
-            testID="experimental-settings-core-capabilities"
-            style={{
-              marginBottom: space.sm,
-              padding: space.sm,
-              borderRadius: radius.md,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              gap: 2,
-            }}
-          >
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted, paddingHorizontal: space.xs, paddingBottom: space.xs }}>
-              核心能力
-            </Text>
-            <Row
-              icon="monitor"
-              title="桌面操控（OpenCU）"
-              sub={openCuEnabled ? (onlineHostsCount > 0 ? `${onlineHostsCount} 台在线主机可用` : "已开启，点此管理主机") : "一键开启跨端桌面操控"}
-              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}
-              right={(
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  {statusChip(openCuEnabled ? "已就绪" : "未开启", openCuEnabled, "experimental-cap-status-opencu")}
-                  <Toggle label="桌面操控（OpenCU）" value={openCuEnabled} onChange={(v) => setPocketPluginEnabled("computer-use", v)} />
-                </View>
-              )}
-            />
-            <RowDivider />
-            <Row
-              icon="web"
-              title="AI 浏览器"
-              sub={aiBrowserEnabled ? "助理与智能体可直接操控页面" : "开启后可自动浏览与采集网页"}
-              right={(
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  {statusChip(aiBrowserEnabled ? "已开启" : "未开启", aiBrowserEnabled, "experimental-cap-status-aibrowser")}
-                  <Toggle
-                    label="AI 浏览器"
-                    value={aiBrowserEnabled}
-                    onChange={(v) => {
-                      setPocketPluginEnabled("ai-browser", v);
-                      void updateAssistantPlugins({ plugins: { ...assistantPlugins, browser: v } }).catch(() => undefined);
-                    }}
-                  />
-                </View>
-              )}
-            />
-            <RowDivider />
-            <Row
-              icon="puzzle-outline"
-              title="扩展能力"
-              sub={pendingRepairCta ? `${pendingRepairCta.label} · 已开启 ${enabledPluginCount} 项` : enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项 · 开箱即用` : "自动复用小羊模型 · 开箱即用"}
-              right={(
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  {statusChip(enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项` : "自动复用模型", true, "experimental-cap-status-plugins")}
-                  <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-                </View>
-              )}
-              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}
-            />
+      <PocketSheet visible={openSheet === "assistant"} onDismiss={() => setOpenSheet(null)} title="助理设置" maxHeight="94%">
+        <PhoneProfileSections name={assistantName} open={(page, id) => {
+          setOpenSheet(null);
+          if (page === "portrait") setCompanionOpen(true);
+          else if (page === "prompts" && id) router.push({ pathname: "/assistant-config/prompt", params: { id } });
+          else router.push(`/assistant-config/${page}` as Href);
+        }}>
+          <View testID="experimental-settings-core-capabilities"
+            style={{ marginHorizontal: space.md, paddingVertical: space.sm, borderTopWidth: 1, borderColor: p.divider }}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted }}>核心能力</Text>
+            <Capability title="桌面操控（OpenCU）" hint="管理可用主机"
+              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}>
+              {statusChip(openCuEnabled ? "已就绪" : "未开启", openCuEnabled, "experimental-cap-status-opencu")}
+              <Toggle label="桌面操控（OpenCU）" value={openCuEnabled} onChange={v => setPocketPluginEnabled("computer-use", v)} />
+            </Capability>
+            <Capability title="AI 浏览器">
+              {statusChip(aiBrowserEnabled ? "已开启" : "未开启", aiBrowserEnabled, "experimental-cap-status-aibrowser")}
+              <Toggle label="AI 浏览器" value={aiBrowserEnabled} onChange={v => {
+                setPocketPluginEnabled("ai-browser", v);
+                void updateAssistantPlugins({ plugins: { ...assistantPlugins, browser: v } }).catch(() => undefined);
+              }} />
+            </Capability>
+            <Capability title="动手前先问我">
+              <Toggle label="动手前先问我" value={askFirst === "always"} disabled={askFirst === null}
+                onChange={v => void setAssistantConfirm(v ? "always" : "never")} />
+            </Capability>
+            <Capability title="扩展能力"
+              onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }}>
+              {statusChip(pendingRepairCta?.label ?? (enabledPluginCount ? `已开启 ${enabledPluginCount} 项` : "自动复用模型"),
+                !pendingRepairCta, "experimental-cap-status-plugins")}
+            </Capability>
           </View>
-          <Row icon="face-woman-outline" title="名称与形象" sub={assistantName} onPress={() => { setOpenSheet(null); setCompanionOpen(true); }} />
-          <RowDivider />
-          <Row icon="comment-question-outline" title="动手前先问我" sub={askFirst === "always" ? "执行操作前先等待确认" : "直接执行并回报结果"} right={<Toggle label="动手前先问我" value={askFirst === "always"} disabled={askFirst === null} onChange={(v) => void setAssistantConfirm(v ? "always" : "never")} />} />
-          <RowDivider />
-          <Row icon="brain" title="模型管理" onPress={() => { setOpenSheet(null); router.push("/assistant-config/models"); }} />
-          <RowDivider />
-          <Row icon="text-box-edit-outline" title="提示词" onPress={() => { setOpenSheet(null); router.push("/assistant-config/prompts"); }} />
-          <RowDivider />
-          <Row icon="graph-outline" title="记忆网" onPress={() => { setOpenSheet(null); router.push("/assistant-config/memories" as Href); }} />
-          <RowDivider />
-          <Row icon="puzzle-outline" title="扩展市场与插件" onPress={() => { setOpenSheet(null); router.push("/assistant-config/plugins" as Href); }} />
-        </View>
+        </PhoneProfileSections>
       </PocketSheet>
 
       <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="实验选项">

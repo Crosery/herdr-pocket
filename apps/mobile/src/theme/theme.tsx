@@ -3,6 +3,7 @@ import * as SystemUI from "expo-system-ui";
 import { useColorScheme } from "react-native";
 import { MD3DarkTheme, MD3LightTheme, PaperProvider, type MD3Theme } from "react-native-paper";
 import type { MD3Type } from "react-native-paper/lib/typescript/types";
+import { phoneTheme } from "../lib/phoneAppearance";
 import { useSettings } from "../lib/store";
 import { getActiveMobileThemePack, MOBILE_BUILTIN_THEMES, useExtensions } from "../lib/extensions";
 import { fonts, makePalette, type Palette } from "./tokens";
@@ -80,6 +81,7 @@ function paperTheme(p: Palette): MD3Theme {
 
 export function ThemeRoot({ children }: { children: ReactNode }) {
   const scheme = useColorScheme();
+  const experimental = useSettings(s => s.mobileUiV3);
   const mode = useSettings((s) => s.themeMode);
   const activeThemeId = useExtensions((s) => s.activeThemeId);
   const installedThemes = useExtensions((s) => s.installedThemes);
@@ -88,8 +90,8 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
   const dark = useDeferredValue(mode === "system" ? scheme === "dark" : mode === "dark");
   const deferredThemeId = useDeferredValue(activeThemeId);
   const activePack = useMemo(
-    () => getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes }),
-    [deferredThemeId, installedThemes],
+    () => phoneTheme(experimental, getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes })),
+    [deferredThemeId, installedThemes, experimental],
   );
   const palette = useMemo(() => makePalette(dark, activePack), [dark, activePack]);
   const theme = useMemo(() => paperTheme(palette), [palette]);
