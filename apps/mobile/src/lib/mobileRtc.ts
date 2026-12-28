@@ -320,9 +320,9 @@ async function loadPeerFactory(): Promise<CreatePeer> {
     });
     const rpc = makeChannel(true),
       portal = makeChannel(false);
-    const getNativeIceStats =
+    const getNativeIceStats: (() => Promise<MobileRtcIceStats | null>) | undefined =
       typeof PocketNative.rtcStats === "function"
-        ? async (): Promise<MobileRtcIceStats | null> => {
+        ? async () => {
             if (closed) return null;
             try {
               const s = await PocketNative.rtcStats!(id);

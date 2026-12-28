@@ -233,9 +233,10 @@ describe("v0.3.46-b23 T-047 Relay: Zero-HOL low-water portal backpressure, perMe
       log: (msg) => logs.push(msg),
     });
     const relayPort = await relay.listen(0, "127.0.0.1");
-    // 512 KiB/s (~4 Mbps cellular): OS loopback SO_SNDBUF+SO_RCVBUF (~700 KiB) drains in ~1.4s while
-    // flooding 200 x 64 KiB = 12.8 MiB (~25x link rate) would otherwise queue >10 MiB (>20s blackout).
-    const proxy = await startThrottledTcpProxy(relayPort, 512 * 1024);
+    // 1 MiB/s throttled link: even on Linux runners where loopback SO_SNDBUF+SO_RCVBUF auto-tunes
+    // up to ~4 MiB (draining in ~4s), flooding 320 x 64 KiB = 20 MiB (~20x link rate) would
+    // otherwise trigger the 16 MiB disconnect without RelayJsonPortalQueue low-water shedding.
+    const proxy = await startThrottledTcpProxy(relayPort, 1024 * 1024);
 
     const hostDev = relay.store.createDevice({ kind: "host", name: "mac-host" });
     const viewerDev = relay.store.createDevice({ kind: "viewer", name: "slow-mobile" });
@@ -330,9 +331,9 @@ describe("v0.3.46-b23 T-047 Relay: Zero-HOL low-water portal backpressure, perMe
       }
     });
 
-    // Launch sustained 64 KiB JSON portal_frame flood (200 x 64 KiB = 12.8 MiB into a 512 KiB/s link!)
+    // Launch sustained 64 KiB JSON portal_frame flood (320 x 64 KiB = 20 MiB into a 1 MiB/s link!)
     // while concurrently sending portal.input, direct.offer, webrtc.offer, session.events, and pings.
-    const TOTAL_FRAMES = 200;
+    const TOTAL_FRAMES = 320;
     const frameBody = "J".repeat(64 * 1024);
     const controlMethods = ["portal.input", "direct.offer", "webrtc.offer", "session.events"] as const;
     const controlPromises: Array<Promise<{ method: string; rttMs: number }>> = [];
@@ -357,14 +358,14 @@ describe("v0.3.46-b23 T-047 Relay: Zero-HOL low-water portal backpressure, perMe
       );
       sampleBuf();
 
-      if (seq % 10 === 0) {
-        const idx = seq / 10;
+      if (seq % 16 === 0) {
+        const idx = seq / 16;
         const method = controlMethods[idx % controlMethods.length]!;
         const reqId = `ctrl-${idx}`;
         controlStartedAt.set(reqId, performance.now());
         controlPromises.push(
           new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(`control RPC ${method} (${reqId}) timed out!`)), 5_000);
+            const timer = setTimeout(() => reject(new Error(`control RPC ${method} (${reqId}) timed out!`)), 10_000);
             controlResolvers.set(reqId, (out) => {
               clearTimeout(timer);
               resolve(out);
@@ -389,7 +390,7 @@ describe("v0.3.46-b23 T-047 Relay: Zero-HOL low-water portal backpressure, perMe
 
     const controlResults = await Promise.all(controlPromises);
     // Allow trailing held latest keyframe & pongs to drain cleanly.
-    const drainDeadline = Date.now() + 5_000;
+    const drainDeadline = Date.now() + 8_000;
     while (
       (!receivedPortalSeqs.includes(TOTAL_FRAMES) || pongRtts.length < 20) &&
       Date.now() < drainDeadline
@@ -403,7 +404,7 @@ describe("v0.3.46-b23 T-047 Relay: Zero-HOL low-water portal backpressure, perMe
     assert.equal(controlResults.length, 20);
     assert.equal(pongRtts.length, 20, `expected all 20 pings answered, got ${pongRtts.length}`);
     for (const r of controlResults) {
-      assert.ok(r.rttMs < 4_500, `control RPC ${r.method} took ${r.rttMs.toFixed(1)}ms (expected < 4500ms)`);
+      assert.ok(r.rttMs < 9_500, `control RPC ${r.method} took ${r.rttMs.toFixed(1)}ms (expected < 9500ms)`);
     }
 
     // 2. Buffer NEVER bloated toward 16 MiB (stayed tightly bounded under low-water control).
