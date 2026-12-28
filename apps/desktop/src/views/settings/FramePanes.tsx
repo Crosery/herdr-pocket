@@ -1625,7 +1625,7 @@ export function MachinesPane({
                 {hostd === null
                   ? checking
                     ? "正在检查…"
-                    : "未检测到 hrp"
+                    : "未检测到 atma"
                   : hostd.configured
                     ? `已登录（${hostd.deviceName || "本机"}）`
                     : hostd.installed
@@ -1644,7 +1644,7 @@ export function MachinesPane({
                 : hostd.configured
                   ? `本机优先直连（${serverLabel(hostd.server ?? null)}）`
                   : hostd.installed
-                    ? "在终端运行 hrp up"
+                    ? "在终端运行 atma up（兼容 hrp up）"
                     : "安装并登录后可作为运行主机"}
             </div>
           </div>

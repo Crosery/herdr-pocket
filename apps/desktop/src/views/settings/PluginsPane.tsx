@@ -160,7 +160,7 @@ export interface AgentWorkflowPluginSpec {
 
 /** Built-in Agent & Harness workflow packs backed strictly by real runtime config/store consumers. */
 export const AGENT_WORKFLOW_PLUGINS: ReadonlyArray<AgentWorkflowPluginSpec> = [
-  { id: "hrp-task-bridge", title: "HRP 自动跨会话协作", about: "跨会话技能同步与任务派发", icon: Sparkles, binding: { kind: "client-config", key: "experimental.hrpAutoCollab" }, targetSection: "machines" },
+  { id: "hrp-task-bridge", title: "Atma 自动跨会话协作", about: "跨会话技能同步与任务派发", icon: Sparkles, binding: { kind: "client-config", key: "experimental.hrpAutoCollab" }, targetSection: "machines" },
   { id: "auto-resume-guard", title: "临时错误自动续跑", about: "限流断网自动续跑，鉴权即停", icon: RefreshCw, binding: { kind: "auto-resume-default" } },
   { id: "sleeping-click-to-resume", title: "点击休眠会话自动唤醒", about: "点开休眠会话即自动唤醒", icon: RefreshCw, binding: { kind: "auto-wake-sleeping" } },
   { id: "swarm-hive-orchestrator", title: "Antigravity 工蜂群协同", about: "侧栏工蜂树与拓扑视图", icon: Blocks, binding: { kind: "client-config", key: "experimental.swarmHiveView" }, targetSection: "machines" },
@@ -796,7 +796,7 @@ export function PluginsPane({
         descriptionZh: "内置浏览器、操作流与抓包",
         tags: ["browser", "cdp"],
         platforms: ["desktop", "h5", "mobile"],
-        capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "hrp plugin browser" },
+        capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "atma plugin browser" },
         installed: cfg.plugins.aiBrowser,
         enabled: cfg.plugins.aiBrowser,
         source: "store",
@@ -806,7 +806,7 @@ export function PluginsPane({
     if (
       !hasComputerUse &&
       (cfg.plugins.computerUse || tab !== "installed") &&
-      matchesQuery("computer-use 跨端桌面操控 OpenCU Daily-AC opencu MIT desktop android automation hrp cu")
+      matchesQuery("computer-use 跨端桌面操控 OpenCU Daily-AC opencu MIT desktop android automation atma cu hrp cu")
     ) {
       const cuItem = buildComputerUseFallbackItem(cfg.plugins.computerUse);
       const aiIdx = list.findIndex((x) => isAiBrowserPlugin(x));

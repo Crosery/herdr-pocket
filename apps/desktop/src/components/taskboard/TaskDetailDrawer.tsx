@@ -913,7 +913,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                     onClick={onDispatchHrp}
                   >
                     <Send size={12} />
-                    <span>{dispatchBusy ? "派发中…" : "HRP 派发"}</span>
+                    <span>{dispatchBusy ? "派发中…" : "Atma 派发"}</span>
                   </PocketButton>
                 </div>
               </section>

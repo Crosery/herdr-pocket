@@ -718,7 +718,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
     try {
       const res = await assignAndDispatchTaskViaHrp(detailTask.id, target);
       toast(
-        res.ok ? `已通过 HRP 派发给 ${target.title || target.localId}` : res.error || "派发失败",
+        res.ok ? `已通过 Atma 派发给 ${target.title || target.localId}` : res.error || "派发失败",
         !res.ok,
       );
     } finally {
@@ -2089,7 +2089,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
             );
           })()}
           <label className="tb-field">
-            <span>立即指派给 Agent（可选，将通过 HRP 派发）</span>
+            <span>立即指派给 Agent（可选，将通过 Atma 派发）</span>
             <PocketSelect
               ariaLabel="指派 Agent"
               value={newAssigneeKey}

@@ -20,8 +20,9 @@ export function evaluateQueuePillVisibility(
   prevVisible: boolean,
   queueBottom: number,
   scrollTop: number,
+  showHysteresisPx = QUEUE_PILL_SHOW_HYSTERESIS_PX,
 ): boolean {
-  if (!prevVisible) return queueBottom <= scrollTop - QUEUE_PILL_SHOW_HYSTERESIS_PX;
+  if (!prevVisible) return queueBottom <= scrollTop - showHysteresisPx;
   if (queueBottom >= scrollTop + QUEUE_PILL_HIDE_HYSTERESIS_PX) return false;
   return true;
 }

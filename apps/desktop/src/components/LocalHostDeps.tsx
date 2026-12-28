@@ -7,7 +7,7 @@ import { PocketBadge, PocketButton, useToast } from "./PocketUI";
 const DEPS: Record<LocalDep["id"], { what: string; missing: string }> = {
   herdr: { what: "在终端里运行和管理 Agent", missing: "先安装 herdr，这台电脑的 Agent 才会出现" },
   hc: { what: "herdr 的命令行，用来读取和操作 Agent", missing: "随 herdr 一起安装，装好后终端里应能运行 hc" },
-  "herdr-pocket": { what: "把这台电脑接入 Pocket 的后台服务", missing: "连接服务器后可复制安装命令" },
+  "herdr-pocket": { what: "把这台电脑接入 Atmamis 的后台服务", missing: "连接服务器后可复制安装命令" },
   uniflo: { what: "提供 Agent 的完整对话记录", missing: "可选：装好并启动后能看到完整对话记录" },
 };
 
@@ -25,8 +25,8 @@ function depState(dep: LocalDep, status: HostdLocalStatus): { tone: "mint" | "wa
   const info = DEPS[dep.id];
   if (!dep.found) return { tone: dep.optional ? "neutral" : "blush", label: dep.optional ? "可选" : "未安装", note: info.missing };
   if (dep.id === "herdr-pocket") {
-    if (!status.configured) return { tone: "warn", label: "未登录", note: "已安装，还没登录：在终端运行 hrp up --server <服务器地址>" };
-    if (status.running === false) return { tone: "warn", label: "未运行", note: "已登录，但后台服务没在运行：在终端运行 hrp up" };
+    if (!status.configured) return { tone: "warn", label: "未登录", note: "已安装，还没登录：在终端运行 atma up --server <服务器地址>" };
+    if (status.running === false) return { tone: "warn", label: "未运行", note: "已登录，但后台服务没在运行：在终端运行 atma up" };
     if (status.running) return { tone: "mint", label: "运行中", note: info.what };
   }
   return { tone: "mint", label: "已安装", note: info.what };

@@ -414,7 +414,7 @@ export function ConnectionPane({ onConnectRelay, onPairPhone }: { onConnectRelay
             {hostd.configured
               ? `已登录（${hostd.deviceName || "本机"} → ${serverLabel(hostd.server ?? null)}）`
               : hostd.installed
-                ? "已安装，请在终端运行 hrp up 登录"
+                ? "已安装，请在终端运行 atma up 登录（兼容 hrp up）"
                 : "本机未接入，安装并登录后可作为运行主机"}
           </div>
           <LocalHostDeps status={hostd} server={server && !isMockServer(server) ? server : undefined} checking={checking} onRecheck={recheck} />
@@ -790,7 +790,7 @@ export function BrowserPane() {
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Terminal size={14} style={{ color: "var(--muted)", flex: "none" }} />
-            <code className="mono">hrp plugin browser</code>
+            <code className="mono">atma plugin browser</code>
             <PocketBadge tone={cfg.plugins.aiBrowser ? "mint" : "neutral"}>
               {cfg.plugins.aiBrowser ? "插件已启用" : "插件未启用"}
             </PocketBadge>
@@ -801,14 +801,14 @@ export function BrowserPane() {
             ) : null}
           </span>
         }
-        about="在终端或外部 Agent 中通过统一命令驱动同一浏览器空间，可在「电脑与中继」管理 CLI 与动态索引 Skill"
+        about="在终端或外部 Agent 中通过统一命令驱动同一浏览器空间（兼容旧命令 hrp），可在「电脑与中继」管理 CLI 与动态索引 Skill"
       >
         <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
           <PocketButton
             size="sm"
             variant="ghost"
             onClick={async () => {
-              const ok = await copyToClipboard("hrp plugin browser --help");
+              const ok = await copyToClipboard("atma plugin browser --help");
               toast(ok ? "已复制命令" : "复制失败", !ok);
             }}
           >

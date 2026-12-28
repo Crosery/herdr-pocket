@@ -543,7 +543,7 @@ export async function sendWithPictures(
         if (err.code === "unsupported" && /unknown method/i.test(err.message)) {
           throw new RelayError(
             "unsupported",
-            hasFile ? "这台电脑上的 hrp 版本太旧，还收不了图片或文件，更新后再试" : "这台电脑上的 hrp 版本太旧，还收不了图片，更新后再试",
+            hasFile ? "这台电脑上的 atma 后台版本太旧，还收不了图片或文件，更新后再试" : "这台电脑上的 atma 后台版本太旧，还收不了图片，更新后再试",
           );
         }
         if (err.uncertain) throw new RelayError(err.code, err.message);
@@ -618,7 +618,7 @@ export async function sendWithPictures(
         if (err.code === "unsupported") {
           throw new RelayError(
             "unsupported",
-            `这台电脑上的 hrp 版本太旧，不支持超过 ${SMALL_PUT_LIMIT_MIB} MB 的大文件上传，更新电脑端后再试`,
+            `这台电脑上的 atma 后台版本太旧，不支持超过 ${SMALL_PUT_LIMIT_MIB} MB 的大文件上传，更新电脑端后再试`,
           );
         }
         if (err.uncertain) throw new RelayError(err.code, err.message);

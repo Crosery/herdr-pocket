@@ -385,7 +385,7 @@ export function formatMobileSourceLabel(
   sourceFallbackLabels: Readonly<Record<WorkspaceTask["source"], string>> = {
     manual: "手动创建",
     assistant: "助理创建",
-    hrp: "HRP 创建",
+    hrp: "Atma 创建",
     upstream: "上游订阅",
   },
 ): string {

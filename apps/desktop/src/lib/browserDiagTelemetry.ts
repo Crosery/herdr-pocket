@@ -647,7 +647,7 @@ export function formatScenarioReproReport(snapshot: ScenarioReproSnapshot): stri
       : 0;
 
   const lines: string[] = [
-    "# Herdr Pocket 浏览器场景复现报告",
+    "# Atmamis 浏览器场景复现报告",
     "",
     "## 当前状态快照",
     `- 引擎：${safeEngine}`,

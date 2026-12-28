@@ -80,9 +80,9 @@ export function HrpCliSection() {
         } else {
           await refresh();
         }
-        if (action === "install") toast("已安装 hrp 动态索引 Skill");
-        else if (action === "sync") toast("已同步 hrp 动态索引 Skill");
-        else toast("已卸载 hrp 动态索引 Skill");
+        if (action === "install") toast("已安装 atma 动态索引 Skill");
+        else if (action === "sync") toast("已同步 atma 动态索引 Skill");
+        else toast("已卸载 atma 动态索引 Skill");
       } catch (e) {
         toast((e as Error).message || "Skill 操作失败", true);
       } finally {
@@ -109,7 +109,7 @@ export function HrpCliSection() {
       {
         id: "ai-browser",
         cliName: "browser",
-        prefix: "hrp plugin browser",
+        prefix: "atma plugin browser",
         enabled: cfg.plugins.aiBrowser,
       },
     ];
@@ -125,7 +125,7 @@ export function HrpCliSection() {
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <Terminal size={15} />
-              <span className="mono">hrp</span>
+              <span className="mono">atma</span>
               <span>命令行</span>
               {loading && !status ? (
                 <PocketBadge tone="neutral">检测中</PocketBadge>
@@ -145,7 +145,7 @@ export function HrpCliSection() {
                   {cliPath}
                 </span>
               ) : (
-                "可选终端工具（保留 herdr-pocket 兼容别名），仅安装命令行、不强制注册后台服务"
+                "可选终端工具（兼容 hrp / herdr-pocket 旧别名），仅安装命令行、不强制注册后台服务"
               )}
             </div>
           </div>
@@ -187,7 +187,7 @@ export function HrpCliSection() {
                 size="sm"
                 variant="soft"
                 onClick={() => void handleCopy("cli-install", installCmd, "安装命令已复制")}
-                aria-label="复制 hrp CLI 安装命令"
+                aria-label="复制 atma CLI 安装命令"
               >
                 {copiedId === "cli-install" ? <Check size={13} /> : <Copy size={13} />}
                 <span>{copiedId === "cli-install" ? "已复制" : "复制"}</span>
@@ -203,7 +203,7 @@ export function HrpCliSection() {
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
               <Sparkles size={15} />
-              <span className="mono">hrp</span>
+              <span className="mono">atma</span>
               <span>动态索引 Skill</span>
               {skillInstalledCount > 0 ? (
                 <>
@@ -278,7 +278,7 @@ export function HrpCliSection() {
               <PocketButton
                 size="sm"
                 variant="soft"
-                onClick={() => void handleCopy("skill-install", "hrp skill install")}
+                onClick={() => void handleCopy("skill-install", "atma skill install")}
               >
                 {copiedId === "skill-install" ? <Check size={13} /> : <Copy size={13} />}
                 <span>{copiedId === "skill-install" ? "已复制" : "复制安装命令"}</span>
@@ -286,7 +286,7 @@ export function HrpCliSection() {
               <PocketButton
                 size="sm"
                 variant="ghost"
-                onClick={() => void handleCopy("skill-sync", "hrp skill sync")}
+                onClick={() => void handleCopy("skill-sync", "atma skill sync")}
               >
                 {copiedId === "skill-sync" ? <Check size={13} /> : <Copy size={13} />}
                 <span>{copiedId === "skill-sync" ? "已复制" : "复制同步命令"}</span>
@@ -294,7 +294,7 @@ export function HrpCliSection() {
               <PocketButton
                 size="sm"
                 variant="ghost"
-                onClick={() => void handleCopy("skill-uninstall", "hrp skill uninstall")}
+                onClick={() => void handleCopy("skill-uninstall", "atma skill uninstall")}
               >
                 {copiedId === "skill-uninstall" ? <Check size={13} /> : <Copy size={13} />}
                 <span>{copiedId === "skill-uninstall" ? "已复制" : "复制卸载命令"}</span>

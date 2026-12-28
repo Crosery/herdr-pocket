@@ -411,7 +411,7 @@ function HostToolPanel({ activeHost, link, selectHost }: {
         <Card style={{ padding: space.md, gap: space.sm }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 6 }}>
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>hrp 后台服务 (hostd)</Text>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>Atmamis 后台服务 (hostd)</Text>
               <Text style={{ fontSize: 13, color: p.muted }}>
                 当前 {hostVersion || "未知"}
                 {hostdLatest ? ` · 最新 ${hostdLatest}` : ""}

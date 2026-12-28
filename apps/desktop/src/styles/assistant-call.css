@@ -1004,9 +1004,11 @@
 }
 
 /* Real AssistantView stage replaces full-scroller mask-image compositing with a
-   non-scrolling pointer-events:none top fade overlay on .asst-stage-lower. */
+   non-scrolling pointer-events:none top fade overlay on .asst-stage-lower.
+   Isolate stacking so ::before never bleeds across sibling right-docked drawers (.v3-dot-drawer). */
 .assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
   position: relative;
+  isolation: isolate;
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] > .asst-chat-scroll:not(.is-welcome) {
@@ -1020,10 +1022,15 @@
   top: 0;
   left: 0;
   right: 0;
-  height: var(--asst-scroll-fade-h, 28px);
+  height: var(--asst-scroll-fade-h, 30px);
   pointer-events: none;
   z-index: 3;
-  background: linear-gradient(to bottom, var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 0%, transparent 100%);
+  background: linear-gradient(
+    to bottom,
+    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 0%,
+    var(--asst-scroll-fade-bg, var(--v3-canvas, var(--page))) 18%,
+    transparent 100%
+  );
 }
 
 .assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] > .assistant-pane-notice {

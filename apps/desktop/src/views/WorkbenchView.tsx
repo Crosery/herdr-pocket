@@ -266,7 +266,7 @@ function toFileUrl(filePath: string): string {
 
 function fileError(e: unknown): string {
   const err = e as RelayError;
-  if (err?.code === "unsupported") return "这台电脑的 hrp 版本太旧，暂不支持该文件操作：在那台电脑上运行 hrp update。";
+  if (err?.code === "unsupported") return "这台电脑的 atma 后台版本太旧，暂不支持该文件操作：在那台电脑上运行 atma update。";
   if (err?.code === "forbidden") return err.message || "这个文件可能含有密钥（如 .env、私钥），为了安全禁止操作。";
   if (err?.code === "not_found") return "找不到了：可能已被删除或改名，刷新文件树再试。";
   if (err?.code === "conflict") return err.message || "文件已被外部修改，请先重新加载或选择覆盖保存。";

@@ -87,7 +87,7 @@ export function formatMobileHostdError(raw: string, hostVersion?: string): strin
   const clean = raw.trim();
   if (/当前有活跃任务或操控会话/.test(clean)) {
     const ver = hostVersion ? bareVersion(hostVersion) : "";
-    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可先清理空闲浏览器空间后重试，或在该电脑终端运行 hrp update 升级至最新版后彻底修复`;
+    return `旧版后台${ver ? `（v${ver}）` : ""}会将其他设备的预览流、空闲浏览器空间或等待确认的智能体误判为繁忙；可先清理空闲浏览器空间后重试，或在该电脑终端运行 atma update（兼容 hrp update）升级至最新版后彻底修复`;
   }
   return clean || "更新失败";
 }

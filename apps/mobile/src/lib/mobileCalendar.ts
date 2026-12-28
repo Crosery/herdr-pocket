@@ -61,7 +61,7 @@ export const TASK_PRIORITY_OPTIONS: readonly { value: TaskPriority; label: strin
 export const TASK_SOURCE_LABELS: Readonly<Record<TaskSource, string>> = {
   manual: "手动创建",
   assistant: "助理创建",
-  hrp: "HRP 创建",
+  hrp: "Atma 创建",
   upstream: "上游订阅",
 } as const;
 

@@ -739,7 +739,7 @@ function PocketAppShell() {
       try {
         await pairWithLocalHostWithin(8000);
         if (!alive) return;
-        toast(`已用这台电脑的 hrp 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
+        toast(`已用这台电脑的 atma 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
         logger.info("startup", "connected through the local herdr-pocket login");
         if (!firstChat && settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
       } catch (err) {
@@ -936,7 +936,7 @@ function PocketAppShell() {
       <div className="boot-screen">
         <TitlebarStrip />
         <XiaoyangOrb mood="working" size={104} />
-        <div className="boot-line">正在用这台电脑的 hrp 登录连接…</div>
+        <div className="boot-line">正在用这台电脑的 atma 登录连接…</div>
         <PocketButton variant="ghost" size="sm" onClick={() => setBoot("ready")}>
           不等了，手动连接
         </PocketButton>

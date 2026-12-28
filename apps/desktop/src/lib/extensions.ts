@@ -222,25 +222,25 @@ export const COMPUTER_USE_CLI_SNIPPETS: readonly ComputerUseCliSnippet[] = [
   {
     id: "cu-overview",
     label: "查看 Computer Use 插件命令总览",
-    command: "hrp plugin computer-use",
-    note: "列出跨端桌面操控（OpenCU）子命令与常用工作流（别名：hrp cu）",
+    command: "atma plugin computer-use",
+    note: "列出跨端桌面操控（OpenCU）子命令与常用工作流（别名：atma cu / hrp cu）",
   },
   {
     id: "cu-install",
     label: "按需安装 OpenCU 外部运行时",
-    command: "hrp cu install",
+    command: "atma cu install",
     note: "由用户手动触发下载固定版本 Daily-AC/opencu（MIT）运行时，不会自动安装",
   },
   {
     id: "cu-doctor",
     label: "运行权限与环境诊断",
-    command: "hrp cu doctor",
+    command: "atma cu doctor",
     note: "检查 macOS 辅助功能 / 录屏权限、后台控制、虚拟桌面与 Android ADB 设备状态",
   },
   {
     id: "cu-status",
     label: "查看运行时与会话状态",
-    command: "hrp cu status",
+    command: "atma cu status",
     note: "查看已安装 OpenCU 版本、可操控目标设备及当前活跃桌面操控会话",
   },
 ];
@@ -409,7 +409,7 @@ export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplac
     upstream: { ...OPENCU_UPSTREAM },
     capability: {
       pocketPluginId: "computer-use",
-      cli: "hrp plugin computer-use / hrp cu",
+      cli: "atma plugin computer-use / atma cu",
     },
     installed: enabled,
     enabled,
@@ -427,7 +427,7 @@ function normalizeMarketplaceItem(item: PluginMarketplaceItem): PluginMarketplac
     capability: {
       ...item.capability,
       pocketPluginId: "computer-use",
-      cli: item.capability?.cli || "hrp plugin computer-use / hrp cu",
+      cli: item.capability?.cli || "atma plugin computer-use / atma cu",
     },
   };
 }

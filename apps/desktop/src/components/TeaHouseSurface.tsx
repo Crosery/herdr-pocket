@@ -1950,7 +1950,7 @@ export const TeaHouseFullStage = memo(function TeaHouseFullStage({
               <div className="tea-init-summary" data-testid="tea-vault-meta-summary">
                 {vaultSummary.deviceLabel
                   ? `打开已登录的「${vaultSummary.deviceLabel}」即可自动完成同步，无需手动操作。`
-                  : "打开任意一台已登录 Herdr Pocket 的设备即可自动完成同步，无需手动操作。"}
+                  : "打开任意一台已登录 Atmamis 的设备即可自动完成同步，无需手动操作。"}
               </div>
               {!vaultSummary.isEmptyShell ? (
                 <div className="tea-init-card-desc">{vaultSummary.summaryLine}</div>

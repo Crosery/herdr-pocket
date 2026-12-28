@@ -565,7 +565,7 @@ function ClassicAgentsHub() {
     link !== "online" ? (
       <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 Agent 会出现在这里。" />
     ) : hosts.length === 0 ? (
-      <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页点“扫一扫”扫它显示的二维码。" />
+      <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 atma up（兼容运行 hrp up），再到“设备”页点“扫一扫”扫它显示的二维码。" />
     ) : (
       <EmptyState
         mood="sleepy"

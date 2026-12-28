@@ -73,9 +73,9 @@ const TRACE_RAW_JSON_FORMAT_MAX_CHARS = TRACE_IO_PREVIEW_LIMIT * 2;
 /**
  * Single-layer trace label: renders concrete solid foreground glyphs ONCE (never
  * duplicated via `::before { content: attr(data-text) }`, never shifted by opposing
- * transforms, and never `background-clip: text`), paired with a quiet aria-hidden
- * bottom 1.5px hairline light-silk sweep that plays once (200ms) on step transitions
- * and hides immediately under pause, blur, hidden, or prefers-reduced-motion.
+ * transforms, never `background-clip: text`, and never painting an underline bar
+ * across streaming thinking pills). Preserves the zero-height aria-hidden shimmer
+ * container for pause/reduced-motion guardrails without remounting per token.
  */
 export const TraceShimmerText = memo(function TraceShimmerText({
   active,
@@ -95,7 +95,6 @@ export const TraceShimmerText = memo(function TraceShimmerText({
       </span>
     );
   }
-  const stepSweepKey = children.replace(/\d+/g, "#");
   return (
     <span
       className={`ctv-shimmer-root is-shimmer${className ? ` ${className}` : ""}`}
@@ -104,7 +103,7 @@ export const TraceShimmerText = memo(function TraceShimmerText({
     >
       <span className="ctv-shimmer-base">{children}</span>
       <span className="ctv-shimmer-decor" aria-hidden="true">
-        <span key={stepSweepKey} className="ctv-shimmer-sweep" aria-hidden="true">
+        <span className="ctv-shimmer-sweep" aria-hidden="true">
           <span className="ctv-shimmer-hi" aria-hidden="true" />
         </span>
       </span>
