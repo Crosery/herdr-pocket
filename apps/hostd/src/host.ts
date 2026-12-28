@@ -114,21 +114,12 @@ import {
   type TerminalRowsEvent,
 } from "@herdr-pocket/protocol";
 import {
-  HcAdapter,
-  endsInPanel,
-  demotedFinishedStatus,
-  detectScreenInlineQuotaError,
-  detectScreenInteraction,
-  hasIdleComposerScreen,
-  isFalseAntigravityWorkingState,
-  isFalseWorkingCandidateHarness,
-  isFalseWorkingState,
-  isFalseBlockedCandidate,
-  isFalseBlockedState,
-  type AppNames,
-  type HcTerminal,
-  type ScreenInlineQuotaError,
+  HcAdapter, endsInPanel, demotedFinishedStatus, detectScreenInlineQuotaError, detectScreenInteraction,
+  hasIdleComposerScreen, isAntigravityReviewBlockCandidate, isFalseAntigravityWorkingState,
+  isFalseWorkingCandidateHarness, isFalseWorkingState, isFalseBlockedCandidate, isFalseBlockedState,
+  type AppNames, type HcTerminal, type ScreenInlineQuotaError,
 } from "./hc.ts";
+import { AgyReviewBlockGate } from "./agyReviewBlockGate.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
 import { CloseTargetError, closeHerdrPane } from "./closeTargets.ts";
@@ -779,6 +770,8 @@ export class Host {
   private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
   private falseReviewBlockedByAgent = new Map<string, string>();
+  /** Verification gate preventing unverified Antigravity `Approve plan` blocks from flashing before screen scan. */
+  private agyReviewBlockGate = new AgyReviewBlockGate();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
   private falseWorkingByAgent = new Map<string, string>();
   /** Idle-epoch telemetry latch so `hc.false_working` logs once per genuine work epoch instead of repeating on TUI footer drift. */
@@ -1993,8 +1986,7 @@ export class Host {
         return withClear;
       });
     if (
-      this.subscreenByAgent.size ||
-      this.falseReviewBlockedByAgent.size ||
+      this.subscreenByAgent.size || this.falseReviewBlockedByAgent.size || this.agyReviewBlockGate.size ||
       this.falseWorkingByAgent.size ||
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
@@ -2016,6 +2008,7 @@ export class Host {
       for (const k of [...this.falseReviewBlockedByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseReviewBlockedByAgent.delete(k);
       }
+      this.agyReviewBlockGate.prune(liveKeys);
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
       }
@@ -2118,6 +2111,7 @@ export class Host {
       if (inlineQuotaErr) {
         if (inlineQuotaErr.rawSig === rawSig) {
           this.falseReviewBlockedByAgent.delete(next.key);
+          this.agyReviewBlockGate.clear(next.key);
           this.falseWorkingByAgent.delete(next.key);
           this.activeInteractionByAgent.delete(next.key);
           this.liveQuestionToolByAgent.delete(next.key);
@@ -2144,26 +2138,23 @@ export class Host {
       if (active && active.rawSig !== rawSig) this.activeInteractionByAgent.delete(next.key);
       const projected = this.liveQuestionToolByAgent.project(next, now, active?.rawSig === rawSig ? active.interaction : undefined);
       if (projected) {
-        this.falseReviewBlockedByAgent.delete(next.key);
-        this.falseWorkingByAgent.delete(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
         return projected;
       }
 
       // Priority 3: Screen-verified false-block / false-working demotion bound to CAS raw signature.
       if (isFalseBlockedCandidate(next)) {
         const demotedSig = this.falseReviewBlockedByAgent.get(next.key);
-        if (demotedSig === rawSig) {
-          next = {
-            ...next,
-            status: demotedFinishedStatus(rawTerm),
-            statusKind: undefined,
-            statusNote: undefined,
-          };
+        const holdUnverifiedReviewBlock =
+          isAntigravityReviewBlockCandidate(next) && this.agyReviewBlockGate.shouldHoldUnverified(next.key, rawSig);
+        if (!isAntigravityReviewBlockCandidate(next)) this.agyReviewBlockGate.clear(next.key);
+        if (demotedSig === rawSig || holdUnverifiedReviewBlock) {
+          next = { ...next, status: demotedFinishedStatus(rawTerm), statusKind: undefined, statusNote: undefined };
         } else if (demotedSig !== undefined) {
           this.falseReviewBlockedByAgent.delete(next.key);
         }
       } else {
-        this.falseReviewBlockedByAgent.delete(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key);
       }
       if (next.status === "working" && isFalseWorkingCandidateHarness(next.harness)) {
         if (this.hasActiveForegroundTurn(next.key, next.sessionKey)) {
@@ -2362,7 +2353,7 @@ export class Host {
           entry.openToolCallIds.delete(ev.call_id);
         }
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
-        const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
+        const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key) || this.agyReviewBlockGate.clear(agent.key);
         const clearedInlineQuota = !this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key);
         if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
           this.publish();
@@ -2589,7 +2580,7 @@ export class Host {
       if (a.source !== "hc" || a.dormant || a.isShell || isExitedToShell(a)) return false;
       const sig = this.rawHcSig(a.localId, a);
       if (this.activeInteractionByAgent.get(a.key)?.rawSig === sig) return false;
-      if (isFalseBlockedCandidate(a)) return true;
+      if (this.needsReviewBlockScan(a, sig) || isFalseBlockedCandidate(a)) return true;
       if (this.liveQuestionToolByAgent.has(a.key)) return true;
       if (a.status === "idle") {
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
@@ -4860,6 +4851,13 @@ export class Host {
     this.waitTimer.unref?.();
   }
 
+  private needsReviewBlockScan(a: Agent, rawSig: string): boolean {
+    const t = a.source === "hc" ? this.hc.terminals.get(a.localId) : undefined;
+    return Boolean(t && !HcAdapter.errored(t) && isAntigravityReviewBlockCandidate({
+      harness: HcAdapter.harness(t), status: HcAdapter.status(t), statusKind: HcAdapter.statusKind(t), statusNote: HcAdapter.note(t),
+    }) && this.agyReviewBlockGate.needsScan(a.key, rawSig));
+  }
+
   /** Scans working/blocked/recently-idle TUI screens so Ask menus, false-block/working demotions, queues, and subscreens stay synced to Chat UI. */
   private refreshScreenQueues(): Promise<void> {
     if (this.stopped) return Promise.resolve();
@@ -4898,6 +4896,7 @@ export class Host {
         (a.queued ?? 0) > 0 ||
         this.subscreenByAgent.has(a.key) ||
         this.falseReviewBlockedByAgent.has(a.key) ||
+        this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a)) ||
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
         this.inlineQuotaErrorByAgent.has(a.key) ||
@@ -4987,6 +4986,7 @@ export class Host {
             } else {
               if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
               if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+              this.agyReviewBlockGate.clear(a.key);
               if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               this.falseWorkingNotedByAgent.delete(a.key);
               if (this.activeInteractionByAgent.delete(a.key)) changed = true;
@@ -5037,6 +5037,10 @@ export class Host {
             }
           }
           if (detected) {
+            const isReviewBlockCand = !rawErrored && isAntigravityReviewBlockCandidate({
+              harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+            });
+            if (isReviewBlockCand && this.agyReviewBlockGate.confirmRealBlock(a.key, beforeRawSig)) changed = true;
             if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
             if (this.falseWorkingByAgent.delete(a.key)) changed = true;
             if (this.subscreenByAgent.delete(a.key)) changed = true;
@@ -5064,42 +5068,35 @@ export class Host {
               this.liveQuestionToolByAgent.delete(a.key);
               changed = true;
             }
-            if (
-              isFalseBlockedCandidate({
-                harness: rawHarness,
-                status: rawStatus,
-                statusKind: rawStatusKind,
-                errored: rawErrored,
-                isShell: a.isShell,
-              })
-            ) {
+            const isReviewBlockCand = !rawErrored && isAntigravityReviewBlockCandidate({
+              harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+            });
+            if (isFalseBlockedCandidate({ harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, errored: rawErrored, isShell: a.isShell })) {
               const isFalseBlock = isFalseBlockedState({
-                harness: rawHarness,
-                status: rawStatus,
-                statusKind: rawStatusKind,
-                statusNote: rawStatusNote,
-                errored: rawErrored,
-                isShell: a.isShell,
-                screen: idleText,
+                harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
+                errored: rawErrored, isShell: a.isShell, screen: idleText,
               });
               if (isFalseBlock) {
                 if (scanStaleByForeground) {
                   this.scheduleInteractionRescan(300);
-                } else if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
-                  this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
-                  changed = true;
-                  this.note(
-                    "info",
-                    "hc.false_block",
-                    `demoted false ${rawHarness} blocked state on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
-                    { agent: a.key },
-                  );
+                } else {
+                  if (isReviewBlockCand) this.agyReviewBlockGate.markDemoted(a.key, beforeRawSig);
+                  if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
+                    this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
+                    changed = true;
+                    this.note("info", "hc.false_block", `demoted false ${rawHarness} blocked state on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`, { agent: a.key });
+                  }
                 }
-              } else if (this.falseReviewBlockedByAgent.delete(a.key)) {
-                changed = true;
+              } else {
+                if (isReviewBlockCand) {
+                  if (scanStaleByForeground) this.scheduleInteractionRescan(300);
+                  else if (this.agyReviewBlockGate.confirmRealBlock(a.key, beforeRawSig)) changed = true;
+                }
+                if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
               }
-            } else if (this.falseReviewBlockedByAgent.delete(a.key)) {
-              changed = true;
+            } else {
+              this.agyReviewBlockGate.clear(a.key);
+              if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
             }
             if (rawStatus === "working" && isFalseWorkingCandidateHarness(rawHarness)) {
               const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
@@ -5169,7 +5166,7 @@ export class Host {
             }
           }
         } catch {
-          /* ignore transient read errors for closing terminals */
+          if (this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a))) this.scheduleInteractionRescan(500);
         }
       }),
     );
