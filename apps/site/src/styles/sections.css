@@ -18,11 +18,13 @@
   filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.42)) drop-shadow(0 12px 26px rgba(0, 0, 0, 0.52));
 }
 
-/* White-paper monochrome assets (brand badge & live ink clips) framed crisply in both themes */
+/* Official sheep emblem framed softly on warm paper ground */
 .ink-medallion {
-  background: #ffffff;
+  background: #fdfcfa;
   border: 1px solid var(--line);
   border-radius: 9px;
+  padding: 1px;
+  object-fit: contain;
 }
 
 .sr-only {
@@ -722,7 +724,8 @@
 .wb-scene-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: #ffffff;
   display: block;
 }
 
@@ -860,6 +863,145 @@
     padding: 4px 9px;
     font-size: 11.5px;
   }
+}
+
+/* ================= Section 2B: Paper-White Mobile & Companion Team Handoff ================= */
+.handoff {
+  padding-top: clamp(44px, 6vh, 72px);
+  padding-bottom: clamp(44px, 6vh, 72px);
+}
+
+.handoff-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  align-items: center;
+  gap: clamp(28px, 4.5vw, 56px);
+  padding: clamp(24px, 3.4vw, 40px);
+  border-radius: var(--r-xl);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--specular), var(--shadow);
+}
+
+.handoff-copy {
+  min-width: 0;
+}
+
+.handoff-copy .lead {
+  margin-top: 12px;
+}
+
+.companion-strip {
+  margin-top: 26px;
+  padding: 18px 20px;
+  border-radius: var(--r-lg);
+  background: var(--surface-solid);
+  border: 1px solid var(--line);
+}
+
+.companion-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-bottom: 14px;
+}
+
+.companion-eyebrow {
+  font-family: var(--font-display);
+  font-weight: 740;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.companion-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.companion-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.companion-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 6px;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  text-align: center;
+}
+
+.companion-card img {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  object-fit: cover;
+  background: #ffffff;
+  border: 1px solid var(--line);
+}
+
+.companion-card strong {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 720;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.companion-card span {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+  line-height: 1.2;
+}
+
+.handoff-phones {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  min-width: 0;
+}
+
+.handoff-phone {
+  margin: 0;
+  width: min(47%, 228px);
+  border-radius: 28px;
+  padding: 7px;
+  background: linear-gradient(155deg, #272b34 0%, #14161c 56%, #0b0c10 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 26px 56px -26px rgba(17, 18, 20, 0.36);
+  transition: transform 0.32s var(--ease-out);
+}
+
+.handoff-phone img {
+  width: 100%;
+  height: auto;
+  border-radius: 22px;
+  display: block;
+  background: #ffffff;
+}
+
+.handoff-phone.is-back {
+  transform: translateY(-10px);
+}
+
+.handoff-phone.is-front {
+  transform: translateY(10px);
+}
+
+.handoff-phone:hover {
+  transform: translateY(-3px);
 }
 
 /* ================= Section 3: Quiet Craft & 3-Step Self-Host ================= */
@@ -1644,9 +1786,14 @@
 
 /* ================= Responsive Breakpoints (Zero Overflow down to 390px) ================= */
 @media (max-width: 1040px) {
-  .hero-inner {
+  .hero-inner,
+  .handoff-grid {
     grid-template-columns: 1fr;
     gap: 28px;
+  }
+  .handoff-phone.is-back,
+  .handoff-phone.is-front {
+    transform: none;
   }
   .stage {
     min-height: auto;
@@ -1715,6 +1862,20 @@
 }
 
 @media (max-width: 560px) {
+  .companion-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .handoff-phones {
+    gap: 12px;
+  }
+  .handoff-phone {
+    width: min(48%, 184px);
+    border-radius: 22px;
+    padding: 5px;
+  }
+  .handoff-phone img {
+    border-radius: 17px;
+  }
   .hero-title {
     font-size: clamp(26px, 7.1vw, 35px);
   }

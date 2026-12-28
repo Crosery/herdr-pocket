@@ -1,6 +1,6 @@
-# Herdr Pocket website
+# Atmamis website
 
-The project's showcase site and intro film. A static Vite + TypeScript page
+The project's showcase site and flagship intro film. A static Vite + TypeScript page
 (three.js hero, GSAP scroll scenes, Lenis smooth scrolling) and a Remotion
 film in `video/`. Both are standalone installs, kept out of the root pnpm
 workspace so the server install stays light.

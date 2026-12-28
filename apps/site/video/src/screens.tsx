@@ -30,12 +30,12 @@ export const VectorQr: React.FC<{ size?: number; seed?: number }> = ({ size = 18
         padding: 14,
         borderRadius: 18,
         background: "#FFFFFF",
-        border: `1px solid ${PALETTE.alabasterLine}`,
+        border: `1px solid ${PALETTE.paperLine}`,
         boxShadow: "0 18px 40px -24px rgba(17,18,20,0.35)",
       }}
     >
       <svg viewBox={`0 0 ${n} ${n}`} width="100%" height="100%" shapeRendering="crispEdges">
-        <path d={d} fill={PALETTE.inkDark} />
+        <path d={d} fill={PALETTE.ink} />
       </svg>
     </div>
   );

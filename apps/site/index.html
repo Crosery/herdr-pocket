@@ -3,17 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Atmamis · 多端统一的 Agent 控制台</title>
+    <title>Atmamis · 多端统一的 AI 编程助手控制台</title>
     <meta
       name="description"
-      content="Atmamis 把每台电脑上 herdr 里的 coding agent（Claude Code、Codex、Gemini、OpenCode……）统一装进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：自托管加密直连、分屏工作台、小羊伴随、空间 AI 浏览器与实时硬件遥测。"
+      content="Atmamis 将每台电脑上的 AI 编程助手（Claude Code、Codex、Gemini、OpenCode 等）统一收进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：分屏对话与终端、小羊与协同小队、空间 AI 浏览器、远程桌面，以及自托管中继、官方 OAuth 与端到端加密直连。"
     />
     <meta name="theme-color" content="#F8F7F3" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Atmamis" />
     <meta
       property="og:description"
-      content="Every coding agent, one calm command plane. Open-source, self-hosted control across macOS, Windows, Linux, Android, iOS, and HarmonyOS NEXT."
+      content="Every coding agent across every computer, one calm command plane. Split Chat & Terminal, Xiaoyang companion team, AI Browser, Remote Desktop, Paper-White Mobile & E2EE."
     />
     <meta property="og:image" content="og.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -65,6 +65,7 @@
         </a>
         <nav class="nav-links" aria-label="Primary">
           <a href="#workbench-live" data-i18n="nav.workbench">工作台</a>
+          <a href="#handoff" data-i18n="nav.handoff">移动与小队</a>
           <a href="#craft" data-i18n="nav.craft">架构与部署</a>
           <a href="#downloads" data-i18n="nav.downloads">下载</a>
         </nav>
@@ -87,9 +88,9 @@
       <section class="hero" id="top">
         <div class="hero-inner wrap">
           <div class="hero-copy">
-            <h1 class="hero-title" data-i18n="hero.title">所有电脑上的 Agent，<br />尽在一处从容掌控。</h1>
+            <h1 class="hero-title" data-i18n="hero.title">所有电脑上的 AI 编程助手，<br />尽在一处从容掌控。</h1>
             <p class="hero-sub" data-i18n="hero.sub">
-              连接每台电脑上的 Claude Code、Codex、Gemini 与原生终端，自托管加密直连，离开工位也能随时接管。
+              连接每台电脑上的 Claude Code、Codex、Gemini 与原生终端：分屏对话与终端、小羊与协同小队、AI 浏览器与远程桌面，自托管加密直连与端到端加密，离开工位也能随时接管。
             </p>
             <div class="hero-ctas">
               <a class="btn btn-primary" id="hero-dl-btn" href="#downloads">
@@ -116,7 +117,7 @@
                 <span class="h3d-corner is-bl"></span>
                 <span class="h3d-corner is-br"></span>
                 <span class="h3d-meta is-top">01 // SPLIT WORKBENCH</span>
-                <span class="h3d-meta is-bot">02 // ENCRYPTED DIRECT</span>
+                <span class="h3d-meta is-bot">02 // E2EE · ENCRYPTED DIRECT</span>
                 <div class="h3d-tone"></div>
               </div>
               <div class="hero-ink-heroine">
@@ -126,16 +127,16 @@
                   src="assets/ink/ink-command.webp"
                   width="392"
                   height="523"
-                  alt="Herdr Pocket · Xiaoyang orchestrating laptop, split code workspace, and mobile devices"
+                  alt="Atmamis · Xiaoyang orchestrating multi-computer split code workbench and Paper-White mobile devices"
                 />
               </div>
               <div class="h3d-float is-left" aria-hidden="true">
-                <span class="h3d-glyph">&gt;_</span>
-                <span>SPLIT PTY</span>
+                <span class="h3d-glyph">atma</span>
+                <span>CHAT · PTY</span>
               </div>
               <div class="h3d-float is-right" aria-hidden="true">
                 <span class="ind-signal"><i></i><i></i><i></i></span>
-                <span>11ms · 0 B</span>
+                <span>E2EE · 11ms</span>
               </div>
             </div>
 
@@ -154,12 +155,12 @@
                 <span class="hero-spec-sep" aria-hidden="true">/</span>
                 <span class="hero-spec-node">
                   <svg class="spec-glyph" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8 2 13.2 5 13.2 11 8 14 2.8 11 2.8 5" /><circle cx="8" cy="8" r="1.4" /></svg>
-                  Cloud Node
+                  Home Mac
                 </span>
               </div>
               <div class="hero-spec-link">
                 <span class="ind-signal" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span data-i18n="hero.stage.caption">加密直连 · 11ms</span>
+                <span data-i18n="hero.stage.caption">加密直连 · 端到端加密</span>
               </div>
             </div>
           </div>
@@ -190,9 +191,9 @@
                 <i class="wb-chap-bar" aria-hidden="true"></i>
                 <div class="wb-chap-head">
                   <span class="wb-chap-num">02</span>
-                  <strong data-i18n="live.t.xy">小羊 AI 助理</strong>
+                  <strong data-i18n="live.t.xy">小羊与协同小队</strong>
                 </div>
-                <span class="wb-chap-desc" data-i18n="live.d.xy">随时查阻塞与今日花销，按日程定时巡检</span>
+                <span class="wb-chap-desc" data-i18n="live.d.xy">随时查阻塞与今日花销，多助理协同定时巡检</span>
               </button>
               <button class="wb-chap" type="button" role="tab" aria-selected="false" data-live-tab="browser">
                 <i class="wb-chap-bar" aria-hidden="true"></i>
@@ -212,7 +213,7 @@
               </button>
             </div>
 
-            <!-- Full-Width Real v0.3.26 Desktop Application Frame -->
+            <!-- Full-Width Real v0.3.46 Atmamis Desktop Application Frame -->
             <div class="wb-stage-slot">
               <div class="wb-shell wb-real-stage" id="wb-shell" data-reveal>
                 <!-- Act 01: Real Split Workbench -->
@@ -220,9 +221,9 @@
                   <img
                     class="wb-scene-img"
                     src="assets/showcase/desktop-light.webp"
-                    width="1440"
-                    height="900"
-                    alt="Herdr Pocket real split workbench with space folders, structured approval card, and live PTY terminal"
+                    width="1920"
+                    height="1200"
+                    alt="Atmamis real split workbench with multi-computer spaces, structured approval card, and live PTY terminal"
                   />
                 </div>
 
@@ -231,9 +232,9 @@
                   <img
                     class="wb-scene-img"
                     src="assets/showcase/assistant-light.webp"
-                    width="1440"
-                    height="900"
-                    alt="Herdr Pocket Xiaoyang AI assistant summarizing blocked agents and scheduled checks"
+                    width="1920"
+                    height="1200"
+                    alt="Atmamis Xiaoyang AI assistant and companion team summarizing blocked agents across hosts"
                     loading="lazy"
                   />
                   <div class="wb-xy-dock" aria-label="Try asking Xiaoyang">
@@ -260,9 +261,9 @@
                   <img
                     class="wb-scene-img"
                     src="assets/showcase/browser-ai-light.webp"
-                    width="1440"
-                    height="900"
-                    alt="Herdr Pocket space-isolated AI browser with visible virtual cursor and one-click human takeover"
+                    width="1920"
+                    height="1200"
+                    alt="Atmamis space-isolated AI browser with visible virtual cursor and one-click human takeover"
                     loading="lazy"
                   />
                 </div>
@@ -272,9 +273,9 @@
                   <img
                     class="wb-scene-img"
                     src="assets/showcase/telemetry-light.webp"
-                    width="1440"
-                    height="900"
-                    alt="Herdr Pocket real-time multi-host CPU, memory, GPU, disk, thermal telemetry and direct remote desktop"
+                    width="1920"
+                    height="1200"
+                    alt="Atmamis real-time multi-host CPU, memory, GPU, disk, thermal telemetry and direct remote desktop"
                     loading="lazy"
                   />
                 </div>
@@ -284,11 +285,79 @@
         </div>
       </section>
 
+      <!-- ============================== 2B. PAPER-WHITE MOBILE & COMPANION TEAM HANDOFF ============================== -->
+      <section class="handoff wrap" id="handoff">
+        <div class="handoff-grid" data-reveal>
+          <div class="handoff-copy">
+            <p class="eyebrow" data-i18n="handoff.eyebrow">02 / 移动端接力与协同小队</p>
+            <h2 class="h2" data-i18n="handoff.title">离开工位，手机随时接手同一条会话</h2>
+            <p class="lead" data-i18n="handoff.sub">
+              Android、iOS 与 HarmonyOS NEXT 共享极简纸白（Paper-White）界面：查看各台电脑的待处理确认、轻点放行或切换终端，零上下文丢失。
+            </p>
+
+            <div class="companion-strip" aria-label="Xiaoyang and companion team">
+              <div class="companion-head">
+                <span class="companion-eyebrow" data-i18n="handoff.teamLabel">小羊与协同伴随小队</span>
+                <span class="companion-meta" data-i18n="handoff.teamSub">按分工协作巡检 · 随时人工接管</span>
+              </div>
+              <div class="companion-row">
+                <div class="companion-card">
+                  <img src="assets/companions/xiaoyang.webp" width="56" height="56" alt="小羊 · 主伴随助理" loading="lazy" />
+                  <strong data-i18n="team.xiaoyang">小羊</strong>
+                  <span data-i18n="team.xiaoyang.r">总控巡检</span>
+                </div>
+                <div class="companion-card">
+                  <img src="assets/companions/fox-architect.webp" width="56" height="56" alt="架构搭档" loading="lazy" />
+                  <strong data-i18n="team.fox">架构狐</strong>
+                  <span data-i18n="team.fox.r">方案评审</span>
+                </div>
+                <div class="companion-card">
+                  <img src="assets/companions/shiba-dev.webp" width="56" height="56" alt="研发搭档" loading="lazy" />
+                  <strong data-i18n="team.shiba">研发柴</strong>
+                  <span data-i18n="team.shiba.r">并行实现</span>
+                </div>
+                <div class="companion-card">
+                  <img src="assets/companions/kuro-cat.webp" width="56" height="56" alt="测试运维搭档" loading="lazy" />
+                  <strong data-i18n="team.cat">巡检猫</strong>
+                  <span data-i18n="team.cat.r">测试回归</span>
+                </div>
+                <div class="companion-card">
+                  <img src="assets/companions/panda-ops.webp" width="56" height="56" alt="发布守护搭档" loading="lazy" />
+                  <strong data-i18n="team.panda">发布熊</strong>
+                  <span data-i18n="team.panda.r">构建验收</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="handoff-phones" aria-label="Atmamis Paper-White Mobile screenshots">
+            <figure class="handoff-phone is-back">
+              <img
+                src="assets/showcase/mobile-workspace.webp"
+                width="780"
+                height="1688"
+                alt="Atmamis Paper-White mobile multi-computer session hub"
+                loading="lazy"
+              />
+            </figure>
+            <figure class="handoff-phone is-front">
+              <img
+                src="assets/showcase/mobile-handover.webp"
+                width="780"
+                height="1688"
+                alt="Atmamis Paper-White mobile clean approval handover card"
+                loading="lazy"
+              />
+            </figure>
+          </div>
+        </div>
+      </section>
+
       <!-- ============================== 3. QUIET CRAFT & 3-STEP SELF-HOST ============================== -->
       <section class="craft wrap" id="craft">
         <div class="sec-head">
           <div class="sec-head-copy">
-            <p class="eyebrow" data-i18n="craft.eyebrow">02 / 克制架构与三步自托管</p>
+            <p class="eyebrow" data-i18n="craft.eyebrow">03 / 克制架构与三步自托管</p>
             <h2 class="h2" data-i18n="craft.title">极简底层架构，第一天起就完全归你所有</h2>
           </div>
         </div>
@@ -299,24 +368,24 @@
               <span class="pillar-num">01</span>
               <img class="ink-sticker pillar-ink" src="assets/ink/ink-pocket-wave.webp" width="96" height="96" alt="" loading="lazy" />
             </div>
-            <h3 data-i18n="craft.p1.t">自托管与加密直连</h3>
-            <p data-i18n="craft.p1.d">轻量中转运行在你自己的服务器上，设备令牌仅存哈希，终端与画面自动升级低延迟加密直连通道。</p>
+            <h3 data-i18n="craft.p1.t">自托管中继、官方 OAuth 与 E2EE</h3>
+            <p data-i18n="craft.p1.d">轻量中转运行在你自己的服务器上，支持官方 OAuth 与零知识端到端加密，设备令牌仅存哈希，自动升级低延迟加密直连通道。</p>
           </article>
           <article class="pillar">
             <div class="pillar-top">
               <span class="pillar-num">02</span>
               <img class="ink-sticker pillar-ink" src="assets/ink/ink-pocket-cheer.webp" width="96" height="96" alt="" loading="lazy" />
             </div>
-            <h3 data-i18n="craft.p2.t">零封装多 CLI 编排</h3>
-            <p data-i18n="craft.p2.d">直接桥接原生 herdr 会话与真实 PTY，覆盖 Claude Code、Codex、Gemini、OpenCode、Kimi、Qwen、DevEco Code 等 30+ 编程 CLI。</p>
+            <h3 data-i18n="craft.p2.t">零封装多 CLI 与 atma 协同</h3>
+            <p data-i18n="craft.p2.d">通过 atma CLI（兼容 hrp 命令）直连原生会话与真实 PTY，覆盖 Claude Code、Codex、Gemini、OpenCode、Kimi、Qwen、DevEco Code 等 30+ 编程 CLI。</p>
           </article>
           <article class="pillar">
             <div class="pillar-top">
               <span class="pillar-num">03</span>
               <img class="ink-sticker pillar-ink" src="assets/ink/ink-pocket-peek.webp" width="96" height="96" alt="" loading="lazy" />
             </div>
-            <h3 data-i18n="craft.p3.t">默认关闭的零信任插件</h3>
-            <p data-i18n="craft.p3.d">空间 AI 浏览器、工作区只读巡检与 Webhook 出厂默认全部关闭，按需开启且每一步均可即时人工接管。</p>
+            <h3 data-i18n="craft.p3.t">默认关闭的零信任能力</h3>
+            <p data-i18n="craft.p3.d">空间 AI 浏览器、远程桌面画面与工作区只读巡检出厂默认静默关闭，按需开启且每一步均可即时人工接管。</p>
           </article>
         </div>
 
@@ -412,7 +481,7 @@
                   </div>
                   <div class="term-scroll" tabindex="0"><code class="cmd-text"></code></div>
                 </div>
-                <p class="tab-note" data-i18n="dp.pairHint">使用任意已登录客户端扫描终端二维码，或生成 10 分钟一次性配对码安全接入。</p>
+                <p class="tab-note" data-i18n="dp.pairHint">运行 atma pair（兼容 hrp pair），使用任意已登录客户端扫描终端二维码，或生成 10 分钟一次性配对码安全接入。</p>
               </div>
               <div class="qr-box" id="qr-ascii" aria-hidden="true"></div>
             </div>
@@ -424,13 +493,13 @@
       <section class="downloads wrap" id="downloads">
         <div class="sec-head">
           <div class="sec-head-copy">
-            <p class="eyebrow" data-i18n="dl.eyebrow">03 / 全平台客户端</p>
+            <p class="eyebrow" data-i18n="dl.eyebrow">04 / 全平台客户端</p>
             <h2 class="h2" data-i18n="dl.title">所有设备共享同一套工作台</h2>
           </div>
           <div class="dl-meta">
-            <span class="dl-ver-pill" id="dl-version-pill">v0.3.45</span>
+            <span class="dl-ver-pill" id="dl-version-pill">v0.3.46-beta.21</span>
             <a class="dl-meta-link" id="dl-notes-link" href="https://github.com/Crosery/herdr-pocket/releases" target="_blank" rel="noopener" data-i18n="dl.notes">更新日志</a>
-            <a class="dl-meta-link" id="dl-sums-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/SHA256SUMS" target="_blank" rel="noopener">SHA256SUMS</a>
+            <a class="dl-meta-link" id="dl-sums-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/SHA256SUMS" target="_blank" rel="noopener">SHA256SUMS</a>
           </div>
         </div>
 
@@ -444,7 +513,7 @@
               <a
                 class="btn btn-primary"
                 id="dl-hero-primary"
-                href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg"
+                href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-macos-arm64.dmg"
                 data-asset="-macos-arm64.dmg"
                 target="_blank"
                 rel="noopener"
@@ -468,10 +537,10 @@
             </div>
             <p data-i18n="dl.macos.d">原生 Tauri v2 桌面端，支持 Apple Silicon 与 Intel。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg" data-asset="-macos-arm64.dmg" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-macos-arm64.dmg" data-asset="-macos-arm64.dmg" target="_blank" rel="noopener">
                 <span>Apple Silicon</span><code>.dmg</code>
               </a>
-              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg" data-asset="-macos-x64.dmg" target="_blank" rel="noopener">
+              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-macos-x64.dmg" data-asset="-macos-x64.dmg" target="_blank" rel="noopener">
                 <span>Intel x64</span><code>.dmg</code>
               </a>
             </div>
@@ -484,10 +553,10 @@
             </div>
             <p data-i18n="dl.windows.d">x64 WebView2 分屏工作台，支持与本地 hostd 自动配对。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe" data-asset="-windows-x64-setup.exe" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-windows-x64-setup.exe" data-asset="-windows-x64-setup.exe" target="_blank" rel="noopener">
                 <span data-i18n="dl.windows.exe">安装向导</span><code>.exe</code>
               </a>
-              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi" data-asset="-windows-x64.msi" target="_blank" rel="noopener">
+              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-windows-x64.msi" data-asset="-windows-x64.msi" target="_blank" rel="noopener">
                 <span>MSI</span><code>.msi</code>
               </a>
             </div>
@@ -500,10 +569,10 @@
             </div>
             <p data-i18n="dl.linux.d">提供 x64 免安装 AppImage 与 Debian / Ubuntu .deb 包。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage" data-asset="-linux-x64.AppImage" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-linux-x64.AppImage" data-asset="-linux-x64.AppImage" target="_blank" rel="noopener">
                 <span>AppImage</span><code>x64</code>
               </a>
-              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb" data-asset="-linux-x64.deb" target="_blank" rel="noopener">
+              <a class="dl-link" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-linux-x64.deb" data-asset="-linux-x64.deb" target="_blank" rel="noopener">
                 <span>Debian / Ubuntu</span><code>.deb</code>
               </a>
             </div>
@@ -514,9 +583,9 @@
               <h3>Android</h3>
               <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
             </div>
-            <p data-i18n="dl.android.d">arm64 原生应用：持久保活提醒、小羊语音与应用内升级。</p>
+            <p data-i18n="dl.android.d">Paper-White 纸白原生应用：保活提醒、小羊语音与应用内升级。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk" data-asset="-android-arm64.apk" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-android-arm64.apk" data-asset="-android-arm64.apk" target="_blank" rel="noopener">
                 <span data-i18n="dl.android.apk">下载 APK</span><code>.apk</code>
               </a>
             </div>
@@ -529,7 +598,7 @@
             </div>
             <p data-i18n="dl.harmony.d">鸿蒙 Stage 模型 ArkTS 原生外壳，复用共享工作台构建包。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap" data-asset="-harmonyos-arm64.hap" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-harmonyos-arm64.hap" data-asset="-harmonyos-arm64.hap" target="_blank" rel="noopener">
                 <span data-i18n="dl.harmony.hap">下载 HAP</span><code>.hap</code>
               </a>
             </div>
@@ -540,9 +609,9 @@
               <h3>iOS</h3>
               <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
             </div>
-            <p data-i18n="dl.ios.d">未签名侧载包，兼容 AltStore / SideStore / TrollStore 与 Xcode。</p>
+            <p data-i18n="dl.ios.d">Paper-White 纸白未签名侧载包，兼容 AltStore / SideStore / TrollStore 与 Xcode。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa" data-asset="-ios-arm64.ipa" target="_blank" rel="noopener">
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-ios-arm64.ipa" data-asset="-ios-arm64.ipa" target="_blank" rel="noopener">
                 <span data-i18n="dl.ios.ipa">下载 IPA</span><code>.ipa</code>
               </a>
             </div>
@@ -550,13 +619,13 @@
 
           <article class="dl-hub-card is-cli">
             <div class="dl-card-head">
-              <h3 data-i18n="dl.cli.t">Relay &amp; Hostd</h3>
+              <h3 data-i18n="dl.cli.t">atma CLI · Relay &amp; Hostd</h3>
               <code>CLI</code>
             </div>
-            <p data-i18n="dl.cli.d">中转服务与每台受控电脑守护进程归档，适合自定义部署。</p>
+            <p data-i18n="dl.cli.d">中转服务与每台受控电脑守护进程归档（提供 atma 与 hrp 兼容命令），适合自定义部署。</p>
             <div class="dl-card-links">
-              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz" data-asset=".tar.gz" target="_blank" rel="noopener">
-                <span>herdr-pocket</span><code>.tar.gz</code>
+              <a class="dl-link is-main" href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21.tar.gz" data-asset=".tar.gz" target="_blank" rel="noopener">
+                <span>Atmamis Bundle</span><code>.tar.gz</code>
               </a>
               <a class="dl-link" href="#deploy">
                 <span data-i18n="dl.cli.guide">自托管命令</span><code>→</code>
@@ -586,7 +655,7 @@
       </div>
       <div class="wrap footer-base">
         <span class="footer-credit">
-          <span data-i18n="footer.credit">远程控制原语致敬</span>
+          <span data-i18n="footer.credit">远程控制底层基于</span>
           <a href="#" data-href="opencuUrl" target="_blank" rel="noopener">Daily-AC/opencu</a>
           <span>(MIT)</span>
         </span>
@@ -600,8 +669,8 @@
       <div class="vmodal-card">
         <div class="vmodal-head">
           <div>
-            <strong id="vmodal-title" data-i18n="video.title">Atmamis · 产品宣传片</strong>
-            <span data-i18n="video.sub">45 秒建筑极简功能纵览</span>
+            <strong id="vmodal-title" data-i18n="video.title">Atmamis · 旗舰产品宣传片</strong>
+            <span data-i18n="video.sub">40 秒实景纵览 · 1080p60 立体声</span>
           </div>
           <button class="vmodal-close" type="button" data-close-video aria-label="Close">
             <span data-i18n="video.close">关闭</span>
