@@ -676,6 +676,9 @@ pub fn build_sound_catalog() -> SoundCatalog {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod sound_start;
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
@@ -882,20 +885,17 @@ mod mac {
     }
 
     pub fn play_sound(app: &AppHandle, stem: &str, volume: f32) -> Result<bool, String> {
-        use std::sync::{atomic::AtomicBool, Arc};
-
+        const MAIN_QUEUE_BUDGET: Duration = Duration::from_millis(800);
         let path = resolve_macos_sound_file(stem)
             .ok_or_else(|| format!("未找到系统提示音：{stem}"))?;
         let path_str = path.to_string_lossy().into_owned();
         let path_for_main = path_str.clone();
-        let app_for_main = app.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled_for_main = Arc::clone(&cancelled);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let app_for_release = app.clone();
+        let start = sound_start::SoundStart::default();
+        let main = start.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let run_err = app.run_on_main_thread(move || {
-            if cancelled_for_main.load(Ordering::Acquire) {
-                return;
-            }
+            if !main.pending() { return; }
             let ns_path = NSString::from_str(&path_for_main);
             let sound = NSSound::initWithContentsOfFile_byReference(
                 NSSound::alloc(),
@@ -905,8 +905,7 @@ mod mac {
             let started_info = if let Some(snd) = sound {
                 let duration_secs = snd.duration();
                 snd.setVolume(volume);
-                let started = snd.play();
-                if started {
+                if main.try_play(|| snd.play()) {
                     ACTIVE_SOUND.with(|slot| {
                         let (sound_gen, prev) = slot.borrow_mut().replace(snd);
                         if let Some(prev_snd) = prev {
@@ -921,12 +920,11 @@ mod mac {
             } else {
                 None
             };
-            let _ = tx.send(started_info.is_some());
+            let _ = tx.send(());
             if let Some((sound_gen, duration_secs)) = started_info {
                 let initial_delay = compute_sound_release_delay(duration_secs);
                 let poll_interval = Duration::from_millis(SOUND_RELEASE_POLL_INTERVAL_MS);
                 let max_wait = Duration::from_millis(SOUND_RELEASE_MAX_MS);
-                let app_for_release = app_for_main.clone();
                 tauri::async_runtime::spawn(async move {
                     let started_at = std::time::Instant::now();
                     tokio::time::sleep(initial_delay).await;
@@ -971,11 +969,10 @@ mod mac {
                 });
             }
         });
-        if run_err.is_ok() && rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false) {
-            return Ok(true);
+        if run_err.is_ok() {
+            let _ = rx.recv_timeout(MAIN_QUEUE_BUDGET);
         }
-        // Prevent a late main-thread closure from double-playing once we fall back to afplay.
-        cancelled.store(true, Ordering::Release);
+        if !start.needs_fallback() { return Ok(true); }
         let vol_arg = format!("{volume:.2}");
         let mut child = std::process::Command::new("/usr/bin/afplay")
             .args(["-v", &vol_arg, &path_str])

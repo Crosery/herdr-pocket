@@ -1,4 +1,5 @@
-import { isSubagentLikeAgent as sharedIsSubagentLikeAgent, isWorkCompletionTurn, type Agent } from "@herdr-pocket/protocol";
+import { isSubagentLikeAgent as sharedIsSubagentLikeAgent, isWorkCompletionTurn, type Agent, type NoticeCompletionMember } from "@herdr-pocket/protocol";
+import { silenceForFocus, unconfirmedPrompt, visibleAgentKeys, type VisibleAgentKeys } from "./agentAlertContext";
 import { findAgent, settingsStore, type AppSettings } from "./store";
 
 export type AlertSoundCategory = "blocked" | "done" | "error";
@@ -6,15 +7,9 @@ export type AlertSoundSource = "attention" | "relay" | "chime" | "test" | "previ
 export type AlertSoundSuppressedReason =
   | "notifications_disabled" | "alert_sound_disabled" | "silent_sound_id"
   | "focused" | "short_task" | "unknown_duration" | "subagent"
-  | "cooldown" | "deduped" | "catalog_unavailable";
+  | "cooldown" | "deduped" | "catalog_unavailable" | "playback_failed" | "unconfirmed_prompt";
 
-/** Optional per-member completion metadata carried on aggregated Relay completion notices. */
-export interface NoticeCompletionMember {
-  agent: string;
-  targetIdentity?: string;
-  elapsedMs?: number;
-  isSubagent?: true;
-}
+export type { NoticeCompletionMember };
 
 /** Backward- and forward-compatible Relay `Notice` view supporting additive completion fields. */
 export interface SoundGateNoticeLike {
@@ -65,10 +60,16 @@ export function isSubagentLikeAgent(agent: SubagentAgentInput): boolean {
 }
 
 /** Maps a relay assistant notice (`kind` + `verdict`) to the matching notification sound slot. */
-export function relayNoticeSoundCategory(notice: { kind?: string; verdict?: string }): AlertSoundCategory {
+export function relayNoticeSoundCategory(
+  notice: Pick<SoundGateNoticeLike, "kind" | "verdict" | "elapsedMs" | "completionMembers">,
+): AlertSoundCategory {
   if (notice.verdict === "failed") return "error";
   if (notice.verdict === "ok") return "done";
-  if (notice.kind === "done" && notice.verdict !== "decide") return "done";
+  // A model may recommend a decision in its summary. It cannot change the
+  // originating stop from a completion into a new permission request.
+  const completed = normalizeElapsedMs(notice.elapsedMs) !== undefined || !!notice.completionMembers?.length;
+  if (notice.kind === "done" && (notice.verdict !== "decide" || completed)) return "done";
+  if (notice.kind === "reminder" && notice.verdict === "decide" && completed) return "done";
   return "blocked";
 }
 
@@ -429,9 +430,10 @@ export function isAgentAlertRecentlyNotified(agentKey: string, category: string,
 /** Classifies whether a background attention alert should be silenced before emitting an OS banner or sound. */
 export function classifyAttentionAlertSuppression(
   alert: { category: "approval" | "question" | "error" | "completed"; elapsedMs: number; durationKnown?: boolean; isSubagent?: boolean },
-  agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where"> | undefined,
+  agent: Pick<Agent, "key" | "localId" | "name" | "title" | "sessionKey" | "cwd" | "where" | "harness" | "interaction" | "errored"> | undefined,
   settings: Pick<AppSettings, "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused">,
   windowFocused: boolean,
+  visible?: VisibleAgentKeys,
 ): AlertSoundSuppressedReason | null {
   if (!settings.notifications) return "notifications_disabled";
   if (alert.category === "completed" && (alert.isSubagent === true || isSubagentLikeAgent(agent))) return "subagent";
@@ -439,7 +441,8 @@ export function classifyAttentionAlertSuppression(
     if (alert.durationKnown === false) return "unknown_duration";
     if (alert.elapsedMs < LONG_TASK_ALERT_THRESHOLD_MS) return "short_task";
   }
-  if (windowFocused && settings.notifySuppressWhenFocused) return "focused";
+  if (attentionSoundCat(alert.category) === "blocked" && unconfirmedPrompt(agent)) return "unconfirmed_prompt";
+  if (silenceForFocus(windowFocused, settings.notifySuppressWhenFocused, agent?.key, visible)) return "focused";
   return null;
 }
 
@@ -463,7 +466,7 @@ export interface FinalSoundPolicyInput {
 export function evaluateFinalSoundPolicy(input: FinalSoundPolicyInput): AlertSoundSuppressedReason | null {
   if (input.skipDedup || input.source === "test" || input.source === "preview") return null;
   if (!input.settings.notifications) return "notifications_disabled";
-  if (!input.forceForeground && input.settings.notifySuppressWhenFocused && input.windowFocused) return "focused";
+  if (silenceForFocus(input.windowFocused, !input.forceForeground && input.settings.notifySuppressWhenFocused, input.agentKey)) return "focused";
   if (input.category === "done" && !input.urgent && !input.verifiedEligible) {
     if (isAgentSubagentForSound(input.agentKey, input.scope, input.isSubagent)) return "subagent";
     if (input.settings.alertChimeOnlyLongTasks) {
@@ -488,6 +491,7 @@ export interface RelayNoticeAdjudication {
   reservation: SoundEventReservation | null;
   verifiedEligible?: boolean;
   absorbedCount?: number;
+  primaryAgent?: string;
 }
 
 /** Single-gate adjudicator for Relay `/v1/notify` notices (single-agent and `completionMembers` batches). */
@@ -503,7 +507,9 @@ export function adjudicateRelayNotice(
   const scope = resolveCurrentSoundGateScope(opts.scope);
   const now = opts.now ?? Date.now();
   const soundCategory = relayNoticeSoundCategory(notice);
-  const isUrgent = Boolean(notice.urgent);
+  const isUrgent = Boolean(notice.urgent) && soundCategory !== "done";
+  const visible = opts.windowFocused ? visibleAgentKeys() : null;
+  const focused = (key?: string) => silenceForFocus(opts.windowFocused, opts.settings.notifySuppressWhenFocused, key, visible);
   const elapsedMs = normalizeElapsedMs(notice.elapsedMs);
   // Strictly trust the notice's frozen targetIdentity; never fabricate it from live current state.
   const targetIdentity = normalizeTargetIdentity(notice.targetIdentity);
@@ -518,7 +524,7 @@ export function adjudicateRelayNotice(
     if (isSoundEventAlreadyHandled({ scope, category: "done", noticeId: notice.id, now })) return deny("deduped");
     const eligible: Array<{ agentKey: string; targetIdentity?: string; elapsedMs?: number }> = [];
     const seenTokens = new Set<string>();
-    let handledCount = 0, subagentCount = 0, shortCount = 0, unknownCount = 0;
+    let handledCount = 0, subagentCount = 0, shortCount = 0, unknownCount = 0, focusedCount = 0;
 
     for (const member of members) {
       const mAgent = typeof member.agent === "string" ? member.agent.trim() : "";
@@ -540,26 +546,23 @@ export function adjudicateRelayNotice(
         if (mElapsed === undefined) { unknownCount += 1; recordSoundEventUnknownDurationPending(mRef, "relay"); continue; }
         if (mElapsed < LONG_TASK_ALERT_THRESHOLD_MS) { shortCount += 1; recordSoundEventSuppressed(mRef, "relay", "short_task"); continue; }
       }
+      if (focused(mAgent)) {
+        focusedCount += 1;
+        recordSoundEventSuppressed(mRef, "relay", "focused");
+        continue;
+      }
       eligible.push({ agentKey: mAgent, targetIdentity: mTargetId, elapsedMs: mElapsed });
     }
 
     if (eligible.length === 0) {
       const nRef: SoundEventRef = { scope, category: "done", noticeId: notice.id, now };
       if (unknownCount > 0) { recordSoundEventUnknownDurationPending(nRef, "relay"); return deny("unknown_duration"); }
-      const reason: AlertSoundSuppressedReason = shortCount > 0 ? "short_task" : subagentCount > 0 ? "subagent" : "deduped";
-      if (shortCount > 0 || subagentCount > 0 || handledCount > 0) recordSoundEventSuppressed(nRef, "relay", reason);
+      const reason: AlertSoundSuppressedReason = focusedCount ? "focused" : shortCount > 0 ? "short_task" : subagentCount > 0 ? "subagent" : "deduped";
+      if (focusedCount || shortCount || subagentCount || handledCount) recordSoundEventSuppressed(nRef, "relay", reason);
       return deny(reason);
     }
 
     const bestElapsed = eligible.reduce<number | undefined>((max, m) => (m.elapsedMs !== undefined ? Math.max(max ?? 0, m.elapsedMs) : max), undefined);
-    if (opts.windowFocused && opts.settings.notifySuppressWhenFocused) {
-      recordSoundEventSuppressed({ scope, category: "done", noticeId: notice.id, now }, "relay", "focused");
-      for (const m of eligible) {
-        recordSoundEventSuppressed({ scope, agentKey: m.agentKey, category: "done", targetIdentity: m.targetIdentity, now }, "relay", "focused");
-      }
-      return deny("focused", bestElapsed);
-    }
-
     const reservation = reserveSoundEventsInFlight(
       [{ noticeId: notice.id, category: "done" }, ...eligible.map((m) => ({ agentKey: m.agentKey, category: "done" as const, targetIdentity: m.targetIdentity }))],
       { scope, source: "relay", now },
@@ -567,12 +570,15 @@ export function adjudicateRelayNotice(
     if (!reservation) return deny("deduped", bestElapsed);
     return {
       allowed: true, soundCategory, isUrgent, elapsedMs: bestElapsed,
-      targetIdentity: eligible[0]?.targetIdentity ?? targetIdentity,
+      primaryAgent: eligible[0]!.agentKey, targetIdentity: eligible[0]!.targetIdentity,
       suppressedReason: null, reservation, verifiedEligible: true, absorbedCount: Math.max(0, eligible.length - 1),
     };
   }
 
-  const eventRef: SoundEventRef = { scope, agentKey: notice.agent, category: soundCategory, targetIdentity, noticeId: notice.id, now };
+  // A bare legacy decision still sounds like a prompt, but its exact done id
+  // belongs to this completion, not to a subsequent interactive block.
+  const identityCategory = targetIdentity && notice.kind === "done" && notice.verdict === "decide" ? "done" : soundCategory;
+  const eventRef: SoundEventRef = { scope, agentKey: notice.agent, category: identityCategory, targetIdentity, noticeId: notice.id, now };
   if (isSoundEventAlreadyHandled(eventRef)) return deny("deduped");
 
   if (soundCategory === "done" && !isUrgent) {
@@ -592,12 +598,16 @@ export function adjudicateRelayNotice(
     }
   }
 
-  if (opts.windowFocused && opts.settings.notifySuppressWhenFocused) {
+  if (notice.kind === "blocked" && soundCategory === "blocked" && notice.agent && unconfirmedPrompt(findAgent(notice.agent))) {
+    // An old host can enrich the very next frame without changing turn or exposing a target id.
+    return deny("unconfirmed_prompt");
+  }
+  if (focused(notice.agent)) {
     recordSoundEventSuppressed(eventRef, "relay", "focused");
     return deny("focused");
   }
 
-  const reservation = reserveSoundEventsInFlight([{ agentKey: notice.agent, category: soundCategory, targetIdentity, noticeId: notice.id }], { scope, source: "relay", now });
+  const reservation = reserveSoundEventsInFlight([eventRef], { scope, source: "relay", now });
   if (!reservation) return deny("deduped");
   return { allowed: true, soundCategory, isUrgent, elapsedMs, targetIdentity, suppressedReason: null, reservation, verifiedEligible: soundCategory === "done" && !isUrgent };
 }
@@ -731,6 +741,7 @@ export function adjudicateAttentionAlertBatch<TItem extends { agentKey: string; 
   alerts: readonly TAlert[],
   opts: {
     byKey: ReadonlyMap<string, Agent>;
+    visible?: VisibleAgentKeys;
     focusedTransitions?: readonly { agentKey: string; category: AttentionCat; targetIdentity?: string; workStartedAt?: number }[];
     priorityOf: (category: AttentionCat) => number;
     settings: Pick<AppSettings, "notifications" | "alertChimeOnlyLongTasks" | "notifySuppressWhenFocused">;
@@ -752,9 +763,10 @@ export function adjudicateAttentionAlertBatch<TItem extends { agentKey: string; 
   for (const alert of alerts) {
     const soundCat = attentionSoundCat(alert.category);
     const ref: SoundEventRef = { agentKey: alert.item.agentKey, category: soundCat, targetIdentity: alert.targetIdentity, workStartedAt: alert.workStartedAt, now };
-    const reason = classifyAttentionAlertSuppression(alert, byKey.get(alert.item.agentKey), settings, windowFocused);
+    const reason = classifyAttentionAlertSuppression(alert, byKey.get(alert.item.agentKey), settings, windowFocused, opts.visible);
     if (reason !== null) {
-      recordSoundEventSuppressed(ref, "attention", reason);
+      if (reason === "unknown_duration") recordSoundEventUnknownDurationPending(ref, "attention");
+      else if (reason !== "unconfirmed_prompt") recordSoundEventSuppressed(ref, "attention", reason);
       suppressed.push({ alert, soundCat, reason });
       continue;
     }
