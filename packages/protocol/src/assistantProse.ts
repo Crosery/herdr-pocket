@@ -8,6 +8,7 @@
  */
 import { isActionableUnreadNotice } from "./assistantUnread.ts";
 import { deriveMeaningfulDetailLabel } from "./assistantProseHandles.ts";
+import { stripModelToolCallMarkup } from "./modelToolMarkup.ts";
 import type {
   AssistantCollapsibleDetail,
   AssistantItem,
@@ -368,14 +369,14 @@ export function selectUsefulInlineDetails(
   maxItems: number = MAX_INLINE_DETAIL_ROWS,
 ): AssistantCollapsibleDetail[] {
   if (!rows?.length || maxItems <= 0) return [];
-  const normMain = normalizeInlineDetailDedupText(mainProse ?? "");
+  const normMain = normalizeInlineDetailDedupText(stripModelToolCallMarkup(mainProse ?? ""));
   const kept: AssistantCollapsibleDetail[] = [];
   const seenByBucket = new Map<string, string[]>();
 
   for (const row of rows) {
-    const cleanSummary = row.summary.trim();
+    const cleanSummary = stripModelToolCallMarkup(row.summary).trim();
     if (!cleanSummary) continue;
-    const trimmedLabel = row.label.trim();
+    const trimmedLabel = stripModelToolCallMarkup(row.label).trim();
     const hasJumpTarget =
       (row.targetKind === "agent" || row.targetKind === "task") &&
       Boolean(row.targetId?.trim()) &&
@@ -414,6 +415,8 @@ export function selectUsefulInlineDetails(
     if (MECHANICAL_DETAIL_LABEL_RE.test(trimmedLabel)) {
       const derived = deriveMeaningfulDetailLabel(cleanSummary, kept.length);
       kept.push({ ...row, label: derived.label, summary: derived.summary || cleanSummary });
+    } else if (cleanSummary !== row.summary || trimmedLabel !== row.label) {
+      kept.push({ ...row, label: trimmedLabel || row.label, summary: cleanSummary });
     } else {
       kept.push(row);
     }

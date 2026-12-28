@@ -21,7 +21,7 @@ import {
   channelDisplayLabel,
   formatExternalImSummary,
   normalizeOriginChannel,
-  normalizeReachoutChannel,
+  normalizeReachoutChannel, stripModelToolCallMarkup,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -407,7 +407,7 @@ export function redactOutboundSecrets(raw: string): string {
 }
 
 function sanitizeOutboundProse(raw: string): string {
-  return redactOutboundSecrets(raw).replace(/\r\n?/g, "\n").trim();
+  return redactOutboundSecrets(stripModelToolCallMarkup(raw)).replace(/\r\n?/g, "\n").trim();
 }
 
 export class SingleOutboundGateway {

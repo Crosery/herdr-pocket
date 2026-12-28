@@ -8,10 +8,8 @@
  * No SDK: the relay keeps its runtime dependency list at `ws` + `qrcode` only.
  */
 import {
-  isNonReasoningModelName,
-  resolveHttpModelThinkingLevels,
-  type ModelAuth,
-  type ModelProtocol,
+  computeSafeToolMarkupStreamPrefix, isNonReasoningModelName, normalizeLlmResponseToolMarkup,
+  resolveHttpModelThinkingLevels, type ModelAuth, type ModelProtocol,
 } from "@herdr-pocket/protocol";
 import { firstActivityBudget, hasMultimodalImageContent, resolveEffectiveTotalMs } from "./llmDeadline.ts";
 export { DEFAULT_FIRST_BYTE_TIMEOUT_MS, MULTIMODAL_FIRST_BYTE_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS,
@@ -943,6 +941,8 @@ export function resolveEffectiveFirstByteMs(cfg: LlmConfig, req: LlmRequest, tar
 interface Stream {
   /** Set once the answer has really started (text, a tool call, or reasoning). */
   started(): void;
+  /** Gates leading whitespace and partial tool-call markup before forwarding to `req.onText`. */
+  pushText(delta: string): boolean;
 }
 
 function hasAnthropicCacheControlPayload(req: LlmRequest): boolean {
@@ -1165,7 +1165,8 @@ async function once(
   }, effectiveFirstByteMs);
   const totalTimer = setTimeout(() => ac.abort(), effectiveTotalMs);
   const label = `${t.provider}:${t.model}`;
-  const stream: Stream = { started: () => (gotContent = true) };
+  const textGate = createTextDeltaGate(req.onText);
+  const stream: Stream = { started: () => (gotContent = true), pushText: (d) => textGate.push(d) };
   try {
     req.onAttemptStart?.();
     const base = t.baseUrl.replace(/\/+$/, "");
@@ -1252,27 +1253,22 @@ async function once(
       const text = await res.text().catch(() => "");
       throw new LlmError(`${label}: HTTP ${res.status} ${scrub(text, t.apiKey).slice(0, 200)}`);
     }
-    const r =
-      t.protocol === "ollama"
-        ? await readOllama(ndjson(res.body as unknown as AsyncIterable<Uint8Array>), t, req, stream)
-        : await (async () => {
-            const events = sse(res.body as unknown as AsyncIterable<Uint8Array>);
-            switch (t.protocol) {
-              case "anthropic":
-                return readAnthropic(events, t, req, stream);
-              case "gemini":
-                return readGemini(events, t, req, stream);
-              case "openai-responses":
-                return readResponses(events, t, req, stream);
-              default:
-                return readOpenai(events, t, req, stream);
-            }
-          })();
-    // Reasoning counts as stream activity, but a completed turn needs text or a permitted tool call.
+    const r = t.protocol === "ollama"
+      ? await readOllama(ndjson(res.body as unknown as AsyncIterable<Uint8Array>), t, req, stream)
+      : await (async () => {
+          const events = sse(res.body as unknown as AsyncIterable<Uint8Array>);
+          if (t.protocol === "anthropic") return readAnthropic(events, t, req, stream);
+          if (t.protocol === "gemini") return readGemini(events, t, req, stream);
+          if (t.protocol === "openai-responses") return readResponses(events, t, req, stream);
+          return readOpenai(events, t, req, stream);
+        })();
+    // Centrally parse allowlisted textual tool calls (DSML/XML) and strip residual/disallowed markup across all 5 protocols.
     const allowToolUse = req.tools.length > 0 && req.toolChoice !== "none";
-    const usable = r.content.some((b) =>
-      (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && allowToolUse && b.name.trim()),
-    );
+    const norm = normalizeLlmResponseToolMarkup(r.content, { allowToolUse, allowedToolNames: new Set(req.tools.map((x) => x.name)), seqPrefix: `txt_${Date.now().toString(36)}` });
+    r.content = norm.content;
+    if (norm.extractedToolCalls) r.stopReason = "tool_use";
+    else if (!r.content.some((b) => b.type === "tool_use")) textGate.flush(r.content.filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text").map((b) => b.text).join(""));
+    const usable = r.content.some((b) => (b.type === "text" && b.text.trim()) || (b.type === "tool_use" && allowToolUse && b.name.trim()));
     if (!usable) throw new LlmError(r.stopReason === "max_tokens" ? `${label}: empty answer (hit max_tokens)` : `${label}: empty answer`);
     const resolvedEffort = resolveEffectiveWireReasoningEffort(
       t,
@@ -1532,16 +1528,9 @@ function mergeAnthropicBody(
   return merged;
 }
 
-/**
- * Suppresses empty and leading whitespace-only text deltas so whitespace chunks before prose
- * (or standalone newlines before tool calls) never prematurely close thinking or create empty bubbles.
- * Once any non-whitespace glyph arrives, all subsequent deltas (including interior spaces/newlines)
- * pass straight through unmodified.
- */
-function createTextDeltaGate(onText?: (delta: string) => void): {
-  push: (delta: string) => boolean;
-} {
-  let seenVisible = false;
+/** Suppresses leading whitespace-only deltas and holds back partial DSML/XML tool-call opening tags. */
+function createTextDeltaGate(onText?: (delta: string) => void): { push: (delta: string) => boolean; flush: (finalText: string) => void } {
+  let seenVisible = false, buffered = "", emittedLen = 0;
   return {
     push(delta: string): boolean {
       if (!delta) return false;
@@ -1549,15 +1538,23 @@ function createTextDeltaGate(onText?: (delta: string) => void): {
         if (!/\S/.test(delta)) return false;
         seenVisible = true;
       }
-      onText?.(delta);
+      buffered += delta;
+      if (onText) {
+        const safe = computeSafeToolMarkupStreamPrefix(buffered);
+        if (safe.length > emittedLen) { onText(safe.slice(emittedLen)); emittedLen = safe.length; }
+      }
       return true;
+    },
+    flush(finalText: string): void {
+      if (!onText || !finalText) return;
+      if (emittedLen === 0) { onText(finalText); emittedLen = finalText.length; }
+      else if (finalText.startsWith(buffered.slice(0, emittedLen)) && finalText.length > emittedLen) { onText(finalText.slice(emittedLen)); emittedLen = finalText.length; }
     },
   };
 }
 
 async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
   const blocks: Array<{ type: string; text?: string; id?: string; name?: string; json?: string }> = [];
-  const textGate = createTextDeltaGate(req.onText);
   let reasoning = "";
   let stopReason: string | null = null;
   let uncachedInputTokens = 0;
@@ -1596,7 +1593,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
       case "content_block_start": {
         stream.started();
         const b = d.content_block ?? {};
-        const initialText = typeof b.text === "string" && textGate.push(b.text) ? b.text : "";
+        const initialText = typeof b.text === "string" && stream.pushText(b.text) ? b.text : "";
         if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking) {
           reasoning += b.thinking;
           req.onReasoning?.(b.thinking);
@@ -1609,7 +1606,7 @@ async function readAnthropic(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
         const b = blocks[d.index];
         if (!b) break;
         if (d.delta?.type === "text_delta" && typeof d.delta.text === "string") {
-          if (textGate.push(d.delta.text)) {
+          if (stream.pushText(d.delta.text)) {
             b.text += d.delta.text;
           }
         } else if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string" && d.delta.thinking) {
@@ -1728,7 +1725,6 @@ export function toOpenaiMessages(msgs: Msg[]): Array<Record<string, unknown>> {
 const OPENAI_STOP: Record<string, string> = { tool_calls: "tool_use", function_call: "tool_use", stop: "end_turn", length: "max_tokens" };
 
 async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
-  const textGate = createTextDeltaGate(req.onText);
   let text = "";
   let reasoning = "";
   const calls: Array<{ id: string; name: string; args: string }> = [];
@@ -1778,7 +1774,7 @@ async function readOpenai(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
     }
     if (typeof delta.content === "string" && delta.content) {
       stream.started();
-      if (textGate.push(delta.content)) {
+      if (stream.pushText(delta.content)) {
         text += delta.content;
       }
     }
@@ -1880,7 +1876,6 @@ function responsesBody(t: LlmTarget, req: LlmRequest, wireOpts?: WireSerializeOp
 }
 
 async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
-  const textGate = createTextDeltaGate(req.onText);
   let text = "";
   let reasoning = "";
   const callsByKey = new Map<string, { callId: string; name: string; args: string }>();
@@ -1924,12 +1919,12 @@ async function readResponses(events: AsyncGenerator<any>, t: LlmTarget, req: Llm
     else if (d.usage) absorbResponsesUsage(d.usage);
     if (d.type === "response.output_text.delta" && typeof d.delta === "string" && d.delta) {
       stream.started();
-      if (textGate.push(d.delta)) {
+      if (stream.pushText(d.delta)) {
         text += d.delta;
       }
     } else if (d.type === "response.output_text.done" && !text && typeof d.text === "string" && d.text) {
       stream.started();
-      if (textGate.push(d.text)) {
+      if (stream.pushText(d.text)) {
         text += d.text;
       }
     } else if (d.type === "response.reasoning_summary_text.delta" || d.type === "response.reasoning_text.delta") {
@@ -2062,7 +2057,6 @@ function geminiBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
 }
 
 async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
-  const textGate = createTextDeltaGate(req.onText);
   let text = "";
   let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
@@ -2104,7 +2098,7 @@ async function readGemini(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
       }
       if (typeof part.text === "string" && part.text) {
         stream.started();
-        if (textGate.push(part.text)) {
+        if (stream.pushText(part.text)) {
           text += part.text;
         }
       }
@@ -2197,7 +2191,6 @@ function ollamaBody(t: LlmTarget, req: LlmRequest): Record<string, unknown> {
 }
 
 async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
-  const textGate = createTextDeltaGate(req.onText);
   let text = "";
   let reasoning = "";
   const calls: Array<{ id: string; name: string; input: unknown }> = [];
@@ -2225,7 +2218,7 @@ async function readOllama(events: AsyncGenerator<any>, t: LlmTarget, req: LlmReq
       }
       if (typeof msg.content === "string" && msg.content) {
         stream.started();
-        if (textGate.push(msg.content)) {
+        if (stream.pushText(msg.content)) {
           text += msg.content;
         }
       }

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Brain, Check, ChevronDown, Cloud, Laptop, RefreshCw, Route } from "lucide-react";
-import type { AcpHarnessInfoView, AcpModelOptionView } from "@herdr-pocket/protocol";
+import {
+  formatEffortLabel, formatUserModelDisplayName,
+  type AcpHarnessInfoView, type AcpModelOptionView, type AssistantConfigView, type Device,
+} from "@herdr-pocket/protocol";
 import { assistantConfigStore, fetchAcpHarnesses, fetchAcpModels, fetchAssistantProviderModels, loadAssistantConfig } from "../lib/assistant";
 import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { isMockServer } from "../lib/mock";
@@ -18,6 +21,59 @@ const channels = [
   { value: "cloud", label: "独立云端模型" },
   { value: "acp", label: "指定电脑 · ACP" },
 ];
+
+export interface MainAssistantModelSummary {
+  kind: "acp" | "cloud" | "none";
+  modeLabel: string;
+  primaryLabel: string;
+  detail: string;
+  effortLabel?: string;
+}
+
+export function describeMainAssistantModel(
+  config: AssistantConfigView | null | undefined,
+  devices?: Readonly<Record<string, Device>>,
+): MainAssistantModelSummary | null {
+  if (!config) return null;
+  if (config.executionMode === "acp" && config.acp?.harness) {
+    const primaryLabel = resolveCleanHarnessDisplayLabel({
+      id: config.acp.harness,
+      model: config.acp.model,
+      fallback: config.acp.harness,
+    });
+    const pinnedDev = config.acp.deviceId && devices ? devices[config.acp.deviceId] : undefined;
+    const hostLabel = pinnedDev ? (pinnedDev.name || pinnedDev.id) : config.acp.deviceId ? "指定电脑" : "自动择优电脑";
+    const failoverLabel = config.autoFailover !== false ? "自动容灾已开" : "仅主引擎";
+    const effortLabel = config.acp.effort ? formatEffortLabel(config.acp.effort) : undefined;
+    return {
+      kind: "acp",
+      modeLabel: "本地引擎 · ACP",
+      primaryLabel,
+      detail: [hostLabel, failoverLabel, ...(effortLabel ? [`思考 ${effortLabel}`] : [])].join(" · "),
+      ...(effortLabel ? { effortLabel } : {}),
+    };
+  }
+  const primary = config.models?.[0];
+  if (primary?.model) {
+    const providerLabel = config.providers?.find(p => p.id === primary.provider)?.label || primary.provider;
+    const primaryLabel = formatUserModelDisplayName(primary.model, { fallback: primary.model });
+    const effortLabel = primary.effort ? formatEffortLabel(primary.effort) : undefined;
+    const backupLabel = config.models.length > 1 ? `共 ${config.models.length} 个模型顺位` : "单云端模型";
+    return {
+      kind: "cloud",
+      modeLabel: "云端模型",
+      primaryLabel,
+      detail: [providerLabel, backupLabel, ...(effortLabel ? [`思考 ${effortLabel}`] : [])].filter(Boolean).join(" · "),
+      ...(effortLabel ? { effortLabel } : {}),
+    };
+  }
+  return {
+    kind: "none",
+    modeLabel: "暂未设置",
+    primaryLabel: "主助理暂未设置模型",
+    detail: "可前往模型设置选择主助理模型，或切换上方执行方式为这位助理单独指定。",
+  };
+}
 
 export function modelName(model: BotChatModel) {
   if (model.executionMode === "follow_main") return "跟随主助理";
@@ -41,11 +97,56 @@ export function canApplyBotModel(model: BotChatModel): boolean {
 
 type Choice = { value: BotChatModel; change: (next: BotChatModel) => void };
 
-function EffortField({ value, change }: Choice) {
+function FollowMainSummary({ mainInfo }: { mainInfo: MainAssistantModelSummary | null }) {
+  const Icon = mainInfo?.kind === "acp" ? Laptop : mainInfo?.kind === "cloud" ? Cloud : Route;
+  return (
+    <div
+      className="cb-field"
+      data-testid="collab-follow-main-summary"
+      style={{
+        background: "var(--surface-2)",
+        borderRadius: 12,
+        padding: "10px 12px",
+        border: "1px solid var(--line-soft)",
+      }}
+    >
+      <div className="cb-line" style={{ gap: 6 }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+          <Icon size={15} style={{ flex: "none", color: "var(--accent-text)" }} />
+          <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {mainInfo ? mainInfo.primaryLabel : "正在同步主助理模型…"}
+          </strong>
+        </span>
+        {mainInfo && (
+          <span
+            style={{
+              flex: "none",
+              fontSize: "calc(11px * var(--ts, 1))",
+              padding: "2px 8px",
+              borderRadius: 999,
+              background: "var(--accent-soft)",
+              color: "var(--accent-text)",
+              fontWeight: 550,
+            }}
+          >
+            {mainInfo.modeLabel}
+          </span>
+        )}
+      </div>
+      {mainInfo && <small>{mainInfo.detail}</small>}
+      <small>与主助理共用当前引擎、健康主机和自动容灾；如需固定为这位助理使用别的模型，可在上方切换执行方式。</small>
+    </div>
+  );
+}
+
+function EffortField({ value, change, mainEffortLabel }: Choice & { mainEffortLabel?: string }) {
+  const followHint = value.executionMode === "follow_main" && value.thinkingEffort === "default" && mainEffortLabel
+    ? `只调整这位助理。默认沿用主助理当前设置（${mainEffortLabel}）。`
+    : "只调整这位助理。默认沿用所选模型的设置。";
   return <div className="cb-field"><span>推理强度</span>
     <PocketSelect ariaLabel="推理强度" value={value.thinkingEffort} options={efforts} prefixIcon={<Brain size={16} />}
       onValueChange={thinkingEffort => change({ ...value, thinkingEffort: thinkingEffort as BotThinkingEffort })} />
-    <small>只调整这位助理。默认沿用所选模型的设置。</small>
+    <small>{followHint}</small>
   </div>;
 }
 
@@ -78,11 +179,23 @@ function CloudFields({ value, change }: Choice & { value: Extract<BotChatModel, 
   const saved = config?.models.filter(m => m.provider === provider).map(m => m.model) ?? [];
   const available = Array.from(new Set([...saved, ...models])).map(label => ({ value: label, label }));
   const refresh = async () => {
+    if (!provider) return;
     setPending(true);
     try { setError(""); setModels(await fetchAssistantProviderModels(provider)); }
     catch { setError("没有读到模型列表，可以手动填写标识。"); }
     finally { setPending(false); }
   };
+  useEffect(() => {
+    if (!provider || mock) return;
+    let active = true;
+    setPending(true);
+    setError("");
+    void fetchAssistantProviderModels(provider)
+      .then(list => { if (active) setModels(list); })
+      .catch(() => { if (active && !saved.length) setError("没有读到模型列表，可以手动填写标识。"); })
+      .finally(() => { if (active) setPending(false); });
+    return () => { active = false; };
+  }, [provider, mock]);
   return <>
     <div className="cb-field"><span>服务商</span>
       <PocketSelect ariaLabel="云端服务商" value={provider} options={choices} disabled={!choices.length}
@@ -154,17 +267,21 @@ function DeviceFields({ value, change }: Choice & { value: Extract<BotChatModel,
 
 export function CollabModelFields({ value, change, part }: Choice & { part?: "model" | "effort" }) {
   const loaded = assistantConfigStore.use(s => s.loaded);
+  const config = assistantConfigStore.use(s => s.config);
+  const devices = liveStore.use(s => s.devices);
   useEffect(() => { if (!loaded) void loadAssistantConfig(); }, [loaded]);
+  const mainInfo = useMemo(() => describeMainAssistantModel(config, devices), [config, devices]);
   return <>
     {part !== "effort" && <>
       <div className="cb-field"><span>执行方式</span>
         <PocketSelect ariaLabel="执行方式" value={value.executionMode} options={channels} prefixIcon={<Route size={16} />}
           onValueChange={mode => change(switchBotChannel(value, mode as BotChatModel["executionMode"]))} />
       </div>
+      {value.executionMode === "follow_main" && <FollowMainSummary mainInfo={mainInfo} />}
       {value.executionMode === "cloud" && <CloudFields value={value} change={change} key={value.providerId} />}
       {value.executionMode === "acp" && <DeviceFields value={value} change={change} key={value.acpDeviceId} />}
     </>}
-    {part !== "model" && <EffortField value={value} change={change} />}
+    {part !== "model" && <EffortField value={value} change={change} mainEffortLabel={mainInfo?.effortLabel} />}
   </>;
 }
 
@@ -176,7 +293,17 @@ export function CollabBotModelControls({ settings, save, disabled }: {
   const [revision, setRevision] = useState(settings.profile.revision);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const loaded = assistantConfigStore.use(s => s.loaded);
+  const config = assistantConfigStore.use(s => s.config);
+  const devices = liveStore.use(s => s.devices);
+  useEffect(() => {
+    if (settings.chatModel.executionMode === "follow_main" && !loaded) void loadAssistantConfig();
+  }, [settings.chatModel.executionMode, loaded]);
+  const mainInfo = useMemo(() => describeMainAssistantModel(config, devices), [config, devices]);
   const label = useMemo(() => modelName(settings.chatModel), [settings.chatModel]);
+  const triggerModelText = settings.chatModel.executionMode === "follow_main" && mainInfo && mainInfo.kind !== "none"
+    ? `${label} · ${mainInfo.primaryLabel}`
+    : label;
   const outdated = part !== null && settings.profile.revision !== revision;
   async function apply() {
     if (busy || disabled || outdated || !canApplyBotModel(draft)) return;
@@ -191,7 +318,8 @@ export function CollabBotModelControls({ settings, save, disabled }: {
     {(["model", "effort"] as const).map(key => {
       const model = key === "model";
       const title = model ? "切换助理模型" : "调整推理强度";
-      const text = model ? label : effortLabels[settings.chatModel.thinkingEffort];
+      const ariaText = model ? label : effortLabels[settings.chatModel.thinkingEffort];
+      const displayText = model ? triggerModelText : effortLabels[settings.chatModel.thinkingEffort];
       const Icon = !model ? Brain : settings.chatModel.executionMode === "acp" ? Laptop : settings.chatModel.executionMode === "cloud" ? Cloud : Route;
       return <PocketModelPopover key={key} title={title} open={part === key}
         onOpenChange={open => {
@@ -200,8 +328,8 @@ export function CollabBotModelControls({ settings, save, disabled }: {
           setPart(open ? key : null);
         }} trigger={
           <PocketButton variant="ghost" className={"cb-model-trigger is-" + key} disabled={disabled}
-            aria-label={title + "，当前" + text} title={title + " · " + text}>
-            <Icon size={16} /><span>{text}</span><ChevronDown size={12} />
+            aria-label={title + "，当前" + ariaText} title={title + " · " + displayText}>
+            <Icon size={16} /><span>{displayText}</span><ChevronDown size={12} />
           </PocketButton>
         }>
         <div className="cb-scroll cb-fields">

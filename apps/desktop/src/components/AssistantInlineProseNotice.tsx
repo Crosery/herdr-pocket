@@ -7,7 +7,7 @@ import {
   resolveNoticeVisualTone,
   resolveReadableAnchorLabel,
   selectUsefulInlineDetails,
-  stripLeadingDuplicateAnchorPrefixFromCandidates,
+  stripLeadingDuplicateAnchorPrefixFromCandidates, stripModelToolCallMarkup,
   verdictToAnchorStatus,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
@@ -324,8 +324,8 @@ const InlineDetailCard = memo(function InlineDetailCard({
           <div key={row.id} className="asst-inline-peek-row">
             <span className={`asst-inline-dot is-${row.status ?? fallbackStatus}`} aria-hidden="true" />
             <div className="asst-inline-peek-row-text">
-              <span className="asst-inline-peek-row-label">{sanitizeInlineDisplayText(row.label)}</span>
-              <span className="asst-inline-peek-row-summary"><InlineMarkdownText text={sanitizeInlineDisplayText(row.summary)} /></span>
+              <span className="asst-inline-peek-row-label">{sanitizeInlineDisplayText(stripModelToolCallMarkup(row.label))}</span>
+              <span className="asst-inline-peek-row-summary"><InlineMarkdownText text={sanitizeInlineDisplayText(stripModelToolCallMarkup(row.summary))} /></span>
             </div>
             {clickable ? (
               <button
@@ -640,7 +640,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
   }, [leadStatus, notice.agent, notice.anchors, notice.origin, notice.taskId, notice.title]);
 
   const { segments, unreferencedAnchors } = useMemo(
-    () => splitProseWithAnchors(notice.body || notice.title, effectiveAnchors),
+    () => splitProseWithAnchors(stripModelToolCallMarkup(notice.body || "") || stripModelToolCallMarkup(notice.title || ""), effectiveAnchors),
     [effectiveAnchors, notice.body, notice.title],
   );
 
@@ -651,7 +651,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         : notice.details?.trim()
           ? notice.details
               .split("\n")
-              .map((line) => line.replace(/^[-*•]\s+/, "").trim())
+              .map((line) => stripModelToolCallMarkup(line.replace(/^[-*•]\s+/, "").trim()))
               .filter(Boolean)
               .map((line, idx) => ({
                 id: `detail_${idx}`,
@@ -659,7 +659,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 ...deriveMeaningfulDetailLabel(line, idx),
               }))
           : [];
-    return selectUsefulInlineDetails(rawRows, notice.body || notice.title);
+    return selectUsefulInlineDetails(rawRows, stripModelToolCallMarkup(notice.body || "") || stripModelToolCallMarkup(notice.title || ""));
   }, [leadStatus, notice.body, notice.collapsibleDetails, notice.details, notice.title]);
 
   const { ackAction, secondaryActions } = useMemo(() => {
@@ -708,7 +708,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
     [segments],
   );
   const displayPlainText = useMemo(() => {
-    const sanitized = sanitizeInlineDisplayText(strippedPlainText || notice.title);
+    const sanitized = sanitizeInlineDisplayText(stripModelToolCallMarkup(strippedPlainText) || stripModelToolCallMarkup(notice.title || ""));
     if (hasEmbeddedAnchors || unreferencedAnchors.length === 0) return sanitized;
     const lead = unreferencedAnchors[0]!;
     return stripLeadingDuplicateAnchorPrefixFromCandidates(sanitized, [
@@ -750,7 +750,7 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
                 <InlineAnchorButton key={`${seg.anchor.id}-${idx}`} anchor={seg.anchor} displayLabel={resolveAnchorDisplayLabel(seg.anchor, agentTitles)} onActivate={activateAnchor} />
               ) : (
                 <span key={`txt-${idx}`} className="asst-inline-prose-text">
-                  <InlineMarkdownText text={sanitizeInlineDisplayText(seg.text ?? "")} />
+                  <InlineMarkdownText text={sanitizeInlineDisplayText(stripModelToolCallMarkup(seg.text ?? ""))} />
                 </span>
               ),
             )
