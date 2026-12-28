@@ -2817,7 +2817,7 @@ function MobilePortalModalContent({
             height: stageGeom.height,
             position: "relative",
             overflow: "hidden",
-            transform: rotated ? [{ rotate: "90deg" }] : undefined,
+            transform: rotated ? [{ rotate: "90deg" }] : [],
           }}
         >
           <PortalFrameStage key={surfaceEpoch} ref={stageRef} deviceId={deviceId} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onAckFrame={handleStageAckFrame} onFrameVisualReady={handleStageVisualReady} />

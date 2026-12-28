@@ -868,7 +868,7 @@ export class Assistant {
         onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
         models: collabModels(this.host, { ...opts.collabTargets, vault: this.fiveLayer.vault, registerStream: this.registerAcpStream,
           main: () => this.executionMode === "acp" && this.acpConfig?.harness
-            ? { acp: this.acpConfig, host: this.resolveAcpHostDevice() } : { llm: this.llm ?? this.subLlm } }) },
+            ? { acp: this.acpConfig, host: this.host.devices().find((d) => d.kind === "host" && d.online && (!this.acpConfig?.deviceId || d.id === this.acpConfig.deviceId)) } : { llm: this.llm ?? this.subLlm } }) },
     });
     this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });

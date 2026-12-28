@@ -296,7 +296,7 @@ export function MobileSettingsTab({
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 700, fontSize: fs(14) }}>实验性新版界面（v3）</div>
               <div className="faint" style={{ fontSize: fs(12) }}>
-                {mobileUiV3 ? "已启用简洁聚焦布局与悬浮胶囊底栏，关闭即刻切回经典界面" : "体验聚焦 Agents 列表、悬浮胶囊底栏与小羊全局脉搏"}
+                {mobileUiV3 ? "已启用简洁聚焦布局、贴底导航栏与精简设置，关闭即刻切回经典界面" : "体验聚焦对话/会话、贴底导航栏与精简分组设置"}
               </div>
             </div>
           </div>
