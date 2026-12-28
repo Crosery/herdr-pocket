@@ -104,18 +104,25 @@ export function useSessionListPosition<T>(inSearch: boolean, totalNeedsYou: numb
     }
   }, [updatePill]);
 
+  // Keep CellRenderer identity permanently stable so changes to `totalNeedsYou` never cause
+  // React Native FlatList to unmount/remount every visible row (destroying in-flight taps).
+  const totalNeedsYouRef = useRef(totalNeedsYou);
+  totalNeedsYouRef.current = totalNeedsYou;
+  const measureQueueEndRef = useRef(measureQueueEnd);
+  measureQueueEndRef.current = measureQueueEnd;
+
   // The section heading occupies index zero. Only the OUTER cell has list-relative Y;
   // an onLayout on renderItem's child would always report Y=0. Preserve virtualizer events.
   const CellRenderer = useCallback(({ children, index, onLayout, onFocusCapture, style }: CellProps<T>) => (
     <View
       style={style}
       onFocusCapture={onFocusCapture}
-      onLayout={totalNeedsYou > 0 && index === totalNeedsYou ? event => {
+      onLayout={totalNeedsYouRef.current > 0 && index === totalNeedsYouRef.current ? event => {
         onLayout?.(event);
-        measureQueueEnd(event);
+        measureQueueEndRef.current(event);
       } : onLayout}
     >{children}</View>
-  ), [measureQueueEnd, totalNeedsYou]);
+  ), []);
 
   return {
     flatListRef, scrollRef, handleScroll, scrollToTop, showQueuePill, CellRenderer,

@@ -20,7 +20,8 @@ import { isMockServer } from "../lib/mock";
 import { applog, startAppLog } from "../lib/applog";
 import { createMobilePageTracker } from "../lib/pageTelemetry";
 import { installMobileOwnerActivityReporter, reportMobileOwnerActivity } from "../lib/ownerActivityReporter";
-import { startMobilePerfTelemetry } from "../lib/perfTelemetry";
+import { setMobilePerfContext, startMobilePerfTelemetry } from "../lib/perfTelemetry";
+import { warmCommitHaptics } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
 import { EmptyState, PageBackground, PocketStackHeader, PocketToast } from "../components/ui";
@@ -50,6 +51,7 @@ function useRoutePageTelemetry() {
   const segKey = segList.join("/");
   useEffect(() => {
     const ctx = mobilePageTracker.onRoute(pathname, segList);
+    setMobilePerfContext(ctx.pagePath);
     reportMobileOwnerActivity("view_switch", ctx.pagePath);
   }, [pathname, segKey]);
 }
@@ -125,6 +127,7 @@ const RootServices = memo(function RootServices() {
   useAlertSync();
   useHarnessIconSync();
   useEffect(() => {
+    warmCommitHaptics();
     ensureMobileQueueWatcher();
     return installMobileOwnerActivityReporter();
   }, []);

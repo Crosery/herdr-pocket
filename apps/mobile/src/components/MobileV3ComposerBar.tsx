@@ -20,6 +20,7 @@ import {
   type MobilePriorityComposerFit,
   type PrimaryActionIntent,
 } from "../lib/mobileBottomBoundary";
+import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mobileTapPerf";
 import { bumpKeyboardShowSeq } from "../lib/useKeyboardState";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { usePalette } from "../theme/theme";
@@ -273,27 +274,27 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
   const [expandedEditor, setExpandedEditor] = useState(false);
   const [measuredRowWidth, setMeasuredRowWidth] = useState<number>(0);
 
-  // Press-locked primary action intent + coyote-time guard (zero stop<->send misfire).
-  const intentGuardRef = useRef(createPrimaryActionIntentGuard());
-  const prevWorkingRef = useRef(workingEffective);
-  useEffect(() => {
-    if (prevWorkingRef.current && !workingEffective) {
-      intentGuardRef.current.noteTransition("natural_end");
-    }
-    prevWorkingRef.current = workingEffective;
-  }, [workingEffective]);
-
-  useEffect(() => {
-    intentGuardRef.current.onPressCancel();
-    setExpandedEditor(false);
-  }, [agentKey, sessionKey, sessionClearedAt, programPid]);
-
   const canSend =
     online &&
     (isBtwDraft ? /^\/btw\s+\S/i.test(text.trim()) : Boolean(text.trim() || picturesCount > 0));
   const showStopOnly = online && workingEffective && !text.trim() && picturesCount === 0;
   const showStopBesideSend = online && workingEffective && canSend;
   const primaryIntent: PrimaryActionIntent = showStopOnly ? "stop" : "send";
+
+  // Press-locked primary action intent + coyote-time guard (zero stop<->send misfire).
+  const intentGuardRef = useRef(createPrimaryActionIntentGuard());
+  const prevShownStopRef = useRef(showStopOnly);
+  useEffect(() => {
+    if (shouldNoteV3NaturalEnd(prevShownStopRef.current, showStopOnly, workingEffective)) {
+      intentGuardRef.current.noteTransition("natural_end");
+    }
+    prevShownStopRef.current = showStopOnly;
+  }, [showStopOnly, workingEffective]);
+
+  useEffect(() => {
+    intentGuardRef.current.onPressCancel();
+    setExpandedEditor(false);
+  }, [agentKey, sessionKey, sessionClearedAt, programPid]);
 
   // Measured inner row width falls back cleanly to viewport width minus horizontal padding/card chrome.
   const fallbackRowWidth = Math.max(200, Math.floor(windowWidth - padLeft - padRight - 22));
@@ -340,16 +341,26 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
     }).panHandlers;
   }, [PanResponderApi, expandedEditor, reducedMotion]);
 
+  const hasDraft = Boolean(text.trim() || picturesCount > 0);
+  const liveTurnKey = primaryIntent === "send" && hasDraft
+    ? resolveV3PrimaryActionTurnKey({
+        intent: primaryIntent,
+        hasDraft: true,
+        status: "",
+        workingEffective,
+      })
+    : turnKey;
+
   const liveSnapshot = useMemo(
     () => ({
       intent: primaryIntent,
       targetKey: agentKey,
-      turnKey,
+      turnKey: liveTurnKey,
       sessionKey: sessionKey ?? null,
       sessionClearedAt: sessionClearedAt ?? null,
       programPid: programPid ?? null,
     }),
-    [agentKey, primaryIntent, programPid, sessionClearedAt, sessionKey, turnKey],
+    [agentKey, liveTurnKey, primaryIntent, programPid, sessionClearedAt, sessionKey],
   );
   const stopBesideSnapshot = useMemo(
     () => ({

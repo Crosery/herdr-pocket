@@ -133,18 +133,97 @@ export function useReducedMotionFlag(): boolean {
   return reduced !== false;
 }
 
+type HapticsModule = { selectionAsync?: () => Promise<void> } | null;
+let cachedHaptics: HapticsModule | undefined;
+let hapticsImportPromise: Promise<HapticsModule> | null = null;
+
+function loadHapticsCached(): Promise<HapticsModule> {
+  if (cachedHaptics !== undefined) return Promise.resolve(cachedHaptics);
+  if (!hapticsImportPromise) {
+    hapticsImportPromise = import("expo-haptics")
+      .then((mod) => {
+        cachedHaptics = (mod as HapticsModule) ?? null;
+        return cachedHaptics;
+      })
+      .catch(() => {
+        cachedHaptics = null;
+        return null;
+      });
+  }
+  return hapticsImportPromise;
+}
+
+/** Pre-warms `expo-haptics` once at app startup so the first user tap fires synchronously. */
+export function warmCommitHaptics(): void {
+  if (cachedHaptics !== undefined || hapticsImportPromise) return;
+  void loadHapticsCached();
+}
+
 /**
  * Fires ONE subtle tactile tick on state-changing threshold crossing or explicit commit.
  * Automatically suppressed when reduced-motion is enabled or haptics are disabled.
+ * Uses a cached module reference so repeated taps incur zero dynamic-import overhead.
  */
 export function triggerCommitHaptic(reducedMotion: boolean, enabled = true): void {
   if (reducedMotion || !enabled) return;
-  void import("expo-haptics")
-    .then((Haptics) => {
-      if (typeof Haptics?.selectionAsync === "function") {
-        return Haptics.selectionAsync();
+  if (cachedHaptics !== undefined) {
+    if (typeof cachedHaptics?.selectionAsync === "function") {
+      void Promise.resolve(cachedHaptics.selectionAsync()).catch(() => undefined);
+    }
+    return;
+  }
+  void loadHapticsCached().then((Haptics) => {
+    if (typeof Haptics?.selectionAsync === "function") {
+      return Haptics.selectionAsync();
+    }
+    return undefined;
+  }).catch(() => undefined);
+}
+
+type AppStateApi = {
+  currentState?: string;
+  addEventListener?: (
+    eventName: "change",
+    handler: (nextState: string) => void,
+  ) => { remove?: () => void } | null | undefined;
+};
+
+let sharedAppActive = true;
+const appActiveListeners = new Set<(active: boolean) => void>();
+let appActiveSub: { remove?: () => void } | null | undefined = null;
+
+function subscribeAppActive(onChange: (active: boolean) => void): () => void {
+  const api = (ReactNative as { AppState?: AppStateApi }).AppState;
+  if (!api || typeof api.addEventListener !== "function") return () => {};
+  if (appActiveListeners.size === 0) {
+    sharedAppActive = !api.currentState || api.currentState === "active";
+    appActiveSub = api.addEventListener("change", (next) => {
+      const active = next === "active";
+      if (sharedAppActive !== active) {
+        sharedAppActive = active;
+        for (const fn of appActiveListeners) fn(active);
       }
-      return undefined;
-    })
-    .catch(() => undefined);
+    });
+  }
+  appActiveListeners.add(onChange);
+  onChange(sharedAppActive);
+  return () => {
+    appActiveListeners.delete(onChange);
+    if (appActiveListeners.size === 0) {
+      appActiveSub?.remove?.();
+      appActiveSub = null;
+    }
+  };
+}
+
+/** Shared foreground flag (1 native AppState listener across the whole app) for pausing background pulse loops. */
+export function useAppActiveFlag(): boolean {
+  const api = (ReactNative as { AppState?: AppStateApi }).AppState;
+  const [active, setActive] = useState<boolean>(() =>
+    appActiveListeners.size > 0
+      ? sharedAppActive
+      : !api?.currentState || api.currentState === "active",
+  );
+  useEffect(() => subscribeAppActive(setActive), []);
+  return active;
 }

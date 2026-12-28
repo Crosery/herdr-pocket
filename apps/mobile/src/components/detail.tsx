@@ -22,10 +22,8 @@ import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import {
-  scheduleAfterMobileInteractions,
-  type MobileInteractionRunner,
-} from "../lib/mobileSessionEventsCache";
+import { scheduleAfterMobileInteractions, type MobileInteractionRunner } from "../lib/mobileSessionEventsCache";
+import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mobileTapPerf";
 import { computeMobilePriorityComposerFit, createPrimaryActionIntentGuard, shouldCondenseWaitingCardForKeyboard, solveMobileBottomBoundary, type PrimaryActionIntent } from "../lib/mobileBottomBoundary";
 import { MobileV3ComposerExpandHandle, MobileV3ComposerMetaRow } from "./MobileV3ComposerBar";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
@@ -1771,7 +1769,7 @@ export const Composer = memo(function Composer({
   const [v3Expanded, setV3Expanded] = useState(false);
   const [v3RowWidth, setV3RowWidth] = useState(0);
   const v3IntentGuardRef = useRef(createPrimaryActionIntentGuard());
-  const v3PrevWorkingRef = useRef(false);
+  const v3PrevShownStopRef = useRef(false);
   useEffect(() => {
     v3IntentGuardRef.current.onPressCancel();
     setV3Expanded(false);
@@ -3415,10 +3413,11 @@ export const Composer = memo(function Composer({
   }, [agent, online, rewindOpen, usageData]);
   const liveSummary = useSyncExternalStore(subscribeSessionEvents, getComposerLiveSummary);
   const { openQuestionCallId, workingEffective, telemetry, rewindEventCount } = liveSummary;
+  const v3ShowingStop = online && workingEffective && !text.trim() && !pictures.length;
   useEffect(() => {
-    if (v3PrevWorkingRef.current && !workingEffective) v3IntentGuardRef.current.noteTransition("natural_end");
-    v3PrevWorkingRef.current = workingEffective;
-  }, [workingEffective]);
+    if (shouldNoteV3NaturalEnd(v3PrevShownStopRef.current, v3ShowingStop, workingEffective)) v3IntentGuardRef.current.noteTransition("natural_end");
+    v3PrevShownStopRef.current = v3ShowingStop;
+  }, [v3ShowingStop, workingEffective]);
   const showWaitingCard =
     online &&
     (Boolean(agent.errored) ||
@@ -4939,7 +4938,7 @@ export const Composer = memo(function Composer({
         const showV3Stop = online && workingEffective && !text.trim() && !pictures.length;
         const showV3StopBeside = online && workingEffective && canSendV3;
         const v3Intent: PrimaryActionIntent = showV3Stop ? "stop" : "send";
-        const v3TurnKey = `${agent.turn ?? 0}:${agent.status}:${workingEffective ? 1 : 0}`;
+        const v3TurnKey = resolveV3PrimaryActionTurnKey({ intent: v3Intent, hasDraft: Boolean(text.trim() || pictures.length), turn: agent.turn, status: agent.status, workingEffective });
         const v3Gen = { sessionKey: agent.sessionKey ?? null, sessionClearedAt: agent.sessionClearedAt ?? null, programPid: agent.programPid ?? null };
         const v3Fit = computeMobilePriorityComposerFit({
           availableRowWidth: v3RowWidth > 120 ? v3RowWidth : Math.max(200, Math.floor(width - padLeft - padRight - 22)),
@@ -4961,7 +4960,7 @@ export const Composer = memo(function Composer({
           { key: "slash", label: "斜杠命令", sub: "输入 / 快速调用会话命令", icon: "slash-forward-box", disabled: !online, onPress: () => setText((prev) => (prev.trimStart().startsWith("/") ? prev : `/${prev}`)) },
         ];
         const v3Snap = { intent: v3Intent, targetKey: agent.key, turnKey: v3TurnKey, ...v3Gen };
-        const v3StopSnap = { intent: "stop" as const, targetKey: agent.key, turnKey: v3TurnKey, ...v3Gen };
+        const v3StopSnap = { intent: "stop" as const, targetKey: agent.key, turnKey: resolveV3PrimaryActionTurnKey({ intent: "stop", hasDraft: false, turn: agent.turn, status: agent.status, workingEffective }), ...v3Gen };
         return (
           <>
             <View testID="mobile-v3-composer-card" style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.xs, paddingHorizontal: 10, paddingTop: 4, paddingBottom: 8, borderRadius: 24, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, shadowColor: p.shadow, shadowOpacity: p.dark ? 0.24 : 0.08, shadowRadius: 12, shadowOffset: { width: 0, height: 3 }, elevation: p.dark ? 0 : 2, gap: 4 }}>

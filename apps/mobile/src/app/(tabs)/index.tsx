@@ -1,23 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
-import {
-  ActivityIndicator,
-  AppState,
-  FlatList,
-  Image,
-  Keyboard,
-  Platform,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  useWindowDimensions,
-  View,
-  type FlatListProps,
-  type LayoutChangeEvent,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
-} from "react-native";
+import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -44,6 +26,8 @@ import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../
 import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { createHeroScroll } from "../../lib/phoneHeroScroll";
 import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability";
+import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
+import { resolveMobileExecHeaderSummary } from "../../lib/mobileTapPerf";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
@@ -319,6 +303,7 @@ export default function AssistantScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      releaseAgentOpenGuard();
       setAssistantWatching(true);
       setNow(Date.now());
       return () => {
@@ -2134,13 +2119,20 @@ const AssistantExecChain = memo(function AssistantExecChain({
     hasRunningThinking: timeline.hasRunningThinking,
     hasRunningTool: Boolean(timeline.runningToolTitle),
   });
+  const headerSummary = resolveMobileExecHeaderSummary({
+    isLive,
+    open,
+    hasLiveBodyIndicator: livePresentation.inlineElapsedOnRunningThinking || livePresentation.showFooter,
+    toolCount: timeline.toolCount,
+    summary,
+  });
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        accessibilityLabel={settledCollapsed ? `${summary} · ${settledFooterLabel}` : summary}
+        accessibilityLabel={settledCollapsed ? `${headerSummary} · ${settledFooterLabel}` : headerSummary}
         onPress={() => {
           Haptics.selectionAsync().catch(() => undefined);
           setUserToggled((prev) => !(prev !== null ? prev : isLive));
@@ -2170,7 +2162,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
             fontFamily: fonts.bodySemi,
           }}
         >
-          {summary}
+          {headerSummary}
         </Text>
         {settledCollapsed ? (
           <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.body, flexShrink: 0 }}>

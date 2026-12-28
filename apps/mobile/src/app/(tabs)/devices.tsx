@@ -12,6 +12,7 @@ import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { HostMetricsSheet } from "../../components/HostMetricsSheet";
 import { MobilePortalModal } from "../../components/MobilePortalModal";
 import { useLive, useSettings } from "../../lib/store";
+import { createRefGuardedSelector, selectDevicesListSig } from "../../lib/mobileTapPerf";
 import { loadToken } from "../../lib/auth";
 import { call, revokeDevice } from "../../lib/relay";
 import { mobileLinkPriority } from "../../lib/mobileLinkPriority";
@@ -195,7 +196,15 @@ export default function DevicesScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const isFocused = useIsFocused();
-  const devices = useLive((s) => s.devices);
+  const devicesSelector = useMemo(
+    () => createRefGuardedSelector(
+      (prev: { devices: Record<string, Device> }, next: { devices: Record<string, Device> }) => prev.devices === next.devices,
+      (s: { devices: Record<string, Device> }) => selectDevicesListSig(s.devices),
+      (s: { devices: Record<string, Device> }) => s.devices,
+    ),
+    [],
+  );
+  const devices = useLive(devicesSelector);
   const self = useLive((s) => s.self);
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
@@ -402,6 +411,7 @@ export default function DevicesScreen() {
       </View>
       <FlatList
         data={rows}
+        keyboardShouldPersistTaps="handled"
         keyExtractor={(r, i) => (r.kind === "header" ? `h${i}` : r.d.id)}
         renderItem={renderDeviceItem}
         ListHeaderComponent={

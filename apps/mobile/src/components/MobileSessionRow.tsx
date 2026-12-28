@@ -20,8 +20,9 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle, type MobileSemanticAgentStatus } from "../lib/mobileUiHelpers";
+import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { useSettings } from "../lib/store";
-import { POCKET_MOTION_MS, resolveMotionDuration, triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
+import { POCKET_MOTION_MS, resolveMotionDuration, triggerCommitHaptic, useAppActiveFlag, useReducedMotionFlag } from "../theme/pocketMotion";
 import { agentStatusLabel, fonts, radius, space, type Palette } from "../theme/tokens";
 
 const SWIPE_REVEAL_WIDTH_DP = 148;
@@ -32,16 +33,19 @@ const SWIPE_ACTIVATE_DX = 14;
  * Pure geometric leading status mark (20×20 optical lane aligned to line 1).
  * Uses ONLY theme tokens (zero emojis, zero forbidden green hexes, zero cartoon stickers).
  */
-export const PocketStatusMark = memo(function PocketStatusMark({
+const PocketStatusMarkCore = memo(function PocketStatusMarkCore({
   status,
   palette: p,
   size = 18,
+  reducedMotion,
+  appActive,
 }: {
   status: MobileSemanticAgentStatus;
   palette: Palette;
   size?: number;
+  reducedMotion: boolean;
+  appActive: boolean;
 }) {
-  const reducedMotion = useReducedMotionFlag();
   const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
   const pulseRef = useRef<ReactNative.Animated.Value | null>(null);
   if (!pulseRef.current && AnimatedApi?.Value) {
@@ -50,7 +54,7 @@ export const PocketStatusMark = memo(function PocketStatusMark({
 
   useEffect(() => {
     const val = pulseRef.current;
-    if (!val || !AnimatedApi || status !== "working" || reducedMotion) {
+    if (!val || !AnimatedApi || status !== "working" || reducedMotion || !appActive) {
       val?.setValue?.(1);
       return;
     }
@@ -62,7 +66,7 @@ export const PocketStatusMark = memo(function PocketStatusMark({
     );
     loop.start();
     return () => loop.stop();
-  }, [AnimatedApi, reducedMotion, status]);
+  }, [AnimatedApi, appActive, reducedMotion, status]);
 
   if (status === "blocked" || status === "error") {
     const color = status === "error" ? p.error : p.primary;
@@ -140,18 +144,35 @@ export const PocketStatusMark = memo(function PocketStatusMark({
   );
 });
 
+export const PocketStatusMark = memo(function PocketStatusMark({
+  status,
+  palette: p,
+  size = 18,
+}: {
+  status: MobileSemanticAgentStatus;
+  palette: Palette;
+  size?: number;
+}) {
+  const reducedMotion = useReducedMotionFlag();
+  const appActive = useAppActiveFlag();
+  return <PocketStatusMarkCore status={status} palette={p} size={size} reducedMotion={reducedMotion} appActive={appActive} />;
+});
+
 /**
  * Compact 9–10dp corner status badge overlaid at the bottom-right of a `HarnessAvatar`,
  * separated by a 1.5dp surface ring. Only `working` animates subtly (respecting reduced motion).
  */
-export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
+const MobileStatusCornerBadgeCore = memo(function MobileStatusCornerBadgeCore({
   status,
   palette: p,
+  reducedMotion,
+  appActive,
 }: {
   status: MobileSemanticAgentStatus;
   palette: Palette;
+  reducedMotion: boolean;
+  appActive: boolean;
 }) {
-  const reducedMotion = useReducedMotionFlag();
   const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
   const pulseRef = useRef<ReactNative.Animated.Value | null>(null);
   if (!pulseRef.current && AnimatedApi?.Value) {
@@ -160,7 +181,7 @@ export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
 
   useEffect(() => {
     const val = pulseRef.current;
-    if (!val || !AnimatedApi || status !== "working" || reducedMotion) {
+    if (!val || !AnimatedApi || status !== "working" || reducedMotion || !appActive) {
       val?.setValue?.(1);
       return;
     }
@@ -172,7 +193,7 @@ export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
     );
     loop.start();
     return () => loop.stop();
-  }, [AnimatedApi, reducedMotion, status]);
+  }, [AnimatedApi, appActive, reducedMotion, status]);
 
   if (status === "idle") return null;
 
@@ -193,6 +214,18 @@ export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
     return <AnimatedApi.View pointerEvents="none" style={[badgeStyle, { opacity: pulseRef.current }]} />;
   }
   return <View pointerEvents="none" style={badgeStyle} />;
+});
+
+export const MobileStatusCornerBadge = memo(function MobileStatusCornerBadge({
+  status,
+  palette: p,
+}: {
+  status: MobileSemanticAgentStatus;
+  palette: Palette;
+}) {
+  const reducedMotion = useReducedMotionFlag();
+  const appActive = useAppActiveFlag();
+  return <MobileStatusCornerBadgeCore status={status} palette={p} reducedMotion={reducedMotion} appActive={appActive} />;
 });
 
 export interface MobileSessionRowProps {
@@ -228,6 +261,9 @@ export const MobileSessionRow = memo(function MobileSessionRow({
 }: MobileSessionRowProps) {
   const textScale = useSettings((s) => s.textScale);
   const reducedMotion = useReducedMotionFlag();
+  const appActive = useAppActiveFlag();
+  const reducedMotionRef = useRef(reducedMotion);
+  reducedMotionRef.current = reducedMotion;
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
 
   const statusKey = resolveMobileAgentStatusKey(agent, online);
@@ -276,14 +312,14 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       setSwipedOpen(openAfter);
       const tx = txRef.current;
       if (!tx || !AnimatedApi) return;
-      const dur = resolveMotionDuration(POCKET_MOTION_MS.morph, reducedMotion);
+      const dur = resolveMotionDuration(POCKET_MOTION_MS.morph, reducedMotionRef.current);
       if (dur === 0) {
         tx.setValue(toValue);
       } else {
         AnimatedApi.timing(tx, { toValue, duration: dur, useNativeDriver: true }).start();
       }
     },
-    [AnimatedApi, reducedMotion],
+    [AnimatedApi],
   );
 
   const closeSwipe = useCallback(() => {
@@ -313,7 +349,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
         txRef.current?.setValue?.(clamped);
         if (!swipedOpenRef.current && clamped <= -SWIPE_SNAP_THRESHOLD_DP && !hapticFiredRef.current) {
           hapticFiredRef.current = true;
-          triggerCommitHaptic(reducedMotion);
+          triggerCommitHaptic(reducedMotionRef.current);
         }
       },
       onPanResponderRelease: (_evt, g) => {
@@ -327,7 +363,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       },
     });
     return responder.panHandlers;
-  }, [PanResponderApi, animateTo, canSwipe, reducedMotion]);
+  }, [PanResponderApi, animateTo, canSwipe]);
 
   const rowMinHeight = Math.round(68 * Math.max(1, scale));
   const titleSize = Math.round(16 * scale * 10) / 10;
@@ -351,6 +387,11 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={rowA11yLabel}
+        onPressIn={() => {
+          if (online && !agent.isShell) {
+            prefetchMobileSessionEvents(agent.deviceId, agent.key, agent.sessionKey);
+          }
+        }}
         onPress={() => {
           if (swipedOpenRef.current) {
             closeSwipe();
@@ -381,10 +422,10 @@ export const MobileSessionRow = memo(function MobileSessionRow({
         {avatar ? (
           <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
             {avatar}
-            <MobileStatusCornerBadge status={statusKey} palette={p} />
+            <MobileStatusCornerBadgeCore status={statusKey} palette={p} reducedMotion={reducedMotion} appActive={appActive} />
           </View>
         ) : (
-          <PocketStatusMark status={statusKey} palette={p} size={18} />
+          <PocketStatusMarkCore status={statusKey} palette={p} size={18} reducedMotion={reducedMotion} appActive={appActive} />
         )}
 
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>

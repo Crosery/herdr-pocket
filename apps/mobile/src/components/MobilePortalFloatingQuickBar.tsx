@@ -126,6 +126,7 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
     >
       <ScrollView
         horizontal
+        keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}
       >

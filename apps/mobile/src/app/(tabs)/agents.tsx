@@ -14,6 +14,8 @@ import { PocketActionSheet, PocketDialog, PocketSearch, type SheetAction } from 
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { ExperimentalSessionsHub } from "../../components/experimental/ExperimentalSessionsHub";
+import { useInboxSnapshot } from "../../components/experimental/useSessionInbox";
+import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../../components/MobileSmartSearchResults";
 import { buildAlmaSpacePills } from "../../lib/almaMobile";
@@ -28,11 +30,8 @@ import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusCol
 /** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
 const GROUPS: { key: GroupKey; title: string }[] = [
-  { key: "blocked", title: "需要你" },
-  { key: "working", title: "进行中" },
-  { key: "done", title: "已完成" },
-  { key: "idle", title: "空闲" },
-  { key: "offline", title: "离线" },
+  { key: "blocked", title: "需要你" }, { key: "working", title: "进行中" },
+  { key: "done", title: "已完成" }, { key: "idle", title: "空闲" }, { key: "offline", title: "离线" },
 ];
 /** Inside a space: who needs the person first, then who is busy, then the rest. */
 const RANK: Record<AgentStatus, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 3 };
@@ -134,10 +133,10 @@ function ClassicAgentsHub() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { host } = useLocalSearchParams<{ host?: string }>();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
   const link = useLive((s) => s.link);
   const showShellsDefault = useSettings((s) => s.showShells);
+  const [showShells, setShowShells] = useState(showShellsDefault);
+  const { agentsByHost, devices } = useInboxSnapshot(showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const grouping = useSettings((s) => s.agentGrouping) ?? "status";
@@ -162,8 +161,8 @@ function ClassicAgentsHub() {
   const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
-  const [showShells, setShowShells] = useState(showShellsDefault);
   const [refreshing, setRefreshing] = useState(false);
+  useEffect(() => { if (focused) releaseAgentOpenGuard(); }, [focused]);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [menu, setMenu] = useState<Agent | null>(null);
   const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; spaceId?: string; name: string; count: number } | null>(null);

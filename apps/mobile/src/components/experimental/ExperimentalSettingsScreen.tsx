@@ -35,6 +35,7 @@ import { isMockServer } from "../../lib/mock";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { call, pingNow } from "../../lib/relay";
+import { selectSettingsHostSummarySig } from "../../lib/mobileTapPerf";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { signOut } from "../../lib/session";
 import { useLive, useSettings, type DefaultAgentMode, type ThemeMode } from "../../lib/store";
@@ -123,9 +124,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   const set = useSettings((x) => x.set);
 
   const link = useLive((x) => x.link);
-  const rttMs = useLive((x) => x.rttMs);
-  const devices = useLive((x) => x.devices);
-  const direct = useLive((x) => x.direct);
+  const hostsSummary = useLive((x) => selectSettingsHostSummarySig(x.devices));
   const askFirst = useAssistant((x) => x.confirm);
   const teaHouseEnabled = useAssistant((x) => x.teaHouseEnabled);
   const assistantModel = useAssistant((x) => x.model);
@@ -154,12 +153,6 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
     if (openSheet === "assistant" || assistantModel) void loadAssistantSettings().catch(() => undefined);
   }, [assistantModel, openSheet]);
 
-  const hosts = useMemo(
-    () => Object.values(devices).filter((d) => d.kind === "host").sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
-    [devices],
-  );
-  const onlineHostsCount = hosts.filter((h) => h.online).length;
-  const directCount = Object.keys(direct).length;
   const demo = isMockServer(server);
   const serverMode = classifyMobileServerMode(server);
   const assistantName = resolveAssistantDisplayName(assistantCustomName);
@@ -199,7 +192,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         onBack={onBack}
         embeddedTitles={onBack ? undefined : EXPERIMENTAL_SETTINGS_SECTIONS.map(group => group.title)}
         values={{
-          hosts: hosts.length ? `${onlineHostsCount}/${hosts.length} 在线` : "尚未配对",
+          hosts: hostsSummary !== "0/0" ? `${hostsSummary} 在线` : "尚未配对",
           pair: "扫码或邀请",
           diagnostics: demo ? "演示模式" : LINK_TEXT[link],
           appearance: THEME_LABEL[themeMode],
@@ -240,30 +233,18 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         <Row icon="web" title="打开前确认" right={<Toggle label="打开前确认" value={confirmLinks} onChange={v => set({ confirmBrowserLinks: v })} />} />
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "hosts"} onDismiss={() => { setOpenSheet(null); setSelectedHost(null); }} title={selectedHost ? selectedHost.name : "已配对电脑"} sub={selectedHost ? (selectedHost.online ? "在线主机" : "离线主机") : `${onlineHostsCount}/${hosts.length} 台在线`}>
-        {selectedHost ? (
-          <View style={{ gap: 2 }}>
-            <Row icon="arrow-left" title="返回电脑列表" onPress={() => setSelectedHost(null)} />
-            <RowDivider />
-            <Row icon="chip" title="实时硬件状态" dim={!selectedHost.online} onPress={selectedHost.online ? () => { const h = selectedHost; setOpenSheet(null); setMetricsHost(h); } : undefined} />
-            <RowDivider />
-            <Row icon="monitor" title="远程桌面" dim={!selectedHost.online} onPress={selectedHost.online ? () => { const h = selectedHost; setOpenSheet(null); setRemoteHost(h); } : undefined} />
-            <RowDivider />
-            <Row icon="update" title="组件版本与更新" onPress={() => { const h = selectedHost; setOpenSheet(null); setToolsHost(h); }} />
-            <RowDivider />
-            <InlineHostRestore host={selectedHost} />
-            <RowDivider />
-            <Row icon="link-variant" title="重新配对当前手机" onPress={() => { setOpenSheet(null); setConfirmRePair(true); }} />
-          </View>
-        ) : (
-          <View style={{ gap: space.sm }}>
-            <View style={{ flexDirection: "row", gap: space.sm }}>
-              <PocketButton size="sm" grow icon="qrcode-scan" onPress={() => { setOpenSheet(null); router.push("/scan"); }}>扫码加电脑</PocketButton>
-              <PocketButton size="sm" grow variant="soft" icon="qrcode" onPress={() => { setOpenSheet(null); router.push("/pair-new"); }}>邀请设备</PocketButton>
-            </View>
-            {hosts.map((h) => <Row key={h.id} icon="laptop" title={h.name} sub={`${h.online ? "在线" : "离线"}${direct[h.id] ? " · 直连" : ""}`} onPress={() => setSelectedHost(h)} />)}
-          </View>
-        )}
+      <PocketSheet visible={openSheet === "hosts"} onDismiss={() => { setOpenSheet(null); setSelectedHost(null); }} title={selectedHost ? selectedHost.name : "已配对电脑"} sub={selectedHost ? (selectedHost.online ? "在线主机" : "离线主机") : `${hostsSummary} 台在线`}>
+        {openSheet === "hosts" ? (
+          <ExperimentalHostsSheetBody
+            selectedHost={selectedHost}
+            onSelectHost={setSelectedHost}
+            onClose={() => setOpenSheet(null)}
+            onOpenMetrics={(h) => { setOpenSheet(null); setMetricsHost(h); }}
+            onOpenRemote={(h) => { setOpenSheet(null); setRemoteHost(h); }}
+            onOpenTools={(h) => { setOpenSheet(null); setToolsHost(h); }}
+            onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }}
+          />
+        ) : null}
       </PocketSheet>
 
       <PocketSheet visible={openSheet === "appearance"} onDismiss={() => setOpenSheet(null)} title="外观与主题">
@@ -376,13 +357,9 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
       </PocketSheet>
 
       <PocketSheet visible={openSheet === "diagnostics"} onDismiss={() => setOpenSheet(null)} title="连接诊断" sub={`${serverMode.label} · ${LINK_TEXT[link]}`}>
-        <View style={{ gap: space.sm }}>
-          <Row icon="pulse" title="链路延迟" sub={rttMs != null ? `${rttMs} ms · ${directCount > 0 ? `${directCount} 路直连` : "中继模式"}` : "等待测速"} />
-          <View style={{ flexDirection: "row", gap: space.sm }}>
-            <PocketButton size="sm" grow variant="soft" icon="refresh" onPress={() => pingNow()}>立即重连测速</PocketButton>
-            <PocketButton size="sm" grow variant="danger" icon="link-off" onPress={() => { setOpenSheet(null); setConfirmRePair(true); }}>重新配对</PocketButton>
-          </View>
-        </View>
+        {openSheet === "diagnostics" ? (
+          <ExperimentalDiagnosticsSheetBody onRequestRePair={() => { setOpenSheet(null); setConfirmRePair(true); }} />
+        ) : null}
       </PocketSheet>
 
       <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Atmamis v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
@@ -415,5 +392,72 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         ]}
       />
     </PageBackground>
+  );
+}
+
+/** Mounted only while the Hosts sheet is open so `devices`/`direct` heartbeats never re-render the Settings root. */
+function ExperimentalHostsSheetBody({
+  selectedHost,
+  onSelectHost,
+  onClose,
+  onOpenMetrics,
+  onOpenRemote,
+  onOpenTools,
+  onRequestRePair,
+}: {
+  selectedHost: Device | null;
+  onSelectHost: (h: Device | null) => void;
+  onClose: () => void;
+  onOpenMetrics: (h: Device) => void;
+  onOpenRemote: (h: Device) => void;
+  onOpenTools: (h: Device) => void;
+  onRequestRePair: () => void;
+}) {
+  const devices = useLive((x) => x.devices);
+  const direct = useLive((x) => x.direct);
+  const hosts = useMemo(
+    () => Object.values(devices).filter((d) => d.kind === "host").sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
+    [devices],
+  );
+  if (selectedHost) {
+    return (
+      <View style={{ gap: 2 }}>
+        <Row icon="arrow-left" title="返回电脑列表" onPress={() => onSelectHost(null)} />
+        <RowDivider />
+        <Row icon="chip" title="实时硬件状态" dim={!selectedHost.online} onPress={selectedHost.online ? () => onOpenMetrics(selectedHost) : undefined} />
+        <RowDivider />
+        <Row icon="monitor" title="远程桌面" dim={!selectedHost.online} onPress={selectedHost.online ? () => onOpenRemote(selectedHost) : undefined} />
+        <RowDivider />
+        <Row icon="update" title="组件版本与更新" onPress={() => onOpenTools(selectedHost)} />
+        <RowDivider />
+        <InlineHostRestore host={selectedHost} />
+        <RowDivider />
+        <Row icon="link-variant" title="重新配对当前手机" onPress={onRequestRePair} />
+      </View>
+    );
+  }
+  return (
+    <View style={{ gap: space.sm }}>
+      <View style={{ flexDirection: "row", gap: space.sm }}>
+        <PocketButton size="sm" grow icon="qrcode-scan" onPress={() => { onClose(); router.push("/scan"); }}>扫码加电脑</PocketButton>
+        <PocketButton size="sm" grow variant="soft" icon="qrcode" onPress={() => { onClose(); router.push("/pair-new"); }}>邀请设备</PocketButton>
+      </View>
+      {hosts.map((h) => <Row key={h.id} icon="laptop" title={h.name} sub={`${h.online ? "在线" : "离线"}${direct[h.id] ? " · 直连" : ""}`} onPress={() => onSelectHost(h)} />)}
+    </View>
+  );
+}
+
+/** Mounted only while the Diagnostics sheet is open so `rttMs`/`direct` ticks never re-render the Settings root. */
+function ExperimentalDiagnosticsSheetBody({ onRequestRePair }: { onRequestRePair: () => void }) {
+  const rttMs = useLive((x) => x.rttMs);
+  const directCount = useLive((x) => Object.keys(x.direct).length);
+  return (
+    <View style={{ gap: space.sm }}>
+      <Row icon="pulse" title="链路延迟" sub={rttMs != null ? `${rttMs} ms · ${directCount > 0 ? `${directCount} 路直连` : "中继模式"}` : "等待测速"} />
+      <View style={{ flexDirection: "row", gap: space.sm }}>
+        <PocketButton size="sm" grow variant="soft" icon="refresh" onPress={() => pingNow()}>立即重连测速</PocketButton>
+        <PocketButton size="sm" grow variant="danger" icon="link-off" onPress={onRequestRePair}>重新配对</PocketButton>
+      </View>
+    </View>
   );
 }
