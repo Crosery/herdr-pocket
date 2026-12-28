@@ -213,6 +213,7 @@ import {
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
 import { HotRead } from "./hotRead.ts";
+import { BoundedUnifloSemaphore } from "./unifloTransport.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
 import { modelSwitchReceipt, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
@@ -908,6 +909,8 @@ export class Host {
   private snapshotBudget = new RuntimeSnapshotBudget();
   private runtimeDemand = new Set<string>(); // one entry per active binding, pruned when it disappears
   private backgroundRuntimeBusy = false;
+  private readonly bgRpcSem = new BoundedUnifloSemaphore(4);
+  private async withBgRpc<T>(fn: () => Promise<T>): Promise<T> { const rel = await this.bgRpcSem.acquire(new AbortController().signal); try { return await fn(); } finally { rel(); } }
   private todoBackfillActive = 0;
   private todoBackfillWaiters: Array<() => void> = [];
   private async runWithTodoBackfillSlot<T>(fn: () => Promise<T>): Promise<T> {
@@ -2254,7 +2257,7 @@ export class Host {
           return { cwd: meta.cwd, parent: meta.parent, source: meta.source };
         },
         resolveCandidateTailTexts: async (candidateKey) => {
-          const page = await this.uniflo.events(candidateKey, CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT);
+          const page = await this.uniflo.events(candidateKey, CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT, undefined, { priority: "background" });
           const texts: string[] = [];
           for (const ev of page.events) {
             if (
@@ -3101,7 +3104,7 @@ export class Host {
     if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) {
       await this.refreshHcAgentsOnce();
     }
-    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents() : this.readProcessTable()) : undefined;
+    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents(process.platform, { targetPid: hint.pid }) : this.readProcessTable()) : undefined;
     return this.sessionBindings.locate({
       hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
       paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,
@@ -4839,7 +4842,7 @@ export class Host {
           }
           return text;
         };
-        if (await this.waits.settle(this.agents, async (key) => (await this.uniflo.events(key, 15)).events, Date.now(), screen)) this.publish();
+        if (await this.waits.settle(this.agents, async (key) => (await this.uniflo.events(key, 15, undefined, { priority: "background" })).events, Date.now(), screen)) this.publish();
       } finally {
         busy = false;
       }
@@ -7185,7 +7188,7 @@ export class Host {
       if (a.isShell) return { harness: a.harness, commands: [] };
       const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
       const [commands, agyVersion] = await Promise.all([
-        this.commandsReads.get(cacheKey, () => scanAgentSlashCommands(a.harness, a.cwd)), this.agyVersion(a),
+        this.commandsReads.get(cacheKey, () => this.withBgRpc(() => scanAgentSlashCommands(a.harness, a.cwd))), this.agyVersion(a),
       ]);
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
@@ -7194,12 +7197,7 @@ export class Host {
       const key = (await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey;
       const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}:${getUsageQuotaRevision()}`;
       return this.usageReads.get(cacheKey, () =>
-        getAgentUsageReport(a, {
-          uniflo: this.uniflo,
-          unifloReady: this.sources.includes("uniflo"),
-          sessionKey: key ?? undefined,
-          lite: p.lite === true,
-        }),
+        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"), sessionKey: key ?? undefined, lite: p.lite === true })),
       );
     },
     "host.quotas": async (p) => {
@@ -7587,7 +7585,7 @@ export class Host {
       }
       const recentEvents =
         a.sessionKey && this.sources.includes("uniflo")
-          ? (await this.uniflo.events(a.sessionKey).catch(() => undefined))?.events ?? []
+          ? (await this.uniflo.events(a.sessionKey, 80, undefined, { priority: "background" }).catch(() => undefined))?.events ?? []
           : [];
       const readTerminalTail = a.localId
         ? async () =>
@@ -7610,7 +7608,7 @@ export class Host {
       const readModelsOnce = async (allowRetry: boolean): Promise<AgentModelsResult> => {
         const a = this.resolve(p.agent), key = this.modelReadKey(a);
         try {
-          return await this.modelReads.get(key, async () => {
+          return await this.modelReads.get(key, () => this.withBgRpc(async () => {
             const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
             let observed: { currentModel?: string; currentThinking?: string } = {};
             const result = await getAgentModels(a, {
@@ -7624,7 +7622,7 @@ export class Host {
             const current = this.modelReadKey(after) === key && version === this.observedModels.version(a);
             if (current && this.observedModels.observe(a, observed, version)) this.publishNow();
             return projectModelReadback(result, this.resolve(p.agent), current ? observed : {});
-          });
+          }));
         } catch (err) {
           // Transient sessionKey/PID bind mid-fetch: retry once against the fresh agent binding before failing.
           if (allowRetry && err instanceof RpcFailure && err.code === "conflict") {

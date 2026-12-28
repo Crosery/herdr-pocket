@@ -33,6 +33,8 @@ export interface ProcessInfo {
   tty?: string;
   etimeSeconds?: number;
   commPath?: string;
+  /** Allowlisted internal helper subcommand (e.g. `app-server`, `sandbox`), never raw args/secrets. */
+  helperToken?: string;
 }
 
 export interface PortScannerDeps {
@@ -922,27 +924,11 @@ export function parseWinNetstatListeners(
 export function parsePsEtimeSeconds(etime: string): number | undefined {
   const s = etime.trim();
   let m = /^(\d+)-(\d+):(\d+):(\d+)$/.exec(s);
-  if (m) {
-    return (
-      Number.parseInt(m[1]!, 10) * 86_400 +
-      Number.parseInt(m[2]!, 10) * 3_600 +
-      Number.parseInt(m[3]!, 10) * 60 +
-      Number.parseInt(m[4]!, 10)
-    );
-  }
+  if (m) return Number.parseInt(m[1]!, 10) * 86_400 + Number.parseInt(m[2]!, 10) * 3_600 + Number.parseInt(m[3]!, 10) * 60 + Number.parseInt(m[4]!, 10);
   m = /^(\d+):(\d+):(\d+)$/.exec(s);
-  if (m) {
-    return (
-      Number.parseInt(m[1]!, 10) * 3_600 +
-      Number.parseInt(m[2]!, 10) * 60 +
-      Number.parseInt(m[3]!, 10)
-    );
-  }
+  if (m) return Number.parseInt(m[1]!, 10) * 3_600 + Number.parseInt(m[2]!, 10) * 60 + Number.parseInt(m[3]!, 10);
   m = /^(\d+):(\d+)$/.exec(s);
-  if (m) {
-    return Number.parseInt(m[1]!, 10) * 60 + Number.parseInt(m[2]!, 10);
-  }
-  return undefined;
+  return m ? Number.parseInt(m[1]!, 10) * 60 + Number.parseInt(m[2]!, 10) : undefined;
 }
 
 /** Parses `ps -axo pid=,ppid=,pgid=,tty=,etime=,comm=` output (and gracefully handles 3-column `pid ppid comm`). */
@@ -952,30 +938,15 @@ export function parsePsProcesses(stdout: string): Map<number, ProcessInfo> {
     if (!line.trim()) continue;
     const full = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (full) {
-      const pid = Number.parseInt(full[1]!, 10);
-      const ppid = Number.parseInt(full[2]!, 10);
-      const pgid = Number.parseInt(full[3]!, 10);
-      const tty = full[4]!;
-      const etimeSeconds = parsePsEtimeSeconds(full[5]!);
-      const commPath = full[6]!;
+      const pid = Number.parseInt(full[1]!, 10), ppid = Number.parseInt(full[2]!, 10), pgid = Number.parseInt(full[3]!, 10);
+      const tty = full[4]!, etimeSeconds = parsePsEtimeSeconds(full[5]!), commPath = full[6]!;
       const name = commPath.split("/").pop() || commPath;
-      if (pid > 0) {
-        map.set(pid, {
-          ppid,
-          name,
-          ...(Number.isFinite(pgid) && pgid > 0 ? { pgid } : {}),
-          tty,
-          ...(etimeSeconds !== undefined ? { etimeSeconds } : {}),
-          commPath,
-        });
-      }
+      if (pid > 0) map.set(pid, { ppid, name, ...(Number.isFinite(pgid) && pgid > 0 ? { pgid } : {}), tty, ...(etimeSeconds !== undefined ? { etimeSeconds } : {}), commPath });
       continue;
     }
     const basic = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
     if (basic) {
-      const pid = Number.parseInt(basic[1]!, 10);
-      const ppid = Number.parseInt(basic[2]!, 10);
-      const commPath = basic[3]!;
+      const pid = Number.parseInt(basic[1]!, 10), ppid = Number.parseInt(basic[2]!, 10), commPath = basic[3]!;
       const name = commPath.split("/").pop() || commPath;
       if (pid > 0) map.set(pid, { ppid, name, commPath });
     }
@@ -1012,73 +983,111 @@ export function parsePsEnvMarkers(
   return out;
 }
 
+// Timeout and buffer caps sized for busy multi-agent hosts where `ps -axo` scans >1000 processes.
+const PS_PROCESS_TABLE_TIMEOUT_MS = 5_000, PS_PROCESS_TABLE_MAX_BUFFER = 8 * 1024 * 1024, PS_PID_CHAIN_TIMEOUT_MS = 2_000, PS_PID_CHAIN_MAX_HOPS = 16;
+const CODEX_HELPER_ARGS_RE = /(?:^|[\\/])codex(?:\.exe)?\s+(app-server|sandbox|exec-server|mcp|--codex-run-as-[\w-]+)(?=\s|$)/i;
+type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
+
+/** Extracts ONLY an allowlisted internal Codex helper token from a `ps -o args=` line (never raw prompts/secrets). */
+export function extractInternalHelperToken(argsLine: string): string | undefined {
+  return CODEX_HELPER_ARGS_RE.exec(argsLine)?.[1]?.toLowerCase();
+}
+
+async function traceLiveProcessChain(startPid: number, execFn: ExecPsFn): Promise<Map<number, ProcessInfo>> {
+  const out = new Map<number, ProcessInfo>();
+  let pid = startPid;
+  for (let hop = 0; hop < PS_PID_CHAIN_MAX_HOPS && Number.isFinite(pid) && pid > 1 && !out.has(pid); hop++) {
+    try {
+      const { stdout } = await execFn("ps", ["-o", "pid=,ppid=,pgid=,tty=,etime=,comm=", "-p", String(pid)], { timeout: PS_PID_CHAIN_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+      const row = parsePsProcesses(stdout).get(pid);
+      if (!row) break;
+      out.set(pid, row);
+      pid = row.ppid;
+    } catch { break; }
+  }
+  return out;
+}
+
+async function annotateCodexHelpersInChain(map: Map<number, ProcessInfo>, targetPid: number, execFn: ExecPsFn): Promise<void> {
+  const codexPids: number[] = [];
+  const seen = new Set<number>();
+  for (let pid = targetPid; pid > 1 && !seen.has(pid) && seen.size < PS_PID_CHAIN_MAX_HOPS;) {
+    seen.add(pid);
+    const row = map.get(pid);
+    if (!row) break;
+    if (row.name.toLowerCase() === "codex" && !row.helperToken) codexPids.push(pid);
+    pid = row.ppid;
+  }
+  if (!codexPids.length) return;
+  try {
+    const { stdout } = await execFn("ps", ["-o", "pid=,args=", "-p", codexPids.join(",")], { timeout: PS_PID_CHAIN_TIMEOUT_MS, maxBuffer: 256 * 1024 });
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1]!, 10), token = extractInternalHelperToken(m[2]!);
+      if (token && map.has(pid)) map.get(pid)!.helperToken = token;
+    }
+  } catch { /* commPath fallback remains available */ }
+}
+
 export async function defaultListProcessParents(
   plat: NodeJS.Platform = process.platform,
+  opts?: { targetPid?: number; execFile?: ExecPsFn },
 ): Promise<Map<number, ProcessInfo>> {
+  const execFn: ExecPsFn = opts?.execFile ?? execFileAsync;
   const map = new Map<number, ProcessInfo>();
   if (plat === "win32") {
-    try {
-      const { stdout } = await execFileAsync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)\" }",
-        ],
-        { timeout: 8000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
-      );
-      for (const line of stdout.split(/\r?\n/)) {
-        const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
-        if (!m) continue;
-        const pid = Number.parseInt(m[1]!, 10);
-        const ppid = Number.parseInt(m[2]!, 10);
-        if (pid > 0) map.set(pid, { ppid, name: m[3]!.replace(/\.exe$/i, "") });
-      }
-    } catch {
-      // ignore
+    const cmd = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)\" }";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { stdout } = await execFn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { timeout: 8000, maxBuffer: PS_PROCESS_TABLE_MAX_BUFFER, windowsHide: true });
+        for (const line of stdout.split(/\r?\n/)) {
+          const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+          if (!m) continue;
+          const pid = Number.parseInt(m[1]!, 10), ppid = Number.parseInt(m[2]!, 10);
+          if (pid > 0) map.set(pid, { ppid, name: m[3]!.replace(/\.exe$/i, "") });
+        }
+        if (map.size > 0) return map;
+      } catch { /* retry once on transient PowerShell stall */ }
     }
     return map;
   }
+  const psOpts = { timeout: PS_PROCESS_TABLE_TIMEOUT_MS, maxBuffer: PS_PROCESS_TABLE_MAX_BUFFER };
+  let resolved: Map<number, ProcessInfo> | null = null;
   try {
-    const { stdout } = await execFileAsync("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], {
-      timeout: 2500,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return parsePsProcesses(stdout);
+    const parsed = parsePsProcesses((await execFn("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], psOpts)).stdout);
+    if (parsed.size > 0 && (!opts?.targetPid || parsed.has(opts.targetPid))) resolved = parsed;
+    else if (opts?.targetPid && opts.targetPid > 1) {
+      for (const [k, v] of await traceLiveProcessChain(opts.targetPid, execFn)) parsed.set(k, v);
+      if (parsed.size > 0) resolved = parsed;
+    }
   } catch {
-    return map;
+    if (opts?.targetPid && opts.targetPid > 1) {
+      const chain = await traceLiveProcessChain(opts.targetPid, execFn);
+      if (chain.size > 0) resolved = chain;
+    }
   }
+  if (!resolved) {
+    try { resolved = parsePsProcesses((await execFn("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], psOpts)).stdout); } catch { resolved = map; }
+  }
+  if (opts?.targetPid && opts.targetPid > 1 && resolved.has(opts.targetPid)) await annotateCodexHelpersInChain(resolved, opts.targetPid, execFn);
+  return resolved;
 }
 
-export async function defaultListProcessEnvMarkers(
-  pids: readonly number[],
-  plat: NodeJS.Platform = process.platform,
-): Promise<Map<number, Record<string, string>>> {
+export async function defaultListProcessEnvMarkers(pids: readonly number[], plat: NodeJS.Platform = process.platform): Promise<Map<number, Record<string, string>>> {
   const uniq = [...new Set(pids.filter((p) => Number.isFinite(p) && p > 1))];
   if (uniq.length === 0 || plat === "win32") return new Map();
-  if (plat === "linux") {
-    return listLinuxProcEnvMarkers(uniq);
-  }
-  const allowed = new Set(uniq);
-  const out = new Map<number, Record<string, string>>();
-  const CHUNK_SIZE = 64;
-  for (let i = 0; i < uniq.length; i += CHUNK_SIZE) {
-    const chunk = uniq.slice(i, i + CHUNK_SIZE);
+  if (plat === "linux") return listLinuxProcEnvMarkers(uniq);
+  const allowed = new Set(uniq), out = new Map<number, Record<string, string>>();
+  for (let i = 0; i < uniq.length; i += 64) {
+    const chunk = uniq.slice(i, i + 64);
     try {
-      const { stdout } = await execFileAsync("ps", ["eww", "-p", chunk.join(","), "-o", "pid=,command="], {
-        timeout: 2500,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      for (const [pid, markers] of parsePsEnvMarkers(stdout, allowed)) {
-        out.set(pid, markers);
-      }
+      const { stdout } = await execFileAsync("ps", ["eww", "-p", chunk.join(","), "-o", "pid=,command="], { timeout: 2500, maxBuffer: 4 * 1024 * 1024 });
+      for (const [pid, markers] of parsePsEnvMarkers(stdout, allowed)) out.set(pid, markers);
     } catch (err) {
       const stdout = (err as { stdout?: unknown })?.stdout;
       if (typeof stdout === "string" && stdout.trim()) {
-        for (const [pid, markers] of parsePsEnvMarkers(stdout, allowed)) {
-          out.set(pid, markers);
-        }
+        for (const [pid, markers] of parsePsEnvMarkers(stdout, allowed)) out.set(pid, markers);
       }
     }
   }
@@ -1086,24 +1095,11 @@ export async function defaultListProcessEnvMarkers(
 }
 
 async function runDarwinNetstatFallback(procs?: ReadonlyMap<number, ProcessInfo>): Promise<RawListener[]> {
-  const bin = resolveDarwinBinary("netstat");
-  try {
-    const { stdout } = await execFileAsync(bin, ["-alnv", "-p", "tcp"], {
-      timeout: 3000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return parseDarwinNetstatListeners(stdout, procs);
-  } catch {
-    try {
-      const { stdout } = await execFileAsync(bin, ["-aln", "-p", "tcp"], {
-        timeout: 3000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      return parseDarwinNetstatListeners(stdout, procs);
-    } catch {
-      return [];
-    }
+  const bin = resolveDarwinBinary("netstat"), opts = { timeout: 3000, maxBuffer: 4 * 1024 * 1024 };
+  for (const flags of [["-alnv", "-p", "tcp"], ["-aln", "-p", "tcp"]]) {
+    try { return parseDarwinNetstatListeners((await execFileAsync(bin, flags, opts)).stdout, procs); } catch { /* fallback */ }
   }
+  return [];
 }
 
 export async function defaultListListeners(
