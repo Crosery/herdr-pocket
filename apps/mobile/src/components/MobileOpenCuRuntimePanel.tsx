@@ -117,6 +117,21 @@ export function MobileOpenCuRuntimePanel({
         mountedRef.current = false;
       };
     }
+    if (hostIdOverride !== undefined) {
+      trackedHostRef.current = hostIdOverride;
+      setHostId(hostIdOverride);
+      setLocalConsentOverride(undefined);
+      setConsentNotice(null);
+      if (hostIdOverride) {
+        void fetchHostStatusRef.current(hostIdOverride);
+      } else {
+        setFetchedStatus(null);
+      }
+      return () => {
+        mountedRef.current = false;
+        trackedHostRef.current = null;
+      };
+    }
     let unsub: (() => void) | undefined;
     let active = true;
     void (async () => {
@@ -133,7 +148,11 @@ export function MobileOpenCuRuntimePanel({
           setHostId(nextHostId);
           setLocalConsentOverride(undefined);
           setConsentNotice(null);
-          if (nextHostId) void fetchHostStatusRef.current(nextHostId);
+          if (nextHostId) {
+            void fetchHostStatusRef.current(nextHostId);
+          } else {
+            setFetchedStatus(null);
+          }
         };
         handleDevices(
           storeMod.useLive?.getState?.()?.devices as
@@ -159,7 +178,7 @@ export function MobileOpenCuRuntimePanel({
       trackedHostRef.current = null;
       unsub?.();
     };
-  }, [cuStatusOverride]);
+  }, [cuStatusOverride, hostIdOverride]);
 
   const status = cuStatusOverride !== undefined ? cuStatusOverride : fetchedStatus;
   if (!status) return null;
@@ -175,9 +194,7 @@ export function MobileOpenCuRuntimePanel({
     setBusyAction("enable");
     try {
       const relayMod = await import("../lib/relay");
-      await relayMod
-        .call(effectiveHostId, "cu.setEnabled", { enabled: true, actor: "user" }, MOBILE_CU_TOGGLE_RPC_TIMEOUT_MS)
-        .catch(() => undefined);
+      await relayMod.call(effectiveHostId, "cu.setEnabled", { enabled: true, actor: "user" }, MOBILE_CU_TOGGLE_RPC_TIMEOUT_MS);
       if (!status.installed) {
         const res = await relayMod.call(effectiveHostId, "cu.install", { actor: "user" }, MOBILE_CU_INSTALL_RPC_TIMEOUT_MS);
         onToast?.(res?.ok ? `已开启并就绪 OpenCU v${res.version}` : res?.note || "开启 OpenCU 失败");

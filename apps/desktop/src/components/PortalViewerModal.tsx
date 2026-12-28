@@ -56,7 +56,6 @@ import {
 } from "@herdr-pocket/protocol";
 import { DirectFastReprobeScheduler, applyDesktopRoutePreferenceChange, desktopRouteMemory } from "../lib/routeMemory";
 import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
-import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClipboard } from "../lib/bridge";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
@@ -66,6 +65,7 @@ import {
   closePortalSurface,
   filterHostPortalModalItems,
   formatPortalDisplayTitle,
+  ingestPortalStreamEvent,
   isLoopbackPortalUrl,
   openPortalSurface,
   portalStore,
@@ -93,6 +93,7 @@ import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiB
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "./PocketUI";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { PortalRemoteStage, type RemoteControlMode, type StageStreamMetrics } from "./PortalRemoteStage";
+import { PortalCuOwnershipBar, applyOptimisticCuOwnership, canPerformPortalCuAction, type PortalCuAction } from "./PortalCuOwnershipBar";
 
 const SESSION_LABELS: Record<string, string> = {
   macos: "macOS ScreenCaptureKit",
@@ -355,6 +356,15 @@ export function PortalViewerModal({
   const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
 
   const cu = item?.computerUse;
+  const controlPolicy = useMemo(
+    () =>
+      resolvePortalLocalControlPolicy({
+        isRemoteHost,
+        item,
+        narrowViewport: typeof window !== "undefined" && window.innerWidth < 720,
+      }),
+    [isRemoteHost, item?.computerUse?.mode, item?.computerUse?.platform, item?.kind],
+  );
   const readOnlySpace = Boolean(item?.egoSpace && (!item.canInteract || item.egoSpace.pagePreview));
   const cuInteractive = !readOnlySpace && !inputMissingComponent && (!cu || cu.ownership === "user");
   const effectiveControlMode: RemoteControlMode = cuInteractive ? controlMode : "view";
@@ -371,13 +381,11 @@ export function PortalViewerModal({
   }, [cu?.cursor?.at, cu?.ownership, open]);
 
   const handleCuAction = useCallback(
-    async (action: "takeover" | "resume" | "stop") => {
-      if (!item || !cu || cuBusy) return;
-      if (action === "resume" && cu.ownership !== "user") return;
-      if (action === "takeover" && cu.ownership !== "agentWorking" && cu.ownership !== "agentHandoff") return;
-      if (action === "stop" && cu.ownership === "stoppedByPerson") return;
+    async (action: PortalCuAction) => {
+      if (!item || !cu || cuBusy || !canPerformPortalCuAction(cu.ownership, action)) return;
       setCuBusy(true);
       try {
+        const nextOwnership = action === "takeover" ? "user" : action === "resume" ? "agentWorking" : "stoppedByPerson";
         if (action === "takeover") {
           await rpcCall(item.hostId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" });
           if (controlMode === "view" && (isRemoteHost || cu.platform === "android" || cu.mode === "agent-desktop")) {
@@ -388,6 +396,10 @@ export function PortalViewerModal({
         } else {
           await rpcCall(item.hostId, "cu.stop", { sessionId: cu.sessionId, actor: "user" });
         }
+        ingestPortalStreamEvent(
+          { kind: "portal_event", action: "updated", item: applyOptimisticCuOwnership(item, nextOwnership), at: Date.now() },
+          item.hostId,
+        );
       } catch (err) {
         const verb = action === "takeover" ? "接管" : action === "resume" ? "交还 AI" : "停止";
         toast(`${verb}失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -1090,7 +1102,7 @@ export function PortalViewerModal({
                 </div>
               ) : (
                 <div className="portal-window-picker">
-                  {readOnlySpace ? <span className="portal-cap-pill">只读</span> : windows.length > 0 ? (
+                  {readOnlySpace ? <span className="portal-cap-pill">只读</span> : !cu && windows.length > 0 ? (
                     <PocketSelect
                       size="sm"
                       ariaLabel="切换远端显示器或窗口"
@@ -1141,88 +1153,21 @@ export function PortalViewerModal({
             </div>
 
             {cu ? (
-              <div className="portal-cu-bar" data-testid="portal-modal-cu-bar">
-                <div className="portal-cu-group">
-                  <span
-                    className={`portal-cu-pill${
-                      cu.ownership === "stoppedByPerson"
-                        ? " is-stopped"
-                        : cu.ownership === "agentHandoff"
-                          ? " is-handoff"
-                          : cu.ownership === "agentWorking"
-                            ? " is-working"
-                            : " is-user"
-                    }`}
-                  >
-                    {cu.ownership === "stoppedByPerson"
-                      ? "已紧急停止"
-                      : cu.ownership === "agentHandoff"
-                        ? "等你接管"
-                        : cu.ownership === "agentWorking"
-                          ? "AI 操作中"
-                          : "已接管"}
+              <PortalCuOwnershipBar
+                cu={cu}
+                testIdPrefix="portal-modal"
+                busy={cuBusy}
+                isLocalPhysicalWindow={cu.ownership === "user" ? controlPolicy.isLocalPhysicalWindow : false}
+                controlMode={controlMode}
+                stoppedNote={
+                  <span className="portal-cu-pill is-stopped" data-testid="portal-modal-cu-stopped-note">
+                    <OctagonX size={11} />
+                    <span>会话已人工急停，需重新发起</span>
                   </span>
-                  <span className="portal-cu-pill">{formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId)}</span>
-                  {cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
-                  {cu.consentPending ? (
-                    <span
-                      className="portal-cu-pill is-handoff"
-                      title={cu.consentPending.windowTitle || cu.consentPending.app}
-                    >
-                      <AlertTriangle size={11} />
-                      <span>等待授权 · {cu.consentPending.app}</span>
-                    </span>
-                  ) : null}
-                </div>
-                <div className="portal-cu-group">
-                  {cu.ownership === "agentWorking" || cu.ownership === "agentHandoff" ? (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      disabled={cuBusy}
-                      onClick={() => void handleCuAction("takeover")}
-                    >
-                      <Hand size={12} />
-                      <span>接管</span>
-                    </PocketButton>
-                  ) : cu.ownership === "user" ? (
-                    <PocketButton
-                      size="sm"
-                      variant="soft"
-                      disabled={cuBusy}
-                      onClick={() => void handleCuAction("resume")}
-                    >
-                      <Play size={12} />
-                      <span>交还 AI</span>
-                    </PocketButton>
-                  ) : (
-                    <span className="portal-cu-pill is-stopped" data-testid="portal-modal-cu-stopped-note">
-                      <OctagonX size={11} />
-                      <span>会话已人工急停，需重新发起</span>
-                    </span>
-                  )}
-                  {cu.ownership !== "stoppedByPerson" ? (
-                    <PocketButton
-                      size="sm"
-                      variant="danger"
-                      disabled={cuBusy}
-                      onClick={() => void handleCuAction("stop")}
-                    >
-                      <OctagonX size={12} />
-                      <span>停止</span>
-                    </PocketButton>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="portal-cu-attribution"
-                    title="Powered by Daily-AC/opencu (MIT)"
-                    onClick={() => void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO)}
-                  >
-                    <span>Daily-AC/opencu · MIT</span>
-                    <ExternalLink size={10} />
-                  </button>
-                </div>
-              </div>
+                }
+                onToggleLocalPassthrough={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
+                onAction={(action) => void handleCuAction(action)}
+              />
             ) : null}
 
             {!readOnlySpace && inputBanner.kind === "macos_accessibility" ? (

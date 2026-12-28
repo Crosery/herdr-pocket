@@ -1397,7 +1397,7 @@ export function PortalRemoteStage({
         </div>
       ) : null}
 
-      {renderStageOverlay ? renderStageOverlay(stageFrameRect) : null}
+      {hasLiveFrame && renderStageOverlay ? renderStageOverlay(stageFrameRect) : null}
 
       {showOverlayCursor ? (
         <div

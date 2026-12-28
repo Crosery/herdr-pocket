@@ -233,7 +233,8 @@ export async function dispatchMobileSetWindowMoveConsent(opts: {
       return { ok: false, supported: false, notice: MOBILE_WINDOW_MOVE_CONSENT_UNSUPPORTED_NOTICE };
     }
     if (res && res.ok === false) {
-      return { ok: false, supported: true, notice: MOBILE_WINDOW_MOVE_CONSENT_UNSUPPORTED_NOTICE };
+      const detail = typeof res.note === "string" && res.note.trim() ? res.note.trim() : "设置窗口移入授权失败，请稍后重试";
+      return { ok: false, supported: true, notice: detail };
     }
     const resolved =
       typeof res?.windowMoveConsentAlways === "boolean" ? res.windowMoveConsentAlways : opts.windowMoveConsentAlways;
@@ -243,7 +244,11 @@ export async function dispatchMobileSetWindowMoveConsent(opts: {
       supported: true,
       notice: resolved ? "已开启自动记住允许窗口移入助理桌面，随时可关闭撤销" : "已关闭自动记住，移窗前将继续询问",
     };
-  } catch {
-    return { ok: false, supported: false, notice: MOBILE_WINDOW_MOVE_CONSENT_UNSUPPORTED_NOTICE };
+  } catch (err) {
+    if (isMobileUnsupportedWindowMoveConsentError(err)) {
+      return { ok: false, supported: false, notice: MOBILE_WINDOW_MOVE_CONSENT_UNSUPPORTED_NOTICE };
+    }
+    const detail = err instanceof Error && err.message.trim() ? err.message.trim() : "设置窗口移入授权失败，请稍后重试";
+    return { ok: false, supported: true, notice: detail };
   }
 }

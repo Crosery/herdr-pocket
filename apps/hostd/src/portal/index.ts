@@ -413,6 +413,7 @@ export class PortalManager {
     pixelHeight: number,
     source: "opencu" | "os_capture",
     authoritativeBounds?: { width: number; height: number } | null,
+    mime?: string,
   ): {
     width: number;
     height: number;
@@ -509,6 +510,7 @@ export class PortalManager {
     } else if (
       source === "opencu" &&
       item.computerUse?.platform === "macos" &&
+      mime !== "image/jpeg" &&
       pixelWidth >= 640 &&
       pixelHeight >= 360
     ) {
@@ -902,8 +904,21 @@ export class PortalManager {
         const portalId = `ptl-cu-${sessionId}`;
         const item = this.items.get(portalId);
         if (!item) return;
+        // In macOS `agent-desktop`, `osCapture` captures the full virtual display (`display:<id>`).
+        // Avoid replacing the full display stream with a single-window OpenCU frame once full-display bounds exist.
+        if (
+          item.computerUse?.platform === "macos" &&
+          item.computerUse?.mode === "agent-desktop" &&
+          item.windowId?.startsWith("display:") &&
+          item.logicalWidth &&
+          item.logicalHeight &&
+          this.streamWatchers.size > 0
+        ) {
+          this.syncItemStreamError(item, undefined);
+          return;
+        }
         this.clearPostActionPokes(portalId);
-        const geom = this.applyCanonicalFrameGeometry(item, rawFrame.width, rawFrame.height, "opencu");
+        const geom = this.applyCanonicalFrameGeometry(item, rawFrame.width, rawFrame.height, "opencu", undefined, rawFrame.mime);
         const frame: PortalFramePayload = {
           portalId,
           seq: ++this.windowSeq,
@@ -1824,18 +1839,14 @@ export class PortalManager {
           this.syncItemStreamError(item, undefined);
           return { frame: cachedCu, item };
         }
-        // Window-scoped desktop OpenCU without a bound windowId must NEVER escalate to full-screen "screen:0".
-        // On macOS `background` sessions where OpenCU omits `_meta["opencu/window"]`, resolve the matching
-        // `targetApp` window from `osCapture.listWindows()` so live streaming starts immediately.
-        if (!item.windowId && item.computerUse.platform === "macos" && item.computerUse.mode === "background" && item.computerUse.targetApp) {
+        if (!item.windowId && item.computerUse.mode !== "agent-desktop" && item.computerUse.targetApp) {
           const matchedWin = await this.resolveOpenCuBackgroundWindow(item.computerUse.targetApp);
-          if (isStale?.() || this.items.get(portalId) !== item) {
-            return { frame: null, item };
-          }
+          if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           if (matchedWin && !item.windowId) {
             this.resolvedCuWindowByPortal.set(portalId, matchedWin);
             item.windowId = matchedWin.id;
             item.computerUse = { ...item.computerUse, windowId: matchedWin.id };
+            this.computerUseEngine?.syncResolvedWindow?.(item.computerUse.sessionId, matchedWin);
             item.updatedAt = Date.now();
             this.emitEvent("updated", item);
           }
@@ -1880,6 +1891,9 @@ export class PortalManager {
       }
       const isVideoFrame = cap.mime === "video/h264" || cap.mime === "video/hevc";
       const dataStr = opts?.skipBase64 || isVideoFrame ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
+      if (item.computerUse && cap.bounds) {
+        this.computerUseEngine?.syncResolvedWindow?.(item.computerUse.sessionId, { id: targetWindowId, bounds: cap.bounds });
+      }
       const geom = this.applyCanonicalFrameGeometry(item, cap.width, cap.height, "os_capture", cap.bounds);
       const frame: PortalFramePayload = {
         portalId,
@@ -2232,7 +2246,7 @@ export class PortalManager {
     if (liveItem.computerUse && liveItem.computerUse.ownership !== "user") return;
     this.inputMoveInFlight.add(portalId);
     void this.capture
-      .injectInput(windowId, next)
+      .injectInput(windowId, next, { allowWarp: this.deps.hasRemoteViewers() })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.emitLog("warn", "portal.input queued move failed", {
@@ -2425,21 +2439,18 @@ export class PortalManager {
           throw new Error("当前桌面操控会话未处于人工接管状态，请先点击「接管」后再操作画面");
         }
         if (this.computerUseEngine) {
-          const routed = await this.computerUseEngine.dispatchPortalInput(item.computerUse.sessionId, input);
+          const routed = await this.computerUseEngine.dispatchPortalInput(item.computerUse.sessionId, input, targetWin || undefined);
           if (routed.handled) {
             item.updatedAt = Date.now();
             this.scheduleInputPoke(portalId);
             return { title: item.title };
           }
-          if (routed.targetWindowId) {
-            targetWin = routed.targetWindowId;
-          }
+          if (routed.targetWindowId) targetWin = routed.targetWindowId;
         }
-        if (!targetWin) {
-          throw new Error("当前目标窗口未绑定或已失联，拒绝向整屏注入输入");
-        }
+        if (!targetWin) throw new Error("当前目标窗口未绑定或已失联，拒绝向整屏注入输入");
       }
       const dispatchEpoch = this.getControlEpoch(portalId);
+      const injectOpts = { allowWarp: this.deps.hasRemoteViewers() };
       if (input.type === "pointer" && (input.action === "move" || input.action === "drag")) {
         if (this.inputMoveInFlight.has(portalId)) {
           this.inputMoveQueued.set(portalId, input);
@@ -2447,24 +2458,14 @@ export class PortalManager {
         }
         this.inputMoveInFlight.add(portalId);
         try {
-          await this.capture.injectInput(targetWin, input);
+          await this.capture.injectInput(targetWin, input, injectOpts);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.emitLog("warn", "portal.input failed", {
-            portalId,
-            targetWindowId: targetWin,
-            inputType: input.type,
-            action: input.action,
-            error: msg,
-          });
+          this.emitLog("warn", "portal.input failed", { portalId, targetWindowId: targetWin, inputType: input.type, action: input.action, error: msg });
           throw err;
         } finally {
           this.inputMoveInFlight.delete(portalId);
-          if (
-            this.items.has(portalId) &&
-            this.getControlEpoch(portalId) === dispatchEpoch &&
-            this.inputMoveQueued.has(portalId)
-          ) {
+          if (this.items.has(portalId) && this.getControlEpoch(portalId) === dispatchEpoch && this.inputMoveQueued.has(portalId)) {
             this.drainQueuedWindowMove(portalId, targetWin, dispatchEpoch);
           }
         }
@@ -2473,16 +2474,10 @@ export class PortalManager {
       }
       this.inputMoveQueued.delete(portalId);
       try {
-        await this.capture.injectInput(targetWin, input);
+        await this.capture.injectInput(targetWin, input, injectOpts);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.emitLog("warn", "portal.input failed", {
-          portalId,
-          targetWindowId: targetWin,
-          inputType: input.type,
-          ...(input.type === "pointer" ? { action: input.action } : {}),
-          error: msg,
-        });
+        this.emitLog("warn", "portal.input failed", { portalId, targetWindowId: targetWin, inputType: input.type, ...(input.type === "pointer" ? { action: input.action } : {}), error: msg });
         throw err;
       }
       if (this.items.get(portalId) === item && this.getControlEpoch(portalId) === dispatchEpoch) {

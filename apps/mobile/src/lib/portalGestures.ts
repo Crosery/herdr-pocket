@@ -445,6 +445,12 @@ export class PortalGestureClassifier {
 
       if (pinchTriggered) {
         s.mode = "pinch_pan";
+      } else if (
+        s.startViewport.zoom > PORTAL_ZOOM_MIN + PORTAL_ZOOM_SNAP_EPSILON &&
+        Math.hypot(cumDx, cumDy) >= PORTAL_TWO_FINGER_PAN_MIN_MOVE_PX
+      ) {
+        // When zoomed in, prioritize two-finger panning (including vertical pan) so the user can inspect off-screen areas.
+        s.mode = "pinch_pan";
       } else {
         const sameVerticalDir = dyA * dyB > 0;
         const dominantVertical =
@@ -452,11 +458,6 @@ export class PortalGestureClassifier {
           Math.abs(cumDy) >= Math.abs(cumDx) * PORTAL_TWO_FINGER_SCROLL_AXIS_RATIO;
         if (sameVerticalDir && dominantVertical) {
           s.mode = "scroll";
-        } else if (
-          s.startViewport.zoom > PORTAL_ZOOM_MIN + PORTAL_ZOOM_SNAP_EPSILON &&
-          Math.hypot(cumDx, cumDy) >= PORTAL_TWO_FINGER_PAN_MIN_MOVE_PX
-        ) {
-          s.mode = "pinch_pan";
         }
       }
     }

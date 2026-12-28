@@ -1358,7 +1358,7 @@ export function reconcilePortalItemsForHost(
     const item = rawItem.hostId ? rawItem : { ...rawItem, hostId };
     const key = makePortalKey(item.hostId, item.id);
     const prevItem = byKey[key];
-    byKey[key] = mergePortalItemUpdatedAt(prevItem, item);
+    byKey[key] = mergePortalItemUpdatedAt(prevItem, normalizePortalItemCursors(item, prevItem, false));
   }
   return projectHostScopedRecord(byKey, (_k, v) => v.id);
 }
@@ -1377,7 +1377,8 @@ function reconcilePortalItemsByKeyForHost(
   for (const rawItem of liveItems) {
     const item = rawItem.hostId ? rawItem : { ...rawItem, hostId };
     const key = makePortalKey(item.hostId, item.id);
-    next[key] = mergePortalItemUpdatedAt(prevItemsByKey[key], item);
+    const prevItem = prevItemsByKey[key];
+    next[key] = mergePortalItemUpdatedAt(prevItem, normalizePortalItemCursors(item, prevItem, false));
   }
   return next;
 }
@@ -1536,7 +1537,7 @@ export async function refreshHostPortals(
         clearPortalClosedTombstone(hostId, item.id);
         const key = makePortalKey(item.hostId, item.id);
         const prevItem = prev.itemsByKey[key];
-        nextItemsByKey[key] = mergePortalItemUpdatedAt(prevItem, item);
+        nextItemsByKey[key] = mergePortalItemUpdatedAt(prevItem, normalizePortalItemCursors(item, prevItem, false));
         if (nextOpenedAtByKey[key] === undefined) {
           nextOpenedAtByKey[key] = prevItem?.updatedAt ?? item.updatedAt ?? item.createdAt;
         }
@@ -1567,7 +1568,7 @@ export async function openPortalSurface(
     throw err;
   });
   clearPortalClosedTombstone(hostId, res.item.id);
-  const openedItem = res.item.hostId ? res.item : { ...res.item, hostId };
+  const openedItem = normalizePortalItemCursors(res.item.hostId ? res.item : { ...res.item, hostId }, undefined, true);
   const openedKey = makePortalKey(openedItem.hostId, openedItem.id);
   setState((prev) => {
     const dismissedByKey = { ...prev.dismissedByKey };
@@ -1659,13 +1660,10 @@ export function capturePortalFrameOnce(
       if (res.item) {
         const resItem = res.item.hostId ? res.item : { ...res.item, hostId: resHostId };
         const resKey = makePortalKey(resItem.hostId, resItem.id);
-        setState((prev) => ({
-          ...prev,
-          itemsByKey: {
-            ...prev.itemsByKey,
-            [resKey]: mergePortalItemUpdatedAt(prev.itemsByKey[resKey], resItem),
-          },
-        }));
+        setState((prev) => {
+          const prevItem = prev.itemsByKey[resKey];
+          return { ...prev, itemsByKey: { ...prev.itemsByKey, [resKey]: mergePortalItemUpdatedAt(prevItem, normalizePortalItemCursors(resItem, prevItem, false)) } };
+        });
       }
       if (res.frame?.portalId === portalId && (res.frame.data || res.frame.rawBytes?.byteLength)) {
         // Advance every live viewer sharing the RPC, but dispatch only once.

@@ -122,7 +122,7 @@ function preferenceExec(install: OpenCuInstallation, deps?: ComputerUseRuntimeDe
 
 async function readConsent(exec: RuntimeExecFn, verify = false): Promise<boolean> {
   const type = await exec("/usr/bin/defaults", ["read-type", ...WINDOW_MOVE_KEY]);
-  if (!verify && type.code === 1 && /does not exist|not found/i.test(type.stderr)) return false;
+  if (!verify && type.code === 1 && /does not exist|not found|could not find (?:key|domain)/i.test(type.stderr)) return false;
   if (type.code !== 0) throw new Error("preference unavailable");
   if (!/^Type is boolean$/i.test(type.stdout.trim())) {
     if (!verify && /^Type is /i.test(type.stdout.trim())) return false;
@@ -215,4 +215,13 @@ export async function readComputerUseStatus(
     ...(exec && !cache.consent.failed && cache.consent.value !== undefined ? { windowMoveConsentAlways: cache.consent.value } : {}),
     ...(!force && (devices || consent) ? { refreshing: true } : {}),
   };
+}
+
+export function formatOpenCuStatusSummaryExtras(status: Pick<Status, "note" | "windowMoveConsentAlways">): string[] {
+  const extras: string[] = [];
+  if (typeof status.windowMoveConsentAlways === "boolean") {
+    extras.push(`窗口移入授权=${status.windowMoveConsentAlways ? "始终允许" : "每次弹窗确认"}`);
+  }
+  if (status.note) extras.push(`提示=${status.note}`);
+  return extras;
 }
