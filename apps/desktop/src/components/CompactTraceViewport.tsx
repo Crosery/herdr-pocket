@@ -60,6 +60,7 @@ import {
   type TraceActionIconKind,
 } from "../lib/compactTraceMode";
 import { resolveNextCompactTraceOpen, resolveNextSingleThinkingDetailOpen } from "../lib/activityGroupOpenState";
+import { resolveCompactStreamPresentation } from "../lib/assistantExecProgress";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
 import { normalizeReasoningText } from "../lib/smoothStream";
 
@@ -539,6 +540,20 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     syncScrollMasks(true);
   }, [syncScrollMasks]);
 
+  const dsHeader = useMemo(
+    () => buildDeepSeekHeaderSummary(row, classified, groupActive),
+    [classified, groupActive, row],
+  );
+  const dsFooter = useMemo(
+    () => buildDeepSeekFooterPhase(row, groupActive, elapsedSec),
+    [elapsedSec, groupActive, row],
+  );
+  const streamView = useMemo(
+    () => resolveCompactStreamPresentation({ classified, header: dsHeader, open }),
+    [classified, dsHeader, open],
+  );
+  const hasSuppressedPlanning = streamView.visibleEntries.length < classified.length;
+
   const isSinglePureThinkingEarly =
     row.tools.length === 0 &&
     classified.length === 1 &&
@@ -546,11 +561,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const traceViewportOpen = isSinglePureThinkingEarly ? singleDetailOpen : open;
 
   const lastEntryFingerprint = useMemo(() => {
-    const last = classified[classified.length - 1];
+    const last = streamView.visibleEntries[streamView.visibleEntries.length - 1];
     const lastRaw = last ? entryById.get(last.id) : undefined;
     const bodyLen = lastRaw?.kind === "thinking" ? lastRaw.text.length : 0;
-    return `${classified.length}:${last?.id ?? ""}:${last?.summary.length ?? 0}:${bodyLen}`;
-  }, [classified, entryById]);
+    return `${streamView.visibleEntries.length}:${last?.id ?? ""}:${last?.summary.length ?? 0}:${bodyLen}`;
+  }, [entryById, streamView.visibleEntries]);
 
   const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -604,14 +619,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     syncScrollMasks(false);
   }, [syncScrollMasks]);
 
-  const dsHeader = useMemo(
-    () => buildDeepSeekHeaderSummary(row, classified, groupActive),
-    [classified, groupActive, row],
-  );
-  const dsFooter = useMemo(
-    () => buildDeepSeekFooterPhase(row, groupActive, elapsedSec),
-    [elapsedSec, groupActive, row],
-  );
   const t3FilePills = useMemo(
     () => (mode === "t3" ? extractT3FileDiffPills(row.tools) : []),
     [mode, row.tools],
@@ -684,12 +691,25 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
 
         {open ? (
           <div className="ctv-t3-cards" data-testid="compact-trace-t3-cards">
-            {classified.map((item, idx) => {
+            {streamView.visibleEntries.map((item, idx) => {
               const isItemOpen = expandedIds.has(item.id);
               const rawEntry = entryById.get(item.id);
               const isLiveThinking =
                 item.kind === "thinking" &&
-                (item.running || (groupActive && !row.activeStep && idx === classified.length - 1));
+                (item.running || (!hasSuppressedPlanning && groupActive && !row.activeStep && idx === streamView.visibleEntries.length - 1));
+              const isNoteRow = item.kind === "note" && Boolean(item.summary);
+              const displayVerb = isNoteRow
+                ? item.summary
+                : isLiveThinking
+                  ? "思考中…"
+                  : item.kind === "thinking"
+                    ? "思考过程"
+                    : item.verb;
+              const displaySummary = isNoteRow
+                ? ""
+                : item.summary && item.summary.trim() !== displayVerb.trim()
+                  ? item.summary
+                  : "";
               return (
                 <div
                   key={item.id}
@@ -705,13 +725,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                     <span className="ctv-ds-ic" data-icon-kind={item.iconKind} aria-hidden="true">
                       <TraceActionIcon kind={item.iconKind} size={13} />
                     </span>
-                    <span className="ctv-ds-verb">
-                      {isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb}
-                    </span>
-                    {item.summary && item.summary.trim() !== item.verb.trim() ? (
+                    <span className="ctv-ds-verb">{displayVerb}</span>
+                    {displaySummary ? (
                       <>
-                        <span className="ctv-ds-sep" aria-hidden="true">·</span>
-                        <span className="ctv-ds-summary">{item.summary}</span>
+                        <span className="ctv-ds-sep" aria-hidden="true" />
+                        <span className="ctv-ds-summary">{displaySummary}</span>
                       </>
                     ) : null}
                     {item.running || isLiveThinking ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
@@ -756,29 +774,9 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const latestActivityIcon: TraceActionIconKind =
     row.activeStep
       ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
-      : classified[classified.length - 1]?.iconKind ?? "thinking";
-  const trimmedHeaderSnippet = dsHeader.snippet.trim();
-  const trimmedHeaderLead = dsHeader.leadText.trim();
-  const showOpenHeaderSnippet = Boolean(
-    trimmedHeaderSnippet &&
-      trimmedHeaderSnippet !== trimmedHeaderLead &&
-      trimmedHeaderLead !== `正在${trimmedHeaderSnippet}` &&
-      !(open && classified.length === 1 && trimmedHeaderSnippet === (classified[0]?.summary ?? "").trim()),
-  );
-  const renderLiveFooterIcon = () => {
-    switch (dsFooter.phaseKind) {
-      case "thinking":
-        return <Brain size={13} />;
-      case "shell":
-        return <Terminal size={13} />;
-      case "edit":
-        return <FileEdit size={13} />;
-      case "read":
-        return <Search size={13} />;
-      default:
-        return <Wrench size={13} />;
-    }
-  };
+      : groupActive
+        ? "thinking"
+        : streamView.visibleEntries[streamView.visibleEntries.length - 1]?.iconKind ?? "thinking";
 
   // Single pure-thinking turn (live OR settled): render ONE breathable single-line disclosure row
   // (never 3 stacked Header + Viewport + Footer rows), expanding directly into the thought body on click.
@@ -864,59 +862,66 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       <div className={`ctv-ds-head-bar${settledCollapsed ? " is-turn-process" : ""}`}>
         <button
           type="button"
-          className={`ctv-ds-head-btn${settledCollapsed ? " is-settled-trigger" : ""}${isPureThinking ? " is-thinking-head" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
+          className={`ctv-ds-head-btn is-unified-head${settledCollapsed ? " is-settled-trigger" : ""}${groupActive ? " is-live-head" : ""}${isPureThinking ? " is-thinking-head" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
           data-testid="compact-trace-deepseek-header"
           aria-expanded={open}
+          title={streamView.suppressedPlanningNote || undefined}
           onClick={() => {
             userToggledRef.current = true;
             setOpen((v) => !v);
           }}
         >
-          {settledCollapsed ? (
+          <span
+            className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`}
+            data-icon-kind={settledCollapsed ? undefined : latestActivityIcon}
+            aria-hidden="true"
+          >
+            {settledCollapsed ? (
+              dsFooter.phaseKind === "error" ? (
+                <AlertCircle size={13} />
+              ) : isPureThinking || (!hasAnyTool && !hasOnlyNotes) ? (
+                <Brain size={14} />
+              ) : hasOnlyNotes ? (
+                <Info size={13} />
+              ) : (
+                <Wrench size={13} />
+              )
+            ) : (
+              <TraceActionIcon kind={latestActivityIcon} size={13} />
+            )}
+          </span>
+          <TraceShimmerText
+            active={groupActive}
+            className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}
+          >
+            {dsHeader.leadText}
+          </TraceShimmerText>
+          {!settledCollapsed && streamView.headerSnippet ? (
             <>
-              <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} aria-hidden="true">
-                {dsFooter.phaseKind === "error" ? (
-                  <AlertCircle size={13} />
-                ) : isPureThinking || (!hasAnyTool && !hasOnlyNotes) ? (
-                  <Brain size={14} />
-                ) : hasOnlyNotes ? (
-                  <Info size={13} />
-                ) : (
-                  <Wrench size={13} />
-                )}
-              </span>
-              <span className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}>{dsHeader.leadText}</span>
               <span className="ctv-ds-sep" aria-hidden="true" />
-              <span
-                className={`ctv-ds-settled-meta${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
-                data-testid="compact-trace-deepseek-footer"
-                data-phase={dsFooter.phaseKind}
-              >
+              <span className="ctv-ds-head-snippet" title={streamView.headerSnippet}>
+                {streamView.headerSnippet}
+              </span>
+            </>
+          ) : null}
+          <span
+            className={`ctv-ds-settled-meta is-trailing-meta${groupActive ? " is-live-meta" : ""}${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
+            data-testid="compact-trace-deepseek-footer"
+            data-phase={dsFooter.phaseKind}
+          >
+            {groupActive ? (
+              <TraceShimmerText active={groupActive} className="ctv-ds-footer-text">
                 {dsFooter.text}
-              </span>
-              <ChevronRight size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
-            </>
-          ) : (
-            <>
-              <span className="ctv-ds-head-ic" data-icon-kind={latestActivityIcon} aria-hidden="true">
-                <TraceActionIcon kind={latestActivityIcon} size={13} />
-              </span>
-              <TraceShimmerText
-                active={groupActive}
-                className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}
-              >
-                {dsHeader.leadText}
               </TraceShimmerText>
-              {showOpenHeaderSnippet ? (
-                <>
-                  <span className="ctv-ds-sep" aria-hidden="true" />
-                  <span className="ctv-ds-head-snippet" title={dsHeader.snippet}>
-                    {dsHeader.snippet}
-                  </span>
-                </>
-              ) : null}
-              <ChevronDown size={13} className="ctv-ds-head-chev is-trailing is-open" aria-hidden="true" />
-            </>
+            ) : (
+              dsFooter.text
+            )}
+          </span>
+          {groupActive ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
+          {open ? (
+            <ChevronDown size={13} className="ctv-ds-head-chev is-trailing is-open" aria-hidden="true" />
+          ) : (
+            <ChevronRight size={13} className="ctv-ds-head-chev is-trailing" aria-hidden="true" />
           )}
         </button>
       </div>
@@ -931,16 +936,26 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             data-autofollow-paused={pausedUp ? "true" : "false"}
             onScroll={handleViewportScroll}
           >
-            {classified.map((item, idx) => {
+            {streamView.visibleEntries.map((item, idx) => {
               const isItemOpen = expandedIds.has(item.id);
               const rawEntry = entryById.get(item.id);
               const isLiveThinking =
                 item.kind === "thinking" &&
-                (item.running || (groupActive && !row.activeStep && idx === classified.length - 1));
+                (item.running || (!hasSuppressedPlanning && groupActive && !row.activeStep && idx === streamView.visibleEntries.length - 1));
               const rowRunning = Boolean(item.running || isLiveThinking);
-              const displayVerb = isLiveThinking ? "思考中…" : item.kind === "thinking" ? "思考过程" : item.verb;
-              const displaySummary =
-                item.summary && item.summary.trim() !== displayVerb.trim() ? item.summary : "";
+              const isNoteRow = item.kind === "note" && Boolean(item.summary);
+              const displayVerb = isNoteRow
+                ? item.summary
+                : isLiveThinking
+                  ? "思考中…"
+                  : item.kind === "thinking"
+                    ? "思考过程"
+                    : item.verb;
+              const displaySummary = isNoteRow
+                ? ""
+                : item.summary && item.summary.trim() !== displayVerb.trim()
+                  ? item.summary
+                  : "";
               return (
                 <div
                   key={item.id}
@@ -951,19 +966,23 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                 >
                   <button
                     type="button"
-                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isItemOpen ? " is-open" : ""}${rowRunning ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
+                    className={`ctv-ds-row${item.kind === "thinking" ? " is-thinking" : ""}${isNoteRow ? " is-note" : ""}${isItemOpen ? " is-open" : ""}${rowRunning ? " is-running" : ""}${item.isError ? " is-error" : ""}`}
                     aria-expanded={isItemOpen}
                     onClick={() => toggleEntry(item.id)}
                   >
                     <span className="ctv-ds-ic" data-icon-kind={item.iconKind} aria-hidden="true">
                       <TraceActionIcon kind={item.iconKind} size={13} />
                     </span>
-                    <TraceShimmerText active={rowRunning} className="ctv-ds-verb">
+                    <TraceShimmerText
+                      active={rowRunning}
+                      className="ctv-ds-verb"
+                      title={isNoteRow ? displayVerb : undefined}
+                    >
                       {displayVerb}
                     </TraceShimmerText>
                     {displaySummary ? (
                       <>
-                        {item.kind === "thinking" ? null : <span className="ctv-ds-sep" aria-hidden="true" />}
+                        <span className="ctv-ds-sep" aria-hidden="true" />
                         <TraceShimmerText
                           active={rowRunning}
                           className="ctv-ds-summary"
@@ -1011,27 +1030,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       ) : null}
 
       {renderExtras}
-
-      {!settledCollapsed ? (
-        <div
-          className={`ctv-ds-footer${groupActive ? " is-live" : " is-settled-open"}${dsFooter.phaseKind === "error" ? " is-has-warn" : ""}`}
-          data-testid="compact-trace-deepseek-footer"
-          data-phase={dsFooter.phaseKind}
-        >
-          <span className="ctv-ds-footer-ic" aria-hidden="true">
-            {groupActive ? (
-              renderLiveFooterIcon()
-            ) : dsFooter.phaseKind === "error" ? (
-              <AlertCircle size={12.5} />
-            ) : (
-              <CheckCircle2 size={12.5} />
-            )}
-          </span>
-          <TraceShimmerText active={groupActive} className="ctv-ds-footer-text truncate">
-            {dsFooter.text}
-          </TraceShimmerText>
-        </div>
-      ) : null}
     </div>
   );
 });

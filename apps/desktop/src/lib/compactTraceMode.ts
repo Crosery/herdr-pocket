@@ -198,6 +198,7 @@ const VERB_SYNONYM_PREFIXES: Readonly<Record<string, readonly string[]>> = {
   批量操作: ["批量操作浏览器", "批量操作"],
   联网搜索: ["联网搜索", "联网检索", "网络搜索", "网页搜索"],
   操控桌面: ["操控桌面", "桌面操控", "操作桌面"],
+  行动链执行: ["行动链执行", "执行行动链", "行动链快决策"],
   调度子任务: ["调度子任务", "子任务", "后台从助理"],
   查阅记忆: ["查阅记忆", "记忆", "回忆"],
   处理日程: ["处理日程", "日程", "提醒"],
@@ -273,11 +274,30 @@ function extractCleanThinkingSummary(raw: string, streaming: boolean): string {
   return compact;
 }
 
+const COORD_PAIR_RE = /^\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)$/;
+
+function unwrapBalancedOuterParens(raw: string): string {
+  const s = raw.trim();
+  if (s.length < 3 || COORD_PAIR_RE.test(s)) return s;
+  const open = s[0];
+  const close = s[s.length - 1];
+  const isParenPair = (open === "(" && close === ")") || (open === "（" && close === "）") || (open === "（" && close === ")") || (open === "(" && close === "）");
+  if (!isParenPair) return s;
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "(" || ch === "（") depth += 1;
+    else if (ch === ")" || ch === "）") depth -= 1;
+    if (depth === 0 && i < s.length - 1) return s;
+  }
+  return depth === 0 ? s.slice(1, -1).trim() : s;
+}
+
 function stripRedundantVerbPrefix(verb: string, rawSummary: string): string {
   let clean = truncateInline(rawSummary);
   if (!clean) return "";
   const candidates = VERB_SYNONYM_PREFIXES[verb] ?? [verb];
-  // Run up to 2 passes so chains like "操作浏览器 · https://..." or "运行命令 · 执行命令 · git status" collapse cleanly.
+  // Run up to 2 passes so chains like "操作浏览器 · https://..." or "桌面操控（家里的 Mac）" collapse cleanly.
   for (let pass = 0; pass < 2 && clean; pass += 1) {
     let stripped = false;
     if (verb === "查阅网页" || verb === "打开网页") {
@@ -291,9 +311,17 @@ function stripRedundantVerbPrefix(verb: string, rawSummary: string): string {
     for (const prefix of candidates) {
       if (clean === prefix) return "";
       const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const parenMatch = new RegExp(`^${escaped}\\s*([（(][^()（）]+[)）])(?:\\s*(?:[·•:：—-]\\s*|\\s+)(.*))?$`).exec(clean);
+      if (parenMatch) {
+        const inner = unwrapBalancedOuterParens(parenMatch[1] ?? "");
+        const rest = (parenMatch[2] ?? "").trim();
+        clean = rest ? `${inner} · ${rest}` : inner;
+        stripped = true;
+        break;
+      }
       const prefixed = new RegExp(`^${escaped}\\s*(?:[·•:：—-]\\s*|\\s+)`).exec(clean);
       if (prefixed) {
-        clean = clean.slice(prefixed[0].length).trim();
+        clean = unwrapBalancedOuterParens(clean.slice(prefixed[0].length).trim());
         stripped = true;
         break;
       }

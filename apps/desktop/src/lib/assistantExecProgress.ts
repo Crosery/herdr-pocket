@@ -1,6 +1,6 @@
 import type { AssistantItem, AssistantTraceStep } from "@herdr-pocket/protocol";
 import type { ToolCategory, ToolStep, TurnEntry } from "./chatFold";
-import type { ActivityGroupRow } from "./compactTraceMode";
+import type { ActivityGroupRow, ClassifiedTraceEntry, DeepSeekHeaderSummary } from "./compactTraceMode";
 
 export const DEFAULT_LIVE_PLANNING_LABEL = "正在分析结果并规划下一步…";
 export const DEFAULT_LIVE_FOOTER_LABEL = "正在思考并执行…";
@@ -483,5 +483,84 @@ export function resolveAssistantExecChainState(params: {
     preview: params.summarizeSteps(normalizedLabels),
     showTailPlanningStep: false,
     tailPlanningLabel: "",
+  };
+}
+
+export const GENERIC_LIVE_PLANNING_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  "正在分析结果，规划下一步…",
+  "正在分析结果并规划下一步…",
+  "正在分析结果，规划下一步",
+  "正在分析结果并规划下一步",
+  "正在思考并执行…",
+  "正在思考并执行",
+  "正在思考…",
+  "正在思考",
+  "思考中…",
+  "思考中",
+]);
+
+/** True when an entry is a synthetic inter-step planning placeholder (`*-planning-next`). */
+export function isSyntheticPlanningTraceEntry(
+  entry: Pick<ClassifiedTraceEntry, "id" | "kind">,
+): boolean {
+  return entry.kind === "thinking" && entry.id.endsWith("-planning-next");
+}
+
+/** True when a snippet string is a generic inter-step planning filler rather than concrete reasoning. */
+export function isGenericPlanningPlaceholder(text?: string | null): boolean {
+  const clean = (text ?? "").trim();
+  return clean.length > 0 && GENERIC_LIVE_PLANNING_PLACEHOLDERS.has(clean);
+}
+
+export interface CompactStreamPresentation {
+  /** Concrete timeline steps rendered inside the rail (synthetic inter-step placeholder omitted when real steps exist). */
+  visibleEntries: ClassifiedTraceEntry[];
+  /** Filtered synthetic planning placeholder text kept for header tooltip accessibility. */
+  suppressedPlanningNote: string;
+  /** Optional header snippet (omitted when redundant with lead text, generic planning filler, or visible open step). */
+  headerSnippet: string;
+}
+
+/**
+ * Single-source presentation selector guaranteeing zero duplicate live status rows and zero
+ * repeated planning placeholders between header and expanded step rail.
+ */
+export function resolveCompactStreamPresentation(params: {
+  classified: readonly ClassifiedTraceEntry[];
+  header: DeepSeekHeaderSummary;
+  open: boolean;
+}): CompactStreamPresentation {
+  const realEntries: ClassifiedTraceEntry[] = [];
+  let suppressedPlanningNote = "";
+  for (const item of params.classified) {
+    if (isSyntheticPlanningTraceEntry(item)) {
+      if (item.summary) suppressedPlanningNote = item.summary;
+      continue;
+    }
+    realEntries.push(item);
+  }
+  const hasReal = realEntries.length > 0;
+  const visibleEntries = hasReal ? realEntries : [...params.classified];
+  if (!hasReal) suppressedPlanningNote = "";
+
+  const lead = params.header.leadText.trim();
+  const rawSnippet = params.header.snippet.trim();
+  const lastVisible = visibleEntries[visibleEntries.length - 1];
+  const duplicatesVisibleStep = Boolean(
+    params.open &&
+      rawSnippet &&
+      (rawSnippet === (lastVisible?.summary ?? "").trim() ||
+        visibleEntries.some((v) => v.running && v.summary.trim() === rawSnippet)),
+  );
+  const redundant = Boolean(
+    !rawSnippet ||
+      rawSnippet === lead ||
+      lead === `正在${rawSnippet}` ||
+      isGenericPlanningPlaceholder(rawSnippet),
+  );
+  return {
+    visibleEntries,
+    suppressedPlanningNote,
+    headerSnippet: redundant || duplicatesVisibleStep ? "" : rawSnippet,
   };
 }
